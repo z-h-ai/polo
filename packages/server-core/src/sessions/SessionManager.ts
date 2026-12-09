@@ -1285,6 +1285,13 @@ interface ManagedSession {
    *  to agent.chat as `unavailableSkillSlugs` so the turn is not failed for
    *  them. One-shot runtime-only: never persisted. */
   pendingUnavailableSkillSlugs?: string[]
+  /** POO-293 patch A3: the send-time skill catalog load of the message that
+   *  is about to start a turn (direct send and queued replay only — never
+   *  steer/queue admission). The `canonicalSkills.load` factory consumes it
+   *  via `loadTurnSkillsConsumingHandoff` so a mention message triggers ONE
+   *  full catalog load per turn instead of two. Runtime-only — never
+   *  persisted; cleared on consumption and at the direct-send branch entry. */
+  pendingSkillCatalogHandoff?: Promise<EnterpriseProjectSkillCatalog | null>
   /**
    * Runtime-only: Pi SDK message id → Polo AI assistant message id.
    * Populated when a `text_complete` arrives carrying `sdkMessageId`, and read
@@ -1558,6 +1565,37 @@ export function buildProjectModelContextReminder(block: string): string {
 /** POO-293: resolution budget for one message's skill mentions; a slow or
  *  failing catalog must never delay (or block) the send itself. */
 const SKILL_MENTION_RESOLUTION_TIMEOUT_MS = 3_000
+
+/**
+ * POO-293 patch A3 (review P2-3): the turn's `canonicalSkills.load` prefers
+ * the send-time catalog load of the message that started it — a mention
+ * message otherwise pays TWO full loads per turn (each with a list RPC, one
+ * authorize per space skill and a projection sync), and the two results can
+ * even disagree. Consumes the session's staged handoff ONCE (cleared before
+ * awaiting, so a rejection can only fall back, never be retried by a later
+ * turn); without a handoff — or when its promise rejects (scope changed /
+ * catalog failed) — falls back to the regular session loader. Exported for
+ * the single-load test, which cannot reach the real backend callback.
+ */
+export async function loadTurnSkillsConsumingHandoff(
+  managed: Pick<ManagedSession, 'pendingSkillCatalogHandoff'>,
+  fallback: () => Promise<LoadedSkill[]>,
+): Promise<LoadedSkill[]> {
+  const handoff = managed.pendingSkillCatalogHandoff
+  if (handoff) {
+    // Consume-once: clear BEFORE awaiting so a rejection can only fall back,
+    // never be retried by a later turn.
+    managed.pendingSkillCatalogHandoff = undefined
+    try {
+      const catalog = await handoff
+      if (catalog) return catalog.callable
+      // A null catalog (read-only space / no scope) is no handoff at all.
+    } catch {
+      // The handoff rejected: behave as if there never was one.
+    }
+  }
+  return fallback()
+}
 
 /**
  * Create a ManagedSession for a workspace. `source` can be a StoredSession,
@@ -7426,12 +7464,19 @@ export class SessionManager implements ISessionManager {
               // unreachable in practice and recorded as accepted (Plan D6).
               if (context.accessMode === 'active') {
                 skills = await projectSkillTurnLoader.load(turnId, () =>
-                  loadEnterpriseProjectSessionSkills({
-                    workspaceRootPath: managed.workspace.rootPath,
-                    projectId: managed.projectId!,
-                    scope,
-                    logger: sessionLog,
-                  }),
+                  // POO-293 patch A3: prefer the send-time catalog load of the
+                  // mention message that started this turn (ONE full load per
+                  // turn); fall back to the regular loader when no handoff is
+                  // staged or it rejects. Scope checks around this call are
+                  // unchanged.
+                  loadTurnSkillsConsumingHandoff(managed, () =>
+                    loadEnterpriseProjectSessionSkills({
+                      workspaceRootPath: managed.workspace.rootPath,
+                      projectId: managed.projectId!,
+                      scope,
+                      logger: sessionLog,
+                    }),
+                  ),
                 )
               } else {
                 skills = []
@@ -10193,12 +10238,14 @@ export class SessionManager implements ISessionManager {
   private async resolveSkillMentionSlugs(
     managed: ManagedSession,
     slugs: readonly string[],
+    options: { stageCatalogHandoff?: boolean } = {},
   ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
     let timer: ReturnType<typeof setTimeout> | undefined
     let timedOut = false
     try {
+      const catalogPromise = this.loadSkillMentionCatalogForMessage(managed)
       const resolution = await Promise.race([
-        this.loadSkillMentionCatalogForMessage(managed).then(catalog => {
+        catalogPromise.then(catalog => {
           if (!catalog) return undefined
           // POO-293 patch A3 (review P1-2): the project skill list RPC failed,
           // so the catalog degraded to space skills only — a real project
@@ -10222,6 +10269,16 @@ export class SessionManager implements ISessionManager {
           timer = setTimeout(() => { timedOut = true; resolve(undefined) }, SKILL_MENTION_RESOLUTION_TIMEOUT_MS)
         }),
       ])
+      // POO-293 patch A3 (review P2-3): hand the SAME catalog load to the
+      // turn's `canonicalSkills.load` so the mention message pays for ONE
+      // full load per turn. Attached only when the resolution actually
+      // succeeded AND the caller is a path that immediately starts a turn
+      // (direct send, queued replay) — steer/queue admission never starts a
+      // turn here, and a timed-out resolution must not leak a late handoff
+      // into a later turn.
+      if (options.stageCatalogHandoff && resolution) {
+        managed.pendingSkillCatalogHandoff = catalogPromise
+      }
       if (!resolution) {
         if (timedOut) {
           sessionLog.warn(`Skill mention resolution timed out for session ${managed.id}; sending without a mention snapshot`)
@@ -10253,10 +10310,11 @@ export class SessionManager implements ISessionManager {
   private async resolveSkillMentionsForMessage(
     managed: ManagedSession,
     message: string,
+    options: { stageCatalogHandoff?: boolean } = {},
   ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
     const slugs = this.parseSkillMentionsForMessage(managed, message)
     if (!slugs) return undefined
-    return await this.resolveSkillMentionSlugs(managed, slugs)
+    return await this.resolveSkillMentionSlugs(managed, slugs, options)
   }
 
   async sendMessage(
@@ -10626,6 +10684,10 @@ export class SessionManager implements ISessionManager {
         managed.pendingSkillMentionContext = undefined
         managed.pendingSatisfiedSkillSlugs = undefined
         managed.pendingUnavailableSkillSlugs = undefined
+        // POO-293 patch A3: a handoff left over from a resolution that never
+        // started its turn (timed-out send that later settled, a send that
+        // died before chat) must never serve a stale catalog to THIS turn.
+        managed.pendingSkillCatalogHandoff = undefined
 
         let userMessage: Message | undefined
         if (internalContinuation) {
@@ -10658,7 +10720,9 @@ export class SessionManager implements ISessionManager {
           // at send time, the model input uses the fresh verdict.
           const replayMentionSlugs = userMessage.skillMentions?.map(mention => mention.slug) ?? []
           if (replayMentionSlugs.length > 0) {
-            const replayResolution = await this.resolveSkillMentionSlugs(managed, replayMentionSlugs)
+            // The replay IS the turn start: hand the catalog load off like a
+            // direct send (patch A3).
+            const replayResolution = await this.resolveSkillMentionSlugs(managed, replayMentionSlugs, { stageCatalogHandoff: true })
             // Stage exactly like the direct send below: consumed at the
             // agent.chat call further down this path.
             if (replayResolution?.context) {
@@ -10676,7 +10740,9 @@ export class SessionManager implements ISessionManager {
           // the snapshot is persisted with it. The direct-send path also
           // stages the model-facing body block and satisfied slugs (runtime
           // only); queued/inserted messages never inject (rule as POO-196).
-          const skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
+          // The catalog load is handed off to this turn's canonicalSkills
+          // load — the turn starts right here (patch A3).
+          const skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message, { stageCatalogHandoff: true })
           // Create new message
           userMessage = {
             id: generateMessageId(),

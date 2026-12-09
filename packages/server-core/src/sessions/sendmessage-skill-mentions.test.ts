@@ -54,7 +54,7 @@ mock.module('@polo-ai/shared/skills', () => ({
   },
 }))
 
-const { SessionManager, createManagedSession } = await import('./SessionManager.ts')
+const { SessionManager, createManagedSession, loadTurnSkillsConsumingHandoff } = await import('./SessionManager.ts')
 const { getSessionFilePath } = await import('@polo-ai/shared/sessions/storage')
 const { projectSessionStoreRoot } = await import('@polo-ai/shared/sessions')
 const { readSessionMessages } = await import('@polo-ai/shared/sessions/jsonl')
@@ -489,6 +489,61 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls[0]!.message).not.toContain('"turned-off" (disabled)')
   }, 20_000)
 
+  it('one catalog load per mention message: the resolution stages a handoff for the turn load (patch A3)', async () => {
+    installAgent()
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    const managed = seedProjectSession('sm-mention-handoff')
+
+    await sm.sendMessage('sm-mention-handoff', 'check [skill:alpha] please')
+
+    // The catalog load ran exactly ONCE — the resolution's load. Fixture
+    // note: the fake agent never invokes canonicalSkills.load (that callback
+    // lives in the real backend config, which this fixture never builds), so
+    // the consume step is asserted at unit level below instead of
+    // end-to-end.
+    expect(catalogBehavior.calls).toBe(1)
+    expect((chatCalls[0]!.options as { satisfiedSkillSlugs?: string[] }).satisfiedSkillSlugs).toEqual(['alpha'])
+    // Attach: nothing consumed the handoff in this fixture, so it is still
+    // staged after the send…
+    const handoff = (managed as unknown as { pendingSkillCatalogHandoff?: Promise<unknown> }).pendingSkillCatalogHandoff
+    expect(handoff).toBeInstanceOf(Promise)
+    // …and a later direct send (a turn start) clears it on entry.
+    await sm.sendMessage('sm-mention-handoff', 'follow-up without mentions')
+    expect((managed as unknown as { pendingSkillCatalogHandoff?: Promise<unknown> }).pendingSkillCatalogHandoff).toBeUndefined()
+    expect(catalogBehavior.calls).toBe(1)
+  })
+
+  it('handoff consume/fallback: consume-once, graceful rejection, plain fallback (patch A3)', async () => {
+    const callable = [projectSkillFixture('alpha', 'Alpha')]
+    const catalog = { callable, unavailable: [] as never[], projectListUnavailable: false as const }
+    let fallbackCalls = 0
+    const fallback = async () => {
+      fallbackCalls += 1
+      return callable
+    }
+
+    // Consume: the handoff wins, the fallback never runs, the slot clears.
+    const holder: { pendingSkillCatalogHandoff?: Promise<typeof catalog> } = {
+      pendingSkillCatalogHandoff: Promise.resolve(catalog),
+    }
+    expect(await loadTurnSkillsConsumingHandoff(holder, fallback)).toEqual(callable)
+    expect(fallbackCalls).toBe(0)
+    expect(holder.pendingSkillCatalogHandoff).toBeUndefined()
+
+    // Rejected handoff: cleared BEFORE awaiting (a later turn can never pick
+    // it up), the regular loader takes over.
+    const rejected: { pendingSkillCatalogHandoff?: Promise<typeof catalog> } = {
+      pendingSkillCatalogHandoff: Promise.reject(new Error('scope changed')),
+    }
+    expect(await loadTurnSkillsConsumingHandoff(rejected, fallback)).toEqual(callable)
+    expect(fallbackCalls).toBe(1)
+    expect(rejected.pendingSkillCatalogHandoff).toBeUndefined()
+
+    // No handoff at all: straight to the regular loader.
+    expect(await loadTurnSkillsConsumingHandoff({}, fallback)).toEqual(callable)
+    expect(fallbackCalls).toBe(2)
+  })
+
   it('steered message: the redirect text already carries the context, the stored content stays original (patch A3)', async () => {
     catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
     redirectSteers = true
@@ -516,6 +571,9 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(storedUser!.skillMentions).toEqual([
       { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
     ])
+    // Steer/queue admission never stages a catalog handoff: no turn starts
+    // from here (patch A3).
+    expect((managed as unknown as { pendingSkillCatalogHandoff?: Promise<unknown> }).pendingSkillCatalogHandoff).toBeUndefined()
   })
 
   it('project list unavailable: neither replay nor steer assembles anything (patch A3)', async () => {
