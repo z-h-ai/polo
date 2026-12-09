@@ -18,12 +18,15 @@ export interface FileClassification {
 
 /**
  * Image formats — rendered in ImagePreviewOverlay via data URL.
- * Only includes formats Chromium can natively decode.
- * HEIC/HEIF and TIFF are excluded — Chromium has no codec for these,
- * so they fall through to system open (external app).
+ * POO-304 (D9): HEIC/HEIF/TIFF joined the set — Chromium has no codec for
+ * them, but `file:readDataUrl` now TRANSCODES them (device image processor →
+ * JPEG; a device that cannot decode answers the coded unsupported error and
+ * the tab shows the localized 「无法显示」 face), so they preview in-app
+ * wherever the device can decode them.
  */
 const IMAGE_EXTENSIONS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif',
+  'heic', 'heif', 'tiff', 'tif',
 ])
 
 /**
@@ -86,7 +89,8 @@ const EXTERNAL_EXTENSIONS = new Set([
   'dmg', 'pkg', 'exe', 'msi',       // Installers
   'mp3', 'wav', 'flac', 'aac',      // Audio
   'mp4', 'mov', 'avi', 'mkv',       // Video
-  'heic', 'heif', 'tiff', 'tif',    // Images Chromium can't decode
+  // (POO-304 D9: heic/heif/tiff/tif moved into IMAGE_EXTENSIONS — they
+  // transcode through the device image processor instead.)
 ])
 
 /**

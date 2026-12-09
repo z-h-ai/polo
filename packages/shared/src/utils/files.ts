@@ -547,6 +547,15 @@ export type ExtractDocumentTextResult =
    * converter threw — the reason stays in the local log, not the interface. */
   | { status: 'failed' }
 
+/**
+ * POO-304 (D9): `file:readDataUrl` throws this EXACT message when the device
+ * cannot decode a transcode-only image (HEIC/HEIF/TIFF — no Chromium codec;
+ * the platform image processor refused). The renderer maps the code onto the
+ * localized 「这台设备无法显示这种图片格式」 face — the raw message stays
+ * console-side.
+ */
+export const IMAGE_TRANSCODE_UNSUPPORTED = 'image-format-unsupported';
+
 // Supported image types for Claude API
 const IMAGE_EXTENSIONS: Record<string, string> = {
   '.png': 'image/png',

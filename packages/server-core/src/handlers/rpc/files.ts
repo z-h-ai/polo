@@ -24,7 +24,7 @@ import { validatePathFormat } from '../../utils/path-validation'
 import { randomUUID } from 'crypto'
 import { RPC_CHANNELS, type FileAttachment, type DirectoryListingResult } from '@polo-ai/shared/protocol'
 import type { StoredAttachment } from '@polo-ai/core/types'
-import { readFileAttachment, validateImageForClaudeAPI, IMAGE_LIMITS, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
+import { readFileAttachment, validateImageForClaudeAPI, IMAGE_LIMITS, IMAGE_TRANSCODE_UNSUPPORTED, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
 import { validateSessionId } from '@polo-ai/shared/sessions'
 import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
@@ -52,6 +52,14 @@ export const HANDLED_CHANNELS = [
 
 const PRIVATE_DIRECTORY_MODE = 0o700
 const PRIVATE_FILE_MODE = 0o600
+
+/**
+ * POO-304 (D9): image formats Chromium cannot decode — `file:readDataUrl`
+ * transcodes them through the platform image processor (Electron:
+ * `nativeImage`; macOS decodes HEIC, Windows HEIC depends on the system HEIF
+ * codec) instead of serving bytes the <img> would drop.
+ */
+const TRANSCODE_IMAGE_EXTENSIONS = new Set(['heic', 'heif', 'tiff', 'tif'])
 
 /**
  * POO-304 (D8): bounds of `file:extract-document-text` — 100 MB in bytes
@@ -209,11 +217,35 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
     try {
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
       const safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
-      const buffer = await readFile(safePath)
       const ext = safePath.split('.').pop()?.toLowerCase() ?? ''
 
+      // POO-304 (D9): no Chromium codec for these — transcode to a JPEG the
+      // page can display (capped at 4096², "inside" keeps the aspect). Decode
+      // failure (device codec missing / corrupt file) surfaces as the CODED
+      // error; the renderer shows the localized unsupported face and the raw
+      // message stays in the log.
+      if (TRANSCODE_IMAGE_EXTENSIONS.has(ext)) {
+        try {
+          const jpeg = await deps.platform.imageProcessor.process(safePath, {
+            resize: { width: 4096, height: 4096 },
+            fit: 'inside',
+            format: 'jpeg',
+            quality: 90,
+          })
+          return `data:image/jpeg;base64,${jpeg.toString('base64')}`
+        } catch (transcodeError) {
+          deps.platform.logger.warn(
+            `readDataUrl: cannot transcode ${ext} on this device:`,
+            transcodeError instanceof Error ? transcodeError.message : transcodeError,
+          )
+          throw new Error(IMAGE_TRANSCODE_UNSUPPORTED)
+        }
+      }
+
+      const buffer = await readFile(safePath)
+
       // Map previewable image extensions to MIME types.
-      // HEIC/HEIF/TIFF are intentionally excluded — no Chromium codec, opened externally instead.
+      // (HEIC/HEIF/TIFF never reach this map — they transcode above.)
       const mimeMap: Record<string, string> = {
         png: 'image/png',
         jpg: 'image/jpeg',
@@ -229,6 +261,9 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       const base64 = buffer.toString('base64')
       return `data:${mime};base64,${base64}`
     } catch (error) {
+      // The coded unsupported error IS the interface contract — rethrow it
+      // verbatim so the renderer can map it onto the localized face.
+      if (error instanceof Error && error.message === IMAGE_TRANSCODE_UNSUPPORTED) throw error
       const message = error instanceof Error ? error.message : 'Unknown error'
       deps.platform.logger.error('readFileDataUrl error:', message)
       throw new Error(`Failed to read file as data URL: ${message}`)
