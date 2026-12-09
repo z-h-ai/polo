@@ -716,7 +716,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     // The catalog does NOT expose the bundled slug, so the per-slug filter
     // (the single exclusion point since patch A4) judges nothing.
     catalogBehavior.catalog = { callable: [], unavailable: [] }
-    seedProjectSession('sm-mention-bundled-only')
+    const managed = seedProjectSession('sm-mention-bundled-only')
 
     await sm.sendMessage('sm-mention-bundled-only', 'use [skill:polo-upload-app] please')
 
@@ -725,6 +725,10 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     // still "nothing to judge here": no snapshot, no chat options, the
     // bundled slug stays resolvable agent-side.
     expect(catalogBehavior.calls).toBe(1)
+    // Patch A5: the load succeeded, so the handoff is staged for the turn's
+    // canonicalSkills.load even though judgment filtered down to nothing —
+    // the turn reuses this load instead of paying a second full one.
+    expect((managed as unknown as { pendingSkillCatalogHandoff?: Promise<unknown> }).pendingSkillCatalogHandoff).toBeInstanceOf(Promise)
     expect(bundledSkillLoadCalls).toBeGreaterThan(0)
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]!.options).toBeUndefined()
@@ -826,7 +830,6 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
   it('turn ends inside the resolution window: the queued message is still replayed with its bodies (steer mode, patch A4 P1)', async () => {
     catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
     catalogBehavior.delayMs = 300
-    redirectSteers = false // the redirect is attempted against the DEAD turn and fails
     const { gate, releaseTurn, fakeAgent } = installGatedTurnAgent()
     const managed = seedProjectSession('sm-mention-window-steer', { isProcessing: false }) as never as {
       agent?: unknown
@@ -849,10 +852,12 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     releaseTurn()
     await Promise.all([first, second])
 
-    // The A3-assembled redirect was attempted against the dead turn and failed.
-    expect(redirectCalls).toHaveLength(1)
-    expect(redirectCalls[0]!.startsWith('check [skill:alpha] while running')).toBe(true)
-    expect(redirectCalls[0]!.trimEnd().endsWith('</invoked_skills>')).toBe(true)
+    // Patch A5: the redirect is NOT attempted — the turn already ended
+    // inside the resolution window, and steering a dead turn (Pi
+    // forceAbort(Redirect) / Claude lastAbortReason=Redirect) is exactly what
+    // the post-await isProcessing re-check prevents. The message queues
+    // instead.
+    expect(redirectCalls).toHaveLength(0)
     // The A4 fallback must drain the queue: the replay runs as its own turn…
     await waitUntil(() => chatCalls.length === 2)
     expect(chatCalls).toHaveLength(2)
@@ -904,6 +909,53 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     const options = chatCalls[1]!.options as { satisfiedSkillSlugs?: string[]; invokedSkillsContext?: string }
     expect(options.satisfiedSkillSlugs).toEqual(['alpha'])
     expect(options.invokedSkillsContext).toContain('<skill slug="alpha" name="Alpha"')
+    expect(managed.messageQueue).toHaveLength(0)
+  }, 20_000)
+
+  it('a pending plan review blocks the post-resolution queue kick until the handoff resolves (patch A5 P3)', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    catalogBehavior.delayMs = 300
+    const { gate, releaseTurn, fakeAgent } = installGatedTurnAgent()
+    const managed = seedProjectSession('sm-mention-window-pending', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<{ messageId?: string }>
+      goalPlanReviewPending?: boolean
+    }
+    managed.agent = fakeAgent
+    // The plan_submitted path stops processing WITHOUT the
+    // onProcessingStopped queue drain and marks the handoff with
+    // goalPlanReviewPending. Kicking the FIFO drain here would start a turn
+    // whose entry clears the stored pending plan execution — losing the plan
+    // awaiting review (an auth request / pending question is preempted the
+    // same way).
+    managed.goalPlanReviewPending = true
+
+    const first = sm.sendMessage('sm-mention-window-pending', 'first message, no mentions')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Mid-stream mention send whose resolution window outlives turn 1 —
+    // the same losing race as the A4 P1 tests above.
+    const second = sm.sendMessage('sm-mention-window-pending', 'check [skill:alpha] while running')
+    await new Promise(resolve => setTimeout(resolve, 40))
+    releaseTurn()
+    await Promise.all([first, second])
+
+    // The pending handoff must win over the kick: no new turn starts, the
+    // entry simply waits queued.
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(chatCalls).toHaveLength(1)
+    expect(managed.isProcessing).toBe(false)
+    expect(managed.messageQueue).toHaveLength(1)
+
+    // Once the handoff clears, the ordinary drain replays the entry (here:
+    // a fresh send claims the reservation, its onProcessingStopped drains).
+    managed.goalPlanReviewPending = undefined
+    await sm.sendMessage('sm-mention-window-pending', 'follow-up without mentions')
+    await waitUntil(() => managed.messageQueue.length === 0 && chatCalls.length === 3, 2000)
+    expect(chatCalls.some(call => call!.message === 'check [skill:alpha] while running')).toBe(true)
+    expect(chatCalls.some(call => call!.message === 'follow-up without mentions')).toBe(true)
     expect(managed.messageQueue).toHaveLength(0)
   }, 20_000)
 

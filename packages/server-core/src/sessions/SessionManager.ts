@@ -10121,10 +10121,20 @@ export class SessionManager implements ISessionManager {
       this.browserActionAuthorizations.get(sessionId)?.cancel()
       // POO-286: a steered turn denies pending publish confirmations too.
       this.assistantPublishConfirmations.get(sessionId)?.cancel()
-      const redirectText = skillMentionResolution?.context
-        ? `${message}\n\n${skillMentionResolution.context}`
-        : message
-      steered = agent?.redirect(redirectText) ?? false
+      // POO-293 patch A5 (review P3): re-check isProcessing AFTER the
+      // resolution await — the resolution window can outlive the turn this
+      // send raced (onProcessingStopped ran while the catalog was loading).
+      // Redirecting a dead turn makes Pi forceAbort(Redirect) (a stray Stop
+      // automation event plus a subprocess abort) and leaves Claude's
+      // lastAbortReason = Redirect. Skip the redirect so `steered` stays
+      // false and the message takes the ordinary queue + post-resolution
+      // kick path below.
+      if (managed.isProcessing) {
+        const redirectText = skillMentionResolution?.context
+          ? `${message}\n\n${skillMentionResolution.context}`
+          : message
+        steered = agent?.redirect(redirectText) ?? false
+      }
     }
     // For 'queue' (and a legal goal start): skip redirect entirely. The
     // current turn is undisturbed.
@@ -10226,7 +10236,19 @@ export class SessionManager implements ISessionManager {
         // that turn's onProcessingStopped drains the queue (a failed
         // pre-start drains via releaseTurnStartReservation) — kicking here
         // too could start a second turn for the same window.
-        setImmediate(() => this.processNextQueuedMessage(sessionId))
+        // POO-293 patch A5 (review P3): NEVER kick a session with a pending
+        // handoff. The plan-review and auth-request completion paths stop
+        // processing WITHOUT onProcessingStopped's queue drain; a kick here
+        // would start a new turn whose entry clears the stored pending plan
+        // execution (clearStoredPendingPlanExecution) — losing the plan
+        // awaiting review — or preempt the pending auth request / question.
+        // Leave the entry queued: it replays through the existing drain once
+        // the handoff resolves.
+        if (managed.pendingQuestion !== undefined || managed.pendingAuthRequestId !== undefined || managed.goalPlanReviewPending === true) {
+          sessionLog.info(`Skipping post-resolution queue kick for session ${sessionId}: a question/auth/plan-review handoff is pending`)
+        } else {
+          setImmediate(() => this.processNextQueuedMessage(sessionId))
+        }
       }
     }
 
@@ -10307,6 +10329,14 @@ export class SessionManager implements ISessionManager {
     let timedOut = false
     try {
       const catalogPromise = this.loadSkillMentionCatalogForMessage(managed)
+      // POO-293 patch A5 (review P3): whether the catalog LOAD itself
+      // succeeded — settled within the budget, non-null, project list not
+      // unavailable — independent of whether judgment produced a snapshot
+      // (a pure-bundled mention filters down to nothing yet the turn must
+      // still reuse this load via the handoff). Set inside the fulfilled
+      // catalog branch only, so a timeout or a rejection never leaves it
+      // true and no late handoff leaks into a later turn.
+      let catalogUsable = false
       const resolution = await Promise.race([
         catalogPromise.then(catalog => {
           if (!catalog) {
@@ -10326,6 +10356,7 @@ export class SessionManager implements ISessionManager {
             sessionLog.info(`Project skill list unavailable for session ${managed.id}; sending without a mention snapshot`)
             return undefined
           }
+          catalogUsable = true
           // Patch A3 (small item), patch A4 (review P3): a bundled slug is
           // excluded ONLY here — and only when the catalog does not ALSO
           // expose it — so a same-slug project skill the user named is judged
@@ -10352,14 +10383,17 @@ export class SessionManager implements ISessionManager {
           timer = setTimeout(() => { timedOut = true; resolve(undefined) }, SKILL_MENTION_RESOLUTION_TIMEOUT_MS)
         }),
       ])
-      // POO-293 patch A3 (review P2-3): hand the SAME catalog load to the
-      // turn's `canonicalSkills.load` so the mention message pays for ONE
-      // full load per turn. Attached only when the resolution actually
-      // succeeded AND the caller is a path that immediately starts a turn
-      // (direct send, queued replay) — steer/queue admission never starts a
-      // turn here, and a timed-out resolution must not leak a late handoff
-      // into a later turn.
-      if (options.stageCatalogHandoff && resolution) {
+      // POO-293 patch A3 (review P2-3) + patch A5 (review P3): hand the SAME
+      // catalog load to the turn's `canonicalSkills.load` so the mention
+      // message pays for ONE full load per turn. Attached whenever the
+      // catalog load itself succeeded (catalogUsable) — decoupled from
+      // whether judgment produced a snapshot, so a pure-bundled mention
+      // (judgedSlugs empty → undefined) still lets the turn reuse this load
+      // instead of paying a second full load — and only when the caller is a
+      // path that immediately starts a turn (direct send, queued replay) —
+      // steer/queue admission never starts a turn here, and a timed-out
+      // resolution must not leak a late handoff into a later turn.
+      if (options.stageCatalogHandoff && catalogUsable) {
         managed.pendingSkillCatalogHandoff = catalogPromise
       }
       if (!resolution) {
