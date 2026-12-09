@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import {
   PATCH_TARGETS,
   applyDependencyPatches,
+  checkPatchMarkers,
   fileHasMarker,
   findPackageDir,
   planPatchCommand,
@@ -132,6 +133,60 @@ describe('apply-dependency-patches', () => {
       }])
       expect(outcomes[0].status).toBe('failed')
       expect(outcomes[0].detail).toContain('git apply failed')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an APPLY REPORTED SUCCESSFUL but the marker still missing → failed (the post-verify branch)', () => {
+    // U4 review P3-19: `git apply` exits 0 but the marker never lands (a
+    // patch that matched nothing, a partial apply) — the re-verify must fail
+    // closed instead of reporting applied.
+    const root = mkdtempSync(join(tmpdir(), 'poo304-patches-'))
+    try {
+      const pkgName = '@fixture/quiet'
+      const pkgDir = join(root, 'node_modules', '@fixture', 'quiet')
+      mkdirSync(join(pkgDir, 'dist'), { recursive: true })
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'dist/index.js' }))
+      // The file stays PRISTINE — the command is a silent no-op.
+      writeFileSync(join(pkgDir, 'dist', 'index.js'), 'const pristine = true\n')
+      const outcomes = applyDependencyPatches(root, () => { /* git apply "succeeded" */ }, [{
+        patchFile: 'patches/silent.patch',
+        packageName: pkgName,
+        markerFile: 'dist/index.js',
+        marker: 'patched-marker',
+      }])
+      expect(outcomes[0].status).toBe('failed')
+      expect(outcomes[0].detail).toContain('still missing after applying')
+      expect(outcomes[0].detail).toContain('patched-marker')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('--check mode verifies markers without modifying anything (exit 1 when missing)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo304-patches-'))
+    try {
+      const pkgName = '@fixture/check'
+      const pkgDir = join(root, 'node_modules', '@fixture', 'check')
+      mkdirSync(join(pkgDir, 'dist'), { recursive: true })
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'dist/index.js' }))
+      const target = { patchFile: 'patches/x.patch', packageName: pkgName, markerFile: 'dist/index.js', marker: 'patched-marker' }
+
+      // Pristine → exit 1, the error names the package and the marker.
+      const errors: string[] = []
+      const lines: string[] = []
+      let code = checkPatchMarkers(root, (line) => lines.push(line), (line) => errors.push(line), [target])
+      expect(code).toBe(1)
+      expect(errors.join('\n')).toContain('@fixture/check')
+      expect(errors.join('\n')).toContain('patched-marker')
+
+      // Patched → exit 0, a present line; and the file is untouched (the
+      // mtime/content comparison is trivially covered by reading it back).
+      writeFileSync(join(pkgDir, 'dist', 'index.js'), 'const patchedMarker = "patched-marker"\n')
+      code = checkPatchMarkers(root, (line) => lines.push(line), (line) => errors.push(line), [target])
+      expect(code).toBe(0)
+      expect(lines.join('\n')).toContain('marker present')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

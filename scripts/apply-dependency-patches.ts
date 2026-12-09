@@ -185,10 +185,45 @@ export function applyDependencyPatches(
   return outcomes
 }
 
+/**
+ * `--check` mode: verify every target's marker WITHOUT modifying anything
+ * (exit 1 when a marker is missing). U4 review (P0): wired into
+ * `electron:build` BEFORE and AFTER the renderer build — a pristine
+ * `node_modules` (skipped postinstall, a bun upgrade re-copying dists) fails
+ * the build instead of shipping, and the tail re-check catches a pristine
+ * copy that appeared mid-build. The built-chunk structural assertion
+ * (scripts/assert-production-electron-output.ts) remains the last gate for
+ * whatever actually got bundled.
+ */
+export function checkPatchMarkers(
+  rootDir: string,
+  log: (line: string) => void = (line) => console.log(line),
+  logError: (line: string) => void = (line) => console.error(line),
+  targets: readonly PatchTarget[] = PATCH_TARGETS,
+): number {
+  let missing = 0
+  for (const target of targets) {
+    const packageDir = findPackageDir(rootDir, target.packageName)
+    const patched = packageDir !== null && fileHasMarker(join(packageDir, target.markerFile), target.marker)
+    if (patched) {
+      log(`[apply-dependency-patches] ${target.packageName}: marker present`)
+    } else {
+      missing += 1
+      logError(
+        `[apply-dependency-patches] ${target.packageName}: MARKER MISSING — ${join(target.packageName, target.markerFile)} lacks "${target.marker}" (${target.patchFile}); run the postinstall applier before building.`,
+      )
+    }
+  }
+  return missing > 0 ? 1 : 0
+}
+
 function main(): number {
   // Repo root = the directory containing this script's parent (`scripts/`).
   const rootDir = resolve(import.meta.dir, '..')
   if (!isAbsolute(rootDir)) return 1
+  if (process.argv.includes('--check')) {
+    return checkPatchMarkers(rootDir)
+  }
   const outcomes = applyDependencyPatches(rootDir)
   let failed = 0
   for (const outcome of outcomes) {
