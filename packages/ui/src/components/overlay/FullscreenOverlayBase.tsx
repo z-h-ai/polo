@@ -70,6 +70,8 @@ export interface FullscreenOverlayBaseProps {
   typeBadge?: OverlayTypeBadge
   /** File path — shows dual-trigger menu badge with "Open" + "Reveal in {file manager}" */
   filePath?: string
+  /** POO-304 (FP-09): name-only badge that wins over `filePath` — no menu, no path. */
+  badgeTitle?: string
   /** Title — displayed as a badge when no filePath */
   title?: string
   /** Click handler for the title badge */
@@ -99,6 +101,7 @@ export function FullscreenOverlayBase({
   accessibleTitle = 'Overlay',
   typeBadge,
   filePath,
+  badgeTitle,
   title,
   onTitleClick,
   subtitle,
@@ -110,7 +113,7 @@ export function FullscreenOverlayBase({
 
   // Determine if we should render the structured header.
   // Any header-related prop triggers header rendering.
-  const hasHeader = !!(typeBadge || filePath || title || subtitle || headerActions || copyContent)
+  const hasHeader = !!(typeBadge || filePath || badgeTitle || title || subtitle || headerActions || copyContent)
   const overlayIdRef = useRef(`fullscreen-overlay-${Math.random().toString(36).slice(2)}`)
 
   useEffect(() => {
@@ -195,6 +198,7 @@ export function FullscreenOverlayBase({
                 onClose={onClose}
                 typeBadge={typeBadge}
                 filePath={filePath}
+                badgeTitle={badgeTitle}
                 title={title}
                 onTitleClick={onTitleClick}
                 subtitle={subtitle}

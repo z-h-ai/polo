@@ -141,22 +141,44 @@ describe('FileTabContent office dispatch', () => {
     expect(officeEvents.renderedPreview).toEqual([])
   })
 
-  it('the 100 MB gate shows the too-large face and never reads or extracts', async () => {
-    const { getByTestId } = render(
+  it('收口 (rule 15): the GENERIC tab gate runs before the office dispatch — 100,000,001 bytes shows the too-large face and never reads or extracts', async () => {
+    const { getByTestId, queryByTestId } = render(
       createElement(FileTabContent, { tab: officeTab('/Users/me/巨大.pptx', 100_000_001), sessionId: 's1' }),
     )
-    await waitFor(() => expect(getByTestId('browser-area-file-office-too-large')).toBeTruthy())
-    expect((getByTestId('browser-area-file-office-too-large').textContent ?? '').includes('browserArea.file.tooLarge')).toBe(true)
+    // The generic face (not the office-internal one) — the dispatch decided
+    // before any viewer/office mount; the office gate stays as the defensive
+    // layer for a tab whose sizeBytes were unknown at dispatch time.
+    await waitFor(() => expect(getByTestId('browser-area-file-too-large')).toBeTruthy())
+    expect((getByTestId('browser-area-file-too-large').textContent ?? '').includes('browserArea.file.tooLarge')).toBe(true)
+    expect(getByTestId('browser-area-file-open-default-app')).toBeTruthy()
+    expect(getByTestId('browser-area-file-reveal')).toBeTruthy()
+    expect(queryByTestId('office-preview-stub')).toBeNull()
     expect(binaryCalls).toEqual([])
     expect(extractCalls).toEqual([])
   })
 
-  it('the 100,000,000 boundary renders (the gate is strictly greater)', async () => {
+  it('收口 (rule 15): the boundary — 100,000,000 bytes exactly renders through the office dispatch (strictly greater)', async () => {
     const { getByTestId } = render(
       createElement(FileTabContent, { tab: officeTab('/Users/me/方案汇报.pptx', 100_000_000), sessionId: 's1' }),
     )
     await waitFor(() => expect(getByTestId('office-preview-stub')).toBeTruthy())
     expect(officeEvents.renderedPreview).toEqual(['pptx'])
+    expect(binaryCalls).toEqual(['/Users/me/方案汇报.pptx'])
+  })
+
+  it('收口 (rule 15): the gate covers NON-office viewer tabs too — 100,000,001 generic bytes face, 100,000,000 renders', async () => {
+    // Over the gate on a plain text tab: the face, and the file is NEVER read.
+    const over = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/巨大日志.txt', 100_000_001), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(over.getByTestId('browser-area-file-too-large')).toBeTruthy())
+    expect(over.queryByTestId('file-preview-pane')).toBeNull()
+
+    // Exactly at the gate: the viewer mounts as usual.
+    const at = render(
+      createElement(FileTabContent, { tab: { ...officeTab('/Users/me/边界日志.txt', 100_000_000), id: 'tab-office-2' }, sessionId: 's1' }),
+    )
+    await waitFor(() => expect(at.getByTestId('file-preview-pane')).toBeTruthy())
   })
 
   it('an unsupported extraction lands on the cannot-preview face with the OS actions', async () => {

@@ -16,19 +16,23 @@
  * is never read. Above the content: the version notice (Q3-A — referenced vs
  * current) and the unverified-copy notice (offline fallback / failed
  * recheck), both dismissible and occupying the same slot.
+ *
+ * P2 review (页签内嵌模式): the viewer header's close maps to closeTab (the
+ * tab id and the session are both in hand — the same wiring the local file
+ * tab uses); the header itself shows the file NAME only (FP-09: the cache
+ * path and its open/reveal menu never render).
  */
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ExternalLink, FolderOpen, Loader2, X } from 'lucide-react'
-import { usePlatform } from '@polo-ai/ui'
+import { Info, Loader2, X } from 'lucide-react'
 import {
   PROJECT_FILE_PREVIEW_MAX_BYTES,
   useProjectFileSource,
   type ProjectFileFailureReason,
 } from '@/hooks/use-project-file-source'
-import { getFileManagerName } from '@/lib/platform'
 import { ProjectFileViewer } from './ProjectFileViewer'
+import { FileOsActionButtons } from './FileOsActionButtons'
 import { ReferenceFailureFace } from './FileTabStatusFaces'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
@@ -40,7 +44,8 @@ export interface ProjectFileTabContentProps {
   workspaceId?: string | null
 }
 
-/** A dismissible top notice bar — the version / unverified slot (Q3-A). */
+/** A dismissible top notice bar — the version / unverified slot (Q3-A).
+ * P3 review (final-q3-a): the ⓘ icon marks the left edge of the notice. */
 function NoticeBar({ testId, children, onDismiss }: {
   testId: string
   children: React.ReactNode
@@ -53,6 +58,7 @@ function NoticeBar({ testId, children, onDismiss }: {
       data-testid={testId}
       className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-[12px]"
     >
+      <Info className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
       <span className="min-w-0 flex-1">{children}</span>
       <button
         type="button"
@@ -73,10 +79,10 @@ function ProjectFileFailureFace({ reason, onRetry }: { reason: ProjectFileFailur
 }
 
 /** Rule 15: over the 100 MB render gate — 「文件过大，无法预览」 + the two OS
- * actions (the bytes are on disk; only the in-app render stops). */
+ * actions (the bytes are on disk; only the in-app render stops). P3 review:
+ * the buttons are the ONE shared implementation. */
 function TooLargeFace({ path }: { path: string }) {
   const { t } = useTranslation()
-  const platform = usePlatform()
   return (
     <div
       role="status"
@@ -84,26 +90,7 @@ function TooLargeFace({ path }: { path: string }) {
       className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
     >
       <p className="text-[13px] text-muted-foreground">{t('browserArea.file.tooLarge')}</p>
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          data-testid="browser-area-file-project-open-default-app"
-          onClick={() => platform.onOpenFileExternal?.(path)}
-          className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <ExternalLink className="size-3.5" aria-hidden="true" />
-          {t('browserArea.file.openWithDefaultApp')}
-        </button>
-        <button
-          type="button"
-          data-testid="browser-area-file-project-reveal"
-          onClick={() => platform.onRevealInFinder?.(path)}
-          className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <FolderOpen className="size-3.5" aria-hidden="true" />
-          {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-        </button>
-      </div>
+      <FileOsActionButtons path={path} testIdPrefix="browser-area-file-project" />
     </div>
   )
 }
@@ -142,9 +129,23 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
     if (!source.unverified) setUnverifiedDismissed(false)
   }, [source.unverified])
 
+  // P2 review: the viewer header's close closes THIS tab (same as the local
+  // file tab's viewer); without the area's conversation it cannot act.
+  const closeTab = useCallback(() => {
+    if (!sessionId) return
+    void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
+  }, [sessionId, tab.id])
+
   if (!file) return null
   const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES
   const waiting = source.phase === 'downloading' || source.phase === 'confirm'
+
+  // P3 review: a FAILED recheck's definite verdict (没有权限 / 已删除 / 回收站)
+  // shows ITS copy in the unverified slot; everything else keeps the generic
+  // 「未能确认版本」 line.
+  const unverifiedByReason = source.recheckFailureReason === 'forbidden'
+    || source.recheckFailureReason === 'trashed'
+    || source.recheckFailureReason === 'notFound'
 
   return (
     <div data-testid="browser-area-file-project" className="relative flex h-full min-h-0 w-full flex-col bg-background">
@@ -170,11 +171,13 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
               testId="browser-area-file-project-unverified-notice"
               onDismiss={() => setUnverifiedDismissed(true)}
             >
-              {t('browserArea.file.unverifiedVersion')}
+              {unverifiedByReason
+                ? t(`browserArea.file.failure.${source.recheckFailureReason}`)
+                : t('browserArea.file.unverifiedVersion')}
             </NoticeBar>
           )}
           <div className="min-h-0 flex-1" data-testid="browser-area-file-project-viewer">
-            <ProjectFileViewer path={tab.url} onClose={() => { /* the viewer header close has no tab id here — the strip × closes the tab */ }} />
+            <ProjectFileViewer path={tab.url} onClose={closeTab} />
           </div>
         </>
       )}

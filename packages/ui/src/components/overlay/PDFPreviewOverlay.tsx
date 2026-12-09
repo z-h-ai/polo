@@ -33,6 +33,8 @@ export interface PDFPreviewOverlayProps {
   onClose: () => void
   /** Absolute file path for the PDF (single item / backward compat) */
   filePath: string
+  /** POO-304 (FP-09): name-only header badge that wins over the path badge (no menu, no path). */
+  badgeTitle?: string
   /** Multiple items for arrow navigation */
   items?: PreviewItem[]
   /** Initial active item index (defaults to 0) */
@@ -47,6 +49,7 @@ export function PDFPreviewOverlay({
   isOpen,
   onClose,
   filePath,
+  badgeTitle,
   items,
   initialIndex = 0,
   loadPdfData,
@@ -122,7 +125,8 @@ export function PDFPreviewOverlay({
   const headerActions = (
     <div className="flex items-center gap-2">
       <ItemNavigator items={resolvedItems} activeIndex={activeIdx} onSelect={setActiveIdx} size="md" />
-      <CopyButton content={activeItem?.src || filePath} title={t('common.copyPath')} className="bg-background shadow-minimal" />
+      {/* FP-09: in badgeTitle mode the path stays off the interface — no copy-path affordance either. */}
+      {!badgeTitle && <CopyButton content={activeItem?.src || filePath} title={t('common.copyPath')} className="bg-background shadow-minimal" />}
     </div>
   )
 
@@ -138,6 +142,7 @@ export function PDFPreviewOverlay({
         variant: 'orange',
       }}
       filePath={activeItem?.src || filePath}
+      badgeTitle={badgeTitle}
       error={error ? { label: t('overlay.loadFailed'), message: error.raw !== null ? t('overlay.loadPdfFailedDetail', { message: error.raw }) : t('overlay.loadPdfFailed') } : undefined}
       headerActions={headerActions}
     >

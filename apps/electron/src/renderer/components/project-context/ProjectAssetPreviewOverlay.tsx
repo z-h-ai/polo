@@ -1,13 +1,13 @@
 import * as React from 'react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Code, ExternalLink, FolderOpen } from 'lucide-react'
-import { CodeBlock, FullscreenOverlayBaseHeader, usePlatform } from '@polo-ai/ui'
+import { Code } from 'lucide-react'
+import { CodeBlock, FullscreenOverlayBaseHeader } from '@polo-ai/ui'
 import { useRegisterModal } from '@/context/ModalContext'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
-import { getFileManagerName } from '@/lib/platform'
 import { ProjectFileViewer } from '@/components/browser/ProjectFileViewer'
+import { FileOsActionButtons } from '@/components/browser/FileOsActionButtons'
 
 /**
  * The project file preview overlay — now the GENERIC no-session host
@@ -57,7 +57,6 @@ export function ProjectAssetPreviewOverlay({ path, state, tooLarge, isDark, onCl
   const containerRef = React.useRef<HTMLDivElement | null>(null)
   const restoreRef = React.useRef<HTMLElement | null>(null)
   const theme = isDark ? 'dark' : 'light'
-  const platform = usePlatform()
   // The legacy branch is only ever fed the surface's own html preview state;
   // the union narrows here so the other preview kinds cannot reach srcDoc.
   const html = !path && state?.type === 'html' ? state : null
@@ -100,52 +99,40 @@ export function ProjectAssetPreviewOverlay({ path, state, tooLarge, isDark, onCl
       className="fixed inset-0 z-modal flex min-h-0 flex-col bg-background outline-none"
       data-testid="pc-preview-overlay"
     >
-      <FullscreenOverlayBaseHeader
-        onClose={onClose}
-        filePath={path ?? state?.filePath ?? ''}
-        headerActions={html ? (
-          <button
-            type="button"
-            title={t('browserPane.sidebar.viewSource')}
-            aria-pressed={source}
-            onClick={() => setSource(!source)}
-            className="rounded p-1 hover:bg-muted"
-            data-testid="pc-preview-source-toggle"
-          >
-            <Code className="h-3.5 w-3.5" />
-          </button>
-        ) : undefined}
-      />
+      {/* P2 review (双头部): the download-first path renders NO overlay chrome —
+          the shared `ProjectFileViewer` owns the ONE header (name badge +
+          close). The legacy CLOUD html branch keeps the overlay header (it
+          has no viewer of its own). */}
+      {html && (
+        <FullscreenOverlayBaseHeader
+          onClose={onClose}
+          filePath={state?.filePath ?? ''}
+          headerActions={(
+            <button
+              type="button"
+              title={t('browserPane.sidebar.viewSource')}
+              aria-pressed={source}
+              onClick={() => setSource(!source)}
+              className="rounded p-1 hover:bg-muted"
+              data-testid="pc-preview-source-toggle"
+            >
+              <Code className="h-3.5 w-3.5" />
+            </button>
+          )}
+        />
+      )}
       {path && tooLarge ? (
         // 清理批 (rule 15): over the 100 MB render gate the viewer never
         // mounts — the same face the project file tab shows (the copy IS on
-        // disk; only the in-app render stops), with the two OS actions.
+        // disk; only the in-app render stops), with the two OS actions
+        // (P3 review: the ONE shared implementation).
         <div
           role="status"
           data-testid="pc-preview-too-large"
           className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
         >
           <p className="text-[13px] text-muted-foreground">{t('browserArea.file.tooLarge')}</p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              data-testid="pc-preview-too-large-open-default-app"
-              onClick={() => platform.onOpenFileExternal?.(path)}
-              className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <ExternalLink className="size-3.5" aria-hidden="true" />
-              {t('browserArea.file.openWithDefaultApp')}
-            </button>
-            <button
-              type="button"
-              data-testid="pc-preview-too-large-reveal"
-              onClick={() => platform.onRevealInFinder?.(path)}
-              className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <FolderOpen className="size-3.5" aria-hidden="true" />
-              {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-            </button>
-          </div>
+          <FileOsActionButtons path={path} testIdPrefix="pc-preview-too-large" />
         </div>
       ) : path ? (
         <div className="min-h-0 flex-1">

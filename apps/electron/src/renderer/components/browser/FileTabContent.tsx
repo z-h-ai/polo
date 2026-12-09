@@ -35,7 +35,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
-import { Code, ExternalLink, FolderOpen, Loader2 } from 'lucide-react'
+import { Code, Loader2 } from 'lucide-react'
 import { CodeBlock, classifyFile, OfficePreview, OfficeTextVersion, usePlatform, type OfficePreviewKind } from '@polo-ai/ui'
 import { IMAGE_TRANSCODE_UNSUPPORTED } from '@polo-ai/shared/utils/image-transcode'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
@@ -43,12 +43,12 @@ import { useOptionalTheme } from '@/context/ThemeContext'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { createChatLinkOpener } from '@/lib/chat-link-routing'
-import { getFileManagerName } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
+import { FileOsActionButtons } from './FileOsActionButtons'
 import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
 import { ProjectFileTabContent } from './ProjectFileTabContent'
 import { FactEntryTabContent } from './FactEntryTabContent'
@@ -148,12 +148,20 @@ export function FileTabContent({
  * regular viewer content (the recovered file itself renders normally).
  * POO-304 (U4, D8): an OFFICE path dispatches to the renderer host instead —
  * the extension check happens BEFORE the generic classification.
+ * 收口 (rule 15): the GENERIC local-tab render gate — a mirror `sizeBytes`
+ * over 100 MB (the U2 statSync snapshot) goes straight to the 「文件过大」
+ * face BEFORE any viewer/office dispatch reads the file; the recovered
+ * notice's cleanup logic is untouched (a recovered REAL file is gated the
+ * same way, beneath its notice).
  */
 function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
   const recovered = tab.file?.state === 'recovered'
-  const viewer = officePreviewKind(tab.url)
-    ? <OfficeFileTabView tab={tab} sessionId={sessionId} />
-    : <FileViewerSlot tab={tab} sessionId={sessionId} />
+  const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES
+  const viewer = oversized
+    ? <OversizedFileFace path={fileTabPathFromUrl(tab.url)} />
+    : officePreviewKind(tab.url)
+      ? <OfficeFileTabView tab={tab} sessionId={sessionId} />
+      : <FileViewerSlot tab={tab} sessionId={sessionId} />
   if (!recovered) return viewer
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
@@ -161,6 +169,22 @@ function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo;
       <div className="min-h-0 flex-1">
         {viewer}
       </div>
+    </div>
+  )
+}
+
+/** 收口 (rule 15): the generic too-large face — same copy and OS actions as
+ * the office chain's (the bytes are on disk; only the in-app render stops). */
+function OversizedFileFace({ path }: { path: string }) {
+  const { t } = useTranslation()
+  return (
+    <div
+      role="status"
+      data-testid="browser-area-file-too-large"
+      className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
+    >
+      <p className="text-[13px] text-muted-foreground">{t('browserArea.file.tooLarge')}</p>
+      <FileOsActionButtons path={path} testIdPrefix="browser-area-file" />
     </div>
   )
 }
@@ -340,33 +364,6 @@ function DocSourceOverlay({ tab, active }: { tab: BrowserAreaTabInfo; active: bo
 // already reduced every document link to http/https/mailto.
 // ---------------------------------------------------------------------------
 
-function OfficeOsActionButtons({ path, testIdPrefix }: { path: string; testIdPrefix: string }) {
-  const { t } = useTranslation()
-  const platform = usePlatform()
-  return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        data-testid={`${testIdPrefix}-open-default-app`}
-        onClick={() => platform.onOpenFileExternal?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        <ExternalLink className="size-3.5" aria-hidden="true" />
-        {t('browserArea.file.openWithDefaultApp')}
-      </button>
-      <button
-        type="button"
-        data-testid={`${testIdPrefix}-reveal`}
-        onClick={() => platform.onRevealInFinder?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        <FolderOpen className="size-3.5" aria-hidden="true" />
-        {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-      </button>
-    </div>
-  )
-}
-
 function OfficeStatusFace({ message, path, testId }: { message: string; path: string; testId: string }) {
   return (
     <div
@@ -375,7 +372,8 @@ function OfficeStatusFace({ message, path, testId }: { message: string; path: st
       className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
     >
       <p className="text-[13px] text-muted-foreground">{message}</p>
-      <OfficeOsActionButtons path={path} testIdPrefix={testId} />
+      {/* P3 review dead-code cleanup: the ONE shared OS-actions implementation. */}
+      <FileOsActionButtons path={path} testIdPrefix={testId} />
     </div>
   )
 }
@@ -547,16 +545,6 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
     void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
   }, [sessionId, tab.id])
 
-  // The OS actions ride the platform actions (App wires them to the external
-  // open / reveal bridges — the same surface the preview overlays use).
-  const openWithDefaultApp = useCallback(() => {
-    platform.onOpenFileExternal?.(path)
-  }, [path, platform])
-
-  const revealInFolder = useCallback(() => {
-    platform.onRevealInFinder?.(path)
-  }, [path, platform])
-
   if (unpreviewable) {
     return (
       <div
@@ -564,24 +552,9 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
         className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
       >
         <p className="text-[13px] text-muted-foreground">{t('browserArea.file.noPreview')}</p>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={openWithDefaultApp}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <ExternalLink className="size-3.5" aria-hidden="true" />
-            {t('browserArea.file.openWithDefaultApp')}
-          </button>
-          <button
-            type="button"
-            onClick={revealInFolder}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <FolderOpen className="size-3.5" aria-hidden="true" />
-            {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-          </button>
-        </div>
+        {/* P3 review dead-code cleanup: the shared OS actions (same handlers,
+            now with the standard assertion hooks). */}
+        <FileOsActionButtons path={path} testIdPrefix="browser-area-file-no-preview" />
       </div>
     )
   }
@@ -592,24 +565,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
         className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
       >
         <p className="text-[13px] text-muted-foreground">{t('browserArea.file.imageUnsupported')}</p>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={openWithDefaultApp}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <ExternalLink className="size-3.5" aria-hidden="true" />
-            {t('browserArea.file.openWithDefaultApp')}
-          </button>
-          <button
-            type="button"
-            onClick={revealInFolder}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <FolderOpen className="size-3.5" aria-hidden="true" />
-            {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-          </button>
-        </div>
+        <FileOsActionButtons path={path} testIdPrefix="browser-area-file-image-unsupported" />
       </div>
     )
   }

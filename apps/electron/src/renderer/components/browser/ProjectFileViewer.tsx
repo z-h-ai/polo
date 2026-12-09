@@ -13,51 +13,28 @@
  *   way. (The 100 MB render gate lives with the CALLERS: the tab checks its
  *   mirror `sizeBytes`, the overlay checks the download grant's `sizeBytes`
  *   and passes `tooLarge` — the viewer never mounts over the gate.)
+ *
+ * P2 review (页签内嵌模式 / FP-09): the header shows the file NAME as a plain
+ * badge — the cache-path badge and its open/reveal menu never render (the
+ * project folder's on-disk location is not exposed); the header close maps to
+ * the HOST's close (the tab passes closeTab, the overlay its own onClose).
  */
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Code, ExternalLink, FolderOpen } from 'lucide-react'
-import { CodeBlock, classifyFile, usePlatform } from '@polo-ai/ui'
+import { Code } from 'lucide-react'
+import { CodeBlock, classifyFile } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
-import { getFileManagerName } from '@/lib/platform'
+import { FileOsActionButtons } from './FileOsActionButtons'
 
 export interface ProjectFileViewerProps {
   /** The local copy's absolute path. */
   path: string
-  /** The header/overlay close mapping (the tab passes a no-op — its strip × closes). */
+  /** The header/overlay close mapping — the TAB passes closeTab (P2 review: the tab id and session are both in hand), the overlay its own onClose. */
   onClose: () => void
-}
-
-/** The two OS actions shared by the cannot-render face (the bytes are on disk). */
-function OsActionButtons({ path }: { path: string }) {
-  const { t } = useTranslation()
-  const platform = usePlatform()
-  return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        data-testid="project-file-viewer-open-default-app"
-        onClick={() => platform.onOpenFileExternal?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        <ExternalLink className="size-3.5" aria-hidden="true" />
-        {t('browserArea.file.openWithDefaultApp')}
-      </button>
-      <button
-        type="button"
-        data-testid="project-file-viewer-reveal"
-        onClick={() => platform.onRevealInFinder?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        <FolderOpen className="size-3.5" aria-hidden="true" />
-        {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-      </button>
-    </div>
-  )
 }
 
 export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
@@ -108,6 +85,9 @@ export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
     return () => { cancelled = true }
   }, [path, isHtml, reloadToken, t])
 
+  // FP-09: the header badge carries the NAME only — never the cache path.
+  const headerBadgeTitle = path.replaceAll('\\', '/').split('/').pop() ?? path
+
   if (unpreviewable) {
     return (
       <div
@@ -115,7 +95,7 @@ export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
         className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
       >
         <p className="text-[13px] text-muted-foreground">{t('browserArea.file.noPreview')}</p>
-        <OsActionButtons path={path} />
+        <FileOsActionButtons path={path} testIdPrefix="project-file-viewer" />
       </div>
     )
   }
@@ -160,6 +140,7 @@ export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
       loadDataUrl={(loadPath) => window.electronAPI.readFileDataUrl(loadPath)}
       loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
       isDark={isDark}
+      headerBadgeTitle={headerBadgeTitle}
     />
   )
 }
