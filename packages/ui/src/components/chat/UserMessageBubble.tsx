@@ -15,7 +15,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Clock } from 'lucide-react'
 import type { StoredAttachment, ContentBadge, SkillMentionResolution } from '@polo-ai/core'
 import { normalizePath } from '@polo-ai/core/utils'
-import { parseMentions } from '@polo-ai/shared/mentions'
+import { findSkillMentionMarkers, parseMentions } from '@polo-ai/shared/mentions'
 import { cn } from '../../lib/utils'
 import { Markdown } from '../markdown'
 import { FileTypeIcon, getFileTypeLabel } from './attachment-helpers'
@@ -467,7 +467,6 @@ export function UserMessageBubble({
   const editRequestBadges = badges?.filter(isEditRequestBadge) ?? []
   const inlineBadges = badges?.filter(b => !isEditRequestBadge(b)) ?? []
   const hasEditRequestBadges = editRequestBadges.length > 0
-  const hasInlineBadges = inlineBadges.length > 0
 
   // POO-293: slugs this message's snapshot marks as NOT resolved, each with
   // its pre-localized hover hint (computed here because `t` lives in the
@@ -502,6 +501,40 @@ export function UserMessageBubble({
     }
     displayContent = displayContent.trim()
   }
+
+  // POO-293: manually typed `[skill:...]` markers get no badge of their own —
+  // extractBadges only badges slugs present in the renderer's local list, so a
+  // disabled / unknown / not-yet-loaded slug renders as raw text with nowhere
+  // to hang the warning style or hover hint. When the server left a snapshot
+  // for this message, synthesize a badge for every snapshot-recorded marker
+  // that no existing badge already covers (position overlap). Positions are
+  // computed on `displayContent` — the exact text the inline badges render
+  // against. Synthesized badges share the neutral/invalid rendering with
+  // extracted ones (resolved markers surface as normal badges too).
+  const displayBadges = useMemo(() => {
+    if (!skillMentions || skillMentions.length === 0) return inlineBadges
+    const markers = findSkillMentionMarkers(displayContent)
+    if (markers.length === 0) return inlineBadges
+    const mentionBySlug = new Map(skillMentions.map(mention => [mention.slug, mention]))
+    const isCovered = (start: number, end: number) =>
+      inlineBadges.some(badge => start < badge.end && end > badge.start)
+    const synthesized: ContentBadge[] = []
+    for (const marker of markers) {
+      if (isCovered(marker.start, marker.end)) continue
+      const mention = mentionBySlug.get(marker.slug)
+      if (!mention) continue
+      synthesized.push({
+        type: 'skill',
+        label: mention.name ?? marker.slug,
+        rawText: marker.rawText,
+        start: marker.start,
+        end: marker.end,
+      })
+    }
+    if (synthesized.length === 0) return inlineBadges
+    return [...inlineBadges, ...synthesized].sort((a, b) => a.start - b.start)
+  }, [inlineBadges, skillMentions, displayContent])
+  const hasInlineBadges = displayBadges.length > 0
 
   return (
     <div className={cn("flex flex-col items-end gap-3 w-full", className)}>
@@ -595,7 +628,7 @@ export function UserMessageBubble({
           </div>
         )}
         {hasInlineBadges
-          ? renderContentWithBadges(displayContent, inlineBadges, onUrlClick, onFileClick, invalidSkillMentionBySlug)
+          ? renderContentWithBadges(displayContent, displayBadges, onUrlClick, onFileClick, invalidSkillMentionBySlug)
           : (
             <Markdown
               mode="minimal"
