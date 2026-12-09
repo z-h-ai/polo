@@ -229,6 +229,9 @@ describe('pcFetchProjectFile — the happy path and failure mapping', () => {
     stubHealthyAdmin()
     const { sessionId: _dropped, ...input } = INPUT
     const result = await pcFetchProjectFile(makeDeps([]), CTX, input)
+    // POO-304 (D5): the result is a union — this healthy stub never trips
+    // the size gate, so narrow once and keep the assertions unchanged.
+    if ('needsConfirm' in result) throw new Error('unexpected needsConfirm')
     expect(result.reused).toBe(false)
     expect(result.path.startsWith(await realpath(tempRoot))).toBe(true)
     expect(result.path.includes('测试企业空间')).toBe(true)
@@ -239,6 +242,8 @@ describe('pcFetchProjectFile — the happy path and failure mapping', () => {
   it('fetches into the trusted-side folder and reports version/name/layer', async () => {
     stubHealthyAdmin()
     const result = await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, INPUT)
+    // POO-304 (D5): the union narrows to the saved shape (no oversized grant).
+    if ('needsConfirm' in result) throw new Error('unexpected needsConfirm')
     expect(result.reused).toBe(false)
     expect(result.version).toBe(3)
     expect(result.name).toBe('报表.xlsx')
