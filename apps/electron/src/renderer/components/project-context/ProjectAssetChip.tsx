@@ -19,14 +19,26 @@ export function projectAssetChipTitle(reference: ProjectAssetReference, fallback
   return `${reference.name} · v${reference.version} · ${fallbackStatus}`
 }
 
-export function ProjectAssetChip({ references, mode, onRemove }: {
+export function ProjectAssetChip({ references, mode, onRemove, onOpen }: {
   references: ProjectAssetReference[]
   mode: 'draft' | 'message'
   onRemove?: (assetId: string) => void
+  /**
+   * POO-304 (D12, U3): open this reference's PREVIEW in the sidebar. Only the
+   * message-mode chips are clickable (定案 Q9-A: the chip looks unchanged —
+   * hover gains a light surface and the pointer); the reference rides whole
+   * so the host passes its version (the referenced version) and name as the
+   * openFile title.
+   */
+  onOpen?: (reference: ProjectAssetReference) => void
 }) {
   const { t } = useTranslation()
 
   if (references.length === 0) return null
+
+  const messageOpen = mode === 'message' && typeof onOpen === 'function'
+    ? (reference: ProjectAssetReference) => onOpen(reference)
+    : undefined
 
   return (
     <div
@@ -38,17 +50,16 @@ export function ProjectAssetChip({ references, mode, onRemove }: {
         const statusText = failed
           ? t(`projectContext.referenceStatus.${reference.status}`)
           : undefined
-        return (
-          <span
-            key={`${reference.assetId}:${reference.version}`}
-            title={statusText ? `${reference.name} · ${statusText}` : `${reference.name} · v${reference.version}`}
-            className={[
-              'inline-flex max-w-[280px] items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] shadow-minimal',
-              failed
-                ? 'border-destructive/30 bg-destructive/8 text-destructive'
-                : 'border-border bg-surface text-foreground-70',
-            ].join(' ')}
-          >
+        const chipClassName = [
+          'inline-flex max-w-[280px] items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] shadow-minimal',
+          failed
+            ? 'border-destructive/30 bg-destructive/8 text-destructive'
+            : 'border-border bg-surface text-foreground-70',
+          // Q9-A: clickable chips look unchanged until hovered — light surface + pointer.
+          messageOpen && !failed ? 'cursor-pointer hover:bg-foreground/[0.04]' : '',
+        ].filter(Boolean).join(' ')
+        const chipContent = (
+          <>
             <Icons.FileText
               className={['h-3 w-3 shrink-0', failed ? '' : 'text-accent'].join(' ')}
               aria-hidden="true"
@@ -71,6 +82,26 @@ export function ProjectAssetChip({ references, mode, onRemove }: {
                 <Icons.X className="h-3 w-3" aria-hidden="true" />
               </button>
             )}
+          </>
+        )
+        return messageOpen && !failed ? (
+          <button
+            type="button"
+            key={`${reference.assetId}:${reference.version}`}
+            title={statusText ? `${reference.name} · ${statusText}` : `${reference.name} · v${reference.version}`}
+            data-testid={`project-asset-ref-open-${reference.assetId}`}
+            onClick={() => messageOpen(reference)}
+            className={chipClassName}
+          >
+            {chipContent}
+          </button>
+        ) : (
+          <span
+            key={`${reference.assetId}:${reference.version}`}
+            title={statusText ? `${reference.name} · ${statusText}` : `${reference.name} · v${reference.version}`}
+            className={chipClassName}
+          >
+            {chipContent}
           </span>
         )
       })}

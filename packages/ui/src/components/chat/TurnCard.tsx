@@ -41,7 +41,7 @@ import { TurnCardActionsMenu } from './TurnCardActionsMenu'
 import { GenUICard, mergeGenUiComponents, parseGenUiComponents } from './GenUICard'
 import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
-import { parseProjectRefs } from './project-refs'
+import { parseProjectRefs, type ProjectRefItem } from './project-refs'
 import { extractGenUiSkeletons, isRenderUiActivityToolName, type GenUiSkeleton } from './genuiSkeleton'
 import { useGenUiToolInputPartials, getGenUiToolInputPartials, clearGenUiToolInputDelta } from './genuiToolInputDeltas'
 import {
@@ -391,13 +391,14 @@ export interface TurnCardProps {
   onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
   /** POO-261 C5: full text of one near fact behind the comparison rows. */
   onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
-  /** POO-261 C7/D12 「参考了」: host jump for a referenced FILE — the files
-   * view highlights/previews it. Absent (non-project surface) → the items
-   * render inert text instead of promising a jump. */
-  onOpenProjectAsset?: (assetId: string) => void
-  /** POO-261 C7/D12: host jump for a referenced fact ENTRY — the facts view
-   * opens its detail. */
-  onOpenProjectEntry?: (entryId: string) => void
+  /** POO-261 C7/D12 「参考了」: host open for a referenced FILE — POO-304 U3
+   * (D12): the PREVIEW (right sidebar file tab); the item carries the
+   * referenced version + title for the openFile ref. Absent (non-project
+   * surface) → the items render inert text instead of promising an open. */
+  onOpenProjectAsset?: (assetId: string, item?: ProjectRefItem) => void
+  /** POO-261 C7/D12: host open for a referenced fact ENTRY — POO-304 U3
+   * (D12): the read-only sidebar tab (same item ride). */
+  onOpenProjectEntry?: (entryId: string, item?: ProjectRefItem) => void
   /** Callback to add an annotation to a response message */
   onAddAnnotation?: (messageId: string, annotation: AnnotationV1) => void
   /** Callback to remove a persisted annotation from a response message */
@@ -3447,13 +3448,14 @@ export const TurnCard = React.memo(function TurnCard({
       )}
 
       {/* POO-261 C7/D12: 「参考了 N 项」 — collapsed by default, rides the
-          answer; the host's jump callbacks open the files/facts view. Empty
+          answer; POO-304 U3 (D12): the host callbacks PREVIEW in the sidebar
+          (the item rides so refVersion + title reach the openFile ref). Empty
           refs render nothing. */}
       {projectRefs.count > 0 && (
         <ProjectReferencesRow
           items={projectRefs.items}
-          onOpenAsset={onOpenProjectAsset}
-          onOpenEntry={onOpenProjectEntry}
+          onOpenAsset={(assetId, item) => onOpenProjectAsset?.(assetId, item)}
+          onOpenEntry={(entryId, item) => onOpenProjectEntry?.(entryId, item)}
         />
       )}
     </div>

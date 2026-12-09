@@ -971,10 +971,50 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }, [])
   const handlePcRefHighlightConsumed = React.useCallback(() => setPcRefHighlightAssetId(null), [])
   const handlePcRefEntryConsumed = React.useCallback(() => setPcRefInitialEntryId(null), [])
+  // POO-304 (D12, U3): the conversation references PREVIEW in the sidebar
+  // instead of jumping to the project pages — the open-chat-reference
+  // project-file / fact-entry semantics: `openFile({sessionId, ref, title})`
+  // opens (or switches to) the reference tab and the tab content does the
+  // rest (download, confirm, version notice). The item ride gives the
+  // REFERENCED version (refVersion) and the title (D12: the host uses the
+  // item for refVersion + title); `version` carries the same value as the
+  // best-known-current proxy until the tab's own fetch re-resolves it.
+  // A session without a project scope still opens the tab — the ref rides
+  // without the scope ids and the tab explains (noProject).
+  const handlePreviewProjectAsset = React.useCallback((assetId: string, item?: { version?: number | null; name?: string }) => {
+    void window.electronAPI?.browserArea?.openFile?.({
+      sessionId,
+      ref: {
+        type: 'project-file',
+        id: assetId,
+        ...(item?.version != null ? { version: item.version, refVersion: item.version } : { version: null }),
+        ...(projectScope ? { productSpaceId: projectScope.productSpaceId, projectId: projectScope.projectId } : {}),
+      },
+      ...(item?.name ? { title: item.name } : {}),
+    })?.catch((error) => {
+      console.error('Failed to open the project file preview tab:', error)
+    })
+  }, [sessionId, projectScope])
+  const handlePreviewProjectEntry = React.useCallback((entryId: string, item?: { version?: number | null; name?: string }) => {
+    void window.electronAPI?.browserArea?.openFile?.({
+      sessionId,
+      ref: {
+        type: 'fact-entry',
+        id: entryId,
+        ...(item?.version != null ? { version: item.version, refVersion: item.version } : { version: null }),
+        ...(projectScope ? { productSpaceId: projectScope.productSpaceId, projectId: projectScope.projectId } : {}),
+      },
+      ...(item?.name ? { title: item.name } : {}),
+    })?.catch((error) => {
+      console.error('Failed to open the fact entry preview tab:', error)
+    })
+  }, [sessionId, projectScope])
   // POO-304 (D11): the tab-menu jumps (「在文件页中显示」 / 「在事实页
   // 打开」) arrive as one-shot revealRequests on the area broadcast — Main
   // stamps them for BOTH hosts (sidebar + popout window), and THIS resident
   // hook is the single consumer that turns a new nonce into the jump above.
+  // (U3: these jump handlers stay the REVEAL implementation; the refs row
+  // and the @ chips now ride the preview callbacks above.)
   useProjectReferenceReveal({
     sessionId,
     workspaceId: activeWorkspaceId,
@@ -1357,8 +1397,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
-                  onOpenProjectAsset={showProjectTabs ? handleOpenProjectAsset : undefined}
-                  onOpenProjectEntry={showProjectTabs ? handleOpenProjectEntry : undefined}
+                  // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
+                  onOpenProjectAsset={handlePreviewProjectAsset}
+                  onOpenProjectEntry={handlePreviewProjectEntry}
                   projectSkillDraftCard={projectSkillDraftCard}
                 />
               </div>
@@ -1499,8 +1540,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
-              onOpenProjectAsset={showProjectTabs ? handleOpenProjectAsset : undefined}
-              onOpenProjectEntry={showProjectTabs ? handleOpenProjectEntry : undefined}
+              // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
+              onOpenProjectAsset={handlePreviewProjectAsset}
+              onOpenProjectEntry={handlePreviewProjectEntry}
               projectSkillDraftCard={projectSkillDraftCard}
             />
           </div>

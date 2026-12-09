@@ -309,13 +309,15 @@ interface ChatDisplayProps {
   onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
   /** POO-261 C5: full text of one near fact behind the comparison rows. */
   onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
-  /** POO-261 C7/D12 「参考了」: host jump for a referenced FILE — ChatPage
-   * switches to the files view and highlights/previews it. Absent
-   * (non-project surface) → the reference items render inert text. */
-  onOpenProjectAsset?: (assetId: string) => void
-  /** POO-261 C7/D12: host jump for a referenced fact ENTRY — ChatPage
-   * switches to the facts view and opens its detail. */
-  onOpenProjectEntry?: (entryId: string) => void
+  /** POO-261 C7/D12 「参考了」: host open for a referenced FILE — POO-304 U3
+   * (D12): the PREVIEW in the sidebar file tab. The item is the LOOSE shape
+   * (version + name only) so ONE callback serves the refs row (whose
+   * ProjectRefItem adapts onto it) and the @ chips. Absent (non-project
+   * surface) → the reference items render inert text. */
+  onOpenProjectAsset?: (assetId: string, item?: { version?: number | null; name?: string }) => void
+  /** POO-261 C7/D12: host open for a referenced fact ENTRY — POO-304 U3
+   * (D12): the read-only sidebar entry tab (same loose ride). */
+  onOpenProjectEntry?: (entryId: string, item?: { version?: number | null; name?: string }) => void
   /**
    * POO-196 UB4 (U13): the project-composer presentation (stable placeholder
    * following the real sendMessageKey preference + the「输入帮助」toolbar
@@ -2030,6 +2032,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                             onOpenSourceUrl={onOpenSourceUrl}
                             onProjectFileClick={onProjectFileClick}
                             onFactEntryClick={onFactEntryClick}
+                            onOpenProjectAsset={onOpenProjectAsset}
                             sessionId={session?.id}
                             workspaceId={session?.workspaceId}
                             compactMode={compactMode}
@@ -2156,8 +2159,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onDistillConfirm={onDistillConfirm}
                         onLoadRelated={onLoadRelated}
                         onLoadRelatedEntry={onLoadRelatedEntry}
-                        onOpenProjectAsset={onOpenProjectAsset}
-                        onOpenProjectEntry={onOpenProjectEntry}
+                        // POO-304 (U3/D12): the row's item is a ProjectRefItem —
+                        // adapted onto the loose chip callback shape.
+                        onOpenProjectAsset={(assetId, item) => onOpenProjectAsset?.(assetId, item)}
+                        onOpenProjectEntry={(entryId, item) => onOpenProjectEntry?.(entryId, item)}
                         onOpenFile={onOpenFile}
                         onOpenUrl={onOpenUrl}
                         onOpenSourceUrl={onOpenSourceUrl}
@@ -2612,6 +2617,15 @@ interface MessageBubbleProps {
   /** POO-304 (D1): reference-link routing (project files / fact entries). */
   onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
   onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void
+  /**
+   * POO-304 (D12, U3): the @ project-asset chips under a sent message open
+   * the file's PREVIEW in the sidebar (the reference carries the referenced
+   * version + name). The item is the LOOSE shape — a supertype of the refs
+   * row's ProjectRefItem — so the same ChatPage callback serves the chips
+   * and the row. Absent → the chips stay inert spans (draft mode and
+   * non-project surfaces unchanged).
+   */
+  onOpenProjectAsset?: (assetId: string, item?: { version?: number | null; name?: string }) => void
   sessionId?: string
   /** POO-108: KB chip previews resolve documents against the session workspace */
   workspaceId?: string
@@ -2718,6 +2732,7 @@ function MessageBubble({
   onOpenSourceUrl,
   onProjectFileClick,
   onFactEntryClick,
+  onOpenProjectAsset,
   sessionId,
   workspaceId,
   renderMode = 'minimal',
@@ -2762,10 +2777,18 @@ function MessageBubble({
           compactMode={compactMode}
         />
         {/* POO-196: the persisted @ project-asset snapshot with its per-reference
-            outcome; references that did not resolve say so instead of vanishing. */}
+            outcome; references that did not resolve say so instead of vanishing.
+            POO-304 (D12, U3): a resolved chip opens the file's sidebar preview
+            (Q9-A: same look, hover + pointer feedback only). */}
         {readMessageProjectAssetRefs(message).length > 0 && (
           <div className="flex justify-end">
-            <ProjectAssetChip references={readMessageProjectAssetRefs(message)} mode="message" />
+            <ProjectAssetChip
+              references={readMessageProjectAssetRefs(message)}
+              mode="message"
+              onOpen={onOpenProjectAsset
+                ? (reference) => onOpenProjectAsset(reference.assetId, { version: reference.version ?? null, name: reference.name })
+                : undefined}
+            />
           </div>
         )}
         {/* POO-135: point-in-time web element snapshots attached at send time. */}
