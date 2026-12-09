@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "repo": "polo",
+  "environments": {
+    "note": "客户端不直连固定地址：服务端地址来自隔离配置目录里 config.json 的 adminUrl，由启动命令的 --admin-url 写入",
+    "staging_admin_url": "https://staging.admin.z-h-ai.com/"
+  },
+  "accounts": {
+    "source": "local-file",
+    "path": "环境变量 POLO_ACCEPTANCE_ACCOUNTS_FILE，未设时是 ~/.polo-acceptance/accounts.json",
+    "format": "JSON：schema_version 恒为 1；accounts 下有 enterprise 与 personal 两个档案，各含 identifier 与 password；文件权限 0600"
+  },
+  "required_processes": [],
+  "journeys": {
+    "login": { "tier": "core", "entrypoints": ["admin:login"] },
+    "skill-import": { "tier": "core", "entrypoints": ["pskill:importFromLocal"] },
+    "project-files": { "tier": "core", "entrypoints": ["pc:uploadFile"] }
+  },
+  "change_kinds": [
+    {
+      "kind": "client-config",
+      "include": ["packages/shared/src/config/**", "apps/electron/resources/config-defaults.json"],
+      "requires_dimensions": ["升级与兼容", "部署形态"]
+    },
+    {
+      "kind": "ipc-channel",
+      "include": ["packages/shared/src/protocol/channels.ts", "apps/electron/src/transport/channel-map.ts", "apps/electron/src/preload/**"],
+      "requires_dimensions": ["权限与隔离"]
+    },
+    {
+      "kind": "main-process",
+      "include": ["apps/electron/src/main/index.ts", "packages/server-core/src/handlers/**"],
+      "requires_dimensions": ["部署形态"]
+    },
+    {
+      "kind": "home-path",
+      "include": [
+        "apps/electron/src/main/logger.ts",
+        "apps/electron/src/main/terminal-integration.ts",
+        "packages/shared/src/runtime-discovery.ts",
+        "packages/shared/src/config/paths.ts",
+        "packages/shared/src/interceptor-common.ts",
+        "packages/server-core/src/services/privileged-execution-broker.ts"
+      ],
+      "requires_dimensions": ["权限与隔离", "部署形态"]
+    }
+  ],
+  "known_gaps": [
+    {
+      "item": "预发两个验收账号未建",
+      "blocks": ["login", "skill-import", "project-files"],
+      "until": "建账号的卡完成后把账号写进本机受限文件"
+    },
+    {
+      "item": "预发缺项目文件那组配置",
+      "blocks": ["project-files"],
+      "until": "预发补上配置，以 polo-admin 的验收事实为准"
+    },
+    {
+      "item": "可执行用例目录是空的",
+      "blocks": ["skill-import", "project-files"],
+      "until": "旅程卡开始建用例"
+    },
+    {
+      "item": "只覆盖开发构建产物的启动",
+      "blocks": [],
+      "until": "候选安装包上的冒烟另有卡接入"
+    }
+  ]
+}

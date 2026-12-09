@@ -1500,6 +1500,7 @@
   "onboarding.adminLogin.sendCode": "確認コードを取得",
   "onboarding.adminLogin.sendingCode": "送信中...",
   "onboarding.adminLogin.sessionChanged": "サインインが完了する前にアカウントが切り替わりました。もう一度サインインしてください。（{{code}}）",
+  "onboarding.adminLogin.sessionExpired": "ログインの有効期限が切れました。再度ログインしてご利用ください。",
   "onboarding.adminLogin.signIn": "ログイン",
   "onboarding.adminLogin.signingIn": "ログイン中...",
   "onboarding.adminLogin.smsRateLimited_one": "リクエストが多すぎます。{{count}}秒後に再試行してください。",

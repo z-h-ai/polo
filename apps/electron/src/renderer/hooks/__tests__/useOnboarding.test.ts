@@ -414,6 +414,27 @@ describe('admin onboarding flow', () => {
     expect(next.errorMessage).toBeUndefined()
   })
 
+  it('carries the session-expired copy into the login step after an idle expiry', () => {
+    // POO-314 review F1 flow: the boot/sync VALIDATE answers
+    // `{ loggedIn:false, errorCode:'TOKEN_EXPIRED' }`, App routes the relogin
+    // with the mapped copy, and the login step shows it instead of a blank
+    // error line. Pairs with the server-side errorCode assertion in
+    // packages/server-core admin.test.ts.
+    const copy = mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED' })
+    const next = resolveAdminReloginState(adminState({
+      step: 'complete',
+      loginStatus: 'success',
+    }), copy)
+
+    expect(next.step).toBe('admin-login')
+    expect(next.loginStatus).toBe('idle')
+    expect(next.errorMessage).toBe(copy)
+    expect(next.errorMessage).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
+    expect(next.errorMessage).not.toBe(i18n.t('onboarding.adminLogin.genericError'))
+    // Every other entry point stays blank.
+    expect(resolveAdminReloginState(adminState({ step: 'admin-kicked' })).errorMessage).toBeUndefined()
+  })
+
   it('moves to admin-kicked when the revoked-token signal is shown', () => {
     const next = resolveAdminKickedState(adminState({
       step: 'complete',
@@ -457,7 +478,9 @@ describe('admin login rejection mapping', () => {
         expect(mapAdminLoginError(new Error('Safe protocol diagnostic'))).toBe(i18n.t('onboarding.adminLogin.genericError'))
         expect(mapAdminLoginError({ errorCode: 'invalid_credentials', status: 401 })).toBe(i18n.t('onboarding.adminLogin.invalidCredentials'))
         expect(mapAdminLoginError({ errorCode: 'account_disabled', status: 403 })).toBe(i18n.t('onboarding.adminLogin.accountDisabled'))
-        expect(mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED', status: 401 })).toBe(i18n.t('onboarding.adminLogin.genericError'))
+        // POO-314: an idle-expired session gets the dedicated「登录已过期」copy.
+        expect(mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED', status: 401 })).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
+        expect(mapAdminLoginError({ errorCode: 'token_expired' })).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
         expect(mapAdminLoginError({ errorCode: 'TIMEOUT', status: 503 })).toBe(i18n.t('onboarding.adminLogin.genericError'))
         expect(mapAdminPhoneAuthError({ errorCode: 'TIMEOUT', status: 503 })).toBe(i18n.t('onboarding.adminLogin.phoneAuthUnavailable'))
       } finally {
@@ -475,9 +498,31 @@ describe('admin login rejection mapping', () => {
       status: 401,
     })).toBe(expected)
     expect(mapAdminLoginError({ errorCode: 'TOKEN_REVOKED' })).toBe(expected)
-    expect(mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED' })).toBe(expected)
+    // POO-314: TOKEN_EXPIRED no longer shares the generic copy.
+    expect(mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED' })).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
     expect(mapAdminLoginError({ errorCode: 'INVALID_TOKEN' })).toBe(expected)
     expect(mapAdminLoginError({ status: 401 })).toBe(expected)
+  })
+
+  it('localizes the idle-expired session copy in every locale', async () => {
+    // POO-314: zh-Hans must carry the exact「登录已过期」wording; the other
+    // locales must resolve their own non-empty translation.
+    const expectedByLocale: Record<string, string> = {
+      'zh-Hans': '登录已过期，请重新登录后继续使用。',
+      en: 'Your session has expired. Please sign in again to continue.',
+    }
+    for (const language of Object.keys(expectedByLocale)) {
+      await i18n.changeLanguage(language)
+      expect(mapAdminLoginError({ errorCode: 'token_expired' })).toBe(expectedByLocale[language]!)
+    }
+    for (const language of ['de', 'es', 'hu', 'ja', 'pl']) {
+      await i18n.changeLanguage(language)
+      const copy = mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED' })
+      expect(copy).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
+      expect(copy.length).toBeGreaterThan(0)
+      expect(copy).not.toBe(i18n.t('onboarding.adminLogin.genericError'))
+    }
+    await i18n.changeLanguage('en')
   })
 
   it('maps suspended membership/organization denials to the account-disabled copy', () => {

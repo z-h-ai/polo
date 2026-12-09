@@ -1,4 +1,8 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resetDeviceIdentityForTests } from '../../device-identity.ts';
 import { AdminClient } from '../client';
 import {
   MemberCircleInvalidResponseError, parseSupportConfiguration, parseMemberCircleSupportState,
@@ -10,6 +14,27 @@ import {
 const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEtcAAAAASUVORK5CYII='), c => c.charCodeAt(0));
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
+
+// POO-314 review F4: the 401→refresh transport test drives the real refresh
+// boundary, which mints and persists the device identity. Sandbox
+// POLO_AI_CONFIG_DIR at a per-test mkdtemp dir so the suite never writes
+// device-identity.json into the real ~/.polo-ai.
+let configDirSandbox: string;
+let previousConfigDir: string | undefined;
+
+beforeEach(() => {
+  previousConfigDir = process.env.POLO_AI_CONFIG_DIR;
+  configDirSandbox = mkdtempSync(join(tmpdir(), 'polo-support-config-test-'));
+  process.env.POLO_AI_CONFIG_DIR = configDirSandbox;
+  resetDeviceIdentityForTests();
+});
+
+afterEach(() => {
+  if (previousConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
+  else process.env.POLO_AI_CONFIG_DIR = previousConfigDir;
+  resetDeviceIdentityForTests();
+  rmSync(configDirSandbox, { recursive: true, force: true });
+});
 async function metadata(bytes = png): Promise<Extract<SupportConfiguration, { configured: true }>> {
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return { configured: true as const, qrSha256: Buffer.from(digest).toString('hex'), qrContentType: 'image/png' as const,
@@ -144,11 +169,16 @@ describe('AdminClient real support transport', () => {
     expect(calls).toBe(2);
     expect(cancelled).toBe(true);
   });
-  it('bounds pending credential refresh and preserves the already-observed 401', async () => {
+  it('bounds a pending credential refresh by the request deadline and surfaces the temporary timeout', async () => {
+    // POO-314 review F7: a refresh that cannot finish inside the request
+    // deadline fails TEMPORARILY — the temporary TIMEOUT propagates so
+    // callers classify retryable-offline and keep the stored credentials,
+    // instead of the stale 401 masquerading as a definite refusal. (A
+    // definitive refresh refusal still preserves the observed 401.)
     install([Response.json({}, { status: 401 })]);
     const client = new AdminClient('https://admin.example', { requestTimeoutMs: 25,
       tokenStore: { getRefreshToken: () => new Promise(() => {}) } });
-    await expect(client.getSupportConfiguration('unit-token')).rejects.toMatchObject({ status: 401 });
+    await expect(client.getSupportConfiguration('unit-token')).rejects.toMatchObject({ errorCode: 'TIMEOUT' });
   });
   it('preserves service status when a failed response has a non-JSON body', async () => {
     install([new Response('service unavailable', { status: 503 })]);

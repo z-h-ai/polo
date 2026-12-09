@@ -1,0 +1,823 @@
+// launch.ts 纯函数单测（不起客户端）。四组用例加 validateAdminUrl 硬检查组与审查修复的回归组。
+// 运行：bun test apps/electron/e2e/live-admin/launch.test.ts
+import { describe, expect, test } from 'bun:test'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  assertOutsideRepo,
+  attachStderrTail,
+  buildChildEnv,
+  commandLineOf,
+  extractDevToolsPort,
+  launchIsolatedClient,
+  loadAccountProfile,
+  parseCliArgs,
+  pickEvidenceDir,
+  processesWithMarker,
+  readProtocolHandler,
+  resolveInstanceDir,
+  stopIsolatedClient,
+  terminateLaunched,
+  toFailureResult,
+  validateAdminUrl,
+  verifyAfterLaunch,
+  LiveAdminError,
+} from './launch.ts'
+import { resolveLoginProfile } from './login.ts'
+import { redactSecrets, sleep, type CdpSession } from './cdp.ts'
+
+const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..')
+
+describe('buildChildEnv', () => {
+  test('设了九个隔离键', () => {
+    const env = buildChildEnv({}, '/tmp/base/instance-7', 7)
+    expect(env.POLO_AI_CONFIG_DIR).toBe('/tmp/base/instance-7/config')
+    expect(env.POLO_AI_SHARED_CREDENTIALS_DIR).toBe('/tmp/base/instance-7/credentials')
+    expect(env.POLO_AI_INSTANCE).toBe('7')
+    expect(env.POLO_AI_RUNTIME_DISCOVERY_FILE).toBe('/tmp/base/instance-7/runtime/electron.json')
+    expect(env.HOME).toBe('/tmp/base/instance-7/home')
+    expect(env.POLO_AI_TERMINAL_HOME).toBe('/tmp/base/instance-7/home')
+    expect(env.POLO_AI_APP_NAME).toBe('Polo AI Acceptance 7')
+    expect(env.POLO_LIVE_ADMIN_WRAPPER_CONFIG).toBe('/tmp/base/instance-7/run/wrapper-config.json')
+    expect(env.ELECTRON_ENABLE_LOGGING).toBe('1')
+  })
+
+  test('删掉指定前缀与固定键', () => {
+    const env = buildChildEnv({
+      POLO_AI_CONFIG_DIR: '/real/user/config',
+      POLO_AI_FOO: 'x',
+      POO134_GOAL_FIXTURE_CONFIG: 'y',
+      E2E_TOKEN: 'z',
+      ZAIGE_E2E_LAUNCH_CONFIG: 'w',
+      ELECTRON_RUN_AS_NODE: '1',
+      VITE_DEV_SERVER_URL: 'http://x',
+      NODE_ENV: 'development',
+    }, '/tmp/base', 3)
+    expect(env.POLO_AI_CONFIG_DIR).toBe('/tmp/base/config') // 被隔离值覆盖
+    expect(env.POLO_AI_FOO).toBeUndefined()
+    expect(env.POO134_GOAL_FIXTURE_CONFIG).toBeUndefined()
+    expect(env.E2E_TOKEN).toBeUndefined()
+    expect(env.ZAIGE_E2E_LAUNCH_CONFIG).toBeUndefined()
+    expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined()
+    expect(env.VITE_DEV_SERVER_URL).toBeUndefined()
+    expect(env.NODE_ENV).toBeUndefined()
+  })
+
+  test('其余键保留', () => {
+    const env = buildChildEnv({ PATH: '/usr/bin', LANG: 'zh_CN.UTF-8' }, '/tmp/base', 3)
+    expect(env.PATH).toBe('/usr/bin')
+    expect(env.LANG).toBe('zh_CN.UTF-8')
+  })
+})
+
+describe('extractDevToolsPort', () => {
+  const line = (port: number) => `DevTools listening on ws://127.0.0.1:${port}/devtools/browser/x\n`
+
+  test('多字节字符之后也能取到端口（按字节偏移）', () => {
+    const prefix = Buffer.from('2026-12-08 WARN 中文日志：主窗口就绪\n', 'utf8')
+    const buffer = Buffer.concat([prefix, Buffer.from(line(52345), 'utf8')])
+    expect(extractDevToolsPort(buffer, 0)).toBe(52345)
+    expect(extractDevToolsPort(buffer, prefix.length)).toBe(52345)
+  })
+
+  test('偏移之前的内容不看', () => {
+    const buffer = Buffer.concat([Buffer.from(line(11111), 'utf8'), Buffer.from(line(22222), 'utf8')])
+    expect(extractDevToolsPort(buffer, 0)).toBe(11111)
+    const firstLineBytes = Buffer.from(line(11111), 'utf8').length
+    expect(extractDevToolsPort(buffer, firstLineBytes)).toBe(22222)
+  })
+
+  test('取不到返回 null', () => {
+    expect(extractDevToolsPort(Buffer.from('没有任何端口信息\n'), 0)).toBeNull()
+    expect(extractDevToolsPort(Buffer.from(''), 0)).toBeNull()
+  })
+})
+
+describe('parseCliArgs', () => {
+  test('launch 需要 --admin-url 与 --fake-admin 二选一', () => {
+    expect(() => parseCliArgs([])).toThrow(LiveAdminError)
+    expect(() => parseCliArgs(['--admin-url', 'https://staging.admin.z-h-ai.com/', '--fake-admin'])).toThrow(LiveAdminError)
+  })
+
+  test('实例号范围 1..99999', () => {
+    expect(parseCliArgs(['--fake-admin', '--instance', '907']).options.instance).toBe(907)
+    expect(() => parseCliArgs(['--fake-admin', '--instance', '0'])).toThrow(LiveAdminError)
+    expect(() => parseCliArgs(['--fake-admin', '--instance', '100000'])).toThrow(LiveAdminError)
+    expect(() => parseCliArgs(['--fake-admin', '--instance', 'abc'])).toThrow(LiveAdminError)
+  })
+
+  test('地址只收 http 与 https', () => {
+    expect(() => parseCliArgs(['--admin-url', 'ftp://example.com/'])).toThrow(LiveAdminError)
+    expect(() => parseCliArgs(['--admin-url', 'javascript:alert(1)'])).toThrow(LiveAdminError)
+    const parsed = parseCliArgs(['--admin-url', 'https://staging.admin.z-h-ai.com/'])
+    expect(parsed.command).toBe('launch')
+  })
+
+  test('stop 子命令与 --purge', () => {
+    const parsed = parseCliArgs(['stop', '--purge', '--instance', '908'])
+    expect(parsed.command).toBe('stop')
+    expect((parsed.options as { purge: boolean }).purge).toBe(true)
+    expect(() => parseCliArgs(['stop', '--admin-url', 'https://x/'])).toThrow(LiveAdminError)
+  })
+})
+
+describe('redactSecrets', () => {
+  test('遮掉 Bearer 令牌', () => {
+    expect(redactSecrets('Authorization: Bearer abc.def.ghi')).toBe('Authorization: Bearer ***')
+  })
+
+  test('遮掉形如 JWT 的 eyJ 片段', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
+    expect(redactSecrets(`token=${jwt}`)).toBe('token=***')
+  })
+
+  test('遮掉传入的额外秘密', () => {
+    expect(redactSecrets('password=hunter2!', ['hunter2!'])).toBe('password=***')
+  })
+})
+
+describe('validateAdminUrl（生产地址永不作为验收目标）', () => {
+  test('主机名等于仓库默认生产地址主机名时拒绝', () => {
+    try {
+      validateAdminUrl('https://polo-admin.z-h-ai.com/', REPO_ROOT)
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('ADMIN_URL_IS_PRODUCTION')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+
+  test('staging、127.0.0.1、localhost 通过', () => {
+    expect(validateAdminUrl('https://staging.admin.z-h-ai.com/', REPO_ROOT).host).toBe('staging.admin.z-h-ai.com')
+    expect(validateAdminUrl('http://127.0.0.1:12345/', REPO_ROOT).host).toBe('127.0.0.1:12345')
+    expect(validateAdminUrl('http://localhost:12345/', REPO_ROOT).host).toBe('localhost:12345')
+  })
+
+  test('主机名大小写不同也拒绝', () => {
+    expect(() => validateAdminUrl('https://POLO-ADMIN.Z-H-AI.COM/', REPO_ROOT)).toThrow(LiveAdminError)
+  })
+
+  test('非 http、https 协议拒绝', () => {
+    expect(() => validateAdminUrl('ftp://staging.admin.z-h-ai.com/', REPO_ROOT)).toThrow(LiveAdminError)
+    expect(() => validateAdminUrl('file:///etc/passwd', REPO_ROOT)).toThrow(LiveAdminError)
+  })
+
+  test('带端口或路径变体的生产主机名同样拒绝', () => {
+    expect(() => validateAdminUrl('https://polo-admin.z-h-ai.com:443/', REPO_ROOT)).toThrow(LiveAdminError)
+    expect(() => validateAdminUrl('https://polo-admin.z-h-ai.com/api/', REPO_ROOT)).toThrow(LiveAdminError)
+  })
+
+  test('末尾带点的生产主机名被拒', () => {
+    try {
+      validateAdminUrl('https://polo-admin.z-h-ai.com./', REPO_ROOT)
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('ADMIN_URL_IS_PRODUCTION')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+
+  test('生产主机名带非默认端口被拒', () => {
+    try {
+      validateAdminUrl('http://polo-admin.z-h-ai.com:8443/', REPO_ROOT)
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('ADMIN_URL_IS_PRODUCTION')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+
+  test('末尾双点的生产主机名也被拒（去掉全部末尾点，不是只去一个）', () => {
+    try {
+      validateAdminUrl('https://polo-admin.z-h-ai.com../', REPO_ROOT)
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('ADMIN_URL_IS_PRODUCTION')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+
+  test('parseCliArgs 解析出的地址走同一条硬检查也被拒', () => {
+    const parsed = parseCliArgs(['--admin-url', 'https://polo-admin.z-h-ai.com./'])
+    const adminUrl = (parsed.options as { adminUrl?: string }).adminUrl
+    expect(typeof adminUrl).toBe('string')
+    try {
+      validateAdminUrl(adminUrl as string, REPO_ROOT)
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('ADMIN_URL_IS_PRODUCTION')
+    }
+  })
+})
+
+describe('用法错误与失败输出（退出码 2、stderrTail 字段）', () => {
+  test('parseCliArgs 的用法错误都是退出码 2 的 USAGE_ERROR', () => {
+    for (const argv of [
+      [],
+      ['--admin-url', 'https://staging.admin.z-h-ai.com/', '--fake-admin'],
+      ['--fake-admin', '--instance', 'abc'],
+      ['stop', '--admin-url', 'https://x/'],
+    ]) {
+      try {
+        parseCliArgs(argv)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
+        expect((error as LiveAdminError).exitCode).toBe(2)
+      }
+    }
+  })
+
+  test('toFailureResult 带 stderrTail 字段（客户端起过的失败）', () => {
+    const failure = toFailureResult(new LiveAdminError('CLIENT_EXITED_EARLY', '客户端退出', 1, undefined, '末尾日志'))
+    expect(failure).toEqual({ ok: false, code: 'CLIENT_EXITED_EARLY', message: '客户端退出', stderrTail: '末尾日志' })
+  })
+
+  test('toFailureResult 保留 hint，没有 stderrTail 时缺省该字段', () => {
+    const failure = toFailureResult(new LiveAdminError('USAGE_ERROR', '参数不对', 2, '看 README'))
+    expect(failure).toEqual({ ok: false, code: 'USAGE_ERROR', message: '参数不对', hint: '看 README' })
+    expect('stderrTail' in failure).toBe(false)
+  })
+
+  test('toFailureResult 把非 LiveAdminError 归为 INTERNAL_ERROR', () => {
+    expect(toFailureResult(new Error('boom'))).toEqual({ ok: false, code: 'INTERNAL_ERROR', message: 'boom' })
+  })
+})
+
+describe('路径防护 assertOutsideRepo', () => {
+  const expectInside = (path: string): void => {
+    try {
+      assertOutsideRepo(path, REPO_ROOT, '实例目录')
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('PATH_INSIDE_WORKTREE')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  }
+
+  test('仓库根下不存在的一级路径判为在内（拒绝）', () => {
+    expectInside(join(REPO_ROOT, 'newdir'))
+  })
+
+  test('仓库根下不存在的两级路径判为在内（拒绝）', () => {
+    expectInside(join(REPO_ROOT, 'newdir', 'a'))
+  })
+
+  test('仓库根下不存在的三级路径判为在内（拒绝）', () => {
+    expectInside(join(REPO_ROOT, 'newdir', 'a', 'b'))
+  })
+
+  test('工作树外的目录（存在与否都放行）', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'polo-live-admin-outside-'))
+    try {
+      expect(() => assertOutsideRepo(outside, REPO_ROOT, '实例目录')).not.toThrow()
+      expect(() => assertOutsideRepo(join(outside, 'missing', 'deeper'), REPO_ROOT, '实例目录')).not.toThrow()
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('processesWithMarker（按标记路径判活，覆盖无会话文件的实例）', () => {
+  test('能发现命令行带标记路径的进程', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'polo-live-admin-marker-'))
+    const marker = join(outside, 'instance-1', 'run', 'launch-wrapper.cjs')
+    // bun -e 的附加参数会原样出现在命令行里——充当「命令行带标记的活进程」（无会话文件）。
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', marker], { stdio: 'ignore' })
+    try {
+      await sleep(300)
+      const rows = processesWithMarker(marker)
+      expect(rows.some((r) => r.pid === child.pid)).toBe(true)
+      expect(processesWithMarker(join(outside, 'instance-2', 'run', 'launch-wrapper.cjs')).some((r) => r.pid === child.pid)).toBe(false)
+    } finally {
+      try { child.kill('SIGKILL') } catch { /* 已退出 */ }
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('terminateLaunched（标记纪律）', () => {
+  test('marker 为空或不等于本实例包装入口路径时按会话损坏拒绝', async () => {
+    const expected = '/tmp/polo-live-admin-t913/run/launch-wrapper.cjs'
+    for (const marker of ['', '/tmp/somewhere/launch-wrapper.cjs', 'run/launch-wrapper.cjs']) {
+      try {
+        await terminateLaunched({ pid: 999999, marker, cdp_ws_url: '', debug_port: 0 }, expected)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('SESSION_CORRUPT')
+      }
+    }
+  })
+
+  test('以后缀结尾但不等于本实例包装入口路径的 marker 也拒绝（相对式、上跳、裸尾段）', async () => {
+    const expected = '/tmp/polo-live-admin-suffix/run/launch-wrapper.cjs'
+    for (const marker of [
+      'instance-908/run/launch-wrapper.cjs', // 相对式：旧的后缀校验会放过它
+      '../908/run/launch-wrapper.cjs', // 上跳：同样以后缀结尾
+      '/run/launch-wrapper.cjs', // 裸尾段：没有实例目录
+    ]) {
+      try {
+        await terminateLaunched({ pid: 999999, marker, cdp_ws_url: '', debug_port: 0 }, expected)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('SESSION_CORRUPT')
+      }
+    }
+  })
+
+  test('合法 marker 而进程不在时不抛，返回 not-running', async () => {
+    const marker = '/tmp/polo-live-admin-none/run/launch-wrapper.cjs'
+    const receipt = await terminateLaunched({ pid: 999999, marker, cdp_ws_url: '', debug_port: 0 }, marker)
+    expect(receipt.quit_via).toBe('not-running')
+    expect(receipt.no_residual_process).toBe(true)
+  })
+
+  test('命令行不带标记的进程不会被顺手杀掉', async () => {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' })
+    try {
+      await sleep(300)
+      const marker = '/tmp/polo-live-admin-none-2/run/launch-wrapper.cjs'
+      const receipt = await terminateLaunched({
+        pid: 999999,
+        marker,
+        cdp_ws_url: '',
+        debug_port: 0,
+        fake_admin_pid: child.pid ?? 0,
+        fake_admin_marker: '/tmp/polo-live-admin-none-2/run/fake-admin-state.json',
+      }, marker)
+      expect(receipt.quit_via).toBe('not-running')
+      expect(receipt.signaled_pids).not.toContain(child.pid)
+      let stillAlive = false
+      try { process.kill(child.pid ?? 0, 0); stillAlive = true } catch { /* 已退出 */ }
+      expect(stillAlive).toBe(true)
+    } finally {
+      try { child.kill('SIGKILL') } catch { /* 已退出 */ }
+    }
+  })
+})
+
+describe('loadAccountProfile', () => {
+  test('fake 档案是内置夹具', async () => {
+    const profile = await loadAccountProfile('fake')
+    expect(profile.identifier).toBe('fake-acceptance')
+    expect(profile.password).toBe('fake-only-not-a-real-secret')
+  })
+
+  test('文件缺失报 ACCOUNT_FILE_MISSING', async () => {
+    try {
+      await loadAccountProfile('enterprise', join(tmpdir(), 'polo-live-admin-no-such-accounts.json'))
+      expect.unreachable()
+    } catch (error) {
+      expect((error as LiveAdminError).code).toBe('ACCOUNT_FILE_MISSING')
+    }
+  })
+
+  test('权限不是 0600 报 ACCOUNT_FILE_NOT_PRIVATE', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-accounts-'))
+    const file = join(dir, 'accounts.json')
+    writeFileSync(file, JSON.stringify({ schema_version: 1, accounts: { enterprise: { identifier: 'e', password: 'p' } } }), { mode: 0o644 })
+    try {
+      await loadAccountProfile('enterprise', file)
+      expect.unreachable()
+    } catch (error) {
+      expect((error as LiveAdminError).code).toBe('ACCOUNT_FILE_NOT_PRIVATE')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('坏 JSON 报 ACCOUNT_FILE_INVALID，message 不带解析器原文（不回显密码）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-accounts-'))
+    const file = join(dir, 'accounts.json')
+    writeFileSync(file, '{ "accounts": { "x": { "identifier": abc, "password": pw-secret-value } } }', { mode: 0o600 })
+    try {
+      await loadAccountProfile('x', file)
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('ACCOUNT_FILE_INVALID')
+      const message = (error as LiveAdminError).message
+      expect(message).toContain(file)
+      expect(message).not.toContain('pw-secret-value')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('档案缺失报 ACCOUNT_PROFILE_MISSING；存在的档案返回字段', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-accounts-'))
+    const file = join(dir, 'accounts.json')
+    writeFileSync(file, JSON.stringify({ schema_version: 1, accounts: { enterprise: { identifier: 'ent-id', password: 'ent-pass' } } }), { mode: 0o600 })
+    try {
+      try {
+        await loadAccountProfile('personal', file)
+        expect.unreachable()
+      } catch (error) {
+        expect((error as LiveAdminError).code).toBe('ACCOUNT_PROFILE_MISSING')
+      }
+      const profile = await loadAccountProfile('enterprise', file)
+      expect(profile.identifier).toBe('ent-id')
+      expect(profile.password).toBe('ent-pass')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('pickEvidenceDir（环境变量兜底）', () => {
+  test('--evidence-dir 优先于环境变量', () => {
+    expect(pickEvidenceDir('/tmp/from-flag', { POLO_ACCEPTANCE_EVIDENCE_DIR: '/tmp/from-env' })).toBe('/tmp/from-flag')
+  })
+
+  test('没有 flag 时读环境变量', () => {
+    expect(pickEvidenceDir(undefined, { POLO_ACCEPTANCE_EVIDENCE_DIR: '/tmp/from-env' })).toBe('/tmp/from-env')
+  })
+
+  test('两边都没有返回 null；空白值按没有算', () => {
+    expect(pickEvidenceDir(undefined, {})).toBeNull()
+    expect(pickEvidenceDir('   ', { POLO_ACCEPTANCE_EVIDENCE_DIR: '   ' })).toBeNull()
+  })
+})
+
+describe('resolveLoginProfile（缺档案名不缺省假账号）', () => {
+  test('--account 优先', () => {
+    expect(resolveLoginProfile('enterprise', { account_profile: 'personal', admin_url_source: 'argument' })).toBe('enterprise')
+  })
+
+  test('会话里记的档案名次之', () => {
+    expect(resolveLoginProfile('', { account_profile: 'personal', admin_url_source: 'argument' })).toBe('personal')
+  })
+
+  test('都没有且是假服务模式：允许内置 fake', () => {
+    expect(resolveLoginProfile('', { account_profile: '', admin_url_source: 'fake-admin' })).toBe('fake')
+  })
+
+  test('都不是且连真实地址：用法错误（退出码 2）', () => {
+    try {
+      resolveLoginProfile('', { account_profile: '', admin_url_source: 'argument' })
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+})
+
+describe('verifyAfterLaunch（六项核对，含 app_home）', () => {
+  const ADMIN_URL = 'http://127.0.0.1:9/'
+
+  async function makeInstanceDir(): Promise<string> {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-verify-'))
+    const instanceDir = join(base, 'instance-911')
+    for (const dir of ['config', 'credentials', 'home', join('user-data', 'instance-911'), 'logs', 'runtime', 'run']) {
+      mkdirSync(join(instanceDir, dir), { recursive: true, mode: 0o700 })
+    }
+    writeFileSync(join(instanceDir, 'config', 'config.json'), `${JSON.stringify({ workspaces: [], adminUrl: ADMIN_URL })}\n`, { mode: 0o600 })
+    writeFileSync(join(instanceDir, 'run', 'protocol-registrations-blocked.json'), `${JSON.stringify([{ scheme: 'poloai' }, { scheme: 'polo' }])}\n`, { mode: 0o600 })
+    writeFileSync(join(instanceDir, 'runtime', 'electron.json'), '{}\n', { mode: 0o600 })
+    writeFileSync(join(instanceDir, 'user-data', 'instance-911', 'written-by-client'), 'x', { mode: 0o600 })
+    return instanceDir
+  }
+
+  async function makeSession(instanceDir: string) {
+    return {
+      schema_version: 1 as const,
+      instance: 911,
+      repo_root: instanceDir,
+      head: 'deadbeef',
+      main_bundle_sha256: 'x',
+      admin_url: ADMIN_URL,
+      admin_url_source: 'fake-admin' as const,
+      account_profile: 'fake',
+      pid: 1,
+      debug_port: 0,
+      cdp_ws_url: '',
+      profile_dir: instanceDir,
+      marker: join(instanceDir, 'run', 'launch-wrapper.cjs'),
+      user_data_dir: join(instanceDir, 'user-data', 'instance-911'),
+      fake_admin_pid: null,
+      handler_before: await readProtocolHandler(),
+      other_instances_at_launch: [],
+      started_at: new Date().toISOString(),
+    }
+  }
+
+  test('诊断齐全（app_home 等于实例 home）时六项全过', async () => {
+    const instanceDir = await makeInstanceDir()
+    try {
+      const home = join(instanceDir, 'home')
+      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: home, app_home: home, user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs') })}\n`, { mode: 0o600 })
+      const evidence = await verifyAfterLaunch(await makeSession(instanceDir), instanceDir, ADMIN_URL, null as unknown as CdpSession)
+      expect(evidence).toEqual({
+        homedir_applied: true,
+        app_home_applied: true,
+        admin_url_unchanged: true,
+        protocol_registrations_blocked: ['poloai', 'polo'],
+        runtime_discovery_in_profile: true,
+        protocol_handler_changed: false,
+        build_older_than_head: false,
+      })
+    } finally {
+      rmSync(instanceDir, { recursive: true, force: true })
+    }
+  })
+
+  test('app_home 不在实例 home 时不抛，evidence 里记 app_home_applied 为 false', async () => {
+    const instanceDir = await makeInstanceDir()
+    try {
+      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: join(instanceDir, 'home'), app_home: '/Users/someone', user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs') })}\n`, { mode: 0o600 })
+      // macOS 的 app.getPath('home') 不跟随 HOME（2026-12-08 假服务探针实测），按布尔记录，不按 HOME_NOT_APPLIED 终止。
+      const evidence = await verifyAfterLaunch(await makeSession(instanceDir), instanceDir, ADMIN_URL, null as unknown as CdpSession)
+      expect(evidence.app_home_applied).toBe(false)
+      expect(evidence.homedir_applied).toBe(true)
+      expect(evidence.admin_url_unchanged).toBe(true)
+      expect(evidence.protocol_handler_changed).toBe(false)
+    } finally {
+      rmSync(instanceDir, { recursive: true, force: true })
+    }
+  })
+
+  test('app_home 与实例 home 只差符号链接写法（/var 与 /private/var）时也算已生效', async () => {
+    const instanceDir = await makeInstanceDir()
+    try {
+      const realHome = realpathSync(join(instanceDir, 'home'))
+      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: join(instanceDir, 'home'), app_home: realHome, user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs') })}\n`, { mode: 0o600 })
+      const evidence = await verifyAfterLaunch(await makeSession(instanceDir), instanceDir, ADMIN_URL, null as unknown as CdpSession)
+      expect(evidence.app_home_applied).toBe(true)
+    } finally {
+      rmSync(instanceDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('stopIsolatedClient（收尾不要求构建产物存在）', () => {
+  test('没有 main.cjs 的工作树也能收尾', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    try {
+      const instanceDir = resolveInstanceDir(repoRoot, 908)
+      mkdirSync(instanceDir, { recursive: true, mode: 0o700 })
+      const session = {
+        schema_version: 1,
+        instance: 908,
+        repo_root: repoRoot,
+        head: 'deadbeef',
+        main_bundle_sha256: 'x',
+        admin_url: 'http://127.0.0.1:9/',
+        admin_url_source: 'fake-admin',
+        account_profile: 'fake',
+        pid: 999999,
+        debug_port: 0,
+        cdp_ws_url: '',
+        profile_dir: instanceDir,
+        marker: join(instanceDir, 'run', 'launch-wrapper.cjs'),
+        user_data_dir: join(instanceDir, 'user-data'),
+        fake_admin_pid: null,
+        handler_before: { supported: false, schemes: {} },
+        other_instances_at_launch: [],
+        started_at: new Date().toISOString(),
+      }
+      writeFileSync(join(instanceDir, 'session.json'), `${JSON.stringify(session)}\n`, { mode: 0o600 })
+      const result = await stopIsolatedClient({ instance: 908, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(true)
+      expect(result.purged).toBe(true)
+      expect(result.no_residual_process).toBe(true)
+      expect(result.protocol_handler_changed).toBe(false)
+      expect(Array.isArray(result.other_instances_still_running)).toBe(true)
+      expect(existsSync(instanceDir)).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
+  test('没有会话文件但有带标记的进程时 stop 能收尾', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-nosession-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-b-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    try {
+      const instanceDir = resolveInstanceDir(repoRoot, 909)
+      mkdirSync(join(instanceDir, 'run'), { recursive: true, mode: 0o700 })
+      const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+      // 命令行带本实例标记路径、形如客户端（含 electron 字样与启动器固定的调试端口参数）的
+      // 活进程，没有会话文件——对应「启动在写会话前被打断」的现场。标记路径必须是最后一个参数。
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'electron-stand-in', '--remote-debugging-port=52345', marker], { stdio: 'ignore' })
+      await sleep(300)
+      const result = await stopIsolatedClient({ instance: 909, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.quit_via).not.toBe('not-running')
+      expect(result.no_residual_process).toBe(true)
+      expect(result.purged).toBe(true)
+      expect(existsSync(instanceDir)).toBe(false)
+      let stillAlive = false
+      try { process.kill(child.pid ?? 0, 0); stillAlive = true } catch { /* 已退出 */ }
+      expect(stillAlive).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('没有会话文件也没有带标记进程时报 not-running（不算失败，基线字段为 null）', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-nosession-none-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-c-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    try {
+      const result = await stopIsolatedClient({ instance: 910, repoRoot, purge: false })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toBe('not-running')
+      expect(result.no_residual_process).toBe(true)
+      expect(result.protocol_handler_changed).toBeNull()
+      expect(result.other_instances_still_running).toBeNull()
+      expect(result.purged).toBe(false)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('含标记但非客户端形态的常驻进程与其 --type=renderer 子进程 stop 后都存活，no_residual_process 如实为 true', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-nonclient-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-d-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    const pidFile = join(base, 'renderer-child.pid')
+    try {
+      const instanceDir = resolveInstanceDir(repoRoot, 911)
+      mkdirSync(join(instanceDir, 'run'), { recursive: true, mode: 0o700 })
+      const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+      // 常驻进程命令行含标记路径但不是客户端形态（反向复用 electron-stand-in 思路：不带任何
+      // electron 字样），它带一个 --type=renderer 子进程——都不是收尾候选，stop 后必须都存活。
+      const parent = spawn(process.execPath, ['-e',
+        `const fs=require('node:fs');const {spawn:c}=require('node:child_process');const p=c('sh',['-c','sleep 30','--type=renderer'],{stdio:'ignore'});fs.writeFileSync(process.argv[1],String(p.pid));setTimeout(()=>{},30000)`,
+        pidFile, marker], { stdio: 'ignore' })
+      await sleep(300)
+      const childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10)
+      const aliveOf = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+      expect(aliveOf(parent.pid ?? 0)).toBe(true)
+      expect(aliveOf(childPid)).toBe(true)
+      const result = await stopIsolatedClient({ instance: 911, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toBe('not-running')
+      expect(result.no_residual_process).toBe(true) // 客户端形态的残留如实为零
+      expect(result.protocol_handler_changed).toBeNull()
+      expect(result.other_instances_still_running).toBeNull()
+      expect(existsSync(instanceDir)).toBe(false)
+      expect(aliveOf(parent.pid ?? 0)).toBe(true)
+      expect(aliveOf(childPid)).toBe(true)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      try { process.kill(Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10), 'SIGKILL') } catch { /* 已退出 */ }
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('命令行带 MacOS/Electron 字样与标记路径但不带调试端口参数的进程 stop 后存活', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-decoy-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-e-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    let decoy: ReturnType<typeof spawn> | null = null
+    try {
+      const instanceDir = resolveInstanceDir(repoRoot, 912)
+      mkdirSync(join(instanceDir, 'run'), { recursive: true, mode: 0o700 })
+      const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+      // Electron 系编辑器形态：命令行含 MacOS/Electron 字样、以标记路径结尾，但没有启动器固定的
+      // --remote-debugging-port= 参数——不是收尾候选，stop 后必须存活。
+      decoy = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', '/Applications/Polo Editor.app/Contents/MacOS/Electron', marker], { stdio: 'ignore' })
+      await sleep(300)
+      const aliveOf = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+      expect(aliveOf(decoy.pid ?? 0)).toBe(true)
+      const result = await stopIsolatedClient({ instance: 912, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toBe('not-running')
+      expect(result.no_residual_process).toBe(true)
+      expect(result.protocol_handler_changed).toBeNull()
+      expect(result.other_instances_still_running).toBeNull()
+      expect(aliveOf(decoy.pid ?? 0)).toBe(true)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (decoy) { try { decoy.kill('SIGKILL') } catch { /* 已退出 */ } }
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('attachStderrTail（统一出口补 stderrTail）', () => {
+  test('给缺 stderrTail 的失败补上脱敏日志末尾；读不到日志置空串', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-tail-'))
+    const log = join(dir, 'client-stderr.log')
+    writeFileSync(log, 'DevTools listening on ws://127.0.0.1:1/\nAuthorization: Bearer abc.def.ghi\n', { mode: 0o600 })
+    try {
+      const withTail = attachStderrTail(new LiveAdminError('ADMIN_URL_RESET', '地址被重置', 1, '看日志'), log) as LiveAdminError
+      expect(withTail.code).toBe('ADMIN_URL_RESET')
+      expect(withTail.message).toBe('地址被重置')
+      expect(withTail.stderrTail).toContain('***')
+      expect(withTail.stderrTail).not.toContain('abc.def.ghi')
+      const missing = attachStderrTail(new LiveAdminError('HOME_NOT_APPLIED', 'x', 1), join(dir, 'no-such.log')) as LiveAdminError
+      expect(missing.stderrTail).toBe('')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('已带 stderrTail 或客户端没起过（路径为空）的原样返回；原生错误包成 INTERNAL_ERROR 并附尾部', () => {
+    const original = new LiveAdminError('CLIENT_EXITED_EARLY', 'x', 1, undefined, '已有尾部')
+    expect(attachStderrTail(original, '/tmp/polo-live-admin-any.log')).toBe(original)
+    const untouched = attachStderrTail(new LiveAdminError('USAGE_ERROR', '参数不对', 2), null) as LiveAdminError
+    expect(untouched.stderrTail).toBeUndefined()
+    const wrapped = attachStderrTail(new Error('boom'), null) as LiveAdminError
+    expect(wrapped.code).toBe('INTERNAL_ERROR')
+    expect(wrapped.message).toBe('boom')
+    expect(wrapped.exitCode).toBe(1)
+    expect(wrapped.stderrTail).toBe('')
+  })
+
+  test('日志读不到、日志为空、原生错误三种都带 stderrTail 键（读不到/为空置空串）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-tail2-'))
+    try {
+      const missing = attachStderrTail(new LiveAdminError('ADMIN_URL_RESET', 'x', 1), join(dir, 'no-such.log')) as LiveAdminError
+      expect('stderrTail' in missing).toBe(true)
+      expect(missing.stderrTail).toBe('')
+      const emptyLog = join(dir, 'empty.log')
+      writeFileSync(emptyLog, '', { mode: 0o600 })
+      const blank = attachStderrTail(new LiveAdminError('HOME_NOT_APPLIED', 'x', 1), emptyLog) as LiveAdminError
+      expect('stderrTail' in blank).toBe(true)
+      expect(blank.stderrTail).toBe('')
+      const log = join(dir, 'client-stderr.log')
+      writeFileSync(log, 'Authorization: Bearer abc.def.ghi\n', { mode: 0o600 })
+      const native = attachStderrTail(new Error('原生炸了'), log) as LiveAdminError
+      expect(native.code).toBe('INTERNAL_ERROR')
+      expect('stderrTail' in native).toBe(true)
+      expect(native.stderrTail).toContain('***')
+      expect(native.stderrTail).not.toContain('abc.def.ghi')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('attachStderrTail 串到 toFailureResult：失败输出恒带 stderrTail 键，空串保留', () => {
+    const withEmpty = toFailureResult(new LiveAdminError('ADMIN_URL_RESET', 'x', 1, 'hint', ''))
+    expect('stderrTail' in withEmpty).toBe(true)
+    expect(withEmpty.stderrTail).toBe('')
+    expect(withEmpty.hint).toBe('hint')
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-tail3-'))
+    try {
+      const log = join(dir, 'client-stderr.log')
+      writeFileSync(log, 'DevTools listening on ws://127.0.0.1:1/\n', { mode: 0o600 })
+      const failure = toFailureResult(attachStderrTail(new Error('boom'), log))
+      expect(failure.code).toBe('INTERNAL_ERROR')
+      expect('stderrTail' in failure).toBe(true)
+      expect(failure.stderrTail).toContain('DevTools listening')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('commandLineOf', () => {
+  test('能取到本进程命令行；不存在的进程返回空', () => {
+    expect(commandLineOf(process.pid)).toContain('bun')
+    expect(commandLineOf(999999)).toBe('')
+  })
+})
+
+describe('launchIsolatedClient（程序化调用的用法校验）', () => {
+  test('两个开关都不给直接拒绝（用法错误，退出码 2），不起客户端', async () => {
+    try {
+      await launchIsolatedClient({})
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+})

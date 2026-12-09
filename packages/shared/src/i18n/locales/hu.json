@@ -1500,6 +1500,7 @@
   "onboarding.adminLogin.sendCode": "Ellenőrző kód kérése",
   "onboarding.adminLogin.sendingCode": "Küldés...",
   "onboarding.adminLogin.sessionChanged": "A fiók megváltozott, mielőtt ez a bejelentkezés befejeződött volna. Kérjük, jelentkezzen be újra. ({{code}})",
+  "onboarding.adminLogin.sessionExpired": "Kérjük, jelentkezzen be újra a folytatáshoz.",
   "onboarding.adminLogin.signIn": "Bejelentkezés",
   "onboarding.adminLogin.signingIn": "Bejelentkezés...",
   "onboarding.adminLogin.smsRateLimited_one": "Túl sok kérés. Próbáld újra {{count}} másodperc múlva.",
