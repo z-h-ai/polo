@@ -626,11 +626,15 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     await sm.sendMessage('sm-mention-tools', 'plain turn, tools do the reading')
 
     const metaFor = (toolUseId: string) => managed.messages.find(m => m.toolUseId === toolUseId)?.toolDisplayMeta
-    expect(metaFor('t-hit')).toMatchObject({ category: 'skill', skill: { slug: 'alpha', name: 'Alpha', source: 'project', skillId: 'id-alpha' } })
+    // Patch A3 (review P3): the read marker only ADDS `skill` — the native
+    // displayName/category from resolveToolDisplayMeta stay intact, so the
+    // renderer's "native tool uses the model-provided display name" branch
+    // still hits for reads inside skill directories.
+    expect(metaFor('t-hit')).toMatchObject({ displayName: 'Read', category: 'native', skill: { slug: 'alpha', name: 'Alpha', source: 'project', skillId: 'id-alpha' } })
     expect(metaFor('t-miss')?.skill).toBeUndefined()
     expect(metaFor('t-sub')?.skill).toBeUndefined()
     expect(metaFor('t-bash-ls')?.skill).toBeUndefined()
-    expect(metaFor('t-bash-cat')).toMatchObject({ category: 'skill', skill: { slug: 'alpha' } })
+    expect(metaFor('t-bash-cat')).toMatchObject({ category: 'native', skill: { slug: 'alpha' } })
 
     // The emitted tool_start events carry the same metadata as the persisted messages.
     const emitted = (toolUseId: string) =>
@@ -639,6 +643,37 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
         | undefined
     expect(emitted('t-hit')?.skill?.slug).toBe('alpha')
     expect(emitted('t-bash-ls')?.skill).toBeUndefined()
+  })
+
+  it('SDK dual tool_start (empty input first): the empty event is not tagged and does not throw, the complete event is (patch A3)', async () => {
+    installAgent([
+      { type: 'tool_start', toolName: 'Read', toolUseId: 't-dual', input: {} },
+      { type: 'tool_start', toolName: 'Read', toolUseId: 't-dual', input: { file_path: '/proj/alpha/SKILL.md' } },
+      { type: 'complete' as const },
+    ])
+    const managed = seedProjectSession('sm-mention-tools-dual') as unknown as {
+      messages: Array<{ toolUseId?: string; toolDisplayMeta?: { displayName?: string; category?: string; skill?: { slug: string } } }>
+    }
+    ;(managed as unknown as { turnSkillIndex?: unknown }).turnSkillIndex = [
+      { slug: 'alpha', name: 'Alpha', source: 'project', dir: '/proj/alpha', skillId: 'id-alpha' },
+    ]
+
+    await sm.sendMessage('sm-mention-tools-dual', 'plain turn, tools do the reading')
+
+    const events1 = events.filter(e => e.type === 'tool_start' && e.toolUseId === 't-dual')
+    expect(events1).toHaveLength(2)
+    // First (empty-input) event: no skill tag was possible, no error thrown —
+    // the persisted message gains no meta at that point.
+    const stored = managed.messages.find(m => m.toolUseId === 't-dual')
+    expect(stored).toBeDefined()
+    // Second (complete-input) event tags the SAME message: skill added, the
+    // resolved displayName/category preserved untouched.
+    expect(stored!.toolDisplayMeta).toMatchObject({ displayName: 'Read', category: 'native', skill: { slug: 'alpha', name: 'Alpha', source: 'project' } })
+    // The last emitted event carries the same combined meta.
+    const lastEmitted = events1[1]!.toolDisplayMeta as { displayName?: string; category?: string; skill?: { slug: string } } | undefined
+    expect(lastEmitted?.skill?.slug).toBe('alpha')
+    expect(lastEmitted?.category).toBe('native')
+    expect(lastEmitted?.displayName).toBe('Read')
   })
 
   it('staged residue from an earlier failed send never reaches a later turn (entry clears the three staged fields)', async () => {

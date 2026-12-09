@@ -10246,7 +10246,12 @@ export class SessionManager implements ISessionManager {
       const catalogPromise = this.loadSkillMentionCatalogForMessage(managed)
       const resolution = await Promise.race([
         catalogPromise.then(catalog => {
-          if (!catalog) return undefined
+          if (!catalog) {
+            // Not a timeout (patch A3/P3 顺手项): a read-only space or a
+            // session without a trusted scope loads nothing by design.
+            sessionLog.info(`No skill mention catalog for session ${managed.id} (read-only space or no scope); sending without a mention snapshot`)
+            return undefined
+          }
           // POO-293 patch A3 (review P1-2): the project skill list RPC failed,
           // so the catalog degraded to space skills only — a real project
           // skill named here would be misjudged `not_found` and that verdict
@@ -10254,7 +10259,10 @@ export class SessionManager implements ISessionManager {
           // judging entirely: no snapshot, no chat options; the message still
           // sends and the agent's own path applies (Plan D1: a failed
           // resolution behaves as if nothing was named).
-          if (catalog.projectListUnavailable) return undefined
+          if (catalog.projectListUnavailable) {
+            sessionLog.info(`Project skill list unavailable for session ${managed.id}; sending without a mention snapshot`)
+            return undefined
+          }
           const mentions = classifySkillMentions(slugs, catalog)
           const inlineInputs = collectInlineInputs(mentions, catalog.callable)
           const unavailable = mentions
@@ -10282,12 +10290,9 @@ export class SessionManager implements ISessionManager {
       if (!resolution) {
         if (timedOut) {
           sessionLog.warn(`Skill mention resolution timed out for session ${managed.id}; sending without a mention snapshot`)
-        } else {
-          // Not a timeout: the catalog could not be resolved (read-only space,
-          // no scope) or the project list was unavailable. Patch A3 also fixes
-          // the old behavior of logging those as "timed out".
-          sessionLog.info(`Skill mention catalog unavailable for session ${managed.id}; sending without a mention snapshot`)
         }
+        // Non-timeout skips are already logged with their own reason inside
+        // the catalog branch above.
         return undefined
       }
       return resolution
@@ -14419,21 +14424,33 @@ export class SessionManager implements ISessionManager {
 
         // POO-293: tag reads inside this turn's skill directories (top-level
         // tools only — sub-agent reads are excluded from the "已使用技能"
-        // signal). Both the persisted tool message and the emitted event use
-        // the same toolDisplayMeta object below.
+        // signal). Patch A3 (review P3): the tag must NOT overwrite the
+        // display meta — a native tool's `category: 'native'` is what makes
+        // the renderer use the model-provided display name, so overriding it
+        // degraded reads inside skill directories to a generic "Read". Only
+        // ADD the `skill` field: keep displayName, category and icon as
+        // resolved; synthesize a minimal meta only for tools that have none
+        // (unknown tools), without a category.
         if (managed.projectId && !parentToolUseId && managed.turnSkillIndex?.length) {
-          const skillReadHit = matchSkillRead(event.toolName, toolInput, managed.turnSkillIndex, managed.workingDirectory)
+          // Same working-directory fallback as the security gate
+          // (checkCanonicalSkillUse): session workingDirectory, else the
+          // workspace root.
+          const skillReadHit = matchSkillRead(
+            event.toolName,
+            toolInput,
+            managed.turnSkillIndex,
+            managed.workingDirectory ?? managed.workspace.rootPath,
+          )
           if (skillReadHit) {
-            toolDisplayMeta = {
-              ...(toolDisplayMeta ?? { displayName: event.displayName ?? event.toolName }),
-              category: 'skill',
-              skill: {
-                slug: skillReadHit.slug,
-                name: skillReadHit.name,
-                source: skillReadHit.source,
-                skillId: skillReadHit.skillId,
-              },
+            const skillRef = {
+              slug: skillReadHit.slug,
+              name: skillReadHit.name,
+              source: skillReadHit.source,
+              skillId: skillReadHit.skillId,
             }
+            toolDisplayMeta = toolDisplayMeta
+              ? { ...toolDisplayMeta, skill: skillRef }
+              : { displayName: event.displayName ?? event.toolName, skill: skillRef }
           }
         }
 
