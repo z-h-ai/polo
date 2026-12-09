@@ -35,9 +35,16 @@ const { render, cleanup, screen, fireEvent } = await import('@testing-library/re
 const { createElement } = await import('react')
 const { ProjectAssetChip } = await import('../ProjectAssetChip')
 
-function reference(partial: Record<string, unknown> & { assetId: string }) {
+type ProjectAssetReferenceLike = {
+  assetId: string
+  version: number
+  name: string
+  status: 'ok' | 'missing' | 'stale' | 'failed'
+  snippet: string | null
+}
+
+function reference(partial: Partial<ProjectAssetReferenceLike> & { assetId: string }): ProjectAssetReferenceLike {
   return {
-    assetId: partial.assetId,
     version: 2,
     name: `File ${partial.assetId}`,
     status: 'ok',
