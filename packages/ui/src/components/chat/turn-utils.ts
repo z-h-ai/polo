@@ -40,6 +40,18 @@ function stripErrorTags(content: string | undefined): string | undefined {
 // Types
 // ============================================================================
 
+/**
+ * One skill a turn actually used (POO-293). Sourced either from the starting
+ * user message's resolved `skillMentions` snapshot (named) or from a completed
+ * top-level tool activity carrying `toolDisplayMeta.skill` (automatic).
+ */
+export interface UsedSkill {
+  slug: string
+  name: string
+  source: 'project' | 'space'
+  skillId?: string
+}
+
 /** Represents one complete assistant turn */
 export interface AssistantTurn {
   type: 'assistant'
@@ -52,6 +64,11 @@ export interface AssistantTurn {
   timestamp: number
   /** Extracted from TodoWrite tool - latest todo state in this turn */
   todos?: TodoItem[]
+  /**
+   * POO-293: skills this turn used, named mentions first, deduped by slug.
+   * Absent when the turn used no skills — the row is not rendered then.
+   */
+  usedSkills?: UsedSkill[]
 }
 
 /** Represents a user message */
@@ -326,6 +343,60 @@ function extractTodosFromActivities(activities: ActivityItem[]): TodoItem[] | un
 }
 
 // ============================================================================
+// Used Skills (POO-293)
+// ============================================================================
+
+/**
+ * Compute the `usedSkills` list for one assistant turn (POO-293, Plan D3):
+ * 1. Named — the starting user message's `skillMentions` snapshot entries with
+ *    `state === 'resolved'`, in snapshot order.
+ * 2. Automatic — this turn's completed top-level tool activities carrying a
+ *    `toolDisplayMeta.skill` marker, in timestamp order (activities are
+ *    already sorted by the caller). Sub-agent reads (`parentId` set) and
+ *    failed tools are not counted (Plan D3「不计入」).
+ * Named entries come first; duplicates collapse to the first occurrence by
+ * slug. Returns undefined when the turn used no skills so the row stays
+ * unrendered.
+ */
+function computeUsedSkills(
+  mentionSnapshot: Message['skillMentions'],
+  activities: ActivityItem[]
+): UsedSkill[] | undefined {
+  const named: UsedSkill[] = (mentionSnapshot ?? [])
+    .filter(mention => mention.state === 'resolved')
+    .map(mention => ({
+      slug: mention.slug,
+      name: mention.name ?? mention.slug,
+      source: mention.source ?? 'project',
+      skillId: mention.skillId,
+    }))
+
+  const automatic: UsedSkill[] = []
+  for (const activity of activities) {
+    if (activity.type !== 'tool') continue
+    if (activity.parentId) continue
+    if (activity.status !== 'completed') continue
+    const skill = activity.toolDisplayMeta?.skill
+    if (!skill) continue
+    automatic.push({
+      slug: skill.slug,
+      name: skill.name,
+      source: skill.source,
+      skillId: skill.skillId,
+    })
+  }
+
+  const seen = new Set<string>()
+  const usedSkills: UsedSkill[] = []
+  for (const skill of [...named, ...automatic]) {
+    if (seen.has(skill.slug)) continue
+    seen.add(skill.slug)
+    usedSkills.push(skill)
+  }
+  return usedSkills.length > 0 ? usedSkills : undefined
+}
+
+// ============================================================================
 // Main Grouping Function
 // ============================================================================
 
@@ -365,6 +436,11 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
 
   const turns: Turn[] = []
   let currentTurn: AssistantTurn | null = null
+  // POO-293: the most recent user message seen so far. An assistant turn's
+  // named used-skills come from ITS starting user message's skillMentions
+  // snapshot, so the variable is read at flush time — before the NEXT user
+  // message overwrites it.
+  let lastUserMessage: Message | null = null
 
   const flushCurrentTurn = (interrupted = false) => {
     if (currentTurn) {
@@ -417,6 +493,15 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
         }
       }
 
+      // POO-293: compute the turn's used skills from the starting user
+      // message's resolved mentions plus this turn's successful top-level
+      // skill reads. Computed AFTER the interrupted remap above, so tools
+      // that were running when interrupted (now error) are not counted.
+      const usedSkills = computeUsedSkills(lastUserMessage?.skillMentions, currentTurn.activities)
+      if (usedSkills) {
+        currentTurn.usedSkills = usedSkills
+      }
+
       turns.push(currentTurn)
       currentTurn = null
     }
@@ -446,6 +531,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
         message,
         timestamp: message.timestamp,
       })
+      // POO-293: flushed turns read this snapshot BEFORE it is overwritten —
+      // this update must stay after flushCurrentTurn().
+      lastUserMessage = message
       continue
     }
 

@@ -51,7 +51,8 @@ import {
   parseGenUiAppInput,
   parseGenUiAppResult,
 } from './GenUiAppCard'
-import { computeLastChildSet, groupActivitiesByParent, isActivityGroup, formatDuration, formatTokens, deriveTurnPhase, shouldShowThinkingIndicator, type ActivityGroup, type AssistantTurn } from './turn-utils'
+import { computeLastChildSet, groupActivitiesByParent, isActivityGroup, formatDuration, formatTokens, deriveTurnPhase, shouldShowThinkingIndicator, type ActivityGroup, type AssistantTurn, type UsedSkill } from './turn-utils'
+import { UsedSkillsRow } from './UsedSkillsRow'
 import { extractAnnotationSelectedText } from './follow-up-helpers'
 import {
   formatAnnotationFollowUpTooltipText,
@@ -409,6 +410,10 @@ export interface TurnCardProps {
   openAnnotationRequest?: OpenAnnotationRequest | null
   /** Annotation interaction mode (viewer uses tooltip-only to suppress the island) */
   annotationInteractionMode?: AnnotationInteractionMode
+  /** POO-293: skills this turn used, shown as the「已使用技能」line under the steps. */
+  usedSkills?: UsedSkill[]
+  /** POO-293: host jump for a used skill's detail. Absent → names are plain text. */
+  onOpenSkill?: (skill: UsedSkill) => void
 }
 
 // ============================================================================
@@ -2811,6 +2816,8 @@ export const TurnCard = React.memo(function TurnCard({
   hasActiveFollowUpAnnotations = false,
   openAnnotationRequest,
   annotationInteractionMode = 'interactive',
+  usedSkills,
+  onOpenSkill,
 }: TurnCardProps) {
   const { t } = useTranslation()
   // Derive the turn phase from props using the state machine.
@@ -3241,6 +3248,11 @@ export const TurnCard = React.memo(function TurnCard({
           </AnimatePresence>
         </div>
       )}
+
+      {/* POO-293: the「已使用技能 · 名称」line — under the steps block, above
+          the response / inline cards. Not rendered when the turn used no
+          skills (the grouping omits `usedSkills` then). */}
+      <UsedSkillsRow skills={usedSkills} onOpenSkill={onOpenSkill} />
 
       {/* Declarative inline cards (render_ui) - visible without expanding activities */}
       {genUiComponents.length > 0 && (
