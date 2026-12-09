@@ -47,6 +47,8 @@ import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
 import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
+import { ProjectFileTabContent } from './ProjectFileTabContent'
+import { FactEntryTabContent } from './FactEntryTabContent'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
 
@@ -62,6 +64,14 @@ export interface FileTabContentProps {
   agentControlActive?: boolean
   /** The conversation the area belongs to — the viewer header's close maps to closing this tab. */
   sessionId?: string
+  /**
+   * POO-304 (U3): the LOCAL workspace id for the pc* channels the reference
+   * tab contents call (`pcFetchProjectFile` / `pcGetEntry`). The sidebar
+   * passes the area mirror's id; the popout carrier passes its `?workspaceId=`
+   * param — absent (webui) the reference faces read noProject instead of
+   * firing a request that could not be scoped.
+   */
+  workspaceId?: string | null
 }
 
 export function FileTabContent({
@@ -69,10 +79,14 @@ export function FileTabContent({
   host = 'sidebar',
   // `agentControlActive` is accepted but intentionally not read — see prop docs.
   sessionId,
+  workspaceId,
 }: FileTabContentProps) {
   // POO-304 (D4): the file sub-state owns the dispatch FIRST — a
   // missing/recovered/source-only tab carries a plain-path URL that the
   // legacy branches would misread (a missing tab's path must not be "read").
+  // POO-304 (U3): the project / entry sub-states render the full content
+  // components (the download choreography / the entry read) — the U2 spinner
+  // face remains only as the defensive face for a bare `polo-ref://` marker.
   const fileState = tab.file?.state
   return (
     <div
@@ -86,11 +100,15 @@ export function FileTabContent({
           ? <MissingFileFace tab={tab} sessionId={sessionId} />
           : fileState === 'source-only'
             ? <SourceOnlyFace tab={tab} />
-            : fileState === 'project' || fileState === 'entry' || isFileTabUnboundReference(tab.url)
-              ? <ReferencePendingFace tab={tab} />
-              : tab.url.startsWith('polo-file://')
-                ? <FileDocSlot tab={tab} />
-                : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
+            : fileState === 'project'
+              ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+              : fileState === 'entry'
+                ? <FactEntryTabContent tab={tab} workspaceId={workspaceId} />
+                : isFileTabUnboundReference(tab.url)
+                  ? <ReferencePendingFace tab={tab} />
+                  : tab.url.startsWith('polo-file://')
+                    ? <FileDocSlot tab={tab} />
+                    : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
       </div>
     </div>
   )

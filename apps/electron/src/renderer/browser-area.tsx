@@ -261,6 +261,9 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
         <BrowserAreaContent
           tab={activeTab}
           sessionId={sessionId}
+          // POO-304 (U3): the pc* channels for the reference tab contents —
+          // the carrier's own `?workspaceId=` param.
+          workspaceId={mirror.info.workspaceId ?? payload.workspaceId}
           agentControl={mirror.agentControl}
           host="popout"
         />

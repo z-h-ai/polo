@@ -19,10 +19,21 @@
 
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { FileText, FolderOpen, Loader2, X } from 'lucide-react'
+import { FileText, FolderOpen, Loader2, RotateCw, X } from 'lucide-react'
 import { CodeBlock } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
+
+/** POO-304 (D4): the closed failure-reason set of a reference tab (project
+ * file / fact entry alike). */
+export type ReferenceFailureReason =
+  | 'offline'
+  | 'forbidden'
+  | 'trashed'
+  | 'notFound'
+  | 'localFailed'
+  | 'noProject'
+  | 'unknown'
 
 /** The candidate's display name — its file name. */
 function candidateFileName(path: string): string {
@@ -221,7 +232,9 @@ export function SourceOnlyFace({ tab }: { tab: BrowserAreaTabInfo }) {
 /**
  * POO-304 (D4): the U2 placeholder for unbound reference tabs — a spinner
  * only (界面题 2 Q2-C: no percent, no text; the accessibility label explains
- * the wait). U3 swaps this for the full download + content components.
+ * the wait). U3 swaps this for the full download + content components; it
+ * stays as the defensive face for a marker address that carries no file
+ * sub-state.
  */
 export function ReferencePendingFace({ tab }: { tab: BrowserAreaTabInfo }) {
   const { t } = useTranslation()
@@ -236,6 +249,40 @@ export function ReferencePendingFace({ tab }: { tab: BrowserAreaTabInfo }) {
       className="flex h-full min-h-0 flex-col items-center justify-center gap-3 p-6"
     >
       <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-hidden="true" />
+    </div>
+  )
+}
+
+/**
+ * POO-304 (D5/D6, U3): the reference FAILURE face shared by the project-file
+ * and fact-entry tab contents — the mapped reason line + 重试, inside the tab
+ * (never a window.alert). The reason → copy mapping is the closed set above
+ * (`browserArea.file.failure.*`).
+ */
+export function ReferenceFailureFace({ reason, onRetry, testId = 'browser-area-file-ref-failure' }: {
+  reason: ReferenceFailureReason
+  onRetry: () => void
+  /** Override when the host needs its own assertion hook (the project tab's U3 tests). */
+  testId?: string
+}) {
+  const { t } = useTranslation()
+  return (
+    <div
+      role="alert"
+      data-testid={testId}
+      data-failure-reason={reason}
+      className="flex h-full min-h-0 flex-col items-center justify-center gap-3 overflow-auto p-6 text-center"
+    >
+      <p className="text-[13px] text-muted-foreground">{t(`browserArea.file.failure.${reason}`)}</p>
+      <button
+        type="button"
+        data-testid={`${testId}-retry`}
+        onClick={onRetry}
+        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <RotateCw className="size-3.5" aria-hidden="true" />
+        {t('browserArea.file.retry')}
+      </button>
     </div>
   )
 }
