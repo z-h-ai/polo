@@ -26,3 +26,12 @@ declare module "*.pdf?url" {
   const src: string
   export default src
 }
+
+// POO-304 (D8): the react-xlsx wasm, imported with Vite's ?url suffix so the
+// ONE emitted asset is the only copy (no hand copy — see D8's rejected
+// alternatives). packages/ui/src/office-xlsx-wasm.d.ts pins the same import
+// for the component that consumes it.
+declare module "*.wasm?url" {
+  const src: string
+  export default src
+}
