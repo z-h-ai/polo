@@ -21,8 +21,10 @@ const SKILL_ICON_TEXT = '✦'
  * by a「 · 」separator (the first name gets one too). Names are tappable when
  * the host provides `onOpenSkill`, otherwise plain text. Long names (project
  * skill names cap at 256 chars) wrap INSIDE the card — separators hold their
- * position (`shrink-0`), names shrink and `break-words` — never truncating,
- * never collapsing to「+N」.
+ * position (`shrink-0`), each「separator + name」wrapper shrinks (`min-w-0`)
+ * and names `break-words` — never truncating, never collapsing to「+N」.
+ * The container's `gap-2` aligns the label's left edge with the step rows
+ * and the decision draft (B3 render-review measurement).
  *
  * Sizing note: font size, height and horizontal padding intentionally mirror
  * the step toggle row in `TurnCard.tsx` (`SIZE_CONFIG.fontSize`,
@@ -47,7 +49,7 @@ export function UsedSkillsRow({ skills, onOpenSkill, className }: UsedSkillsRowP
       data-testid="turn-used-skills"
       data-search-exclude="true"
       className={cn(
-        "flex flex-wrap items-center w-full pl-2.5 pr-1.5 py-1.5 rounded-[8px] text-[14px] text-muted-foreground select-none",
+        "flex flex-wrap items-center gap-2 w-full pl-2.5 pr-1.5 py-1.5 rounded-[8px] text-[14px] text-muted-foreground select-none",
         className
       )}
     >
@@ -58,7 +60,11 @@ export function UsedSkillsRow({ skills, onOpenSkill, className }: UsedSkillsRowP
           // A slug can legitimately repeat in pathological data; keep React
           // happy while preserving order.
           key={`${skill.slug}-${index}`}
-          className="inline-flex items-center"
+          // B3 (P2): `min-w-0` lets this wrapper shrink below its content
+          // width — without it a name of unbroken characters (project skill
+          // names cap at 256 chars) pushes the row past the card edge even
+          // though the name itself breaks.
+          className="inline-flex items-center min-w-0"
         >
           <span className="px-1 shrink-0" aria-hidden="true">·</span>
           {onOpenSkill ? (

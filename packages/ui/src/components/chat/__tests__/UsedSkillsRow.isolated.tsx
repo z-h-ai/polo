@@ -99,6 +99,9 @@ describe('UsedSkillsRow (POO-293)', () => {
     i18n.changeLanguage('zh-Hans')
     const { container } = render(renderRow({ skills: [SKILL_A, SKILL_B], onOpenSkill: () => {} }))
     const row = container.querySelector('[data-testid="turn-used-skills"]') as HTMLElement
+    // B3 (P3): the container's gap aligns the label's left edge with the
+    // step rows / the decision draft (22px → 30px per the review's mock).
+    expect(row.className).toContain('gap-2')
     // Child order: glyph, label, then one item span per skill; the separator
     // is the item span's first child, the name its last.
     const children = Array.from(row.children) as HTMLElement[]
@@ -124,6 +127,14 @@ describe('UsedSkillsRow (POO-293)', () => {
     // The per-item whitespace-nowrap is gone — long names must be able to wrap.
     const row = container.querySelector('[data-testid="turn-used-skills"]') as HTMLElement
     expect(row.innerHTML).not.toContain('whitespace-nowrap')
+    // B3 (P2): the item span wrapping「separator + name」must itself be
+    // allowed to shrink below its content width — a run of 256 unbroken
+    // ASCII characters otherwise overflows the card. happy-dom cannot
+    // measure layout; the class is asserted here, real wrapping stays
+    // device acceptance.
+    for (const item of Array.from(row.children).slice(2)) {
+      expect((item as HTMLElement).className).toContain('min-w-0')
+    }
   })
 
   it('tappable names carry the visible focus ring (POO-293 B2)', () => {

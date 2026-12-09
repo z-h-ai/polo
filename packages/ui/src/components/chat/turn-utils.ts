@@ -362,7 +362,7 @@ type FlushDequeueDecision = boolean | 'always'
  * not. Legacy rows without `turnId` fall back to the unique message id, so a
  * same-turn comparison never matches — treated as "turn already ended".
  */
-function isTurnScopedMessage(message: Message | undefined): boolean {
+function isTurnScopedMessage(message: Message | undefined): message is Message {
   return message != null && (message.role === 'tool' || message.role === 'assistant')
 }
 
