@@ -126,6 +126,22 @@ function escapeXmlAttribute(value: string): string {
 }
 
 /**
+ * POO-293 patch A3 (review P2-2): a skill body must not be able to close or
+ * forge the surrounding frames. Start/end tags of the three frame tag names
+ * (`skill`, `invoked_skills`, `system-reminder`) get their opening `<`
+ * swapped for the full-width `＜` before inlining — a `</skill>` in the body
+ * can no longer close its own block early and a forged `<system-reminder>`
+ * cannot pose as server guidance. Only these three tag names are touched:
+ * other markup (HTML examples, `<br>`, `<code>`, …) passes through
+ * verbatim. Attribute-escaped values (slug/name/dir) never carry raw `<`.
+ */
+const FRAME_TAG_PATTERN = /<(\/?(?:skill|invoked_skills|system-reminder)(?=[\s/>]))/gi
+
+function neutralizeFrameTags(body: string): string {
+  return body.replace(FRAME_TAG_PATTERN, '＜$1')
+}
+
+/**
  * Mirror of the SessionManager reminder sanitizers: a quoted skill name must
  * not be able to close or forge the `<system-reminder>` frame.
  */
@@ -170,6 +186,7 @@ export function buildSkillMentionContext(
     if (body !== skill.content) {
       body = `${body}\n[truncated — read ${skill.dir}/SKILL.md for the rest]`
     }
+    body = neutralizeFrameTags(body)
     const block = `<skill slug="${escapeXmlAttribute(skill.slug)}" name="${escapeXmlAttribute(skill.name)}" dir="${escapeXmlAttribute(skill.dir)}">\n${body}\n</skill>`
     const blockBytes = utf8Length(block)
     if (totalBytes + blockBytes > SKILL_MENTION_INLINE_TOTAL_MAX_BYTES) break
