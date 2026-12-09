@@ -780,10 +780,10 @@ export class BrowserAreaManager {
     const realPath = resolution.realPath
 
     // POO-304 U2 (review P1-1): the file RESOLVED this time — a stale
-    // 「找不到文件」 tab opened earlier for this exact requested spelling is
-    // now wrong on every point; retire it before the open proceeds (the same
-    // requestedPath key the missing dedup in openMissingPath uses).
-    this.closeStaleMissingTabs(area, requestedPath)
+    // 「找不到文件」 tab opened earlier for this file is now wrong on every
+    // point; retire it before the open proceeds (the exact requested spelling
+    // plus any other spelling that resolves to the same real path).
+    this.closeStaleMissingTabs(area, sessionId, requestedPath, realPath)
 
     // Spec D3: same path already open → switch, never a second tab.
     const existing = area.tabs.find((t) => t.path !== undefined && t.kind !== 'canvas' && t.path === realPath)
@@ -994,23 +994,39 @@ export class BrowserAreaManager {
 
   /**
    * POO-304 U2 (review P1-1): close the area's stale 「找不到文件」 tabs for
-   * one requested spelling — used by {@link openFile} and
-   * {@link restoreClosedTab} right after the path RESOLVED (the file exists
-   * now, so the missing face is obsolete). The mirror entry is removed BEFORE
-   * the backing instance is destroyed so the synchronous REMOVED forward can
+   * one file — used by {@link openFile}, {@link restoreClosedTab} (right
+   * after the path RESOLVED — the file exists now, so the missing face is
+   * obsolete) and the D3 recovered branch (a same-name candidate stands in
+   * for the clicked path). U2 复查批二: the match is no longer the REQUESTED
+   * spelling alone — a tab whose requested spelling RESOLVES to this same
+   * real path is stale too (`~/…` link vs absolute path, a `../` walk), and
+   * a spelling that still fails to resolve is left alone (its face may list
+   * candidates the user still needs). The mirror entry is removed BEFORE the
+   * backing instance is destroyed so the synchronous REMOVED forward can
    * never empty (and delete) the area mid-open.
    */
-  private closeStaleMissingTabs(area: BrowserArea, requestedPath: string): void {
+  private closeStaleMissingTabs(area: BrowserArea, sessionId: string, requestedPath: string, realPath: string): void {
     if (!requestedPath) return
     for (const tab of [...area.tabs]) {
-      if (tab.kind === 'canvas' || tab.file?.state !== 'missing' || tab.file.requestedPath !== requestedPath) continue
+      if (tab.kind === 'canvas' || tab.file?.state !== 'missing') continue
+      const tabPath = tab.file.requestedPath
+      if (tabPath !== requestedPath) {
+        // A different spelling can still denote the SAME file — resolve it
+        // the way an open would and compare against this real path.
+        try {
+          const resolution = this.resolvePreviewablePath(tabPath, sessionId, area)
+          if (!resolution.ok || resolution.realPath !== realPath) continue
+        } catch {
+          continue
+        }
+      }
       this.removeTabFromArea(area, tab.id)
       try {
         this.bpm.destroyAreaTab(tab.id)
       } catch (error) {
         mainLog.warn(`[browser-area] stale missing tab destroy failed tab=${tab.id}: ${error instanceof Error ? error.message : String(error)}`)
       }
-      mainLog.info(`[browser-area] closed stale missing tab id=${tab.id}`, requestedPath)
+      mainLog.info(`[browser-area] closed stale missing tab id=${tab.id}`, tabPath)
     }
   }
 
@@ -1044,6 +1060,11 @@ export class BrowserAreaManager {
       } catch {
         // realpath failed — keep the walked path; openFile re-resolves.
       }
+      // U2 复查批二: the recovery answers the clicked path — a stale
+      // 「找不到文件」 tab for it (same spelling, or another spelling that
+      // resolves to the candidate) is superseded; retire it before the
+      // recovered tab joins (mirror-before-destroy keeps the area alive).
+      this.closeStaleMissingTabs(area, sessionId, requestedPath, foundPath)
       // The recovered file is a real local file — the existing path dedup
       // applies (⌘⇧T reopen / repeat clicks switch, never duplicate).
       const existing = area.tabs.find((t) => t.path !== undefined && t.kind !== 'canvas' && t.path === foundPath)
@@ -1505,8 +1526,8 @@ export class BrowserAreaManager {
         return this.toInfo(area)
       }
       // POO-304 U2 (review P1-1): the restore RESOLVED — a stale 「找不到文件」
-      // tab for this exact path is obsolete (same discipline as openFile).
-      this.closeStaleMissingTabs(area, path)
+      // tab for this path is obsolete (same discipline as openFile).
+      this.closeStaleMissingTabs(area, sessionId, path, resolution.realPath)
       // r1 Minor3: restore is a REOPEN but must not bypass openFile's
       // same-path dedup — a file reopened between close and ⌘⇧T is already
       // on the tab strip; activating it beats a second tab with the same

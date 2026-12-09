@@ -207,6 +207,7 @@ interface Harness {
   bpm: InstanceType<typeof BrowserPaneManager>
   manager: InstanceType<typeof BrowserAreaManager>
   areaChanged: any[]
+  areaRemoved: any[]
   fileFallbacks: any[]
   forward(infoId: string): void
 }
@@ -219,12 +220,18 @@ function createHarness(scope: { sessionDir: string; workspaceDir: string }): Har
     listWorkspaces: () => [{ id: 'ws-a' }],
   })
   const areaChanged: any[] = []
+  const areaRemoved: any[] = []
   const fileFallbacks: any[] = []
   manager.onAreaChanged((area) => areaChanged.push(area))
+  manager.onAreaRemoved((payload) => areaRemoved.push(payload))
   manager.onFileFallback((payload) => fileFallbacks.push(payload))
   manager.attach()
   bpm.onStateChange((info) => manager.onInstanceStateChanged(info))
-  bpm.onRemoved((_id) => {})
+  // Production forwarding (handlers/browser.ts): instance removal reaches the
+  // area manager — areas shrink with their tabs and an EMPTIED area is
+  // deleted. The no-op stub this fixture used before U2 复查批二 hid that
+  // contract (and made the cleanup's mirror-before-destroy order untestable).
+  bpm.onRemoved((id) => manager.onInstanceRemoved(id))
   manager.setOpenFileScopeResolver(() => [scope.sessionDir, scope.workspaceDir])
   manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
   // D3/D4 opens expand + switch for the workspace's CURRENT conversation.
@@ -233,6 +240,7 @@ function createHarness(scope: { sessionDir: string; workspaceDir: string }): Har
     bpm,
     manager,
     areaChanged,
+    areaRemoved,
     fileFallbacks,
     forward(infoId: string) {
       const info = bpm.listInstances().find((i) => i.id === infoId)
@@ -252,6 +260,18 @@ function makeTempWorkspace(): { root: string; sessionDir: string } {
   // paths, and on macOS a raw /var/folders/… spelling would reject files
   // whose realpath is /private/var/….
   return { root: realpathSync(root), sessionDir: realpathSync(sessionDir) }
+}
+
+/**
+ * U2 复查批二: HOME probes live under the REAL home spelling — a
+ * symlinked-home host would otherwise hand the previews a requested spelling
+ * whose realpath names a different directory (P2-C 方案 b compares the RAW
+ * dirs). A subdirectory of `realpathSync(homedir())` satisfies the new
+ * containment on every host and never touches user data; the `poo304-test-`
+ * prefix keeps the entries recognizable.
+ */
+function realHome(): string {
+  return realpathSync.native(homedir())
 }
 
 beforeEach(() => {
@@ -541,44 +561,45 @@ describe('POO-304 D3: missing paths and the same-name lookup', () => {
     expect(second.area.tabs.some((t) => t.file?.state === 'missing')).toBe(false)
   })
 
-  it('the stale-missing cleanup keys on the REQUESTED spelling — ~/… and absolute stay separate entries (review P1-1)', () => {
+  it('the stale-missing cleanup keys on the RESOLVED file — a different spelling of the same path retires the tab too (review P1-1, U2 复查批二)', () => {
     const scope = makeTempWorkspace()
     const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
     // A HOME file reached by BOTH spellings (home is inside the preview
-    // scope; the file starts missing). NEVER push the home path into
-    // tempRoots — afterAll rmSync's that list.
-    const homeFile = join(homedir(), `poo304-u2-spell-${Date.now()}.md`)
+    // scope; the file starts missing). The probe lives under the REAL home
+    // spelling (a symlinked-home host would otherwise hand back a realpath
+    // the requested spelling never named) and NEVER enters tempRoots —
+    // afterAll rmSync's that list.
+    const homeFile = join(realHome(), `poo304-test-u2-spell-${Date.now()}.md`)
+    tempRoots.push(homeFile)
     // The `~/` spelling of the same location (what resolvePreviewableFilePath
     // expands against homedir()).
-    const tilde = `~/${homeFile.slice(homedir().length + 1)}`
-    try {
-      const first = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: tilde })
-      expect(first.status).toBe('opened')
-      if (first.status !== 'opened') return
-      const missingId = first.tabId
-      expect(first.area.tabs.find((t) => t.id === missingId)?.file?.state).toBe('missing')
+    const tilde = `~/${homeFile.slice(realHome().length + 1)}`
+    const first = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: tilde })
+    expect(first.status).toBe('opened')
+    if (first.status !== 'opened') return
+    const missingId = first.tabId
+    expect(first.area.tabs.find((t) => t.id === missingId)?.file?.state).toBe('missing')
 
-      // The file appears; the click comes in under the ABSOLUTE spelling —
-      // a DIFFERENT requested key, so the tilde-keyed missing tab stays.
-      writeFileSync(homeFile, 'real content')
-      const absolute = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: homeFile })
-      expect(absolute.status).toBe('opened')
-      if (absolute.status !== 'opened') return
-      expect(absolute.tabId).not.toBe(missingId)
-      expect(absolute.area.tabs).toHaveLength(2)
-      expect(absolute.area.tabs.some((t) => t.id === missingId)).toBe(true)
+    // The file appears; the click comes in under the ABSOLUTE spelling — a
+    // different requested spelling, but the RESOLVED file is the same one the
+    // missing tab was opened for, so the stale tab is retired anyway (U2
+    // 复查批二: the cleanup keys on the file, not the spelling).
+    writeFileSync(homeFile, 'real content')
+    const absolute = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: homeFile })
+    expect(absolute.status).toBe('opened')
+    if (absolute.status !== 'opened') return
+    expect(absolute.tabId).not.toBe(missingId)
+    expect(absolute.area.tabs).toHaveLength(1)
+    expect(absolute.area.tabs.some((t) => t.id === missingId)).toBe(false)
+    expect(absolute.area.tabs[0]?.file?.state).toBeUndefined()
+    expect(absolute.area.tabs[0]?.url).toBe(realpathSync(homeFile))
 
-      // The SAME tilde spelling again: resolves now, so its stale missing
-      // tab is retired and the dedup switches to the existing real tab.
-      const again = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: tilde })
-      expect(again.status).toBe('opened')
-      if (again.status !== 'opened') return
-      expect(again.area.tabs).toHaveLength(1)
-      expect(again.area.tabs.some((t) => t.file?.state === 'missing')).toBe(false)
-      expect(again.area.tabs[0]?.url).toBe(realpathSync(homeFile))
-    } finally {
-      rmSync(homeFile, { force: true })
-    }
+    // The SAME tilde spelling again: dedups onto the existing real tab.
+    const again = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: tilde })
+    expect(again.status).toBe('opened')
+    if (again.status !== 'opened') return
+    expect(again.tabId).toBe(absolute.tabId)
+    expect(again.area.tabs).toHaveLength(1)
   })
 
   it('a RESOLVED ⌘⇧T restore retires the stale missing tab for the same path (review P1-1)', async () => {
@@ -589,6 +610,10 @@ describe('POO-304 D3: missing paths and the same-name lookup', () => {
     const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: local })
     expect(opened.status).toBe('opened')
     if (opened.status !== 'opened') return
+    // A keep-alive tab: under the production REMOVED forward the close would
+    // otherwise empty (and delete) the area — the ⌘⇧T would throw "No browser
+    // area" instead of exercising the restore.
+    const anchor = h.manager.openNewTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
     const closed = await h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
     expect(closed?.recentlyClosed).toHaveLength(1)
 
@@ -600,13 +625,45 @@ describe('POO-304 D3: missing paths and the same-name lookup', () => {
     expect(missingOpen.area.tabs.some((t) => t.file?.state === 'missing')).toBe(true)
 
     // The file returns; the restore RESOLVES, so the stale missing tab is
-    // retired and the restored content tab is the only one left.
+    // retired and the restored content tab joins the anchor.
     writeFileSync(local, 'back')
     const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
     expect(restored).not.toBeNull()
-    expect(restored?.tabs).toHaveLength(1)
     expect(restored?.tabs.some((t) => t.file?.state === 'missing')).toBe(false)
-    expect(restored?.tabs[0]?.url).toBe(realpathSync(local))
+    expect(restored?.tabs.find((t) => t.url === realpathSync(local))).toBeDefined()
+    expect(restored?.tabs.some((t) => t.id === anchor.activeTabId)).toBe(true)
+  })
+
+  it('the stale-missing cleanup with the missing tab as the ONLY tab keeps the area alive (mirror removed before destroy, U2 复查批二)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const clicked = join(scope.sessionDir, 'only-tab.md')
+    const first = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: clicked })
+    expect(first.status).toBe('opened')
+    if (first.status !== 'opened') return
+    expect(first.area.tabs).toHaveLength(1)
+
+    // The file appears; the next click retires the missing tab and opens the
+    // real one. The cleanup MUST remove the mirror entry BEFORE destroying
+    // the backing instance: the harness forwards BPM REMOVED like production
+    // (handlers/browser.ts), so a destroy-first order would find the still
+    // mirrored tab, empty the area and DELETE it mid-open — the new tab would
+    // land in a detached area and the area would vanish from list().
+    writeFileSync(clicked, 'real content')
+    const second = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: clicked })
+    expect(second.status).toBe('opened')
+    if (second.status !== 'opened') return
+    // The area was NEVER deleted mid-open (a destroy-first order would fire
+    // the area-removed event before the new tab exists; a state-adoption
+    // lookalike would then paper over list()).
+    expect(h.areaRemoved).toEqual([])
+    const live = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    expect(live).toBeDefined()
+    expect(live.tabs).toHaveLength(1)
+    expect(live.tabs[0].id).toBe(second.tabId)
+    expect(live.tabs[0].file?.state).toBeUndefined()
+    expect(live.tabs[0].url).toBe(realpathSync(clicked))
+    expect(live.tabs.some((t: any) => t.file?.state === 'missing')).toBe(false)
   })
 
   it('no candidates → a missing tab with an empty list; sensitive-looking content stays filtered', () => {

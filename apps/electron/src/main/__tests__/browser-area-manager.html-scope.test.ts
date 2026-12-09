@@ -226,7 +226,11 @@ function createHarness(scope: { sessionDir: string; workspaceDir: string }): Har
   manager.onFileFallback((payload) => fileFallbacks.push(payload))
   manager.attach()
   bpm.onStateChange((info) => manager.onInstanceStateChanged(info))
-  bpm.onRemoved((_id) => {})
+  // Production forwarding (handlers/browser.ts): instance removal reaches the
+  // area manager — areas shrink with their tabs and an EMPTIED area is
+  // deleted. The no-op stub this fixture used before U2 复查批二 hid that
+  // contract (a ⌘⇧T after the last close would throw "No browser area").
+  bpm.onRemoved((id) => manager.onInstanceRemoved(id))
   manager.setOpenFileScopeResolver(() => [scope.sessionDir, scope.workspaceDir])
   manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
   manager.setActiveSession({ workspaceId: 'ws-a', sessionId: 'sess-a' })
@@ -255,12 +259,26 @@ function makeScope(): { root: string; sessionDir: string; outsideRenderDir: stri
   const realRoot = realpathSync(root)
   const realSessionDir = realpathSync(sessionDir)
   // A HOME dir OUTSIDE the render scope (session ∪ workspace) — preview-OK
-  // via the home allowance, render-forbidden. Home (unlike tmpdir()) has no
-  // symlinked ancestor, so the raw-dir preview comparison admits it on every
-  // host; a $TMPDIR sibling would be refused by both entries since 方案 b.
-  const outsideRenderDir = mkdtempSync(join(homedir(), 'poo304-outside-render-'))
+  // via the home allowance, render-forbidden. It sits under the REAL home
+  // spelling (U2 复查批二: a symlinked-home host must not hand the previews a
+  // requested spelling whose realpath names a different directory — the
+  // raw-dir comparison since 方案 b) and a $TMPDIR sibling would be refused
+  // by both entries anyway.
+  const outsideRenderDir = mkdtempSync(join(realHome(), 'poo304-test-outside-render-'))
   tempRoots.push(outsideRenderDir)
   return { root: realRoot, sessionDir: realSessionDir, outsideRenderDir }
+}
+
+/**
+ * U2 复查批二: HOME probes live under the REAL home spelling — a
+ * symlinked-home host would otherwise hand the previews a requested spelling
+ * whose realpath names a different directory (P2-C 方案 b compares the RAW
+ * dirs). A subdirectory of `realpathSync(homedir())` satisfies the new
+ * containment on every host and never touches user data; the `poo304-test-`
+ * prefix keeps the entries recognizable.
+ */
+function realHome(): string {
+  return realpathSync.native(homedir())
 }
 
 beforeEach(() => {
@@ -361,16 +379,22 @@ describe('POO-304 D2: the render-scope boundary for HTML file tabs', () => {
     expect(opened.status).toBe('opened')
     if (opened.status !== 'opened') return
     expect(opened.area.tabs[0]?.url.startsWith('polo-file://')).toBe(true)
+    // A keep-alive tab: under the production REMOVED forward the close would
+    // otherwise empty (and delete) the area — the ⌘⇧T would throw "No browser
+    // area" instead of exercising the restore.
+    const anchor = h.manager.openNewTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
     const closed = await h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
     expect(closed?.recentlyClosed).toHaveLength(1)
 
     const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
     expect(restored).not.toBeNull()
-    expect(restored?.tabs).toHaveLength(1)
+    const restoredTab = restored?.tabs.find((t) => t.kind === 'file-html')
+    expect(restoredTab).toBeDefined()
+    expect(restored?.tabs.some((t) => t.id === anchor.activeTabId)).toBe(true)
     // The restore goes through the SAME createFileTabInArea verdict — the
     // document renders again, it did not degrade to a viewer/source tab.
-    expect(restored?.tabs[0]?.url.startsWith('polo-file://local/')).toBe(true)
-    expect(restored?.tabs[0]?.file).toBeUndefined()
+    expect(restoredTab?.url.startsWith('polo-file://local/')).toBe(true)
+    expect(restoredTab?.file).toBeUndefined()
   })
 
   it('binding a reference to an OUT-OF-RENDER HTML local copy never yields a polo-file: URL', () => {
@@ -433,8 +457,10 @@ describe('POO-304 D2: the render-scope boundary for HTML file tabs', () => {
     }
 
     // A `../` chain to a HOME file: preview-OK (home) but render-FORBIDDEN →
-    // a source-only tab, never a page.
-    const homePage = join(homedir(), `poo304-rel-escape-${Date.now()}.html`)
+    // a source-only tab, never a page. The probe lives under the REAL home
+    // spelling (see realHome) and joins tempRoots for the afterAll sweep.
+    const homePage = join(realHome(), `poo304-test-rel-escape-${Date.now()}.html`)
+    tempRoots.push(homePage)
     writeFileSync(homePage, '<html></html>')
     try {
       const rel = relative(scope.sessionDir, homePage)

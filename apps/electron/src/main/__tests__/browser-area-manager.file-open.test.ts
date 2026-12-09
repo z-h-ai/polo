@@ -224,6 +224,18 @@ function makeTempWorkspace(): { root: string; sessionDir: string } {
   return { root: realpathSync(root), sessionDir: realpathSync(sessionDir) }
 }
 
+/**
+ * U2 复查批二: HOME probes live under the REAL home spelling — a
+ * symlinked-home host would otherwise hand the previews a requested spelling
+ * whose realpath names a different directory (P2-C 方案 b compares the RAW
+ * dirs). A subdirectory of `realpathSync(homedir())` satisfies the new
+ * containment on every host and never touches user data; the `poo304-test-`
+ * prefix keeps the entries recognizable.
+ */
+function realHome(): string {
+  return realpathSync.native(homedir())
+}
+
 interface Harness {
   bpm: InstanceType<typeof BrowserPaneManager>
   manager: InstanceType<typeof BrowserAreaManager>
@@ -245,7 +257,11 @@ function createHarness(scope: { sessionDir: string; workspaceDir: string }): Har
   manager.onFileFallback((payload) => fileFallbacks.push(payload))
   manager.attach()
   bpm.onStateChange((info) => manager.onInstanceStateChanged(info))
-  bpm.onRemoved((_id) => {})
+  // Production forwarding (handlers/browser.ts): instance removal reaches the
+  // area manager — areas shrink with their tabs and an EMPTIED area is
+  // deleted. The no-op stub this fixture used before U2 复查批二 hid that
+  // contract (a ⌘⇧T after the last close would find no area at all).
+  bpm.onRemoved((id) => manager.onInstanceRemoved(id))
   manager.setOpenFileScopeResolver(({ workspaceId }) =>
     workspaceId === 'ws-remote' ? null : [scope.sessionDir, scope.workspaceDir])
   // D3 opens expand + switch for the workspace's CURRENT conversation.
@@ -508,8 +524,11 @@ describe('POO-304 D1: relativeToSession resolution (Main-side, review 测试缺�
     const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
     h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
     // A HOME file (in the preview scope), reached absolutely while the flag
-    // is on — the session dir must NOT be prefixed.
-    const homePage = join(homedir(), `poo304-abs-probe-${Date.now()}.html`)
+    // is on — the session dir must NOT be prefixed. The probe lives under the
+    // REAL home spelling (see realHome) and joins tempRoots for the afterAll
+    // sweep.
+    const homePage = join(realHome(), `poo304-test-abs-probe-${Date.now()}.html`)
+    tempRoots.push(homePage)
     writeFileSync(homePage, '<html></html>')
     try {
       const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: homePage, relativeToSession: true })
@@ -545,6 +564,9 @@ describe('POO-265 U8: recently closed + restore re-validation', () => {
     writeFileSync(page, '<html></html>')
     const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
     if (opened.status !== 'opened') throw new Error('expected open')
+    // A keep-alive tab: under the production REMOVED forward the close would
+    // otherwise empty (and delete) the area, losing the recently-closed entry.
+    h.manager.openNewTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
     h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
     const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
     expect(area.recentlyClosed[0]).toMatchObject({ kind: 'file-html', path: realpathSync(page), fileKind: 'html' })
@@ -556,13 +578,19 @@ describe('POO-265 U8: recently closed + restore re-validation', () => {
     expect(restoredTab!.url.startsWith('polo-file://local/')).toBe(true)
   })
 
-  it('restore of a now-MISSING file falls back to the sandbox viewer without a tab', () => {
+  it('restore of a now-MISSING file without a session dir falls back (D3 lookup does not apply), no tab', () => {
     const scope = makeTempWorkspace()
     const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    // This harness wires NO session-dir resolver, so the deleted-file restore
+    // cannot run the D3 same-name lookup — the plain fallback covers it. The
+    // WITH-resolver missing-tab flow is pinned by the next case.
     const page = join(scope.sessionDir, 'gone.html')
     writeFileSync(page, '<html></html>')
     const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
     if (opened.status !== 'opened') throw new Error('expected open')
+    // Keep-alive tab: the production REMOVED forward deletes an EMPTIED area
+    // at the close — the ⌘⇧T would throw "No browser area".
+    h.manager.openNewTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
     h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
     // The file disappears between close and restore (workspace deleted it).
     const realPage = realpathSync(page)
@@ -575,6 +603,38 @@ describe('POO-265 U8: recently closed + restore re-validation', () => {
     expect(h.fileFallbacks.at(-1)).toMatchObject({ path: realPage, reason: 'missing' })
   })
 
+  it('restore of a DELETED file with a resolvable session dir opens the 「找不到文件」 missing tab (U2 复查批二, review 探针零覆盖)', async () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    // Wire the session dir: the U2 P3 branch (restore → resolution 'missing')
+    // routes the deleted file through the SAME D3 flow as openFile — zero or
+    // several same-name candidates yield the missing face, not a bare
+    // fallback.
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    const page = join(scope.sessionDir, 'vanished.html')
+    writeFileSync(page, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (opened.status !== 'opened') throw new Error('expected open')
+    // Keep-alive tab (see above: the REMOVED forward deletes an emptied area).
+    h.manager.openNewTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    const closed = await h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
+    expect(closed?.recentlyClosed).toHaveLength(1)
+    const realPage = realpathSync(page)
+    rmSync(page)
+
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    expect(restored).not.toBeNull()
+    const missing = restored?.tabs.find((t) => t.file?.state === 'missing')
+    expect(missing).toBeDefined()
+    expect(missing?.file).toMatchObject({ state: 'missing', requestedPath: realPage })
+    // The restore consumed its recently-closed entry and announced NO
+    // sandbox-viewer fallback — the missing tab IS the answer.
+    expect(h.fileFallbacks).toHaveLength(0)
+    const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    expect(area.recentlyClosed).toHaveLength(0)
+    expect(area.tabs).toHaveLength(2)
+  })
+
   it('restore does NOT bypass openFile same-path dedup: open → close → reopen → restore stays ONE tab (r1 Minor3)', () => {
     const scope = makeTempWorkspace()
     const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
@@ -582,6 +642,10 @@ describe('POO-265 U8: recently closed + restore re-validation', () => {
     writeFileSync(page, '<html></html>')
     const first = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
     if (first.status !== 'opened') throw new Error('expected open')
+    // Keep-alive tab: the production REMOVED forward would delete the area at
+    // the close, and the reopened area's empty recently-closed would make the
+    // ⌘⇧T a silent no-op (the old assertions passed for the wrong reason).
+    h.manager.openNewTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
     h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: first.tabId })
     // The file is reopened via openFile before the ⌘⇧T restore.
     const second = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
