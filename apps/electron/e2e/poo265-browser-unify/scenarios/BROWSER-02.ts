@@ -94,9 +94,10 @@ export const browser02: Scenario = {
       //（hooks/use-file-fallback → lib/file-fallback），断言它的行为——
       // 沙箱查看器 + toast——而不是夹具自己的记录（fileFallbacks() 只是
       // 旁证）。两条真实回退：
-      // - outside-scope：工作区外的真实存在文件（resolveOpenFilePath 的
-      //   存在性检查先于包含性检查，不存在的路径只会得到 missing——旧用例
-      //   把 missing 冒充「OUTSIDE the open scope」，B-m2）；
+      // - outside-scope：工作区外的真实存在文件（resolvePreviewableFilePath
+      //   的存在性检查先于包含性检查——清理批前此处写的是已删除的
+      //   resolveOpenFilePath，同一架梯；不存在的路径只会得到 missing——
+      //   旧用例把 missing 冒充「OUTSIDE the open scope」，B-m2）；
       // - missing：工作区内不存在的路径 → 查看器错误面（无 toast）。
       const outsideDir = mkdtempSync(join(tmpdir(), 'poo265-outside-'))
       const outsidePath = join(outsideDir, 'outside-secret.txt')

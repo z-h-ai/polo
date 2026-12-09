@@ -103,19 +103,9 @@ describe('validateFilePath', () => {
 // ---------------------------------------------------------------------------
 
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'fs'
-import { isPathWithinDirs, isSensitiveFilePath, SENSITIVE_PATH_PATTERNS, resolveOpenFilePath } from '../utils'
+import { isPathWithinDirs, isSensitiveFilePath, SENSITIVE_PATH_PATTERNS } from '../utils'
 
 describe('U8 openFile scope helpers', () => {
-  const roots: string[] = []
-  function makeRoot(): string {
-    const root = mkdtempSync(join(tmpdir(), 'u8-scope-'))
-    roots.push(root)
-    return root
-  }
-  afterAll(() => {
-    for (const root of roots) rmSync(root, { recursive: true, force: true })
-  })
-
   it('exports the sensitive list shared with validateFilePath', () => {
     expect(Array.isArray(SENSITIVE_PATH_PATTERNS)).toBe(true)
     expect(SENSITIVE_PATH_PATTERNS.length).toBeGreaterThanOrEqual(9)
@@ -137,61 +127,11 @@ describe('U8 openFile scope helpers', () => {
     }
   })
 
-  it('resolveOpenFilePath resolves in-scope files to their realpath', () => {
-    const root = makeRoot()
-    const sessionDir = join(root, 'session')
-    mkdirSync(sessionDir)
-    const page = join(sessionDir, 'page.html')
-    writeFileSync(page, '<html></html>')
-    const resolved = resolveOpenFilePath(page, [sessionDir])
-    expect(resolved.ok).toBe(true)
-    if (resolved.ok) expect(resolved.realPath).toBe(realpathSync(page))
-  })
-
-  it('resolveOpenFilePath does NOT allow the whole home directory (unlike validateFilePath)', () => {
-    // home itself exists, so the scope decision (not existence) rejects it.
-    const resolved = resolveOpenFilePath(home, [])
-    expect(resolved.ok).toBe(false)
-    if (!resolved.ok) expect(resolved.reason).toBe('outside-scope')
-  })
-
-  it('resolveOpenFilePath rejects directories (only regular files are openable)', () => {
-    const root = makeRoot()
-    const dir = join(root, 'a-directory')
-    mkdirSync(dir)
-    expect(resolveOpenFilePath(dir, [root])).toEqual({ ok: false, reason: 'invalid-path' })
-  })
-
-  it('resolveOpenFilePath classifies invalid / missing / out-of-scope / sensitive', () => {
-    const root = makeRoot()
-    const sessionDir = join(root, 'session')
-    mkdirSync(sessionDir)
-    const outside = mkdtempSync(join(tmpdir(), 'u8-outside-'))
-    roots.push(outside)
-    const outsideFile = join(outside, 'secret.html')
-    writeFileSync(outsideFile, 'x')
-    const sensitive = join(sessionDir, '.env')
-    writeFileSync(sensitive, 'X=1')
-
-    expect(resolveOpenFilePath('relative/page.html', [sessionDir])).toEqual({ ok: false, reason: 'invalid-path' })
-    expect(resolveOpenFilePath(join(sessionDir, 'ghost.html'), [sessionDir])).toEqual({ ok: false, reason: 'missing' })
-    expect(resolveOpenFilePath(outsideFile, [sessionDir])).toEqual({ ok: false, reason: 'outside-scope' })
-    expect(resolveOpenFilePath(sensitive, [sessionDir])).toEqual({ ok: false, reason: 'sensitive' })
-  })
-
-  it('resolveOpenFilePath judges containment on REALPATHED dirs (symlinked ancestors like /var or /tmp)', () => {
-    // On macOS tmpdir() is a /var/... path whose realpath is /private/var/...
-    // — the FILE is realpathed, so the DIRS must be too, or in-scope files
-    // would be wrongly rejected.
-    const root = makeRoot()
-    const sessionDir = join(root, 'session')
-    mkdirSync(sessionDir)
-    const page = join(sessionDir, 'page.html')
-    writeFileSync(page, '<html></html>')
-    // Pass the RAW (possibly symlinked) spelling of the dir.
-    const resolved = resolveOpenFilePath(page, [sessionDir])
-    expect(resolved.ok).toBe(true)
-  })
+  // 清理批: `resolveOpenFilePath` (the POO-265 U8 dead-code entry) is gone —
+  // its production role was absorbed by `resolvePreviewableFilePath` (D2),
+  // whose ladder the POO-304 block below exercises with the SAME cases:
+  // realpath resolution, the missing/invalid/out-of-scope/sensitive split
+  // and the home-not-allowed shape.
 })
 
 /**
@@ -199,11 +139,11 @@ describe('U8 openFile scope helpers', () => {
  * the shared sensitive judgment is CASE-INSENSITIVE. The review probed the
  * REAL Electron engine: the main process's plain `fs.realpathSync` keeps the
  * requester's spelling on APFS (case-insensitive lookup with Unicode
- * folding), so `resolveOpenFilePath` returned `{ ok: true }` for `.ENV` /
- * `.Env` and the viewer tab displayed the contents. PURE STRING assertions —
- * they must hold no matter how the runtime's realpath behaves. The shared
- * list stays the shared list (file tools keep their scope; only the MATCH
- * became spelling-independent).
+ * folding), so the openFile scope decision returned `{ ok: true }` for
+ * `.ENV` / `.Env` and the viewer tab displayed the contents. PURE STRING
+ * assertions — they must hold no matter how the runtime's realpath behaves.
+ * The shared list stays the shared list (file tools keep their scope; only
+ * the MATCH became spelling-independent).
  */
 describe('U8 r2 A-M1 — the shared sensitive judgment is spelling-independent (pure strings)', () => {
   const roots: string[] = []
@@ -240,14 +180,14 @@ describe('U8 r2 A-M1 — the shared sensitive judgment is spelling-independent (
     expect(SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test('/home/u/proj/.ENV'))).toBe(false)
   })
 
-  it('resolveOpenFilePath refuses a case-variant .ENV spelling in scope', () => {
+  it('清理批: the openFile scope decision (resolvePreviewableFilePath, the ladder resolveOpenFilePath fed) refuses a case-variant .ENV spelling in scope', () => {
     const root = mkdtempSync(join(tmpdir(), 'u8-am1-'))
     roots.push(root)
     const sessionDir = join(root, 'session')
     mkdirSync(sessionDir)
     const envFile = join(sessionDir, '.ENV')
     writeFileSync(envFile, 'API_KEY=x')
-    const resolved = resolveOpenFilePath(envFile, [sessionDir])
+    const resolved = resolvePreviewableFilePath(envFile, [realpathSync(sessionDir)])
     expect(resolved).toEqual({ ok: false, reason: 'sensitive' })
   })
 })
