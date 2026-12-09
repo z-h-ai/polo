@@ -43,6 +43,14 @@ export const OFFICE_XLSX_WORKER_ASSET = 'assets/xlsx-worker.js'
 /** The library's main ESM entry — the only file whose load we rewrite. */
 const XLSX_INDEX_PATTERN = /[\\/]@extend-ai[\\/]react-xlsx[\\/]dist[\\/]index\.js$/
 
+/**
+ * Bare-import leftovers in the bundled worker (exported for the unit test):
+ * a dynamic `import(…)`, a side-effect `import "…"` (U4 review P3-17 — the
+ * old pattern only knew the `from` form) and `import … from "…"` all resolve
+ * against the blob: URL and would fail at Worker construction.
+ */
+export const BARE_IMPORT_PATTERN = /(?:^|;)\s*import\s*(?:\(|["']|[^;]*?\bfrom\s*["'])/gm
+
 interface ResolvedPaths {
   /** The library's main entry (…/@extend-ai/react-xlsx/dist/index.js). */
   indexJs: string
@@ -73,9 +81,7 @@ function bundleWorkerSource(resolved: ResolvedPaths): Promise<string> {
     const code = result.outputFiles[0]?.text ?? ''
     // The page creates a module Worker from a Blob URL — the bundle must not
     // keep a single bare import (it would resolve against blob: and fail).
-    const leftovers = [...code.matchAll(/(?:^|;)\s*import\s*(?:\(|[^;]*?from\s*["'])/gm)].map(
-      (match) => match[0].slice(0, 80),
-    )
+    const leftovers = [...code.matchAll(BARE_IMPORT_PATTERN)].map((match) => match[0].slice(0, 80))
     if (leftovers.length) {
       throw new Error(
         `[office-xlsx] worker bundle is not self-contained: ${JSON.stringify(leftovers)}`,
@@ -88,6 +94,9 @@ function bundleWorkerSource(resolved: ResolvedPaths): Promise<string> {
 export function officeXlsxWorkerPlugin(): Plugin {
   let resolved: ResolvedPaths | null = null
   let workerSource: Promise<string> | null = null
+  // Whether the load hook ACTUALLY rewrote the library entry — asserted in
+  // generateBundle (U4 review P3-17: a renamed entry used to skip silently).
+  let rewroteWorkerUrl = false
   const paths = (root: string): ResolvedPaths => (resolved ??= resolveLibraryPaths(root))
   const workerCode = (): Promise<string> => (workerSource ??= bundleWorkerSource(resolved!))
 
@@ -105,10 +114,16 @@ export function officeXlsxWorkerPlugin(): Plugin {
           `[office-xlsx] worker URL expression not found in ${id} — @extend-ai/react-xlsx@0.16.0 layout changed; update vite.office-xlsx-plugin.ts`,
         )
       }
+      rewroteWorkerUrl = true
       return source.split(WORKER_URL_NEEDLE).join(WORKER_URL_REPLACEMENT)
     },
     async generateBundle() {
       if (!resolved) return
+      if (!rewroteWorkerUrl) {
+        throw new Error(
+          `[office-xlsx] the worker URL expression was never rewritten — ${resolved.indexJs} did not go through the plugin's load hook (module layout / entry changed?); update XLSX_INDEX_PATTERN in vite.office-xlsx-plugin.ts`,
+        )
+      }
       this.emitFile({
         type: 'asset',
         fileName: OFFICE_XLSX_WORKER_ASSET,
