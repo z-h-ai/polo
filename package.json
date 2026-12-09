@@ -118,6 +118,7 @@
     "check-version": "bun run release:version:check",
     "oss:sync": "bun run scripts/oss-sync.ts",
     "prepare": "husky",
+    "postinstall": "bun run scripts/apply-dependency-patches.ts",
     "typecheck:sdk": "bun run --cwd packages/sdk typecheck"
   },
   "devDependencies": {
