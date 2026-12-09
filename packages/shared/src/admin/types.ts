@@ -101,6 +101,9 @@ export type AdminValidateResponse =
     }
   | {
       valid: false;
+      /** POO-314: the server's machine code for the negative verdict (e.g.
+       * `token_expired`). Absent on an undiagnosed refusal. */
+      code?: string;
     };
 
 export interface AdminLlmConnection extends LlmConnection {
@@ -606,17 +609,27 @@ export class AdminError extends Error {
   readonly errorCode: AdminErrorCode;
   readonly status?: number;
   readonly details?: AdminErrorDetails;
+  /**
+   * POO-314 review F7: set when `errorCode` was derived from the HTTP status
+   * alone — the response body carried no recognizable machine code (an HTML
+   * or WAF interstitial). The refresh boundary refuses to treat such an
+   * answer as a definite verdict about the account; a body code stays
+   * authoritative.
+   */
+  readonly codeFromStatus?: boolean;
 
   constructor(message: string, errorCode: AdminErrorCode, options?: {
     status?: number;
     details?: AdminErrorDetails;
     cause?: unknown;
+    codeFromStatus?: boolean;
   }) {
     super(message, { cause: options?.cause });
     this.name = 'AdminError';
     this.errorCode = errorCode;
     this.status = options?.status;
     this.details = options?.details;
+    this.codeFromStatus = options?.codeFromStatus;
   }
 }
 

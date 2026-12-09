@@ -2,10 +2,11 @@
  * POO-223 K1 · OBS-LOG-01/02/03 — diagnostic log writer, rotation, run
  * marker, admin request observer wiring and the secret scan.
  */
-import { afterEach, describe, expect, it, spyOn } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { resetDeviceIdentityForTests } from '../../device-identity.ts';
 import { ADMIN_TRACE_ID_HEADER_NAME, ADMIN_TRACE_ID_PATTERN, AdminClient, setAdminRequestObserver } from '../../admin/client.ts';
 import { AdminError } from '../../admin/types.ts';
 import {
@@ -47,6 +48,27 @@ function readAllLines(file: string): Array<Record<string, unknown>> {
 }
 
 const originalFetch = globalThis.fetch;
+
+// POO-314 review F4: the observer-wiring tests drive the real client through
+// the refresh boundary, which mints and persists the device identity. Sandbox
+// POLO_AI_CONFIG_DIR at a per-test mkdtemp dir so the suite never writes
+// device-identity.json into the real ~/.polo-ai.
+let configDirSandbox: string;
+let previousConfigDir: string | undefined;
+
+beforeEach(() => {
+  previousConfigDir = process.env.POLO_AI_CONFIG_DIR;
+  configDirSandbox = mkdtempSync(join(tmpdir(), 'polo-diag-log-config-'));
+  process.env.POLO_AI_CONFIG_DIR = configDirSandbox;
+  resetDeviceIdentityForTests();
+});
+
+afterEach(() => {
+  if (previousConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
+  else process.env.POLO_AI_CONFIG_DIR = previousConfigDir;
+  resetDeviceIdentityForTests();
+  rmSync(configDirSandbox, { recursive: true, force: true });
+});
 
 afterEach(() => {
   // OBS-LOG-01 guard, checked before the teardown clears the configuration: an

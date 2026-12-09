@@ -109,6 +109,11 @@ export const AdminValidateResponseSchema = z.discriminatedUnion('valid', [
   }),
   z.object({
     valid: z.literal(false),
+    // POO-314: the server's negative verdict carries its machine code (e.g.
+    // `token_expired`, `token_revoked`) so the desktop only deletes stored
+    // credentials on a DEFINITE decision. Optional: a bare `{valid:false}`
+    // keeps parsing and is treated as undiagnosed (no deletion).
+    code: nonBlankString(128).optional(),
   }),
 ])
 

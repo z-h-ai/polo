@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -13,6 +14,12 @@ import {
   setAdminRequestObserver,
   type AdminRequestFailureObservation,
 } from '../client.ts';
+import {
+  ADMIN_DEVICE_ID_HEADER_NAME,
+  ADMIN_DEVICE_NAME_HEADER_NAME,
+  resetDeviceIdentityForTests,
+} from '../../device-identity.ts';
+import { AdminValidateResponseSchema } from '../schemas.ts';
 import { AdminError, LOCAL_ADMIN_ERROR_CODES } from '../types.ts';
 import { CredentialStorageError, type CredentialStorageErrorCode } from '../../credentials/index.ts';
 import { parseProductSpaceCatalogResponseForProductSpace } from '../../product-spaces/index.ts';
@@ -22,6 +29,11 @@ let fetchCalls: { url: string; init: RequestInit }[] = [];
 
 /** POO-224: every request carries a fresh `req_` + lowercase UUID v4 trace id. */
 const TRACE_ID_MATCHER = expect.stringMatching(ADMIN_TRACE_ID_PATTERN);
+/** POO-314: the auth-boundary requests carry the stable random device identity. */
+const DEVICE_ID_MATCHER = expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+// POO-314 review F4: an empty string is never a device name (the CJK fallback
+// mints `Desktop` at minimum), so assert non-empty instead of `expect.any`.
+const DEVICE_NAME_MATCHER = expect.stringMatching(/.+/);
 
 function mockJsonFetch(responseBody: unknown, status = 200) {
   fetchCalls = [];
@@ -45,6 +57,28 @@ async function captureAdminError(promise: Promise<unknown>): Promise<AdminError>
   }
   throw new Error('expected the admin request to reject');
 }
+
+// POO-314 review F4: this suite drives the real client through login/refresh/
+// validate, which mint and persist the device identity. Sandbox
+// POLO_AI_CONFIG_DIR at a per-test mkdtemp dir (same pattern as
+// device-identity.test.ts) so the suite never writes device-identity.json
+// into the real ~/.polo-ai.
+let configDirSandbox: string;
+let previousConfigDir: string | undefined;
+
+beforeEach(() => {
+  previousConfigDir = process.env.POLO_AI_CONFIG_DIR;
+  configDirSandbox = mkdtempSync(join(tmpdir(), 'polo-admin-client-test-'));
+  process.env.POLO_AI_CONFIG_DIR = configDirSandbox;
+  resetDeviceIdentityForTests();
+});
+
+afterEach(() => {
+  if (previousConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
+  else process.env.POLO_AI_CONFIG_DIR = previousConfigDir;
+  resetDeviceIdentityForTests();
+  rmSync(configDirSandbox, { recursive: true, force: true });
+});
 
 describe('AdminClient', () => {
   beforeEach(() => {
@@ -80,10 +114,13 @@ describe('AdminClient', () => {
     // x-client is the provider login boundary (POO-77 API-AUTH-01a): the
     // desktop declares its consumption-grade client so business accounts
     // are not defaulted into the staff-only admin-console boundary.
+    // POO-314: login also declares the stable random device identity.
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       'Content-Type': 'application/json',
       'x-client': 'polo-webui',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
       [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({
@@ -379,9 +416,12 @@ describe('AdminClient', () => {
     expect(result).toEqual(response);
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/refresh');
     expect(fetchCalls[0]!.init.method).toBe('POST');
+    // POO-314: the refresh boundary declares the device identity too.
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       'Content-Type': 'application/json',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
       [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({
@@ -444,12 +484,52 @@ describe('AdminClient', () => {
     expect(result).toEqual(response);
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/validate');
     expect(fetchCalls[0]!.init.method).toBe('POST');
+    // POO-314: the validate boundary declares the device identity too.
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       Authorization: 'Bearer access-token',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
       [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBeUndefined();
+  });
+
+  it('carries the device identity on the phone verify boundary but not on business requests', async () => {
+    // POO-314: exactly four requests declare the device identity — login,
+    // verifyPhoneAuthCode, refresh and validate. Business requests stay
+    // header-unchanged.
+    mockJsonFetch({
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresIn: 3600,
+      isNewUser: false,
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Admin',
+        role: 'admin',
+        groupIds: [],
+      },
+    });
+    await new AdminClient('https://admin.example.com').verifyPhoneAuthCode({
+      phone: '13800138000',
+      code: '000000',
+    });
+    expect(fetchCalls[0]!.init.headers).toEqual({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
+    });
+
+    mockJsonFetch({ phoneAuthEnabled: true });
+    await new AdminClient('https://admin.example.com').getAuthConfig();
+    expect(fetchCalls[0]!.init.headers).toEqual({
+      Accept: 'application/json',
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
+    });
   });
 
   it('strictly validates both validate response variants', async () => {
@@ -474,6 +554,28 @@ describe('AdminClient', () => {
     await expect(malformedClient.validate('access-token')).rejects.toMatchObject({
       errorCode: 'SERVER_ERROR',
     });
+  });
+
+  it('parses the real validate schema with the optional negative-verdict code', () => {
+    // POO-314 review: the negative branch carries the server's machine code —
+    // pinned against the REAL schema (no `as unknown as` cast), so the wire
+    // shape the server handler branches on cannot drift.
+    expect(AdminValidateResponseSchema.safeParse({ valid: false, code: 'token_expired' })).toEqual({
+      success: true,
+      data: { valid: false, code: 'token_expired' },
+    });
+    // A bare `{valid:false}` still parses (undiagnosed verdict, no deletion).
+    expect(AdminValidateResponseSchema.safeParse({ valid: false })).toEqual({
+      success: true,
+      data: { valid: false },
+    });
+    // Unknown fields never survive into the verdict the handler reads.
+    expect(AdminValidateResponseSchema.safeParse({ valid: false, code: 'forbidden', internalReason: 'must-not-leak' })).toEqual({
+      success: true,
+      data: { valid: false, code: 'forbidden' },
+    });
+    // An empty/whitespace code is not a machine code: parsing fails.
+    expect(AdminValidateResponseSchema.safeParse({ valid: false, code: '   ' }).success).toBe(false);
   });
 
   it('logs out with the current access token and no refresh-token body', async () => {
@@ -805,13 +907,26 @@ describe('AdminClient', () => {
     expect((fetchCalls[2]!.init.headers as Record<string, string>).Authorization).toBe('Bearer fresh-access-token');
   });
 
-  it('preserves protected 401 when VALIDATE refresh is unreachable or Catalog refresh returns 5xx', async () => {
-    for (const testCase of [
+  it('surfaces temporary refresh failures instead of the protected 401', async () => {
+    // POO-314 review F7: a TEMPORARY refresh failure (network, 5xx, 429,
+    // timeout) says nothing about the validity of these tokens, so it
+    // propagates and callers classify the request retryable-offline — the
+    // refresh boundary keeps the stored credentials instead of reading the
+    // stale 401 as a definite refusal. (Definitive refresh refusals still
+    // preserve the original 401; see the POO-314 refresh-boundary block.)
+    const temporaryCases: Array<{
+      name: string;
+      protectedPath: string;
+      invoke: (client: AdminClient) => Promise<unknown>;
+      refreshResponse: Response | null;
+      expected: { errorCode: string; status?: number };
+    }> = [
       {
         name: 'validate-network',
         protectedPath: '/api/auth/validate',
         invoke: (client: AdminClient) => client.validate('locally-unexpired-token'),
         refreshResponse: null,
+        expected: { errorCode: 'NETWORK_ERROR' },
       },
       {
         name: 'catalog-5xx',
@@ -827,8 +942,10 @@ describe('AdminClient', () => {
           status: 503,
           headers: { 'Content-Type': 'application/json' },
         }),
+        expected: { errorCode: 'SERVER_ERROR', status: 503 },
       },
-    ]) {
+    ];
+    for (const testCase of temporaryCases) {
       fetchCalls = [];
       globalThis.fetch = (async (
         input: string | URL | Request,
@@ -861,11 +978,7 @@ describe('AdminClient', () => {
         },
       });
 
-      await expect(testCase.invoke(client)).rejects.toMatchObject({
-        errorCode: 'TOKEN_REVOKED',
-        status: 401,
-        message: 'Admin session is no longer valid',
-      });
+      await expect(testCase.invoke(client)).rejects.toMatchObject(testCase.expected);
       expect(fetchCalls.map(call => call.url)).toHaveLength(2);
       expect(fetchCalls[1]!.url).toBe(
         'https://admin.example.com/api/auth/refresh',
@@ -2574,5 +2687,115 @@ describe('AdminClient POO-226 support report', () => {
     expect((await captureAdminError(client.submitSupportReport(payload))).details).toEqual({ retryAfter: 30 });
     mockJsonFetch({ error: 'rate_limited', message: 'no details' }, 429);
     expect((await captureAdminError(client.submitSupportReport(payload))).details).toBeUndefined();
+  });
+});
+
+/**
+ * POO-314 review F7: the embedded 401→refresh path must not mask a TEMPORARY
+ * refresh failure behind the original 401 (which the refresh boundary reads
+ * as a definite refusal), and the boundary-definite FORBIDDEN requires a
+ * body machine code — a bare 403 (HTML/WAF page) is marked codeFromStatus.
+ */
+describe('AdminClient POO-314 refresh boundary', () => {
+  /** Mock that answers per URL and records every call. */
+  function installFetch(answer: (url: string) => Response) {
+    fetchCalls = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init: init ?? {} });
+      return answer(url);
+    }) as typeof globalThis.fetch;
+  }
+
+  const okJson = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  });
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    fetchCalls = [];
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('propagates a temporary refresh failure (429) instead of the original 401', async () => {
+    let tokensRefreshed = 0;
+    installFetch(url => url.endsWith('/api/auth/refresh')
+      ? okJson({ errorCode: 'rate_limited', message: 'Too many requests' }, 429)
+      : okJson({ errorCode: 'unauthorized' }, 401));
+
+    const client = new AdminClient('https://admin.example.com', {
+      tokenStore: {
+        getRefreshToken: () => 'refresh-token',
+        onTokensRefreshed: () => { tokensRefreshed += 1; },
+      },
+    });
+    const error = await captureAdminError(client.listOrganizations('expired'));
+
+    // The caller sees the temporary answer, not the stale 401: the refresh
+    // boundary classifies it temporary/offline and keeps the credentials.
+    expect(error.status).toBe(429);
+    expect(error.errorCode).toBe('rate_limited');
+    // The refresh never landed, so no fresh tokens were stored.
+    expect(tokensRefreshed).toBe(0);
+    expect(fetchCalls.map(call => call.url)).toEqual([
+      'https://admin.example.com/api/me/organizations',
+      'https://admin.example.com/api/auth/refresh',
+    ]);
+  });
+
+  it('propagates a 5xx refresh failure instead of the original 401', async () => {
+    installFetch(url => url.endsWith('/api/auth/refresh')
+      ? okJson({ errorCode: 'SERVER_ERROR' }, 503)
+      : okJson({ errorCode: 'unauthorized' }, 401));
+
+    const client = new AdminClient('https://admin.example.com', {
+      tokenStore: { getRefreshToken: () => 'refresh-token' },
+    });
+    const error = await captureAdminError(client.listOrganizations('expired'));
+
+    expect(error.status).toBe(503);
+    expect(error.errorCode).toBe('SERVER_ERROR');
+  });
+
+  it('keeps the original 401 when the refresh fails definitively', async () => {
+    installFetch(url => url.endsWith('/api/auth/refresh')
+      ? okJson({ errorCode: 'token_revoked' }, 401)
+      : okJson({ errorCode: 'unauthorized' }, 401));
+
+    const client = new AdminClient('https://admin.example.com', {
+      tokenStore: { getRefreshToken: () => 'refresh-token' },
+    });
+    const error = await captureAdminError(client.listOrganizations('expired'));
+
+    expect(error.status).toBe(401);
+    expect(error.errorCode).toBe('UNAUTHORIZED');
+  });
+
+  it('marks a bare 403 without a body machine code as codeFromStatus', async () => {
+    installFetch(() => new Response('<html>blocked by edge</html>', {
+      status: 403,
+      headers: { 'Content-Type': 'text/html' },
+    }));
+
+    const error = await captureAdminError(new AdminClient('https://admin.example.com').refresh('refresh-token'));
+
+    // The status fallback yields FORBIDDEN, but flagged: the refresh boundary
+    // must not read an HTML/WAF interstitial as a definite account verdict.
+    expect(error.errorCode).toBe('FORBIDDEN');
+    expect(error.status).toBe(403);
+    expect(error.codeFromStatus).toBe(true);
+  });
+
+  it('does not mark a 403 that carries a body machine code', async () => {
+    installFetch(() => okJson({ code: 'forbidden' }, 403));
+
+    const error = await captureAdminError(new AdminClient('https://admin.example.com').refresh('refresh-token'));
+
+    expect(error.errorCode).toBe('FORBIDDEN');
+    expect(error.status).toBe(403);
+    expect(error.codeFromStatus).toBeUndefined();
   });
 });

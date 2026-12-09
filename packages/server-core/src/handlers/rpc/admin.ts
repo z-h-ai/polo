@@ -1724,8 +1724,60 @@ export function registerAdminHandlers(
         sessions,
         requestContext,
       )
-      const validation = await client.validate(tokenResult.tokens.accessToken)
+      let validation: Awaited<ReturnType<typeof client.validate>>
+      try {
+        validation = await client.validate(tokenResult.tokens.accessToken)
+      } catch (error) {
+        // POO-314 review F2: the refresh-boundary classification applies to
+        // the validate() call ONLY. The surrounding try used to cover the
+        // whole validated block, so a business 403 thrown by
+        // syncAdminConnections (or the capability refreshes) deleted
+        // credentials through the boundary classifier. Sync failures keep
+        // their own sync_failed path below; non-boundary validate failures
+        // fall through to the outer temporary/offline handling.
+        if (isSessionEndingRefreshBoundaryFailure(error)) {
+          const ended = await endAdminSession(
+            manager,
+            deps,
+            sessions,
+            requestContext.session,
+            'validate_failed',
+          )
+          if (!ended) return staleAdminValidationResult()
+          return { loggedIn: false, ...toAdminRpcError(error) }
+        }
+        throw error
+      }
       if (!validation.valid) {
+        // POO-314: only a DEFINITE negative verdict ends the session. A bare
+        // `{valid:false}` with no code (a server that has not shipped POL-333,
+        // or a code this build does not know) is undiagnosed: keep the stored
+        // credentials and answer offline like a temporary failure — the next
+        // definite answer (401/TOKEN_*/ACCOUNT_DISABLED) is what deletes them.
+        if (!isDefiniteValidateVerdict(validation)) {
+          // POO-314 review F9: one diagnostic line per keep-credential
+          // decision, so field logs can explain a persistent offline state.
+          writeDiagEvent({
+            event: 'admin_validate_kept_offline',
+            ...(validation.code ? { code: validation.code } : {}),
+          })
+          const committed = await sessions.mutateIfCurrent(
+            manager,
+            tokenResult.session,
+            async () => {
+              markCatalogAccessOfflineForAccount(tokenResult.tokens.userId)
+              return {
+                loggedIn: true as const,
+                user: adminUserFromStoredTokens(tokenResult.tokens),
+                configVersion: getAdminConfigVersion() ?? 'offline',
+                offline: true as const,
+              }
+            },
+          )
+          return committed.applied
+            ? committed.value!
+            : staleAdminValidationResult()
+        }
         const ended = await endAdminSession(
           manager,
           deps,
@@ -1734,7 +1786,11 @@ export function registerAdminHandlers(
           'validate_failed',
         )
         if (!ended) return staleAdminValidationResult()
-        return { loggedIn: false }
+        // POO-314 review F1: carry the verdict's machine code (normalized to
+        // the upper-case local vocabulary) as errorCode so the renderer can
+        // route TOKEN_EXPIRED to the session-expired login copy. Shape is the
+        // same `errorCode` the other validation results use.
+        return { loggedIn: false, errorCode: definiteValidateVerdictErrorCode(validation) }
       }
       // /api/capabilities also carries the org-level generativeUI.inline
       // toggle. VALIDATE is the production path that runs on every logged-in
@@ -1778,18 +1834,17 @@ export function registerAdminHandlers(
       if (error instanceof AdminSessionChangedError) {
         return staleAdminValidationResult()
       }
-      if (isSessionEndingAuthFailure(error)) {
-        const ended = await endAdminSession(
-          manager,
-          deps,
-          sessions,
-          requestContext.session,
-          'validate_failed',
-        )
-        if (!ended) return staleAdminValidationResult()
-        return { loggedIn: false, ...toAdminRpcError(error) }
-      }
+      // POO-314 review F2: the refresh-boundary classification lives in the
+      // inner catch around client.validate() only. This outer catch therefore
+      // never deletes credentials for a sync/capability-refresh failure — a
+      // genuine 401 keeps its sync_failed path inside syncAdminConnections,
+      // temporary failures answer offline, everything else propagates.
       if (isTemporaryAdminFailure(error)) {
+        // POO-314 review F9: one diagnostic line per keep-credential decision.
+        writeDiagEvent({
+          event: 'admin_validate_kept_offline',
+          ...pickDiagFailure(toAdminRpcError(error)),
+        })
         const committed = await sessions.mutateIfCurrent(
           manager,
           requestContext.session,
@@ -4247,7 +4302,11 @@ async function ensureValidTokens(
     if (error instanceof AdminSessionChangedError) {
       return { tokens: null, stale: true }
     }
-    if (isSessionEndingAuthFailure(error)) {
+    // POO-314: the refresh boundary. A DEFINITE negative answer (401, the
+    // session codes, or "this account may not use the desktop" — FORBIDDEN /
+    // HTTP 403) ends the session and deletes the stored credentials, so the
+    // user is never left holding tokens the server has unambiguously refused.
+    if (isSessionEndingRefreshBoundaryFailure(error)) {
       const ended = await endAdminSession(
         manager,
         deps,
@@ -4262,6 +4321,13 @@ async function ensureValidTokens(
       }
     }
     if (isTemporaryAdminFailure(error)) {
+      // POO-314 review F9: one diagnostic line per keep-credential decision,
+      // so field logs can explain a persistent offline state (rate limit,
+      // outage) without any token or payload content.
+      writeDiagEvent({
+        event: 'admin_refresh_kept_offline',
+        ...pickDiagFailure(toAdminRpcError(error)),
+      })
       if (!await sessions.isCurrent(manager, initialSession)) {
         return { tokens: null, stale: true }
       }
@@ -4272,20 +4338,25 @@ async function ensureValidTokens(
         warning: toAdminRpcError(error).message,
       }
     }
+    // POO-314: an unknown refresh failure carries no definite verdict about
+    // the account or its tokens — it could be a proxy hiccup, a captive
+    // portal, a new transient server code this build does not know. The old
+    // behavior deleted the stored credentials here, logging the user out on
+    // an undiagnosed error. Keep the stored credentials and answer offline
+    // exactly like the temporary branch; only a DEFINITE decision deletes.
+    // POO-314 review F9: same one-line explanation for field logs.
+    writeDiagEvent({
+      event: 'admin_refresh_kept_offline',
+      ...pickDiagFailure(toAdminRpcError(error)),
+    })
     if (!await sessions.isCurrent(manager, initialSession)) {
       return { tokens: null, stale: true }
     }
-    const ended = await endAdminSession(
-      manager,
-      deps,
-      sessions,
-      initialSession,
-      'token_refresh_failed',
-    )
-    if (!ended) return { tokens: null, stale: true }
     return {
-      tokens: null,
-      authError: toAdminRpcError(error),
+      tokens,
+      session: initialSession,
+      accessMode: 'offline',
+      warning: toAdminRpcError(error).message,
     }
   }
 }
@@ -4680,6 +4751,21 @@ function isSessionEndingAuthFailure(error: unknown): boolean {
 }
 
 /**
+ * POO-314: the token refresh/validate boundary. There "this account may not
+ * use the desktop" (FORBIDDEN, HTTP 403) is a DEFINITE decision the caller
+ * cannot ride out offline — the tokens themselves are being refused — so it
+ * joins the session-ending set. Business RPCs keep the narrower
+ * `isSessionEndingAuthFailure`, where a business 403 no longer ends login.
+ */
+function isSessionEndingRefreshBoundaryFailure(error: unknown): boolean {
+  return error instanceof AdminError
+    && classifyAdminAuthorizationFailure(
+      error,
+      { catalogScoped: false, refreshBoundary: true },
+    ) === 'session'
+}
+
+/**
  * Catalog-scoped error semantics for ProductSpace Catalog/launch calls: only
  * genuine account-session failures (401, UNAUTHORIZED, TOKEN_REVOKED,
  * ACCOUNT_DISABLED) end the login session. Org/space-level denials
@@ -4695,12 +4781,52 @@ function isSessionEndingCatalogScopedError(error: unknown): boolean {
 }
 
 function isTemporaryAdminFailure(error: unknown): boolean {
-  return error instanceof AdminError && (
-    error.errorCode === 'TIMEOUT'
-    || error.errorCode === 'NETWORK_ERROR'
-    || error.errorCode === 'SERVER_ERROR'
-    || (typeof error.status === 'number' && error.status >= 500)
+  if (!(error instanceof AdminError)) return false
+  // POO-314: a rate limit says nothing about the account's state — it is
+  // "come back later", never "sign in again". The code may arrive registered
+  // (`rate_limited`, or a future upper-case registration), or only as the
+  // HTTP status; all three spellings are temporary.
+  const errorCode: string = error.errorCode
+  return (
+    errorCode === 'TIMEOUT'
+    || errorCode === 'NETWORK_ERROR'
+    || errorCode === 'SERVER_ERROR'
+    || errorCode === 'RATE_LIMITED'
+    || errorCode === 'rate_limited'
+    || (typeof error.status === 'number' && (error.status >= 500 || error.status === 429))
   )
+}
+
+/**
+ * POO-314: machine codes of a `{valid:false}` validate verdict that DEFINITELY
+ * end the desktop session. Case-insensitive: POL-333 ships lower-case wire
+ * codes (`token_expired`), the local vocabulary is upper-case. FORBIDDEN is
+ * included — "this account may not use the desktop" is definite at the
+ * validate boundary, matching the refresh boundary. Any other (or missing)
+ * code leaves the stored credentials in place.
+ */
+const DEFINITE_VALIDATE_VERDICT_CODES = new Set([
+  'TOKEN_REVOKED',
+  'TOKEN_EXPIRED',
+  'ACCOUNT_DISABLED',
+  'UNAUTHORIZED',
+  'INVALID_TOKEN',
+  'FORBIDDEN',
+])
+
+/**
+ * POO-314 review F1: the verdict's definite code normalized to the upper-case
+ * local vocabulary, or undefined when the verdict is undiagnosed. The VALIDATE
+ * handler returns it as `errorCode` so the renderer can route TOKEN_EXPIRED to
+ * the session-expired login copy.
+ */
+function definiteValidateVerdictErrorCode(verdict: { code?: string }): string | undefined {
+  const code = verdict.code?.trim().toUpperCase()
+  return code && DEFINITE_VALIDATE_VERDICT_CODES.has(code) ? code : undefined
+}
+
+function isDefiniteValidateVerdict(verdict: { code?: string }): boolean {
+  return Boolean(definiteValidateVerdictErrorCode(verdict))
 }
 
 function isCatalogSessionEndingAuthFailure(error: unknown): boolean {
