@@ -12,7 +12,7 @@
 
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ExternalLink, X } from 'lucide-react'
+import { ExternalLink, Info, X } from 'lucide-react'
 import { Markdown } from '../markdown/Markdown'
 import { cn } from '../../lib/utils'
 
@@ -35,6 +35,9 @@ export function OfficeTextVersion({ text, onOpenExternal }: OfficeTextVersionPro
           data-testid="office-text-version-notice"
           className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-[12px]"
         >
+          {/* The ⓘ marker — same left-edge treatment as the version/unverified
+              notice bars (final-q5-a-text vs final-q3-a consistency). */}
+          <Info className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="min-w-0 flex-1">{t('browserArea.file.textVersionNotice')}</span>
           {onOpenExternal && (
             <button

@@ -109,10 +109,13 @@ export default function OfficePptxContent({ bytes, onOpenLink, onReady, onFailed
         return { frame, host }
       })
       setBuildToken((token) => token + 1)
-      // The FIRST slide paints immediately (the IntersectionObserver only
-      // brings later slides in as they approach the viewport).
-      void ensureRendered(0)
-      callbacks.current.onReady()
+      // The FIRST slide paints immediately — and readiness is only reported
+      // once it HAS painted (U4 review P2: onReady used to fire before the
+      // first renderSlide even started). ensureRendered resolves the slide's
+      // ready promise (failures swallowed into it) or resolves immediately
+      // when there is no first slide.
+      await ensureRendered(0)
+      if (!cancelled) callbacks.current.onReady()
     })().catch((error: unknown) => {
       if (!cancelled) callbacks.current.onFailed(error)
     })
@@ -158,10 +161,16 @@ export default function OfficePptxContent({ bytes, onOpenLink, onReady, onFailed
     return ready
   }
 
-  // Lazy-render slides as they approach the viewport; re-observe on rebuild.
+  // Lazy-render slides as they approach the VIEWPORT — `root: null` on
+  // purpose (U4 review P2): this component's own root is a non-scrolling
+  // auto-height box, and observing against it made every frame intersect on
+  // every frame check (30/30 in the review's probe) — the lazy render was
+  // de-facto eager. The REAL scroller is the host's pane above this
+  // component; the document viewport already accounts for that clipping (a
+  // frame scrolled out of the pane's overflow has an empty intersectionRect),
+  // with the margin still prefetching one screen ahead.
   useEffect(() => {
-    const scroll = scrollRef.current
-    if (!scroll || !presentation.current) return
+    if (!presentation.current) return
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -170,7 +179,7 @@ export default function OfficePptxContent({ bytes, onOpenLink, onReady, onFailed
           if (index >= 0) void ensureRendered(index)
         }
       },
-      { root: scroll, rootMargin: '800px 0px' },
+      { root: null, rootMargin: '800px 0px' },
     )
     for (const slot of slots.current) observer.observe(slot.frame)
     return () => observer.disconnect()
