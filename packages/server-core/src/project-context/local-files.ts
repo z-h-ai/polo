@@ -10,7 +10,7 @@ import { CONFIG_DIR } from '@polo-ai/shared/config'
  * POO-261 C6 / D10 — the on-device project folder, maintained entirely on the
  * trusted side.
  *
- * Every project file an Agent (or the 「取到本机」 menu action) fetches lands
+ * Every project file an Agent (or the 「下载到本机」 menu action) fetches lands
  * under `<root>/<企业空间名>/<项目名>/<文件名>` (root defaults to
  * `~/Polo/项目文件/`). The rules that keep this safe and stable:
  *

@@ -171,6 +171,15 @@ describe('AssetRow fetch-to-local menu item', () => {
     renderRow({ asset: asset({ id: 'a-1' }) })
     expect(screen.queryByTestId('pc-asset-action-fetch-local-a-1')).toBeNull()
   })
+
+  // POO-304 U2 (review 测试缺口): the plain 下载 entry's hover hint — the
+  // ~/Downloads destination that stays DISTINCT from the fetch-to-local one.
+  it('the plain 下载 entry carries the Downloads-folder hint as its title', () => {
+    renderRow({ asset: asset({ id: 'a-2' }), onDownload: () => {} })
+    const entry = screen.getByTestId('pc-asset-action-download-a-2') as HTMLButtonElement
+    expect(entry.getAttribute('title')).toBe(i18n.t('projectContext.actions.downloadHint'))
+    expect(entry.textContent).toContain(i18n.t('projectContext.actions.download'))
+  })
 })
 
 describe('ProjectFileLibrary fetch-to-local flow (POO-261 C6)', () => {

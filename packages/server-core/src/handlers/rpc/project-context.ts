@@ -116,7 +116,7 @@ export const PROJECT_CONTEXT_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectContext.RELATED_ENTRIES,
   RPC_CHANNELS.projectContext.GET_DIGEST,
   // POO-261 C6: fetch-to-local project folder (Agent original reads and the
-  // 「取到本机」 menu action).
+  // 「下载到本机」 menu action).
   RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
 ] as const
 

@@ -1453,7 +1453,7 @@ export async function pcFetchProjectFile(
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
-  // POO-261 真机发现（复查跟进）：files pane 的「取到本机」在项目还没有任何
+  // POO-261 真机发现（复查跟进）：files pane 的「下载到本机」在项目还没有任何
   // 会话时也要可用（拍板点 2 的人类入口）。sessionId 缺席时不借会话名，
   // 走 D10 的 id 兜底；登记表把文件夹分配固定在首次取用，此后会话出现也
   // 不会迁移。有 sessionId 时仍走会话绑定校验（改名后以会话记录为准）。

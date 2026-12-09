@@ -45,7 +45,7 @@ import { cn } from '@/lib/utils'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
-import { fileTabPathFromUrl } from './file-tab-menu-items'
+import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
 import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
@@ -86,7 +86,7 @@ export function FileTabContent({
           ? <MissingFileFace tab={tab} sessionId={sessionId} />
           : fileState === 'source-only'
             ? <SourceOnlyFace tab={tab} />
-            : fileState === 'project' || fileState === 'entry' || tab.url.startsWith('polo-ref://')
+            : fileState === 'project' || fileState === 'entry' || isFileTabUnboundReference(tab.url)
               ? <ReferencePendingFace tab={tab} />
               : tab.url.startsWith('polo-file://')
                 ? <FileDocSlot tab={tab} />

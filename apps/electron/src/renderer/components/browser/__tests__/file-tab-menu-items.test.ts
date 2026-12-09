@@ -91,9 +91,9 @@ describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review
     expect(items.map(i => i.id)).toEqual(['show-in-facts-page'])
   })
 
-  it('a missing tab offers no items (its face carries the session folder)', () => {
+  it('a missing tab offers only 复制路径 (定案 final-q4-a keeps the ⋯ on its address line)', () => {
     const items = fileTabActionMenuItems({ url: '/tmp/gone.md', file: { state: 'missing', requestedPath: '/tmp/gone.md', candidates: [], sessionDir: '/tmp/s' } })
-    expect(items).toEqual([])
+    expect(items.map(i => i.id)).toEqual(['copy-path'])
   })
 
   it('fileTabRevealRef maps the sub-state to the wire ref', () => {

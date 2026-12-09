@@ -10,7 +10,8 @@
  *   first, then 「用默认应用打开」「在 Finder 中显示」「复制路径」; a local
  *   file shows the OS trio; an UNBOUND project file shows only the files-page
  *   jump (no local copy yet); a fact entry shows only 「在事实页打开」; a
- *   missing tab has NO menu at all. The jump item dispatches
+ *   missing tab keeps the copy button and a 「复制路径」-only ⋯ (U2 review
+ *   P2-UI, 定案 final-q4-a). The jump item dispatches
  *   `openFile({ sessionId, ref, reveal: true })`.
  *
  * Real SimpleDropdown/BrowserControls implementations (loaded by file path —
@@ -164,6 +165,11 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     expect(address.textContent).toContain('"version":3')
     expect(address.textContent).not.toContain('/Users/me/Polo')
     expect(view.getByLabelText('browserArea.file.copyPath')).toBeTruthy()
+    // Q1-A (U2 review P3): the hover title must not leak the cache path
+    // either — a bound project tab carries NO title attribute at all.
+    const labeled = address.querySelector('[title]')
+    if (labeled) expect(labeled.getAttribute('title')).not.toContain('/Users/me/Polo')
+    expect(address.querySelector('span[title="/Users/me/Polo/项目文件/space/需求说明.md"]')).toBeNull()
 
     await openMenuWithPointerClick(view)
     await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
@@ -229,14 +235,32 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.showInFactsPage')]))
   })
 
-  it('a MISSING tab renders NO menu at all (the face carries the session folder)', async () => {
+  it('a MISSING tab keeps the copy button and the ⋯ (复制路径 only — 定案 final-q4-a)', async () => {
     const view = renderRow(tabFixture({
       url: '/tmp/sess/gone.md',
       file: { state: 'missing', requestedPath: '/tmp/sess/gone.md', candidates: [], sessionDir: '/tmp/sess' },
     }))
-    expect(view.queryByTestId('browser-area-file-menu')).toBeNull()
-    // The address line shows the clicked path.
+    // The address line shows the clicked path and offers its copy.
     expect(view.getByTestId('browser-area-address-readonly').textContent).toContain('/tmp/sess/gone.md')
+    expect(view.getByLabelText('browserArea.file.copyPath')).toBeTruthy()
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.copyPath')]))
+  })
+
+  it('a fact entry renders a BORDERLESS address row (定案 final-q6-a), menu only', async () => {
+    const view = renderRow(tabFixture({
+      title: '排期约定',
+      url: 'polo-ref://entry/en-1',
+      file: { state: 'entry', entryId: 'en-1', version: 2 },
+    }))
+    const address = view.getByTestId('browser-area-address-readonly')
+    expect(address.textContent).not.toContain('polo-ref://')
+    expect(address.textContent.trim()).toBe('')
+    // No bordered empty box — the 定案 is a plain row with the ⋯ at the end.
+    expect(address.className).not.toContain('border')
+    expect(view.queryByLabelText('browserArea.file.copyPath')).toBeNull()
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.showInFactsPage')]))
   })
 
   it('the canvas ⋯ menu opens with a real pointer click too (same FP-22 fix)', async () => {

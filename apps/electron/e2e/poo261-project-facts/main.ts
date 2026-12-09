@@ -1511,6 +1511,12 @@ async function scenarioFetchToLocal() {
   const itemText = (await js<string>(`document.querySelector('${T.rowAction('as-facts-design', 'fetch-local')}')?.textContent ?? ''`)).trim()
   check('[PF-13] 菜单项文案=「下载到本机」', itemText.includes(itemCopy), { itemText, itemCopy })
 
+  // POO-304 U2（复查测试缺口）：普通「下载」项的悬停说明（~/Downloads 去向）
+  // 也挂了且与「下载到本机」的去向说明互不混淆。
+  const downloadsHintCopy = (await i18nText('projectContext.actions.downloadHint')).trim()
+  const downloadsTitle = await js<string>(`document.querySelector('${T.rowAction('as-facts-design', 'download')}')?.getAttribute('title') ?? ''`)
+  check('[PF-13] 「下载」菜单项悬停说明=系统下载文件夹去向', downloadsTitle === downloadsHintCopy, { downloadsTitle, downloadsHintCopy })
+
   // wire：点击 → pcFetchProjectFile 一次 → toast 带保存路径。
   const fetchCallsBefore = pcMethodCount('pcFetchProjectFile')
   await js<boolean>(`window.__poo261.pressEnterOn('${T.rowAction('as-facts-design', 'fetch-local')}')`)

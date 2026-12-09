@@ -66,7 +66,7 @@ export interface ProjectFileLibraryProps {
   onUploadSignalConsumed?: () => void
   /**
    * POO-261 C6: the hosting session's id — names the session whose record
-   * carries the trusted project folder name for 「取到本机」. Absent (no
+   * carries the trusted project folder name for 「下载到本机」. Absent (no
    * session context) simply hides the row-menu entry; the fetch RPC itself
    * re-validates the session↔project binding server-side.
    */
@@ -354,7 +354,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     }
   }
 
-  /** POO-261 C6 拍板点 2: 「取到本机」 — the CURRENT version lands in the
+  /** POO-261 C6 拍板点 2: 「下载到本机」 — the CURRENT version lands in the
    * on-device project folder (the trusted side owns every path component:
    * the renderer passes ids + the hosting sessionId only). The toast reveals
    * the saved path with 「在文件夹中显示」, mirroring handleDownload. */

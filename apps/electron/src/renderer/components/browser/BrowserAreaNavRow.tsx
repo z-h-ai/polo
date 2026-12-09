@@ -18,10 +18,12 @@
  * ⋯ per file tab, U4a review m12); canvas (U5) = 「app · vN」 read-only plus
  * a ⋯ menu whose 「固定到标签页」 runs the existing pin flow (Spec D10).
  *
- * POO-304 (D4) sub-states: project files show 「项目文件 · vN」 (never the
- * cache path; copy appears once the local copy is bound), fact entries show
- * NO address text and no copy — only the 「⋯」 (定案), and missing /
- * recovered / source-only tabs show the clicked path. POO-304 (D11) the ⋯
+ * POO-304 (D4) sub-states, aligned with the final 定案图 (U2 review P2-UI):
+ * project files show 「项目文件 · vN」 (never the cache path; copy appears
+ * once the local copy is bound), fact entries show a BORDERLESS empty row
+ * with only the 「⋯」 at the far end (定案 final-q6-a), and missing /
+ * recovered / source-only tabs show the clicked path — a missing tab KEEPS
+ * the copy button and the 「⋯」 (定案 final-q4-a). POO-304 (D11) the ⋯
  * menu recomposes per sub-state (「在文件页中显示」 / 「在事实页打开」 /
  * 「复制路径」) and the FP-22 fix lets a real mouse click open it (the
  * trigger no longer stopPropagation()s — SimpleDropdown's wrapper owns the
@@ -85,17 +87,27 @@ function addressTextFor(tab: BrowserAreaTabInfo, t: (key: string, options?: Reco
   return fileTabPathFromUrl(tab.url)
 }
 
-/** The address text's hover title — the real path when one exists, otherwise nothing (never a `polo-ref://` marker). */
+/**
+ * The address text's hover title — the real path when one exists, otherwise
+ * nothing (never a `polo-ref://` marker). POO-304 U2 (review P3 / Q1-A): a
+ * BOUND project tab's `url` is the CACHE path — never exposed on hover; the
+ * address text 「项目文件 · vN」 already says everything there is to say.
+ */
 function addressTitleFor(tab: BrowserAreaTabInfo): string | undefined {
   if (tab.kind === 'canvas') return tab.title
+  if (tab.file?.state === 'project' || tab.file?.state === 'entry') return undefined
   if (isFileTabUnboundReference(tab.url)) return undefined
   return fileTabPathFromUrl(tab.url)
 }
 
-/** POO-304 (D4): only tabs with a REAL local path offer the address copy (an unbound reference and a missing tab have nothing to copy). */
+/**
+ * POO-304 (D4): only tabs with a REAL local path offer the address copy (an
+ * unbound reference has nothing to copy). POO-304 U2 (review P2-UI): a
+ * `missing` tab's address line KEEPS the copy — what it shows (the clicked
+ * path) is exactly what 「复制路径」 should copy.
+ */
 function addressCopyable(tab: BrowserAreaTabInfo): boolean {
   if (tab.kind !== 'file-html') return false
-  if (tab.file?.state === 'missing') return false
   return !isFileTabUnboundReference(tab.url)
 }
 
@@ -360,10 +372,14 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
         ) : tab ? (
           // file-html / canvas: read-only address. POO-304 (D4): project files
           // show 「项目文件 · vN」 (no cache path), fact entries show NO
-          // address text at all (定案: no address line, 「⋯」 only), and
+          // address text at all (定案 final-q6-a: a borderless empty row with
+          // only the 「⋯」 at the far end — not a bordered empty box), and
           // missing / recovered / source-only tabs show the clicked path.
           <div
-            className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-[8px] border border-foreground/5 px-2"
+            className={cn(
+              'flex h-7 min-w-0 flex-1 items-center gap-1',
+              !(tab.kind === 'file-html' && tab.file?.state === 'entry') && 'rounded-[8px] border border-foreground/5 px-2',
+            )}
             data-testid="browser-area-address-readonly"
           >
             {tab.kind !== 'file-html' || tab.file?.state !== 'entry' ? (

@@ -13,8 +13,8 @@
  *       「用默认应用打开」「在 Finder 中显示」「复制路径」
  *     · local file   = 「用默认应用打开」「在 Finder 中显示」「复制路径」
  *       (+ 「查看源码」 for browser-rendered documents, after the three)
- *     · missing      = no items (nothing to act on — the tab's face offers
- *       the session folder)
+ *     · missing      = 「复制路径」 (POO-304 U2 review P2-UI: the final
+ *       `final-q4-a-*` 定案图 keeps the ⋯ on the missing tab's address line)
  *   The jump items are dispatched by the renderer as
  *   `openFile({ sessionId, ref, reveal: true })` — Main stamps the one-shot
  *   `revealRequest` and the main window locates the row (D11).
@@ -114,15 +114,17 @@ const COPY_PATH: FileTabMenuItem = { id: 'copy-path', i18nKey: 'browserArea.file
 
 /**
  * The 「⋯」 action menu for a file tab (U8b; recomposed by POO-304 D11 /
- * FP-22 — order is part of the acceptance):
+ * FP-22 — order is part of the acceptance; POO-304 U2 review P2-UI aligns
+ * the missing tab with the `final-q4-a-*` 定案图, which keeps the ⋯ on its
+ * address line):
  * fact entry = 「在事实页打开」; project file = 「在文件页中显示」 first, the
  * OS trio only once the local copy is BOUND; local file = the OS trio, with
- * 「查看源码」 kept after them for browser-rendered documents. A `missing`
- * tab offers no items (its face carries the session folder instead).
+ * 「查看源码」 kept after them for browser-rendered documents; a `missing`
+ * tab = 「复制路径」 only (its face carries the session folder).
  */
 export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'file'>): FileTabMenuItem[] {
   const state = tab.file?.state
-  if (state === 'missing') return []
+  if (state === 'missing') return [COPY_PATH]
   if (state === 'entry') return [SHOW_IN_FACTS_PAGE]
   if (state === 'project') {
     return [

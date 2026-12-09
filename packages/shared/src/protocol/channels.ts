@@ -500,7 +500,7 @@ export const RPC_CHANNELS = {
     RELATED_ENTRIES: 'pc:relatedEntries',
     GET_DIGEST: 'pc:getDigest',
     // POO-261 C6 (D10): fetch ONE file's current version into the on-device
-    // project folder (Agent `original:true` reads and the 「取到本机」 menu
+    // project folder (Agent `original:true` reads and the 「下载到本机」 menu
     // action share this channel). LOCAL_ONLY like the rest of the pc block.
     FETCH_PROJECT_FILE: 'pc:fetchProjectFile',
   },

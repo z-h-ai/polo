@@ -19,7 +19,7 @@
 
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { FileText, FolderOpen, Loader2, SearchX, X } from 'lucide-react'
+import { FileText, FolderOpen, Loader2, X } from 'lucide-react'
 import { CodeBlock } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
@@ -64,9 +64,11 @@ function FaceButton({ testId, onClick, icon, label }: {
 }
 
 /**
- * POO-304 (D3 / FP-16): the 「找不到文件」 face. Layout per the spec: title +
- * clicked path on top, the session folder's same-name candidates in the
- * middle (click = open it and close THIS tab), 「打开会话文件夹」 at the
+ * POO-304 (D3 / FP-16): the 「找不到文件」 face. Layout per the spec (and the
+ * `final-q4-a-*` 定案图, POO-304 U2 review P2-UI): NO icon above the title;
+ * the title, the clicked path, the candidate heading and the candidate rows
+ * are all CENTERED; the subfolder hint is a quiet grey suffix right after the
+ * file name (not pushed to the row's far end); 「打开会话文件夹」 at the
  * bottom. Without candidates only the first part and the button remain;
  * without a session dir the button is omitted entirely.
  */
@@ -83,12 +85,11 @@ export function MissingFileFace({ tab, sessionId }: { tab: BrowserAreaTabInfo; s
 
   const openSessionFolder = () => {
     if (!file.sessionDir) return
-    void window.electronAPI?.showInFolder?.(file.sessionDir)
+    void window.electronAPI?.showInFolder?.(file.sessionDir)?.catch(() => {})
   }
 
   return (
     <Face testId="browser-area-file-missing">
-      <SearchX className="size-5 text-muted-foreground" aria-hidden="true" />
       <div className="min-w-0">
         <p className="text-[13px] font-medium">{t('browserArea.file.notFoundTitle')}</p>
         <p
@@ -100,7 +101,7 @@ export function MissingFileFace({ tab, sessionId }: { tab: BrowserAreaTabInfo; s
         </p>
       </div>
       {file.candidates.length > 0 && (
-        <div className="w-full max-w-sm min-w-0 text-left" data-testid="browser-area-file-missing-candidates">
+        <div className="w-full max-w-sm min-w-0" data-testid="browser-area-file-missing-candidates">
           <p className="text-[11px] text-muted-foreground">{t('browserArea.file.notFoundCandidates')}</p>
           <ul className="mt-1 space-y-0.5">
             {file.candidates.map((candidate) => (
@@ -109,12 +110,12 @@ export function MissingFileFace({ tab, sessionId }: { tab: BrowserAreaTabInfo; s
                   type="button"
                   data-testid="browser-area-file-missing-candidate"
                   onClick={() => openCandidate(candidate.path)}
-                  className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1 text-left text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="mx-auto flex items-center justify-center gap-2 rounded-[6px] px-2 py-1 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
                   <FileText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  <span className="truncate">{candidateFileName(candidate.path)}</span>
+                  <span>{candidateFileName(candidate.path)}</span>
                   {candidate.dir && (
-                    <span className="ml-auto shrink-0 text-[11px] text-muted-foreground/70">{candidate.dir}</span>
+                    <span className="shrink-0 text-[11px] text-muted-foreground/70">{candidate.dir}</span>
                   )}
                 </button>
               </li>
@@ -136,11 +137,15 @@ export function MissingFileFace({ tab, sessionId }: { tab: BrowserAreaTabInfo; s
 
 /**
  * POO-304 (D3): the dismissible 「已打开：<找到的路径>」 notice above a
- * recovered tab's regular viewer content.
+ * recovered tab's regular viewer content. POO-304 U2 (review P3): dismissal
+ * is remembered PER PATH at module level — switching away and back must not
+ * resurrect a notice the user already closed.
  */
+const dismissedRecoveredPaths = new Set<string>()
+
 export function RecoveredNotice({ path }: { path: string }) {
   const { t } = useTranslation()
-  const [dismissed, setDismissed] = useState(false)
+  const [dismissed, setDismissed] = useState(() => dismissedRecoveredPaths.has(path))
   if (dismissed) return null
   return (
     <div
@@ -153,7 +158,10 @@ export function RecoveredNotice({ path }: { path: string }) {
         type="button"
         aria-label={t('common.close')}
         data-testid="browser-area-file-recovered-dismiss"
-        onClick={() => setDismissed(true)}
+        onClick={() => {
+          dismissedRecoveredPaths.add(path)
+          setDismissed(true)
+        }}
         className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <X className="size-3.5" aria-hidden="true" />
@@ -162,24 +170,31 @@ export function RecoveredNotice({ path }: { path: string }) {
   )
 }
 
+/** Rule 15: the read gate for the SOURCE face — 100 MB, matching the preview overlays. */
+const SOURCE_ONLY_MAX_BYTES = 100 * 1024 * 1024
+
 /**
  * POO-304 (D2 / FP-18): the read-only SOURCE face for an HTML-family file
  * outside the web-render scope — one explanatory line, then the file's
- * source as code. The document is never executed or embedded.
+ * source as code. The document is never executed or embedded. POO-304 U2
+ * (review P3 / rule 15): a file over the 100 MB gate shows the 「文件过大」
+ * face instead of attempting a read (`file.READ` has no size cap of its own).
  */
 export function SourceOnlyFace({ tab }: { tab: BrowserAreaTabInfo }) {
   const { t } = useTranslation()
   const path = tab.url
+  const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > SOURCE_ONLY_MAX_BYTES
   const [read, setRead] = useState<{ content: string | null; error?: string } | null>(null)
 
   useEffect(() => {
+    if (oversized) return
     let cancelled = false
     setRead(null)
     window.electronAPI?.readFile?.(path)
       .then((content) => { if (!cancelled) setRead({ content }) })
       .catch(() => { if (!cancelled) setRead({ content: '', error: t('chat.unknownError') }) })
     return () => { cancelled = true }
-  }, [path, t])
+  }, [path, t, oversized])
 
   return (
     <div data-testid="browser-area-file-source-only" className="flex h-full min-h-0 w-full flex-col">
@@ -187,7 +202,11 @@ export function SourceOnlyFace({ tab }: { tab: BrowserAreaTabInfo }) {
         {t('browserArea.file.sourceOnlyNotice')}
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-3">
-        {read === null ? (
+        {oversized ? (
+          <div role="status" className="flex h-full items-center justify-center text-xs text-muted-foreground" data-testid="browser-area-file-source-too-large">
+            {t('browserArea.file.tooLarge')}
+          </div>
+        ) : read === null ? (
           <div role="status" className="text-xs text-muted-foreground">{t('common.loading')}</div>
         ) : read.error ? (
           <div role="alert" className="text-xs"><p>{read.error}</p></div>
