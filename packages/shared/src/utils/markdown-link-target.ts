@@ -18,8 +18,11 @@
  *      the session directory (the catch-all for legacy messages and
  *      off-contract output)
  *   ⑤ `http://` / `https://`
- *   ⑥ any other scheme goes through `classifyExternalUrl` (dangerous → none,
- *      `poloai:` → external, everything else → external)
+ *   ⑥ any other scheme: only `mailto:`, `tel:` and the registered internal
+ *      deep link `poloai:` stay external opens — every UNREGISTERED scheme
+ *      (`foo:`, `unknown-app:` …) renders as plain text (复查修订 2026-12-09,
+ *      the FP-05 reading of D1⑥: a typo'd or hostile scheme must never reach
+ *      an OS handler)
  *   ⑦ `#…` anchors and anything unparsable → none (render as plain text,
  *      never an error)
  */
@@ -39,10 +42,11 @@ export type MarkdownLinkTarget =
 export type PoloFileLinkKind = 'project-file' | 'fact-entry'
 
 /**
- * Scheme header detection: one letter followed by `:` (drive letter) must NOT
- * count as a scheme, so a scheme here requires at least one more character in
- * the scheme part (`C:` vs `xx:`) or an encoded character. `mailto:`,
- * `obsidian:`, `poloai:` … all match; `C:\Users`, `C:/Users` do not.
+ * Scheme header detection. Real drive-letter paths (`C:\Users`, `C:/Users`)
+ * never reach this check — step ③ excludes them first (the drive test requires
+ * a `/` or `\` after the colon). A bare `letter:token` form that is NOT a
+ * drive path (`c:foo`) DOES match this regex and flows to steps ⑤–⑦, where it
+ * ends as `none` (plain text) — never an external open.
  */
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/
 
@@ -99,15 +103,25 @@ export function buildPoloFileLink(
 }
 
 /**
+ * Shape check for a DECODED `polo-file://` id: ids are single path segments —
+ * non-empty, no `/`, never a `..` traversal (复查 P3: `..%2F..%2Fetc` decodes
+ * to `../../etc`; downstream consumers must never see a usable filesystem
+ * escape through a reference id).
+ */
+function isValidPoloFileId(id: string): boolean {
+  return id.length > 0 && !id.includes('/') && !id.includes('..')
+}
+
+/**
  * Parse a `polo-file://project|entry/…` target. Returns null for anything
- * else (including `polo-file://` without an id — it is not a usable
- * reference and must fall through to `none`).
+ * else — including `polo-file://` without an id and ids that decode to an
+ * invalid shape (`../../etc`) — so the target falls through to `none`.
  */
 export function parsePoloFileLink(target: string): Extract<MarkdownLinkTarget, { kind: PoloFileLinkKind }> | null {
   const match = POLO_FILE_RE.exec(target)
   if (!match) return null
   const id = decodePoloFileId(match[2] ?? '')
-  if (!id) return null
+  if (!isValidPoloFileId(id)) return null
   const version = readPoloFileVersion(target)
   if (match[1] === 'entry') {
     return { kind: 'fact-entry', entryId: id, version }
@@ -165,10 +179,13 @@ export function resolveFileUrlPath(target: string): string | null {
  * Strip a trailing `#fragment` from a FILE target (steps ②③④) — the fragment
  * is display metadata, never part of the path. `#` only starts a fragment
  * after the path proper has begun, so a leading `#anchor` is untouched.
+ * Trailing whitespace left behind by the cut is removed with it
+ * (复查 P3: `</tmp/计划 #2.md>` must not keep a dangling space).
  */
 function stripFileFragment(target: string): string {
   const hashIndex = target.indexOf('#', 1)
-  return hashIndex === -1 ? target : target.slice(0, hashIndex)
+  if (hashIndex === -1) return target
+  return target.slice(0, hashIndex).trimEnd()
 }
 
 /**
@@ -197,9 +214,12 @@ export function classifyMarkdownLinkTarget(target: string): MarkdownLinkTarget {
   // ① polo-file://project|entry/<id> — a reference, not a filesystem path.
   const polo = parsePoloFileLink(trimmed)
   if (polo) return polo
-  // A `polo-file://` target that does not parse (missing id) is not a usable
-  // reference — it must not leak out as an external open either (D1 ⑦).
-  if (/^polo-file:\/\//i.test(trimmed)) return { kind: 'none' }
+  // A `polo-file:` target that does not parse (missing id, invalid id shape,
+  // or a `//`-less form like `polo-file:/project/x`) is not a usable
+  // reference and must not leak out as an external open — the guard catches
+  // the scheme WITH or WITHOUT the `//` (复查 P2-2: the legacy mapping would
+  // otherwise hand `polo-file:/project/x` to shell.openExternal).
+  if (/^polo-file:/i.test(trimmed)) return { kind: 'none' }
 
   // ② file:// URLs keep the existing normalization (/C:/ → C:/).
   if (/^file:/i.test(trimmed)) {
@@ -245,9 +265,14 @@ export function classifyMarkdownLinkTarget(target: string): MarkdownLinkTarget {
     return { kind: 'url', url: trimmed }
   }
 
-  // ⑥ Any other registered scheme goes through the external-URL classifier:
-  //    dangerous → none; poloai:/registered schemes → external open.
+  // ⑥ Other schemes. The external-open allowlist is CLOSED (复查修订
+  //    2026-12-09, FP-05 口径): only `mailto:` and `tel:` may reach an OS
+  //    handler, plus the app's registered internal deep link `poloai:`.
+  //    Every unregistered scheme (`foo:bar`, `obsidian:` …) renders as plain
+  //    text — never clickable, never an error toast.
   const classification = classifyExternalUrl(trimmed)
   if (classification.kind === 'dangerous') return { kind: 'none' }
-  return { kind: 'external', url: trimmed }
+  if (classification.kind === 'internal-deeplink') return { kind: 'external', url: trimmed }
+  if (/^(mailto|tel):/i.test(trimmed)) return { kind: 'external', url: trimmed }
+  return { kind: 'none' }
 }

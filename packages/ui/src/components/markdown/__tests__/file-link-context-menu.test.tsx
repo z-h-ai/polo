@@ -480,20 +480,49 @@ describe('static markdown structure', () => {
     })
   })
 
-  it('empty anchor text stays a non-link (resolver routes it to url, no menu)', async () => {
+  it('empty anchor text stays a non-link (resolver blocks it, no menu)', async () => {
     await withNavigatorClipboard(undefined, () => {
-      // '' resolves to {kind:'url'} — never to a file target — so even with
-      // full capabilities no context-menu wrapping can appear for it.
-      expect(resolveMarkdownLinkTarget('').kind).toBe('url')
+      // '' classifies as `none` → the two-kind view BLOCKS it (复查 P2-2) —
+      // never a file target, never a URL, so no context-menu wrapping can
+      // appear for it.
+      expect(resolveMarkdownLinkTarget('').kind).toBe('blocked')
       // A `none` target (POO-304 D1 ⑦) renders as plain text — no anchor,
-      // no menu wrap (FP-05). The old [Source 1]() case moved: bare text is
-      // now a session-relative FILE target by the deterministic classifier.
+      // no menu wrap (FP-05).
       const html = staticRender('Jump [up](#top).', {
         onRevealInFinder: () => {},
         onCopyToClipboard: async () => {},
       })
       expect(html).not.toContain('<a')
       expect(html).not.toContain('data-state')
+    })
+  })
+
+  it('复查裁决 (2026-12-09): [Source 1]() renders as plain text — NO file link, NO context menu (POO-172/CITE-02)', async () => {
+    // The U1 interim resolved the bare anchor text as a session-relative FILE
+    // (menu-wrapped fake link). The locked revision restores POO-172: no
+    // file-link fallback from bare anchor text.
+    await withNavigatorClipboard(undefined, () => {
+      const html = staticRender('Backed by [Source 1]() and nothing else.', {
+        onRevealInFinder: () => {},
+        onCopyToClipboard: async () => {},
+      })
+      expect(html).not.toContain('<a')
+      expect(html).not.toContain('data-state')
+      expect(html).toContain('Source 1')
+    })
+  })
+
+  it('复查 P1-1: a bare path beside an inline HTML tag still gets the file-link menu', async () => {
+    await withNavigatorClipboard(undefined, () => {
+      const html = staticRender('<strong>结果</strong> 已保存到 /tmp/report.md 供查看', {
+        onRevealInFinder: () => {},
+        onCopyToClipboard: async () => {},
+      })
+      // The HTML tag is protected; the real path still linkifies into the
+      // radix-wrapped (menu-capable) file anchor.
+      expect(html).toContain('<strong')
+      expect(html).toContain('/tmp/report.md')
+      expect(html).toContain('data-state="closed"')
     })
   })
 })

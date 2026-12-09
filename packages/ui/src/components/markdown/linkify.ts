@@ -11,9 +11,11 @@ import LinkifyIt from 'linkify-it'
  * 2. explicit `http(s)://` and `www.` URLs (`www.` gains a `https://` scheme).
  *
  * Bare filenames (`main.py`, `README.md`, `需求.md`) and bare domains
- * (`example.com`) are NOT links anymore, and paths are recognized regardless
- * of their extension — the old extension whitelist is gone. Existing markdown
- * links and code blocks are still left untouched.
+ * (`example.com`) are NOT links anymore. Bare paths ARE links when their LAST
+ * segment carries a dot (复查修订 2026-12-09: `/tmp/a.md` yes, `/help` no) and
+ * stop at CJK sentence punctuation. HTML tags are protected ranges — markup
+ * is never linkified (复查 P1-1). Existing markdown links, code blocks and
+ * titled links (`[t](url "title")`) are left untouched.
  */
 
 const linkify = new LinkifyIt()
@@ -24,22 +26,27 @@ linkify.set({ fuzzyLink: false, fuzzyEmail: false, fuzzyIP: false })
 /**
  * Bare-text path/URL regexes.
  *
- * Boundary: start of line, whitespace, or a left bracket-class character.
- * Body: never contains whitespace, `<`, `>`, backtick, quotes, or `|` —
- * those characters end a path (or mean the text is code/markup, not a path).
+ * Boundary: start of line, whitespace, or a left bracket-class character
+ * (ASCII `(` `[` `{`, the full-width `（`, and the bold/italic `*`). `<` is
+ * deliberately NOT a boundary (复查 P1-1: `</strong>` etc. are markup, and
+ * tag ranges are protected wholesale below).
+ * Body: never contains whitespace, `<`, `>`, backtick, quotes, `|` — or a
+ * CJK sentence-punctuation run (复查修订 2026-12-09: `，。、；：！？（）…`
+ * terminate a bare path, so Chinese prose glued to the tail is not swallowed).
  */
-const BOUNDARY_SOURCE = '(?:^|[\\s(\\[{<])'
-const BODY_SOURCE = "[^\\s<>`\"'|]"
+const BOUNDARY_SOURCE = '(?:^|[\\s(\\[{*（])'
+const BODY_SOURCE = "[^\\s<>`\"'|，。、；：！？（）【】《》「」『』“”‘’…—]"
 const PATH_REGEX = new RegExp(`(${BOUNDARY_SOURCE})((?:/|~/)${BODY_SOURCE}+)`, 'g')
-const PATH_PRETEST_REGEX = new RegExp(`(?:^|[\\s(\\[{<])(?:/|~/)`, 'i')
-const WWW_REGEX = new RegExp(`(${BOUNDARY_SOURCE})(www\\.${BODY_SOURCE}+)`, 'g')
-const WWW_PRETEST_REGEX = /(?:^|[\s(\[{<])www\./i
+const PATH_PRETEST_REGEX = new RegExp(`(?:^|[\\s(\\[{<*（])(?:/|~/)`, 'i')
+const WWW_REGEX = new RegExp(`(${BOUNDARY_SOURCE})(www\\.${BODY_SOURCE}+)`, 'gi')
+const WWW_PRETEST_REGEX = /(?:^|[\s(\[{<*（])www\./i
 
 /**
  * Trailing characters that never belong to a bare path/URL: CJK and ASCII
- * sentence punctuation plus closing brackets/quotes (D1).
+ * sentence punctuation plus closing brackets/quotes (D1; the full-width `）`
+ * added back per 复查 P2-1).
  */
-const TRAILING_STRIP_RE = /[。，、；：！？.,;:!?)\]}”’»>]$/
+const TRAILING_STRIP_RE = /[。，、；：！？.,;:!?)\]}”’»>）]$/
 
 interface DetectedLink {
   type: 'url' | 'email' | 'file'
@@ -87,11 +94,39 @@ function trimTrailing(raw: string): string {
 function findCodeRanges(text: string): CodeRange[] {
   const ranges: CodeRange[] = []
 
-  // Find fenced code blocks (```...```)
+  // Find fenced code blocks (```...``` and, per 复查 P1-2, ~~~...~~~)
   const fencedRegex = /```[\s\S]*?```/g
   let match
   while ((match = fencedRegex.exec(text)) !== null) {
     ranges.push({ start: match.index, end: match.index + match[0].length })
+  }
+  const tildeFencedRegex = /~~~[\s\S]*?~~~/g
+  while ((match = tildeFencedRegex.exec(text)) !== null) {
+    ranges.push({ start: match.index, end: match.index + match[0].length })
+  }
+
+  // Find indented code blocks (CommonMark): consecutive lines indented 4+
+  // spaces, opened at text start or after a blank line (an indented line
+  // cannot interrupt a paragraph). Blank lines INSIDE a block keep it open.
+  const lines = text.split('\n')
+  let offset = 0
+  let blockStart = -1
+  let prevBlank = true
+  for (const line of lines) {
+    const isIndented = /^ {4,}\S/.test(line)
+    if (blockStart !== -1 && (line.trim() === '' || isIndented)) {
+      // Block continues through blanks and further indented lines.
+    } else if (blockStart === -1 && isIndented && prevBlank) {
+      blockStart = offset
+    } else if (blockStart !== -1) {
+      ranges.push({ start: blockStart, end: offset })
+      blockStart = -1
+    }
+    prevBlank = line.trim() === ''
+    offset += line.length + 1
+  }
+  if (blockStart !== -1) {
+    ranges.push({ start: blockStart, end: offset - 1 })
   }
 
   // Find inline code (`...`)
@@ -106,6 +141,21 @@ function findCodeRanges(text: string): CodeRange[] {
     }
   }
 
+  return ranges
+}
+
+/**
+ * Find inline HTML tag ranges (`<strong>`, `</strong>`, `<details …>`) —
+ * 复查 P1-1: markup is never path text. Detection does not run inside a tag,
+ * and `<` is no path boundary, so `</strong> 普通文本` stays untouched.
+ */
+function findHtmlTagRanges(text: string): CodeRange[] {
+  const ranges: CodeRange[] = []
+  const tagRegex = /<[^>]*>/g
+  let match
+  while ((match = tagRegex.exec(text)) !== null) {
+    ranges.push({ start: match.index, end: match.index + match[0].length })
+  }
   return ranges
 }
 
@@ -161,7 +211,10 @@ function rangesOverlap(a: { start: number; end: number }, b: { start: number; en
 
 /**
  * Detect `/` and `~/` paths in bare text. A path runs from its `/` or `~/`
- * prefix to the first whitespace; trailing punctuation is trimmed.
+ * prefix to the first whitespace or CJK sentence punctuation; trailing
+ * punctuation and bold/italic markers are trimmed. Per the 复查修订
+ * (2026-12-09) the LAST segment must contain a dot — bare prefixes without a
+ * filename (`/help`, `/api/v1/users`, `/dev/null`, `/^\d+$/`) stay prose.
  */
 function detectPaths(text: string): DetectedLink[] {
   const links: DetectedLink[] = []
@@ -170,8 +223,13 @@ function detectPaths(text: string): DetectedLink[] {
   while ((match = PATH_REGEX.exec(text)) !== null) {
     const boundary = match[1] ?? ''
     const rawPath = match[2] ?? ''
-    const path = trimTrailing(rawPath)
+    const path = trimTrailing(rawPath).replace(/\*+$/, '')
     if (!path) continue
+    // Deterministic gate: a bare path is only a FILE candidate when its last
+    // segment carries a dot (an extension, version, or dotted name).
+    const lastSlash = path.lastIndexOf('/')
+    const lastSegment = lastSlash === -1 ? path : path.slice(lastSlash + 1)
+    if (!lastSegment.includes('.')) continue
     // The boundary character is not part of the path.
     const start = match.index + boundary.length
     const end = start + path.length
@@ -190,6 +248,8 @@ function detectPaths(text: string): DetectedLink[] {
 
 /**
  * Detect `www.` URLs in bare text and give them an `https://` scheme.
+ * Matching is case-insensitive (基线行为: `WWW.EXAMPLE.COM` is a link too);
+ * trailing bold/italic markers are stripped (D1: keep the tail-`*` strip).
  */
 function detectWwwUrls(text: string): DetectedLink[] {
   const links: DetectedLink[] = []
@@ -198,7 +258,7 @@ function detectWwwUrls(text: string): DetectedLink[] {
   while ((match = WWW_REGEX.exec(text)) !== null) {
     const boundary = match[1] ?? ''
     const rawUrl = match[2] ?? ''
-    const urlText = trimTrailing(rawUrl)
+    const urlText = trimTrailing(rawUrl).replace(/\*+$/, '')
     if (!urlText || !/^www\.[^\s./]/i.test(urlText)) continue
     const start = match.index + boundary.length
     const end = start + urlText.length
@@ -314,13 +374,21 @@ function stripPlaceholderLinks(text: string): string {
  * (`[需求 v2.md](</a b/c.md>)`). Stored messages are never rewritten; this
  * only shapes what markdown sees. Code blocks and already-wrapped/quoted
  * targets are left alone.
+ *
+ * 复查 P1-2: a target ending in a quoted string is a CommonMark TITLE —
+ * `[文档](https://example.com "标题")`. The rewrite would fold the title into
+ * the URL (`new URL` throws, the link dies), so titled targets — links and
+ * images alike — are handed to CommonMark untouched (it parses them
+ * natively, spaced path destination included).
  */
 function wrapSpacedLinkTargets(text: string): string {
   const codeRanges = findCodeRanges(text)
+  const htmlRanges = findHtmlTagRanges(text)
+  const protectedRanges = [...codeRanges, ...htmlRanges]
   return text.replace(
     /\[([^\[\]]*)\]\(([^)\s][^)]*)\)/g,
     (fullMatch, linkText: string, target: string, offset: number) => {
-      if (isInsideCode(offset, codeRanges)) return fullMatch
+      if (isInsideCode(offset, protectedRanges)) return fullMatch
       if (!/\s/.test(target)) return fullMatch
       const trimmedTarget = target.trim()
       if (!trimmedTarget) return fullMatch
@@ -331,6 +399,9 @@ function wrapSpacedLinkTargets(text: string): string {
       ) {
         return fullMatch
       }
+      // A trailing quoted string is a TITLE (`[t](url "title")`) — never
+      // rewritten (复查 P1-2).
+      if (/\s(?:"[^"]*"|'[^']*')$/.test(trimmedTarget)) return fullMatch
       return `[${linkText}](<${trimmedTarget}>)`
     }
   )
@@ -342,7 +413,7 @@ function looksLinkable(text: string): boolean {
 
 /**
  * Preprocess text to convert raw URLs and file paths into markdown links
- * Skips code blocks and already-linked content
+ * Skips code blocks, HTML tags, and already-linked content
  */
 export function preprocessLinks(text: string): string {
   // First pass: strip markdown links with placeholder/fabricated URLs
@@ -358,6 +429,8 @@ export function preprocessLinks(text: string): string {
   }
 
   const codeRanges = findCodeRanges(text)
+  const htmlRanges = findHtmlTagRanges(text)
+  const protectedRanges = [...codeRanges, ...htmlRanges]
   const markdownLinkRanges = findMarkdownLinkRanges(text)
   const links = detectLinks(text)
 
@@ -368,8 +441,8 @@ export function preprocessLinks(text: string): string {
   let lastIndex = 0
 
   for (const link of links) {
-    // Skip if inside code block
-    if (isInsideCode(link.start, codeRanges)) continue
+    // Skip if inside a code block or an HTML tag (复查 P1-1)
+    if (isInsideCode(link.start, protectedRanges)) continue
 
     // Skip if inside an existing markdown link (text or href portion)
     if (isInsideMarkdownLink(link.start, markdownLinkRanges)) continue

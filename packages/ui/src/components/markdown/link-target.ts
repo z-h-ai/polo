@@ -4,6 +4,8 @@ import type { MarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-tar
 export type ResolvedMarkdownLinkTarget =
   | { kind: 'file'; path: string }
   | { kind: 'url'; url: string }
+  /** `project-file` / `fact-entry` / `none` targets — never a URL (复查 P2-2). */
+  | { kind: 'blocked'; reason: 'reference-target' }
 
 export { resolveFileUrlPath } from '@polo-ai/shared/utils/markdown-link-target'
 
@@ -17,10 +19,9 @@ export { resolveFileUrlPath } from '@polo-ai/shared/utils/markdown-link-target'
  *
  * - `file` → `file`
  * - `url` / `external` → `url` (the caller re-classifies externals itself)
- * - `project-file` / `fact-entry` / `none` → `url` of the raw target, the
- *   same treatment the pre-POO-304 code gave them (a citation source that is
- *   a reference link keeps today's external-open behavior until the
- *   reference-open work lands; `none` targets are rejected downstream).
+ * - `project-file` / `fact-entry` / `none` → `blocked` (复查 P2-2: the raw
+ *   `polo-file:` text must never resurface as an external open — the caller
+ *   re-classifying the raw target itself would hand it to the OS handler).
  */
 export function resolveMarkdownLinkTarget(target: string): ResolvedMarkdownLinkTarget {
   const trimmed = target.trim()
@@ -33,31 +34,9 @@ export function resolveMarkdownLinkTarget(target: string): ResolvedMarkdownLinkT
     case 'external':
       return { kind: 'url', url: classified.url }
     default:
-      return { kind: 'url', url: trimmed }
+      return { kind: 'blocked', reason: 'reference-target' }
   }
-}
-
-/**
- * Backward-compatible classifier for tests and existing callers that only need the kind.
- */
-export function classifyMarkdownLinkTarget(target: string): 'file' | 'url' {
-  return resolveMarkdownLinkTarget(target).kind
 }
 
 /** Exported for typing only — see the shared module for the full contract. */
 export type { MarkdownLinkTarget }
-
-/**
- * Whether anchor text that has to stand in for a missing href is actually
- * openable (POO-172/CITE-02). Plain-text citation references ("Source 1",
- * "见来源 A") resolve to nothing openable and must render as non-interactive
- * text instead of a misleading fake link. With the POO-304 classifier (D1)
- * everything except `none` resolves to something clickable — files, web
- * URLs, external schemes and `polo-file://` references included; dangerous
- * schemes (`javascript:` etc.) and `#anchors` classify as `none`.
- */
-export function isOpenableMarkdownLinkText(text: string): boolean {
-  const trimmed = text.trim()
-  if (!trimmed) return false
-  return classifyLinkTarget(trimmed).kind !== 'none'
-}

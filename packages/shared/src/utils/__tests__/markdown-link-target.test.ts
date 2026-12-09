@@ -50,6 +50,27 @@ describe('classifyMarkdownLinkTarget — ① polo-file://', () => {
     expect(classifyMarkdownLinkTarget('polo-file://entry').kind).toBe('none')
     expect(classifyMarkdownLinkTarget('polo-file://').kind).toBe('none')
   })
+
+  it('POO-304 复查 P2-2/P3: a `//`-less polo-file: form is caught by the guard — never external', () => {
+    for (const target of ['polo-file:abc', 'polo-file:/project/x', 'POLO-FILE:entry/e1']) {
+      expect(classifyMarkdownLinkTarget(target).kind).toBe('none')
+    }
+  })
+
+  it('POO-304 复查 P3: an id that decodes to a path-like or traversal shape is rejected (none)', () => {
+    // `..%2F..%2Fetc` decodes to `../../etc` — ids are single segments, and a
+    // traversal shape must never reach a filesystem consumer.
+    expect(classifyMarkdownLinkTarget('polo-file://project/..%2F..%2Fetc').kind).toBe('none')
+    expect(parsePoloFileLink('polo-file://project/..%2F..%2Fetc')).toBeNull()
+    expect(classifyMarkdownLinkTarget('polo-file://project/a/b').kind).toBe('none')
+    expect(parsePoloFileLink('polo-file://entry/a/..')).toBeNull()
+    // Normal encoded ids still round-trip.
+    expect(parsePoloFileLink('polo-file://project/ast%5F1')).toEqual({
+      kind: 'project-file',
+      assetId: 'ast_1',
+      version: null,
+    })
+  })
 })
 
 describe('classifyMarkdownLinkTarget — ② file://', () => {
@@ -138,6 +159,19 @@ describe('classifyMarkdownLinkTarget — ③ path prefixes', () => {
       relativeToSession: true,
     })
   })
+
+  it('POO-304 复查 P3: fragment stripping also drops the trailing whitespace it leaves behind', () => {
+    expect(classifyMarkdownLinkTarget('</tmp/计划 #2.md>')).toEqual({
+      kind: 'file',
+      path: '/tmp/计划',
+      relativeToSession: false,
+    })
+    expect(classifyMarkdownLinkTarget('/tmp/report.md#page=2')).toEqual({
+      kind: 'file',
+      path: '/tmp/report.md',
+      relativeToSession: false,
+    })
+  })
 })
 
 describe('classifyMarkdownLinkTarget — ④ no scheme header', () => {
@@ -175,15 +209,25 @@ describe('classifyMarkdownLinkTarget — ⑤ http(s) and ⑥ other schemes', () 
     })
   })
 
-  it('classifies registered non-web schemes as external', () => {
+  it('POO-304 复查修订 (2026-12-09): the external allowlist is CLOSED — only mailto:/tel: and poloai: stay external', () => {
     expect(classifyMarkdownLinkTarget('mailto:test@example.com')).toEqual({
       kind: 'external',
       url: 'mailto:test@example.com',
     })
-    expect(classifyMarkdownLinkTarget('obsidian://open?vault=mine')).toEqual({
+    expect(classifyMarkdownLinkTarget('tel:+8613800000000')).toEqual({
       kind: 'external',
-      url: 'obsidian://open?vault=mine',
+      url: 'tel:+8613800000000',
     })
+    expect(classifyMarkdownLinkTarget('poloai://settings')).toEqual({
+      kind: 'external',
+      url: 'poloai://settings',
+    })
+  })
+
+  it('renders UNREGISTERED schemes as none — plain text, never an external open (FP-05 口径)', () => {
+    for (const target of ['foo:bar', 'obsidian://open?vault=mine', 'unknown-app://x']) {
+      expect(classifyMarkdownLinkTarget(target)).toEqual({ kind: 'none' })
+    }
   })
 
   it('routes poloai: deep links through external (unchanged deep-link behavior)', () => {

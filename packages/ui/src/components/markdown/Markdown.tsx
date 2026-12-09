@@ -19,7 +19,7 @@ import { MarkdownLatexBlock } from './MarkdownLatexBlock'
 import { MarkdownPdfBlock } from './MarkdownPdfBlock'
 import { MarkdownDocBlock } from './MarkdownDocBlock'
 import { preprocessLinks } from './linkify'
-import { classifyMarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
+import { classifyMarkdownLinkTarget, type MarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
 import { FileLinkContextMenu } from './FileLinkContextMenu'
 import remarkCollapsibleSections from './remarkCollapsibleSections'
 import { CollapsibleSection } from './CollapsibleSection'
@@ -60,6 +60,24 @@ export type RenderMode = 'terminal' | 'minimal' | 'full'
  */
 export type OnProjectFileClick = (assetId: string, version: string | null, title?: string) => void
 export type OnFactEntryClick = (entryId: string, version: string | null, title?: string) => void
+
+/**
+ * Flatten an anchor's React children to plain text, recursing through
+ * element nodes (复查 P3: `[需求说明 **v2**](polo-file://…)` keeps its
+ * `v2` tail in the reference title).
+ */
+function flattenAnchorText(children: React.ReactNode): string {
+  return React.Children.toArray(children)
+    .map((child) => {
+      if (typeof child === 'string') return child
+      if (typeof child === 'number') return String(child)
+      if (React.isValidElement(child)) {
+        return flattenAnchorText((child.props as { children?: React.ReactNode }).children)
+      }
+      return ''
+    })
+    .join('')
+}
 
 // Scenic themes give --background an alpha channel. Keep its color channels
 // but make the header opaque so scrolling rows cannot show through the label.
@@ -249,26 +267,30 @@ function createComponents(
     a: ({ href, children }) => {
       const trimmedHref = href?.trim() ?? ''
 
-      // Some AI outputs include raw HTML anchors with empty href but path text content.
-      // Fallback to the anchor text when href is missing/empty — but only when that
-      // text actually resolves to something openable. `none` targets (plain-text
-      // citation references, dangerous schemes, anchors) render as plain text
-      // (POO-172/CITE-02, narrowed by POO-304 D1 to the deterministic classifier).
-      const fallbackText = trimmedHref
-        ? ''
-        : React.Children.toArray(children)
-            .map((child) => (typeof child === 'string' ? child : ''))
-            .join('')
-            .trim()
+      // Anchor text, flattened across nested nodes — 复查 P3: the old string
+      // children only read dropped bold spans, so
+      // `[需求说明 **v2**](polo-file://…)` lost its title tail.
+      const anchorText = flattenAnchorText(children).trim()
 
       // Resolved once here instead of per-dispatch: the classification decides
       // click routing, whether the anchor gets a DOM href, and whether the
       // file-link context menu wraps it (POO-173/FILELINK-01). Web URLs and
       // plain text never get wrapped, so their native right-click (selection
       // copy etc.) is untouched (FILELINK-02).
-      const linkTarget = (trimmedHref || fallbackText)
-        ? classifyMarkdownLinkTarget(trimmedHref || fallbackText)
-        : null
+      let linkTarget: MarkdownLinkTarget | null = null
+      if (trimmedHref) {
+        linkTarget = classifyMarkdownLinkTarget(trimmedHref)
+      } else {
+        // 复查裁决 (2026-12-09, POO-172/CITE-02): an anchor with NO href may
+        // only stand in for a genuinely openable WEB/external target — the
+        // file-link fallback from bare anchor text is gone, so plain-text
+        // citation references (`[Source 1]()`, `见来源 A`) render as plain
+        // text again. Dangerous schemes / `#anchors` stay `none`.
+        const fromText = anchorText ? classifyMarkdownLinkTarget(anchorText) : null
+        if (fromText && (fromText.kind === 'url' || fromText.kind === 'external')) {
+          linkTarget = fromText
+        }
+      }
 
       if (linkTarget === null || linkTarget.kind === 'none') {
         return <span>{children}</span>
@@ -285,12 +307,7 @@ function createComponents(
       // writer is told to link the human-readable name, D7).
       const linkTitle =
         linkTarget.kind === 'project-file' || linkTarget.kind === 'fact-entry'
-          ? fallbackText ||
-            React.Children.toArray(children)
-              .map((child) => (typeof child === 'string' ? child : ''))
-              .join('')
-              .trim() ||
-            undefined
+          ? anchorText || undefined
           : undefined
 
       const dispatchLinkTarget = (e: { preventDefault: () => void }) => {

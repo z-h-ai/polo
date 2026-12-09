@@ -62,9 +62,13 @@ describe('preprocessLinks', () => {
       expect(preprocessLinks(input)).toBe('打开 [/Users/me/文档/需求清单.md](/Users/me/文档/需求清单.md) 看看')
     })
 
-    it('stops a bare path at the first whitespace (D1) — spaced paths go through markdown links', () => {
+    it('POO-304 复查修订 (2026-12-09): a bare path whose last segment has no dot stays plain text', () => {
+      // Was: linked as `/Users/me/文档/需求` (up to the first whitespace).
+      // The locked revision requires the LAST segment to carry a dot, so a
+      // spaced file name written without angle brackets is no longer guessed
+      // at — nothing here is linkified.
       const input = '打开 /Users/me/文档/需求 v2.md 看看'
-      expect(preprocessLinks(input)).toBe('打开 [/Users/me/文档/需求](/Users/me/文档/需求) v2.md 看看')
+      expect(preprocessLinks(input)).toBe(input)
     })
 
     it('wraps a home-relative path (D1)', () => {
