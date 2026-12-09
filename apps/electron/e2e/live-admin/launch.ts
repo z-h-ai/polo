@@ -181,11 +181,22 @@ for (const method of ['setAsDefaultProtocolClient', 'removeAsDefaultProtocolClie
   if (typeof electron.app[method] !== 'function') throw new Error('electron app protocol method missing: ' + method);
   electron.app[method] = function (...args) { registrations.push({ method, scheme: args[0], at: new Date().toISOString() }); save(); return false; };
 }
+const realShowOpenDialog = electron.dialog.showOpenDialog;
+const answeredShowOpenDialog = async function (...args) {
+  let answer = null;
+  try { answer = JSON.parse(fs.readFileSync(config.dialog_answer_file, 'utf8')); } catch { answer = null; }
+  const scripted = Boolean(answer && Array.isArray(answer.filePaths));
+  try { fs.appendFileSync(config.dialog_calls_file, JSON.stringify({ at: new Date().toISOString(), scripted, properties: (args[1] && args[1].properties) || null }) + '\n', { mode: 0o600 }); } catch {}
+  if (scripted) return { canceled: answer.filePaths.length === 0, filePaths: answer.filePaths };
+  return realShowOpenDialog.apply(this, args);
+};
+let dialog_hooked = false;
+try { electron.dialog.showOpenDialog = answeredShowOpenDialog; dialog_hooked = electron.dialog.showOpenDialog === answeredShowOpenDialog; } catch { dialog_hooked = false; }
 for (const dir of [config.user_data_dir, path.join(config.user_data_dir, 'session'), config.logs_dir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 electron.app.setPath('userData', config.user_data_dir);
 electron.app.setPath('sessionData', path.join(config.user_data_dir, 'session'));
 electron.app.setPath('logs', config.logs_dir);
-fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs') }, null, 2), { mode: 0o600 });
+fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked }, null, 2), { mode: 0o600 });
 if (crypto.createHash('sha256').update(fs.readFileSync(config.main_bundle)).digest('hex') !== config.main_sha256) { electron.app.exit(1); throw new Error('main bundle drift'); }
 require(config.main_bundle);
 `
@@ -988,6 +999,8 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       logs_dir: join(instanceDir, 'logs'),
       registrations_file: join(runDir, 'protocol-registrations-blocked.json'),
       diag_file: join(runDir, 'wrapper-diag.json'),
+      dialog_answer_file: join(runDir, 'open-dialog-answer.json'),
+      dialog_calls_file: join(runDir, 'open-dialog-calls.jsonl'),
     }, null, 2))
     writePrivate(wrapperPath, WRAPPER_SOURCE)
 
