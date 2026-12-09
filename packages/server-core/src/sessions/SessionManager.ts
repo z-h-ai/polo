@@ -1280,6 +1280,11 @@ interface ManagedSession {
    *  message; passed to agent.chat as `satisfiedSkillSlugs`. One-shot
    *  runtime-only: never persisted. */
   pendingSatisfiedSkillSlugs?: string[]
+  /** POO-293: slugs the user named that were classified as disabled / not
+   *  found and explained to the model in this turn's message; passed to
+   *  agent.chat as `unavailableSkillSlugs` so the turn is not failed for
+   *  them. One-shot runtime-only: never persisted. */
+  pendingUnavailableSkillSlugs?: string[]
   /**
    * Runtime-only: Pi SDK message id → Polo AI assistant message id.
    * Populated when a `text_complete` arrives carrying `sdkMessageId`, and read
@@ -10144,13 +10149,14 @@ export class SessionManager implements ISessionManager {
    * Runs only for a project-bound non-CLI session whose message actually
    * names a skill; any failure or a 3s timeout degrades to "no mentions" so
    * the message is always deliverable. The returned snapshot goes onto the
-   * persisted user message, the inlined body/statisfied slugs are staged on
-   * the managed session (runtime-only) by the direct-send path.
+   * persisted user message; the inlined body, the satisfied slugs and the
+   * unavailable slugs are staged on the managed session (runtime-only) by
+   * the direct-send path.
    */
   private async resolveSkillMentionsForMessage(
     managed: ManagedSession,
     message: string,
-  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[] } | undefined> {
+  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
     if (!managed.projectId || this.isOwnedCliSession(managed)) return undefined
     const slugs = parseSkillMentionSlugs(message)
     if (slugs.length === 0) return undefined
@@ -10164,9 +10170,10 @@ export class SessionManager implements ISessionManager {
           const unavailable = mentions
             .filter((entry): entry is SkillMentionResolution & { state: 'disabled' | 'not_found' } => entry.state !== 'resolved')
             .map(entry => ({ slug: entry.slug, state: entry.state }))
+          const unavailableSlugs = unavailable.map(entry => entry.slug)
           const availableNames = catalog.callable.map(skill => skill.metadata.name)
           const { context, inlinedSlugs } = buildSkillMentionContext(inlineInputs, unavailable, availableNames)
-          return { mentions, context, inlinedSlugs }
+          return { mentions, context, inlinedSlugs, unavailableSlugs }
         }),
         new Promise<undefined>(resolve => {
           timer = setTimeout(() => resolve(undefined), SKILL_MENTION_RESOLUTION_TIMEOUT_MS)
@@ -10581,12 +10588,16 @@ export class SessionManager implements ISessionManager {
           managed.messages.push(userMessage)
 
           // POO-293: stage the inlined skill bodies and the satisfied slugs
-          // for the injection + agent.chat call further down this path.
+          // for the injection + agent.chat call further down this path, plus
+          // the unavailable slugs so the turn is not failed for them.
           if (skillMentionResolution?.context) {
             managed.pendingSkillMentionContext = skillMentionResolution.context
           }
           if (skillMentionResolution && skillMentionResolution.inlinedSlugs.length > 0) {
             managed.pendingSatisfiedSkillSlugs = skillMentionResolution.inlinedSlugs
+          }
+          if (skillMentionResolution && skillMentionResolution.unavailableSlugs.length > 0) {
+            managed.pendingUnavailableSkillSlugs = skillMentionResolution.unavailableSlugs
           }
 
           if (rpcContext?.forceQueue && message.startsWith('[Task event]')) {
@@ -11144,13 +11155,26 @@ export class SessionManager implements ISessionManager {
       cliChatOwnerToken = cliTurnOwnerToken
       // POO-293: pass the slugs whose SKILL.md bodies were already inlined
       // into effectiveMessage so the agent skips the read-first directive
-      // and prerequisites for exactly those skills.
+      // and prerequisites for exactly those skills, plus the unavailable
+      // slugs (disabled / not_found, already explained in the message) so
+      // the agent does not fail the turn for them.
       const satisfiedSkillSlugs = managed.pendingSatisfiedSkillSlugs
       managed.pendingSatisfiedSkillSlugs = undefined
+      const unavailableSkillSlugs = managed.pendingUnavailableSkillSlugs
+      managed.pendingUnavailableSkillSlugs = undefined
+      // Which list is non-empty decides which key rides; with neither, the
+      // third argument stays undefined (no mention options at all).
+      const chatOptions =
+        (satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0) || (unavailableSkillSlugs && unavailableSkillSlugs.length > 0)
+          ? {
+              ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
+              ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
+            }
+          : undefined
       const chatIterator = agent.chat(
         effectiveMessage,
         modelInputAttachments.attachments,
-        satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : undefined,
+        chatOptions,
       )
       sessionLog.info('Got chat iterator, starting iteration...')
       // POO-134: the Goal binding captured at bind time — the chat loop judges

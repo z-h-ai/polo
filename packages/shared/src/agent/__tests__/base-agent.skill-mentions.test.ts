@@ -132,3 +132,78 @@ describe('BaseAgent chat with satisfiedSkillSlugs (POO-293)', () => {
     expect((error as { message: string }).message).toBe('Skill(s) not found: ghost')
   })
 })
+
+describe('BaseAgent chat with unavailableSkillSlugs (POO-293)', () => {
+  let root: string
+  let alpha: LoadedSkill
+  let beta: LoadedSkill
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'base-agent-skill-mentions-'))
+    alpha = await makeSkill(root, 'alpha', 'Alpha')
+    beta = await makeSkill(root, 'beta', 'Beta')
+  })
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+
+  function makeAgent(skills: LoadedSkill[]): TestAgent {
+    return new TestAgent(createMockBackendConfig({
+      workspace: createMockWorkspace({ rootPath: root }),
+      canonicalSkills: { load: async () => skills, authorize: async () => {}, finish: async () => {} },
+    }))
+  }
+
+  it('an unavailable slug never fails the turn: no error, no prerequisite, no directive, mention still rewritten', async () => {
+    // The agent's own loader knows nothing about the slug (the server already
+    // classified it as disabled / not_found and explained it in the message).
+    const agent = makeAgent([])
+    const events = await collectEvents(agent.chat(`[skill:turned-off] inspect`, undefined, { unavailableSkillSlugs: ['turned-off'] }))
+
+    expect(events.some(event => event.type === 'error')).toBe(false)
+    expect(events[events.length - 1]?.type).toBe('complete')
+    expect(agent.chatCalls).toHaveLength(1)
+    expect(agent.chatCalls[0]!.message).toContain('[Mentioned skill: turned-off (slug: turned-off)]')
+    expect(agent.chatCalls[0]!.message).not.toContain('(skill: turned-off)')
+    expect(skillPrerequisiteBlockReason(agent)).toBeUndefined()
+  })
+
+  it('satisfied and unavailable lists compose: satisfied skips prerequisites, the turn keeps running', async () => {
+    const agent = makeAgent([])
+    const events = await collectEvents(agent.chat(`[skill:alpha] and [skill:turned-off] inspect`, undefined, {
+      satisfiedSkillSlugs: ['alpha'],
+      unavailableSkillSlugs: ['turned-off'],
+    }))
+
+    expect(events.some(event => event.type === 'error')).toBe(false)
+    expect(events[events.length - 1]?.type).toBe('complete')
+    expect(agent.chatCalls).toHaveLength(1)
+    const sent = agent.chatCalls[0]!.message
+    // Neither slug resolves agent-side, so the rewrite carries the raw slug.
+    expect(sent).toContain('[Mentioned skill: alpha (slug: alpha)]')
+    expect(sent).toContain('[Mentioned skill: turned-off (slug: turned-off)]')
+    expect(sent).not.toContain('(skill: alpha)')
+    expect(sent).not.toContain('(skill: turned-off)')
+    expect(skillPrerequisiteBlockReason(agent)).toBeUndefined()
+  })
+
+  it('a slug on neither list still fails the turn and the error lists only it', async () => {
+    const agent = makeAgent([])
+    const events = await collectEvents(agent.chat(`[skill:turned-off] and [skill:ghost]`, undefined, { unavailableSkillSlugs: ['turned-off'] }))
+
+    const error = events.find(event => event.type === 'error')
+    expect(error).toBeDefined()
+    expect((error as { message: string }).message).toBe('Skill(s) not found: ghost')
+    expect(agent.chatCalls).toHaveLength(0)
+  })
+
+  it('without the option a missing skill keeps failing (unchanged behavior)', async () => {
+    const agent = makeAgent([])
+    const events = await collectEvents(agent.chat(`[skill:ghost] inspect`))
+
+    const error = events.find(event => event.type === 'error')
+    expect(error).toBeDefined()
+    expect((error as { message: string }).message).toBe('Skill(s) not found: ghost')
+  })
+})

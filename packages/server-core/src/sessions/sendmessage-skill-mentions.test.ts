@@ -179,7 +179,9 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls[0]!.message.trimEnd().endsWith('</system-reminder>')).toBe(true)
     expect(chatCalls[0]!.message).toContain('"turned-off" (disabled)')
     expect(chatCalls[0]!.message).toContain('"ghost" (not_found)')
-    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'] })
+    // The disabled / not_found mentions ride along so the agent does not fail
+    // the turn for slugs the server already explained inside the message.
+    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'], unavailableSkillSlugs: ['turned-off', 'ghost'] })
 
     // Staged fields were consumed
     expect((managed as unknown as { pendingSkillMentionContext?: string }).pendingSkillMentionContext).toBeUndefined()
@@ -221,6 +223,49 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls[0]!.options).toBeUndefined()
     const userMessage = persistedUserMessage('sm-mention-plain')
     expect(userMessage.skillMentions).toBeUndefined()
+  })
+
+  it('only unavailable mentions: the reminder reaches the model and chat gets unavailableSkillSlugs without the satisfied key', async () => {
+    installAgent()
+    catalogBehavior.catalog = {
+      callable: [],
+      unavailable: [{ slug: 'turned-off', name: 'Turned Off', source: 'project', state: 'disabled' }],
+    }
+    const managed = seedProjectSession('sm-mention-unavailable')
+
+    await sm.sendMessage('sm-mention-unavailable', 'check [skill:turned-off] and [skill:ghost]')
+
+    const userMessage = managed.messages.find(m => m.role === 'user')
+    expect(userMessage!.skillMentions).toEqual([
+      { slug: 'turned-off', state: 'disabled', source: 'project', name: 'Turned Off' },
+      { slug: 'ghost', state: 'not_found' },
+    ])
+    expect(chatCalls).toHaveLength(1)
+    // The turn RUNS ON (Plan D2): the model receives the reminder…
+    expect(chatCalls[0]!.message.trimEnd().endsWith('</system-reminder>')).toBe(true)
+    expect(chatCalls[0]!.message).toContain('"turned-off" (disabled)')
+    expect(chatCalls[0]!.message).toContain('"ghost" (not_found)')
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    // …and the agent is told these slugs are the server's business, in
+    // mention order and without the satisfiedSkillSlugs key.
+    expect(chatCalls[0]!.options).toEqual({ unavailableSkillSlugs: ['turned-off', 'ghost'] })
+    expect((managed as unknown as { pendingUnavailableSkillSlugs?: string[] }).pendingUnavailableSkillSlugs).toBeUndefined()
+  })
+
+  it('a resolvable mention alongside an unavailable one passes both lists to chat', async () => {
+    installAgent()
+    catalogBehavior.catalog = {
+      callable: [projectSkillFixture('alpha', 'Alpha')],
+      unavailable: [{ slug: 'turned-off', name: 'Turned Off', source: 'project', state: 'disabled' }],
+    }
+    seedProjectSession('sm-mention-mixed')
+
+    await sm.sendMessage('sm-mention-mixed', 'check [skill:alpha] and [skill:turned-off]')
+
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.message).toContain('<invoked_skills>')
+    expect(chatCalls[0]!.message).toContain('"turned-off" (disabled)')
+    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'], unavailableSkillSlugs: ['turned-off'] })
   })
 
   it('catalog failure: the message is still sent and the snapshot is empty', async () => {

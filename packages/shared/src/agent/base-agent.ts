@@ -1232,7 +1232,12 @@ ${formattedMessages}
     if (missingSkills.length > 0) {
       // POO-293: satisfied slugs are the server's responsibility (their body
       // rode in with the message) — never a local `Skill(s) not found` error.
-      const unresolvedSkills = missingSkills.filter(slug => !satisfiedSkillSlugs.has(slug));
+      // Unavailable slugs (disabled / not found) were already classified and
+      // explained to the model inside this turn's message by the server —
+      // failing the turn here would keep that explanation from ever reaching
+      // it. Plan D2: the turn runs on and the model answers truthfully.
+      const unavailableSkillSlugs = new Set(options?.unavailableSkillSlugs ?? []);
+      const unresolvedSkills = missingSkills.filter(slug => !satisfiedSkillSlugs.has(slug) && !unavailableSkillSlugs.has(slug));
       if (unresolvedSkills.length > 0) {
         yield { type: 'error', message: `Skill(s) not found: ${unresolvedSkills.join(', ')}` };
         yield { type: 'complete' };

@@ -391,6 +391,10 @@ export interface ChatOptions {
    *  message by the server; the agent skips the read-first directive and
    *  prerequisites for exactly those skills. */
   satisfiedSkillSlugs?: string[];
+  /** POO-293: slugs the user named that the server already classified as
+   *  disabled / not found and explained to the model inside this turn's
+   *  message. The agent must not fail the turn for them. */
+  unavailableSkillSlugs?: string[];
 }
 
 /**
