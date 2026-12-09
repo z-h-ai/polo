@@ -210,7 +210,7 @@ export function OnboardingWizard({
         )
 
       case 'admin-kicked':
-        return <AdminKickedStep onRelogin={onAdminRelogin!} />
+        return <AdminKickedStep onRelogin={() => onAdminRelogin!()} />
 
       case 'welcome':
         return (
