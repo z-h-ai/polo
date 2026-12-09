@@ -252,7 +252,7 @@
   "browserArea.file.showInFactsPage": "ファクトページで開く",
   "browserArea.file.showInFilesPage": "ファイルページで表示",
   "browserArea.file.sourceOnlyNotice": "安全のため、この場所の HTML ファイルはソースコードのみで表示されます",
-  "browserArea.file.tooLarge": "ファイルが大きすぎてアプリ内で表示できません",
+  "browserArea.file.tooLarge": "ファイルが大きすぎてプレビューできません",
   "browserArea.file.unverifiedVersion": "端末のコピーが最新バージョンか確認できませんでした",
   "browserArea.file.versionNotice": "v{{referenced}} を参照しています。最新バージョン v{{current}} を表示しています",
   "browserArea.fileFallback.invalidPath": "このファイルパスを認識できません",

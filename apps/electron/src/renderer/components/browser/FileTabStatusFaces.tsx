@@ -150,9 +150,25 @@ export function MissingFileFace({ tab, sessionId }: { tab: BrowserAreaTabInfo; s
  * POO-304 (D3): the dismissible 「已打开：<找到的路径>」 notice above a
  * recovered tab's regular viewer content. POO-304 U2 (review P3): dismissal
  * is remembered PER PATH at module level — switching away and back must not
- * resurrect a notice the user already closed.
+ * resurrect a notice the user already closed. 清理批: the set is CAPPED
+ * (oldest-evicted FIFO) so a very long session walking many recovered paths
+ * cannot grow it without bound — the memory only needs to cover the paths a
+ * user actually switches between, not every path since launch.
  */
+const DISMISSED_RECOVERED_PATHS_MAX = 200
 const dismissedRecoveredPaths = new Set<string>()
+
+function rememberDismissedRecoveredPath(path: string): void {
+  // Re-insertion refreshes nothing (a plain Set keeps insertion order), so the
+  // eviction below always drops the LONGEST-idle entry — good enough for a
+  // bound on a UI nicety; exact LRU bookkeeping would buy nothing.
+  if (dismissedRecoveredPaths.has(path)) dismissedRecoveredPaths.delete(path)
+  dismissedRecoveredPaths.add(path)
+  if (dismissedRecoveredPaths.size > DISMISSED_RECOVERED_PATHS_MAX) {
+    const oldest = dismissedRecoveredPaths.values().next().value
+    if (oldest !== undefined) dismissedRecoveredPaths.delete(oldest)
+  }
+}
 
 export function RecoveredNotice({ path }: { path: string }) {
   const { t } = useTranslation()
@@ -170,7 +186,7 @@ export function RecoveredNotice({ path }: { path: string }) {
         aria-label={t('common.close')}
         data-testid="browser-area-file-recovered-dismiss"
         onClick={() => {
-          dismissedRecoveredPaths.add(path)
+          rememberDismissedRecoveredPath(path)
           setDismissed(true)
         }}
         className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -181,8 +197,10 @@ export function RecoveredNotice({ path }: { path: string }) {
   )
 }
 
-/** Rule 15: the read gate for the SOURCE face — 100 MB, matching the preview overlays. */
-const SOURCE_ONLY_MAX_BYTES = 100 * 1024 * 1024
+/** Rule 15: the read gate for the SOURCE face — 100 MB, decimal (Spec 大小 口径:
+ * 100MB = 100,000,000 bytes, the same wording as the >50 MB confirm gate and
+ * the preview render gate). */
+const SOURCE_ONLY_MAX_BYTES = 100_000_000
 
 /**
  * POO-304 (D2 / FP-18): the read-only SOURCE face for an HTML-family file

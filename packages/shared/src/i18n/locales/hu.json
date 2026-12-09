@@ -252,7 +252,7 @@
   "browserArea.file.showInFactsPage": "Megnyitás a tények oldalon",
   "browserArea.file.showInFilesPage": "Megjelenítés a fájlok oldalon",
   "browserArea.file.sourceOnlyNotice": "Biztonsági okból az ezen a helyen lévő HTML-fájlok csak forrásként jelennek meg",
-  "browserArea.file.tooLarge": "A fájl túl nagy ahhoz, hogy az alkalmazásban megjelenjen",
+  "browserArea.file.tooLarge": "A fájl túl nagy az előnézethez",
   "browserArea.file.unverifiedVersion": "Nem sikerült megerősíteni, hogy a helyi másolat a legújabb verzió-e",
   "browserArea.file.versionNotice": "Hivatkozás: v{{referenced}}; a legújabb verzió jelenik meg: v{{current}}",
   "browserArea.fileFallback.invalidPath": "Ez a fájlútvonal nem ismerhető fel",

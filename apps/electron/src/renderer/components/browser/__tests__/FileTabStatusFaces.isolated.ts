@@ -95,12 +95,24 @@ describe('POO-304 U2: the 「找不到文件」 face matches the final-q4-a 定�
     expect(firstChild?.textContent).toContain('browserArea.file.notFoundTitle')
     const candidates = view.getByTestId('browser-area-file-missing-candidates')
     expect(candidates.className).not.toContain('text-left')
-    // Each candidate row: the subfolder hint does NOT carry ml-auto — it
-    // follows the file name (定案: the pair is centered as one group).
+    // Each candidate row: the row itself centers its content, and the
+    // SUBFOLDER HINT SPAN — the element the old `ml-auto` actually lived on —
+    // does NOT carry it (定案: the hint follows the file name as one centered
+    // group, never pushed to the row's far end). 清理批: the no-ml-auto
+    // assertion used to be pinned on the row BUTTON, which never had the
+    // class — the hint span is what the layout ruling is about.
     for (const row of Array.from(candidates.querySelectorAll('button'))) {
-      expect(row.className).not.toContain('ml-auto')
       expect(row.className).toContain('justify-center')
+      const spans = Array.from(row.querySelectorAll('span'))
+      expect(spans.length).toBeGreaterThanOrEqual(1)
+      // The hint is the LAST span (after the file name); when the candidate
+      // carries a dir, it renders — and it must not carry ml-auto.
+      const hint = spans.at(-1) as HTMLElement
+      expect(hint.className).not.toContain('ml-auto')
     }
+    // And concretely: the candidate WITH a subfolder shows the hint text.
+    const withDir = view.getAllByTestId('browser-area-file-missing-candidate')[0]!
+    expect(withDir.textContent).toContain('归档-2025')
   })
 
   it('a candidate click opens it and closes THIS tab (the FP-16 bridge, unchanged)', async () => {
@@ -116,11 +128,23 @@ describe('POO-304 U2: the 「找不到文件」 face matches the final-q4-a 定�
 
 describe('POO-304 U2: SourceOnlyFace respects the 100 MB gate (rule 15)', () => {
   it('over the gate: the 文件过大 face shows and readFile is never called', async () => {
-    const tab = tabFixture({ url: '/tmp/sess/big.html', sizeBytes: 100 * 1024 * 1024 + 1 })
+    // 清理批: the Spec's decimal 口径 — 100MB = 100,000,000 bytes, so the
+    // FIRST byte over the gate is 100,000,001 (the old binary-MiB constant
+    // let ~4.9 MB slip past the boundary).
+    const tab = tabFixture({ url: '/tmp/sess/big.html', sizeBytes: 100_000_001 })
     const view = render(createElement(SourceOnlyFace as unknown as (props: Record<string, unknown>) => React.ReactElement, { tab: tab as never }))
     expect(view.getByTestId('browser-area-file-source-too-large').textContent).toBe('browserArea.file.tooLarge')
     await act(async () => {})
     expect(apiCalls.readFile).toHaveLength(0)
+  })
+
+  it('at the gate — exactly 100,000,000 bytes — the source still loads (boundary is not over)', async () => {
+    const tab = tabFixture({ url: '/tmp/sess/boundary.html', sizeBytes: 100_000_000 })
+    const view = render(createElement(SourceOnlyFace as unknown as (props: Record<string, unknown>) => React.ReactElement, { tab: tab as never }))
+    await act(async () => {})
+    expect(view.queryByTestId('browser-area-file-source-too-large')).toBeNull()
+    expect(apiCalls.readFile).toHaveLength(1)
+    expect(view.getByTestId('browser-area-file-source-only').textContent).toContain('<html>src</html>')
   })
 
   it('at or under the gate: the source loads as before', async () => {
@@ -142,8 +166,6 @@ describe('POO-304 U2: SourceOnlyFace respects the 100 MB gate (rule 15)', () => 
 })
 
 describe('POO-304 U2: the RecoveredNotice dismissal survives a remount (module-level, per path)', () => {
-  const RECOVERED = tabFixture({ url: '/tmp/sess/找回.md' })
-
   it('dismiss → unmount → remount the SAME tab: the notice stays gone; another path is unaffected', async () => {
     const first = render(createElement(RecoveredNotice as unknown as (props: Record<string, unknown>) => React.ReactElement, { path: '/tmp/sess/找回.md' }))
     expect(first.getByTestId('browser-area-file-recovered-notice')).toBeTruthy()
@@ -161,7 +183,29 @@ describe('POO-304 U2: the RecoveredNotice dismissal survives a remount (module-l
     expect(third.getByTestId('browser-area-file-recovered-notice')).toBeTruthy()
   })
 
-  it('RECOVERED fixture sanity: the notice is about the recovered tab url', () => {
-    expect(RECOVERED.url).toBe('/tmp/sess/找回.md')
+  it('the notice names the path it recovered — the 「已打开：<路径>」 line, title carrying the full spelling', () => {
+    // 清理批: replaces the old fixture-sanity case (it only re-read a
+    // constant) with the rendering assertion the fixture was standing in for.
+    const view = render(createElement(RecoveredNotice as unknown as (props: Record<string, unknown>) => React.ReactElement, { path: '/tmp/sess/notice-line.md' }))
+    const notice = view.getByTestId('browser-area-file-recovered-notice')
+    expect(notice.textContent).toContain('browserArea.file.recovered')
+    const span = notice.querySelector('span') as HTMLElement
+    expect(span.title).toBe('/tmp/sess/notice-line.md')
+  })
+
+  it('清理批: the dismissal memory is CAPPED — the oldest evicted path re-notifies, the newest stays dismissed', async () => {
+    // Dismiss 201 distinct paths: the module-level set keeps the LAST 200,
+    // so the FIRST eviction resurrects its notice while the last stays gone.
+    for (let i = 0; i <= 200; i++) {
+      const path = `/tmp/sess/cap-${i}.md`
+      const view = render(createElement(RecoveredNotice as unknown as (props: Record<string, unknown>) => React.ReactElement, { path }))
+      await act(async () => { fireEvent.click(view.getByTestId('browser-area-file-recovered-dismiss')) })
+      view.unmount()
+    }
+    const evicted = render(createElement(RecoveredNotice as unknown as (props: Record<string, unknown>) => React.ReactElement, { path: '/tmp/sess/cap-0.md' }))
+    expect(evicted.getByTestId('browser-area-file-recovered-notice')).toBeTruthy()
+    evicted.unmount()
+    const kept = render(createElement(RecoveredNotice as unknown as (props: Record<string, unknown>) => React.ReactElement, { path: '/tmp/sess/cap-200.md' }))
+    expect(kept.queryByTestId('browser-area-file-recovered-notice')).toBeNull()
   })
 })

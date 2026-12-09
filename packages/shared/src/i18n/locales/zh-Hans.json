@@ -252,7 +252,7 @@
   "browserArea.file.showInFactsPage": "在事实页打开",
   "browserArea.file.showInFilesPage": "在文件页中显示",
   "browserArea.file.sourceOnlyNotice": "出于安全考虑，这个位置的 HTML 文件只显示源码",
-  "browserArea.file.tooLarge": "文件过大，无法在应用内显示",
+  "browserArea.file.tooLarge": "文件过大，无法预览",
   "browserArea.file.unverifiedVersion": "未能确认本机副本是否为最新版本",
   "browserArea.file.versionNotice": "引用的是 v{{referenced}}，当前显示最新版本 v{{current}}",
   "browserArea.fileFallback.invalidPath": "无法识别这个文件路径",

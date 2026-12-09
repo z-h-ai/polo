@@ -252,7 +252,7 @@
   "browserArea.file.showInFactsPage": "Abrir en la página de hechos",
   "browserArea.file.showInFilesPage": "Mostrar en la página de archivos",
   "browserArea.file.sourceOnlyNotice": "Por seguridad, los archivos HTML de esta ubicación se muestran solo como código fuente",
-  "browserArea.file.tooLarge": "El archivo es demasiado grande para mostrarlo en la aplicación",
+  "browserArea.file.tooLarge": "El archivo es demasiado grande para previsualizarlo",
   "browserArea.file.unverifiedVersion": "No se pudo confirmar si la copia local es la versión más reciente",
   "browserArea.file.versionNotice": "Se referenció v{{referenced}}; se muestra la versión más reciente v{{current}}",
   "browserArea.fileFallback.invalidPath": "No se puede reconocer esta ruta de archivo",
