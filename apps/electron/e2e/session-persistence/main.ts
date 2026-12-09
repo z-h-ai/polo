@@ -86,6 +86,7 @@ const COPY = {
   home: '首页',
 }
 const SELECT_SCREEN_SELECTOR = '[data-testid="product-space-select-screen"]'
+const LOGOUT_LABEL = '退出登录'
 const HOME_TITLE_SELECTOR = '[data-testid="home-directory-title"]'
 const CURRENT_SPACE_SELECTOR = '[data-testid="product-space-current-label"]'
 /** Cold-boot offline face of the app directory (connection-failed + retry). */
@@ -467,10 +468,22 @@ async function runS2Assert(): Promise<void> {
     emit('relaunch_gate_present', { note: 'space-select gate on relaunch; logging out from the gate surface' })
     await click('[data-testid="product-space-select-logout"]')
   } else {
-    await waitForSelector('[data-testid="sidebar-user-menu-trigger"]')
-    await click('[data-testid="sidebar-user-menu-trigger"]')
-    await waitForSelector('[data-testid="sidebar-user-menu-logout"]')
-    await click('[data-testid="sidebar-user-menu-logout"]')
+    // Integrated Home (with POO-313) renders the top-bar account bubble; the
+    // left sidebar is not present on this surface. The logout item is
+    // identified by its localized label and is guarded by a confirm dialog.
+    await waitForSelector('[data-testid="topbar-account"]')
+    await click('[data-testid="topbar-account"]')
+    await waitFor('the logout menu item', () => evaluate<boolean>(`
+      Boolean([...document.querySelectorAll('[role="menuitem"]')]
+        .find((el) => el.textContent?.trim() === ${JSON.stringify(LOGOUT_LABEL)}))
+    `))
+    await evaluate<void>(`
+      [...document.querySelectorAll('[role="menuitem"]')]
+        .find((el) => el.textContent?.trim() === ${JSON.stringify(LOGOUT_LABEL)})
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    `)
+    await waitForSelector('[data-testid="topbar-logout-confirm"]')
+    await click('[data-testid="confirm-dialog-action"]')
   }
 
   // The account menu RPC path must clear the encrypted credentials.
