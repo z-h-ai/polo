@@ -490,10 +490,12 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
   //      lookAfterCurrentFlushSite) — otherwise the steer starts its own
   //      segment (Pi two-phase) and the next segment's terminal flush
   //      answers it. Anything else (`steered` undefined or falsy: plain
-  //      direct sends, queued-for-replay, legacy data) does NOT drain. At
-  //      the final-response site with NO later user message at all, patch
-  //      B7 (P2) additionally merges each drained row's resolved mentions
-  //      into the reply's named list (see flushCurrentTurn).
+  //      direct sends, queued-for-replay, legacy data) does NOT drain. Patch
+  //      B8 (arbiter re-ruling, supersedes the B7 P2 gate): EVERY terminal
+  //      flush that drained merges each drained row's resolved mentions into
+  //      THAT turn's named list — unconditional, because the steer went into
+  //      the turn's model input regardless of how the turn ended or whether
+  //      another user message follows (see flushCurrentTurn).
   const unansweredUserMessages: Message[] = []
 
   // POO-293 B7: index of the message the main loop is currently visiting —
@@ -525,14 +527,7 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
 
   const flushCurrentTurn = (
     interrupted = false,
-    dequeueAnsweredUserMessage: FlushDequeueDecision = false,
-    // POO-293 B7 (P2): set ONLY at the final-response site. A drain there
-    // merges the drained rows' resolved mentions into THIS turn's named list
-    // (the steer was absorbed by the turn this response answers) — and only
-    // when no user message follows at all ('array-end'): with a later user
-    // message the drained head's row stays out of the reply's named list,
-    // matching shapes 8 / 10(a)-(d) / the existingMessageId re-steer shape.
-    mergeDrainedSteeredIntoTurn = false
+    dequeueAnsweredUserMessage: FlushDequeueDecision = false
   ) => {
     const flushedTurn = currentTurn
     // POO-293 B7: captured before the dequeue below — the dequeued head
@@ -620,10 +615,22 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // this flush drained when they were absorbed by THIS turn. Computed
       // AFTER the interrupted remap above, so tools that were running when
       // interrupted (now error) are not counted.
+      // POO-293 patch B8 (arbiter re-ruling, supersedes the B7 P2 gate): the
+      // merge is UNCONDITIONAL — every terminal flush that drained (final
+      // response, plan, info interruption, error/warning 'always',
+      // session-complete fallback) merges the drained rows' resolved mentions
+      // into THIS turn's named list (after the head's named entries, before
+      // the automatic ones): the steer was absorbed into the model input of
+      // the turn it answers, no matter how that turn ended or whether another
+      // user message follows. lookAfterCurrentFlushSite stays only for the
+      // delayed drain itself — 'work-first' never drains, so it never merges;
+      // 'user-next' and 'array-end' merge alike. The drained rows leave the
+      // queue in this same flush, so their mentions cannot leak into any
+      // later turn.
       const usedSkills = computeUsedSkills(
         queueHeadAtFlush?.skillMentions,
         currentTurn.activities,
-        mergeDrainedSteeredIntoTurn && lookahead === 'array-end' ? drainedMentionSnapshots : []
+        drainedMentionSnapshots
       )
       if (usedSkills) {
         currentTurn.usedSkills = usedSkills
@@ -883,11 +890,12 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       // POO-293 B5 (rule 1): a final response truly ends the turn — release
       // the queue head (unchanged from B2). The B6 steered-head drain lives
       // inside flushCurrentTurn and follows EVERY terminal dequeue; patch B7
-      // adds the delayed judgment to that drain and — at THIS site only,
-      // when nothing follows the response — merges the drained rows' resolved
-      // mentions into the turn's named list.
+      // adds the delayed judgment to that drain, and patch B8 (arbiter
+      // re-ruling, supersedes the B7 P2 gate) makes every draining flush —
+      // this site included — merge the drained rows' resolved mentions into
+      // the turn's named list.
       if (!message.isStreaming) {
-        flushCurrentTurn(false, true, true)
+        flushCurrentTurn(false, true)
       }
       continue
     }

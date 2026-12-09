@@ -640,13 +640,15 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     expect(turns[1]!.response).toBeDefined()
   })
 
-  it('shape 8 (steer residue): the final-reply dequeue DRAINS the steered head — [b] never leaks', () => {
+  it('shape 8 (steer residue): the final-reply dequeue DRAINS the steered head — [b] joins u1\'s reply, never leaks', () => {
     resetCounters()
     // u2 was STEERED into u1's turn — the server stamped the persisted
     // `steered: true` admission flag at admission (patch B6). u1's reply
     // answers both. Rule 8: after dequeuing u1, the drain releases u2 too —
     // without it u2 sits at the head forever and every later turn
-    // mis-attributes to [b].
+    // mis-attributes to [b]. Patch B8: the drain also merges u2's resolved
+    // snapshot into u1's reply's named list (unconditional merge — u3
+    // following changes nothing).
     const messages = [
       mentionMessage('u1 use [skill:alpha]', 'alpha'),
       piRead('read-one', 1),
@@ -660,7 +662,9 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
     expect(turns).toHaveLength(3)
     expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
-    expect(usedSlugs(turns[1])).toEqual(['alpha', 'read-two'])
+    // Patch B8 merge: the drained u2's resolved snapshot joins u1's reply's
+    // named list (after alpha, before the automatic read-two).
+    expect(usedSlugs(turns[1])).toEqual(['alpha', 'beta', 'read-two'])
     // The drain worked: u3's turn reads [c], NOT u2's leaked [b].
     expect(usedSlugs(turns[2])).toEqual(['gamma'])
 
@@ -746,7 +750,9 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const shape8Reloaded = assistantTurnsOf(
       groupMessagesByTurn(JSON.parse(JSON.stringify(shape8)) as Message[], { isSessionProcessing: false })
     ).map(usedSlugs)
-    expect(shape8Live).toEqual([['alpha', 'read-one'], ['alpha', 'read-two'], ['gamma']])
+    // Patch B8: the steered u2's [b] merges into the reply segment's named
+    // list (unconditional), live and reloaded alike.
+    expect(shape8Live).toEqual([['alpha', 'read-one'], ['alpha', 'beta', 'read-two'], ['gamma']])
     expect(shape8Reloaded).toEqual(shape8Live)
 
     // B7 小项 —「实时无章 / 重载有章」对照：同一序列两个版本，只差 u2 上的
@@ -773,10 +779,12 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const stampedReloaded = assistantTurnsOf(
       groupMessagesByTurn(JSON.parse(JSON.stringify(buildContrast(true))) as Message[], { isSessionProcessing: false })
     ).map(usedSlugs)
-    expect(stampedReloaded).toEqual([['alpha', 'read-one'], ['alpha', 'read-two'], ['gamma']])
+    // Patch B8: with the stamp the drain fires and the drained u2's [b]
+    // merges into the reply segment's named list.
+    expect(stampedReloaded).toEqual([['alpha', 'read-one'], ['alpha', 'beta', 'read-two'], ['gamma']])
   })
 
-  it('shape 10 (B6): the drain rides EVERY terminal dequeue — plan, info interruption, error, session-complete fallback', () => {
+  it('shape 10 (B6+B8): the drain rides EVERY terminal dequeue and merges [b] — plan, info interruption, error, session-complete fallback', () => {
     // Patch B6: a steered message absorbed by a turn is answered by THAT turn
     // even when the turn ends on a plan or is interrupted — the drain loop
     // moved from the final-response site into flushCurrentTurn's dequeue
@@ -785,7 +793,10 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     // terminal message — that segment's flush is the terminal dequeue under
     // test. A later u3 turn observes the queue: under B5 (drain only at the
     // final response) u2 stayed at the head and u3's turn mis-attributed to
-    // [b], so the final ['gamma'] assertion is red against B5.
+    // [b], so the final ['gamma'] assertion is red against B5. Patch B8
+    // (arbiter re-ruling, supersedes the B7 P2 gate): the drained u2's [b]
+    // merges into the terminal segment's named list at EVERY variant —
+    // unconditional, so each segment reads ['alpha', 'beta', 'read-two'].
     resetCounters()
 
     // (a) plan ending (rule 3): the plan flush dequeues u1 AND drains u2.
@@ -801,7 +812,8 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const planTurns = assistantTurnsOf(groupMessagesByTurn(planVariant, { isSessionProcessing: false }))
     expect(planTurns).toHaveLength(3)
     expect(usedSlugs(planTurns[0])).toEqual(['alpha', 'read-one'])
-    expect(usedSlugs(planTurns[1])).toEqual(['alpha', 'read-two'])
+    // Drained at the plan flush — patch B8 merges u2's [b] into the segment.
+    expect(usedSlugs(planTurns[1])).toEqual(['alpha', 'beta', 'read-two'])
     // Drained at the plan flush: u3's turn reads [c], not u2's leaked [b].
     expect(usedSlugs(planTurns[2])).toEqual(['gamma'])
 
@@ -819,7 +831,9 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const infoTurns = assistantTurnsOf(groupMessagesByTurn(infoVariant, { isSessionProcessing: false }))
     expect(infoTurns).toHaveLength(3)
     expect(usedSlugs(infoTurns[0])).toEqual(['alpha', 'read-one'])
-    expect(usedSlugs(infoTurns[1])).toEqual(['alpha', 'read-two'])
+    // Drained at the interruption flush — patch B8 merges u2's [b] into the
+    // interrupted segment.
+    expect(usedSlugs(infoTurns[1])).toEqual(['alpha', 'beta', 'read-two'])
     // Drained at the interruption flush: u3's turn keeps its own [c].
     expect(usedSlugs(infoTurns[2])).toEqual(['gamma'])
 
@@ -837,7 +851,9 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const errorTurns = assistantTurnsOf(groupMessagesByTurn(errorVariant, { isSessionProcessing: false }))
     expect(errorTurns).toHaveLength(3)
     expect(usedSlugs(errorTurns[0])).toEqual(['alpha', 'read-one'])
-    expect(usedSlugs(errorTurns[1])).toEqual(['alpha', 'read-two'])
+    // Drained at the error 'always' flush — patch B8 merges u2's [b] into
+    // the error-ended segment.
+    expect(usedSlugs(errorTurns[1])).toEqual(['alpha', 'beta', 'read-two'])
     expect(usedSlugs(errorTurns[2])).toEqual(['gamma'])
 
     // (d) session-complete fallback (rule 2): the last segment ends on its
@@ -845,8 +861,8 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     // drains u2. The fallback is the grouping's FINAL flush, so no later
     // turn exists to observe the drained head — the observable contract
     // locked here is that the fallback segment still attributes from the
-    // head u1 (u2's [b] never steals it); the drain itself is the uniform
-    // post-attribution step from the patch sheet.
+    // head u1 (u2's [b] never steals it); patch B8 additionally merges u2's
+    // resolved snapshot into that segment's named list.
     const fallbackVariant = [
       mentionMessage('u1 use [skill:alpha]', 'alpha'),
       piRead('read-one', 1),
@@ -857,7 +873,8 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const fallbackTurns = assistantTurnsOf(groupMessagesByTurn(fallbackVariant, { isSessionProcessing: false }))
     expect(fallbackTurns).toHaveLength(2)
     expect(usedSlugs(fallbackTurns[0])).toEqual(['alpha', 'read-one'])
-    expect(usedSlugs(fallbackTurns[1])).toEqual(['alpha', 'read-two'])
+    // Drained at the fallback flush — patch B8 merges u2's [b] into it.
+    expect(usedSlugs(fallbackTurns[1])).toEqual(['alpha', 'beta', 'read-two'])
     expect(fallbackTurns[1]!.isComplete).toBe(true)
   })
 
@@ -905,14 +922,16 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     expect(usedSlugs(turns[1])).toEqual(['alpha', 'beta', 'read-two'])
   })
 
-  it('shape 13 (B7, existingMessageId re-steer): the drain still fires before u3, and F1 keeps [a]', () => {
+  it('shape 13 (B7→B8, existingMessageId re-steer): the drain fires before u3 and merges [b] into F1', () => {
     resetCounters()
     // A replayed existingMessageId steered into the live turn; the reply F1
     // lands and u3 follows immediately. The delayed judgment finds u3 (a user
     // message) right after F1 — no tool/assistant work in between — so the
-    // drain releases u2 (its [b] never leaks onto u3's reply), while the
-    // merge stays off (a later user message exists), leaving F1's segment
-    // attributed to u1 alone.
+    // drain releases u2 (its [b] never leaks onto u3's reply). Patch B8
+    // (arbiter re-ruling, supersedes the B7 P2 'user-next' keeps the merge
+    // off): the merge is unconditional — u2's resolved snapshot joins F1's
+    // named list (the steer was absorbed by the turn F1 answers) — while
+    // u3's own turn stays [c].
     const messages = [
       mentionMessage('u1 use [skill:alpha]', 'alpha'),
       createToolMessage(),
@@ -924,7 +943,9 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
     expect(turns).toHaveLength(3)
     expect(usedSlugs(turns[0])).toEqual(['alpha'])
-    expect(usedSlugs(turns[1])).toEqual(['alpha'])
+    // Patch B8 merge: the drained u2's [b] joins F1's named list even though
+    // a user message (u3) follows the flush.
+    expect(usedSlugs(turns[1])).toEqual(['alpha', 'beta'])
     expect(usedSlugs(turns[2])).toEqual(['gamma'])
   })
 
