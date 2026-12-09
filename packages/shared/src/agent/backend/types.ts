@@ -387,6 +387,10 @@ export interface ChatOptions {
   isRetry?: boolean;
   /** Override thinking level for this message only */
   thinkingOverride?: ThinkingLevel;
+  /** POO-293: slugs whose SKILL.md body was already inlined into this turn's
+   *  message by the server; the agent skips the read-first directive and
+   *  prerequisites for exactly those skills. */
+  satisfiedSkillSlugs?: string[];
 }
 
 /**

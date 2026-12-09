@@ -1,0 +1,319 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+
+// ---- Module seams (installed BEFORE SessionManager is imported) ----
+// The catalog loader is stubbed at the module boundary; everything else in the
+// projection module stays real. resolveCanonicalSkillContext always reports an
+// active space so the session's trusted scope resolves in this harness.
+const catalogBehavior: {
+  catalog: unknown | null
+  throwError: boolean
+  hang: boolean
+  calls: number
+} = { catalog: null, throwError: false, hang: false, calls: 0 }
+
+const actualCanonicalSkills = await import('../runtime/canonical-skills')
+mock.module('../runtime/canonical-skills', () => ({
+  ...actualCanonicalSkills,
+  resolveCanonicalSkillContext: async () => ({ kind: 'personal', accessMode: 'active' }) as never,
+}))
+
+const actualProjection = await import('../project-skills/projection')
+mock.module('../project-skills/projection', () => ({
+  ...actualProjection,
+  loadEnterpriseProjectSkillCatalog: async () => {
+    catalogBehavior.calls += 1
+    if (catalogBehavior.throwError) throw new Error('catalog exploded (injected)')
+    if (catalogBehavior.hang) return new Promise(() => { /* never settles */ })
+    return catalogBehavior.catalog
+  },
+}))
+
+const { SessionManager, createManagedSession } = await import('./SessionManager.ts')
+const { getSessionFilePath } = await import('@polo-ai/shared/sessions/storage')
+const { projectSessionStoreRoot } = await import('@polo-ai/shared/sessions')
+const { readSessionMessages } = await import('@polo-ai/shared/sessions/jsonl')
+const { storedToMessage } = await import('@polo-ai/core/types')
+const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } = await import('../runtime/product-space-executions')
+const { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } = await import('../handlers/rpc/trusted-product-space-account')
+import type { LoadedSkill } from '@polo-ai/shared/skills'
+import type { AgentEvent } from '@polo-ai/core/types'
+
+const TEST_ACCOUNT_ID = 'account-a'
+const TEST_SPACE_ID = 'space-personal'
+const PROJECT_ID = 'prj_22222222-2222-4222-8222-222222222222'
+
+function projectSkillFixture(slug: string, name: string): LoadedSkill {
+  return {
+    slug,
+    metadata: { name, description: `${name} description` },
+    content: `INSTRUCTIONS FOR ${name}\nFollow them exactly.`,
+    path: `/proj/${slug}`,
+    source: 'project',
+    projectSkill: { id: `id-${slug}`, projectId: PROJECT_ID, checksum: 'sha256:' + 'a'.repeat(64) },
+  }
+}
+
+describe('sendMessage skill mention resolution (POO-293)', () => {
+  let tmpRoot: string
+  let sm: InstanceType<typeof SessionManager>
+  let events: Array<Record<string, unknown>>
+  let chatCalls: Array<{ message: string; attachments: unknown; options: unknown }>
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-skill-mentions-'))
+    sm = new SessionManager()
+    events = []
+    chatCalls = []
+    catalogBehavior.catalog = null
+    catalogBehavior.throwError = false
+    catalogBehavior.hang = false
+    catalogBehavior.calls = 0
+    setSyncTrustedProductSpaceAccountId(TEST_ACCOUNT_ID)
+    setRuntimeActiveProductSpaceAccount(TEST_ACCOUNT_ID)
+    setRuntimeActiveProductSpace(TEST_SPACE_ID)
+    setTrustedProductSpaceAccountProvider(async () => TEST_ACCOUNT_ID)
+    sm.setEventSink(((_channel: string, _target: unknown, event: Record<string, unknown>) => {
+      events.push(event)
+    }) as never)
+  })
+
+  afterEach(() => {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  afterAll(() => {
+    // The runtime ProductSpace fence is intentionally left in place across
+    // tests (see request-user-input-faults.test.ts for the reasoning).
+  })
+
+  function seedProjectSession(sessionId: string, overrides: { isProcessing?: boolean } = {}) {
+    const workspace = {
+      id: 'ws_test',
+      name: 'Test Workspace',
+      rootPath: tmpRoot,
+      createdAt: Date.now(),
+    }
+    const managed = createManagedSession(
+      { id: sessionId, name: 'skill mentions test' },
+      workspace as never,
+      {
+        productSpaceId: TEST_SPACE_ID,
+        accountId: TEST_ACCOUNT_ID,
+        projectId: PROJECT_ID,
+        messagesLoaded: true,
+        isProcessing: overrides.isProcessing ?? false,
+      },
+    )
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, managed)
+    return managed
+  }
+
+  /** Stub getOrCreateAgent: the fake agent records chat args and yields the given events. */
+  function installAgent(yields: AgentEvent[] = [{ type: 'complete' as const }]) {
+    ;(sm as unknown as { getOrCreateAgent: () => Promise<unknown> }).getOrCreateAgent = async () => ({
+      allowRequestUserInput: false,
+      allowRenderUi: false,
+      allowGenerateApp: false,
+      allowGoalUpdate: false,
+      allowProjectContext: false,
+      getModel: () => 'fake-model',
+      getSessionId: () => null,
+      isProcessing: () => false,
+      supportsBranching: true,
+      setAllSources: () => {},
+      setSourceServers: async () => {},
+      getSummarizeCallback: () => undefined,
+      dispose: () => {},
+      interruptForHandoff: () => {},
+      forceAbort: () => {},
+      respondToPermission: () => {},
+      setSessionTurnGeneration: () => {},
+      redirect: () => false,
+      chat: async function* (message: string, attachments: unknown, options: unknown) {
+        chatCalls.push({ message, attachments, options })
+        for (const event of yields) yield event
+      },
+    })
+  }
+
+  /** POO-205 C5: a project-bound session's JSONL lives under the project store root. */
+  function persistedMessages(sessionId: string): Array<Record<string, unknown>> {
+    const path = getSessionFilePath(projectSessionStoreRoot(tmpRoot, PROJECT_ID), sessionId)
+    if (!existsSync(path)) return []
+    return readFileSync(path, 'utf-8').trim().split('\n').slice(1).map(line => JSON.parse(line))
+  }
+
+  function persistedUserMessage(sessionId: string): Record<string, unknown> {
+    const found = persistedMessages(sessionId).find(m => m.type === 'user' || m.role === 'user')
+    expect(found).toBeDefined()
+    return found!
+  }
+
+  it('direct send with mentions: snapshot with three states on the user message, invoked_skills at the end of the agent message, satisfiedSkillSlugs passed to chat', async () => {
+    installAgent()
+    catalogBehavior.catalog = {
+      callable: [projectSkillFixture('alpha', 'Alpha')],
+      unavailable: [{ slug: 'turned-off', name: 'Turned Off', source: 'project', state: 'disabled' }],
+    }
+    const managed = seedProjectSession('sm-mention-direct')
+
+    await sm.sendMessage('sm-mention-direct', 'check [skill:alpha] plus [skill:turned-off] and [skill:ghost]')
+
+    // Snapshot on the in-memory user message
+    const userMessage = managed.messages.find(m => m.role === 'user')
+    expect(userMessage).toBeDefined()
+    expect(userMessage!.skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+      { slug: 'turned-off', state: 'disabled', source: 'project', name: 'Turned Off' },
+      { slug: 'ghost', state: 'not_found' },
+    ])
+
+    // The agent received the invoked_skills block at the END of its message
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.message).toContain('<invoked_skills>')
+    expect(chatCalls[0]!.message).toContain('<skill slug="alpha" name="Alpha" dir="/proj/alpha">')
+    expect(chatCalls[0]!.message).toContain('INSTRUCTIONS FOR Alpha')
+    expect(chatCalls[0]!.message.trimEnd().endsWith('</system-reminder>')).toBe(true)
+    expect(chatCalls[0]!.message).toContain('"turned-off" (disabled)')
+    expect(chatCalls[0]!.message).toContain('"ghost" (not_found)')
+    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'] })
+
+    // Staged fields were consumed
+    expect((managed as unknown as { pendingSkillMentionContext?: string }).pendingSkillMentionContext).toBeUndefined()
+    expect((managed as unknown as { pendingSatisfiedSkillSlugs?: string[] }).pendingSatisfiedSkillSlugs).toBeUndefined()
+  })
+
+  it('the persisted snapshot survives write + read-back', async () => {
+    installAgent()
+    catalogBehavior.catalog = {
+      callable: [projectSkillFixture('alpha', 'Alpha')],
+      unavailable: [{ slug: 'turned-off', name: 'Turned Off', source: 'project', state: 'disabled' }],
+    }
+    seedProjectSession('sm-mention-persist')
+
+    await sm.sendMessage('sm-mention-persist', 'use [skill:alpha] and [skill:turned-off] and [skill:ghost]')
+
+    // Raw JSONL line carries the snapshot
+    const storedUser = persistedUserMessage('sm-mention-persist')
+    expect(storedUser.skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+      { slug: 'turned-off', state: 'disabled', source: 'project', name: 'Turned Off' },
+      { slug: 'ghost', state: 'not_found' },
+    ])
+
+    // And the runtime read path (readSessionMessages + storedToMessage) keeps it
+    const reloaded = readSessionMessages(getSessionFilePath(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sm-mention-persist')).map(storedToMessage)
+    expect(reloaded.find(m => m.role === 'user')?.skillMentions?.map(m => m.slug)).toEqual(['alpha', 'turned-off', 'ghost'])
+  })
+
+  it('a message without mentions never loads the catalog and passes no chat options', async () => {
+    installAgent()
+    seedProjectSession('sm-mention-plain')
+
+    await sm.sendMessage('sm-mention-plain', 'plain hello, no mentions here')
+
+    expect(catalogBehavior.calls).toBe(0)
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[0]!.options).toBeUndefined()
+    const userMessage = persistedUserMessage('sm-mention-plain')
+    expect(userMessage.skillMentions).toBeUndefined()
+  })
+
+  it('catalog failure: the message is still sent and the snapshot is empty', async () => {
+    installAgent()
+    catalogBehavior.throwError = true
+    const managed = seedProjectSession('sm-mention-error')
+
+    await sm.sendMessage('sm-mention-error', 'check [skill:alpha] please')
+
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[0]!.options).toBeUndefined()
+    const userMessage = managed.messages.find(m => m.role === 'user')
+    expect(userMessage!.skillMentions).toBeUndefined()
+    expect(managed.messages.some(m => m.role === 'assistant' || (m.role === 'user' && m.isError))).toBe(false)
+  })
+
+  it('catalog timeout: the message is still sent without a snapshot (3s budget)', async () => {
+    installAgent()
+    catalogBehavior.hang = true
+    const managed = seedProjectSession('sm-mention-timeout')
+
+    await sm.sendMessage('sm-mention-timeout', 'check [skill:alpha] please')
+
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.options).toBeUndefined()
+    const userMessage = managed.messages.find(m => m.role === 'user')
+    expect(userMessage!.skillMentions).toBeUndefined()
+  }, 20_000)
+
+  it('queued (mid-stream) message: snapshot only — no staged context, no injection on the following send', async () => {
+    seedProjectSession('sm-mention-queued', { isProcessing: true })
+    catalogBehavior.catalog = {
+      callable: [projectSkillFixture('alpha', 'Alpha')],
+      unavailable: [],
+    }
+    installAgent()
+
+    // Mid-stream send: agent is null so redirect fails and the message queues.
+    await sm.sendMessage('sm-mention-queued', 'queued [skill:alpha] message')
+    const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('sm-mention-queued') as never as {
+      messageQueue: unknown[]
+      pendingSkillMentionContext?: string
+      pendingSatisfiedSkillSlugs?: string[]
+    }
+    expect(managed.messageQueue.length).toBe(1)
+    expect(managed.pendingSkillMentionContext).toBeUndefined()
+    expect(managed.pendingSatisfiedSkillSlugs).toBeUndefined()
+
+    // The queued user message itself carries the snapshot (persisted).
+    expect(persistedUserMessage('sm-mention-queued').skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+    ])
+
+    // A later ordinary send injects nothing (nothing was staged).
+    ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    await sm.sendMessage('sm-mention-queued', 'follow-up without mentions')
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[0]!.options).toBeUndefined()
+  })
+
+  it('tool_start: reads inside a turn skill directory are tagged; other paths and sub-agent events are not', async () => {
+    installAgent([
+      { type: 'tool_start', toolName: 'Read', toolUseId: 't-hit', input: { file_path: '/proj/alpha/SKILL.md' } },
+      { type: 'tool_start', toolName: 'Read', toolUseId: 't-miss', input: { file_path: '/other/file.md' } },
+      { type: 'tool_start', toolName: 'Read', toolUseId: 't-sub', input: { file_path: '/proj/alpha/SKILL.md' }, parentToolUseId: 'parent-1' },
+      { type: 'tool_start', toolName: 'Bash', toolUseId: 't-bash-ls', input: { command: 'ls /proj/alpha' } },
+      { type: 'tool_start', toolName: 'Bash', toolUseId: 't-bash-cat', input: { command: 'cat /proj/alpha/SKILL.md' } },
+      { type: 'complete' as const },
+    ])
+    const managed = seedProjectSession('sm-mention-tools') as unknown as {
+      messages: Array<{ toolUseId?: string; toolDisplayMeta?: { category?: string; skill?: { slug: string; name: string; source: string; skillId?: string } } }>
+    }
+    ;(managed as unknown as { turnSkillIndex?: unknown }).turnSkillIndex = [
+      { slug: 'alpha', name: 'Alpha', source: 'project', dir: '/proj/alpha', skillId: 'id-alpha' },
+    ]
+
+    await sm.sendMessage('sm-mention-tools', 'plain turn, tools do the reading')
+
+    const metaFor = (toolUseId: string) => managed.messages.find(m => m.toolUseId === toolUseId)?.toolDisplayMeta
+    expect(metaFor('t-hit')).toMatchObject({ category: 'skill', skill: { slug: 'alpha', name: 'Alpha', source: 'project', skillId: 'id-alpha' } })
+    expect(metaFor('t-miss')?.skill).toBeUndefined()
+    expect(metaFor('t-sub')?.skill).toBeUndefined()
+    expect(metaFor('t-bash-ls')?.skill).toBeUndefined()
+    expect(metaFor('t-bash-cat')).toMatchObject({ category: 'skill', skill: { slug: 'alpha' } })
+
+    // The emitted tool_start events carry the same metadata as the persisted messages.
+    const emitted = (toolUseId: string) =>
+      events.find(e => e.type === 'tool_start' && e.toolUseId === toolUseId)?.toolDisplayMeta as
+        | { category?: string; skill?: { slug: string } }
+        | undefined
+    expect(emitted('t-hit')?.skill?.slug).toBe('alpha')
+    expect(emitted('t-bash-ls')?.skill).toBeUndefined()
+  })
+})

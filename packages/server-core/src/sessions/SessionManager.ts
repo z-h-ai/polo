@@ -25,8 +25,17 @@ import { createProjectContextToolFacade } from '../project-context/tool-facade'
 import {
   createTurnScopedProjectSkillLoader,
   loadEnterpriseProjectSessionSkills,
+  loadEnterpriseProjectSkillCatalog,
   projectSkillsProjectionRoot,
+  type EnterpriseProjectSkillCatalog,
 } from '../project-skills/projection'
+import {
+  buildSkillMentionContext,
+  classifySkillMentions,
+  collectInlineInputs,
+  parseSkillMentionSlugs,
+} from '../project-skills/mention-resolution'
+import { matchSkillRead } from '@polo-ai/shared/agent/skill-read-match'
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
 import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
 import { existsSync, unlinkSync } from 'fs'
@@ -161,7 +170,7 @@ import { restoreFiles } from '@polo-ai/shared/utils/bundle-files'
 import { getCredentialManager, accountToCredentialId } from '@polo-ai/shared/credentials'
 import { PoloMcpClient, McpClientPool, McpPoolServer } from '@polo-ai/shared/mcp'
 import { type Session, type SessionEvent, type FileAttachment, type SendMessageOptions, type UnreadSummary, type RemoteSessionTransferPayload, type ImportRemoteSessionTransferResult, type QuestionRequest, type QuestionResolution, type QuestionResolutionResult, type InvocationSource, RPC_CHANNELS, generateMessageId, GENUI_MODEL_CONTEXT_MAX_QUEUE, CodedError, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
-import { messageToStored, storedToMessage, type Message, type StoredAttachment, type ToolDisplayMeta } from '@polo-ai/core/types'
+import { messageToStored, storedToMessage, type Message, type StoredAttachment, type ToolDisplayMeta, type SkillMentionResolution } from '@polo-ai/core/types'
 import { perf, encodeIconToDataUrlAsync, getEmojiIcon, resetSummarizationClient, resolveToolIcon, readFileAttachment, selectSpreadMessages, normalizePath } from '@polo-ai/shared/utils'
 import { invalidateSkillsCache, type LoadedSkill } from '@polo-ai/shared/skills'
 import { invalidateContextFileCache } from '@polo-ai/shared/prompts/system'
@@ -1257,6 +1266,20 @@ interface ManagedSession {
   /** POO-196: staged project-context block (header + @ references). One-shot
    * runtime-only: never persisted, consumed the moment it is injected. */
   pendingProjectModelContext?: { block: string; docs: number; bytes: number }
+  /** POO-293: this turn's skill directory index (project + space skills of
+   *  the session's project), written by the canonicalSkills.load callback so
+   *  the tool_start handler can tag skill reads. Runtime-only — never
+   *  persisted. */
+  turnSkillIndex?: Array<{ slug: string; name: string; source: 'project' | 'space'; dir: string; skillId?: string }>
+  /** POO-293: staged `<invoked_skills>` block for the message currently being
+   *  sent (resolved at send time alongside the persisted skillMentions
+   *  snapshot). One-shot runtime-only: never persisted, consumed the moment
+   *  it is injected. */
+  pendingSkillMentionContext?: string
+  /** POO-293: slugs whose SKILL.md body was inlined into the current turn's
+   *  message; passed to agent.chat as `satisfiedSkillSlugs`. One-shot
+   *  runtime-only: never persisted. */
+  pendingSatisfiedSkillSlugs?: string[]
   /**
    * Runtime-only: Pi SDK message id → Polo AI assistant message id.
    * Populated when a `text_complete` arrives carrying `sdkMessageId`, and read
@@ -1526,6 +1549,10 @@ function sanitizeModelContextBlock(block: string): string {
 export function buildProjectModelContextReminder(block: string): string {
   return `<system-reminder>以下是本项目文件库的上下文（检索于发送时）：首轮含项目概况，其余为本轮 @ 引用文件的正文。回答时请依据这些内容；@ 引用的文件若标注未成功读取，请如实说明而不是假设其内容；需要更多项目资料时，用 project_context_search 检索、project_context_read 读取。\n\n${sanitizeModelContextBlock(block)}\n</system-reminder>`
 }
+
+/** POO-293: resolution budget for one message's skill mentions; a slow or
+ *  failing catalog must never delay (or block) the send itself. */
+const SKILL_MENTION_RESOLUTION_TIMEOUT_MS = 3_000
 
 /**
  * Create a ManagedSession for a workspace. `source` can be a StoredSession,
@@ -7409,6 +7436,15 @@ export class SessionManager implements ISessionManager {
             }
             const current = this.managedTrustedScope(managed)
             if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) throw new Error('Canonical Skill session scope changed')
+            // POO-293: remember this turn's skill directories so the tool_start
+            // handler can tag reads inside a skill directory. Runtime-only.
+            managed.turnSkillIndex = skills.map(skill => ({
+              slug: skill.slug,
+              name: skill.metadata.name,
+              source: skill.projectSkill ? 'project' : 'space',
+              dir: skill.path,
+              skillId: skill.projectSkill?.id,
+            }))
             return skills
           }),
           authorize: this.guardManagedCallback(managed, 'backend.canonicalSkills.authorize', async (paths: readonly string[], turnId: string) => {
@@ -10013,6 +10049,10 @@ export class SessionManager implements ISessionManager {
     if (existingMessageId) {
       userMessage = this.requireExistingMessage(managed, existingMessageId)
     } else {
+      // POO-293: resolve skill mentions before the message is created so the
+      // snapshot is persisted with it. A queued/steered message only carries
+      // the snapshot — the model-facing injection stays on the direct path.
+      const skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
       userMessage = {
         id: generateMessageId(),
         role: 'user',
@@ -10022,6 +10062,7 @@ export class SessionManager implements ISessionManager {
         badges: options?.badges,
         // POO-135: picked web element snapshots, same first-persistence rule.
         elementReferences: options?.elementReferences,
+        ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
       }
       managed.messages.push(userMessage)
     }
@@ -10070,6 +10111,78 @@ export class SessionManager implements ISessionManager {
     // enqueues with a 500ms debounce. (#616 reliability fix.)
     await this.flushSession(managed.id)
     onAck?.(userMessage.id)
+  }
+
+  /**
+   * POO-293: load this project session's resolvable skill catalog for ONE
+   * message's mention resolution. The scope is taken exactly like the
+   * `canonicalSkills.load` callback (managedTrustedScope + fence generation,
+   * re-verified after the awaits); a read-only space loads nothing.
+   */
+  private async loadSkillMentionCatalogForMessage(managed: ManagedSession): Promise<EnterpriseProjectSkillCatalog | null> {
+    const original = this.managedTrustedScope(managed)
+    if (!original) return null
+    const generation = getRuntimeFenceGeneration()
+    const scope = { ...original, fenceGeneration: generation }
+    const context = await resolveCanonicalSkillContext(scope)
+    if (context.accessMode !== 'active') return null
+    const catalog = await loadEnterpriseProjectSkillCatalog({
+      workspaceRootPath: managed.workspace.rootPath,
+      projectId: managed.projectId!,
+      scope,
+      logger: sessionLog,
+    })
+    const current = this.managedTrustedScope(managed)
+    if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) {
+      throw new Error('Skill session scope changed')
+    }
+    return catalog
+  }
+
+  /**
+   * POO-293: resolve the `[skill:slug]` mentions of one outgoing message.
+   * Runs only for a project-bound non-CLI session whose message actually
+   * names a skill; any failure or a 3s timeout degrades to "no mentions" so
+   * the message is always deliverable. The returned snapshot goes onto the
+   * persisted user message, the inlined body/statisfied slugs are staged on
+   * the managed session (runtime-only) by the direct-send path.
+   */
+  private async resolveSkillMentionsForMessage(
+    managed: ManagedSession,
+    message: string,
+  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[] } | undefined> {
+    if (!managed.projectId || this.isOwnedCliSession(managed)) return undefined
+    const slugs = parseSkillMentionSlugs(message)
+    if (slugs.length === 0) return undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const resolution = await Promise.race([
+        this.loadSkillMentionCatalogForMessage(managed).then(catalog => {
+          if (!catalog) return undefined
+          const mentions = classifySkillMentions(slugs, catalog)
+          const inlineInputs = collectInlineInputs(mentions, catalog.callable)
+          const unavailable = mentions
+            .filter((entry): entry is SkillMentionResolution & { state: 'disabled' | 'not_found' } => entry.state !== 'resolved')
+            .map(entry => ({ slug: entry.slug, state: entry.state }))
+          const availableNames = catalog.callable.map(skill => skill.metadata.name)
+          const { context, inlinedSlugs } = buildSkillMentionContext(inlineInputs, unavailable, availableNames)
+          return { mentions, context, inlinedSlugs }
+        }),
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => resolve(undefined), SKILL_MENTION_RESOLUTION_TIMEOUT_MS)
+        }),
+      ])
+      if (!resolution) {
+        sessionLog.warn(`Skill mention resolution timed out for session ${managed.id}; sending without a mention snapshot`)
+        return undefined
+      }
+      return resolution
+    } catch (error) {
+      sessionLog.warn(`Skill mention resolution failed for session ${managed.id}; sending without a mention snapshot:`, error)
+      return undefined
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   async sendMessage(
@@ -10448,6 +10561,11 @@ export class SessionManager implements ISessionManager {
             sessionLog.info(`Superseded the armed answer→resume recovery for session ${sessionId} (replayed queued message, durable)`)
           }
         } else {
+          // POO-293: resolve skill mentions before the message is created so
+          // the snapshot is persisted with it. The direct-send path also
+          // stages the model-facing body block and satisfied slugs (runtime
+          // only); queued/inserted messages never inject (rule as POO-196).
+          const skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
           // Create new message
           userMessage = {
             id: generateMessageId(),
@@ -10458,8 +10576,18 @@ export class SessionManager implements ISessionManager {
             badges: options?.badges,  // Include content badges (sources, skills with embedded icons)
             // POO-135: picked web element snapshots (queue replays included).
             elementReferences: options?.elementReferences,
+            ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
           }
           managed.messages.push(userMessage)
+
+          // POO-293: stage the inlined skill bodies and the satisfied slugs
+          // for the injection + agent.chat call further down this path.
+          if (skillMentionResolution?.context) {
+            managed.pendingSkillMentionContext = skillMentionResolution.context
+          }
+          if (skillMentionResolution && skillMentionResolution.inlinedSlugs.length > 0) {
+            managed.pendingSatisfiedSkillSlugs = skillMentionResolution.inlinedSlugs
+          }
 
           if (rpcContext?.forceQueue && message.startsWith('[Task event]')) {
             // Durable acceptance must remain recoverable until the backend
@@ -10978,6 +11106,17 @@ export class SessionManager implements ISessionManager {
         sessionLog.info(`PC_INJECT_MODEL_CONTEXT docs=${pendingProject.docs} bytes=${pendingProject.bytes}`)
       }
 
+      // POO-293: one-shot invoked-skills injection — the SKILL.md bodies of
+      // the mentioned skills, resolved at send time alongside the persisted
+      // skillMentions snapshot. Never persisted; queued replays inject
+      // nothing because they never stage the field.
+      const pendingSkillContext = managed.pendingSkillMentionContext
+      if (pendingSkillContext) {
+        managed.pendingSkillMentionContext = undefined
+        effectiveMessage = `${effectiveMessage}\n\n${pendingSkillContext}`
+        sessionLog.info(`SKILL_MENTION_INJECT bytes=${Buffer.byteLength(pendingSkillContext, 'utf-8')}`)
+      }
+
       const messageBackendContext = resolveBackendContext({
         sessionConnectionSlug: managed.llmConnection,
         workspaceDefaultConnectionSlug: loadWorkspaceConfig(workspaceRootPath)?.defaults?.defaultLlmConnection,
@@ -11003,7 +11142,16 @@ export class SessionManager implements ISessionManager {
       if (this.cliAuthority) { this.assertCliSessionOwned(managed.id); this.cliAuthority.assertConnection(messageBackendContext.connection) }
       const cliTurnOwnerToken = managed.runtimeOwnerToken
       cliChatOwnerToken = cliTurnOwnerToken
-      const chatIterator = agent.chat(effectiveMessage, modelInputAttachments.attachments)
+      // POO-293: pass the slugs whose SKILL.md bodies were already inlined
+      // into effectiveMessage so the agent skips the read-first directive
+      // and prerequisites for exactly those skills.
+      const satisfiedSkillSlugs = managed.pendingSatisfiedSkillSlugs
+      managed.pendingSatisfiedSkillSlugs = undefined
+      const chatIterator = agent.chat(
+        effectiveMessage,
+        modelInputAttachments.attachments,
+        satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : undefined,
+      )
       sessionLog.info('Got chat iterator, starting iteration...')
       // POO-134: the Goal binding captured at bind time — the chat loop judges
       // goal_update tool_results against THIS snapshot, never against mutable
@@ -14068,6 +14216,26 @@ export class SessionManager implements ISessionManager {
         // from SDK's parent_tool_use_id (authoritative, handles parallel Tasks correctly).
         // No stack or map needed; the event carries the correct parent from the start.
         const parentToolUseId = event.parentToolUseId
+
+        // POO-293: tag reads inside this turn's skill directories (top-level
+        // tools only — sub-agent reads are excluded from the "已使用技能"
+        // signal). Both the persisted tool message and the emitted event use
+        // the same toolDisplayMeta object below.
+        if (managed.projectId && !parentToolUseId && managed.turnSkillIndex?.length) {
+          const skillReadHit = matchSkillRead(event.toolName, toolInput, managed.turnSkillIndex, managed.workingDirectory)
+          if (skillReadHit) {
+            toolDisplayMeta = {
+              ...(toolDisplayMeta ?? { displayName: event.displayName ?? event.toolName }),
+              category: 'skill',
+              skill: {
+                slug: skillReadHit.slug,
+                name: skillReadHit.name,
+                source: skillReadHit.source,
+                skillId: skillReadHit.skillId,
+              },
+            }
+          }
+        }
 
         // Track if we need to send an event to the renderer
         // Send on: first occurrence OR when we have new input data to update

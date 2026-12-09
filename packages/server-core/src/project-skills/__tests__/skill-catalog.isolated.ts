@@ -106,7 +106,7 @@ describe('POO-293: loadEnterpriseProjectSkillCatalog', () => {
     rmSync(workspaceRoot, { recursive: true, force: true })
   })
 
-  function syncOnce(admin: ProjectSkillsAdmin, listResponse: ListProjectSkillsResponse): Promise<void> {
+  function syncOnce(admin: ProjectSkillsAdmin, listResponse: ListProjectSkillsResponse): Promise<unknown> {
     return syncProjectSkillsProjection({ workspaceRootPath: workspaceRoot, projectId: PROJECT_ID, listResponse, admin })
   }
 
