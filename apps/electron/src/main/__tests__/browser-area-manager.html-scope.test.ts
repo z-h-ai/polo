@@ -14,9 +14,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
 
 const createdWindows: Array<any & { _opts?: any }> = []
 const createdViews: any[] = []
@@ -247,11 +247,20 @@ function makeScope(): { root: string; sessionDir: string; outsideRenderDir: stri
   tempRoots.push(root)
   const sessionDir = join(root, 'sessions', 'sess-a')
   mkdirSync(sessionDir, { recursive: true })
-  // A sibling of the session dir, still under tmpdir() — preview-OK,
-  // render-forbidden.
-  const outsideRenderDir = mkdtempSync(join(tmpdir(), 'poo304-outside-render-'))
+  // POO-304 U2 (review P2-C, 方案 b): the preview containment compares the
+  // RAW allowed dirs (verbatim validateFilePath), so the harness hands the
+  // manager the symlink-free REAL spellings — production scope dirs are real
+  // paths, and on macOS a raw /var/folders/… spelling would reject files
+  // whose realpath is /private/var/….
+  const realRoot = realpathSync(root)
+  const realSessionDir = realpathSync(sessionDir)
+  // A HOME dir OUTSIDE the render scope (session ∪ workspace) — preview-OK
+  // via the home allowance, render-forbidden. Home (unlike tmpdir()) has no
+  // symlinked ancestor, so the raw-dir preview comparison admits it on every
+  // host; a $TMPDIR sibling would be refused by both entries since 方案 b.
+  const outsideRenderDir = mkdtempSync(join(homedir(), 'poo304-outside-render-'))
   tempRoots.push(outsideRenderDir)
-  return { root, sessionDir, outsideRenderDir }
+  return { root: realRoot, sessionDir: realSessionDir, outsideRenderDir }
 }
 
 beforeEach(() => {
@@ -338,5 +347,107 @@ describe('POO-304 D2: the render-scope boundary for HTML file tabs', () => {
     if (result.status === 'fallback') expect(result.reason).toBe('sensitive')
     expect(h.fileFallbacks).toHaveLength(1)
     expect(result.area?.tabs ?? []).toHaveLength(0)
+  })
+
+  // -- POO-304 U2 (review 测试缺口): the boundary's regression coverage for
+  // the restore / binding / symlink / relativeToSession paths. --------------
+
+  it('⌘⇧T restore re-judges the render scope: a restored in-scope HTML is a polo-file: tab again', async () => {
+    const scope = makeScope()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'restorable.html')
+    writeFileSync(page, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') return
+    expect(opened.area.tabs[0]?.url.startsWith('polo-file://')).toBe(true)
+    const closed = await h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
+    expect(closed?.recentlyClosed).toHaveLength(1)
+
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    expect(restored).not.toBeNull()
+    expect(restored?.tabs).toHaveLength(1)
+    // The restore goes through the SAME createFileTabInArea verdict — the
+    // document renders again, it did not degrade to a viewer/source tab.
+    expect(restored?.tabs[0]?.url.startsWith('polo-file://local/')).toBe(true)
+    expect(restored?.tabs[0]?.file).toBeUndefined()
+  })
+
+  it('binding a reference to an OUT-OF-RENDER HTML local copy never yields a polo-file: URL', () => {
+    const scope = makeScope()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const untrusted = join(scope.outsideRenderDir, 'bound.html')
+    writeFileSync(untrusted, '<html><body>x</body></html>')
+    const result = h.manager.openFile({
+      workspaceId: 'ws-a',
+      sessionId: 'sess-a',
+      ref: { type: 'project-file', id: 'as-html', version: 1 },
+      title: 'bound.html',
+      path: untrusted,
+    })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.file?.state === 'project')
+    expect(tab).toBeDefined()
+    // The bound url is the plain local path (a source/reader tab, NOT an
+    // executing page) — the render boundary holds on the binding path too.
+    expect(tab!.url.startsWith('polo-file://')).toBe(false)
+    expect(tab!.url).toBe(realpathSync(untrusted))
+  })
+
+  it('a symlink INSIDE the session dir pointing at an out-of-render HTML is judged by its TARGET', () => {
+    const scope = makeScope()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const target = join(scope.outsideRenderDir, 'target.html')
+    writeFileSync(target, '<html><body>outside</body></html>')
+    const link = join(scope.sessionDir, 'link.html')
+    try {
+      symlinkSync(target, link)
+    } catch {
+      // Host forbids symlinks — nothing to pin here.
+      return
+    }
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: link })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs[0]
+    // realpath of the LINK resolves to the out-of-render target → source-only.
+    expect(tab.url.startsWith('polo-file://')).toBe(false)
+    expect(tab.url).toBe(realpathSync(target))
+    expect(tab.file).toEqual({ state: 'source-only' })
+  })
+
+  it('relativeToSession with `../` stays render-scope constrained: in-scope renders, escape refuses', () => {
+    const scope = makeScope()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    // `../inside.html` → <root>/sessions/inside.html — inside the workspace
+    // (render scope) → a polo-file: tab.
+    const sibling = join(scope.sessionDir, '..', 'inside-rel.html')
+    writeFileSync(sibling, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: '../inside-rel.html', relativeToSession: true })
+    expect(opened.status).toBe('opened')
+    if (opened.status === 'opened') {
+      const tab = opened.area.tabs.find((t) => t.id === opened.tabId)
+      expect(tab?.url.startsWith('polo-file://local/')).toBe(true)
+    }
+
+    // A `../` chain to a HOME file: preview-OK (home) but render-FORBIDDEN →
+    // a source-only tab, never a page.
+    const homePage = join(homedir(), `poo304-rel-escape-${Date.now()}.html`)
+    writeFileSync(homePage, '<html></html>')
+    try {
+      const rel = relative(scope.sessionDir, homePage)
+      const escaped = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: rel, relativeToSession: true })
+      expect(escaped.status).toBe('opened')
+      if (escaped.status === 'opened') {
+        const tab = escaped.area.tabs.find((t) => t.id === escaped.tabId)
+        expect(tab?.url.startsWith('polo-file://')).toBe(false)
+        expect(tab?.url).toBe(realpathSync(homePage))
+        expect(tab?.file).toEqual({ state: 'source-only' })
+      }
+    } finally {
+      rmSync(homePage, { force: true })
+    }
   })
 })

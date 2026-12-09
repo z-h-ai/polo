@@ -977,6 +977,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // hook is the single consumer that turns a new nonce into the jump above.
   useProjectReferenceReveal({
     sessionId,
+    workspaceId: activeWorkspaceId,
+    remoteWorkspaceId: chatRemoteWorkspaceId,
     onReveal: (request) => {
       if (request.kind === 'asset') handleOpenProjectAsset(request.id)
       else handleOpenProjectEntry(request.id)

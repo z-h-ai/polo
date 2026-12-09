@@ -779,6 +779,12 @@ export class BrowserAreaManager {
     }
     const realPath = resolution.realPath
 
+    // POO-304 U2 (review P1-1): the file RESOLVED this time — a stale
+    // 「找不到文件」 tab opened earlier for this exact requested spelling is
+    // now wrong on every point; retire it before the open proceeds (the same
+    // requestedPath key the missing dedup in openMissingPath uses).
+    this.closeStaleMissingTabs(area, requestedPath)
+
     // Spec D3: same path already open → switch, never a second tab.
     const existing = area.tabs.find((t) => t.path !== undefined && t.kind !== 'canvas' && t.path === realPath)
     if (existing) {
@@ -833,10 +839,11 @@ export class BrowserAreaManager {
       }
       const file = existing.file
       if (file && (file.state === 'project' || file.state === 'entry')) {
-        if (ref.version !== undefined && file.version !== (ref.version ?? null)) {
-          file.version = ref.version ?? null
-          changed = true
-        }
+        // POO-304 U2 (review P3): a dedup hit does NOT take the caller's
+        // `version` — that is the REFERENCED version (the link's `?v=`), not
+        // the tab's current one; overwriting it would misreport the bound
+        // copy. `refVersion` (the reference's own version chip) updates, and
+        // `version` changes only ride the binding flow (a `path` alongside).
         if (file.state === 'project' && ref.refVersion !== undefined && file.refVersion !== (ref.refVersion ?? null)) {
           file.refVersion = ref.refVersion ?? null
           changed = true
@@ -986,6 +993,28 @@ export class BrowserAreaManager {
   }
 
   /**
+   * POO-304 U2 (review P1-1): close the area's stale 「找不到文件」 tabs for
+   * one requested spelling — used by {@link openFile} and
+   * {@link restoreClosedTab} right after the path RESOLVED (the file exists
+   * now, so the missing face is obsolete). The mirror entry is removed BEFORE
+   * the backing instance is destroyed so the synchronous REMOVED forward can
+   * never empty (and delete) the area mid-open.
+   */
+  private closeStaleMissingTabs(area: BrowserArea, requestedPath: string): void {
+    if (!requestedPath) return
+    for (const tab of [...area.tabs]) {
+      if (tab.kind === 'canvas' || tab.file?.state !== 'missing' || tab.file.requestedPath !== requestedPath) continue
+      this.removeTabFromArea(area, tab.id)
+      try {
+        this.bpm.destroyAreaTab(tab.id)
+      } catch (error) {
+        mainLog.warn(`[browser-area] stale missing tab destroy failed tab=${tab.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      mainLog.info(`[browser-area] closed stale missing tab id=${tab.id}`, requestedPath)
+    }
+  }
+
+  /**
    * POO-304 (D3): a missing path with a resolvable session dir runs the
    * same-name candidate lookup — exactly ONE candidate opens as a
    * `recovered` tab; otherwise a `missing` tab lists the candidates (or just
@@ -1025,7 +1054,14 @@ export class BrowserAreaManager {
         this.broadcastArea(area)
         return { status: 'opened', tabId: existing.id, area: this.toInfo(area) }
       }
+      // U2 review P3: the recovered tab's render verdict is EXPLICIT — the
+      // same preview-scope decision any open takes — instead of the default
+      // `renderScope: true`. A candidate that somehow fails the resolver
+      // (today impossible: candidates are in-session, sensitive-excluded
+      // regular files) degrades fail-closed to the built-in viewer.
+      const recoveredResolution = this.resolvePreviewablePath(foundPath, sessionId, area)
       const tabId = this.createFileTabInArea(area, sessionId, foundPath, {
+        renderScope: recoveredResolution.ok ? recoveredResolution.renderScope : false,
         file: { state: 'recovered', requestedPath },
       })
       if (input.activation !== 'background') {
@@ -1047,6 +1083,7 @@ export class BrowserAreaManager {
     }
     const tabId = this.createFileTabInArea(area, sessionId, requestedPath, {
       renderScope: false,
+      omitPath: true,
       file: { state: 'missing', requestedPath, candidates, sessionDir },
     })
     if (input.activation !== 'background') {
@@ -1067,7 +1104,7 @@ export class BrowserAreaManager {
     area: BrowserArea,
     sessionId: string,
     realPath: string,
-    opts: { renderScope?: boolean; file?: BrowserAreaTabFileInfo } = {},
+    opts: { renderScope?: boolean; file?: BrowserAreaTabFileInfo; omitPath?: boolean } = {},
   ): string {
     // r2 suggestion (review A): the tab decision uses the file-tab SUPERSET
     // list, not just the entry's shared list — a renderable file inside the
@@ -1107,6 +1144,12 @@ export class BrowserAreaManager {
     const sourceOnly = rendered === false && (opts.renderScope === false) && isBrowserRenderablePath(realPath) && !isFileTabSensitivePath(realPath)
     const file = opts.file ?? (sourceOnly ? ({ state: 'source-only' } as const) : undefined)
     const sizeBytes = fileSizeOrUndefined(realPath)
+    // POO-304 U2 (review P1-1): a `missing` tab carries NO `path` — its
+    // address is the requested spelling kept on `url`, and the identity the
+    // dedup keys on is `file.requestedPath` only. Writing the requested string
+    // into `path` made the tab collide with a REAL file tab opened later at
+    // the same path (the open switched to it and it stayed `missing`).
+    const mirrorPath = opts.omitPath ? undefined : realPath
     let tab = area.tabs.find((t) => t.id === tabId)
     if (!tab) {
       tab = {
@@ -1115,7 +1158,7 @@ export class BrowserAreaManager {
         role: 'user',
         title: basename(realPath),
         url: rendered ? buildPoloFileUrl(realPath) : realPath,
-        path: realPath,
+        ...(mirrorPath !== undefined ? { path: mirrorPath } : {}),
         ...(file ? { file } : {}),
         ...(sizeBytes !== undefined ? { sizeBytes } : {}),
       }
@@ -1124,7 +1167,7 @@ export class BrowserAreaManager {
       tab.kind = 'file-html'
       tab.title = basename(realPath)
       tab.url = rendered ? buildPoloFileUrl(realPath) : realPath
-      tab.path = realPath
+      if (mirrorPath !== undefined) tab.path = mirrorPath
       if (file) tab.file = file
       if (sizeBytes !== undefined) tab.sizeBytes = sizeBytes
     }
@@ -1450,10 +1493,20 @@ export class BrowserAreaManager {
       }
       const resolution = this.resolvePreviewablePath(path, sessionId, area)
       if (!resolution.ok) {
+        // POO-304 U2 (review P3): a DELETED file goes down the SAME
+        // 「找不到文件」 tab flow as openFile — same-name lookup, then the
+        // missing face — instead of the plain sandbox-viewer fallback.
+        if (resolution.reason === 'missing') {
+          const recovered = this.openMissingPath(area, sessionId, path, path, { activation: 'active' })
+          if (recovered) return recovered.area
+        }
         this.emitFileFallback(area, path, resolution.reason)
         this.broadcastArea(area)
         return this.toInfo(area)
       }
+      // POO-304 U2 (review P1-1): the restore RESOLVED — a stale 「找不到文件」
+      // tab for this exact path is obsolete (same discipline as openFile).
+      this.closeStaleMissingTabs(area, path)
       // r1 Minor3: restore is a REOPEN but must not bypass openFile's
       // same-path dedup — a file reopened between close and ⌘⇧T is already
       // on the tab strip; activating it beats a second tab with the same
@@ -2496,5 +2549,14 @@ export class BrowserAreaManager {
     // broadcast.
     this.syncCarrierTitle(area)
     this.areaChangedCallback(info)
+    // POO-304 U2 (review P1-2): the reveal request is ONE-SHOT — once it has
+    // ridden a broadcast it leaves the area AND the lastBroadcast snapshot, so
+    // a later unrelated broadcast cannot replay it after a renderer forgot it
+    // consumed the nonce (ChatPage unmount). The renderer hook's nonce dedup
+    // stays as the in-session backstop.
+    if (area.revealRequest) {
+      delete area.revealRequest
+      this.lastBroadcast.set(key, JSON.stringify(this.toInfo(area)))
+    }
   }
 }

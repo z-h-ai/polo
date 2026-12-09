@@ -8,12 +8,18 @@
  * both drive that SAME openFile path — there is no second channel: this hook
  * is where the request turns back into a main-window jump.
  *
- * A NEW nonce per area fires the callback exactly once — the request field
- * lingers on later broadcasts (Main replaces it only on the next reveal), so
- * the nonce is what makes a repeated click on the same reference fire
- * afresh. Only the CURRENT conversation's request is consumed; the ids and
- * the callback are read fresh per payload through refs so the subscription
- * stays stable across session switches (the use-file-fallback pattern).
+ * POO-304 U2 (review P1-2): Main REMOVES the request from the area right
+ * after its broadcast (and syncs its dedup snapshot), so a later ordinary
+ * broadcast never carries a stale request back into a freshly mounted
+ * ChatPage. The per-nonce memory below therefore only guards the
+ * same-session replay window (an RPC result plus its broadcast, or a
+ * pre-fix Main) — it is a backstop, not the primary consumption guard.
+ *
+ * Only the CURRENT conversation AND THIS WINDOW's workspace consume: the ids
+ * and the callback are read fresh per payload through refs so the
+ * subscription stays stable across session switches (the use-file-fallback
+ * pattern, including its dual workspace-id matching — two workspaces reusing
+ * one session id must not jump each other's windows).
  */
 
 import { useEffect, useRef } from 'react'
@@ -28,6 +34,9 @@ export interface ProjectReferenceRevealRequest {
 export function useProjectReferenceReveal(input: {
   /** The selected conversation — only its area's requests are consumed. */
   sessionId: string | null | undefined
+  /** This window's workspace pair (either may match the broadcast's ids). */
+  workspaceId?: string | null | undefined
+  remoteWorkspaceId?: string | null | undefined
   /** Receives each NEW reveal request (asset → files page, entry → facts page). */
   onReveal: (request: ProjectReferenceRevealRequest) => void
 }): void {
@@ -44,6 +53,15 @@ export function useProjectReferenceReveal(input: {
       const request = area.revealRequest
       if (!request) return
       if (area.sessionId !== inputRef.current.sessionId) return
+      // The same workspace matching resolveSessionArea / use-file-fallback
+      // use (either id may be the local id or the remote mirror, on either
+      // side). Without a known workspace pair the session id alone decides.
+      const { workspaceId: activeWorkspaceId, remoteWorkspaceId } = inputRef.current
+      if (activeWorkspaceId || remoteWorkspaceId) {
+        const matchesActive = !!activeWorkspaceId && (area.workspaceId === activeWorkspaceId || area.remoteWorkspaceId === activeWorkspaceId)
+        const matchesRemote = !!remoteWorkspaceId && (area.workspaceId === remoteWorkspaceId || area.remoteWorkspaceId === remoteWorkspaceId)
+        if (!matchesActive && !matchesRemote) return
+      }
       const areaKey = `${area.workspaceId ?? ''}\u0000${area.sessionId}`
       const consumed = consumedNoncesRef.current
       if (consumed.get(areaKey) === request.nonce) return

@@ -24,8 +24,9 @@
 
 import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { tmpdir } from 'node:os'
-import { join, basename } from 'node:path'
+import { join, basename, dirname, relative } from 'node:path'
 
 const createdWindows: Array<any & { _opts?: any }> = []
 const createdViews: any[] = []
@@ -215,7 +216,12 @@ function makeTempWorkspace(): { root: string; sessionDir: string } {
   tempRoots.push(root)
   const sessionDir = join(root, 'sessions', 'sess-a')
   mkdirSync(sessionDir, { recursive: true })
-  return { root, sessionDir }
+  // POO-304 U2 (review P2-C, 方案 b): the preview containment compares the
+  // RAW allowed dirs (verbatim validateFilePath), so the harness hands the
+  // manager the symlink-free REAL spellings — production scope dirs are real
+  // paths, and on macOS a raw /var/folders/… spelling would reject files
+  // whose realpath is /private/var/….
+  return { root: realpathSync(root), sessionDir: realpathSync(sessionDir) }
 }
 
 interface Harness {
@@ -459,6 +465,75 @@ describe('POO-265 U8: openFile scope decision — fallback to the sandbox viewer
     const result = unwired.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
     expect(result.status).toBe('fallback')
     if (result.status === 'fallback') expect(result.reason).toBe('outside-scope')
+  })
+})
+
+describe('POO-304 D1: relativeToSession resolution (Main-side, review 测试缺口)', () => {
+  it('a `../` relative target normalizes and stays CONSTRAINED by the scope', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    // `../sibling.html` normalizes to <root>/sessions/sibling.html — the
+    // session dir's parent IS in scope (workspace dir), so it opens as a
+    // rendered tab.
+    const sibling = join(scope.sessionDir, '..', 'sibling.html')
+    writeFileSync(sibling, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: '../sibling.html', relativeToSession: true })
+    expect(opened.status).toBe('opened')
+    if (opened.status === 'opened') {
+      const tab = opened.area.tabs.find((t: any) => t.id === opened.tabId)
+      expect(tab).toBeDefined()
+      const decoded = resolvePoloFileUrlPath(tab!.url)
+      expect(decoded.ok).toBe(true)
+      if (decoded.ok) expect(decoded.path).toBe(realpathSync(sibling))
+    }
+    // A `../` chain climbing ABOVE the workspace root resolves OUTSIDE every
+    // scope dir → refused with the broadcast and no tab (the constraint,
+    // not the session-dir join, decides). The probe must exist outside home
+    // and temp on the running platform.
+    const outside = process.platform === 'win32' ? 'C:\\Windows\\notepad.exe' : '/etc/hosts'
+    if (existsSync(outside)) {
+      const rel = relative(scope.sessionDir, outside)
+      const escaped = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: rel, relativeToSession: true })
+      expect(escaped.status).toBe('fallback')
+      if (escaped.status === 'fallback') expect(escaped.reason).toBe('outside-scope')
+      // No NEW tab — the area still holds only the sibling tab from above.
+      expect(escaped.area?.tabs ?? []).toHaveLength(1)
+      expect(escaped.area?.tabs.every((t: any) => t.file?.state !== 'missing')).toBe(true)
+    }
+  })
+
+  it('an ABSOLUTE path passes through untouched (never joined onto the session dir)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    // A HOME file (in the preview scope), reached absolutely while the flag
+    // is on — the session dir must NOT be prefixed.
+    const homePage = join(homedir(), `poo304-abs-probe-${Date.now()}.html`)
+    writeFileSync(homePage, '<html></html>')
+    try {
+      const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: homePage, relativeToSession: true })
+      expect(opened.status).toBe('opened')
+      if (opened.status === 'opened') {
+        const tab = opened.area.tabs.find((t: any) => t.id === opened.tabId)
+        expect(tab).toBeDefined()
+        // Not rendered (outside the render scope) and NOT session-joined.
+        expect(tab!.url).toBe(realpathSync(homePage))
+        expect(tab!.file?.state).toBe('source-only')
+      }
+    } finally {
+      rmSync(homePage, { force: true })
+    }
+  })
+
+  it('no session dir (unwired / remote) leaves the relative input untouched → invalid-path fallback', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => null)
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: 'relative/page.html', relativeToSession: true })
+    expect(result.status).toBe('fallback')
+    if (result.status === 'fallback') expect(result.reason).toBe('invalid-path')
+    expect(h.fileFallbacks.at(-1)).toMatchObject({ path: 'relative/page.html', reason: 'invalid-path' })
   })
 })
 
