@@ -35,7 +35,7 @@ import {
   collectInlineInputs,
   parseSkillMentionSlugs,
 } from '../project-skills/mention-resolution'
-import { matchSkillRead } from '@polo-ai/shared/agent/skill-read-match'
+import { matchSkillRead, type SkillReadTarget } from '@polo-ai/shared/agent/skill-read-match'
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
 import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
 import { existsSync, unlinkSync } from 'fs'
@@ -1270,7 +1270,7 @@ interface ManagedSession {
    *  the session's project), written by the canonicalSkills.load callback so
    *  the tool_start handler can tag skill reads. Runtime-only — never
    *  persisted. */
-  turnSkillIndex?: Array<{ slug: string; name: string; source: 'project' | 'space'; dir: string; skillId?: string }>
+  turnSkillIndex?: SkillReadTarget[]
   /** POO-293: staged `<invoked_skills>` block for the message currently being
    *  sent (resolved at send time alongside the persisted skillMentions
    *  snapshot). One-shot runtime-only: never persisted, passed to agent.chat
@@ -10218,12 +10218,17 @@ export class SessionManager implements ISessionManager {
     const mentioned = parseSkillMentionSlugs(message)
     if (mentioned.length === 0) return undefined
     // App-bundled skills stay resolvable agent-side in every space; naming
-    // one is outside this resolution's scope (project/space skills only), so
-    // they are excluded here — no catalog load, no snapshot, no chat options
-    // for a bundled-only mention.
-    const slugs = parseSkillMentionSlugs(message, loadBundledSkills().map(skill => skill.slug))
-    if (slugs.length === 0) return undefined
-    return slugs
+    // ONLY bundled slugs stays outside this resolution's scope — no catalog
+    // load, no snapshot, no chat options. Patch A3 narrows the exclusion
+    // (small item): a bundled slug is now excluded only when the catalog
+    // does not ALSO expose it, so naming a same-slug project skill is judged
+    // here. That comparison needs the catalog, so the per-slug exclusion
+    // moved into resolveSkillMentionSlugs; the parse only decides whether ANY
+    // non-bundled mention exists (and hence whether a catalog load is
+    // warranted at all).
+    const bundledSlugs = new Set(loadBundledSkills().map(skill => skill.slug))
+    if (!mentioned.some(slug => !bundledSlugs.has(slug))) return undefined
+    return mentioned
   }
 
   /**
@@ -10263,7 +10268,15 @@ export class SessionManager implements ISessionManager {
             sessionLog.info(`Project skill list unavailable for session ${managed.id}; sending without a mention snapshot`)
             return undefined
           }
-          const mentions = classifySkillMentions(slugs, catalog)
+          // Patch A3 (small item): a bundled slug is excluded only when the
+          // catalog does not ALSO expose it — a same-slug project skill the
+          // user named must be judged here, not silently left to the agent's
+          // bundled path.
+          const bundledSlugs = new Set(loadBundledSkills().map(skill => skill.slug))
+          const callableSlugs = new Set(catalog.callable.map(skill => skill.slug))
+          const judgedSlugs = slugs.filter(slug => !bundledSlugs.has(slug) || callableSlugs.has(slug))
+          if (judgedSlugs.length === 0) return undefined
+          const mentions = classifySkillMentions(judgedSlugs, catalog)
           const inlineInputs = collectInlineInputs(mentions, catalog.callable)
           const unavailable = mentions
             .filter((entry): entry is SkillMentionResolution & { state: 'disabled' | 'not_found' } => entry.state !== 'resolved')

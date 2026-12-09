@@ -743,4 +743,28 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(context).not.toContain('"polo-upload-app"')
     expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
   })
+
+  it('a bundled slug the project catalog ALSO exposes is judged server-side, not excluded (patch A3 small item)', async () => {
+    installAgent()
+    bundledSkillSlugs = ['polo-upload-app']
+    catalogBehavior.catalog = {
+      callable: [projectSkillFixture('polo-upload-app', 'Upload App'), projectSkillFixture('alpha', 'Alpha')],
+      unavailable: [],
+    }
+    seedProjectSession('sm-mention-bundled-shadowed')
+
+    await sm.sendMessage('sm-mention-bundled-shadowed', 'use [skill:polo-upload-app] and [skill:alpha]')
+
+    expect(catalogBehavior.calls).toBe(1)
+    const userMessage = persistedUserMessage('sm-mention-bundled-shadowed')
+    // The same-slug mention is judged against the PROJECT skill…
+    expect(userMessage.skillMentions).toEqual([
+      { slug: 'polo-upload-app', state: 'resolved', source: 'project', name: 'Upload App', skillId: 'id-polo-upload-app' },
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+    ])
+    // …and its body is inlined like any other resolved skill.
+    const context = (chatCalls[0]!.options as { invokedSkillsContext?: string }).invokedSkillsContext
+    expect(context).toContain('<skill slug="polo-upload-app" name="Upload App"')
+    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['polo-upload-app', 'alpha'], invokedSkillsContext: context })
+  })
 })
