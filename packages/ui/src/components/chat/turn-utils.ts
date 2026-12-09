@@ -562,10 +562,19 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     if (message.role === 'auth-request') {
       // If there's a current turn, it's complete (something follows it)
       if (currentTurn) currentTurn.isComplete = true
-      // POO-293 B3 (rule 4): this flush already marked the turn complete —
-      // release the head. Without an open turn the flushedTurn guard inside
+      // POO-293 B4 (review fix): the same one-message lookahead as the
+      // user split. A same-turn tool/assistant next message means this
+      // auth request is a MID-TURN credential pause (a tool needed OAuth;
+      // the same turn resumes after) — keep the head so the continuation
+      // segment keeps the queued user's attribution. No open turn, a
+      // non-turn-scoped next message, or a different turnId truly ended
+      // the turn → release. 'always' stays reserved for error/warning
+      // with no open turn; with no open turn the flushedTurn guard inside
       // flushCurrentTurn keeps a stacked head queued.
-      flushCurrentTurn(false, true)
+      const nextContinuesTurn = currentTurn != null
+        && isTurnScopedMessage(nextMessage)
+        && effectiveTurnId(nextMessage) === currentTurn.turnId
+      flushCurrentTurn(false, !nextContinuesTurn)
       turns.push({
         type: 'auth-request',
         message,

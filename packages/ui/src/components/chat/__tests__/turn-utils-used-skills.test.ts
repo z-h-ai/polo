@@ -615,4 +615,28 @@ describe('groupMessagesByTurn dequeue lookahead shapes (POO-293 B3)', () => {
     expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
     expect(usedSlugs(turns[1])).toEqual(['beta'])
   })
+
+  it('shape 9 (mid-turn credential request): auth mid-turn keeps the head — the reply segment stays [a]', () => {
+    resetCounters()
+    // A tool needed OAuth mid-turn: the auth-request pauses the session and
+    // the SAME turn resumes after the credentials are entered (same-turn
+    // read, same-turn reply). The auth flush must keep the queue head so the
+    // continuation segment keeps u1's attribution — the old unconditional
+    // dequeue dropped it (continuation segment without [a]).
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      systemLike('auth-request', 'Credentials needed'), // mid-turn credential pause
+      readSkill('read-two', 'turn-1'), // same turn continues after credentials
+      assistantReply('turn-1'),
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    // Both segments keep u1's attribution; only the final one has a response.
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha', 'read-two'])
+    expect(turns[0]!.response).toBeUndefined()
+    expect(turns[1]!.response).toBeDefined()
+  })
 })
