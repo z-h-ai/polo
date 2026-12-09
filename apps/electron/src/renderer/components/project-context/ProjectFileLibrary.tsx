@@ -357,7 +357,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   /** POO-261 C6 拍板点 2: 「下载到本机」 — the CURRENT version lands in the
    * on-device project folder (the trusted side owns every path component:
    * the renderer passes ids + the hosting sessionId only). The toast reveals
-   * the saved path with 「在文件夹中显示」, mirroring handleDownload. */
+   * the saved path with 「在文件夹中显示」, mirroring handleDownload.
+   * POO-304 (D5): the row menu ALWAYS passes `largeFileConfirmed: true` —
+   * this is the explicit 「下载到本机」 action, no size dialog on top. */
   const handleFetchToLocal = async (asset: PcAssetDto) => {
     const activeScope = scopeRef.current
     setBusyAssetId(asset.id)
@@ -368,13 +370,20 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         projectId: activeScope.projectId,
         ...(sessionId ? { sessionId } : {}),
         assetId: asset.id,
+        largeFileConfirmed: true,
       })
-      toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
-        action: {
-          label: t('projectContext.toast.reveal'),
-          onClick: () => void window.electronAPI.showInFolder(result.path),
-        },
-      })
+      if ('needsConfirm' in result) {
+        // Unreachable while `largeFileConfirmed: true` (the gate only fires
+        // on an unconfirmed oversized grant) — kept so the union stays honest.
+        toast.error(t('projectContext.errors.localFileFailed'))
+      } else {
+        toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
+          action: {
+            label: t('projectContext.toast.reveal'),
+            onClick: () => void window.electronAPI.showInFolder(result.path),
+          },
+        })
+      }
     } catch (error) {
       toast.error(t(projectContextErrorKey(error)))
     } finally {

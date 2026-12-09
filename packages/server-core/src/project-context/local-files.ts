@@ -286,17 +286,33 @@ export interface FetchProjectFileToLocalInput {
   fileName: string
   /** The version's checksum when the admin knows one; null skips verify. */
   checksumSha256: string | null
-  /** Lazy download grant — only invoked when bytes are actually needed. */
-  fetchDownload: () => Promise<{ url: string }>
+  /**
+   * Lazy download grant — only invoked when bytes are actually needed.
+   * POO-304 (D5): the grant may carry the file's `sizeBytes` (from the admin
+   * download authorization) so the >50 MB gate below can ask BEFORE any byte
+   * moves; an older admin that omits it simply skips the gate.
+   */
+  fetchDownload: () => Promise<{ url: string; sizeBytes?: number }>
+  /**
+   * POO-304 (D5): `true` = the >50 MB confirmation already happened (the
+   * caller owns the dialog); `false`/absent = an oversized grant answers
+   * `needs-confirm` without writing anything.
+   */
+  largeFileConfirmed?: boolean
   /** Bridges a granted response body to a node readable we own (same shape
    * as the admin-client download stream). */
   fetchBody?: (url: string) => Promise<ReadableStream<Uint8Array>>
 }
 
-export interface FetchProjectFileToLocalResult {
-  path: string
-  reused: boolean
-}
+/**
+ * POO-304 (D5): the result is a union — the saved shape as before, or the
+ * oversized gate's `needs-confirm` answer (the grant's byte size; nothing was
+ * written, the registry holds no record, and the per-space serial chain was
+ * released the moment this returned).
+ */
+export type FetchProjectFileToLocalResult =
+  | { status: 'saved'; path: string; reused: boolean }
+  | { status: 'needs-confirm'; sizeBytes: number }
 
 /**
  * Fetches one asset version into the project folder. Registry version equal
@@ -412,7 +428,7 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
     try {
       const fileStat = await stat(resolvedTarget)
       if (fileStat.isFile()) {
-        return { path: resolvedTarget, reused: true }
+        return { status: 'saved', path: resolvedTarget, reused: true }
       }
     } catch {
       // The registered copy vanished (user deleted it) — fall through to a
@@ -420,11 +436,24 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
     }
   }
 
+  // POO-304 (D5): the download grant is taken BEFORE the project folder is
+  // created, so the >50 MB gate below can answer without leaving any trace —
+  // no bytes, no folder, no registry write (the in-memory assignment above
+  // is discarded with this return), and the per-space serial chain is
+  // released while the renderer asks the user.
+  const grant = await input.fetchDownload()
+  if (
+    typeof grant.sizeBytes === 'number'
+    && grant.sizeBytes > PC_FETCH_CONFIRM_BYTES
+    && input.largeFileConfirmed !== true
+  ) {
+    return { status: 'needs-confirm', sizeBytes: grant.sizeBytes }
+  }
+
   await mkdir(projectFolderReal, { recursive: true })
 
   // Download → stream to `.name.part`, hashing WHILE writing; a version with
   // a known checksum must match or nothing is published.
-  const grant = await input.fetchDownload()
   const fetchBody = input.fetchBody ?? resolveFetchBody
   const body = await fetchBody(grant.url)
   const tempPath = path.join(projectFolderReal, `.${path.basename(resolvedTarget)}.${randomUUID()}.part`)
@@ -456,7 +485,39 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
   // Only a successful publish updates the registry.
   project.files[input.assetId] = { path: resolvedTarget, version: input.version, fetchedAt: new Date().toISOString() }
   await writeRegistryAtomic(input.productSpaceId, registry)
-  return { path: resolvedTarget, reused: false }
+  return { status: 'saved', path: resolvedTarget, reused: false }
+}
+
+/**
+ * POO-304 (D5): the >50 MB confirmation threshold in BYTES (decimal MB per
+ * the spec's 大小 口径: 50MB = 50,000,000 bytes).
+ */
+export const PC_FETCH_CONFIRM_BYTES = 50_000_000
+
+/**
+ * POO-304 (D5): the OFFLINE registry lookup — read-only, lock-free,
+ * network-free. When the admin service cannot be reached, the tab content
+ * flow falls back to whatever copy is already registered for the asset;
+ * `null` when nothing usable is registered (no record, or the file is gone).
+ * The caller re-checks nothing here: the answer carries the REGISTERED
+ * version, which may be stale — the `unverified` marker on the wire is what
+ * tells the user so.
+ */
+export async function lookupProjectFileLocal(
+  productSpaceId: string,
+  projectId: string,
+  assetId: string,
+): Promise<{ path: string; version: number } | null> {
+  const registry = await readRegistry(productSpaceId)
+  const record = registry.projects[projectId]?.files[assetId]
+  if (!record || typeof record.path !== 'string' || record.path.length === 0) return null
+  try {
+    const fileStat = await stat(record.path)
+    if (!fileStat.isFile()) return null
+  } catch {
+    return null
+  }
+  return { path: record.path, version: record.version }
 }
 
 /** realpath that tolerates a not-yet-created folder (first fetch creates it). */

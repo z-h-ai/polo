@@ -199,7 +199,10 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
 
         // Explicit original fetch, or the automatic fallback when the parsed
         // text cannot be served at all (unsupported/failed/processing → the
-        // stable pc_content_not_indexed code).
+        // stable pc_content_not_indexed code). POO-304 (D5): the tool ALWAYS
+        // passes `largeFileConfirmed: true` — the Agent read must never
+        // stall on the renderer's size dialog (the >50 MB gate rides the
+        // row-menu / tab flows only).
         const fetchOriginal = async (textUnavailable: boolean): Promise<ProjectContextReadResult> => {
           const fetched = await pcFetchProjectFile(deps, ctx, {
             workspaceId,
@@ -207,7 +210,12 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
             projectId,
             sessionId,
             assetId: assetId as string,
+            largeFileConfirmed: true,
           })
+          // Unreachable while `largeFileConfirmed: true` (the needsConfirm
+          // branch only fires on an unconfirmed oversized grant) — narrowed
+          // defensively so the union stays honest at the type level.
+          if ('needsConfirm' in fetched) return { ok: false, error: 'pc_local_file_failed' }
           return {
             ok: true,
             kind: 'original',

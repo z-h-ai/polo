@@ -1,3 +1,5 @@
+import path from 'node:path'
+
 import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
 import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
@@ -50,7 +52,7 @@ import {
 import { cleanupStagedBatch, stageZipBatch } from './batch-staging'
 import { scanFolderBatch } from './batch-source'
 import { resolveProjectContext } from '../project-members/project-context-resolver'
-import { fetchProjectFileToLocal } from './local-files'
+import { fetchProjectFileToLocal, lookupProjectFileLocal } from './local-files'
 
 /**
  * POO-196 project-context service — the client-side composition layer
@@ -1410,13 +1412,26 @@ export async function resolveSessionProjectContext(
 
 /** The result both the `pc:fetchProjectFile` RPC and the Agent read tool
  * (`original: true`) consume. `layer` follows the CURRENT version's
- * fact-source state so the tool's reference line needs no extra call. */
-export interface PcFetchProjectFileResult {
+ * fact-source state so the tool's reference line needs no extra call.
+ *
+ * POO-304 (D5): the shape is now a UNION — the saved shape (optionally
+ * `unverified: true` when the copy came from the offline registry fallback),
+ * or the oversized gate's `needsConfirm` answer (nothing written, the caller
+ * re-asks with `largeFileConfirmed: true`). */
+export type PcFetchProjectFileResult = {
   path: string
   version: number
   name: string
   reused: boolean
   layer: 'fact' | 'material'
+  /** POO-304 (D5): set ONLY by the offline registry fallback — the copy is
+   * present but its currency could not be checked against the server. */
+  unverified?: true
+} | {
+  needsConfirm: true
+  sizeBytes: number
+  version: number
+  name: string
 }
 
 /**
@@ -1448,7 +1463,19 @@ interface ProjectNamedSessionRecord {
 export async function pcFetchProjectFile(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; sessionId?: string; assetId: string },
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    sessionId?: string
+    assetId: string
+    /** POO-304 (D5): the >50 MB confirmation already happened upstream. */
+    largeFileConfirmed?: boolean
+    /** POO-304 (D5): fall back to the local registry copy when the admin is
+     * unreachable (the tab content flow only; the row menu and the tool keep
+     * the strict error). */
+    offlineFallback?: boolean
+  },
 ): Promise<PcFetchProjectFileResult> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
@@ -1487,12 +1514,18 @@ export async function pcFetchProjectFile(
       version: asset.current.version,
       fileName: asset.name,
       checksumSha256: asset.current.checksumSha256,
+      // POO-304 (D5): the gate rides the caller's confirmation — the tab flow
+      // leaves it absent so the first oversized ask returns needsConfirm.
+      largeFileConfirmed: input.largeFileConfirmed === true,
       fetchDownload: async () => {
         const grant = await theAdmin().getDownload(input.productSpaceId, input.projectId, input.assetId)
         assertScopeCurrent(scope)
         return grant
       },
     })
+    if (fetched.status === 'needs-confirm') {
+      return { needsConfirm: true, sizeBytes: fetched.sizeBytes, version: asset.current.version, name: asset.name }
+    }
     return {
       path: fetched.path,
       version: asset.current.version,
@@ -1501,6 +1534,25 @@ export async function pcFetchProjectFile(
       layer: asset.current.confirmedAt !== null ? 'fact' : 'material',
     }
   } catch (error) {
+    // POO-304 (D5): the OFFLINE fallback — the asset record or the download
+    // grant is unreachable because the admin service is down, the caller
+    // asked for it, and a registered copy is present on disk. Read-only,
+    // lock-free, network-free; the copy answers with the REGISTERED version
+    // and the `unverified` marker (the renderer tells the user the currency
+    // is unconfirmed). Any other failure keeps its mapped code below.
+    if (error instanceof ProjectContextAdminUnavailableError && input.offlineFallback === true) {
+      const local = await lookupProjectFileLocal(input.productSpaceId, input.projectId, input.assetId).catch(() => null)
+      if (local) {
+        return {
+          path: local.path,
+          version: local.version,
+          name: path.basename(local.path),
+          reused: true,
+          layer: 'material',
+          unverified: true,
+        }
+      }
+    }
     if (error instanceof ProjectContextAdminUnavailableError || projectContextErrorCodeOf(error)) {
       throw mapAdminFailure(error)
     }
