@@ -310,6 +310,11 @@ export const PcFetchProjectFileOutputSchema = z.union([
     /** True when the registered copy was already the current version and was
      * reused without a download. */
     reused: z.boolean(),
+    /** 收口 (rule 15 盲区门): the REUSED copy's byte size on disk — the
+     * render gates judge registered oversized copies against the same 100 MB
+     * rule (a fresh download carries no size here; its grant already drove
+     * the >50 MB confirm gate). */
+    sizeBytes: z.number().int().positive().optional(),
     /** POO-304 (D5): true when the copy came from the OFFLINE registry
      * fallback — present on disk, but the server could not be asked whether
      * it is still the current version. */

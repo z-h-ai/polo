@@ -52,8 +52,12 @@ export function setProjectContextRegistryDirForTests(dir: string | null): void {
 
 async function projectFilesRoot(): Promise<string> {
   const requested = localRootOverride ?? path.join(homedir(), 'Polo', '项目文件')
-  await mkdir(requested, { recursive: true })
-  return realpath(requested)
+  // P3 review: NO mkdir here — the >50 MB gate must be able to answer
+  // needs-confirm without leaving ANY trace (the root directory included).
+  // The publish step's recursive mkdir creates root/space/project in one go;
+  // the loose realpath keeps the containment spelling consistent for a root
+  // that does not exist yet.
+  return realpathLoose(requested)
 }
 
 function registryDir(): string {
@@ -311,7 +315,7 @@ export interface FetchProjectFileToLocalInput {
  * released the moment this returned).
  */
 export type FetchProjectFileToLocalResult =
-  | { status: 'saved'; path: string; reused: boolean }
+  | { status: 'saved'; path: string; reused: boolean; /** 收口 (rule 15): the copy's byte size on the reused path — the render gates have no other blind spot. */ sizeBytes?: number }
   | { status: 'needs-confirm'; sizeBytes: number }
 
 /**
@@ -428,7 +432,10 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
     try {
       const fileStat = await stat(resolvedTarget)
       if (fileStat.isFile()) {
-        return { status: 'saved', path: resolvedTarget, reused: true }
+        // 收口 (rule 15 盲区门): the reused copy carries its byte size — a
+        // registered oversized copy previously reached the render gates with
+        // NO size at all and rendered unguarded.
+        return { status: 'saved', path: resolvedTarget, reused: true, sizeBytes: fileStat.size }
       }
     } catch {
       // The registered copy vanished (user deleted it) — fall through to a
@@ -436,10 +443,11 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
     }
   }
 
-  // POO-304 (D5): the download grant is taken BEFORE the project folder is
-  // created, so the >50 MB gate below can answer without leaving any trace —
-  // no bytes, no folder, no registry write (the in-memory assignment above
-  // is discarded with this return), and the per-space serial chain is
+  // POO-304 (D5 + P3 review): the download grant is taken BEFORE anything on
+  // disk is created — the root directory included (the resolve above only
+  // READS paths), so the >50 MB gate below can answer without leaving any
+  // trace: no bytes, no folder, no registry write (the in-memory assignment
+  // above is discarded with this return), and the per-space serial chain is
   // released while the renderer asks the user.
   const grant = await input.fetchDownload()
   if (
@@ -502,6 +510,11 @@ export const PC_FETCH_CONFIRM_BYTES = 50_000_000
  * The caller re-checks nothing here: the answer carries the REGISTERED
  * version, which may be stale — the `unverified` marker on the wire is what
  * tells the user so.
+ *
+ * P3 review: the record's path gets the SAME directory-containment caliber
+ * as the fetch flow (:407-424) — the registered copy must resolve INSIDE the
+ * local project-files root (realpath: a planted symlink cannot hide), so a
+ * corrupted/tampered registry never hands out an arbitrary path.
  */
 export async function lookupProjectFileLocal(
   productSpaceId: string,
@@ -512,12 +525,17 @@ export async function lookupProjectFileLocal(
   const record = registry.projects[projectId]?.files[assetId]
   if (!record || typeof record.path !== 'string' || record.path.length === 0) return null
   try {
-    const fileStat = await stat(record.path)
+    const root = await projectFilesRoot()
+    const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep
+    // The file exists (stat below) — realpath it and prove containment.
+    const realPath = await realpath(record.path)
+    if (!realPath.startsWith(rootWithSep)) return null
+    const fileStat = await stat(realPath)
     if (!fileStat.isFile()) return null
+    return { path: realPath, version: record.version }
   } catch {
     return null
   }
-  return { path: record.path, version: record.version }
 }
 
 /** realpath that tolerates a not-yet-created folder (first fetch creates it). */

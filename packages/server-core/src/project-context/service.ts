@@ -49,6 +49,7 @@ import {
   downloadProjectContextFile,
   type ProjectContextAdmin,
 } from './admin-client'
+import { AdminError } from '@polo-ai/shared/admin'
 import { cleanupStagedBatch, stageZipBatch } from './batch-staging'
 import { scanFolderBatch } from './batch-source'
 import { resolveProjectContext } from '../project-members/project-context-resolver'
@@ -154,6 +155,24 @@ export function setProjectContextAdminForTests(admin: ProjectContextAdmin | null
 
 export function resetProjectContextAdminForTests(): void {
   adminAdapter = null
+}
+
+/**
+ * POO-304 (P1 review): 「admin 不可达」 — the OFFLINE fallback's trigger. The
+ * synthetic `ProjectContextAdminUnavailableError` is only ever thrown for a
+ * missing admin address / a missing sign-in session; a REAL outage surfaces
+ * as `AdminError` with a transport code (`NETWORK_ERROR` / `TIMEOUT`),
+ * a server-side 5xx, or the service-unavailable volume code — none of which
+ * used to count, so real断网 never reached the local-copy fallback and got
+ * misreported as a local save failure. A definitive 401/4xx is NOT
+ * unreachable: the network answered, the fallback must not run.
+ */
+function isAdminUnreachableFailure(error: unknown): boolean {
+  if (error instanceof ProjectContextAdminUnavailableError) return true
+  if (!(error instanceof AdminError)) return false
+  if (error.errorCode === 'NETWORK_ERROR' || error.errorCode === 'TIMEOUT' || error.errorCode === 'SERVER_ERROR') return true
+  if (typeof error.status === 'number' && error.status >= 500) return true
+  return error.errorCode === 'pc_service_unavailable'
 }
 
 function theAdmin(): ProjectContextAdmin {
@@ -1424,6 +1443,10 @@ export type PcFetchProjectFileResult = {
   name: string
   reused: boolean
   layer: 'fact' | 'material'
+  /** 收口 (rule 15 盲区门): the REUSED copy's byte size on disk — present
+   * exactly when `reused` answered from the registry (a fresh download has
+   * no stat'd size here; its grant size already drove the confirm gate). */
+  sizeBytes?: number
   /** POO-304 (D5): set ONLY by the offline registry fallback — the copy is
    * present but its currency could not be checked against the server. */
   unverified?: true
@@ -1531,16 +1554,23 @@ export async function pcFetchProjectFile(
       version: asset.current.version,
       name: asset.name,
       reused: fetched.reused,
+      // 收口 (rule 15 盲区门): the reused copy's statSync size rides out so
+      // the render gates see registered oversized copies too.
+      ...(fetched.sizeBytes !== undefined ? { sizeBytes: fetched.sizeBytes } : {}),
       layer: asset.current.confirmedAt !== null ? 'fact' : 'material',
     }
   } catch (error) {
-    // POO-304 (D5): the OFFLINE fallback — the asset record or the download
-    // grant is unreachable because the admin service is down, the caller
-    // asked for it, and a registered copy is present on disk. Read-only,
-    // lock-free, network-free; the copy answers with the REGISTERED version
-    // and the `unverified` marker (the renderer tells the user the currency
-    // is unconfirmed). Any other failure keeps its mapped code below.
-    if (error instanceof ProjectContextAdminUnavailableError && input.offlineFallback === true) {
+    // POO-304 (D5 + P1 review): the OFFLINE fallback — the asset record or
+    // the download grant is unreachable (the synthetic unavailable class, or
+    // a REAL transport failure: NETWORK_ERROR / TIMEOUT / SERVER_ERROR /
+    // 5xx / the pc_service_unavailable volume code), the caller asked for
+    // it, and a registered copy is present on disk. Read-only, lock-free,
+    // network-free; the copy answers with the REGISTERED version and the
+    // `unverified` marker. Without a usable copy the truth is 「服务不可达」
+    // — mapped pc_service_unavailable, never the misleading local-save
+    // failure. A definitive 4xx (401 included) is not unreachable and keeps
+    // its strict mapping below.
+    if (isAdminUnreachableFailure(error) && input.offlineFallback === true) {
       const local = await lookupProjectFileLocal(input.productSpaceId, input.projectId, input.assetId).catch(() => null)
       if (local) {
         return {
@@ -1552,6 +1582,7 @@ export async function pcFetchProjectFile(
           unverified: true,
         }
       }
+      throw mapAdminFailure(error)
     }
     if (error instanceof ProjectContextAdminUnavailableError || projectContextErrorCodeOf(error)) {
       throw mapAdminFailure(error)

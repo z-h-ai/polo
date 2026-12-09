@@ -18,6 +18,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { fileURLToPath } from 'node:url'
 import { I18nextProvider } from 'react-i18next'
 import type { ReactNode } from 'react'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
@@ -59,7 +60,9 @@ mock.module('@/lib/client-workbench-style', () => ({
 // viewer's markdown branch works for the .md fixture.
 mock.module('@polo-ai/ui', async () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
-  const real = await import(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url).pathname)
+  // P3 review: fileURLToPath — `.pathname` is percent-encoded and breaks on
+  // paths with spaces or CJK characters.
+  const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
@@ -134,6 +137,7 @@ function withMime(mime: string): PcAssetDto['current'] {
 
 let fetchCalls: Array<Record<string, unknown>> = []
 let openFileCalls: Array<Record<string, unknown>> = []
+let readFileCalls: string[] = []
 let fetchQueue: Array<Record<string, unknown> | Error> = []
 let listAssets: PcAssetDto[] = []
 Object.defineProperty(window, 'electronAPI', {
@@ -141,7 +145,10 @@ Object.defineProperty(window, 'electronAPI', {
   value: {
     pcListCapabilities: async () => ({ featureEnabled: true, role: 'member', canManage: false, canShare: false, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } }),
     pcListAssets: async () => ({ assets: listAssets, canManage: false }),
-    readFile: async () => '# 计划',
+    readFile: async (path: string) => {
+      readFileCalls.push(path)
+      return '# 计划'
+    },
     readFileDataUrl: async () => 'data:',
     readFileBinary: async () => new Uint8Array(),
     pcFetchProjectFile: async (input: Record<string, unknown>) => {
@@ -186,6 +193,7 @@ afterEach(() => {
   cleanup()
   fetchCalls = []
   openFileCalls = []
+  readFileCalls = []
   fetchQueue = []
   listAssets = []
 })
@@ -255,8 +263,9 @@ describe('POO-304 U3: with a selected session the preview IS the sidebar tab', (
 })
 
 describe('POO-304 U3: without a session the overlay downloads first (D10)', () => {
-  it('the local copy lands in the generic overlay (the shared viewer mounts)', async () => {
-    fetchQueue = [{ path: '/tmp/project-folder/需求说明.md', version: 1, name: '需求说明.md', reused: false }]
+  it('the local copy lands in the generic overlay (the shared viewer mounts and reads THE LOCAL COPY)', async () => {
+    const COPY_PATH = '/tmp/project-folder/需求说明.md'
+    fetchQueue = [{ path: COPY_PATH, version: 1, name: '需求说明.md', reused: false }]
     const view = await openRowMenu(asset({ id: 'a-1', name: '需求说明.md' }))
     fireEvent.click(view.getByTestId('pc-asset-action-preview-a-1'))
     await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
@@ -265,8 +274,12 @@ describe('POO-304 U3: without a session the overlay downloads first (D10)', () =
     expect(fetchCalls[0]).toMatchObject({ workspaceId: 'ws-pc', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'a-1' })
     expect(fetchCalls[0]!.sessionId).toBeUndefined()
     expect(fetchCalls[0]!.largeFileConfirmed).toBeUndefined()
-    // The shared viewer mounts inside the overlay (markdown → readFile branch).
-    await waitFor(() => expect(view.getByTestId('pc-preview-overlay').querySelector('[data-testid="pc-preview-overlay"]') ?? view.getByTestId('pc-preview-overlay')).toBeTruthy())
+    // P2 review fix (空转断言): the shared viewer REALLY mounts — the
+    // markdown branch reads the registered LOCAL COPY path, not the display
+    // name and not the asset row. (The request-counter guard makes a re-read
+    // harmless; every call must still be the copy path.)
+    await waitFor(() => expect(readFileCalls.length).toBeGreaterThan(0))
+    expect(readFileCalls.every((called) => called === COPY_PATH)).toBe(true)
   })
 
   it('the >50 MB ask confirms on THIS surface: cancel shows nothing, confirm refetches with largeFileConfirmed:true', async () => {
@@ -343,5 +356,29 @@ describe('POO-304 清理批: the overlay render gate at 100 MB decimal (rule 15)
     await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
     expect(view.queryByTestId('pc-preview-too-large')).toBeNull()
     expect(view.queryByTestId('pc-preview-large-confirm')).toBeNull()
+  })
+
+  it('收口 (rule 15 盲区门): a REUSED registered copy over the gate (sizeBytes 100,000,001) shows the too-large face', async () => {
+    // The copy was already registered — no grant, no confirm round-trip;
+    // the trusted side stats it and rides `sizeBytes` on the saved shape.
+    fetchQueue = [{ path: '/tmp/project-folder/巨型副本.md', version: 1, name: '巨型副本.md', reused: true, sizeBytes: 100_000_001 }]
+    const view = await openRowMenu(asset({ id: 'a-reused-huge', name: '巨型副本.md' }))
+    fireEvent.click(view.getByTestId('pc-asset-action-preview-a-reused-huge'))
+    await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
+    expect(view.getByTestId('pc-preview-too-large')).toBeTruthy()
+    expect(view.getByTestId('pc-preview-too-large-open-default-app')).toBeTruthy()
+    expect(view.getByTestId('pc-preview-too-large-reveal')).toBeTruthy()
+    // The viewer never mounted — no local read, no gate dodging.
+    expect(readFileCalls).toEqual([])
+  })
+
+  it('收口 (rule 15 盲区门): the reused boundary — exactly 100,000,000 bytes renders', async () => {
+    fetchQueue = [{ path: '/tmp/project-folder/边界副本.md', version: 1, name: '边界副本.md', reused: true, sizeBytes: 100_000_000 }]
+    const view = await openRowMenu(asset({ id: 'a-reused-edge', name: '边界副本.md' }))
+    fireEvent.click(view.getByTestId('pc-asset-action-preview-a-reused-edge'))
+    await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
+    expect(view.queryByTestId('pc-preview-too-large')).toBeNull()
+    await waitFor(() => expect(readFileCalls.length).toBeGreaterThan(0))
+    expect(readFileCalls.every((called) => called === '/tmp/project-folder/边界副本.md')).toBe(true)
   })
 })

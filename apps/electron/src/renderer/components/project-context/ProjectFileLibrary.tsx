@@ -449,8 +449,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       // 清理批 (rule 15): the download grant is the only size the renderer
       // sees before rendering — remember it and judge the 100 MB render gate
       // against it AFTER the (user-confirmed) download, BEFORE mounting the
-      // viewer. Direct saves (≤50 MB, or an already-registered copy reused)
-      // carry no grant size and keep the current behavior.
+      // viewer. 收口 (rule 15 盲区门): an already-registered REUSED copy
+      // carries no grant size — the trusted side stats it and rides
+      // `sizeBytes` on the saved shape; the same gate applies to it.
       let grantedSizeBytes: number | null = null
       if ('needsConfirm' in result) {
         grantedSizeBytes = result.sizeBytes
@@ -472,10 +473,14 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         if ('needsConfirm' in retry) throw new Error('unexpected needsConfirm after confirmation')
         result = retry
       }
+      const copySizeBytes = 'sizeBytes' in result && typeof result.sizeBytes === 'number' ? result.sizeBytes : null
       setPreview({
         asset,
         path: result.path,
-        ...(grantedSizeBytes !== null && grantedSizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES ? { tooLarge: true } : {}),
+        ...((grantedSizeBytes !== null && grantedSizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES)
+          || (copySizeBytes !== null && copySizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES)
+          ? { tooLarge: true }
+          : {}),
       })
     } catch (downloadError) {
       // HTML keeps the legacy cloud degradation on THIS path only (D10): the

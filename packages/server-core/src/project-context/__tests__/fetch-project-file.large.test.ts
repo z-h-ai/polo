@@ -9,6 +9,7 @@ import {
   ProjectContextAdminUnavailableError,
   type ProjectContextAdmin,
 } from '../admin-client'
+import { AdminError } from '@polo-ai/shared/admin'
 import {
   setProjectContextActiveProductSpaceReaderForTests,
   resetProjectContextActiveProductSpaceReaderForTests,
@@ -153,6 +154,15 @@ function stubUnreachableAdmin(): void {
   } as unknown as ProjectContextAdmin)
 }
 
+/** Admin stub that fails with the REAL transport shapes (`AdminError`) —
+ * the P1 review set: a genuine outage is these, not the synthetic class. */
+function stubAdminErrorAdmin(throwError: () => unknown): void {
+  setProjectContextAdminForTests({
+    getAsset: async () => { throw throwError() },
+    getDownload: async () => { throw throwError() },
+  } as unknown as ProjectContextAdmin)
+}
+
 const INPUT = {
   workspaceId: WORKSPACE_ID,
   productSpaceId: SPACE_ID,
@@ -189,16 +199,21 @@ describe('pcFetchProjectFile — the >50 MB confirmation gate (POO-304 D5)', () 
   it('answers needsConfirm on an oversized grant WITHOUT confirmation and writes NOTHING', async () => {
     stubOversizedAdmin()
     const bytes = stubRecordingBytes()
+    // P3 review: pin the local root to a path that does NOT exist yet — the
+    // gate must answer without creating ANY of it (the resolve used to
+    // mkdir the root on every call, ahead of the gate).
+    const freshRoot = path.join(tempRoot, 'fresh-root')
+    setProjectContextLocalRootForTests(freshRoot)
 
     const result = await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, INPUT)
 
     expect(result).toEqual({ needsConfirm: true, sizeBytes: OVERSIZED, version: 3, name: '报表.xlsx' })
     // No body fetch — the gate sits between the grant and the first byte.
     expect(bytes.bodyCalls()).toBe(0)
-    // The local root holds NO project folder (not even an empty one — the
-    // grant is taken before the folder is created).
-    const rootReal = await realpath(tempRoot)
-    expect(await readdir(rootReal)).toEqual([])
+    // The root directory was NOT created (nor anything beneath it — the
+    // publish step's recursive mkdir is the only creator).
+    const rootExists = await stat(freshRoot).then(() => true).catch(() => false)
+    expect(rootExists).toBe(false)
     // The registry holds NO record (the in-memory assignment was discarded
     // with the early return; nothing was written atomically).
     expect(await readdir(tempRegistry)).toEqual([])
@@ -243,6 +258,21 @@ describe('pcFetchProjectFile — the >50 MB confirmation gate (POO-304 D5)', () 
     const again = await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, INPUT)
     expect('needsConfirm' in again).toBe(false)
     if (!('needsConfirm' in again)) expect(again.reused).toBe(true)
+  })
+
+  it('收口 (rule 15 盲区门): the reused answer carries the copy\'s on-disk byte size', async () => {
+    stubOversizedAdmin()
+    stubRecordingBytes()
+    await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, { ...INPUT, largeFileConfirmed: true })
+
+    const again = await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, INPUT)
+    expect('needsConfirm' in again).toBe(false)
+    if (!('needsConfirm' in again)) {
+      expect(again.reused).toBe(true)
+      const fileStat = await stat(again.path)
+      expect(again.sizeBytes).toBe(fileStat.size)
+      expect(again.sizeBytes).toBeGreaterThan(0)
+    }
   })
 })
 
@@ -294,6 +324,78 @@ describe('pcFetchProjectFile — the offline registry fallback (POO-304 D5)', ()
       expect((error as { code?: string }).code).toBe('pc_service_unavailable')
     }
   })
+})
+
+describe('pcFetchProjectFile — the offline fallback with the REAL AdminError shapes (POO-304 P1 review)', () => {
+  /**
+   * The synthetic `ProjectContextAdminUnavailableError` only ever covered
+   * "no admin configured / no session". Production outages surface as
+   * `AdminError` transport failures — every one of them must reach the
+   * registry fallback (a copy present → `unverified` answer; none →
+   * `pc_service_unavailable`), while a definitive 401 is NOT unreachable.
+   */
+  const CASES: Array<{
+    name: string
+    throwError: () => unknown
+    unreachable: boolean
+  }> = [
+    { name: 'NETWORK_ERROR (transport unreachable)', throwError: () => new AdminError('Failed to reach admin server', 'NETWORK_ERROR'), unreachable: true },
+    { name: 'TIMEOUT (request timed out)', throwError: () => new AdminError('Admin request timed out', 'TIMEOUT'), unreachable: true },
+    { name: 'SERVER_ERROR with status 503', throwError: () => new AdminError('Admin request failed', 'SERVER_ERROR', { status: 503 }), unreachable: true },
+    { name: 'UNAUTHORIZED with status 401 (definitive answer — NOT unreachable)', throwError: () => new AdminError('Admin session is no longer valid', 'UNAUTHORIZED', { status: 401 }), unreachable: false },
+    { name: 'the pc_service_unavailable volume code', throwError: () => new AdminError('Admin request failed', 'pc_service_unavailable'), unreachable: true },
+  ]
+
+  for (const testCase of CASES) {
+    it(`${testCase.name}: ${testCase.unreachable ? 'a registered copy answers unverified, no bytes move' : 'the fallback does NOT run (strict error)'}`, async () => {
+      // First a healthy fetch registers the copy.
+      stubOversizedAdmin()
+      stubRecordingBytes()
+      const saved = await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, { ...INPUT, largeFileConfirmed: true })
+      expect('needsConfirm' in saved).toBe(false)
+
+      stubAdminErrorAdmin(testCase.throwError)
+      const bytes = stubRecordingBytes()
+      const input = { ...INPUT, offlineFallback: true }
+
+      if (!testCase.unreachable) {
+        // The network answered — no fallback, the strict error stands
+        // (401 is a definitive verdict, not an outage).
+        try {
+          await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, input)
+          expect.unreachable('expected the strict error')
+        } catch (error) {
+          expect((error as { code?: string }).code).toBe('pc_local_file_failed')
+        }
+        expect(bytes.bodyCalls()).toBe(0)
+        return
+      }
+
+      const offline = await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, input)
+      expect('path' in offline).toBe(true)
+      if (!('needsConfirm' in offline)) {
+        expect(offline.path).toBe('path' in saved ? saved.path : '')
+        expect(offline.version).toBe(3)
+        expect(offline.name).toBe(path.basename(offline.path))
+        expect(offline.reused).toBe(true)
+        expect(offline.unverified).toBe(true)
+      }
+      // Read-only: the local copy answered, the network never carried bytes.
+      expect(bytes.bodyCalls()).toBe(0)
+    })
+
+    it(`${testCase.name}: without a usable copy → pc_service_unavailable (never the local-save failure)`, async () => {
+      stubAdminErrorAdmin(testCase.throwError)
+      try {
+        await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, { ...INPUT, offlineFallback: true })
+        expect.unreachable('expected pc_service_unavailable')
+      } catch (error) {
+        expect((error as { code?: string }).code).toBe(
+          testCase.unreachable ? 'pc_service_unavailable' : 'pc_local_file_failed'
+        )
+      }
+    })
+  }
 })
 
 describe('pcFetchProjectFile — the Agent tool path never stalls on the gate (POO-304 D5)', () => {

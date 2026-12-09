@@ -6,6 +6,7 @@ import path from 'node:path'
 
 import {
   fetchProjectFileToLocal,
+  lookupProjectFileLocal,
   setProjectContextFetchBodyForTests,
   setProjectContextLocalRootForTests,
   setProjectContextRegistryDirForTests,
@@ -388,6 +389,77 @@ describe('fetchProjectFileToLocal (PF-13)', () => {
     // The poisoned project record was wiped so a later fetch reassigns.
     const cleaned = JSON.parse(await readFile(path.join(tempRegistry, `${SPACE_ID}.json`), 'utf8')) as { projects: Record<string, unknown> }
     expect(cleaned.projects[PROJECT_ID]).toBeUndefined()
+  })
+})
+
+describe('lookupProjectFileLocal (POO-304 P3 review)', () => {
+  /** Seeds a registry file with ONE record and (optionally) its file. */
+  async function seedRegistry(record: unknown, withFile: boolean): Promise<void> {
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(
+      path.join(tempRegistry, `${SPACE_ID}.json`),
+      JSON.stringify({
+        spaceFolder: SPACE_NAME,
+        projects: { [PROJECT_ID]: { folder: PROJECT_NAME, files: { 'asset-1': record } } },
+      }),
+      'utf8',
+    )
+    if (withFile) {
+      await mkdir(path.join(await realRoot(), SPACE_NAME, PROJECT_NAME), { recursive: true })
+      await writeFile(path.join(await realRoot(), SPACE_NAME, PROJECT_NAME, '需求说明.md'), 'BYTES v1', 'utf8')
+    }
+  }
+
+  it('answers the registered copy (realpath spelling) for a present file', async () => {
+    const real = await realRoot()
+    const registered = path.join(real, SPACE_NAME, PROJECT_NAME, '需求说明.md')
+    await seedRegistry({ path: registered, version: 2, fetchedAt: '' }, true)
+    const local = await lookupProjectFileLocal(SPACE_ID, PROJECT_ID, 'asset-1')
+    expect(local).toEqual({ path: registered, version: 2 })
+  })
+
+  it('a record whose path escapes the root is REJECTED (same containment caliber as the fetch flow)', async () => {
+    const outside = path.resolve(await realRoot(), '..', 'outside-copy.md')
+    await mkdir(path.dirname(outside), { recursive: true })
+    const { writeFile: writeOut } = await import('node:fs/promises')
+    await writeOut(outside, 'planted', 'utf8')
+    try {
+      await seedRegistry({ path: outside, version: 2, fetchedAt: '' }, false)
+      expect(await lookupProjectFileLocal(SPACE_ID, PROJECT_ID, 'asset-1')).toBeNull()
+    } finally {
+      const { rm } = await import('node:fs/promises')
+      await rm(outside, { force: true })
+    }
+  })
+
+  it('a planted SYMLINK pointing outside the root is rejected (realpath hides nothing)', async () => {
+    const real = await realRoot()
+    const inside = path.join(real, SPACE_NAME, PROJECT_NAME, '需求说明.md')
+    await seedRegistry({ path: inside, version: 1, fetchedAt: '' }, true)
+    // Replace the real file with a symlink at the SAME registered path that
+    // points OUTSIDE the root — the realpath judgment must refuse it.
+    const outside = path.resolve(real, '..', 'outside-symlink-target.md')
+    const { writeFile: writeOut, symlink, unlink: unlinkFile } = await import('node:fs/promises')
+    await writeOut(outside, 'planted', 'utf8')
+    await unlinkFile(inside)
+    await symlink(outside, inside)
+    try {
+      expect(await lookupProjectFileLocal(SPACE_ID, PROJECT_ID, 'asset-1')).toBeNull()
+    } finally {
+      await unlinkFile(inside)
+      const { rm } = await import('node:fs/promises')
+      await rm(outside, { force: true })
+    }
+  })
+
+  it('a vanished file answers null and creates NOTHING (no mkdir ahead of a read)', async () => {
+    const real = await realRoot()
+    const registered = path.join(real, SPACE_NAME, '丢失', '需求说明.md')
+    await seedRegistry({ path: registered, version: 1, fetchedAt: '' }, false)
+    expect(await lookupProjectFileLocal(SPACE_ID, PROJECT_ID, 'asset-1')).toBeNull()
+    // The lookup is read-only: the missing file's directory must not appear.
+    const exists = await stat(path.join(real, SPACE_NAME, '丢失')).then(() => true).catch(() => false)
+    expect(exists).toBe(false)
   })
 })
 

@@ -4,6 +4,7 @@ import { I18nextProvider } from 'react-i18next'
 import type { ReactNode } from 'react'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
+import { fileURLToPath } from 'node:url'
 
 /**
  * POO-196 ProjectFileLibrary interaction (isolated happy-dom render, same
@@ -53,7 +54,7 @@ mock.module('@/context/ThemeContext', () => ({
 // barrel — the mock carries the REAL classification module (pure extension
 // sets, no react-pdf in its import graph).
 mock.module('@polo-ai/ui', async () => {
-  const real = await import(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url).pathname)
+  const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
     CodeBlock: () => null,
     FullscreenOverlayBaseHeader: () => null,
