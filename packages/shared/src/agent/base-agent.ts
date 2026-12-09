@@ -1281,7 +1281,12 @@ ${formattedMessages}
       ? discoverableBundled.filter(skill => !projectSkillSlugs.has(skill.slug))
       : discoverableBundled;
     const discovery = formatCanonicalSkillDiscovery([...effectiveBundled, ...canonical],message,(attachments ?? []).map(file=>file.name),allowLocal);
-    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage].filter(Boolean);
+    // POO-293: the server-inlined skill bodies (invokedSkillsContext) ride as
+    // their own part AFTER mention parsing — never scanned for mentions, never
+    // rewritten, never treated as the turn's user message, and never diluting
+    // the discovery window (which reads only the user's message).
+    const invokedSkillsContext = options?.invokedSkillsContext?.trim() || null;
+    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
     // Capture the raw user message for source-activation auto-retry. `cleanMessage`

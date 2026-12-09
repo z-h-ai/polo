@@ -395,6 +395,11 @@ export interface ChatOptions {
    *  disabled / not found and explained to the model inside this turn's
    *  message. The agent must not fail the turn for them. */
   unavailableSkillSlugs?: string[];
+  /** POO-293: the server-inlined skill bodies (and the unavailable-mention
+   *  reminder) for this turn's named skills. Appended to the model input as
+   *  its own part AFTER mention parsing — it is never scanned for mentions
+   *  and never treated as the turn's user message. */
+  invokedSkillsContext?: string;
 }
 
 /**

@@ -1273,16 +1273,16 @@ interface ManagedSession {
   turnSkillIndex?: Array<{ slug: string; name: string; source: 'project' | 'space'; dir: string; skillId?: string }>
   /** POO-293: staged `<invoked_skills>` block for the message currently being
    *  sent (resolved at send time alongside the persisted skillMentions
-   *  snapshot). One-shot runtime-only: never persisted, consumed the moment
-   *  it is injected. */
+   *  snapshot). One-shot runtime-only: never persisted, passed to agent.chat
+   *  as `invokedSkillsContext` and consumed there. */
   pendingSkillMentionContext?: string
-  /** POO-293: slugs whose SKILL.md body was inlined into the current turn's
-   *  message; passed to agent.chat as `satisfiedSkillSlugs`. One-shot
+  /** POO-293: slugs whose SKILL.md body the server inlined for the current
+   *  turn; passed to agent.chat as `satisfiedSkillSlugs`. One-shot
    *  runtime-only: never persisted. */
   pendingSatisfiedSkillSlugs?: string[]
   /** POO-293: slugs the user named that were classified as disabled / not
-   *  found and explained to the model in this turn's message; passed to
-   *  agent.chat as `unavailableSkillSlugs` so the turn is not failed for
+   *  found and explained to the model in this turn's context block; passed
+   *  to agent.chat as `unavailableSkillSlugs` so the turn is not failed for
    *  them. One-shot runtime-only: never persisted. */
   pendingUnavailableSkillSlugs?: string[]
   /**
@@ -11138,17 +11138,6 @@ export class SessionManager implements ISessionManager {
         sessionLog.info(`PC_INJECT_MODEL_CONTEXT docs=${pendingProject.docs} bytes=${pendingProject.bytes}`)
       }
 
-      // POO-293: one-shot invoked-skills injection — the SKILL.md bodies of
-      // the mentioned skills, resolved at send time alongside the persisted
-      // skillMentions snapshot. Never persisted; queued replays inject
-      // nothing because they never stage the field.
-      const pendingSkillContext = managed.pendingSkillMentionContext
-      if (pendingSkillContext) {
-        managed.pendingSkillMentionContext = undefined
-        effectiveMessage = `${effectiveMessage}\n\n${pendingSkillContext}`
-        sessionLog.info(`SKILL_MENTION_INJECT bytes=${Buffer.byteLength(pendingSkillContext, 'utf-8')}`)
-      }
-
       const messageBackendContext = resolveBackendContext({
         sessionConnectionSlug: managed.llmConnection,
         workspaceDefaultConnectionSlug: loadWorkspaceConfig(workspaceRootPath)?.defaults?.defaultLlmConnection,
@@ -11175,21 +11164,38 @@ export class SessionManager implements ISessionManager {
       const cliTurnOwnerToken = managed.runtimeOwnerToken
       cliChatOwnerToken = cliTurnOwnerToken
       // POO-293: pass the slugs whose SKILL.md bodies were already inlined
-      // into effectiveMessage so the agent skips the read-first directive
-      // and prerequisites for exactly those skills, plus the unavailable
-      // slugs (disabled / not_found, already explained in the message) so
-      // the agent does not fail the turn for them.
+      // by the server so the agent skips the read-first directive and
+      // prerequisites for exactly those skills, plus the unavailable slugs
+      // (disabled / not_found, already explained to the model) so the agent
+      // does not fail the turn for them. The inlined bodies themselves ride
+      // the invokedSkillsContext key: the agent appends them to the model
+      // input after mention parsing, so skill-body examples are never
+      // mistaken for user mentions and the turn's user message stays the
+      // user's own text.
       const satisfiedSkillSlugs = managed.pendingSatisfiedSkillSlugs
       managed.pendingSatisfiedSkillSlugs = undefined
       const unavailableSkillSlugs = managed.pendingUnavailableSkillSlugs
       managed.pendingUnavailableSkillSlugs = undefined
-      // Which list is non-empty decides which key rides; with neither, the
-      // third argument stays undefined (no mention options at all).
+      // POO-293: one-shot invoked-skills context — the SKILL.md bodies of the
+      // mentioned skills (and the unavailable-mention reminder), resolved at
+      // send time alongside the persisted skillMentions snapshot. Never
+      // persisted; a queued replay stages its own fresh copy from the
+      // snapshot.
+      const invokedSkillsContext = managed.pendingSkillMentionContext
+      managed.pendingSkillMentionContext = undefined
+      if (invokedSkillsContext) {
+        sessionLog.info(`SKILL_MENTION_INJECT bytes=${Buffer.byteLength(invokedSkillsContext, 'utf-8')}`)
+      }
+      // Any non-empty key decides that mention options ride; with none of
+      // the three, the third argument stays undefined (no options at all).
       const chatOptions =
-        (satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0) || (unavailableSkillSlugs && unavailableSkillSlugs.length > 0)
+        (satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0)
+          || (unavailableSkillSlugs && unavailableSkillSlugs.length > 0)
+          || Boolean(invokedSkillsContext)
           ? {
               ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
               ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
+              ...(invokedSkillsContext ? { invokedSkillsContext } : {}),
             }
           : undefined
       const chatIterator = agent.chat(

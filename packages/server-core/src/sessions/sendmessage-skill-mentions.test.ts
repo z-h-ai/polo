@@ -196,17 +196,24 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       { slug: 'ghost', state: 'not_found' },
     ])
 
-    // The agent received the invoked_skills block at the END of its message
+    // The agent received the invoked_skills block via options (patch A3) —
+    // never inside the message text itself.
     expect(chatCalls).toHaveLength(1)
-    expect(chatCalls[0]!.message).toContain('<invoked_skills>')
-    expect(chatCalls[0]!.message).toContain('<skill slug="alpha" name="Alpha" dir="/proj/alpha">')
-    expect(chatCalls[0]!.message).toContain('INSTRUCTIONS FOR Alpha')
-    expect(chatCalls[0]!.message.trimEnd().endsWith('</system-reminder>')).toBe(true)
-    expect(chatCalls[0]!.message).toContain('"turned-off" (disabled)')
-    expect(chatCalls[0]!.message).toContain('"ghost" (not_found)')
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    const context = (chatCalls[0]!.options as { invokedSkillsContext?: string } | undefined)?.invokedSkillsContext
+    expect(context).toBeDefined()
+    expect(context).toContain('<skill slug="alpha" name="Alpha" dir="/proj/alpha">')
+    expect(context).toContain('INSTRUCTIONS FOR Alpha')
+    expect(context!.trimEnd().endsWith('</system-reminder>')).toBe(true)
+    expect(context).toContain('"turned-off" (disabled)')
+    expect(context).toContain('"ghost" (not_found)')
     // The disabled / not_found mentions ride along so the agent does not fail
-    // the turn for slugs the server already explained inside the message.
-    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'], unavailableSkillSlugs: ['turned-off', 'ghost'] })
+    // the turn for slugs the server already explained inside the context.
+    expect(chatCalls[0]!.options).toEqual({
+      satisfiedSkillSlugs: ['alpha'],
+      unavailableSkillSlugs: ['turned-off', 'ghost'],
+      invokedSkillsContext: context,
+    })
 
     // Staged fields were consumed
     expect((managed as unknown as { pendingSkillMentionContext?: string }).pendingSkillMentionContext).toBeUndefined()
@@ -269,14 +276,17 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       { slug: 'ghost', state: 'not_found' },
     ])
     expect(chatCalls).toHaveLength(1)
-    // The turn RUNS ON (Plan D2): the model receives the reminder…
-    expect(chatCalls[0]!.message.trimEnd().endsWith('</system-reminder>')).toBe(true)
-    expect(chatCalls[0]!.message).toContain('"turned-off" (disabled)')
-    expect(chatCalls[0]!.message).toContain('"ghost" (not_found)')
-    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    // The turn RUNS ON (Plan D2): the model receives the reminder in the
+    // context part…
+    const context = (chatCalls[0]!.options as { invokedSkillsContext?: string } | undefined)?.invokedSkillsContext
+    expect(context!.trimEnd().endsWith('</system-reminder>')).toBe(true)
+    expect(context).toContain('"turned-off" (disabled)')
+    expect(context).toContain('"ghost" (not_found)')
+    expect(context).not.toContain('<invoked_skills>')
+    expect(chatCalls[0]!.message).not.toContain('<system-reminder>')
     // …and the agent is told these slugs are the server's business, in
     // mention order and without the satisfiedSkillSlugs key.
-    expect(chatCalls[0]!.options).toEqual({ unavailableSkillSlugs: ['turned-off', 'ghost'] })
+    expect(chatCalls[0]!.options).toEqual({ unavailableSkillSlugs: ['turned-off', 'ghost'], invokedSkillsContext: context })
     expect((managed as unknown as { pendingUnavailableSkillSlugs?: string[] }).pendingUnavailableSkillSlugs).toBeUndefined()
   })
 
@@ -291,9 +301,14 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     await sm.sendMessage('sm-mention-mixed', 'check [skill:alpha] and [skill:turned-off]')
 
     expect(chatCalls).toHaveLength(1)
-    expect(chatCalls[0]!.message).toContain('<invoked_skills>')
-    expect(chatCalls[0]!.message).toContain('"turned-off" (disabled)')
-    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'], unavailableSkillSlugs: ['turned-off'] })
+    expect((chatCalls[0]!.options as { invokedSkillsContext?: string }).invokedSkillsContext).toContain('<invoked_skills>')
+    expect((chatCalls[0]!.options as { invokedSkillsContext?: string }).invokedSkillsContext).toContain('"turned-off" (disabled)')
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[0]!.options).toEqual({
+      satisfiedSkillSlugs: ['alpha'],
+      unavailableSkillSlugs: ['turned-off'],
+      invokedSkillsContext: (chatCalls[0]!.options as { invokedSkillsContext?: string }).invokedSkillsContext,
+    })
   })
 
   it('catalog failure: the message is still sent and the snapshot is empty', async () => {
@@ -406,17 +421,18 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     await sm.sendMessage('sm-mention-residue', 'plain message, no mentions')
 
     expect(chatCalls).toHaveLength(1)
-    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
-    expect(chatCalls[0]!.message).not.toContain('stale alpha body')
     expect(chatCalls[0]!.options).toBeUndefined()
+    expect(chatCalls[0]!.message).not.toContain('stale alpha body')
 
-    // A later named send stages and injects only its own content.
+    // A later named send stages and passes only its own content.
     catalogBehavior.catalog = { callable: [projectSkillFixture('beta', 'Beta')], unavailable: [] }
     await sm.sendMessage('sm-mention-residue', 'check [skill:beta] now')
     expect(chatCalls).toHaveLength(2)
-    expect(chatCalls[1]!.message).toContain('<skill slug="beta" name="Beta"')
-    expect(chatCalls[1]!.message).not.toContain('stale alpha body')
-    expect(chatCalls[1]!.options).toEqual({ satisfiedSkillSlugs: ['beta'] })
+    const secondContext = (chatCalls[1]!.options as { invokedSkillsContext?: string }).invokedSkillsContext
+    expect(secondContext).toContain('<skill slug="beta" name="Beta"')
+    expect(secondContext).not.toContain('stale alpha body')
+    expect(chatCalls[1]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[1]!.options).toEqual({ satisfiedSkillSlugs: ['beta'], invokedSkillsContext: secondContext })
   })
 
   it('a message naming only app-bundled skills is not judged: no snapshot, no catalog load, no chat options', async () => {
@@ -450,8 +466,10 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(userMessage.skillMentions).toEqual([
       { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
     ])
-    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'] })
-    expect(chatCalls[0]!.message).toContain('<skill slug="alpha" name="Alpha"')
-    expect(chatCalls[0]!.message).not.toContain('"polo-upload-app"')
+    const context = (chatCalls[0]!.options as { invokedSkillsContext?: string }).invokedSkillsContext
+    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'], invokedSkillsContext: context })
+    expect(context).toContain('<skill slug="alpha" name="Alpha"')
+    expect(context).not.toContain('"polo-upload-app"')
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
   })
 })
