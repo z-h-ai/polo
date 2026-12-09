@@ -385,9 +385,12 @@ describe('createChatFileLinkOpener + createFileFallbackHandler — the fallback 
     expect(missing.opened).toEqual(['/outside/secret.env'])
 
     toastError.mockClear()
+    // POO-304 (D2 / FP-18): outside the PREVIEW scope nothing opens — the
+    // broadcast consumer toasts ONLY (the sandbox viewer is gone from this
+    // reason; the localized line rides toast.info).
     const outside = await clickWithBroadcast('outside-scope')
     expect(outside.outcome).toBe('preview')
-    expect(outside.opened).toEqual(['/outside/secret.env'])
+    expect(outside.opened).toEqual([])
     expect(toastError).not.toHaveBeenCalled()
   })
 })

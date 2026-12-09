@@ -13,6 +13,7 @@ const {
   isFileTabRenderedDocument,
   fileTabActionMenuItems,
   fileTabContextMenuItems,
+  fileTabRevealRef,
 } = await import('../file-tab-menu-items')
 
 describe('isFileTabRenderedDocument (U8a mirror contract)', () => {
@@ -53,24 +54,52 @@ describe('fileTabPathFromUrl — the renderer-side mirror of the Main URL shape'
 })
 
 describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review m12)', () => {
-  it('a rendered document gets open-with-default-app, reveal, view source', () => {
-    const items = fileTabActionMenuItems('polo-file://local/tmp/a.html')
-    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'view-source'])
+  it('a rendered document gets open-with-default-app, reveal, copy path, view source', () => {
+    // POO-304 (D11): the local-file trio + view source AFTER them (FP-22).
+    const items = fileTabActionMenuItems({ url: 'polo-file://local/tmp/a.html' })
+    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'copy-path', 'view-source'])
     expect(items.map(i => i.i18nKey)).toEqual([
       'browserArea.file.openWithDefaultApp',
       'browserArea.file.revealInFolder',
+      'browserArea.file.copyPath',
       'browserPane.sidebar.viewSource',
     ])
   })
 
   it('a viewer tab has no view source (its content IS the source)', () => {
-    const items = fileTabActionMenuItems('/tmp/notes.txt')
-    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder'])
+    const items = fileTabActionMenuItems({ url: '/tmp/notes.txt' })
+    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'copy-path'])
   })
 
   it('the reveal item is marked for fileManager interpolation', () => {
-    const items = fileTabActionMenuItems('/tmp/notes.txt')
+    const items = fileTabActionMenuItems({ url: '/tmp/notes.txt' })
     expect(items.find(i => i.id === 'reveal-in-folder')?.fileManagerInterpolated).toBe(true)
+  })
+
+  it('a BOUND project file offers the files-page jump first, then the OS trio (FP-22 order)', () => {
+    const items = fileTabActionMenuItems({ url: '/tmp/cache/需求说明.md', file: { state: 'project', assetId: 'as-1', version: 2, refVersion: 1 } })
+    expect(items.map(i => i.id)).toEqual(['show-in-files-page', 'open-default-app', 'reveal-in-folder', 'copy-path'])
+  })
+
+  it('an UNBOUND project file offers only the files-page jump (no local copy yet)', () => {
+    const items = fileTabActionMenuItems({ url: 'polo-ref://project/as-1', file: { state: 'project', assetId: 'as-1', version: null, refVersion: null } })
+    expect(items.map(i => i.id)).toEqual(['show-in-files-page'])
+  })
+
+  it('a fact entry offers only the facts-page jump', () => {
+    const items = fileTabActionMenuItems({ url: 'polo-ref://entry/en-1', file: { state: 'entry', entryId: 'en-1', version: null } })
+    expect(items.map(i => i.id)).toEqual(['show-in-facts-page'])
+  })
+
+  it('a missing tab offers no items (its face carries the session folder)', () => {
+    const items = fileTabActionMenuItems({ url: '/tmp/gone.md', file: { state: 'missing', requestedPath: '/tmp/gone.md', candidates: [], sessionDir: '/tmp/s' } })
+    expect(items).toEqual([])
+  })
+
+  it('fileTabRevealRef maps the sub-state to the wire ref', () => {
+    expect(fileTabRevealRef({ file: { state: 'project', assetId: 'as-9', version: null, refVersion: null } })).toEqual({ type: 'project-file', id: 'as-9' })
+    expect(fileTabRevealRef({ file: { state: 'entry', entryId: 'en-9', version: null } })).toEqual({ type: 'fact-entry', id: 'en-9' })
+    expect(fileTabRevealRef({ file: undefined })).toBe(null)
   })
 })
 

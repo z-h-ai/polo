@@ -17,6 +17,12 @@
  *   browserArea), so the old overlay stays the only preview surface there
  *   (Spec D14).
  *
+ * POO-304 (D4): tabs carrying a `file` sub-state dispatch FIRST —
+ * `missing` / `source-only` / unbound `project`-`entry` references render the
+ * status faces (`FileTabStatusFaces`); a `recovered` tab shows its notice
+ * above the regular viewer; the sub-states come from Main, so the sidebar
+ * pane and the popout window mirror identically.
+ *
  * The 「⋯」 menu is NOT here (U4a review m12: a file tab has exactly ONE —
  * it lives in the nav row's read-only address). The menu's view-source item
  * flips `fileTabSourceModeAtomFamily` (atoms/file-tab): this slot withdraws
@@ -40,6 +46,7 @@ import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInt
 import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabPathFromUrl } from './file-tab-menu-items'
+import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
 
@@ -63,6 +70,10 @@ export function FileTabContent({
   // `agentControlActive` is accepted but intentionally not read — see prop docs.
   sessionId,
 }: FileTabContentProps) {
+  // POO-304 (D4): the file sub-state owns the dispatch FIRST — a
+  // missing/recovered/source-only tab carries a plain-path URL that the
+  // legacy branches would misread (a missing tab's path must not be "read").
+  const fileState = tab.file?.state
   return (
     <div
       data-testid="browser-area-content-file"
@@ -71,9 +82,33 @@ export function FileTabContent({
       className="relative flex flex-1 flex-col bg-background"
     >
       <div className="flex-1 overflow-hidden" data-testid="browser-area-file-viewer">
-        {tab.url.startsWith('polo-file://')
-          ? <FileDocSlot tab={tab} />
-          : <FileViewerSlot tab={tab} sessionId={sessionId} />}
+        {fileState === 'missing'
+          ? <MissingFileFace tab={tab} sessionId={sessionId} />
+          : fileState === 'source-only'
+            ? <SourceOnlyFace tab={tab} />
+            : fileState === 'project' || fileState === 'entry' || tab.url.startsWith('polo-ref://')
+              ? <ReferencePendingFace tab={tab} />
+              : tab.url.startsWith('polo-file://')
+                ? <FileDocSlot tab={tab} />
+                : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * POO-304 (D4): the built-in viewer slot plus the reference status chrome —
+ * a `recovered` tab shows the dismissible 「已打开：…」 notice above the
+ * regular viewer content (the recovered file itself renders normally).
+ */
+function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
+  const recovered = tab.file?.state === 'recovered'
+  if (!recovered) return <FileViewerSlot tab={tab} sessionId={sessionId} />
+  return (
+    <div className="flex h-full min-h-0 w-full flex-col">
+      <RecoveredNotice path={tab.url} />
+      <div className="min-h-0 flex-1">
+        <FileViewerSlot tab={tab} sessionId={sessionId} />
       </div>
     </div>
   )

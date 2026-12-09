@@ -7,8 +7,12 @@
  * - the current-conversation filter (session + window workspace match, the
  *   resolveSessionArea matching; other sessions' payloads are ignored);
  * - `sensitive` → toast ONLY (never re-opened anywhere);
- * - `outside-scope` → the NON-routed sandbox viewer + explanatory toast;
- * - `missing` / `invalid-path` → the sandbox viewer's error face, no toast.
+ * - `outside-scope` → a localized toast ONLY (POO-304 D2: outside the
+ *   preview scope nothing opens — no tab, no sandbox viewer);
+ * - `invalid-path` → a localized toast ONLY (POO-304 D2, same reasoning);
+ * - `missing` → the sandbox viewer's error face, no toast (POO-304 D3 turned
+ *   the LOCAL missing case into a 「找不到文件」 tab in Main — this reason
+ *   now only arrives for remote / unresolvable sessions).
  * Run per-file: `bun test ./apps/electron/src/renderer/lib/__tests__/file-fallback.test.ts`
  */
 
@@ -98,12 +102,13 @@ describe('createFileFallbackHandler — the per-reason split', () => {
     expect(toastInfo).not.toHaveBeenCalled()
   })
 
-  it('outside-scope → sandbox viewer + explanatory toast', () => {
+  it('outside-scope → localized toast ONLY, nothing opens (POO-304 D2 / FP-18)', () => {
     const { opened, handler } = currentHandler()
     handler(payload({ reason: 'outside-scope', path: '/workspace/../outside.txt' }))
-    expect(opened).toEqual(['/workspace/../outside.txt'])
+    expect(opened).toEqual([])
     expect(toastInfo).toHaveBeenCalledTimes(1)
     expect(toastInfo.mock.calls[0][0]).toBe('browserArea.fileFallback.outsideScope')
+    expect(toastError).not.toHaveBeenCalled()
   })
 
   it('missing → sandbox viewer (its error face), no toast', () => {
@@ -114,10 +119,12 @@ describe('createFileFallbackHandler — the per-reason split', () => {
     expect(toastError).not.toHaveBeenCalled()
   })
 
-  it('invalid-path → sandbox viewer (its error face), no toast', () => {
+  it('invalid-path → localized toast ONLY, nothing opens (POO-304 D2)', () => {
     const { opened, handler } = currentHandler()
     handler(payload({ reason: 'invalid-path', path: '' }))
-    expect(opened).toEqual([''])
+    expect(opened).toEqual([])
+    expect(toastError).toHaveBeenCalledTimes(1)
+    expect(toastError.mock.calls[0][0]).toBe('browserArea.fileFallback.invalidPath')
     expect(toastInfo).not.toHaveBeenCalled()
   })
 })

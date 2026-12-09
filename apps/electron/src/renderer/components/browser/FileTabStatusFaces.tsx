@@ -1,0 +1,222 @@
+/**
+ * POO-304 (D4) — the file tab's STATUS faces, rendered by FileTabContent's
+ * dispatch when a tab carries a `file` sub-state:
+ *
+ * - `missing`       — 「找不到文件」 + the clicked path + the same-name
+ *   candidates found in the session folder (click = open + close this tab)
+ *   + 「打开会话文件夹」 (Spec 第五节, FP-16);
+ * - `recovered`     — a DISMISSIBLE top notice 「已打开：<找到的路径>」 shown
+ *   ABOVE the regular viewer content of the recovered file;
+ * - `source-only`   — an explanatory line + the file's source (an
+ *   HTML-family file outside the web-render scope never executes — D2);
+ * - `project`/`entry` — a SPINNER placeholder in U2 (U3 replaces it with the
+ *   full content components; the download choreography lives there).
+ *
+ * All copy goes through `t()`; the faces render inside BOTH hosts (sidebar
+ * pane and the popout carrier) — the tab identity lives in Main, so both
+ * roots show the same state.
+ */
+
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { FileText, FolderOpen, Loader2, SearchX, X } from 'lucide-react'
+import { CodeBlock } from '@polo-ai/ui'
+import { cn } from '@/lib/utils'
+import type { BrowserAreaTabInfo } from '../../../shared/types'
+
+/** The candidate's display name — its file name. */
+function candidateFileName(path: string): string {
+  const normalized = path.replace(/\\/g, '/')
+  const slash = normalized.lastIndexOf('/')
+  return slash === -1 ? normalized : normalized.slice(slash + 1)
+}
+
+/** The shared face scaffold: centered column, no chrome. */
+function Face({ testId, children, className }: { testId: string; children: React.ReactNode; className?: string }) {
+  return (
+    <div
+      data-testid={testId}
+      className={cn('flex h-full min-h-0 flex-col items-center justify-center gap-4 overflow-auto p-6 text-center', className)}
+    >
+      {children}
+    </div>
+  )
+}
+
+/** A quiet bordered action button — the missing face's folder entry. */
+function FaceButton({ testId, onClick, icon, label }: {
+  testId: string
+  onClick: () => void
+  icon: React.ReactNode
+  label: string
+}) {
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={onClick}
+      className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      {icon}
+      {label}
+    </button>
+  )
+}
+
+/**
+ * POO-304 (D3 / FP-16): the 「找不到文件」 face. Layout per the spec: title +
+ * clicked path on top, the session folder's same-name candidates in the
+ * middle (click = open it and close THIS tab), 「打开会话文件夹」 at the
+ * bottom. Without candidates only the first part and the button remain;
+ * without a session dir the button is omitted entirely.
+ */
+export function MissingFileFace({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
+  const { t } = useTranslation()
+  const file = tab.file?.state === 'missing' ? tab.file : null
+  if (!file) return null
+
+  const openCandidate = (candidatePath: string) => {
+    if (!sessionId) return
+    void window.electronAPI?.browserArea?.openFile?.({ sessionId, path: candidatePath })?.catch(() => {})
+    void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id })?.catch(() => {})
+  }
+
+  const openSessionFolder = () => {
+    if (!file.sessionDir) return
+    void window.electronAPI?.showInFolder?.(file.sessionDir)
+  }
+
+  return (
+    <Face testId="browser-area-file-missing">
+      <SearchX className="size-5 text-muted-foreground" aria-hidden="true" />
+      <div className="min-w-0">
+        <p className="text-[13px] font-medium">{t('browserArea.file.notFoundTitle')}</p>
+        <p
+          className="mt-1 max-w-full truncate text-[12px] text-muted-foreground"
+          title={file.requestedPath}
+          data-testid="browser-area-file-missing-path"
+        >
+          {file.requestedPath}
+        </p>
+      </div>
+      {file.candidates.length > 0 && (
+        <div className="w-full max-w-sm min-w-0 text-left" data-testid="browser-area-file-missing-candidates">
+          <p className="text-[11px] text-muted-foreground">{t('browserArea.file.notFoundCandidates')}</p>
+          <ul className="mt-1 space-y-0.5">
+            {file.candidates.map((candidate) => (
+              <li key={candidate.path}>
+                <button
+                  type="button"
+                  data-testid="browser-area-file-missing-candidate"
+                  onClick={() => openCandidate(candidate.path)}
+                  className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1 text-left text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <FileText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="truncate">{candidateFileName(candidate.path)}</span>
+                  {candidate.dir && (
+                    <span className="ml-auto shrink-0 text-[11px] text-muted-foreground/70">{candidate.dir}</span>
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {file.sessionDir && (
+        <FaceButton
+          testId="browser-area-file-open-session-folder"
+          onClick={openSessionFolder}
+          icon={<FolderOpen className="size-3.5" aria-hidden="true" />}
+          label={t('browserArea.file.openSessionFolder')}
+        />
+      )}
+    </Face>
+  )
+}
+
+/**
+ * POO-304 (D3): the dismissible 「已打开：<找到的路径>」 notice above a
+ * recovered tab's regular viewer content.
+ */
+export function RecoveredNotice({ path }: { path: string }) {
+  const { t } = useTranslation()
+  const [dismissed, setDismissed] = useState(false)
+  if (dismissed) return null
+  return (
+    <div
+      role="status"
+      data-testid="browser-area-file-recovered-notice"
+      className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-[12px]"
+    >
+      <span className="min-w-0 flex-1 truncate" title={path}>{t('browserArea.file.recovered', { path })}</span>
+      <button
+        type="button"
+        aria-label={t('common.close')}
+        data-testid="browser-area-file-recovered-dismiss"
+        onClick={() => setDismissed(true)}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <X className="size-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  )
+}
+
+/**
+ * POO-304 (D2 / FP-18): the read-only SOURCE face for an HTML-family file
+ * outside the web-render scope — one explanatory line, then the file's
+ * source as code. The document is never executed or embedded.
+ */
+export function SourceOnlyFace({ tab }: { tab: BrowserAreaTabInfo }) {
+  const { t } = useTranslation()
+  const path = tab.url
+  const [read, setRead] = useState<{ content: string | null; error?: string } | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    setRead(null)
+    window.electronAPI?.readFile?.(path)
+      .then((content) => { if (!cancelled) setRead({ content }) })
+      .catch(() => { if (!cancelled) setRead({ content: '', error: t('chat.unknownError') }) })
+    return () => { cancelled = true }
+  }, [path, t])
+
+  return (
+    <div data-testid="browser-area-file-source-only" className="flex h-full min-h-0 w-full flex-col">
+      <div role="status" className="border-b border-border px-3 py-1.5 text-[12px] text-muted-foreground">
+        {t('browserArea.file.sourceOnlyNotice')}
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto p-3">
+        {read === null ? (
+          <div role="status" className="text-xs text-muted-foreground">{t('common.loading')}</div>
+        ) : read.error ? (
+          <div role="alert" className="text-xs"><p>{read.error}</p></div>
+        ) : (
+          <CodeBlock code={read.content ?? ''} language="html" />
+        )}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * POO-304 (D4): the U2 placeholder for unbound reference tabs — a spinner
+ * only (界面题 2 Q2-C: no percent, no text; the accessibility label explains
+ * the wait). U3 swaps this for the full download + content components.
+ */
+export function ReferencePendingFace({ tab }: { tab: BrowserAreaTabInfo }) {
+  const { t } = useTranslation()
+  const state = tab.file?.state
+  if (state !== 'project' && state !== 'entry') return null
+  return (
+    <div
+      role="status"
+      aria-label={t('browserArea.file.downloading')}
+      data-testid="browser-area-file-ref-pending"
+      data-ref-state={state}
+      className="flex h-full min-h-0 flex-col items-center justify-center gap-3 p-6"
+    >
+      <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-hidden="true" />
+    </div>
+  )
+}
