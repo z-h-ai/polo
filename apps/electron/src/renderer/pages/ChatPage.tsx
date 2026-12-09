@@ -50,6 +50,7 @@ import { ProjectSkillDraftCard } from '@/components/project-skills/ProjectSkillD
 import { publishOpenProjectSkillDetail, publishProjectSkillSaved } from '@/components/project-skills/project-skills-utils'
 import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area'
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
+import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
 import { createEnterpriseWorkflowUrl } from '@/lib/enterprise-workflow-url'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
@@ -972,6 +973,17 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }, [])
   const handlePcRefHighlightConsumed = React.useCallback(() => setPcRefHighlightAssetId(null), [])
   const handlePcRefEntryConsumed = React.useCallback(() => setPcRefInitialEntryId(null), [])
+  // POO-304 (D11): the tab-menu jumps (「在文件页中显示」 / 「在事实页
+  // 打开」) arrive as one-shot revealRequests on the area broadcast — Main
+  // stamps them for BOTH hosts (sidebar + popout window), and THIS resident
+  // hook is the single consumer that turns a new nonce into the jump above.
+  useProjectReferenceReveal({
+    sessionId,
+    onReveal: (request) => {
+      if (request.kind === 'asset') handleOpenProjectAsset(request.id)
+      else handleOpenProjectEntry(request.id)
+    },
+  })
 
   const handleFlag = React.useCallback(() => {
     onFlagSession(sessionId)

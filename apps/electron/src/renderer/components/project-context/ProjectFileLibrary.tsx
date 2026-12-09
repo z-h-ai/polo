@@ -7,6 +7,7 @@ import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
+import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useTheme } from '@/hooks/useTheme'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
@@ -769,12 +770,19 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         // S-10 + X20: untrusted shared HTML renders through the hardened
         // overlay (non-relaxable CSP + scripts-only sandbox) on the z-modal
         // token, not a raw absolute layer under real modals.
-        <ProjectAssetPreviewOverlay
-          state={preview.state}
-          isDark={isDark}
-          onClose={() => setPreview(null)}
-          onRetry={() => { setPreview(null); void handlePreview(preview.asset) }}
-        />
+        // POO-304 (D10 层叠缺陷): the overlay mounts through ViewportPortal —
+        // the panel content slot's stacking context (z-0/z-[1]) used to pin
+        // the fixed overlay BELOW the session-list column (z-[2] sibling);
+        // portaling to the viewport root restores the z-modal contract. The
+        // PanelSlot and the session-list column z-order are untouched.
+        <ViewportPortal>
+          <ProjectAssetPreviewOverlay
+            state={preview.state}
+            isDark={isDark}
+            onClose={() => setPreview(null)}
+            onRetry={() => { setPreview(null); void handlePreview(preview.asset) }}
+          />
+        </ViewportPortal>
       )}
 
       {confirmElement}
