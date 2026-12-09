@@ -582,12 +582,21 @@ export function handleUserMessage(
     // state and dropping the queued chip mid-flight. The canonical backend
     // id is irrelevant to subsequent events: they all use
     // `event.optimisticMessageId` for routing (see the findIndex above).
+    //
+    // POO-293: the one exception is `skillMentions` — the server stamps its
+    // resolution snapshot (which slugs resolved / are disabled / not found)
+    // onto this event's message. The optimistic copy the renderer built has
+    // no snapshot, so dropping the server's field would leave live sessions
+    // without the invalid-mention badges and the「已使用技能」row until the
+    // session is reopened. Merge it when present; every other field stays
+    // optimistic-local, same as the id.
     updatedMessages = session.messages.map((m, i) => {
       if (i === existingIndex) {
         return {
           ...m,
           isPending: false,
           isQueued: status === 'queued',
+          ...(message.skillMentions ? { skillMentions: message.skillMentions } : {}),
         }
       }
       return m
