@@ -130,6 +130,8 @@ const productSpaceState = {
   cancelSwitch: async () => {},
   stopSwitchExecution: async () => {},
   dismissTargetAccessLost: () => {},
+  // POO-313: logout/auth-failure teardown keeps the per-account space memory.
+  resetAccountState: () => {},
   clearAccount: () => {},
   rollbackToOrigin: async () => false,
   enterContractBlocked: () => {},

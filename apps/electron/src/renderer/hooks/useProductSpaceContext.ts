@@ -1501,12 +1501,20 @@ export function useProductSpaceContextState() {
     cancelSwitch()
   }, [cancelSwitch])
 
-  const clearAccount = useCallback((accountId?: string | null) => {
+  /**
+   * POO-313 (revised D-PC-15): the account teardown that KEEPS the
+   * per-account space memory. Logout, re-login and auth failures end the
+   * session — Main fence revoked, every ephemeral scope projection torn down
+   * (P70-BOOT-03) — but the device ledger and the persisted verified context
+   * survive so the SAME account's next bootstrap restores its last-used
+   * space directly instead of re-asking through the gate. Forgetting the
+   * memory is reserved for paths that must truly forget: clearAccount
+   * (contract-incompatible teardown, full app reset).
+   */
+  const resetAccountState = useCallback((accountId?: string | null) => {
     const targetAccountId = accountId ?? accountIdRef.current
     void window.electronAPI.productSpaceRevokeActiveContext().catch(() => {})
     if (targetAccountId) {
-      clearStoredActiveProductSpaceId(targetAccountId)
-      void clearVerifiedProductSpaceContext(targetAccountId)
       legacyInvalidatedAccountsRef.current.delete(targetAccountId)
     }
     accountScopeGenerationRef.current += 1
@@ -1525,6 +1533,23 @@ export function useProductSpaceContextState() {
     setFlowState('idle')
     restrictionFenceRef.current.clear()
   }, [])
+
+  /**
+   * Full account teardown INCLUDING the per-account space memory (device
+   * ledger + persisted verified context). Only the paths that must truly
+   * forget may use it: the contract-incompatible teardown (PC-F11) and the
+   * full app reset — Main's auth:logout deletes credentials and config.json
+   * but NOT preferences.json, so a reset still has to clear the verified
+   * space context explicitly here.
+   */
+  const clearAccount = useCallback((accountId?: string | null) => {
+    const targetAccountId = accountId ?? accountIdRef.current
+    if (targetAccountId) {
+      clearStoredActiveProductSpaceId(targetAccountId)
+      void clearVerifiedProductSpaceContext(targetAccountId)
+    }
+    resetAccountState(accountId)
+  }, [resetAccountState])
 
   const retryBootstrap = useCallback(async (): Promise<
     'ready' | 'contract-blocked' | 'error' | null
@@ -1575,6 +1600,7 @@ export function useProductSpaceContextState() {
     cancelSwitch,
     stopSwitchExecution,
     dismissTargetAccessLost,
+    resetAccountState,
     clearAccount,
     rollbackToOrigin,
     enterContractBlocked,

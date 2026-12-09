@@ -109,7 +109,10 @@ const productSpaceState = {
   cancelSwitch: async () => {},
   stopSwitchExecution: async () => {},
   dismissTargetAccessLost: () => {},
-  clearAccount: () => {},
+  // POO-313: logout/auth-failure teardown keeps the per-account space
+  // memory; only the fixture hook exposes the split primitives here.
+  resetAccountState: mock(() => {}),
+  clearAccount: mock(() => {}),
   rollbackToOrigin: async () => false,
   enterContractBlocked: () => {},
 }
@@ -380,6 +383,8 @@ beforeEach(async () => {
   productSpaceState.activeProductSpace = { id: PERSONAL_ID, kind: 'personal', name: '我的空间' }
   productSpaceState.pendingSwitch = null
   productSpaceState.spaceSelectionSource = 'fresh'
+  productSpaceState.resetAccountState.mockClear()
+  productSpaceState.clearAccount.mockClear()
   productSpaceState.bootstrap.mockReset()
   productSpaceState.bootstrap.mockImplementation(async () => 'ready')
   productSpaceState.requestSwitch.mockReset()
@@ -441,13 +446,30 @@ function armSwitchTransaction() {
 }
 
 /** Stored-memory fixture: the bootstrap committed the account's last-used
- * space into active and says so ('stored'), replacing the old ledger write. */
+ * space into active and says so ('stored'). POO-313 (revised D-PC-15): this
+ * state goes DIRECTLY into the shell — the gate only ever sees it when the
+ * memory is unusable, so gate scenarios arm armMemoryInvalidGate instead. */
 function armStoredEnterpriseGate() {
   productSpaceState.spaceSelectionSource = 'stored'
   productSpaceState.productSpaces = [personalSpace, enterpriseSpace]
   productSpaceState.allProductSpaces = [personalSpace, enterpriseSpace]
   productSpaceState.activeProductSpaceId = ENTERPRISE_ID
-  productSpaceState.activeProductSpace = { id: ENTERPRISE_ID, kind: 'enterprise', name: '星辰传媒' }
+  productSpaceState.activeProductSpace = {
+    id: ENTERPRISE_ID, kind: 'enterprise', name: '星辰传媒', accessMode: 'active',
+  } as unknown as typeof productSpaceState.activeProductSpace
+}
+
+/** Unusable-memory fixture (POO-313): a stored id existed but bootstrap
+ * found it unavailable and fell back to the recommended ACTIVE enterprise —
+ * the gate must confirm once (source 'memory-invalid'). */
+function armMemoryInvalidGate() {
+  productSpaceState.spaceSelectionSource = 'memory-invalid'
+  productSpaceState.productSpaces = [personalSpace, enterpriseSpace]
+  productSpaceState.allProductSpaces = [personalSpace, enterpriseSpace]
+  productSpaceState.activeProductSpaceId = ENTERPRISE_ID
+  productSpaceState.activeProductSpace = {
+    id: ENTERPRISE_ID, kind: 'enterprise', name: '星辰传媒', accessMode: 'active',
+  } as unknown as typeof productSpaceState.activeProductSpace
 }
 
 /** POO-144: publish the commit event exactly the way the real hook's
@@ -471,13 +493,24 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
   })
 
-  it('SCENE-1：多空间账号登录停在选择页，确认 bootstrap 已提交的空间零切换事务直达 Home', async () => {
+  it('POO-313：多空间账号本机记忆有效（stored）时直达上次使用的空间进入 Home，不出选择页、零切换事务', async () => {
     authenticated = true
     armStoredEnterpriseGate()
+    armSwitchTransaction()
+    renderAppTree()
+    await waitFor(() => expect(screen.getByTestId('home-quick-access-section')).toBeTruthy())
+    expect(screen.queryByTestId('product-space-select-screen')).toBeNull()
+    expect(productSpaceState.requestSwitch).not.toHaveBeenCalled()
+    expect(productSpaceState.confirmStopAndSwitch).not.toHaveBeenCalled()
+  })
+
+  it('POO-313：记忆失效（memory-invalid）的多空间登录停在选择页，确认 bootstrap 已提交的空间零切换事务直达 Home', async () => {
+    authenticated = true
+    armMemoryInvalidGate()
     renderAppTree()
     await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
     expect(screen.queryByTestId('home-quick-access-section')).toBeNull()
-    // 上次空间默认选中且置顶
+    // bootstrap 的替代空间默认选中且置顶
     const rows = selectItems()
     expect(rows[0]!.getAttribute('data-space-id')).toBe(ENTERPRISE_ID)
     expect(rows[0]!.getAttribute('data-active')).toBe('true')
@@ -493,7 +526,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
 
   it('SCENE-1：确认不同空间恰走一次切换事务，提交后进入 Home', async () => {
     authenticated = true
-    armStoredEnterpriseGate()
+    armMemoryInvalidGate()
     armSwitchTransaction()
     renderAppTree()
     await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
@@ -625,7 +658,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
 
   it('SCENE-6/S3：受限企业照常入列带「受限」，选中显示受限说明且确认不被 active 校验拦截', async () => {
     authenticated = true
-    armStoredEnterpriseGate()
+    armMemoryInvalidGate()
     productSpaceState.productSpaces = [personalSpace, enterpriseSpace, restrictedEnterpriseSpace]
     productSpaceState.allProductSpaces = [personalSpace, enterpriseSpace, restrictedEnterpriseSpace]
     armSwitchTransaction()
@@ -649,7 +682,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
 
   it('M7/A5：确认瞬间目标已从列表移除时不发起切换事务，停留选择页可重选', async () => {
     authenticated = true
-    armStoredEnterpriseGate()
+    armMemoryInvalidGate()
     renderAppTree()
     await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
     fireEvent.click(selectItems().find(row => row.getAttribute('data-space-id') === PERSONAL_ID)!)
@@ -671,18 +704,21 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
 
   it('S1：选择页退出登录复用现有登出语义，回到登录页且不进入任何空间', async () => {
     authenticated = true
-    armStoredEnterpriseGate()
+    armMemoryInvalidGate()
     renderAppTree()
     await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
     await act(async () => { fireEvent.click(screen.getByTestId('product-space-select-logout')) })
     await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
+    // POO-313：登出走保记忆的 teardown（resetAccountState），不清空间记忆
+    expect(productSpaceState.resetAccountState).toHaveBeenCalledTimes(1)
+    expect(productSpaceState.clearAccount).not.toHaveBeenCalled()
     expect(authenticated).toBe(false)
     expect(screen.queryByTestId('home-quick-access-section')).toBeNull()
   })
 
   it('epoch：选择页停留期间会话过期时，后续晚到的空间结果不得落地（回到登录页）', async () => {
     authenticated = true
-    armStoredEnterpriseGate()
+    armMemoryInvalidGate()
     armSwitchTransaction()
     renderAppTree()
     await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())

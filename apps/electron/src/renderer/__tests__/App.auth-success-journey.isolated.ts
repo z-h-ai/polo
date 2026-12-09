@@ -80,23 +80,37 @@ mock.module('@/hooks/useTheme', () => ({
 
 const FIXTURE_ACCOUNT_ID = 'auth-journey-unit-account'
 const FIXTURE_SPACE_ID = 'personal-unit-space'
+const singlePersonalSpace = {
+  id: FIXTURE_SPACE_ID,
+  kind: 'personal',
+  name: '我的空间',
+  role: 'member',
+  accessMode: 'active',
+}
+const fixtureEnterpriseSpace = {
+  id: 'enterprise-unit-space',
+  kind: 'enterprise',
+  enterpriseId: 'ent-unit',
+  name: '星辰传媒',
+  role: 'member',
+  accessMode: 'active',
+}
+function resetProductSpaceFixture() {
+  productSpaceState.productSpaces = [singlePersonalSpace]
+  productSpaceState.allProductSpaces = [singlePersonalSpace]
+  productSpaceState.activeProductSpaceId = FIXTURE_SPACE_ID
+  productSpaceState.activeProductSpace = {
+    id: FIXTURE_SPACE_ID,
+    kind: 'personal',
+    name: '我的空间',
+  }
+  productSpaceState.spaceSelectionSource = 'stored'
+}
 const productSpaceState = {
   accountId: FIXTURE_ACCOUNT_ID,
   flowState: 'ready',
-  productSpaces: [{
-    id: FIXTURE_SPACE_ID,
-    kind: 'personal',
-    name: '我的空间',
-    role: 'member',
-    accessMode: 'active',
-  }],
-  allProductSpaces: [{
-    id: FIXTURE_SPACE_ID,
-    kind: 'personal',
-    name: '我的空间',
-    role: 'member',
-    accessMode: 'active',
-  }],
+  productSpaces: [singlePersonalSpace],
+  allProductSpaces: [singlePersonalSpace],
   personalProductSpaceId: FIXTURE_SPACE_ID,
   activeProductSpace: {
     id: FIXTURE_SPACE_ID,
@@ -108,6 +122,9 @@ const productSpaceState = {
   contextVersion: 1,
   pendingSwitch: null,
   unavailableSpaceIds: new Set<string>(),
+  // POO-313: the bootstrap that committed the active space reported a valid
+  // device memory ('stored') — multi-space logins with it go straight in.
+  spaceSelectionSource: 'stored' as 'fresh' | 'memory-invalid' | 'stored',
   error: null,
   bootstrap: mock(async (_accountId: string): Promise<'ready' | 'error' | 'contract-blocked' | null> => 'ready'),
   refreshProductSpaces: async () => {},
@@ -119,6 +136,8 @@ const productSpaceState = {
   cancelSwitch: async () => {},
   stopSwitchExecution: async () => {},
   dismissTargetAccessLost: () => {},
+  // POO-313: logout/auth-failure teardown keeps the per-account space memory.
+  resetAccountState: () => {},
   clearAccount: () => {},
   rollbackToOrigin: async () => false,
   enterContractBlocked: () => {},
@@ -256,6 +275,15 @@ const electronApiExplicit: Record<string, unknown> = {
   listLlmConnectionsWithStatus: async () => [],
   getWorkspaceSettings: async () => ({}),
   getAllDrafts: async () => ({}),
+  // POO-203: scenarios that reach Home mount FreeFormInput, whose
+  // input-settings effect reads these on mount — deterministic values keep
+  // the strict fixture from throwing inside the composer render (same
+  // registrations as the space-select journey fixture; without them every
+  // Home-reaching test in this suite crashed at the fail-fast proxy).
+  getAutoCapitalisation: async () => false,
+  getSendMessageKey: async () => 'enter',
+  getSpellCheck: async () => false,
+  getHomeDir: async () => '/',
   setDraft: async () => {},
   getAppTheme: async () => null,
   getUpdateInfo: async () => ({ available: false, latestVersion: null }),
@@ -354,6 +382,7 @@ beforeEach(async () => {
   phoneEnabled = false
   electronApiExplicit.adminGetStatus = defaultStatus
   electronApiExplicit.getWorkspaces = defaultWorkspaces
+  resetProductSpaceFixture()
   productSpaceState.bootstrap.mockReset()
   productSpaceState.bootstrap.mockImplementation(async () => 'ready')
   productSpaceState.retryBootstrap.mockReset()
@@ -443,6 +472,28 @@ describe('authenticated onboarding × real App initialization', () => {
     await assertHome()
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
     expect(electronApiExplicit.adminLogin).not.toHaveBeenCalled()
+  })
+
+  it('POO-313: relaunch with stored memory enters the last-used space directly (multi-space, no select gate)', async () => {
+    authenticated = true
+    // A relaunching multi-space account: the persisted memory was validated
+    // by bootstrap ('stored') and its space committed as active.
+    productSpaceState.spaceSelectionSource = 'stored'
+    productSpaceState.productSpaces = [singlePersonalSpace, fixtureEnterpriseSpace]
+    productSpaceState.allProductSpaces = [singlePersonalSpace, fixtureEnterpriseSpace]
+    productSpaceState.activeProductSpaceId = fixtureEnterpriseSpace.id
+    // Full summary shape (accessMode included): the direct-entry check only
+    // auto-enters an ACTIVE enterprise.
+    productSpaceState.activeProductSpace = {
+      id: fixtureEnterpriseSpace.id,
+      kind: 'enterprise',
+      name: '星辰传媒',
+      accessMode: 'active',
+    } as unknown as typeof productSpaceState.activeProductSpace
+    renderApp()
+    await assertHome()
+    expect(screen.queryByTestId('product-space-select-screen')).toBeNull()
+    expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
   })
 
   it('POO-144: bootstrap recovery of the last space publishes the commit and runs the scoped sync on top of the startup sync', async () => {
