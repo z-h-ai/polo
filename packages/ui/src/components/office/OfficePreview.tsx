@@ -53,6 +53,10 @@ const MIN_SCALE = 0.25
 const MAX_SCALE = 3
 const ZOOM_PRESETS: readonly number[] = [50, 75, 100, 125, 150, 200]
 
+/** The renderers report readiness for their own spinners; the host chain's
+ * next step is driven by onRenderFailed only, so this slot stays a noop. */
+const NOOP_ON_READY = () => {}
+
 const OfficeDocxContent = lazy(() => import('./OfficeDocxContent'))
 const OfficeXlsxContent = lazy(() => import('./OfficeXlsxContent'))
 const OfficePptxContent = lazy(() => import('./OfficePptxContent'))
@@ -113,11 +117,12 @@ export interface OfficePreviewProps {
 
 export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLink, onRenderFailed }: OfficePreviewProps) {
   const { t } = useTranslation()
+  // 定案 final-q5-a-office: a document OPENS at 100% — no auto fit on ready
+  // (the old onReady→fit-width opened a non-overflowing docx at 98% and
+  // crushed xlsx grids to ~29%); the button stays for every manual adjust.
   const [scale, setScale] = useState(1)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const contentRef = useRef<HTMLDivElement | null>(null)
-  const scaleRef = useRef(scale)
-  scaleRef.current = scale
 
   const stepZoom = useCallback((direction: number) => {
     setScale((current) => {
@@ -126,18 +131,22 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
     })
   }, [])
 
-  /** Fit the rendered content's natural width into the scroll container. */
+  /** Shrink overflowing content so its width fits the scroll container. */
   const fitWidth = useCallback(() => {
     const scroll = scrollRef.current
     const content = contentRef.current
     if (!scroll || !content) return
-    const renderedWidth = content.scrollWidth
-    if (renderedWidth <= 0) return
-    // With CSS zoom applied, scrollWidth is the RENDERED width — divide the
-    // current scale out to get the natural width first.
-    const naturalWidth = renderedWidth / scaleRef.current
+    // CSS zoom bakes the scale into scrollWidth — it IS the content's natural
+    // width in its own units. The old `/ scaleRef.current` divided a SECOND
+    // time, so every click recomputed from an already-shrunk reading and the
+    // scale walked down 98%→95%→89%→….
+    const naturalWidth = content.scrollWidth
+    if (!(naturalWidth > 0)) return
     const available = scroll.clientWidth - 16
-    if (!(naturalWidth > 0) || !(available > 0)) return
+    if (!(available > 0)) return
+    // 适合宽度 only SHRINKS an overflow — a document narrower than the pane
+    // stays at 100%.
+    if (naturalWidth <= available) return
     setScale(Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round((available / naturalWidth) * 100) / 100)))
   }, [])
 
@@ -157,6 +166,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
         onReset={reset}
         resetDisabled={scale === 1}
       />
+      {/* 定案图: the 适合宽度 button carries TEXT, not only the icon. */}
       <button
         type="button"
         data-testid="office-preview-fit-width"
@@ -164,12 +174,13 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
         title={t('overlay.fitWidth')}
         onClick={fitWidth}
         className={cn(
-          'p-1.5 rounded-[6px] bg-background shadow-minimal cursor-pointer',
+          'flex h-7 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] shadow-minimal cursor-pointer',
           'opacity-70 hover:opacity-100 transition-opacity',
           'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         )}
       >
-        <MoveHorizontal className="w-3.5 h-3.5" />
+        <MoveHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+        {t('overlay.fitWidth')}
       </button>
     </>
   )
@@ -188,10 +199,19 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto" data-testid="office-preview-scroll">
         <OfficeRenderBoundary resetKey={`${kind}:${fileName}:${bytes.byteLength}`} onRenderFailed={onRenderFailed}>
           <Suspense fallback={<OfficeSpinner testId="office-preview-pending" />}>
+            {/* U4 review (P1): the xlsx grid's `h-full` chain needs a
+                DEFINITE height — a zoom wrapper with height auto broke it and
+                high-row-count workbooks rendered blank (and the page scrolled
+                as a whole). xlsx fills the pane and scrolls INSIDE; the
+                flowing documents (docx pages / pptx slides) keep the natural
+                size + outer scroll. */}
             <div
               ref={contentRef}
               style={{ zoom: scale }}
-              className="mx-auto w-fit min-w-full p-4"
+              className={cn(
+                'mx-auto p-4',
+                kind === 'xlsx' ? 'h-full min-h-0 w-full min-w-0' : 'w-fit min-w-full',
+              )}
               data-testid="office-preview-content"
             >
               <Content
@@ -199,12 +219,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
                 fileName={fileName}
                 isDark={isDark}
                 onOpenLink={onOpenLink}
-                onReady={() => {
-                  // A just-mounted document whose natural width overflows the
-                  // pane starts at fit-width (the renderers know best — the
-                  // button stays for every later adjustment).
-                  fitWidth()
-                }}
+                onReady={NOOP_ON_READY}
                 onFailed={onRenderFailed}
               />
             </div>
