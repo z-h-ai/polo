@@ -15,8 +15,12 @@
  *                     surface (webui) → the legacy callback.
  * - `external`      → the existing external open (deep links included).
  * - `project-file` /
- *   `fact-entry`    → `browserArea.openFile({sessionId, ref:{type,id,version}, title})`
- *                     (U2 D4: Main accepts `ref` and opens the reference tab).
+ *   `fact-entry`    → `browserArea.openFile({sessionId, ref, title})` — the ref
+ *                     carries the REFERENCED version as both `version` and
+ *                     `refVersion`, plus the session's project scope ids when
+ *                     the host provides `getProjectScope` (P0 review: without
+ *                     them the tab's pc* calls cannot scope and it would show
+ *                     「noProject」 with zero requests — FP-06).
  * - `none`          → a no-op: never an error, never an open.
  *
  * NOT routed here (复查 P2-4): URL clicks and assistant-bubble citation
@@ -60,6 +64,15 @@ export interface CreateChatReferenceOpenerOptions {
    * omits it — a 'legacy' route then resolves as a no-op.
    */
   openLegacy?: (url: string) => Promise<unknown>
+  /**
+   * The SELECTED conversation's project scope, read fresh per invocation (the
+   * same ref discipline as `getSessionId`). P0 review fix: the project-file /
+   * fact-entry ref carries these ids so the reference tab's pc* calls can
+   * scope — a host that cannot know them (or a session without a project
+   * binding) yields nulls and the ref rides WITHOUT the scope fields, the tab
+   * then explains itself with the noProject face (unchanged behavior).
+   */
+  getProjectScope?: () => { productSpaceId: string | null; projectId: string | null }
   /**
    * Test seam overriding the electron bridges. Defaults read
    * `window.electronAPI` lazily per call.
@@ -199,9 +212,24 @@ export function createChatReferenceOpener(
           // POO-304 U2 (review P2 robustness): the wire guard takes a
           // POSITIVE INTEGER or null — the link's `?v=` query string is
           // coerced here, and a non-numeric spelling means "unknown".
+          // P0 review fix (Plan D2 signature): the coerced value IS the
+          // REFERENCED version — it rides both `version` (the tab's creation
+          // chip) and `refVersion` (the Q3-A notice's comparison base, null
+          // on the link path before this fix), and the host's project scope
+          // ids ride along so the tab's fetch can scope (FP-06).
+          const refVersion = coerceRefVersion(target.version)
+          const scope = options.getProjectScope?.() ?? null
           const result = await areaApi.openFile({
             sessionId,
-            ref: { type: refType, id, version: coerceRefVersion(target.version) },
+            ref: {
+              type: refType,
+              id,
+              version: refVersion,
+              refVersion,
+              ...(scope?.productSpaceId && scope?.projectId
+                ? { productSpaceId: scope.productSpaceId, projectId: scope.projectId }
+                : {}),
+            },
             title,
           }) as { status?: string }
           if (result?.status === 'opened') return { status: 'opened-file', path: title ?? id }

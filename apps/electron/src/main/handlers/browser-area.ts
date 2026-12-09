@@ -237,6 +237,12 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     if (typeof input?.reveal !== 'undefined' && typeof input.reveal !== 'boolean') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires reveal as a boolean.')
     }
+    // POO-304 (P3 review): the binding call's own tab id — a present-but-
+    // malformed shape fails coded here instead of silently disabling the
+    // tab-gone guard inside the manager.
+    if (typeof input?.tabId !== 'undefined' && (typeof input.tabId !== 'string' || !input.tabId.trim() || input.tabId.length > 128)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires tabId as a non-empty string of at most 128 characters.')
+    }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     return manager.openFile({
       workspaceId,
@@ -246,6 +252,7 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
       ...(hasRef ? { ref } : {}),
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.reveal === true ? { reveal: true } : {}),
+      ...(input.tabId !== undefined ? { tabId: input.tabId } : {}),
       activation: input.activation,
     })
   })

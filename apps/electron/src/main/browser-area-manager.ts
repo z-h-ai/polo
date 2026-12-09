@@ -753,6 +753,7 @@ export class BrowserAreaManager {
     title?: string
     reveal?: boolean
     activation?: 'active' | 'background'
+    tabId?: string
   }): BrowserAreaOpenFileResult {
     const sessionId = this.requireSessionId(input.sessionId)
     const area = this.getOrCreateArea(input.workspaceId ?? null, sessionId)
@@ -812,7 +813,7 @@ export class BrowserAreaManager {
   private openReferenceFile(
     area: BrowserArea,
     sessionId: string,
-    input: { path?: string; relativeToSession?: boolean; ref?: BrowserAreaOpenFileRef; title?: string; reveal?: boolean; activation?: 'active' | 'background' },
+    input: { path?: string; relativeToSession?: boolean; ref?: BrowserAreaOpenFileRef; title?: string; reveal?: boolean; activation?: 'active' | 'background'; tabId?: string },
     ref: BrowserAreaOpenFileRef,
   ): BrowserAreaOpenFileResult {
     // A path alongside the ref BINDS the local copy (U3's download flow);
@@ -857,23 +858,32 @@ export class BrowserAreaManager {
           changed = true
         }
       }
-      if (boundRealPath && existing.path !== boundRealPath) {
-        // Bind: the marker URL becomes the local copy's absolute path (the
-        // file.state stays 'project' — identity, not location, is the state).
-        existing.url = boundRealPath
-        existing.path = boundRealPath
-        existing.sizeBytes = fileSizeOrUndefined(boundRealPath)
-        // 清理批 (U3 复查自报): binding a NEW local copy re-points the tab's
-        // `version` at THIS binding's version — a bare dedup hit never
-        // touches it (review P3 above keeps holding: only `refVersion` rides
-        // without a path), so without this the address bar / version chip
-        // would keep the creation-time version while the content moved to
-        // the newly bound one.
+      if (boundRealPath) {
+        // P2 review fix (同路径重绑): a WITH-path open IS the binding flow —
+        // the bound copy may have been replaced IN PLACE at the registered
+        // path (a newer version overwrites it), so EVERY with-path open
+        // refreshes the mirror's stat (the 100 MB render gate and the
+        // address-bar chip must follow the bytes on disk, not the first
+        // bind's snapshot) and re-points `version` at THIS binding's version.
+        // A bare dedup hit (no path) still overwrites nothing (review P3
+        // above: only `refVersion` rides without a path).
+        const freshSizeBytes = fileSizeOrUndefined(boundRealPath)
+        if (existing.path !== boundRealPath) {
+          // First bind: the marker URL becomes the local copy's absolute
+          // path (the file.state stays 'project' — identity, not location).
+          existing.url = boundRealPath
+          existing.path = boundRealPath
+          changed = true
+          mainLog.info(`[browser-area] bound reference tab id=${existing.id}`, boundRealPath)
+        }
+        if (existing.sizeBytes !== freshSizeBytes) {
+          existing.sizeBytes = freshSizeBytes
+          changed = true
+        }
         if (file && (file.state === 'project' || file.state === 'entry') && file.version !== (ref.version ?? null)) {
           file.version = ref.version ?? null
+          changed = true
         }
-        changed = true
-        mainLog.info(`[browser-area] bound reference tab id=${existing.id}`, boundRealPath)
       }
       if (input.activation !== 'background') {
         this.expandAndActivateForCurrentSession(area, existing.id)
@@ -881,6 +891,17 @@ export class BrowserAreaManager {
       this.applyRevealRequest(area, ref, input.reveal === true)
       this.broadcastArea(area)
       return { status: 'opened', tabId: existing.id, area: this.toInfo(area) }
+    }
+
+    // P3 review (窄竞态): the BINDING call carries the caller's own tabId.
+    // When Main has already closed that tab (the renderer is mid-unmount and
+    // the download just completed), the completed flow must NOT re-open the
+    // tab as a fresh one — 关闭后不重开. A dedup hit above can never land
+    // here (one tab per asset id), so reaching the create path with a dead
+    // caller tabId is exactly the race this guard closes.
+    if (input.tabId !== undefined && !area.tabs.some((candidate) => candidate.id === input.tabId)) {
+      this.broadcastArea(area)
+      return { status: 'tab-gone', area: this.toInfo(area) }
     }
 
     const markerUrl = referenceMarkerUrl(ref)

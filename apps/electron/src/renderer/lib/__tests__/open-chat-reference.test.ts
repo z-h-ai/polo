@@ -70,6 +70,7 @@ function makeOpener(overrides?: Parameters<typeof makeBridges>[0] & {
   sessionId?: string | null
   onPreview?: (path: string) => void
   openLegacy?: (url: string) => Promise<unknown>
+  projectScope?: { productSpaceId: string | null; projectId: string | null }
 }) {
   const { calls, bridges } = makeBridges(overrides)
   const previews: string[] = []
@@ -81,6 +82,10 @@ function makeOpener(overrides?: Parameters<typeof makeBridges>[0] & {
     t,
     onPreview,
     openLegacy,
+    // P0 review fix: the host reads the session's project scope fresh per
+    // invocation; absent in this fixture = the host never passes it (the
+    // ref then rides without the scope fields).
+    ...(overrides?.projectScope ? { getProjectScope: () => overrides.projectScope! } : {}),
     bridges,
   })
   return { opener, calls, previews, legacy }
@@ -226,9 +231,12 @@ describe('reference targets (project-file / fact-entry)', () => {
     expect(outcome).toEqual({ status: 'opened-file', path: '需求说明.md' })
     // POO-304 U2 (review P2 robustness): the link's `?v=` string is coerced
     // to the POSITIVE INTEGER the openFile wire guard takes (or null).
+    // P0 review fix: the coerced value is the REFERENCED version — it rides
+    // `refVersion` too (the tab's Q3-A notice base; it used to be null on
+    // this path, which kept the version banner from ever appearing).
     expect(calls.openFile).toEqual([{
       sessionId: 'sess-1',
-      ref: { type: 'project-file', id: 'ast_9', version: 3 },
+      ref: { type: 'project-file', id: 'ast_9', version: 3, refVersion: 3 },
       title: '需求说明.md',
     }])
     expect(calls.openUrl).toEqual([])
@@ -253,7 +261,7 @@ describe('reference targets (project-file / fact-entry)', () => {
       await opener({ kind: 'project-file', assetId: 'ast_v', version: raw })
       expect(calls.openFile).toEqual([{
         sessionId: 'sess-1',
-        ref: { type: 'project-file', id: 'ast_v', version: expected },
+        ref: { type: 'project-file', id: 'ast_v', version: expected, refVersion: expected },
         title: undefined,
       }])
     }
@@ -266,10 +274,46 @@ describe('reference targets (project-file / fact-entry)', () => {
 
     expect(calls.openFile).toEqual([{
       sessionId: 'sess-1',
-      ref: { type: 'fact-entry', id: 'e_2', version: null },
+      ref: { type: 'fact-entry', id: 'e_2', version: null, refVersion: null },
       title: undefined,
     }])
     expect(outcome.status).toBe('opened-file')
+  })
+
+  it('P0 review fix: the host\'s project scope rides the ref (FP-06 — the tab can scope its fetch)', async () => {
+    const { opener, calls } = makeOpener({
+      projectScope: { productSpaceId: 'ps-1', projectId: 'pj-1' },
+    })
+
+    await opener({ kind: 'project-file', assetId: 'ast_scope', version: '2' }, '说明.md')
+    await opener({ kind: 'fact-entry', entryId: 'e_scope', version: null })
+
+    expect(calls.openFile).toEqual([
+      {
+        sessionId: 'sess-1',
+        ref: { type: 'project-file', id: 'ast_scope', version: 2, refVersion: 2, productSpaceId: 'ps-1', projectId: 'pj-1' },
+        title: '说明.md',
+      },
+      {
+        sessionId: 'sess-1',
+        ref: { type: 'fact-entry', id: 'e_scope', version: null, refVersion: null, productSpaceId: 'ps-1', projectId: 'pj-1' },
+        title: undefined,
+      },
+    ])
+  })
+
+  it('P0 review fix: null scope ids (no project binding / unknowing host) → the ref rides WITHOUT the scope fields', async () => {
+    const { opener, calls } = makeOpener({
+      projectScope: { productSpaceId: null, projectId: null },
+    })
+
+    await opener({ kind: 'project-file', assetId: 'ast_noscope', version: null })
+
+    expect(calls.openFile).toEqual([{
+      sessionId: 'sess-1',
+      ref: { type: 'project-file', id: 'ast_noscope', version: null, refVersion: null },
+      title: undefined,
+    }])
   })
 
   it('U1 interim: Main rejects a ref-only request → the localized hint, never error.message', async () => {

@@ -418,12 +418,104 @@ describe('POO-304 D4: the three dedup keys', () => {
     expect(bound.tabId).toBe(r1.tabId)
     expect(bound.area.tabs[0]?.url).toBe(realpathSync(local))
     expect(bound.area.tabs[0]?.file).toEqual({ state: 'project', assetId: 'as-bindv', version: 7, refVersion: 3 })
-    // A repeat open of the SAME bound pair (dedup hit, path unchanged): no
-    // overwrite path runs, the bound version stays as bound.
+    // P2 review (同路径重绑): a repeat open WITH the path is the binding
+    // flow too — the bound copy may have been replaced IN PLACE at the
+    // registered path, so the binding's version is ADOPTED (9). The former
+    // expectation (7 stays) pinned the stale-chip behavior the review
+    // flagged; only a NO-path dedup hit still overwrites nothing.
     const repeat = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-bindv', version: 9 }, title: '绑定版本.md', path: local })
     if (repeat.status !== 'opened') return
     expect(repeat.tabId).toBe(r1.tabId)
-    expect(repeat.area.tabs[0]?.file).toEqual({ state: 'project', assetId: 'as-bindv', version: 7, refVersion: 3 })
+    expect(repeat.area.tabs[0]?.file).toEqual({ state: 'project', assetId: 'as-bindv', version: 9, refVersion: 3 })
+  })
+
+  it('P0 review cross-layer (middle link): a link-path ref with scope ids creates the tab WITH them — the hook can scope its fetch', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    // The payload `createChatReferenceOpener` produces (its tests pin it);
+    // Main must copy the scope + referenced version into the tab mirror
+    // verbatim — before the fix the fields rode the wire but died here.
+    const opened = h.manager.openFile({
+      workspaceId: 'ws-a',
+      sessionId: 'sess-a',
+      ref: { type: 'project-file', id: 'as-link', version: 1, refVersion: 1, productSpaceId: 'ps-1', projectId: 'pj-1' },
+      title: '链接引用.md',
+    })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') return
+    expect(opened.area.tabs[0]?.file).toEqual({
+      state: 'project',
+      assetId: 'as-link',
+      productSpaceId: 'ps-1',
+      projectId: 'pj-1',
+      version: 1,
+      refVersion: 1,
+    })
+    // An entry ref carries the scope the same way.
+    const entry = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'fact-entry', id: 'en-link', productSpaceId: 'ps-1', projectId: 'pj-1' }, title: '条目' })
+    expect(entry.status).toBe('opened')
+    if (entry.status !== 'opened') return
+    expect(entry.area.tabs[1]?.file).toEqual({ state: 'entry', entryId: 'en-link', productSpaceId: 'ps-1', projectId: 'pj-1', version: null })
+  })
+
+  it('P2 review (同路径重绑): a repeat open refreshes sizeBytes — a new version grown past the 100 MB render gate reaches the tab mirror', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const local = join(scope.sessionDir, '变大.md')
+    writeFileSync(local, 'small')
+    const r1 = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-grow', version: 2 }, title: '变大.md', path: local })
+    expect(r1.status).toBe('opened')
+    if (r1.status !== 'opened') return
+    expect(r1.area.tabs[0]?.sizeBytes).toBe(5)
+
+    // The new version overwrites the SAME registered path with bytes over
+    // the render gate; the next WITH-path open must stat it again — the
+    // FileTabContent 100 MB gate reads exactly this mirror field.
+    writeFileSync(local, Buffer.alloc(100_000_001, 0x61))
+    const r2 = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-grow', version: 3 }, title: '变大.md', path: local })
+    expect(r2.status).toBe('opened')
+    if (r2.status !== 'opened') return
+    expect(r2.tabId).toBe(r1.tabId)
+    expect(r2.area.tabs[0]?.sizeBytes).toBe(100_000_001)
+    expect(r2.area.tabs[0]?.file).toEqual({ state: 'project', assetId: 'as-grow', version: 3, refVersion: null })
+  })
+
+  it('P3 review (窄竞态): a binding call whose tabId is already gone answers tab-gone — the tab is never re-created', async () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const local = join(scope.sessionDir, '竞态.md')
+    writeFileSync(local, '# race')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-race', version: 2 }, title: '竞态.md' })
+    expect(opened.status).toBe('opened')
+    if (opened.status !== 'opened') return
+    // Main closed the tab while the renderer's download was still running.
+    const closedId = opened.tabId
+    await h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: closedId })
+
+    // The download completes AFTER the close: the binding call carries the
+    // dead tabId and must NOT create a fresh tab for the same ref id.
+    const rebinding = h.manager.openFile({
+      workspaceId: 'ws-a',
+      sessionId: 'sess-a',
+      ref: { type: 'project-file', id: 'as-race', version: 2 },
+      title: '竞态.md',
+      path: local,
+      tabId: closedId,
+    })
+    expect(rebinding.status).toBe('tab-gone')
+    if (rebinding.status === 'tab-gone') {
+      expect(rebinding.area.tabs.some((t) => t.file?.state === 'project' && t.file.assetId === 'as-race')).toBe(false)
+    }
+
+    // Sanity: the same open WITHOUT the dead tabId still creates the tab.
+    const normal = h.manager.openFile({
+      workspaceId: 'ws-a',
+      sessionId: 'sess-a',
+      ref: { type: 'project-file', id: 'as-race', version: 2 },
+      title: '竞态.md',
+      path: local,
+    })
+    expect(normal.status).toBe('opened')
   })
 
   it('a local file tab records sizeBytes from statSync', () => {

@@ -1153,6 +1153,13 @@ export interface BrowserAreaOpenFileRequest {
   relativeToSession?: boolean
   /** POO-304 (D11): also request the main window to locate the reference in the files / facts page. */
   reveal?: boolean
+  /**
+   * POO-304 (P3 review, 窄竞态): the caller's OWN tab id — set ONLY by the
+   * reference binding call (`use-project-file-source`'s bindLocalCopy). When
+   * Main has already closed that tab, the completed download must NOT
+   * re-open it as a fresh tab: the answer is `tab-gone`, never a new tab.
+   */
+  tabId?: string
 }
 
 /**
@@ -1166,6 +1173,8 @@ export type BrowserAreaOpenFileFallbackReason = 'invalid-path' | 'missing' | 'ou
 export type BrowserAreaOpenFileResult =
   | { status: 'opened'; tabId: string; area: BrowserAreaInfo }
   | { status: 'fallback'; path: string; reason: BrowserAreaOpenFileFallbackReason; area: BrowserAreaInfo | null }
+  /** POO-304 (P3 review): the ref+tabId binding call raced a tab close — the caller's tab is gone and nothing was (re-)opened. */
+  | { status: 'tab-gone'; area: BrowserAreaInfo }
 
 /**
  * browserArea.fileFallback (POO-265 U8): an open fell back to the sandbox

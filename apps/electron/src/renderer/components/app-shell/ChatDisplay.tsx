@@ -613,13 +613,32 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // Markdown's components memo compare identities, so an unstable callback
   // would recreate the markdown anchor components every render (replacing
   // their DOM nodes under live clicks).
-  const chatReferenceOptionsRef = React.useRef({ sessionId: null as string | null, t, onPreview: onOpenFile })
-  chatReferenceOptionsRef.current = { sessionId: session?.id ?? null, t, onPreview: onOpenFile }
+  const chatReferenceOptionsRef = React.useRef({
+    sessionId: null as string | null,
+    t,
+    onPreview: onOpenFile,
+    productSpaceId: null as string | null,
+    projectId: null as string | null,
+  })
+  // P0 review fix: the session's project scope rides the ref too — the
+  // project-file / fact-entry link ref needs it to scope the tab's pc* calls
+  // (FP-06; the structural read matches the session-bound fields below).
+  chatReferenceOptionsRef.current = {
+    sessionId: session?.id ?? null,
+    t,
+    onPreview: onOpenFile,
+    productSpaceId: (session as { productSpaceId?: string } | null)?.productSpaceId ?? null,
+    projectId: (session as { projectId?: string } | null)?.projectId ?? null,
+  }
   const openChatReference = React.useMemo(
     () => createChatReferenceOpener({
       getSessionId: () => chatReferenceOptionsRef.current.sessionId,
       t: (key, options) => chatReferenceOptionsRef.current.t(key, options),
       onPreview: (path) => chatReferenceOptionsRef.current.onPreview(path),
+      getProjectScope: () => ({
+        productSpaceId: chatReferenceOptionsRef.current.productSpaceId,
+        projectId: chatReferenceOptionsRef.current.projectId,
+      }),
     }),
     [],
   )
