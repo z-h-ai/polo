@@ -130,6 +130,8 @@ const productSpaceState = {
   cancelSwitch: async () => {},
   stopSwitchExecution: async () => {},
   dismissTargetAccessLost: () => {},
+  // POO-313: logout/auth-failure teardown keeps the per-account space memory.
+  resetAccountState: () => {},
   clearAccount: () => {},
   rollbackToOrigin: async () => false,
   enterContractBlocked: () => {},
@@ -215,6 +217,14 @@ const electronApiExplicit: Record<string, unknown> = {
   listLlmConnectionsWithStatus: async () => [],
   getWorkspaceSettings: async () => ({}),
   getAllDrafts: async () => ({}),
+  // POO-313: scenarios that reach Home mount FreeFormInput, whose
+  // input-settings effect reads these on mount — deterministic values keep
+  // the strict fixture from throwing inside the composer render (same
+  // registrations as the auth-success-journey fixture).
+  getAutoCapitalisation: async () => false,
+  getSendMessageKey: async () => 'enter',
+  getSpellCheck: async () => false,
+  getHomeDir: async () => '/',
   setDraft: async () => {},
   getAppTheme: async () => null,
   // Update check: no update available.
