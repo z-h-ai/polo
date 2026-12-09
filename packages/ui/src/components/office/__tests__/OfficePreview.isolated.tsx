@@ -26,6 +26,25 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 if (typeof window === 'undefined') GlobalRegistrator.register()
 HTMLElement.prototype.scrollIntoView ??= () => {}
 
+// The xlsx renderer's ENGINE gate fetches the worker asset + wasm BEFORE the
+// controller mounts (U4 修复批 P1-4) — about:blank permits no relative
+// fetches, so both requests are served from memory here.
+const EngineOriginalFetch = globalThis.fetch
+globalThis.fetch = (async (input: RequestInfo | URL) => {
+  const url = String(input)
+  if (url.includes('assets/xlsx-worker.js')) {
+    return { ok: true, text: async () => 'worker bundle' } as Response
+  }
+  if (url.startsWith('data:')) {
+    return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) } as Response
+  }
+  return EngineOriginalFetch(input)
+}) as typeof fetch
+const EngineGlobalScope = globalThis as typeof globalThis & {
+  URL: typeof URL & { createObjectURL?: (blob: Blob) => string }
+}
+EngineGlobalScope.URL.createObjectURL ??= () => `blob:office-preview-test-${Math.random()}`
+
 const stubT = (key: string) => key
 mock.module('react-i18next', () => ({
   useTranslation: () => ({ t: stubT }),
