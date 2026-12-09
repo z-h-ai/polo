@@ -93,6 +93,8 @@ export {
   type MarkdownImageBlockProps,
   type ImageCardStackProps,
   type ImageCardStackItem,
+  type OnProjectFileClick,
+  type OnFactEntryClick,
 } from './components/markdown'
 
 // UI primitives

@@ -19,7 +19,7 @@ import { MarkdownLatexBlock } from './MarkdownLatexBlock'
 import { MarkdownPdfBlock } from './MarkdownPdfBlock'
 import { MarkdownDocBlock } from './MarkdownDocBlock'
 import { preprocessLinks } from './linkify'
-import { isOpenableMarkdownLinkText, resolveMarkdownLinkTarget } from './link-target'
+import { classifyMarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
 import { FileLinkContextMenu } from './FileLinkContextMenu'
 import remarkCollapsibleSections from './remarkCollapsibleSections'
 import { CollapsibleSection } from './CollapsibleSection'
@@ -53,6 +53,13 @@ export type DisablablePreviewBlock =
  *   Best for: Documentation, long-form content, when presentation matters
  */
 export type RenderMode = 'terminal' | 'minimal' | 'full'
+
+/**
+ * POO-304 (D1): reference-link click callbacks. `version` is the referenced
+ * version (null = latest); `title` is the anchor text when available.
+ */
+export type OnProjectFileClick = (assetId: string, version: string | null, title?: string) => void
+export type OnFactEntryClick = (entryId: string, version: string | null, title?: string) => void
 
 // Scenic themes give --background an alpha channel. Keep its color channels
 // but make the header opaque so scrolling rows cannot show through the label.
@@ -90,9 +97,21 @@ export interface MarkdownProps {
    */
   onUrlClick?: (url: string) => void
   /**
-   * Callback when a file path is clicked
+   * Callback when a file path is clicked. The second argument marks targets
+   * the POO-304 classifier resolved as session-relative (step ③ `./`/`../`
+   * and the step ④ catch-all) — the host needs it to resolve the path.
    */
-  onFileClick?: (path: string) => void
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void
+  /**
+   * POO-304 (D1): callback when a `polo-file://project/<id>` reference link
+   * is clicked. `version` is the referenced version, null when absent.
+   */
+  onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
+  /**
+   * POO-304 (D1): callback when a `polo-file://entry/<id>` reference link
+   * is clicked. `version` is the referenced version, null when absent.
+   */
+  onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void
   /**
    * Enable collapsible headings
    * Requires wrapping in CollapsibleMarkdownProvider
@@ -148,11 +167,13 @@ function stableHash(input: string): string {
 function createComponents(
   mode: RenderMode,
   onUrlClick?: (url: string) => void,
-  onFileClick?: (path: string) => void,
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void,
   collapsibleContext?: CollapsibleContext | null,
   firstMermaidCodeRef?: React.RefObject<string | null>,
   hideFirstMermaidExpand: boolean = true,
   disablePreviewBlocks?: ReadonlySet<DisablablePreviewBlock>,
+  onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void,
+  onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void,
 ): Partial<Components> {
   const isPreviewEnabled = (name: DisablablePreviewBlock) => !disablePreviewBlocks?.has(name)
   let blockIndex = 0
@@ -206,18 +227,19 @@ function createComponents(
     },
     // Links: Make clickable with callbacks.
     //
-    // We sanitize the DOM `href` separately from the click-dispatch target:
-    // - `safeHref` is what React puts on the `<a>` element. We pass `href`
-    //   through `defaultUrlTransform`; any dangerous scheme
-    //   (javascript:/data:/vbscript:/file:) is stripped to empty, in which case
-    //   we omit the attribute entirely. That blocks middle-click and
-    //   cmd-click escape routes (Electron's `setWindowOpenHandler` /
-    //   `will-navigate` would otherwise bypass our React `onClick` and call
-    //   `shell.openExternal` directly).
-    // - The click handler still receives the ORIGINAL `href` and routes it
-    //   through `resolveMarkdownLinkTarget` so file URLs land in `onFileClick`
-    //   and blocked URLs surface a meaningful error via `onUrlClick` →
-    //   `classifyExternalUrl`.
+    // POO-304 (D1): the click-dispatch decision is the shared seven-step
+    // classifier, and only `url`/`external` targets get a DOM `href` at all:
+    // - `safeHref` is what React puts on the `<a>` element — the ORIGINAL
+    //   href through `defaultUrlTransform`, so middle-click and cmd-click
+    //   escape routes (Electron's `setWindowOpenHandler` / `will-navigate`
+    //   would otherwise bypass our React `onClick` and call
+    //   `shell.openExternal` directly) stay blocked.
+    // - file / project-file / fact-entry / none anchors carry NO href. The
+    //   href-less anchor branch (role=link, tabIndex, Enter/Space activation)
+    //   keeps them keyboard-operable without ever giving Electron a
+    //   navigable target.
+    // - `none` targets (dangerous schemes, `#anchors`, unparsable) render as
+    //   plain text — never clickable, never an error (FP-05).
     // - Middle-click (auxclick button=1) is routed through the SAME handler.
     //   Left alone it would fall through to Electron's default window-open
     //   path (`setWindowOpenHandler` → `openExternalFromRenderer`), sending a
@@ -226,40 +248,65 @@ function createComponents(
     //   business `onOpenUrl` channel are untouched.
     a: ({ href, children }) => {
       const trimmedHref = href?.trim() ?? ''
-      const sanitized = trimmedHref ? defaultUrlTransform(trimmedHref) : ''
-      const safeHref = sanitized ? sanitized : undefined
 
       // Some AI outputs include raw HTML anchors with empty href but path text content.
       // Fallback to the anchor text when href is missing/empty — but only when that
-      // text actually resolves to something openable. Plain-text citation
-      // references must render as plain text, never as a fake link (POO-172/CITE-02).
+      // text actually resolves to something openable. `none` targets (plain-text
+      // citation references, dangerous schemes, anchors) render as plain text
+      // (POO-172/CITE-02, narrowed by POO-304 D1 to the deterministic classifier).
       const fallbackText = trimmedHref
         ? ''
         : React.Children.toArray(children)
             .map((child) => (typeof child === 'string' ? child : ''))
             .join('')
             .trim()
-      if (!trimmedHref && !isOpenableMarkdownLinkText(fallbackText)) {
+
+      // Resolved once here instead of per-dispatch: the classification decides
+      // click routing, whether the anchor gets a DOM href, and whether the
+      // file-link context menu wraps it (POO-173/FILELINK-01). Web URLs and
+      // plain text never get wrapped, so their native right-click (selection
+      // copy etc.) is untouched (FILELINK-02).
+      const linkTarget = (trimmedHref || fallbackText)
+        ? classifyMarkdownLinkTarget(trimmedHref || fallbackText)
+        : null
+
+      if (linkTarget === null || linkTarget.kind === 'none') {
         return <span>{children}</span>
       }
 
-      // Resolved once here instead of per-dispatch: the classification decides
-      // both click routing and whether the anchor gets the file-link context
-      // menu (POO-173/FILELINK-01). Web URLs and plain text never get wrapped,
-      // so their native right-click (selection copy etc.) is untouched
-      // (FILELINK-02).
-      const linkTarget = (trimmedHref || fallbackText)
-        ? resolveMarkdownLinkTarget(trimmedHref || fallbackText)
-        : null
+      // Only url/external anchors get a real DOM href; everything else stays
+      // in the href-less branch below.
+      const safeHref =
+        (linkTarget.kind === 'url' || linkTarget.kind === 'external') && trimmedHref
+          ? defaultUrlTransform(trimmedHref) || undefined
+          : undefined
+
+      // Anchor TEXT doubles as the reference title for polo-file links (the
+      // writer is told to link the human-readable name, D7).
+      const linkTitle =
+        linkTarget.kind === 'project-file' || linkTarget.kind === 'fact-entry'
+          ? fallbackText ||
+            React.Children.toArray(children)
+              .map((child) => (typeof child === 'string' ? child : ''))
+              .join('')
+              .trim() ||
+            undefined
+          : undefined
 
       const dispatchLinkTarget = (e: { preventDefault: () => void }) => {
         e.preventDefault()
 
-        if (!linkTarget) return
-
         if (linkTarget.kind === 'file' && onFileClick) {
-          onFileClick(linkTarget.path)
+          onFileClick(linkTarget.path, { relativeToSession: linkTarget.relativeToSession })
+        } else if (linkTarget.kind === 'project-file' && onProjectFileClick) {
+          onProjectFileClick(linkTarget.assetId, linkTarget.version, linkTitle)
+        } else if (linkTarget.kind === 'fact-entry' && onFactEntryClick) {
+          onFactEntryClick(linkTarget.entryId, linkTarget.version, linkTitle)
         } else if (linkTarget.kind === 'url' && onUrlClick) {
+          onUrlClick(linkTarget.url)
+        } else if (linkTarget.kind === 'external' && onUrlClick) {
+          // Registered non-web schemes keep today's business URL channel
+          // (deep links and OS handlers decide there).
           onUrlClick(linkTarget.url)
         }
       }
@@ -276,9 +323,9 @@ function createComponents(
       // Keyboard parity. With a real `href` Chromium activates the link on
       // Enter by synthesizing a click — `dispatchLinkTarget` preventDefault-s
       // that first, so the callback fires exactly once either way. Space is
-      // only claimed for the URL-fallback anchor (no href): without it that
-      // anchor is not focusable/activatable at all, while a real link keeps
-      // the browser's native Space (page scroll) behavior.
+      // only claimed for the href-less anchor: without it that anchor is not
+      // focusable/activatable at all, while a real link keeps the browser's
+      // native Space (page scroll) behavior.
       const handleKeyDown = (e: React.KeyboardEvent) => {
         if (e.key !== 'Enter' && (safeHref || e.key !== ' ')) return
         dispatchLinkTarget(e)
@@ -302,7 +349,7 @@ function createComponents(
       // component itself no-ops to the raw anchor when the platform offers
       // neither reveal nor copy. Radix `Trigger asChild` merges into the <a>
       // above — no wrapper element, so layout and streaming output are stable.
-      if (linkTarget?.kind === 'file') {
+      if (linkTarget.kind === 'file') {
         return <FileLinkContextMenu path={linkTarget.path}>{anchor}</FileLinkContextMenu>
       }
       return anchor
@@ -380,7 +427,7 @@ function createComponents(
             return wrapBlock(
               'markdown-preview',
               code,
-              <MarkdownDocBlock code={code} className="my-2" onUrlClick={onUrlClick} onFileClick={onFileClick} />,
+              <MarkdownDocBlock code={code} className="my-2" onUrlClick={onUrlClick} onFileClick={onFileClick} onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick} />,
               props.node?.position,
             )
           }
@@ -515,7 +562,7 @@ function createComponents(
           return wrapBlock(
             'markdown-preview',
             code,
-            <MarkdownDocBlock code={code} className="my-2" onUrlClick={onUrlClick} onFileClick={onFileClick} />,
+            <MarkdownDocBlock code={code} className="my-2" onUrlClick={onUrlClick} onFileClick={onFileClick} onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick} />,
             props.node?.position,
           )
         }
@@ -637,6 +684,8 @@ export function Markdown({
   id,
   onUrlClick,
   onFileClick,
+  onProjectFileClick,
+  onFactEntryClick,
   collapsible = false,
   hideFirstMermaidExpand = true,
   disablePreviewBlocks,
@@ -658,8 +707,8 @@ export function Markdown({
   }
 
   const components = React.useMemo(
-    () => wrapWithSafeProxy(createComponents(mode, onUrlClick, onFileClick, collapsible ? collapsibleContext : null, firstMermaidCodeRef, hideFirstMermaidExpand, disablePreviewBlocks)),
-    [mode, onUrlClick, onFileClick, collapsible, collapsibleContext, hideFirstMermaidExpand, disablePreviewBlocks]
+    () => wrapWithSafeProxy(createComponents(mode, onUrlClick, onFileClick, collapsible ? collapsibleContext : null, firstMermaidCodeRef, hideFirstMermaidExpand, disablePreviewBlocks, onProjectFileClick, onFactEntryClick)),
+    [mode, onUrlClick, onFileClick, collapsible, collapsibleContext, hideFirstMermaidExpand, disablePreviewBlocks, onProjectFileClick, onFactEntryClick]
   )
 
   // Preprocess to convert raw URLs and file paths to markdown links

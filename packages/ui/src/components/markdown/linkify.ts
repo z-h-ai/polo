@@ -1,29 +1,45 @@
 import LinkifyIt from 'linkify-it'
-import { FILE_EXTENSIONS_PATTERN } from '../../lib/file-classification'
 
 /**
  * Linkify - URL and file path detection for markdown preprocessing
  *
- * Uses linkify-it (12M downloads/week) for battle-tested URL detection,
- * plus custom regex for local file paths.
+ * POO-304 (Spec D1): bare-text auto-detection is deliberately NARROW. Only
+ * two families turn into links:
+ *
+ * 1. Paths that begin with `/` or `~/` (up to the first whitespace — Chinese
+ *    and spaces inside the path are fine), and
+ * 2. explicit `http(s)://` and `www.` URLs (`www.` gains a `https://` scheme).
+ *
+ * Bare filenames (`main.py`, `README.md`, `需求.md`) and bare domains
+ * (`example.com`) are NOT links anymore, and paths are recognized regardless
+ * of their extension — the old extension whitelist is gone. Existing markdown
+ * links and code blocks are still left untouched.
  */
 
-// Initialize linkify-it with default settings (fuzzy URLs, emails enabled)
 const linkify = new LinkifyIt()
+// Fuzzy detection is OFF: no bare domains, no bare emails, no bare IPs.
+// Explicit schemes (https://, mailto:) are still recognized by linkify-it.
+linkify.set({ fuzzyLink: false, fuzzyEmail: false, fuzzyIP: false })
 
-// File path regex - detects absolute/home/explicit-relative/bare-relative paths with common extensions
-// Examples: /Users/foo.ts, ~/src/app.tsx, ./README.md, ../guide.md, apps/electron/src/main.ts
-// Extensions derived from file-classification.ts to stay in sync with preview support
-const FILE_PATH_REGEX_SOURCE = `(?:^|[\\s([\\{<])((?:/|~/|\\./|\\.\\./|[A-Za-z0-9_][\\w\\-./@]*)[\\w\\-./@]*\\.(?:${FILE_EXTENSIONS_PATTERN}))(?=[\\s)\\]}\\.,:;!?>]|$)`
-const FILE_PATH_REGEX = new RegExp(FILE_PATH_REGEX_SOURCE, 'gi')
-const FILE_PATH_PRETEST_REGEX = new RegExp(FILE_PATH_REGEX_SOURCE, 'i')
+/**
+ * Bare-text path/URL regexes.
+ *
+ * Boundary: start of line, whitespace, or a left bracket-class character.
+ * Body: never contains whitespace, `<`, `>`, backtick, quotes, or `|` —
+ * those characters end a path (or mean the text is code/markup, not a path).
+ */
+const BOUNDARY_SOURCE = '(?:^|[\\s(\\[{<])'
+const BODY_SOURCE = "[^\\s<>`\"'|]"
+const PATH_REGEX = new RegExp(`(${BOUNDARY_SOURCE})((?:/|~/)${BODY_SOURCE}+)`, 'g')
+const PATH_PRETEST_REGEX = new RegExp(`(?:^|[\\s(\\[{<])(?:/|~/)`, 'i')
+const WWW_REGEX = new RegExp(`(${BOUNDARY_SOURCE})(www\\.${BODY_SOURCE}+)`, 'g')
+const WWW_PRETEST_REGEX = /(?:^|[\s(\[{<])www\./i
 
-// File-path regex for markdown anchor targets (entire href/text value)
-// Used by Markdown.tsx click handler to route file links to onFileClick.
-const FILE_PATH_TARGET_REGEX = new RegExp(
-  `^(?!https?://|mailto:|ftp://|data:)(?:/|~/|\./|\.\./|[A-Za-z0-9_][\\w\\-./@]*)[\\w\\-./@]*\\.(?:${FILE_EXTENSIONS_PATTERN})$`,
-  'i'
-)
+/**
+ * Trailing characters that never belong to a bare path/URL: CJK and ASCII
+ * sentence punctuation plus closing brackets/quotes (D1).
+ */
+const TRAILING_STRIP_RE = /[。，、；：！？.,;:!?)\]}”’»>]$/
 
 interface DetectedLink {
   type: 'url' | 'email' | 'file'
@@ -36,6 +52,32 @@ interface DetectedLink {
 interface CodeRange {
   start: number
   end: number
+}
+
+/**
+ * Trim the trailing punctuation/closing-bracket run from a detected path or
+ * URL. A trailing `)` is only stripped when the text has unbalanced parens
+ * (e.g. `(see https://example.com/x)` keeps the closing paren).
+ */
+function trimTrailing(raw: string): string {
+  let text = raw
+  while (text.length > 0) {
+    if (text.endsWith(')')) {
+      const opens = (text.match(/\(/g) ?? []).length
+      const closes = (text.match(/\)/g) ?? []).length
+      if (closes > opens) {
+        text = text.slice(0, -1)
+        continue
+      }
+      break
+    }
+    if (TRAILING_STRIP_RE.test(text)) {
+      text = text.slice(0, -1)
+      continue
+    }
+    break
+  }
+  return text
 }
 
 /**
@@ -118,12 +160,67 @@ function rangesOverlap(a: { start: number; end: number }, b: { start: number; en
 }
 
 /**
- * Detect all links (URLs, emails, file paths) in text
+ * Detect `/` and `~/` paths in bare text. A path runs from its `/` or `~/`
+ * prefix to the first whitespace; trailing punctuation is trimmed.
+ */
+function detectPaths(text: string): DetectedLink[] {
+  const links: DetectedLink[] = []
+  PATH_REGEX.lastIndex = 0
+  let match
+  while ((match = PATH_REGEX.exec(text)) !== null) {
+    const boundary = match[1] ?? ''
+    const rawPath = match[2] ?? ''
+    const path = trimTrailing(rawPath)
+    if (!path) continue
+    // The boundary character is not part of the path.
+    const start = match.index + boundary.length
+    const end = start + path.length
+    links.push({
+      type: 'file',
+      text: path,
+      url: path, // File paths are passed as-is to onFileClick handler
+      start,
+      end,
+    })
+    // Continue scanning after the match (zero-length safety).
+    PATH_REGEX.lastIndex = end > match.index ? end : match.index + 1
+  }
+  return links
+}
+
+/**
+ * Detect `www.` URLs in bare text and give them an `https://` scheme.
+ */
+function detectWwwUrls(text: string): DetectedLink[] {
+  const links: DetectedLink[] = []
+  WWW_REGEX.lastIndex = 0
+  let match
+  while ((match = WWW_REGEX.exec(text)) !== null) {
+    const boundary = match[1] ?? ''
+    const rawUrl = match[2] ?? ''
+    const urlText = trimTrailing(rawUrl)
+    if (!urlText || !/^www\.[^\s./]/i.test(urlText)) continue
+    const start = match.index + boundary.length
+    const end = start + urlText.length
+    links.push({
+      type: 'url',
+      text: urlText,
+      url: `https://${urlText}`,
+      start,
+      end,
+    })
+    WWW_REGEX.lastIndex = end > match.index ? end : match.index + 1
+  }
+  return links
+}
+
+/**
+ * Detect all links (explicit URLs, bare paths) in text
  */
 export function detectLinks(text: string): DetectedLink[] {
   const links: DetectedLink[] = []
 
-  // 1. Detect URLs and emails with linkify-it
+  // 1. Explicit-scheme URLs with linkify-it (http(s)://, mailto:, …).
   const urlMatches = linkify.match(text) || []
   // linkify-it doesn't strip trailing asterisks from bold/italic markdown,
   // which causes broken links when URLs are wrapped like **url** or *url*
@@ -151,31 +248,20 @@ export function detectLinks(text: string): DetectedLink[] {
     })
   }
 
-  // 2. Detect file paths with custom regex
-  // Reset regex state
-  FILE_PATH_REGEX.lastIndex = 0
-  let fileMatch
-  while ((fileMatch = FILE_PATH_REGEX.exec(text)) !== null) {
-    const path = fileMatch[1]
-    if (!path) continue // Skip if no capture group
-
-    // Calculate actual start position (after any leading whitespace/punctuation)
-    const fullMatch = fileMatch[0]
-    const pathOffset = fullMatch.indexOf(path)
-    const start = fileMatch.index + pathOffset
-
-    // Check for overlaps with URL matches (URLs take precedence)
-    const pathRange = { start, end: start + path.length }
-    const overlapsUrl = links.some(link => rangesOverlap(pathRange, link))
+  // 2. Bare `/`- and `~/`-paths (D1) — URLs take precedence on overlap.
+  const pathMatches = detectPaths(text)
+  for (const path of pathMatches) {
+    const overlapsUrl = links.some(link => rangesOverlap(path, link))
     if (overlapsUrl) continue
+    links.push(path)
+  }
 
-    links.push({
-      type: 'file',
-      text: path,
-      url: path, // File paths are passed as-is to onFileClick handler
-      start,
-      end: start + path.length
-    })
+  // 3. Bare `www.` URLs (D1) — explicit URLs and paths take precedence.
+  const wwwMatches = detectWwwUrls(text)
+  for (const www of wwwMatches) {
+    const overlaps = links.some(link => rangesOverlap(www, link))
+    if (overlaps) continue
+    links.push(www)
   }
 
   // Sort by position
@@ -222,6 +308,39 @@ function stripPlaceholderLinks(text: string): string {
 }
 
 /**
+ * POO-304 (D1) tolerance: an assistant that writes a spaced path WITHOUT the
+ * contract's angle brackets (`[需求 v2.md](/a b/c.md)`) still renders and
+ * opens correctly — the display-time rewrite wraps the target in `<>`
+ * (`[需求 v2.md](</a b/c.md>)`). Stored messages are never rewritten; this
+ * only shapes what markdown sees. Code blocks and already-wrapped/quoted
+ * targets are left alone.
+ */
+function wrapSpacedLinkTargets(text: string): string {
+  const codeRanges = findCodeRanges(text)
+  return text.replace(
+    /\[([^\[\]]*)\]\(([^)\s][^)]*)\)/g,
+    (fullMatch, linkText: string, target: string, offset: number) => {
+      if (isInsideCode(offset, codeRanges)) return fullMatch
+      if (!/\s/.test(target)) return fullMatch
+      const trimmedTarget = target.trim()
+      if (!trimmedTarget) return fullMatch
+      if (
+        trimmedTarget.startsWith('<') ||
+        trimmedTarget.startsWith('"') ||
+        trimmedTarget.startsWith("'")
+      ) {
+        return fullMatch
+      }
+      return `[${linkText}](<${trimmedTarget}>)`
+    }
+  )
+}
+
+function looksLinkable(text: string): boolean {
+  return linkify.pretest(text) || PATH_PRETEST_REGEX.test(text) || WWW_PRETEST_REGEX.test(text)
+}
+
+/**
  * Preprocess text to convert raw URLs and file paths into markdown links
  * Skips code blocks and already-linked content
  */
@@ -230,8 +349,11 @@ export function preprocessLinks(text: string): string {
   // (e.g., AI-generated `[commit](https://github.com/...)` → `\`commit\``)
   text = stripPlaceholderLinks(text)
 
+  // D1 tolerance: wrap spaced link targets in angle brackets (display only).
+  text = wrapSpacedLinkTargets(text)
+
   // Quick check - if no potential links, return early
-  if (!linkify.pretest(text) && !FILE_PATH_PRETEST_REGEX.test(text)) {
+  if (!looksLinkable(text)) {
     return text
   }
 
@@ -272,13 +394,5 @@ export function preprocessLinks(text: string): string {
  * Useful for optimization - skip preprocessing if no links present
  */
 export function hasLinks(text: string): boolean {
-  return linkify.pretest(text) || FILE_PATH_PRETEST_REGEX.test(text)
-}
-
-/**
- * Check whether a markdown anchor target should be treated as a local file path.
- * Used by click handlers to route local paths to onFileClick instead of onUrlClick.
- */
-export function isFilePathTarget(target: string): boolean {
-  return FILE_PATH_TARGET_REGEX.test(target.trim())
+  return looksLinkable(text)
 }

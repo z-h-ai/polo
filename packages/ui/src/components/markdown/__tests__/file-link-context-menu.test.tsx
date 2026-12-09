@@ -191,13 +191,6 @@ describe('file-link context menu actions (FILELINK-01)', () => {
     expect(harness.revealed).toEqual(['apps/notes/readme.md', '/Users/tester/my notes.md'])
   })
 
-  it('a percent-encoded relative href is NOT a file target — no menu, native right-click', async () => {
-    await renderMarkdownDoc('[相对](apps/notes/read%20me.md)')
-
-    fireEvent.contextMenu(screen.getByText('相对'))
-    expect(screen.queryByRole('menu')).toBeNull()
-  })
-
   it('renderer clipboard fallback backs the copy item when no explicit hook is provided', async () => {
     const written: string[] = []
     // The stub must cover render (gating) AND the click (action reads it).
@@ -460,6 +453,25 @@ describe('static markdown structure', () => {
     })
   })
 
+  it('POO-304 D1 (deliberate change): a percent-encoded relative href IS a file target — wrapped, no DOM href', async () => {
+    // The old extension/charset whitelist rejected `%`; the deterministic
+    // classifier has no whitelist — any no-scheme target is a session
+    // -relative file and gets the context-menu wrap like any other file link.
+    await withNavigatorClipboard(undefined, () => {
+      expect(resolveMarkdownLinkTarget('apps/notes/read%20me.md')).toEqual({
+        kind: 'file',
+        path: 'apps/notes/read%20me.md',
+      })
+      const html = staticRender('[相对](apps/notes/read%20me.md)', {
+        onRevealInFinder: () => {},
+        onCopyToClipboard: async () => {},
+      })
+      expect(html).toContain('<a')
+      expect(html).not.toContain('href=')
+      expect(html).toContain('data-state="closed"')
+    })
+  })
+
   it('renders the bare anchor when the platform has no menu capability', async () => {
     await withNavigatorClipboard(undefined, () => {
       const html = staticRender('[文件](file:///tmp/doc.md)')
@@ -473,7 +485,10 @@ describe('static markdown structure', () => {
       // '' resolves to {kind:'url'} — never to a file target — so even with
       // full capabilities no context-menu wrapping can appear for it.
       expect(resolveMarkdownLinkTarget('').kind).toBe('url')
-      const html = staticRender('见 [Source 1]() 参考。', {
+      // A `none` target (POO-304 D1 ⑦) renders as plain text — no anchor,
+      // no menu wrap (FP-05). The old [Source 1]() case moved: bare text is
+      // now a session-relative FILE target by the deterministic classifier.
+      const html = staticRender('Jump [up](#top).', {
         onRevealInFinder: () => {},
         onCopyToClipboard: async () => {},
       })

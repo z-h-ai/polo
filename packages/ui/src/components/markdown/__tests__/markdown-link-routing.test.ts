@@ -141,7 +141,7 @@ describe('classifyMarkdownLinkTarget', () => {
   })
 })
 
-describe('isOpenableMarkdownLinkText (POO-172 CITE-02)', () => {
+describe('isOpenableMarkdownLinkText (POO-172 CITE-02, narrowed by POO-304 D1)', () => {
   it('accepts filesystem paths and URLs with an explicit scheme', () => {
     expect(isOpenableMarkdownLinkText('/Users/tester/report.pdf')).toBe(true)
     expect(isOpenableMarkdownLinkText('file:///Users/tester/report.pdf')).toBe(true)
@@ -149,13 +149,26 @@ describe('isOpenableMarkdownLinkText (POO-172 CITE-02)', () => {
     expect(isOpenableMarkdownLinkText('mailto:test@example.com')).toBe(true)
   })
 
-  it('rejects plain-text citation references, schemeless domains and dangerous schemes', () => {
+  it('accepts polo-file references (routed to the reference openers)', () => {
+    expect(isOpenableMarkdownLinkText('polo-file://project/ast_1?v=2')).toBe(true)
+  })
+
+  it('rejects only `none` targets: empty, #anchors and dangerous schemes', () => {
     expect(isOpenableMarkdownLinkText('')).toBe(false)
-    expect(isOpenableMarkdownLinkText('Source 1')).toBe(false)
-    expect(isOpenableMarkdownLinkText('见来源 A')).toBe(false)
-    expect(isOpenableMarkdownLinkText('example.com')).toBe(false)
     expect(isOpenableMarkdownLinkText('javascript:alert(1)')).toBe(false)
     expect(isOpenableMarkdownLinkText('data:text/html,<b>x</b>')).toBe(false)
+    expect(isOpenableMarkdownLinkText('#anchor')).toBe(false)
+  })
+
+  it('POO-304 D1 (deliberate change): step-④ catch-all makes bare text and schemeless domains openable session-relative files', () => {
+    // The old CITE-02 guard treated these as unopenable prose. The locked
+    // POO-304 decision (D1: "按新分类，none 不可开", plus 需产品拍板点 4)
+    // makes the classifier deterministic — any no-scheme target is a
+    // session-relative file, so these now resolve (and a wrong guess ends in
+    // the not-found tab, not an error).
+    expect(isOpenableMarkdownLinkText('Source 1')).toBe(true)
+    expect(isOpenableMarkdownLinkText('见来源 A')).toBe(true)
+    expect(isOpenableMarkdownLinkText('example.com')).toBe(true)
   })
 })
 
@@ -164,15 +177,31 @@ describe('Markdown empty-href anchors render as non-links (POO-172 CITE-02)', ()
     return renderToStaticMarkup(React.createElement(Markdown, { mode: 'minimal' }, markdown))
   }
 
-  it('renders a plain-text citation reference as non-interactive text', () => {
+  it('POO-304 D1 (deliberate change): a plain-text citation reference fallback renders as a href-less link anchor', () => {
+    // Was: non-interactive <span> (CITE-02 heuristic). The deterministic
+    // classifier resolves bare text as a session-relative file, so the
+    // anchor stays keyboard-operable but carries NO DOM href and no
+    // dangerous target — a wrong guess lands in the not-found tab (U2).
     const html = renderWithCallbacks('See [Source 1]() for details.')
-    expect(html).not.toContain('<a')
+    expect(html).toContain('<a')
+    expect(html).not.toContain('href=')
+    expect(html).toContain('role="link"')
+    expect(html).toContain('tabindex="0"')
     expect(html).toContain('Source 1')
   })
 
-  it('renders a schemeless domain fallback as non-interactive text', () => {
+  it('POO-304 D1 (deliberate change): a schemeless domain fallback renders as a href-less link anchor', () => {
     const html = renderWithCallbacks('Read [example.com]() next.')
-    expect(html).not.toContain('<a')
+    expect(html).toContain('<a')
+    expect(html).not.toContain('href=')
+  })
+
+  it('renders #anchor and dangerous-scheme targets as plain text (FP-05)', () => {
+    const anchorHtml = renderWithCallbacks('Jump to [top](#top).')
+    expect(anchorHtml).not.toContain('<a')
+    const jsHtml = renderWithCallbacks('[boom](javascript:alert(1))')
+    expect(jsHtml).not.toContain('<a')
+    expect(jsHtml).toContain('boom')
   })
 
   it('keeps an anchor-text URL fallback clickable without a DOM href', () => {
