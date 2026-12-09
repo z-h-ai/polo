@@ -223,6 +223,22 @@ import { clearSourceIconCaches } from "@/lib/icon-cache"
 import { dispatchFocusInputEvent } from "./input/focus-input-events"
 
 /**
+ * POO-293 review P2-4: does the FRESH project-skill list actually contain the
+ * id a 「已使用技能」 click asked to open? The open-used-skill handler selects
+ * ONLY when this holds. Selecting an id the list doesn't hold is pointless —
+ * the selection reducer falls back (desktop: first row, compact: the list)
+ * and the reconcile effect then clears the id — so a list that is not loaded
+ * / failed / missing a skill created elsewhere would swallow the click onto
+ * the wrong surface. Pure function (unit-tested) so the判定 stays reviewable.
+ */
+export function freshProjectSkillsContainId(
+  fresh: readonly { id: string }[],
+  skillId: string
+): boolean {
+  return fresh.some((skill) => skill.id === skillId)
+}
+
+/**
  * AppShellProps - Minimal props interface for AppShell component
  *
  * Data and callbacks come via contextValue (AppShellContextType).
@@ -2107,16 +2123,29 @@ function AppShellContent({
     // POO-293: a turn's「已使用技能」name opens the matching skill detail.
     // Unlike the draft-card event this carries only a REFERENCE (no full
     // ProjectSkill object), so nothing is upserted — the detail derives from
-    // the list; a stale list is reconciled by the open-triggered refresh.
+    // the list. POO-293 review P2-4: the shell's list may be stale (not yet
+    // loaded / load failed / skill created elsewhere), so the project branch
+    // mirrors handleProjectSkillCopySpaceSkill: open the view first, refresh
+    // to the authoritative list, and select ONLY when the id exists there —
+    // otherwise the view stays on the list (compact) / the normal open
+    // default (desktop) instead of a fallback-and-cleared selection.
     const unsubOpenUsedSkill = subscribeOpenUsedSkill((event) => {
       if (event.projectId !== projectSkillsScope.projectId) return
       if (event.skill.skillId) {
-        // Project skill: locate by id.
+        // Project skill: locate by id against the refreshed list.
+        const skillId = event.skill.skillId
         setProjectSkillsViewOpen(true)
         setSelectedSpaceSkillSlug(null)
         setProjectSkillsMain('detail')
         setProjectSkillsHistoryOpen(false)
-        setSelectedProjectSkillId(event.skill.skillId)
+        // refreshProjectSkills carries a monotonic seq ticket: a stale
+        // response can never overwrite fresher shell state, so racing with
+        // the view-open / saved-event refreshes is safe.
+        void refreshProjectSkills().then((fresh) => {
+          if (freshProjectSkillsContainId(fresh, skillId)) {
+            setSelectedProjectSkillId(skillId)
+          }
+        })
       } else {
         // Space skill: locate by slug (same selection the navigator's
         // onSelectSpaceSkill sets).
@@ -2133,7 +2162,9 @@ function AppShellContent({
       unsubOpen()
       unsubOpenUsedSkill()
     }
-  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList])
+    // refreshProjectSkills is read for the open-used-skill refresh; its
+    // identity follows the list, so the subscriptions re-arm on refreshes.
+  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList, refreshProjectSkills])
 
   // Single refresh = pskillList + pskillGetLocalState (POO-253 v2).
   useEffect(() => {
