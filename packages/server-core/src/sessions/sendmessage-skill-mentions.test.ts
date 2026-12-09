@@ -710,22 +710,49 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls[1]!.options).toEqual({ satisfiedSkillSlugs: ['beta'], invokedSkillsContext: secondContext })
   })
 
-  it('a message naming only app-bundled skills is not judged: no snapshot, no catalog load, no chat options', async () => {
+  it('a message naming only app-bundled skills still resolves agent-side: one catalog load, no snapshot, no chat options (patch A4 P3)', async () => {
     installAgent()
     bundledSkillSlugs = ['polo-upload-app']
+    // The catalog does NOT expose the bundled slug, so the per-slug filter
+    // (the single exclusion point since patch A4) judges nothing.
+    catalogBehavior.catalog = { callable: [], unavailable: [] }
     seedProjectSession('sm-mention-bundled-only')
 
     await sm.sendMessage('sm-mention-bundled-only', 'use [skill:polo-upload-app] please')
 
-    // The mention is real, so the bundled catalog is read once — only to
-    // exclude the bundled slug before the "nothing named" early return.
+    // Patch A4 (adjudicated): the parse no longer early-returns on
+    // bundled-only mentions, so ONE catalog load is paid — and the verdict is
+    // still "nothing to judge here": no snapshot, no chat options, the
+    // bundled slug stays resolvable agent-side.
+    expect(catalogBehavior.calls).toBe(1)
     expect(bundledSkillLoadCalls).toBeGreaterThan(0)
-    expect(catalogBehavior.calls).toBe(0)
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]!.options).toBeUndefined()
     expect(chatCalls[0]!.message).not.toContain('<system-reminder>')
     const userMessage = persistedUserMessage('sm-mention-bundled-only')
     expect(userMessage.skillMentions).toBeUndefined()
+  })
+
+  it('single mention of a project skill sharing a bundled slug is judged like any mixed mention (patch A4 P3)', async () => {
+    installAgent()
+    bundledSkillSlugs = ['polo-upload-app']
+    catalogBehavior.catalog = { callable: [projectSkillFixture('polo-upload-app', 'Upload App')], unavailable: [] }
+    seedProjectSession('sm-mention-same-slug-single')
+
+    await sm.sendMessage('sm-mention-same-slug-single', 'use [skill:polo-upload-app] please')
+
+    // The old "only bundled slugs named → skip" early return made this single
+    // same-slug mention behave differently from a mixed mention. Uniform
+    // judgment now: resolved, body inlined, satisfied list passed.
+    expect(catalogBehavior.calls).toBe(1)
+    const userMessage = persistedUserMessage('sm-mention-same-slug-single')
+    expect(userMessage.skillMentions).toEqual([
+      { slug: 'polo-upload-app', state: 'resolved', source: 'project', name: 'Upload App', skillId: 'id-polo-upload-app' },
+    ])
+    const context = (chatCalls[0]!.options as { invokedSkillsContext?: string }).invokedSkillsContext
+    expect(context).toContain('<skill slug="polo-upload-app" name="Upload App"')
+    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['polo-upload-app'], invokedSkillsContext: context })
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
   })
 
   it('bundled + project mentions: only the project skill is classified, snapshotted and passed', async () => {

@@ -10245,29 +10245,25 @@ export class SessionManager implements ISessionManager {
   /**
    * POO-293: the `[skill:slug]` slugs of one outgoing message that this
    * server-side resolution may judge, or undefined when there is nothing to
-   * judge (no project session, CLI-owned, nothing named, or only
-   * app-bundled skills named — those stay resolvable agent-side in every
-   * space). Pure message text: no catalog is touched here, so the "nothing
-   * named" early return never pays for a load.
+   * judge (no project session, CLI-owned, or nothing named). Pure message
+   * text: no catalog is touched here, so the "nothing named" early return
+   * never pays for a load.
    */
   private parseSkillMentionsForMessage(managed: ManagedSession, message: string): string[] | undefined {
     if (!managed.projectId || this.isOwnedCliSession(managed)) return undefined
-    // Nothing named in the message: return before reading the bundled skill
-    // catalog — it re-reads the disk on every call and this parse runs for
-    // every direct send and queued/inserted message.
+    // Nothing named in the message: return before any catalog work — this
+    // parse runs for every direct send and queued/inserted message.
     const mentioned = parseSkillMentionSlugs(message)
     if (mentioned.length === 0) return undefined
-    // App-bundled skills stay resolvable agent-side in every space; naming
-    // ONLY bundled slugs stays outside this resolution's scope — no catalog
-    // load, no snapshot, no chat options. Patch A3 narrows the exclusion
-    // (small item): a bundled slug is now excluded only when the catalog
-    // does not ALSO expose it, so naming a same-slug project skill is judged
-    // here. That comparison needs the catalog, so the per-slug exclusion
-    // moved into resolveSkillMentionSlugs; the parse only decides whether ANY
-    // non-bundled mention exists (and hence whether a catalog load is
-    // warranted at all).
-    const bundledSlugs = new Set(loadBundledSkills().map(skill => skill.slug))
-    if (!mentioned.some(slug => !bundledSlugs.has(slug))) return undefined
+    // Patch A4 (review P3, adjudicated): there is deliberately NO
+    // "only app-bundled slugs named" early return here anymore. The old
+    // early return made a MIXED mention (same-slug project skill + others)
+    // get judged while a SINGLE same-slug project skill mention was skipped
+    // — inconsistent for no benefit. Judgment is now uniform: a bundled slug
+    // is excluded per-slug in resolveSkillMentionSlugs (judged only when the
+    // catalog ALSO exposes it), so a pure-bundled mention pays one catalog
+    // load and still ends up with no snapshot and no chat options exactly as
+    // before (judgedSlugs filters down to empty → undefined).
     return mentioned
   }
 
@@ -10308,10 +10304,14 @@ export class SessionManager implements ISessionManager {
             sessionLog.info(`Project skill list unavailable for session ${managed.id}; sending without a mention snapshot`)
             return undefined
           }
-          // Patch A3 (small item): a bundled slug is excluded only when the
-          // catalog does not ALSO expose it — a same-slug project skill the
-          // user named must be judged here, not silently left to the agent's
-          // bundled path.
+          // Patch A3 (small item), patch A4 (review P3): a bundled slug is
+          // excluded ONLY here — and only when the catalog does not ALSO
+          // expose it — so a same-slug project skill the user named is judged
+          // here, not silently left to the agent's bundled path. Since A4 this
+          // is the single exclusion point: the parse no longer pre-filters
+          // bundled-only mentions, so a pure-bundled mention filters down to
+          // an empty list right here and resolves to undefined (no snapshot,
+          // no options), exactly as before.
           const bundledSlugs = new Set(loadBundledSkills().map(skill => skill.slug))
           const callableSlugs = new Set(catalog.callable.map(skill => skill.slug))
           const judgedSlugs = slugs.filter(slug => !bundledSlugs.has(slug) || callableSlugs.has(slug))
