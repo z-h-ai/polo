@@ -1015,4 +1015,66 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(options.invokedSkillsContext).toContain('INSTRUCTIONS FOR Alpha')
     expect(JSON.stringify(chatCalls[1]).split('INSTRUCTIONS FOR Alpha')).toHaveLength(2)
   }, 20_000)
+
+  it('a replayed message steered into ANOTHER live turn gets its snapshot bodies in the redirect; storage untouched (patch A4 P3)', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    redirectSteers = true
+    const fakeAgent = installAgent()
+    const managed = seedProjectSession('sm-mention-replay-steer', { isProcessing: true }) as never as {
+      agent?: unknown
+      messageQueue: Array<{ messageId?: string }>
+      messages: Array<Record<string, unknown>>
+      pendingSkillCatalogHandoff?: Promise<unknown>
+    }
+    managed.agent = fakeAgent
+
+    // The replayed message: persisted earlier with a `resolved` snapshot,
+    // exactly as a queued mid-stream send would have left it.
+    const replayedMessage = {
+      id: 'msg-replay-steer-1',
+      role: 'user',
+      content: 'queued [skill:alpha] message',
+      timestamp: 1,
+      isQueued: true,
+      skillMentions: [{ slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' }],
+    }
+    managed.messages.push(replayedMessage)
+    const smInternal = sm as unknown as { persistSession: (m: unknown) => void; flushSession: (id: string) => Promise<void> }
+    smInternal.persistSession(managed)
+    await smInternal.flushSession('sm-mention-replay-steer')
+
+    // The replay races a live turn on a steer connection: it is redirected
+    // into THAT turn — with the bodies, not the bare mention.
+    await sm.sendMessage('sm-mention-replay-steer', 'queued [skill:alpha] message', undefined, undefined, undefined, 'msg-replay-steer-1')
+
+    expect(redirectCalls).toHaveLength(1)
+    expect(redirectCalls[0]!.startsWith('queued [skill:alpha] message')).toBe(true)
+    expect(redirectCalls[0]!.trimEnd().endsWith('</invoked_skills>')).toBe(true)
+    expect(redirectCalls[0]).toContain('<skill slug="alpha" name="Alpha"')
+    expect(redirectCalls[0]).toContain('INSTRUCTIONS FOR Alpha')
+    // Steered: no new turn, nothing queued. The catalog load stays a plain
+    // resolution — no handoff (a steer never starts a turn).
+    expect(chatCalls).toHaveLength(0)
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(catalogBehavior.calls).toBe(1)
+    expect(managed.pendingSkillCatalogHandoff).toBeUndefined()
+    // Storage untouched: the stored content and the snapshot are exactly as
+    // they were before the steered replay.
+    const stored = persistedMessages('sm-mention-replay-steer').find(m => (m.role ?? m.type) === 'user' && m.id === 'msg-replay-steer-1')
+    expect(stored).toBeDefined()
+    expect(stored!.content).toBe('queued [skill:alpha] message')
+    expect(stored!.skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+    ])
+
+    // A replayed message WITHOUT a snapshot (task wakes, answer resumes):
+    // bare redirect text, no catalog load, unchanged.
+    managed.messages.push({ id: 'msg-replay-wake', role: 'user', content: 'wake without snapshot', timestamp: 2 })
+    smInternal.persistSession(managed)
+    await smInternal.flushSession('sm-mention-replay-steer')
+    await sm.sendMessage('sm-mention-replay-steer', 'wake without snapshot', undefined, undefined, undefined, 'msg-replay-wake')
+    expect(redirectCalls).toHaveLength(2)
+    expect(redirectCalls[1]).toBe('wake without snapshot')
+    expect(catalogBehavior.calls).toBe(1)
+  }, 20_000)
 })

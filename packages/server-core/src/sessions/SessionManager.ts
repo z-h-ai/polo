@@ -10091,9 +10091,31 @@ export class SessionManager implements ISessionManager {
     // persisted `resolved` snapshot is truthful (it really did ride along).
     // Queued messages keep snapshot-only here; their replay re-assembles the
     // bodies from the snapshot (sendMessage's existingMessageId branch).
-    const skillMentionResolution = existingMessageId
-      ? undefined
-      : await this.resolveSkillMentionsForMessage(managed, message)
+    let skillMentionResolution:
+      | { mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] }
+      | undefined
+    if (existingMessageId) {
+      // POO-293 patch A4 (review P3): a replayed message (existingMessageId)
+      // normally skips resolution here — its own turn (the usual FIFO replay)
+      // assembles from the snapshot in sendMessage's existingMessageId
+      // branch. But when the replay races a DIFFERENT live turn and the
+      // connection steers, THIS redirect would carry the bare `[skill:x]`
+      // text while the persisted snapshot says `resolved`: the model never
+      // sees the bodies yet the UI shows skills used (a leftover of the
+      // pre-A3 shape). Assemble from the snapshot's slugs for the redirect
+      // text only — no catalog handoff (a steer never starts a turn), the
+      // stored content and the snapshot itself stay untouched. Queue-mode
+      // replays keep the old shape (assembled at their own turn start).
+      if (behavior === 'steer' && !legalGoalStart) {
+        const replayed = this.requireExistingMessage(managed, existingMessageId)
+        const slugs = replayed.skillMentions?.map(mention => mention.slug) ?? []
+        if (slugs.length > 0) {
+          skillMentionResolution = await this.resolveSkillMentionSlugs(managed, slugs)
+        }
+      }
+    } else {
+      skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
+    }
     let steered = false
     if (behavior === 'steer' && !legalGoalStart) {
       this.browserActionAuthorizations.get(sessionId)?.cancel()
