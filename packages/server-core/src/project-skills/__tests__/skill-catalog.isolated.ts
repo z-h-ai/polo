@@ -278,6 +278,31 @@ describe('POO-293: loadEnterpriseProjectSkillCatalog', () => {
     expect(catalog.projectListUnavailable).toBe(true)
   })
 
+  it('flags projectListUnavailable on the notModified branch too — space skills stay callable (patch A4 P3)', async () => {
+    const spaceSkill = makeSpaceSkill('space-keep', 'subj-space-keep', 'art-space-keep', spaceRoot)
+    // A conditional request (revision/etag sent) answered 304: the response
+    // carries NO skill list, so the catalog degrades to space skills exactly
+    // like a failed list — and must be marked the same way, or a real project
+    // skill would be judged not_found from this degraded view.
+    const admin = {
+      async listProjectSkills() {
+        return { notModified: true as const, revision: sha256Hex('rev-catalog-notmodified') }
+      },
+    } as unknown as ProjectSkillsAdmin
+
+    const catalog = await loadEnterpriseProjectSkillCatalog({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      scope: { accountId: ACCOUNT_A, productSpaceId: SPACE_ID, fenceGeneration: 1 },
+      admin,
+      loadSpaceSkills: async () => [spaceSkill],
+    })
+
+    expect(catalog.callable.map(s => s.slug)).toEqual([spaceSkill.slug])
+    expect(catalog.unavailable).toEqual([])
+    expect(catalog.projectListUnavailable).toBe(true)
+  })
+
   it('loadEnterpriseProjectSessionSkills keeps returning exactly the catalog callable list', async () => {
     const md = makeSkillMd('Only Skill', 'Only', 'only body')
     const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'only-skill', name: 'Only Skill', filesMap: { 'SKILL.md': md } })

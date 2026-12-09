@@ -908,11 +908,14 @@ export interface EnterpriseProjectSkillCatalog {
     state: 'disabled'
   }>
   /**
-   * POO-293 patch A3 (review P1-2): true ONLY when `listProjectSkills`
-   * failed — the catalog then degrades to space skills and its
-   * `not_found` verdicts would be wrong for real project skills. Mention
-   * resolution must skip judging entirely in that case instead of
-   * snapshotting a bogus classification onto the user message.
+   * POO-293 patch A3 (review P1-2), patch A4 (review P3): true when the
+   * project skill list is NOT usable — the `listProjectSkills` RPC failed, or
+   * the caller sent conditional revision/etag headers and got a `notModified`
+   * response back (no skill list in the body). The catalog then degrades to
+   * space skills only and its `not_found` verdicts would be wrong for real
+   * project skills. Mention resolution must skip judging entirely in that
+   * case instead of snapshotting a bogus classification onto the user
+   * message.
    */
   projectListUnavailable: boolean
 }
@@ -928,10 +931,11 @@ export interface EnterpriseProjectSkillCatalog {
  * 3. Reads enabled project skills + loads space skills via `loadCallableCanonicalSkills`.
  * 4. Merges with personal space overrides and same-slug project precedence.
  *
- * Fail-safe degradation: if `listProjectSkills` is unavailable, project skills
- * degrade to empty (`[]`) without serving stale enablement, while space skills
- * remain available through the existing canonical loader; `unavailable` is
- * empty in that case.
+ * Fail-safe degradation: if `listProjectSkills` is unavailable (RPC failure,
+ * or a conditional request answered `notModified` — no skill list), project
+ * skills degrade to empty (`[]`) without serving stale enablement, while space
+ * skills remain available through the existing canonical loader; `unavailable`
+ * is empty and `projectListUnavailable` is true in that case.
  */
 export async function loadEnterpriseProjectSkillCatalog(input: {
   workspaceRootPath: string
@@ -956,8 +960,17 @@ export async function loadEnterpriseProjectSkillCatalog(input: {
     loadSpace(workspaceRootPath, scope),
   ])
 
-  if (!listResult || 'notModified' in listResult) {
-    return { callable: spaceSkills, unavailable: [], projectListUnavailable: !listResult }
+  if (!listResult) {
+    return { callable: spaceSkills, unavailable: [], projectListUnavailable: true }
+  }
+  if ('notModified' in listResult) {
+    // POO-293 patch A4 (review P3): a 304 response carries NO skill list —
+    // exactly like a failed list, the catalog here degrades to space skills
+    // only, and a real project skill named in a message would be misjudged
+    // `not_found` with that verdict snapshotted onto the user message.
+    // Mark the list unavailable so mention resolution skips judging entirely,
+    // same as the failed-list branch above.
+    return { callable: spaceSkills, unavailable: [], projectListUnavailable: true }
   }
 
   // POO-253 v2 review fix: a projection sync failure (e.g. the state file
