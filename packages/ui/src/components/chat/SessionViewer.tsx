@@ -175,6 +175,7 @@ export function SessionViewer({
                       content={turn.message.content}
                       attachments={turn.message.attachments}
                       badges={turn.message.badges}
+                      skillMentions={turn.message.skillMentions}
                       onUrlClick={platformActions.onOpenUrl}
                       onFileClick={platformActions.onOpenFile}
                     />
@@ -214,6 +215,7 @@ export function SessionViewer({
                     onOpenDetails={() => handleOpenTurnDetails(turn.turnId)}
                     onOpenActivityDetails={handleOpenActivityDetails}
                     todos={turn.todos}
+                    usedSkills={turn.usedSkills}
                     expandedActivityGroups={expandedActivityGroups}
                     onExpandedActivityGroupsChange={handleExpandedActivityGroupsChange}
                     hasEditOrWriteActivities={turn.activities.some(a =>

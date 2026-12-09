@@ -891,6 +891,161 @@ export function mergeProjectAndSpaceSkills(input: {
 }
 
 /**
+ * POO-293: one enterprise project session skill catalog — the callable skills
+ * (the same list `loadEnterpriseProjectSessionSkills` returns) plus the
+ * entries that exist in the project/space skill lists but were excluded
+ * ONLY because the current account disabled them (`state: 'disabled'`).
+ * Exclusions for any other reason (validation/download/projection failure,
+ * or a space skill merely shadowed by a same-slug project skill) do NOT
+ * count as unavailable.
+ */
+export interface EnterpriseProjectSkillCatalog {
+  callable: LoadedSkill[]
+  unavailable: Array<{
+    slug: string
+    name: string
+    source: 'project' | 'space'
+    state: 'disabled'
+  }>
+  /**
+   * POO-293 patch A3 (review P1-2), patch A4 (review P3): true when the
+   * project skill list is NOT usable — the `listProjectSkills` RPC failed, or
+   * the caller sent conditional revision/etag headers and got a `notModified`
+   * response back (no skill list in the body). The catalog then degrades to
+   * space skills only and its `not_found` verdicts would be wrong for real
+   * project skills. Mention resolution must skip judging entirely in that
+   * case instead of snapshotting a bogus classification onto the user
+   * message.
+   */
+  projectListUnavailable: boolean
+}
+
+/**
+ * Loads the merged enabled skills (project + space) for one project session
+ * turn — in EITHER committed space kind (POO-269 D6: a personal project
+ * session reuses this loader verbatim) — together with the disabled-only
+ * exclusions (POO-293):
+ * 1. Freshly fetches `listProjectSkills(projectId)` (never reuses cross-turn
+ *    stale enablement state).
+ * 2. Incrementally syncs the local projection directory `skills/<slug>/`.
+ * 3. Reads enabled project skills + loads space skills via `loadCallableCanonicalSkills`.
+ * 4. Merges with personal space overrides and same-slug project precedence.
+ *
+ * Fail-safe degradation: if `listProjectSkills` is unavailable (RPC failure,
+ * or a conditional request answered `notModified` — no skill list), project
+ * skills degrade to empty (`[]`) without serving stale enablement, while space
+ * skills remain available through the existing canonical loader; `unavailable`
+ * is empty and `projectListUnavailable` is true in that case.
+ */
+export async function loadEnterpriseProjectSkillCatalog(input: {
+  workspaceRootPath: string
+  projectId: string
+  scope: CanonicalSkillScope
+  admin?: ProjectSkillsAdmin
+  loadSpaceSkills?: (workspaceRoot: string, scope: CanonicalSkillScope) => Promise<LoadedSkill[]>
+  logger?: { warn: (...args: unknown[]) => void }
+}): Promise<EnterpriseProjectSkillCatalog> {
+  const { workspaceRootPath, projectId, scope } = input
+  const admin = input.admin ?? resolveProjectSkillsAdmin()
+  const loadSpace = input.loadSpaceSkills ?? loadCallableCanonicalSkills
+
+  const [listResult, spaceSkills] = await Promise.all([
+    admin.listProjectSkills(projectId).catch((error) => {
+      input.logger?.warn?.(
+        `[project-skills] listProjectSkills failed for project ${projectId}; continuing with space skills only:`,
+        error instanceof Error ? error.message : String(error),
+      )
+      return null
+    }),
+    loadSpace(workspaceRootPath, scope),
+  ])
+
+  if (!listResult) {
+    return { callable: spaceSkills, unavailable: [], projectListUnavailable: true }
+  }
+  if ('notModified' in listResult) {
+    // POO-293 patch A4 (review P3): a 304 response carries NO skill list —
+    // exactly like a failed list, the catalog here degrades to space skills
+    // only, and a real project skill named in a message would be misjudged
+    // `not_found` with that verdict snapshotted onto the user message.
+    // Mark the list unavailable so mention resolution skips judging entirely,
+    // same as the failed-list branch above.
+    return { callable: spaceSkills, unavailable: [], projectListUnavailable: true }
+  }
+
+  // POO-253 v2 review fix: a projection sync failure (e.g. the state file
+  // cannot be written) must not take down the whole skill load — degrade to
+  // whatever the on-disk projection currently holds.
+  try {
+    await syncProjectSkillsProjection({
+      workspaceRootPath,
+      projectId,
+      listResponse: listResult,
+      accountId: scope.accountId,
+      admin,
+    })
+  } catch (error) {
+    input.logger?.warn?.(
+      `[project-skills] projection sync failed for project ${projectId}; continuing with the on-disk projection:`,
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+
+  // POO-293: project skills this account explicitly disabled. Mirrors the
+  // enablement lookup of `loadProjectedProjectSkills` (id, then slug).
+  const projectEnablementByRefId = new Map<string, boolean>()
+  for (const row of listResult.enablements) {
+    if (row.accountId !== scope.accountId || row.projectId !== projectId) continue
+    if (row.skillRefKind !== 'project') continue
+    projectEnablementByRefId.set(row.skillRefId, row.enabled)
+  }
+  const unavailable: EnterpriseProjectSkillCatalog['unavailable'] = []
+  for (const skill of listResult.skills) {
+    if (!isValidSlug(skill.slug)) continue
+    const enabled =
+      projectEnablementByRefId.get(skill.id)
+      ?? projectEnablementByRefId.get(skill.slug)
+      ?? true
+    if (!enabled) {
+      unavailable.push({ slug: skill.slug, name: skill.name, source: 'project', state: 'disabled' })
+    }
+  }
+
+  const projectSkills = loadProjectedProjectSkills({
+    workspaceRootPath,
+    projectId,
+    accountId: scope.accountId,
+    skills: listResult.skills,
+    enablements: listResult.enablements,
+  })
+
+  const callable = mergeProjectAndSpaceSkills({
+    projectSkills,
+    spaceSkills,
+    enablements: listResult.enablements,
+    accountId: scope.accountId,
+    projectId,
+  })
+
+  // POO-293: space skills that were loaded but excluded because the current
+  // account disabled them. A space skill dropped only because a same-slug
+  // project skill shadows it is NOT unavailable — it stays reachable through
+  // the project skill and is classified `resolved` there.
+  const spaceEnablementByRefId = new Map<string, boolean>()
+  for (const row of listResult.enablements) {
+    if (row.accountId !== scope.accountId || row.projectId !== projectId) continue
+    if (row.skillRefKind !== 'space') continue
+    spaceEnablementByRefId.set(row.skillRefId, row.enabled)
+  }
+  for (const skill of spaceSkills) {
+    if (isSpaceSkillEnabledForAccount(skill, spaceEnablementByRefId)) continue
+    unavailable.push({ slug: skill.slug, name: skill.metadata.name, source: 'space', state: 'disabled' })
+  }
+
+  return { callable, unavailable, projectListUnavailable: false }
+}
+
+/**
  * Loads the merged enabled skills (project + space) for one project session
  * turn — in EITHER committed space kind (POO-269 D6: a personal project
  * session reuses this loader verbatim):
@@ -912,58 +1067,8 @@ export async function loadEnterpriseProjectSessionSkills(input: {
   loadSpaceSkills?: (workspaceRoot: string, scope: CanonicalSkillScope) => Promise<LoadedSkill[]>
   logger?: { warn: (...args: unknown[]) => void }
 }): Promise<LoadedSkill[]> {
-  const { workspaceRootPath, projectId, scope } = input
-  const admin = input.admin ?? resolveProjectSkillsAdmin()
-  const loadSpace = input.loadSpaceSkills ?? loadCallableCanonicalSkills
-
-  const [listResult, spaceSkills] = await Promise.all([
-    admin.listProjectSkills(projectId).catch((error) => {
-      input.logger?.warn?.(
-        `[project-skills] listProjectSkills failed for project ${projectId}; continuing with space skills only:`,
-        error instanceof Error ? error.message : String(error),
-      )
-      return null
-    }),
-    loadSpace(workspaceRootPath, scope),
-  ])
-
-  if (!listResult || 'notModified' in listResult) {
-    return spaceSkills
-  }
-
-  // POO-253 v2 review fix: a projection sync failure (e.g. the state file
-  // cannot be written) must not take down the whole skill load — degrade to
-  // whatever the on-disk projection currently holds.
-  try {
-    await syncProjectSkillsProjection({
-      workspaceRootPath,
-      projectId,
-      listResponse: listResult,
-      accountId: scope.accountId,
-      admin,
-    })
-  } catch (error) {
-    input.logger?.warn?.(
-      `[project-skills] projection sync failed for project ${projectId}; continuing with the on-disk projection:`,
-      error instanceof Error ? error.message : String(error),
-    )
-  }
-
-  const projectSkills = loadProjectedProjectSkills({
-    workspaceRootPath,
-    projectId,
-    accountId: scope.accountId,
-    skills: listResult.skills,
-    enablements: listResult.enablements,
-  })
-
-  return mergeProjectAndSpaceSkills({
-    projectSkills,
-    spaceSkills,
-    enablements: listResult.enablements,
-    accountId: scope.accountId,
-    projectId,
-  })
+  const catalog = await loadEnterpriseProjectSkillCatalog(input)
+  return catalog.callable
 }
 
 /**

@@ -105,17 +105,22 @@ import {
   countEnabledProjectSkills,
   extractProjectSkillErrorCode,
   getProjectSkillErrorMessage,
+  reducePendingUsedSkillSelect,
   resolveProjectSkillEnabled,
   resolveProjectSkillsNavigatorCloseAction,
   resolveProjectSkillsNavigatorState,
   resolveProjectSkillsOverlayState,
   resolveProjectSkillsReviewBack,
   resolveProjectSkillsSelection,
+  resolveUsedSkillSelectDecision,
   selectEnterpriseSpaceSkills,
   subscribeOpenProjectSkillDetail,
+  subscribeOpenUsedSkill,
   subscribeProjectSkillSaved,
   upsertProjectSkill,
   upsertProjectSkillEnablement,
+  USED_SKILL_SELECT_TIMEOUT_MS,
+  type PendingUsedSkillSelect,
 } from "@/components/project-skills/project-skills-utils"
 import type { ProjectSkill, ProjectSkillEnablement, ProjectSkillLocalState } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
@@ -1900,6 +1905,12 @@ function AppShellContent({
   // POO-253 v2 (render-review R1-11): monotonic ticket for refreshProjectSkills —
   // a stale response must never overwrite fresher shell state.
   const projectSkillsRefreshSeqRef = useRef(0)
+  // POO-293 B3 (P1-B): a「已使用技能」click whose id is not in the current
+  // list parks here; the list effect below selects and clears it once a
+  // refreshed list contains the id (the click never consumes a refresh's
+  // return value — that raced the view-open refresh's ticket and read a
+  // stale closure list).
+  const [pendingUsedSkillSelect, setPendingUsedSkillSelect] = useState<PendingUsedSkillSelect | null>(null)
 
   const projectSkillsEnabledCount = useMemo(
     () => countEnabledProjectSkills(projectSkillsList, projectSkillsEnablements),
@@ -2020,12 +2031,15 @@ function AppShellContent({
     }
   }, [committedSpaceKind, projectSkillsScope, projectSkillsList])
 
-  /** Clear the main-area selection (detail | review | history all reset). */
+  /** Clear the main-area selection (detail | review | history all reset).
+   * POO-293 B3 (P1-B): a parked used-skill selection dies with the view —
+   * its click targeted THIS project's list. */
   const clearProjectSkillsSelection = useCallback(() => {
     setSelectedProjectSkillId(null)
     setSelectedSpaceSkillSlug(null)
     setProjectSkillsMain('detail')
     setProjectSkillsHistoryOpen(false)
+    setPendingUsedSkillSelect(null)
   }, [])
 
   /** Open the skills view. POO-253 v2 (render-review R1-1): the selection is
@@ -2103,11 +2117,89 @@ function AppShellContent({
       setSelectedProjectSkillId(event.skill.id)
       if (navigatorAsOverlay) handleRestoreSessionList()
     })
+    // POO-293: a turn's「已使用技能」name opens the matching skill detail.
+    // Unlike the draft-card event this carries only a REFERENCE (no full
+    // ProjectSkill object), so nothing is upserted — the detail derives from
+    // the list. POO-293 B3 (P1-B): the project branch NEVER consumes a
+    // refresh's return value — the view-open refresh effect advances the
+    // monotonic ticket, so the handler's own refresh is judged stale and
+    // resolves to the OLD closure list. Instead: id already in the CURRENT
+    // list → select synchronously; absent → park it and let the list effect
+    // below select once a refreshed list contains it.
+    const unsubOpenUsedSkill = subscribeOpenUsedSkill((event) => {
+      if (event.projectId !== projectSkillsScope.projectId) return
+      if (event.skill.skillId) {
+        // Project skill: locate by id against the current (authoritative
+        // once refreshed) list.
+        const skillId = event.skill.skillId
+        setProjectSkillsViewOpen(true)
+        setSelectedSpaceSkillSlug(null)
+        setProjectSkillsMain('detail')
+        setProjectSkillsHistoryOpen(false)
+        const decision = resolveUsedSkillSelectDecision(projectSkillsList, skillId)
+        if (decision.selectNow != null) {
+          setSelectedProjectSkillId(decision.selectNow)
+          // POO-293 B5（复查 P3）：用户点开的命中是最终意志——显式清掉之前
+          // 暂存的选择；否则稍后刷新到的列表若包含更早点过的 id，会选中它，
+          // 把视图从用户实际打开的技能上切走。
+          setPendingUsedSkillSelect(null)
+        }
+        // A second click overwrites the parking — last click wins.
+        if (decision.pending) setPendingUsedSkillSelect(decision.pending)
+      } else {
+        // Space skill: locate by slug (same selection the navigator's
+        // onSelectSpaceSkill sets).
+        setProjectSkillsViewOpen(true)
+        setSelectedProjectSkillId(null)
+        setSelectedSpaceSkillSlug(event.skill.slug)
+        setProjectSkillsMain('detail')
+        setProjectSkillsHistoryOpen(false)
+      }
+      if (navigatorAsOverlay) handleRestoreSessionList()
+    })
     return () => {
       unsubSaved()
       unsubOpen()
+      unsubOpenUsedSkill()
     }
-  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList])
+    // projectSkillsList is read for the open-used-skill decision; the
+    // subscriptions re-arm on list refreshes (refreshProjectSkills' identity
+    // follows the list too).
+  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList, refreshProjectSkills, projectSkillsList])
+
+  // POO-293 B3 (P1-B): consume the parked used-skill selection once the list
+  // contains its id; clear it when the skills view closes or after the
+  // expiry window (a list that never loads must not leave it behind). The
+  // timer re-checks at the moment the parking would expire so an idle shell
+  // still cleans up.
+  useEffect(() => {
+    if (!pendingUsedSkillSelect) return
+    if (!projectSkillsViewOpen) {
+      setPendingUsedSkillSelect(null)
+      return
+    }
+    const decision = reducePendingUsedSkillSelect(pendingUsedSkillSelect, {
+      type: 'list-updated',
+      list: projectSkillsList,
+      now: Date.now(),
+    })
+    if (decision.selectNow != null && decision.selectNow !== selectedProjectSkillId) {
+      setSelectedProjectSkillId(decision.selectNow)
+    }
+    // Same-reference sets bail out in React — no update loop while parked.
+    if (decision.pending !== pendingUsedSkillSelect) {
+      setPendingUsedSkillSelect(decision.pending)
+    }
+    const remainingMs = USED_SKILL_SELECT_TIMEOUT_MS - (Date.now() - pendingUsedSkillSelect.requestedAt)
+    const expiryTimer = window.setTimeout(() => {
+      setPendingUsedSkillSelect((current) => {
+        if (!current) return null
+        const expired = reducePendingUsedSkillSelect(current, { type: 'expire-check', now: Date.now() })
+        return expired.pending
+      })
+    }, Math.max(remainingMs, 0))
+    return () => window.clearTimeout(expiryTimer)
+  }, [pendingUsedSkillSelect, projectSkillsList, projectSkillsViewOpen, selectedProjectSkillId])
 
   // Single refresh = pskillList + pskillGetLocalState (POO-253 v2).
   useEffect(() => {
@@ -4418,6 +4510,11 @@ function AppShellContent({
                   setProjectSkillsMain('detail')
                   setProjectSkillsHistoryOpen(false)
                   setSelectedProjectSkillId(skill.id)
+                  // POO-293 B5 (复查 P3): a manual pick is the user's last say
+                  // — drop any parked used-skill click so a later refreshed
+                  // list that gains the parked id cannot switch the view back
+                  // from the row the user just chose.
+                  setPendingUsedSkillSelect(null)
                 }}
                 onSelectSpaceSkill={(spaceSkill) => {
                   setSelectedProjectSkillId(null)

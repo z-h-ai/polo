@@ -1216,21 +1216,38 @@ ${formattedMessages}
     this.localSkillsAllowed = allowLocal;
     // One bundled read per turn, shared by mention resolution and discovery.
     const bundledSkills = allowLocal ? undefined : loadBundledSkills();
+    const satisfiedSkillSlugs = new Set(options?.satisfiedSkillSlugs ?? []);
     const { skillPaths, cleanMessage, missingSkills } = this.extractSkillPaths(message, canonical, allowLocal, bundledSkills);
+    // POO-293: slugs whose SKILL.md body the server already inlined into this
+    // turn's message skip the read-first path — no prerequisite and no
+    // directive — while the mention rewrite and turn authorization above stay
+    // untouched. Skills that fall back to the original path (not satisfied,
+    // or inlined but dropped past the total byte ceiling) behave as before.
+    const directiveSkillPaths = new Map([...skillPaths].filter(([slug]) => !satisfiedSkillSlugs.has(slug)));
     this.activeCanonicalSkillPaths = [...skillPaths.values()].filter(path => this.canonicalSkillPaths.includes(path));
     if (this.activeCanonicalSkillPaths.length) {
       const denied = await this.checkCanonicalSkillUse('Skill', {});
       if (denied) { yield { type: 'error', message: denied }; yield { type: 'complete' }; return; }
     }
     if (missingSkills.length > 0) {
-      yield { type: 'error', message: `Skill(s) not found: ${missingSkills.join(', ')}` };
-      yield { type: 'complete' };
-      return;
+      // POO-293: satisfied slugs are the server's responsibility (their body
+      // rode in with the message) — never a local `Skill(s) not found` error.
+      // Unavailable slugs (disabled / not found) were already classified and
+      // explained to the model inside this turn's message by the server —
+      // failing the turn here would keep that explanation from ever reaching
+      // it. Plan D2: the turn runs on and the model answers truthfully.
+      const unavailableSkillSlugs = new Set(options?.unavailableSkillSlugs ?? []);
+      const unresolvedSkills = missingSkills.filter(slug => !satisfiedSkillSlugs.has(slug) && !unavailableSkillSlugs.has(slug));
+      if (unresolvedSkills.length > 0) {
+        yield { type: 'error', message: `Skill(s) not found: ${unresolvedSkills.join(', ')}` };
+        yield { type: 'complete' };
+        return;
+      }
     }
 
     // Register skill prerequisites — blocks all tools until SKILL.md files are read.
-    if (skillPaths.size > 0) {
-      this.prerequisiteManager.registerSkillPrerequisites([...skillPaths.values()]);
+    if (directiveSkillPaths.size > 0) {
+      this.prerequisiteManager.registerSkillPrerequisites([...directiveSkillPaths.values()]);
     }
 
     // Prepend branch seed context (for seeded branch sessions) and transferred-session summary.
@@ -1248,7 +1265,7 @@ ${formattedMessages}
     }
 
     // Prepend read directive to the message so the model reads SKILL.md first.
-    const directive = this.formatSkillDirective(skillPaths);
+    const directive = this.formatSkillDirective(directiveSkillPaths);
     // Bundled app Skills are advertised for natural-language discovery in every
     // ProductSpace; canonicalSkillPaths stays canonical-only so bundled reads
     // never consume SkillTurn authorization. In a personal space a same-slug
@@ -1264,7 +1281,12 @@ ${formattedMessages}
       ? discoverableBundled.filter(skill => !projectSkillSlugs.has(skill.slug))
       : discoverableBundled;
     const discovery = formatCanonicalSkillDiscovery([...effectiveBundled, ...canonical],message,(attachments ?? []).map(file=>file.name),allowLocal);
-    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage].filter(Boolean);
+    // POO-293: the server-inlined skill bodies (invokedSkillsContext) ride as
+    // their own part AFTER mention parsing — never scanned for mentions, never
+    // rewritten, never treated as the turn's user message, and never diluting
+    // the discovery window (which reads only the user's message).
+    const invokedSkillsContext = options?.invokedSkillsContext?.trim() || null;
+    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
     // Capture the raw user message for source-activation auto-retry. `cleanMessage`

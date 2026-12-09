@@ -74,6 +74,17 @@ export type AuthStatus = 'pending' | 'completed' | 'cancelled' | 'failed';
 export type ToolStatus = 'pending' | 'executing' | 'completed' | 'error' | 'backgrounded';
 
 /**
+ * Reference to the project/space skill a tool call touched (POO-293).
+ * `skillId` is present only for project skills.
+ */
+export interface ToolSkillRef {
+  slug: string;
+  name: string;
+  source: 'project' | 'space';
+  skillId?: string;
+}
+
+/**
  * Tool display metadata - embedded at storage time for viewer compatibility
  * Icons are base64-encoded to work in both Electron and web viewer
  */
@@ -86,6 +97,21 @@ export interface ToolDisplayMeta {
   description?: string;
   /** Category for grouping/styling */
   category?: 'skill' | 'source' | 'native' | 'mcp';
+  /** Skill read marker set by the server when a tool reads inside a skill directory (POO-293) */
+  skill?: ToolSkillRef;
+}
+
+/**
+ * Server-side resolution of one `[skill:slug]` mention in a user message,
+ * snapshotted at send time and persisted with the message (POO-293).
+ */
+export const SKILL_MENTION_STATES = ['resolved', 'disabled', 'not_found'] as const;
+export interface SkillMentionResolution {
+  slug: string;
+  state: (typeof SKILL_MENTION_STATES)[number];
+  source?: 'project' | 'space';
+  name?: string;
+  skillId?: string;
 }
 
 /**
@@ -306,6 +332,8 @@ export interface Message {
   elementReferences?: WebElementReference[];
   /** Annotation payloads for this message */
   annotations?: AnnotationV1[];
+  /** POO-293: server-side resolution snapshot of the `[skill:slug]` mentions in this user message */
+  skillMentions?: SkillMentionResolution[];
   isError?: boolean;
   isStreaming?: boolean;
   // Pending: streaming text where we don't yet know if it's intermediate
@@ -314,6 +342,10 @@ export interface Message {
   isPending?: boolean;
   // Queued: user message that is waiting to be processed (sent during ongoing response)
   isQueued?: boolean;
+  /** POO-293: stamped by the server when this user message was steered into
+   *  a live turn (mid-stream accepted) — it is answered by THAT turn, not by
+   *  a turn of its own; the chat grouping drains it at that turn's end. */
+  steered?: boolean;
   // Intermediate text (commentary between tool calls, not final response)
   isIntermediate?: boolean;
   // Turn ID: Correlation ID from the API's message.id, groups all messages in an assistant turn
@@ -416,6 +448,8 @@ export interface StoredMessage {
   elementReferences?: WebElementReference[];
   /** Annotations persisted at message level */
   annotations?: AnnotationV1[];
+  /** POO-293: skill mention resolution snapshot persisted with the user message */
+  skillMentions?: SkillMentionResolution[];
   // Turn grouping - critical for TurnCard rendering after reload
   isIntermediate?: boolean;
   turnId?: string;
@@ -464,6 +498,10 @@ export interface StoredMessage {
   questionResolution?: QuestionResolutionMetadata;
   // Queued: user message that is waiting to be processed (persisted for recovery)
   isQueued?: boolean;
+  /** POO-293: stamped by the server when this user message was steered into
+   *  a live turn (mid-stream accepted) — it is answered by THAT turn, not by
+   *  a turn of its own; the chat grouping drains it at that turn's end. */
+  steered?: boolean;
 }
 
 /**

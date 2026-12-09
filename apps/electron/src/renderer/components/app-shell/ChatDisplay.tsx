@@ -67,10 +67,12 @@ import {
   type UserTurn,
   type SystemTurn,
   type AuthRequestTurn,
+  type UsedSkill,
 } from "@polo-ai/ui"
 import { MemoizedAuthRequestCard } from "@/components/chat/AuthRequestCard"
 import { ElementReferenceChips } from "@/components/chat/ElementReferenceChips"
 import { ProjectAssetChip } from "@/components/project-context/ProjectAssetChip"
+import { publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
 import type { ProjectAssetMentionDraft } from "@/atoms/project-context"
 import type { ProjectAssetReference } from "@polo-ai/shared/protocol"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
@@ -650,6 +652,16 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       }
       : undefined
   ), [isProjectSession, session, workspaceId, sessionProductSpaceId])
+
+  // POO-293: a「已使用技能」name opens the skill's detail in the project
+  // skills view — the same renderer-local bus the draft cards use. The event
+  // carries the session's project binding so AppShell can scope-check it;
+  // sessions without a projectId have no skills view to open.
+  const handleOpenUsedSkill = useCallback((skill: UsedSkill) => {
+    const projectId = (session as { projectId?: string } | null)?.projectId
+    if (!projectId) return
+    publishOpenUsedSkill({ projectId, skill })
+  }, [session])
 
   // Input is only disabled when explicitly disabled (e.g., agent needs activation)
   // User can type during streaming - submitting will stop the stream and send
@@ -2096,6 +2108,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         expandedActivityGroups={expandedActivityGroups}
                         onExpandedActivityGroupsChange={setExpandedActivityGroups}
                         todos={turn.todos}
+                        usedSkills={turn.usedSkills}
+                        onOpenSkill={handleOpenUsedSkill}
                         onDistillConfirm={onDistillConfirm}
                         onLoadRelated={onLoadRelated}
                         onLoadRelatedEntry={onLoadRelatedEntry}
@@ -2678,6 +2692,7 @@ function MessageBubble({
           content={message.content}
           attachments={message.attachments}
           badges={message.badges}
+          skillMentions={message.skillMentions}
           isPending={message.isPending}
           isQueued={message.isQueued}
           onUrlClick={onOpenUrl}
@@ -2860,6 +2875,7 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     prev.workspaceId === next.workspaceId &&
     prev.message.elementReferences === next.message.elementReferences &&
     readMessageProjectAssetRefs(prev.message) === readMessageProjectAssetRefs(next.message) &&
+    prev.message.skillMentions === next.message.skillMentions &&
     prev.compactMode === next.compactMode &&
     prev.onOpenSourceUrl === next.onOpenSourceUrl &&
     prev.canShareToProject === next.canShareToProject &&

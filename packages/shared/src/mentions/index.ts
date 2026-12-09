@@ -120,6 +120,41 @@ export function parseMentions(
   return result
 }
 
+/** One `[skill:...]` marker found verbatim in message text (POO-293). */
+export interface SkillMentionMarker {
+  /** Slug the marker resolves to (the last component after any colons). */
+  slug: string
+  /** The marker's exact source text, e.g. `[skill:My Workspace:commit]`. */
+  rawText: string
+  /** Start offset of the marker in the scanned text. */
+  start: number
+  /** End offset (exclusive) of the marker in the scanned text. */
+  end: number
+}
+
+/**
+ * Find every `[skill:slug]` / `[skill:plugin:slug]` marker in text with its
+ * exact position (POO-293). Unlike `parseMentions` this does NOT filter
+ * against an available-slugs list — manually typed markers for disabled or
+ * unknown skills must still be located so the UI can attach the server's
+ * per-message snapshot (badge label, invalid marking) to them. The marker
+ * grammar is the same expression `parseMentions` uses for skills.
+ */
+export function findSkillMentionMarkers(text: string): SkillMentionMarker[] {
+  const markers: SkillMentionMarker[] = []
+  const skillPattern = new RegExp(`\\[skill:(?:${WS_ID_CHARS}+:)?([\\w-]+)\\]`, 'g')
+  let match: RegExpExecArray | null
+  while ((match = skillPattern.exec(text)) !== null) {
+    markers.push({
+      slug: match[1]!,
+      rawText: match[0],
+      start: match.index,
+      end: match.index + match[0].length,
+    })
+  }
+  return markers
+}
+
 /**
  * Strip all mentions from text, replacing skill/source mentions with their slug.
  *

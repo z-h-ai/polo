@@ -26,6 +26,8 @@ export type {
   MessageRole,
   ToolStatus,
   ToolDisplayMeta,
+  ToolSkillRef,
+  SkillMentionResolution,
   AttachmentType,
   MessageAttachment,
   StoredAttachment,
@@ -56,7 +58,7 @@ export type {
   QuestionResponseMetadata,
   QuestionResolutionMetadata,
 } from './message.ts';
-export { generateMessageId } from './message.ts';
+export { generateMessageId, SKILL_MENTION_STATES } from './message.ts';
 
 // Message persistence mappers
 export { messageToStored, storedToMessage } from './message-mapper.ts';

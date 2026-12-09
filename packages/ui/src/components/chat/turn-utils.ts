@@ -40,6 +40,18 @@ function stripErrorTags(content: string | undefined): string | undefined {
 // Types
 // ============================================================================
 
+/**
+ * One skill a turn actually used (POO-293). Sourced either from the starting
+ * user message's resolved `skillMentions` snapshot (named) or from a completed
+ * top-level tool activity carrying `toolDisplayMeta.skill` (automatic).
+ */
+export interface UsedSkill {
+  slug: string
+  name: string
+  source: 'project' | 'space'
+  skillId?: string
+}
+
 /** Represents one complete assistant turn */
 export interface AssistantTurn {
   type: 'assistant'
@@ -52,6 +64,11 @@ export interface AssistantTurn {
   timestamp: number
   /** Extracted from TodoWrite tool - latest todo state in this turn */
   todos?: TodoItem[]
+  /**
+   * POO-293: skills this turn used, named mentions first, deduped by slug.
+   * Absent when the turn used no skills — the row is not rendered then.
+   */
+  usedSkills?: UsedSkill[]
 }
 
 /** Represents a user message */
@@ -326,6 +343,85 @@ function extractTodosFromActivities(activities: ActivityItem[]): TodoItem[] | un
 }
 
 // ============================================================================
+// Used Skills (POO-293)
+// ============================================================================
+
+/**
+ * POO-293 B5 (arbiter re-ruling, supersedes the B3 turnId lookahead): dequeue
+ * decision a flush site passes to `flushCurrentTurn`. The B3 one-message
+ * lookahead ("next message's turnId differs = turn ended") is deleted —
+ * real-session data shows turnId does NOT identify a user-visible turn
+ * (Claude mints a new `msg_…` per API message — 37 distinct ids inside one
+ * real user turn; Pi text segments carry a `__mK` suffix while tools use the
+ * bare `pi-turn-N`), so the lookahead mis-split the most common queued
+ * continuation shape. Dequeue rules now depend only on WHICH flush site
+ * fires, never on turnId.
+ * - `false` — keep the queue head (user split, auth-request: never dequeue).
+ * - `true` — release the head when this flush actually ends a turn.
+ * - `'always'` — release the head even without a flushed turn (error/warning
+ *   still ends whatever the queued message awaited).
+ */
+type FlushDequeueDecision = boolean | 'always'
+
+/**
+ * Compute the `usedSkills` list for one assistant turn (POO-293, Plan D3):
+ * 1. Named — the starting user message's `skillMentions` snapshot entries with
+ *    `state === 'resolved'`, in snapshot order.
+ * 2. Absorbed (POO-293 patch B7) — the resolved mention snapshots of steered
+ *    rows the terminal flush drained (the steer was answered by THIS turn),
+ *    positioned after the head's named entries and before the automatic ones.
+ * 3. Automatic — this turn's completed top-level tool activities carrying a
+ *    `toolDisplayMeta.skill` marker, in timestamp order (activities are
+ *    already sorted by the caller). Sub-agent reads (`parentId` set) and
+ *    failed tools are not counted (Plan D3「不计入」).
+ * Named entries come first; duplicates collapse to the first occurrence by
+ * slug. Returns undefined when the turn used no skills so the row stays
+ * unrendered.
+ */
+function computeUsedSkills(
+  mentionSnapshot: Message['skillMentions'],
+  activities: ActivityItem[],
+  absorbedMentionSnapshots: Message['skillMentions'][] = []
+): UsedSkill[] | undefined {
+  const resolvedFromSnapshot = (snapshot: Message['skillMentions']): UsedSkill[] =>
+    (snapshot ?? [])
+      .filter(mention => mention.state === 'resolved')
+      .map(mention => ({
+        slug: mention.slug,
+        name: mention.name ?? mention.slug,
+        source: mention.source ?? 'project',
+        skillId: mention.skillId,
+      }))
+
+  const named: UsedSkill[] = resolvedFromSnapshot(mentionSnapshot)
+  const absorbed: UsedSkill[] = absorbedMentionSnapshots.flatMap(resolvedFromSnapshot)
+
+  const automatic: UsedSkill[] = []
+  for (const activity of activities) {
+    if (activity.type !== 'tool') continue
+    if (activity.parentId) continue
+    if (activity.status !== 'completed') continue
+    const skill = activity.toolDisplayMeta?.skill
+    if (!skill) continue
+    automatic.push({
+      slug: skill.slug,
+      name: skill.name,
+      source: skill.source,
+      skillId: skill.skillId,
+    })
+  }
+
+  const seen = new Set<string>()
+  const usedSkills: UsedSkill[] = []
+  for (const skill of [...named, ...absorbed, ...automatic]) {
+    if (seen.has(skill.slug)) continue
+    seen.add(skill.slug)
+    usedSkills.push(skill)
+  }
+  return usedSkills.length > 0 ? usedSkills : undefined
+}
+
+// ============================================================================
 // Main Grouping Function
 // ============================================================================
 
@@ -357,6 +453,9 @@ export interface GroupTurnsOptions {
  * a user message and the final response should be ONE turn. We use isIntermediate
  * as the signal: isIntermediate=true means more work coming, isIntermediate=false
  * means final response.
+ *
+ * POO-293 B5: the used-skills FIFO dequeue rules are likewise turnId-free —
+ * they depend only on WHICH flush site fires (see the rules comment inside).
  */
 export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOptions = {}): Turn[] {
   // Sort by timestamp for correct chronological order
@@ -365,8 +464,115 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
 
   const turns: Turn[] = []
   let currentTurn: AssistantTurn | null = null
+  // POO-293: FIFO queue of user messages that have not been answered yet. An
+  // assistant turn's named used-skills come from the QUEUE HEAD's
+  // skillMentions snapshot, so a queued / steer message the user sends while
+  // the assistant is still replying does not steal attribution from the
+  // reply still in progress (review P2-3).
+  // POO-293 B5 (arbiter re-ruling, supersedes the B3 turnId lookahead):
+  // whether a flush releases the head depends ONLY on which flush site fires
+  // — never on turnId (see FlushDequeueDecision above):
+  //   1. final response          → dequeue (true)
+  //   2. session-complete flush  → dequeue when processing has stopped
+  //   3. plan                    → dequeue (the plan is the turn's final output)
+  //   4. info interruption       → dequeue (with an open turn)
+  //   5. error / warning         → 'always' dequeue (with or without an open turn)
+  //   6. user-message split      → NEVER dequeue (B2 semantics restored)
+  //   7. auth-request            → NEVER dequeue (protects a mid-turn credential pause)
+  //   8. every terminal dequeue (final response, plan, session-complete
+  //      fallback, info interruption, error/warning 'always') releases the
+  //      head, then FOLLOWING heads stamped `steered === true` (the server's
+  //      persisted admission flag — steered into the turn just answered) are
+  //      drained too — they would otherwise sit at the head forever and
+  //      mis-attribute every later turn. Patch B7 (P1-B) makes the drain
+  //      DELAYED-JUDGED: only when no tool/assistant message sits between
+  //      the flush site and the next user message (role lookahead, see
+  //      lookAfterCurrentFlushSite) — otherwise the steer starts its own
+  //      segment (Pi two-phase) and the next segment's terminal flush
+  //      answers it. Anything else (`steered` undefined or falsy: plain
+  //      direct sends, queued-for-replay, legacy data) does NOT drain. Patch
+  //      B8 (arbiter re-ruling, supersedes the B7 P2 gate): EVERY terminal
+  //      flush that drained merges each drained row's resolved mentions into
+  //      THAT turn's named list — unconditional, because the steer went into
+  //      the turn's model input regardless of how the turn ended or whether
+  //      another user message follows (see flushCurrentTurn).
+  const unansweredUserMessages: Message[] = []
 
-  const flushCurrentTurn = (interrupted = false) => {
+  // POO-293 B7: index of the message the main loop is currently visiting —
+  // the flush site's position for the delayed-drain lookahead below. Written
+  // at the top of every iteration; after the loop it stays on the LAST
+  // message's index, so the session-complete fallback's lookahead scans an
+  // empty range ('array-end'), which is exactly the post-array answer.
+  let currentFlushSiteIndex = -1
+
+  // POO-293 B7 (rule 8 delayed judgment, P1-B): role lookahead from the
+  // CURRENT flush site — what follows it decides whether a steered head may
+  // drain. Scans the remaining sorted messages from the flush site + 1 up to
+  // the first user message; a tool/assistant message in between (intermediate
+  // assistant text included — it is real turn work) means the live turn did
+  // or will do more work AFTER this flush: a Pi two-phase steer, whose steered
+  // message starts its OWN segment and must stay queued for that segment's
+  // terminal flush. Status/info/plan-like roles in between do not block.
+  // Patch B9: a steered user row in between is SKIPPED, not a stop site — in
+  // the Pi two-phase gap (F1 landed, F2 not started) `redirect()` always
+  // succeeds, so a message sent there is stamped `steered` too and belongs to
+  // the conversation still being generated, not to a new question. Only a
+  // PLAIN user message stops the scan ('user-next').
+  // turnId-free by design (see FlushDequeueDecision). Runs once per terminal
+  // flush, O(remaining array) — chat-scale arrays make a precomputed
+  // next-user index table unnecessary.
+  const lookAfterCurrentFlushSite = (): 'user-next' | 'work-first' | 'array-end' => {
+    for (let scanIndex = currentFlushSiteIndex + 1; scanIndex < sortedMessages.length; scanIndex++) {
+      const role = sortedMessages[scanIndex]!.role
+      if (role === 'user') {
+        // Patch B9: skip the steered row and keep scanning — stopping here
+        // would report 'user-next' and let this flush drain the queued head
+        // one segment early (the gap re-steer mis-merge). Accepted cost (B9
+        // arbiter ruling): U(a) T Us(b) F1 Us(c) T F2 — a second steer after
+        // F1, before another tool — moves from [a+b] / [c] to [a] / [b+c];
+        // both are narrow shapes, and the new semantics match "a gap steer
+        // belongs to the conversation still being generated".
+        if (sortedMessages[scanIndex]!.steered === true) continue
+        return 'user-next'
+      }
+      if (role === 'tool' || role === 'assistant') return 'work-first'
+    }
+    return 'array-end'
+  }
+
+  const flushCurrentTurn = (
+    interrupted = false,
+    dequeueAnsweredUserMessage: FlushDequeueDecision = false
+  ) => {
+    const flushedTurn = currentTurn
+    // POO-293 B7: captured before the dequeue below — the dequeued head
+    // remains the flushed turn's named-skills source, exactly as when the
+    // dequeue used to happen after the computation.
+    const queueHeadAtFlush = unansweredUserMessages[0]
+    const lookahead = lookAfterCurrentFlushSite()
+    const drainedMentionSnapshots: Message['skillMentions'][] = []
+    if (dequeueAnsweredUserMessage === 'always' || (dequeueAnsweredUserMessage && flushedTurn)) {
+      unansweredUserMessages.shift()
+      // POO-293 B6 (rule 8) with the B7 delayed judgment: the drain rides
+      // EVERY terminal dequeue — final response, plan, session-complete
+      // fallback, info interruption, error/warning 'always' — but ONLY when
+      // no tool/assistant message sits between this flush site and the next
+      // user message. Signal: the server-stamped persisted `steered` flag —
+      // NOT `isQueued`. `isQueued` is rewritten by two unrelated flows that
+      // both pollute it: the replay flip (processNextQueuedMessage)
+      // re-persists `isQueued: false` for ordinary queued messages, so after
+      // a reload a normally-replayed message waiting for its own reply looks
+      // "steered", and the renderer flips it on 'processing' too — either
+      // way the previous turn's final reply would prematurely drain it and
+      // drop its own「已使用技能」row. Only an explicit `steered === true`
+      // drains; `undefined` (direct sends, queued, legacy rows) never.
+      if (lookahead !== 'work-first') {
+        while (unansweredUserMessages[0]?.steered === true) {
+          drainedMentionSnapshots.push(unansweredUserMessages.shift()!.skillMentions)
+        }
+      }
+    }
+
     if (currentTurn) {
       // Sort activities by timestamp to ensure correct chronological order
       // This is necessary because buffering can delay when messages are added
@@ -417,17 +623,55 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
         }
       }
 
+      // POO-293: compute the turn's used skills from the resolved mentions of
+      // the oldest still-unanswered user message (the queue head — captured
+      // as queueHeadAtFlush before this flush's dequeue) plus this turn's
+      // successful top-level skill reads, plus — patch B7 — the steered rows
+      // this flush drained when they were absorbed by THIS turn. Computed
+      // AFTER the interrupted remap above, so tools that were running when
+      // interrupted (now error) are not counted.
+      // POO-293 patch B8 (arbiter re-ruling, supersedes the B7 P2 gate): the
+      // merge is UNCONDITIONAL — every terminal flush that drained (final
+      // response, plan, info interruption, error/warning 'always',
+      // session-complete fallback) merges the drained rows' resolved mentions
+      // into THIS turn's named list (after the head's named entries, before
+      // the automatic ones): the steer was absorbed into the model input of
+      // the turn it answers, no matter how that turn ended or whether another
+      // user message follows. lookAfterCurrentFlushSite stays only for the
+      // delayed drain itself — 'work-first' never drains, so it never merges;
+      // 'user-next' and 'array-end' merge alike. The drained rows leave the
+      // queue in this same flush, so their mentions cannot leak into any
+      // later turn.
+      const usedSkills = computeUsedSkills(
+        queueHeadAtFlush?.skillMentions,
+        currentTurn.activities,
+        drainedMentionSnapshots
+      )
+      if (usedSkills) {
+        currentTurn.usedSkills = usedSkills
+      }
+
       turns.push(currentTurn)
       currentTurn = null
     }
   }
 
-  for (const message of sortedMessages) {
+  for (let messageIndex = 0; messageIndex < sortedMessages.length; messageIndex++) {
+    const message = sortedMessages[messageIndex]!
+    // POO-293 B7: publish the flush-site position for the delayed-drain
+    // lookahead (lookAfterCurrentFlushSite) before any flush can fire.
+    currentFlushSiteIndex = messageIndex
     // Auth-request messages are standalone turns (credential input, OAuth flows)
     if (message.role === 'auth-request') {
       // If there's a current turn, it's complete (something follows it)
       if (currentTurn) currentTurn.isComplete = true
-      flushCurrentTurn()
+      // POO-293 B5 (rule 7): NEVER dequeue here (B2 semantics restored). An
+      // auth request mid-turn is a credential pause — the same turn resumes
+      // after the credentials are entered, and the continuation segment must
+      // keep the queue head's attribution. turnId cannot disambiguate this
+      // (see FlushDequeueDecision), so the head is simply kept; the next
+      // turn-ending flush releases it.
+      flushCurrentTurn(false)
       turns.push({
         type: 'auth-request',
         message,
@@ -440,12 +684,23 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     if (message.role === 'user') {
       // If there's a current turn, it's complete (something follows it)
       if (currentTurn) currentTurn.isComplete = true
-      flushCurrentTurn()
+      // POO-293 B5 (rule 6): a user-message split NEVER dequeues (B2
+      // semantics restored, B3 lookahead deleted). turnId does not identify
+      // a user-visible turn — Claude mints a new `msg_…` per API message and
+      // Pi suffixes text segments — so "next turnId differs = turn ended"
+      // mis-split the most common queued continuation shape (the previous
+      // turn's reply was attributed to the NEXT message's skill and the
+      // next message lost its own). The head stays queued until a real
+      // turn-ending flush below releases it.
+      flushCurrentTurn(false)
       turns.push({
         type: 'user',
         message,
         timestamp: message.timestamp,
       })
+      // POO-293: flushed turns read the queue head BEFORE this message is
+      // enqueued — the enqueue must stay after flushCurrentTurn().
+      unansweredUserMessages.push(message)
       continue
     }
 
@@ -501,7 +756,11 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       const isInterruption = message.role === 'info'
       // For error/warning (not info), the previous turn is complete
       if (currentTurn && !isInterruption) currentTurn.isComplete = true
-      flushCurrentTurn(isInterruption)
+      // POO-293 B5: an info interruption truly ends the turn (rule 4,
+      // unchanged — dequeue requires an open turn). Error/warning (rule 5)
+      // release the head 'always' — with or without an open turn the error
+      // ended whatever the queued message awaited.
+      flushCurrentTurn(isInterruption, isInterruption ? true : 'always')
       turns.push({
         type: 'system',
         message,
@@ -539,7 +798,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       })
       currentTurn.isStreaming = false
       currentTurn.isComplete = true
-      flushCurrentTurn()
+      // POO-293 B5 (rule 3): the plan is this turn's final output — release
+      // the queue head.
+      flushCurrentTurn(false, true)
       continue
     }
 
@@ -640,9 +901,16 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       currentTurn.isStreaming = !!message.isStreaming
       currentTurn.isComplete = !message.isStreaming
 
-      // Flush when turn is complete (non-streaming = final response received)
+      // Flush when turn is complete (non-streaming = final response received).
+      // POO-293 B5 (rule 1): a final response truly ends the turn — release
+      // the queue head (unchanged from B2). The B6 steered-head drain lives
+      // inside flushCurrentTurn and follows EVERY terminal dequeue; patch B7
+      // adds the delayed judgment to that drain, and patch B8 (arbiter
+      // re-ruling, supersedes the B7 P2 gate) makes every draining flush —
+      // this site included — merge the drained rows' resolved mentions into
+      // the turn's named list.
       if (!message.isStreaming) {
-        flushCurrentTurn()
+        flushCurrentTurn(false, true)
       }
       continue
     }
@@ -661,8 +929,11 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     (currentTurn as AssistantTurn).isComplete = true
   }
 
-  // Flush any remaining turn
-  flushCurrentTurn()
+  // Flush any remaining turn. POO-293 B5 (rule 2): only when the session has
+  // stopped processing does this final flush truly end the turn (release the
+  // queue head); while the session is live this is a snapshot of the turn
+  // still in progress, so the queued user message stays queued.
+  flushCurrentTurn(false, options.isSessionProcessing === false)
 
   return turns
 }

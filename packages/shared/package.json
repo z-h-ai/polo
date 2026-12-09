@@ -1,6 +1,6 @@
 {
   "name": "@polo-ai/shared",
-  "version": "0.52.0",
+  "version": "0.53.0",
   "license": "Apache-2.0",
   "description": "Shared business logic for Polo AI - agent, auth, config, credentials, MCP integration",
   "type": "module",
@@ -27,6 +27,7 @@
     ".": "./src/index.ts",
     "./agent": "./src/agent/index.ts",
     "./agent/modes": "./src/agent/mode-types.ts",
+    "./agent/skill-read-match": "./src/agent/skill-read-match.ts",
     "./agent/mode-types": "./src/agent/mode-types.ts",
     "./agent/thinking-levels": "./src/agent/thinking-levels.ts",
     "./admin": "./src/admin/index.ts",

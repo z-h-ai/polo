@@ -582,12 +582,39 @@ export function handleUserMessage(
     // state and dropping the queued chip mid-flight. The canonical backend
     // id is irrelevant to subsequent events: they all use
     // `event.optimisticMessageId` for routing (see the findIndex above).
+    //
+    // POO-293: two exceptions are `skillMentions` and `steered` — the server
+    // stamps its resolution snapshot (which slugs resolved / are disabled /
+    // not found) and the steer admission flag onto this event's message. The
+    // optimistic copy the renderer built has neither, so dropping the
+    // server's fields would leave live sessions without the invalid-mention
+    // badges and the「已使用技能」row (skillMentions), and the chat grouping
+    // would lose the drain signal for the steered message until the session
+    // is reopened (steered, patch B6). Merge them when present; every other
+    // field stays optimistic-local, same as the id.
+    //
+    // POO-293 patch B9: on 'processing' the `steered` flag is NOT merged
+    // conditionally — the server's value overrides unconditionally
+    // (`message.steered ?? false`, mirroring how `isQueued` above is set
+    // from the status). Reason: `steer_undelivered` clears the persisted
+    // `steered` stamp when the row re-queues for replay WITHOUT emitting
+    // any event, so the replay's 'processing' event is the only signal the
+    // live copy ever gets; a merge-if-present would leave the stale
+    // `steered: true` on it and the replayed turn's reply would show a
+    // phantom「已使用技能」row until reload (and a failed replay would
+    // keep it forever).
     updatedMessages = session.messages.map((m, i) => {
       if (i === existingIndex) {
         return {
           ...m,
           isPending: false,
           isQueued: status === 'queued',
+          ...(message.skillMentions ? { skillMentions: message.skillMentions } : {}),
+          ...(status === 'processing'
+            ? { steered: message.steered ?? false }
+            : message.steered
+              ? { steered: message.steered }
+              : {}),
         }
       }
       return m

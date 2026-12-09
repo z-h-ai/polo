@@ -25,8 +25,17 @@ import { createProjectContextToolFacade } from '../project-context/tool-facade'
 import {
   createTurnScopedProjectSkillLoader,
   loadEnterpriseProjectSessionSkills,
+  loadEnterpriseProjectSkillCatalog,
   projectSkillsProjectionRoot,
+  type EnterpriseProjectSkillCatalog,
 } from '../project-skills/projection'
+import {
+  buildSkillMentionContext,
+  classifySkillMentions,
+  collectInlineInputs,
+  parseSkillMentionSlugs,
+} from '../project-skills/mention-resolution'
+import { matchSkillRead, type SkillReadTarget } from '@polo-ai/shared/agent/skill-read-match'
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
 import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
 import { existsSync, unlinkSync } from 'fs'
@@ -161,9 +170,9 @@ import { restoreFiles } from '@polo-ai/shared/utils/bundle-files'
 import { getCredentialManager, accountToCredentialId } from '@polo-ai/shared/credentials'
 import { PoloMcpClient, McpClientPool, McpPoolServer } from '@polo-ai/shared/mcp'
 import { type Session, type SessionEvent, type FileAttachment, type SendMessageOptions, type UnreadSummary, type RemoteSessionTransferPayload, type ImportRemoteSessionTransferResult, type QuestionRequest, type QuestionResolution, type QuestionResolutionResult, type InvocationSource, RPC_CHANNELS, generateMessageId, GENUI_MODEL_CONTEXT_MAX_QUEUE, CodedError, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
-import { messageToStored, storedToMessage, type Message, type StoredAttachment, type ToolDisplayMeta } from '@polo-ai/core/types'
+import { messageToStored, storedToMessage, type Message, type StoredAttachment, type ToolDisplayMeta, type SkillMentionResolution } from '@polo-ai/core/types'
 import { perf, encodeIconToDataUrlAsync, getEmojiIcon, resetSummarizationClient, resolveToolIcon, readFileAttachment, selectSpreadMessages, normalizePath } from '@polo-ai/shared/utils'
-import { invalidateSkillsCache, type LoadedSkill } from '@polo-ai/shared/skills'
+import { invalidateSkillsCache, loadBundledSkills, type LoadedSkill } from '@polo-ai/shared/skills'
 import { invalidateContextFileCache } from '@polo-ai/shared/prompts/system'
 import { getToolIconsDir, getMiniModel } from '@polo-ai/shared/config'
 import { getDefaultSummarizationModel } from '@polo-ai/shared/config/models'
@@ -1257,6 +1266,44 @@ interface ManagedSession {
   /** POO-196: staged project-context block (header + @ references). One-shot
    * runtime-only: never persisted, consumed the moment it is injected. */
   pendingProjectModelContext?: { block: string; docs: number; bytes: number }
+  /** POO-293: this turn's skill directory index (project + space skills of
+   *  the session's project), written by the canonicalSkills.load callback so
+   *  the tool_start handler can tag skill reads. Runtime-only — never
+   *  persisted. */
+  turnSkillIndex?: SkillReadTarget[]
+  /** POO-293: staged `<invoked_skills>` block for the message currently being
+   *  sent (resolved at send time alongside the persisted skillMentions
+   *  snapshot). One-shot runtime-only: never persisted, passed to agent.chat
+   *  as `invokedSkillsContext` and consumed there. */
+  pendingSkillMentionContext?: string
+  /** POO-293: slugs whose SKILL.md body the server inlined for the current
+   *  turn; passed to agent.chat as `satisfiedSkillSlugs`. One-shot
+   *  runtime-only: never persisted. */
+  pendingSatisfiedSkillSlugs?: string[]
+  /** POO-293: slugs the user named that were classified as disabled / not
+   *  found and explained to the model in this turn's context block; passed
+   *  to agent.chat as `unavailableSkillSlugs` so the turn is not failed for
+   *  them. One-shot runtime-only: never persisted. */
+  pendingUnavailableSkillSlugs?: string[]
+  /** POO-293 patch A3: the send-time skill catalog load of the message that
+   *  is about to start a turn (direct send and queued replay only — never
+   *  steer/queue admission). The `canonicalSkills.load` factory consumes it
+   *  via `loadTurnSkillsConsumingHandoff` so a mention message triggers ONE
+   *  full catalog load per turn instead of two. Runtime-only — never
+   *  persisted; cleared on consumption and at the direct-send branch entry. */
+  pendingSkillCatalogHandoff?: Promise<EnterpriseProjectSkillCatalog | null>
+  /** POO-293 patch A4 (review P2): id of the user message the LAST successful
+   *  steer carried into the live turn. Runtime-only — never persisted. Claude
+   *  reports an undelivered steer back as `steer_undelivered` carrying only
+   *  the (already context-assembled) text, so the session layer needs this id
+   *  to re-queue via `existingMessageId` — the replay then re-assembles the
+   *  inlined skill bodies from the persisted snapshot instead of persisting
+   *  the assembled steer text as a NEW user message (which would put a whole
+   *  SKILL.md body in the transcript, re-parse its example `[skill:x]`
+   *  mentions, and show the model the bodies twice). Mirrors Claude's
+   *  single-slot `pendingSteerMessage`: each new steer overwrites it, and the
+   *  `steer_undelivered` handler consumes and clears it. */
+  steeredUserMessageId?: string
   /**
    * Runtime-only: Pi SDK message id → Polo AI assistant message id.
    * Populated when a `text_complete` arrives carrying `sdkMessageId`, and read
@@ -1525,6 +1572,41 @@ function sanitizeModelContextBlock(block: string): string {
  */
 export function buildProjectModelContextReminder(block: string): string {
   return `<system-reminder>以下是本项目文件库的上下文（检索于发送时）：首轮含项目概况，其余为本轮 @ 引用文件的正文。回答时请依据这些内容；@ 引用的文件若标注未成功读取，请如实说明而不是假设其内容；需要更多项目资料时，用 project_context_search 检索、project_context_read 读取。\n\n${sanitizeModelContextBlock(block)}\n</system-reminder>`
+}
+
+/** POO-293: resolution budget for one message's skill mentions; a slow or
+ *  failing catalog must never delay (or block) the send itself. */
+const SKILL_MENTION_RESOLUTION_TIMEOUT_MS = 3_000
+
+/**
+ * POO-293 patch A3 (review P2-3): the turn's `canonicalSkills.load` prefers
+ * the send-time catalog load of the message that started it — a mention
+ * message otherwise pays TWO full loads per turn (each with a list RPC, one
+ * authorize per space skill and a projection sync), and the two results can
+ * even disagree. Consumes the session's staged handoff ONCE (cleared before
+ * awaiting, so a rejection can only fall back, never be retried by a later
+ * turn); without a handoff — or when its promise rejects (scope changed /
+ * catalog failed) — falls back to the regular session loader. Exported for
+ * the single-load test, which cannot reach the real backend callback.
+ */
+export async function loadTurnSkillsConsumingHandoff(
+  managed: Pick<ManagedSession, 'pendingSkillCatalogHandoff'>,
+  fallback: () => Promise<LoadedSkill[]>,
+): Promise<LoadedSkill[]> {
+  const handoff = managed.pendingSkillCatalogHandoff
+  if (handoff) {
+    // Consume-once: clear BEFORE awaiting so a rejection can only fall back,
+    // never be retried by a later turn.
+    managed.pendingSkillCatalogHandoff = undefined
+    try {
+      const catalog = await handoff
+      if (catalog) return catalog.callable
+      // A null catalog (read-only space / no scope) is no handoff at all.
+    } catch {
+      // The handoff rejected: behave as if there never was one.
+    }
+  }
+  return fallback()
 }
 
 /**
@@ -7394,12 +7476,19 @@ export class SessionManager implements ISessionManager {
               // unreachable in practice and recorded as accepted (Plan D6).
               if (context.accessMode === 'active') {
                 skills = await projectSkillTurnLoader.load(turnId, () =>
-                  loadEnterpriseProjectSessionSkills({
-                    workspaceRootPath: managed.workspace.rootPath,
-                    projectId: managed.projectId!,
-                    scope,
-                    logger: sessionLog,
-                  }),
+                  // POO-293 patch A3: prefer the send-time catalog load of the
+                  // mention message that started this turn (ONE full load per
+                  // turn); fall back to the regular loader when no handoff is
+                  // staged or it rejects. Scope checks around this call are
+                  // unchanged.
+                  loadTurnSkillsConsumingHandoff(managed, () =>
+                    loadEnterpriseProjectSessionSkills({
+                      workspaceRootPath: managed.workspace.rootPath,
+                      projectId: managed.projectId!,
+                      scope,
+                      logger: sessionLog,
+                    }),
+                  ),
                 )
               } else {
                 skills = []
@@ -7409,6 +7498,15 @@ export class SessionManager implements ISessionManager {
             }
             const current = this.managedTrustedScope(managed)
             if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) throw new Error('Canonical Skill session scope changed')
+            // POO-293: remember this turn's skill directories so the tool_start
+            // handler can tag reads inside a skill directory. Runtime-only.
+            managed.turnSkillIndex = skills.map(skill => ({
+              slug: skill.slug,
+              name: skill.metadata.name,
+              source: skill.projectSkill ? 'project' : 'space',
+              dir: skill.path,
+              skillId: skill.projectSkill?.id,
+            }))
             return skills
           }),
           authorize: this.guardManagedCallback(managed, 'backend.canonicalSkills.authorize', async (paths: readonly string[], turnId: string) => {
@@ -9986,12 +10084,57 @@ export class SessionManager implements ISessionManager {
     const legalGoalStart = options?.goalIntent?.action === 'start'
       && (!managed.goal || isGoalTerminal(managed.goal.status))
     const agent = managed.agent
+    // POO-293 patch A3 (review P1-3/P2-1): resolve the message's skill
+    // mentions BEFORE the redirect, so a steered message reaches the live
+    // turn with its inlined skill bodies and unavailable-mention reminder
+    // already attached — the model never sees a bare `[skill:x]`, and the
+    // persisted `resolved` snapshot is truthful (it really did ride along).
+    // Queued messages keep snapshot-only here; their replay re-assembles the
+    // bodies from the snapshot (sendMessage's existingMessageId branch).
+    let skillMentionResolution:
+      | { mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] }
+      | undefined
+    if (existingMessageId) {
+      // POO-293 patch A4 (review P3): a replayed message (existingMessageId)
+      // normally skips resolution here — its own turn (the usual FIFO replay)
+      // assembles from the snapshot in sendMessage's existingMessageId
+      // branch. But when the replay races a DIFFERENT live turn and the
+      // connection steers, THIS redirect would carry the bare `[skill:x]`
+      // text while the persisted snapshot says `resolved`: the model never
+      // sees the bodies yet the UI shows skills used (a leftover of the
+      // pre-A3 shape). Assemble from the snapshot's slugs for the redirect
+      // text only — no catalog handoff (a steer never starts a turn), the
+      // stored content and the snapshot itself stay untouched. Queue-mode
+      // replays keep the old shape (assembled at their own turn start).
+      if (behavior === 'steer' && !legalGoalStart) {
+        const replayed = this.requireExistingMessage(managed, existingMessageId)
+        const slugs = replayed.skillMentions?.map(mention => mention.slug) ?? []
+        if (slugs.length > 0) {
+          skillMentionResolution = await this.resolveSkillMentionSlugs(managed, slugs)
+        }
+      }
+    } else {
+      skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
+    }
     let steered = false
     if (behavior === 'steer' && !legalGoalStart) {
       this.browserActionAuthorizations.get(sessionId)?.cancel()
       // POO-286: a steered turn denies pending publish confirmations too.
       this.assistantPublishConfirmations.get(sessionId)?.cancel()
-      steered = agent?.redirect(message) ?? false
+      // POO-293 patch A5 (review P3): re-check isProcessing AFTER the
+      // resolution await — the resolution window can outlive the turn this
+      // send raced (onProcessingStopped ran while the catalog was loading).
+      // Redirecting a dead turn makes Pi forceAbort(Redirect) (a stray Stop
+      // automation event plus a subprocess abort) and leaves Claude's
+      // lastAbortReason = Redirect. Skip the redirect so `steered` stays
+      // false and the message takes the ordinary queue + post-resolution
+      // kick path below.
+      if (managed.isProcessing) {
+        const redirectText = skillMentionResolution?.context
+          ? `${message}\n\n${skillMentionResolution.context}`
+          : message
+        steered = agent?.redirect(redirectText) ?? false
+      }
     }
     // For 'queue' (and a legal goal start): skip redirect entirely. The
     // current turn is undisturbed.
@@ -10013,6 +10156,10 @@ export class SessionManager implements ISessionManager {
     if (existingMessageId) {
       userMessage = this.requireExistingMessage(managed, existingMessageId)
     } else {
+      // POO-293: attach the persisted snapshot (resolved above, before the
+      // redirect). A queued/steered message only carries the snapshot — the
+      // model-facing context rides the steer text now, and a queued message
+      // is re-assembled from this snapshot at replay time.
       userMessage = {
         id: generateMessageId(),
         role: 'user',
@@ -10022,8 +10169,36 @@ export class SessionManager implements ISessionManager {
         badges: options?.badges,
         // POO-135: picked web element snapshots, same first-persistence rule.
         elementReferences: options?.elementReferences,
+        ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
       }
       managed.messages.push(userMessage)
+    }
+    if (steered) {
+      // POO-293 patch A4 (review P2): the steer text is the message content
+      // PLUS the inlined `<invoked_skills>` block (patch A3). Claude reports
+      // an undelivered steer back by text alone; remember which persisted
+      // user message it belongs to so the `steer_undelivered` handler can
+      // re-queue by id (replay re-assembles from the snapshot) instead of
+      // persisting the assembled text as a new user message. Set for both
+      // branches above: a newly created message and a replayed
+      // existingMessageId that was steered into ANOTHER live turn alike.
+      managed.steeredUserMessageId = userMessage.id
+    }
+    // POO-293 patch B6: stamp the dedicated steer signal on the message —
+    // this is the only writer, so the flag survives reloads. `isQueued`
+    // cannot serve as the drain signal (patch B6 in the UI): the replay flip
+    // (processNextQueuedMessage) re-persists `isQueued: false` for ordinary
+    // queued messages and the renderer flips it on 'processing' too, so both
+    // pollute it. Stamped ONLY when true (minimal variant): queued messages
+    // keep no `steered` key at all (falsy on read).
+    // POO-293 patch B7 (review P1-A): the stamp moved ABOVE the sendEvent —
+    // the `user_message` event ships the message to the renderer over IPC,
+    // which serializes it AT SEND TIME; stamped after the event, the live
+    // line never carried the flag and the UI's steered-head drain could not
+    // fire until the next reload. Still before the persistSession below, so
+    // persistence is unchanged.
+    if (steered) {
+      userMessage.steered = true
     }
 
     // Emit to UI — 'accepted' iff a steer succeeded; 'queued' otherwise
@@ -10061,6 +10236,35 @@ export class SessionManager implements ISessionManager {
       managed.messageQueue.push({ message, attachments, storedAttachments, options, messageId: userMessage.id, optimisticMessageId: options?.optimisticMessageId })
       if (managed.isProcessing) {
         managed.wasInterrupted = true
+      } else if (!managed.turnStartReserved) {
+        // POO-293 patch A4 (review P1): the skill-mention resolution above can
+        // OUTLIVE the turn this send raced. `onProcessingStopped` runs while
+        // this locked section still awaits the catalog: it sees isProcessing
+        // false and this message NOT yet pushed, so it finds the queue empty,
+        // emits `complete` and drains nothing. Afterwards the redirect lands
+        // on no live turn (queue mode never attempts one), the entry lands
+        // here — and none of the pre-existing replay triggers fire for it
+        // (onProcessingStopped's step-5 drain already ran; there is no
+        // reservation whose owner or releaseTurnStartReservation follower
+        // drain would pick it up). The message sat "queued" on a finished
+        // session until the NEXT user send. Kick the FIFO drain once. When a
+        // turn-start reservation IS held, its owner starts the next turn and
+        // that turn's onProcessingStopped drains the queue (a failed
+        // pre-start drains via releaseTurnStartReservation) — kicking here
+        // too could start a second turn for the same window.
+        // POO-293 patch A5 (review P3): NEVER kick a session with a pending
+        // handoff. The plan-review and auth-request completion paths stop
+        // processing WITHOUT onProcessingStopped's queue drain; a kick here
+        // would start a new turn whose entry clears the stored pending plan
+        // execution (clearStoredPendingPlanExecution) — losing the plan
+        // awaiting review — or preempt the pending auth request / question.
+        // Leave the entry queued: it replays through the existing drain once
+        // the handoff resolves.
+        if (managed.pendingQuestion !== undefined || managed.pendingAuthRequestId !== undefined || managed.goalPlanReviewPending === true) {
+          sessionLog.info(`Skipping post-resolution queue kick for session ${sessionId}: a question/auth/plan-review handoff is pending`)
+        } else {
+          setImmediate(() => this.processNextQueuedMessage(sessionId))
+        }
       }
     }
 
@@ -10070,6 +10274,177 @@ export class SessionManager implements ISessionManager {
     // enqueues with a 500ms debounce. (#616 reliability fix.)
     await this.flushSession(managed.id)
     onAck?.(userMessage.id)
+  }
+
+  /**
+   * POO-293: load this project session's resolvable skill catalog for ONE
+   * message's mention resolution. The scope is taken exactly like the
+   * `canonicalSkills.load` callback (managedTrustedScope + fence generation,
+   * re-verified after the awaits); a read-only space loads nothing.
+   */
+  private async loadSkillMentionCatalogForMessage(managed: ManagedSession): Promise<EnterpriseProjectSkillCatalog | null> {
+    const original = this.managedTrustedScope(managed)
+    if (!original) return null
+    const generation = getRuntimeFenceGeneration()
+    const scope = { ...original, fenceGeneration: generation }
+    const context = await resolveCanonicalSkillContext(scope)
+    if (context.accessMode !== 'active') return null
+    const catalog = await loadEnterpriseProjectSkillCatalog({
+      workspaceRootPath: managed.workspace.rootPath,
+      projectId: managed.projectId!,
+      scope,
+      logger: sessionLog,
+    })
+    const current = this.managedTrustedScope(managed)
+    if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) {
+      throw new Error('Skill session scope changed')
+    }
+    return catalog
+  }
+
+  /**
+   * POO-293: the `[skill:slug]` slugs of one outgoing message that this
+   * server-side resolution may judge, or undefined when there is nothing to
+   * judge (no project session, CLI-owned, or nothing named). Pure message
+   * text: no catalog is touched here, so the "nothing named" early return
+   * never pays for a load.
+   */
+  private parseSkillMentionsForMessage(managed: ManagedSession, message: string): string[] | undefined {
+    if (!managed.projectId || this.isOwnedCliSession(managed)) return undefined
+    // Nothing named in the message: return before any catalog work — this
+    // parse runs for every direct send and queued/inserted message.
+    const mentioned = parseSkillMentionSlugs(message)
+    if (mentioned.length === 0) return undefined
+    // Patch A4 (review P3, adjudicated): there is deliberately NO
+    // "only app-bundled slugs named" early return here anymore. The old
+    // early return made a MIXED mention (same-slug project skill + others)
+    // get judged while a SINGLE same-slug project skill mention was skipped
+    // — inconsistent for no benefit. Judgment is now uniform: a bundled slug
+    // is excluded per-slug in resolveSkillMentionSlugs (judged only when the
+    // catalog ALSO exposes it), so a pure-bundled mention pays one catalog
+    // load and still ends up with no snapshot and no chat options exactly as
+    // before (judgedSlugs filters down to empty → undefined).
+    return mentioned
+  }
+
+  /**
+   * POO-293: judge the given slugs against one freshly loaded catalog and
+   * assemble the model-facing context block (`<invoked_skills>` bodies plus
+   * the unavailable-mention reminder). Any failure or the 3s budget degrades
+   * to undefined so the message is always deliverable. Works from a slug
+   * list alone — the DIRECT SEND passes the parse's slugs, a QUEUED REPLAY
+   * passes the persisted snapshot's slugs (the snapshot itself is never
+   * rewritten; the model input uses this fresh judgment, patch A3/P1-3).
+   */
+  private async resolveSkillMentionSlugs(
+    managed: ManagedSession,
+    slugs: readonly string[],
+    options: { stageCatalogHandoff?: boolean } = {},
+  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    try {
+      const catalogPromise = this.loadSkillMentionCatalogForMessage(managed)
+      // POO-293 patch A5 (review P3): whether the catalog LOAD itself
+      // succeeded — settled within the budget, non-null, project list not
+      // unavailable — independent of whether judgment produced a snapshot
+      // (a pure-bundled mention filters down to nothing yet the turn must
+      // still reuse this load via the handoff). Set inside the fulfilled
+      // catalog branch only, so a timeout or a rejection never leaves it
+      // true and no late handoff leaks into a later turn.
+      let catalogUsable = false
+      const resolution = await Promise.race([
+        catalogPromise.then(catalog => {
+          if (!catalog) {
+            // Not a timeout (patch A3/P3 顺手项): a read-only space or a
+            // session without a trusted scope loads nothing by design.
+            sessionLog.info(`No skill mention catalog for session ${managed.id} (read-only space or no scope); sending without a mention snapshot`)
+            return undefined
+          }
+          // POO-293 patch A3 (review P1-2): the project skill list RPC failed,
+          // so the catalog degraded to space skills only — a real project
+          // skill named here would be misjudged `not_found` and that verdict
+          // would be snapshotted onto the user message permanently. Skip
+          // judging entirely: no snapshot, no chat options; the message still
+          // sends and the agent's own path applies (Plan D1: a failed
+          // resolution behaves as if nothing was named).
+          if (catalog.projectListUnavailable) {
+            sessionLog.info(`Project skill list unavailable for session ${managed.id}; sending without a mention snapshot`)
+            return undefined
+          }
+          catalogUsable = true
+          // Patch A3 (small item), patch A4 (review P3): a bundled slug is
+          // excluded ONLY here — and only when the catalog does not ALSO
+          // expose it — so a same-slug project skill the user named is judged
+          // here, not silently left to the agent's bundled path. Since A4 this
+          // is the single exclusion point: the parse no longer pre-filters
+          // bundled-only mentions, so a pure-bundled mention filters down to
+          // an empty list right here and resolves to undefined (no snapshot,
+          // no options), exactly as before.
+          const bundledSlugs = new Set(loadBundledSkills().map(skill => skill.slug))
+          const callableSlugs = new Set(catalog.callable.map(skill => skill.slug))
+          const judgedSlugs = slugs.filter(slug => !bundledSlugs.has(slug) || callableSlugs.has(slug))
+          if (judgedSlugs.length === 0) return undefined
+          const mentions = classifySkillMentions(judgedSlugs, catalog)
+          const inlineInputs = collectInlineInputs(mentions, catalog.callable)
+          const unavailable = mentions
+            .filter((entry): entry is SkillMentionResolution & { state: 'disabled' | 'not_found' } => entry.state !== 'resolved')
+            .map(entry => ({ slug: entry.slug, state: entry.state }))
+          const unavailableSlugs = unavailable.map(entry => entry.slug)
+          const availableNames = catalog.callable.map(skill => skill.metadata.name)
+          const { context, inlinedSlugs } = buildSkillMentionContext(inlineInputs, unavailable, availableNames)
+          return { mentions, context, inlinedSlugs, unavailableSlugs }
+        }),
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => { timedOut = true; resolve(undefined) }, SKILL_MENTION_RESOLUTION_TIMEOUT_MS)
+        }),
+      ])
+      // POO-293 patch A3 (review P2-3) + patch A5 (review P3): hand the SAME
+      // catalog load to the turn's `canonicalSkills.load` so the mention
+      // message pays for ONE full load per turn. Attached whenever the
+      // catalog load itself succeeded (catalogUsable) — decoupled from
+      // whether judgment produced a snapshot, so a pure-bundled mention
+      // (judgedSlugs empty → undefined) still lets the turn reuse this load
+      // instead of paying a second full load — and only when the caller is a
+      // path that immediately starts a turn (direct send, queued replay) —
+      // steer/queue admission never starts a turn here, and a timed-out
+      // resolution must not leak a late handoff into a later turn.
+      if (options.stageCatalogHandoff && catalogUsable) {
+        managed.pendingSkillCatalogHandoff = catalogPromise
+      }
+      if (!resolution) {
+        if (timedOut) {
+          sessionLog.warn(`Skill mention resolution timed out for session ${managed.id}; sending without a mention snapshot`)
+        }
+        // Non-timeout skips are already logged with their own reason inside
+        // the catalog branch above.
+        return undefined
+      }
+      return resolution
+    } catch (error) {
+      sessionLog.warn(`Skill mention resolution failed for session ${managed.id}; sending without a mention snapshot:`, error)
+      return undefined
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  /**
+   * POO-293: resolve the `[skill:slug]` mentions of one outgoing message =
+   * parseSkillMentionsForMessage + resolveSkillMentionSlugs. Runs only for a
+   * project-bound non-CLI session whose message actually names a skill. The
+   * returned snapshot goes onto the persisted user message; the inlined
+   * body, the satisfied slugs and the unavailable slugs are staged on the
+   * managed session (runtime-only) by the send paths.
+   */
+  private async resolveSkillMentionsForMessage(
+    managed: ManagedSession,
+    message: string,
+    options: { stageCatalogHandoff?: boolean } = {},
+  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
+    const slugs = this.parseSkillMentionsForMessage(managed, message)
+    if (!slugs) return undefined
+    return await this.resolveSkillMentionSlugs(managed, slugs, options)
   }
 
   async sendMessage(
@@ -10428,6 +10803,22 @@ export class SessionManager implements ISessionManager {
         // no last-user-message bookkeeping. The server-composed prompt reaches
         // the agent as the turn's input (the SDK needs it) without ever
         // becoming a product user utterance.
+        // POO-293: clear staged skill-mention residue from any earlier direct
+        // send that exited between staging (below) and the injection/chat
+        // consumption ~500 lines down (pre-chat prep failure, turn converged
+        // as deleted, any throw). Left in place, the residue would leak the
+        // previous message's skill bodies into the model input and skip
+        // prerequisites with the previous satisfied list. A direct send is
+        // the only writer while it runs (a busy session queues), so clearing
+        // on entry is sufficient.
+        managed.pendingSkillMentionContext = undefined
+        managed.pendingSatisfiedSkillSlugs = undefined
+        managed.pendingUnavailableSkillSlugs = undefined
+        // POO-293 patch A3: a handoff left over from a resolution that never
+        // started its turn (timed-out send that later settled, a send that
+        // died before chat) must never serve a stale catalog to THIS turn.
+        managed.pendingSkillCatalogHandoff = undefined
+
         let userMessage: Message | undefined
         if (internalContinuation) {
           userMessage = undefined
@@ -10447,7 +10838,41 @@ export class SessionManager implements ISessionManager {
             managed.pendingAgentResume = undefined
             sessionLog.info(`Superseded the armed answer→resume recovery for session ${sessionId} (replayed queued message, durable)`)
           }
+          // POO-293 patch A3 (review P1-3): a REPLAYED message (queued
+          // mid-stream, now FIFO-drained into its own turn) re-assembles its
+          // skill context from the persisted snapshot. The original send was
+          // snapshot-only, so without this the replay reached the model as a
+          // bare `[skill:x]`: with the bodies inline the model answers, but
+          // the replay failed the turn with `Skill(s) not found`. The
+          // judgment is REDONE against the current catalog (a skill disabled
+          // since queueing is classified disabled now); the persisted
+          // snapshot itself is never rewritten — UI markers stay as they were
+          // at send time, the model input uses the fresh verdict.
+          const replayMentionSlugs = userMessage.skillMentions?.map(mention => mention.slug) ?? []
+          if (replayMentionSlugs.length > 0) {
+            // The replay IS the turn start: hand the catalog load off like a
+            // direct send (patch A3).
+            const replayResolution = await this.resolveSkillMentionSlugs(managed, replayMentionSlugs, { stageCatalogHandoff: true })
+            // Stage exactly like the direct send below: consumed at the
+            // agent.chat call further down this path.
+            if (replayResolution?.context) {
+              managed.pendingSkillMentionContext = replayResolution.context
+            }
+            if (replayResolution && replayResolution.inlinedSlugs.length > 0) {
+              managed.pendingSatisfiedSkillSlugs = replayResolution.inlinedSlugs
+            }
+            if (replayResolution && replayResolution.unavailableSlugs.length > 0) {
+              managed.pendingUnavailableSkillSlugs = replayResolution.unavailableSlugs
+            }
+          }
         } else {
+          // POO-293: resolve skill mentions before the message is created so
+          // the snapshot is persisted with it. The direct-send path also
+          // stages the model-facing body block and satisfied slugs (runtime
+          // only); queued/inserted messages never inject (rule as POO-196).
+          // The catalog load is handed off to this turn's canonicalSkills
+          // load — the turn starts right here (patch A3).
+          const skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message, { stageCatalogHandoff: true })
           // Create new message
           userMessage = {
             id: generateMessageId(),
@@ -10458,8 +10883,22 @@ export class SessionManager implements ISessionManager {
             badges: options?.badges,  // Include content badges (sources, skills with embedded icons)
             // POO-135: picked web element snapshots (queue replays included).
             elementReferences: options?.elementReferences,
+            ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
           }
           managed.messages.push(userMessage)
+
+          // POO-293: stage the inlined skill bodies and the satisfied slugs
+          // for the injection + agent.chat call further down this path, plus
+          // the unavailable slugs so the turn is not failed for them.
+          if (skillMentionResolution?.context) {
+            managed.pendingSkillMentionContext = skillMentionResolution.context
+          }
+          if (skillMentionResolution && skillMentionResolution.inlinedSlugs.length > 0) {
+            managed.pendingSatisfiedSkillSlugs = skillMentionResolution.inlinedSlugs
+          }
+          if (skillMentionResolution && skillMentionResolution.unavailableSlugs.length > 0) {
+            managed.pendingUnavailableSkillSlugs = skillMentionResolution.unavailableSlugs
+          }
 
           if (rpcContext?.forceQueue && message.startsWith('[Task event]')) {
             // Durable acceptance must remain recoverable until the backend
@@ -11003,7 +11442,46 @@ export class SessionManager implements ISessionManager {
       if (this.cliAuthority) { this.assertCliSessionOwned(managed.id); this.cliAuthority.assertConnection(messageBackendContext.connection) }
       const cliTurnOwnerToken = managed.runtimeOwnerToken
       cliChatOwnerToken = cliTurnOwnerToken
-      const chatIterator = agent.chat(effectiveMessage, modelInputAttachments.attachments)
+      // POO-293: pass the slugs whose SKILL.md bodies were already inlined
+      // by the server so the agent skips the read-first directive and
+      // prerequisites for exactly those skills, plus the unavailable slugs
+      // (disabled / not_found, already explained to the model) so the agent
+      // does not fail the turn for them. The inlined bodies themselves ride
+      // the invokedSkillsContext key: the agent appends them to the model
+      // input after mention parsing, so skill-body examples are never
+      // mistaken for user mentions and the turn's user message stays the
+      // user's own text.
+      const satisfiedSkillSlugs = managed.pendingSatisfiedSkillSlugs
+      managed.pendingSatisfiedSkillSlugs = undefined
+      const unavailableSkillSlugs = managed.pendingUnavailableSkillSlugs
+      managed.pendingUnavailableSkillSlugs = undefined
+      // POO-293: one-shot invoked-skills context — the SKILL.md bodies of the
+      // mentioned skills (and the unavailable-mention reminder), resolved at
+      // send time alongside the persisted skillMentions snapshot. Never
+      // persisted; a queued replay stages its own fresh copy from the
+      // snapshot.
+      const invokedSkillsContext = managed.pendingSkillMentionContext
+      managed.pendingSkillMentionContext = undefined
+      if (invokedSkillsContext) {
+        sessionLog.info(`SKILL_MENTION_INJECT bytes=${Buffer.byteLength(invokedSkillsContext, 'utf-8')}`)
+      }
+      // Any non-empty key decides that mention options ride; with none of
+      // the three, the third argument stays undefined (no options at all).
+      const chatOptions =
+        (satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0)
+          || (unavailableSkillSlugs && unavailableSkillSlugs.length > 0)
+          || Boolean(invokedSkillsContext)
+          ? {
+              ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
+              ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
+              ...(invokedSkillsContext ? { invokedSkillsContext } : {}),
+            }
+          : undefined
+      const chatIterator = agent.chat(
+        effectiveMessage,
+        modelInputAttachments.attachments,
+        chatOptions,
+      )
       sessionLog.info('Got chat iterator, starting iteration...')
       // POO-134: the Goal binding captured at bind time — the chat loop judges
       // goal_update tool_results against THIS snapshot, never against mutable
@@ -14069,6 +14547,38 @@ export class SessionManager implements ISessionManager {
         // No stack or map needed; the event carries the correct parent from the start.
         const parentToolUseId = event.parentToolUseId
 
+        // POO-293: tag reads inside this turn's skill directories (top-level
+        // tools only — sub-agent reads are excluded from the "已使用技能"
+        // signal). Patch A3 (review P3): the tag must NOT overwrite the
+        // display meta — a native tool's `category: 'native'` is what makes
+        // the renderer use the model-provided display name, so overriding it
+        // degraded reads inside skill directories to a generic "Read". Only
+        // ADD the `skill` field: keep displayName, category and icon as
+        // resolved; synthesize a minimal meta only for tools that have none
+        // (unknown tools), without a category.
+        if (managed.projectId && !parentToolUseId && managed.turnSkillIndex?.length) {
+          // Same working-directory fallback as the security gate
+          // (checkCanonicalSkillUse): session workingDirectory, else the
+          // workspace root.
+          const skillReadHit = matchSkillRead(
+            event.toolName,
+            toolInput,
+            managed.turnSkillIndex,
+            managed.workingDirectory ?? managed.workspace.rootPath,
+          )
+          if (skillReadHit) {
+            const skillRef = {
+              slug: skillReadHit.slug,
+              name: skillReadHit.name,
+              source: skillReadHit.source,
+              skillId: skillReadHit.skillId,
+            }
+            toolDisplayMeta = toolDisplayMeta
+              ? { ...toolDisplayMeta, skill: skillRef }
+              : { displayName: event.displayName ?? event.toolName, skill: skillRef }
+          }
+        }
+
         // Track if we need to send an event to the renderer
         // Send on: first occurrence OR when we have new input data to update
         let shouldSendEvent = !isDuplicateEvent
@@ -14634,13 +15144,49 @@ export class SessionManager implements ISessionManager {
         }
         break
 
-      case 'steer_undelivered':
+      case 'steer_undelivered': {
         // Steer message was not delivered (no PreToolUse fired before turn ended).
         // Re-queue it so it's sent as a normal message on the next turn.
         sessionLog.info(`Steer message undelivered, re-queuing for session ${sessionId}`)
-        managed.messageQueue.push({ message: event.message })
+        // POO-293 patch A4 (review P2): since patch A3 the steer text is the
+        // original message PLUS the inlined `<invoked_skills>` bodies. The
+        // event carries that assembled text; re-queueing it verbatim would
+        // persist a NEW user message containing whole SKILL.md bodies, whose
+        // example `[skill:x]` mentions would be re-parsed as mentions, and
+        // the model would then see the bodies twice (once in the text, once
+        // in the replay-assembled context). When the steered user message id
+        // is known, re-queue by that id instead: the replay takes the
+        // existingMessageId path and re-assembles the bodies from the
+        // persisted snapshot. The queue entry's `message` keeps the STORED
+        // original content — the replay passes it to the agent as the turn
+        // input, so the assembled block must not ride along here either.
+        const steeredMessageId = managed.steeredUserMessageId
+        managed.steeredUserMessageId = undefined
+        const steeredMessage = steeredMessageId
+          ? managed.messages.find(candidate => candidate.id === steeredMessageId)
+          : undefined
+        if (steeredMessageId && steeredMessage) {
+          // POO-293 patch B7 (review P2): the message now replays as its OWN
+          // queued turn (the existingMessageId path in
+          // steerOrQueueMidStreamSend), so it must shed the `steered` stamp —
+          // otherwise the UI's steered-head drain (patch B6) would release it
+          // on the PREVIOUS turn's final reply and drop its own「已使用技能」
+          // row. Persisted here so the cleared state survives a reload.
+          steeredMessage.steered = undefined
+          managed.messageQueue.push({ message: steeredMessage.content, messageId: steeredMessageId })
+          this.persistSession(managed)
+        } else {
+          // No usable id (a steer from before the field existed, or the stored
+          // message vanished): keep the legacy text re-queue. Never reached for
+          // steers recorded by steerOrQueueMidStreamSend.
+          if (steeredMessageId) {
+            sessionLog.warn(`Steer message ${steeredMessageId} not found on session ${sessionId}; re-queuing the raw text`)
+          }
+          managed.messageQueue.push({ message: event.message })
+        }
         managed.wasInterrupted = true
         break
+      }
 
       // Note: working_directory_changed is user-initiated only (via updateWorkingDirectory),
       // the agent no longer has a change_working_directory tool
