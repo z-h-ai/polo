@@ -12,6 +12,7 @@ import { img01 } from './IMG-01'
 import { ref01, ref02, ref03 } from './REF'
 import { link01, link02, link03 } from './LINK'
 import { tab01, tab02, tab03, tab04 } from './TAB'
+import { wt01 } from './WT-01'
 
 export const scenarios: Scenario[] = [
   office01,
@@ -37,4 +38,7 @@ export const scenarios: Scenario[] = [
   tab02,
   tab03,
   tab04,
+  // POO-318 WT-01 —— 环境变量驱动（POO318_WT01_FILE），未设置时按前置跳过
+  // 返回；追加在注册表末尾，避免改变既有场景的相邻假设。
+  wt01,
 ]

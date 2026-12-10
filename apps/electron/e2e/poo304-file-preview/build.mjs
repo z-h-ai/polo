@@ -469,6 +469,20 @@ const esbuildMain = await esbuildAssertAndWrite({
   outfile: join(build, 'main.cjs'),
   plugins: [poloEsbuildPlugin],
 }, 'main.cjs')
+// POO-318 WT-01: the document-text worker chunk, built exactly like
+// apps/electron's `build:main` SECOND esbuild command (same entry, same
+// options). It must sit NEXT to main.cjs: the production
+// `documentTextWorkerFactory.resolveScript()` — bundled INTO main.cjs by the
+// step above — resolves `join(__dirname, 'document-text-worker.cjs')`, and
+// __dirname inside the bundled main is this build dir. Without the chunk the
+// fixture-file extractDocumentText answers 'failed' (production has
+// deliberately NO in-process fallback — that refusal IS the point of
+// POO-318) and WT-01 could never exercise a real conversion on this machine.
+await esbuildAssertAndWrite({
+  entryPoints: [join(repo, 'packages/server-core/src/handlers/rpc/document-text-worker.ts')],
+  outfile: join(build, 'document-text-worker.cjs'),
+  target: 'node20',
+}, 'document-text-worker.cjs')
 // Input-graph manifest (paths relative to the repo root): makes the leak
 // assertion auditable — every workspace input here must be a worktree path.
 writeFileSync(join(build, 'main-inputs.json'), JSON.stringify({ fingerprint, inputs: Object.keys(esbuildMain.metafile.inputs).sort() }, null, 2))

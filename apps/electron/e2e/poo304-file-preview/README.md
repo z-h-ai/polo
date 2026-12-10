@@ -29,9 +29,10 @@ perl -e 'alarm 2400; exec @ARGV' bun apps/electron/e2e/poo304-file-preview/run.m
 |---|---|---|
 | `POO304_BUILD_DIR` | `/tmp/poo304-file-preview-<仓库路径哈希>` | 构建与运行产物目录（不进工作树；解析后落在工作树内直接报错退出） |
 | `POO304_EVIDENCE_DIR` | `<build>/evidence` | 证据**根目录**：每轮运行写入独立的 `run-<YYYYMMDD-HHmmss>-<pid>/` 子目录（`runtime.json`、截图 PNG + `.capture.json` 收据、场景证据 JSON）。显式指定的根目录从不清理；只有默认根做保留清理（最近 20 个 `run-*`） |
-| `POO304_SCENARIOS` | 全部 23 个 | 逗号分隔的场景 id，如 `OFFICE-01,REF-02` |
+| `POO304_SCENARIOS` | 全部 24 个 | 逗号分隔的场景 id，如 `OFFICE-01,REF-02` |
 | `POO304_SOURCE_REF` | `git rev-parse HEAD` | 记录进证据的源码 ref |
 | `POO304_REACT_DEV` | （关闭） | 设 `1` 时按 React 开发版构建 host/renderer 页（报错带组件名，诊断道） |
+| `POO318_WT01_FILE` | （未设 → `poo318-wt01-big-xlsx` 跳过） | POO-318 WT-01 真机探针的**仓库外**大样例绝对路径（.xlsx，须 >25 MiB 库上限以强制走文字版）：场景在真 Electron 里打开它走文字版，全程以 ~25ms 间隔采样主进程 RPC 往返并断言单次 max < 1000ms（修复前 27.84MiB 同步阻塞 ~3.45s）。样例永不拷入仓库/fixtures；证据写当轮 run 目录 |
 | `POO304_REALDOC_DIR` | （未设 → REALDOC-01..05 全部跳过） | 真实办公软件文档的**仓库外**归档目录：五个 REALDOC 槽位按扩展名在目录内排序取 docx×2 + xlsx×2 + pptx×1。目录内容永不拷贝进仓库/fixtures；证据（截图 + 场景 JSON）写 `POO304_EVIDENCE_DIR` 的当轮 run 目录，由运行方归档到仓库外的走查证据目录 |
 
 构建（`build.mjs`，每次运行全量重建）：宿主页 + 生产 renderer 页面
@@ -65,8 +66,10 @@ preload + harness main（esbuild，metafile 泄漏断言）。`renderer/assets/x
 | TAB-02 | 同路径再次打开 → 切回既有页签，不重复开 | 通过（4） | `TAB-02.json`、`TAB-02-dedup-switch.png/.capture.json` |
 | TAB-03 | 范围外 HTML（home 内、scope 外）→ 只读源码页签（source-only） | 通过（4） | `TAB-03.json`、`TAB-03-outside-html-source-only.png/.capture.json` |
 | TAB-04 | 窄屏（<768px）自动弹出独立窗口：Excel 与 PPT 在 carrier 里真实渲染；拉宽自动收回 | 通过（5） | `TAB-04.json`、`TAB-04-narrow-host-xlsx.png`、`TAB-04-narrow-carrier-xlsx.png`、`TAB-04-narrow-carrier-pptx.png`（各带 .capture.json） |
+| poo318-wt01-big-xlsx | POO-318 WT-01 真机探针（`POO318_WT01_FILE`，未设 → 前置跳过）：仓库外真实 27MB+ xlsx 经生产 browserArea.openFile 走文字版全程（office-preview 不出现；markitdown 对合成文件失败时如实落 cannot-preview 并收窄正文断言），renderer 侧 ~25ms 间隔采样 fixture-stub 查询（`getAppTheme`，无副作用、每次都是主进程事件循环受理的真实 IPC 往返）——断言单次往返 max < 1000ms（修复前 27.84MiB 同步阻塞 ~3.45s 必采到 ≥3s 样本）、样本量 ≥20；转换总耗时与 rpcProbe {samples,maxMs,avgMs,p95Ms,channel} 入证据（不设上限断言，20s 预算由单元测试管）；mirror sizeBytes >25MiB、控制台 0 error | 跳过（未设 `POO318_WT01_FILE`）；带环境变量的探针数字见运行记录 | `WT-01.json`、`WT-01-big-xlsx-full.png`、`WT-01-big-xlsx-content.png`（各带 .capture.json） |
 
-共 92 checks（既有 18 场景 87 + REALDOC 5 × 1 条跳过/前置检查）。
+共 92 checks（既有 18 场景 87 + REALDOC 5 × 1 条跳过/前置检查；POO-318 后
+默认全量再含 `poo318-wt01-big-xlsx` 的 1 条前置跳过检查 = 93）。
 `runtime.json` 汇总每轮全部场景/check/记录。v0.54.1 验证记录：HEAD
 `eb061d452` 全量 23/23 通过（REALDOC 未设环境变量按跳过计）；同一 HEAD 带
 `POO304_REALDOC_DIR` 跑 REALDOC-01..05，五份真实办公软件文档全部走 office
@@ -83,6 +86,17 @@ POO-321 复查修复轮（2026-12-10，P1 缩放反向失效 + 6 条 P2）：带
 RightSidebarPane interaction 18 用例与 BrowserAreaTabStrip interaction 59 用例
 （复查 P2-6 恢复运行）全绿；harness tsc 与 typecheck:all 过；lint:electron
 9 errors 与基线一致。
+
+POO-318 WT-01 真机探针（2026-12-10，HEAD `fbbd4057f`）：带 `POO318_WT01_FILE`
+（真实 34.03 MiB xlsx，环境变量指向仓库外，hardlink 零拷贝落位工作区）跑
+`poo318-wt01-big-xlsx` + REALDOC-03/05 陪跑 3/3 通过——outcome=text（正文
+1,971,067 字符，notice + 「用默认应用打开」，office-preview 全程未出现），
+转换全程 6.75s 的 renderer 侧探针（fixture-stub `getAppTheme`，~25ms 间隔）
+66 样本：**max 2.10ms / avg 0.164ms / p95 0.30ms**（修复前 27.84MiB 同步阻塞
+主循环 ~3.45s——探针必采到 ≥3s 样本）；控制台 0 error。同日全量回归
+（REALDOC + WT01 环境变量齐带）24/24 通过（169 checks），五份真实文档全走
+office 渲染，WT-01 复测探针 64 样本 max 0.70ms / avg 0.163ms / p95 0.30ms；
+未设 `POO318_WT01_FILE` 时该场景按前置跳过，默认全量 24/24（93 checks）。
 
 ## 夹具边界（真实链路 vs 夹具桥）
 
