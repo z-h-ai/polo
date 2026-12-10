@@ -22,8 +22,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  assertDocumentTextWorkerChunkInMainOutput,
   assertOfficePatchShapesInRendererOutput,
   collectRendererChunkFiles,
+  DOCUMENT_TEXT_WORKER_ENTRY_MARKER,
 } from '../assert-production-electron-output'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
@@ -37,6 +39,7 @@ const PPTX_LIB_PATH = join(
   'aiden0z-pptx-renderer.browser.es.js',
 )
 const RENDERER_DIST = join(REPO_ROOT, 'apps/electron/dist/renderer')
+const MAIN_DIST = join(REPO_ROOT, 'apps/electron/dist')
 
 /**
  * Restore transform — pptx: strip the patch's escape calls from the bubble
@@ -211,6 +214,97 @@ describe('assert-production-electron-output (structural shapes)', () => {
           (path) => transformed[chunkFiles.indexOf(path)] ?? '',
         ),
       ).toThrow(/Office patch shape assertion FAILED/)
+    },
+  )
+})
+
+describe('assert-production-electron-output (POO-318 document-text worker chunk)', () => {
+  it('fails closed when the chunk is missing from the main output', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(
+        /Document-text worker chunk MISSING.*poo318/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed on an empty chunk and on a chunk without the entry marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      writeFileSync(chunkPath, '')
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/chunk is EMPTY/)
+      // A stale chunk that still mentions `parentPort` must STAY red: main.cjs
+      // carries `parentPort` too (the weak old marker had no discrimination
+      // power — the same failure class as the U4 P0 renderer markers).
+      writeFileSync(chunkPath, 'const p=require("worker_threads").parentPort;p.on("message",()=>{})')
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(
+        new RegExp(DOCUMENT_TEXT_WORKER_ENTRY_MARKER),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('passes on a chunk carrying the entry-unique marker beside a clean main.cjs', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      // The minified REAL chunk keeps the entry's fail-loud literal (a string
+      // no minifier can drop) AND the `.parentPort` property access.
+      writeFileSync(
+        chunkPath,
+        `if(!require("worker_threads").parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)")`,
+      )
+      writeFileSync(join(root, 'main.cjs'), '/* the main bundle never mentions the worker entry */')
+      const result = assertDocumentTextWorkerChunkInMainOutput(root)
+      expect(result.path).toBe(chunkPath)
+      expect(result.bytes).toBeGreaterThan(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the worker entry leaking INTO main.cjs turns the assertion red (reverse direction)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      writeFileSync(chunkPath, `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`)
+      // Someone imported the worker entry into the main bundle: its parentPort
+      // guard (and the marker literal) shipped inside main.cjs.
+      writeFileSync(
+        join(root, 'main.cjs'),
+        `console.log("bootstrap"); if(!parentPort)throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER} (parentPort missing)")`,
+      )
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/leaked INTO the main bundle/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a missing main.cjs fails closed — the reverse assertion cannot be skipped', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      writeFileSync(
+        join(root, 'document-text-worker.cjs'),
+        `throw new Error("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}")`,
+      )
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/Main bundle MISSING/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  const mainDistExists = existsSync(MAIN_DIST)
+  const chunkExists = existsSync(join(MAIN_DIST, 'document-text-worker.cjs'))
+
+  it.skipIf(!mainDistExists || !chunkExists)(
+    'the REAL built main output passes the worker-chunk assertion',
+    () => {
+      const result = assertDocumentTextWorkerChunkInMainOutput(MAIN_DIST)
+      expect(result.bytes).toBeGreaterThan(0)
     },
   )
 })

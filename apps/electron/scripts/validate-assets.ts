@@ -3,6 +3,10 @@ import { join } from 'path'
 
 const required = [
   'dist/main.cjs',
+  // POO-318: the document-text conversion worker chunk (same esbuild:main
+  // pipeline as main.cjs; the extract-document-text handler refuses
+  // in-process conversion when it is missing).
+  'dist/document-text-worker.cjs',
   'dist/bootstrap-preload.cjs',
   'dist/app-sdk-preload.cjs',
   'dist/browser-toolbar-preload.cjs',

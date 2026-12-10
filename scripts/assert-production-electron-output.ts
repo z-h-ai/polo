@@ -53,7 +53,7 @@
  * in-memory restore transforms on them — no handwritten fixture shapes).
  */
 
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 if (process.env.POLO_AI_CLI_ARTIFACT_OUTPUT_DIR) {
@@ -64,6 +64,8 @@ if (process.env.POLO_AI_CLI_ARTIFACT_OUTPUT_DIR) {
 
 /** The renderer output the renderer build writes (vite.config.ts outDir). */
 export const RENDERER_DIST_DIR = 'apps/electron/dist/renderer'
+/** The main-process output directory (main.cjs and the POO-318 worker chunk). */
+export const MAIN_DIST_DIR = 'apps/electron/dist'
 
 /**
  * The pptx bubble formatter as the PATCH writes it: every dynamic field is
@@ -221,6 +223,82 @@ export function assertOfficePatchShapesInRendererOutput(
   return { chunks: chunkFiles.length }
 }
 
+/**
+ * POO-318 — the worker chunk the MAIN build must emit next to main.cjs. The
+ * `file:extract-document-text` handler resolves it via `__dirname` at runtime
+ * and refuses to convert in-process when it is missing, so an output tree
+ * without this file means every document-to-text extraction fails in the
+ * packaged app. Fail closed the same way here — the three chunk states
+ * (missing / empty / no entry marker) plus ONE reverse check:
+ *
+ * - the chunk-side marker is the worker ENTRY's own fail-loud literal
+ *   ("document-text-worker must be spawned as a worker_threads Worker"),
+ *   entry-unique by construction. The previous `parentPort` marker had NO
+ *   discrimination power — main.cjs itself also carries `parentPort` (the
+ *   worker_threads API appears in third-party worker bootstrap code bundled
+ *   into the main bundle), so a stale/overwritten chunk failed nothing: the
+ *   same WEAK-MARKER failure the U4 P0 review caught for the renderer patch
+ *   markers (see the file header above);
+ * - the reverse check: main.cjs must NOT carry that literal — its presence
+ *   means the worker entry leaked INTO the main bundle (its parentPort guard
+ *   would throw at main-process startup instead of the conversion running on
+ *   a worker thread). Missing main.cjs fails closed too: an unreadable main
+ *   bundle cannot prove the negative.
+ */
+export const DOCUMENT_TEXT_WORKER_CHUNK_FILE = 'document-text-worker.cjs'
+
+/**
+ * The worker entry's fail-loud literal (the parentPort guard at the top of
+ * packages/server-core/src/handlers/rpc/document-text-worker.ts) — present
+ * exactly once in the built worker chunk and ZERO times in main.cjs
+ * (verified against the real electron:build:main output).
+ */
+export const DOCUMENT_TEXT_WORKER_ENTRY_MARKER =
+  'document-text-worker must be spawned as a worker_threads Worker'
+
+/** The main-process bundle sits in the same output directory as the chunk. */
+const MAIN_BUNDLE_FILE = 'main.cjs'
+
+export function assertDocumentTextWorkerChunkInMainOutput(
+  mainDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { path: string; bytes: number } {
+  const chunkPath = join(mainDistDir, DOCUMENT_TEXT_WORKER_CHUNK_FILE)
+  let content: string
+  try {
+    content = readFile(chunkPath)
+  } catch {
+    throw new Error(
+      `Document-text worker chunk MISSING from the main output: ${chunkPath} — the main build (scripts/electron-build-main.ts / build:main) must emit it; the handler refuses in-process conversion (POO-318), so packaged document extraction would always fail.`,
+    )
+  }
+  if (content.length === 0) {
+    throw new Error(
+      `Document-text worker chunk is EMPTY: ${chunkPath} — rebuild the electron main bundle.`,
+    )
+  }
+  if (!content.includes(DOCUMENT_TEXT_WORKER_ENTRY_MARKER)) {
+    throw new Error(
+      `Document-text worker chunk carries no entry marker ("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}"): ${chunkPath} — stale or overwritten chunk (even one that still mentions parentPort, which main.cjs also carries); rebuild the electron main bundle (POO-318).`,
+    )
+  }
+  const mainBundlePath = join(mainDistDir, MAIN_BUNDLE_FILE)
+  let mainBundle: string
+  try {
+    mainBundle = readFile(mainBundlePath)
+  } catch {
+    throw new Error(
+      `Main bundle MISSING from the main output: ${mainBundlePath} — the worker-entry leak (reverse) assertion cannot run, so the output cannot be accepted; build the electron main bundle first (POO-318).`,
+    )
+  }
+  if (mainBundle.includes(DOCUMENT_TEXT_WORKER_ENTRY_MARKER)) {
+    throw new Error(
+      `The document-text worker entry leaked INTO the main bundle: ${mainBundlePath} carries the worker-entry-only marker ("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}") — the conversion entry must stay in its own chunk, not on the main-process startup path; rebuild the electron main bundle (POO-318).`,
+    )
+  }
+  return { path: chunkPath, bytes: statSync(chunkPath).size }
+}
+
 function main(): number {
   const requireOutput = process.argv.includes('--require-output')
   if (!requireOutput) {
@@ -232,6 +310,11 @@ function main(): number {
   const { chunks } = assertOfficePatchShapesInRendererOutput(rendererDistDir)
   console.log(
     `[assert-production-electron-output] Office patch shapes present in ${chunks} renderer chunk(s).`,
+  )
+  const mainDistDir = join(import.meta.dir, '..', MAIN_DIST_DIR)
+  const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] Document-text worker chunk present: ${workerChunk.path} (${workerChunk.bytes} bytes).`,
   )
   return 0
 }

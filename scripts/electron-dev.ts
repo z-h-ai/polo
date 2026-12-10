@@ -278,7 +278,7 @@ async function runEsbuild(
   entryPoint: string,
   outfile: string,
   defines: Record<string, string> = {},
-  options: { packagesExternal?: boolean; alias?: Record<string, string> } = {}
+  options: { packagesExternal?: boolean; alias?: Record<string, string>; target?: string } = {}
 ): Promise<{ success: boolean; error?: string }> {
   try {
     await esbuild.build({
@@ -290,6 +290,7 @@ async function runEsbuild(
       external: ["electron", "koffi"],
       ...(options.packagesExternal ? { packages: "external" as const } : {}),
       ...(options.alias ? { alias: options.alias } : {}),
+      ...(options.target ? { target: options.target } : {}),
       define: defines,
       logLevel: "warning",
     });
@@ -485,6 +486,29 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // POO-318: the document-text conversion worker builds as its OWN chunk next
+  // to main.cjs — the extract-document-text handler resolves it via __dirname
+  // and refuses to convert in-process when it is missing, so dev needs it
+  // just like production.
+  const documentTextWorkerCjsPath = join(DIST_DIR, "document-text-worker.cjs");
+  if (existsSync(documentTextWorkerCjsPath)) rmSync(documentTextWorkerCjsPath);
+  const documentTextWorkerResult = await runEsbuild(
+    "packages/server-core/src/handlers/rpc/document-text-worker.ts",
+    "apps/electron/dist/document-text-worker.cjs",
+    // Same esbuild target as the production worker build
+    // (scripts/electron-build-main.ts) so the dev and packaged chunks agree.
+    undefined,
+    { target: "node20" },
+  );
+  if (!documentTextWorkerResult.success) {
+    console.error("❌ Document-text worker build failed:", documentTextWorkerResult.error);
+    process.exit(1);
+  }
+  if (!(await verifyJsFile(documentTextWorkerCjsPath)).valid) {
+    console.error("❌ document-text-worker.cjs is invalid");
+    process.exit(1);
+  }
+
   // Wait for files to stabilize (filesystem flush)
   console.log("⏳ Waiting for build files to stabilize...");
   const [mainStable, preloadStable, toolbarPreloadStable, overlayPreloadStable, fileTabPreloadStable] = await Promise.all([
@@ -571,6 +595,23 @@ async function main(): Promise<void> {
   await mainContext.watch();
   esbuildContexts.push(mainContext);
   console.log("👀 Watching main process...");
+
+  // 2b. Document-text worker watcher (POO-318) — separate chunk, separate
+  // watcher so a worker-source change never rebuilds the whole main bundle.
+  // Same esbuild target as the production worker build
+  // (scripts/electron-build-main.ts) so the dev and packaged chunks agree.
+  const documentTextWorkerContext = await esbuild.context({
+    entryPoints: [join(ROOT_DIR, "packages/server-core/src/handlers/rpc/document-text-worker.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node20",
+    outfile: join(ROOT_DIR, "apps/electron/dist/document-text-worker.cjs"),
+    logLevel: "info",
+  });
+  await documentTextWorkerContext.watch();
+  esbuildContexts.push(documentTextWorkerContext);
+  console.log("👀 Watching document-text worker...");
 
   // 3. Preload watcher (using esbuild watch API)
   const preloadContext = await esbuild.context({

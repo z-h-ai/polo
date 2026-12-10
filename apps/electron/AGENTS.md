@@ -18,7 +18,7 @@ bun run electron:start            # Full build + run
 
 # Build
 bun run electron:build            # main + preload + renderer + resources + assets
-bun run electron:build:main       # esbuild: src/main → dist/main.cjs
+bun run electron:build:main       # esbuild: src/main → dist/main.cjs + dist/document-text-worker.cjs (conversion worker chunk)
 bun run electron:build:preload    # esbuild: preload scripts → dist/*-preload.cjs
 bun run electron:build:renderer   # Vite: React app → dist/renderer/
 
