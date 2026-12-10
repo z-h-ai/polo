@@ -1,9 +1,26 @@
 import * as React from 'react'
 import { useTranslation } from "react-i18next"
 import { Command as CommandPrimitive } from 'cmdk'
-import { Check, Minimize2 } from 'lucide-react'
+import { Check, Minimize2, NotebookPen } from 'lucide-react'
 import { Icon_Folder } from '@polo-ai/ui'
 import { cn } from '@/lib/utils'
+import { filterBySearchQuery } from '@polo-ai/shared/search'
+import {
+  buildPromptTemplatesSection,
+  matchSlashTrigger,
+  type SlashPromptItem,
+  type SlashPromptTemplate,
+} from './slash-command-menu-utils'
+
+// POO-305 D3: re-exported so existing consumers (and tests) keep one import
+// surface for the prompt group's pure pieces.
+export {
+  buildPromptTemplatesSection,
+  matchPromptRow,
+  matchSlashTrigger,
+  SLASH_TRIGGER_PATTERN,
+} from './slash-command-menu-utils'
+export type { SlashPromptItem, SlashPromptTemplate } from './slash-command-menu-utils'
 import {
   ViewportPortal,
   useCloseOnViewportResize,
@@ -56,7 +73,7 @@ export interface SlashSection {
   label: string
   /** POO-179: i18n key resolved at render time (see SlashCommand.labelKey). */
   labelKey?: string
-  items: (SlashCommand | SlashFolderItem)[]
+  items: (SlashCommand | SlashFolderItem | SlashPromptItem)[]
 }
 
 export interface CommandGroup {
@@ -152,30 +169,42 @@ function filterCommands(commands: SlashCommand[], filter: string): SlashCommand[
 }
 
 /** Check if an item is a folder */
-function isFolder(item: SlashCommand | SlashFolderItem): item is SlashFolderItem {
+function isFolder(item: SlashCommand | SlashFolderItem | SlashPromptItem): item is SlashFolderItem {
   return 'type' in item && item.type === 'folder'
 }
 
-/** Filter sections by label/id, keeping sections grouped */
+/** POO-305 D3: check if an item is a project prompt row */
+function isPrompt(item: SlashCommand | SlashFolderItem | SlashPromptItem): item is SlashPromptItem {
+  return 'type' in item && item.type === 'prompt'
+}
+
+/** Filter sections by label/id, keeping sections grouped. P3-17: prompt rows
+ * rank by MATCH TIER through the same tier-sorted matcher the 「+」 second
+ * layer uses (CMD-11) — the `/` panel used to keep the raw directory order;
+ * built-in commands/folders keep the substring rule and their order. */
 function filterSections(sections: SlashSection[], filter: string): SlashSection[] {
   if (!filter) return sections
   const lowerFilter = filter.toLowerCase()
 
-  // Filter items within each section, keeping section structure
   return sections
-    .map(section => ({
-      ...section,
-      items: section.items.filter(item =>
+    .map(section => {
+      const prompts = section.items.filter(isPrompt)
+      const others = section.items.filter((item): item is SlashCommand | SlashFolderItem => !isPrompt(item))
+      const keptPrompts = prompts.length > 0
+        ? filterBySearchQuery(prompts, filter, item => ({ name: item.name, description: item.description }))
+        : []
+      const keptOthers = others.filter(item =>
         item.label.toLowerCase().includes(lowerFilter) ||
         item.id.toLowerCase().includes(lowerFilter) ||
         item.description?.toLowerCase().includes(lowerFilter)
-      ),
-    }))
+      )
+      return { ...section, items: [...keptOthers, ...keptPrompts] }
+    })
     .filter(section => section.items.length > 0)
 }
 
 /** Flatten sections into a single array of items */
-function flattenSections(sections: SlashSection[]): (SlashCommand | SlashFolderItem)[] {
+function flattenSections(sections: SlashSection[]): (SlashCommand | SlashFolderItem | SlashPromptItem)[] {
   return sections.flatMap(section => section.items)
 }
 
@@ -352,6 +381,8 @@ export interface InlineSlashCommandProps {
   activeCommands?: SlashCommandId[]
   onSelectCommand: (commandId: SlashCommandId) => void
   onSelectFolder: (path: string) => void
+  /** POO-305 D3: picking a prompt row inserts `/名称 ` at the body start. */
+  onSelectPrompt?: (name: string) => void
   filter?: string
   position: { x: number; y: number }
   className?: string
@@ -364,6 +395,7 @@ export function InlineSlashCommand({
   activeCommands = [],
   onSelectCommand,
   onSelectFolder,
+  onSelectPrompt,
   filter = '',
   position,
   className,
@@ -390,14 +422,16 @@ export function InlineSlashCommand({
   }, [selectedIndex])
 
   // Handle item selection
-  const handleSelect = React.useCallback((item: SlashCommand | SlashFolderItem) => {
+  const handleSelect = React.useCallback((item: SlashCommand | SlashFolderItem | SlashPromptItem) => {
     if (isFolder(item)) {
       onSelectFolder(item.path)
+    } else if (isPrompt(item)) {
+      onSelectPrompt?.(item.name)
     } else {
       onSelectCommand(item.id)
     }
     onOpenChange(false)
-  }, [onSelectCommand, onSelectFolder, onOpenChange])
+  }, [onSelectCommand, onSelectFolder, onSelectPrompt, onOpenChange])
 
   // Keyboard navigation
   // Don't attach listener when no items - allows Enter to propagate to input handler
@@ -483,6 +517,31 @@ export function InlineSlashCommand({
             {section.items.map((item) => {
               const itemIndex = currentItemIndex++
               const isSelected = itemIndex === selectedIndex
+
+              if (isPrompt(item)) {
+                // POO-305 D3 (CMD-04): prompt rows show the name and the
+                // description, name first (D5 list-row discipline).
+                return (
+                  <div
+                    key={`${section.id}-${item.id}`}
+                    data-selected={isSelected}
+                    onClick={() => handleSelect(item)}
+                    onMouseEnter={() => setSelectedIndex(itemIndex)}
+                    className={cn(
+                      MENU_ITEM_STYLE,
+                      isSelected && MENU_ITEM_SELECTED
+                    )}
+                  >
+                    <div className="shrink-0 text-muted-foreground">
+                      <NotebookPen className={MENU_ICON_SIZE} strokeWidth={1.75} />
+                    </div>
+                    <div className="flex-1 min-w-0 truncate">
+                      <span>{item.name}</span>
+                      <span className="text-muted-foreground ml-1.5">{item.description}</span>
+                    </div>
+                  </div>
+                )
+              }
 
               if (isFolder(item)) {
                 // Folder item - single line with path
@@ -576,6 +635,8 @@ export interface UseInlineSlashCommandOptions {
   activeCommands?: SlashCommandId[]
   recentFolders?: string[]
   homeDir?: string
+  /** POO-305 D3: the project's prompts — appends the 「常用提示词」 group. */
+  promptTemplates?: ReadonlyArray<SlashPromptTemplate>
 }
 
 export interface UseInlineSlashCommandReturn {
@@ -588,6 +649,8 @@ export interface UseInlineSlashCommandReturn {
   activeCommands: SlashCommandId[]
   handleSelectCommand: (commandId: SlashCommandId) => string
   handleSelectFolder: (path: string) => string
+  /** POO-305 D3: strips the typed `/filter` token and returns the remainder. */
+  handleSelectPrompt: (name: string) => string
 }
 
 export function useInlineSlashCommand({
@@ -597,6 +660,7 @@ export function useInlineSlashCommand({
   activeCommands = [],
   recentFolders = [],
   homeDir,
+  promptTemplates,
 }: UseInlineSlashCommandOptions): UseInlineSlashCommandReturn {
   const [isOpen, setIsOpen] = React.useState(false)
   const [filter, setFilter] = React.useState('')
@@ -625,6 +689,13 @@ export function useInlineSlashCommand({
       items: [compactCommand],
     })
 
+    // POO-305 D3 (CMD-04): built-ins first (no title change), then the
+    // project's prompt group — only when the project actually has prompts
+    // (an empty or unavailable directory renders no group, D1).
+    if (promptTemplates && promptTemplates.length > 0) {
+      result.push(buildPromptTemplatesSection(promptTemplates))
+    }
+
     // Recent folders section - sorted alphabetically by folder name, show all
     if (recentFolders.length > 0) {
       const sortedFolders = [...recentFolders]
@@ -649,20 +720,22 @@ export function useInlineSlashCommand({
     }
 
     return result
-  }, [recentFolders, homeDir])
+  }, [recentFolders, homeDir, promptTemplates])
 
   const handleInputChange = React.useCallback((value: string, cursorPosition: number) => {
     // Store current state for handleSelect
     currentInputRef.current = { value, cursorPosition }
 
     const textBeforeCursor = value.slice(0, cursorPosition)
-    const slashMatch = textBeforeCursor.match(/(?:^|\s)\/(\w*)$/)
+    // POO-305 D3: the trigger recognizes Han characters and `-` (`/整` opens).
+    const slashFilter = matchSlashTrigger(textBeforeCursor)
+    const slashMatch = slashFilter !== null
 
     // Only show menu if we have sections with items
     const hasItems = sections.some(s => s.items.length > 0)
 
     if (slashMatch && hasItems) {
-      const filterText = slashMatch[1] || ''
+      const filterText = slashFilter
       // Check if there are any filtered results before opening menu
       // This ensures Enter key works normally when no matches exist
       const filteredSections = filterSections(sections, filterText)
@@ -734,6 +807,39 @@ export function useInlineSlashCommand({
     return result
   }, [onSelectFolder, slashStart])
 
+  // POO-305 D3 (CMD-04): picking a prompt strips the typed `/filter` token;
+  // the caller inserts `/名称 ` at the START of the remainder and places the
+  // caret after it. No semantic action fires from the hook — the insertion
+  // IS the application, and it needs the cleaned text, so it lives in the
+  // composer (FreeFormInput), unlike the built-ins' hook-level callbacks.
+  // POO-305 D4: the 「+」 menu picks through the SAME function.
+  // P3-15: the strip range re-derives from the LIVE input at pick time —
+  // whatever `/token` the caret sits on right now is the 键入段 and comes
+  // out. The old code trusted the hook's stale `slashStart`, so a 「+」 pick
+  // after a dismissed `/` panel (or an earlier filter session) left residue
+  // like `/发布检查清单 /整理` in the body. When the live caret does NOT sit
+  // on an open trigger (the `/` panel is open but the caret moved away), the
+  // panel's own slashStart strip still applies — that path keeps its exact
+  // previous behavior.
+  const handleSelectPrompt = React.useCallback((_name: string): string => {
+    const element = inputRef.current
+    const currentValue = element?.value ?? currentInputRef.current.value
+    const cursorPosition = element ? element.selectionStart : currentInputRef.current.cursorPosition
+    let result = currentValue
+    const beforeCaret = currentValue.slice(0, cursorPosition)
+    if (matchSlashTrigger(beforeCaret) !== null) {
+      const tokenStart = beforeCaret.lastIndexOf('/')
+      result = (currentValue.slice(0, tokenStart) + currentValue.slice(cursorPosition)).trim()
+    } else if (slashStart >= 0) {
+      const before = currentValue.slice(0, slashStart)
+      const after = currentValue.slice(cursorPosition)
+      result = (before + after).trim()
+    }
+
+    setIsOpen(false)
+    return result
+  }, [inputRef, slashStart])
+
   const close = React.useCallback(() => {
     setIsOpen(false)
     setFilter('')
@@ -750,5 +856,6 @@ export function useInlineSlashCommand({
     activeCommands,
     handleSelectCommand,
     handleSelectFolder,
+    handleSelectPrompt,
   }
 }

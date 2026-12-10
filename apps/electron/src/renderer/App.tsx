@@ -77,6 +77,8 @@ import {
 } from '@/atoms/sessions'
 import { sourcesAtom } from '@/atoms/sources'
 import { skillsAtom } from '@/atoms/skills'
+import { projectCallableSkillsAtomFamily, projectCallableSkillsScopeKey } from '@/atoms/projectCallableSkills'
+import { composerSkillAsLoadedSkill } from '@/components/ui/skill-mention-menu'
 import { extractBadges } from '@/lib/mentions'
 import { stripFailedOptimisticMessage } from '@/lib/send-failure'
 import { applyEventBillingBlock, applySendBlockedByLatch, applySendFailure } from '@/lib/send-failure-apply'
@@ -2699,8 +2701,21 @@ export default function App() {
       // Badges are self-contained for display in UserMessageBubble and viewer
       // Merge with any externally provided badges (e.g., from EditPopover context badges)
       // Use workspace slug (not UUID) for skill qualification - SDK expects "workspaceSlug:skillSlug"
+      // POO-306 D3: project callable skills the composer can insert join the
+      // badge lookup — the sent user message shows NAME + icon, not the slug.
+      const sentSession = store.get(sessionAtomFamily(sessionId)) as { projectId?: string; productSpaceId?: string } | null
+      const callableForBadges = (windowWorkspaceId && sentSession?.projectId && sentSession?.productSpaceId)
+        ? store.get(projectCallableSkillsAtomFamily(projectCallableSkillsScopeKey({
+          workspaceId: windowWorkspaceId,
+          productSpaceId: sentSession.productSpaceId,
+          projectId: sentSession.projectId,
+        }))).skills
+        : []
+      const badgeSkills = callableForBadges.length > 0
+        ? [...skills, ...callableForBadges.map(composerSkillAsLoadedSkill)]
+        : skills
       const mentionBadges: ContentBadge[] = windowWorkspaceSlug
-        ? extractBadges(message, skills, sources, windowWorkspaceSlug)
+        ? extractBadges(message, badgeSkills, sources, windowWorkspaceSlug)
         : []
       const badges: ContentBadge[] = [...(externalBadges || []), ...mentionBadges]
 
@@ -2841,6 +2856,7 @@ export default function App() {
       }))
     }
   }, [chatAccessStatus, checkAdminAccountDisabledBeforeSend, handleProjectLostError, llmConnections.length, llmConnectionsLoaded, store, updateSessionById, skills, sources, windowWorkspaceId, windowWorkspaceSlug, captureSendAttempt, resolveSendLease, commitBillingLatch, bindBillingLatchLease])
+
 
   // POO-177 QUOTA-01/02: the banner's manual billing refresh. The old U2
   // synchronous latch-clear is replaced by a real read: the canonical Admin

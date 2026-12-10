@@ -37,6 +37,11 @@ mock.module('@/components/ui/EditPopover', () => ({
   EditPopover: () => null,
   getEditConfig: () => ({}),
 }))
+// POO-306: the @-candidate half of this proof drives the generic mention
+// menu, whose module graph reaches the Vite-only pdfjs leaves — cut them
+// (same stubs as mention-menu.test.ts).
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: '' }))
+mock.module('pdfjs-dist', () => ({ GlobalWorkerOptions: { workerSrc: '' }, getDocument: () => ({}) }))
 mock.module('@/context/AppShellContext', () => ({
   useActiveWorkspace: () => ({ remoteServer: false }),
   useAppShellContext: () => ({
@@ -47,7 +52,11 @@ mock.module('@/context/AppShellContext', () => ({
 
 const { cleanup, render, screen } = await import('@testing-library/react')
 const { SkillsListPanel } = await import('../../app-shell/SkillsListPanel')
-const { InlineSkillMention } = await import('../skill-mention-menu')
+// POO-306 D5 rewrote skill-mention-menu.tsx into the project-scope `$` panel
+// (ProjectCallableSkill rows — personal skills never appear there, so the
+// creator-safety badge surface lives only in the generic `@` menu now). The
+// @-candidate half of this proof therefore drives InlineMentionMenu.
+const { InlineMentionMenu } = await import('../mention-menu')
 
 const skill = {
   slug: 'review-skill',
@@ -105,10 +114,20 @@ describe('Creator Skill failed safety surfaces', () => {
     expect(screen.getByText('Safety status could not be refreshed')).toBeTruthy()
 
     cleanup()
-    render(withI18n(createElement(InlineSkillMention, {
+    render(withI18n(createElement(InlineMentionMenu, {
       open: true,
       onOpenChange: () => {},
-      skills: [skill],
+      sections: [{
+        id: 'skills',
+        label: 'Skills',
+        items: [{
+          id: skill.slug,
+          type: 'skill' as const,
+          label: skill.metadata.name,
+          description: skill.metadata.description,
+          skill,
+        }],
+      }],
       onSelect: () => {},
       position: { x: 100, y: 100 },
       workspaceId: 'workspace-one',

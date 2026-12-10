@@ -25,6 +25,7 @@ import {
   ProjectContextReadArgsRefinedSchema,
   ProjectContextSuggestArgsSchema,
   ProposeProjectSkillArgsSchema,
+  ProposeProjectPromptArgsSchema,
   PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES,
   PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES,
   PC_DISTILL_RESULT_MARKER,
@@ -564,5 +565,47 @@ export async function handleProposeProjectSkill(ctx: SessionToolContext, args: u
     fileCount: validatedFiles.length,
     saved: false,
     message: `已向用户发出项目技能草稿「${parsed.data.name}」（包含 ${validatedFiles.length} 个文件）。草稿尚未保存，等待用户确认后才会写入项目技能库。`,
+  }));
+}
+
+/**
+ * POO-305 (CMD-06): propose a project prompt draft to the user. Performs
+ * structural validation ONLY and emits a structured draft event via the host
+ * facade — NEVER writes to the database. The full contract rules (name
+ * pattern, reserved names, NUL guard, UTF-8 byte ceiling) re-validate in the
+ * server-core facade against the generated contract schemas.
+ */
+export async function handleProposeProjectPrompt(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.proposePrompt !== 'function') {
+    return errorResponse('当前会话不在项目常用提示词范围内，无法发起常用提示词草稿');
+  }
+
+  const parsed = parseArgs(ProposeProjectPromptArgsSchema, args);
+  if (!parsed.ok) {
+    return errorResponse(`Invalid propose_project_prompt arguments: ${parsed.error}`);
+  }
+
+  let emitResult: Awaited<ReturnType<NonNullable<typeof facade.proposePrompt>>>;
+  try {
+    emitResult = await facade.proposePrompt({
+      name: parsed.data.name,
+      description: parsed.data.description,
+      body: parsed.data.body,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`propose_project_prompt failed: ${message}`);
+  }
+
+  if (!emitResult.ok) {
+    return errorResponse(`propose_project_prompt failed: ${emitResult.error}`);
+  }
+
+  return successResponse(JSON.stringify({
+    draftId: emitResult.draftId,
+    name: parsed.data.name,
+    saved: false,
+    message: `已向用户发出常用提示词草稿「${parsed.data.name}」。草稿尚未保存，等待用户确认后才会写入项目的常用提示词库。`,
   }));
 }

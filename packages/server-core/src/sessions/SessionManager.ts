@@ -7594,6 +7594,17 @@ export class SessionManager implements ISessionManager {
                     draft,
                   )
                 },
+                // POO-305 (CMD-06): the prompt draft rides the same live-session
+                // guard and the LOCAL_ONLY pprompt:draftProposed channel —
+                // ephemeral UI-only, no disk write.
+                emitProjectPromptDraft: (draft) => {
+                  if (this.sessions.get(managed.id) !== managed) return
+                  this.eventSink?.(
+                    RPC_CHANNELS.projectPrompts.DRAFT_PROPOSED,
+                    { to: 'workspace', workspaceId: managed.workspace.id },
+                    draft,
+                  )
+                },
               }),
           }
           : {}),

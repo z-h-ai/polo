@@ -32,6 +32,7 @@ import {
   Info,
   MailOpen,
   Settings2,
+  NotebookPen,
 } from "lucide-react"
 // SessionStatusIcons no longer used - icons come from dynamic sessionStatuses
 import { SourceAvatar } from "@/components/ui/source-avatar"
@@ -115,6 +116,7 @@ import {
   resolveUsedSkillSelectDecision,
   selectEnterpriseSpaceSkills,
   subscribeOpenProjectSkillDetail,
+  subscribeOpenProjectSkillsView,
   subscribeOpenUsedSkill,
   subscribeProjectSkillSaved,
   upsertProjectSkill,
@@ -122,6 +124,17 @@ import {
   USED_SKILL_SELECT_TIMEOUT_MS,
   type PendingUsedSkillSelect,
 } from "@/components/project-skills/project-skills-utils"
+import { ProjectPromptsPage, ProjectPromptDetailPage, ProjectPromptEditorDialog } from "@/components/project-prompts/ProjectPromptsPage"
+import { ProjectPromptReviewPanel } from "@/components/project-prompts/ProjectPromptReviewPanel"
+import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkillsViewOpen } from "@/atoms/projectPrompts"
+import {
+  extractPpromptErrorCode,
+  getPpromptErrorMessage,
+  resolveProjectPromptsSelection,
+  subscribeOpenProjectPromptsView,
+} from "@/components/project-prompts/project-prompts-utils"
+import type { CreateProjectPromptInput, ProjectPrompt } from "@polo-ai/shared/protocol"
+import { PROJECT_PROMPT_COUNT_SOFT_LIMIT } from "@polo-ai/shared/protocol"
 import type { ProjectSkill, ProjectSkillEnablement, ProjectSkillLocalState } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
@@ -2054,6 +2067,10 @@ function AppShellContent({
     // a personal submit publishes in place).
     setProjectSkillsMain(committedSpaceKind === 'personal' ? 'detail' : main)
     setProjectSkillsHistoryOpen(false)
+    // POO-305: the two project views overlay the same main area — mutual
+    // exclusion keeps one overlay authoritative.
+    setProjectPromptsViewOpen(false)
+    setSelectedProjectPromptId(null)
     if (navigatorAsOverlay) handleRestoreSessionList()
   }, [committedSpaceKind, navigatorAsOverlay, handleRestoreSessionList])
 
@@ -2065,6 +2082,153 @@ function AppShellContent({
     clearProjectSkillsSelection()
     if (navigatorAsOverlay) collapseSessionList()
   }, [clearProjectSkillsSelection, navigatorAsOverlay, collapseSessionList])
+
+  // ==========================================================================
+  // POO-305 D5 — the project prompts view state. Same pattern as the skills
+  // view above: the list rides the navigator slot, the detail overlays the
+  // content panels; the two project views are mutually exclusive.
+  // ==========================================================================
+  const [projectPromptsViewOpen, setProjectPromptsViewOpen] = useState(false)
+  const [selectedProjectPromptId, setSelectedProjectPromptId] = useState<string | null>(null)
+  // D7: the review area is the prompts view's second main ('detail'|'review');
+  // the pending count loads while the view is open (reviewer-gated wire).
+  const [projectPromptsMain, setProjectPromptsMain] = useState<'detail' | 'review'>('detail')
+  const [projectPromptsPendingReviewCount, setProjectPromptsPendingReviewCount] = useState(0)
+  // CMD-12: the create editor opens straight from the 「+」 menu; hosted here
+  // so both the page's 「+」 and the bus event land on one dialog.
+  const [projectPromptsCreateOpen, setProjectPromptsCreateOpen] = useState(false)
+  const [projectPromptsSaving, setProjectPromptsSaving] = useState(false)
+  const [projectPromptsCreateError, setProjectPromptsCreateError] = useState<string | null>(null)
+
+  // D1/D5: the shared prompt directory (atom family — the composer surfaces
+  // and this view read ONE cached list; a failed refresh keeps the last good
+  // answer and raises the unavailable face).
+  const projectPromptsDirectory = useProjectPrompts(projectSkillsScope)
+
+  const resolvedProjectPromptsSelection = useMemo(
+    () => resolveProjectPromptsSelection({
+      isCompact: isAutoCompact,
+      viewOpen: projectPromptsViewOpen,
+      selectedPromptId: selectedProjectPromptId,
+      prompts: projectPromptsDirectory.prompts,
+    }),
+    [isAutoCompact, projectPromptsViewOpen, selectedProjectPromptId, projectPromptsDirectory.prompts],
+  )
+  useEffect(() => {
+    if (resolvedProjectPromptsSelection.promptId !== selectedProjectPromptId) {
+      setSelectedProjectPromptId(resolvedProjectPromptsSelection.promptId)
+    }
+  }, [resolvedProjectPromptsSelection, selectedProjectPromptId])
+
+  const selectedProjectPrompt = useMemo(
+    () => (resolvedProjectPromptsSelection.promptId
+      ? projectPromptsDirectory.prompts.find((p) => p.id === resolvedProjectPromptsSelection.promptId) ?? null
+      : null),
+    [resolvedProjectPromptsSelection.promptId, projectPromptsDirectory.prompts],
+  )
+
+  const openProjectPromptsView = useCallback((main: 'detail' | 'review' = 'detail') => {
+    setProjectPromptsViewOpen(true)
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
+    setSelectedProjectPromptId(null) // desktop reducer default-selects the first
+    setProjectPromptsMain(main)
+    if (navigatorAsOverlay) handleRestoreSessionList()
+  }, [clearProjectSkillsSelection, navigatorAsOverlay, handleRestoreSessionList])
+
+  // P1-4: the two project views were only HALF mutually exclusive —
+  // `openProjectSkillsView` closed the prompts view, but the sidebar 技能 nav
+  // and the draft-card / used-skill / 添加技能 bus entries set the skills view
+  // open DIRECTLY and left the prompts overlay alive. One guard covers every
+  // path: skills view open ⇒ prompts view closed (the hook lives beside the
+  // prompts atom and is behavior-tested in isolation).
+  const closeProjectPromptsViewForSkills = useCallback(() => {
+    setProjectPromptsViewOpen(false)
+    setSelectedProjectPromptId(null)
+    setProjectPromptsCreateOpen(false)
+  }, [])
+  usePromptsViewClosedWhileSkillsViewOpen(projectSkillsViewOpen, closeProjectPromptsViewForSkills)
+
+  // D7: the pending-proposal count rides the view being open (and refreshes
+  // after every decision). Non-reviewers get a forbidden answer → 0.
+  // P3-10 (修正单): like the skills sidebar, the count is NOT cleared when the
+  // view closes — the last value persists (and the sidebar label keeps
+  // matching the 「待审核 (N)」 row); it re-syncs on the next view open and on
+  // every project switch (see the project-switch reset below).
+  const refreshProjectPromptProposals = useCallback(async () => {
+    if (!projectSkillsScope) return
+    try {
+      const res = await window.electronAPI.ppromptListProposals(projectSkillsScope)
+      setProjectPromptsPendingReviewCount(res.proposals.length)
+    } catch {
+      setProjectPromptsPendingReviewCount(0)
+    }
+  }, [projectSkillsScope])
+  useEffect(() => {
+    if (!projectPromptsViewOpen) return
+    void refreshProjectPromptProposals()
+  }, [projectPromptsViewOpen, refreshProjectPromptProposals])
+
+  /** 返回对话 — closes the prompts view (same leave-the-view path as skills). */
+  const handleProjectPromptsCloseView = useCallback(() => {
+    setProjectPromptsViewOpen(false)
+    setSelectedProjectPromptId(null)
+    setProjectPromptsCreateOpen(false)
+    setProjectPromptsMain('detail')
+    if (navigatorAsOverlay) collapseSessionList()
+  }, [navigatorAsOverlay, collapseSessionList])
+
+  /** Create flow (CMD-07 / CMD-12): ppromptCreate → refresh + select. A
+   * failed save keeps the dialog open with the localized wire error. P3-9:
+   * `refreshProjectPrompts()` now RESOLVES after the directory write, so the
+   * selection set below lands on a list that already contains the new id —
+   * the selection reducer keeps it instead of falling back to the first row. */
+  const handleProjectPromptCreate = useCallback(async (input: CreateProjectPromptInput) => {
+    if (!projectSkillsScope) return
+    setProjectPromptsSaving(true)
+    setProjectPromptsCreateError(null)
+    try {
+      const res = await window.electronAPI.ppromptCreate({
+        workspaceId: projectSkillsScope.workspaceId,
+        productSpaceId: projectSkillsScope.productSpaceId,
+        projectId: projectSkillsScope.projectId,
+        input,
+      })
+      await refreshProjectPrompts()
+      setProjectPromptsCreateOpen(false)
+      setSelectedProjectPromptId(res.prompt.id)
+    } catch (error) {
+      console.error('[AppShell] Failed to create project prompt:', error)
+      // P3-11: the read-only fence has its own line (the shared error mapper
+      // cannot be taught the code without touching the unlisted utils file).
+      setProjectPromptsCreateError(
+        extractPpromptErrorCode(error) === 'pprompt_read_only'
+          ? t('projectPrompts.error.readOnly')
+          : getPpromptErrorMessage(error, t),
+      )
+    } finally {
+      setProjectPromptsSaving(false)
+    }
+  }, [projectSkillsScope, t])
+
+  // CMD-12: the composer's 「新建常用提示词…」 opens the view straight into
+  // the create editor; the draft card's 查看常用提示词 selects its saved
+  // prompt.
+  useEffect(() => {
+    return subscribeOpenProjectPromptsView((event) => {
+      if (event.projectId !== projectSkillsScope?.projectId) return
+      openProjectPromptsView()
+      if (event.create) {
+        setProjectPromptsCreateOpen(true)
+        setProjectPromptsCreateError(null)
+      }
+      if (event.selectPromptId) {
+        // Park the selection: the refreshed directory carries the saved
+        // prompt, and the reducer keeps it once the list contains the id.
+        setSelectedProjectPromptId(event.selectPromptId)
+      }
+    })
+  }, [projectSkillsScope?.projectId, openProjectPromptsView])
 
   // POO-253 v2: the amber「待审核 (N)」sidebar row — built here, INSERTED by
   // projectTabSidebarItems right after nav:projectSkills, and ONLY when the
@@ -2095,6 +2259,18 @@ function AppShellContent({
     setProjectSkillsLocalStates({})
     setProjectSkillsPendingReviewCount(0)
   }, [activeProjectId, isProjectTab, clearProjectSkillsSelection])
+
+  // P3-16: the prompts view state resets on a project switch too — the same
+  // discipline as the skills reset above (a parked selection, an open create
+  // dialog, the review main and the pending count must not survive into the
+  // next project; the directory itself is scope-keyed in the atom).
+  useEffect(() => {
+    setProjectPromptsViewOpen(false)
+    setSelectedProjectPromptId(null)
+    setProjectPromptsCreateOpen(false)
+    setProjectPromptsMain('detail')
+    setProjectPromptsPendingReviewCount(0)
+  }, [activeProjectId, isProjectTab])
 
   useEffect(() => {
     if (!projectSkillsScope) return
@@ -2157,15 +2333,22 @@ function AppShellContent({
       }
       if (navigatorAsOverlay) handleRestoreSessionList()
     })
+    // POO-306 D4: the composer's 「添加技能到项目…」 opens the skills view
+    // (no selection — the roster/list is the landing the user asked for).
+    const unsubOpenSkillsView = subscribeOpenProjectSkillsView((event) => {
+      if (event.projectId !== projectSkillsScope.projectId) return
+      openProjectSkillsView()
+    })
     return () => {
       unsubSaved()
       unsubOpen()
       unsubOpenUsedSkill()
+      unsubOpenSkillsView()
     }
     // projectSkillsList is read for the open-used-skill decision; the
     // subscriptions re-arm on list refreshes (refreshProjectSkills' identity
     // follows the list too).
-  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList, refreshProjectSkills, projectSkillsList])
+  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList, refreshProjectSkills, projectSkillsList, openProjectSkillsView])
 
   // POO-293 B3 (P1-B): consume the parked used-skill selection once the list
   // contains its id; clear it when the skills view closes or after the
@@ -2486,6 +2669,99 @@ function AppShellContent({
     handleProjectSkillsImportFromEmpty,
     t,
   ])
+
+  // POO-305 D5: the prompts view's main-area overlay — the detail page when a
+  // prompt is selected; null otherwise (the navigator list IS the page; an
+  // empty project shows its empty state + 新建 button in the list, and the
+  // compact 'hidden' case keeps the chat foreground — same reducer logic as
+  // the skills view, minus the review/detail variants that POO-305's later
+  // commits add).
+  const projectPromptsOverlayState = useMemo(() => {
+    if (!isProjectTab || !projectPromptsViewOpen) return 'closed'
+    if (projectPromptsMain === 'review') return 'review'
+    if (isAutoCompact) return selectedProjectPrompt ? 'detail' : 'hidden'
+    return selectedProjectPrompt ? 'detail' : 'empty'
+  }, [isProjectTab, projectPromptsViewOpen, projectPromptsMain, isAutoCompact, selectedProjectPrompt])
+  const projectPromptsForceNavigatorVisible = isAutoCompact
+    && projectPromptsViewOpen
+    && (projectPromptsOverlayState === 'hidden' || projectPromptsOverlayState === 'review')
+  const projectPromptsContentOverlay = useMemo(() => {
+    if (!isProjectTab || !projectPromptsViewOpen || !projectSkillsScope || !activeProject) {
+      return null
+    }
+    if (projectPromptsOverlayState === 'hidden') return null
+    if (projectPromptsOverlayState === 'review') {
+      return (
+        <ProjectPromptReviewPanel
+          scope={projectSkillsScope}
+          prompts={projectPromptsDirectory.prompts}
+          resolveMemberName={resolveProjectMemberName}
+          onBack={() => setProjectPromptsMain('detail')}
+          onDecided={() => {
+            void refreshProjectPrompts()
+            void refreshProjectPromptProposals()
+          }}
+        />
+      )
+    }
+    if (projectPromptsOverlayState === 'detail' && selectedProjectPrompt) {
+      return (
+        <ProjectPromptDetailPage
+          scope={projectSkillsScope}
+          prompt={selectedProjectPrompt}
+          isCompact={isAutoCompact}
+          resolveMemberName={resolveProjectMemberName}
+          // P3-14: the edit dialog's uniqueness pre-check sees the WHOLE
+          // directory (minus the prompt's own name inside the collector), so
+          // a rename to an existing name is flagged before the wire.
+          directoryNames={projectPromptsDirectory.prompts.map((prompt) => prompt.name)}
+          onBack={handleProjectPromptsCloseView}
+          onBackToList={() => setSelectedProjectPromptId(null)}
+          onDeleted={() => {
+            setSelectedProjectPromptId(null)
+            void refreshProjectPrompts()
+          }}
+          onSaved={() => { void refreshProjectPrompts() }}
+        />
+      )
+    }
+    // Desktop 'empty': the navigator list already shows the project's empty
+    // state with its 新建 entry — no duplicate overlay (deviation from the
+    // skills view's dual-entry empty page, noted in the card report).
+    return null
+  }, [
+    isProjectTab,
+    isAutoCompact,
+    projectPromptsViewOpen,
+    projectSkillsScope,
+    projectPromptsOverlayState,
+    projectPromptsMain,
+    projectPromptsDirectory.prompts,
+    selectedProjectPrompt,
+    activeProject,
+    resolveProjectMemberName,
+    handleProjectPromptsCloseView,
+    refreshProjectPrompts,
+    refreshProjectPromptProposals,
+  ])
+
+  // The create editor lives at the shell level: the page's 「+」, the list's
+  // empty-state entry and the composer's 「新建常用提示词…」 bus event all
+  // land here (CMD-07 / CMD-12).
+  const projectPromptsCreateDialog = (isProjectTab && projectSkillsScope) ? (
+    <ProjectPromptEditorDialog
+      open={projectPromptsCreateOpen}
+      editing={null}
+      existingNames={projectPromptsDirectory.prompts.map((prompt) => prompt.name)}
+      // P3-11: the per-project 100-prompt ceiling pre-checks here with its own
+      // line (the wire answers pprompt_validation_error; the client explains).
+      countLimitReached={projectPromptsDirectory.prompts.length >= PROJECT_PROMPT_COUNT_SOFT_LIMIT}
+      saving={projectPromptsSaving}
+      errorMessage={projectPromptsCreateError}
+      onCancel={() => { if (!projectPromptsSaving) { setProjectPromptsCreateOpen(false); setProjectPromptsCreateError(null) } }}
+      onSave={(input) => { void handleProjectPromptCreate(input) }}
+    />
+  ) : null
 
   const workspaceSessionMetas = useMemo(() => {
     const metas = Array.from(sessionMetaMap.values())
@@ -3380,6 +3656,16 @@ function AppShellContent({
     defaultTitle: listTitle,
     projectSkillsTitle: t('projectSkills.title'),
   }), [isProjectTab, projectSkillsViewOpen, navState, listTitle, t])
+  // POO-305 D5: the prompts view shares the navigator header — the two
+  // project views are mutually exclusive, so the open one wins the title.
+  const projectPromptsNavHeaderState = useMemo(() => resolveProjectSkillsNavigatorState({
+    isProjectTab,
+    projectSkillsViewOpen: projectPromptsViewOpen,
+    isSessionsNav: isSessionsNavigation(navState),
+    defaultTitle: listTitle,
+    projectSkillsTitle: t('projectPrompts.title'),
+  }), [isProjectTab, projectPromptsViewOpen, navState, listTitle, t])
+  const projectNavHeaderState = projectPromptsViewOpen ? projectPromptsNavHeaderState : projectSkillsNavHeaderState
   // Each node renders with condensed height (compact: true) since many labels expected.
   // Clicking any label navigates to its filter view; the chevron toggles expand/collapse.
   const buildLabelSidebarItems = useCallback((nodes: LabelTreeNode[]): any[] => {
@@ -3631,6 +3917,23 @@ function AppShellContent({
                           setProjectSkillsMain('detail')
                         },
                       },
+                      // POO-305 D5 (CMD-10): 「常用提示词」 rides right after
+                      // 技能 (and its 待审核 row, which the sidebar trim inserts
+                      // after nav:projectSkills) — the Q5-B placement. D7: for
+                      // reviewers with pending proposals, the row's count IS
+                      // the review count (no second 待审核 row).
+                      {
+                        id: "nav:projectPrompts",
+                        title: t("projectPrompts.sidebarTitle"),
+                        label: projectPromptsPendingReviewCount > 0
+                          ? String(projectPromptsPendingReviewCount)
+                          : (projectPromptsDirectory.prompts.length > 0 ? String(projectPromptsDirectory.prompts.length) : undefined),
+                        icon: NotebookPen,
+                        variant: (projectPromptsViewOpen && (projectPromptsMain === 'detail' || projectPromptsPendingReviewCount === 0)) ? "default" as const : "ghost" as const,
+                        onClick: () => {
+                          openProjectPromptsView('detail')
+                        },
+                      },
                     ] : []),
                     // --- Separator ---
                     { id: "separator:chats-sources", type: "separator" },
@@ -3776,7 +4079,7 @@ function AppShellContent({
               className="h-full flex flex-col min-w-0 relative z-panel"
             >
             <PanelHeader
-              title={projectSkillsNavHeaderState.title}
+              title={projectNavHeaderState.title}
               compensateForStoplight={navigatorHeaderCompensates}
               rightSidebarButton={(() => {
                 // POO-253 v2 (render-review R3): the compact header X reduces in
@@ -3861,7 +4164,7 @@ function AppShellContent({
                       POO-202: the desktop trigger sits in the right cluster (titleAccessory slot) so the
                       header reads left·center·right — sidebar toggle, centered title, filter; compact
                       (mobile) keeps the combined control in the right action cluster below. */}
-                  {projectSkillsNavHeaderState.showSessionListFilter && !isAutoCompact && (
+                  {projectNavHeaderState.showSessionListFilter && !isAutoCompact && (
                     <DropdownMenu onOpenChange={(open) => { if (!open) { setFilterDropdownQuery(''); setFilterAltHeld(false) } }}>
                       <DropdownMenuTrigger asChild>
                         <HeaderIconButton
@@ -4429,7 +4732,7 @@ function AppShellContent({
               }
               actions={
                 <>
-                  {projectSkillsNavHeaderState.showSessionListFilter && isAutoCompact && (
+                  {projectNavHeaderState.showSessionListFilter && isAutoCompact && (
                     <CompactSessionListFilter
                       listFilter={listFilter}
                       setListFilter={setListFilter}
@@ -4491,8 +4794,24 @@ function AppShellContent({
             />
             {/* POO-253 v2: the navigator slot carries ONLY the skills list —
                 detail / review / empty render in the content-panel overlay
-                (PanelStackContainer contentOverlay), the 三栏 layout. */}
-            {isProjectTab && projectSkillsViewOpen && projectSkillsScope && activeProject ? (
+                (PanelStackContainer contentOverlay), the 三栏 layout.
+                POO-305 D5: the prompts view rides the same slot, mutually
+                exclusive with the skills view. */}
+            {isProjectTab && projectPromptsViewOpen && projectSkillsScope && activeProject ? (
+              <ProjectPromptsPage
+                key={`prompts-${projectSkillsScope.projectId}`}
+                scope={projectSkillsScope}
+                prompts={projectPromptsDirectory.prompts}
+                loadFailed={projectPromptsDirectory.loadFailed}
+                onRetry={projectPromptsDirectory.reload}
+                selectedPromptId={resolvedProjectPromptsSelection.promptId}
+                hideTitle
+                pendingReviewCount={projectPromptsPendingReviewCount}
+                onOpenReview={() => setProjectPromptsMain('review')}
+                onSelectPrompt={(prompt) => { setProjectPromptsMain('detail'); setSelectedProjectPromptId(prompt.id) }}
+                onCreate={() => { setProjectPromptsCreateOpen(true); setProjectPromptsCreateError(null) }}
+              />
+            ) : isProjectTab && projectSkillsViewOpen && projectSkillsScope && activeProject ? (
               <ProjectSkillsListPanel
                 key={projectSkillsScope.projectId}
                 scope={projectSkillsScope}
@@ -4680,8 +4999,8 @@ function AppShellContent({
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
           // POO-253 v2: the skills view main area — detail / review / empty —
           // overlays the content panels (chat stays mounted underneath).
-          contentOverlay={projectSkillsContentOverlay}
-          forceNavigatorVisible={projectSkillsForceNavigatorVisible}
+          contentOverlay={projectSkillsContentOverlay ?? projectPromptsContentOverlay}
+          forceNavigatorVisible={projectSkillsForceNavigatorVisible || projectPromptsForceNavigatorVisible}
           // POO-249 PROJ-UI-01: no leftmost navigation column → the first
           // content panel clears the macOS traffic lights itself (?focused=
           // true keeps its own always-on compensation through
@@ -5034,6 +5353,11 @@ function AppShellContent({
           />
         </>
       )}
+
+      {/* POO-305 D5/CMD-12: the project prompt create editor (hosted at the
+          shell level; the page's 「+」, the empty state and the composer bus
+          all open it). */}
+      {projectPromptsCreateDialog}
 
       {/* Delete automation confirmation dialog */}
       <Dialog open={!!automationPendingDelete} onOpenChange={(open) => { if (!open) setAutomationPendingDelete(null) }}>

@@ -40,6 +40,9 @@ import {
   type ProjectSkillImportFromLocalIpcInput,
   type ProjectSkillImportFromPersonalIpcInput,
   type ProjectSkillListIpcInput,
+  type ProjectSkillListCallableIpcInput,
+  type ProjectSkillListCallableResult,
+  type ProjectCallableSkill,
   type ProjectSkillListPersonalSkillsIpcInput,
   type ProjectSkillListPersonalSkillsResult,
   type ProjectSkillLocalState,
@@ -86,7 +89,7 @@ import {
   isRuntimeOfflineReadOnly,
   isRuntimeProductSpaceRestricted,
 } from '../runtime/product-space-executions'
-import { loadProductSpaceSkills } from '../runtime/canonical-skills'
+import { loadProductSpaceSkills, type CanonicalSkillScope } from '../runtime/canonical-skills'
 import {
   ProjectSkillsAdminUnavailableError,
   projectSkillsErrorCodeOf,
@@ -98,6 +101,7 @@ import {
   clearProjectSkillLocalState,
   evaluateProjectSkillLocalStates,
   invalidateProjectSkillProposalsReconciliationCache,
+  loadEnterpriseProjectSkillCatalog,
   projectSkillsProjectionRoot,
   recordProjectSkillProposalSubmission,
   recordProjectSkillPublish,
@@ -848,6 +852,88 @@ export async function pskillList(
   invalidateProjectSkillProposalsReconciliationCache(input.projectId, scope.accountId)
   await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, response, scope.accountId)
   return response
+}
+
+// ============================================================================
+// POO-306 D2 — the composer's callable-skill directory (pskill:listCallable)
+// ============================================================================
+
+/**
+ * Maps one entry of the turn loader's merged catalog to the wire shape.
+ * Exported pure for the isolated suite; every field is derived from the
+ * LoadedSkill itself — disabled skills and same-slug-shadowed space skills
+ * never reach this function (the catalog already dropped them).
+ */
+export function toProjectCallableSkill(skill: LoadedSkill): ProjectCallableSkill {
+  return {
+    slug: skill.slug,
+    name: skill.metadata.name,
+    description: skill.metadata.description ?? '',
+    icon: skill.metadata.icon ?? null,
+    source: skill.projectSkill ? 'project' : 'space',
+    skillId: skill.projectSkill?.id ?? null,
+    // The canonical installation metadata carries no displayable space name
+    // (only subject ids); the nullable key stays reserved for a future
+    // source of one.
+    spaceName: null,
+  }
+}
+
+/**
+ * POO-306 D2: the read-only "nameable in THIS project" directory for the
+ * composer ('+' menu / '$' panel). Loads through the SAME turn loader the
+ * model uses (`loadEnterpriseProjectSkillCatalog`), so what the picker lists
+ * is exactly what a `[skill:slug]` mention resolves. Scope construction and
+ * re-verification mirror the `canonicalSkills.load` callback / the POO-293
+ * per-message catalog load (trusted scope + fence generation + post-await
+ * CAS); a read-only (non-active) space loads nothing.
+ */
+export async function pskillListCallableSkills(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillListCallableIpcInput,
+): Promise<ProjectSkillListCallableResult> {
+  void deps
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+
+  const generation = getRuntimeFenceGeneration()
+  const canonicalScope: CanonicalSkillScope = {
+    accountId: scope.accountId,
+    productSpaceId: scope.space.id,
+    fenceGeneration: generation,
+  }
+  // Same rule as the turn loader's resolveCanonicalSkillContext gate: a
+  // read-only space starts no turns and names no skills. The runtime fences
+  // are checked too — aligned with `assertWritable` (复查 P3): an offline
+  // read-only runtime or a restricted space serves the same empty directory,
+  // without implying the reader-backed `scope.space.accessMode` is the only
+  // authority.
+  if (isRuntimeOfflineReadOnly()
+    || scope.space.accessMode !== 'active'
+    || isRuntimeProductSpaceRestricted(scope.space.id)) {
+    return { skills: [] }
+  }
+
+  const catalog = await loadEnterpriseProjectSkillCatalog({
+    workspaceRootPath: scope.workspace.rootPath,
+    projectId: input.projectId,
+    scope: canonicalScope,
+    // Honor the service-level test seam for space-skill injection; production
+    // callers keep the catalog's own canonical loader (same as session turns).
+    ...(spaceSkillsLoaderOverride ? { loadSpaceSkills: spaceSkillsLoaderOverride } : {}),
+  })
+  assertScopeCurrent(scope)
+  // POO-293 patch A3/A4 degradation: when the project-skill list is unusable
+  // the catalog degrades to space skills only — presenting that as the
+  // picker's truth would silently hide real project skills, so the channel
+  // refuses instead and the renderer keeps its previous list + retry.
+  if (catalog.projectListUnavailable) {
+    throw pskillError('pskill_service_unavailable', 'Project skill list is currently unavailable')
+  }
+
+  return { skills: catalog.callable.map(toProjectCallableSkill) }
 }
 
 async function resolveSafeProjectedSkillDir(

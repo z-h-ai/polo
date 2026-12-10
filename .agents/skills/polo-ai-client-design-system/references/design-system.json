@@ -112,7 +112,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs",
-      "sha256": "8ee2ead08fa1bcce8c2cea675fea02e15e989cc2d42c2461c07cc14194e452f4",
+      "sha256": "11175dc4f8865ddd81dda877b9bb3517827404888a1b0574a86827e9ca6d017c",
       "role": "implementation",
       "scope": "当前实现基线生成器：vite 配置（alias @→renderer 源码，单文件内联，模块图与 watch 文件收集入输入指纹，确定性构建无时间戳）"
     },

@@ -137,6 +137,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // local import/export and personal-skill picker read/write local OS disk and
   // credentials never cross the IPC boundary.
   RPC_CHANNELS.projectSkills.LIST,
+  // POO-306 D2: the callable-skill read loads through the device's trusted
+  // Admin session inside the local server — nothing here is workspace-routable.
+  RPC_CHANNELS.projectSkills.LIST_CALLABLE,
   RPC_CHANNELS.projectSkills.GET_SOURCE,
   RPC_CHANNELS.projectSkills.GET_FILES,
   RPC_CHANNELS.projectSkills.CREATE,
@@ -161,6 +164,19 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES,
   RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL,
   RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL,
+
+  // pprompt — Enterprise Project Prompts (POO-305). Every channel runs on the
+  // local Electron main/server side through the device's trusted Admin session
+  // (same boundary as the pskill block); nothing here is workspace-routable.
+  // DRAFT_PROPOSED is the ephemeral draft push from propose_project_prompt.
+  RPC_CHANNELS.projectPrompts.LIST,
+  RPC_CHANNELS.projectPrompts.CREATE,
+  RPC_CHANNELS.projectPrompts.UPDATE,
+  RPC_CHANNELS.projectPrompts.DELETE,
+  RPC_CHANNELS.projectPrompts.SUBMIT_PROPOSAL,
+  RPC_CHANNELS.projectPrompts.LIST_PROPOSALS,
+  RPC_CHANNELS.projectPrompts.DECIDE_PROPOSAL,
+  RPC_CHANNELS.projectPrompts.DRAFT_PROPOSED,
 
   // pm — Project members & projects (POO-205). POO-196's enterprise creation
   // and targeted invitation channels are RETIRED (organizations come from the

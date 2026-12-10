@@ -382,6 +382,14 @@ const EXPECTED_CHANNELS: string[] = [
   "pm:updateProjectMember",
   "power:getKeepAwake",
   "power:setKeepAwake",
+  "pprompt:create",
+  "pprompt:decideProposal",
+  "pprompt:delete",
+  "pprompt:draftProposed",
+  "pprompt:list",
+  "pprompt:listProposals",
+  "pprompt:submitProposal",
+  "pprompt:update",
   "preferences:getHomeQuickAccess",
   "preferences:getHomeRecentApps",
   "preferences:getOrganizationContextStorage",
@@ -426,6 +434,7 @@ const EXPECTED_CHANNELS: string[] = [
   "pskill:importFromLocal",
   "pskill:importFromPersonalSkills",
   "pskill:list",
+  "pskill:listCallable",
   "pskill:listPersonalSkills",
   "pskill:listProposals",
   "pskill:listVersions",
@@ -629,6 +638,12 @@ describe('BroadcastEventMap payload shapes', () => {
 
   it('pskill:draftProposed carries (draft)', () => {
     type Payload = BroadcastEventMap[typeof RPC_CHANNELS.projectSkills.DRAFT_PROPOSED]
+    const _check: AssertTuple<Payload, 1> = true
+    expect(_check).toBe(true)
+  })
+
+  it('pprompt:draftProposed carries (draft)', () => {
+    type Payload = BroadcastEventMap[typeof RPC_CHANNELS.projectPrompts.DRAFT_PROPOSED]
     const _check: AssertTuple<Payload, 1> = true
     expect(_check).toBe(true)
   })

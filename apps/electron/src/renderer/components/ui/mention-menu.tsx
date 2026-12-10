@@ -218,9 +218,10 @@ const INLINE_MENTION_TRIGGER = /@([\w\-\/.\s]{0,100})?$/
  * Builds the post-selection composer value: the `@query` token starting at
  * `triggerStart` is replaced by the item's mention text. Pure — no hook
  * state — so both the live-menu select and the asset-popover select insert
- * through the same code path.
+ * through the same code path. Exported for POO-306: the `$` skill panel
+ * inserts through this SAME mention path (D3) rather than a second one.
  */
-function insertMentionText(
+export function insertMentionText(
   currentValue: string,
   cursorPosition: number,
   triggerStart: number,
@@ -238,11 +239,19 @@ function insertMentionText(
   // Skill tool requires this format to resolve workspace-scoped skills.
   let mentionText: string
   if (item.type === 'skill') {
-    // Plugin name depends on which tier the skill came from:
-    //   workspace → workspaceId, project/global → ".agents"
-    const pluginName = item.skill?.source === 'workspace' ? workspaceId : AGENTS_PLUGIN_NAME
-    const qualifiedName = pluginName ? `${pluginName}:${item.id}` : item.id
-    mentionText = buildMentionText('skill', qualifiedName)
+    // POO-306 D3: project-scope skills (the enterprise project tier, the
+    // local {project}/.agents/skills tier, AND space skills riding the
+    // project session) are inserted as the BARE slug — the server's mention regex accepts both spellings, and the
+    // composer's '$' / '+' pickers must not invent a plugin prefix for a
+    // tier that has none. Plugin name for the rest depends on the tier:
+    //   workspace → workspaceId, global → ".agents"
+    if (item.skill?.source === 'project') {
+      mentionText = buildMentionText('skill', item.id)
+    } else {
+      const pluginName = item.skill?.source === 'workspace' ? workspaceId : AGENTS_PLUGIN_NAME
+      const qualifiedName = pluginName ? `${pluginName}:${item.id}` : item.id
+      mentionText = buildMentionText('skill', qualifiedName)
+    }
   } else if (item.type === 'source') {
     mentionText = buildMentionText('source', item.id)
   } else if (item.type === 'file') {

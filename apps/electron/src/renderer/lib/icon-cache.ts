@@ -45,6 +45,10 @@ interface SkillConfig {
   slug: string
   iconPath?: string
   metadata?: { icon?: string }
+  /** 修正单 2 N8: tier the skill came from ('project' = the enterprise
+   * project tier). Structural extra — LoadedSkill carries it, so the
+   * preload call sites need no change; only used to guard auto-discovery. */
+  source?: string
 }
 
 // ============================================================================
@@ -339,7 +343,16 @@ export async function loadSkillIcon(
   }
 
   // Priority 4: Auto-discover icon files (when no explicit icon configured)
-  if (!iconValue) {
+  // 修正单 2 N8: PROJECT-tier skills keep their icon files under the
+  // project's own skills directory — NOT the workspace root probed here.
+  // Auto-discovery would cost 2 IPC reads that (best case) miss and (worst
+  // case) hit a same-slug PERSONAL skill's file and cache it under the
+  // shared `${workspaceId}:${slug}` key — the project badge would show the
+  // wrong icon. Skip it; the badge renderer falls back to its generic icon.
+  // (Chosen over source-qualified cache keys because getSkillIconSync's
+  // call sites — rich-text-input.tsx badge renderer and mentions.ts — are
+  // outside this change's file list and read the shared key today.)
+  if (!iconValue && skill.source !== 'project') {
     const svgIcon = await loadWorkspaceIcon(workspaceId, `skills/${skill.slug}/icon.svg`)
     if (svgIcon) {
       skillIconCache.set(cacheKey, svgIcon)

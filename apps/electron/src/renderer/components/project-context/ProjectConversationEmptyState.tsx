@@ -18,6 +18,11 @@ import {
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
 import { FreeFormInput } from '@/components/app-shell/input/FreeFormInput'
+import { useProjectCallableSkills } from '@/atoms/projectCallableSkills'
+import { useProjectPrompts } from '@/atoms/projectPrompts'
+import { expandPromptInvocation } from '@/lib/project-prompts'
+import { publishOpenProjectSkillsView } from '@/components/project-skills/project-skills-utils'
+import { publishOpenProjectPromptsView } from '@/components/project-prompts/project-prompts-utils'
 import type { RichTextInputHandle } from '@/components/ui/rich-text-input'
 import { useAppShellContext } from '@/context/AppShellContext'
 // POO-269 UI-2b (D13): the space kind decides the personal-project face.
@@ -208,6 +213,14 @@ export function ProjectConversationEmptyState({
     }
     : null
 
+  // POO-305 D2: the landing page's first send expands `/名称` against THIS
+  // project's prompt directory (shared atom — same cache as the composer).
+  const { prompts: promptTemplates } = useProjectPrompts(
+    projectScope && workspaceId && productSpaceId
+      ? { workspaceId, productSpaceId, projectId: projectScope.projectId }
+      : null,
+  )
+
   // POO-221 D2 (POO-261): Esc returns from the 文件/事实 content view to
   // messages. No
   // processing guard here — the empty state has no running agent — but an
@@ -384,6 +397,11 @@ export function ProjectConversationEmptyState({
           toast.error(t('project.entry.scopeChanged'))
           return
         }
+        // POO-305 D2 (CMD-03): send-time expansion — entry 2 of 2 (the
+        // project "new conversation" landing page's first message). The
+        // stored message is the expanded body; a non-matching `/名称` goes
+        // out verbatim.
+        const expandedMessage = expandPromptInvocation(message, promptTemplates)
         // Hand the conversation to the real ChatPage, then deliver the
         // first message through the trusted send path (the deep-link flow's
         // short delay lets the panel mount and register the session).
@@ -391,7 +409,7 @@ export function ProjectConversationEmptyState({
         window.setTimeout(() => {
           onSendMessage(
             session.id,
-            message,
+            expandedMessage,
             attachments,
             skillSlugs,
             undefined,
@@ -414,7 +432,7 @@ export function ProjectConversationEmptyState({
         submittingRef.current = false
       }
     })()
-  }, [accountId, composerDraftKey, draft, draftKey, onCreateSession, onSendMessage, productSpaceId, projectName, setSendNotices, t, workspaceId])
+  }, [accountId, composerDraftKey, draft, draftKey, onCreateSession, onSendMessage, productSpaceId, projectName, promptTemplates, setSendNotices, t, workspaceId])
 
   const projectId = activeProject?.projectId ?? null
 
@@ -429,6 +447,18 @@ export function ProjectConversationEmptyState({
       })
       : Promise.resolve({ degraded: true, hits: [] }),
   }), [productSpaceId, projectId, workspaceId])
+
+  // POO-306 D4: the project's callable-skill directory for the landing-page
+  // composer ('+' menu / '$' panel / badge merge).
+  const projectCallableSkills = useProjectCallableSkills(
+    projectScope && workspaceId && productSpaceId && projectId
+      ? { workspaceId, productSpaceId, projectId }
+      : null,
+  )
+  const handleOpenProjectSkills = useCallback(() => {
+    if (!projectId) return
+    publishOpenProjectSkillsView({ projectId })
+  }, [projectId])
 
   const projectPaneVisible = projectScope !== null && projectTab !== 'messages'
   const projectPaneKey = `${accountId}:${productSpaceId}:${projectId ?? ''}`
@@ -565,6 +595,11 @@ export function ProjectConversationEmptyState({
             ) : null}
           </p>
           <div className="mt-4 w-full max-w-[720px]">
+            {/* P2-3: the landing composer gets the SAME prompt surfaces as
+                the conversation composer — the slash panel's 常用提示词 group
+                and the 「+」 fourth row; 新建常用提示词 opens the shell's
+                prompts view straight into create mode. The directory's
+                failure faces stay unwired here (修正单: 落地页不传，保持现状). */}
             <FreeFormInput
               inputRef={composerRef}
               projectComposer={projectScope !== null}
@@ -592,6 +627,15 @@ export function ProjectConversationEmptyState({
               projectAssetMention={projectAssetMention}
               projectAssetRefsValue={draft.projectAssetRefs}
               onProjectAssetRefsChange={handleProjectAssetRefsChange}
+              composerSkills={projectScope ? projectCallableSkills.skills : undefined}
+              onOpenProjectSkills={projectScope ? handleOpenProjectSkills : undefined}
+              composerSkillsStatus={projectScope && projectCallableSkills.loadFailed
+                ? { loadFailed: true, retry: projectCallableSkills.reload }
+                : undefined}
+              promptTemplates={projectScope ? promptTemplates : undefined}
+              onCreatePrompt={projectScope
+                ? () => publishOpenProjectPromptsView({ projectId: projectScope.projectId, create: true })
+                : undefined}
               disabled={submittingRef.current}
             />
           </div>

@@ -55,6 +55,37 @@ export type ProjectSkillsScopeInput = z.output<typeof ProjectSkillsScopeSchema>
 export const ProjectSkillListIpcInputSchema = ProjectSkillsScopeSchema
 export type ProjectSkillListIpcInput = z.output<typeof ProjectSkillListIpcInputSchema>
 
+// ---------------------------------------------------------------------------
+// POO-306 D2: the callable-skill read channel (pskill:listCallable)
+// ---------------------------------------------------------------------------
+
+/**
+ * One skill the composer may name in THIS project: enabled project skills
+ * plus the space skills enabled for this account here — the SAME merged list
+ * the model loads per turn (`loadEnterpriseProjectSkillCatalog().callable`).
+ * Personal global skills never appear. Disabled skills and space skills
+ * shadowed by a same-slug project skill are already excluded server-side.
+ */
+export const ProjectCallableSkillSchema = z.object({
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string(),
+  icon: z.string().nullable(),
+  source: z.enum(['project', 'space']),
+  /** Project skills only (the project-skill row id); null for space skills. */
+  skillId: z.string().nullable(),
+  /** Display name of the owning space for space skills; null when unknown. */
+  spaceName: z.string().nullable(),
+}).strict()
+export type ProjectCallableSkill = z.output<typeof ProjectCallableSkillSchema>
+
+export const ProjectSkillListCallableIpcInputSchema = ProjectSkillsScopeSchema
+export type ProjectSkillListCallableIpcInput = z.output<typeof ProjectSkillListCallableIpcInputSchema>
+
+export interface ProjectSkillListCallableResult {
+  skills: ProjectCallableSkill[]
+}
+
 export const ProjectSkillGetSourceIpcInputSchema = ProjectSkillsScopeSchema.extend({
   slug: z.string().min(1).max(PROJECT_SKILL_SLUG_MAX_CHARS).regex(PROJECT_SKILL_SLUG_PATTERN),
 }).strict()

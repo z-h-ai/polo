@@ -52,7 +52,7 @@ import { ProjectTabHomeButton } from './project-corner-home'
  * must not appear. POO-253 v2 adds `nav:projectSkillReviews` — the amber
  * 「待审核 (N)」row, inserted after nav:projectSkills ONLY while the viewer
  * has reviewable pending proposals. */
-export const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels', 'nav:projectSkills', 'nav:projectSkillReviews'])
+export const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels', 'nav:projectSkills', 'nav:projectSkillReviews', 'nav:projectPrompts'])
 const PROJECT_TAB_SIDEBAR_SEPARATOR_IDS = new Set(['separator:project-skills'])
 
 /** C8 R7 gate, opened by POO-269 D13 (PSP-04): the project layout exists for

@@ -10,6 +10,7 @@ import {
   ProjectSkillGetSourceIpcInputSchema,
   ProjectSkillImportFromLocalIpcInputSchema,
   ProjectSkillImportFromPersonalIpcInputSchema,
+  ProjectSkillListCallableIpcInputSchema,
   ProjectSkillListIpcInputSchema,
   ProjectSkillListPersonalSkillsIpcInputSchema,
   ProjectSkillProposalTargetIpcInputSchema,
@@ -38,6 +39,7 @@ import {
   pskillImportFromLocal,
   pskillImportFromPersonalSkills,
   pskillList,
+  pskillListCallableSkills,
   pskillListPersonalSkills,
   pskillListProposals,
   pskillListVersions,
@@ -58,6 +60,7 @@ import {
  */
 export const PROJECT_SKILLS_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectSkills.LIST,
+  RPC_CHANNELS.projectSkills.LIST_CALLABLE,
   RPC_CHANNELS.projectSkills.GET_SOURCE,
   RPC_CHANNELS.projectSkills.GET_FILES,
   RPC_CHANNELS.projectSkills.CREATE,
@@ -87,6 +90,12 @@ export function registerProjectSkillsHandlers(
   server.handle(RPC_CHANNELS.projectSkills.LIST, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parsePskillInput(ProjectSkillListIpcInputSchema, rawInput)
     return pskillList(deps, ctx, input)
+  })
+
+  // POO-306 D2: the composer's callable-skill directory.
+  server.handle(RPC_CHANNELS.projectSkills.LIST_CALLABLE, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillListCallableIpcInputSchema, rawInput)
+    return pskillListCallableSkills(deps, ctx, input)
   })
 
   server.handle(RPC_CHANNELS.projectSkills.GET_SOURCE, async (ctx: RequestContext, rawInput: unknown) => {

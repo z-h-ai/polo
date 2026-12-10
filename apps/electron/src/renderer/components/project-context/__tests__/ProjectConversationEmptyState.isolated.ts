@@ -65,6 +65,8 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
     permissionMode?: string
     onPermissionModeChange?: (mode: 'safe' | 'ask' | 'allow-all') => void
     toolbarLeadingSlot?: ReactElement
+    promptTemplates?: ReadonlyArray<{ name: string }>
+    onCreatePrompt?: () => void
   }) => {
     // Populate the handle the way the real RichTextInput would.
     if (props.inputRef && typeof props.inputRef === 'object') {
@@ -76,6 +78,12 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
       'data-testid': 'empty-state-composer',
       'data-project-composer': String(Boolean(props.projectComposer)),
       'data-permission-mode': props.permissionMode ?? '',
+      // P2-3: the prompt surfaces ride the same props as the conversation
+      // composer — observable here as raw data.
+      'data-prompt-templates': props.promptTemplates
+        ? props.promptTemplates.map(prompt => prompt.name).join('|')
+        : '',
+      'data-has-create-prompt': props.onCreatePrompt ? 'true' : 'false',
     },
       props.gateNotice
         ? createElement('div', { 'data-testid': 'project-entry-send-notice', role: 'status' }, props.gateNotice)
@@ -227,6 +235,29 @@ function makeHarness(options: { viewerRole?: 'owner' | 'manager' | 'member' } = 
         ],
       }),
       pcSearchAssets: async () => [],
+      // P2-3: the landing page reads the SHARED prompt directory atom (same
+      // cache as the conversation composer) — one prompt rides the stub.
+      ppromptList: async () => ({
+        contractVersion: 1,
+        projectId: ACTIVE_PROJECT.projectId,
+        revision: 'r-landing',
+        canReview: false,
+        prompts: [{
+          id: 'p-landing-1',
+          projectId: ACTIVE_PROJECT.projectId,
+          name: '整理本周周报',
+          description: '把本周会话与文件整理成周报',
+          body: '正文 $ARGUMENTS',
+          checksum: 'c'.repeat(64),
+          version: 1,
+          createdByAccountId: SCOPE.accountId,
+          createdAt: '2026-12-08T00:00:00.000Z',
+          updatedAt: '2026-12-08T00:00:00.000Z',
+          canDirectEdit: true,
+          canDelete: true,
+          pendingProposalCount: 0,
+        }],
+      }),
     },
   })
   return calls
@@ -327,6 +358,28 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     // The members entry lives in the header (P9) — the same host as ChatPage.
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
     expect(screen.getByTestId('empty-state-send')).toBeTruthy()
+  })
+
+  // P2-3 — the landing composer carries the SAME prompt surfaces as the
+  // conversation composer: the `/` panel group + 「+」 fourth row light up,
+  // and 「新建常用提示词…」 hands off to the shell's prompts view.
+  it('the landing composer receives promptTemplates and the create-prompt handoff (P2-3)', async () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+
+    // The prompt directory rides the shared atom — wait for its first load.
+    const composer = await waitFor(() => {
+      const element = screen.getByTestId('empty-state-composer')
+      expect(element.getAttribute('data-prompt-templates')).toContain('整理本周周报')
+      return element
+    })
+    expect(composer.getAttribute('data-has-create-prompt')).toBe('true')
   })
 
   it('POO-221 D2: a compact host keeps the pc-tabs strip and gets NO header icon cluster', () => {

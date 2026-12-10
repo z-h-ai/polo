@@ -23,6 +23,7 @@ import type {
   ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
+import { matchSearchQuery } from '@polo-ai/shared/search'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import {
@@ -164,23 +165,25 @@ export function ProjectSkillsListPanel({
 
   const normalizedQuery = searchQuery.trim().toLowerCase()
 
+  // POO-305 D8 (CMD-11): both lists screen through the SAME pinyin matcher as
+  // the composer surfaces — name verbatim → initials → full pinyin, then the
+  // description (verbatim). The slug keeps its raw-substring screen so
+  // slug-style lookups keep working, and the original list order is kept.
   const filteredProjectSkills = useMemo(() => {
     if (!normalizedQuery) return skills
     return skills.filter((s) =>
-      s.name.toLowerCase().includes(normalizedQuery)
-      || s.slug.toLowerCase().includes(normalizedQuery)
-      || s.description.toLowerCase().includes(normalizedQuery),
+      matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
+      || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [skills, normalizedQuery])
+  }, [skills, searchQuery, normalizedQuery])
 
   const filteredSpaceSkills = useMemo(() => {
     if (!normalizedQuery) return spaceSkills
     return spaceSkills.filter((s) =>
-      s.name.toLowerCase().includes(normalizedQuery)
-      || s.slug.toLowerCase().includes(normalizedQuery)
-      || s.description.toLowerCase().includes(normalizedQuery),
+      matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
+      || s.slug.toLowerCase().includes(normalizedQuery),
     )
-  }, [spaceSkills, normalizedQuery])
+  }, [spaceSkills, searchQuery, normalizedQuery])
 
   const handleToggleEnablement = useCallback(async (
     skillRefKind: ProjectSkillRefKind,

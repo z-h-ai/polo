@@ -59,6 +59,11 @@ export interface RichTextInputProps extends Omit<React.HTMLAttributes<HTMLDivEle
   disabled?: boolean
   /** Called when input changes (provides value and cursor position for mention detection) */
   onInput?: (value: string, cursorPosition: number) => void
+  /** POO-306 D5/CMD-11: called ONLY while IME composition is active (the
+   * regular `onInput` is suppressed then, and `onChange` holds the committed
+   * text). Lets trigger-based panels track composing letters — the composer's
+   * `$` filter includes them; the confirmation keys stay IME-guarded. */
+  onCompositionInput?: (value: string, cursorPosition: number) => void
   /** Called on paste */
   onPaste?: (e: React.ClipboardEvent) => void
   /** Called when pasted text exceeds line threshold - should create file attachment */
@@ -512,6 +517,7 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
       onBlur,
       onKeyDown,
       onInput,
+      onCompositionInput,
       onPaste,
       onLongTextPaste,
       ...restProps
@@ -605,9 +611,15 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
         || (lastValueRef.current === '\n' && !inputType.startsWith('delete'))
       const newText = isSingleBreak && !isRealNewline ? '' : getTextFromElement(divRef.current)
       setHasEditorContent(Boolean(newText))
-      // Keep unfinished IME text local while still showing what the editor draws.
-      if (isComposing.current) return
       const cursorPos = getCursorPosition(divRef.current, cursorPositionRef.current)
+      // Keep unfinished IME text local while still showing what the editor draws.
+      // POO-306 D5/CMD-11 (复查 P2): composing letters still reach the `$`
+      // filter — through the composition companion ONLY. The regular `onInput`
+      // stays suppressed during composition (existing consumers unchanged).
+      if (isComposing.current) {
+        onCompositionInput?.(newText, cursorPos)
+        return
+      }
 
       lastValueRef.current = newText
       cursorPositionRef.current = cursorPos
@@ -627,7 +639,7 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
 
       onChange(newText)
       onInput?.(newText, cursorPos)
-    }, [onChange, onInput, skills, sources, skillSlugs, sourceSlugs, workspaceId])
+    }, [onChange, onInput, onCompositionInput, skills, sources, skillSlugs, sourceSlugs, workspaceId])
 
     // Handle composition (IME)
     const handleCompositionStart = React.useCallback(() => {

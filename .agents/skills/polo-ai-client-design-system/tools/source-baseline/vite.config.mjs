@@ -98,6 +98,10 @@ export default defineConfig({
   root: resolve(process.cwd()),
   base: './',
   plugins: [reactModule.default(), (tailwindModule.default || tailwindModule.tailwindcss)(), singleFileInline(), collectModuleGraph()],
+  // POO-304's @extend-ai/react-xlsx ships code-split ESM whose dynamic
+  // imports turn worker bundles into split builds; vite's default iife
+  // worker format rejects those. ES workers keep the baseline build green.
+  worker: { format: 'es' },
   resolve: {
     alias: {
       '@': rendererRoot,

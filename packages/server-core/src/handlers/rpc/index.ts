@@ -7,6 +7,7 @@ import { registerAuthHandlers } from './auth'
 import { registerAutomationsHandlers } from './automations'
 import { registerProjectContextHandlers } from './project-context'
 import { registerProjectSkillsHandlers } from './project-skills'
+import { registerProjectPromptsHandlers } from './project-prompts'
 import { registerProjectMembersHandlers } from './project-members'
 import { registerMyAppsHandlers } from './my-apps'
 import { registerFilesHandlers } from './files'
@@ -48,6 +49,7 @@ export function registerCoreRpcHandlers(
   registerLlmConnectionsHandlers(server, deps)
   registerProjectContextHandlers(server, deps)
   registerProjectSkillsHandlers(server, deps)
+  registerProjectPromptsHandlers(server, deps)
   registerProjectMembersHandlers(server)
   registerMyAppsHandlers(server, deps)
   registerMemberCircleHandlers(server, deps)

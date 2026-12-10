@@ -57,8 +57,8 @@ import {
   handleListTaskSubscriptions,
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
-import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill } from './handlers/project-context.ts';
-import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME } from './project-context-types.ts';
+import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt } from './handlers/project-context.ts';
+import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME } from './project-context-types.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -1166,6 +1166,16 @@ Only files whose content is indexed can be read as text; when the content is not
 - Must include a non-empty UTF-8 root \`SKILL.md\` (YAML frontmatter is optional; companion folders for scripts, images, fonts, JSON, or Office docs are allowed).
 - Use safe relative paths only (no leading slash, no \`..\`, no executable binaries or nested archives).`,
 
+  // POO-305 (CMD-06): the model-side contract — call this when the user wants
+  // a reusable project prompt saved; it never writes until the user confirms.
+  propose_project_prompt: `Propose a new project prompt (常用提示词) draft to the user for review and confirmation. Call this when the user asks to save a reusable prompt for the project — e.g. "帮我建一条常用提示词" — or when a drafted prompt is ready to be saved. The draft is shown to the user as a confirmation card; NOTHING is saved until the user confirms.
+
+**Requirements:**
+- Provide name (the /name invocation token — Chinese, letters, digits, "-" and "_" only; no whitespace or "/"; unique in the project, case-insensitive), description (required, what it does), and body (the instruction text).
+- Mark the arguments slot in the body with \`$ARGUMENTS\` — it is replaced with whatever the user types after \`/name\`. Omit \`$ARGUMENTS\` when the prompt takes no arguments.
+- Keep names distinct from the built-in commands (safe, ask, allow-all, compact, goal, goal-end).
+- When the user asks to modify a previously proposed draft, call this tool again with the full updated content — the newest draft replaces the older one in the UI.`,
+
   // POO-286 main-assistant host tools (desktop-executed). The path contract
   // (workdir-relative or absolute inside it, max 8 segments), the no-auto-retry
   // rule, the publish confirmation semantics and the honest-failure rule are
@@ -1329,6 +1339,11 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // structured draft event to the renderer (never writes to DB/disk). Gated by
   // allowProjectContext and blocked in safe mode like other user-disposition tools.
   { name: PROPOSE_PROJECT_SKILL_TOOL_NAME, description: TOOL_DESCRIPTIONS.propose_project_skill, inputSchema: ProposeProjectSkillArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleProposeProjectSkill },
+  // POO-305: project prompt draft proposal (CMD-06) — the same draft-event
+  // discipline as the skill tool: validates, emits to the renderer, writes
+  // nothing until the user confirms. Same gates (allowProjectContext, safe
+  // mode block).
+  { name: PROPOSE_PROJECT_PROMPT_TOOL_NAME, description: TOOL_DESCRIPTIONS.propose_project_prompt, inputSchema: ProposeProjectPromptArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleProposeProjectPrompt },
 ];
 
 export interface SessionToolFilterOptions {
@@ -1429,7 +1444,7 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     if (!allowGoalUpdate && def.name === GOAL_UPDATE_TOOL_NAME) {
       return false;
     }
-    if (!allowProjectContext && (def.name === 'project_context_search' || def.name === 'project_context_read' || def.name === 'project_context_suggest' || def.name === PROPOSE_PROJECT_SKILL_TOOL_NAME)) {
+    if (!allowProjectContext && (def.name === 'project_context_search' || def.name === 'project_context_read' || def.name === 'project_context_suggest' || def.name === PROPOSE_PROJECT_SKILL_TOOL_NAME || def.name === PROPOSE_PROJECT_PROMPT_TOOL_NAME)) {
       return false;
     }
     if (!allowHostTools && ASSISTANT_HOST_TOOL_NAME_SET.has(def.name)) {

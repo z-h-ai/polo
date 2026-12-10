@@ -5,6 +5,7 @@ import { Command as CommandPrimitive } from 'cmdk'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   Paperclip,
+  Plus,
   ArrowUp,
   Square,
   Check,
@@ -22,7 +23,23 @@ import {
   InlineSlashCommand,
   useInlineSlashCommand,
   type SlashCommandId,
+  type SlashPromptTemplate,
 } from '@/components/ui/slash-command-menu'
+import { formatPromptInvocation } from '@/lib/project-prompts'
+import {
+  InlineSkillMention,
+  useInlineSkillMention,
+  composerSkillAsLoadedSkill,
+  composerSkillMentionItem,
+  type SkillMentionInputElement,
+} from '@/components/ui/skill-mention-menu'
+import { refreshProjectCallableSkills } from '@/atoms/projectCallableSkills'
+import { insertMentionText } from '@/components/ui/mention-menu'
+import {
+  ComposerPlusMenu,
+  ComposerPlusDrawer,
+} from './composer-plus-menu'
+import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
 import {
   InlineMentionMenu,
   useInlineMention,
@@ -101,6 +118,11 @@ function formatFollowUpChipText(text: string, fallback: string, maxLength = 50):
 
 /** Platform-specific modifier key for keyboard shortcuts */
 const cmdKey = isMac ? '⌘' : 'Ctrl'
+
+// POO-306 复查 P2: a stable empty default for `composerSkills` — a fresh `[]`
+// per render would re-create `badgeSkills` (below) and re-run RichTextInput's
+// icon-preload effect on EVERY keystroke.
+const EMPTY_COMPOSER_SKILLS: ProjectCallableSkill[] = []
 
 /** Default rotating placeholders are now generated inside FreeFormInput via useMemo + t() */
 
@@ -298,6 +320,40 @@ export interface FreeFormInputProps {
    * rendered in compactMode.
    */
   toolbarTrailingSlot?: React.ReactNode
+  /**
+   * POO-306 D4: the project's callable skills — feeds ONLY the 「+」 menu's
+   * skills layer and the `$` panel (and the badge/submit merge). Deliberately
+   * NOT the old `skills` prop: in project sessions `@` stays owned by the
+   * project-file popover (PLUS-08), so the generic mention list is unchanged.
+   */
+  composerSkills?: ProjectCallableSkill[]
+  /** POO-306 D4: 「添加技能到项目…」 — into the project skills page. */
+  onOpenProjectSkills?: () => void
+  /**
+   * POO-306 D4: load-failure face of the callable-skill directory — the
+   * picker keeps the previous list and offers this retry.
+   */
+  composerSkillsStatus?: { loadFailed: boolean; retry: () => void }
+  /**
+   * POO-305 D3 (CMD-04): the project's prompt directory — feeds the `/`
+   * panel's 「常用提示词」 group (and the 「+」 fourth row). Absent/empty
+   * in non-project sessions and when nothing is loadable, so those
+   * composers render exactly as before (CMD-09).
+   */
+  promptTemplates?: ReadonlyArray<SlashPromptTemplate>
+  /**
+   * P2-1: load-failure/loading face of the prompt directory — the 「+」
+   * fourth layer shows 暂不可用 + 重试 on failure, the loading face while the
+   * first load is in flight, and the plain empty state only for a CONFIRMED
+   * empty directory. Mirrors `composerSkillsStatus`; hosts that do not wire
+   * it (the landing page) keep the previous shape.
+   */
+  composerPromptsStatus?: { loadFailed?: boolean; loading?: boolean; retry?: () => void }
+  /**
+   * POO-305 D4 (CMD-12): 「新建常用提示词…」 — opens the project prompts
+   * page straight into create mode (the shell owns the view).
+   */
+  onCreatePrompt?: () => void
 }
 
 /**
@@ -362,6 +418,12 @@ export function FreeFormInput({
   onRequestExpand,
   toolbarLeadingSlot,
   toolbarTrailingSlot,
+  composerSkills = EMPTY_COMPOSER_SKILLS,
+  onOpenProjectSkills,
+  composerSkillsStatus,
+  composerPromptsStatus,
+  promptTemplates,
+  onCreatePrompt,
 }: FreeFormInputProps) {
   const { t } = useTranslation()
 
@@ -417,6 +479,10 @@ export function FreeFormInput({
     if (!compactMode) rows.push(t('chatInput.placeholder.newLine'))
     rows.push(t('chatInput.placeholder.mention'))
     rows.push(t('chatInput.placeholder.labels'))
+    // POO-306 D8: the two new unified-entry hints (the 「+」 button and the
+    // `$` keyboard path) — both are REAL capabilities of the project composer.
+    rows.push(t('chatInput.placeholder.plus'))
+    rows.push(t('chatInput.placeholder.skill'))
     if (!compactMode && enabledModes.length >= 2) rows.push(t('chatInput.placeholder.shiftTab'))
     if (!compactMode) {
       rows.push(t('chatInput.placeholder.sidebar', { key: cmdKey }))
@@ -1048,7 +1114,8 @@ export function FreeFormInput({
     })
   }, [workspaceId])
 
-  // Inline slash command hook (modes, features, and folders)
+  // Inline slash command hook (modes, features, folders, and — POO-305 D3 —
+  // the project's prompt group)
   const inlineSlash = useInlineSlashCommand({
     inputRef: richInputRef,
     onSelectCommand: handleSlashCommand,
@@ -1056,6 +1123,7 @@ export function FreeFormInput({
     activeCommands,
     recentFolders,
     homeDir,
+    promptTemplates,
   })
 
   // Handle mention selection (sources, skills, files)
@@ -1213,6 +1281,113 @@ export function FreeFormInput({
     if (!workspaceRootPath) return null
     return getEditConfig('add-label', workspaceRootPath)
   }, [workspaceRootPath])
+
+  // ==========================================================================
+  // POO-306 — the 「+」 unified entry (D1) and the `$` skill panel (D5)
+  // ==========================================================================
+
+  // 「+」 button + menu state (desktop float vs compact drawer).
+  const plusButtonRef = React.useRef<HTMLButtonElement | null>(null)
+  const [plusMenuOpen, setPlusMenuOpen] = React.useState(false)
+  const [plusDrawerOpen, setPlusDrawerOpen] = React.useState(false)
+  const closeComposerPlus = React.useCallback(() => {
+    setPlusMenuOpen(false)
+    setPlusDrawerOpen(false)
+    // Focus returns to the composer (D1).
+    richInputRef.current?.focus()
+  }, [richInputRef])
+
+  // D3: the badge renderer and the submit-time mention parser must recognize
+  // the project callable skills the composer can insert — merged behind the
+  // scenes; the generic `@` menu keeps the untouched `skills` prop (PLUS-08).
+  // 复查 P2: with nothing to merge, return the ORIGINAL `skills` — same shape
+  // as App.tsx's send-time merge. A re-created array here re-runs
+  // RichTextInput's icon-preload effect (2×N IPC) on every keystroke.
+  const badgeSkills = React.useMemo(
+    () => (composerSkills.length === 0
+      ? skills
+      : [...skills, ...composerSkills.map(composerSkillAsLoadedSkill)]),
+    [skills, composerSkills],
+  )
+
+  // Insert ONE skill mention at the live caret through the shared
+  // insertMentionText path (used by both the `$` panel and the 「+」 pick).
+  const insertComposerSkillAtCaret = React.useCallback((skill: ProjectCallableSkill) => {
+    const element = richInputRef.current
+    const liveValue = element?.value ?? inputRef.current
+    const liveCursor = element ? element.selectionStart : liveValue.length
+    // 复查 P3: the SAME MentionItem builder the `$` selection uses (one
+    // insertion contract, no hand-rolled second copy).
+    const item = composerSkillMentionItem(skill)
+    const { value: nextValue, cursorPosition } = insertMentionText(liveValue, liveCursor, liveCursor, item)
+    setInput(nextValue)
+    syncToParent(nextValue)
+    setTimeout(() => {
+      richInputRef.current?.focus()
+      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
+    }, 0)
+  }, [richInputRef, syncToParent])
+
+  // D5 `$` selection: the hook returns the spliced value + caret; apply,
+  // persist and refocus. The panel's onSelect lands HERE.
+  const inlineSkill = useInlineSkillMention({
+    inputRef: richInputRef as React.RefObject<SkillMentionInputElement | null>,
+    skills: composerSkills,
+  })
+
+  // POO-306 D5/CMD-11 (复查 P2): IME-composing letters participate in the `$`
+  // filter. The editor suppresses its regular `onInput` during composition,
+  // so RichTextInput forwards the composing value+caret through
+  // `onCompositionInput`. P2-2: the `/` panel joins — the composing pinyin
+  // buffer behind `/zlbz` must filter the prompt group too. Still no
+  // capitalization / smart-typography transforms, no controlled writes
+  // mid-composition (both hooks only manage their own panel state).
+  const handleCompositionInput = React.useCallback((value: string, cursorPosition: number) => {
+    inlineSlash.handleInputChange(value, cursorPosition)
+    inlineSkill.handleInputChange(value, cursorPosition)
+  }, [inlineSlash, inlineSkill])
+
+  // POO-306 复查 P2: the skills page opens as an overlay while the
+  // conversation stays mounted, so mount/focus refetches never see its
+  // 导入/启停/编辑/删除 changes. The composer's pickers are the callable
+  // directory's ONLY consumers — refresh when one opens. No-op outside
+  // project composers (nothing registered); concurrent fetches are deduped
+  // in the atom.
+  React.useEffect(() => {
+    if (plusMenuOpen || plusDrawerOpen || inlineSkill.isOpen) {
+      refreshProjectCallableSkills()
+    }
+  }, [plusMenuOpen, plusDrawerOpen, inlineSkill.isOpen])
+
+  const handleInlineSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
+    const { value: nextValue, cursorPosition } = inlineSkill.handleSelect(skill)
+    if (nextValue) {
+      setInput(nextValue)
+      syncToParent(nextValue)
+    }
+    setTimeout(() => {
+      richInputRef.current?.focus()
+      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
+    }, 0)
+  }, [inlineSkill, syncToParent, richInputRef])
+
+  // D1 「引用项目文件」: insert `@` at the caret and hand the trigger to the
+  // EXISTING project-file popover (assetMention) — no second file picker.
+  const openProjectFileMention = React.useCallback(() => {
+    const element = richInputRef.current
+    const liveValue = element?.value ?? inputRef.current
+    const liveCursor = element ? element.selectionStart : liveValue.length
+    const nextValue = `${liveValue.slice(0, liveCursor)}@${liveValue.slice(liveCursor)}`
+    const nextCursor = liveCursor + 1
+    setInput(nextValue)
+    syncToParent(nextValue)
+    setTimeout(() => {
+      richInputRef.current?.focus()
+      richInputRef.current?.setSelectionRange(nextCursor, nextCursor)
+      // The popover owns `@` from this input change on (POO-196).
+      assetMention.handleInputChanged(nextValue, nextCursor)
+    }, 0)
+  }, [richInputRef, syncToParent, assetMention])
 
   // Report height changes to parent (for external animation sync)
   React.useLayoutEffect(() => {
@@ -1453,8 +1628,10 @@ export function FreeFormInput({
     // craft:submit-input all pass through this single gate.
     if (submitGate && !submitGate()) return false
 
-    // Parse all @mentions (skills, sources, folders)
-    const skillSlugs = skills.map(s => s.slug)
+    // Parse all @mentions (skills, sources, folders). POO-306 D3: the skill
+    // slugs include the project callable skills the composer can insert, so
+    // a picked `$` / 「+」 mention rides THIS message.
+    const skillSlugs = badgeSkills.map(s => s.slug)
     const sourceSlugs = sources.map(s => s.config.slug)
     const mentions = parseMentions(input, skillSlugs, sourceSlugs)
 
@@ -1500,7 +1677,7 @@ export function FreeFormInput({
     })
 
     return true
-  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, skills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue])
+  }, [input, attachments, followUpItems, disabled, disableSend, submitGate, onInputChange, onAttachmentsChange, onSubmit, badgeSkills, sources, optimisticSourceSlugs, onSourcesChange, onWorkingDirectoryChange, homeDir, elementReferencesValue, projectAssetRefsValue])
 
   // Listen for craft:submit-input events (simulate pressing the Send button)
   React.useEffect(() => {
@@ -1577,6 +1754,29 @@ export function FreeFormInput({
       if (e.key === 'Escape') {
         e.preventDefault()
         inlineLabel.close()
+        return
+      }
+    }
+
+    // POO-306 D5: while the `$` skill panel floats, nav/selection keys belong
+    // to it (the panel's document listener acts; Enter must NOT send). This
+    // branch sits AFTER the slash/label branches and BEFORE the send gate.
+    if (inlineSkill.isOpen) {
+      if (e.key === 'Enter' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        inlineSkill.close()
+        return
+      }
+    }
+
+    // POO-306 D1: while the 「+」 menu floats, its keys route to the menu's
+    // own document listener — never to the send gate.
+    if (plusMenuOpen) {
+      if (['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key)) {
+        e.preventDefault()
         return
       }
     }
@@ -1664,6 +1864,10 @@ export function FreeFormInput({
     // Update inline label state (for #labels)
     inlineLabel.handleInputChange(nextValue, cursorPosition)
 
+    // POO-306 D5: the `$` skill panel tracks every input change (its own
+    // trigger rule; closes itself when nothing matches).
+    inlineSkill.handleInputChange(nextValue, cursorPosition)
+
     // Auto-capitalize first letter (but not for slash commands, @mentions, or #labels)
     // Only if autoCapitalisation setting is enabled
     let newValue = nextValue
@@ -1688,7 +1892,7 @@ export function FreeFormInput({
       setInput(newValue)
       syncToParent(newValue)
     }
-  }, [inlineSlash, inlineMention, inlineLabel, assetMention, syncToParent, autoCapitalisation])
+  }, [inlineSlash, inlineMention, inlineLabel, assetMention, inlineSkill, syncToParent, autoCapitalisation])
 
   // Handle inline slash command selection (removes the /command text)
   const handleInlineSlashCommandSelect = React.useCallback((commandId: SlashCommandId) => {
@@ -1698,6 +1902,23 @@ export function FreeFormInput({
     richInputRef.current?.focus()
   }, [inlineSlash, syncToParent])
 
+  // POO-305 D3 (CMD-04): picking a prompt removes the typed `/filter` token
+  // and inserts `/名称 ` at the START of the body — identical to typing it
+  // by hand, so send-time expansion (D2) sees a message-leading invocation.
+  // The caret lands right after the inserted name + separator.
+  const handleInlineSlashPromptSelect = React.useCallback((name: string) => {
+    const cleaned = inlineSlash.handleSelectPrompt(name)
+    const invocation = formatPromptInvocation(name)
+    const newValue = `${invocation}${cleaned}`
+    setInput(newValue)
+    syncToParent(newValue)
+    const caret = invocation.length
+    setTimeout(() => {
+      richInputRef.current?.focus()
+      richInputRef.current?.setSelectionRange(caret, caret)
+    }, 0)
+  }, [inlineSlash, syncToParent])
+
   // Handle inline slash folder selection (inserts a directory badge)
   const handleInlineSlashFolderSelect = React.useCallback((path: string) => {
     const newValue = inlineSlash.handleSelectFolder(path)
@@ -1705,6 +1926,14 @@ export function FreeFormInput({
     syncToParent(newValue)
     richInputRef.current?.focus()
   }, [inlineSlash, syncToParent])
+
+  // POO-305 D4: the 「+」 menu's prompt props take the menu's own shape
+  // (ComposerPlusPromptTemplate) — keyed by name, which is unique per project
+  // (CMD-08) and stable within one loaded directory.
+  const plusPromptTemplates = React.useMemo(
+    () => promptTemplates?.map(prompt => ({ id: prompt.name, name: prompt.name, description: prompt.description })),
+    [promptTemplates],
+  )
 
   // Handle inline mention selection (inserts appropriate mention text)
   const handleInlineMentionSelect = React.useCallback((item: MentionItem) => {
@@ -1841,6 +2070,7 @@ export function FreeFormInput({
           activeCommands={activeCommands}
           onSelectCommand={handleInlineSlashCommandSelect}
           onSelectFolder={handleInlineSlashFolderSelect}
+          onSelectPrompt={handleInlineSlashPromptSelect}
           filter={inlineSlash.filter}
           position={inlineSlash.position}
         />
@@ -1865,6 +2095,81 @@ export function FreeFormInput({
           state={assetMention}
           onChoose={(hit) => assetMention.choose(hit)}
           onChooseExtra={(item) => item.pick()}
+        />
+
+        {/* POO-306 D5: the inline `$` skill panel (project composer only —
+            the panel renders only when its hook opened it). */}
+        <InlineSkillMention
+          open={inlineSkill.isOpen}
+          onOpenChange={(open) => !open && inlineSkill.close()}
+          skills={composerSkills}
+          filter={inlineSkill.filter}
+          position={inlineSkill.position}
+          onSelect={handleInlineSkillSelect}
+          onOpenProjectSkills={onOpenProjectSkills}
+        />
+
+        {/* POO-306 D1: the 「+」 two-level menu (desktop float) and its
+            compact drawer. POO-305 renders the fourth row by passing its
+            prompt props; this card never does. */}
+        <ComposerPlusMenu
+          open={plusMenuOpen && !compactMode}
+          onOpenChange={(open) => { if (!open) closeComposerPlus(); else setPlusMenuOpen(true) }}
+          anchorRef={plusButtonRef}
+          // D1 (复查 P3 小项): ← collapses the second layer; focus must go
+          // back to the composer, not fall to body.
+          onRequestComposerFocus={() => richInputRef.current?.focus()}
+          onUpload={() => { setPlusMenuOpen(false); handleAttachClick() }}
+          onMentionFile={() => { setPlusMenuOpen(false); openProjectFileMention() }}
+          skills={composerSkills}
+          skillsLoadFailed={composerSkillsStatus?.loadFailed}
+          onSkillsRetry={() => composerSkillsStatus?.retry()}
+          onOpenProjectSkills={() => { setPlusMenuOpen(false); onOpenProjectSkills?.() }}
+          onPickSkill={(skill) => insertComposerSkillAtCaret(skill)}
+          // POO-305 D4 (CMD-12): the fourth row + its second layer. Picking a
+          // prompt goes through the SAME insertion as the `/` panel (D3);
+          // passing `promptTemplates` (non-project: undefined) is what lights
+          // the row up. P2-1: the directory's degradation faces ride along.
+          promptTemplates={plusPromptTemplates}
+          promptsLoadFailed={composerPromptsStatus?.loadFailed}
+          promptsLoading={composerPromptsStatus?.loading}
+          onPromptsRetry={() => composerPromptsStatus?.retry?.()}
+          onPickPrompt={(template) => handleInlineSlashPromptSelect(template.name)}
+          // Absent host callback → the create row renders disabled (same
+          // discipline as the skills layer's 添加 row).
+          onCreatePrompt={onCreatePrompt
+            ? () => { setPlusMenuOpen(false); onCreatePrompt?.() }
+            : undefined}
+        />
+        <ComposerPlusDrawer
+          open={plusDrawerOpen && compactMode}
+          onOpenChange={(open) => {
+            if (!open) setPlusDrawerOpen(false)
+            else setPlusDrawerOpen(true)
+          }}
+          // 修正单 2 N2: the composer re-takes focus when the drawer's close
+          // animation ENDS — the drawer forwards Radix's onCloseAutoFocus beat
+          // here (the previous immediate + 350ms timer raced vaul's 0.5s
+          // animation and never survived it). Covers every close path,
+          // including the drawer rows' direct setPlusDrawerOpen(false).
+          onRequestComposerFocus={() => richInputRef.current?.focus()}
+          onUpload={() => { setPlusDrawerOpen(false); handleAttachClick() }}
+          onMentionFile={() => { setPlusDrawerOpen(false); openProjectFileMention() }}
+          skills={composerSkills}
+          skillsLoadFailed={composerSkillsStatus?.loadFailed}
+          onSkillsRetry={() => composerSkillsStatus?.retry()}
+          onOpenProjectSkills={() => { setPlusDrawerOpen(false); onOpenProjectSkills?.() }}
+          onPickSkill={(skill) => insertComposerSkillAtCaret(skill)}
+          // POO-305 D4: same prompts surface in the compact drawer (P2-1:
+          // degradation faces included).
+          promptTemplates={plusPromptTemplates}
+          promptsLoadFailed={composerPromptsStatus?.loadFailed}
+          promptsLoading={composerPromptsStatus?.loading}
+          onPromptsRetry={() => composerPromptsStatus?.retry?.()}
+          onPickPrompt={(template) => handleInlineSlashPromptSelect(template.name)}
+          onCreatePrompt={onCreatePrompt
+            ? () => { setPlusDrawerOpen(false); onCreatePrompt?.() }
+            : undefined}
         />
 
         {/* Inline Label & State Autocomplete (#labels / #states) */}
@@ -2053,6 +2358,7 @@ export function FreeFormInput({
           value={input}
           onChange={handleInputChange}
           onInput={handleRichInput}
+          onCompositionInput={handleCompositionInput}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           onLongTextPaste={handleLongTextPaste}
@@ -2065,7 +2371,7 @@ export function FreeFormInput({
           }}
           placeholder={effectivePlaceholder}
           disabled={disabled}
-          skills={skills}
+          skills={badgeSkills}
           sources={sources}
           workspaceId={workspaceSlug}
           // POO-221 D5: the desktop composer starts at ~two lines (64px);
@@ -2133,19 +2439,43 @@ export function FreeFormInput({
               onPermissionModeChange={onPermissionModeChange}
             />
           )}
-          <FreeFormInputContextBadge
-            icon={<Paperclip className="h-4 w-4" />}
-            label={attachments.length > 0
-              ? t("chat.filesCount", { count: attachments.length })
-              : t("chat.attach")
-            }
-            isExpanded={false}
-            hasSelection={attachments.length > 0}
-            showChevron={false}
-            onClick={handleAttachClick}
-            tooltip={t("chat.attachFilesTooltip")}
-            disabled={disabled}
-          />
+          {/* POO-306 D1/D8: the compact toolbar's 「+」 entry — same menu in
+              drawer form. Non-project composers keep the paperclip badge. */}
+          {projectComposer ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="composer-plus-button"
+                  aria-label={t('chat.plusButton')}
+                  disabled={disabled}
+                  onClick={() => {
+                    setPlusMenuOpen(false)
+                    setPlusDrawerOpen(open => !open)
+                  }}
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">{t('chat.plusButton')}</TooltipContent>
+            </Tooltip>
+          ) : (
+            <FreeFormInputContextBadge
+              icon={<Paperclip className="h-4 w-4" />}
+              label={attachments.length > 0
+                ? t("chat.filesCount", { count: attachments.length })
+                : t("chat.attach")
+              }
+              isExpanded={false}
+              hasSelection={attachments.length > 0}
+              showChevron={false}
+              onClick={handleAttachClick}
+              tooltip={t("chat.attachFilesTooltip")}
+              disabled={disabled}
+            />
+          )}
+
           {onSourcesChange && (
             <div className="relative shrink min-w-0">
               <FreeFormInputContextBadge
@@ -2232,20 +2562,51 @@ export function FreeFormInput({
           {/* Desktop: full badges row with labels and working directory */}
           {!compactMode && (
           <div className="flex items-center gap-1 min-w-32 shrink overflow-hidden">
-          {/* 1. Attach Files Badge */}
-          <FreeFormInputContextBadge
-            icon={<Paperclip className="h-4 w-4" />}
-            label={attachments.length > 0
-              ? t("chat.filesCount", { count: attachments.length })
-              : t("chat.attachFiles")
-            }
-            isExpanded={isEmptySession}
-            hasSelection={attachments.length > 0}
-            showChevron={false}
-            onClick={handleAttachClick}
-            tooltip={t("chat.attachFilesTooltip")}
-            disabled={disabled}
-          />
+          {/* 1. Attach Files Badge — POO-306 D1: in the project composer the
+              paperclip becomes the 「+」 unified entry (upload moves INTO the
+              menu as its first row); every other input keeps the paperclip. */}
+          {projectComposer ? (
+            /* The anchor ref sits on a plain wrapper span — NOT on the
+               TooltipTrigger child: Radix's Slot re-attaches the child
+               subtree across renders and a same-commit layout effect can
+               observe a detached node (POO-306 harness-proven). The span is
+               geometrically identical (inline-flex, same toolbar slot). */
+            <span ref={plusButtonRef} className="inline-flex">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    data-testid="composer-plus-button"
+                    aria-label={t('chat.plusButton')}
+                    aria-expanded={plusMenuOpen}
+                    disabled={disabled}
+                    onClick={() => {
+                      setPlusDrawerOpen(false)
+                      setPlusMenuOpen(open => !open)
+                    }}
+                    className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top">{t('chat.plusButton')}</TooltipContent>
+              </Tooltip>
+            </span>
+          ) : (
+            <FreeFormInputContextBadge
+              icon={<Paperclip className="h-4 w-4" />}
+              label={attachments.length > 0
+                ? t("chat.filesCount", { count: attachments.length })
+                : t("chat.attachFiles")
+              }
+              isExpanded={isEmptySession}
+              hasSelection={attachments.length > 0}
+              showChevron={false}
+              onClick={handleAttachClick}
+              tooltip={t("chat.attachFilesTooltip")}
+              disabled={disabled}
+            />
+          )}
 
           {/* POO-221 D3: permission-mode + session-state slot (ChatInputZone-owned) */}
           {toolbarLeadingSlot}

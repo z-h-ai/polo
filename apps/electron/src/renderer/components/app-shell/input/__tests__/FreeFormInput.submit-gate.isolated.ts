@@ -139,11 +139,15 @@ function harness(gateResult: boolean) : { handlers: DraftHandlers; unmount: () =
       handlers.gateCalls += 1
       return gateResult
     }) as () => boolean,
+    // POO-306 (drive-by on a pre-existing baseline red): this double bound
+    // SIX positions — a stale POO-261 `_kb` slot shifted `refs` onto the
+    // real 5th arg (projectAssetRefs), so the "refs" assertion compared the
+    // asset list. The production call passes FIVE: message, attachments,
+    // skillSlugs, elementReferences, projectAssetRefs. Harness-only fix.
     onSubmit: (
       message: string,
       attachments?: unknown[],
       _skills?: unknown[],
-      _kb?: unknown,
       refs?: unknown[],
       assets?: unknown[],
     ) => {
