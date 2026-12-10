@@ -47,11 +47,36 @@ export interface OfficeContentProps {
   onReady: () => void
   /** Parse or render failed — the host falls back to the text version. */
   onFailed: (error: unknown) => void
+  /**
+   * POO-321 复查 (P1) — the zoom-invariant sizing source for hosts that wrap
+   * the content in a CSS `zoom` subtree. OfficePreview provides its own scroll
+   * container (`office-preview-scroll`, OUTSIDE the zoom wrapper): in Chromium
+   * a zoomed subtree's clientWidth TRACKS the zoom, so a ResizeObserver on the
+   * content's own root re-fits the frames on every zoom step and cancels the
+   * zoom (real-Electron probe: 100%→576px frames, 57%→602px, 245%→485px —
+   * zoom could neither shrink nor enlarge).
+   * - `element`: the unzoomed scroller — the ResizeObserver target. Zoom never
+   *   resizes it, so zoom steps stop triggering re-layouts; the frame's local
+   *   width stays fixed after the first fit and CSS zoom alone scales the
+   *   visuals (docx/xlsx semantics: 50%→288px, 200%→1152px + horizontal
+   *   scroll);
+   * - `clientWidth`: that scroller's available content width in unzoomed units
+   *   (scroller clientWidth − the zoom wrapper's horizontal padding) — the
+   *   same number the content root itself reports at zoom 1, so the 100%
+   *   fit-width is byte-identical.
+   * Absent (direct mounts: isolated tests, non-zoom hosts) the content falls
+   * back to reading/observing its own root — the pre-P1 behavior, unchanged.
+   */
+  getOuterSizing?: () => { element: Element; clientWidth: number } | null
 }
 
 const MIN_SCALE = 0.25
 const MAX_SCALE = 3
 const ZOOM_PRESETS: readonly number[] = [50, 75, 100, 125, 150, 200]
+/** The zoom wrapper's `p-4` horizontal padding (16px × 2 sides) — subtracted
+ * from the scroller's clientWidth so the sizing source equals the content
+ * root's own zoom-1 reading (POO-321 复查 P1). */
+const ZOOM_WRAPPER_PAD_X = 32
 
 /** The renderers report readiness for their own spinners; the host chain's
  * next step is driven by onRenderFailed only, so this slot stays a noop. */
@@ -159,6 +184,20 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
 
   const reset = useCallback(() => setScale(1), [])
 
+  // POO-321 复查 (P1): the content's sizing source, OUTSIDE the zoom wrapper.
+  // The scroller carries no zoom itself, so its geometry is zoom-invariant;
+  // the wrapper's `p-4` horizontal padding is subtracted here (OfficePreview
+  // owns the wrapper) so the number equals the content root's own clientWidth
+  // at zoom 1 — 640px scroller → 608 → fit-width frame 576, byte-identical.
+  const getOuterSizing = useCallback(() => {
+    const scroll = scrollRef.current
+    if (!scroll) return null
+    return {
+      element: scroll,
+      clientWidth: Math.max(0, scroll.clientWidth - ZOOM_WRAPPER_PAD_X),
+    }
+  }, [])
+
   const headerActions = (
     <>
       <ZoomControls
@@ -227,6 +266,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
                 onOpenLink={onOpenLink}
                 onReady={NOOP_ON_READY}
                 onFailed={onRenderFailed}
+                getOuterSizing={getOuterSizing}
               />
             </div>
           </Suspense>

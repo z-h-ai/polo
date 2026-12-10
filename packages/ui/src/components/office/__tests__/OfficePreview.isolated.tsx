@@ -193,7 +193,11 @@ describe('OfficePreview', () => {
     // POO-321: the first slide paints only at a REAL pane width (the zero-width
     // mount waits for the ResizeObserver instead of clamping to 200px) — stub
     // the geometry and fire the observer to reach the painted first frame.
-    Object.defineProperty(getByTestId('office-pptx-content'), 'clientWidth', {
+    // POO-321 复查 (P1, 契约适配): the pptx component now OBSERVES AND MEASURES
+    // the unzoomed scroll container through OfficePreview's getOuterSizing —
+    // stub THAT scroller's width (the content root's own clientWidth is no
+    // longer read while the hook is present).
+    Object.defineProperty(getByTestId('office-preview-scroll'), 'clientWidth', {
       configurable: true,
       get: () => 646,
     })

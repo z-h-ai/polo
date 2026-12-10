@@ -111,6 +111,13 @@ mock.module('@polo-ai/ui', () => {
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
     Markdown: passthrough('div'),
+    // POO-321 复查 (P2-6): FileTabContent → OfficeDocumentView imports these
+    // two office components from the same barrel — without the named exports
+    // the whole suite died at link time (`Export named 'OfficeTextVersion'
+    // not found`) since ecc274eb8. Passthroughs: no test here opens an office
+    // tab (classifyFile → text), only the import must resolve.
+    OfficePreview: passthrough('div'),
+    OfficeTextVersion: passthrough('div'),
     classifyFile,
     usePlatform,
   }

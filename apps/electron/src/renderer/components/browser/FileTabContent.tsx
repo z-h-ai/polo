@@ -98,11 +98,14 @@ export function FileTabContent({
       // POO-321 (OFFSZ-02): `min-h-0` on BOTH flex levels — a flex child
       // defaults to min-height:auto, so the office viewer's `h-full` chain
       // used to stretch this root (and the viewer wrapper below) to the
-      // DOCUMENT's content height (measured 1449px in an 841px viewport),
-      // leaving everything below the window edge unreachable (no overflow
-      // anywhere to scroll). With the clamp, `office-preview-scroll`
-      // (OfficePreview's `min-h-0 flex-1 overflow-auto`) stays pinned to the
-      // pane height and scrolls like docx always did.
+      // DOCUMENT's content height — the baseline receipts show ALL THREE
+      // office kinds were stretched, not just pptx (docx scroll container
+      // 2524px, xlsx 9674px, pptx 1449px vs 682px of visible height), and
+      // this clamp is what fixed all of them. Below the window edge nothing
+      // was reachable (no overflow anywhere to scroll); with it,
+      // `office-preview-scroll` (OfficePreview's `min-h-0 flex-1
+      // overflow-auto`) stays pinned to the pane height and docx / xlsx /
+      // pptx alike scroll INSIDE it.
       className="relative flex min-h-0 flex-1 flex-col bg-background"
     >
       <div className="min-h-0 flex-1 overflow-hidden" data-testid="browser-area-file-viewer">
