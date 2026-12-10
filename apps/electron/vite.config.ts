@@ -2,6 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { resolve } from 'path'
+import { officeXlsxWorkerPlugin } from './vite.office-xlsx-plugin'
 
 // NOTE: Source map upload to Sentry is intentionally disabled.
 // To re-enable, uncomment the sentryVitePlugin below and add SENTRY_AUTH_TOKEN,
@@ -22,6 +23,10 @@ export default defineConfig({
       },
     }),
     tailwindcss(),
+    // POO-304 (D8): point @extend-ai/react-xlsx at the page-provided worker
+    // Blob URL and emit the self-contained `assets/xlsx-worker.js` (see the
+    // plugin header for the verified office-spike wiring).
+    officeXlsxWorkerPlugin(),
     // Sentry source map upload — intentionally disabled. See CLAUDE.md for re-enabling instructions.
     // sentryVitePlugin({
     //   org: process.env.SENTRY_ORG,
@@ -72,7 +77,9 @@ export default defineConfig({
   },
   optimizeDeps: {
     include: ['react', 'react-dom', 'jotai', 'pdfjs-dist'],
-    exclude: ['@polo-ai/ui'],
+    // POO-304 (D8): keep react-xlsx OUT of dep pre-bundling so the worker
+    // URL rewrite (the plugin's load hook) also applies in dev mode.
+    exclude: ['@polo-ai/ui', '@extend-ai/react-xlsx'],
     esbuildOptions: {
       supported: { 'top-level-await': true },
       target: 'esnext'

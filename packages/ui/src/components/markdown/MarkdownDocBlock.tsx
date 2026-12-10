@@ -62,10 +62,13 @@ export interface MarkdownDocBlockProps {
   code: string
   className?: string
   onUrlClick?: (url: string) => void
-  onFileClick?: (path: string) => void
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void
+  /** POO-304 (D1): `polo-file://` reference routing for nested content. */
+  onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
+  onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void
 }
 
-export function MarkdownDocBlock({ code, className, onUrlClick, onFileClick }: MarkdownDocBlockProps) {
+export function MarkdownDocBlock({ code, className, onUrlClick, onFileClick, onProjectFileClick, onFactEntryClick }: MarkdownDocBlockProps) {
   const { t } = useTranslation()
   const { onReadFile } = usePlatform()
 
@@ -161,6 +164,8 @@ export function MarkdownDocBlock({ code, className, onUrlClick, onFileClick }: M
               disablePreviewBlocks={DISABLE_INNER_MARKDOWN_PREVIEW}
               onUrlClick={onUrlClick}
               onFileClick={onFileClick}
+              onProjectFileClick={onProjectFileClick}
+              onFactEntryClick={onFactEntryClick}
             >
               {activeContent}
             </Markdown>

@@ -143,7 +143,10 @@ function fixture() {
   writeFileSync(page, '<html><body><a href="https://example.com/">web</a><a href="other.html">file</a></body></html>')
   const other = join(sessionDir, 'other.html')
   writeFileSync(other, '<html><body>other</body></html>')
-  return { root, sessionDir, page, other }
+  // POO-304 U2 (review P2-C, 方案 b): the preview containment compares the
+  // RAW allowed dirs — hand the harness the symlink-free REAL spellings
+  // (production scope dirs are real paths).
+  return { root: realpathSync(root), sessionDir: realpathSync(sessionDir), page: realpathSync(page), other: realpathSync(other) }
 }
 
 function harness(sessionDir: string) {

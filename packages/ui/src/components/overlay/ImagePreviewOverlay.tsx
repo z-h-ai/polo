@@ -23,6 +23,8 @@ export interface ImagePreviewOverlayProps {
   isOpen: boolean
   onClose: () => void
   filePath: string
+  /** POO-304 (FP-09): name-only header badge that wins over the path badge (no menu, no path). */
+  badgeTitle?: string
   items?: PreviewItem[]
   initialIndex?: number
   title?: string
@@ -35,6 +37,7 @@ export function ImagePreviewOverlay({
   isOpen,
   onClose,
   filePath,
+  badgeTitle,
   items,
   initialIndex = 0,
   title,
@@ -148,7 +151,8 @@ export function ImagePreviewOverlay({
         resetDisabled={isDefaultView}
       />
 
-      <CopyButton content={activeItem?.src || filePath} title={t('common.copyPath')} className="bg-background shadow-minimal" />
+      {/* FP-09: in badgeTitle mode the path stays off the interface — no copy-path affordance either. */}
+      {!badgeTitle && <CopyButton content={activeItem?.src || filePath} title={t('common.copyPath')} className="bg-background shadow-minimal" />}
     </div>
   )
 
@@ -164,6 +168,7 @@ export function ImagePreviewOverlay({
         variant: 'purple',
       }}
       filePath={activeItem?.src || filePath}
+      badgeTitle={badgeTitle}
       title={title}
       error={error ? { label: t('overlay.loadFailed'), message: error.raw ?? t('overlay.loadImageFailed') } : undefined}
       headerActions={headerActions}

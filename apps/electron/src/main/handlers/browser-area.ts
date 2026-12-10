@@ -76,6 +76,47 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
 ] as const
 
+/**
+ * POO-304 U2 (review P2 robustness): the wire shape of the openFile `ref`.
+ * Absent/malformed returns false (the open then behaves as a plain path
+ * open); a PRESENT but ill-typed field throws a coded HANDLER_ERROR. The
+ * rules:
+ * - `type` is the two-value enum, `id` a non-empty string of at most 128
+ *   characters WITHOUT separators (`/`) or traversal (`..`) — ids flow into
+ *   marker URLs today and into the U3 fetch RPC tomorrow;
+ * - `version` / `refVersion` are a positive integer or null (the wire's
+ *   "unknown") — anything else (strings, objects, 0, negatives) is refused;
+ * - `productSpaceId` / `projectId` are strings of at most 128 characters.
+ */
+const OPEN_FILE_REF_ID_MAX = 128
+
+function validateOpenFileRef(ref: unknown): boolean {
+  if (!ref || typeof ref !== 'object') return false
+  const { type, id, version, refVersion, productSpaceId, projectId } = ref as Record<string, unknown>
+  if (type !== 'project-file' && type !== 'fact-entry') return false
+  if (typeof id !== 'string' || !id.trim() || id.length > OPEN_FILE_REF_ID_MAX) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires ref.id as a non-empty string of at most 128 characters.')
+  }
+  if (id.includes('/') || id.includes('..')) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile: ref.id must not contain path separators or traversal segments.')
+  }
+  const versionOk = (value: unknown): boolean =>
+    value === null || (typeof value === 'number' && Number.isInteger(value) && value >= 1)
+  if (version !== undefined && !versionOk(version)) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires ref.version as a positive integer or null.')
+  }
+  if (refVersion !== undefined && !versionOk(refVersion)) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires ref.refVersion as a positive integer or null.')
+  }
+  for (const [field, value] of [['productSpaceId', productSpaceId], ['projectId', projectId]] as const) {
+    if (value === undefined) continue
+    if (typeof value !== 'string' || !value.trim() || value.length > OPEN_FILE_REF_ID_MAX) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.openFile requires ref.${field} as a non-empty string of at most 128 characters.`)
+    }
+  }
+  return true
+}
+
 export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps): void {
   const manager = deps.browserAreaManager
   if (!manager) return
@@ -165,13 +206,55 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
 
   server.handle(RPC_CHANNELS.browserArea.OPEN_FILE, async (ctx, input: BrowserAreaOpenFileRequest) => {
     // POO-265 U8 (Spec D9): scope + sensitive validation happens INSIDE the
-    // manager (resolveOpenFilePath) — a rejected file never creates a tab;
-    // the result carries `status: 'fallback'` and a FILE_FALLBACK broadcast
-    // reaches every renderer for the sandbox-viewer overlay.
+    // manager — a rejected file never creates a tab; the result carries
+    // `status: 'fallback'` and a FILE_FALLBACK broadcast reaches every
+    // renderer. POO-304 (D4): `path` and `ref` are ALTERNATIVES — exactly one
+    // of them must be present (a `ref` + `path` pair is the U3 binding call
+    // and is accepted; the manager keys the tab by ref id).
     requireString(input?.sessionId, 'sessionId', 'openFile')
-    requireString(input?.path, 'path', 'openFile')
+    const pathValue = typeof input?.path === 'string' ? input.path : null
+    // POO-304 U2 (review P2 robustness): an over-long path must say so —
+    // silently treating it as absent made the RPC report a MISSING operand.
+    if (pathValue !== null && pathValue.length > 4096) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile: path is too long (max 4096 characters).')
+    }
+    const hasPath = pathValue !== null && pathValue.trim().length > 0
+    // POO-304 U2 (review P2 robustness): the ref shape is validated HERE —
+    // the id's size and separator rules, the version integers and the owning
+    // ids' types — so a malformed payload fails as a coded HANDLER_ERROR
+    // instead of reaching the manager (and from U3, the fetch RPC).
+    const ref = input?.ref
+    const hasRef = validateOpenFileRef(ref)
+    if (!hasPath && !hasRef) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires { sessionId, path } or { sessionId, ref }.')
+    }
+    if (typeof input?.title !== 'undefined' && typeof input.title !== 'string') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires title as a string.')
+    }
+    if (typeof input?.relativeToSession !== 'undefined' && typeof input.relativeToSession !== 'boolean') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires relativeToSession as a boolean.')
+    }
+    if (typeof input?.reveal !== 'undefined' && typeof input.reveal !== 'boolean') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires reveal as a boolean.')
+    }
+    // POO-304 (P3 review): the binding call's own tab id — a present-but-
+    // malformed shape fails coded here instead of silently disabling the
+    // tab-gone guard inside the manager.
+    if (typeof input?.tabId !== 'undefined' && (typeof input.tabId !== 'string' || !input.tabId.trim() || input.tabId.length > 128)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires tabId as a non-empty string of at most 128 characters.')
+    }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
-    return manager.openFile({ workspaceId, sessionId: input.sessionId, path: input.path, activation: input.activation })
+    return manager.openFile({
+      workspaceId,
+      sessionId: input.sessionId,
+      ...(hasPath && pathValue !== null ? { path: pathValue } : {}),
+      ...(input.relativeToSession === true ? { relativeToSession: true } : {}),
+      ...(hasRef ? { ref } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.reveal === true ? { reveal: true } : {}),
+      ...(input.tabId !== undefined ? { tabId: input.tabId } : {}),
+      activation: input.activation,
+    })
   })
 
   server.handle(RPC_CHANNELS.browserArea.OPEN_NEW_TAB, async (ctx, input: { sessionId: string }) => {

@@ -98,17 +98,14 @@ export async function validateFilePath(
     realFilePath = normalizedPath
   }
 
-  // Define allowed base directories
-  const allowedDirs = [
-    homedir(),
-    tmpdir(),
-    ...(additionalAllowedDirs ?? []),
-  ].filter(Boolean)
+  // Define allowed base directories — inside the shared containment helper
+  // (home ∪ temp ∪ caller dirs); see {@link isRealPathWithinAllowedDirs}.
 
-  // Check if the real path is within an allowed directory (cross-platform)
-  const isAllowed = isPathWithinDirs(realFilePath, allowedDirs)
-
-  if (!isAllowed) {
+  // Check if the real path is within an allowed directory (cross-platform) —
+  // the SHARED preview containment (清理批收口): the exact wording
+  // `resolvePreviewableFilePath` judges with, so the read IPC and the tab
+  // boundary cannot drift apart.
+  if (!isRealPathWithinAllowedDirs(realFilePath, additionalAllowedDirs ?? [])) {
     throw new Error('Access denied: file path is outside allowed directories')
   }
 
@@ -145,8 +142,8 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
  * the same file the plain `realpathSync` kept verbatim — the verdict must
  * not depend on how the requester spelled the path. The exported constant
  * keeps its own (case-sensitive) semantics; the folding lives here, so BOTH
- * consumers ({@link validateFilePath} and {@link resolveOpenFilePath}) are
- * closed by the same change.
+ * consumers ({@link validateFilePath} and {@link resolvePreviewableFilePath})
+ * are closed by the same change.
  */
 const SENSITIVE_PATH_MATCHERS: readonly RegExp[] = SENSITIVE_PATH_PATTERNS.map(pattern => {
   const flags = pattern.flags.includes('i') ? pattern.flags : `${pattern.flags}i`
@@ -171,22 +168,65 @@ export function isPathWithinDirs(candidate: string, dirs: readonly string[]): bo
   })
 }
 
-/** Outcome of the POO-265 U8 `openFile` scope decision (Spec D9). */
-export type OpenFilePathResolution =
-  | { ok: true; realPath: string }
+/**
+ * The shared PREVIEW containment (清理批收口): the 「真实文件路径 × 允许目录」
+ * check that BOTH entries must answer IDENTICALLY — {@link validateFilePath}
+ * (the read IPC) and {@link resolvePreviewableFilePath} (the tab-open
+ * boundary). One literal for the base-dir set (home ∪ temp ∪ caller dirs,
+ * falsy entries filtered) and the boundary test, so the two consumers share
+ * one definition instead of duplicating it (review P2-C, 方案 b: same
+ * comparison, same verdict, no drift).
+ */
+function isRealPathWithinAllowedDirs(realFilePath: string, extraDirs: readonly string[]): boolean {
+  const allowedDirs = [homedir(), tmpdir(), ...extraDirs].filter(Boolean)
+  return isPathWithinDirs(realFilePath, allowedDirs)
+}
+
+/**
+ * Outcome of the POO-304 (D2) preview-scope decision. `renderScope` keeps the
+ * WEB-RENDER boundary (session dir ∪ workspace allowed dirs) separate from the
+ * wider preview scope: HTML-family files outside it must never become
+ * `polo-file:` tabs — they open as read-only source tabs instead.
+ */
+export type PreviewableFilePathResolution =
+  | { ok: true; realPath: string; renderScope: boolean }
   | { ok: false; reason: 'invalid-path' | 'missing' | 'outside-scope' | 'sensitive' }
 
 /**
- * POO-265 U8 — the `openFile` scope decision (Spec D9: file tabs may only
- * load files from the session directory plus the workspace allowed dirs).
- * Unlike {@link validateFilePath} this does NOT allow the whole home
- * directory, so it cannot be reused for this purpose. Order of checks:
- * shape → existence → realpath → containment → sensitive list.
+ * POO-304 (D2) — the preview-scope decision for `browserArea.openFile`.
+ *
+ * Two layers, judged in ONE pass (对 POO-265 D9 的修订, Plan D2):
+ * - PREVIEW scope (a built-in-viewer tab may open): session dir ∪ workspace
+ *   allowed dirs ∪ home ∪ temp. POO-304 U2 (review P2-C, ruling 方案 b): the
+ *   containment compares the RAW dirs — the shared helper below is verbatim
+ *   the comparison {@link validateFilePath} makes, which does NOT realpath
+ *   its allowed dirs either. One wording, two entries: a path the read IPC
+ *   rejects (e.g. under a symlinked ancestor like macOS `$TMPDIR` →
+ *   `/private/var/…`) can no longer open a tab whose read then fails — both
+ *   refuse together and the click falls back to the localized toast.
+ * - RENDER scope (`renderScope`, the tab may execute content as a
+ *   `polo-file:` page): session dir ∪ workspace allowed dirs ONLY — exactly
+ *   the POO-265 D9 set (`open-file-scope.ts`'s resolver output). HTML-family
+ *   files outside it open as read-only source tabs, never as pages.
+ *
+ * Order of checks: shape → existence → realpath (`.native`) → containment →
+ * regular file → sensitive list, with the sensitive verdict unchanged
+ * ({@link SENSITIVE_PATH_PATTERNS} / {@link isSensitiveFilePath}).
+ *
+ * `scopeDirs` is the session dir plus the workspace allowed dirs (the same
+ * array `open-file-scope.ts`'s resolver returns). Production callers pass
+ * the RAW config spellings — `SessionManager.getSessionPath` and
+ * `getWorkspaceAllowedDirs` are not realpathed and nothing in the wiring
+ * guarantees symlink-free dirs — so the raw comparison here is exactly the
+ * read IPC's wording (清理批: the previous claim that callers hand over
+ * realpathed dirs was wrong, and the old "the read IPC is the stricter of
+ * the two" remark stopped holding once the comparison was unified; the two
+ * entries now refuse together BY CONSTRUCTION).
  */
-export function resolveOpenFilePath(
+export function resolvePreviewableFilePath(
   requestedPath: string,
-  allowedDirs: readonly string[],
-): OpenFilePathResolution {
+  scopeDirs: readonly string[],
+): PreviewableFilePathResolution {
   let normalizedPath = normalize(requestedPath)
 
   if (normalizedPath.startsWith('~')) {
@@ -203,15 +243,16 @@ export function resolveOpenFilePath(
 
   let realFilePath: string
   try {
-    // `.native` (POO-265 U8 r2, review A-M1) — canonical on-disk spelling;
-    // `realpathDirs` below uses the SAME resolver so containment compares
-    // like with like.
+    // `.native` — canonical on-disk spelling (POO-265 U8 r2, review A-M1).
     realFilePath = realpathSync.native(normalizedPath)
   } catch {
     return { ok: false, reason: 'missing' }
   }
 
-  if (!isPathWithinDirs(realFilePath, realpathDirs(allowedDirs))) {
+  // Review P2-C (方案 b): RAW preview dirs — the SHARED containment, verbatim
+  // the `validateFilePath` wording, so the tab boundary and the read
+  // boundary can never diverge on a symlinked allowed dir.
+  if (!isRealPathWithinAllowedDirs(realFilePath, scopeDirs)) {
     return { ok: false, reason: 'outside-scope' }
   }
 
@@ -225,7 +266,8 @@ export function resolveOpenFilePath(
     return { ok: false, reason: 'sensitive' }
   }
 
-  return { ok: true, realPath: realFilePath }
+  const renderScope = isPathWithinDirs(realFilePath, realpathDirs(scopeDirs))
+  return { ok: true, realPath: realFilePath, renderScope }
 }
 
 /**

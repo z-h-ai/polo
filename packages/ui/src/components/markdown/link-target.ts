@@ -1,81 +1,42 @@
-import { isFilePathTarget } from './linkify'
+import { classifyMarkdownLinkTarget as classifyLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
+import type { MarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
 
 export type ResolvedMarkdownLinkTarget =
   | { kind: 'file'; path: string }
   | { kind: 'url'; url: string }
+  /** `project-file` / `fact-entry` / `none` targets — never a URL (复查 P2-2). */
+  | { kind: 'blocked'; reason: 'reference-target' }
 
-function normalizeFileUrlPath(path: string): string {
-  return /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path
-}
-
-function resolveFileUrlPath(target: string): string | null {
-  if (!/^file:/i.test(target)) return null
-
-  try {
-    const parsed = new URL(target)
-    if (parsed.protocol !== 'file:') return null
-
-    const pathname = decodeURIComponent(parsed.pathname || '')
-    if (!pathname && !parsed.hostname) return null
-
-    if (parsed.hostname) {
-      const hostname = decodeURIComponent(parsed.hostname)
-      return normalizeFileUrlPath(`//${hostname}${pathname}`)
-    }
-
-    return normalizeFileUrlPath(pathname)
-  } catch {
-    return null
-  }
-}
+export { resolveFileUrlPath } from '@polo-ai/shared/utils/markdown-link-target'
 
 /**
- * Resolve markdown link targets for click dispatch.
+ * Resolve markdown link targets for the citation click dispatch.
  *
- * - Raw filesystem paths are routed through onFileClick
- * - Explicit file:// URLs are normalized to filesystem paths and also routed through onFileClick
- * - Everything else is treated as a URL and routed through onUrlClick
+ * This is the TWO-KIND view of the POO-304 seven-step classifier (D1) kept
+ * for callers that predate project-file/fact-entry targets — the full
+ * classification lives in `@polo-ai/shared/utils/markdown-link-target` and
+ * `Markdown.tsx` dispatches on it directly. The mapping is:
+ *
+ * - `file` → `file`
+ * - `url` / `external` → `url` (the caller re-classifies externals itself)
+ * - `project-file` / `fact-entry` / `none` → `blocked` (复查 P2-2: the raw
+ *   `polo-file:` text must never resurface as an external open — the caller
+ *   re-classifying the raw target itself would hand it to the OS handler).
  */
 export function resolveMarkdownLinkTarget(target: string): ResolvedMarkdownLinkTarget {
   const trimmed = target.trim()
-
-  const fileUrlPath = resolveFileUrlPath(trimmed)
-  if (fileUrlPath) {
-    return { kind: 'file', path: fileUrlPath }
-  }
-
-  if (isFilePathTarget(trimmed)) {
-    return { kind: 'file', path: trimmed }
-  }
-
-  return { kind: 'url', url: trimmed }
-}
-
-/**
- * Backward-compatible classifier for tests and existing callers that only need the kind.
- */
-export function classifyMarkdownLinkTarget(target: string): 'file' | 'url' {
-  return resolveMarkdownLinkTarget(target).kind
-}
-
-/** Schemes that must never stand in as an openable fallback link target. */
-const UNSAFE_FALLBACK_SCHEME = /^(?:javascript|data|vbscript|blob):/i
-
-/**
- * Whether anchor text that has to stand in for a missing href is actually
- * openable (POO-172/CITE-02). Plain-text citation references ("Source 1",
- * "见来源 A") resolve to nothing openable and must render as non-interactive
- * text instead of a misleading fake link — only a filesystem path or a URL
- * with an explicit, non-dangerous scheme qualifies.
- */
-export function isOpenableMarkdownLinkText(text: string): boolean {
-  const trimmed = text.trim()
-  if (!trimmed) return false
-  if (resolveMarkdownLinkTarget(trimmed).kind === 'file') return true
-  if (UNSAFE_FALLBACK_SCHEME.test(trimmed)) return false
-  try {
-    return new URL(trimmed).protocol !== ''
-  } catch {
-    return false
+  const classified = classifyLinkTarget(trimmed)
+  switch (classified.kind) {
+    case 'file':
+      return { kind: 'file', path: classified.path }
+    case 'url':
+      return { kind: 'url', url: classified.url }
+    case 'external':
+      return { kind: 'url', url: classified.url }
+    default:
+      return { kind: 'blocked', reason: 'reference-target' }
   }
 }
+
+/** Exported for typing only — see the shared module for the full contract. */
+export type { MarkdownLinkTarget }

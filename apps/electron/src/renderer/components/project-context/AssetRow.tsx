@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
+import { isPreviewableFileName } from '@polo-ai/ui'
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -138,7 +139,11 @@ export function AssetRow({
 }: AssetRowProps) {
   const { t } = useTranslation()
   const status = assetStatusBadge(asset, t)
-  const isHtmlPreview = asset.current.mime === 'text/html'
+  // POO-304 (D10 / FP-17): the preview ITEM is offered for every previewable
+  // type (image / markdown / code+HTML / text / JSON / PDF / new Office) —
+  // name-based, decided BEFORE anything is fetched; archives, audio/video,
+  // other binaries and the legacy .doc/.xls/.ppt (rule 12) stay without it.
+  const previewable = isPreviewableFileName(asset.name)
   const currentConfirmed = asset.current.confirmedAt !== null
   const trashed = mode === 'trash'
   // The clickable-badge exit: a budgeted-out prep poll (explicit 「超时」 copy)
@@ -282,22 +287,28 @@ export function AssetRow({
             </button>
           </DropdownMenuTrigger>
           <StyledDropdownMenuContent align="end" sideOffset={6}>
-            {onPreview && isHtmlPreview && (
+            {onPreview && previewable && (
               <StyledDropdownMenuItem onClick={() => onPreview(asset)} data-testid={`pc-asset-action-preview-${asset.id}`}>
                 <Icons.Eye className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.preview')}</span>
               </StyledDropdownMenuItem>
             )}
             {onDownload && canDownload && (
-              <StyledDropdownMenuItem onClick={() => onDownload(asset)} data-testid={`pc-asset-action-download-${asset.id}`}>
+              <StyledDropdownMenuItem
+                onClick={() => onDownload(asset)}
+                data-testid={`pc-asset-action-download-${asset.id}`}
+                title={t('projectContext.actions.downloadHint')}
+              >
                 <Icons.Download className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.download')}</span>
               </StyledDropdownMenuItem>
             )}
-            {/* POO-261 拍板点 2: 「取到本机」 — the CURRENT version lands in
+            {/* POO-261 拍板点 2 + POO-304 FP-24: the entry is now named
+                「下载到本机」 (was 取到本机) — the CURRENT version lands in
                 the on-device project folder and is revealed there; the
                 hover hint states the destination so it stays distinct from
-                the plain 下载 (~/Downloads) entry above. */}
+                the plain 下载 (~/Downloads) entry above, whose own hint is
+                `projectContext.actions.downloadHint`. */}
             {onFetchToLocal && (
               <StyledDropdownMenuItem
                 onClick={() => onFetchToLocal(asset)}

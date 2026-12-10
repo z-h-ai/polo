@@ -29,6 +29,7 @@ import { coerceInputText } from '@/lib/input-text'
 import { deriveSessionMessagesLoadState, formatSessionLoadFailure, isSessionSendBlockedByLoadState } from '@/lib/session-load'
 import { decideChatAccessBanner } from '@/lib/chat-access-banner'
 import { createCitationSourceOpener, type CitationSourceScope } from '@/lib/open-citation-source'
+import { resolveChatOpenFilePath } from '@/lib/chat-open-file-path'
 import { formatQuotaResetTime } from '@/lib/quota-reset-time'
 import { useAdminPaymentHandoff } from '@/hooks/useAdminPaymentHandoff'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
@@ -50,6 +51,7 @@ import { ProjectSkillDraftCard } from '@/components/project-skills/ProjectSkillD
 import { publishOpenProjectSkillDetail, publishProjectSkillSaved } from '@/components/project-skills/project-skills-utils'
 import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area'
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
+import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
 import { createEnterpriseWorkflowUrl } from '@/lib/enterprise-workflow-url'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
@@ -776,18 +778,15 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
 
   const handleOpenFile = React.useCallback(
     async (path: string) => {
-      // Resolve bare relative paths against session working directory,
-      // or workspace root as a fallback when workingDirectory is not set.
-      const resolved = (() => {
-        if (path.startsWith('/') || path.startsWith('~/')) return path
-
-        const baseDir = workingDirectory || activeWorkspace?.rootPath
-        if (!baseDir) return path
-
-        const cleanedBase = baseDir.replace(/\/+$/, '')
-        const cleanedPath = path.replace(/^\.\//, '')
-        return `${cleanedBase}/${cleanedPath}`
-      })()
+      // POO-304 修复批 P1-3: absolute path forms (unix, home, Windows drive
+      // letter, UNC) pass through UNTOUCHED; only bare relative targets
+      // resolve against the session working directory (workspace root as
+      // fallback). The pure decision lives in lib/chat-open-file-path —
+      // its unit tests own the drive-letter/UNC matrix.
+      const resolved = resolveChatOpenFilePath(path, {
+        workingDirectory,
+        workspaceRoot: activeWorkspace?.rootPath,
+      })
 
       // Smart fallback for missing files in AI output:
       // if the exact path doesn't exist, search nearby for same basename
@@ -850,8 +849,11 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
         getSessionScope: () => citationScopeRef.current,
         onOpenFile: handleOpenFile,
         onExternalUrl: onOpenUrl,
+        // POO-304 (D1): the reason is a stable code, never shown as-is —
+        // the interface copy is localized, the code is for logs only.
         onBlocked: (reason) => {
-          toast.error(t('toast.citationSourceBlocked'), { description: reason })
+          console.warn('[citation-source] blocked target:', reason)
+          toast.error(t('toast.citationSourceBlocked'), { description: t('link.blocked.generic') })
         },
       }),
     [handleOpenFile, onOpenUrl, t]
@@ -969,6 +971,59 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }, [])
   const handlePcRefHighlightConsumed = React.useCallback(() => setPcRefHighlightAssetId(null), [])
   const handlePcRefEntryConsumed = React.useCallback(() => setPcRefInitialEntryId(null), [])
+  // POO-304 (D12, U3): the conversation references PREVIEW in the sidebar
+  // instead of jumping to the project pages — the open-chat-reference
+  // project-file / fact-entry semantics: `openFile({sessionId, ref, title})`
+  // opens (or switches to) the reference tab and the tab content does the
+  // rest (download, confirm, version notice). The item ride gives the
+  // REFERENCED version (refVersion) and the title (D12: the host uses the
+  // item for refVersion + title); `version` carries the same value as the
+  // best-known-current proxy until the tab's own fetch re-resolves it.
+  // A session without a project scope still opens the tab — the ref rides
+  // without the scope ids and the tab explains (noProject).
+  const handlePreviewProjectAsset = React.useCallback((assetId: string, item?: { version?: number | null; name?: string }) => {
+    void window.electronAPI?.browserArea?.openFile?.({
+      sessionId,
+      ref: {
+        type: 'project-file',
+        id: assetId,
+        ...(item?.version != null ? { version: item.version, refVersion: item.version } : { version: null }),
+        ...(projectScope ? { productSpaceId: projectScope.productSpaceId, projectId: projectScope.projectId } : {}),
+      },
+      ...(item?.name ? { title: item.name } : {}),
+    })?.catch((error) => {
+      console.error('Failed to open the project file preview tab:', error)
+    })
+  }, [sessionId, projectScope])
+  const handlePreviewProjectEntry = React.useCallback((entryId: string, item?: { version?: number | null; name?: string }) => {
+    void window.electronAPI?.browserArea?.openFile?.({
+      sessionId,
+      ref: {
+        type: 'fact-entry',
+        id: entryId,
+        ...(item?.version != null ? { version: item.version, refVersion: item.version } : { version: null }),
+        ...(projectScope ? { productSpaceId: projectScope.productSpaceId, projectId: projectScope.projectId } : {}),
+      },
+      ...(item?.name ? { title: item.name } : {}),
+    })?.catch((error) => {
+      console.error('Failed to open the fact entry preview tab:', error)
+    })
+  }, [sessionId, projectScope])
+  // POO-304 (D11): the tab-menu jumps (「在文件页中显示」 / 「在事实页
+  // 打开」) arrive as one-shot revealRequests on the area broadcast — Main
+  // stamps them for BOTH hosts (sidebar + popout window), and THIS resident
+  // hook is the single consumer that turns a new nonce into the jump above.
+  // (U3: these jump handlers stay the REVEAL implementation; the refs row
+  // and the @ chips now ride the preview callbacks above.)
+  useProjectReferenceReveal({
+    sessionId,
+    workspaceId: activeWorkspaceId,
+    remoteWorkspaceId: chatRemoteWorkspaceId,
+    onReveal: (request) => {
+      if (request.kind === 'asset') handleOpenProjectAsset(request.id)
+      else handleOpenProjectEntry(request.id)
+    },
+  })
 
   const handleFlag = React.useCallback(() => {
     onFlagSession(sessionId)
@@ -1342,8 +1397,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
-                  onOpenProjectAsset={showProjectTabs ? handleOpenProjectAsset : undefined}
-                  onOpenProjectEntry={showProjectTabs ? handleOpenProjectEntry : undefined}
+                  // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
+                  onOpenProjectAsset={handlePreviewProjectAsset}
+                  onOpenProjectEntry={handlePreviewProjectEntry}
                   projectSkillDraftCard={projectSkillDraftCard}
                 />
               </div>
@@ -1484,8 +1540,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
-              onOpenProjectAsset={showProjectTabs ? handleOpenProjectAsset : undefined}
-              onOpenProjectEntry={showProjectTabs ? handleOpenProjectEntry : undefined}
+              // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
+              onOpenProjectAsset={handlePreviewProjectAsset}
+              onOpenProjectEntry={handlePreviewProjectEntry}
               projectSkillDraftCard={projectSkillDraftCard}
             />
           </div>

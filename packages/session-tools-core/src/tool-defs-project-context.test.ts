@@ -213,9 +213,10 @@ describe('project_context_search output (POO-261 C6 layer lines + budget + refs)
     const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '定稿', scope: 'facts' });
     expect(result.isError).toBe(false);
     const text = textOf(result);
-    expect(text).toContain('［事实｜条目］部署结论 ｜ 采用 B 计划');
-    expect(text).toContain('［事实｜文件 v3］产品定稿.md ｜ 最终方案：采用 B 计划');
-    expect(text).toContain('［资料｜文件 v1］会议记录.docx ｜ -');
+    // POO-304 (D7): every hit NAME is now the ready-to-use polo-file link.
+    expect(text).toContain('［事实｜条目］[部署结论](polo-file://entry/entry-1?v=4) ｜ 采用 B 计划');
+    expect(text).toContain('［事实｜文件 v3］[产品定稿.md](polo-file://project/asset-42?v=3) ｜ 最终方案：采用 B 计划');
+    expect(text).toContain('［资料｜文件 v1］[会议记录.docx](polo-file://project/asset-7?v=1) ｜ -');
     // The trailing machine-readable reference line (D12).
     const lastLine = text.trimEnd().split('\n').at(-1) as string;
     expect(lastLine.startsWith(PC_REFS_V1_MARKER)).toBe(true);
@@ -315,7 +316,8 @@ describe('project_context_search output (POO-261 C6 layer lines + budget + refs)
     expect(payload.items.length).toBeGreaterThan(0);
     expect(payload.items.length).toBeLessThan(1000);
     // Budget-exhausted hits degrade to TITLE-ONLY lines (no ｜ body tail)…
-    expect(text).toMatch(/［资料｜文件 v1］项目文件第\d+号\n/);
+    // POO-304 (D7): the title itself is the polo-file link now.
+    expect(text).toMatch(/［资料｜文件 v1］\[项目文件第\d+号\]\(polo-file:\/\/project\/asset-\d+\?v=1\)\n/);
     // …and the hits that did not even fit as titles are counted in a notice.
     expect(text).toContain('条结果未展示，可用更具体的查询');
   });

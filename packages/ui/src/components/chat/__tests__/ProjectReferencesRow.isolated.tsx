@@ -114,6 +114,47 @@ describe('ProjectReferencesRow — host jump callbacks', () => {
   })
 })
 
+describe('ProjectReferencesRow — POO-304 U3 (Q10-B): link-colored names + the item ride', () => {
+  it("a clickable item's NAME is accent-colored with a hover underline; the markers stay grey", () => {
+    render(row({ onOpenAsset: () => {}, onOpenEntry: () => {} }))
+    fireEvent.click(screen.getByTestId('pc-refs-toggle'))
+    const entryName = screen.getByTestId('pc-refs-item-name-entry-e-1')
+    expect(entryName.className).toContain('text-accent')
+    expect(entryName.className).toContain('group-hover:underline')
+    // The whole row button carries the hover group (the underline triggers
+    // from anywhere on the row).
+    expect(screen.getByTestId('pc-refs-item-entry-e-1').className).toContain('group')
+    // The type/version markers keep their grey spelling (the row button's
+    // base color; no lightening on hover).
+    const entry = screen.getByTestId('pc-refs-item-entry-e-1')
+    expect(entry.textContent).toContain('［事实］')
+    expect(entry.className).not.toContain('hover:text-foreground')
+  })
+
+  it('the callback carries the ITEM (refVersion + title for the openFile ref)', () => {
+    const opened: Array<{ id: string; version?: number; name?: string }> = []
+    render(row({
+      onOpenAsset: (id, item) => opened.push({ id, version: item?.version, name: item?.name }),
+      onOpenEntry: (id, item) => opened.push({ id, version: item?.version, name: item?.name }),
+    }))
+    fireEvent.click(screen.getByTestId('pc-refs-toggle'))
+    fireEvent.click(screen.getByTestId('pc-refs-item-asset-a-1'))
+    fireEvent.click(screen.getByTestId('pc-refs-item-entry-e-1'))
+    expect(opened).toEqual([
+      { id: 'a-1', version: 3, name: '需求说明.md' },
+      { id: 'e-1', version: 2, name: '部署 SOP' },
+    ])
+  })
+
+  it('inert items (no handlers) keep the plain grey name (no accent span)', () => {
+    render(row())
+    fireEvent.click(screen.getByTestId('pc-refs-toggle'))
+    const entry = screen.getByTestId('pc-refs-item-entry-e-1')
+    expect(entry.querySelector('[data-testid="pc-refs-item-name-entry-e-1"]')).toBeNull()
+    expect(entry.textContent).toContain('部署 SOP')
+  })
+})
+
 describe('ProjectReferencesRow — end-to-end with the parser fixtures', () => {
   it('parseProjectRefs output feeds the row directly (fixture twin of the producer line)', async () => {
     const SEARCH_LINE = 'PC_REFS_V1 {"items":[{"kind":"entry","id":"e-9","version":4,"name":"验收清单","layer":"fact","via":"search"}]}'

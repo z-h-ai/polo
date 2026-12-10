@@ -2,7 +2,7 @@
  * Markdown component exports for @polo-ai/ui
  */
 
-export { Markdown, MemoizedMarkdown, type MarkdownProps, type RenderMode, type DisablablePreviewBlock } from './Markdown'
+export { Markdown, MemoizedMarkdown, type MarkdownProps, type RenderMode, type DisablablePreviewBlock, type OnProjectFileClick, type OnFactEntryClick } from './Markdown'
 export { CodeBlock, InlineCode, type CodeBlockProps } from './CodeBlock'
 export { preprocessLinks, detectLinks, hasLinks } from './linkify'
 export { CollapsibleSection } from './CollapsibleSection'

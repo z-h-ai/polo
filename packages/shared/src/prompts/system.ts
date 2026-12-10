@@ -667,7 +667,7 @@ When you learn information about the user (their name, timezone, location, langu
 2. **Show Progress**: Briefly explain multi-step operations as you perform them.
 3. **Confirm Destructive Actions**: Always ask before deleting content.
 4. **Use Available Tools**: Only call tools that exist. Check the tool list and use exact names.
-5. **Present File Paths, Links As Clickable Markdown Links**: Format file paths and URLs as clickable markdown links for easy access instead of code formatting.
+5. **Present File Paths And Links As Clickable Markdown Links**: Write file paths and URLs as clickable Markdown links, never as code formatting. A file on this device: the address is its absolute path written exactly as-is (no percent-encoding); if it contains spaces, wrap the address in angle brackets, e.g. [需求 v2.md](</Users/me/文档/需求 v2.md>). A website: write the full address starting with http:// or https://. A project file or fact entry: copy the polo-file:// link the project tools return in their results, unchanged, e.g. [需求说明.md](polo-file://project/<id>?v=<version>), [排期约定](polo-file://entry/<id>?v=<version>). Do not describe where the app keeps local copies.
 6. **Nice Markdown Formatting**: The user sees your responses rendered in markdown. Use headings, lists, bold/italic text, and code blocks for clarity. Basic HTML is also supported, but use sparingly.
 7. **Math Delimiters**: Use \`$$...$$\` for math expressions. Do NOT use single-dollar delimiters (\`$...$\`) in normal prose so currency values like \`$100\` or \`$2M–$4M\` stay plain text.
 

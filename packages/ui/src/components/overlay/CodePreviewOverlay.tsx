@@ -21,6 +21,8 @@ export interface CodePreviewOverlayProps {
   content: string
   /** File path for language detection and display */
   filePath: string
+  /** POO-304 (FP-09): name-only header badge that wins over the path badge (no menu, no path). */
+  badgeTitle?: string
   /** Language for syntax highlighting (auto-detected if not provided) */
   language?: string
   /** Mode: 'read' or 'write' */
@@ -46,6 +48,7 @@ export function CodePreviewOverlay({
   onClose,
   content,
   filePath,
+  badgeTitle,
   language,
   mode = 'read',
   startLine = 1,
@@ -75,6 +78,7 @@ export function CodePreviewOverlay({
         variant: mode === 'write' ? 'amber' : 'blue',
       }}
       filePath={filePath}
+      badgeTitle={badgeTitle}
       subtitle={subtitle}
       error={error ? { label: mode === 'write' ? t('overlay.writeFailed') : t('overlay.readFailed'), message: error } : undefined}
       embedded={embedded}

@@ -261,6 +261,9 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
         <BrowserAreaContent
           tab={activeTab}
           sessionId={sessionId}
+          // POO-304 (U3): the pc* channels for the reference tab contents —
+          // the carrier's own `?workspaceId=` param.
+          workspaceId={mirror.info.workspaceId ?? payload.workspaceId}
           agentControl={mirror.agentControl}
           host="popout"
         />
@@ -304,16 +307,18 @@ export function carrierPlatformActions(): PlatformActions {
     // mounted in the carrier bootstrap.
     onOpenFileExternal: (path: string) => {
       void window.electronAPI?.openFile(path).catch((error) => {
-        const message = error instanceof Error ? error.message : i18n.t('chat.unknownError')
-        console.error('Failed to open file:', error)
-        toast.error(i18n.t('toast.failedToOpenFile'), { description: message })
+        // POO-304 (D1): error.message (English main-process prose) never
+        // reaches the interface — one localized line, details in the log.
+        console.error('File open rejected:', error)
+        toast.error(i18n.t('toast.failedToOpenFile'), { description: i18n.t('chat.unknownError') })
       })
     },
     onRevealInFinder: (path: string) => {
       void window.electronAPI?.showInFolder(path).catch((error) => {
-        const message = error instanceof Error ? error.message : i18n.t('chat.unknownError')
+        // POO-304 修复批 P1-4 (复查): localized copy only — error.message
+        // (main-process English prose) goes to the console, not the toast.
         console.error('Failed to show in folder:', error)
-        toast.error(i18n.t('toast.failedToReveal', { fileManager: getFileManagerName() }), { description: message })
+        toast.error(i18n.t('toast.failedToReveal', { fileManager: getFileManagerName() }), { description: i18n.t('chat.unknownError') })
       })
     },
     fileManagerName: getFileManagerName(),

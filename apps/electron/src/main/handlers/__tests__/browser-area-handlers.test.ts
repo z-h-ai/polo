@@ -600,6 +600,71 @@ describe('POO-265 U8 — browserArea.openFile handler + file-fallback broadcast'
     expect(manager.openFile).not.toHaveBeenCalled()
   })
 
+  it('openFile forwards a ref-only request and the ref+path binding pair (POO-304 D4)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)!
+    await handler!(CTX, { sessionId: 's1', ref: { type: 'project-file', id: 'as-1', version: 3 }, title: '需求.md' })
+    expect(manager.openFile).toHaveBeenCalledWith({ sessionId: 's1', workspaceId: 'ws-a', ref: { type: 'project-file', id: 'as-1', version: 3 }, title: '需求.md', activation: undefined })
+    await handler!(CTX, { sessionId: 's1', ref: { type: 'fact-entry', id: 'en-1' }, path: '/tmp/x/local.md' })
+    expect(manager.openFile).toHaveBeenLastCalledWith(expect.objectContaining({ ref: { type: 'fact-entry', id: 'en-1' }, path: '/tmp/x/local.md' }))
+  })
+
+  it('openFile rejects an over-long path with a length message, not the missing-operand one (review P2 robustness)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)!
+    const longPath = `/tmp/${'a'.repeat(4200)}.md`
+    await expect(handler!(CTX, { sessionId: 's1', path: longPath })).rejects.toThrow(/too long/)
+    expect(manager.openFile).not.toHaveBeenCalled()
+  })
+
+  it('openFile validates the ref SHAPE: id length, separators, version types (review P2 robustness)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)!
+    const refBase = { type: 'project-file' as const, id: 'as-1' }
+    // id length cap (≤128).
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, id: 'a'.repeat(129) } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    // id separators / traversal.
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, id: 'as/1' } })).rejects.toThrow(/separator/)
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, id: '../etc' } })).rejects.toThrow(/separator/)
+    // version / refVersion: positive integer or null ONLY (review ruling —
+    // objects, arrays, strings, 0, negatives and floats are refused).
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, version: { evil: 1 } } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, refVersion: ['a'] } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, version: '3' } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, version: 0 } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, version: -2 } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, version: 1.5 } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    // The legal shapes still forward.
+    await handler!(CTX, { sessionId: 's1', ref: { ...refBase, version: 3, refVersion: null } })
+    expect(manager.openFile).toHaveBeenLastCalledWith(expect.objectContaining({ ref: { type: 'project-file', id: 'as-1', version: 3, refVersion: null } }))
+    // productSpaceId / projectId: strings with the same cap.
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, productSpaceId: 42 } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', ref: { ...refBase, projectId: 'p'.repeat(129) } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    // The single legal forward is all the manager ever saw.
+    expect(manager.openFile).toHaveBeenCalledTimes(1)
+  })
+
+  it('openFile keeps the option type guards (title / relativeToSession / reveal)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)!
+    await expect(handler!(CTX, { sessionId: 's1', path: '/tmp/x.md', title: 5 })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', path: '/tmp/x.md', relativeToSession: 'yes' })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', path: '/tmp/x.md', reveal: 1 })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    expect(manager.openFile).not.toHaveBeenCalled()
+  })
+
   it('the FILE_FALLBACK broadcast goes to { to: "all" } (in-page trusted clicks have no RPC caller)', async () => {
     const recorder = makeServer()
     const manager = makeManagerStub()

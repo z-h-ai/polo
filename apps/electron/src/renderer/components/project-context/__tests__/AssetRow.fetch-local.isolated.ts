@@ -1,4 +1,5 @@
-/** POO-261 C6 拍板点 2 — AssetRow「取到本机」 (fetch-to-local) isolated
+/** POO-261 C6 拍板点 2 — AssetRow「下载到本机」 (fetch-to-local; POO-304 FP-24
+ * rename from 取到本机) isolated
  * happy-dom render with a FRESH stub, independent of the
  * useDistillEntries/interaction harnesses:
  * - the row menu carries the entry only when the caller can offer it (a
@@ -12,6 +13,7 @@ import { I18nextProvider } from 'react-i18next'
 import type { ReactNode } from 'react'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
+import { fileURLToPath } from 'node:url'
 
 GlobalRegistrator.register()
 setupI18n()
@@ -36,15 +38,32 @@ mock.module('@/lib/client-workbench-style', () => ({
   useClientWorkbenchStyle: () => ({}),
   useClientMaterialScope: () => ({}),
 }))
-mock.module('@polo-ai/ui', () => ({
-  CodeBlock: () => null,
-  FullscreenOverlayBaseHeader: () => null,
-  CodePreviewOverlay: () => null,
-  ImagePreviewOverlay: () => null,
-  JSONPreviewOverlay: () => null,
-  PDFPreviewOverlay: () => null,
-  Markdown: () => null,
+
+// The overlay host now pulls the shared viewer (POO-304 D10), which reads
+// useOptionalTheme — ThemeContext uses Vite's import.meta.glob, so it is
+// stubbed here (same stand-in as the FileTabContent test).
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
+// POO-304 (D10): AssetRow now imports `isPreviewableFileName` from the same
+// barrel — the mock carries the REAL classification module (pure extension
+// sets, no react-pdf in its import graph).
+mock.module('@polo-ai/ui', async () => {
+  const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
+  return {
+    CodeBlock: () => null,
+    FullscreenOverlayBaseHeader: () => null,
+    CodePreviewOverlay: () => null,
+    ImagePreviewOverlay: () => null,
+    JSONPreviewOverlay: () => null,
+    PDFPreviewOverlay: () => null,
+    Markdown: () => null,
+    classifyFile: real.classifyFile,
+    isPreviewableFileName: real.isPreviewableFileName,
+    usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
+  }
+})
 mock.module('@/components/ui/dropdown-menu', () => ({
   DropdownMenu: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
   DropdownMenuTrigger: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) => createElement('div', props, children),
@@ -151,7 +170,7 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('AssetRow fetch-to-local menu item', () => {
-  it('renders the 取到本机 entry (with the destination hint) when the caller offers it', () => {
+  it('renders the 下载到本机 entry (with the destination hint) when the caller offers it', () => {
     const seen: PcAssetDto[] = []
     renderRow({
       asset: asset({ id: 'a-1' }),
@@ -169,6 +188,15 @@ describe('AssetRow fetch-to-local menu item', () => {
   it('no fetch-to-local entry when the caller cannot offer it (no session context)', () => {
     renderRow({ asset: asset({ id: 'a-1' }) })
     expect(screen.queryByTestId('pc-asset-action-fetch-local-a-1')).toBeNull()
+  })
+
+  // POO-304 U2 (review 测试缺口): the plain 下载 entry's hover hint — the
+  // ~/Downloads destination that stays DISTINCT from the fetch-to-local one.
+  it('the plain 下载 entry carries the Downloads-folder hint as its title', () => {
+    renderRow({ asset: asset({ id: 'a-2' }), onDownload: () => {} })
+    const entry = screen.getByTestId('pc-asset-action-download-a-2') as HTMLButtonElement
+    expect(entry.getAttribute('title')).toBe(i18n.t('projectContext.actions.downloadHint'))
+    expect(entry.textContent).toContain(i18n.t('projectContext.actions.download'))
   })
 })
 
@@ -209,7 +237,7 @@ describe('ProjectFileLibrary fetch-to-local flow (POO-261 C6)', () => {
     expect(toastCalls.some((entry) => entry.type === 'success')).toBe(false)
   })
 
-  // POO-261 真机发现修复（41ed59a15）：项目还没有任何会话时「取到本机」
+  // POO-261 真机发现修复（41ed59a15）：项目还没有任何会话时「下载到本机」
   // 依然可用——sessionId 缺省，服务端走项目 id 兜底的文件夹名（拍板点 2 的
   // 人类入口不依赖 Agent 会话）。
   it('entry still renders without a sessionId and the wire call omits it (Agent-less embedding)', async () => {

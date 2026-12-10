@@ -487,7 +487,14 @@ async function main(): Promise<number> {
   setRuntimeActiveProductSpace('fixture-space')
 
   // Isolated temp workspace with the local-html fixture copy; removed on teardown.
-  workspace = mkdtempSync(join(tmpdir(), 'poo265-workspace-'))
+  // POO-304 U2 复查批二 (review P2-C 口径): everything handed to the area
+  // manager as scope/preview input uses the symlink-free REAL spelling — the
+  // preview containment compares the RAW allowed dirs, so on macOS a raw
+  // /var/folders/… scope would reject files whose realpath is /private/var/…
+  // and BROWSER-02 / SMOKE-CDN would fall back (same treatment as the bun
+  // fixtures' makeTempWorkspace). Do NOT relocate this workspace under a
+  // symlinked temp dir of your own — keep it under tmpdir() as realpathed here.
+  workspace = realpathSync.native(mkdtempSync(join(tmpdir(), 'poo265-workspace-')))
   mkdirSync(join(workspace, 'fixtures'), { recursive: true })
   cpSync(join(__dirname, 'fixtures', 'local-html'), join(workspace, 'fixtures', 'local-html'), { recursive: true })
   // U5: the canvas bundle laid out where the production canvas embed gate

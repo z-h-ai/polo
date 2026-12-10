@@ -100,6 +100,11 @@ export const RPC_CHANNELS = {
     READ_DATA_URL: 'file:readDataUrl',
     READ_PREVIEW_DATA_URL: 'file:readPreviewDataUrl',
     READ_BINARY: 'file:readBinary',
+    // POO-304 (D8): the Office preview's TEXT VERSION — the client's existing
+    // markitdown-js document-to-text capability behind a bounded handler
+    // (validateFilePath → 100 MB cap → 20 s timeout → 2 M char cap). The only
+    // NEW channel this card adds; runs LOCAL (local files, local converter).
+    EXTRACT_DOCUMENT_TEXT: 'file:extract-document-text',
     OPEN_DIALOG: 'file:openDialog',
     READ_ATTACHMENT: 'file:readAttachment',
     READ_USER_ATTACHMENT: 'file:readUserAttachment',
@@ -500,7 +505,7 @@ export const RPC_CHANNELS = {
     RELATED_ENTRIES: 'pc:relatedEntries',
     GET_DIGEST: 'pc:getDigest',
     // POO-261 C6 (D10): fetch ONE file's current version into the on-device
-    // project folder (Agent `original:true` reads and the 「取到本机」 menu
+    // project folder (Agent `original:true` reads and the 「下载到本机」 menu
     // action share this channel). LOCAL_ONLY like the rest of the pc block.
     FETCH_PROJECT_FILE: 'pc:fetchProjectFile',
   },

@@ -101,10 +101,10 @@ export function createChatLinkOpener(options: CreateChatLinkOpenerOptions): (url
           await areaApi!.openUrl({ sessionId: route.sessionId, url: route.url })
         } catch (error) {
           // Coded bridge errors (ownership, non-http(s) scheme) — Main
-          // created nothing; surface why instead of a dead click.
-          const message = error instanceof Error ? error.message : options.t('chat.unknownError')
-          console.error('Failed to open URL in the browser area:', error)
-          toast.error(options.t('browserArea.openUrl.failed'), { description: message })
+          // created nothing; surface a localized line instead of a dead
+          // click (POO-304 D1: error.message never reaches the interface).
+          console.error('URL open rejected by the browser area:', error)
+          toast.error(options.t('browserArea.openUrl.failed'), { description: options.t('link.blocked.generic') })
         }
         return
       }
@@ -215,7 +215,7 @@ export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOption
     } catch (error) {
       // A coded bridge failure created nothing AND fired no broadcast — the
       // sandbox viewer handles it here, exactly like the pre-area webui path.
-      console.error('Failed to open file in the browser area:', error)
+      console.error('File open rejected by the browser area:', error)
       options.onPreview?.(path)
       return 'preview'
     }

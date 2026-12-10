@@ -8,6 +8,11 @@
 主进程测试入口直接驱动 `BrowserPaneManager`/`BrowserAreaManager` 创建（`fixture-agent-tab`），
 网页用本地夹具页。
 
+POO-304 口径（P2-C 方案 b）：预览包含判断按**原始拼写**比较 allowed dirs，因此交给区域
+管理器的临时工作区/会话目录一律用 `realpathSync.native` 后的真实拼写（`main.ts` 建工作区
+时即解析）。**工作区不要改放在会经软链解析的临时目录下**（macOS 上 `/var/folders/…` 的
+realpath 是 `/private/var/…`）——否则 BROWSER-02 / SMOKE-CDN 的本地文件打开必然回退。
+
 ## 运行
 
 从仓库根：

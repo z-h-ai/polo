@@ -17,6 +17,12 @@
  *   browserArea), so the old overlay stays the only preview surface there
  *   (Spec D14).
  *
+ * POO-304 (D4): tabs carrying a `file` sub-state dispatch FIRST —
+ * `missing` / `source-only` / unbound `project`-`entry` references render the
+ * status faces (`FileTabStatusFaces`); a `recovered` tab shows its notice
+ * above the regular viewer; the sub-states come from Main, so the sidebar
+ * pane and the popout window mirror identically.
+ *
  * The 「⋯」 menu is NOT here (U4a review m12: a file tab has exactly ONE —
  * it lives in the nav row's read-only address). The menu's view-source item
  * flips `fileTabSourceModeAtomFamily` (atoms/file-tab): this slot withdraws
@@ -29,17 +35,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
-import { Code, ExternalLink, FolderOpen } from 'lucide-react'
+import { Code } from 'lucide-react'
 import { CodeBlock, classifyFile, usePlatform } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
-import { getFileManagerName } from '@/lib/platform'
+import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { cn } from '@/lib/utils'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
-import { fileTabPathFromUrl } from './file-tab-menu-items'
+import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
+import { FileOsActionButtons } from './FileOsActionButtons'
+import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
+import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
+import { ProjectFileTabContent } from './ProjectFileTabContent'
+import { FactEntryTabContent } from './FactEntryTabContent'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
 
@@ -55,6 +66,14 @@ export interface FileTabContentProps {
   agentControlActive?: boolean
   /** The conversation the area belongs to — the viewer header's close maps to closing this tab. */
   sessionId?: string
+  /**
+   * POO-304 (U3): the LOCAL workspace id for the pc* channels the reference
+   * tab contents call (`pcFetchProjectFile` / `pcGetEntry`). The sidebar
+   * passes the area mirror's id; the popout carrier passes its `?workspaceId=`
+   * param — absent (webui) the reference faces read noProject instead of
+   * firing a request that could not be scoped.
+   */
+  workspaceId?: string | null
 }
 
 export function FileTabContent({
@@ -62,7 +81,15 @@ export function FileTabContent({
   host = 'sidebar',
   // `agentControlActive` is accepted but intentionally not read — see prop docs.
   sessionId,
+  workspaceId,
 }: FileTabContentProps) {
+  // POO-304 (D4): the file sub-state owns the dispatch FIRST — a
+  // missing/recovered/source-only tab carries a plain-path URL that the
+  // legacy branches would misread (a missing tab's path must not be "read").
+  // POO-304 (U3): the project / entry sub-states render the full content
+  // components (the download choreography / the entry read) — the U2 spinner
+  // face remains only as the defensive face for a bare `polo-ref://` marker.
+  const fileState = tab.file?.state
   return (
     <div
       data-testid="browser-area-content-file"
@@ -71,10 +98,87 @@ export function FileTabContent({
       className="relative flex flex-1 flex-col bg-background"
     >
       <div className="flex-1 overflow-hidden" data-testid="browser-area-file-viewer">
-        {tab.url.startsWith('polo-file://')
-          ? <FileDocSlot tab={tab} />
-          : <FileViewerSlot tab={tab} sessionId={sessionId} />}
+        {fileState === 'missing'
+          ? <MissingFileFace tab={tab} sessionId={sessionId} />
+          : fileState === 'source-only'
+            ? <SourceOnlyFace tab={tab} />
+            : fileState === 'project'
+              ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+              : fileState === 'entry'
+                ? <FactEntryTabContent tab={tab} workspaceId={workspaceId} />
+                : isFileTabUnboundReference(tab.url)
+                  ? <ReferencePendingFace tab={tab} />
+                  : tab.url.startsWith('polo-file://')
+                    ? <FileDocSlot tab={tab} />
+                    : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
       </div>
+    </div>
+  )
+}
+
+/**
+ * POO-304 (D4): the built-in viewer slot plus the reference status chrome —
+ * a `recovered` tab shows the dismissible 「已打开：…」 notice above the
+ * regular viewer content (the recovered file itself renders normally).
+ * POO-304 (U4, D8): an OFFICE path dispatches to the renderer host instead —
+ * the extension check happens BEFORE the generic classification.
+ * 收口 (rule 15): the GENERIC local-tab render gate — a mirror `sizeBytes`
+ * over 100 MB (the U2 statSync snapshot) goes straight to the 「文件过大」
+ * face BEFORE any viewer/office dispatch reads the file; the recovered
+ * notice's cleanup logic is untouched (a recovered REAL file is gated the
+ * same way, beneath its notice).
+ */
+function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
+  const recovered = tab.file?.state === 'recovered'
+  const path = fileTabPathFromUrl(tab.url)
+  const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES
+  // POO-304 (U4 修复批 P1-8): the office dispatch hands the SHARED viewer
+  // entry (OfficeDocumentView) — the same one the project file viewer uses.
+  const kind = oversized ? null : officePreviewKind(path)
+  const viewer = oversized
+    ? <OversizedFileFace path={path} />
+    : kind
+      ? <OfficeDocumentView
+          // U4b 复查 (阻塞 1): keyed on the PATH — the shared viewer entry
+          // holds phase/bytes/text in mount-time state and its read effect
+          // returns once past `loading`, so a same-instance path switch (the
+          // mirror reusing this slot for another document) would otherwise
+          // render docx A's bytes under xlsx B. The key remounts the chain.
+          key={path}
+          path={path}
+          kind={kind}
+          sizeBytes={tab.sizeBytes}
+          sessionId={sessionId}
+          onClose={() => {
+            // The viewer header's close maps to closing the TAB (the strip ×
+            // does the same); without the area's conversation it cannot act.
+            if (!sessionId) return
+            void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
+          }} />
+      : <FileViewerSlot tab={tab} sessionId={sessionId} />
+  if (!recovered) return viewer
+  return (
+    <div className="flex h-full min-h-0 w-full flex-col">
+      <RecoveredNotice path={tab.url} />
+      <div className="min-h-0 flex-1">
+        {viewer}
+      </div>
+    </div>
+  )
+}
+
+/** 收口 (rule 15): the generic too-large face — same copy and OS actions as
+ * the office chain's (the bytes are on disk; only the in-app render stops). */
+function OversizedFileFace({ path }: { path: string }) {
+  const { t } = useTranslation()
+  return (
+    <div
+      role="status"
+      data-testid="browser-area-file-too-large"
+      className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
+    >
+      <p className="text-[13px] text-muted-foreground">{t('browserArea.file.tooLarge')}</p>
+      <FileOsActionButtons path={path} testIdPrefix="browser-area-file" />
     </div>
   )
 }
@@ -206,7 +310,11 @@ function DocSourceOverlay({ tab, active }: { tab: BrowserAreaTabInfo; active: bo
     window.electronAPI?.readFile?.(path)
       .then((content) => { if (!cancelled) setRead({ content }) })
       .catch((error) => {
-        if (!cancelled) setRead({ content: '', error: error instanceof Error ? error.message : t('chat.unknownError') })
+        // POO-304 修复批 P2-8: the interface shows the localized generic (the
+        // IPC error is un-coded English Node prose — no mappable reason), the
+        // ORIGINAL goes to the console for diagnosis.
+        console.error('Source view read rejected:', error)
+        if (!cancelled) setRead({ content: '', error: t('chat.unknownError') })
       })
     return () => { cancelled = true }
   }, [active, path, t])
@@ -236,7 +344,9 @@ function DocSourceOverlay({ tab, active }: { tab: BrowserAreaTabInfo; active: bo
 /** The overlay's floating toggle mirrors the menu item's state (exit without reopening the menu) — see FileDocSlot. */
 
 // ---------------------------------------------------------------------------
-// Built-in viewer (everything else) — the existing preview components
+// Built-in viewer (everything else) — the existing preview components.
+// (The OFFICE renderer host moved to OfficeDocumentView — the ONE entry the
+// local tab and the project file viewer share.)
 // ---------------------------------------------------------------------------
 
 function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
@@ -248,12 +358,18 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
   const path = fileTabPathFromUrl(tab.url)
   const [state, setState] = useState<FilePreviewState | null>(null)
   const [unpreviewable, setUnpreviewable] = useState(false)
+  // POO-304 (D9): the device could not decode a transcode-only image
+  // (HEIC/HEIF/TIFF) — the localized unsupported face replaces the viewer.
+  // The guard is the SHARED hook (U4 修复批 P1-8 — the project viewer uses
+  // the same one).
+  const { imageUnsupported, reset: resetImageUnsupported, loadDataUrl: guardedLoadDataUrl } = useTranscodeGuard()
   const [reloadToken, setReloadToken] = useState(0)
   const requestRef = useRef(0)
 
   useEffect(() => {
     const request = ++requestRef.current
     setUnpreviewable(false)
+    resetImageUnsupported()
     const classification = /\.html?$/i.test(path) ? { type: 'html' as const, canPreview: true } : classifyFile(path)
     if (!classification.canPreview || !classification.type) {
       // Main opened a viewer tab for a file the viewer cannot render (an
@@ -276,12 +392,15 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
         if (!cancelled && request === requestRef.current) setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content }) : prev))
       })
       .catch((error) => {
+        // POO-304 修复批 P2-8: localized generic on the interface, ORIGINAL
+        // error in the console (no mappable reason code on the IPC error).
+        console.error('File tab read rejected:', error)
         if (!cancelled && request === requestRef.current) {
-          setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content: '', error: error instanceof Error ? error.message : t('chat.unknownError') }) : prev))
+          setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content: '', error: t('chat.unknownError') }) : prev))
         }
       })
     return () => { cancelled = true }
-  }, [path, reloadToken, t])
+  }, [path, reloadToken, t, resetImageUnsupported])
 
   const closeTab = useCallback(() => {
     // The viewer header's close maps to closing the TAB (the strip × does the
@@ -290,16 +409,6 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
     void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
   }, [sessionId, tab.id])
 
-  // The OS actions ride the platform actions (App wires them to the external
-  // open / reveal bridges — the same surface the preview overlays use).
-  const openWithDefaultApp = useCallback(() => {
-    platform.onOpenFileExternal?.(path)
-  }, [path, platform])
-
-  const revealInFolder = useCallback(() => {
-    platform.onRevealInFinder?.(path)
-  }, [path, platform])
-
   if (unpreviewable) {
     return (
       <div
@@ -307,26 +416,14 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
         className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
       >
         <p className="text-[13px] text-muted-foreground">{t('browserArea.file.noPreview')}</p>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={openWithDefaultApp}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <ExternalLink className="size-3.5" aria-hidden="true" />
-            {t('browserArea.file.openWithDefaultApp')}
-          </button>
-          <button
-            type="button"
-            onClick={revealInFolder}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <FolderOpen className="size-3.5" aria-hidden="true" />
-            {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-          </button>
-        </div>
+        {/* P3 review dead-code cleanup: the shared OS actions (same handlers,
+            now with the standard assertion hooks). */}
+        <FileOsActionButtons path={path} testIdPrefix="browser-area-file-no-preview" />
       </div>
     )
+  }
+  if (imageUnsupported) {
+    return <ImageUnsupportedFace path={path} testIdPrefix="browser-area-file" />
   }
   if (!state) return null
   return (
@@ -335,7 +432,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
       state={state}
       onClose={closeTab}
       onRetry={() => setReloadToken((token) => token + 1)}
-      loadDataUrl={(loadPath) => window.electronAPI.readFileDataUrl(loadPath)}
+      loadDataUrl={guardedLoadDataUrl}
       loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
       isDark={isDark}
     />

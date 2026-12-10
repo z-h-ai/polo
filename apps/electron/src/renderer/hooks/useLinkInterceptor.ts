@@ -17,6 +17,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { classifyFile, type FilePreviewType } from '@polo-ai/ui'
 import { getLanguageFromPath } from '@/lib/file-utils'
+import { i18n } from '@polo-ai/shared/i18n'
 
 // ── Preview state types ────────────────────────────────────────────────────────
 // Each variant carries the data needed to render its specific overlay.
@@ -212,7 +213,10 @@ export function useLinkInterceptor(options: LinkInterceptorOptions): LinkInterce
       const content = await optionsRef.current.readFile(path)
       if (current()) setPreviewState({ ...state, content, scopeKey, ownerSessionId } as FilePreviewState)
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to read file'
+      // POO-304 (D1): the preview error face is localized — err.message
+      // (English Node prose) goes to the console, not the interface.
+      console.error('Failed to read preview file:', err)
+      const errorMsg = i18n.t('chat.unknownError')
       if (current()) setPreviewState({ ...state, content: '', error: errorMsg, scopeKey, ownerSessionId } as FilePreviewState)
     }
   }, []) // Stable: uses optionsRef

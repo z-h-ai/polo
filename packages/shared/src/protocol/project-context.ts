@@ -274,18 +274,60 @@ export const PcFetchProjectFileInputSchema = PcIpcAssetScopeSchema.extend({
    * the trusted side falls back to the project id for the folder name. */
   sessionId: nonBlank(512).optional(),
   assetId: PcAssetIdSchema,
+  /**
+   * POO-304 (D5): `true` = the caller has already cleared the >50 MB
+   * confirmation (the row-menu 「下载到本机」 and the Agent `original:true`
+   * read pass it; the tab's click-through flow leaves it absent so the FIRST
+   * oversized ask returns `needsConfirm` instead of spending the bytes).
+   */
+  largeFileConfirmed: z.boolean().optional(),
+  /**
+   * POO-304 (D5): `true` = when the asset record or the download grant is
+   * unreachable because the admin service is down, answer from the local
+   * registry copy (read-only, no network) with `unverified: true` instead of
+   * failing. Only the tab content flow passes it — the row menu and the tool
+   * keep the strict error.
+   */
+  offlineFallback: z.boolean().optional(),
 }).strict()
 export type PcFetchProjectFileInput = z.output<typeof PcFetchProjectFileInputSchema>
 
-export const PcFetchProjectFileOutputSchema = z.object({
-  /** Absolute local path — the renderer may reveal/open it. */
-  path: z.string().min(1),
-  version: z.number().int().min(1),
-  name: z.string(),
-  /** True when the registered copy was already the current version and was
-   * reused without a download. */
-  reused: z.boolean(),
-}).strict()
+/**
+ * POO-304 (D5): the fetch answer is now a UNION —
+ * - the saved shape (the legacy `{path, version, name, reused}`), optionally
+ *   carrying `unverified: true` when the copy came from the offline fallback
+ *   and its currency could not be checked against the server;
+ * - the oversized gate's `needsConfirm` shape: NO bytes were written and the
+ *   registry was not touched; the caller re-asks with
+ *   `largeFileConfirmed: true` to proceed.
+ */
+export const PcFetchProjectFileOutputSchema = z.union([
+  z.object({
+    /** Absolute local path — the renderer may reveal/open it. */
+    path: z.string().min(1),
+    version: z.number().int().min(1),
+    name: z.string(),
+    /** True when the registered copy was already the current version and was
+     * reused without a download. */
+    reused: z.boolean(),
+    /** 收口 (rule 15 盲区门): the REUSED copy's byte size on disk — the
+     * render gates judge registered oversized copies against the same 100 MB
+     * rule (a fresh download carries no size here; its grant already drove
+     * the >50 MB confirm gate). */
+    sizeBytes: z.number().int().positive().optional(),
+    /** POO-304 (D5): true when the copy came from the OFFLINE registry
+     * fallback — present on disk, but the server could not be asked whether
+     * it is still the current version. */
+    unverified: z.literal(true).optional(),
+  }).strict(),
+  z.object({
+    needsConfirm: z.literal(true),
+    /** The download grant's size in bytes (decimal MB threshold arithmetic). */
+    sizeBytes: z.number().int().positive(),
+    version: z.number().int().min(1),
+    name: z.string(),
+  }).strict(),
+])
 export type PcFetchProjectFileOutput = z.output<typeof PcFetchProjectFileOutputSchema>
 
 export const PcSearchAssetsInputSchema = PcIpcAssetScopeSchema.extend({

@@ -2,8 +2,9 @@
  * POO-265 U8a r1 — the sensitive-file boundary for OPEN file tabs (review
  * Major 2: "入口拒绝，子资源放行" must not hold).
  *
- * The openFile ENTRY decision (`resolveOpenFilePath`, server-core's shared
- * sensitive list) refuses `.env` & co; before this fix an OPEN page could
+ * The openFile ENTRY decision (`resolvePreviewableFilePath`, server-core's
+ * shared sensitive list — 清理批: the ladder the deleted dead-code entry
+ * `resolveOpenFilePath` used to serve) refuses `.env` & co; before this fix an OPEN page could
  * still fetch them as sub-resources from its own subtree (filter allowed,
  * handler returned 200 with the content). Both remaining judges now apply
  * the boundary on the realpath AFTER the subtree decision:

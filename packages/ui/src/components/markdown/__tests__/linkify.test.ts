@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from 'bun:test'
-import { preprocessLinks, detectLinks, isPlaceholderUrl, isFilePathTarget } from '../linkify'
+import { preprocessLinks, detectLinks, isPlaceholderUrl } from '../linkify'
 
 // ============================================================================
 // preprocessLinks — existing markdown links should NOT be corrupted
@@ -52,14 +52,28 @@ describe('preprocessLinks', () => {
       expect(preprocessLinks(input)).toBe('Visit [https://example.com](https://example.com) for more info')
     })
 
-    it('wraps a bare repo-relative file path', () => {
-      const input = 'See apps/electron/resources/docs/browser-tools.md for details'
-      expect(preprocessLinks(input)).toBe('See [apps/electron/resources/docs/browser-tools.md](apps/electron/resources/docs/browser-tools.md) for details')
+    it('wraps a bare www. URL with an https:// scheme (D1)', () => {
+      const input = 'See www.example.com/docs for details'
+      expect(preprocessLinks(input)).toBe('See [www.example.com/docs](https://www.example.com/docs) for details')
     })
 
-    it('wraps a bare domain', () => {
-      const input = 'Check out example.com for details'
-      expect(preprocessLinks(input)).toBe('Check out [example.com](http://example.com) for details')
+    it('wraps an absolute Chinese path (no extension whitelist, D1)', () => {
+      const input = '打开 /Users/me/文档/需求清单.md 看看'
+      expect(preprocessLinks(input)).toBe('打开 [/Users/me/文档/需求清单.md](/Users/me/文档/需求清单.md) 看看')
+    })
+
+    it('POO-304 复查修订 (2026-12-09): a bare path whose last segment has no dot stays plain text', () => {
+      // Was: linked as `/Users/me/文档/需求` (up to the first whitespace).
+      // The locked revision requires the LAST segment to carry a dot, so a
+      // spaced file name written without angle brackets is no longer guessed
+      // at — nothing here is linkified.
+      const input = '打开 /Users/me/文档/需求 v2.md 看看'
+      expect(preprocessLinks(input)).toBe(input)
+    })
+
+    it('wraps a home-relative path (D1)', () => {
+      const input = 'Run ~/scripts/build.cmd now'
+      expect(preprocessLinks(input)).toBe('Run [~/scripts/build.cmd](~/scripts/build.cmd) now')
     })
 
     it('wraps bare URL but preserves adjacent markdown link', () => {
@@ -210,11 +224,12 @@ describe('detectLinks', () => {
     expect(links[0]!.type).toBe('url')
   })
 
-  it('detects a bare domain', () => {
-    const links = detectLinks('Check example.com')
+  it('detects a bare www. URL with an https:// scheme', () => {
+    const links = detectLinks('Check www.example.com/page')
     expect(links).toHaveLength(1)
     expect(links[0]).toBeDefined()
     expect(links[0]!.type).toBe('url')
+    expect(links[0]!.url).toBe('https://www.example.com/page')
   })
 
   it('strips trailing ** from bold-wrapped URL', () => {
@@ -232,45 +247,85 @@ describe('detectLinks', () => {
     expect(links[0]!.url).toBe('/Users/foo/bar.ts')
   })
 
-  it('detects bare repo-relative file paths', () => {
-    const links = detectLinks('Open apps/electron/resources/docs/browser-tools.md')
-    expect(links).toHaveLength(1)
+  it('detects absolute and home-relative file paths regardless of extension', () => {
+    const links = detectLinks('Open /Users/foo/需求清单.cmd and ~/x/y/README.md')
+    expect(links).toHaveLength(2)
     expect(links[0]).toBeDefined()
     expect(links[0]!.type).toBe('file')
-    expect(links[0]!.url).toBe('apps/electron/resources/docs/browser-tools.md')
+    expect(links[0]!.url).toBe('/Users/foo/需求清单.cmd')
+    expect(links[1]!.type).toBe('file')
+    expect(links[1]!.url).toBe('~/x/y/README.md')
   })
 
-  it('detects parent-relative file paths', () => {
-    const links = detectLinks('See ../README.md for setup steps')
+  it('trims trailing punctuation and closing brackets from paths', () => {
+    const links = detectLinks('见 /Users/me/文档/报告.docx。')
     expect(links).toHaveLength(1)
-    expect(links[0]).toBeDefined()
-    expect(links[0]!.type).toBe('file')
-    expect(links[0]!.url).toBe('../README.md')
+    expect(links[0]!.url).toBe('/Users/me/文档/报告.docx')
+    const parenthesized = detectLinks('(run /tmp/a.sh)')
+    expect(parenthesized).toHaveLength(1)
+    expect(parenthesized[0]!.url).toBe('/tmp/a.sh')
   })
 })
 
-describe('isFilePathTarget', () => {
-  it('accepts absolute unix image paths', () => {
-    expect(isFilePathTarget('/Users/balintorosz/.polo-ai/sessions/abc/image.jpg')).toBe(true)
+// ---------------------------------------------------------------------------
+// FP-04 (POO-304): bare filenames and bare domains no longer become links.
+// ---------------------------------------------------------------------------
+
+describe('FP-04 — bare filenames and bare domains stay plain text', () => {
+  it('does not linkify main.py', () => {
+    expect(preprocessLinks('Run main.py to start')).toBe('Run main.py to start')
   })
 
-  it('accepts parent-relative image paths', () => {
-    expect(isFilePathTarget('../downloads/assets/screenshot.png')).toBe(true)
+  it('does not linkify README.md', () => {
+    expect(preprocessLinks('Read README.md first')).toBe('Read README.md first')
   })
 
-  it('accepts repo-relative markdown paths', () => {
-    expect(isFilePathTarget('apps/electron/resources/docs/browser-tools.md')).toBe(true)
+  it('does not linkify 需求.md', () => {
+    expect(preprocessLinks('先看 需求.md 再动手')).toBe('先看 需求.md 再动手')
   })
 
-  it('rejects web URLs', () => {
-    expect(isFilePathTarget('https://example.com/image.jpg')).toBe(false)
+  it('does not linkify example.com', () => {
+    expect(preprocessLinks('Visit example.com for details')).toBe('Visit example.com for details')
   })
 
-  it('rejects file URLs because they are resolved by link-target.ts', () => {
-    expect(isFilePathTarget('file:///Users/tester/report.xlsx')).toBe(false)
+  it('does not linkify repo-relative or parent-relative paths', () => {
+    expect(preprocessLinks('See apps/docs/browser-tools.md here')).toBe('See apps/docs/browser-tools.md here')
+    expect(preprocessLinks('See ../README.md for setup steps')).toBe('See ../README.md for setup steps')
   })
 
-  it('rejects non-file strings', () => {
-    expect(isFilePathTarget('not a link at all')).toBe(false)
+  it('still recognizes http(s) URLs and / and ~/ paths (FP-04 positive cases)', () => {
+    expect(preprocessLinks('Visit https://example.com/docs')).toContain('[https://example.com/docs](https://example.com/docs)')
+    expect(preprocessLinks('Visit http://example.com')).toContain('[http://example.com](http://example.com)')
+    expect(preprocessLinks('Open /Users/foo/报告.docx')).toContain('[/Users/foo/报告.docx](/Users/foo/报告.docx)')
+    expect(preprocessLinks('Open ~/docs/报告.docx')).toContain('[~/docs/报告.docx](~/docs/报告.docx)')
+  })
+
+  it('recognizes a .cmd path — no extension whitelist (FP-02 precondition)', () => {
+    expect(preprocessLinks('Run /scripts/setup.cmd now')).toContain('[/scripts/setup.cmd](/scripts/setup.cmd)')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// D1 tolerance — spaced link targets are wrapped in angle brackets for
+// display only: [text](/a b/c.md) → [text](</a b/c.md>)
+// ---------------------------------------------------------------------------
+
+describe('preprocessLinks — spaced link target tolerance (D1)', () => {
+  it('wraps a spaced file target in angle brackets', () => {
+    expect(preprocessLinks('[需求 v2.md](/Users/me/文档/需求 v2.md)')).toBe(
+      '[需求 v2.md](</Users/me/文档/需求 v2.md>)'
+    )
+  })
+
+  it('leaves targets that are already angle-wrapped or quoted alone', () => {
+    expect(preprocessLinks('[需求 v2.md](</Users/me/文档/需求 v2.md>)')).toBe(
+      '[需求 v2.md](</Users/me/文档/需求 v2.md>)'
+    )
+    expect(preprocessLinks('[doc]("/a b/c.md")')).toBe('[doc]("/a b/c.md")')
+  })
+
+  it('leaves space-free targets and code blocks alone', () => {
+    expect(preprocessLinks('[doc](/a/b.md)')).toBe('[doc](/a/b.md)')
+    expect(preprocessLinks('`[doc](/a b/c.md)`')).toBe('`[doc](/a b/c.md)`')
   })
 })

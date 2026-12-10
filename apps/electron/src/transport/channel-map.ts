@@ -93,6 +93,8 @@ export const CHANNEL_MAP = {
   readFileDataUrl: invoke(RPC_CHANNELS.file.READ_DATA_URL),
   readFilePreviewDataUrl: invoke(RPC_CHANNELS.file.READ_PREVIEW_DATA_URL),
   readFileBinary: invoke(RPC_CHANNELS.file.READ_BINARY),
+  // POO-304 (D8): the Office preview's text version (the card's only new channel).
+  extractDocumentText: invoke(RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT),
   openFileDialog: invoke(RPC_CHANNELS.file.OPEN_DIALOG),
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),
@@ -436,7 +438,7 @@ export const CHANNEL_MAP = {
   pcGetDigest: invokeCoded(RPC_CHANNELS.projectContext.GET_DIGEST),
 
   // POO-261 C6: fetch ONE file's current version into the on-device project
-  // folder (the 「取到本机」 action). codedErrors carries pc_local_file_failed.
+  // folder (the 「下载到本机」 action). codedErrors carries pc_local_file_failed.
   pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
 
   // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*

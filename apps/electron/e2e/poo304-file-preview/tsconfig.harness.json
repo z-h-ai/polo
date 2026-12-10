@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.json",
+  "//": "H0 r1 (m7): type-check the harness TypeScript. apps/electron/tsconfig.json only includes src/**/*, so harness files were never type-checked. Run from apps/electron:  ../../node_modules/.bin/tsc --noEmit -p e2e/poo304-file-preview/tsconfig.harness.json  (do NOT add the harness to apps/electron/tsconfig.json include). Root files are the harness's own TS/TSX; apps/electron sources are pulled in transitively through imports.",
+  "include": [
+    "*.ts",
+    "scenarios/**/*.ts",
+    "pages/**/*.ts",
+    "pages/**/*.tsx",
+    "../../src/**/*.d.ts",
+    "../../../../packages/shared/src/**/*.d.ts"
+  ],
+  "exclude": ["node_modules", "fixtures"]
+}

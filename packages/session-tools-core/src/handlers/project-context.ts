@@ -62,23 +62,64 @@ function collapseText(text: string | null): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-/** One hit per line: ［事实｜条目］标题 ｜ 正文 / ［事实｜文件 vN］名称 ｜ 片段. */
+// ---------------------------------------------------------------------------
+// POO-304 (D7): every search hit name and every read result carries a ready
+// -to-use `polo-file://` link so the assistant can copy it into its answer
+// unchanged. The encoding mirrors `buildPoloFileLink` in
+// packages/shared/src/utils/markdown-link-target.ts — THIS package must not
+// depend on @polo-ai/shared (see tool-defs.ts), so the contract is duplicated
+// here verbatim and pinned by handlers/project-context-links.test.ts.
+// ---------------------------------------------------------------------------
+
+/**
+ * `encodeURIComponent` leaves `! ( ) * '` unencoded; the conversation
+ * contract adds those five because asset ids only guarantee non-blank.
+ */
+function encodePoloFileId(value: string): string {
+  const EXTRA: Record<string, string> = { '!': '%21', '(': '%28', ')': '%29', '*': '%2A', "'": '%27' };
+  return encodeURIComponent(value).replace(/[()!*']/g, (ch) => EXTRA[ch] ?? ch);
+}
+
+/** The `polo-file://project|entry/<id>?v=<version>` address for one item. */
+function poloFileLinkAddress(kind: 'asset' | 'entry', id: string, version: number): string {
+  const segment = kind === 'entry' ? 'entry' : 'project';
+  return `polo-file://${segment}/${encodePoloFileId(id)}?v=${version}`;
+}
+
+/** Escape `[` / `]` in link TEXT so the markdown link stays parseable (D7). */
+function escapeMarkdownLinkText(name: string): string {
+  return name.replace(/[\[\]]/g, '\\$&');
+}
+
+/** The ready-to-use markdown link for one search hit / read result. */
+function projectRefMarkdownLink(item: { kind: 'asset' | 'entry'; id: string; version: number; name: string }): string {
+  return `[${escapeMarkdownLinkText(item.name)}](${poloFileLinkAddress(item.kind, item.id, item.version)})`;
+}
+
+/** The `链接：…` line inserted after the read output's head line (D7). */
+function projectRefLinkLine(item: { kind: 'asset' | 'entry'; id: string; version: number; name: string }): string {
+  return `链接：${projectRefMarkdownLink(item)}`;
+}
+
+/** One hit per line: ［事实｜条目］[标题](polo-file link) ｜ 正文 / ［事实｜文件 vN］[名称](polo-file link) ｜ 片段. */
 function formatSearchLine(hit: ProjectContextSearchHit, text: string): string {
+  const link = projectRefMarkdownLink(hit);
   if (hit.kind === 'entry') {
-    return `［事实｜条目］${hit.name} ｜ ${text || '-'}`;
+    return `［事实｜条目］${link} ｜ ${text || '-'}`;
   }
   const layerLabel = hit.layer === 'fact' ? '事实' : '资料';
-  return `［${layerLabel}｜文件 v${hit.version}］${hit.name} ｜ ${text || '-'}`;
+  return `［${layerLabel}｜文件 v${hit.version}］${link} ｜ ${text || '-'}`;
 }
 
 /** Title-only line for a hit the budget can no longer carry in full:
- * ［事实｜条目］标题 / ［事实｜文件 vN］名称 — no body, no snippet. */
+ * ［事实｜条目］[标题](link) / ［事实｜文件 vN］[名称](link) — no body, no snippet. */
 function formatSearchTitleLine(hit: ProjectContextSearchHit): string {
+  const link = projectRefMarkdownLink(hit);
   if (hit.kind === 'entry') {
-    return `［事实｜条目］${hit.name}`;
+    return `［事实｜条目］${link}`;
   }
   const layerLabel = hit.layer === 'fact' ? '事实' : '资料';
-  return `［${layerLabel}｜文件 v${hit.version}］${hit.name}`;
+  return `［${layerLabel}｜文件 v${hit.version}］${link}`;
 }
 
 function parseArgs<T>(schema: { safeParse(input: unknown): { success: boolean; data?: T } }, args: unknown): { ok: true; data: T } | { ok: false; error: string } {
@@ -222,21 +263,29 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
         ? (result.source.title ? `来自对话《${result.source.title}》` : '来自对话')
         : `来自文件 ${result.source.assetId}（v${result.source.version}）`;
     const archivedMark = result.status === 'archived' ? '（已归档，仅供查阅）' : '';
-    output = `［事实条目］${result.title}（v${result.version}）${archivedMark}\n来源：${sourceText}\n\n${result.body}`;
+    // POO-304 (D7): a ready-to-use link line rides right after the head line.
+    const refLink = projectRefLinkLine({ kind: 'entry', id: parsed.data.entryId as string, version: result.version, name: result.title });
+    output = `［事实条目］${result.title}（v${result.version}）${archivedMark}\n${refLink}\n来源：${sourceText}\n\n${result.body}`;
     ref = { kind: 'entry', id: parsed.data.entryId as string, version: result.version, name: result.title, layer: 'fact', via: 'read' };
   } else if (result.kind === 'text') {
     const header = `${result.name}（v${result.version}）`;
     const continueHint = result.nextOffset !== null
       ? `\n\n（文字未读完。下次调用时带上 offset=${result.nextOffset} 继续读取）`
       : '';
-    output = `${header}\n${result.content}${continueHint}`;
+    // POO-304 (D7): the link line rides right after the head line.
+    const refLink = projectRefLinkLine({ kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name });
+    output = `${header}\n${refLink}\n${result.content}${continueHint}`;
     ref = { kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name, layer: result.layer, via: 'read' };
   } else {
     const reusedNote = result.reused ? '\n本机副本已是该版本，直接复用。' : '';
+    // POO-304 (FP-24): the action is「下载到本机」— the tool output uses the
+    // same 下载 wording (was「取到本机」).
     const lead = result.textUnavailable
-      ? '该文件的文字内容暂时无法读取，已改为取原文件到本机项目文件夹：'
-      : '已取到本机项目文件夹：';
-    output = `${lead}\n${result.path}\n文件：${result.name}（v${result.version}）${reusedNote}`;
+      ? '该文件的文字内容暂时无法读取，已改为下载原文件到项目文件夹：'
+      : '已下载到项目文件夹：';
+    // POO-304 (D7): the link line rides right after the head (lead) line.
+    const refLink = projectRefLinkLine({ kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name });
+    output = `${lead}\n${refLink}\n${result.path}\n文件：${result.name}（v${result.version}）${reusedNote}`;
     ref = { kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name, layer: result.layer, via: 'read' };
   }
   const refsLine = buildProjectRefsLine([ref]);

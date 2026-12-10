@@ -17,6 +17,11 @@ export { SystemMessage, type SystemMessageProps, type SystemMessageType } from '
 // POO-215 U1: distillation checklist card (renders project_context_suggest results)
 export { DistillSuggestionCard, parseDistillSuggestions, isDistillSuggestToolName, type DistillSuggestion, type DistillEntryResult, type DistillRelatedItem, type DistillRelatedSummary } from './DistillSuggestionCard'
 
+// POO-304 U3 (D12): the 「参考了」 row + its item type (the hosts use the item
+// for the openFile refVersion + title).
+export { ProjectReferencesRow, type ProjectReferencesRowProps } from './ProjectReferencesRow'
+export type { ProjectRefItem, ProjectRefsResult, ProjectRefSourceMessage } from './project-refs'
+
 // Attachment helpers
 export { FileTypeIcon, getFileTypeLabel, type FileTypeIconProps } from './attachment-helpers'
 

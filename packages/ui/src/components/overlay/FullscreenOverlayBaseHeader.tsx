@@ -38,6 +38,13 @@ export interface FullscreenOverlayBaseHeaderProps {
   typeBadge?: OverlayTypeBadge
   /** File path — shows dual-trigger menu badge with "Open" + "Reveal in {file manager}" */
   filePath?: string
+  /**
+   * POO-304 (P2 review, FP-09): a NAME-ONLY badge title that WINS over
+   * `filePath` — the header shows a plain static badge (no dual-trigger menu,
+   * no path tooltip) for viewers that must not expose the file's on-disk
+   * location (project-folder copies).
+   */
+  badgeTitle?: string
   /** Title — displayed as a badge. Fallback when no file path. */
   title?: string
   /** Click handler for the title badge */
@@ -199,6 +206,7 @@ export function FullscreenOverlayBaseHeader({
   onClose,
   typeBadge,
   filePath,
+  badgeTitle,
   title,
   onTitleClick,
   subtitle,
@@ -248,7 +256,10 @@ export function FullscreenOverlayBaseHeader({
           variant={typeBadge.variant}
         />
       )}
-      {filePath ? (
+      {badgeTitle ? (
+        // POO-304 (FP-09): a plain name badge — no path, no menu, no tooltip.
+        <PreviewHeaderBadge label={badgeTitle} shrinkable />
+      ) : filePath ? (
         <FilePathBadge filePath={filePath} />
       ) : title ? (
         <PreviewHeaderBadge label={title} onClick={onTitleClick} shrinkable />

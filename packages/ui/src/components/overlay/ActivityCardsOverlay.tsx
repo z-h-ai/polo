@@ -22,6 +22,9 @@ export interface ActivityCardsOverlayProps {
   theme?: 'light' | 'dark'
   onOpenUrl?: (url: string) => void
   onOpenFile?: (path: string) => void
+  /** POO-304 修复批 P2-5: reference links in tool output are no longer dead. */
+  onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
+  onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void
 }
 
 const poloAiDarkTheme = {
@@ -66,6 +69,8 @@ export function ActivityCardsOverlay({
   theme = 'light',
   onOpenUrl,
   onOpenFile,
+  onProjectFileClick,
+  onFactEntryClick,
 }: ActivityCardsOverlayProps) {
   // POO-179: card chrome (Command / Input Params / Activity badge) localizes;
   // card labels come from the callers' parsed data.
@@ -81,6 +86,8 @@ export function ActivityCardsOverlay({
               mode="minimal"
               onUrlClick={onOpenUrl}
               onFileClick={onOpenFile}
+              onProjectFileClick={onProjectFileClick}
+              onFactEntryClick={onFactEntryClick}
               hideFirstMermaidExpand={false}
             >
               {content}
