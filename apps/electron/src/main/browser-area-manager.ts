@@ -2461,12 +2461,27 @@ export class BrowserAreaManager {
     if (!sessionId) return null
     const area = this.getOrCreateArea(info.workspaceId ?? null, sessionId)
     if (area.tabs.some((t) => t.id === info.id)) return area
+    // POO-304 (U5 集成验证发现): a FILE tab's BPM STATE_CHANGED fires DURING
+    // createFileTabInArea — this adopt runs BEFORE that method writes
+    // `path`/`sizeBytes` onto the tab, and the broadcast below then showed a
+    // mirror tab with NO size snapshot. The renderer's render gates (100 MB
+    // too-large face, the xlsx 25 MiB text-version shortcut) all key on
+    // `sizeBytes`, so a huge file flashed the office preview for one frame
+    // (and started reading it) before the second broadcast tore it down.
+    // Adopting a LOCAL viewer tab stat's its file right here so the FIRST
+    // broadcast already carries the same snapshot createFileTabInArea would
+    // write (web / canvas / polo-file addresses stay untouched).
+    const adoptedUrl = info.url
+    const localAbsolutePath = typeof adoptedUrl === 'string' && adoptedUrl.startsWith('/')
+      ? adoptedUrl
+      : undefined
     area.tabs.push({
       id: info.id,
       kind: info.kind ?? 'web',
       role: info.role === 'agent' ? 'agent' : 'user',
       title: info.title,
       url: info.url,
+      ...(localAbsolutePath !== undefined ? { path: localAbsolutePath, sizeBytes: fileSizeOrUndefined(localAbsolutePath) } : {}),
     })
     if (!area.activeTabId) area.activeTabId = info.id
     this.broadcastArea(area)

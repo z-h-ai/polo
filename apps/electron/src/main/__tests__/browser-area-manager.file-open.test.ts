@@ -402,6 +402,36 @@ describe('POO-265 U8: openFile — built-in viewer tabs for non-HTML files', () 
   })
 })
 
+describe('POO-304 (U5 集成验证): the FIRST area broadcast of a new file tab already carries sizeBytes', () => {
+  it('the adopt broadcast (BPM STATE_CHANGED during create) never shows a snapshot-less viewer tab', () => {
+    // Defect measured in the POO-304 E2E harness: BPM's STATE_CHANGED fires
+    // DURING createFileTabInArea, the adopt broadcast ran BEFORE that method
+    // wrote `path`/`sizeBytes`, and the renderer — whose 100 MB gate and xlsx
+    // 25 MiB shortcut both key on `sizeBytes` — rendered the office preview
+    // for one frame and started READING the file before the second broadcast
+    // tore it down. The adopt now stats a local-absolute viewer URL itself.
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const big = join(scope.sessionDir, '大表格-超限.xlsx')
+    writeFileSync(big, Buffer.alloc(2048, 0x50))
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: big })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const broadcasts = h.areaChanged.filter((area) => area.tabs.some((t: any) => t.id === result.tabId))
+    expect(broadcasts.length).toBeGreaterThanOrEqual(1)
+    for (const area of broadcasts) {
+      const tab = area.tabs.find((t: any) => t.id === result.tabId)
+      expect(typeof tab.sizeBytes).toBe('number')
+      expect(tab.sizeBytes).toBe(2048)
+    }
+    // And the live mirror matches createFileTabInArea's snapshot (toInfo's
+    // wire shape carries sizeBytes; `path` stays an internal mirror field).
+    const mirror = ((h.manager as any).areas.get('ws-a\0sess-a') as any)?.tabs.find((t: any) => t.id === result.tabId)
+    expect(mirror.sizeBytes).toBe(2048)
+    expect(mirror.path).toBe(realpathSync(big))
+  })
+})
+
 describe('POO-265 U8: openFile scope decision — fallback to the sandbox viewer', () => {
   const cases: Array<{ name: string; file: string; reason: BrowserAreaOpenFileFallbackReason }> = [
     { name: 'a sensitive file inside the allowed dirs (.env)', file: '.env', reason: 'sensitive' },
