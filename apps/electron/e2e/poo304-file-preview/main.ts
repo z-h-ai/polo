@@ -489,6 +489,59 @@ function evidence(name: string, data?: unknown): string {
   return path
 }
 
+/** Capture a HOST-PAGE ELEMENT region: resolve the element's bounding rect in
+ * the page, capture the full page, crop with nativeImage. Returns null when
+ * the selector misses or the rect is empty (the caller records that as a
+ * check, not an error). The run pins force-device-scale-factor=1; the page's
+ * devicePixelRatio is recorded anyway and the rect is scaled by it, with the
+ * crop clamped into the bitmap. */
+async function captureRegion(name: string, selector: string): Promise<string | null> {
+  const rect = await js<{ x: number; y: number; width: number; height: number; dpr: number } | null>(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)})
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height), dpr: window.devicePixelRatio }
+  })()`).catch(() => null)
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null
+  const wc = host!.webContents
+  const image = await wc.capturePage()
+  const png = image.toPNG()
+  const full = nativeImage.createFromBuffer(png)
+  const bitmap = full.getSize()
+  const dpr = Number(rect.dpr) > 0 ? Number(rect.dpr) : 1
+  const x = Math.max(0, Math.min(Math.round(rect.x * dpr), bitmap.width - 1))
+  const y = Math.max(0, Math.min(Math.round(rect.y * dpr), bitmap.height - 1))
+  const width = Math.max(1, Math.min(Math.round(rect.width * dpr), bitmap.width - x))
+  const height = Math.max(1, Math.min(Math.round(rect.height * dpr), bitmap.height - y))
+  const croppedPng = full.crop({ x, y, width, height }).toPNG()
+  const path = join(OUT, `${sanitize(name)}.png`)
+  writeFileSync(path, croppedPng)
+  const receipt = {
+    schema_version: 1,
+    name,
+    capturedAt: new Date().toISOString(),
+    sourceRef: SOURCE_REF,
+    method: `capturePage + nativeImage.crop (host page element region: ${selector})`,
+    selector,
+    elementRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    dpr,
+    // capturePage 只截视口：crop 比 element×dpr 小说明元素（部分）在视口外，
+    // 调用方应当先 scrollIntoView——这个字段让收据自己交代截断。
+    clamped: width !== Math.round(rect.width * dpr) || height !== Math.round(rect.height * dpr),
+    crop: { x, y, width, height },
+    bitmapSize: bitmap,
+    webContentsId: wc.id,
+    url: wc.isDestroyed() ? null : wc.getURL(),
+    size: { width, height },
+    sha256: createHash('sha256').update(croppedPng).digest('hex'),
+    bytes: croppedPng.length,
+  }
+  const receiptPath = path.replace(/\.png$/, '.capture.json')
+  writeFileSync(receiptPath, JSON.stringify(receipt, null, 2))
+  result.captures.push({ path, capture: receiptPath, webContentsId: wc.id, kind: receipt.method })
+  return path
+}
+
 async function capture(name: string, target: 'host' | Electron.WebContents): Promise<string> {
   const wc = target === 'host' ? host!.webContents : target
   const image = await wc.capturePage()
@@ -960,10 +1013,17 @@ async function main(): Promise<number> {
     workspaceId: WORKSPACE_ID,
     evidence,
     capture,
+    captureRegion,
     check: () => { throw new Error('ctx.check must be called from within a scenario run(ctx)') },
     guestConsoleErrors: () => {
       const currentId = currentScenario ? (currentScenario.id as string) : null
       return result.guestConsoleErrors.filter(e => e.scenario === currentId).map(e => ({ ...e }))
+    },
+    consoleErrors: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      return result.consoleErrors
+        .filter(e => e.scenario === currentId)
+        .map(e => ({ webContentsId: e.webContentsId, message: e.message, url: e.url }))
     },
     osOpens: () => {
       const currentId = currentScenario ? (currentScenario.id as string) : null

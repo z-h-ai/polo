@@ -29,9 +29,10 @@ perl -e 'alarm 2400; exec @ARGV' bun apps/electron/e2e/poo304-file-preview/run.m
 |---|---|---|
 | `POO304_BUILD_DIR` | `/tmp/poo304-file-preview-<仓库路径哈希>` | 构建与运行产物目录（不进工作树；解析后落在工作树内直接报错退出） |
 | `POO304_EVIDENCE_DIR` | `<build>/evidence` | 证据**根目录**：每轮运行写入独立的 `run-<YYYYMMDD-HHmmss>-<pid>/` 子目录（`runtime.json`、截图 PNG + `.capture.json` 收据、场景证据 JSON）。显式指定的根目录从不清理；只有默认根做保留清理（最近 20 个 `run-*`） |
-| `POO304_SCENARIOS` | 全部 18 个 | 逗号分隔的场景 id，如 `OFFICE-01,REF-02` |
+| `POO304_SCENARIOS` | 全部 23 个 | 逗号分隔的场景 id，如 `OFFICE-01,REF-02` |
 | `POO304_SOURCE_REF` | `git rev-parse HEAD` | 记录进证据的源码 ref |
 | `POO304_REACT_DEV` | （关闭） | 设 `1` 时按 React 开发版构建 host/renderer 页（报错带组件名，诊断道） |
+| `POO304_REALDOC_DIR` | （未设 → REALDOC-01..05 全部跳过） | 真实办公软件文档的**仓库外**归档目录：五个 REALDOC 槽位按扩展名在目录内排序取 docx×2 + xlsx×2 + pptx×1。目录内容永不拷贝进仓库/fixtures；证据（截图 + 场景 JSON）写 `POO304_EVIDENCE_DIR` 的当轮 run 目录，由运行方归档到仓库外的走查证据目录 |
 
 构建（`build.mjs`，每次运行全量重建）：宿主页 + 生产 renderer 页面
 （`browser-area` 是 U6 carrier 页；`officeXlsxWorkerPlugin` 一并挂载——react-xlsx
@@ -48,6 +49,7 @@ preload + harness main（esbuild，metafile 泄漏断言）。`renderer/assets/x
 | OFFICE-01 | docx 真实渲染：office-preview 就绪 + office-docx-content + 头部按钮只含缩放/适合宽度/关闭、无文件名路径 | 通过（6 checks） | `OFFICE-01.json`、`OFFICE-01-docx-rendered.png/.capture.json` |
 | OFFICE-02 | 两表 xlsx：office-xlsx-content + office-xlsx-sheet-tabs（2 页签） | 通过（6） | `OFFICE-02.json`、`OFFICE-02-xlsx-rendered.png/.capture.json` |
 | OFFICE-03 | pptx：office-pptx-content + 头部边界 | 通过（5） | `OFFICE-03.json`、`OFFICE-03-pptx-rendered.png/.capture.json` |
+| REALDOC-01..05 | 真实办公软件保存的文档（`POO304_REALDOC_DIR`，槽位 docx×2 + xlsx×2 + pptx×1）：与 OFFICE 组同款契约（office-preview 就绪含 xlsx 二级 pending、头部边界、控制台 0 error），渲染失败断言正确退回文字版/cannot-preview 并 claim console error；pptx 先步进滚动物化全部页再截缩放全览（zoom 0.4 落进可见区；含滚动/布局诊断）；docx 有表格时追加表格元素特写；每份全景 + 内容区特写（`captureRegion` 元素区域裁剪，dpr 感知 + 钳制入收据）+ 还原度结构探针（页/图片/表格/页签/帧计数） | 跳过（未设 `POO304_REALDOC_DIR`）；带环境变量的走查结果见运行记录 | `REALDOC-XX.json`、`REALDOC-XX-<kind>-full.png`、`REALDOC-XX-<kind>-content.png`（各带 .capture.json；pptx 另有 `-content-overview`，docx 有表格时另有 `-content-table`） |
 | TEXT-01 | >25MiB 真实 xlsx → 文字版本（notice + 用默认应用打开），office-preview 全程未出现 | 通过（6） | `TEXT-01.json`、`TEXT-01-big-xlsx-text-version.png/.capture.json` |
 | SEC-01 | docx `javascript:` 超链接点击：location 不变、零外呼 | 通过（4） | `SEC-01.json`、`SEC-01-docx-javascript-link.png/.capture.json` |
 | SEC-02 | xlsx 渲染根 mouseover/click：window.alert 0 次 | 通过（3） | `SEC-02.json`、`SEC-02-xlsx-alert-probe.png/.capture.json` |
@@ -64,9 +66,12 @@ preload + harness main（esbuild，metafile 泄漏断言）。`renderer/assets/x
 | TAB-03 | 范围外 HTML（home 内、scope 外）→ 只读源码页签（source-only） | 通过（4） | `TAB-03.json`、`TAB-03-outside-html-source-only.png/.capture.json` |
 | TAB-04 | 窄屏（<768px）自动弹出独立窗口：Excel 与 PPT 在 carrier 里真实渲染；拉宽自动收回 | 通过（5） | `TAB-04.json`、`TAB-04-narrow-host-xlsx.png`、`TAB-04-narrow-carrier-xlsx.png`、`TAB-04-narrow-carrier-pptx.png`（各带 .capture.json） |
 
-共 87 checks。`runtime.json` 汇总每轮全部场景/check/记录。最终验证轮在含
-修复批二（office 查看器按 path 重挂、适合宽度以滚动容器为准等）的 HEAD
-`ba14028a7` 上全量重跑，18/18 通过。
+共 92 checks（既有 18 场景 87 + REALDOC 5 × 1 条跳过/前置检查）。
+`runtime.json` 汇总每轮全部场景/check/记录。v0.54.1 验证记录：HEAD
+`eb061d452` 全量 23/23 通过（REALDOC 未设环境变量按跳过计）；同一 HEAD 带
+`POO304_REALDOC_DIR` 跑 REALDOC-01..05，五份真实办公软件文档全部走 office
+内置渲染（docx×2 / xlsx×2 含公式工作簿 / pptx×1），头部契约与控制台 0 error
+全中，证据归档在仓库外走查目录（截图 PNG + .capture.json + 场景 JSON）。
 
 ## 夹具边界（真实链路 vs 夹具桥）
 

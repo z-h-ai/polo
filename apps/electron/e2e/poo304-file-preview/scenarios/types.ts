@@ -17,6 +17,14 @@ export interface GuestConsoleError {
   webContentsId: number
 }
 
+/** A production-surface console error (no scenario attribution / line here —
+ * the full record lives in runtime.json). */
+export interface ConsoleErrorRecord {
+  webContentsId: number
+  message: string
+  url: string | null
+}
+
 /** One recorded OS-boundary attempt (openUrl / openFile / showInFolder /
  * shell.openExternal). Scenarios assert against their own records; UNCLAIMED
  * records fail the run. */
@@ -63,10 +71,19 @@ export interface ScenarioContext {
   evidence(name: string, data?: unknown): string
   /** Capture a PNG + receipt; target 'host' or a page webContents. Returns the PNG path. */
   capture(name: string, target: CaptureTarget): Promise<string>
+  /**
+   * Capture a PNG + receipt of a HOST-PAGE ELEMENT region (bounding-rect
+   * crop of the full-page capture). Returns the PNG path, or null when the
+   * selector matches nothing / the rect is empty — REALDOC's content
+   * close-ups crop `[data-testid="office-preview-scroll"]` this way.
+   */
+  captureRegion(name: string, selector: string): Promise<string | null>
   /** Record a named assertion for the running scenario (goes into runtime.json). */
   check(name: string, ok: boolean, detail?: unknown): void
   /** Guest console errors (level=error) of the CURRENT scenario, in arrival order. */
   guestConsoleErrors(): GuestConsoleError[]
+  /** Production-surface console errors (level=error) of the CURRENT scenario, in arrival order. */
+  consoleErrors(): ConsoleErrorRecord[]
   /** The OS-boundary records attributed to the CURRENT scenario. */
   osOpens(): OsOpenRecord[]
   /** Mark the CURRENT scenario's OS records as expected (asserted handoffs). */

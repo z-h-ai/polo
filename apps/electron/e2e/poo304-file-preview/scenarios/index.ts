@@ -5,6 +5,7 @@
  */
 import type { Scenario } from './types'
 import { office01, office02, office03 } from './OFFICE'
+import { realdoc01, realdoc02, realdoc03, realdoc04, realdoc05 } from './REALDOC'
 import { text01 } from './TEXT-01'
 import { sec01, sec02, sec03 } from './SEC'
 import { img01 } from './IMG-01'
@@ -16,6 +17,11 @@ export const scenarios: Scenario[] = [
   office01,
   office02,
   office03,
+  realdoc01,
+  realdoc02,
+  realdoc03,
+  realdoc04,
+  realdoc05,
   text01,
   sec01,
   sec02,
