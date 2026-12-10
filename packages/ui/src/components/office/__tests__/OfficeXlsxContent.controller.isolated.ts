@@ -24,7 +24,7 @@
  *   previous Worker is disposed and exactly one more is constructed.
  *
  * Run per-file:
- * `bun test ./packages/ui/src/components/office/__tests__/OfficeXlsxContent.controller.isolated.tsx`
+ * `bun test ./packages/ui/src/components/office/__tests__/OfficeXlsxContent.controller.isolated.ts`
  */
 
 import { afterEach, describe, expect, it, mock } from 'bun:test'

@@ -45,12 +45,37 @@ export function safeExternalUrl(href: string | null | undefined): string | null 
  * `<span id="{name}">`, and an internal hyperlink comes out as
  * `href="#{anchor}"`) or as a `name` attribute. Returns false when no target
  * exists — the caller keeps the event cancelled, nothing scrolls.
+ *
+ * U4b 复查 随批改进 6: document content is UNTRUSTED — a bookmark name can
+ * carry raw control characters (`&#10;` in the docx XML becomes a literal
+ * newline in the id/href). A newline inside the attribute-selector string is
+ * a CSS syntax error and querySelector THREW an uncaught SyntaxError; the
+ * control characters are now escaped for the selector AND the lookup is
+ * wrapped — an unparseable selector just means "no target".
  */
 export function scrollToDocumentAnchor(root: HTMLElement, hash: string): boolean {
   if (!hash) return false
-  // Attribute-selector form with quote escaping — no CSS.escape dependency.
-  const escaped = hash.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
-  const target = root.querySelector(`[id="${escaped}"], [name="${escaped}"]`)
+  // Attribute-selector form with quote AND control-character escaping — no
+  // CSS.escape dependency.
+  const escaped = hash
+    .replaceAll('\\', '\\\\')
+    .replaceAll('"', '\\"')
+    // `\a ` is the CSS escape for a literal newline; the other C0 controls
+    // use their hex form. Without this, a raw `\n` inside the string is a
+    // selector syntax error.
+    .replaceAll('\n', '\\a ')
+    .replaceAll('\r', '\\d ')
+    .replaceAll('\t', '\\9 ')
+    // Remaining C0/C1 controls (except the ones above) → hex escapes.
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, (char) => `\\${char.charCodeAt(0).toString(16)} `)
+  let target: Element | null = null
+  try {
+    target = root.querySelector(`[id="${escaped}"], [name="${escaped}"]`)
+  } catch {
+    // An unparseable selector is just "no target" — never an uncaught throw
+    // on the click path.
+    return false
+  }
   if (!target) return false
   target.scrollIntoView({ block: 'start' })
   return true

@@ -167,8 +167,13 @@ export default function OfficePptxContent({ bytes, onOpenLink, onReady, onFailed
   // every frame check (30/30 in the review's probe) — the lazy render was
   // de-facto eager. The REAL scroller is the host's pane above this
   // component; the document viewport already accounts for that clipping (a
-  // frame scrolled out of the pane's overflow has an empty intersectionRect),
-  // with the margin still prefetching one screen ahead.
+  // frame scrolled out of the pane's overflow has an empty intersectionRect).
+  // U4b 复查 随批改进 5 — about the margin, AS MEASURED: the 800px
+  // rootMargin is best-effort only and does NOT guarantee a prefetch — under
+  // a fast scroll a new slide still paints when it ENTERS the panel, not one
+  // screen ahead. The delay is the renderer's own mount cost per slide; do
+  // not rely on the margin for smoothness. (The fix that mattered —
+  // `root: null` — stays.)
   useEffect(() => {
     if (!presentation.current) return
     const observer = new IntersectionObserver(

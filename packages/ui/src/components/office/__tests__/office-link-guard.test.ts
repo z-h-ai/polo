@@ -210,6 +210,43 @@ describe('scrollToDocumentAnchor (docx #bookmark 文档内定位)', () => {
     expect(scrollToDocumentAnchor(root, '')).toBe(false)
     document.body.replaceChildren()
   })
+
+  it('U4b 随批改进 6: a bookmark name carrying control characters never throws (docx &#10; → literal newline)', () => {
+    // Untrusted document content: a Word bookmark name can carry raw control
+    // characters after entity decoding. In REAL Chromium a raw newline inside
+    // the attribute-selector string is a CSS syntax error — the lookup now
+    // both escapes the characters and catches any unparseable selector.
+    const root = document.createElement('div')
+    root.innerHTML = '<p>前言</p>'
+    document.body.appendChild(root)
+    expect(() => scrollToDocumentAnchor(root, 'book\nmark')).not.toThrow()
+    expect(scrollToDocumentAnchor(root, 'book\nmark')).toBe(false)
+    expect(() => scrollToDocumentAnchor(root, 'weird\r\t\u0001name')).not.toThrow()
+    expect(scrollToDocumentAnchor(root, 'weird\r\t\u0001name')).toBe(false)
+    document.body.replaceChildren()
+  })
+
+  it('U4b 随批改进 6: a bookmark whose id DOES carry a newline is still found through the escaped selector', () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<span id="broken&#10;anchor">第二章</span>'
+    document.body.appendChild(root)
+    const target = root.querySelector('span')!
+    let scrolled: Element | null = null
+    target.scrollIntoView = ((options?: unknown) => {
+      scrolled = target
+      void options
+    }) as typeof target.scrollIntoView
+    expect(scrollToDocumentAnchor(root, 'broken\nanchor')).toBe(true)
+    expect(scrolled).toBe(target)
+    // Quote-escaped names stay on the no-throw path too (a selector parser
+    // that rejects the escaped form — happy-dom does; Chromium resolves it —
+    // just answers "no target"; the click never crashes).
+    const quoted = document.createElement('span')
+    quoted.setAttribute('id', 'say "hi"')
+    root.appendChild(quoted)
+    expect(() => scrollToDocumentAnchor(root, 'say "hi"')).not.toThrow()
+    document.body.replaceChildren()
+  })
 })
 
 describe('safeExternalUrl / safeDocumentLink (xlsx onOpenLink gate)', () => {
