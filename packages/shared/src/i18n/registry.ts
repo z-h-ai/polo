@@ -13,13 +13,20 @@
 import type { Locale } from "date-fns";
 
 // ─── Translation resources ───────────────────────────────────────────────────
-import enMessages from "./locales/en.json";
-import esMessages from "./locales/es.json";
-import zhHansMessages from "./locales/zh-Hans.json";
-import jaMessages from "./locales/ja.json";
-import huMessages from "./locales/hu.json";
-import deMessages from "./locales/de.json";
-import plMessages from "./locales/pl.json";
+import enMessagesRaw from "./locales/en.json";
+const enMessages: Record<string, string> = enMessagesRaw;
+import esMessagesRaw from "./locales/es.json";
+const esMessages: Record<string, string> = esMessagesRaw;
+import zhHansMessagesRaw from "./locales/zh-Hans.json";
+const zhHansMessages: Record<string, string> = zhHansMessagesRaw;
+import jaMessagesRaw from "./locales/ja.json";
+const jaMessages: Record<string, string> = jaMessagesRaw;
+import huMessagesRaw from "./locales/hu.json";
+const huMessages: Record<string, string> = huMessagesRaw;
+import deMessagesRaw from "./locales/de.json";
+const deMessages: Record<string, string> = deMessagesRaw;
+import plMessagesRaw from "./locales/pl.json";
+const plMessages: Record<string, string> = plMessagesRaw;
 
 // ─── date-fns locales ────────────────────────────────────────────────────────
 import { enUS } from "date-fns/locale/en-US";
