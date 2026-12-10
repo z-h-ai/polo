@@ -21,6 +21,17 @@
  * verified AGAIN after applying — any miss exits non-zero so `bun install`
  * fails loudly instead of silently shipping unpatched renderers.
  *
+ * Windows release blocker (Publish run 48466418686): a Windows runner
+ * checks `patches/*.patch` out with CRLF while the `node_modules` dists
+ * from the registry tarballs are LF, so handing git the on-disk patch
+ * verbatim fails every hunk ("patch does not apply"; `.gitattributes`
+ * now pins `patches/*.patch -text` for future checkouts). The applier
+ * therefore stages an LF-normalized copy of each patch in a unique OS
+ * temp dir, forces forward slashes in `git apply --directory` (Windows
+ * backslash paths are undefined behavior there), and retries a failed
+ * apply once with `--ignore-whitespace` — covering mixed EOL on the
+ * target files — before declaring the context truly drifted.
+ *
  * Two more leak-guards live elsewhere: the marker unit test
  * (`scripts/__tests__/apply-dependency-patches.test.ts`) goes red when
  * `node_modules` lacks the markers, and
@@ -29,9 +40,10 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export interface PatchTarget {
   /** Patch file (unified diff, a/ b/ prefixes), relative to the repo root. */
@@ -100,8 +112,20 @@ export function findPackageDir(rootDir: string, packageName: string): string | n
   return null
 }
 
-/** The exact `git apply` invocation for one target (exported for tests). */
-export function planPatchCommand(rootDir: string, target: PatchTarget, packageDir: string): {
+/**
+ * The exact `git apply` invocation for one target (exported for tests).
+ * `patchFile` is the staged, LF-normalized patch copy (see
+ * `stageNormalizedPatch`) — never the raw on-disk file, whose EOL depends
+ * on the checking-out platform. The `--directory` value is forced to
+ * forward slashes: on Windows `path.relative` yields backslashes and git
+ * treats backslash directory values unpredictably (POO-304 root cause 2).
+ */
+export function planPatchCommand(
+  rootDir: string,
+  target: PatchTarget,
+  packageDir: string,
+  patchFile: string,
+): {
   cmd: string
   args: string[]
 } {
@@ -109,10 +133,27 @@ export function planPatchCommand(rootDir: string, target: PatchTarget, packageDi
     cmd: 'git',
     args: [
       'apply',
-      `--directory=${relative(resolve(rootDir), resolve(packageDir))}`,
-      join(resolve(rootDir), target.patchFile),
+      `--directory=${relative(resolve(rootDir), resolve(packageDir)).split(sep).join('/')}`,
+      patchFile,
     ],
   }
+}
+
+/**
+ * Stage an LF-normalized copy of the patch in a unique OS temp directory
+ * and return that directory plus the staged patch path. Windows runners
+ * materialize the checked-in (LF) patches with CRLF, and `git apply` then
+ * fails every hunk against the LF sources inside the registry tarballs —
+ * normalizing before git sees the bytes removes that dependency. Reading
+ * and writing as `latin1` keeps the staging byte-exact apart from the
+ * CRLF → LF rewrite. The caller removes the directory when done.
+ */
+function stageNormalizedPatch(sourcePatchPath: string): { dir: string; patchPath: string } {
+  const text = readFileSync(sourcePatchPath, 'latin1')
+  const dir = mkdtempSync(join(tmpdir(), 'poo304-patch-'))
+  const patchPath = join(dir, basename(sourcePatchPath))
+  writeFileSync(patchPath, text.replace(/\r\n/g, '\n'), 'latin1')
+  return { dir, patchPath }
 }
 
 export interface PatchOutcome {
@@ -161,9 +202,30 @@ export function applyDependencyPatches(
       outcomes.push({ packageName: target.packageName, status: 'already-applied' })
       continue
     }
+    let stagedDir: string | null = null
     try {
-      const { cmd, args } = planPatchCommand(rootDir, target, packageDir)
-      runCommand(cmd, args, resolve(rootDir))
+      const staged = stageNormalizedPatch(join(resolve(rootDir), target.patchFile))
+      stagedDir = staged.dir
+      const { cmd, args } = planPatchCommand(rootDir, target, packageDir, staged.patchPath)
+      try {
+        runCommand(cmd, args, resolve(rootDir))
+      } catch (firstError) {
+        // POO-304: a strict failure can be mere line-ending drift (CRLF
+        // target files from a Windows checkout against the LF staged
+        // patch), so retry once with `--ignore-whitespace` before calling
+        // it a real context drift. `git apply` is atomic — nothing was
+        // written by the failed attempt. When the retry fails too, surface
+        // the ORIGINAL error as the primary signal, annotated with the
+        // retry outcome.
+        try {
+          runCommand(cmd, args.toSpliced(1, 0, '--ignore-whitespace'), resolve(rootDir))
+        } catch (retryError) {
+          throw new Error(
+            `${firstError instanceof Error ? firstError.message : String(firstError)}`
+              + ` (--ignore-whitespace retry failed too: ${retryError instanceof Error ? retryError.message : String(retryError)})`,
+          )
+        }
+      }
     } catch (error) {
       outcomes.push({
         packageName: target.packageName,
@@ -171,6 +233,8 @@ export function applyDependencyPatches(
         detail: `git apply failed: ${error instanceof Error ? error.message : String(error)}`,
       })
       continue
+    } finally {
+      if (stagedDir !== null) rmSync(stagedDir, { recursive: true, force: true })
     }
     if (!fileHasMarker(targetFile, target.marker)) {
       outcomes.push({

@@ -1,0 +1,4 @@
+# POO-304: unified-diff patches must keep their LF bytes on every platform —
+# a Windows checkout with core.autocrlf otherwise materializes them as CRLF
+# and `git apply` fails every hunk against the LF node_modules sources.
+patches/*.patch -text
