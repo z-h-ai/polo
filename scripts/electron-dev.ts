@@ -278,7 +278,7 @@ async function runEsbuild(
   entryPoint: string,
   outfile: string,
   defines: Record<string, string> = {},
-  options: { packagesExternal?: boolean; alias?: Record<string, string> } = {}
+  options: { packagesExternal?: boolean; alias?: Record<string, string>; target?: string } = {}
 ): Promise<{ success: boolean; error?: string }> {
   try {
     await esbuild.build({
@@ -290,6 +290,7 @@ async function runEsbuild(
       external: ["electron", "koffi"],
       ...(options.packagesExternal ? { packages: "external" as const } : {}),
       ...(options.alias ? { alias: options.alias } : {}),
+      ...(options.target ? { target: options.target } : {}),
       define: defines,
       logLevel: "warning",
     });
@@ -494,6 +495,10 @@ async function main(): Promise<void> {
   const documentTextWorkerResult = await runEsbuild(
     "packages/server-core/src/handlers/rpc/document-text-worker.ts",
     "apps/electron/dist/document-text-worker.cjs",
+    // Same esbuild target as the production worker build
+    // (scripts/electron-build-main.ts) so the dev and packaged chunks agree.
+    undefined,
+    { target: "node20" },
   );
   if (!documentTextWorkerResult.success) {
     console.error("❌ Document-text worker build failed:", documentTextWorkerResult.error);
@@ -593,11 +598,14 @@ async function main(): Promise<void> {
 
   // 2b. Document-text worker watcher (POO-318) — separate chunk, separate
   // watcher so a worker-source change never rebuilds the whole main bundle.
+  // Same esbuild target as the production worker build
+  // (scripts/electron-build-main.ts) so the dev and packaged chunks agree.
   const documentTextWorkerContext = await esbuild.context({
     entryPoints: [join(ROOT_DIR, "packages/server-core/src/handlers/rpc/document-text-worker.ts")],
     bundle: true,
     platform: "node",
     format: "cjs",
+    target: "node20",
     outfile: join(ROOT_DIR, "apps/electron/dist/document-text-worker.cjs"),
     logLevel: "info",
   });

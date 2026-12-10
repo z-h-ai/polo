@@ -275,6 +275,17 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
             throw "Installed NSIS container has an empty Electron preload artifact: $preload"
         }
     }
+    # POO-318: the document-text conversion worker chunk must ship next to
+    # main.cjs — existence and non-empty only (the build pipeline verifies its
+    # syntax; the handler refuses in-process conversion without it). Not part
+    # of the preload list above: it is a worker entry, not a preload bridge.
+    $documentTextWorkerPath = Join-Path $appRoot "dist\document-text-worker.cjs"
+    if (-not (Test-Path -LiteralPath $documentTextWorkerPath -PathType Leaf)) {
+        throw "Installed NSIS container is missing the document-text worker artifact: $documentTextWorkerPath"
+    }
+    if (-not ((Get-Item -LiteralPath $documentTextWorkerPath).Length -gt 0)) {
+        throw "Installed NSIS container has an empty document-text worker artifact: $documentTextWorkerPath"
+    }
     $uvManifest = Get-Content -LiteralPath $uvManifestPath -Raw | ConvertFrom-Json
     $uvLock = Get-Content -LiteralPath $uvLockPath -Raw | ConvertFrom-Json
     $uvTarget = $uvLock.targets."win32-$Arch"

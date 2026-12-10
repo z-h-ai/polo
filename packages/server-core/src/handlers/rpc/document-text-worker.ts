@@ -47,9 +47,13 @@ if (!port) {
 async function convert(path: string): Promise<DocumentTextWorkerReply> {
   try {
     const result = await new MarkItDown().convert(path)
-    // null / empty textContent is a normal answer (.doc/.xls/.ppt et al.) —
-    // forwarded as an empty ok so the closed-status mapping stays single-
-    // sited in the main process.
+    // markitdown-js 0.0.14 has NO converter for legacy binary extensions
+    // (.doc/.ppt/unknown) and THROWS for them ("No suitable converter found")
+    // — those leave through the catch below as `{ ok: false }` and map onto
+    // 'failed' in the main process. The EMPTY answer arrives for a SUPPORTED
+    // extension over an empty/blank file (null / '' textContent) — forwarded
+    // as an empty ok so the closed-status mapping (empty → 'unsupported')
+    // stays single-sited in the main process.
     return { ok: true, text: result?.textContent ?? '' }
   } catch (error) {
     // The raw error text rides the message only as far as the main process's

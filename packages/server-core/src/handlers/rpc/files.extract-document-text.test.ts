@@ -5,7 +5,9 @@
  *
  * - `ok`        — the converter's markdown text, capped at the character limit
  *                 with `truncated` set;
- * - `unsupported` — the converter answers null / empty (e.g. .doc/.xls/.ppt);
+ * - `unsupported` — the converter answers null / empty: a SUPPORTED extension
+ *                 over an empty/blank file (no-converter extensions like
+ *                 .doc/.ppt THROW in markitdown-js 0.0.14 → `failed`);
  * - `timeout`   — the conversion exceeds its budget (shrunk here to keep the
  *                 test fast);
  * - `failed`    — the converter threw, the path was refused by

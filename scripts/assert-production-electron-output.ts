@@ -228,12 +228,36 @@ export function assertOfficePatchShapesInRendererOutput(
  * `file:extract-document-text` handler resolves it via `__dirname` at runtime
  * and refuses to convert in-process when it is missing, so an output tree
  * without this file means every document-to-text extraction fails in the
- * packaged app. Fail closed the same way here: the file must exist, be
- * non-empty, and carry the structural `parentPort` marker (the worker entry's
- * message-loop API — a property access no minifier can drop), which tells a
- * REAL worker chunk apart from an empty/stale/overwritten file.
+ * packaged app. Fail closed the same way here — the three chunk states
+ * (missing / empty / no entry marker) plus ONE reverse check:
+ *
+ * - the chunk-side marker is the worker ENTRY's own fail-loud literal
+ *   ("document-text-worker must be spawned as a worker_threads Worker"),
+ *   entry-unique by construction. The previous `parentPort` marker had NO
+ *   discrimination power — main.cjs itself also carries `parentPort` (the
+ *   worker_threads API appears in third-party worker bootstrap code bundled
+ *   into the main bundle), so a stale/overwritten chunk failed nothing: the
+ *   same WEAK-MARKER failure the U4 P0 review caught for the renderer patch
+ *   markers (see the file header above);
+ * - the reverse check: main.cjs must NOT carry that literal — its presence
+ *   means the worker entry leaked INTO the main bundle (its parentPort guard
+ *   would throw at main-process startup instead of the conversion running on
+ *   a worker thread). Missing main.cjs fails closed too: an unreadable main
+ *   bundle cannot prove the negative.
  */
 export const DOCUMENT_TEXT_WORKER_CHUNK_FILE = 'document-text-worker.cjs'
+
+/**
+ * The worker entry's fail-loud literal (the parentPort guard at the top of
+ * packages/server-core/src/handlers/rpc/document-text-worker.ts) — present
+ * exactly once in the built worker chunk and ZERO times in main.cjs
+ * (verified against the real electron:build:main output).
+ */
+export const DOCUMENT_TEXT_WORKER_ENTRY_MARKER =
+  'document-text-worker must be spawned as a worker_threads Worker'
+
+/** The main-process bundle sits in the same output directory as the chunk. */
+const MAIN_BUNDLE_FILE = 'main.cjs'
 
 export function assertDocumentTextWorkerChunkInMainOutput(
   mainDistDir: string,
@@ -253,9 +277,23 @@ export function assertDocumentTextWorkerChunkInMainOutput(
       `Document-text worker chunk is EMPTY: ${chunkPath} — rebuild the electron main bundle.`,
     )
   }
-  if (!content.includes('parentPort')) {
+  if (!content.includes(DOCUMENT_TEXT_WORKER_ENTRY_MARKER)) {
     throw new Error(
-      `Document-text worker chunk carries no parentPort marker: ${chunkPath} — stale or overwritten chunk; rebuild the electron main bundle (POO-318).`,
+      `Document-text worker chunk carries no entry marker ("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}"): ${chunkPath} — stale or overwritten chunk (even one that still mentions parentPort, which main.cjs also carries); rebuild the electron main bundle (POO-318).`,
+    )
+  }
+  const mainBundlePath = join(mainDistDir, MAIN_BUNDLE_FILE)
+  let mainBundle: string
+  try {
+    mainBundle = readFile(mainBundlePath)
+  } catch {
+    throw new Error(
+      `Main bundle MISSING from the main output: ${mainBundlePath} — the worker-entry leak (reverse) assertion cannot run, so the output cannot be accepted; build the electron main bundle first (POO-318).`,
+    )
+  }
+  if (mainBundle.includes(DOCUMENT_TEXT_WORKER_ENTRY_MARKER)) {
+    throw new Error(
+      `The document-text worker entry leaked INTO the main bundle: ${mainBundlePath} carries the worker-entry-only marker ("${DOCUMENT_TEXT_WORKER_ENTRY_MARKER}") — the conversion entry must stay in its own chunk, not on the main-process startup path; rebuild the electron main bundle (POO-318).`,
     )
   }
   return { path: chunkPath, bytes: statSync(chunkPath).size }
