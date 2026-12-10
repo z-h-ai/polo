@@ -177,7 +177,12 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
             </NoticeBar>
           )}
           <div className="min-h-0 flex-1" data-testid="browser-area-file-project-viewer">
-            <ProjectFileViewer path={tab.url} onClose={closeTab} sessionId={sessionId} />
+            {/* U4b 复查 (阻塞 1): keyed on the bound path — the shared viewer
+                chain (ProjectFileViewer → OfficeDocumentView) holds mount-time
+                state, so a same-instance path switch must remount it. The tab
+                mirror's `sizeBytes` rides along so the office entry can judge
+                the xlsx library cap BEFORE reading (U4b 随批改进 1). */}
+            <ProjectFileViewer key={tab.url} path={tab.url} sizeBytes={tab.sizeBytes} onClose={closeTab} sessionId={sessionId} />
           </div>
         </>
       )}

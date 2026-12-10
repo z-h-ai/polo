@@ -93,12 +93,16 @@ export interface ProjectFileLibraryProps {
  * legacy cloud HTML fallback (preview grant / bounded read), kept only on
  * this route. 清理批 (rule 15): `tooLarge` = the download grant reported over
  * the 100 MB render gate — the overlay shows the too-large face with the two
- * OS actions instead of mounting the viewer. */
+ * OS actions instead of mounting the viewer. U4b 随批改进 1: `sizeBytes` = the
+ * same download snapshot the gate judged (the local copy's, else the grant's)
+ * — forwarded so the shared office viewer judges the xlsx library cap BEFORE
+ * any read (the tab path has its mirror size; the overlay path had none). */
 interface PreviewState {
   asset: PcAssetDto
   path?: string
   state?: FilePreviewState
   tooLarge?: boolean
+  sizeBytes?: number | null
 }
 
 export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed }: ProjectFileLibraryProps) {
@@ -481,6 +485,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           || (copySizeBytes !== null && copySizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES)
           ? { tooLarge: true }
           : {}),
+        // The snapshot the gate judged — the local copy's size when the
+        // download reported it, else the grant's pre-confirm answer.
+        sizeBytes: copySizeBytes ?? grantedSizeBytes,
       })
     } catch (downloadError) {
       // HTML keeps the legacy cloud degradation on THIS path only (D10): the
@@ -886,6 +893,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             path={preview.path}
             state={preview.state}
             tooLarge={preview.tooLarge}
+            sizeBytes={preview.sizeBytes}
             isDark={isDark}
             onClose={() => setPreview(null)}
           />

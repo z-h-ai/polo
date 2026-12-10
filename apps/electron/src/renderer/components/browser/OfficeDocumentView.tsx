@@ -8,8 +8,16 @@
  * slot and the project viewer's `loadDataUrl`.
  *
  * The fallback chain (rule 11 / Spec 第四节):
- *   xlsx over the library's 25 MiB  → text version (judged from `sizeBytes`
- *                                     BEFORE any read)
+ *   xlsx over the library's 25 MiB  → text version (judged BEFORE any read,
+ *                                     from the CALLER-SUPPLIED `sizeBytes`
+ *                                     snapshot — the local tab's mirror, the
+ *                                     project tab's mirror, or the overlay's
+ *                                     download grant; U4b 随批改进 1 made all
+ *                                     three pass it. No snapshot → no
+ *                                     pre-read judgment: the read attempt
+ *                                     runs and the library's own 25 MiB
+ *                                     rejection still lands in the text
+ *                                     version via the render failure)
  *   bytes load / render failure     → text version
  *   text unavailable                → cannot-preview + the two OS actions
  *
@@ -84,7 +92,8 @@ export interface OfficeDocumentViewProps {
   /** The document's absolute path (slash or backslash separators). */
   path: string
   kind: OfficePreviewKind
-  /** The tab mirror's size snapshot — judges the xlsx library cap pre-read. */
+  /** The caller's size snapshot (local tab mirror / project tab mirror /
+   * overlay download grant) — judges the xlsx library cap pre-read. */
   sizeBytes?: number | null
   /** The conversation links belong to (absent → links open externally). */
   sessionId?: string

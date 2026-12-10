@@ -138,12 +138,23 @@ function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo;
   const viewer = oversized
     ? <OversizedFileFace path={path} />
     : kind
-      ? <OfficeDocumentView path={path} kind={kind} sizeBytes={tab.sizeBytes} sessionId={sessionId} onClose={() => {
-          // The viewer header's close maps to closing the TAB (the strip ×
-          // does the same); without the area's conversation it cannot act.
-          if (!sessionId) return
-          void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
-        }} />
+      ? <OfficeDocumentView
+          // U4b 复查 (阻塞 1): keyed on the PATH — the shared viewer entry
+          // holds phase/bytes/text in mount-time state and its read effect
+          // returns once past `loading`, so a same-instance path switch (the
+          // mirror reusing this slot for another document) would otherwise
+          // render docx A's bytes under xlsx B. The key remounts the chain.
+          key={path}
+          path={path}
+          kind={kind}
+          sizeBytes={tab.sizeBytes}
+          sessionId={sessionId}
+          onClose={() => {
+            // The viewer header's close maps to closing the TAB (the strip ×
+            // does the same); without the area's conversation it cannot act.
+            if (!sessionId) return
+            void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
+          }} />
       : <FileViewerSlot tab={tab} sessionId={sessionId} />
   if (!recovered) return viewer
   return (

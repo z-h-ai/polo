@@ -79,6 +79,11 @@ mock.module('@polo-ai/ui', () => {
 
 const readFileCalls: string[] = []
 let readFileResult = ''
+// U4b 复查 (阻塞 1): the office read/extract channels are observable from the
+// project tab — the same-instance path-switch cases assert through them.
+const binaryCalls: string[] = []
+const extractCalls: string[] = []
+let extractResult: { status: string; text?: string; truncated?: boolean } = { status: 'unsupported' }
 // D9: controllable readFileDataUrl — rejects with the coded transcode answer
 // for the broken-HEIC case.
 let readFileDataUrlError: Error | null = null
@@ -93,8 +98,14 @@ Object.defineProperty(window, 'electronAPI', {
       if (readFileDataUrlError) throw readFileDataUrlError
       return 'data:'
     },
-    readFileBinary: async () => new Uint8Array([1, 2, 3]),
-    extractDocumentText: async () => ({ status: 'unsupported' }),
+    readFileBinary: async (path: string) => {
+      binaryCalls.push(path)
+      return new Uint8Array([1, 2, 3])
+    },
+    extractDocumentText: async (path: string) => {
+      extractCalls.push(path)
+      return extractResult
+    },
     pcFetchProjectFile: async () => new Promise(() => { /* never settles in this file */ }),
     pcGetAsset: async () => ({ asset: { current: { version: 3 }, trashedAt: null } }),
     browserArea: {
@@ -156,6 +167,9 @@ afterEach(() => {
   cleanup()
   readFileCalls.length = 0
   readFileResult = ''
+  binaryCalls.length = 0
+  extractCalls.length = 0
+  extractResult = { status: 'unsupported' }
   readFileDataUrlError = null
   officeEvents.previewProps.length = 0
 })
@@ -268,6 +282,57 @@ describe('POO-304 U4 修复批: project office files render through the SHARED v
     await waitFor(() => expect(view.getByTestId('browser-area-file-office-cannot-preview')).toBeTruthy())
     expect(view.getByTestId('browser-area-file-office-cannot-preview-open-default-app')).toBeTruthy()
     expect(view.getByTestId('browser-area-file-office-cannot-preview-reveal')).toBeTruthy()
+  })
+})
+
+// --- U4b 复查 (阻塞 1 / 随批改进 1) ------------------------------------------
+
+describe('POO-304 U4b: project tab same-instance path switch + the sizeBytes chain', () => {
+  it('阻塞 1: switching the SAME bound tab to another file re-reads THAT file — docx A → xlsx B renders B with B\'s bytes', async () => {
+    const tabA = boundTab({ url: '/tmp/project-folder/方案A.docx', title: '方案A.docx' })
+    const view = render(createElement(ProjectFileTabContent, { tab: tabA as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    await waitFor(() => expect(view.getByTestId('office-preview-stub')).toBeTruthy())
+    expect(binaryCalls).toEqual(['/tmp/project-folder/方案A.docx'])
+    // The SAME tab (same id, same file sub-state) now binds a DIFFERENT
+    // document — the keyless viewer used to keep A's phase/bytes, so B
+    // rendered A's bytes instead of reading its own file.
+    view.rerender(
+      createElement(ProjectFileTabContent, { tab: { ...tabA, url: '/tmp/project-folder/排期B.xlsx', title: '排期B.xlsx' } as never, sessionId: 'sess-1', workspaceId: 'ws-1' }),
+    )
+    await waitFor(() => expect(binaryCalls).toEqual(['/tmp/project-folder/方案A.docx', '/tmp/project-folder/排期B.xlsx']))
+    await waitFor(() => expect(officeEvents.previewProps.at(-1)?.kind).toBe('xlsx'))
+  })
+
+  it('阻塞 1: a document that fell to the text version must not leak its text into the NEXT document (A 文字版 → B 不显示 A 的文本)', async () => {
+    const tabA = boundTab({ url: '/tmp/project-folder/方案A.docx', title: '方案A.docx' })
+    const view = render(createElement(ProjectFileTabContent, { tab: tabA as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    await waitFor(() => expect(officeEvents.previewProps.length).toBeGreaterThan(0))
+    extractResult = { status: 'ok', text: 'A 的正文', truncated: false }
+    officeEvents.previewProps[0].onRenderFailed(new Error('render failed'))
+    await waitFor(() => expect(view.getByTestId('office-text-stub').textContent).toBe('A 的正文'))
+    // B starts the chain from scratch: read → (fail) → extract → B's own text.
+    extractResult = { status: 'ok', text: 'B 的正文', truncated: false }
+    view.rerender(
+      createElement(ProjectFileTabContent, { tab: { ...tabA, url: '/tmp/project-folder/方案B.docx', title: '方案B.docx' } as never, sessionId: 'sess-1', workspaceId: 'ws-1' }),
+    )
+    await waitFor(() => expect(binaryCalls.at(-1)).toBe('/tmp/project-folder/方案B.docx'))
+    await waitFor(() => expect(officeEvents.previewProps.length).toBe(2))
+    officeEvents.previewProps[1].onRenderFailed(new Error('render failed'))
+    await waitFor(() => expect(view.getByTestId('office-text-stub').textContent).toBe('B 的正文'))
+    expect(extractCalls).toEqual(['/tmp/project-folder/方案A.docx', '/tmp/project-folder/方案B.docx'])
+  })
+
+  it('随批改进 1: a project xlsx over the library 25 MiB goes straight to the text version — the tab mirror sizeBytes judged it pre-read', async () => {
+    extractResult = { status: 'ok', text: '表格文字', truncated: false }
+    const tab = boundTab({ url: '/tmp/project-folder/大表.xlsx', title: '大表.xlsx', sizeBytes: 26_214_401 })
+    const view = render(createElement(ProjectFileTabContent, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    await waitFor(() => expect(view.getByTestId('office-text-stub').textContent).toBe('表格文字'))
+    // The render attempt never happened (the local tab always had this; the
+    // project tab used to read the file first and rely on the library's own
+    // rejection).
+    expect(binaryCalls).toEqual([])
+    expect(extractCalls).toEqual(['/tmp/project-folder/大表.xlsx'])
+    expect(officeEvents.previewProps).toEqual([])
   })
 })
 

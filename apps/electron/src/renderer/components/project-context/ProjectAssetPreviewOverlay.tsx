@@ -47,11 +47,14 @@ export interface ProjectAssetPreviewOverlayProps {
    * 100 MB render gate — the too-large face replaces the viewer (the copy
    * IS on disk; the OS actions below still work). */
   tooLarge?: boolean
+  /** U4b 随批改进 1: the download grant's size snapshot — forwarded so the
+   * shared office viewer can judge the xlsx library cap BEFORE reading. */
+  sizeBytes?: number | null
   isDark: boolean
   onClose: () => void
 }
 
-export function ProjectAssetPreviewOverlay({ path, state, tooLarge, isDark, onClose }: ProjectAssetPreviewOverlayProps) {
+export function ProjectAssetPreviewOverlay({ path, state, tooLarge, sizeBytes, isDark, onClose }: ProjectAssetPreviewOverlayProps) {
   const { t } = useTranslation()
   const [source, setSource] = useState(false)
   const containerRef = React.useRef<HTMLDivElement | null>(null)
@@ -136,7 +139,10 @@ export function ProjectAssetPreviewOverlay({ path, state, tooLarge, isDark, onCl
         </div>
       ) : path ? (
         <div className="min-h-0 flex-1">
-          <ProjectFileViewer path={path} onClose={onClose} />
+          {/* U4b 复查 (阻塞 1): keyed on the path — the shared viewer chain
+              holds mount-time state, so a same-instance path switch must
+              remount it (same discipline as the project file tab). */}
+          <ProjectFileViewer key={path} path={path} sizeBytes={sizeBytes} onClose={onClose} />
         </div>
       ) : text === null ? (
         <div role="status" className="p-4 text-xs text-muted-foreground">{t('common.loading')}</div>

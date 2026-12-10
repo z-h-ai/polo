@@ -38,9 +38,14 @@ export interface ProjectFileViewerProps {
   onClose: () => void
   /** The area's conversation — office document links open as its area tabs (U4 修复批 P1-8). */
   sessionId?: string
+  /** The caller's size snapshot for the office entry's pre-read xlsx cap —
+   * the TAB passes its mirror `sizeBytes` (U4b 随批改进 1: without it a
+   * project xlsx over the library's 25 MiB attempted the render first), the
+   * OVERLAY the download grant's. */
+  sizeBytes?: number | null
 }
 
-export function ProjectFileViewer({ path, onClose, sessionId }: ProjectFileViewerProps) {
+export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: ProjectFileViewerProps) {
   const { t } = useTranslation()
   const isDark = useOptionalTheme()?.isDark ?? false
   const [state, setState] = useState<FilePreviewState | null>(null)
@@ -101,10 +106,11 @@ export function ProjectFileViewer({ path, onClose, sessionId }: ProjectFileViewe
   const headerBadgeTitle = path.replaceAll('\\', '/').split('/').pop() ?? path
 
   // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with
-  // the full fallback chain (the sizeBytes gate lives with the tab/overlay
-  // callers; this viewer never mounts over it).
+  // the full fallback chain (the 100 MB render gate lives with the tab/overlay
+  // callers; this viewer never mounts over it). The caller's size snapshot is
+  // forwarded so the entry can judge the xlsx LIBRARY cap pre-read.
   if (officeKind) {
-    return <OfficeDocumentView path={path} kind={officeKind} sessionId={sessionId} onClose={onClose} />
+    return <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} onClose={onClose} />
   }
   if (unpreviewable) {
     return (

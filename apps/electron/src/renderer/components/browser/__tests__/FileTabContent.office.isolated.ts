@@ -212,3 +212,40 @@ describe('FileTabContent office dispatch', () => {
     await waitFor(() => expect(closeCalls).toEqual(['tab-office-1']))
   })
 })
+
+// --- U4b 复查 (阻塞 1): the shared viewer entry must RESET on a path switch --
+
+describe('FileTabContent office dispatch: same-instance path switch (U4b 阻塞 1)', () => {
+  it('switching the SAME tab slot to another document re-reads THAT file — docx A → xlsx B renders B with B\'s bytes', async () => {
+    const first = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/方案A.docx', 5_000), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(officeEvents.renderedPreview).toEqual(['docx']))
+    expect(binaryCalls).toEqual(['/Users/me/方案A.docx'])
+    // The SAME tab id now carries a DIFFERENT document (the mirror reused the
+    // slot) — the keyless instance used to keep A's phase/bytes: B rendered
+    // A's bytes and fell off the chain instead of reading its own file.
+    first.rerender(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/排期B.xlsx', 5_000), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(binaryCalls).toEqual(['/Users/me/方案A.docx', '/Users/me/排期B.xlsx']))
+    await waitFor(() => expect(officeEvents.renderedPreview).toEqual(['docx', 'xlsx']))
+  })
+
+  it('a document that fell to the text version must not leak its text into the NEXT document (A 文字版 → B 不显示 A 的文本)', async () => {
+    failOfficeRender = true
+    extractResult = { status: 'ok', text: 'A 的正文', truncated: false }
+    const first = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/方案A.docx', 5_000), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(first.getByTestId('office-text-stub').textContent).toBe('A 的正文'))
+    // B renders (and extracts) on its own — the keyless instance stayed in
+    // the text phase and kept showing A's extracted text.
+    extractResult = { status: 'ok', text: 'B 的正文', truncated: false }
+    first.rerender(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/方案B.docx', 5_000), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(first.getByTestId('office-text-stub').textContent).toBe('B 的正文'))
+    expect(extractCalls).toEqual(['/Users/me/方案A.docx', '/Users/me/方案B.docx'])
+  })
+})
