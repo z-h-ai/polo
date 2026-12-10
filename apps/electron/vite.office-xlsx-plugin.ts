@@ -45,11 +45,15 @@ const XLSX_INDEX_PATTERN = /[\\/]@extend-ai[\\/]react-xlsx[\\/]dist[\\/]index\.j
 
 /**
  * Bare-import leftovers in the bundled worker (exported for the unit test):
- * a dynamic `import(…)`, a side-effect `import "…"` (U4 review P3-17 — the
- * old pattern only knew the `from` form) and `import … from "…"` all resolve
+ * a dynamic `import(…)` anywhere in the line (`await import()`, `()=>import()`
+ * — U4b 复查 随批改进 4: the old pattern anchored on statement start / a
+ * leading `;` and missed those), a side-effect `import "…"` (U4 review P3-17
+ * — the old pattern only knew the `from` form), `import … from "…"` and
+ * `export … from "…"` (an export re-exporting a bare module) — all resolve
  * against the blob: URL and would fail at Worker construction.
  */
-export const BARE_IMPORT_PATTERN = /(?:^|;)\s*import\s*(?:\(|["']|[^;]*?\bfrom\s*["'])/gm
+export const BARE_IMPORT_PATTERN =
+  /\bimport\s*(?:\(|["'])|\bimport\b[^;]*?\bfrom\s*["']|\bexport\b[^;]*?\bfrom\s*["']/g
 
 interface ResolvedPaths {
   /** The library's main entry (…/@extend-ai/react-xlsx/dist/index.js). */

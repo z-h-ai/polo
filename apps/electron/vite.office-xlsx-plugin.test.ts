@@ -40,9 +40,16 @@ describe('vite.office-xlsx-plugin', () => {
     expect(catches('import { a } from "mod";')).toBe(1)
     expect(catches('import def from "mod";')).toBe(1)
     expect(catches(';import x, { y as z } from "mod"')).toBe(1)
+    // U4b 随批改进 4: the three shapes the statement-start anchor missed.
+    expect(catches('const mod = await import("./late.js");')).toBe(1)
+    expect(catches('const load = () => import("./late.js")')).toBe(1)
+    expect(catches('export * from "mod";')).toBe(1)
+    expect(catches('export { named } from "mod";')).toBe(1)
     // Non-imports stay clean.
     expect(catches('const imports = 1; export function importish() {}')).toBe(0)
     expect(catches('await importShim("x")')).toBe(0)
+    // import.meta (legit in the worker bundle) is not a bare import.
+    expect(catches('const here = import.meta.url')).toBe(0)
   })
 
   it('the load hook rewrites the REAL library entry; generateBundle emits the self-contained worker', async () => {
