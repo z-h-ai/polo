@@ -25,14 +25,27 @@
  *   PATCHED form — every dynamic field routed through the escape call
  *   (`.seriesName)}<br/>x: `) — and the PRISTINE form (`.seriesName}<br/>x: `,
  *   the raw interpolation) must appear NOWHERE;
- * - xlsx: the library chunk is located by a library-unique string
- *   (`XLSX is too large to preview interactively`), and EVERY `window.open(`
- *   inside it must sit behind the host-callback gate — a call-ternary /
+ * - xlsx: EVERY chunk carrying the library-unique locator string
+ *   (`XLSX is too large to preview interactively`) is checked — not just the
+ *   first one (U4b 复查 随批改进 2: `.find` let a second, unpatched locator
+ *   chunk bypass the gate) — and EVERY `window.open(` inside each of them
+ *   must sit behind the host-callback gate — a call-ternary /
  *   else-if-typeof-window shape — i.e. the patch's `if (onOpenLink) onOpenLink
  *   (target); else if (typeof window !== "undefined") window.open(...)` in
- *   minified or source form. A raw `window.open` in the library chunk is the
+ *   minified or source form. A raw `window.open` in a library chunk is the
  *   unpatched bypass; `window.open` in OTHER chunks (CodeMirror, ECharts) is
  *   out of scope by construction.
+ *
+ * SHAPE BINDING (U4b 复查 随批改进 3): the xlsx gate's
+ * `XLSX_WINDOW_OPEN_HOST_GATE` is tied to the BUILD's minifier shape — the
+ * esbuild call-ternary compression (`u?u(C):typeof window<"u"&&window.open(`)
+ * — and the pptx template regex to esbuild's template concatenation. A
+ * different compressor (terser / swc) or a template change can DRIFT the
+ * shape without the patch being missing: the failures below therefore split
+ * into 「补丁缺失」 (PATCH MISSING — the library/patch never reached the
+ * build; see scripts/apply-dependency-patches.ts) and 「压缩器形状漂移」
+ * (COMPRESSOR SHAPE DRIFT — re-derive the pattern from the REAL built chunk
+ * or the patched node_modules dist).
  *
  * Content is whitespace-normalized before matching, so the SAME shapes match
  * the pre-minification `node_modules` dists (the unit-test fixtures are the
@@ -124,17 +137,20 @@ export function assertOfficePatchShapesInRendererOutput(
   const problems: string[] = []
 
   // --- pptx: the bubble tooltip chunk must carry the ESCAPED template, and
-  // the raw interpolation must not survive anywhere.
+  // the raw interpolation must not survive anywhere. The failure messages
+  // name BOTH directions (U4b 复查 随批改进 3): a missing library/patch and a
+  // drifted minified shape look identical from the outside.
   const tooltipChunk = contents.find(
     (content) => PPTX_TOOLTIP_PATCHED.test(content) || PPTX_TOOLTIP_PRISTINE.test(content),
   )
   if (!tooltipChunk) {
     problems.push(
-      '@aiden0z/pptx-renderer (patches/@aiden0z__pptx-renderer@1.2.4.patch): bubble tooltip template chunk not found in the built output',
+      '@aiden0z/pptx-renderer (patches/@aiden0z__pptx-renderer@1.2.4.patch): bubble tooltip template found in NO chunk — PATCH MISSING (the patch/library did not reach the build; scripts/apply-dependency-patches.ts) or COMPRESSOR SHAPE DRIFT (terser/swc/template concatenation changed the minified form): re-derive PPTX_TOOLTIP_PATCHED from the real chunk under '
+        + rendererDistDir,
     )
   } else if (!PPTX_TOOLTIP_PATCHED.test(tooltipChunk)) {
     problems.push(
-      '@aiden0z/pptx-renderer (patches/@aiden0z__pptx-renderer@1.2.4.patch): the tooltip formatter is the UNESCAPED pristine form (patch reverted)',
+      '@aiden0z/pptx-renderer (patches/@aiden0z__pptx-renderer@1.2.4.patch): the tooltip formatter is the UNESCAPED pristine form (patch reverted — script executes on hover)',
     )
   }
   if (contents.some((content) => PPTX_TOOLTIP_PRISTINE.test(content))) {
@@ -143,16 +159,21 @@ export function assertOfficePatchShapesInRendererOutput(
     )
   }
 
-  // --- xlsx: locate the LIBRARY chunk and require every window.open behind
-  // the host-callback gate.
-  const libraryChunk = contents.find((content) => content.includes(XLSX_LIBRARY_CHUNK_LOCATOR))
-  if (!libraryChunk) {
+  // --- xlsx: EVERY chunk carrying the library locator is checked — not just
+  // the first (U4b 复查 随批改进 2: `.find` let a second, unpatched locator
+  // chunk — e.g. a second in-memory copy — bypass the gate entirely).
+  const libraryChunks = contents.filter((content) => content.includes(XLSX_LIBRARY_CHUNK_LOCATOR))
+  if (libraryChunks.length === 0) {
     problems.push(
-      '@extend-ai/react-xlsx (patches/@extend-ai__react-xlsx@0.16.0.patch): the library chunk (located by "'
+      '@extend-ai/react-xlsx (patches/@extend-ai__react-xlsx@0.16.0.patch): PATCH MISSING — the library chunk (located by "'
         + XLSX_LIBRARY_CHUNK_LOCATOR
-        + '") is missing from the built output — the pinned library or the bundling changed',
+        + '") is absent from the built output: the node_modules patch did not reach the build (scripts/apply-dependency-patches.ts), or the pinned library/bundling changed',
     )
-  } else {
+  }
+  for (const [index, libraryChunk] of libraryChunks.entries()) {
+    const label = libraryChunks.length > 1
+      ? ` (locator chunk ${index + 1}/${libraryChunks.length})`
+      : ''
     const openCount = libraryChunk.match(/window\.open\(/g)?.length ?? 0
     let ungated = 0
     let searchFrom = 0
@@ -165,15 +186,27 @@ export function assertOfficePatchShapesInRendererOutput(
     }
     if (openCount === 0) {
       problems.push(
-        '@extend-ai/react-xlsx (patches/@extend-ai__react-xlsx@0.16.0.patch): no window.open exit left in the library chunk — the pinned library layout changed; re-derive the assertion from the real patch',
+        '@extend-ai/react-xlsx (patches/@extend-ai__react-xlsx@0.16.0.patch)'
+          + label
+          + ': COMPRESSOR SHAPE DRIFT — no window.open exit left in this library chunk: the pinned library layout changed, or the minifier dropped/inlined the exit; re-derive the assertion from the real patch and the patched node_modules dist',
       )
     } else if (ungated > 0) {
+      // The gate regex recognizing the shape ELSEWHERE in the same chunk
+      // separates the two directions: patch present but some exits raw, vs
+      // the gate shape missing everywhere (reverted or drifted).
+      const gateRecognized = XLSX_WINDOW_OPEN_HOST_GATE.test(libraryChunk)
       problems.push(
-        '@extend-ai/react-xlsx (patches/@extend-ai__react-xlsx@0.16.0.patch): '
+        '@extend-ai/react-xlsx (patches/@extend-ai__react-xlsx@0.16.0.patch)'
+          + label
+          + ': '
           + ungated
           + ' of '
           + openCount
-          + ' window.open exit(s) in the library chunk are NOT behind the onOpenLink host-callback gate — external hyperlinks would open unsanitized popups (FP-21)',
+          + ' window.open exit(s) are NOT behind the onOpenLink host-callback gate — external hyperlinks would open unsanitized popups (FP-21). '
+          + (gateRecognized
+            ? 'The gate shape IS recognized elsewhere in this chunk — COMPRESSOR SHAPE DRIFT for these exits or a partially reverted patch: re-derive XLSX_WINDOW_OPEN_HOST_GATE from the real chunk under '
+            : 'PATCH MISSING (the gate shape appears NOWHERE in this chunk — scripts/apply-dependency-patches.ts) or COMPRESSOR SHAPE DRIFT (terser/swc emit a different ternary/else-if form): re-derive XLSX_WINDOW_OPEN_HOST_GATE from the real chunk under ')
+          + rendererDistDir,
       )
     }
   }
@@ -182,7 +215,7 @@ export function assertOfficePatchShapesInRendererOutput(
     throw new Error(
       `Office patch shape assertion FAILED in the built renderer output (${chunkFiles.length} chunks under ${rendererDistDir}): `
         + problems.join(' | ')
-        + ' — the node_modules patches did not reach the build (see scripts/apply-dependency-patches.ts).',
+        + ' — judge each problem above: PATCH MISSING → scripts/apply-dependency-patches.ts; COMPRESSOR SHAPE DRIFT → re-derive the pattern from the real chunk or the patched node_modules dist.',
     )
   }
   return { chunks: chunkFiles.length }

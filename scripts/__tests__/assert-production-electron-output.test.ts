@@ -125,6 +125,41 @@ describe('assert-production-electron-output (structural shapes)', () => {
     ).toThrow(/@extend-ai\/react-xlsx/)
   })
 
+  it('U4b 随批改进 2: a SECOND locator chunk carrying the pristine shape no longer bypasses the xlsx gate (双 chunk 绕过)', () => {
+    // A build where the library got code-split / duplicated into TWO locator
+    // chunks: the first patched, the second carrying the raw window.open.
+    // The old `.find` checked only the FIRST locator chunk → PASSED; every
+    // locator chunk must now be gated.
+    const patched = readFileSync(XLSX_LIB_PATH, 'utf8')
+    const restored = restoreXlsx(patched)
+    expect(restored).not.toBe(patched)
+    expect(() =>
+      assertOfficePatchShapesInRendererOutput(
+        '/dist/renderer',
+        [PPTX_LIB_PATH, 'xlsx-chunk-a', 'xlsx-chunk-b'],
+        (path) =>
+          path === 'xlsx-chunk-a'
+            ? patched
+            : path === 'xlsx-chunk-b'
+              ? restored
+              : readFileSync(path, 'utf8'),
+      ),
+    ).toThrow(/locator chunk 2\/2/)
+    // …and no @aiden0z problem is manufactured by the xlsx failure.
+    expect(() =>
+      assertOfficePatchShapesInRendererOutput(
+        '/dist/renderer',
+        [PPTX_LIB_PATH, 'xlsx-chunk-a', 'xlsx-chunk-b'],
+        (path) =>
+          path === 'xlsx-chunk-a'
+            ? patched
+            : path === 'xlsx-chunk-b'
+              ? restored
+              : readFileSync(path, 'utf8'),
+      ),
+    ).not.toThrow(/@aiden0z\/pptx-renderer/)
+  })
+
   it('both patches restored — the error names BOTH patches', () => {
     const restoredXlsx = restoreXlsx(readFileSync(XLSX_LIB_PATH, 'utf8'))
     const restoredPptx = restorePptx(readFileSync(PPTX_LIB_PATH, 'utf8'))
