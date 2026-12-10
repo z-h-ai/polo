@@ -78,7 +78,11 @@ function fakeAtom(readOrInit?: unknown, write?: unknown): any {
 function makeFakeStore() {
   const values = new Map<object, unknown>()
   const get = (a: any): unknown => {
-    if (!values.has(a)) values.set(a, typeof a.read === 'function' ? undefined : a.init)
+    // Derived atoms (read functions) cannot be computed by this fake — seed
+    // an EMPTY ARRAY default (the only derived atom in this harness graph,
+    // browserInstancesAtom, is a list; `undefined` crashed the filter in
+    // ToolbarStatusSlot once file-link cases started mounting that tree).
+    if (!values.has(a)) values.set(a, typeof a.read === 'function' ? [] : a.init)
     return values.get(a)
   }
   const set = (a: any, ...args: unknown[]): unknown => {
@@ -161,8 +165,10 @@ mock.module('@/context/ThemeContext', () => ({
 // keeps the real ChatDisplay render tree mountable outside AppShellProvider.
 mock.module('@/context/AppShellContext', () => ({
   AppShellProvider: ({ children }: any) => children,
-  useAppShellContext: () => ({ isFocusedPanel: true }),
-  useOptionalAppShellContext: () => ({ isFocusedPanel: true }),
+  // File-link clicks toggle the radix context menu → the input toolbar
+  // re-renders and reads the workspace list — provide the fields it needs.
+  useAppShellContext: () => ({ isFocusedPanel: true, activeWorkspaceId: null, workspaces: [] }),
+  useOptionalAppShellContext: () => ({ isFocusedPanel: true, activeWorkspaceId: null, workspaces: [] }),
   useSession: () => null,
   useActiveWorkspace: () => null,
   usePendingPermission: () => undefined,
@@ -213,6 +219,9 @@ Object.defineProperty(window, 'electronAPI', {
     onPreferencesChanged: () => () => {},
     searchFiles: async () => [],
     getSendMessageKey: async () => 'Enter',
+    // Input-settings loader (runs on ChatInputZone mount in the real tree).
+    getAutoCapitalisation: async () => false,
+    getSpellCheckEnabled: async () => false,
   },
 })
 
@@ -220,6 +229,10 @@ const { render, cleanup, fireEvent } = await import('@testing-library/react')
 const React = await import('react')
 const { ChatDisplay } = await import('../ChatDisplay')
 const { createChatLinkOpener } = await import('@/lib/chat-link-routing')
+// File-link anchors wrap in the radix context menu whose trigger carries a
+// Tooltip — production mounts one above ChatDisplay (App), the harness does
+// the same (修复批 P1-3: these are the first FILE-link cases in this file).
+const { TooltipProvider } = await import('@polo-ai/ui')
 
 // --- Channel capture ---------------------------------------------------------
 
@@ -252,14 +265,18 @@ function makeSession(messages: any[]): any {
 }
 
 function Harness({ messages, onOpenSourceUrl, onOpenUrl }: { messages: any[]; onOpenSourceUrl: (url: string) => void; onOpenUrl?: (url: string) => void }) {
-  return React.createElement(ChatDisplay, {
-    session: makeSession(messages),
-    onSendMessage: () => {},
-    onOpenFile: (path: string) => calls.file.push(path),
-    onOpenUrl: onOpenUrl ?? ((url: string) => calls.business.push(url)),
-    onOpenSourceUrl,
-    currentModel: 'test-model',
-  })
+  return React.createElement(
+    TooltipProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactNode,
+    {},
+    React.createElement(ChatDisplay, {
+      session: makeSession(messages),
+      onSendMessage: () => {},
+      onOpenFile: (path: string) => calls.file.push(path),
+      onOpenUrl: onOpenUrl ?? ((url: string) => calls.business.push(url)),
+      onOpenSourceUrl,
+      currentModel: 'test-model',
+    }),
+  )
 }
 
 function mount(messages: any[], onOpenSourceUrl: (url: string) => void = (url) => calls.source.push(url), onOpenUrl?: (url: string) => void) {
@@ -294,7 +311,11 @@ describe('ChatDisplay citation-source routing (POO-172)', () => {
     expect(calls.business).toEqual([])
   })
 
-  it('renders a plain-text citation reference as non-interactive text (CITE-02)', async () => {
+  it('复查裁决 (2026-12-09): a plain-text citation reference renders as PLAIN TEXT — no anchor, no menu, no channel fires (POO-172/CITE-02)', async () => {
+    // The U1 interim resolved bare anchor text as a session-relative FILE
+    // (a fake link with a reveal/copy context menu). The locked revision
+    // restores POO-172: an empty-href anchor may only stand in for a
+    // genuinely openable web target — no file-link fallback from bare text.
     const { container } = mount([
       {
         id: 'a2',
@@ -306,16 +327,72 @@ describe('ChatDisplay citation-source routing (POO-172)', () => {
 
     await waitForMarkdown()
     expect(container.textContent).toContain('Source 1')
-    // The reference text must not sit inside an <a> and must not be a link.
-    const spans = Array.from(container.querySelectorAll('span, p, *')).filter(
-      (el) => el.textContent === 'Source 1' && el.children.length === 0
-    )
-    expect(spans.length).toBeGreaterThan(0)
-    const anchorAroundText = container.querySelector('a')
-    expect(anchorAroundText).toBeNull()
-    fireEvent.click(spans[0]!)
+    // Plain text: NO anchor element at all — so there is no href-less fake
+    // link, no radix context-menu wrap around it (the input toolbar's own
+    // popover triggers also carry data-state, but they are not anchors), and
+    // the rendered node is literally the plain <span>.
+    expect(container.querySelector('a')).toBeNull()
+    expect(container.innerHTML).toContain('<span>Source 1</span>')
+    // Right-click on the plain text is NOT hijacked: no menu node appears.
+    const textNode = Array.from(container.querySelectorAll('span, p'))
+      .find((el) => (el.textContent || '').includes('Source 1'))
+    if (textNode) fireEvent.contextMenu(textNode)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(document.querySelector('[role="menu"]')).toBeNull()
+    // No channel fired — including the file channel (the U1 interim landed
+    // there; the ruling closes it).
+    expect(calls.file).toEqual([])
     expect(calls.source).toEqual([])
     expect(calls.business).toEqual([])
+  })
+
+  it('POO-304 修复批 P1-3: a Windows drive-letter file link reaches the file channel with the RAW path (ChatDisplay-level routing)', async () => {
+    // Production chain: markdown anchor → ChatDisplay onFileClick → the
+    // ChatPage opener. ChatDisplay must forward the CLASSIFIER's path
+    // untouched — the working-directory prefixing happens downstream in
+    // ChatPage.handleOpenFile (lib/chat-open-file-path, unit-owned), never
+    // here. This is the REAL click chain the FP-03 unified-entry test misses.
+    // (Forward-slash drive form, ASCII: markdown destinations percent-encode
+    // literal backslashes AND non-ASCII segments — a CommonMark property
+    // outside this card's scope; the pinned classifier contract passes the
+    // href through untouched.)
+    const { container } = mount([
+      {
+        id: 'a8',
+        role: 'assistant',
+        content: '脚本已生成：[setup.cmd](C:/Users/me/docs/setup.cmd)，请运行。',
+        createdAt: 11,
+      },
+    ])
+
+    const link = await screen_findLink('setup.cmd')
+    expect(link).toBeTruthy()
+    // The classifier gives drive-letter paths a file target — ChatDisplay
+    // passes the raw path through.
+    fireEvent.click(link!)
+    expect(calls.file).toEqual(['C:/Users/me/docs/setup.cmd'])
+    expect(calls.source).toEqual([])
+    expect(calls.business).toEqual([])
+    expect(container.textContent).toContain('请运行')
+  })
+
+  it('POO-304 修复批 P1-3: a raw HTML anchor with a backslash drive path routes the RAW path through the file channel', async () => {
+    // Raw-HTML hrefs are NOT percent-encoded by the markdown parser, so the
+    // literal backslash form arrives intact and must keep routing as a file
+    // (before the fix it was prefixed with the working directory).
+    mount([
+      {
+        id: 'a9',
+        role: 'assistant',
+        content: '脚本：<a href="C:\\Users\\me\\文档\\setup.cmd">setup.cmd</a>',
+        createdAt: 12,
+      },
+    ])
+
+    const link = await screen_findLink('setup.cmd')
+    expect(link).toBeTruthy()
+    fireEvent.click(link!)
+    expect(calls.file).toEqual(['C:\\Users\\me\\文档\\setup.cmd'])
   })
 
   it('routes a user-message link to the BUSINESS channel', async () => {

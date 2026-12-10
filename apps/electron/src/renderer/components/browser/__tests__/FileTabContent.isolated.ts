@@ -64,6 +64,10 @@ mock.module('@polo-ai/ui', () => {
     Markdown: passthrough('div'),
     classifyFile: () => ({ canPreview: true, type: 'text' }),
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
+    // POO-304 (U4): the office renderer host + text version — this file's
+    // cases never open an office tab; the stubs only satisfy the imports.
+    OfficePreview: passthrough('div'),
+    OfficeTextVersion: passthrough('div'),
   }
 })
 

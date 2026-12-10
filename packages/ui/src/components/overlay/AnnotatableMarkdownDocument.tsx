@@ -54,6 +54,9 @@ export interface AnnotatableMarkdownDocumentProps {
   onUpdateAnnotation?: (messageId: string, annotationId: string, patch: Partial<AnnotationV1>) => void
   onOpenUrl?: (url: string) => void
   onOpenFile?: (path: string) => void
+  /** POO-304 修复批 P2-5: reference links inside the document open normally. */
+  onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
+  onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void
   sendMessageKey?: 'enter' | 'cmd-enter'
   islandZIndex?: React.CSSProperties['zIndex']
   openAnnotationRequest?: ExternalOpenAnnotationRequest | null
@@ -70,6 +73,8 @@ export function AnnotatableMarkdownDocument({
   onUpdateAnnotation,
   onOpenUrl,
   onOpenFile,
+  onProjectFileClick,
+  onFactEntryClick,
   sendMessageKey = 'enter',
   islandZIndex = 'var(--z-island, 400)',
   openAnnotationRequest,
@@ -623,7 +628,7 @@ export function AnnotatableMarkdownDocument({
         onMouseDown={handleSelectionPointerDown}
         onMouseUp={handleTextSelection}
       >
-        <Markdown mode="minimal" onUrlClick={onOpenUrl} onFileClick={onOpenFile} hideFirstMermaidExpand={false}>
+        <Markdown mode="minimal" onUrlClick={onOpenUrl} onFileClick={onOpenFile} onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick} hideFirstMermaidExpand={false}>
           {content}
         </Markdown>
 

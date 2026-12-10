@@ -7,10 +7,12 @@ import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
+import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useTheme } from '@/hooks/useTheme'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
+import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { AssetRow } from './AssetRow'
 import { basenameOfPath } from './asset-upload-prep'
 import { AssetUploadDialog, type AssetUploadInput } from './AssetUploadDialog'
@@ -65,7 +67,7 @@ export interface ProjectFileLibraryProps {
   onUploadSignalConsumed?: () => void
   /**
    * POO-261 C6: the hosting session's id — names the session whose record
-   * carries the trusted project folder name for 「取到本机」. Absent (no
+   * carries the trusted project folder name for 「下载到本机」. Absent (no
    * session context) simply hides the row-menu entry; the fetch RPC itself
    * re-validates the session↔project binding server-side.
    */
@@ -86,9 +88,21 @@ export interface ProjectFileLibraryProps {
   onHighlightConsumed?: () => void
 }
 
+/** POO-304 (D10): the no-session overlay payload — `path` = the downloaded
+ * local copy (the generic host reuses the TAB viewer for it); `state` = the
+ * legacy cloud HTML fallback (preview grant / bounded read), kept only on
+ * this route. 清理批 (rule 15): `tooLarge` = the download grant reported over
+ * the 100 MB render gate — the overlay shows the too-large face with the two
+ * OS actions instead of mounting the viewer. U4b 随批改进 1: `sizeBytes` = the
+ * same download snapshot the gate judged (the local copy's, else the grant's)
+ * — forwarded so the shared office viewer judges the xlsx library cap BEFORE
+ * any read (the tab path has its mirror size; the overlay path had none). */
 interface PreviewState {
   asset: PcAssetDto
-  state: FilePreviewState
+  path?: string
+  state?: FilePreviewState
+  tooLarge?: boolean
+  sizeBytes?: number | null
 }
 
 export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed }: ProjectFileLibraryProps) {
@@ -353,10 +367,12 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     }
   }
 
-  /** POO-261 C6 拍板点 2: 「取到本机」 — the CURRENT version lands in the
+  /** POO-261 C6 拍板点 2: 「下载到本机」 — the CURRENT version lands in the
    * on-device project folder (the trusted side owns every path component:
    * the renderer passes ids + the hosting sessionId only). The toast reveals
-   * the saved path with 「在文件夹中显示」, mirroring handleDownload. */
+   * the saved path with 「在文件夹中显示」, mirroring handleDownload.
+   * POO-304 (D5): the row menu ALWAYS passes `largeFileConfirmed: true` —
+   * this is the explicit 「下载到本机」 action, no size dialog on top. */
   const handleFetchToLocal = async (asset: PcAssetDto) => {
     const activeScope = scopeRef.current
     setBusyAssetId(asset.id)
@@ -367,13 +383,20 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         projectId: activeScope.projectId,
         ...(sessionId ? { sessionId } : {}),
         assetId: asset.id,
+        largeFileConfirmed: true,
       })
-      toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
-        action: {
-          label: t('projectContext.toast.reveal'),
-          onClick: () => void window.electronAPI.showInFolder(result.path),
-        },
-      })
+      if ('needsConfirm' in result) {
+        // Unreachable while `largeFileConfirmed: true` (the gate only fires
+        // on an unconfirmed oversized grant) — kept so the union stays honest.
+        toast.error(t('projectContext.errors.localFileFailed'))
+      } else {
+        toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
+          action: {
+            label: t('projectContext.toast.reveal'),
+            onClick: () => void window.electronAPI.showInFolder(result.path),
+          },
+        })
+      }
     } catch (error) {
       toast.error(t(projectContextErrorKey(error)))
     } finally {
@@ -381,42 +404,130 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     }
   }
 
+  /**
+   * POO-304 (D10 / FP-17): 「预览」 rides ONE flow for every previewable type.
+   *
+   * WITH a selected session the preview IS the sidebar reference tab — the
+   * SAME `openFile({sessionId, ref})` the conversation clicks ride, so the
+   * download, the >50 MB confirm and the version notice all live in the tab
+   * content (nothing else happens here).
+   *
+   * WITHOUT a session (拍板点 2 的浮层路径) the SAME download runs here
+   * (sessionId omitted; the >50 MB confirm rides THIS surface's own
+   * ConfirmDialog — there is no tab to close on cancel) and the local copy
+   * shows in the generic `ProjectAssetPreviewOverlay` (D10: 正文复用页签查看
+   * 器). The legacy CLOUD grant path (`pcGetPreviewUrl`, HTML only) survives
+   * ONLY here as the degradation when the download could not serve (D10:
+   * 云端路径只留在无会话浮层上).
+   */
   const handlePreview = async (asset: PcAssetDto) => {
     const activeScope = scopeRef.current
+    if (sessionId) {
+      void window.electronAPI?.browserArea?.openFile?.({
+        sessionId,
+        ref: {
+          type: 'project-file',
+          id: asset.id,
+          // The list row's version IS the current one; this entry has no
+          // separately referenced version, so the notice bar never fires.
+          version: asset.current.version,
+          refVersion: asset.current.version,
+          productSpaceId: activeScope.productSpaceId,
+          projectId: activeScope.projectId,
+        },
+        title: asset.name,
+      })?.catch((error) => {
+        console.error('Failed to open the project file preview tab:', error)
+        toast.error(t(projectContextErrorKey(error)))
+      })
+      return
+    }
     setPreviewLoading(true)
     try {
-      // HTML previews ride the short-lived preview grant; the renderer fetches
-      // the sandboxed text and hands it to the shared FilePreviewPane. If the
-      // grant cannot be fetched from the renderer, the bounded text read is
-      // the fallback.
-      let content: string | null = null
-      try {
-        const grant = await window.electronAPI.pcGetPreviewUrl({
+      let result = await window.electronAPI.pcFetchProjectFile({
+        workspaceId: activeScope.workspaceId,
+        productSpaceId: activeScope.productSpaceId,
+        projectId: activeScope.projectId,
+        assetId: asset.id,
+      })
+      // 清理批 (rule 15): the download grant is the only size the renderer
+      // sees before rendering — remember it and judge the 100 MB render gate
+      // against it AFTER the (user-confirmed) download, BEFORE mounting the
+      // viewer. 收口 (rule 15 盲区门): an already-registered REUSED copy
+      // carries no grant size — the trusted side stats it and rides
+      // `sizeBytes` on the saved shape; the same gate applies to it.
+      let grantedSizeBytes: number | null = null
+      if ('needsConfirm' in result) {
+        grantedSizeBytes = result.sizeBytes
+        const confirmed = await requestConfirm({
+          testId: 'pc-preview-large-confirm',
+          title: t('browserArea.file.largeTitle', { size: Math.ceil(result.sizeBytes / 1_000_000) }),
+          description: t('browserArea.file.largeBody'),
+          confirmLabel: t('browserArea.file.downloadToLocal'),
+          destructive: false,
+        })
+        if (!confirmed) return
+        const retry = await window.electronAPI.pcFetchProjectFile({
           workspaceId: activeScope.workspaceId,
           productSpaceId: activeScope.productSpaceId,
           projectId: activeScope.projectId,
           assetId: asset.id,
+          largeFileConfirmed: true,
         })
-        const response = await fetch(grant.url)
-        if (response.ok) content = await response.text()
-      } catch {
-        content = null
+        if ('needsConfirm' in retry) throw new Error('unexpected needsConfirm after confirmation')
+        result = retry
       }
-      if (content === null) {
-        const read = await window.electronAPI.pcReadAsset({
-          workspaceId: activeScope.workspaceId,
-          productSpaceId: activeScope.productSpaceId,
-          projectId: activeScope.projectId,
-          assetId: asset.id,
-        })
-        content = read.content
-      }
+      const copySizeBytes = 'sizeBytes' in result && typeof result.sizeBytes === 'number' ? result.sizeBytes : null
       setPreview({
         asset,
-        state: { type: 'html', filePath: asset.name, content },
+        path: result.path,
+        ...((grantedSizeBytes !== null && grantedSizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES)
+          || (copySizeBytes !== null && copySizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES)
+          ? { tooLarge: true }
+          : {}),
+        // The snapshot the gate judged — the local copy's size when the
+        // download reported it, else the grant's pre-confirm answer.
+        sizeBytes: copySizeBytes ?? grantedSizeBytes,
       })
-    } catch (error) {
-      toast.error(t(projectContextErrorKey(error)))
+    } catch (downloadError) {
+      // HTML keeps the legacy cloud degradation on THIS path only (D10): the
+      // short-lived preview grant, then the bounded text read, then the toast.
+      if (asset.current.mime === 'text/html') {
+        try {
+          let content: string | null = null
+          try {
+            const grant = await window.electronAPI.pcGetPreviewUrl({
+              workspaceId: activeScope.workspaceId,
+              productSpaceId: activeScope.productSpaceId,
+              projectId: activeScope.projectId,
+              assetId: asset.id,
+            })
+            const response = await fetch(grant.url)
+            if (response.ok) content = await response.text()
+          } catch {
+            content = null
+          }
+          if (content === null) {
+            const read = await window.electronAPI.pcReadAsset({
+              workspaceId: activeScope.workspaceId,
+              productSpaceId: activeScope.productSpaceId,
+              projectId: activeScope.projectId,
+              assetId: asset.id,
+            })
+            content = read.content
+          }
+          setPreview({
+            asset,
+            state: { type: 'html', filePath: asset.name, content },
+          })
+        } catch {
+          console.error('Project preview cloud fallback failed:', downloadError)
+          toast.error(t(projectContextErrorKey(downloadError)))
+        }
+      } else {
+        console.error('Project preview download failed:', downloadError)
+        toast.error(t(projectContextErrorKey(downloadError)))
+      }
     } finally {
       setPreviewLoading(false)
     }
@@ -769,12 +880,24 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         // S-10 + X20: untrusted shared HTML renders through the hardened
         // overlay (non-relaxable CSP + scripts-only sandbox) on the z-modal
         // token, not a raw absolute layer under real modals.
-        <ProjectAssetPreviewOverlay
-          state={preview.state}
-          isDark={isDark}
-          onClose={() => setPreview(null)}
-          onRetry={() => { setPreview(null); void handlePreview(preview.asset) }}
-        />
+        // POO-304 (D10 层叠缺陷): the overlay mounts through ViewportPortal —
+        // the panel content slot's stacking context (z-0/z-[1]) used to pin
+        // the fixed overlay BELOW the session-list column (z-[2] sibling);
+        // portaling to the viewport root restores the z-modal contract. The
+        // PanelSlot and the session-list column z-order are untouched.
+        // POO-304 (D10 U3): the overlay is now the GENERIC no-session host —
+        // the local copy renders through the SAME viewer the file tab uses;
+        // the cloud HTML fallback keeps its hardened frame.
+        <ViewportPortal>
+          <ProjectAssetPreviewOverlay
+            path={preview.path}
+            state={preview.state}
+            tooLarge={preview.tooLarge}
+            sizeBytes={preview.sizeBytes}
+            isDark={isDark}
+            onClose={() => setPreview(null)}
+          />
+        </ViewportPortal>
       )}
 
       {confirmElement}

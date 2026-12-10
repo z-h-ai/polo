@@ -2327,7 +2327,7 @@ function AppShellContent({
       }
       await refreshProjectSkills()
     } catch (err) {
-      console.error('[AppShell] Failed to open file dialog for skill import:', err)
+      console.error('[AppShell] Skill import file-dialog rejected:', err)
       toast.error(t('projectSkills.importFailed'))
     }
   }, [projectSkillsScope, refreshProjectSkills, t])

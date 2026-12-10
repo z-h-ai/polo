@@ -47,6 +47,8 @@ export interface PreviewOverlayProps {
 
   /** File path — shows dual-trigger menu badge with "Open" + "Reveal in {file manager}" */
   filePath?: string
+  /** POO-304 (FP-09): name-only badge that wins over `filePath` — no menu, no path. */
+  badgeTitle?: string
   /** Title — displayed as badge. Fallback when no file path. */
   title?: string
   /** Callback when title badge is clicked (only used when no filePath) */
@@ -79,6 +81,7 @@ export function PreviewOverlay({
   theme = 'light',
   typeBadge,
   filePath,
+  badgeTitle,
   title,
   onTitleClick,
   subtitle,
@@ -115,6 +118,7 @@ export function PreviewOverlay({
       onClose={onClose}
       typeBadge={typeBadge}
       filePath={filePath}
+      badgeTitle={badgeTitle}
       title={title}
       onTitleClick={onTitleClick}
       subtitle={subtitle}
@@ -173,6 +177,7 @@ export function PreviewOverlay({
         onClose={onClose}
         typeBadge={typeBadge}
         filePath={filePath}
+        badgeTitle={badgeTitle}
         title={title}
         onTitleClick={onTitleClick}
         subtitle={subtitle}

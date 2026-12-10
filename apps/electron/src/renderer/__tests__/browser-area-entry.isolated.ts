@@ -306,7 +306,9 @@ describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions thr
       await act(async () => {})
       expect(toastErrorSpy).toHaveBeenCalledTimes(1)
       expect(toastErrorSpy.mock.calls[0]![0]).toBe('toast.failedToOpenFile')
-      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('EACCES: denied')
+      // POO-304 (D1): error.message (English main-process prose) never
+      // reaches the UI — the description is the localized generic copy.
+      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('chat.unknownError')
 
       actions.onRevealInFinder?.('/tmp/doc.html')
       await act(async () => {})

@@ -93,6 +93,8 @@ export {
   type MarkdownImageBlockProps,
   type ImageCardStackProps,
   type ImageCardStackItem,
+  type OnProjectFileClick,
+  type OnFactEntryClick,
 } from './components/markdown'
 
 // UI primitives
@@ -230,9 +232,23 @@ export {
   type ActivityCardsOverlayProps,
 } from './components/overlay'
 
+// Office preview (POO-304 D8 — the lazy renderers load from the host through
+// OfficePreview; the text version is the fallback-chain endpoint)
+export {
+  OfficePreview,
+  type OfficePreviewProps,
+  type OfficePreviewKind,
+  type OfficeContentProps,
+} from './components/office/OfficePreview'
+export {
+  OfficeTextVersion,
+  type OfficeTextVersionProps,
+} from './components/office/OfficeTextVersion'
+
 // File classification (for link interceptor)
 export {
   classifyFile,
+  isPreviewableFileName,
   type FilePreviewType,
   type FileClassification,
 } from './lib/file-classification'

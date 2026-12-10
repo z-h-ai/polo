@@ -1,3 +1,5 @@
+import path from 'node:path'
+
 import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
 import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
@@ -47,10 +49,11 @@ import {
   downloadProjectContextFile,
   type ProjectContextAdmin,
 } from './admin-client'
+import { AdminError } from '@polo-ai/shared/admin'
 import { cleanupStagedBatch, stageZipBatch } from './batch-staging'
 import { scanFolderBatch } from './batch-source'
 import { resolveProjectContext } from '../project-members/project-context-resolver'
-import { fetchProjectFileToLocal } from './local-files'
+import { fetchProjectFileToLocal, lookupProjectFileLocal } from './local-files'
 
 /**
  * POO-196 project-context service — the client-side composition layer
@@ -152,6 +155,24 @@ export function setProjectContextAdminForTests(admin: ProjectContextAdmin | null
 
 export function resetProjectContextAdminForTests(): void {
   adminAdapter = null
+}
+
+/**
+ * POO-304 (P1 review): 「admin 不可达」 — the OFFLINE fallback's trigger. The
+ * synthetic `ProjectContextAdminUnavailableError` is only ever thrown for a
+ * missing admin address / a missing sign-in session; a REAL outage surfaces
+ * as `AdminError` with a transport code (`NETWORK_ERROR` / `TIMEOUT`),
+ * a server-side 5xx, or the service-unavailable volume code — none of which
+ * used to count, so real断网 never reached the local-copy fallback and got
+ * misreported as a local save failure. A definitive 401/4xx is NOT
+ * unreachable: the network answered, the fallback must not run.
+ */
+function isAdminUnreachableFailure(error: unknown): boolean {
+  if (error instanceof ProjectContextAdminUnavailableError) return true
+  if (!(error instanceof AdminError)) return false
+  if (error.errorCode === 'NETWORK_ERROR' || error.errorCode === 'TIMEOUT' || error.errorCode === 'SERVER_ERROR') return true
+  if (typeof error.status === 'number' && error.status >= 500) return true
+  return error.errorCode === 'pc_service_unavailable'
 }
 
 function theAdmin(): ProjectContextAdmin {
@@ -1410,13 +1431,30 @@ export async function resolveSessionProjectContext(
 
 /** The result both the `pc:fetchProjectFile` RPC and the Agent read tool
  * (`original: true`) consume. `layer` follows the CURRENT version's
- * fact-source state so the tool's reference line needs no extra call. */
-export interface PcFetchProjectFileResult {
+ * fact-source state so the tool's reference line needs no extra call.
+ *
+ * POO-304 (D5): the shape is now a UNION — the saved shape (optionally
+ * `unverified: true` when the copy came from the offline registry fallback),
+ * or the oversized gate's `needsConfirm` answer (nothing written, the caller
+ * re-asks with `largeFileConfirmed: true`). */
+export type PcFetchProjectFileResult = {
   path: string
   version: number
   name: string
   reused: boolean
   layer: 'fact' | 'material'
+  /** 收口 (rule 15 盲区门): the REUSED copy's byte size on disk — present
+   * exactly when `reused` answered from the registry (a fresh download has
+   * no stat'd size here; its grant size already drove the confirm gate). */
+  sizeBytes?: number
+  /** POO-304 (D5): set ONLY by the offline registry fallback — the copy is
+   * present but its currency could not be checked against the server. */
+  unverified?: true
+} | {
+  needsConfirm: true
+  sizeBytes: number
+  version: number
+  name: string
 }
 
 /**
@@ -1448,12 +1486,24 @@ interface ProjectNamedSessionRecord {
 export async function pcFetchProjectFile(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; sessionId?: string; assetId: string },
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    sessionId?: string
+    assetId: string
+    /** POO-304 (D5): the >50 MB confirmation already happened upstream. */
+    largeFileConfirmed?: boolean
+    /** POO-304 (D5): fall back to the local registry copy when the admin is
+     * unreachable (the tab content flow only; the row menu and the tool keep
+     * the strict error). */
+    offlineFallback?: boolean
+  },
 ): Promise<PcFetchProjectFileResult> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
-  // POO-261 真机发现（复查跟进）：files pane 的「取到本机」在项目还没有任何
+  // POO-261 真机发现（复查跟进）：files pane 的「下载到本机」在项目还没有任何
   // 会话时也要可用（拍板点 2 的人类入口）。sessionId 缺席时不借会话名，
   // 走 D10 的 id 兜底；登记表把文件夹分配固定在首次取用，此后会话出现也
   // 不会迁移。有 sessionId 时仍走会话绑定校验（改名后以会话记录为准）。
@@ -1487,20 +1537,53 @@ export async function pcFetchProjectFile(
       version: asset.current.version,
       fileName: asset.name,
       checksumSha256: asset.current.checksumSha256,
+      // POO-304 (D5): the gate rides the caller's confirmation — the tab flow
+      // leaves it absent so the first oversized ask returns needsConfirm.
+      largeFileConfirmed: input.largeFileConfirmed === true,
       fetchDownload: async () => {
         const grant = await theAdmin().getDownload(input.productSpaceId, input.projectId, input.assetId)
         assertScopeCurrent(scope)
         return grant
       },
     })
+    if (fetched.status === 'needs-confirm') {
+      return { needsConfirm: true, sizeBytes: fetched.sizeBytes, version: asset.current.version, name: asset.name }
+    }
     return {
       path: fetched.path,
       version: asset.current.version,
       name: asset.name,
       reused: fetched.reused,
+      // 收口 (rule 15 盲区门): the reused copy's statSync size rides out so
+      // the render gates see registered oversized copies too.
+      ...(fetched.sizeBytes !== undefined ? { sizeBytes: fetched.sizeBytes } : {}),
       layer: asset.current.confirmedAt !== null ? 'fact' : 'material',
     }
   } catch (error) {
+    // POO-304 (D5 + P1 review): the OFFLINE fallback — the asset record or
+    // the download grant is unreachable (the synthetic unavailable class, or
+    // a REAL transport failure: NETWORK_ERROR / TIMEOUT / SERVER_ERROR /
+    // 5xx / the pc_service_unavailable volume code), the caller asked for
+    // it, and a registered copy is present on disk. Read-only, lock-free,
+    // network-free; the copy answers with the REGISTERED version and the
+    // `unverified` marker. Without a usable copy the truth is 「服务不可达」
+    // — mapped pc_service_unavailable, never the misleading local-save
+    // failure. A definitive 4xx (401 included) is not unreachable and keeps
+    // its strict mapping below.
+    if (isAdminUnreachableFailure(error) && input.offlineFallback === true) {
+      const local = await lookupProjectFileLocal(input.productSpaceId, input.projectId, input.assetId).catch(() => null)
+      if (local) {
+        return {
+          path: local.path,
+          version: local.version,
+          name: path.basename(local.path),
+          reused: true,
+          layer: 'material',
+          unverified: true,
+        }
+      }
+      throw mapAdminFailure(error)
+    }
     if (error instanceof ProjectContextAdminUnavailableError || projectContextErrorCodeOf(error)) {
       throw mapAdminFailure(error)
     }

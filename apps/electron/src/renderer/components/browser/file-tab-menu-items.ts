@@ -6,8 +6,18 @@
  * Two lists over the same tab input:
  * - `fileTabActionMenuItems` — the 「⋯」 menu in the nav row's read-only
  *   address (BrowserAreaNavRow renders it; U4a review m12: the file tab has
- *   exactly ONE 「⋯」, this one). Open with the default application / show in
- *   the file manager / view source (browser-rendered HTML documents only).
+ *   exactly ONE 「⋯」, this one). POO-304 (D11 / FP-22) recomposes it per
+ *   sub-state and eats the WHOLE tab:
+ *     · fact entry   = 「在事实页打开」
+ *     · project file = 「在文件页中显示」 + (once BOUND to its local copy)
+ *       「用默认应用打开」「在 Finder 中显示」「复制路径」
+ *     · local file   = 「用默认应用打开」「在 Finder 中显示」「复制路径」
+ *       (+ 「查看源码」 for browser-rendered documents, after the three)
+ *     · missing      = 「复制路径」 (POO-304 U2 review P2-UI: the final
+ *       `final-q4-a-*` 定案图 keeps the ⋯ on the missing tab's address line)
+ *   The jump items are dispatched by the renderer as
+ *   `openFile({ sessionId, ref, reveal: true })` — Main stamps the one-shot
+ *   `revealRequest` and the main window locates the row (D11).
  * - `fileTabContextMenuItems` — the U7 right-click menu's file additions
  *   (「用默认浏览器打开」 etc.). WIRED since U9: BPM's
  *   `buildAreaContextMenuTemplate` builds these for `isFileTab` instances
@@ -20,12 +30,27 @@
  * renderer surfaces that own the bridges.
  */
 
+import type { BrowserAreaTabInfo } from '../../../shared/types'
+
 /** A file tab's address as it arrives in the mirror: browser-rendered documents carry the `polo-file://local/…` URL, viewer tabs the absolute path (U8a contract). */
 export const POLO_FILE_URL_PREFIX = 'polo-file://'
+
+/**
+ * POO-304 (D4): the marker prefix of an UNBOUND reference tab
+ * (`polo-ref://project/<assetId>` / `polo-ref://entry/<entryId>`). The guard
+ * is the negation of the polo-file prefix — a marker must NEVER carry it
+ * (asserted by browser-area-manager.file-ref.test.ts).
+ */
+export const POLO_REF_URL_PREFIX = 'polo-ref://'
 
 /** True when this file tab renders as a browser document (the HTML embed slot), false for built-in-viewer tabs. */
 export function isFileTabRenderedDocument(url: string): boolean {
   return url.startsWith(POLO_FILE_URL_PREFIX)
+}
+
+/** POO-304 (D4): true while a reference tab has not yet bound its local copy (the address is still the `polo-ref://` marker). */
+export function isFileTabUnboundReference(url: string): boolean {
+  return url.startsWith(POLO_REF_URL_PREFIX)
 }
 
 /**
@@ -62,6 +87,12 @@ export type FileTabMenuItemId =
   | 'view-source'
   /** U7: open the document in the system's default browser (a NEW window — the file tab never leaves its first document). */
   | 'open-in-system-browser'
+  /** POO-304 (D11): locate this project file's row in the main window's files page. */
+  | 'show-in-files-page'
+  /** POO-304 (D11): open this fact entry in the main window's facts page. */
+  | 'show-in-facts-page'
+  /** POO-304 (D11 / FP-22): copy the file's absolute path. */
+  | 'copy-path'
 
 export interface FileTabMenuItem {
   id: FileTabMenuItemId
@@ -77,19 +108,50 @@ const OPEN_DEFAULT_APP: FileTabMenuItem = { id: 'open-default-app', i18nKey: 'br
 const REVEAL_IN_FOLDER: FileTabMenuItem = { id: 'reveal-in-folder', i18nKey: 'browserArea.file.revealInFolder', fileManagerInterpolated: true }
 const VIEW_SOURCE: FileTabMenuItem = { id: 'view-source', i18nKey: 'browserPane.sidebar.viewSource', renderedDocumentOnly: true }
 const OPEN_IN_SYSTEM_BROWSER: FileTabMenuItem = { id: 'open-in-system-browser', i18nKey: 'browserArea.file.openInSystemBrowser', renderedDocumentOnly: true }
+const SHOW_IN_FILES_PAGE: FileTabMenuItem = { id: 'show-in-files-page', i18nKey: 'browserArea.file.showInFilesPage' }
+const SHOW_IN_FACTS_PAGE: FileTabMenuItem = { id: 'show-in-facts-page', i18nKey: 'browserArea.file.showInFactsPage' }
+const COPY_PATH: FileTabMenuItem = { id: 'copy-path', i18nKey: 'browserArea.file.copyPath' }
 
 /**
- * The 「⋯」 action menu for a file tab (U8b — rendered by the nav row).
- * Viewer tabs (non-browser-renderable files) show no view source: their
- * content IS the source. Order: act on the file, then look at it.
+ * The 「⋯」 action menu for a file tab (U8b; recomposed by POO-304 D11 /
+ * FP-22 — order is part of the acceptance; POO-304 U2 review P2-UI aligns
+ * the missing tab with the `final-q4-a-*` 定案图, which keeps the ⋯ on its
+ * address line):
+ * fact entry = 「在事实页打开」; project file = 「在文件页中显示」 first, the
+ * OS trio only once the local copy is BOUND; local file = the OS trio, with
+ * 「查看源码」 kept after them for browser-rendered documents; a `missing`
+ * tab = 「复制路径」 only (its face carries the session folder).
  */
-export function fileTabActionMenuItems(tabUrl: string): FileTabMenuItem[] {
-  const rendered = isFileTabRenderedDocument(tabUrl)
+export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'file'>): FileTabMenuItem[] {
+  const state = tab.file?.state
+  if (state === 'missing') return [COPY_PATH]
+  if (state === 'entry') return [SHOW_IN_FACTS_PAGE]
+  if (state === 'project') {
+    return [
+      SHOW_IN_FILES_PAGE,
+      // The OS trio acts on the LOCAL COPY — absent until U3 binds it.
+      ...(isFileTabUnboundReference(tab.url) ? [] : [OPEN_DEFAULT_APP, REVEAL_IN_FOLDER, COPY_PATH]),
+    ]
+  }
+  const rendered = isFileTabRenderedDocument(tab.url)
   return [
     OPEN_DEFAULT_APP,
     REVEAL_IN_FOLDER,
+    COPY_PATH,
     ...(rendered ? [VIEW_SOURCE] : []),
   ]
+}
+
+/**
+ * POO-304 (D11): the reveal reference behind the jump items — the renderer
+ * dispatches `openFile({ sessionId, ref, reveal: true })` with it; null for
+ * tabs that carry no reference identity.
+ */
+export function fileTabRevealRef(tab: Pick<BrowserAreaTabInfo, 'file'>): { type: 'project-file' | 'fact-entry'; id: string } | null {
+  const file = tab.file
+  if (file?.state === 'project') return { type: 'project-file', id: file.assetId }
+  if (file?.state === 'entry') return { type: 'fact-entry', id: file.entryId }
+  return null
 }
 
 /**
@@ -98,8 +160,7 @@ export function fileTabActionMenuItems(tabUrl: string): FileTabMenuItem[] {
  * menu pops in Main; the handlers there shell out on the decoded path).
  * `open-in-system-browser` hands the document to the OS browser via a
  * NEW window; the file tab itself never navigates away from its first
- * document (Plan decision F). The preload lets right-clicks through to the
- * context menu, no navigation.
+ * document (Plan decision F).
  */
 export function fileTabContextMenuItems(tabUrl: string): FileTabMenuItem[] {
   const rendered = isFileTabRenderedDocument(tabUrl)

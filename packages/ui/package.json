@@ -26,12 +26,16 @@
     "./ui/checkbox": "./src/components/ui/Checkbox.tsx"
   },
   "dependencies": {
+    "@aiden0z/pptx-renderer": "1.2.4",
+    "@extend-ai/react-xlsx": "0.16.0",
     "@paper-design/shaders-react": "^0.0.69",
     "@polo-ai/core": "workspace:*",
     "@polo-ai/shared": "workspace:*",
     "@types/mdast": "^4.0.0",
     "@uiw/react-json-view": "^2.0.0-alpha.40",
     "beautiful-mermaid": "*",
+    "docx-preview": "0.4.0",
+    "echarts": "^6.0.0",
     "fflate": "^0.8.2",
     "nice-ticks": "^1.0.2",
     "recharts": "^3.10.1",

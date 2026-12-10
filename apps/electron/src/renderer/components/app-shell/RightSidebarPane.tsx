@@ -446,6 +446,8 @@ export function RightSidebarPane({
               <BrowserAreaContent
                 tab={activeTab}
                 sessionId={mirror.info.sessionId}
+                // POO-304 (U3): the pc* channels for the reference tab contents.
+                workspaceId={mirror.info.workspaceId}
                 // U4a r1 M3: Content decides the operating visual itself — only
                 // for `activeTab.role === 'agent'` and only while operating.
                 agentControl={mirror.agentControl}

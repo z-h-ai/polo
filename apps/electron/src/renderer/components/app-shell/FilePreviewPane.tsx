@@ -11,14 +11,32 @@ export interface FilePreviewPaneProps {
   loadDataUrl: (path: string) => Promise<string>
   loadPdfData: (path: string) => Promise<Uint8Array>
   isDark: boolean
+  /**
+   * POO-304 (P2 review, FP-09): the project-copy viewer's 「页签内嵌模式」
+   * header — the file NAME rides a plain badge instead of the cache-path
+   * badge and its open/reveal menu (the on-disk location of a project-folder
+   * copy never reaches the interface). Loaders below keep receiving the REAL
+   * path through their closures; only the header changes.
+   */
+  headerBadgeTitle?: string
 }
 
 /** Ordinary files never enter the trusted canvas partition or receive its bridge. */
-export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfData, isDark }: FilePreviewPaneProps) {
+export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfData, isDark, headerBadgeTitle }: FilePreviewPaneProps) {
   const { t } = useTranslation()
   const [source, setSource] = useState(false)
   const theme = isDark ? 'dark' : 'light'
-  const common = { isOpen: true, embedded: true, onClose, filePath: state.filePath, theme } as const
+  // The ui overlays need the REAL path for loading (image/pdf) and language
+  // fallbacks — badgeTitle only wins the HEADER badge (FP-09), never the
+  // loading pipeline.
+  const common = {
+    isOpen: true,
+    embedded: true,
+    onClose,
+    theme,
+    filePath: state.filePath,
+    ...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : {}),
+  } as const
   if (state.type === 'image') return <ImagePreviewOverlay {...common} loadDataUrl={loadDataUrl} />
   if (state.type === 'pdf') return <PDFPreviewOverlay {...common} loadPdfData={loadPdfData} />
   const text = state.content
@@ -32,7 +50,10 @@ export function FilePreviewPane({ state, onClose, onRetry, loadDataUrl, loadPdfD
     return <CodePreviewOverlay {...common} content={text} language="json" mode="read" />
   }
   return <div className="h-full min-h-0 flex flex-col" data-testid="file-preview-pane">
-    <FullscreenOverlayBaseHeader onClose={onClose} filePath={state.filePath} headerActions={state.type === 'html' ? <button type="button" title={t('browserPane.sidebar.viewSource')} aria-pressed={source} onClick={() => setSource(!source)} className="p-1 rounded hover:bg-muted"><Code className="w-3.5 h-3.5" /></button> : undefined} />
+    <FullscreenOverlayBaseHeader
+      onClose={onClose}
+      {...(headerBadgeTitle ? { badgeTitle: headerBadgeTitle } : { filePath: state.filePath })}
+      headerActions={state.type === 'html' ? <button type="button" title={t('browserPane.sidebar.viewSource')} aria-pressed={source} onClick={() => setSource(!source)} className="p-1 rounded hover:bg-muted"><Code className="w-3.5 h-3.5" /></button> : undefined} />
     {text === null ? <div role="status" className="p-4 text-xs text-muted-foreground">{t('common.loading')}</div> : state.error ? <div role="alert" className="p-4 text-xs"><p>{state.error}</p><button type="button" onClick={onRetry} title={t('browserPane.sidebar.reload')} className="p-1 mt-2 rounded hover:bg-muted"><RotateCw className="w-4 h-4" /></button></div> : state.type === 'html' ?
       <div className="flex-1 min-h-0 relative">
         <iframe title={state.filePath} sandbox="allow-scripts" srcDoc={text} className="w-full h-full border-0 bg-white" style={{ visibility: source ? 'hidden' : undefined }} />

@@ -36,7 +36,10 @@
  *    switches; other sessions only update the mirror.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test'
+import { mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const createdWindows: Array<any & { _opts?: any }> = []
 const createdViews: any[] = []
@@ -50,7 +53,7 @@ function createMockWebContents() {
   return {
     id: ++mockWebContentsIdCounter,
     userAgent: 'Mock Chrome Electron/99.0.0',
-    session: {},
+    session: { protocol: { handle: mock(() => {}) } },
     isDestroyed: mock(() => false),
     // U7 per-site zoom: the area shortcut dispatch reaches BPM.setTabZoom,
     // which reads and writes the live zoom factor of the page webContents.
@@ -252,6 +255,9 @@ mock.module('electron', () => ({
       setPermissionCheckHandler: mock(() => {}),
       setPermissionRequestHandler: mock(() => {}),
       clearStorageData: mock(async () => {}),
+      // POO-304 U2: the C-DTO file-tab key test creates real file tabs, so
+      // ensureFileTabSession's polo-file install needs a protocol stub.
+      protocol: { handle: mock(() => {}) },
       webRequest: {
         onBeforeRequest: mock(() => {}),
         onCompleted: mock(() => {}),
@@ -295,6 +301,10 @@ const WORKSPACES = [
   { id: 'ws-a', remoteServer: { url: 'wss://remote-a', token: 't-a', remoteWorkspaceId: 'R-a' } },
   { id: 'ws-b' },
 ]
+
+/** POO-304 U2: a symlink-free scope dir for the C-DTO file-tab key test (P2-C 方案 b: raw dir comparison). */
+const tempDirForKeys = realpathSync(mkdtempSync(join(tmpdir(), 'poo304-cdto-keys-')))
+afterAll(() => { rmSync(tempDirForKeys, { recursive: true, force: true }) })
 
 interface Harness {
   bpm: InstanceType<typeof BrowserPaneManager>
@@ -394,6 +404,41 @@ describe('POO-265 U2: BrowserAreaInfo key set (decision C)', () => {
     // And list() keeps the same shape for every area.
     for (const area of manager.list()) {
       expect(Object.keys(area)).toEqual(BROWSER_AREA_INFO_KEYS)
+    }
+  })
+
+  // POO-304 U2 (review 测试缺口): the OPTIONAL keys keep their pinned slot —
+  // `revealRequest` LAST on the area, `file` then `sizeBytes` on the tab.
+  it('C-DTO: revealRequest rides LAST on the area keys; file tabs pin file then sizeBytes', () => {
+    const { manager, areaChanged } = createHarness()
+    // An unbound reference open with reveal — no scope resolver needed (the
+    // ref flow without a path skips the scope decision).
+    manager.openFile({
+      workspaceId: 'ws-a', sessionId: 'sess-1',
+      ref: { type: 'project-file', id: 'as-keys', version: 1 }, title: 'keys.md', reveal: true,
+    })
+    // The BROADCAST carries the one-shot request as the LAST area key (Main
+    // strips it from the area right after this broadcast — review P1-2).
+    const revealBroadcast = areaChanged.at(-1)
+    expect(Object.keys(revealBroadcast)).toEqual([...BROWSER_AREA_INFO_KEYS, 'revealRequest'])
+    // The stored mirror (list / the RPC result) is post-strip: base keys.
+    for (const area of manager.list()) {
+      expect(Object.keys(area)).toEqual(BROWSER_AREA_INFO_KEYS)
+    }
+    // The unbound reference tab: file (no sizeBytes — nothing stat-able yet).
+    expect(Object.keys(manager.list()[0]!.tabs[0])).toEqual(['id', 'kind', 'role', 'title', 'url', 'file'])
+
+    // A plain local viewer tab: sizeBytes rides after url, no file state.
+    manager.setOpenFileScopeResolver(() => [tempDirForKeys])
+    const doc = join(tempDirForKeys, 'notes.md')
+    writeFileSync(doc, 'x')
+    const opened = manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-1', path: doc })
+    expect(opened.status).toBe('opened')
+    if (opened.status === 'opened') {
+      const info = manager.list().find((a) => a.sessionId === 'sess-1')!
+      const viewerTab = info.tabs.find((t) => t.id === opened.tabId)!
+      expect(Object.keys(viewerTab)).toEqual(['id', 'kind', 'role', 'title', 'url', 'sizeBytes'])
+      expect(viewerTab.sizeBytes).toBe(1)
     }
   })
 

@@ -1,0 +1,283 @@
+/**
+ * POO-304 (D11 / FP-22) — the file tab's 「⋯」 menu opened with REAL pointer
+ * events, plus the recomposed menu ORDER:
+ *
+ * - FP-22 现状缺陷修复: the trigger button used to stopPropagation() its
+ *   clicks, so a real mouse click NEVER opened the menu (keyboard only).
+ *   This suite drives pointer down/up + click through the DOM — the exact
+ *   path a user's mouse takes — and asserts the menu OPENS.
+ * - FP-22 菜单组成 (界面题 7): a BOUND project file shows 「在文件页中显示」
+ *   first, then 「用默认应用打开」「在 Finder 中显示」「复制路径」; a local
+ *   file shows the OS trio; an UNBOUND project file shows only the files-page
+ *   jump (no local copy yet); a fact entry shows only 「在事实页打开」; a
+ *   missing tab keeps the copy button and a 「复制路径」-only ⋯ (U2 review
+ *   P2-UI, 定案 final-q4-a). The jump item dispatches
+ *   `openFile({ sessionId, ref, reveal: true })`.
+ *
+ * Real SimpleDropdown/BrowserControls implementations (loaded by file path —
+ * the barrel's pdfjs worker import is bun-incompatible); i18n stubbed to the
+ * raw keys so the order assertions read the i18nKey list directly.
+ * Run per-file:
+ * `bun test ./apps/electron/src/renderer/components/browser/__tests__/BrowserAreaNavRow.menu.interaction.isolated.ts`
+ */
+
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+HTMLElement.prototype.scrollIntoView ??= () => {}
+if (typeof (globalThis as any).ResizeObserver === 'undefined') {
+  ;(globalThis as any).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+}
+
+const stubT = (key: string, opts?: Record<string, unknown>) => (opts ? `${key} ${JSON.stringify(opts)}` : key)
+
+mock.module('react-i18next', () => ({
+  useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: any) => children ?? null,
+}))
+
+mock.module('sonner', () => ({
+  toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
+}))
+
+// The REAL SimpleDropdown (the menu mechanics under test) + the REAL
+// BrowserControls; the barrel's preview overlays are omitted — the nav row
+// only needs these four exports.
+mock.module('@polo-ai/ui', () => {
+  const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
+  const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
+  const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
+  return {
+    BrowserControls,
+    SimpleDropdown,
+    SimpleDropdownItem,
+    usePlatform,
+  }
+})
+
+const areaCalls: Record<string, unknown[][]> = {}
+function capture(name: string) {
+  return async (...args: unknown[]) => {
+    ;(areaCalls[name] ??= []).push(args)
+    return undefined
+  }
+}
+
+Object.defineProperty(window, 'electronAPI', {
+  configurable: true,
+  value: {
+    browserArea: {
+      openFile: capture('openFile'),
+      openUrl: capture('openUrl'),
+      closeTab: capture('closeTab'),
+      activateTab: capture('activateTab'),
+      list: async () => [],
+    },
+    browserPane: {},
+  },
+})
+
+const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@testing-library/react')
+const { createElement } = await import('react')
+const { Provider, createStore } = await import('jotai')
+const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
+
+const SESSION = 'sess-menu'
+const FILE_MANAGER = 'Finder' // getFileManagerName() on the darwin test host
+
+function tabFixture(partial: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: 'tab-1',
+    kind: 'file-html',
+    role: 'user',
+    title: '文件.md',
+    url: '/tmp/sess/文件.md',
+    ...partial,
+  }
+}
+
+function renderRow(tab: Record<string, unknown> | null, extraProps: Record<string, unknown> = {}) {
+  const store = createStore()
+  return render(createElement(
+    Provider as unknown as (props: Record<string, unknown>) => React.ReactElement,
+    { store },
+    createElement(BrowserAreaNavRow as unknown as (props: Record<string, unknown>) => React.ReactElement, {
+      tab: tab as never,
+      sessionId: SESSION,
+      ...extraProps,
+    }),
+  ))
+}
+
+/** A REAL pointer open: pointer down → pointer up → click (the mouse path). */
+async function openMenuWithPointerClick(view: ReturnType<typeof render>) {
+  const trigger = view.getByTestId('browser-area-file-menu')
+  await act(async () => {
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+    fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+    fireEvent.click(trigger)
+  })
+}
+
+/** The expected label of one menu item under the key-stubbing t(). */
+function label(key: string, opts?: Record<string, unknown>): string {
+  return stubT(key, opts)
+}
+
+/** The open menu's item labels, in DOM order (the FP-22 order contract). */
+function openMenuLabels(): string[] {
+  return Array.from(document.querySelectorAll('[data-simple-dropdown-item="true"]'))
+    .map((item) => (item as HTMLElement).textContent ?? '')
+    .filter((text) => text.length > 0)
+}
+
+afterEach(() => {
+  cleanup()
+  areaCalls.openFile = []
+})
+
+describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and keeps the composed order', () => {
+  it('a BOUND project file: 在文件页中显示 first, then the OS trio (4 items)', async () => {
+    const view = renderRow(tabFixture({
+      url: '/Users/me/Polo/项目文件/space/需求说明.md',
+      file: { state: 'project', assetId: 'as-1', version: 3, refVersion: 1 },
+    }))
+    // The address line shows 「项目文件 · v3」 (stubbed key + interpolation),
+    // NEVER the cache path; the copy button is present (local copy bound).
+    const address = view.getByTestId('browser-area-address-readonly')
+    expect(address.textContent).toContain('browserArea.file.projectAddress')
+    expect(address.textContent).toContain('"version":3')
+    expect(address.textContent).not.toContain('/Users/me/Polo')
+    expect(view.getByLabelText('browserArea.file.copyPath')).toBeTruthy()
+    // Q1-A (U2 review P3): the hover title must not leak the cache path
+    // either — a bound project tab carries NO title attribute at all.
+    const labeled = address.querySelector('[title]')
+    if (labeled) expect(labeled.getAttribute('title')).not.toContain('/Users/me/Polo')
+    expect(address.querySelector('span[title="/Users/me/Polo/项目文件/space/需求说明.md"]')).toBeNull()
+
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
+    expect(openMenuLabels()).toEqual([
+      label('browserArea.file.showInFilesPage'),
+      label('browserArea.file.openWithDefaultApp'),
+      label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
+      label('browserArea.file.copyPath'),
+    ])
+  })
+
+  it('the files-page jump dispatches openFile with the ref + reveal:true (D11)', async () => {
+    const view = renderRow(tabFixture({
+      url: '/Users/me/Polo/项目文件/space/需求说明.md',
+      file: { state: 'project', assetId: 'as-2', version: 3, refVersion: 1 },
+    }))
+    await openMenuWithPointerClick(view)
+    const item = await waitFor(() => screen.getByText(label('browserArea.file.showInFilesPage')))
+    await act(async () => { fireEvent.click(item) })
+    await waitFor(() => expect(areaCalls.openFile).toHaveLength(1))
+    expect(areaCalls.openFile?.[0]?.[0]).toEqual({
+      sessionId: SESSION,
+      ref: { type: 'project-file', id: 'as-2' },
+      reveal: true,
+    })
+  })
+
+  it('a LOCAL file: the OS trio only (copy path included)', async () => {
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(3))
+    expect(openMenuLabels()).toEqual([
+      label('browserArea.file.openWithDefaultApp'),
+      label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
+      label('browserArea.file.copyPath'),
+    ])
+  })
+
+  it('an UNBOUND project file: only 在文件页中显示 (no local copy to act on yet)', async () => {
+    const view = renderRow(tabFixture({
+      url: 'polo-ref://project/as-3',
+      file: { state: 'project', assetId: 'as-3', version: null, refVersion: null },
+    }))
+    // No copy button while the local copy is absent.
+    expect(view.queryByLabelText('browserArea.file.copyPath')).toBeNull()
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(1))
+    expect(openMenuLabels()).toEqual([label('browserArea.file.showInFilesPage')])
+  })
+
+  it('a FACT ENTRY: only 在事实页打开, NO address text and NO copy button (定案)', async () => {
+    const view = renderRow(tabFixture({
+      title: '排期约定',
+      url: 'polo-ref://entry/en-1',
+      file: { state: 'entry', entryId: 'en-1', version: 2 },
+    }))
+    const address = view.getByTestId('browser-area-address-readonly')
+    expect(address.textContent).not.toContain('polo-ref://')
+    expect(address.textContent.trim()).toBe('')
+    expect(view.queryByLabelText('browserArea.file.copyPath')).toBeNull()
+
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.showInFactsPage')]))
+  })
+
+  it('a MISSING tab keeps the copy button and the ⋯ (复制路径 only — 定案 final-q4-a)', async () => {
+    const view = renderRow(tabFixture({
+      url: '/tmp/sess/gone.md',
+      file: { state: 'missing', requestedPath: '/tmp/sess/gone.md', candidates: [], sessionDir: '/tmp/sess' },
+    }))
+    // The address line shows the clicked path and offers its copy.
+    expect(view.getByTestId('browser-area-address-readonly').textContent).toContain('/tmp/sess/gone.md')
+    expect(view.getByLabelText('browserArea.file.copyPath')).toBeTruthy()
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.copyPath')]))
+  })
+
+  it('a fact entry renders a BORDERLESS address row (定案 final-q6-a), menu only', async () => {
+    const view = renderRow(tabFixture({
+      title: '排期约定',
+      url: 'polo-ref://entry/en-1',
+      file: { state: 'entry', entryId: 'en-1', version: 2 },
+    }))
+    const address = view.getByTestId('browser-area-address-readonly')
+    expect(address.textContent).not.toContain('polo-ref://')
+    expect(address.textContent.trim()).toBe('')
+    // No bordered empty box — the 定案 is a plain row with the ⋯ at the end.
+    expect(address.className).not.toContain('border')
+    expect(view.queryByLabelText('browserArea.file.copyPath')).toBeNull()
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.showInFactsPage')]))
+  })
+
+  it('the canvas ⋯ menu opens with a real pointer click too (same FP-22 fix)', async () => {
+    const view = renderRow({
+      id: 'canvas:1',
+      kind: 'canvas',
+      role: 'user',
+      title: 'Weather Card',
+      url: '',
+      app: { appId: 'app-1', title: 'Weather Card', indexPath: '/x/index.html', version: 2 },
+    }, { onPinCanvas: () => {} })
+    const trigger = view.getByTestId('browser-area-canvas-menu')
+    await act(async () => {
+      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+      fireEvent.click(trigger)
+    })
+    await waitFor(() => expect(screen.getByText('genui.app.pin')).toBeTruthy())
+  })
+})

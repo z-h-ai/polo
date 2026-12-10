@@ -1,0 +1,173 @@
+/**
+ * POO-304 (D10, U3) — the ONE viewer for a BOUND project file's local copy,
+ * shared by the file tab (`ProjectFileTabContent`) and the no-session preview
+ * overlay (`ProjectAssetPreviewOverlay` — 正文复用页签查看器):
+ *
+ * - the FilePreviewPane family (image / markdown / code / text / pdf / json),
+ *   fed by the same classification the local viewer uses;
+ * - HTML renders through the HARDENED sandbox (`hardenProjectPreviewHtml` —
+ *   the same iframe+CSP+guard protection the preview overlay has always had,
+ *   per 拍板点 1) instead of widening the `polo-file:` web-render scope;
+ * - a file the viewer cannot render (an unknown binary) shows the
+ *   cannot-render face with the two OS actions — the copy is on disk either
+ *   way. (The 100 MB render gate lives with the CALLERS: the tab checks its
+ *   mirror `sizeBytes`, the overlay checks the download grant's `sizeBytes`
+ *   and passes `tooLarge` — the viewer never mounts over the gate.)
+ *
+ * P2 review (页签内嵌模式 / FP-09): the header shows the file NAME as a plain
+ * badge — the cache-path badge and its open/reveal menu never render (the
+ * project folder's on-disk location is not exposed); the header close maps to
+ * the HOST's close (the tab passes closeTab, the overlay its own onClose).
+ */
+
+import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { Code } from 'lucide-react'
+import { CodeBlock, classifyFile } from '@polo-ai/ui'
+import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
+import { useOptionalTheme } from '@/context/ThemeContext'
+import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
+import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
+import { FileOsActionButtons } from './FileOsActionButtons'
+import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
+
+export interface ProjectFileViewerProps {
+  /** The local copy's absolute path. */
+  path: string
+  /** The header/overlay close mapping — the TAB passes closeTab (P2 review: the tab id and session are both in hand), the overlay its own onClose. */
+  onClose: () => void
+  /** The area's conversation — office document links open as its area tabs (U4 修复批 P1-8). */
+  sessionId?: string
+  /** The caller's size snapshot for the office entry's pre-read xlsx cap —
+   * the TAB passes its mirror `sizeBytes` (U4b 随批改进 1: without it a
+   * project xlsx over the library's 25 MiB attempted the render first), the
+   * OVERLAY the download grant's. */
+  sizeBytes?: number | null
+}
+
+export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: ProjectFileViewerProps) {
+  const { t } = useTranslation()
+  const isDark = useOptionalTheme()?.isDark ?? false
+  const [state, setState] = useState<FilePreviewState | null>(null)
+  const [unpreviewable, setUnpreviewable] = useState(false)
+  const [reloadToken, setReloadToken] = useState(0)
+  const [sourceMode, setSourceMode] = useState(false)
+  const requestRef = useRef(0)
+  // POO-304 (D9): the shared transcode guard — a HEIC/HEIF/TIFF the device
+  // cannot decode flips this and the unsupported face replaces the viewer
+  // (the local file slot runs the SAME hook — U4 修复批 P1-8).
+  const { imageUnsupported, reset: resetImageUnsupported, loadDataUrl: guardedLoadDataUrl } = useTranscodeGuard()
+
+  const isHtml = /\.html?$/i.test(path)
+  // POO-304 (U4 修复批 P1-8): the OFFICE formats go through the SHARED viewer
+  // entry — before this dispatch a project docx/xlsx/pptx showed 「此文件无法
+  // 预览」 while the U3 menu offered 「预览」 (menu said yes, tab said no).
+  const officeKind = officePreviewKind(path)
+
+  useEffect(() => {
+    const request = ++requestRef.current
+    setUnpreviewable(false)
+    setSourceMode(false)
+    resetImageUnsupported()
+    const classification = isHtml ? { type: 'html' as const, canPreview: true } : classifyFile(path)
+    if (!classification.canPreview || !classification.type) {
+      // A project file the viewer cannot render (an unknown binary) — the
+      // open/reveal fallback (the copy is on disk either way).
+      setUnpreviewable(true)
+      setState(null)
+      return
+    }
+    const type = classification.type
+    if (type === 'image' || type === 'pdf') {
+      // The overlay loads its own data asynchronously.
+      setState({ type, filePath: path })
+      return
+    }
+    const base: FilePreviewState = type === 'html'
+      ? { type: 'html', filePath: path, content: null }
+      : buildInitialTextState(type, path)
+    setState(base)
+    let cancelled = false
+    window.electronAPI?.readFile?.(path)
+      .then((content) => {
+        if (!cancelled && request === requestRef.current) setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content }) : prev))
+      })
+      .catch((error) => {
+        // The interface keeps the localized generic; details go to the console.
+        console.error('Project file read rejected:', error)
+        if (!cancelled && request === requestRef.current) {
+          setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content: '', error: t('chat.unknownError') }) : prev))
+        }
+      })
+    return () => { cancelled = true }
+  }, [path, isHtml, reloadToken, t, resetImageUnsupported])
+
+  // FP-09: the header badge carries the NAME only — never the cache path.
+  const headerBadgeTitle = path.replaceAll('\\', '/').split('/').pop() ?? path
+
+  // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with
+  // the full fallback chain (the 100 MB render gate lives with the tab/overlay
+  // callers; this viewer never mounts over it). The caller's size snapshot is
+  // forwarded so the entry can judge the xlsx LIBRARY cap pre-read.
+  if (officeKind) {
+    return <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} onClose={onClose} />
+  }
+  if (unpreviewable) {
+    return (
+      <div
+        data-testid="project-file-viewer-unpreviewable"
+        className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
+      >
+        <p className="text-[13px] text-muted-foreground">{t('browserArea.file.noPreview')}</p>
+        <FileOsActionButtons path={path} testIdPrefix="project-file-viewer" />
+      </div>
+    )
+  }
+  if (imageUnsupported) {
+    return <ImageUnsupportedFace path={path} testIdPrefix="project-file-viewer" />
+  }
+  if (!state) return null
+  if (state.type === 'html') {
+    // The hardened sandbox — the SAME protection the preview overlay has
+    // always had (拍板点 1): scripts-only sandbox + non-relaxable CSP meta +
+    // the navigation guard script, never a `polo-file:` page tab.
+    return (
+      <div className="relative flex h-full min-h-0 w-full flex-col" data-testid="project-file-viewer-html">
+        <iframe
+          title={path}
+          sandbox="allow-scripts"
+          srcDoc={hardenProjectPreviewHtml(state.content ?? '')}
+          className="h-full w-full border-0 bg-white"
+          style={{ visibility: sourceMode ? 'hidden' : undefined }}
+          data-testid="project-file-viewer-html-frame"
+        />
+        {sourceMode && (
+          <div className="absolute inset-0 overflow-auto bg-background p-3" data-testid="project-file-viewer-html-source">
+            <CodeBlock code={state.content ?? ''} language="html" forcedTheme={isDark ? 'dark' : 'light'} />
+          </div>
+        )}
+        <button
+          type="button"
+          aria-label={t('browserPane.sidebar.viewSource')}
+          aria-pressed={sourceMode}
+          onClick={() => setSourceMode(!sourceMode)}
+          className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-[4px] bg-background/80 text-muted-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <Code className="size-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    )
+  }
+  return (
+    <FilePreviewPane
+      key={path}
+      state={state}
+      onClose={onClose}
+      onRetry={() => setReloadToken((token) => token + 1)}
+      loadDataUrl={guardedLoadDataUrl}
+      loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
+      isDark={isDark}
+      headerBadgeTitle={headerBadgeTitle}
+    />
+  )
+}

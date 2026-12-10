@@ -33,6 +33,9 @@ export interface DocumentFormattedMarkdownOverlayProps {
   onOpenUrl?: (url: string) => void
   /** Callback for file path clicks */
   onOpenFile?: (path: string) => void
+  /** POO-304 修复批 P2-5: reference links in the document are no longer dead. */
+  onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
+  onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void
   /** Optional file path — shows badge with "Open" / "Reveal in {file manager}" menu */
   filePath?: string
   /** Optional type badge — tool/format indicator (e.g. "Write") shown in header */
@@ -66,6 +69,8 @@ export function DocumentFormattedMarkdownOverlay({
   variant = 'response',
   onOpenUrl,
   onOpenFile,
+  onProjectFileClick,
+  onFactEntryClick,
   filePath,
   typeBadge,
   error,
@@ -116,6 +121,8 @@ export function DocumentFormattedMarkdownOverlay({
                   onUpdateAnnotation={onUpdateAnnotation}
                   onOpenUrl={onOpenUrl}
                   onOpenFile={onOpenFile}
+                  onProjectFileClick={onProjectFileClick}
+                  onFactEntryClick={onFactEntryClick}
                   sendMessageKey={sendMessageKey}
                   islandZIndex={420}
                   openAnnotationRequest={openAnnotationRequest}
@@ -126,6 +133,8 @@ export function DocumentFormattedMarkdownOverlay({
                   mode="minimal"
                   onUrlClick={onOpenUrl}
                   onFileClick={onOpenFile}
+                  onProjectFileClick={onProjectFileClick}
+                  onFactEntryClick={onFactEntryClick}
                   hideFirstMermaidExpand={false}
                 >
                   {content}

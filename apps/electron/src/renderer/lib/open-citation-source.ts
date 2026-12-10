@@ -12,9 +12,9 @@
  *                 the existing sidebar sync presents it via `onOpenRequested`)
  * - file paths / file: URLs → the existing file preview (onOpenFile)
  * - poloai:     → the existing deep-link channel (onExternalUrl)
- * - other registered external schemes (mailto:, obsidian:, …) → the existing
- *   external channel (onExternalUrl) — general external-link behavior is NOT
- *   re-routed by this card
+ * - other allowed external schemes (mailto:, tel:, …) → the existing external
+ *   channel (onExternalUrl); `polo-file:` references and `none` classes are
+ *   BLOCKED, never re-opened externally (复查 P2-2)
  * - dangerous / unparseable targets → rejected with a reason; they never
  *   reach browserPane and never fall back to an external open
  *
@@ -39,6 +39,8 @@ export type CitationSourceTarget =
   | { kind: 'file'; path: string }
   | { kind: 'deeplink'; url: string }
   | { kind: 'external'; url: string }
+  /** `reason` is a stable code (UrlBlockedReason style) — the renderer maps
+   *  it to localized copy; English prose never reaches the interface (POO-304). */
   | { kind: 'blocked'; reason: string }
 
 const INTERNAL_DEEPLINK_SCHEME = 'poloai:'
@@ -51,12 +53,17 @@ const INTERNAL_DEEPLINK_SCHEME = 'poloai:'
 export function resolveCitationSourceTarget(rawUrl: string): CitationSourceTarget {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
   if (!trimmed) {
-    return { kind: 'blocked', reason: 'Citation source URL is empty.' }
+    return { kind: 'blocked', reason: 'empty' }
   }
 
   const linkTarget = resolveMarkdownLinkTarget(trimmed)
   if (linkTarget.kind === 'file') {
     return { kind: 'file', path: linkTarget.path }
+  }
+  // 复查 P2-2: reference (`polo-file:`) and `none` targets are BLOCKED here —
+  // the raw text is never re-classified into an external open.
+  if (linkTarget.kind === 'blocked') {
+    return { kind: 'blocked', reason: linkTarget.reason }
   }
 
   const classification = classifyExternalUrl(trimmed)
@@ -73,11 +80,11 @@ export function resolveCitationSourceTarget(rawUrl: string): CitationSourceTarge
       return { kind: 'browser', url: parsed.toString() }
     }
   } catch {
-    return { kind: 'blocked', reason: 'Citation source URL is malformed and cannot be parsed.' }
+    return { kind: 'blocked', reason: 'malformed' }
   }
 
-  // Registered non-web scheme (mailto:, obsidian:, vscode:, …): keep the
-  // pre-existing external behavior instead of inventing a browser tab for it.
+  // Registered non-web scheme (mailto:, tel:, …): keep the pre-existing
+  // external behavior instead of inventing a browser tab for it.
   return { kind: 'external', url: trimmed }
 }
 

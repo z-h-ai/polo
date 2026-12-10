@@ -530,6 +530,30 @@ export interface FileAttachment {
   markdownPath?: string;
 }
 
+/**
+ * POO-304 (D8): the `file:extract-document-text` result — the Office preview's
+ * TEXT VERSION source (rule 11: a failed render falls back to this; a failed
+ * extraction shows the cannot-preview face). The raw converter error NEVER
+ * crosses the wire — every failure maps onto a closed status set, and `ok`
+ * text is already capped at the extractor's character limit.
+ */
+export type ExtractDocumentTextResult =
+  | { status: 'ok'; text: string; truncated: boolean }
+  /** The converter has no capability for this file type (e.g. .doc/.xls/.ppt). */
+  | { status: 'unsupported' }
+  /** The conversion exceeded its time budget. */
+  | { status: 'timeout' }
+  /** Validation refused the path, the file is over the size cap, or the
+   * converter threw — the reason stays in the local log, not the interface. */
+  | { status: 'failed' }
+
+/**
+ * POO-304 (D9): the coded answer for an undecodable transcode-only image.
+ * Defined in the renderer-safe leaf module `./image-transcode.ts` and
+ * re-exported here for the trusted side (`@polo-ai/shared/utils`).
+ */
+export { IMAGE_TRANSCODE_UNSUPPORTED } from './image-transcode.ts';
+
 // Supported image types for Claude API
 const IMAGE_EXTENSIONS: Record<string, string> = {
   '.png': 'image/png',

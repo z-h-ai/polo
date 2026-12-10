@@ -40,7 +40,8 @@
     "test:shared:all": "bun run test:shared:llm-connections && bun run test:shared:models-pi && bun run test:shared:config",
     "test:doc-tools": "python3 -m unittest apps.electron.resources.scripts.tests.test_pdf_tool_smoke apps.electron.resources.scripts.tests.test_xlsx_tool_smoke apps.electron.resources.scripts.tests.test_docx_tool_smoke apps.electron.resources.scripts.tests.test_pptx_tool_smoke apps.electron.resources.scripts.tests.test_img_tool_smoke apps.electron.resources.scripts.tests.test_ical_tool_smoke apps.electron.resources.scripts.tests.test_doc_diff_smoke apps.electron.resources.scripts.tests.test_markitdown_smoke apps.electron.resources.scripts.tests.test_polo_wrapper_smoke apps.electron.resources.scripts.tests.test_polo_python_smoke",
     "validate:dev": "bun run typecheck:all && bun run test:shared:all && bun run test:doc-tools",
-    "validate:ci": "bun run validate:dev && bun run lint:i18n:parity && bun run lint:i18n:sorted && bun run lint:i18n:coverage",
+    "validate:guards": "bun test scripts/__tests__/apply-dependency-patches.test.ts scripts/__tests__/assert-production-electron-output.test.ts",
+    "validate:ci": "bun run validate:dev && bun run validate:guards && bun run lint:i18n:parity && bun run lint:i18n:sorted && bun run lint:i18n:coverage",
     "lint:ipc-sends": "bash scripts/check-raw-sends.sh",
     "lint:tool-name-checks": "bash scripts/check-task-tool-checks.sh",
     "lint:electron": "cd apps/electron && bun run lint",
@@ -66,7 +67,7 @@
     "electron:validate:artifacts:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File apps/electron/scripts/validate-final-artifacts.ps1",
     "build:wa-worker": "bun run scripts/build-wa-worker.ts",
     "electron:build:assets": "cd apps/electron && bun scripts/copy-assets.ts",
-    "electron:build": "bun run scripts/assert-production-electron-output.ts && bun run --cwd packages/shared build && bun run electron:build:cli && bun run electron:build:main && bun run electron:build:preload && bun run electron:build:renderer && bun run electron:build:resources && bun run electron:build:assets && bun run electron:validate:cli",
+    "electron:build": "bun run scripts/assert-production-electron-output.ts && bun run scripts/apply-dependency-patches.ts --check && bun run --cwd packages/shared build && bun run electron:build:cli && bun run electron:build:main && bun run electron:build:preload && bun run electron:build:renderer && bun run electron:build:resources && bun run electron:build:assets && bun run electron:validate:cli && bun run scripts/apply-dependency-patches.ts --check && bun run scripts/assert-production-electron-output.ts --require-output",
     "electron:start": "bun run electron:build && electron apps/electron",
     "electron:e2e:credential-recovery": "bun run scripts/electron-credential-recovery-e2e.ts",
     "electron:e2e:support-report": "bun run scripts/electron-support-report-e2e.ts",
@@ -118,6 +119,7 @@
     "check-version": "bun run release:version:check",
     "oss:sync": "bun run scripts/oss-sync.ts",
     "prepare": "husky",
+    "postinstall": "bun run scripts/apply-dependency-patches.ts",
     "typecheck:sdk": "bun run --cwd packages/sdk typecheck"
   },
   "devDependencies": {

@@ -39,6 +39,13 @@ export interface BrowserAreaContentProps {
   /** The conversation the area belongs to (embedding is keyed by tab id, kept for host context). */
   sessionId: string
   /**
+   * POO-304 (U3): the LOCAL workspace id, passed through to the reference tab
+   * contents (project file / fact entry) for the pc* channels. The sidebar
+   * passes the area mirror's id; the popout carrier passes its `?workspaceId=`
+   * param.
+   */
+  workspaceId?: string | null
+  /**
    * Spec D8 layer 2: the assistant control state — the ring + not-allowed
    * cursor render while `agentControlOperating(agentControl)` is true AND the
    * active tab is the assistant tab. Takes precedence over the legacy boolean.
@@ -76,6 +83,7 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
   function BrowserAreaContent({
     tab,
     sessionId,
+    workspaceId,
     agentControl,
     agentControlActive = false,
     host = 'sidebar',
@@ -169,7 +177,7 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
 
     if (tab.kind === 'file-html') {
       return (
-        <FileTabContent tab={tab} host={host} sessionId={sessionId} />
+        <FileTabContent tab={tab} host={host} sessionId={sessionId} workspaceId={workspaceId} />
       )
     }
 

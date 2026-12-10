@@ -1,0 +1,242 @@
+#!/usr/bin/env bun
+/**
+ * POO-304 (D8) — apply the two vendored Office preview patches to
+ * `node_modules` after install (root `postinstall`).
+ *
+ * The three Office preview libraries are version-pinned
+ * (`docx-preview@0.4.0`, `@aiden0z/pptx-renderer@1.2.4`,
+ * `@extend-ai/react-xlsx@0.16.0`) and two of them need the ZCode (MIT)
+ * patches carried verbatim under `patches/`:
+ *
+ * - `@aiden0z/pptx-renderer` — escapes the ECharts tooltip formatter fields
+ *   (a hostile bubble-chart series name executed script on hover);
+ * - `@extend-ai/react-xlsx` — routes external hyperlinks through the host's
+ *   `onOpenLink` callback instead of a raw `window.open`.
+ *
+ * Why this shape (Plan D8 / Alternatives rejected): the repo has no
+ * `patchedDependencies` precedent and the CI-pinned bun 1.3.10 does not
+ * guarantee `bun patch`; `git apply` is tool-agnostic. Idempotent by
+ * MARKER-FIRST: each target names a string only the patch introduces, the
+ * patch is skipped when the marker is already present, and the marker is
+ * verified AGAIN after applying — any miss exits non-zero so `bun install`
+ * fails loudly instead of silently shipping unpatched renderers.
+ *
+ * Two more leak-guards live elsewhere: the marker unit test
+ * (`scripts/__tests__/apply-dependency-patches.test.ts`) goes red when
+ * `node_modules` lacks the markers, and
+ * `scripts/assert-production-electron-output.ts` asserts the markers in the
+ * BUILT renderer chunks before a release ships.
+ */
+
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+
+export interface PatchTarget {
+  /** Patch file (unified diff, a/ b/ prefixes), relative to the repo root. */
+  patchFile: string
+  /** npm package the patch modifies. */
+  packageName: string
+  /** File inside the package that carries the marker. */
+  markerFile: string
+  /** A string only the patched file contains; present ⇔ applied. */
+  marker: string
+}
+
+export const PATCH_TARGETS: readonly PatchTarget[] = [
+  {
+    patchFile: 'patches/@aiden0z__pptx-renderer@1.2.4.patch',
+    packageName: '@aiden0z/pptx-renderer',
+    markerFile: 'dist/aiden0z-pptx-renderer.browser.es.js',
+    marker: 'text(k.seriesName)',
+  },
+  {
+    patchFile: 'patches/@extend-ai__react-xlsx@0.16.0.patch',
+    packageName: '@extend-ai/react-xlsx',
+    markerFile: 'dist/index.js',
+    marker: 'onOpenLink',
+  },
+]
+
+/** True when `filePath` exists and contains `marker`. */
+export function fileHasMarker(filePath: string, marker: string): boolean {
+  if (!existsSync(filePath)) return false
+  return readFileSync(filePath, 'utf8').includes(marker)
+}
+
+/**
+ * Locate an installed package directory under `rootDir` (bun hoists
+ * workspace deps to the root `node_modules`). Resolution goes through
+ * `require.resolve` on the package entry, then walks up to the directory
+ * whose package.json declares the name — robust against exports-map indirection.
+ */
+export function findPackageDir(rootDir: string, packageName: string): string | null {
+  const resolvedRoot = resolve(rootDir)
+  const require = createRequire(join(resolvedRoot, 'package.json'))
+  let entry: string
+  try {
+    entry = require.resolve(packageName)
+  } catch {
+    // Fall back to the conventional hoisted layout for packages whose
+    // exports map does not resolve from this root.
+    const conventional = join(resolvedRoot, 'node_modules', ...packageName.split('/'))
+    return existsSync(join(conventional, 'package.json')) ? conventional : null
+  }
+  let dir = dirname(entry)
+  for (let i = 0; i < 10; i++) {
+    const manifest = join(dir, 'package.json')
+    if (existsSync(manifest)) {
+      try {
+        if (JSON.parse(readFileSync(manifest, 'utf8')).name === packageName) return dir
+      } catch {
+        // A malformed intermediate manifest keeps the walk going.
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir || !dir.startsWith(resolvedRoot)) return null
+    dir = parent
+  }
+  return null
+}
+
+/** The exact `git apply` invocation for one target (exported for tests). */
+export function planPatchCommand(rootDir: string, target: PatchTarget, packageDir: string): {
+  cmd: string
+  args: string[]
+} {
+  return {
+    cmd: 'git',
+    args: [
+      'apply',
+      `--directory=${relative(resolve(rootDir), resolve(packageDir))}`,
+      join(resolve(rootDir), target.patchFile),
+    ],
+  }
+}
+
+export interface PatchOutcome {
+  packageName: string
+  status: 'already-applied' | 'applied' | 'failed'
+  detail?: string
+}
+
+/** Marker file of one target, resolved against the package dir. */
+function markerPath(rootDir: string, target: PatchTarget, packageDir: string): string {
+  void rootDir
+  return join(packageDir, target.markerFile)
+}
+
+/**
+ * Apply every target marker-first. `runCommand` is injectable so tests can
+ * observe the planned invocation without touching `node_modules`.
+ */
+export function applyDependencyPatches(
+  rootDir: string,
+  runCommand: (cmd: string, args: string[], cwd: string) => void = (cmd, args, cwd) =>
+    execFileSync(cmd, args, { cwd, stdio: 'pipe' }),
+  targets: readonly PatchTarget[] = PATCH_TARGETS,
+): PatchOutcome[] {
+  const outcomes: PatchOutcome[] = []
+  for (const target of targets) {
+    const packageDir = findPackageDir(rootDir, target.packageName)
+    if (!packageDir) {
+      outcomes.push({
+        packageName: target.packageName,
+        status: 'failed',
+        detail: `package not installed (expected under ${join(rootDir, 'node_modules')})`,
+      })
+      continue
+    }
+    const targetFile = markerPath(rootDir, target, packageDir)
+    if (!existsSync(targetFile)) {
+      outcomes.push({
+        packageName: target.packageName,
+        status: 'failed',
+        detail: `patch target missing: ${join(target.packageName, target.markerFile)} — the pinned version changed?`,
+      })
+      continue
+    }
+    if (fileHasMarker(targetFile, target.marker)) {
+      outcomes.push({ packageName: target.packageName, status: 'already-applied' })
+      continue
+    }
+    try {
+      const { cmd, args } = planPatchCommand(rootDir, target, packageDir)
+      runCommand(cmd, args, resolve(rootDir))
+    } catch (error) {
+      outcomes.push({
+        packageName: target.packageName,
+        status: 'failed',
+        detail: `git apply failed: ${error instanceof Error ? error.message : String(error)}`,
+      })
+      continue
+    }
+    if (!fileHasMarker(targetFile, target.marker)) {
+      outcomes.push({
+        packageName: target.packageName,
+        status: 'failed',
+        detail: `marker "${target.marker}" still missing after applying ${target.patchFile}`,
+      })
+      continue
+    }
+    outcomes.push({ packageName: target.packageName, status: 'applied' })
+  }
+  return outcomes
+}
+
+/**
+ * `--check` mode: verify every target's marker WITHOUT modifying anything
+ * (exit 1 when a marker is missing). U4 review (P0): wired into
+ * `electron:build` BEFORE and AFTER the renderer build — a pristine
+ * `node_modules` (skipped postinstall, a bun upgrade re-copying dists) fails
+ * the build instead of shipping, and the tail re-check catches a pristine
+ * copy that appeared mid-build. The built-chunk structural assertion
+ * (scripts/assert-production-electron-output.ts) remains the last gate for
+ * whatever actually got bundled.
+ */
+export function checkPatchMarkers(
+  rootDir: string,
+  log: (line: string) => void = (line) => console.log(line),
+  logError: (line: string) => void = (line) => console.error(line),
+  targets: readonly PatchTarget[] = PATCH_TARGETS,
+): number {
+  let missing = 0
+  for (const target of targets) {
+    const packageDir = findPackageDir(rootDir, target.packageName)
+    const patched = packageDir !== null && fileHasMarker(join(packageDir, target.markerFile), target.marker)
+    if (patched) {
+      log(`[apply-dependency-patches] ${target.packageName}: marker present`)
+    } else {
+      missing += 1
+      logError(
+        `[apply-dependency-patches] ${target.packageName}: MARKER MISSING — ${join(target.packageName, target.markerFile)} lacks "${target.marker}" (${target.patchFile}); run the postinstall applier before building.`,
+      )
+    }
+  }
+  return missing > 0 ? 1 : 0
+}
+
+function main(): number {
+  // Repo root = the directory containing this script's parent (`scripts/`).
+  const rootDir = resolve(import.meta.dir, '..')
+  if (!isAbsolute(rootDir)) return 1
+  if (process.argv.includes('--check')) {
+    return checkPatchMarkers(rootDir)
+  }
+  const outcomes = applyDependencyPatches(rootDir)
+  let failed = 0
+  for (const outcome of outcomes) {
+    if (outcome.status === 'failed') {
+      failed++
+      console.error(`[apply-dependency-patches] ${outcome.packageName}: FAILED — ${outcome.detail}`)
+    } else {
+      console.log(`[apply-dependency-patches] ${outcome.packageName}: ${outcome.status}`)
+    }
+  }
+  return failed > 0 ? 1 : 0
+}
+
+if (import.meta.main) {
+  process.exitCode = main()
+}

@@ -191,6 +191,7 @@ const EXPECTED_CHANNELS: string[] = [
   "drafts:set",
   "errorReporting:getEnabled",
   "errorReporting:setEnabled",
+  "file:extract-document-text",
   "file:generateThumbnail",
   "file:openDialog",
   "file:read",

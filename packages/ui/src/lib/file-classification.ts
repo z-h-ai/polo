@@ -18,12 +18,15 @@ export interface FileClassification {
 
 /**
  * Image formats — rendered in ImagePreviewOverlay via data URL.
- * Only includes formats Chromium can natively decode.
- * HEIC/HEIF and TIFF are excluded — Chromium has no codec for these,
- * so they fall through to system open (external app).
+ * POO-304 (D9): HEIC/HEIF/TIFF joined the set — Chromium has no codec for
+ * them, but `file:readDataUrl` now TRANSCODES them (device image processor →
+ * JPEG; a device that cannot decode answers the coded unsupported error and
+ * the tab shows the localized 「无法显示」 face), so they preview in-app
+ * wherever the device can decode them.
  */
 const IMAGE_EXTENSIONS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif',
+  'heic', 'heif', 'tiff', 'tif',
 ])
 
 /**
@@ -65,6 +68,15 @@ const TEXT_EXTENSIONS = new Set([
 const PDF_EXTENSIONS = new Set(['pdf'])
 
 /**
+ * POO-304 (D10, U3): the OFFICE formats whose preview ITEM is offered (the
+ * rendering itself lands in U4 — until then the viewer degrades to the
+ * cannot-render face). The LEGACY formats (.doc/.xls/.ppt) are deliberately
+ * ABSENT: 本卡按裁决不可预览 (rule 12 — no extra parser), so they do not
+ * show a preview item at all.
+ */
+const OFFICE_PREVIEW_EXTENSIONS = new Set(['docx', 'xlsx', 'pptx'])
+
+/**
  * External-only file extensions — recognized as file links but opened externally.
  * These are included in FILE_EXTENSIONS_PATTERN so linkify.ts detects them as file paths,
  * but classifyFile() returns canPreview: false so they route to the system opener.
@@ -77,7 +89,8 @@ const EXTERNAL_EXTENSIONS = new Set([
   'dmg', 'pkg', 'exe', 'msi',       // Installers
   'mp3', 'wav', 'flac', 'aac',      // Audio
   'mp4', 'mov', 'avi', 'mkv',       // Video
-  'heic', 'heif', 'tiff', 'tif',    // Images Chromium can't decode
+  // (POO-304 D9: heic/heif/tiff/tif moved into IMAGE_EXTENSIONS — they
+  // transcode through the device image processor instead.)
 ])
 
 /**
@@ -109,6 +122,26 @@ export function classifyFile(filePath: string): FileClassification {
   if (PDF_EXTENSIONS.has(ext))      return { type: 'pdf', canPreview: true }
 
   return { type: null, canPreview: false }
+}
+
+/**
+ * POO-304 (D10 / FP-17): whether the files-page row menu offers 「预览」 for
+ * this file name. Previewable = image / markdown / code (HTML included) /
+ * text / JSON / PDF / the NEW Office formats; archives, audio/video, other
+ * binaries and the legacy .doc/.xls/.ppt do NOT get a preview item (rule 12).
+ * Name-based on purpose: the menu decides BEFORE anything is fetched — the
+ * download flow behind the item handles the rest.
+ */
+export function isPreviewableFileName(fileName: string): boolean {
+  const ext = getExtension(fileName)
+  if (!ext) return false
+  return IMAGE_EXTENSIONS.has(ext)
+    || MARKDOWN_EXTENSIONS.has(ext)
+    || JSON_EXTENSIONS.has(ext)
+    || CODE_EXTENSIONS.has(ext)
+    || TEXT_EXTENSIONS.has(ext)
+    || PDF_EXTENSIONS.has(ext)
+    || OFFICE_PREVIEW_EXTENSIONS.has(ext)
 }
 
 /**

@@ -5,14 +5,18 @@
  * Main announces a sandbox-viewer fallback (`browserArea.onFileFallback`,
  * fired for chat-link opens AND in-page trusted clicks — the latter have no
  * RPC return value at all). Without a consumer the user gets zero feedback
- * for an out-of-scope / sensitive / missing click target inside a file tab.
- * The rules (U8 r2 judgement 4):
+ * for a rejected click target inside a file tab. The rules (U8 r2 judgement
+ * 4, revised by POO-304 D2):
  * - only the CURRENT conversation's payloads are acted on (session + window
  *   workspace match, the same matching `resolveSessionArea` uses);
  * - `sensitive` → toast ONLY — the file is never re-opened anywhere;
- * - `outside-scope` → the NON-routed sandbox viewer + an explanatory toast;
- * - `missing` / `invalid-path` → the NON-routed sandbox viewer, which IS the
- *   error surface (its read failure shows the overlay's error face).
+ * - `outside-scope` / `invalid-path` → a LOCALIZED toast only (POO-304 D2:
+ *   files outside the preview scope no longer open the sandbox viewer — no
+ *   tab, no overlay, one explanatory line; FP-18);
+ * - `missing` → the NON-routed sandbox viewer, which IS the error surface
+ *   (POO-304 D3 already turned the LOCAL missing case into a 「找不到文件」
+ *   tab in Main — this broadcast reason now only arrives for remote /
+ *   unresolvable sessions).
  *
  * The viewer opener MUST be the non-routed `useLinkInterceptor.handleOpenFile`:
  * `AppShellContext.onOpenFile` / `PlatformContext.onOpenFile` route to
@@ -63,12 +67,16 @@ export function createFileFallbackHandler(options: CreateFileFallbackHandlerOpti
         toast.error(options.t('browserArea.fileFallback.sensitive'))
         return
       case 'outside-scope':
-        // The sandbox viewer is the graceful surface here; say why it opened.
-        options.openInSandboxViewer(payload.path)
+        // POO-304 (D2 / FP-18): outside the preview scope opens NOTHING — one
+        // localized line instead of the sandbox viewer.
         toast.info(options.t('browserArea.fileFallback.outsideScope'))
         return
-      case 'missing':
       case 'invalid-path':
+        // POO-304 (D2): an unrecognizable path opens NOTHING — one localized
+        // line (the raw input may be arbitrary bytes, never shown as-is).
+        toast.error(options.t('browserArea.fileFallback.invalidPath'))
+        return
+      case 'missing':
         // The sandbox viewer carries its own error face — no extra toast.
         options.openInSandboxViewer(payload.path)
         return

@@ -17,7 +17,7 @@ import type { StoredAttachment, ContentBadge, SkillMentionResolution } from '@po
 import { normalizePath } from '@polo-ai/core/utils'
 import { findSkillMentionMarkers, parseMentions } from '@polo-ai/shared/mentions'
 import { cn } from '../../lib/utils'
-import { Markdown } from '../markdown'
+import { Markdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
 import { FileTypeIcon, getFileTypeLabel } from './attachment-helpers'
 import { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider } from '../tooltip'
 import { useTranslation } from 'react-i18next'
@@ -292,7 +292,9 @@ function renderContentWithBadges(
   badges: ContentBadge[],
   onUrlClick?: (url: string) => void,
   onFileClick?: (path: string) => void,
-  invalidSkillMentionBySlug?: Map<string, InvalidSkillMentionHint>
+  invalidSkillMentionBySlug?: Map<string, InvalidSkillMentionHint>,
+  onProjectFileClick?: OnProjectFileClick,
+  onFactEntryClick?: OnFactEntryClick
 ): ReactNode {
   if (badges.length === 0) {
     return (
@@ -324,6 +326,8 @@ function renderContentWithBadges(
             mode="minimal"
             onUrlClick={onUrlClick}
             onFileClick={onFileClick}
+            onProjectFileClick={onProjectFileClick}
+            onFactEntryClick={onFactEntryClick}
             className="inline text-sm [&_a]:underline [&_code]:bg-foreground/10 [&_p]:whitespace-pre-wrap [&_p]:inline"
           >
             {textBefore}
@@ -363,6 +367,8 @@ function renderContentWithBadges(
           mode="minimal"
           onUrlClick={onUrlClick}
           onFileClick={onFileClick}
+          onProjectFileClick={onProjectFileClick}
+          onFactEntryClick={onFactEntryClick}
           className="inline text-sm [&_a]:underline [&_code]:bg-foreground/10 [&_p]:whitespace-pre-wrap [&_p]:inline"
         >
           {textAfter}
@@ -376,6 +382,10 @@ function renderContentWithBadges(
 }
 
 export interface UserMessageBubbleProps {
+  /** POO-304 (D1): reference-link routing (project files). */
+  onProjectFileClick?: OnProjectFileClick
+  /** POO-304 (D1): reference-link routing (fact entries). */
+  onFactEntryClick?: OnFactEntryClick
   /** Message content (markdown supported) */
   content: string
   /** Additional className for the outer container */
@@ -413,6 +423,8 @@ export function UserMessageBubble({
   className,
   onUrlClick,
   onFileClick,
+  onProjectFileClick,
+  onFactEntryClick,
   attachments,
   badges,
   skillMentions,
@@ -635,12 +647,14 @@ export function UserMessageBubble({
           </div>
         )}
         {hasInlineBadges
-          ? renderContentWithBadges(displayContent, displayBadges, onUrlClick, onFileClick, invalidSkillMentionBySlug)
+          ? renderContentWithBadges(displayContent, displayBadges, onUrlClick, onFileClick, invalidSkillMentionBySlug, onProjectFileClick, onFactEntryClick)
           : (
             <Markdown
               mode="minimal"
               onUrlClick={onUrlClick}
               onFileClick={onFileClick}
+              onProjectFileClick={onProjectFileClick}
+              onFactEntryClick={onFactEntryClick}
               className="text-sm [&_a]:underline [&_code]:bg-foreground/10 [&_p]:whitespace-pre-wrap"
             >
               {displayContent}

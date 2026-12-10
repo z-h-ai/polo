@@ -69,6 +69,8 @@ export interface JSONPreviewOverlayProps {
   data: unknown
   /** File path — shows dual-trigger menu badge with "Open" + "Reveal in {file manager}" */
   filePath?: string
+  /** POO-304 (FP-09): name-only header badge that wins over the path badge (no menu, no path). */
+  badgeTitle?: string
   /** Title to display in header (fallback when no filePath) */
   title?: string
   /** Theme mode */
@@ -100,6 +102,7 @@ export function JSONPreviewOverlay({
   onClose,
   data,
   filePath,
+  badgeTitle,
   title = 'JSON',
   theme = 'dark',
   error,
@@ -131,6 +134,7 @@ export function JSONPreviewOverlay({
         variant: 'blue',
       }}
       filePath={filePath}
+      badgeTitle={badgeTitle}
       title={title}
       theme={theme}
       error={error ? { label: t('preview.parseError'), message: error } : undefined}

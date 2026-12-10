@@ -47,7 +47,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useSetAtom } from 'jotai'
 import { useTranslation } from 'react-i18next'
-import { ChevronDown, ExternalLink, FileText, Globe, Layout, PanelRightClose, Plus, X } from 'lucide-react'
+import { Bookmark, ChevronDown, ExternalLink, FileText, Globe, Layout, PanelRightClose, Plus, X } from 'lucide-react'
 import { SimpleDropdown, SimpleDropdownItem } from '@polo-ai/ui'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import { useRovingTabIndex } from '@/hooks/keyboard/useRovingTabIndex'
@@ -231,9 +231,13 @@ export interface BrowserAreaTabStripProps {
   onStopAgent: (sessionId: string) => void
 }
 
-function tabIcon(kind: BrowserAreaTabInfo['kind']): typeof Globe {
-  if (kind === 'file-html') return FileText
-  if (kind === 'canvas') return Layout
+/** POO-304 (D4): fact-entry tabs get the Bookmark icon (界面题 6 — the tab carries an entry title + fact icon); other file tabs keep FileText. */
+function tabIcon(tab: Pick<BrowserAreaTabInfo, 'kind' | 'file'>): typeof Globe {
+  if (tab.kind === 'file-html') {
+    if (tab.file?.state === 'entry') return Bookmark
+    return FileText
+  }
+  if (tab.kind === 'canvas') return Layout
   return Globe
 }
 
@@ -548,7 +552,7 @@ export function BrowserAreaTabStrip({
         data-testid="browser-area-tab-row"
       >
         {visibleTabs.map((tab, tabIndex) => {
-          const Icon = tabIcon(tab.kind)
+          const Icon = tabIcon(tab)
           const isAgent = tab.role === 'agent'
           const isActive = tab.id === activeTabId
           const isFlashing = flashing.has(tab.id)
@@ -724,7 +728,7 @@ function OverflowMenu({ tabs, activeTabId, onActivateTab }: {
       }
     >
       {tabs.map((tab) => {
-        const Icon = tabIcon(tab.kind)
+        const Icon = tabIcon(tab)
         return (
           <SimpleDropdownItem
             key={tab.id}

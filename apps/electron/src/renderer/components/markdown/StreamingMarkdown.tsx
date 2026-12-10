@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { Markdown, type RenderMode } from '@polo-ai/ui'
+import { Markdown, type OnProjectFileClick, type OnFactEntryClick, type RenderMode } from '@polo-ai/ui'
 
 interface StreamingMarkdownProps {
   content: string
@@ -7,6 +7,9 @@ interface StreamingMarkdownProps {
   mode?: RenderMode
   onUrlClick?: (url: string) => void
   onFileClick?: (path: string) => void
+  /** POO-304 (D1): reference-link routing (project files / fact entries). */
+  onProjectFileClick?: OnProjectFileClick
+  onFactEntryClick?: OnFactEntryClick
 }
 
 interface Block {
@@ -103,14 +106,24 @@ const MemoizedBlock = React.memo(function Block({
   mode,
   onUrlClick,
   onFileClick,
+  onProjectFileClick,
+  onFactEntryClick,
 }: {
   content: string
   mode: RenderMode
   onUrlClick?: (url: string) => void
   onFileClick?: (path: string) => void
+  onProjectFileClick?: OnProjectFileClick
+  onFactEntryClick?: OnFactEntryClick
 }) {
   return (
-    <Markdown mode={mode} onUrlClick={onUrlClick} onFileClick={onFileClick}>
+    <Markdown
+      mode={mode}
+      onUrlClick={onUrlClick}
+      onFileClick={onFileClick}
+      onProjectFileClick={onProjectFileClick}
+      onFactEntryClick={onFactEntryClick}
+    >
       {content}
     </Markdown>
   )
@@ -122,7 +135,9 @@ const MemoizedBlock = React.memo(function Block({
     prev.content === next.content &&
     prev.mode === next.mode &&
     prev.onUrlClick === next.onUrlClick &&
-    prev.onFileClick === next.onFileClick
+    prev.onFileClick === next.onFileClick &&
+    prev.onProjectFileClick === next.onProjectFileClick &&
+    prev.onFactEntryClick === next.onFactEntryClick
   )
 })
 MemoizedBlock.displayName = 'MemoizedBlock'
@@ -149,6 +164,8 @@ export function StreamingMarkdown({
   mode = 'minimal',
   onUrlClick,
   onFileClick,
+  onProjectFileClick,
+  onFactEntryClick,
 }: StreamingMarkdownProps) {
   // Split into blocks - memoized to avoid recomputation
   // Must be called unconditionally to satisfy Rules of Hooks
@@ -160,7 +177,13 @@ export function StreamingMarkdown({
   // Not streaming - use simple Markdown (no block splitting needed)
   if (!isStreaming) {
     return (
-      <Markdown mode={mode} onUrlClick={onUrlClick} onFileClick={onFileClick}>
+      <Markdown
+        mode={mode}
+        onUrlClick={onUrlClick}
+        onFileClick={onFileClick}
+        onProjectFileClick={onProjectFileClick}
+        onFactEntryClick={onFactEntryClick}
+      >
         {content}
       </Markdown>
     )
@@ -184,6 +207,8 @@ export function StreamingMarkdown({
             mode={mode}
             onUrlClick={onUrlClick}
             onFileClick={onFileClick}
+            onProjectFileClick={onProjectFileClick}
+            onFactEntryClick={onFactEntryClick}
           />
         )
       })}
