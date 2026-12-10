@@ -53,7 +53,7 @@
  * in-memory restore transforms on them — no handwritten fixture shapes).
  */
 
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 if (process.env.POLO_AI_CLI_ARTIFACT_OUTPUT_DIR) {
@@ -64,6 +64,8 @@ if (process.env.POLO_AI_CLI_ARTIFACT_OUTPUT_DIR) {
 
 /** The renderer output the renderer build writes (vite.config.ts outDir). */
 export const RENDERER_DIST_DIR = 'apps/electron/dist/renderer'
+/** The main-process output directory (main.cjs and the POO-318 worker chunk). */
+export const MAIN_DIST_DIR = 'apps/electron/dist'
 
 /**
  * The pptx bubble formatter as the PATCH writes it: every dynamic field is
@@ -221,6 +223,44 @@ export function assertOfficePatchShapesInRendererOutput(
   return { chunks: chunkFiles.length }
 }
 
+/**
+ * POO-318 — the worker chunk the MAIN build must emit next to main.cjs. The
+ * `file:extract-document-text` handler resolves it via `__dirname` at runtime
+ * and refuses to convert in-process when it is missing, so an output tree
+ * without this file means every document-to-text extraction fails in the
+ * packaged app. Fail closed the same way here: the file must exist, be
+ * non-empty, and carry the structural `parentPort` marker (the worker entry's
+ * message-loop API — a property access no minifier can drop), which tells a
+ * REAL worker chunk apart from an empty/stale/overwritten file.
+ */
+export const DOCUMENT_TEXT_WORKER_CHUNK_FILE = 'document-text-worker.cjs'
+
+export function assertDocumentTextWorkerChunkInMainOutput(
+  mainDistDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { path: string; bytes: number } {
+  const chunkPath = join(mainDistDir, DOCUMENT_TEXT_WORKER_CHUNK_FILE)
+  let content: string
+  try {
+    content = readFile(chunkPath)
+  } catch {
+    throw new Error(
+      `Document-text worker chunk MISSING from the main output: ${chunkPath} — the main build (scripts/electron-build-main.ts / build:main) must emit it; the handler refuses in-process conversion (POO-318), so packaged document extraction would always fail.`,
+    )
+  }
+  if (content.length === 0) {
+    throw new Error(
+      `Document-text worker chunk is EMPTY: ${chunkPath} — rebuild the electron main bundle.`,
+    )
+  }
+  if (!content.includes('parentPort')) {
+    throw new Error(
+      `Document-text worker chunk carries no parentPort marker: ${chunkPath} — stale or overwritten chunk; rebuild the electron main bundle (POO-318).`,
+    )
+  }
+  return { path: chunkPath, bytes: statSync(chunkPath).size }
+}
+
 function main(): number {
   const requireOutput = process.argv.includes('--require-output')
   if (!requireOutput) {
@@ -232,6 +272,11 @@ function main(): number {
   const { chunks } = assertOfficePatchShapesInRendererOutput(rendererDistDir)
   console.log(
     `[assert-production-electron-output] Office patch shapes present in ${chunks} renderer chunk(s).`,
+  )
+  const mainDistDir = join(import.meta.dir, '..', MAIN_DIST_DIR)
+  const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
+  console.log(
+    `[assert-production-electron-output] Document-text worker chunk present: ${workerChunk.path} (${workerChunk.bytes} bytes).`,
   )
   return 0
 }

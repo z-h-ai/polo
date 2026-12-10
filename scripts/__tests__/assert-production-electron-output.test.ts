@@ -22,6 +22,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  assertDocumentTextWorkerChunkInMainOutput,
   assertOfficePatchShapesInRendererOutput,
   collectRendererChunkFiles,
 } from '../assert-production-electron-output'
@@ -37,6 +38,7 @@ const PPTX_LIB_PATH = join(
   'aiden0z-pptx-renderer.browser.es.js',
 )
 const RENDERER_DIST = join(REPO_ROOT, 'apps/electron/dist/renderer')
+const MAIN_DIST = join(REPO_ROOT, 'apps/electron/dist')
 
 /**
  * Restore transform — pptx: strip the patch's escape calls from the bubble
@@ -211,6 +213,58 @@ describe('assert-production-electron-output (structural shapes)', () => {
           (path) => transformed[chunkFiles.indexOf(path)] ?? '',
         ),
       ).toThrow(/Office patch shape assertion FAILED/)
+    },
+  )
+})
+
+describe('assert-production-electron-output (POO-318 document-text worker chunk)', () => {
+  it('fails closed when the chunk is missing from the main output', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(
+        /Document-text worker chunk MISSING.*poo318/,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed on an empty chunk and on a chunk without the parentPort marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      writeFileSync(chunkPath, '')
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/chunk is EMPTY/)
+      writeFileSync(chunkPath, 'console.log("not the worker")')
+      expect(() => assertDocumentTextWorkerChunkInMainOutput(root)).toThrow(/no parentPort marker/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('passes on a chunk carrying the structural parentPort marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo318-assert-'))
+    try {
+      const chunkPath = join(root, 'document-text-worker.cjs')
+      // The minified REAL chunk keeps the property access `.parentPort` (the
+      // worker_threads API) — a marker a minifier cannot drop.
+      writeFileSync(chunkPath, 'const p=require("worker_threads").parentPort;p.on("message",()=>{})')
+      const result = assertDocumentTextWorkerChunkInMainOutput(root)
+      expect(result.path).toBe(chunkPath)
+      expect(result.bytes).toBeGreaterThan(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  const mainDistExists = existsSync(MAIN_DIST)
+  const chunkExists = existsSync(join(MAIN_DIST, 'document-text-worker.cjs'))
+
+  it.skipIf(!mainDistExists || !chunkExists)(
+    'the REAL built main output passes the worker-chunk assertion',
+    () => {
+      const result = assertDocumentTextWorkerChunkInMainOutput(MAIN_DIST)
+      expect(result.bytes).toBeGreaterThan(0)
     },
   )
 })

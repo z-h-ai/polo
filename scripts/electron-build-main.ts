@@ -26,6 +26,11 @@ const PI_AGENT_SERVER_RESOURCE_DIR = join(ELECTRON_RESOURCES_DIR, "pi-agent-serv
 const WA_WORKER_DIR = join(ROOT_DIR, "packages/messaging-whatsapp-worker");
 const WA_WORKER_SOURCE = join(WA_WORKER_DIR, "src/worker.ts");
 const WA_WORKER_OUTPUT = join(WA_WORKER_DIR, "dist/worker.cjs");
+const DOCUMENT_TEXT_WORKER_SOURCE = join(
+  ROOT_DIR,
+  "packages/server-core/src/handlers/rpc/document-text-worker.ts",
+);
+const DOCUMENT_TEXT_WORKER_OUTPUT = join(DIST_DIR, "document-text-worker.cjs");
 
 // Load .env file if it exists
 function loadEnvFile(): void {
@@ -304,6 +309,53 @@ async function buildWhatsAppWorker(): Promise<void> {
   console.log("✅ WhatsApp worker built successfully");
 }
 
+// Build the document-text conversion worker (POO-318) — a worker_threads
+// entry bundled as its OWN chunk next to main.cjs. The extract-document-text
+// handler resolves it via `__dirname` at runtime (identical in dev and
+// packaged builds) and REFUSES to convert in-process when it is missing, so
+// a build without this chunk is a broken build — hence the existence +
+// syntax verification below.
+async function buildDocumentTextWorker(): Promise<void> {
+  if (!existsSync(DOCUMENT_TEXT_WORKER_SOURCE)) {
+    console.error("❌ Document-text worker source not found at", DOCUMENT_TEXT_WORKER_SOURCE);
+    process.exit(1);
+  }
+
+  console.log("📄 Building document-text worker...");
+
+  // markitdown-js is bundled IN (it is the only dependency of the worker
+  // entry), keeping the module off the main bundle. No electron/koffi
+  // externals needed — the worker touches neither.
+  const proc = spawn({
+    cmd: [
+      "bun", "run", "esbuild",
+      DOCUMENT_TEXT_WORKER_SOURCE,
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      "--target=node20",
+      `--outfile=${DOCUMENT_TEXT_WORKER_OUTPUT}`,
+    ],
+    cwd: ROOT_DIR,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) {
+    console.error("❌ Document-text worker build failed with exit code", exitCode);
+    process.exit(exitCode);
+  }
+
+  const verification = await verifyJsFile(DOCUMENT_TEXT_WORKER_OUTPUT);
+  if (!verification.valid) {
+    console.error("❌ Document-text worker chunk verification failed:", verification.error);
+    process.exit(1);
+  }
+
+  console.log("✅ Document-text worker built successfully");
+}
+
 async function main(): Promise<void> {
   loadEnvFile();
 
@@ -334,6 +386,9 @@ async function main(): Promise<void> {
 
   // Build WhatsApp worker (Baileys subprocess — optional package)
   await buildWhatsAppWorker();
+
+  // Build the document-text worker chunk (POO-318, next to main.cjs)
+  await buildDocumentTextWorker();
 
   const buildDefines = getBuildDefines();
 
