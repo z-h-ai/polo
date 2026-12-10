@@ -114,7 +114,14 @@ mock.module('@polo-ai/ui', () => {
     onOpenFileExternal: (path: string) => { platformActionCalls.push({ action: 'openFileExternal', path }) },
     onRevealInFinder: (path: string) => { platformActionCalls.push({ action: 'revealInFinder', path }) },
   })
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, classifyFile, usePlatform }
+  // POO-321 复查 (P2-6): FileTabContent → OfficeDocumentView imports these
+  // two office components from the same barrel — without the named exports
+  // the whole suite died at link time (`Export named 'OfficeTextVersion'
+  // not found`) since ecc274eb8. Passthroughs: the office dispatch itself is
+  // covered by the REALDOC/OFFICE harness; here only the import must resolve.
+  const OfficePreview = ({ children }: any) => createElement('div', null, children ?? null)
+  const OfficeTextVersion = ({ children }: any) => createElement('div', null, children ?? null)
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, usePlatform }
 })
 
 const toastCalls: Record<string, string | undefined> = {}

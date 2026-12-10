@@ -49,7 +49,7 @@ preload + harness main（esbuild，metafile 泄漏断言）。`renderer/assets/x
 | OFFICE-01 | docx 真实渲染：office-preview 就绪 + office-docx-content + 头部按钮只含缩放/适合宽度/关闭、无文件名路径 | 通过（6 checks） | `OFFICE-01.json`、`OFFICE-01-docx-rendered.png/.capture.json` |
 | OFFICE-02 | 两表 xlsx：office-xlsx-content + office-xlsx-sheet-tabs（2 页签） | 通过（6） | `OFFICE-02.json`、`OFFICE-02-xlsx-rendered.png/.capture.json` |
 | OFFICE-03 | pptx：office-pptx-content + 头部边界 | 通过（5） | `OFFICE-03.json`、`OFFICE-03-pptx-rendered.png/.capture.json` |
-| REALDOC-01..05 | 真实办公软件保存的文档（`POO304_REALDOC_DIR`，槽位 docx×2 + xlsx×2 + pptx×1）：与 OFFICE 组同款契约（office-preview 就绪含 xlsx 二级 pending、头部边界、控制台 0 error），渲染失败断言正确退回文字版/cannot-preview 并 claim console error；pptx 先步进滚动物化全部页再截缩放全览（zoom 0.4 落进可见区；含滚动/布局诊断）；docx 有表格时追加表格元素特写；每份全景 + 内容区特写（`captureRegion` 元素区域裁剪，dpr 感知 + 钳制入收据）+ 还原度结构探针（页/图片/表格/页签/帧计数） | 跳过（未设 `POO304_REALDOC_DIR`）；带环境变量的走查结果见运行记录 | `REALDOC-XX.json`、`REALDOC-XX-<kind>-full.png`、`REALDOC-XX-<kind>-content.png`（各带 .capture.json；pptx 另有 `-content-overview`，docx 有表格时另有 `-content-table`） |
+| REALDOC-01..05 | 真实办公软件保存的文档（`POO304_REALDOC_DIR`，槽位 docx×2 + xlsx×2 + pptx×1）：与 OFFICE 组同款契约（office-preview 就绪含 xlsx 二级 pending、头部边界、控制台 0 error），渲染失败断言正确退回文字版/cannot-preview 并 claim console error；**POO-321 (OFFSZ) 断言**——REALDOC-05 (pptx)：OFFSZ-01 首帧宽度自适应（帧宽 ≈ office-pptx-content clientWidth − 32、≥400px、非 200px 钳制）、OFFSZ-02 滚动可达（office-preview-scroll scrollHeight > clientHeight 且步进滚动 scrollTop 到 max）、OFFSZ-03 面板重算跟随（分隔条键盘步进 = 与拖拽同一条 setWidthRatio 路径的原子宽度变化，ResizeObserver 触发后帧宽跟随重算；真实驱动于 harness 内）；REALDOC-01 (docx) 对照高度行为不回退（超高内容仍可滚到底）；pptx 物化全部页后截缩放全览（zoom 按 deck 自然高度动态计算、上限 0.4——POO-321 复查 P1 修后帧按真实面板宽定尺寸，固定 0.4 不再能让多页 deck 一屏看全；可达性由 OFFSZ-02 的真实滚动证明）；含滚动/布局诊断（pptxScrollDiag：首帧/容器几何）；docx 有表格时追加表格元素特写；每份全景 + 内容区特写（`captureRegion` 元素区域裁剪，dpr 感知 + 钳制入收据）+ 还原度结构探针（页/图片/表格/页签/帧计数） | 跳过（未设 `POO304_REALDOC_DIR`）；带环境变量的走查结果见运行记录 | `REALDOC-XX.json`、`REALDOC-XX-<kind>-full.png`、`REALDOC-XX-<kind>-content.png`（各带 .capture.json；pptx 另有 `-content-overview`，docx 有表格时另有 `-content-table`） |
 | TEXT-01 | >25MiB 真实 xlsx → 文字版本（notice + 用默认应用打开），office-preview 全程未出现 | 通过（6） | `TEXT-01.json`、`TEXT-01-big-xlsx-text-version.png/.capture.json` |
 | SEC-01 | docx `javascript:` 超链接点击：location 不变、零外呼 | 通过（4） | `SEC-01.json`、`SEC-01-docx-javascript-link.png/.capture.json` |
 | SEC-02 | xlsx 渲染根 mouseover/click：window.alert 0 次 | 通过（3） | `SEC-02.json`、`SEC-02-xlsx-alert-probe.png/.capture.json` |
@@ -72,6 +72,17 @@ preload + harness main（esbuild，metafile 泄漏断言）。`renderer/assets/x
 `POO304_REALDOC_DIR` 跑 REALDOC-01..05，五份真实办公软件文档全部走 office
 内置渲染（docx×2 / xlsx×2 含公式工作簿 / pptx×1），头部契约与控制台 0 error
 全中，证据归档在仓库外走查目录（截图 PNG + .capture.json + 场景 JSON）。
+POO-321 复查修复轮（2026-12-10，P1 缩放反向失效 + 6 条 P2）：带
+`POO304_REALDOC_DIR` 全量 23/23 通过（154 checks，五份真实文档全走 office 渲
+染）。REALDOC-05 新增断言全中：P1 缩放契约（驱动头部真实缩放按钮）——57%
+帧视觉宽 327.2px（= 574×0.57，±10 内、小于面板宽、无横向溢出），重置后放大
+250% 帧 1435px（= 574×2.5，±30 内）且横向溢出（scrollWidth 1510 > clientWidth
+638），重置回 574px / 100%；懒渲染物化 11/11 帧真实渲染（判据 = 帧 host 内有
+渲染产物）；OFFSZ-01/03 读数前有界等待帧宽收敛到期望几何（±4）；缩放全览特
+写恢复整份 deck 一屏（动态 zoom 0.174，11 页全见）。ui office 7 文件 40 用例、
+RightSidebarPane interaction 18 用例与 BrowserAreaTabStrip interaction 59 用例
+（复查 P2-6 恢复运行）全绿；harness tsc 与 typecheck:all 过；lint:electron
+9 errors 与基线一致。
 
 ## 夹具边界（真实链路 vs 夹具桥）
 
