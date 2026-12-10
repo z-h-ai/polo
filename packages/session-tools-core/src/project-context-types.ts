@@ -116,6 +116,12 @@ export interface ProjectContextFacade {
    * user review/confirmation. Performs NO database write and NO disk write.
    */
   proposeSkill?(draft: ProposeProjectSkillDraftInput): Promise<ProposeProjectSkillResult>;
+  /**
+   * POO-305: emit a structured project prompt draft event to the renderer for
+   * user confirmation (CMD-06). Performs NO database write; the contract's
+   * field rules re-validate here (server-core owns the generated contract).
+   */
+  proposePrompt?(draft: ProposeProjectPromptDraftInput): Promise<ProposeProjectPromptResult>;
 }
 
 // ============================================================
@@ -273,5 +279,42 @@ export interface ProposeProjectSkillDraftInput {
 }
 
 export type ProposeProjectSkillResult =
+  | { ok: true; draftId: string }
+  | { ok: false; error: string };
+
+// ============================================================
+// Project Prompt Draft Tool (POO-305) — propose_project_prompt
+// ============================================================
+
+export const PROPOSE_PROJECT_PROMPT_TOOL_NAME = 'propose_project_prompt' as const;
+
+// Limits mirrored from the generated project-prompts contract
+// (PROJECT_PROMPT_NAME_MAX_CHARS / _DESCRIPTION_MAX_CHARS / _BODY_MAX_BYTES).
+// This package stays dependency-free (@polo-ai/shared is NOT a dependency —
+// see question-types.ts / goal-types.ts), so the FULL contract rules (name
+// pattern, reserved build-in names, NUL guard, UTF-8 byte ceiling) re-run in
+// the server-core facade against the contract schemas themselves.
+export const PROPOSE_PROJECT_PROMPT_MAX_NAME_CHARS = 64;
+export const PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS = 500;
+export const PROPOSE_PROJECT_PROMPT_MAX_BODY_CHARS = 100 * 1024;
+
+export const ProposeProjectPromptArgsSchema = z.object({
+  name: z.string().trim().min(1).max(PROPOSE_PROJECT_PROMPT_MAX_NAME_CHARS)
+    .describe('The prompt display name — it IS the /name invocation token. Chinese characters, letters, digits, "-" and "_" only; no whitespace, no "/"'),
+  description: z.string().trim().min(1).max(PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS)
+    .describe('What the prompt does and when to use it (required)'),
+  body: z.string().min(1).max(PROPOSE_PROJECT_PROMPT_MAX_BODY_CHARS)
+    .describe('Instruction body. Use $ARGUMENTS to mark where the arguments the user typed after /name are inserted'),
+}).strict();
+
+export type ProposeProjectPromptArgs = z.output<typeof ProposeProjectPromptArgsSchema>;
+
+export interface ProposeProjectPromptDraftInput {
+  name: string;
+  description: string;
+  body: string;
+}
+
+export type ProposeProjectPromptResult =
   | { ok: true; draftId: string }
   | { ok: false; error: string };

@@ -5,13 +5,16 @@ import type {
   ProjectContextSearchHit,
   ProposeProjectSkillDraftInput,
   ProposeProjectSkillResult,
+  ProposeProjectPromptDraftInput,
+  ProposeProjectPromptResult,
 } from '@polo-ai/session-tools-core'
 import type {
   PcEntryMutationResponse,
   PcReadPageResponse,
   PcScopedSearchResponse,
 } from '@polo-ai/shared/admin/project-context-contract'
-import type { ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
+import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
+import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
@@ -86,6 +89,11 @@ export interface ProjectContextToolFacadeInput {
    * to disk or DB.
    */
   emitProjectSkillDraft?: (draft: ProjectSkillDraftProposedEvent) => void
+  /**
+   * POO-305: host-owned event emitter for `propose_project_prompt` drafts
+   * (CMD-06) — same ephemeral discipline.
+   */
+  emitProjectPromptDraft?: (draft: ProjectPromptDraftProposedEvent) => void
 }
 
 /**
@@ -317,6 +325,57 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         createdAt: new Date().toISOString(),
       }
       input.emitProjectSkillDraft(event)
+      return { ok: true, draftId }
+    },
+
+    // POO-305 (CMD-06): emit a structured project prompt draft to the
+    // renderer. NO DB write. The generated contract's field rules (name
+    // pattern/length/reserved, description, body, NUL guard, UTF-8 byte
+    // ceiling) re-validate here — server-core owns the contract import; the
+    // dependency-free session-tools-core only carries the structural shape.
+    async proposePrompt(draft: ProposeProjectPromptDraftInput): Promise<ProposeProjectPromptResult> {
+      const current = deps.sessionManager
+        .getSessions()
+        .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+      const productSpaceId = current?.productSpaceId
+      const projectId = current?.projectId
+      if (!isProjectSessionAuthorizedNow({
+        workspaceId,
+        sessionProductSpaceId: productSpaceId ?? null,
+        sessionProjectId: projectId ?? null,
+      }) || !productSpaceId || !projectId) {
+        return { ok: false, error: 'not_authorized' }
+      }
+      if (typeof input.emitProjectPromptDraft !== 'function') {
+        return { ok: false, error: 'draft_channel_unavailable' }
+      }
+
+      const contractCheck = CreateProjectPromptInputSchema.safeParse({
+        name: draft.name,
+        description: draft.description,
+        body: draft.body,
+      })
+      if (!contractCheck.success) {
+        const issue = contractCheck.error.issues[0]
+        return { ok: false, error: `pprompt_validation_error: ${issue?.message ?? 'invalid prompt draft'}` }
+      }
+      if (new TextEncoder().encode(draft.body).byteLength > PROJECT_PROMPT_BODY_MAX_BYTES) {
+        return { ok: false, error: 'pprompt_validation_error: body exceeds the 100KB byte ceiling' }
+      }
+
+      const draftId = randomUUID()
+      const event: ProjectPromptDraftProposedEvent = {
+        draftId,
+        sessionId,
+        workspaceId,
+        productSpaceId,
+        projectId,
+        name: draft.name,
+        description: draft.description,
+        body: draft.body,
+        createdAt: new Date().toISOString(),
+      }
+      input.emitProjectPromptDraft(event)
       return { ok: true, draftId }
     },
   }

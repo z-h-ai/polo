@@ -256,7 +256,7 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
     rmSync(exportDir, { recursive: true, force: true })
   })
 
-  it('registers all 21 pskill RPC handlers and marks all 22 pskill channels as LOCAL_ONLY', () => {
+  it('registers all 22 pskill RPC handlers and marks all 23 pskill channels as LOCAL_ONLY', () => {
     const { server, handlers } = createMockRpcServer()
     const deps = {
       sessionManager: { getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }] },
@@ -265,7 +265,9 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
 
     registerProjectSkillsHandlers(server, deps)
 
-    expect(PROJECT_SKILLS_HANDLED_CHANNELS.length).toBe(21)
+    // POO-306 D2 added pskill:listCallable (DRAFT_PROPOSED is the push-only
+    // +1 that keeps LOCAL_ONLY ahead of handled).
+    expect(PROJECT_SKILLS_HANDLED_CHANNELS.length).toBe(22)
     for (const ch of PROJECT_SKILLS_HANDLED_CHANNELS) {
       expect(handlers.has(ch)).toBe(true)
       expect(LOCAL_ONLY_CHANNELS.has(ch)).toBe(true)

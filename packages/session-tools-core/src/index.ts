@@ -174,6 +174,12 @@ export {
   PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES,
   ProposeProjectSkillFileSchema,
   ProposeProjectSkillArgsSchema,
+  // Project prompt draft tool (propose_project_prompt) — POO-305
+  PROPOSE_PROJECT_PROMPT_TOOL_NAME,
+  PROPOSE_PROJECT_PROMPT_MAX_NAME_CHARS,
+  PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS,
+  PROPOSE_PROJECT_PROMPT_MAX_BODY_CHARS,
+  ProposeProjectPromptArgsSchema,
 } from './project-context-types.ts';
 
 export type {
@@ -187,6 +193,9 @@ export type {
   ProposeProjectSkillDraftFile,
   ProposeProjectSkillDraftInput,
   ProposeProjectSkillResult,
+  ProposeProjectPromptArgs,
+  ProposeProjectPromptDraftInput,
+  ProposeProjectPromptResult,
 } from './project-context-types.ts';
 
 // Session MCP server spawn spec (dependency-free leaf — see spawn-spec.ts)

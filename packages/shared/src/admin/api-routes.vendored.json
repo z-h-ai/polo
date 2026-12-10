@@ -2779,6 +2779,38 @@
       ]
     },
     {
+      "path": "/api/projects/[projectId]/prompts",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/prompts/[promptId]",
+      "methods": [
+        "DELETE",
+        "PATCH"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/prompts/[promptId]/proposals",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/prompts/proposals",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/prompts/proposals/[proposalId]/decide",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/projects/[projectId]/skills",
       "methods": [
         "GET",

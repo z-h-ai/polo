@@ -492,6 +492,34 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(screen.getByTestId('project-skill-row-contract-review')).toBeTruthy()
   })
 
+  it('POO-305 CMD-11: the name screens by pinyin initials too (fb → 发布检查清单) and still keeps raw-name hits', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [
+        makeSkill({ slug: 'release-checklist', name: '发布检查清单', description: '上线前的检查项核对' }),
+        makeSkill({ slug: 'sales-playbook', name: '销售话术助手', description: '区域口径' }),
+      ],
+      initialEnablements: [],
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+
+    // Initials of the name (f-b…), the Proof line.
+    fireEvent.change(screen.getByTestId('project-skills-search'), { target: { value: 'fb' } })
+    expect(screen.getByTestId('project-skill-row-release-checklist')).toBeTruthy()
+    expect(screen.queryByTestId('project-skill-row-sales-playbook')).toBeNull()
+
+    // The verbatim name still hits (tier 1), and an unrelated query kills both.
+    fireEvent.change(screen.getByTestId('project-skills-search'), { target: { value: '发布' } })
+    expect(screen.getByTestId('project-skill-row-release-checklist')).toBeTruthy()
+    fireEvent.change(screen.getByTestId('project-skills-search'), { target: { value: '完全无关' } })
+    expect(screen.queryByTestId('project-skill-row-release-checklist')).toBeNull()
+    expect(screen.queryByTestId('project-skill-row-sales-playbook')).toBeNull()
+  })
+
   it('[P1-2 & P1-3] filters bundled skills out of spaceSkills and resolves single PanelHeader title without session ListFilter', async () => {
     const {
       activateProjectSkillsNav,

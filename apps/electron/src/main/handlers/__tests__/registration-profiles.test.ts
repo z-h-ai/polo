@@ -77,6 +77,15 @@ function createMockDeps(): HandlerDeps {
       onInteracted: () => {},
       onElementPickerEvent: () => {},
       onDownloadEvent: () => {},
+      // POO-306 (drive-by on the same pre-existing-red pattern as the U3b
+      // slot in registration.test.ts): U7's onAgentControlActivated and
+      // onAreaShortcut slots are missing from this double — baseline
+      // 5c28e3b48 red; registerBrowserHandlers threw before any assertion
+      // ran. Slot additions only, no behavior change.
+      onAgentControlActivated: () => {},
+      onAreaShortcut: () => {},
+      onOpenLinkInNewTab: () => {},
+      onFindResult: () => {},
     } as unknown as NonNullable<HandlerDeps['browserPaneManager']>,
     oauthFlowStore: {
       store: () => {},
@@ -112,6 +121,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     resources,
     transfer,
     projectSkills,
+    projectPrompts,
     projectMembers,
     projectContext,
     myApps,
@@ -136,6 +146,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     import('@polo-ai/server-core/handlers/rpc/resources'),
     import('@polo-ai/server-core/handlers/rpc/transfer'),
     import('@polo-ai/server-core/handlers/rpc/project-skills'),
+    import('@polo-ai/server-core/handlers/rpc/project-prompts'),
     import('@polo-ai/server-core/handlers/rpc/project-members'),
     import('@polo-ai/server-core/handlers/rpc/project-context'),
     import('@polo-ai/server-core/handlers/rpc/my-apps'),
@@ -162,6 +173,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     ...resources.HANDLED_CHANNELS,
     ...transfer.HANDLED_CHANNELS,
     ...projectSkills.PROJECT_SKILLS_HANDLED_CHANNELS,
+    ...projectPrompts.PROJECT_PROMPTS_HANDLED_CHANNELS,
     ...projectMembers.PROJECT_MEMBERS_HANDLED_CHANNELS,
     ...projectContext.PROJECT_CONTEXT_HANDLED_CHANNELS,
     ...myApps.MY_APPS_HANDLED_CHANNELS,

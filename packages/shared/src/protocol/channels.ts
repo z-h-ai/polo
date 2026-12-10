@@ -514,6 +514,10 @@ export const RPC_CHANNELS = {
   // Every channel is LOCAL_ONLY (see routing.ts) and carries pskill_* coded errors.
   projectSkills: {
     LIST: 'pskill:list',
+    // POO-306 D2: the merged "nameable in this project" read for the
+    // composer ('+' menu / '$' panel) — the same list the model loads per
+    // turn, so what the picker shows is exactly what a mention resolves.
+    LIST_CALLABLE: 'pskill:listCallable',
     GET_SOURCE: 'pskill:getSource',
     GET_FILES: 'pskill:getFiles',
     CREATE: 'pskill:create',
@@ -538,6 +542,22 @@ export const RPC_CHANNELS = {
     GET_PROPOSAL_FILES: 'pskill:getProposalFiles',
     DECIDE_PROPOSAL: 'pskill:decideProposal',
     COPY_SPACE_SKILL: 'pskill:copySpaceSkillToProject',
+  },
+  // Enterprise Project Prompts (POO-305): project-scoped reusable prompt
+  // templates (常用提示词) — the `/名称` expansion source, its management
+  // page, and the chat draft events. Every channel is LOCAL_ONLY (see
+  // routing.ts) and carries pprompt_* coded errors.
+  projectPrompts: {
+    LIST: 'pprompt:list',
+    CREATE: 'pprompt:create',
+    UPDATE: 'pprompt:update',
+    DELETE: 'pprompt:delete',
+    SUBMIT_PROPOSAL: 'pprompt:submitProposal',
+    LIST_PROPOSALS: 'pprompt:listProposals',
+    DECIDE_PROPOSAL: 'pprompt:decideProposal',
+    // Ephemeral draft event from the propose_project_prompt tool — renderer
+    // consumption only, no DB write.
+    DRAFT_PROPOSED: 'pprompt:draftProposed',
   },
   // Enterprise project members (POO-196 追加轮): the account-scoped create and
   // create-receipt commands plus the committed-space roster/invitation reads.

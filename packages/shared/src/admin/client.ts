@@ -38,6 +38,29 @@ import {
   type UpdateProjectSkillInput,
 } from './project-skills-contract.ts';
 import {
+  PROJECT_PROMPT_ERROR_CODES,
+  CreateProjectPromptInputSchema,
+  DecideProjectPromptProposalInputSchema,
+  DeleteProjectPromptResponseSchema,
+  DecideProjectPromptProposalResponseSchema,
+  ListProjectPromptProposalsResponseSchema,
+  ListProjectPromptsResponseSchema,
+  ProjectPromptMutationResponseSchema,
+  SubmitProjectPromptProposalInputSchema,
+  SubmitProjectPromptProposalResponseSchema,
+  UpdateProjectPromptInputSchema,
+  type CreateProjectPromptInput,
+  type DecideProjectPromptProposalInput,
+  type DecideProjectPromptProposalResponse,
+  type DeleteProjectPromptResponse,
+  type ListProjectPromptProposalsResponse,
+  type ListProjectPromptsResponse,
+  type ProjectPromptMutationResponse,
+  type SubmitProjectPromptProposalInput,
+  type SubmitProjectPromptProposalResponse,
+  type UpdateProjectPromptInput,
+} from './project-prompts-contract.ts';
+import {
   PC_ERROR_CODES,
   PcAssetListResponseSchema,
   PcAssetVersionsResponseSchema,
@@ -458,6 +481,10 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // POO-253: the generated project-skills contract owns this list; pskill_*
   // codes pass through verbatim onto AdminError.errorCode.
   ...PROJECT_SKILLS_ERROR_CODES,
+  // POO-305: the generated project-prompts contract owns this list; pprompt_*
+  // codes pass through verbatim onto AdminError.errorCode (same discipline as
+  // pskill_* above).
+  ...PROJECT_PROMPT_ERROR_CODES,
   // POO-223: local (non-server) failures carry stable codes too, so the UI
   // copy and the diagnostic log branch on the same identifier. They are never
   // read off a wire response in practice; registering them keeps
@@ -3078,6 +3105,159 @@ export class AdminClient {
     const parsed = this.readSuccessResponse(response, DecideProjectSkillProposalResponseSchema);
     if (parsed.proposal.id !== proposalId || parsed.proposal.projectId !== projectId) {
       throw new AdminError('Project skill proposal decision response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  // -------------------------------------------------------------------------
+  // Project prompts (POO-305) — 常用提示词 (reusable prompt templates scoped
+  // to a Project). Same layering as the project-skills block above: every
+  // response is validated against the generated project-prompts-contract and
+  // checked against the requested scope.
+  // -------------------------------------------------------------------------
+
+  /** GET /api/projects/{projectId}/prompts — list project prompts + caller flags. */
+  async listProjectPrompts(
+    accessToken: string,
+    projectId: string,
+    options?: { revision?: string; etag?: string },
+  ): Promise<ListProjectPromptsResponse | { notModified: true; revision: string | null }> {
+    const query = new URLSearchParams();
+    if (options?.revision) query.set('revision', options.revision);
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    const headers: Record<string, string> = {};
+    if (options?.etag) headers['If-None-Match'] = options.etag;
+    let observedRevision: string | null = null;
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/prompts${suffix}`,
+      {
+        method: 'GET',
+        accessToken,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        allowNotModified: true,
+        onResponse: (res) => {
+          observedRevision = res.headers.get('x-project-prompts-revision');
+        },
+      },
+    );
+    if (response === undefined) {
+      return { notModified: true, revision: observedRevision };
+    }
+    const parsed = this.readSuccessResponse(response, ListProjectPromptsResponseSchema);
+    if (parsed.projectId !== projectId) {
+      throw new AdminError('Project prompts response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/prompts — create a project prompt. */
+  async createProjectPrompt(
+    accessToken: string,
+    projectId: string,
+    input: CreateProjectPromptInput,
+  ): Promise<ProjectPromptMutationResponse> {
+    const payload = CreateProjectPromptInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/prompts`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectPromptMutationResponseSchema);
+    if (parsed.prompt.projectId !== projectId) {
+      throw new AdminError('Created project prompt response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** PATCH /api/projects/{projectId}/prompts/{promptId} — update name/description/body. */
+  async updateProjectPrompt(
+    accessToken: string,
+    projectId: string,
+    promptId: string,
+    input: UpdateProjectPromptInput,
+  ): Promise<ProjectPromptMutationResponse> {
+    const payload = UpdateProjectPromptInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/prompts/${encodeURIComponent(promptId)}`,
+      { method: 'PATCH', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectPromptMutationResponseSchema);
+    if (parsed.prompt.projectId !== projectId || parsed.prompt.id !== promptId) {
+      throw new AdminError('Updated project prompt response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** DELETE /api/projects/{projectId}/prompts/{promptId} — delete (creator or owner/manager). */
+  async deleteProjectPrompt(
+    accessToken: string,
+    projectId: string,
+    promptId: string,
+  ): Promise<DeleteProjectPromptResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/prompts/${encodeURIComponent(promptId)}`,
+      { method: 'DELETE', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, DeleteProjectPromptResponseSchema);
+    // The contract's delete answer carries only { contractVersion, deleted } —
+    // no echoable projectId, so unlike the skills delete there is no scope
+    // assertion to make here.
+    void projectId;
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/prompts/{promptId}/proposals — submit a member change proposal. */
+  async submitProjectPromptProposal(
+    accessToken: string,
+    projectId: string,
+    promptId: string,
+    input: SubmitProjectPromptProposalInput,
+  ): Promise<SubmitProjectPromptProposalResponse> {
+    const payload = SubmitProjectPromptProposalInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/prompts/${encodeURIComponent(promptId)}/proposals`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, SubmitProjectPromptProposalResponseSchema);
+    if (parsed.proposal.projectId !== projectId || parsed.proposal.promptId !== promptId) {
+      throw new AdminError('Project prompt proposal response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** GET /api/projects/{projectId}/prompts/proposals — reviewable pending proposals. */
+  async listProjectPromptProposals(
+    accessToken: string,
+    projectId: string,
+  ): Promise<ListProjectPromptProposalsResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/prompts/proposals`,
+      { method: 'GET', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, ListProjectPromptProposalsResponseSchema);
+    // The contract's list answer carries only { contractVersion, proposals } —
+    // no echoable projectId, so the scope assertion rides on each proposal's
+    // own projectId field instead (empty list asserts vacuously).
+    if (parsed.proposals.some(proposal => proposal.projectId !== projectId)) {
+      throw new AdminError('Project prompt proposals response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/prompts/proposals/{proposalId}/decide — adopt or reject. */
+  async decideProjectPromptProposal(
+    accessToken: string,
+    projectId: string,
+    proposalId: string,
+    input: DecideProjectPromptProposalInput,
+  ): Promise<DecideProjectPromptProposalResponse> {
+    const payload = DecideProjectPromptProposalInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/prompts/proposals/${encodeURIComponent(proposalId)}/decide`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, DecideProjectPromptProposalResponseSchema);
+    if (parsed.proposal.id !== proposalId || parsed.proposal.projectId !== projectId) {
+      throw new AdminError('Project prompt proposal decision response failed its scope boundary', 'SERVER_ERROR');
     }
     return parsed;
   }

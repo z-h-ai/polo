@@ -243,12 +243,20 @@ export function extractBadges(
 
     // For skills, create fully-qualified rawText (pluginName:slug) so the agent
     // receives the correct format for the SDK's Skill tool. Plugin name depends
-    // on which tier the skill came from: workspace → workspaceId, project/global → AGENTS_PLUGIN_NAME
+    // on which tier the skill came from: workspace → workspaceId, global →
+    // AGENTS_PLUGIN_NAME. POO-306 D3: project-scope skills (the enterprise
+    // project tier, the local {project}/.agents/skills tier, and space skills
+    // on a project session) keep the BARE `[skill:slug]` the
+    // composer inserted — the server's mention regex accepts both spellings.
     let rawText = match.fullMatch
     if (match.type === 'skill') {
       const skill = skillsBySlug.get(match.id)
-      const pluginName = skill?.source === 'workspace' ? workspaceId : AGENTS_PLUGIN_NAME
-      rawText = `[skill:${pluginName}:${match.id}]`
+      if (skill?.source === 'project') {
+        rawText = `[skill:${match.id}]`
+      } else {
+        const pluginName = skill?.source === 'workspace' ? workspaceId : AGENTS_PLUGIN_NAME
+        rawText = `[skill:${pluginName}:${match.id}]`
+      }
     }
 
     return {

@@ -700,9 +700,20 @@ export interface OpenUsedSkillBusEvent {
   skill: UsedSkillRef
 }
 
+/**
+ * POO-306 D4: the composer's 「添加技能到项目…」 asks the shell to open the
+ * project skills view (its 导入 / 从我的技能添加 / 在对话中创建 entries).
+ * Same renderer-local bus discipline as the other project-skills events —
+ * the composer only knows its project id, the shell owns the view.
+ */
+export interface OpenProjectSkillsViewBusEvent {
+  projectId: string
+}
+
 const skillSavedListeners = new Set<(event: ProjectSkillSavedBusEvent) => void>()
 const openDetailListeners = new Set<(event: OpenProjectSkillDetailBusEvent) => void>()
 const openUsedSkillListeners = new Set<(event: OpenUsedSkillBusEvent) => void>()
+const openProjectSkillsViewListeners = new Set<(event: OpenProjectSkillsViewBusEvent) => void>()
 
 export function publishProjectSkillSaved(projectId: string, skill: ProjectSkill): void {
   const event: ProjectSkillSavedBusEvent = { projectId, skill }
@@ -741,4 +752,16 @@ export function subscribeOpenUsedSkill(
 ): () => void {
   openUsedSkillListeners.add(listener)
   return () => { openUsedSkillListeners.delete(listener) }
+}
+
+/** POO-306: the composer's 「添加技能到项目…」 opens the skills view. */
+export function publishOpenProjectSkillsView(event: OpenProjectSkillsViewBusEvent): void {
+  for (const listener of openProjectSkillsViewListeners) listener(event)
+}
+
+export function subscribeOpenProjectSkillsView(
+  listener: (event: OpenProjectSkillsViewBusEvent) => void,
+): () => void {
+  openProjectSkillsViewListeners.add(listener)
+  return () => { openProjectSkillsViewListeners.delete(listener) }
 }

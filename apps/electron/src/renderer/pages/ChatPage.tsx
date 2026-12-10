@@ -48,6 +48,9 @@ import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/proj
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
 import { ProjectSkillDraftCard } from '@/components/project-skills/ProjectSkillDraftCard'
+import { ProjectPromptDraftCard } from '@/components/project-prompts/ProjectPromptDraftCard'
+import { refreshProjectPrompts } from '@/atoms/projectPrompts'
+import { publishOpenProjectPromptsView } from '@/components/project-prompts/project-prompts-utils'
 import { publishOpenProjectSkillDetail, publishProjectSkillSaved } from '@/components/project-skills/project-skills-utils'
 import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area'
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
@@ -930,6 +933,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     />
   ) : null
 
+  // POO-305 (CMD-06): ephemeral prompt draft card — a saved prompt refreshes
+  // the shared directory (atom registry); 查看常用提示词 opens the prompts
+  // view with the saved prompt selected (bus event).
+  const projectPromptDraftCard = showProjectTabs && projectScope ? (
+    <ProjectPromptDraftCard
+      sessionId={sessionId}
+      scope={projectScope}
+      onPromptSaved={() => refreshProjectPrompts()}
+      onViewPrompt={(prompt) => publishOpenProjectPromptsView({ projectId: projectScope.projectId, selectPromptId: prompt.id })}
+      onContinueEditing={() => dispatchFocusInputEvent({ sessionId })}
+    />
+  ) : null
+
   // S-01: staging a share snapshots {text, attachments, sessionTitle} at
   // share-click time instead of keeping the live message. ChatPage re-renders
   // on session streaming and metadata updates; a target rebuilt per render
@@ -1401,6 +1417,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onOpenProjectAsset={handlePreviewProjectAsset}
                   onOpenProjectEntry={handlePreviewProjectEntry}
                   projectSkillDraftCard={projectSkillDraftCard}
+                  projectPromptDraftCard={projectPromptDraftCard}
                 />
               </div>
               {showProjectTabs && projectScope && (
@@ -1544,6 +1561,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onOpenProjectAsset={handlePreviewProjectAsset}
               onOpenProjectEntry={handlePreviewProjectEntry}
               projectSkillDraftCard={projectSkillDraftCard}
+              projectPromptDraftCard={projectPromptDraftCard}
             />
           </div>
           {showProjectTabs && projectScope && (

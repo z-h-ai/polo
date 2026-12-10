@@ -1915,7 +1915,8 @@ export class PiAgent extends BaseAgent {
       // registration must never expose project files outside the fence.
       // POO-215: the distillation suggestion rides the same gate.
       // POO-253: propose_project_skill rides the same project-session gate.
-      if ((toolName === 'project_context_search' || toolName === 'project_context_read' || toolName === 'project_context_suggest' || toolName === 'propose_project_skill') && !this.allowProjectContext) {
+      // POO-305: propose_project_prompt rides it too (CMD-06).
+      if ((toolName === 'project_context_search' || toolName === 'project_context_read' || toolName === 'project_context_suggest' || toolName === 'propose_project_skill' || toolName === 'propose_project_prompt') && !this.allowProjectContext) {
         return {
           content: '当前会话不在项目共享范围内',
           isError: true,

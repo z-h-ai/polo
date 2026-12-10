@@ -27,6 +27,7 @@ import type {
   NewWindowFailureReason,
 } from './dto'
 import type { ProjectSkillDraftProposedEvent } from './project-skills'
+import type { ProjectPromptDraftProposedEvent } from './project-prompts'
 
 export interface BroadcastEventMap {
   // Session events (workspace-scoped via broadcastToWorkspace)
@@ -41,6 +42,8 @@ export interface BroadcastEventMap {
   [RPC_CHANNELS.automations.CHANGED]: [workspaceId: string]
   [RPC_CHANNELS.skills.CHANGED]: [workspaceId: string, skills: LoadedSkill[]]
   [RPC_CHANNELS.projectSkills.DRAFT_PROPOSED]: [draft: ProjectSkillDraftProposedEvent]
+  // POO-305: ephemeral prompt draft push from propose_project_prompt.
+  [RPC_CHANNELS.projectPrompts.DRAFT_PROPOSED]: [draft: ProjectPromptDraftProposedEvent]
   [RPC_CHANNELS.creatorSkills.PROGRESS]: [progress: CreatorSkillOperationProgress]
   [RPC_CHANNELS.llmConnections.CHANGED]: []
   [RPC_CHANNELS.permissions.DEFAULTS_CHANGED]: [value: null]

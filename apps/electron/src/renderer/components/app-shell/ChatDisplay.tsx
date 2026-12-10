@@ -73,7 +73,11 @@ import {
 import { MemoizedAuthRequestCard } from "@/components/chat/AuthRequestCard"
 import { ElementReferenceChips } from "@/components/chat/ElementReferenceChips"
 import { ProjectAssetChip } from "@/components/project-context/ProjectAssetChip"
-import { publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
+import { publishOpenProjectSkillsView, publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
+import { useProjectCallableSkills } from "@/atoms/projectCallableSkills"
+import { useProjectPrompts } from "@/atoms/projectPrompts"
+import { publishOpenProjectPromptsView } from "@/components/project-prompts/project-prompts-utils"
+import { expandPromptInvocation } from "@/lib/project-prompts"
 import type { ProjectAssetMentionDraft } from "@/atoms/project-context"
 import type { ProjectAssetReference } from "@polo-ai/shared/protocol"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
@@ -329,6 +333,8 @@ interface ChatDisplayProps {
   /** POO-253: ephemeral project-skill draft card stream rendered inline at the
    * bottom of the enterprise project session's message stream. */
   projectSkillDraftCard?: React.ReactNode
+  /** POO-305 (CMD-06): the ephemeral prompt draft confirmation card. */
+  projectPromptDraftCard?: React.ReactNode
 }
 
 import {
@@ -599,6 +605,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onOpenProjectEntry,
   projectComposer,
   projectSkillDraftCard,
+  projectPromptDraftCard,
 }, ref) {
   const { t, i18n: i18nInstance } = useTranslation()
 
@@ -712,6 +719,32 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       }
       : undefined
   ), [isProjectSession, session, workspaceId, sessionProductSpaceId])
+
+  // POO-306 D4: the project's callable-skill directory for the composer
+  // ('+' menu / '$' panel / badge merge). Loaded ONLY for project sessions —
+  // non-project composers keep every personal surface untouched.
+  const projectCallableSkills = useProjectCallableSkills(
+    isProjectSession && session && workspaceId && sessionProductSpaceId && session.projectId
+      ? { workspaceId, productSpaceId: sessionProductSpaceId!, projectId: session.projectId! }
+      : null,
+  )
+
+  // POO-305 D1/D3: the project's prompt directory — feeds the `/` panel's
+  // 「常用提示词」 group, the 「+」 fourth row and (later in this card) the
+  // prompts page. Loaded ONLY for project sessions; a failed load keeps the
+  // previous list and the slash panel simply drops its group (D1).
+  const projectPrompts = useProjectPrompts(
+    isProjectSession && session && workspaceId && sessionProductSpaceId && session.projectId
+      ? { workspaceId, productSpaceId: sessionProductSpaceId!, projectId: session.projectId! }
+      : null,
+  )
+
+  // POO-306 D4: 「添加技能到项目…」 — the shell owns the skills view.
+  const handleOpenProjectSkills = useCallback(() => {
+    const projectId = (session as { projectId?: string } | null)?.projectId
+    if (!projectId) return
+    publishOpenProjectSkillsView({ projectId })
+  }, [session])
 
   // POO-293: a「已使用技能」name opens the skill's detail in the project
   // skills view — the same renderer-local bus the draft cards use. The event
@@ -1528,9 +1561,18 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       : message
     const normalizedMessage = normalizeFollowUpsMarkdown(messageWithFollowUps)
 
+    // POO-305 D2 (CMD-03): send-time expansion — entry 1 of 2 (the
+    // conversation input). The message-leading `/名称` expands into the
+    // prompt's body (the stored user message); a non-matching name goes out
+    // verbatim. Skill mentions were resolved upstream; the expanded body is
+    // an ordinary message (it may itself point at skills).
+    const expandedMessage = isProjectSession
+      ? expandPromptInvocation(normalizedMessage, projectPrompts.prompts)
+      : normalizedMessage
+
     // Force stick-to-bottom when user sends a message
     isStickToBottomRef.current = true
-    onSendMessage(normalizedMessage, attachments, skillSlugs, elementReferences, projectAssetRefs)
+    onSendMessage(expandedMessage, attachments, skillSlugs, elementReferences, projectAssetRefs)
 
     // Persist sent marker on follow-up annotations so TurnCard can distinguish
     // sent vs pending follow-ups. If user edits a follow-up later, TurnCard
@@ -2388,6 +2430,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                 })()}
                 {/* POO-253: ephemeral project skill draft confirmation cards */}
                 {projectSkillDraftCard}
+                {/* POO-305 (CMD-06): ephemeral project prompt draft confirmation card */}
+                {projectPromptDraftCard}
                 {/* Scroll Anchor: For auto-scroll to bottom */}
                 <div ref={messagesEndRef} />
               </div>
@@ -2446,6 +2490,27 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
               enabledSourceSlugs: session.enabledSourceSlugs,
               onSourcesChange: isCommittedScopeSession ? undefined : onSourcesChange,
               skills: isCommittedScopeSession ? [] : skills,
+              // POO-306 D4: the callable-skill directory rides the NEW props —
+              // it never enters the `skills`/`sources` mention surfaces above.
+              composerSkills: isProjectSession ? projectCallableSkills.skills : undefined,
+              onOpenProjectSkills: isProjectSession ? handleOpenProjectSkills : undefined,
+              composerSkillsStatus: isProjectSession && projectCallableSkills.loadFailed
+                ? { loadFailed: true, retry: projectCallableSkills.reload }
+                : undefined,
+              // POO-305 D3: the prompt directory rides the same new-props
+              // discipline as composerSkills above.
+              promptTemplates: isProjectSession ? projectPrompts.prompts : undefined,
+              // POO-305 D1/P2-1: the prompt directory's failure face mirrors
+              // composerSkillsStatus above — 暂不可用 + 重试 in the 「+」
+              // fourth layer when the LATEST load failed.
+              composerPromptsStatus: isProjectSession && projectPrompts.loadFailed
+                ? { loadFailed: true, retry: projectPrompts.reload }
+                : undefined,
+              // POO-305 D4/CMD-12: 「新建常用提示词…」 opens the prompts view
+              // straight into create mode (the shell owns the view).
+              onCreatePrompt: isProjectSession && session.projectId
+                ? () => publishOpenProjectPromptsView({ projectId: session.projectId!, create: true })
+                : undefined,
               workspaceId,
               workingDirectory: isCommittedScopeSession ? undefined : workingDirectory,
               onWorkingDirectoryChange: isCommittedScopeSession ? undefined : onWorkingDirectoryChange,

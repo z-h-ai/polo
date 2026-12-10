@@ -1,6 +1,6 @@
 {
   "name": "@polo-ai/shared",
-  "version": "0.54.1",
+  "version": "0.55.0",
   "license": "Apache-2.0",
   "description": "Shared business logic for Polo AI - agent, auth, config, credentials, MCP integration",
   "type": "module",
@@ -145,21 +145,22 @@
   "dependencies": {
     "@isaacs/ttlcache": "^2.1.4",
     "@leeoniya/ufuzzy": "^1.0.19",
+    "@mariozechner/pi-agent-core": "0.73.1",
+    "@mariozechner/pi-ai": "0.73.1",
+    "@mariozechner/pi-coding-agent": "0.73.1",
     "bash-parser": "^0.5.0",
     "croner": "^10.0.1",
-    "filtrex": "^3.1.0",
-    "glob": "^13.0.0",
     "date-fns": "^4.1.0",
     "fflate": "^0.8.2",
+    "filtrex": "^3.1.0",
+    "glob": "^13.0.0",
     "i18next": "^26.0.3",
     "incr-regex-package": "^1.0.4",
     "koffi": "^2.15.1",
+    "pinyin-pro": "^3.29.5",
     "shell-quote": "^1.8.3",
-    "yauzl": "^2.10.0",
     "yaml": "^2.8.2",
-    "@mariozechner/pi-agent-core": "0.73.1",
-    "@mariozechner/pi-ai": "0.73.1",
-    "@mariozechner/pi-coding-agent": "0.73.1"
+    "yauzl": "^2.10.0"
   },
   "peerDependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.2.123",

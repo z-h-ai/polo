@@ -444,6 +444,8 @@ export const CHANNEL_MAP = {
   // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
   // wire codes across the Electron context bridge.
   pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),
+  // POO-306 D2: the composer's callable-skill directory.
+  pskillListCallable: invokeCoded(RPC_CHANNELS.projectSkills.LIST_CALLABLE),
   pskillGetSource: invokeCoded(RPC_CHANNELS.projectSkills.GET_SOURCE),
   pskillGetFiles: invokeCoded(RPC_CHANNELS.projectSkills.GET_FILES),
   pskillCreate: invokeCoded(RPC_CHANNELS.projectSkills.CREATE),
@@ -466,6 +468,18 @@ export const CHANNEL_MAP = {
   pskillDecideProposal: invokeCoded(RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL),
   pskillCopySpaceSkillToProject: invokeCoded(RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL),
   onProjectSkillDraftProposed: listener(RPC_CHANNELS.projectSkills.DRAFT_PROPOSED),
+
+  // Enterprise Project Prompts (POO-305). codedErrors preserves stable
+  // pprompt_* wire codes across the Electron context bridge (same reason as
+  // the pskill block above).
+  ppromptList: invokeCoded(RPC_CHANNELS.projectPrompts.LIST),
+  ppromptCreate: invokeCoded(RPC_CHANNELS.projectPrompts.CREATE),
+  ppromptUpdate: invokeCoded(RPC_CHANNELS.projectPrompts.UPDATE),
+  ppromptDelete: invokeCoded(RPC_CHANNELS.projectPrompts.DELETE),
+  ppromptSubmitProposal: invokeCoded(RPC_CHANNELS.projectPrompts.SUBMIT_PROPOSAL),
+  ppromptListProposals: invokeCoded(RPC_CHANNELS.projectPrompts.LIST_PROPOSALS),
+  ppromptDecideProposal: invokeCoded(RPC_CHANNELS.projectPrompts.DECIDE_PROPOSAL),
+  onProjectPromptDraftProposed: listener(RPC_CHANNELS.projectPrompts.DRAFT_PROPOSED),
 
   // Projects & project members (POO-205). codedErrors for the same reason as
   // the pc block: the renderer's recovery copy branches on the stable

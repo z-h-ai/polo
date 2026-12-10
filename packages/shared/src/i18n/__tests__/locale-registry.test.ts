@@ -96,7 +96,7 @@ describe("derived exports", () => {
     ).toBe("Polo 终端文件缺失，请重新安装 Polo。");
     expect(
       translateRegistryMessage("de-DE", "cli.terminalFilesMissing"),
-    ).toBe(LOCALE_REGISTRY.de.messages["cli.terminalFilesMissing"]);
+    ).toBe(LOCALE_REGISTRY.de.messages["cli.terminalFilesMissing"] as string);
   });
 
   it("localizes the terminal command validation error with stable parameters", () => {
