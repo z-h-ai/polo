@@ -7,7 +7,11 @@
  *   (or a bun upgrade that re-copied pristine dists) goes RED here;
  * - the patch files on disk are exactly the ones archived from the office
  *   spike (sha256-pinned);
- * - the planned `git apply` command targets the resolved package directory;
+ * - the planned `git apply` command stages an LF-normalized copy of the
+ *   patch in the OS temp dir and targets the resolved package directory
+ *   with a forward-slash `--directory` (POO-304 Windows fixes);
+ * - a CRLF patch file (what a Windows checkout materializes) still applies,
+ *   and a CRLF target file is recovered by the `--ignore-whitespace` retry;
  * - the marker-first / apply / re-verify flow behaves on a temp fixture
  *   (already-patched skips; missing marker applies and then verifies).
  *
@@ -15,10 +19,11 @@
  */
 
 import { describe, expect, it } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import {
   PATCH_TARGETS,
   applyDependencyPatches,
@@ -29,6 +34,20 @@ import {
 } from '../apply-dependency-patches'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..')
+
+/** The known-good LF fixture patch — shared by the flow and the POO-304 EOL tests. */
+const FIXTURE_PATCH_LINES = [
+  'diff --git a/dist/index.js b/dist/index.js',
+  '--- a/dist/index.js',
+  '+++ b/dist/index.js',
+  '@@ -1 +1 @@',
+  '-const external = target; window.open(external)',
+  '+const external = target; HOST_CALLBACK(external) // patched-marker\n',
+  '\\ No newline at end of file',
+]
+const FIXTURE_PATCH_LF = FIXTURE_PATCH_LINES.join('\n')
+const FIXTURE_PRISTINE = 'const external = target; window.open(external)\n'
+const FIXTURE_PATCHED = 'const external = target; HOST_CALLBACK(external) // patched-marker\n'
 
 /** The spike-archived checksums (REPORT.md Q5) — the vendored patches must not drift. */
 const ARCHIVED_PATCH_SHA256: Record<string, string> = {
@@ -61,14 +80,21 @@ describe('apply-dependency-patches', () => {
     }
   })
 
-  it('plans git apply against the package directory relative to the repo root', () => {
-    const target = PATCH_TARGETS[0]
+  it('plans git apply with a forward-slash --directory and the staged patch path', () => {
+    const target = PATCH_TARGETS[0]!
     const dir = findPackageDir(REPO_ROOT, target.packageName)!
-    const plan = planPatchCommand(REPO_ROOT, target, dir)
+    const stagedPatch = join(tmpdir(), 'poo304-patch-fixture', basename(target.patchFile))
+    const plan = planPatchCommand(REPO_ROOT, target, dir, stagedPatch)
     expect(plan.cmd).toBe('git')
     expect(plan.args[0]).toBe('apply')
-    expect(plan.args[1]).toMatch(new RegExp(`^--directory=.+${target.packageName.replaceAll('/', '\\/')}$`))
-    expect(plan.args[2]).toBe(join(REPO_ROOT, target.patchFile))
+    const directoryArg = plan.args[1]!
+    expect(directoryArg).toMatch(
+      new RegExp(`^--directory=.*node_modules/${target.packageName.replaceAll('/', '\\/')}$`),
+    )
+    // POO-304 root cause 2: a Windows `path.relative` yields backslashes,
+    // which `git apply --directory` treats unpredictably.
+    expect(directoryArg).not.toContain('\\')
+    expect(plan.args[2]).toBe(stagedPatch)
   })
 
   it('marker-first flow on a temp fixture: skip when patched, apply when pristine, fail when absent', () => {
@@ -79,17 +105,9 @@ describe('apply-dependency-patches', () => {
       const markerFile = 'dist/index.js'
       mkdirSync(join(pkgDir, 'dist'), { recursive: true })
       writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'dist/index.js' }))
-      const pristine = 'const external = target; window.open(external)\n'
-      const patchHeader = [
-        'diff --git a/dist/index.js b/dist/index.js',
-        '--- a/dist/index.js',
-        '+++ b/dist/index.js',
-        '@@ -1 +1 @@',
-        '-const external = target; window.open(external)',
-        '+const external = target; HOST_CALLBACK(external) // patched-marker\n',
-        '\\ No newline at end of file',
-      ].join('\n')
-      const patched = 'const external = target; HOST_CALLBACK(external) // patched-marker\n'
+      const pristine = FIXTURE_PRISTINE
+      const patchHeader = FIXTURE_PATCH_LF
+      const patched = FIXTURE_PATCHED
 
       // Absent marker file → failed with a pointed detail (pinned layout drifted).
       let outcomes = applyDependencyPatches(root, () => {}, [{
@@ -101,10 +119,16 @@ describe('apply-dependency-patches', () => {
       expect(outcomes[0].status).toBe('failed')
 
       // Pristine file + a real patch → applied, marker verified afterwards.
+      // The recording runCommand delegates to real `git apply` AND captures
+      // the planned invocation (POO-304: staged temp patch + forward slash).
       writeFileSync(join(pkgDir, markerFile), pristine)
       mkdirSync(join(root, 'patches'), { recursive: true })
       writeFileSync(join(root, 'patches', 'x.patch'), patchHeader)
-      outcomes = applyDependencyPatches(root, undefined, [{
+      const invocations: string[][] = []
+      outcomes = applyDependencyPatches(root, (cmd, args, cwd) => {
+        invocations.push(args)
+        execFileSync(cmd, args, { cwd, stdio: 'pipe' })
+      }, [{
         patchFile: 'patches/x.patch',
         packageName: pkgName,
         markerFile,
@@ -112,6 +136,18 @@ describe('apply-dependency-patches', () => {
       }])
       expect(outcomes[0].status).toBe('applied')
       expect(readFileSync(join(pkgDir, markerFile), 'utf8')).toBe(patched)
+      // A first-attempt success applies exactly once (no --ignore-whitespace
+      // retry), from an LF-normalized staging copy in the OS temp dir.
+      expect(invocations).toHaveLength(1)
+      const args = invocations[0]!
+      expect(args[0]).toBe('apply')
+      expect(args.some((arg) => arg === '--ignore-whitespace')).toBe(false)
+      const patchArg = args[2]!
+      expect(patchArg.startsWith(tmpdir())).toBe(true)
+      expect(patchArg).toContain('poo304-patch-')
+      const directoryArg = args[1]!
+      expect(directoryArg).toBe(`--directory=node_modules/${pkgName}`)
+      expect(directoryArg).not.toContain('\\')
 
       // Re-run → already-applied (no second patch invocation).
       let gitCalls = 0
@@ -124,8 +160,15 @@ describe('apply-dependency-patches', () => {
       expect(outcomes[0].status).toBe('already-applied')
       expect(gitCalls).toBe(0)
 
-      // A `git apply` failure surfaces as failed (e.g. context drift after an upgrade).
-      outcomes = applyDependencyPatches(root, () => { throw new Error('patch does not apply') }, [{
+      // A `git apply` failure surfaces as failed (e.g. context drift after an
+      // upgrade) — but only after one `--ignore-whitespace` retry.
+      let failureCalls = 0
+      const attemptedArgs: string[][] = []
+      outcomes = applyDependencyPatches(root, (_cmd, args) => {
+        failureCalls++
+        attemptedArgs.push(args)
+        throw new Error('patch does not apply')
+      }, [{
         patchFile: 'patches/x.patch',
         packageName: pkgName,
         markerFile,
@@ -133,6 +176,10 @@ describe('apply-dependency-patches', () => {
       }])
       expect(outcomes[0].status).toBe('failed')
       expect(outcomes[0].detail).toContain('git apply failed')
+      expect(outcomes[0].detail).toContain('--ignore-whitespace retry failed too')
+      expect(failureCalls).toBe(2)
+      expect(attemptedArgs[0]!.some((arg) => arg === '--ignore-whitespace')).toBe(false)
+      expect(attemptedArgs[1]!.some((arg) => arg === '--ignore-whitespace')).toBe(true)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -148,7 +195,10 @@ describe('apply-dependency-patches', () => {
       const pkgDir = join(root, 'node_modules', '@fixture', 'quiet')
       mkdirSync(join(pkgDir, 'dist'), { recursive: true })
       writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'dist/index.js' }))
-      // The file stays PRISTINE — the command is a silent no-op.
+      // The file stays PRISTINE — the command is a silent no-op. The patch
+      // file itself must exist on disk (the applier stages it before git runs).
+      mkdirSync(join(root, 'patches'), { recursive: true })
+      writeFileSync(join(root, 'patches', 'silent.patch'), FIXTURE_PATCH_LF)
       writeFileSync(join(pkgDir, 'dist', 'index.js'), 'const pristine = true\n')
       const outcomes = applyDependencyPatches(root, () => { /* git apply "succeeded" */ }, [{
         patchFile: 'patches/silent.patch',
@@ -159,6 +209,77 @@ describe('apply-dependency-patches', () => {
       expect(outcomes[0].status).toBe('failed')
       expect(outcomes[0].detail).toContain('still missing after applying')
       expect(outcomes[0].detail).toContain('patched-marker')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('applies a CRLF patch file by staging an LF-normalized temp copy (POO-304 root cause 1)', () => {
+    // A Windows runner checks the LF-committed patch out with CRLF
+    // (core.autocrlf) while the node_modules dists are LF — applying the
+    // on-disk bytes verbatim fails every hunk. The applier must normalize
+    // into a staged temp copy WITHOUT touching the patch file on disk.
+    const root = mkdtempSync(join(tmpdir(), 'poo304-patches-'))
+    try {
+      const pkgName = '@fixture/crlf-patch'
+      const pkgDir = join(root, 'node_modules', '@fixture', 'crlf-patch')
+      const markerFile = 'dist/index.js'
+      mkdirSync(join(pkgDir, 'dist'), { recursive: true })
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'dist/index.js' }))
+      writeFileSync(join(pkgDir, markerFile), FIXTURE_PRISTINE)
+      mkdirSync(join(root, 'patches'), { recursive: true })
+      const patchPath = join(root, 'patches', 'crlf.patch')
+      // Same content as the known-good LF patch, every line ending
+      // rewritten to CRLF — the autocrlf-materialized shape.
+      writeFileSync(patchPath, FIXTURE_PATCH_LF.replaceAll('\n', '\r\n'))
+      expect(readFileSync(patchPath, 'latin1')).toContain('\r\n') // precondition
+
+      const outcomes = applyDependencyPatches(root, undefined, [{
+        patchFile: 'patches/crlf.patch',
+        packageName: pkgName,
+        markerFile,
+        marker: 'patched-marker',
+      }])
+      expect(outcomes[0].status).toBe('applied')
+      expect(fileHasMarker(join(pkgDir, markerFile), 'patched-marker')).toBe(true)
+      expect(readFileSync(join(pkgDir, markerFile), 'utf8')).toBe(FIXTURE_PATCHED)
+      // The on-disk patch keeps its CRLF bytes — normalization is staged, not in place.
+      expect(readFileSync(patchPath, 'latin1')).toContain('\r\n')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers a CRLF target file via the --ignore-whitespace retry (POO-304 mixed EOL)', () => {
+    // The inverse EOL mix: an LF patch against a target whose lines end
+    // with CRLF. The strict apply fails on the trailing CR of every context
+    // line; exactly one --ignore-whitespace retry lands the patch.
+    const root = mkdtempSync(join(tmpdir(), 'poo304-patches-'))
+    try {
+      const pkgName = '@fixture/crlf-target'
+      const pkgDir = join(root, 'node_modules', '@fixture', 'crlf-target')
+      const markerFile = 'dist/index.js'
+      mkdirSync(join(pkgDir, 'dist'), { recursive: true })
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: pkgName, main: 'dist/index.js' }))
+      writeFileSync(join(pkgDir, markerFile), FIXTURE_PRISTINE.replaceAll('\n', '\r\n'))
+      mkdirSync(join(root, 'patches'), { recursive: true })
+      writeFileSync(join(root, 'patches', 'x.patch'), FIXTURE_PATCH_LF)
+
+      const invocations: string[][] = []
+      const outcomes = applyDependencyPatches(root, (cmd, args, cwd) => {
+        invocations.push(args)
+        execFileSync(cmd, args, { cwd, stdio: 'pipe' })
+      }, [{
+        patchFile: 'patches/x.patch',
+        packageName: pkgName,
+        markerFile,
+        marker: 'patched-marker',
+      }])
+      expect(outcomes[0].status).toBe('applied')
+      expect(fileHasMarker(join(pkgDir, markerFile), 'patched-marker')).toBe(true)
+      expect(invocations).toHaveLength(2)
+      expect(invocations[0]!.some((arg) => arg === '--ignore-whitespace')).toBe(false)
+      expect(invocations[1]!.some((arg) => arg === '--ignore-whitespace')).toBe(true)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
