@@ -1,15 +1,22 @@
 /**
- * POO-304 (U4 修复批 P1-6) — the 适合宽度 behavior on the REAL OfficePreview:
+ * POO-304 (U4 修复批 P1-6 / U4b 复查 阻塞 2) — the 适合宽度 behavior on the
+ * REAL OfficePreview:
  *
  * - a document OPENS at 100% (定案 final-q5-a-office — the old onReady→
  *   fit-width opened a non-overflowing docx at 98%);
- * - fit-width only SHRINKS an actual overflow (a narrower document stays at
- *   100%);
- * - NO compounding: scrollWidth under CSS zoom is already the element's own
- *   natural width — the old `/ scaleRef.current` divided a second time, so
- *   repeated clicks walked 98%→95%→89%→78%→60% (measured in the review).
- *   Here scrollWidth is stubbed to the same constant regardless of scale —
- *   exactly the zoom-baked shape — and repeated clicks must hold the value.
+ * - fit-width only SHRINKS an actual overflow of the SCROLL CONTAINER, and it
+ *   never zooms IN;
+ * - NO compounding on repeated clicks (the fitted document no longer
+ *   overflows, so the next click is a no-op).
+ *
+ * Geometry stub (U4b 复查): the component measures the SCROLL CONTAINER — it
+ * carries no zoom, so its scrollWidth is the zoomed wrapper's OUTER width.
+ * The stub models the real `w-fit min-w-full` DOM shape: natural width × the
+ * CURRENT zoom (read back from the content's inline zoom style), never below
+ * the pane itself. The old stub pinned a CONSTANT scrollWidth regardless of
+ * scale — exactly the shape the real DOM does NOT have, which is why HEAD
+ * passed while the real Electron client cascaded 98%→96%→94% (no overflow)
+ * and 60%→58%→56% (a real 520px overflow).
  *
  * Run per-file:
  * `bun test ./packages/ui/src/components/office/__tests__/OfficePreview.fit-width.isolated.ts`
@@ -72,13 +79,31 @@ const baseProps = {
   onRenderFailed: () => {},
 }
 
-/** Stub the measured geometry: the scroll pane `clientWidth` and the content
- * `scrollWidth` (constant — the zoom-baked reading the real DOM gives). */
-function stubGeometry(container: HTMLElement, clientWidth: number, scrollWidth: () => number): void {
+/**
+ * Stub the measured geometry ON THE SCROLL CONTAINER (what the component now
+ * reads): `clientWidth` is the pane; `scrollWidth` follows the REAL zoomed
+ * DOM shape — the `w-fit min-w-full` wrapper's outer width is its natural
+ * width × the CURRENT zoom (never below the pane, the container's own floor).
+ * The zoom factor is read back from the content's inline zoom style, so the
+ * stub tracks the component's actual scale and the cases discriminate the
+ * real shape.
+ */
+function stubGeometry(container: HTMLElement, clientWidth: number, naturalWidth: number): void {
   const scroll = container.querySelector('[data-testid="office-preview-scroll"]') as HTMLElement
   const content = container.querySelector('[data-testid="office-preview-content"]') as HTMLElement
   Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => clientWidth })
-  Object.defineProperty(content, 'scrollWidth', { configurable: true, get: scrollWidth })
+  Object.defineProperty(scroll, 'scrollWidth', {
+    configurable: true,
+    get: () => Math.max(naturalWidth * (Number(content.style.zoom) || 1), clientWidth),
+  })
+}
+
+/** A below-the-pane scrollWidth reading — a shape the real clamped DOM never
+ * gives, stubbed to pin the ONLY-SHRINK semantic (fit must never zoom in). */
+function stubBelowPaneReading(container: HTMLElement, clientWidth: number, scrollWidth: number): void {
+  const scroll = container.querySelector('[data-testid="office-preview-scroll"]') as HTMLElement
+  Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => clientWidth })
+  Object.defineProperty(scroll, 'scrollWidth', { configurable: true, get: () => scrollWidth })
 }
 
 async function renderDocx(): Promise<{ container: HTMLElement; getByTitle: ReturnType<typeof import('@testing-library/react')['getByTitle']> }> {
@@ -95,23 +120,59 @@ describe('OfficePreview 适合宽度', () => {
 
   it('shrinks a real overflow to fit, WITHOUT compounding on repeated clicks', async () => {
     const { container, getByTitle } = await renderDocx()
-    // 2000px content in a 1000px pane: (1000 - 16) / 2000 → 49%.
-    stubGeometry(container, 1000, () => 2000)
+    // 2000px natural content in a 1000px pane at zoom 1: the container's
+    // scrollWidth reads 2000 → one proportion lands 1 × 1000/2000 = 50%.
+    stubGeometry(container, 1000, 2000)
     fireEvent.click(getByTitle('overlay.fitWidth'))
-    expect(container.textContent ?? '').toContain('49%')
-    // The second click reads the SAME zoom-baked scrollWidth — the scale must
-    // hold (the old division recomputed 49% × 98% … and walked down).
+    expect(container.textContent ?? '').toContain('50%')
+    // After the fit the zoomed content no longer overflows (2000 × 0.5 = the
+    // pane) — the next clicks read no overflow and must HOLD 50%.
     fireEvent.click(getByTitle('overlay.fitWidth'))
     fireEvent.click(getByTitle('overlay.fitWidth'))
-    expect(container.textContent ?? '').toContain('49%')
+    expect(container.textContent ?? '').toContain('50%')
+    expect(container.textContent ?? '').not.toContain('49%')
     expect(container.textContent ?? '').not.toContain('48%')
     expect(container.textContent ?? '').not.toContain('47%')
   })
 
-  it('leaves a non-overflowing document at 100%', async () => {
+  it('leaves a non-overflowing document at 100% — repeated clicks must NOT cascade (the real-DOM 98/96/94 bug)', async () => {
     const { container, getByTitle } = await renderDocx()
-    stubGeometry(container, 1000, () => 800)
+    // 800px natural in a 1000px pane: the container reads scrollWidth ==
+    // clientWidth → no overflow → untouched, however often clicked.
+    stubGeometry(container, 1000, 800)
+    fireEvent.click(getByTitle('overlay.fitWidth'))
+    fireEvent.click(getByTitle('overlay.fitWidth'))
     fireEvent.click(getByTitle('overlay.fitWidth'))
     expect(container.textContent ?? '').toContain('100%')
+    expect(container.textContent ?? '').not.toContain('98%')
+    expect(container.textContent ?? '').not.toContain('96%')
+  })
+
+  it('xlsx stays untouched — its w-full grid never overflows the outer scroller (不自动 fit)', async () => {
+    const { container, getByTestId, getByTitle } = render(
+      createElement(OfficePreview, { ...baseProps, kind: 'xlsx' as const }),
+    )
+    // The zoom WRAPPER mounts immediately (the engine spinner renders inside
+    // it) — the geometry under test is the wrapper/scroller pair, not the
+    // grid's own readiness.
+    await waitFor(() => expect(getByTestId('office-preview-content')).toBeTruthy())
+    // The 520px pane from the review's real measurement: the wrapper is
+    // `w-full`, so the outer scrollWidth equals the pane at any zoom.
+    const scroll = container.querySelector('[data-testid="office-preview-scroll"]') as HTMLElement
+    Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => 520 })
+    Object.defineProperty(scroll, 'scrollWidth', { configurable: true, get: () => 520 })
+    fireEvent.click(getByTitle('overlay.fitWidth'))
+    expect(container.textContent ?? '').toContain('100%')
+    expect(container.textContent ?? '').not.toContain('29%')
+  })
+
+  it('never ZOOMS IN — a below-the-pane reading holds 100% (only-shrink backstop)', async () => {
+    const { container, getByTitle } = await renderDocx()
+    // Real DOM clamps a container's scrollWidth to ≥ clientWidth; the guard
+    // keeps 适合宽度 one-sided even if a reading ever comes back smaller.
+    stubBelowPaneReading(container, 1000, 800)
+    fireEvent.click(getByTitle('overlay.fitWidth'))
+    expect(container.textContent ?? '').toContain('100%')
+    expect(container.textContent ?? '').not.toContain('125%')
   })
 })

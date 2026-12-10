@@ -135,8 +135,12 @@ describe('OfficePreview', () => {
   })
 
   it('the header left side is EMPTY — no badge, no file name, no path', async () => {
+    // U4b 随批改进 7: the file NAME here IS a full path — the shape assertions
+    // below were vacuous while the input carried no path shape at all (a
+    // header that leaked filePath would now be caught by the POSIX/drive
+    // assertions instead of passing on an empty read).
     const { container, getByTestId } = render(
-      React.createElement(OfficePreview, baseProps({ kind: 'docx' })),
+      React.createElement(OfficePreview, baseProps({ kind: 'docx', fileName: '/Users/me/需求文档V2.3.docx' })),
     )
     await waitFor(() => expect(getByTestId('office-docx-content')).toBeTruthy())
     const text = container.textContent ?? ''
@@ -196,6 +200,44 @@ describe('OfficePreview', () => {
     } finally {
       xlsxControllerError = null
     }
+  })
+})
+
+// --- U4b 复查 (阻塞 2 连带): the inner-scroll structure ----------------------
+//
+// The height fix (U4 修复批 P1) gave the xlsx zoom wrapper `h-full min-h-0`
+// so the grid fills the pane and scrolls INSIDE — reverting it to the flowing
+// `w-fit min-w-full` made high-row-count workbooks render blank (the page
+// scrolled as a whole) while all office tests stayed green: nothing pinned
+// the shape. These cases pin it.
+
+describe('OfficePreview 内滚结构', () => {
+  it('xlsx fills the pane and scrolls INSIDE — the zoom wrapper keeps the h-full/min-h-0 chain', async () => {
+    const { container, getByTestId } = render(
+      React.createElement(OfficePreview, baseProps({ kind: 'xlsx' })),
+    )
+    await waitFor(() => expect(getByTestId('office-xlsx-content')).toBeTruthy())
+    const scroll = container.querySelector('[data-testid="office-preview-scroll"]') as HTMLElement
+    // The pane scroller owns the outer scrolling.
+    expect(scroll.className).toContain('overflow-auto')
+    expect(scroll.className).toContain('flex-1')
+    expect(scroll.className).toContain('min-h-0')
+    const content = getByTestId('office-preview-content')
+    expect(content.className).toContain('h-full')
+    expect(content.className).toContain('min-h-0')
+    expect(content.className).toContain('w-full')
+    expect(content.className).not.toContain('w-fit')
+  })
+
+  it('docx keeps the flowing shape — natural size, the OUTER scroller scrolls (w-fit min-w-full)', async () => {
+    const { container, getByTestId } = render(
+      React.createElement(OfficePreview, baseProps({ kind: 'docx' })),
+    )
+    await waitFor(() => expect(getByTestId('office-docx-content')).toBeTruthy())
+    const content = getByTestId('office-preview-content')
+    expect(content.className).toContain('w-fit')
+    expect(content.className).toContain('min-w-full')
+    expect(content.className).not.toContain('h-full')
   })
 })
 

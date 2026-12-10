@@ -122,7 +122,6 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   // crushed xlsx grids to ~29%); the button stays for every manual adjust.
   const [scale, setScale] = useState(1)
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const contentRef = useRef<HTMLDivElement | null>(null)
 
   const stepZoom = useCallback((direction: number) => {
     setScale((current) => {
@@ -134,20 +133,28 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   /** Shrink overflowing content so its width fits the scroll container. */
   const fitWidth = useCallback(() => {
     const scroll = scrollRef.current
-    const content = contentRef.current
-    if (!scroll || !content) return
-    // CSS zoom bakes the scale into scrollWidth — it IS the content's natural
-    // width in its own units. The old `/ scaleRef.current` divided a SECOND
-    // time, so every click recomputed from an already-shrunk reading and the
-    // scale walked down 98%→95%→89%→….
-    const naturalWidth = content.scrollWidth
-    if (!(naturalWidth > 0)) return
-    const available = scroll.clientWidth - 16
+    if (!scroll) return
+    // U4b 复查 (阻塞 2): the SCROLL container is the measuring stick — it
+    // carries no zoom itself, so its clientWidth / scrollWidth are OUTER units
+    // that already include the content's zoom. The previous read took the
+    // zoomed `w-fit min-w-full` WRAPPER's own scrollWidth, which under any
+    // zoom stays above 「pane − 16」 — the only-shrink guard could never hold
+    // and every click multiplied the scale by (pane−16)/pane (real Electron:
+    // 98%→96%→94% on a non-overflowing doc, 60%→58%→56% on a real 520px
+    // overflow, xlsx crushed to 29%).
+    const scrollWidth = scroll.scrollWidth
+    const available = scroll.clientWidth
     if (!(available > 0)) return
-    // 适合宽度 only SHRINKS an overflow — a document narrower than the pane
-    // stays at 100%.
-    if (naturalWidth <= available) return
-    setScale(Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round((available / naturalWidth) * 100) / 100)))
+    // 适合宽度 only SHRINKS an actual overflow — no overflow (an xlsx grid
+    // filling the pane, a narrow document) stays untouched.
+    if (scrollWidth <= available) return
+    // One proportion lands the fit: the rendered overflow is exactly
+    // `current × scrollWidth / clientWidth` in the container's units, so the
+    // next click reads no overflow and holds the value.
+    setScale((current) => {
+      const next = current * (available / scrollWidth)
+      return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round(next * 100) / 100))
+    })
   }, [])
 
   const reset = useCallback(() => setScale(1), [])
@@ -206,7 +213,6 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
                 flowing documents (docx pages / pptx slides) keep the natural
                 size + outer scroll. */}
             <div
-              ref={contentRef}
               style={{ zoom: scale }}
               className={cn(
                 'mx-auto p-4',
