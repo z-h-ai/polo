@@ -26,6 +26,29 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 if (typeof window === 'undefined') GlobalRegistrator.register()
 HTMLElement.prototype.scrollIntoView ??= () => {}
 
+// POO-321: OfficePptxContent sizes its frames through a ResizeObserver —
+// happy-dom has none and the passive stubs elsewhere never fire, so the
+// pptx cases here drive a CONTROLLABLE one by hand (see the sizing test
+// file for the dedicated coverage).
+const resizeCallbacks: Array<ResizeObserverCallback> = []
+;(globalThis as any).ResizeObserver = class {
+  constructor(cb: ResizeObserverCallback) {
+    resizeCallbacks.push(cb)
+  }
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+// Synchronous frames so a fired callback lands its layout immediately.
+;(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => {
+  cb(0)
+  return 0
+}
+;(globalThis as any).cancelAnimationFrame = () => {}
+const fireResize = () => {
+  for (const cb of [...resizeCallbacks]) cb([], {} as ResizeObserver)
+}
+
 // The xlsx renderer's ENGINE gate fetches the worker asset + wasm BEFORE the
 // controller mounts (U4 修复批 P1-4) — about:blank permits no relative
 // fetches, so both requests are served from memory here.
@@ -167,7 +190,15 @@ describe('OfficePreview', () => {
       React.createElement(OfficePreview, baseProps({ kind: 'pptx', onClose: () => closeCalls.push(1) })),
     )
     await waitFor(() => expect(getByTestId('office-pptx-content')).toBeTruthy())
-    // The FIRST slide paints eagerly; the mock renderer's element carries the testid.
+    // POO-321: the first slide paints only at a REAL pane width (the zero-width
+    // mount waits for the ResizeObserver instead of clamping to 200px) — stub
+    // the geometry and fire the observer to reach the painted first frame.
+    Object.defineProperty(getByTestId('office-pptx-content'), 'clientWidth', {
+      configurable: true,
+      get: () => 646,
+    })
+    fireResize()
+    // The FIRST slide painted at the real width; the mock renderer's element carries the testid.
     const slide = await waitFor(() => {
       const element = container.querySelector('[data-testid="pptx-slide-stub"]')
       expect(element).toBeTruthy()

@@ -95,9 +95,17 @@ export function FileTabContent({
       data-testid="browser-area-content-file"
       data-host={host}
       data-file-tab-id={tab.id}
-      className="relative flex flex-1 flex-col bg-background"
+      // POO-321 (OFFSZ-02): `min-h-0` on BOTH flex levels — a flex child
+      // defaults to min-height:auto, so the office viewer's `h-full` chain
+      // used to stretch this root (and the viewer wrapper below) to the
+      // DOCUMENT's content height (measured 1449px in an 841px viewport),
+      // leaving everything below the window edge unreachable (no overflow
+      // anywhere to scroll). With the clamp, `office-preview-scroll`
+      // (OfficePreview's `min-h-0 flex-1 overflow-auto`) stays pinned to the
+      // pane height and scrolls like docx always did.
+      className="relative flex min-h-0 flex-1 flex-col bg-background"
     >
-      <div className="flex-1 overflow-hidden" data-testid="browser-area-file-viewer">
+      <div className="min-h-0 flex-1 overflow-hidden" data-testid="browser-area-file-viewer">
         {fileState === 'missing'
           ? <MissingFileFace tab={tab} sessionId={sessionId} />
           : fileState === 'source-only'

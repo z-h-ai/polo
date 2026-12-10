@@ -23,10 +23,22 @@
  *
  * 证据：每份全景（host 全窗）+ 内容区特写（office-preview-scroll 等元素
  * 区域裁剪）各一张 PNG + .capture.json；pptx 追加缩放全览特写（内容包装层
- * 临时 zoom 0.4 让整份 deck 落进可见区——宿主布局的 office 容器可能高于
- * 窗口且无滚动溢出，物理「滚到底」不可达）、docx 追加首个表格元素特写
- * （命中与否本身就是还原度事实）；还原度探针（页/图片/表格/页签/帧等
- * 通用计数）与页签镜像记入场景 JSON——探针只记结构与计数，不提取正文。
+ * 临时 zoom 0.4 让整份 deck 落进可见区，拍完恢复——POO-321 高度链修复后
+ * 真实滚动容器已可滚，全览特写保留为还原度取景，不再承担可达性证明）、
+ * docx 追加首个表格元素特写（命中与否本身就是还原度事实）；还原度探针
+ * （页/图片/表格/页签/帧等通用计数）与页签镜像记入场景 JSON——探针只记
+ * 结构与计数，不提取正文。
+ *
+ * POO-321 (OFFSZ) 断言：
+ * - REALDOC-05 (pptx)：OFFSZ-01 首帧宽度自适应（帧宽 ≈ office-pptx-content
+ *   的 clientWidth − 32（GAP×2），容差 4px，≥400px，绝非 200px 钳制值）；
+ *   OFFSZ-02 滚动可达（office-preview-scroll scrollHeight > clientHeight 且
+ *   步进滚动 scrollTop 到达 max——高度链修复后与 docx 同款可滚）；OFFSZ-03
+ *   面板重算跟随（驱动 RightSidebarPane 分隔条键盘步进 = 与拖拽同一条
+ *   setWidthRatio 路径的原子宽度变化，断言 ResizeObserver 触发后帧宽跟随
+ *   新面板宽度重算）。pptxScrollDiag 保留并补充首帧/容器几何。
+ * - REALDOC-01 (docx) 作对照：高度行为不回退——内容超高时（scrollHeight >
+ *   clientHeight）步进滚动仍可达底部。
  */
 import { readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -161,26 +173,110 @@ async function fidelityProbe(hostWindow: Parameters<Scenario['run']>[0]['host'])
 }
 
 /**
+ * 逐帧步进滚到 office-preview-scroll 的底部（每步 0.8 视口、间隔 400ms 给
+ * 懒渲染留出挂载时间），到底后回顶部让后续截图落在第一页。返回滚动几何与
+ * 「是否真的可达底部」——POO-321 高度链修复后这是 OFFSZ-02 的核心证据
+ * （修复前 pptx 的 scrollHeight == clientHeight，文档整体不可滚）。
+ */
+interface ScrollReach {
+  reachedBottom: boolean
+  scrollWidth: number | null
+  scrollClientWidth: number | null
+  scrollClientHeight: number | null
+  scrollScrollHeight: number | null
+  scrollTopAtBottom: number | null
+}
+
+async function stepScrollToBottom(hostWindow: Parameters<Scenario['run']>[0]['host']): Promise<ScrollReach> {
+  const { hostJs } = harness(hostWindow)
+  let reachedBottom = false
+  let scrollTopAtBottom: number | null = null
+  for (let guard = 0; guard < 60; guard++) {
+    const atBottom = await hostJs<boolean>(`(() => {
+      const s = document.querySelector('[data-testid="office-preview-scroll"]')
+      if (!s) return true
+      if (s.scrollHeight <= s.clientHeight + 1) return true
+      s.scrollTop = s.scrollTop + s.clientHeight * 0.8
+      return s.scrollTop + s.clientHeight >= s.scrollHeight - 1
+    })()`).catch(() => true)
+    await delay(400)
+    if (atBottom) {
+      reachedBottom = true
+      scrollTopAtBottom = await hostJs<number | null>(`(() => {
+        const s = document.querySelector('[data-testid="office-preview-scroll"]')
+        return s ? s.scrollTop : null
+      })()`).catch(() => null)
+      break
+    }
+  }
+  const geometry = await hostJs<Partial<ScrollReach>>(`(() => {
+    const s = document.querySelector('[data-testid="office-preview-scroll"]')
+    if (!s) return {}
+    return {
+      scrollWidth: s.scrollWidth,
+      scrollClientWidth: s.clientWidth,
+      scrollClientHeight: s.clientHeight,
+      scrollScrollHeight: s.scrollHeight,
+    }
+  })()`).catch((): Partial<ScrollReach> => ({}))
+  await hostJs(`(() => {
+    const s = document.querySelector('[data-testid="office-preview-scroll"]')
+    if (s) s.scrollTop = 0
+    return true
+  })()`).catch(() => {})
+  await delay(600)
+  return {
+    reachedBottom,
+    scrollTopAtBottom,
+    scrollWidth: geometry.scrollWidth ?? null,
+    scrollClientWidth: geometry.scrollClientWidth ?? null,
+    scrollClientHeight: geometry.scrollClientHeight ?? null,
+    scrollScrollHeight: geometry.scrollScrollHeight ?? null,
+  }
+}
+
+/**
+ * OFFSZ-01 首帧几何：帧宽相对「自身根（office-pptx-content）的 clientWidth −
+ * GAP×2」判定——这正是 OfficePptxContent layout 函数读取的同一个数（帧宽 =
+ * Math.round(根 clientWidth − 32)，±1px 取整），外层 scroll 容器几何一并记入
+ * 诊断。zoom=1 时 getBoundingClientRect 与本地坐标一致。
+ */
+async function pptxFirstFrameGeometry(hostWindow: Parameters<Scenario['run']>[0]['host']): Promise<{
+  pptxClientWidth: number | null
+  firstFrameWidth: number | null
+  firstFrameHeight: number | null
+} | null> {
+  const { hostJs } = harness(hostWindow)
+  return hostJs<{
+    pptxClientWidth: number | null
+    firstFrameWidth: number | null
+    firstFrameHeight: number | null
+  } | null>(`(() => {
+    const root = document.querySelector('[data-testid="office-pptx-content"]')
+    const frame = document.querySelector('[data-testid="office-pptx-content"] .polo-pptx-frame')
+    if (!root || !frame) return null
+    const rect = frame.getBoundingClientRect()
+    return {
+      pptxClientWidth: root.clientWidth,
+      firstFrameWidth: rect.width,
+      firstFrameHeight: rect.height,
+    }
+  })()`).catch(() => null)
+}
+
+/**
  * PPTX slides materialize ON DEMAND (IntersectionObserver, no prefetch
  * guarantee) — step-scroll the office scroll container so every frame gets
  * drawn, wait for the rendered-frame count to stabilize, then return to the
  * top so the captures show slide 1.
  */
-async function settlePptxSlides(hostWindow: Parameters<Scenario['run']>[0]['host']): Promise<void> {
+async function settlePptxSlides(hostWindow: Parameters<Scenario['run']>[0]['host']): Promise<{ reach: ScrollReach; rendered: number }> {
   const { hostJs } = harness(hostWindow)
-  for (let guard = 0; guard < 60; guard++) {
-    const atBottom = await hostJs<boolean>(`(() => {
-      const s = document.querySelector('[data-testid="office-preview-scroll"]')
-      if (!s || s.scrollHeight <= s.clientHeight + 1) return true
-      s.scrollTop = s.scrollTop + s.clientHeight * 0.8
-      return s.scrollTop + s.clientHeight >= s.scrollHeight - 1
-    })()`).catch(() => true)
-    await delay(400)
-    if (atBottom) break
-  }
+  const reach = await stepScrollToBottom(hostWindow)
   let previous = -1
+  let rendered = 0
   for (let guard = 0; guard < 20; guard++) {
-    const rendered = await hostJs<number>(`(() => {
+    rendered = await hostJs<number>(`(() => {
       let rendered = 0
       document.querySelectorAll('[data-testid="office-pptx-content"] .polo-pptx-frame')
         .forEach((f) => { if (f.childElementCount > 0) rendered += 1 })
@@ -190,12 +286,7 @@ async function settlePptxSlides(hostWindow: Parameters<Scenario['run']>[0]['host
     previous = rendered
     await delay(400)
   }
-  await hostJs(`(() => {
-    const s = document.querySelector('[data-testid="office-preview-scroll"]')
-    if (s) s.scrollTop = 0
-    return true
-  })()`).catch(() => {})
-  await delay(600)
+  return { reach, rendered }
 }
 
 /** The per-kind content region each close-up crops to. */
@@ -240,6 +331,27 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
           ctx.check(`${label}: 工作簿页签条与表数一致（单表为 null 属正常）`,
             dom!.content.sheetTabs === null || dom!.content.sheetTabs >= 2, dom!.content)
         }
+        if (kind === 'pptx') {
+          // POO-321 (OFFSZ-01)：首帧宽度自适应——帧宽跟随 office-pptx-content
+          // 的真实 clientWidth（layout 函数读的同一个数），646px 面板下
+          // ≥400px，绝不出现旧实现的 200px 钳制值，也不允许零宽挂死。
+          const geometry = await pptxFirstFrameGeometry(ctx.host)
+          const expected = geometry?.pptxClientWidth != null ? geometry.pptxClientWidth - 32 : null
+          ctx.check(`${label}: OFFSZ-01 首帧宽度自适应（≈ 根 clientWidth − 32、≥400px、非 200px 钳制）`,
+            Boolean(geometry)
+              && (geometry!.firstFrameWidth ?? 0) >= 400
+              && expected != null && Math.abs(geometry!.firstFrameWidth! - expected) <= 4
+              && Math.abs(geometry!.firstFrameWidth! - 200) > 4,
+            { ...geometry, expectedFirstFrameWidth: expected })
+        }
+        if (kind === 'docx') {
+          // POO-321 对照（OFFSZ-02 的 docx 半边）：docx 高度行为不回退——
+          // 内容超高（scrollHeight > clientHeight）时步进滚动仍可达底部。
+          const docxScroll = await stepScrollToBottom(ctx.host)
+          ctx.check(`${label}: OFFSZ 对照 docx 高度不回退（超高内容仍可滚到底）`,
+            (docxScroll.scrollScrollHeight ?? 0) <= (docxScroll.scrollClientHeight ?? 0) + 1 || docxScroll.reachedBottom,
+            docxScroll)
+        }
       } else if (outcome.mode === 'text') {
         ctx.check(`${label}: 渲染退回文字版且正文非空（有效结果）`, (outcome.fallback?.bodyChars ?? 0) > 0, outcome.fallback)
         ctx.check(`${label}: 文字版带提示条与「用默认应用打开」`, Boolean(outcome.fallback?.notice) && Boolean(outcome.fallback?.openExternal), outcome.fallback)
@@ -261,8 +373,20 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
       const guests = ctx.guestConsoleErrors()
       ctx.check(`${label}: guest 页控制台 0 error`, guests.length === 0, { count: guests.length })
 
+      let pptxSettle: { reach: ScrollReach; rendered: number } | null = null
       if (outcome.mode === 'office' && kind === 'pptx') {
-        await settlePptxSlides(ctx.host)
+        pptxSettle = await settlePptxSlides(ctx.host)
+        // POO-321 (OFFSZ-02)：滚动可达——高度链修复后 office-preview-scroll 被
+        // 钳在面板高度内且真实滚动（修复前 scrollHeight == clientHeight ==
+        // 1449 > 841 视口、文档不滚），pptx 对齐 docx 的可滚行为。
+        ctx.check(`${label}: OFFSZ-02 滚动容器钳制在面板内且溢出可滚（scrollHeight > clientHeight）`,
+          (pptxSettle.reach.scrollScrollHeight ?? 0) > (pptxSettle.reach.scrollClientHeight ?? 0),
+          pptxSettle.reach)
+        ctx.check(`${label}: OFFSZ-02 步进滚动可达最后一页（scrollTop 到 max）`,
+          pptxSettle.reach.reachedBottom
+            && (pptxSettle.reach.scrollTopAtBottom ?? 0) + (pptxSettle.reach.scrollClientHeight ?? 0)
+              >= (pptxSettle.reach.scrollScrollHeight ?? 0) - 2,
+          pptxSettle.reach)
       }
       const full = await ctx.capture(`${id}-${label}-full`, 'host')
       const region = await ctx.captureRegion(`${id}-${label}-content`, contentSelector(outcome.mode))
@@ -279,24 +403,26 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
       const extras: Array<{ name: string; path: string | null; expected: boolean }> = []
       let pptxScrollDiag: Record<string, unknown> | null = null
       if (outcome.mode === 'office' && kind === 'pptx') {
-        // 诊断 + 取景。实测宿主布局里 office 容器可能高于窗口（diag:
-        // scrollHeight == clientHeight == 1449 > 841 视口、文档不滚动、
-        // Electron 39/macOS 上 setContentSize/setSize 实测静默无效）——
-        // 窗口底缘之下的页面不可达。所以「下半份」用产品自己的缩放语义
-        // 取景：内容包装层临时 zoom 0.4，整份 deck 落进可见区拍全览，拍完
-        // 恢复。诊断数字记入证据（还原度/布局观察用）。
+        // 诊断 + 取景。POO-321 后滚动可达性由 OFFSZ-02 的真实步进滚动证明；
+        // zoom 0.4 全览特写保留为还原度取景（整份 deck 一屏看全，拍完恢复
+        // zoom）。诊断数字（首帧/容器几何）记入证据（还原度/布局观察用）。
         pptxScrollDiag = await hostJs<Record<string, unknown> | null>(`(() => {
           const s = document.querySelector('[data-testid="office-preview-scroll"]')
+          const root = document.querySelector('[data-testid="office-pptx-content"]')
           const frames = document.querySelectorAll('[data-testid="office-pptx-content"] .polo-pptx-frame')
           if (!s) return null
           const first = frames[0]
           return {
             frames: frames.length,
+            framesRendered: [...frames].filter((f) => f.childElementCount > 0).length,
             scrollHeight: s.scrollHeight,
             clientHeight: s.clientHeight,
+            clientWidth: s.clientWidth,
             scrollTop: s.scrollTop,
             docScrollHeight: document.documentElement.scrollHeight,
             firstFrameWidth: first ? first.getBoundingClientRect().width : null,
+            firstFrameOffsetWidth: first ? first.offsetWidth : null,
+            pptxClientWidth: root ? root.clientWidth : null,
             scrollerRectWidth: s.getBoundingClientRect().width,
           }
         })()`).catch(() => null)
@@ -314,6 +440,60 @@ function makeRealDocScenario(id: string, kind: RealDocKind, slot: number): Scena
           return true
         })()`).catch(() => {})
         await delay(400)
+        // POO-321 (OFFSZ-03)：拖拽跟随——驱动 RightSidebarPane 分隔条的键盘
+        // 步进（ArrowLeft ×3，每步 2.5% 行宽：与指针拖拽走同一条
+        // setWidthRatio 路径的原子宽度变化；向左收窄避开 max-ratio 钳制的
+        // 死区），等 spring 收敛后断言 ResizeObserver 触发的重算——帧宽跟随
+        // 新面板宽度（根 clientWidth − 32），然后 ArrowRight ×3 还原宽度。
+        const resizeFollow = await hostJs<Record<string, unknown>>(`(async () => {
+          const pane = document.querySelector('[data-right-sidebar-pane="true"]')
+          const sep = pane ? pane.querySelector('[role="separator"]') : null
+          const root = document.querySelector('[data-testid="office-pptx-content"]')
+          const frame = document.querySelector('[data-testid="office-pptx-content"] .polo-pptx-frame')
+          const measure = () => ({
+            paneRectWidth: pane ? Math.round(pane.getBoundingClientRect().width) : null,
+            ratioNow: sep ? Number(sep.getAttribute('aria-valuenow')) : null,
+            rowClientWidth: document.body.clientWidth,
+            pptxClientWidth: root ? root.clientWidth : null,
+            firstFrameWidth: frame ? frame.getBoundingClientRect().width : null,
+          })
+          // 等 spring 收敛：pane 宽度连续两次读数差 <1px 才算稳定（上界 6s）。
+          const waitStable = async () => {
+            let previous = -1
+            for (let i = 0; i < 30; i++) {
+              const width = pane ? pane.getBoundingClientRect().width : -1
+              if (Math.abs(width - previous) < 1) return true
+              previous = width
+              await new Promise((resolve) => setTimeout(resolve, 200))
+            }
+            return false
+          }
+          if (!sep) return { dispatched: 0, paneCount: document.querySelectorAll('[data-right-sidebar-pane="true"]').length, before: measure(), after: measure() }
+          await waitStable()
+          const before = measure()
+          for (let i = 0; i < 3; i++) {
+            sep.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))
+            await new Promise((resolve) => setTimeout(resolve, 60))
+          }
+          await waitStable()
+          const after = measure()
+          for (let i = 0; i < 3; i++) {
+            sep.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+            await new Promise((resolve) => setTimeout(resolve, 60))
+          }
+          await waitStable()
+          return { dispatched: 3, paneCount: document.querySelectorAll('[data-right-sidebar-pane="true"]').length, before, after }
+        })()`).catch(() => null)
+        const beforeWidth = Number((resizeFollow?.before as { pptxClientWidth?: number } | undefined)?.pptxClientWidth ?? 0)
+        const afterWidth = Number((resizeFollow?.after as { pptxClientWidth?: number } | undefined)?.pptxClientWidth ?? 0)
+        const afterFrame = Number((resizeFollow?.after as { firstFrameWidth?: number } | undefined)?.firstFrameWidth ?? 0)
+        const expectedAfter = afterWidth > 0 ? afterWidth - 32 : null
+        ctx.check(`${label}: OFFSZ-03 面板宽度真的变化（分隔条键盘步进生效）`,
+          Boolean(resizeFollow?.dispatched) && Math.abs(afterWidth - beforeWidth) >= 1,
+          resizeFollow)
+        ctx.check(`${label}: OFFSZ-03 面板重算跟随（ResizeObserver 触发后帧宽 ≈ 新宽度 − 32）`,
+          expectedAfter != null && Math.abs(afterFrame - expectedAfter) <= 4 && afterFrame !== beforeWidth - 32,
+          { afterFrame, expectedAfter, beforeWidth, afterWidth })
       }
       if (outcome.mode === 'office' && kind === 'docx') {
         const hasTable = Number(fidelity?.tables ?? 0) > 0
