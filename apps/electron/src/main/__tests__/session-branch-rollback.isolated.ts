@@ -344,7 +344,9 @@ describe('session branch rollback on preflight failure', () => {
   })
 
   it('deletes newly created child session when ensureBranchReady throws', async () => {
-    const manager = new SessionManager({ sessionStorage: createTestSessionStorage() as any })
+    // SessionManager now binds a runtime workspace at construction time
+    // (resolveRuntimeWorkspace prefers options.workspace over the config lookup)
+    const manager = new SessionManager({ sessionStorage: createTestSessionStorage() as any, workspace: workspace as any })
 
     let destroyCalled = false
     let poolStopCalled = false
@@ -383,7 +385,7 @@ describe('session branch rollback on preflight failure', () => {
     source.sdkSessionId = undefined
     storedById.set('source-1', source)
 
-    const manager = new SessionManager({ sessionStorage: createTestSessionStorage() as any })
+    const manager = new SessionManager({ sessionStorage: createTestSessionStorage() as any, workspace: workspace as any })
 
     await expect(
       manager.createSession('ws-1', {
@@ -399,7 +401,7 @@ describe('session branch rollback on preflight failure', () => {
   it('runs backend preflight for pi branches and rolls back on failure', async () => {
     mockedProvider = 'pi'
 
-    const manager = new SessionManager({ sessionStorage: createTestSessionStorage() as any })
+    const manager = new SessionManager({ sessionStorage: createTestSessionStorage() as any, workspace: workspace as any })
     let getOrCreateAgentCalled = false
 
     ;(manager as any).ensureMessagesLoaded = async (_managed: any) => {}
