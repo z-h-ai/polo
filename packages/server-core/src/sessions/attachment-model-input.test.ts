@@ -189,4 +189,62 @@ describe('hydrateStoredPathAttachmentBytes (POO-330 A2)', () => {
 
     expect(result![0]!.base64).toBeUndefined()
   })
+
+  describe('POO-330 (D2) folder attachments are never read', () => {
+    function makeFolderAttachment(overrides: Partial<FileAttachment> = {}): FileAttachment {
+      return {
+        type: 'folder',
+        path: '/Users/me/设计素材包',
+        name: '设计素材包',
+        mimeType: 'inode/directory',
+        size: 36_700_160,
+        ...overrides,
+      }
+    }
+
+    it('a folder attachment at its real (outside) location is returned untouched — no stat, no read', async () => {
+      const { attachmentsDir } = setupFixture()
+      const folder = makeFolderAttachment({ storedPath: '/Users/me/设计素材包' })
+
+      const result = await hydrateStoredPathAttachmentBytes([folder], attachmentsDir)
+
+      // The same object rides by position; no base64 appears anywhere.
+      expect(result![0]).toBe(folder)
+      expect(result![0]!.base64).toBeUndefined()
+    })
+
+    it('even a folder whose storedPath is INSIDE the attachments dir is not read (type gate)', async () => {
+      const { attachmentsDir } = setupFixture()
+      const nested = join(attachmentsDir, 'sub')
+      mkdirSync(nested)
+      await Bun.write(join(nested, 'inner.txt'), 'folder-inner-bytes')
+
+      // Hypothetical shape: a folder entry pointing inside the dir. The type
+      // gate (only image/pdf are hydratable) must keep it untouched.
+      const folder = makeFolderAttachment({ storedPath: nested })
+      const result = await hydrateStoredPathAttachmentBytes([folder], attachmentsDir)
+
+      expect(result![0]).toBe(folder)
+      expect(result![0]!.base64).toBeUndefined()
+      // The bytes inside were never read into any attachment.
+      expect((await readFile(join(nested, 'inner.txt'))).toString()).toBe('folder-inner-bytes')
+    })
+
+    it('a folder attachment mixed with an image: only the image hydrates', async () => {
+      const { attachmentsDir } = setupFixture()
+      const bytes = Buffer.from('png-bytes')
+      const storedPath = join(attachmentsDir, 'abc_photo.png')
+      await Bun.write(storedPath, bytes)
+
+      const folder = makeFolderAttachment()
+      const result = await hydrateStoredPathAttachmentBytes(
+        [folder, makeAttachment({ storedPath })],
+        attachmentsDir,
+      )
+
+      expect(result![0]).toBe(folder) // the folder entry keeps its identity, untouched
+      expect(result![0]!.base64).toBeUndefined()
+      expect(result![1]!.base64).toBe(bytes.toString('base64'))
+    })
+  })
 })

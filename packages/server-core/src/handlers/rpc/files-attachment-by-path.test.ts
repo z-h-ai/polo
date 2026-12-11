@@ -278,6 +278,26 @@ describe('file:describeAttachment (POO-330 A1)', () => {
     }
   })
 
+  it('POO-330 (D2): a directory OUTSIDE allowed dirs answers allowed=false with no stats walk', async () => {
+    const { workspaceRoot } = setupWorkspaceFixture()
+    const storage = new WorkspaceSessionStorage()
+    const sessionId = 'session-desc-outside-dir'
+    storage.ensureSession(workspaceRoot, sessionId)
+    const { describe } = registerPathHandlers({ storage, workspaceRoot, sessionId })
+
+    // /usr exists as a REAL directory outside home ∪ tmp ∪ workspace — the
+    // renderer must fall back to the current flow for a dropped folder from
+    // such a location (no stats walk runs).
+    const result = await describe({ path: '/usr' })
+    expect(result.status).toBe('directory')
+    if (result.status !== 'directory') return
+    expect(result.allowed).toBe(false)
+    expect(result.name).toBe('usr')
+    expect(result.statsIncluded).toBe(false)
+    expect(result.fileCount).toBe(0)
+    expect(result.totalBytes).toBe(0)
+  })
+
   it('answers missing for a special file (directory read as file branch is impossible)', async () => {
     const { sourceDir, workspaceRoot } = setupWorkspaceFixture()
     const storage = new WorkspaceSessionStorage()
