@@ -173,20 +173,11 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
   const handleDelete = () => {
     if (!entry) return
     const current = entry
-    // POO-328: deleting a TRASHED entry purges it permanently — the confirm
-    // must not say "move to trash" for a row that already sits in the trash.
-    const purging = current.status === 'trashed'
     void requestConfirm({
       testId: 'pc-entry-delete-confirm',
-      title: purging
-        ? t('projectContext.entryDeletePermanent.title', { title: current.title })
-        : t('projectContext.entryDelete.title', { title: current.title }),
-      description: purging
-        ? t('projectContext.entryDeletePermanent.description')
-        : t('projectContext.entryDelete.description'),
-      confirmLabel: purging
-        ? t('projectContext.entryDeletePermanent.confirm')
-        : t('projectContext.entryDelete.confirm'),
+      title: t('projectContext.entryDelete.title', { title: current.title }),
+      description: t('projectContext.entryDelete.description'),
+      confirmLabel: t('projectContext.entryDelete.confirm'),
       cancelLabel: t('projectContext.entry.cancel'),
       onConfirm: async () => {
         try {
@@ -199,7 +190,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
           })
           setEntry(response.entry)
           onChanged()
-          toast.success(t(purging ? 'projectContext.toast.entryPurged' : 'projectContext.toast.trashed'))
+          toast.success(t('projectContext.toast.trashed'))
         } catch (error) {
           throw new Error(t(factsErrorKey(error)))
         }
@@ -525,7 +516,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 </Button>
               </>
             )}
-            {(current.status === 'active' || current.status === 'archived' || current.status === 'trashed') && (
+            {(current.status === 'active' || current.status === 'archived') && (
               <Button
                 variant="outline"
                 className="h-8 gap-1.5 px-3 text-[12px] text-destructive hover:text-destructive"

@@ -595,7 +595,7 @@ describe('ProjectFileLibrary × 已归档与回收站（POO-328 D6/D7）', () =>
     await screen.findByTestId('pc-kind-filter-all')
   })
 
-  it('回收站：工具栏单入口 + 「文件 | 事实」切换，事实页能恢复与彻底删除', async () => {
+  it('回收站：工具栏单入口 + 「文件 | 事实」切换，事实页能恢复（无手动彻底删除）', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
@@ -614,19 +614,16 @@ describe('ProjectFileLibrary × 已归档与回收站（POO-328 D6/D7）', () =>
     // Restore rides pcRestoreEntry from the detail.
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-trash'))
     await waitFor(() => expect(screen.getByTestId('pc-fact-detail-restore')).toBeTruthy())
+    // 删除按钮只对 active/archived 条目存在：admin 对条目只有软删除
+    // （DELETE 即 trash，没有 purge 端点），回收站条目只能恢复、保留期后
+    // 自动清除——真机走查（2026-12-11）证实的接口事实。断言须在恢复前：
+    // 条目一旦恢复回 active，删除按钮（语义=移入回收站）理应回来。
+    expect(screen.queryByTestId('pc-fact-detail-delete')).toBeNull()
     fireEvent.click(screen.getByTestId('pc-fact-detail-restore'))
     await waitFor(() => expect(screen.getByTestId('pc-entry-restore-confirm')).toBeTruthy())
     fireEvent.click(screen.getByTestId('confirm-dialog-action'))
     await waitFor(() => expect(harness.restoreEntryCalls.length).toBe(1))
     expect(harness.restoreEntryCalls[0]).toMatchObject({ entryId: 'e-trash' })
-
-    // 彻底删除 (entries only — the files trash has no purge): the trashed
-    // detail keeps the 删除 entry riding the same CAS'd pcDeleteEntry.
-    fireEvent.click(screen.getByTestId('pc-fact-detail-delete'))
-    await waitFor(() => expect(screen.getByTestId('pc-entry-delete-confirm')).toBeTruthy())
-    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
-    await waitFor(() => expect(harness.deleteCalls.length).toBe(1))
-    expect(harness.deleteCalls[0]).toMatchObject({ entryId: 'e-trash' })
 
     // 「← 返回」 goes back to the merged list.
     fireEvent.click(screen.getByTestId('pc-facts-trash-back'))
