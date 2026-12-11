@@ -596,7 +596,12 @@ export function TopBar() {
             // POO-326 U4 (rule 08): opening the account menu is an auto-read
             // trigger — silent, throttled (60s since the last successful
             // online read) and switch-fenced inside the hook.
-            if (open) void productSpace?.onRefreshProductSpacesIfStale?.()
+            // POO-326 U7 (做法): the menu open also refreshes the admin-entries
+            // gates on the same throttled cadence.
+            if (open) {
+              void productSpace?.onRefreshProductSpacesIfStale?.()
+              appShell?.refreshAdminEntries?.()
+            }
           }}
         >
           <DropdownMenuTrigger asChild>

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      The harness host ships its own CSP (U1 spike 6): the production renderer
+      CSP (apps/electron/src/renderer/index.html:6, img-src 'self' data: https:
+      file: thumbnail:) does NOT allow loopback http images, and the payment
+      tab favicon CSS mask needs to load the stub's /icon.svg from the host
+      renderer. Production runs against an https admin (covered by https:).
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; font-src 'self' data:;"
+    />
+    <title>poo326-account-menu harness</title>
+    <script>
+      // Mount-failure forensics (poo221 pattern): full stacks for window
+      // errors / unhandled rejections reach the orchestrator console.
+      window.addEventListener('error', (e) => {
+        console.error('[poo326-host] window error:', (e.error && e.error.stack) || e.message)
+      })
+      window.addEventListener('unhandledrejection', (e) => {
+        console.error('[poo326-host] unhandledrejection:', String((e.reason && e.reason.stack) || e.reason))
+      })
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="poo326-probe-holder" hidden></div>
+    <script type="module" src="./host.tsx"></script>
+  </body>
+</html>

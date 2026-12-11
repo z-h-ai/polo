@@ -81,7 +81,32 @@ export interface StubOutsideHit {
   userAgent: string
 }
 
+/** POO-326 U8: the payment modes above are untouched; the console-handoff
+ * mirror (contract C1–C6) adds its own controls below. Every console route is
+ * ADDITIVE — with no console traffic the payment behavior is byte-identical. */
 export type StubMode = 'ok' | 'expired-meta' | 'expired-testid' | 'persistent-expired'
+
+/** Issue-endpoint posture (contract C1 拒签 + 404 未升级). */
+export type StubConsoleMode =
+  | 'ok'
+  | 'phone-missing'
+  | 'creator-unqualified'
+  | 'source-invalid'
+  | 'rate-limited'
+  | 'not-upgraded'
+
+/** admin-entries response shape (contract C6). */
+export type StubEntriesShape =
+  | 'normal'
+  | 'missing'
+  | 'malformed'
+  | 'target-not-included'
+  | 'no-cancreate'
+
+/** Enterprise landing decision (contract C4: 落点由后台按 canCreate 决定). */
+export type StubConsoleLanding = 'overview' | 'create' | 'access'
+/** How the create page jumps after submit (rule 07: pushState 与整页都算). */
+export type StubCreateJumpMode = 'pushstate' | 'full-page'
 
 export interface StubAdmin {
   adminOrigin: string
@@ -106,6 +131,26 @@ export interface StubAdmin {
   /** All ticket ids ever minted in this stub process (loaded from state on
    * restart). The ticket scanner in main.ts greps userData/config for these. */
   allTicketIds: () => string[]
+  /** POO-326 U8: console-handoff controls and observation (contract C1–C6). */
+  setConsoleMode: (mode: StubConsoleMode) => void
+  setEntriesShape: (shape: StubEntriesShape) => void
+  setConsoleLanding: (landing: StubConsoleLanding) => void
+  setCreateJumpMode: (mode: StubCreateJumpMode) => void
+  expireConsoleSessions: () => void
+  getConsoleState: () => {
+    consoleMode: StubConsoleMode
+    entriesShape: StubEntriesShape
+    consoleLanding: StubConsoleLanding
+    createJumpMode: StubCreateJumpMode
+    consoleIssues: number
+    consoleIssuesByTarget: Record<string, number>
+    consoleRedeems: number
+    consoleLogouts: Array<{ client: string | null; live: boolean; ts: number }>
+    liveEnterpriseSessions: number
+    liveCreatorSessions: number
+    consoleRequests: StubRequestLogEntry[]
+    entriesRequests: number
+  }
   close: () => Promise<void>
 }
 
@@ -127,6 +172,8 @@ interface PersistedStubState {
   ticketsIssued: number
   sessions: Array<{ token: string; psid: string; revoked: boolean }>
   ticketIds: string[]
+  consoleSessions?: { enterprise: string[]; creator: string[] }
+  createdEnterpriseSeq?: number
 }
 
 export function createStubAdmin(options: {
@@ -160,6 +207,22 @@ export function createStubAdmin(options: {
   const themeCookieHistory: Array<{ ts: number; value: string | null }> = []
   let themeCookieLast: string | null = null
 
+  // ── POO-326 U8: console-handoff state (contract C1–C6) ─────────────────
+  const consoleMode: { value: StubConsoleMode } = { value: 'ok' }
+  const entriesShape: { value: StubEntriesShape } = { value: 'normal' }
+  const consoleLanding: { value: StubConsoleLanding } = { value: 'overview' }
+  const createJumpMode: { value: StubCreateJumpMode } = { value: 'pushstate' }
+  /** target → ticket (single redeem per production contract). */
+  const consoleTickets = new Map<string, { target: 'enterprise' | 'creator'; redeemed: boolean }>()
+  const enterpriseSessions = new Map<string, { revoked: boolean }>()
+  const creatorSessions = new Map<string, { revoked: boolean }>()
+  let consoleIssues = 0
+  const consoleIssuesByTarget: Record<string, number> = { enterprise: 0, creator: 0 }
+  let consoleRedeems = 0
+  const consoleLogouts: Array<{ client: string | null; live: boolean; ts: number }> = []
+  let entriesRequests = 0
+  let createdEnterpriseSeq = 0
+
   // ── cross-phase persistence (S06: the admin keeps its sessions) ─────────
   const persistState = () => {
     try {
@@ -168,6 +231,11 @@ export function createStubAdmin(options: {
         ticketsIssued,
         sessions: [...sessions.entries()].map(([token, s]) => ({ token, psid: s.psid, revoked: s.revoked })),
         ticketIds: [...tickets.keys()],
+        consoleSessions: {
+          enterprise: [...enterpriseSessions.keys()],
+          creator: [...creatorSessions.keys()],
+        },
+        createdEnterpriseSeq,
       }
       writeFileSync(stateFile, JSON.stringify(payload))
     } catch {
@@ -183,6 +251,9 @@ export function createStubAdmin(options: {
         if (!tickets.has(t)) tickets.set(t, { psid, redeemed: true, issuedAt: 0 })
       }
       ticketsIssued = restored.ticketsIssued ?? 0
+      for (const token of restored.consoleSessions?.enterprise ?? []) enterpriseSessions.set(token, { revoked: false })
+      for (const token of restored.consoleSessions?.creator ?? []) creatorSessions.set(token, { revoked: false })
+      createdEnterpriseSeq = restored.createdEnterpriseSeq ?? 0
       // The restart phase must observe the healed posture; a phase that ends
       // in a non-ok mode is a harness bug — surface it by KEEPING the mode and
       // letting the restore checks fail loudly.
@@ -410,7 +481,157 @@ ${withMeta ? '<meta name="polo-session-state" content="expired">' : ''}
 </body>
 </html>`
 
+  /* ── POO-326 U8 console pages (contract C3/C5, rule 07/10) ──────────── */
+
+  const consoleChrome = (title: string, body: string, extraHead = '') => `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>${title}</title>
+<link rel="icon" type="image/svg+xml" href="${iconDataUrl}">
+${extraHead}
+</head>
+<body data-page="console">
+${body}
+<div class="pay-stub-watermark">STUB · POO-326 E2E · 非生产页面</div>
+<script>
+window.__consoleLoadedAt = Date.now()
+</script>
+<style>
+  html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+  .console-topbar { display: flex; align-items: center; gap: 12px; padding: 0 20px; height: 48px;
+    border-bottom: 1px solid #e2e8f0; background: #f8fafc; }
+  .console-main { padding: 24px 32px; font-size: 14px; }
+  .console-main h1 { font-size: 18px; margin: 0 0 16px; }
+  .pay-stub-watermark { position: fixed; right: 16px; bottom: 12px; font-size: 11px; color: #b91c1c;
+    border: 1px dashed #b91c1c; padding: 3px 8px; border-radius: 6px; }
+  .console-actions { margin-top: 16px; display: flex; gap: 12px; }
+</style>
+</body>
+</html>`
+
+  /** The two login pages (contract C5): the expired meta is the DEFAULT; the
+   * in-page logout lands here WITH `?signedOut=1` and WITHOUT the marker. */
+  const consoleLoginPage = (side: 'enterprise' | 'creator', search: string) => {
+    const withMeta = !search.includes('signedOut=1')
+    const testid = side === 'creator' ? 'creator-login' : 'enterprise-login'
+    return consoleChrome(side === 'creator' ? '创作者登录' : '企业后台登录', `
+<div class="console-topbar"><span class="pay-brand">${side === 'creator' ? '创作者中心' : '企业管理后台'} · 登录</span></div>
+<div class="console-main">
+  <div data-testid="${testid}">${side === 'creator' ? '登录创作者中心（手机验证码）' : '登录企业管理后台（手机验证码）'}</div>
+  <div id="ctl-signout-note" style="margin-top:8px;color:#64748b">${withMeta ? '' : '已退出登录（signedOut=1）'}</div>
+</div>`, withMeta ? '<meta name="polo-session-state" content="expired">' : '')
+  }
+
+  /** The handoff landing page (contract C3): read the fragment once, erase
+   * it, redeem, replace to redirectPath; failure is terminal (no auto-login). */
+  const consoleHandoffPage = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>控制台交接</title></head>
+<body data-page="console-handoff">
+<div id="msg">正在打开控制台…</div>
+<pre id="err" hidden style="color:#b00"></pre>
+<script>
+(function () {
+  var m = location.hash.match(/ticket=([A-Za-z0-9._-]+)/)
+  var ticket = m ? m[1] : ''
+  window.__consoleHandoff = { ticketPresent: Boolean(ticket), stage: 'init', fragmentDropped: false }
+  history.replaceState(null, '', location.pathname + location.search)
+  window.__consoleHandoff.fragmentDropped = location.hash === ''
+  fetch('/api/auth/console-handoff/redeem', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ ticket: ticket })
+  }).then(function (r) { return r.json() }).then(function (d) {
+    window.__consoleHandoff.stage = 'redeem-answered'
+    if (d && d.status === 'claimed' && typeof d.redirectPath === 'string') {
+      window.__consoleHandoff.redirectPath = d.redirectPath
+      window.location.replace(d.redirectPath)
+    } else {
+      window.__consoleHandoff.stage = 'error'
+      document.getElementById('msg').hidden = true
+      var err = document.getElementById('err')
+      err.hidden = false
+      err.textContent = 'handoff failed: ' + JSON.stringify(d) + ' —— 回 Polo 客户端重新打开'
+    }
+  }).catch(function (e) {
+    window.__consoleHandoff.stage = 'error'
+    document.getElementById('msg').hidden = true
+    var err = document.getElementById('err')
+    err.hidden = false
+    err.textContent = String(e)
+  })
+})()
+</script>
+</body>
+</html>`
+
+  /** The enterprise create page (rule 07): 提交 pushes (or assigns) to
+   * /enterprise/org-<fresh>/overview — BOTH jump styles are contract paths. */
+  const enterpriseCreatePage = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>新建企业</title></head>
+<body data-page="enterprise-create">
+<div class="console-topbar"><span class="pay-brand">新建企业空间</span></div>
+<div class="console-main">
+  <h1>创建企业</h1>
+  <div data-testid="enterprise-create">企业创建页（STUB）</div>
+  <div class="console-actions">
+    <button id="ctl-create-submit" type="button" data-testid="create-submit">提交（pushState 跳转）</button>
+    <button id="ctl-create-submit-full" type="button" data-testid="create-submit-full">提交（整页跳转）</button>
+  </div>
+</div>
+<script>
+(function () {
+  function freshPath() {
+    var n = (window.__createCount = (window.__createCount || 0) + 1)
+    return '/enterprise/org-stub-' + n + '/overview'
+  }
+  document.getElementById('ctl-create-submit').addEventListener('click', function () {
+    history.pushState(null, '', freshPath())
+    // The production SPA would re-render; the stub paints the overview DOM.
+    document.body.setAttribute('data-page', 'enterprise-overview')
+    document.querySelector('.console-main').innerHTML = '<h1>企业概览</h1><div data-testid="enterprise-overview">overview after pushState</div>'
+  })
+  document.getElementById('ctl-create-submit-full').addEventListener('click', function () {
+    window.location.assign(freshPath() + '?via=full-page')
+  })
+})()
+</script>
+</body>
+</html>`
+
+  const enterpriseConsolePage = (path: string) => consoleChrome('企业管理后台', `
+<div class="console-topbar"><span class="pay-brand">企业管理后台</span><span style="color:#64748b">${path}</span></div>
+<div class="console-main">
+  <h1>企业概览</h1>
+  <div data-testid="enterprise-console">enterprise-console-ok</div>
+  <div class="console-actions">
+    <a id="ctl-download" href="/invoice.csv" data-testid="download-invoice">下载发票</a>
+    <button id="ctl-console-logout" type="button" data-testid="console-logout">退出登录</button>
+    <a id="ctl-newwin-same" target="_blank" href="/new-window/same-origin">同源新窗口</a>
+  </div>
+</div>
+<script>
+document.getElementById('ctl-console-logout').addEventListener('click', function () {
+  fetch('/api/auth/logout', { method: 'POST', headers: { 'x-logout-client': 'enterprise-admin' }, credentials: 'same-origin' })
+    .finally(function () { window.location.assign('/enterprise/login?signedOut=1') })
+})
+</script>`)
+
+  const creatorCenterPage = consoleChrome('创作者中心', `
+<div class="console-topbar"><span class="pay-brand">创作者中心</span></div>
+<div class="console-main">
+  <h1>创作者中心</h1>
+  <div data-testid="creator-center">creator-center-ok</div>
+</div>`)
+
+  const sameOriginNewWindowPage = (via: string) => consoleChrome('同源新窗口', `
+<div class="console-main"><div data-testid="same-origin-new-window">same-origin new window (via=${via})</div></div>`)
+
   const outsidePage = (via: string) => `<!doctype html>
+
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>外部页</title></head>
 <body data-page="outside">
@@ -543,6 +764,263 @@ ${withMeta ? '<meta name="polo-session-state" content="expired">' : ''}
       return
     }
 
+    // ── POO-326 U8: console-handoff mirror (contract C1–C6) ─────────────
+    // ADDITIVE to the payment routes; exact routes first, then prefixes.
+
+    if (path === '/__control/console-mode' && req.method === 'POST') {
+      const body = await readJson(req)
+      const requested = body?.mode
+      const allowed = ['ok', 'phone-missing', 'creator-unqualified', 'source-invalid', 'rate-limited', 'not-upgraded']
+      if (allowed.includes(String(requested))) consoleMode.value = requested as StubConsoleMode
+      sendJson(res, 200, { consoleMode: consoleMode.value })
+      return
+    }
+    if (path === '/__control/entries-shape' && req.method === 'POST') {
+      const body = await readJson(req)
+      const requested = body?.shape
+      const allowed = ['normal', 'missing', 'malformed', 'target-not-included', 'no-cancreate']
+      if (allowed.includes(String(requested))) entriesShape.value = requested as StubEntriesShape
+      sendJson(res, 200, { entriesShape: entriesShape.value })
+      return
+    }
+    if (path === '/__control/console-landing' && req.method === 'POST') {
+      const body = await readJson(req)
+      const requested = body?.landing
+      const allowed = ['overview', 'create', 'access']
+      if (allowed.includes(String(requested))) consoleLanding.value = requested as StubConsoleLanding
+      sendJson(res, 200, { consoleLanding: consoleLanding.value })
+      return
+    }
+    if (path === '/__control/create-jump-mode' && req.method === 'POST') {
+      const body = await readJson(req)
+      const requested = body?.mode
+      if (requested === 'pushstate' || requested === 'full-page') createJumpMode.value = requested
+      sendJson(res, 200, { createJumpMode: createJumpMode.value })
+      return
+    }
+    if (path === '/__control/expire-console-sessions' && req.method === 'POST') {
+      let n = 0
+      for (const session of enterpriseSessions.values()) { if (!session.revoked) { session.revoked = true; n += 1 } }
+      for (const session of creatorSessions.values()) { if (!session.revoked) { session.revoked = true; n += 1 } }
+      persistState()
+      sendJson(res, 200, { revoked: n })
+      return
+    }
+
+    // C6: GET /api/me/admin-entries — five shapes via the entries control.
+    if (path === '/api/me/admin-entries' && req.method === 'GET') {
+      await drain(req)
+      entriesRequests += 1
+      const bearer = (req.headers.authorization ?? '').startsWith('Bearer ')
+      logRequest(req, path, bearer ? 200 : 401, null, `entries shape=${entriesShape.value}`)
+      if (!bearer) {
+        sendJson(res, 401, { status: 'error', code: 'unauthorized' })
+        return
+      }
+      const base = {
+        enterprise: {
+          visible: true,
+          entry: '/enterprise/org-fixture/members',
+          enterprises: [{ enterpriseId: 'org-fixture', role: 'owner' }],
+        },
+        creator: { visible: true, qualification: 'active', entry: '/creator-center' },
+      }
+      if (entriesShape.value === 'missing') {
+        // Not-upgraded backend: no consoleHandoff at all, no canCreate.
+        sendJson(res, 200, {
+          enterprise: { visible: true, entry: '/enterprise/org-fixture/members' },
+          creator: { visible: true, qualification: 'active', entry: '/creator-workbench/login' },
+        })
+        return
+      }
+      if (entriesShape.value === 'malformed') {
+        sendJson(res, 200, { ...base, canCreate: true, consoleHandoff: { landing: 42, targets: 'enterprise' } })
+        return
+      }
+      if (entriesShape.value === 'target-not-included') {
+        sendJson(res, 200, { ...base, canCreate: true, consoleHandoff: { landing: '/console/handoff', targets: ['enterprise'] } })
+        return
+      }
+      sendJson(res, 200, { ...base, canCreate: true, consoleHandoff: { landing: '/console/handoff', targets: ['enterprise', 'creator'] } })
+      return
+    }
+
+    // C1: POST /api/auth/console-handoff/issue — Bearer-gated, mode-driven.
+    if (path === '/api/auth/console-handoff/issue' && req.method === 'POST') {
+      const authHeader = req.headers.authorization ?? ''
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null
+      if (!bearer) {
+        logRequest(req, path, 401, null, 'issue without Bearer')
+        sendJson(res, 401, { errorCode: 'unauthorized' })
+        return
+      }
+      const body = await readJson(req)
+      const target = body?.target
+      if (target !== 'enterprise' && target !== 'creator') {
+        logRequest(req, path, 400, null, `issue bad target ${String(target)}`)
+        sendJson(res, 400, { errorCode: 'VALIDATION_ERROR' })
+        return
+      }
+      consoleIssues += 1
+      consoleIssuesByTarget[target] = (consoleIssuesByTarget[target] ?? 0) + 1
+      if (consoleMode.value === 'phone-missing' && target === 'enterprise') {
+        logRequest(req, path, 403, null, 'issue refused: phone_verification_required')
+        sendJson(res, 403, { errorCode: 'phone_verification_required' })
+        return
+      }
+      if (consoleMode.value === 'creator-unqualified' && target === 'creator') {
+        logRequest(req, path, 403, null, 'issue refused: creator_qualification_required')
+        sendJson(res, 403, { errorCode: 'creator_qualification_required' })
+        return
+      }
+      if (consoleMode.value === 'source-invalid') {
+        logRequest(req, path, 401, null, 'issue refused: source_session_invalid')
+        sendJson(res, 401, { errorCode: 'source_session_invalid' })
+        return
+      }
+      if (consoleMode.value === 'rate-limited') {
+        logRequest(req, path, 429, null, 'issue refused: rate_limited')
+        sendJson(res, 429, { errorCode: 'rate_limited' })
+        return
+      }
+      if (consoleMode.value === 'not-upgraded') {
+        logRequest(req, path, 404, null, 'issue refused: not upgraded')
+        sendJson(res, 404, { error: 'not_found' })
+        return
+      }
+      const ticket = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '')
+      consoleTickets.set(ticket, { target, redeemed: false })
+      persistState()
+      logRequest(req, path, 200, null, `issued console ticket for ${target}`)
+      sendJson(res, 200, {
+        ticket,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        accountId: 'account-a',
+        target,
+      })
+      return
+    }
+
+    // C2: POST /api/auth/console-handoff/redeem — same-origin only.
+    if (path === '/api/auth/console-handoff/redeem' && req.method === 'POST') {
+      const origin = req.headers.origin ?? null
+      if (origin !== adminOrigin) {
+        await drain(req)
+        logRequest(req, path, 403, null, `console redeem origin mismatch: ${origin ?? '(none)'}`)
+        sendJson(res, 403, { status: 'error', code: 'origin_mismatch' })
+        return
+      }
+      const body = await readJson(req)
+      const ticket = typeof body?.ticket === 'string' ? body.ticket : ''
+      const record = consoleTickets.get(ticket)
+      if (!record || record.redeemed) {
+        logRequest(req, path, 401, null, `console redeem failed (${record ? 'redeemed' : 'unknown'})`)
+        sendJson(res, 401, { status: 'error', code: record ? 'ticket_redeemed' : 'ticket_invalid' })
+        return
+      }
+      record.redeemed = true
+      consoleRedeems += 1
+      const token = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '')
+      const cookieName = record.target === 'creator' ? 'creator_session' : 'enterprise_session'
+      if (record.target === 'creator') creatorSessions.set(token, { revoked: false })
+      else enterpriseSessions.set(token, { revoked: false })
+      persistState()
+      // C4: the landing decision is the BACKEND's (client never chooses).
+      const redirectPath = record.target === 'creator'
+        ? '/creator-center'
+        : consoleLanding.value === 'create'
+          ? '/enterprise/create'
+          : consoleLanding.value === 'access'
+            ? '/enterprise/access'
+            : '/enterprise/org-fixture/overview'
+      logRequest(req, path, 200, null, `console claimed; ${cookieName} issued → ${redirectPath}`)
+      sendJson(res, 200, { status: 'claimed', target: record.target, redirectPath }, {
+        'Set-Cookie': `${cookieName}=${token}; Path=/; Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}; HttpOnly; SameSite=Strict`,
+      })
+      return
+    }
+
+    // C3: GET /console/handoff — the landing page.
+    if (path === '/console/handoff' && req.method === 'GET') {
+      logRequest(req, path, 200, null, 'console handoff page (fragment never sent)')
+      sendHtml(res, consoleHandoffPage)
+      return
+    }
+
+    // C5: the two login pages (expired meta default; signedOut=1 clears it).
+    if (path === '/enterprise/login' && req.method === 'GET') {
+      logRequest(req, path + search, 200, null, `enterprise login page (signedOut=${search.includes('signedOut=1')})`)
+      sendHtml(res, consoleLoginPage('enterprise', search))
+      return
+    }
+    if (path === '/creator-workbench/login' && req.method === 'GET') {
+      logRequest(req, path + search, 200, null, `creator login page (signedOut=${search.includes('signedOut=1')})`)
+      sendHtml(res, consoleLoginPage('creator', search))
+      return
+    }
+
+    // rule 06: the create page is PUBLIC (phone verification rides it too).
+    if (path === '/enterprise/create' && req.method === 'GET') {
+      logRequest(req, path + search, 200, null, 'enterprise create page')
+      sendHtml(res, enterpriseCreatePage)
+      return
+    }
+    if (path === '/enterprise/access' && req.method === 'GET') {
+      logRequest(req, path + search, 200, null, 'enterprise access explanation page')
+      sendHtml(res, consoleChrome('企业访问说明', `
+<div class="console-topbar"><span class="pay-brand">关于企业空间</span></div>
+<div class="console-main"><div data-testid="enterprise-access">说明页（无权限说明）</div></div>`))
+      return
+    }
+
+    // The enterprise console tree: any other /enterprise/… page (the Main
+    // gate's enterprise prefix) needs the enterprise session.
+    if (path.startsWith('/enterprise/') && req.method === 'GET') {
+      const token = parseCookies(req)['enterprise_session'] ?? null
+      const valid = typeof token === 'string' && enterpriseSessions.get(token)?.revoked === false
+      if (!valid) {
+        logRequest(req, path + search, 200, false, 'enterprise page without session → login card')
+        sendHtml(res, consoleLoginPage('enterprise', ''))
+        return
+      }
+      logRequest(req, path + search, 200, true, 'enterprise console page')
+      sendHtml(res, enterpriseConsolePage(path))
+      return
+    }
+
+    // rule 04: the creator center requires the creator session.
+    if (path === '/creator-center' && req.method === 'GET') {
+      const token = parseCookies(req)['creator_session'] ?? null
+      const valid = typeof token === 'string' && creatorSessions.get(token)?.revoked === false
+      if (!valid) {
+        logRequest(req, path, 200, false, 'creator center without session → login card')
+        sendHtml(res, consoleLoginPage('creator', ''))
+        return
+      }
+      logRequest(req, path, 200, true, 'creator center page')
+      sendHtml(res, creatorCenterPage)
+      return
+    }
+
+    // rule 12: the same-origin new-window target stays in-tab.
+    if (path === '/new-window/same-origin' && req.method === 'GET') {
+      logRequest(req, path + search, 200, null, 'same-origin new window page')
+      sendHtml(res, sameOriginNewWindowPage(search.replace('?via=', '').replace('via=', '')))
+      return
+    }
+
+    // rule 13: the invoice download rides Content-Disposition: attachment.
+    if (path === '/invoice.csv' && req.method === 'GET') {
+      logRequest(req, path, 200, null, 'invoice attachment')
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="invoice.csv"',
+        'Cache-Control': 'no-store',
+      })
+      res.end('invoice_id,amount\nINV-1,42\n')
+      return
+    }
+
     if (path === '/api/auth/logout' && req.method === 'POST') {
       await drain(req)
       const auth = req.headers.authorization ?? ''
@@ -551,6 +1029,30 @@ ${withMeta ? '<meta name="polo-session-state" content="expired">' : ''}
       const live = bearer !== null && sessions.get(bearer)?.revoked === false
       if (live) sessions.get(bearer!)!.revoked = true
       if (live) logoutsWithLiveSession += 1
+      // POO-326 (contract C2/C5 + rule 14): the console pages log out with
+      // the side cookie and the x-logout-client header — revoke THAT side's
+      // session too, and record the client for the harness assertions.
+      const logoutClient = typeof req.headers['x-logout-client'] === 'string'
+        ? req.headers['x-logout-client']
+        : null
+      if (logoutClient === 'enterprise-admin' || logoutClient === 'creator-workbench') {
+        const jar = parseCookies(req)
+        const token = logoutClient === 'enterprise-admin'
+          ? jar['enterprise_session'] ?? null
+          : jar['creator_session'] ?? null
+        const sideLive = typeof token === 'string'
+          && (logoutClient === 'enterprise-admin' ? enterpriseSessions : creatorSessions).get(token)?.revoked === false
+        if (sideLive) {
+          (logoutClient === 'enterprise-admin'
+            ? enterpriseSessions.get(token!)!
+            : creatorSessions.get(token!)!).revoked = true
+        }
+        consoleLogouts.push({ client: logoutClient, live: sideLive, ts: Date.now() })
+        persistState()
+        logRequest(req, path + '?client=' + logoutClient, 200, sideLive, `console logout (${logoutClient})`)
+        sendJson(res, 200, { ok: true })
+        return
+      }
       persistState()
       logRequest(req, path, 200, bearer !== null ? live : null, live ? 'bearer session revoked' : 'bearer unknown/absent → ok')
       sendJson(res, 200, { ok: true })
@@ -625,6 +1127,32 @@ ${withMeta ? '<meta name="polo-session-state" content="expired">' : ''}
       outsideHits: outsideHits.slice(-50),
     }),
     allTicketIds: () => [...tickets.keys()],
+    setConsoleMode: next => { consoleMode.value = next; persistState() },
+    setEntriesShape: shape => { entriesShape.value = shape; persistState() },
+    setConsoleLanding: landing => { consoleLanding.value = landing; persistState() },
+    setCreateJumpMode: mode => { createJumpMode.value = mode; persistState() },
+    expireConsoleSessions: () => {
+      for (const session of enterpriseSessions.values()) session.revoked = true
+      for (const session of creatorSessions.values()) session.revoked = true
+      persistState()
+    },
+    getConsoleState: () => ({
+      consoleMode: consoleMode.value,
+      entriesShape: entriesShape.value,
+      consoleLanding: consoleLanding.value,
+      createJumpMode: createJumpMode.value,
+      consoleIssues,
+      consoleIssuesByTarget: { ...consoleIssuesByTarget },
+      consoleRedeems,
+      consoleLogouts: consoleLogouts.slice(-20),
+      liveEnterpriseSessions: [...enterpriseSessions.values()].filter(s => !s.revoked).length,
+      liveCreatorSessions: [...creatorSessions.values()].filter(s => !s.revoked).length,
+      consoleRequests: requests.filter(r =>
+        r.path.startsWith('/console/') || r.path.startsWith('/enterprise') || r.path.startsWith('/creator')
+        || r.path.includes('console-handoff') || r.path === '/api/me/admin-entries' || r.path.includes('logout?client=')
+      ).slice(-80),
+      entriesRequests,
+    }),
     close: async () => {
       persistState()
       await Promise.all([
