@@ -158,7 +158,11 @@ export interface ProjectPromptWriteFields {
  * POO-324: the ONE constructor for every write payload (create, update,
  * submit-proposal, draft-card save). The name is trimmed; the body travels
  * verbatim; the description is derived from the body's first non-blank line
- * so it always satisfies the generated contract's `nonBlank(500)`.
+ * (see `deriveProjectPromptDescription`). The derivation satisfies the
+ * generated contract's `nonBlank(500)` whenever the body itself has a
+ * non-blank line; a blank-only body yields '' and a first line containing
+ * NUL trips the NUL guard — both are gated by the callers' draft pre-check
+ * (`collectProjectPromptDraftIssues`) before this constructor runs.
  */
 export function buildProjectPromptWriteInput({ name, body }: ProjectPromptWriteFields): CreateProjectPromptInput {
   return {

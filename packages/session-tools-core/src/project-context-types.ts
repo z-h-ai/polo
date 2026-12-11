@@ -303,8 +303,10 @@ export const ProposeProjectPromptArgsSchema = z.object({
     .describe('The prompt display name — it IS the /name invocation token. Chinese characters, letters, digits, "-" and "_" only; no whitespace, no "/"'),
   // POO-324: optional — the system derives the description from the body's
   // first non-blank line when omitted. The key STAYS for models that still
-  // send one (trimmed, capped by the contract's description bound).
-  description: z.string().trim().max(PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS).optional()
+  // send one (trimmed, capped by the contract's description bound); `null`
+  // (what models commonly send when told not to fill a field) is folded to
+  // `undefined` — it is equivalent to omission, not a schema error.
+  description: z.string().trim().max(PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS).nullish().transform(value => value ?? undefined)
     .describe('Optional. What the prompt does — omit it; the system derives a summary from the body\'s first line automatically'),
   body: z.string().min(1).max(PROPOSE_PROJECT_PROMPT_MAX_BODY_CHARS)
     .describe('Instruction body. Use $ARGUMENTS to mark where the arguments the user typed after /name are inserted'),

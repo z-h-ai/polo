@@ -147,9 +147,15 @@ describe('collectProjectPromptDraftIssues — CMD-08 预检', () => {
     ).toEqual([])
   })
 
-  it('never reports description issues (POO-324: derived from the body)', () => {
-    const issues = collectProjectPromptDraftIssues(valid)
-    expect(issues.some(issue => issue.startsWith('description_'))).toBe(false)
+  // POO-324 (review): the pre-check has NO description field left — sweep
+  // every body shape (valid, blank, NUL, over-ceiling) and assert the
+  // returned issues never carry a description-prefixed reason.
+  it('never reports description issues for any body shape (POO-324: derived from the body)', () => {
+    const bodies = ['整理 $ARGUMENTS', '', '  \n ', 'a\u0000b', 'x'.repeat(100 * 1024 + 1)]
+    for (const body of bodies) {
+      const issues = collectProjectPromptDraftIssues({ ...valid, body })
+      expect(issues.every(issue => !issue.startsWith('description_'))).toBe(true)
+    }
   })
 
   it('flags body problems: blank (empty OR whitespace-only), NUL byte, over the 100KB UTF-8 ceiling', () => {

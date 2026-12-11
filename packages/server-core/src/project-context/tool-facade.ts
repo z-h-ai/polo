@@ -333,9 +333,6 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
     // pattern/length/reserved, description, body, NUL guard, UTF-8 byte
     // ceiling) re-validate here — server-core owns the contract import; the
     // dependency-free session-tools-core only carries the structural shape.
-    // POO-324: the description is no longer a tool argument — an absent one
-    // is derived from the body's first non-blank line (the same rule as
-    // every other write path), then rides the contract check and the event.
     async proposePrompt(draft: ProposeProjectPromptDraftInput): Promise<ProposeProjectPromptResult> {
       const current = deps.sessionManager
         .getSessions()
@@ -353,13 +350,19 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'draft_channel_unavailable' }
       }
 
-      // POO-324: the description is no longer a tool argument — an absent one
+      // POO-324: the description is no longer required — an absent one
       // is derived from the body's first non-blank line (the same rule as
       // every other write path), then rides the contract check and the event.
       // An EXPLICIT blank/whitespace description falls back to the derivation
       // too (the tool schema trims; `''` would otherwise fail the contract's
       // nonBlank check where the old `.min(1)` used to reject it up front).
       const description = draft.description?.trim() || deriveProjectPromptDescription(draft.body)
+      // A blank-only body derives an EMPTY description — the contract check
+      // would name the description field ("Too small"), which reads as if the
+      // optional description were the problem. Fail with a body reason first.
+      if (draft.body.trim().length === 0) {
+        return { ok: false, error: 'pprompt_validation_error: body must contain non-blank text — the summary is derived from its first line' }
+      }
       const contractCheck = CreateProjectPromptInputSchema.safeParse({
         name: draft.name,
         description,

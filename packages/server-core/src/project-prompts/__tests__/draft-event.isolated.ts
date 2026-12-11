@@ -148,7 +148,7 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     expect(emitted[0]!.description).toBe('把本周会话与文件整理成周报')
   })
 
-  it('POO-324: an explicit description still rides verbatim (older callers unchanged)', async () => {
+  it('POO-324: an explicit description is used as given (trimmed), not the body-derived one', async () => {
     const emitted: ProjectPromptDraftProposedEvent[] = []
     const facade = buildFacade(emitted)
     const result = await facade.proposePrompt!({
@@ -247,5 +247,22 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     expect(facade).not.toBeNull()
     const denied = await facade!.proposePrompt!({ name: 'ok名', description: 'd', body: 'b' })
     expect(denied).toEqual({ ok: false, error: 'draft_channel_unavailable' })
+  })
+
+  // POO-324 (review fix): a blank-only body must name the BODY in the failure
+  // — the contract check alone would blame the derived (empty) description
+  // field, which reads as if the optional description were the problem.
+  it('POO-324: a blank-only body fails with a body reason, not a description one', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    // Same type-level-only cast as above (stale cross-package types).
+    const draft = {
+      name: '整理本周周报',
+      body: '   \n\t ',
+    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
+    const denied = await facade.proposePrompt!(draft)
+    expect(denied.ok).toBe(false)
+    expect((denied as { ok: false; error: string }).error).toContain('body must contain non-blank text')
+    expect(emitted).toEqual([])
   })
 })

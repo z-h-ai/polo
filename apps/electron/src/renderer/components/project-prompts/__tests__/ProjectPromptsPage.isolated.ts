@@ -238,6 +238,46 @@ describe('ProjectPromptDetailPage — 详情', () => {
     expect((screen.getByTestId('project-prompt-name') as HTMLInputElement).value).toBe('整理本周周报')
   })
 
+  // POO-324 (review) — 第3条: a failed save must not RESET the typed fields
+  // on a retry. The old reset effect keyed on `errorMessage`, so the second
+  // failure showed the ORIGINAL content while the failing request itself
+  // carried the user's values. The attempt that succeeds carries the current
+  // input.
+  it('a retried save keeps the typed fields; the successful attempt carries the current input', async () => {
+    const calls: Array<{ promptId: string; input: { name: string; description: string; body: string } }> = []
+    let attempts = 0
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        ppromptUpdate: async (payload: { promptId: string; input: { name: string; description: string; body: string } }) => {
+          calls.push(payload)
+          attempts += 1
+          if (attempts < 3) throw Object.assign(new Error('conflict'), { errorCode: 'pprompt_version_conflict' })
+          return { contractVersion: 1, prompt: makePrompt({ version: 4 }) }
+        },
+      },
+    })
+    await renderDetail({ prompt: PROMPTS[0] })
+    fireEvent.click(screen.getByTestId('project-prompt-detail-edit'))
+    // 1st attempt: the prefilled prompt is valid — save and fail on the wire.
+    fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
+    await waitFor(() => expect(screen.getByTestId('project-prompt-editor-error')).toBeTruthy())
+    expect(calls).toHaveLength(1)
+    // The user edits; the 2nd attempt fails again…
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '第一次改的正文' } })
+    fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
+    await waitFor(() => expect(calls).toHaveLength(2))
+    // …and the typed body SURVIVES the failure (no reset keyed on errorMessage).
+    expect(screen.getByTestId('project-prompt-editor-dialog')).toBeTruthy()
+    expect((screen.getByTestId('project-prompt-body') as HTMLTextAreaElement).value).toBe('第一次改的正文')
+    // 3rd attempt after more edits succeeds and carries the CURRENT input.
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '第二次改的正文' } })
+    fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
+    await waitFor(() => expect(calls).toHaveLength(3))
+    expect(calls[2]!.input.body).toBe('第二次改的正文')
+    await waitFor(() => expect(screen.queryByTestId('project-prompt-editor-dialog')).toBeNull())
+  })
+
   it('delete rides the confirm dialog and then ppromptDelete', async () => {
     const calls = setupElectronApi()
     const deleted: string[] = []
@@ -344,6 +384,49 @@ describe('ProjectPromptEditorDialog — CMD-08 预检', () => {
     expect(screen.getByTestId('project-prompt-editor-count-limit').textContent).toContain('100')
     expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
   })
+
+  // POO-324 (review P2): the inline reasons track the CURRENT issues — once
+  // the body is filled the reason disappears again and save turns usable.
+  it('clears the body reason once a valid body is typed and enables save', async () => {
+    const saved: Array<Record<string, unknown>> = []
+    await renderEditor({ onSave: (input: Record<string, unknown>) => { saved.push(input) } })
+    fireEvent.change(screen.getByTestId('project-prompt-name'), { target: { value: '新提示词' } })
+    expect(screen.getByTestId('project-prompt-body-blank')).toBeTruthy()
+    expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '有效正文' } })
+    expect(screen.queryByTestId('project-prompt-body-blank')).toBeNull()
+    expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
+    expect(saved).toHaveLength(1)
+  })
+
+  // POO-324 (review P2): edit mode prefills BOTH fields.
+  it('edit mode prefills the name and the body inputs', async () => {
+    await renderEditor({ editing: PROMPTS[0] })
+    expect((screen.getByTestId('project-prompt-name') as HTMLInputElement).value).toBe('整理本周周报')
+    expect((screen.getByTestId('project-prompt-body') as HTMLTextAreaElement).value).toBe('请整理本周会话与文件成周报。重点：$ARGUMENTS')
+  })
+
+  // POO-324 (review) — 第1条: typing only the body explains the blank NAME
+  // (the greyed save alone never said WHY).
+  it('typing only the body reveals the name_blank reason and keeps save greyed', async () => {
+    await renderEditor()
+    expect(screen.queryByTestId('project-prompt-name-blank')).toBeNull()
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '只写了正文' } })
+    expect(screen.getByTestId('project-prompt-name-blank').textContent).toContain('不能为空')
+    expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  // POO-324 (review) — 第2条: historical data whose INITIAL values are
+  // invalid (the old pre-check let a whitespace-only body through) explains
+  // itself the moment the edit dialog opens — untouched, save greyed.
+  it('an edited prompt whose initial body is blank shows the body reason on open', async () => {
+    await renderEditor({ editing: makePrompt({ body: '   ' }) })
+    expect(screen.getByTestId('project-prompt-body-blank').textContent).toContain('不能为空')
+    expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
+    // The name is valid — no name reason may appear for it.
+    expect(screen.queryByTestId('project-prompt-name-blank')).toBeNull()
+  })
 })
 
 // ============================================================================
@@ -361,6 +444,77 @@ describe('P3-14 — 编辑模式的重名预检覆盖全部已有提示词', () 
     fireEvent.change(screen.getByTestId('project-prompt-name'), { target: { value: '发布检查清单' } })
     expect(screen.getByTestId('project-prompt-name-conflict')).toBeTruthy()
     expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
+  })
+})
+
+// ============================================================================
+// POO-324 (review P2) — the submit-proposal dialog: TWO fields only (name +
+// body, no description input); the description is derived from the body's
+// first non-blank line on submit through buildProjectPromptWriteInput.
+// ============================================================================
+
+describe('ProjectPromptSubmitDialog — POO-324 两字段与派生描述', () => {
+  async function renderSubmit(props: Record<string, unknown> = {}) {
+    const { ProjectPromptSubmitDialog } = await import('../ProjectPromptSubmitDialog')
+    return render(
+      createElement(I18nextProvider, { i18n },
+        createElement(ProjectPromptSubmitDialog, {
+          open: true,
+          prompt: PROMPTS[0],
+          submitting: false,
+          onCancel: () => {},
+          onSubmit: () => {},
+          ...props,
+        } as never),
+      ),
+    )
+  }
+
+  it('renders two fields only (name + body, no description input), prefilled from the prompt', async () => {
+    await renderSubmit()
+    expect(screen.getByTestId('project-prompt-submit-dialog')).toBeTruthy()
+    // Two form fields in the whole dialog: the name input and the body
+    // textarea — no description field (POO-324).
+    const fields = screen.getByTestId('project-prompt-submit-dialog').querySelectorAll('input,textarea')
+    expect(fields).toHaveLength(2)
+    expect((screen.getByTestId('project-prompt-submit-name') as HTMLInputElement).value).toBe('整理本周周报')
+    expect((screen.getByTestId('project-prompt-submit-body') as HTMLTextAreaElement).value).toBe('请整理本周会话与文件成周报。重点：$ARGUMENTS')
+  })
+
+  it('an untouched submit rides buildProjectPromptWriteInput: the description is the body-derived one', async () => {
+    const submitted: Array<Record<string, unknown>> = []
+    await renderSubmit({ onSubmit: (input: Record<string, unknown>) => { submitted.push(input) } })
+    fireEvent.click(screen.getByTestId('project-prompt-submit-confirm'))
+    expect(submitted).toHaveLength(1)
+    // The body is one line, so the derived description is that line verbatim.
+    expect(submitted[0]).toEqual({
+      name: '整理本周周报',
+      description: '请整理本周会话与文件成周报。重点：$ARGUMENTS',
+      body: '请整理本周会话与文件成周报。重点：$ARGUMENTS',
+    })
+  })
+
+  it('a multi-line body derives the description from its first non-blank line, body verbatim', async () => {
+    const submitted: Array<Record<string, unknown>> = []
+    await renderSubmit({ onSubmit: (input: Record<string, unknown>) => { submitted.push(input) } })
+    fireEvent.change(screen.getByTestId('project-prompt-submit-body'), { target: { value: '\n\n  建议的首行  \r\n第二行' } })
+    fireEvent.click(screen.getByTestId('project-prompt-submit-confirm'))
+    expect(submitted).toHaveLength(1)
+    expect(submitted[0]).toEqual({
+      name: '整理本周周报',
+      description: '建议的首行',
+      body: '\n\n  建议的首行  \r\n第二行',
+    })
+  })
+
+  it('a whitespace-only body greys the confirm button and submit never fires', async () => {
+    const submitted: Array<Record<string, unknown>> = []
+    await renderSubmit({ onSubmit: (input: Record<string, unknown>) => { submitted.push(input) } })
+    fireEvent.change(screen.getByTestId('project-prompt-submit-body'), { target: { value: '  \n\t ' } })
+    const confirm = screen.getByTestId('project-prompt-submit-confirm') as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    fireEvent.click(confirm)
+    expect(submitted).toHaveLength(0)
   })
 })
 
@@ -442,6 +596,26 @@ describe('ProjectPromptReviewPanel — P1-2 采纳后条目消失', () => {
     fireEvent.click(screen.getByTestId('project-prompt-review-reject'))
     await waitFor(() => expect(screen.queryByTestId('project-prompt-review-item')).toBeNull())
     expect(decideCalls).toEqual([PROPOSAL.id])
+  })
+
+  // POO-324 (review P2): the panel's description fragment is gone — the
+  // proposal's (now write-derived) description field must not leak into the
+  // panel text; the suggested name still reads.
+  it('renders the suggested name but never the proposal description (POO-324)', async () => {
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        ppromptListProposals: async () => ({ contractVersion: 1, projectId: SCOPE.projectId, proposals: [PROPOSAL] }),
+        ppromptDecideProposal: async () => ({ contractVersion: 1 }),
+      },
+    })
+    await renderReview()
+    await waitFor(() => expect(screen.getByTestId('project-prompt-review-item')).toBeTruthy())
+    const text = screen.getByTestId('project-prompt-review-panel').textContent ?? ''
+    // The suggested name is still there…
+    expect(text).toContain(PROPOSAL.name)
+    // …but the description field is not rendered anywhere.
+    expect(text).not.toContain(PROPOSAL.description)
   })
 
   // P3-11 — the 409 shows the re-base copy (the SUBMIT dialog's existing key)

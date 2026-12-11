@@ -120,6 +120,56 @@ describe('handleProposeProjectPrompt structural validation and facade hand-off',
     expect(received[0]).toEqual({ name: '整理本周周报', description: undefined, body: '整理 $ARGUMENTS' });
   });
 
+  // POO-324: the schema has no `.min(1)` after trim — a whitespace-only
+  // description rides to the facade as '' (the server-core facade then falls
+  // back to the body-derived description instead of failing the nonBlank
+  // check).
+  it('hands the draft to the facade with description "" when it is whitespace-only', async () => {
+    const received: ProposeProjectPromptDraftInput[] = [];
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      read: async () => ({ ok: false, error: 'pc_not_found' }),
+      suggest: async () => ({ ok: true }),
+      proposePrompt: async (draft) => {
+        received.push(draft);
+        return { ok: true, draftId: 'draft-pp-3' };
+      },
+    };
+
+    const result = await handleProposeProjectPrompt(makeCtx(() => facade), {
+      name: '整理本周周报',
+      description: '   ',
+      body: '整理 $ARGUMENTS',
+    });
+    expect(result.isError).toBe(false);
+    expect(received).toHaveLength(1);
+    expect(received[0]!.description).toBe('');
+  });
+
+  // POO-324: models told not to fill a description often send `null` — it is
+  // equivalent to omission, folded to undefined before the facade sees it.
+  it('hands the draft to the facade with description undefined when the model sends null', async () => {
+    const received: ProposeProjectPromptDraftInput[] = [];
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      read: async () => ({ ok: false, error: 'pc_not_found' }),
+      suggest: async () => ({ ok: true }),
+      proposePrompt: async (draft) => {
+        received.push(draft);
+        return { ok: true, draftId: 'draft-pp-4' };
+      },
+    };
+
+    const result = await handleProposeProjectPrompt(makeCtx(() => facade), {
+      name: '整理本周周报',
+      description: null,
+      body: '整理 $ARGUMENTS',
+    });
+    expect(result.isError).toBe(false);
+    expect(received).toHaveLength(1);
+    expect(received[0]!.description).toBeUndefined();
+  });
+
   it('trims name/description and hands the draft to the facade without touching anything', async () => {
     const received: ProposeProjectPromptDraftInput[] = [];
     const facade: ProjectContextFacade = {

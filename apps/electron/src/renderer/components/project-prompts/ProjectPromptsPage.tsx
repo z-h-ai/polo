@@ -14,7 +14,7 @@
  * write input is built by `buildProjectPromptWriteInput`, which derives it
  * from the body's first non-blank line.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft, NotebookPen, Plus, Search } from 'lucide-react'
 import { toast } from 'sonner'
@@ -69,8 +69,10 @@ export interface ProjectPromptEditorDialogProps {
  * derived from the body, not asked), gated by the contract's field rules
  * client-side (CMD-08) before the wire ever sees it. P3-14: the name/body
  * reasons render inline (a disabled save alone never said WHY) — gated at
- * the FORM level so a freshly opened, untouched dialog shows no red lines:
- * once ANY field changed, every current reason shows. */
+ * the FORM level: the reasons show when the form was TOUCHED, or when the
+ * edited prompt's initial values themselves carry issues (a fresh, valid
+ * dialog stays silent; the greyed save never fires a click, so there is no
+ * attempted-save reveal). */
 export function ProjectPromptEditorDialog({
   open,
   editing,
@@ -86,27 +88,39 @@ export function ProjectPromptEditorDialog({
   const [body, setBody] = useState('')
   const [initialName, setInitialName] = useState('')
   const [initialBody, setInitialBody] = useState('')
-  const [attemptedSave, setAttemptedSave] = useState(false)
+  // The reset gate below keys on the last-reset identity; a ref (not state)
+  // keeps the gate itself from re-triggering renders.
+  const lastResetKeyRef = useRef('')
 
-  // Fresh dialog, fresh fields — EXCEPT a failed save, which keeps the dialog
-  // (and the typed fields) open so nothing typed is lost. P1-3: the reset keys
-  // on the prompt's IDENTITY (id + version), never on the list-object
-  // reference — a background directory refresh re-creates the `editing`
-  // object and must not wipe what the user is typing.
+  // Fresh dialog, fresh fields: the reset fires when the dialog OPENS (or the
+  // edited prompt's IDENTITY changes), and NOT on `errorMessage` any more.
+  // A failed save keeps the dialog (and the typed fields) open; the old
+  // `errorMessage` dependency reset the form on a retry, wiping what the user
+  // had typed while the failing request itself carried the new values
+  // (POO-324 review). P1-3: the reset keys on the prompt's IDENTITY
+  // (id + version), never on the list-object reference — a background
+  // directory refresh re-creates the `editing` object and must not wipe what
+  // the user is typing.
   useEffect(() => {
-    if (!open) return
-    if (errorMessage) return
+    if (!open) {
+      // Closed: forget the key so the next open resets again.
+      lastResetKeyRef.current = ''
+      return
+    }
+    const resetKey = `${editing?.id ?? 'new'}:${editing?.version ?? ''}`
+    if (lastResetKeyRef.current === resetKey) return
+    lastResetKeyRef.current = resetKey
     const nextName = editing?.name ?? ''
     const nextBody = editing?.body ?? ''
     setName(nextName)
     setBody(nextBody)
     setInitialName(nextName)
     setInitialBody(nextBody)
-    setAttemptedSave(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- P1-3: identity
     // (id+version) is the reset trigger; the object reference is deliberately
-    // not a dependency.
-  }, [open, editing?.id, editing?.version, errorMessage])
+    // not a dependency. `errorMessage` is deliberately not one either — a
+    // retried save must not reset the form.
+  }, [open, editing?.id, editing?.version])
 
   const issues = useMemo(
     () => collectProjectPromptDraftIssues({
@@ -117,26 +131,36 @@ export function ProjectPromptEditorDialog({
     }),
     [name, body, existingNames, editing],
   )
+  // The EDITED prompt's own pre-check (edit mode only): when its initial
+  // values are already invalid (historical data the old pre-check let
+  // through — e.g. a whitespace-only body), the reasons show as soon as the
+  // dialog opens instead of hiding behind an untouched form.
+  const initialIssues = useMemo(
+    () => (editing ? collectProjectPromptDraftIssues({
+      name: initialName,
+      body: initialBody,
+      existingNames,
+      ignoreExistingName: editing.name,
+    }) : []),
+    [editing, initialName, initialBody, existingNames],
+  )
   const canSave = issues.length === 0 && !saving && !countLimitReached
 
   const handleSave = () => {
-    // POO-324: record the save attempt for the gating below. Note the greyed
-    // button never fires this handler while issues exist (a disabled button
-    // swallows the click) — the visible reveal of the reasons rides the
-    // form-level touched gate, not this marker.
-    setAttemptedSave(true)
     if (!canSave) return
     // The wire input carries the TRIMMED name (the contract trims names too);
     // the body travels verbatim and the description is derived from it.
     onSave(buildProjectPromptWriteInput({ name, body }))
   }
 
-  // POO-324 form-level gating: a freshly opened, untouched dialog shows no
-  // red lines; once ANY field changed, every current reason shows (a greyed
-  // save button alone never said WHY — P3-14). An untouched edit-mode form
-  // stays silent too.
+  // P3-14 / POO-324 form-level gating: the greyed save button never fires a
+  // click while issues exist (a disabled button swallows it), so the reasons'
+  // reveal rides TWO conditions — the form was touched (any field changed)
+  // or the edited prompt's initial values themselves carry issues. A fresh,
+  // valid dialog shows no red lines; a dialog over invalid initial values
+  // explains itself right away.
   const touched = name !== initialName || body !== initialBody
-  const showIssues = touched || attemptedSave
+  const showIssues = touched || initialIssues.length > 0
 
   const issueLine = (issue: ProjectPromptFieldIssue) => t(`projectPrompts.issue.${issue}`)
 
@@ -182,6 +206,11 @@ export function ProjectPromptEditorDialog({
               placeholder={t('projectPrompts.namePlaceholder')}
               className={FIELD_INPUT_CLASS}
             />
+            {showIssues && issues.some(issue => issue === 'name_blank') && (
+              <p data-testid="project-prompt-name-blank" className="m-0 text-[11px] text-destructive">
+                {issueLine('name_blank')}
+              </p>
+            )}
             {showIssues && issues.some(issue => issue === 'name_conflicts_with_existing') && (
               <p data-testid="project-prompt-name-conflict" className="m-0 text-[11px] text-destructive">
                 {issueLine('name_conflicts_with_existing')}
