@@ -171,12 +171,19 @@ const adminClientBehavior = {
 
 let nativeAdmissionMemberships: unknown[] = []
 
+// POO-334 review: capture the options `createAuthenticatedAdminClient` passes
+// so the embedded-refresh regression tests can drive the handler's REAL
+// tokenStore (getRefreshToken / onTokensRefreshed write-back) through the
+// mocked client, the way the shared AdminClient does on a 401.
+let lastAdminClientOptions: { tokenStore?: any } | null = null
+
 class MockAdminClient {
   async listMemberCircleMemberships(_token: string) { return { memberships: nativeAdmissionMemberships } }
   readonly adminUrl: string
 
-  constructor(adminUrl: string) {
+  constructor(adminUrl: string, options?: { tokenStore?: any }) {
     this.adminUrl = adminUrl
+    lastAdminClientOptions = options ?? null
   }
 
   async login(username: string, password: string) {
@@ -6782,5 +6789,156 @@ describe('POO-242: session engine reinitialization after admin connection sync',
     expect(reinitializeAuth).toHaveBeenCalled()
     // The connection commit itself still landed.
     expect(configState.defaultConnection).toBe('admin-anthropic')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-334 review regression: LIST_ORGANIZATIONS must judge the session through
+// the named request context, so an embedded token refresh (the shared
+// AdminClient's 401→refresh→retry) writes its advanced snapshot back and the
+// post-await guard and the session-ending mapping stay exact. The mocked
+// client replays the shared client's requestInner recursion
+// (packages/shared/src/admin/client.ts — 401 → getRefreshToken → refresh →
+// onTokensRefreshed → retry) against the handler's REAL tokenStore.
+// ---------------------------------------------------------------------------
+
+describe('POO-334 LIST_ORGANIZATIONS embedded-refresh regression', () => {
+  const context = { clientId: 'client-1', workspaceId: null, webContentsId: null }
+  const organizationId = '11111111-1111-4111-8111-111111111111'
+  const membershipId = '22222222-2222-4222-8222-222222222222'
+  const removedOrganizationId = '33333333-3333-4333-8333-333333333333'
+  const roster = {
+    organizations: [{
+      id: organizationId,
+      type: 'creator_space',
+      name: 'Studio',
+      purpose: 'Publish apps',
+      status: 'active',
+      membership: { id: membershipId, role: 'owner', status: 'active' },
+      memberCount: 1,
+    }],
+  }
+  const signedIn = () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+    }
+  }
+  const seedStaleScope = () => {
+    // A cached, still-authorized scope for an organization that is NOT in the
+    // roster any more: a successful read must commit its deny write. The app
+    // entry carries the full shape the denied-snapshot projection validates.
+    appCatalogCache.set(`user-1:${removedOrganizationId}`, {
+      accountId: 'user-1',
+      organizationId: removedOrganizationId,
+      authorizationStatus: 'authorized',
+      appConfigVersion: 'apps-1',
+      syncedAt: 100,
+      apps: [{
+        id: 'private-app',
+        organizationId: removedOrganizationId,
+        name: 'Private app',
+        description: '',
+        deliveryMode: 'local_bundle',
+        currentRelease: {
+          versionId: 'version-1',
+          version: '1.0.0',
+          runtime: 'static',
+          downloadUrl: 'https://private.example.com/app.zip',
+          checksum: 'a'.repeat(64),
+          sizeBytes: 42,
+        },
+        sortOrder: 0,
+        availability: 'available',
+      }],
+    })
+    appCatalogAccess.set(`user-1:${removedOrganizationId}`, 'online')
+  }
+  // Replays the shared AdminClient 401→refresh→retry recursion (requestInner):
+  // the FIRST read (the stale access token) drives the handler's REAL
+  // tokenStore — getRefreshToken → refresh → onTokensRefreshed — and then
+  // dispatches the retried read back through adminClientBehavior so the test's
+  // own answer function decides what the refreshed token receives.
+  const listOrganizationsWithEmbeddedRefresh = (
+    answerForRefreshedToken: (accessToken: string) => Promise<any>,
+  ) => async (accessToken: string): Promise<any> => {
+    if (accessToken === 'fresh-access-token') return answerForRefreshedToken(accessToken)
+    const tokenStore = lastAdminClientOptions?.tokenStore
+    if (!tokenStore) throw new Error('authenticated AdminClient options were not captured')
+    const refreshToken = await tokenStore.getRefreshToken()
+    if (!refreshToken) {
+      throw new TestAdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 })
+    }
+    const refreshed = await adminClientBehavior.refresh(refreshToken)
+    await tokenStore.onTokensRefreshed(refreshed)
+    return adminClientBehavior.listOrganizations(refreshed.accessToken)
+  }
+
+  it('a 401 with a successful embedded refresh retries the roster, answers success and commits the deny writes', async () => {
+    signedIn()
+    seedStaleScope()
+    adminClientBehavior.listOrganizations = listOrganizationsWithEmbeddedRefresh(
+      async () => roster,
+    )
+    const { listOrganizations } = createHarness()
+
+    expect(await listOrganizations(context)).toMatchObject({
+      success: true,
+      organizations: [{ id: organizationId }],
+    })
+    expect(managerState.tokens).toMatchObject({
+      accessToken: 'fresh-access-token',
+      refreshToken: 'fresh-refresh-token',
+      userId: 'user-1',
+    })
+    expect(appCatalogAccess.get(`user-1:${removedOrganizationId}`)).toBe('denied')
+    expect(appCatalogCache.get(`user-1:${removedOrganizationId}`)).toMatchObject({
+      authorizationStatus: 'denied',
+      apps: [{ availability: 'unavailable' }],
+    })
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+  })
+
+  it('an embedded refresh that succeeds but still receives 401 ends the admin session with the refreshed snapshot', async () => {
+    signedIn()
+    adminClientBehavior.listOrganizations = listOrganizationsWithEmbeddedRefresh(async () => {
+      // The retry with the refreshed token is refused too: a genuine 401.
+      throw new TestAdminError('still rejected', 'UNAUTHORIZED', { status: 401 })
+    })
+    const { listOrganizations } = createHarness()
+
+    expect(await listOrganizations(context)).toMatchObject({
+      success: false,
+      errorCode: 'UNAUTHORIZED',
+      status: 401,
+    })
+    expect(managerState.tokens).toBeNull()
+    expect(adminSessionEnding).toHaveBeenCalledTimes(1)
+    expect(adminSessionEnding).toHaveBeenCalledWith('user-1')
+  })
+
+  it('gives the roster HTTP 401 priority over a conflicting body code=FORBIDDEN and ends the session instead of the POL-88 empty roster', async () => {
+    signedIn()
+    adminClientBehavior.listOrganizations = async () => {
+      // The shared client surfaces an HTTP 401 whose body carries an
+      // organization-level code as an AdminError holding BOTH the status and
+      // that code (client.ts createError) — the 401 status must win over the
+      // body code, so this ends the session instead of degrading to the
+      // POL-88 "no publish target" empty roster.
+      throw new TestAdminError('forbidden', 'FORBIDDEN', { status: 401 })
+    }
+    const { listOrganizations } = createHarness()
+
+    expect(await listOrganizations(context)).toMatchObject({
+      success: false,
+      errorCode: 'FORBIDDEN',
+      status: 401,
+    })
+    expect(managerState.tokens).toBeNull()
+    expect(adminSessionEnding).toHaveBeenCalledTimes(1)
+    expect(adminSessionEnding).toHaveBeenCalledWith('user-1')
   })
 })
