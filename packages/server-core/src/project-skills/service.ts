@@ -22,6 +22,7 @@ import {
   UpdateProjectSkillInputSchema,
   type DecideProjectSkillProposalResponse,
   type DeleteProjectSkillResponse,
+  deriveProjectSkillSlug,
   type ListProjectSkillProposalsResponse,
   type ListProjectSkillVersionsResponse,
   type ListProjectSkillsResponse,
@@ -1265,21 +1266,26 @@ export async function pskillExportAll(
   }
 }
 
-export async function pskillImportFromLocal(
-  deps: HandlerDeps,
-  ctx: RequestContext,
-  input: ProjectSkillImportFromLocalIpcInput,
-): Promise<ProjectSkillMutationResponse> {
-  assertRequestedProject(input.projectId)
-  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
-  assertRequestedSpace(scope, input.productSpaceId)
-  assertWritable(scope)
+/**
+ * POO-331 S1: the load-and-validate half of the local import, extracted
+ * verbatim from `pskillImportFromLocal` so the chat-side orchestrator
+ * (`installProjectSkillFromLocal`) and the inspect tool run the EXACT same
+ * package gates as the skills page: lstat → symlink refusal → zip vs folder
+ * dispatch → runtime policy limits → structural + SKILL.md validation.
+ * Purely local reads — nothing is published, written, or uploaded here.
+ */
+interface LoadedLocalSkillPackage {
+  files: Array<{ path: string; bytes: Uint8Array }>
+  skillMdContent: string
+  inferredSlug: string | undefined
+}
 
+async function loadAndValidateLocalSkillPackage(sourcePath: string): Promise<LoadedLocalSkillPackage> {
   let sourceStat: Awaited<ReturnType<typeof lstat>>
   try {
-    sourceStat = await lstat(input.sourcePath)
+    sourceStat = await lstat(sourcePath)
   } catch {
-    throw pskillImportError('pskill_import_read_failed', `Unable to read local skill source: ${input.sourcePath}`, { reason: 'read_failed' })
+    throw pskillImportError('pskill_import_read_failed', `Unable to read local skill source: ${sourcePath}`, { reason: 'read_failed' })
   }
   if (sourceStat.isSymbolicLink()) {
     throw pskillImportError('pskill_invalid_package', 'Symbolic links cannot be imported as project skills', { reason: 'symlink_source' })
@@ -1290,10 +1296,9 @@ export async function pskillImportFromLocal(
   let inferredSlug: string | undefined
 
   const policy = await resolveRuntimeProjectSkillPolicy()
-  assertScopeCurrent(scope)
 
   if (sourceStat.isFile()) {
-    if (!input.sourcePath.toLowerCase().endsWith('.zip')) {
+    if (!sourcePath.toLowerCase().endsWith('.zip')) {
       throw pskillImportError('pskill_invalid_package', 'Local skill file import requires a .zip archive or a skill folder', { reason: 'unsupported_source' })
     }
     if (sourceStat.size === 0 || sourceStat.size > policy.maxArchiveBytes) {
@@ -1310,32 +1315,49 @@ export async function pskillImportFromLocal(
     }
     let archiveBytes: Uint8Array
     try {
-      const buf = await readFile(input.sourcePath)
+      const buf = await readFile(sourcePath)
       archiveBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     } catch {
-      throw pskillImportError('pskill_import_read_failed', `Failed to read ZIP file: ${input.sourcePath}`, { reason: 'read_failed' })
+      throw pskillImportError('pskill_import_read_failed', `Failed to read ZIP file: ${sourcePath}`, { reason: 'read_failed' })
     }
     try {
       const extracted = await extractAndValidateProjectSkillArchive({ archiveBytes, policy })
       validatedFiles = extracted.files
       skillMdContent = extracted.skillMdContent
-      inferredSlug = extracted.inferredSlug ?? path.basename(input.sourcePath, path.extname(input.sourcePath))
+      inferredSlug = extracted.inferredSlug ?? path.basename(sourcePath, path.extname(sourcePath))
     } catch (error) {
       throw mapArchiveValidationFailure(error, policy)
     }
   } else if (sourceStat.isDirectory()) {
-    const rawFiles = await readLocalSkillDirectory(input.sourcePath, policy)
+    const rawFiles = await readLocalSkillDirectory(sourcePath, policy)
     try {
       const validated = validateProjectSkillFiles(rawFiles, policy)
       validatedFiles = validated.files
       skillMdContent = validated.skillMdContent
-      inferredSlug = path.basename(input.sourcePath)
+      inferredSlug = path.basename(sourcePath)
     } catch (error) {
       throw mapArchiveValidationFailure(error, policy)
     }
   } else {
     throw pskillImportError('pskill_invalid_package', 'Import source must be a .zip file or a directory', { reason: 'unsupported_source' })
   }
+
+  return { files: validatedFiles, skillMdContent, inferredSlug }
+}
+
+export async function pskillImportFromLocal(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillImportFromLocalIpcInput,
+): Promise<ProjectSkillMutationResponse> {
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertWritable(scope)
+
+  const loaded = await loadAndValidateLocalSkillPackage(input.sourcePath)
+  assertScopeCurrent(scope)
+  const { files: validatedFiles, skillMdContent, inferredSlug } = loaded
 
   const frontmatter = parseFrontmatterMetadata(skillMdContent)
   const slug = input.slug ?? normalizeSlugCandidate(inferredSlug ?? frontmatter.name ?? '')
@@ -1366,6 +1388,177 @@ export async function pskillImportFromLocal(
 
   await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, undefined, scope.accountId)
   return response
+}
+
+// ============================================================================
+// POO-331 S1 — chat-side install orchestration (inspect_project_skill /
+// install_project_skill tool backing). Fresh and rename installs mirror the
+// page import (`pskillImportFromLocal`); the overwrite resolution rides the
+// extracted `publishOrSubmitSkillVersion`, i.e. the EXACT two paths of the
+// page's "submit local copy" — direct editors publish, everyone else submits
+// a pending proposal with a required change note (enterprise projects only).
+// Never `pskillUpdate`.
+// ============================================================================
+
+export interface ProjectSkillChatInstallInput {
+  workspaceId: string
+  productSpaceId: string
+  projectId: string
+  /** Absolute local path to a `.zip` archive or a skill folder containing SKILL.md. */
+  sourcePath: string
+  /** Rename resolution: install under a slug derived from this display name. */
+  newName?: string
+  /** Overwrite resolution: publish/submit a new version onto this existing skill id. */
+  overwriteSkillId?: string
+  /** Required for the proposal path (a member without direct-edit rights). */
+  note?: string
+}
+
+export type ProjectSkillChatInstallResult =
+  | {
+    status: 'installed'
+    mode: 'created' | 'published' | 'proposed'
+    skill: { id: string; slug: string; name: string; version: number }
+    fileCount: number
+  }
+  | {
+    /** Slug pre-check hit an existing skill — a pending decision, NOT an error. */
+    status: 'conflict'
+    slug: string
+    existing: { skillId: string; slug: string; name: string; version: number; canDirectEdit: boolean }
+    suggestedSlug: string
+  }
+
+/**
+ * Deterministic conflict-free slug suggestion: `-2`…`-50` suffixes on the
+ * conflicting base (truncation-safe against the 64-char slug cap), then a
+ * stable content digest suffix as the last resort.
+ */
+function suggestAlternativeProjectSkillSlug(takenSlugs: ReadonlySet<string>, baseSlug: string): string {
+  for (let n = 2; n <= 50; n += 1) {
+    const suffix = `-${n}`
+    const base = baseSlug.slice(0, PROJECT_SKILL_SLUG_MAX_CHARS - suffix.length).replace(/-+$/g, '')
+    const candidate = `${base}${suffix}`
+    if (PROJECT_SKILL_SLUG_PATTERN.test(candidate) && !takenSlugs.has(candidate)) {
+      return candidate
+    }
+  }
+  const digest = createHash('sha256').update(baseSlug).digest('hex').slice(0, 6)
+  const base = baseSlug.slice(0, PROJECT_SKILL_SLUG_MAX_CHARS - digest.length - 1).replace(/-+$/g, '')
+  return `${base}-${digest}`
+}
+
+export async function installProjectSkillFromLocal(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillChatInstallInput,
+): Promise<ProjectSkillChatInstallResult> {
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertWritable(scope)
+
+  const loaded = await loadAndValidateLocalSkillPackage(input.sourcePath)
+  assertScopeCurrent(scope)
+  const frontmatter = parseFrontmatterMetadata(loaded.skillMdContent)
+
+  const list = await fetchFreshProjectSkillList(scope, input.projectId)
+
+  // Overwrite resolution: publish (direct editors) or propose (members) a new
+  // version onto the EXISTING skill — never a create, never `pskillUpdate`.
+  if (input.overwriteSkillId) {
+    const skill = findSkillInList(list, input.overwriteSkillId)
+    const result = await publishOrSubmitSkillVersion(deps, scope, input.projectId, skill, skill.version, loaded.files, input.note)
+    if (result.mode === 'published') {
+      return {
+        status: 'installed',
+        mode: 'published',
+        skill: {
+          id: result.response.skill.id,
+          slug: result.response.skill.slug,
+          name: result.response.skill.name,
+          version: result.response.skill.version,
+        },
+        fileCount: loaded.files.length,
+      }
+    }
+    return {
+      status: 'installed',
+      mode: 'proposed',
+      skill: {
+        id: result.proposal.skillId,
+        slug: result.proposal.slug,
+        name: result.proposal.skillName,
+        version: result.proposal.baseVersion,
+      },
+      fileCount: loaded.files.length,
+    }
+  }
+
+  // Fresh or rename install. An explicit new name derives its slug through the
+  // shared `deriveProjectSkillSlug` (the same rule as the skills page rename);
+  // otherwise the package itself drives the slug exactly like the page import.
+  const newName = input.newName?.trim()
+  const slug = newName
+    ? deriveProjectSkillSlug(newName)
+    : normalizeSlugCandidate(loaded.inferredSlug ?? frontmatter.name ?? '')
+  if (!slug || !PROJECT_SKILL_SLUG_PATTERN.test(slug)) {
+    throw pskillImportError('pskill_validation_error', 'Unable to determine a valid kebab-case skill slug; please provide one explicitly', { reason: 'slug_invalid' })
+  }
+
+  const existing = list.skills.find(candidate => candidate.slug === slug)
+  if (existing) {
+    // POO-331: a same-slug skill is a pending decision, not a throw — the
+    // tool layer surfaces it as a structured conflict result (the app-ask
+    // hand-off lands in the next batch).
+    return {
+      status: 'conflict',
+      slug,
+      existing: {
+        skillId: existing.id,
+        slug: existing.slug,
+        name: existing.name,
+        version: existing.version,
+        canDirectEdit: existing.canDirectEdit,
+      },
+      suggestedSlug: suggestAlternativeProjectSkillSlug(new Set(list.skills.map(row => row.slug)), slug),
+    }
+  }
+
+  const displayName = newName ?? frontmatter.name
+  const payload = parsePskillInput(CreateProjectSkillInputSchema, {
+    slug,
+    ...(displayName ? { name: displayName } : {}),
+    ...(frontmatter.description ? { description: frontmatter.description } : {}),
+    ...(frontmatter.icon ? { icon: frontmatter.icon } : {}),
+    source: 'import',
+    files: loaded.files.map(file => ({
+      path: file.path,
+      content: Buffer.from(file.bytes).toString('base64'),
+      encoding: 'base64' as const,
+    })),
+  })
+
+  let response: ProjectSkillMutationResponse
+  try {
+    response = await theAdmin().createProjectSkill(input.projectId, payload)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, undefined, scope.accountId)
+  return {
+    status: 'installed',
+    mode: 'created',
+    skill: {
+      id: response.skill.id,
+      slug: response.skill.slug,
+      name: response.skill.name,
+      version: response.skill.version,
+    },
+    fileCount: loaded.files.length,
+  }
 }
 
 /**
@@ -1574,6 +1767,119 @@ export async function pskillGetLocalState(
   return { skills }
 }
 
+/**
+ * POO-331 S1: the publish-or-submit half of "submit local copy", extracted
+ * verbatim from `pskillSubmitLocalCopy` so the chat-side overwrite resolution
+ * rides the SAME two paths as the skills page: a direct editor publishes a new
+ * version (`publishProjectSkillVersion`), everyone else submits a pending
+ * proposal that requires a change note (enterprise projects only). Never
+ * `pskillUpdate`.
+ */
+async function publishOrSubmitSkillVersion(
+  deps: HandlerDeps,
+  scope: ProjectSkillsScope,
+  projectId: string,
+  skill: ProjectSkillFromContract,
+  baseVersion: number,
+  validatedFiles: Array<{ path: string; bytes: Uint8Array }>,
+  note: string | undefined,
+): Promise<ProjectSkillSubmitLocalCopyResult> {
+  const submittedHash = computeProjectSkillFilesHash(validatedFiles)
+
+  if (skill.canDirectEdit) {
+    const payload = parsePskillInput(PublishProjectSkillVersionInputSchema, {
+      baseVersion,
+      ...(note !== undefined && note.trim().length > 0 ? { note } : {}),
+      files: validatedFiles.map(file => ({
+        path: file.path,
+        content: Buffer.from(file.bytes).toString('base64'),
+        encoding: 'base64' as const,
+      })),
+    })
+
+    let response: ProjectSkillMutationResponse
+    try {
+      response = await theAdmin().publishProjectSkillVersion(projectId, skill.id, payload)
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+    assertScopeCurrent(scope)
+
+    // POO-253 v2 review fix: the server already accepted the publish — a
+    // local record failure must be logged, not surfaced as a failed submit.
+    try {
+      await recordProjectSkillPublish({
+        workspaceRootPath: scope.workspace.rootPath,
+        projectId,
+        skillId: skill.id,
+        slug: skill.slug,
+        version: response.skill.version,
+        checksum: response.skill.checksum,
+        cleanHash: submittedHash,
+      })
+    } catch (error) {
+      deps.platform.logger?.warn(
+        `[project-skills] failed to record publish state for skill ${skill.id}:`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+    await syncProjectionBestEffort(deps, scope.workspace.rootPath, projectId, undefined, scope.accountId)
+    return { mode: 'published', response }
+  }
+
+  // POO-269 D7 (review fix): a personal project has no review flow, so a row
+  // without `canDirectEdit` must NOT fall into the proposal path — refused
+  // locally before any admin call, leaving no `local.pending` behind.
+  assertEnterpriseSpaceForProposals(scope)
+
+  const trimmedNote = note?.trim() ?? ''
+  if (trimmedNote.length === 0) {
+    throw pskillError('pskill_note_required', 'A change note is required when submitting a proposal')
+  }
+  const payload = parsePskillInput(SubmitProjectSkillProposalInputSchema, {
+    baseVersion,
+    note: trimmedNote,
+    files: validatedFiles.map(file => ({
+      path: file.path,
+      content: Buffer.from(file.bytes).toString('base64'),
+      encoding: 'base64' as const,
+    })),
+  })
+
+  let submitted: Awaited<ReturnType<ProjectSkillsAdmin['submitProjectSkillProposal']>>
+  try {
+    submitted = await theAdmin().submitProjectSkillProposal(projectId, skill.id, payload)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+
+  // POO-253 v2 review fix: the server already accepted the proposal — a local
+  // record failure must be logged, not surfaced as a failed submit.
+  try {
+    await recordProjectSkillProposalSubmission({
+      workspaceRootPath: scope.workspace.rootPath,
+      projectId,
+      skillId: skill.id,
+      slug: skill.slug,
+      baseVersion,
+      proposalId: submitted.proposal.id,
+      note: submitted.proposal.note,
+      submittedAt: submitted.proposal.submittedAt,
+      submittedHash,
+      submittedByAccountId: scope.accountId,
+    })
+  } catch (error) {
+    deps.platform.logger?.warn(
+      `[project-skills] failed to record proposal state for skill ${skill.id}:`,
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+  invalidateProjectSkillProposalsReconciliationCache(projectId)
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, projectId, undefined, scope.accountId)
+  return { mode: 'proposed', proposal: submitted.proposal }
+}
+
 export async function pskillSubmitLocalCopy(
   deps: HandlerDeps,
   ctx: RequestContext,
@@ -1602,7 +1908,6 @@ export async function pskillSubmitLocalCopy(
   } catch (error) {
     throw mapArchiveValidationFailure(error, policy)
   }
-  const submittedHash = computeProjectSkillFilesHash(validated.files)
 
   // Revision precheck: the local copy must still be based on the current
   // server version — otherwise the member re-bases via "discard" first. A
@@ -1629,98 +1934,7 @@ export async function pskillSubmitLocalCopy(
   }
   assertScopeCurrent(scope)
 
-  if (skill.canDirectEdit) {
-    const payload = parsePskillInput(PublishProjectSkillVersionInputSchema, {
-      baseVersion,
-      ...(input.note !== undefined && input.note.trim().length > 0 ? { note: input.note } : {}),
-      files: validated.files.map(file => ({
-        path: file.path,
-        content: Buffer.from(file.bytes).toString('base64'),
-        encoding: 'base64' as const,
-      })),
-    })
-
-    let response: ProjectSkillMutationResponse
-    try {
-      response = await theAdmin().publishProjectSkillVersion(input.projectId, input.skillId, payload)
-    } catch (error) {
-      throw mapAdminFailure(error)
-    }
-    assertScopeCurrent(scope)
-
-    // POO-253 v2 review fix: the server already accepted the publish — a
-    // local record failure must be logged, not surfaced as a failed submit.
-    try {
-      await recordProjectSkillPublish({
-        workspaceRootPath: scope.workspace.rootPath,
-        projectId: input.projectId,
-        skillId: input.skillId,
-        slug: skill.slug,
-        version: response.skill.version,
-        checksum: response.skill.checksum,
-        cleanHash: submittedHash,
-      })
-    } catch (error) {
-      deps.platform.logger?.warn(
-        `[project-skills] failed to record publish state for skill ${input.skillId}:`,
-        error instanceof Error ? error.message : String(error),
-      )
-    }
-    await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, undefined, scope.accountId)
-    return { mode: 'published', response }
-  }
-
-  // POO-269 D7 (review fix): a personal project has no review flow, so a row
-  // without `canDirectEdit` must NOT fall into the proposal path — refused
-  // locally before any admin call, leaving no `local.pending` behind.
-  assertEnterpriseSpaceForProposals(scope)
-
-  const note = input.note?.trim() ?? ''
-  if (note.length === 0) {
-    throw pskillError('pskill_note_required', 'A change note is required when submitting a proposal')
-  }
-  const payload = parsePskillInput(SubmitProjectSkillProposalInputSchema, {
-    baseVersion,
-    note,
-    files: validated.files.map(file => ({
-      path: file.path,
-      content: Buffer.from(file.bytes).toString('base64'),
-      encoding: 'base64' as const,
-    })),
-  })
-
-  let submitted: Awaited<ReturnType<ProjectSkillsAdmin['submitProjectSkillProposal']>>
-  try {
-    submitted = await theAdmin().submitProjectSkillProposal(input.projectId, input.skillId, payload)
-  } catch (error) {
-    throw mapAdminFailure(error)
-  }
-  assertScopeCurrent(scope)
-
-  // POO-253 v2 review fix: the server already accepted the proposal — a local
-  // record failure must be logged, not surfaced as a failed submit.
-  try {
-    await recordProjectSkillProposalSubmission({
-      workspaceRootPath: scope.workspace.rootPath,
-      projectId: input.projectId,
-      skillId: input.skillId,
-      slug: skill.slug,
-      baseVersion,
-      proposalId: submitted.proposal.id,
-      note: submitted.proposal.note,
-      submittedAt: submitted.proposal.submittedAt,
-      submittedHash,
-      submittedByAccountId: scope.accountId,
-    })
-  } catch (error) {
-    deps.platform.logger?.warn(
-      `[project-skills] failed to record proposal state for skill ${input.skillId}:`,
-      error instanceof Error ? error.message : String(error),
-    )
-  }
-  invalidateProjectSkillProposalsReconciliationCache(input.projectId)
-  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, undefined, scope.accountId)
-  return { mode: 'proposed', proposal: submitted.proposal }
+  return publishOrSubmitSkillVersion(deps, scope, input.projectId, skill, baseVersion, validated.files, input.note)
 }
 
 export async function pskillDiscardLocalChanges(

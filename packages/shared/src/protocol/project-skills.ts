@@ -45,6 +45,48 @@ const nonBlank = (maxLength: number) => z.string()
   .max(maxLength)
   .refine(value => value.trim().length > 0, 'Must be a non-blank string')
 
+// ---------------------------------------------------------------------------
+// POO-331 S1: slug derivation moved UP from the renderer
+// (apps/electron/src/renderer/components/project-skills/project-skills-utils.ts)
+// into the shared protocol module so the chat-install service path derives the
+// SAME slugs as the skills page. Behavior is unchanged, verbatim.
+// ---------------------------------------------------------------------------
+
+function fnv1aHex(value: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+/**
+ * Derive a valid kebab-case slug (`PROJECT_SKILL_SLUG_PATTERN`) from a display
+ * name. When non-ASCII characters are stripped or the ASCII remainder is empty,
+ * very short (< 3 chars), or purely numeric, appends a deterministic 6-char
+ * FNV-1a hash (`${normalized || 'skill'}-${hash}`) so distinct names never collide.
+ */
+export function deriveProjectSkillSlug(name: string, fallbackSeed = 'draft'): string {
+  const trimmed = name.trim()
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, PROJECT_SKILL_SLUG_MAX_CHARS)
+    .replace(/-+$/g, '')
+  const hadNonAscii = /[^\x20-\x7E]/.test(trimmed)
+  const isTooShortOrNumeric = !normalized || normalized.length < 3 || /^\d+$/.test(normalized)
+  if (normalized && !hadNonAscii && !isTooShortOrNumeric && PROJECT_SKILL_SLUG_PATTERN.test(normalized)) {
+    return normalized
+  }
+  const seed = trimmed || fallbackSeed
+  const suffix = fnv1aHex(seed).slice(0, 6)
+  const prefixMax = PROJECT_SKILL_SLUG_MAX_CHARS - suffix.length - 1
+  const prefix = (normalized || 'skill').slice(0, prefixMax).replace(/-+$/g, '') || 'skill'
+  return `${prefix}-${suffix}`
+}
+
 export const ProjectSkillsScopeSchema = z.object({
   workspaceId: nonBlank(512),
   productSpaceId: nonBlank(512),
