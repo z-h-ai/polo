@@ -533,7 +533,7 @@ export async function handleInstallProjectSkill(ctx: SessionToolContext, args: u
 }
 
 /**
- * POO-332 T3 — upload_project_files: upload local files/folders into the
+ * POO-332 T3/T4 — upload_project_files: upload local files/folders into the
  * session's project file library. The facade (server-core) resolves every
  * path, judges user attachments, checks same names and — for the direct
  * case — runs the whole serial upload in-turn. Three honest outcomes:
@@ -541,9 +541,15 @@ export async function handleInstallProjectSkill(ctx: SessionToolContext, args: u
  * - terminal snapshot (`uploaded`): first line + CHAT_TRANSFER_RESULT_V1
  *   marker line (done/partial/failed/cancelled) — the model saw the result
  *   in-turn;
- * - structured pending decision (`awaiting_user`): first line + marker line
- *   with the decision data (kind/manifest/conflicts/allowed options). THIS
- *   batch stops here — the app-question landing rides the next batch;
+ * - structured pending decision (`awaiting_user`, POO-332 T4): the DATA-ONLY
+ *   AppDecisionRequest (upload_confirm / file_conflict) hands to the host
+ *   callback `onAppDecisionRequested` exactly like install_project_skill —
+ *   the SessionManager lands the durable question and interrupts the turn;
+ *   this handler then returns the awaiting marker snapshot. A rejection
+ *   (mutex held, persist failure) surfaces as a tool error with NO question
+ *   shown and NO awaiting marker left behind. P5 mixed batches: the 免确认
+ *   items already uploaded in-turn before the handoff (the awaiting marker
+ *   keeps their done rows);
  * - business failure: honest first line, normal result — never "Error:"-led,
  *   never a retry suggestion (D8).
  */
@@ -571,6 +577,33 @@ export async function handleUploadProjectFiles(ctx: SessionToolContext, args: un
     // line, normal result — never "Error:"-led (D8), never auto-retried.
     const payload = JSON.stringify({ status: 'failed', error: result.error });
     return successResponse(`这次没有上传任何文件：${result.message ?? result.error}。请把原因如实告诉用户；不要自动重试。\n${payload}`);
+  }
+
+  if (result.status === 'awaiting_user') {
+    const decision = result.decision;
+    const generationAtRequest = ctx.getTurnGeneration ? ctx.getTurnGeneration() : 0;
+    if (!decision || typeof ctx.callbacks.onAppDecisionRequested !== 'function') {
+      // No asking channel in this host: degrade to an honest stop — nothing
+      // of the decided items uploaded, and the model must not retry.
+      return successResponse(
+        '无法在本会话中发起上传确认，这次需要确认的文件没有上传；请把情况如实告诉用户，不要重复调用本工具。'
+        + `\n${JSON.stringify({ status: 'failed', error: 'decision_channel_unavailable' })}`,
+      );
+    }
+    try {
+      // The durable handoff (token + pending question + single commit) must
+      // complete before this tool reports the awaiting snapshot — a rejection
+      // (mutex held, persist failure) surfaces as a tool error with NO
+      // question shown and NO awaiting marker left behind.
+      await ctx.callbacks.onAppDecisionRequested(decision, generationAtRequest);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return errorResponse(
+        `upload_project_files failed: ${message}. The files needing confirmation were NOT uploaded. `
+        + 'Do not retry the tool now; wait for the user.',
+      );
+    }
+    return successResponse(buildChatTransferToolResult(result.firstLine, result.payload));
   }
 
   // Both state-snapshot outcomes carry the marker line (the app owns the

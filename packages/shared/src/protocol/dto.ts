@@ -458,7 +458,7 @@ export type SessionEvent =
   //      event), at most 200 non-terminal or failed rows per event.
   //   3. `toolUseId` rides the event once the app-question landing wires it
   //      (D7 #5) — absent in the direct-execution-only batch.
-  | { type: 'chat_transfer_progress'; sessionId: string; jobId: string; transferId?: string; toolUseId?: string; status: string; total: number; done: number; failed: number; skipped: number; rows?: Array<{ n: string; s?: number; t: string; r?: string }>; isTerminal: boolean }
+  | { type: 'chat_transfer_progress'; sessionId: string; jobId: string; transferId?: string; toolUseId: string; status: string; total: number; done: number; failed: number; skipped: number; rows?: Array<{ n: string; s?: number; t: string; r?: string; b?: number }>; isTerminal: boolean }
 
 // ---------------------------------------------------------------------------
 // POO-332 T3: chatTransfer:cancel / chatTransfer:retry (LOCAL_ONLY,

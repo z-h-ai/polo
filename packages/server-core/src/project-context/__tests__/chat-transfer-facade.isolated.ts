@@ -321,7 +321,7 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(result.payload.rows?.find(row => row.n === 'a.md')).toMatchObject({ t: 'done' })
   })
 
-  it('mixed batch: one non-attachment lands the whole call in upload_confirm pending — ZERO uploads', async () => {
+  it('mixed batch (P5): the user attachment uploads in-turn, the non-attachment waits at upload_confirm', async () => {
     const attached = join(fixtureRoot, 'attached.md')
     const foreign = join(fixtureRoot, 'generated.md')
     writeFileSync(attached, 'user attachment')
@@ -335,20 +335,23 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(result.payload.status).toBe('awaiting_user')
     expect(result.payload.decisionKind).toBe('upload_confirm')
     expect(result.payload.allowedOptionIds).toEqual([...APP_DECISION_UPLOAD_CONFIRM_OPTIONS])
-    // P5 deferred to the question batch: NOTHING uploads this call.
-    expect(createdGrants).toHaveLength(0)
-    expect(recordedPuts).toHaveLength(0)
-    // The pending decision rides the rows (pending vs skipped/failures).
-    expect(result.payload.rows?.find(row => row.n === 'attached.md')).toMatchObject({ t: 'pending' })
+    // P5: 免确认 items upload IMMEDIATELY — the question landing must not
+    // interrupt them; only the decided item waits.
+    expect(createdGrants).toHaveLength(1)
+    expect(createdGrants[0]).toMatchObject({ mode: 'create', name: 'attached.md', checksumSha256: sha })
+    expect(recordedPuts).toHaveLength(1)
+    expect(recordedPuts[0]?.bytes.toString('utf8')).toBe('user attachment')
+    // The awaiting snapshot keeps the done row AND the pending one.
+    expect(result.payload.rows?.find(row => row.n === 'attached.md')).toMatchObject({ t: 'done', a: 'as-attached.md', av: 1 })
     expect(result.payload.rows?.find(row => row.n === 'generated.md')).toMatchObject({ t: 'pending' })
-    // The token: FULL D6 properties — bindings, exact manifest, one-shot.
+    expect(result.payload).toMatchObject({ total: 2, done: 1, failed: 0, skipped: 0 })
+    // The token binds EXACTLY the decided items — the direct item never rides it.
     const token = consumeUploadDecisionToken(result.transferId, {
       sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
     })
     expect(token?.kind).toBe('upload_confirm')
-    expect(token?.manifest.map(item => item.name).sort()).toEqual(['attached.md', 'generated.md'])
-    expect(token?.manifest.find(item => item.name === 'attached.md')?.isUserAttachment).toBe(true)
-    expect(token?.manifest.find(item => item.name === 'generated.md')?.isUserAttachment).toBe(false)
+    expect(token?.manifest.map(item => item.name)).toEqual(['generated.md'])
+    expect(token?.manifest[0]?.isUserAttachment).toBe(false)
     expect(consumeUploadDecisionToken(result.transferId, {
       sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
     })).toBeNull()
@@ -387,6 +390,37 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     })
     expect(token?.kind).toBe('file_conflict')
     expect(token?.manifest[0]).toMatchObject({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })
+  })
+
+  it('AFH-C-15 chain shape: direct + confirm + conflict in ONE call — the direct item uploads now, the token binds confirm+conflict (bindings kept)', async () => {
+    const attached = join(fixtureRoot, '附带.md')
+    const foreign = join(fixtureRoot, 'generated.md')
+    const clashing = join(fixtureRoot, '已有.md')
+    writeFileSync(attached, 'attached-bytes')
+    writeFileSync(foreign, 'generated-bytes')
+    writeFileSync(clashing, 'clashing-bytes')
+    seedAttachment({ id: 'a1', type: 'document', name: '附带.md', mimeType: 'text/markdown', size: 14, storedPath: attached, contentSha256: createHash('sha256').update('attached-bytes').digest('hex') })
+    seededAssets = [{ id: 'as-clash', name: '已有.md', revision: 6 }]
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [attached, foreign, clashing] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user')
+    // P5: the unconflicted attachment uploads IMMEDIATELY.
+    expect(createdGrants.map(grant => grant.name)).toEqual(['附带.md'])
+    // The FIRST question is the confirm kind (D13 #5: 先确认、后同名).
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(result.payload.allowedOptionIds).toEqual([...APP_DECISION_UPLOAD_CONFIRM_OPTIONS])
+    expect(result.payload.fileConflicts).toEqual([{ name: '已有.md', assetId: 'as-clash', revision: 6 }])
+    expect(result.payload.rows?.find(row => row.n === '附带.md')).toMatchObject({ t: 'done' })
+    expect(result.payload.rows?.find(row => row.n === 'generated.md')).toMatchObject({ t: 'pending' })
+    expect(result.payload.rows?.find(row => row.n === '已有.md')).toMatchObject({ t: 'conflict' })
+    // The token binds EXACTLY the decided items — both kinds of them.
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.kind).toBe('upload_confirm')
+    expect(token?.manifest.map(item => item.name).sort()).toEqual(['generated.md', '已有.md'])
+    expect(token?.manifest.find(item => item.name === '已有.md')).toMatchObject({ replaceAssetId: 'as-clash', replaceExpectedRevision: 6 })
   })
 
   it('same-name multi: two conflicts land the batch shape (replace_all/create_all/ignore)', async () => {

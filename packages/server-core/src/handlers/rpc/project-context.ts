@@ -67,7 +67,7 @@ import {
   PcUpdateEntryIpcSchema,
 } from '@polo-ai/shared/protocol'
 import { cleanStagingRoot } from '../../project-context/batch-staging'
-import { getChatTransferJob, beginChatTransferCancel, beginChatTransferRetry } from '../../project-context/chat-transfer-registry'
+import { resolveChatTransferJob, beginChatTransferCancel, beginChatTransferRetry } from '../../project-context/chat-transfer-registry'
 import { runChatTransferJob } from '../../project-context/chat-transfer-upload'
 import { z } from 'zod'
 
@@ -430,7 +430,7 @@ export function registerProjectContextHandlers(
     if (sessionOutsideActiveScope(deps.sessionManager, input.sessionId, callerWorkspaceIdOf(ctx))) {
       throw pcError('PRODUCT_SPACE_CONTEXT_REQUIRED', 'The session is outside the caller scope')
     }
-    const job = getChatTransferJob(input.transferId)
+    const job = resolveChatTransferJob(input.transferId)
     if (!job || job.sessionId !== input.sessionId) return { status: 'not_found' }
     const outcome = beginChatTransferCancel(input.transferId, {
       sessionId: job.sessionId,
@@ -446,7 +446,7 @@ export function registerProjectContextHandlers(
     if (sessionOutsideActiveScope(deps.sessionManager, input.sessionId, callerWorkspaceIdOf(ctx))) {
       throw pcError('PRODUCT_SPACE_CONTEXT_REQUIRED', 'The session is outside the caller scope')
     }
-    const job = getChatTransferJob(input.transferId)
+    const job = resolveChatTransferJob(input.transferId)
     if (!job || job.sessionId !== input.sessionId) return { status: 'not_found' }
     const outcome = beginChatTransferRetry(input.transferId, {
       sessionId: job.sessionId,
@@ -465,6 +465,9 @@ export function registerProjectContextHandlers(
       emitProgress: (event) => {
         pushTyped(server, RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: retryJob.workspaceId }, event)
       },
+      // POO-332 T4: a retry NEVER re-asks the decision (P11) and a replace
+      // item keeps its FROZEN same-name binding (assetId + expectedRevision
+      // from the check) — retrying it must not create a duplicate asset.
       uploadOne: (item, signal, onProgress) => chatTransferUploadOneFile(deps, ctxForRetry, {
         workspaceId: retryJob.workspaceId,
         productSpaceId: retryJob.productSpaceId,
@@ -473,7 +476,10 @@ export function registerProjectContextHandlers(
         name: item.name,
         sizeBytes: item.sizeBytes ?? 1,
         checksumSha256: item.sha256 ?? '',
-        mode: 'create',
+        mode: item.replaceAssetId !== undefined ? 'replace' : 'create',
+        ...(item.replaceAssetId !== undefined
+          ? { assetId: item.replaceAssetId, expectedRevision: item.replaceExpectedRevision }
+          : {}),
         sourceNote: `来自对话${retryJob.sessionTitle ? `：${retryJob.sessionTitle}` : ''}`,
         signal,
         onProgress,

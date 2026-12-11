@@ -17,13 +17,16 @@ import {
   dropUploadDecisionToken,
   fetchSameNameAssetIndex,
   getChatTransferJob,
+  getChatTransferJobByTransferId,
   getRunningChatTransferJobForSession,
+  getUploadDecisionToken,
   judgeUserAttachment,
   manifestItemsOf,
   matchSameNameConflicts,
   registerChatTransferJob,
   registerUploadDecisionToken,
   resetChatTransferRegistryForTests,
+  resolveChatTransferJob,
   streamFileSizeAndSha256,
   CHAT_TRANSFER_REGISTRATION_TTL_MS,
   type ChatTransferItem,
@@ -352,6 +355,20 @@ describe('POO-332 T2: the job table (mutex, cancel acceptance, retry acceptance,
     const job = makeJob({ expiresAt: Date.now() - 1 })
     expect(getChatTransferJob(job.jobId)).toBeNull()
     expect(getRunningChatTransferJobForSession(SCOPE.sessionId)).toBeNull()
+  })
+
+  it('POO-332 T4: jobs resolve by jobId OR transferId (the marker carries the token id)', () => {
+    const job = makeJob({ transferId: 'dt-mixed' })
+    expect(getChatTransferJob(job.jobId)?.jobId).toBe(job.jobId)
+    expect(getChatTransferJobByTransferId('dt-mixed')?.jobId).toBe(job.jobId)
+    expect(getChatTransferJobByTransferId('dt-none')).toBeNull()
+    // The retry/cancel resolver accepts BOTH id spellings.
+    expect(resolveChatTransferJob(job.jobId)?.jobId).toBe(job.jobId)
+    expect(resolveChatTransferJob('dt-mixed')?.jobId).toBe(job.jobId)
+    expect(resolveChatTransferJob('dt-none')).toBeNull()
+    // A job WITHOUT a transferId resolves by jobId only.
+    const bare = makeJob()
+    expect(resolveChatTransferJob(bare.jobId)?.jobId).toBe(bare.jobId)
   })
 })
 

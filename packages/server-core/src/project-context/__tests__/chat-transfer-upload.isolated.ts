@@ -272,3 +272,61 @@ describe('POO-332 T1: the serial executor', () => {
     expect(event.total).toBe(260)
   })
 })
+
+describe('POO-332 T4: the pass scope + the progress toolUseId (D7 #5)', () => {
+  it('onlyItemIds: out-of-pass items keep `pending` and are NOT force-cancelled; the terminal event still publishes', async () => {
+    const direct = makeItem({ name: 'direct.md', sourcePath: '/direct.md' })
+    const awaiting = makeItem({ name: 'awaiting.md', sourcePath: '/awaiting.md' })
+    const job = makeJob([direct, awaiting])
+    const { hooks, events, uploads } = makeHooks({ onlyItemIds: new Set([direct.id]) })
+    const terminal = await runChatTransferJob(job, hooks)
+    expect(terminal).toBe('done')
+    expect(uploads).toEqual(['direct.md'])
+    expect(direct.status).toBe('done')
+    // The decided-later item is untouched by this pass.
+    expect(awaiting.status).toBe('pending')
+
+    const lastEvent = events[events.length - 1]!
+    expect(lastEvent.isTerminal).toBe(true)
+    expect(lastEvent.total).toBe(2)
+    expect(lastEvent.done).toBe(1)
+  })
+
+  it('cancel finalization respects the pass scope: out-of-pass pending items survive a cancelled pass', async () => {
+    const direct = makeItem({ name: 'direct.md', sourcePath: '/direct.md' })
+    const awaiting = makeItem({ name: 'awaiting.md', sourcePath: '/awaiting.md' })
+    const job = makeJob([direct, awaiting])
+    const { hooks } = makeHooks({
+      onlyItemIds: new Set([direct.id]),
+      uploadOne: async (_item, signal) => {
+        await new Promise(resolve => setTimeout(resolve, 10))
+        return { ok: false, reason: 'service_unavailable', cancelled: signal.aborted }
+      },
+    })
+    beginChatTransferCancel(job.jobId, JOB_SCOPE)
+    const terminal = await runChatTransferJob(job, hooks)
+    expect(terminal).toBe('cancelled')
+    expect(direct.status).toBe('cancelled')
+    expect(awaiting.status).toBe('pending')
+  })
+
+  it('the progress events carry the hooks toolUseId; byte ticks ride the row `b` field (T5)', async () => {
+    const item = makeItem({ name: 'big.md', sourcePath: '/big.md', sizeBytes: 100 })
+    const job = makeJob([item])
+    const { hooks, events } = makeHooks({
+      uploadOne: async (_item, _signal, onProgress) => {
+        onProgress(40, 100)
+        return { ok: true, assetId: 'as-big.md', version: 1, name: 'big.md' }
+      },
+    })
+    await runChatTransferJob(job, hooks)
+    const tick = [...events].reverse().find(event => event.rows?.some(row => row.n === 'big.md' && row.b !== undefined && row.b > 0))
+    expect(tick).toBeDefined()
+    expect(tick?.toolUseId).toBe('tu-1')
+    expect(tick?.rows?.find(row => row.n === 'big.md')?.b).toBe(40)
+    // Settled rows drop the byte tick.
+    const terminalEvent = events[events.length - 1]!
+    expect(terminalEvent.isTerminal).toBe(true)
+    expect(terminalEvent.rows?.find(row => row.n === 'big.md')?.b).toBeUndefined()
+  })
+})

@@ -39,6 +39,15 @@ export interface ChatTransferRunHooks {
   ) => Promise<ChatTransferUploadOneResult>
   /** The session-event sink (facade seam → SessionManager event stream). */
   emitProgress: (event: ChatTransferProgressEvent) => void
+  /**
+   * POO-332 T4 (P5 mixed batches): item ids THIS pass may run. Absent = every
+   * pending item. Items outside the pass stay in their current state — a
+   * mixed batch's direct upload runs first while the awaiting-question items
+   * keep `pending`, and the post-answer pass runs exactly the decided items.
+   * Cancellation finalization also respects the scope (out-of-pass items are
+   * never force-cancelled by a pass they were never part of).
+   */
+  onlyItemIds?: ReadonlySet<string>
 }
 
 const ROW_ORDER: Record<string, number> = {
@@ -86,6 +95,9 @@ export function progressEventOf(
         ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
         t: item.status,
         ...(item.reason ? { r: item.reason } : {}),
+        // POO-332 T5: live byte ticks drive the expanded list's per-row
+        // percentage; only an actively streaming row carries them.
+        ...(item.status === 'uploading' && item.sentBytes !== undefined ? { b: item.sentBytes } : {}),
       })
     }
   }
@@ -192,10 +204,16 @@ export async function runChatTransferJob(job: ChatTransferJob, hooks: ChatTransf
   // question landing wires the real id through).
   if (hooks.toolUseId) job.toolUseId = hooks.toolUseId
   hooks.emitProgress(progressEventOf(job, 'executing', false))
+  const inPass = (item: ChatTransferItem): boolean =>
+    !hooks.onlyItemIds || hooks.onlyItemIds.has(item.id)
   for (const item of job.items) {
     if (job.cancelRequested) break
     if (item.status !== 'pending') continue
+    // P5 mixed batches: items awaiting their question are OUT of this pass —
+    // they keep `pending` and ride the awaiting snapshot untouched.
+    if (!inPass(item)) continue
     item.status = 'uploading'
+    item.sentBytes = 0
     hooks.emitProgress(progressEventOf(job, 'executing', false))
     try {
       if (!item.sha256) {
@@ -203,36 +221,45 @@ export async function runChatTransferJob(job: ChatTransferJob, hooks: ChatTransf
         item.sha256 = hashed.sha256
         item.sizeBytes = hashed.size
       }
-      const result = await hooks.uploadOne(item, job.controller.signal, () => {
+      const result = await hooks.uploadOne(item, job.controller.signal, (sent) => {
         // Byte ticks ride the ≥300 ms throttle (D5); transitions stay forced.
+        item.sentBytes = sent
         throttle.maybeEmit(false)
       })
       if (result.ok) {
         item.status = 'done'
         item.assetId = result.assetId
         item.version = result.version
+        item.sentBytes = undefined
       } else if (result.cancelled || job.cancelRequested) {
         item.status = 'cancelled'
+        item.sentBytes = undefined
       } else {
         item.status = 'failed'
         item.reason = reasonOf(result, job.cancelRequested) ?? 'unknown'
+        item.sentBytes = undefined
       }
     } catch (error) {
       const code = (error as { code?: unknown }).code
       if (code === 'aborted' || job.cancelRequested) {
         item.status = 'cancelled'
+        item.sentBytes = undefined
       } else {
         item.status = 'failed'
         item.reason = 'service_unavailable'
+        item.sentBytes = undefined
       }
     }
     hooks.emitProgress(progressEventOf(job, job.cancelRequested ? 'cancelled' : 'executing', false))
   }
-  // Cancellation finalizes everything that never ran.
+  // Cancellation finalizes everything THIS pass took on that never ran —
+  // out-of-scope (awaiting-question) items are left exactly as they were.
   for (const item of job.items) {
+    if (!inPass(item)) continue
     if (item.status === 'pending' || item.status === 'uploading') {
       item.status = 'cancelled'
       item.reason = undefined
+      item.sentBytes = undefined
     }
   }
   const terminal = terminalStatusOf(job)

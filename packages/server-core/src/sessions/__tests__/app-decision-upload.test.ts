@@ -1,0 +1,715 @@
+// POO-332 T4 — the two UPLOAD decision kinds on the app-question chain
+// (D13 #5/#7, D5/D6, 丙卡):
+//
+// - landing: upload_confirm / file_conflict questions carry their own kind +
+//   option copy; the awaiting rewrite keeps the P5 direct items' done rows;
+//   the transferId↔toolUseId mapping lands on the job (D7 #5).
+// - chain (D13 #5): a confirm answer 'upload' whose token manifest still has
+//   conflict items lands the SECOND question directly from the main process
+//   — a fresh token + a NEW question id under the SAME transferId.
+// - execution: the pass is bound to the TOKEN manifest only; replace rides
+//   the frozen assetId/revision; ignore skips; cancel lands terminal without
+//   touching the project.
+// - lifecycle: the skill mutex rejects an upload landing; stop/archive land
+//   the row cancelled (kind upload preserved); the restart sweep expires an
+//   orphaned awaiting upload marker; the model recap speaks upload.
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  getSessionFilePath,
+  type StoredSession,
+} from '@polo-ai/shared/sessions'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import type { QuestionRequest, QuestionResolution } from '@polo-ai/shared/protocol'
+import type { StoredMessage } from '@polo-ai/core/types'
+import {
+  CHAT_TRANSFER_RESULT_V1,
+  APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS,
+  APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS,
+  APP_DECISION_UPLOAD_CONFIRM_OPTIONS,
+  type AppDecisionRequest,
+} from '@polo-ai/session-tools-core'
+import { SessionManager, createManagedSession } from '../SessionManager.ts'
+import {
+  getUploadDecisionToken,
+  registerChatTransferJob,
+  registerUploadDecisionToken,
+  resetChatTransferRegistryForTests,
+  type ChatTransferItem,
+  type ChatTransferJob,
+  type UploadDecisionManifestItem,
+} from '../../project-context/chat-transfer-registry'
+import { resetAppDecisionRegistryForTests } from '../../project-skills/decision-registry'
+
+setupI18n([])
+// The zh literals (「上传文件」/「先不上传」/…) ARE the copy under test.
+i18n.changeLanguage('zh-Hans')
+
+const SPACE_ID = 'space-enterprise-up'
+const PROJECT_ID = 'prj-upload-decision-1'
+const WORKSPACE_ID = 'ws-upload-decision-1'
+
+let seq = 0
+
+function manifestItem(partial: Partial<UploadDecisionManifestItem> & { name: string }): UploadDecisionManifestItem {
+  seq += 1
+  return {
+    sizeBytes: 10,
+    sha256: 'ab'.repeat(32),
+    isUserAttachment: false,
+    path: `/Users/u/Downloads/${partial.name}`,
+    ...partial,
+  }
+}
+
+function makeDecision(overrides: Partial<AppDecisionRequest> = {}): AppDecisionRequest {
+  seq += 1
+  return {
+    appDecisionVersion: 1,
+    kind: 'upload_confirm',
+    transferId: `dt-${seq}`,
+    projectName: PROJECT_ID,
+    manifest: {
+      kind: 'file_batch',
+      name: '报告.md',
+      fileCount: 1,
+      totalBytes: 10,
+      sampleNames: ['报告.md'],
+    },
+    allowedOptionIds: [...APP_DECISION_UPLOAD_CONFIRM_OPTIONS],
+    ...overrides,
+  }
+}
+
+function registerTokenFor(decision: AppDecisionRequest, items: UploadDecisionManifestItem[]): void {
+  registerUploadDecisionToken({
+    transferId: decision.transferId,
+    kind: decision.kind as 'upload_confirm' | 'file_conflict',
+    sessionId: SESSION_ID,
+    workspaceId: WORKSPACE_ID,
+    productSpaceId: SPACE_ID,
+    projectId: PROJECT_ID,
+    allowedOptionIds: decision.allowedOptionIds,
+    manifest: items,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+  })
+}
+
+const SESSION_ID = 'sess-upload-decision'
+
+function jobItem(partial: Partial<ChatTransferItem> & { name: string }): ChatTransferItem {
+  seq += 1
+  return {
+    id: `it-${seq}`,
+    sourcePath: `/Users/u/Downloads/${partial.name}`,
+    sizeBytes: 10,
+    status: 'pending',
+    isUserAttachment: false,
+    sha256: 'ab'.repeat(32),
+    ...partial,
+  }
+}
+
+function makeJob(items: ChatTransferItem[], transferId?: string): ChatTransferJob {
+  const now = Date.now()
+  return registerChatTransferJob({
+    jobId: `ct-${seq}`,
+    sessionId: SESSION_ID,
+    workspaceId: WORKSPACE_ID,
+    productSpaceId: SPACE_ID,
+    projectId: PROJECT_ID,
+    sessionTitle: '接口核对',
+    ...(transferId ? { transferId } : {}),
+    items,
+    controller: new AbortController(),
+    createdAt: now,
+    expiresAt: now + 24 * 60 * 60 * 1000,
+    state: 'running',
+  })
+}
+
+function makeUploadToolMessage(sessionId: string, overrides: Record<string, unknown> = {}): StoredMessage {
+  return {
+    id: `mt-${Math.random().toString(36).slice(2, 10)}`,
+    type: 'tool',
+    role: 'tool',
+    content: '',
+    timestamp: Date.now(),
+    toolName: 'upload_project_files',
+    toolUseId: `tu-${Math.random().toString(36).slice(2, 10)}`,
+    toolStatus: 'executing',
+    toolResult: '',
+    ...overrides,
+  } as unknown as StoredMessage
+}
+
+function markerStatusOf(toolResult: string | undefined): string | undefined {
+  if (!toolResult) return undefined
+  const line = toolResult.split('\n').find(l => l.startsWith(`${CHAT_TRANSFER_RESULT_V1} `))
+  if (!line) return undefined
+  try {
+    return (JSON.parse(line.slice(CHAT_TRANSFER_RESULT_V1.length)) as { status?: string }).status
+  } catch {
+    return undefined
+  }
+}
+
+function markerPayloadOf(toolResult: string | undefined): Record<string, unknown> | undefined {
+  if (!toolResult) return undefined
+  const line = toolResult.split('\n').find(l => l.startsWith(`${CHAT_TRANSFER_RESULT_V1} `))
+  if (!line) return undefined
+  try {
+    return JSON.parse(line.slice(CHAT_TRANSFER_RESULT_V1.length)) as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+}
+
+function answerOf(requestId: string, choice: string, text?: string): Extract<QuestionResolution, { action: 'answer' }> {
+  return {
+    action: 'answer',
+    response: {
+      requestId,
+      answers: [{ questionId: 'app', selectedOptionIds: [choice], ...(text !== undefined ? { text } : {}) }],
+    },
+  }
+}
+
+async function waitFor(predicate: () => boolean, deadlineMs = 2000): Promise<void> {
+  const start = Date.now()
+  while (!predicate()) {
+    if (Date.now() - start > deadlineMs) throw new Error('waitFor: condition not met in time')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+describe('POO-332 T4: upload decision landing (kind copy, P5 counts, toolUseId)', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let events: Array<Record<string, unknown>>
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-uploaddecision-'))
+    sm = new SessionManager()
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    events = []
+    ;(sm as unknown as { sendEvent: (e: unknown) => void }).sendEvent = (e: unknown) => {
+      events.push(e as Record<string, unknown>)
+    }
+    mkdirSync(join(tmpRoot, 'project-sessions', PROJECT_ID), { recursive: true })
+  })
+
+  afterEach(() => {
+    i18n.changeLanguage('zh-Hans')
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function seedLiveSession(messages: StoredMessage[] = []) {
+    const managed = createManagedSession(
+      {
+        id: SESSION_ID,
+        name: 'upload decision session',
+        createdAt: Date.now(),
+        productSpaceId: SPACE_ID,
+        projectId: PROJECT_ID,
+      },
+      { id: WORKSPACE_ID, name: 'WS', rootPath: tmpRoot, createdAt: Date.now() } as never,
+    )
+    managed.messages = messages as never
+    managed.messagesLoaded = true
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    return managed
+  }
+
+  function readDiskHeader(sessionId: string): Record<string, unknown> {
+    const root = join(tmpRoot, 'project-sessions', PROJECT_ID)
+    return JSON.parse(readFileSync(getSessionFilePath(root, sessionId), 'utf-8').split('\n')[0]!)
+  }
+
+  it('upload_confirm lands: the question copy/options come from the kind table; the awaiting marker keeps the P5 done row; the job is stamped with the toolUseId', async () => {
+    const decision = makeDecision()
+    // P5: one direct item ALREADY uploaded, one decided item waits.
+    const direct = jobItem({ name: '附带.md', status: 'done', isUserAttachment: true, assetId: 'as-direct', version: 3 })
+    const decided = jobItem({ name: '报告.md' })
+    const job = makeJob([direct, decided], decision.transferId)
+    registerTokenFor(decision, [manifestItem({ name: '报告.md' })])
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = seedLiveSession([toolMsg])
+
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+
+    const pending = sm.getPendingQuestion(SESSION_ID)
+    expect(pending?.appDecision?.kind).toBe('upload_confirm')
+    expect(pending?.questions[0]?.header).toBe('上传文件')
+    expect(pending?.questions[0]?.options.map(o => o.id)).toEqual([...APP_DECISION_UPLOAD_CONFIRM_OPTIONS])
+    expect(pending?.questions[0]?.options.find(o => o.id === 'cancel')?.label).toBe('先不上传')
+
+    // The awaiting marker: kind upload, decisionKind, counts INCLUDING the done direct item.
+    expect(toolMsg.toolStatus).toBe('completed')
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload).toMatchObject({
+      kind: 'upload',
+      status: 'awaiting_user',
+      decisionKind: 'upload_confirm',
+      total: 2,
+      done: 1,
+    })
+    const rows = payload.rows as Array<Record<string, unknown>>
+    expect(rows.find(r => r.n === '附带.md')).toMatchObject({ t: 'done', a: 'as-direct', av: 3 })
+    expect(rows.find(r => r.n === '报告.md')).toMatchObject({ t: 'pending' })
+
+    // D7 #5: the transferId↔toolUseId mapping rides the job.
+    expect(job.toolUseId).toBe(toolMsg.toolUseId)
+
+    expect(events.map(e => e.type)).toContain('question_request')
+    expect(readDiskHeader(SESSION_ID).hasPendingQuestion).toBe(true)
+    // The upload token is still live (consumed on the answer).
+    expect(getUploadDecisionToken(decision.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })).not.toBeNull()
+  })
+
+  it('file_conflict (single) lands with the frozen conflicts and the three-choice shape', async () => {
+    const decision = makeDecision({
+      kind: 'file_conflict',
+      allowedOptionIds: [...APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS],
+      conflicts: [{ name: '报告.md', assetId: 'as-existing', revision: 4 }],
+      manifest: { kind: 'file_batch', name: '报告.md', fileCount: 1, totalBytes: 10 },
+    })
+    const item = jobItem({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })
+    makeJob([item], decision.transferId)
+    registerTokenFor(decision, [manifestItem({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })])
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = seedLiveSession([toolMsg])
+
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+
+    const pending = sm.getPendingQuestion(SESSION_ID)
+    expect(pending?.appDecision?.kind).toBe('file_conflict')
+    expect(pending?.questions[0]?.question).toBe('项目文件库里已有「报告.md」，这次上传怎么处理？')
+    expect(pending?.questions[0]?.options.map(o => o.id)).toEqual([...APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS])
+    expect(pending?.questions[0]?.options.find(o => o.id === 'create')?.label).toBe('新建一个')
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload.fileConflicts).toEqual([{ name: '报告.md', assetId: 'as-existing', revision: 4 }])
+  })
+})
+
+describe('POO-332 T4: the chained second question + the upload execution', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let events: Array<Record<string, unknown>>
+  let uploadPasses: Array<Record<string, unknown>>
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-uploadanswer-'))
+    sm = new SessionManager()
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    events = []
+    uploadPasses = []
+    ;(sm as unknown as { sendEvent: (e: unknown) => void }).sendEvent = (e: unknown) => {
+      events.push(e as Record<string, unknown>)
+    }
+    ;(sm as unknown as { sendMessage: () => Promise<void> }).sendMessage = async () => { }
+    mkdirSync(join(tmpRoot, 'project-sessions', PROJECT_ID), { recursive: true })
+  })
+
+  afterEach(() => {
+    i18n.changeLanguage('zh-Hans')
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function buildWorkspace() {
+    return { id: WORKSPACE_ID, name: 'WS', rootPath: tmpRoot, createdAt: Date.now() } as never
+  }
+
+  function stubUploadPass(): void {
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' }
+    ;(sm as unknown as {
+      runTokenBoundUploadPass: (
+        deps: unknown,
+        job: unknown,
+        onlyIds: ReadonlySet<string>,
+        mode: 'create' | 'replace',
+        emitProgress: (e: unknown) => void,
+      ) => Promise<'done' | 'partial' | 'failed' | 'cancelled'>
+    }).runTokenBoundUploadPass = async (_deps, job, onlyIds, mode, _emitProgress) => {
+      const typedJob = job as ChatTransferJob
+      uploadPasses.push({ jobId: typedJob.jobId, mode, ids: [...onlyIds] })
+      for (const item of typedJob.items) {
+        if (onlyIds.has(item.id)) {
+          item.status = 'done'
+          item.assetId = `as-${item.name}`
+          item.version = 1
+        }
+      }
+      return 'done'
+    }
+  }
+
+  /** Seeds a session that already holds a LANDED upload decision (real landing path). */
+  async function seedLanded(parts: {
+    decision: AppDecisionRequest
+    manifest: UploadDecisionManifestItem[]
+    jobItems: ChatTransferItem[]
+  }) {
+    const { decision, manifest, jobItems } = parts
+    registerTokenFor(decision, manifest)
+    const job = makeJob(jobItems, decision.transferId)
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'answer session', createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    managed.messages = [toolMsg] as never
+    managed.messagesLoaded = true
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+    const firstRequestId = sm.getPendingQuestion(SESSION_ID)!.requestId
+    return { managed, toolMsg, job, decision, firstRequestId }
+  }
+
+  it('chain (D13 #5): confirm answer upload with conflict items lands the SECOND question — new question id, same transferId, file_conflict options', async () => {
+    const decision = makeDecision({
+      manifest: { kind: 'file_batch', name: '新生成的.md', fileCount: 3, totalBytes: 30 },
+      allowedOptionIds: [...APP_DECISION_UPLOAD_CONFIRM_OPTIONS],
+    })
+    const decided = jobItem({ name: '新生成的.md' })
+    const conflictOne = jobItem({ name: '已有甲.md', replaceAssetId: 'as-existing-a', replaceExpectedRevision: 2 })
+    const conflictTwo = jobItem({ name: '已有乙.md', replaceAssetId: 'as-existing-b', replaceExpectedRevision: 9 })
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [
+        manifestItem({ name: '新生成的.md' }),
+        manifestItem({ name: '已有甲.md', replaceAssetId: 'as-existing-a', replaceExpectedRevision: 2 }),
+        manifestItem({ name: '已有乙.md', replaceAssetId: 'as-existing-b', replaceExpectedRevision: 9 }),
+      ],
+      jobItems: [decided, conflictOne, conflictTwo],
+    })
+
+    // The stub must be live BEFORE the first answer — the chain's pre-pass
+    // (the decided non-conflict items) runs inside it.
+    stubUploadPass()
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'upload'))
+    expect(result).toEqual({ status: 'accepted' })
+    await waitFor(() => sm.getPendingQuestion(SESSION_ID)?.appDecision?.kind === 'file_conflict')
+
+    // The chained question: a NEW requestId under the SAME transferId.
+    // TWO conflict items → the batch three-choice shape (D13 #7).
+    const chained = sm.getPendingQuestion(SESSION_ID)!
+    expect(chained.requestId).not.toBe(firstRequestId)
+    expect(chained.requestId).toMatch(/^q-/)
+    expect(chained.appDecision?.transferId).toBe(decision.transferId)
+    expect(chained.appDecision?.kind).toBe('file_conflict')
+    expect(chained.appDecision?.allowedOptionIds).toEqual([...APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS])
+    expect(chained.questions[0]?.options.find(o => o.id === 'replace_all')?.label).toBe('全部替换为新版本')
+    expect(chained.appDecision?.conflicts).toEqual([
+      { name: '已有甲.md', assetId: 'as-existing-a', revision: 2 },
+      { name: '已有乙.md', assetId: 'as-existing-b', revision: 9 },
+    ])
+
+    // The row is back to awaiting_user and the second token is live.
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('awaiting_user')
+    expect(getUploadDecisionToken(decision.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })?.kind).toBe('file_conflict')
+
+    // The event sequence published BOTH questions (the chain's publish runs
+    // right after the durable commit — wait for it deterministically).
+    await waitFor(() => events.filter(e => e.type === 'question_request').length >= 2)
+    const questionEvents = events.filter(e => e.type === 'question_request') as Array<Record<string, unknown>>
+    expect(questionEvents).toHaveLength(2)
+
+    // Answer the chain: the 'upload' answer ALREADY ran the decided item
+    // (create); replace_all now runs ONLY the conflict items in replace mode.
+    stubUploadPass()
+    const result2 = await sm.respondToQuestion(SESSION_ID, answerOf(chained.requestId, 'replace_all'))
+    expect(result2).toEqual({ status: 'accepted' })
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+
+    expect(uploadPasses).toHaveLength(2)
+    expect(uploadPasses[0]).toMatchObject({ mode: 'create', ids: [decided.id] })
+    expect(uploadPasses[1]).toMatchObject({ mode: 'replace', ids: [conflictOne.id, conflictTwo.id] })
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload).toMatchObject({ status: 'done', choice: 'replace_all', done: 3, total: 3 })
+    const rows = payload.rows as Array<Record<string, unknown>>
+    expect(rows.find(r => r.n === '已有甲.md')).toMatchObject({ t: 'done' })
+    expect(rows.find(r => r.n === '新生成的.md')).toMatchObject({ t: 'done' })
+  })
+
+  it('confirm answer upload without conflicts: the pass binds ONLY the token manifest (create), terminal done keeps the P5 counts', async () => {
+    const decision = makeDecision({
+      manifest: { kind: 'file_batch', name: '报告.md', fileCount: 1, totalBytes: 10 },
+    })
+    const direct = jobItem({ name: '附带.md', status: 'done', isUserAttachment: true, assetId: 'as-direct', version: 3 })
+    const decided = jobItem({ name: '报告.md' })
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [manifestItem({ name: '报告.md' })],
+      jobItems: [direct, decided],
+    })
+    stubUploadPass()
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'upload'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+
+    expect(uploadPasses).toHaveLength(1)
+    expect(uploadPasses[0]).toMatchObject({ mode: 'create', ids: [decided.id] })
+
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload).toMatchObject({ status: 'done', choice: 'upload', total: 2, done: 2 })
+    // No answer message, no resume owed (the answer is ids only).
+    const questionResolved = events.find(e => e.type === 'question_resolved' && e.action === 'answer')
+    expect(questionResolved).toBeDefined()
+    // One-shot: the token is gone.
+    expect(getUploadDecisionToken(decision.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })).toBeNull()
+  })
+
+  it('replace answer (single conflict): mode replace with the FROZEN binding', async () => {
+    const decision = makeDecision({
+      kind: 'file_conflict',
+      allowedOptionIds: [...APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS],
+      conflicts: [{ name: '报告.md', assetId: 'as-existing', revision: 4 }],
+    })
+    const item = jobItem({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [manifestItem({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })],
+      jobItems: [item],
+    })
+    stubUploadPass()
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'replace'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+    expect(uploadPasses[0]).toMatchObject({ mode: 'replace' })
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload.choice).toBe('replace')
+  })
+
+  it('create answer: mode create', async () => {
+    const decision = makeDecision({
+      kind: 'file_conflict',
+      allowedOptionIds: [...APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS],
+      conflicts: [{ name: '报告.md', assetId: 'as-existing', revision: 4 }],
+    })
+    const item = jobItem({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [manifestItem({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })],
+      jobItems: [item],
+    })
+    stubUploadPass()
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'create'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+    expect(uploadPasses[0]).toMatchObject({ mode: 'create' })
+  })
+
+  it('ignore answer: the conflict items are SKIPPED (reason ignored), nothing uploads, terminal done counts the skip', async () => {
+    const decision = makeDecision({
+      kind: 'file_conflict',
+      allowedOptionIds: [...APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS],
+      conflicts: [
+        { name: 'one.md', assetId: 'as-one', revision: 1 },
+        { name: 'two.md', assetId: 'as-two', revision: 7 },
+      ],
+    })
+    const items = [
+      jobItem({ name: 'one.md', replaceAssetId: 'as-one', replaceExpectedRevision: 1 }),
+      jobItem({ name: 'two.md', replaceAssetId: 'as-two', replaceExpectedRevision: 7 }),
+    ]
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [
+        manifestItem({ name: 'one.md', replaceAssetId: 'as-one', replaceExpectedRevision: 1 }),
+        manifestItem({ name: 'two.md', replaceAssetId: 'as-two', replaceExpectedRevision: 7 }),
+      ],
+      jobItems: items,
+    })
+    stubUploadPass()
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'ignore'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+    expect(uploadPasses).toHaveLength(0)
+    expect(items.every(item => item.status === 'skipped' && item.reason === 'ignored')).toBe(true)
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload).toMatchObject({ status: 'done', choice: 'ignore', done: 0, skipped: 2 })
+  })
+
+  it('cancel choice: terminal cancelled immediately, nothing uploads, the token is dropped', async () => {
+    const decision = makeDecision()
+    const decided = jobItem({ name: '报告.md' })
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [manifestItem({ name: '报告.md' })],
+      jobItems: [decided],
+    })
+    stubUploadPass()
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'cancel'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'cancelled')
+    expect(uploadPasses).toHaveLength(0)
+    expect(decided.status).toBe('cancelled')
+    expect(getUploadDecisionToken(decision.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })).toBeNull()
+  })
+
+  it('no executor wired: lands failed with executor_unavailable (upload copy stays honest)', async () => {
+    const decision = makeDecision()
+    const decided = jobItem({ name: '报告.md' })
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [manifestItem({ name: '报告.md' })],
+      jobItems: [decided],
+    })
+    // projectContextFacadeDeps stays null (default constructor).
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'upload'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'failed')
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload).toMatchObject({ status: 'failed', reason: 'executor_unavailable', kind: 'upload' })
+  })
+
+  it('the model recap (D13 #11) speaks UPLOAD for an upload terminal row', async () => {
+    const decision = makeDecision()
+    const decided = jobItem({ name: '报告.md' })
+    const { toolMsg, firstRequestId } = await seedLanded({
+      decision,
+      manifest: [manifestItem({ name: '报告.md' })],
+      jobItems: [decided],
+    })
+    stubUploadPass()
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'upload'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+
+    const recap = (sm as unknown as {
+      buildChatTransferModelContext: (m: unknown) => string | null
+    }).buildChatTransferModelContext((sm as unknown as { sessions: Map<string, unknown> }).sessions.get(SESSION_ID))
+    expect(recap).toContain('上传结果如下')
+    expect(recap).toContain('已上传 1 个文件')
+    expect(recap).toContain('「上传」')
+  })
+})
+
+describe('POO-332 T4: lifecycle paths stay kind-agnostic', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let events: Array<Record<string, unknown>>
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-uploadlifecycle-'))
+    sm = new SessionManager()
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    events = []
+    ;(sm as unknown as { sendEvent: (e: unknown) => void }).sendEvent = (e: unknown) => {
+      events.push(e as Record<string, unknown>)
+    }
+    mkdirSync(join(tmpRoot, 'project-sessions', PROJECT_ID), { recursive: true })
+  })
+
+  afterEach(() => {
+    i18n.changeLanguage('zh-Hans')
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function seedLiveSession(messages: StoredMessage[] = []) {
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'lifecycle session', createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      { id: WORKSPACE_ID, name: 'WS', rootPath: tmpRoot, createdAt: Date.now() } as never,
+    )
+    managed.messages = messages as never
+    managed.messagesLoaded = true
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    return managed
+  }
+
+  it('mutex (D13 #6): an upload decision cannot land over a PENDING SKILL question — token dropped, marker untouched', async () => {
+    const decision = makeDecision()
+    registerTokenFor(decision, [manifestItem({ name: '报告.md' })])
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = seedLiveSession([toolMsg])
+    managed.pendingQuestion = {
+      requestId: 'q-skill-1',
+      sessionId: SESSION_ID,
+      createdAt: Date.now(),
+      questions: [{ id: 'q1', header: 'H', question: 'Q?', options: [{ id: 'a', label: 'A', description: 'd' }] }],
+    }
+
+    await expect((sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)).rejects.toThrow('another question is already awaiting')
+
+    expect(managed.pendingQuestion?.requestId).toBe('q-skill-1')
+    expect(toolMsg.toolStatus).toBe('executing')
+    expect(getUploadDecisionToken(decision.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })).toBeNull()
+  })
+
+  it('stop clear: the upload row lands cancelled (kind upload, counts preserved) and the token is dropped', async () => {
+    const decision = makeDecision()
+    const decided = jobItem({ name: '报告.md' })
+    const job = makeJob([decided], decision.transferId)
+    registerTokenFor(decision, [manifestItem({ name: '报告.md' })])
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = seedLiveSession([toolMsg])
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+    expect(job.toolUseId).toBe(toolMsg.toolUseId)
+
+    await (sm as unknown as {
+      clearPendingQuestionForSessionLocked: (m: unknown) => Promise<void>
+    }).clearPendingQuestionForSessionLocked(managed)
+
+    const payload = markerPayloadOf(toolMsg.toolResult)!
+    expect(payload).toMatchObject({ kind: 'upload', status: 'cancelled', total: 1 })
+    expect(sm.getPendingQuestion(SESSION_ID)).toBeNull()
+    expect(getUploadDecisionToken(decision.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })).toBeNull()
+  })
+
+  it('restart sweep: an orphaned awaiting upload marker lands expired; an executing one lands interrupted (kind upload kept)', async () => {
+    const toolMsg = makeUploadToolMessage(SESSION_ID, {
+      toolResult: `${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({
+        v: 1, transferId: 'dt-gone', kind: 'upload', status: 'awaiting_user',
+        decisionKind: 'upload_confirm', total: 3, done: 1, failed: 0, skipped: 0,
+      })}`,
+    })
+    const toolMsg2 = makeUploadToolMessage(SESSION_ID, {
+      toolResult: `${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({
+        v: 1, transferId: 'dt-live-2', kind: 'upload', status: 'executing', choice: 'upload',
+      })}`,
+    })
+    const managed = seedLiveSession([toolMsg, toolMsg2])
+
+    const changed = (sm as unknown as {
+      sweepOrphanedChatTransferMarkers: (m: unknown) => number
+    }).sweepOrphanedChatTransferMarkers(managed)
+    expect(changed).toBe(2)
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('expired')
+    expect(markerPayloadOf(toolMsg.toolResult)!.kind).toBe('upload')
+    expect(markerStatusOf(toolMsg2.toolResult)).toBe('interrupted')
+    expect(markerPayloadOf(toolMsg2.toolResult)!.choice).toBe('upload')
+  })
+})

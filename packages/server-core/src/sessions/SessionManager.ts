@@ -32,6 +32,20 @@ import {
   type AppDecisionToken,
 } from '../project-skills/decision-registry'
 import { installProjectSkillFromLocal, listProjectSkillSlugSet, type ProjectSkillChatInstallInput } from '../project-skills/service'
+// POO-332 T4: the upload decision token registry (same D6 discipline, item
+// manifest), the transfer job table the P5 mixed batch rides, and the serial
+// upload executor the answer runs through (per-item create/replace modes).
+import {
+  consumeUploadDecisionToken,
+  dropUploadDecisionToken,
+  getChatTransferJobByTransferId,
+  getUploadDecisionToken,
+  registerUploadDecisionToken,
+  CHAT_TRANSFER_REGISTRATION_TTL_MS,
+  type UploadDecisionToken,
+} from '../project-context/chat-transfer-registry'
+import { runChatTransferJob, type ChatTransferRunHooks } from '../project-context/chat-transfer-upload'
+import { chatTransferUploadOneFile } from '../project-context/service'
 // POO-331 S3: transfer marker builders/parser + the data-only decision payload.
 import {
   AppDecisionRequestSchema,
@@ -41,6 +55,8 @@ import {
   isChatTransferToolName,
   parseChatTransferResultMarker,
   validateAppDecisionFollowUpText,
+  APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS,
+  APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS,
   APP_DECISION_RENAME_MAX_CHARS,
   type AppDecisionRequest,
   type ChatTransferResultPayload,
@@ -8575,6 +8591,8 @@ export class SessionManager implements ISessionManager {
         ? { toolStatus: appToolMsg.toolStatus, content: appToolMsg.content, toolResult: appToolMsg.toolResult }
         : undefined
       if (appDecision && appToolMsg) {
+        // POO-332 T4: the undecided upload items land cancelled in the same commit.
+        this.cancelUndecidedUploadItems(appDecision.transferId)
         this.rewriteChatTransferToolMessage(
           managed,
           appToolMsg,
@@ -8627,7 +8645,7 @@ export class SessionManager implements ISessionManager {
       // Durable: publish the memory terminal state and broadcast ONCE.
       managed.pendingQuestion = undefined
       if (appDecision) {
-        dropAppDecisionToken(appDecision.transferId)
+        this.dropAnyAppDecisionToken(appDecision.transferId)
         if (appToolMsg) {
           this.emitChatTransferToolResultEvent(managed, appToolMsg)
         }
@@ -13155,7 +13173,7 @@ export class SessionManager implements ISessionManager {
     // landing leaves NO token behind and NO question — the tool returns a
     // failure result instead.
     if (managed.pendingQuestion) {
-      dropAppDecisionToken(decision.transferId)
+      this.dropAnyAppDecisionToken(decision.transferId)
       sessionLog.warn(`App decision ${decision.transferId} for session ${managed.id} rejected: a question is already pending (${managed.pendingQuestion.requestId})`)
       throw new Error('App decision rejected: another question is already awaiting the user')
     }
@@ -13164,14 +13182,14 @@ export class SessionManager implements ISessionManager {
     // re-validate its exact shape before anything is persisted.
     const parsed = AppDecisionRequestSchema.safeParse(decision)
     if (!parsed.success) {
-      dropAppDecisionToken(decision.transferId)
+      this.dropAnyAppDecisionToken(decision.transferId)
       throw new Error('App decision rejected: invalid decision payload')
     }
     const appDecision = parsed.data
 
     // Token must exist and match THIS session's scope (the facade registered
     // it moments ago; anything else fails closed before any state change).
-    const token = getAppDecisionToken(appDecision.transferId, this.appDecisionTokenScope(managed))
+    const token = this.resolveAppDecisionToken(appDecision.transferId, this.appDecisionTokenScope(managed))
     if (!token) {
       sessionLog.warn(`App decision ${appDecision.transferId} for session ${managed.id} rejected: token missing or out of scope`)
       throw new Error('App decision rejected: the decision token is no longer valid')
@@ -13221,7 +13239,7 @@ export class SessionManager implements ISessionManager {
         toolMsg.toolResult = toolMsgSnapshot.toolResult
       }
       managed.pendingQuestion = previousPending
-      dropAppDecisionToken(appDecision.transferId)
+      this.dropAnyAppDecisionToken(appDecision.transferId)
       try {
         this.persistSession(managed)
         await this.flushSession(managed.id)
@@ -13232,6 +13250,15 @@ export class SessionManager implements ISessionManager {
       throw new Error(
         `Failed to persist the app decision (execution NOT paused): ${error instanceof Error ? error.message : String(error)}`
       )
+    }
+
+    // POO-332 T4 (D7 #5): the transferId↔toolUseId mapping — the landing's
+    // tool message IS the invoking upload call, so the progress events of the
+    // later execution / cancel / retry pass carry its id (the renderer keys
+    // the live snapshot by it).
+    if (this.isUploadDecisionKind(appDecision.kind) && toolMsg?.toolUseId) {
+      const transferJob = getChatTransferJobByTransferId(appDecision.transferId)
+      if (transferJob && !transferJob.toolUseId) transferJob.toolUseId = toolMsg.toolUseId
     }
 
     // SHARED tail: question_request → main-process tool_result resend →
@@ -13261,44 +13288,171 @@ export class SessionManager implements ISessionManager {
     }
   }
 
+  // POO-332 T4: the decision token lives in ONE of two in-memory registries —
+  // the skill registry (install kinds) or the upload registry (upload kinds).
+  // Every gate below resolves through these wrappers so the chain stays
+  // kind-agnostic; isUploadDecisionToken discriminates the union both ways
+  // (TS does not negative-narrow `===` chains across interface unions).
+
+  private resolveAppDecisionToken(
+    transferId: string,
+    scope: { sessionId: string; workspaceId: string; productSpaceId: string; projectId: string },
+  ): AppDecisionToken | UploadDecisionToken | null {
+    return getAppDecisionToken(transferId, scope) ?? getUploadDecisionToken(transferId, scope)
+  }
+
+  private consumeAnyAppDecisionToken(
+    transferId: string,
+    scope: { sessionId: string; workspaceId: string; productSpaceId: string; projectId: string },
+  ): AppDecisionToken | UploadDecisionToken | null {
+    const skill = consumeAppDecisionToken(transferId, scope)
+    if (skill) return skill
+    return consumeUploadDecisionToken(transferId, scope)
+  }
+
+  private dropAnyAppDecisionToken(transferId: string): void {
+    dropAppDecisionToken(transferId)
+    dropUploadDecisionToken(transferId)
+  }
+
+  private isUploadDecisionToken(token: AppDecisionToken | UploadDecisionToken): token is UploadDecisionToken {
+    return token.kind === 'upload_confirm' || token.kind === 'file_conflict'
+  }
+
   /**
-   * Build the single structural question the renderer form renders until the
-   * dedicated app-decision form (S4) lands: one question, id `app`, options
-   * derived from the ALLOWED option ids. Copy comes from the locale table —
-   * the main process only supplies kind + data otherwise (D13 #7).
+   * Build the single structural question the renderer form renders: one
+   * question, id `app`, options derived from the ALLOWED option ids. Copy
+   * comes from the locale table — the main process only supplies kind + data
+   * otherwise (D13 #7). POO-332 T4: the two upload kinds join with their own
+   * question/option copy table (确认上传 / 同名文件), still data-only.
    */
   private buildAppDecisionQuestions(decision: AppDecisionRequest): QuestionRequest['questions'] {
     const optionIds = decision.allowedOptionIds
-    const question = decision.kind === 'skill_conflict'
-      ? i18n.t('chat.appDecision.question.skillConflict', { existing: decision.existingSkillName ?? decision.manifest.name, project: decision.projectName })
-      : i18n.t('chat.appDecision.question.installConfirm', { name: decision.manifest.name, project: decision.projectName, count: decision.manifest.fileCount })
+    let header = i18n.t('chat.appDecision.header')
+    let question: string
+    switch (decision.kind) {
+      case 'upload_confirm':
+        header = i18n.t('chat.appDecision.header.upload')
+        question = i18n.t('chat.appDecision.question.uploadConfirm', { count: decision.manifest.fileCount, project: decision.projectName })
+        break
+      case 'file_conflict':
+        header = i18n.t('chat.appDecision.header.fileConflict')
+        question = decision.conflicts && decision.conflicts.length > 1
+          ? i18n.t('chat.appDecision.question.fileConflictMulti', { count: decision.conflicts.length })
+          : i18n.t('chat.appDecision.question.fileConflictSingle', { name: decision.conflicts?.[0]?.name ?? decision.manifest.name })
+        break
+      case 'skill_conflict':
+        question = i18n.t('chat.appDecision.question.skillConflict', { existing: decision.existingSkillName ?? decision.manifest.name, project: decision.projectName })
+        break
+      default:
+        question = i18n.t('chat.appDecision.question.installConfirm', { name: decision.manifest.name, project: decision.projectName, count: decision.manifest.fileCount })
+    }
     return [
       {
         id: 'app',
-        header: i18n.t('chat.appDecision.header'),
+        header,
         question,
         options: optionIds.map(optionId => ({
           id: optionId,
-          label: i18n.t(`chat.appDecision.option.${optionId}`),
-          description: i18n.t(`chat.appDecision.option.${optionId}.desc`),
+          label: i18n.t(this.appDecisionOptionLabelKey(decision.kind, optionId)),
+          description: i18n.t(`${this.appDecisionOptionLabelKey(decision.kind, optionId)}.desc`),
         })),
       },
     ]
   }
 
+  /** POO-332 T4: the option copy key per decision kind — the upload kinds
+   * namespace their own labels (先不上传 vs 先不装 etc., D13 #7). */
+  private appDecisionOptionLabelKey(kind: AppDecisionRequest['kind'], optionId: string): string {
+    if (kind === 'upload_confirm') return `chat.appDecision.option.upload.${optionId}`
+    if (kind === 'file_conflict') return `chat.appDecision.option.fileConflict.${optionId}`
+    return `chat.appDecision.option.${optionId}`
+  }
+
+  /** Recap copy for ONE user choice — kind-aware label resolution (the two
+   * kinds share the `cancel` id with different wording). */
+  private appDecisionChoiceLabel(kind: AppDecisionRequest['kind'], optionId: string): string {
+    const key = this.appDecisionOptionLabelKey(kind, optionId)
+    const translated = i18n.t(key)
+    return translated === key ? optionId : translated
+  }
+
   /** The model-facing head line of an awaiting_user snapshot. */
   private chatTransferAwaitingFirstLine(decision: AppDecisionRequest): string {
+    if (decision.kind === 'upload_confirm') {
+      return `等待用户在输入区确认是否上传 ${decision.manifest.fileCount} 个文件。本轮到此结束，不要重复调用本工具，也不要替用户决定。`
+    }
+    if (decision.kind === 'file_conflict') {
+      return `项目文件库里已有 ${decision.conflicts?.length ?? 1} 个同名文件，等待用户在输入区选择如何处理。本轮到此结束，不要重复调用本工具，也不要替用户决定。`
+    }
     if (decision.kind === 'skill_conflict') {
       return `项目里已有同名技能「${decision.existingSkillName ?? decision.manifest.name}」（当前版本 ${decision.existingSkillVersion ?? 1}）。应用已在输入区向用户发起选择——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
     }
     return `等待用户在输入区确认安装技能「${decision.manifest.name}」。本轮到此结束，不要重复调用本工具，也不要替用户决定。`
   }
 
-  /** Marker payload for a decision at a given status (this batch: install kind). */
+  /** True for the two upload decision kinds (POO-332). */
+  private isUploadDecisionKind(kind: AppDecisionRequest['kind']): boolean {
+    return kind === 'upload_confirm' || kind === 'file_conflict'
+  }
+
+  /**
+   * The upload marker payload of a decision at a given status: counts and
+   * rows come from the LIVE job registry entry (the facade registered it
+   * before the handoff, and the direct items' outcome must survive every
+   * rewrite). A missing job degrades to a counts-free payload — the row still
+   * renders from the status + choice.
+   */
+  private buildChatTransferUploadPayload(
+    transferId: string,
+    decision: { kind: 'upload_confirm' | 'file_conflict'; conflicts?: Array<{ name: string; assetId: string; revision: number }> },
+    overrides: { status: ChatTransferStatus; choice?: string; reason?: string },
+  ): ChatTransferResultPayload {
+    const job = getChatTransferJobByTransferId(transferId)
+    const base: ChatTransferResultPayload = {
+      v: 1,
+      transferId,
+      kind: 'upload',
+      status: overrides.status,
+      ...(overrides.choice ? { choice: overrides.choice } : {}),
+      ...(overrides.reason ? { reason: overrides.reason as ChatTransferResultPayload['reason'] } : {}),
+      decisionKind: decision.kind,
+      ...(decision.conflicts && decision.conflicts.length > 0 ? { fileConflicts: decision.conflicts } : {}),
+    }
+    if (!job) return base
+    return {
+      ...base,
+      total: job.items.length,
+      done: job.items.filter(item => item.status === 'done').length,
+      failed: job.items.filter(item => item.status === 'failed').length,
+      skipped: job.items.filter(item => item.status === 'skipped').length,
+      rows: job.items.slice(0, 200).map(item => ({
+        n: item.name,
+        ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
+        t: item.status === 'pending' && item.replaceAssetId !== undefined ? 'conflict' : item.status,
+        ...(item.reason ? { r: item.reason } : {}),
+        ...(item.assetId ? { a: item.assetId } : {}),
+        ...(item.version !== undefined ? { av: item.version } : {}),
+      })),
+      ...(job.items.length > 200 ? { truncated: true } : {}),
+    }
+  }
+
+  /** Marker payload for a decision at a given status (install + upload kinds). */
   private buildChatTransferPayload(
     decision: AppDecisionRequest,
     overrides: { status: ChatTransferStatus; choice?: string; installed?: { name: string; fileCount: number }; reason?: string },
   ): ChatTransferResultPayload {
+    if (this.isUploadDecisionKind(decision.kind)) {
+      return this.buildChatTransferUploadPayload(
+        decision.transferId,
+        {
+          kind: decision.kind === 'file_conflict' ? 'file_conflict' : 'upload_confirm',
+          ...(decision.conflicts?.length ? { conflicts: decision.conflicts } : {}),
+        },
+        overrides,
+      )
+    }
     return {
       v: 1,
       transferId: decision.transferId,
@@ -13402,7 +13556,7 @@ export class SessionManager implements ISessionManager {
     // D6 token gates: known, unexpired, scope-bound. A token that can no
     // longer be trusted lands the row terminal (`expired`) and closes the
     // form (stale) — a retry could never succeed.
-    const token = getAppDecisionToken(appDecision.transferId, this.appDecisionTokenScope(managed))
+    const token = this.resolveAppDecisionToken(appDecision.transferId, this.appDecisionTokenScope(managed))
     if (!token) {
       sessionLog.warn(`App decision ${appDecision.transferId} for session ${sessionId} can no longer be resolved (expired/unknown) — landing expired`)
       await this.expireOrphanedAppDecisionLocked(managed, appDecision.transferId)
@@ -13416,7 +13570,8 @@ export class SessionManager implements ISessionManager {
     }
 
     // Follow-up text rules (D13 #8): rename ≤256 required; overwrite note
-    // ≤500 (required for members without direct-edit rights).
+    // ≤500 (required for members without direct-edit rights). The upload
+    // kinds declare no follow-ups, so their choices never enter this branch.
     const textError = validateAppDecisionFollowUpText(appDecision, choice, answer.text)
     if (textError) {
       return {
@@ -13432,9 +13587,10 @@ export class SessionManager implements ISessionManager {
 
     // Rename slug re-check (D13 #8): a derived slug that is STILL taken is
     // refused BEFORE the token is consumed — the question stays pending and
-    // the form asks for another name.
-    const renameText = choice === 'rename' ? answer.text?.trim() : undefined
-    if (choice === 'rename' && renameText) {
+    // the form asks for another name. Skill-only: upload tokens never offer
+    // `rename`.
+    const renameText = choice === 'rename' && !this.isUploadDecisionToken(token) ? answer.text?.trim() : undefined
+    if (choice === 'rename' && renameText && !this.isUploadDecisionToken(token)) {
       const slugCheck = await this.checkAppDecisionRenameSlugAvailable(token, renameText)
       if (!slugCheck.ok) {
         return { result: { status: 'transient_failure', message: slugCheck.message }, resume: false }
@@ -13451,6 +13607,10 @@ export class SessionManager implements ISessionManager {
       : undefined
     const previousPending = managed.pendingQuestion
     const cancelNow = choice === 'cancel'
+    if (cancelNow && this.isUploadDecisionKind(appDecision.kind)) {
+      // The undecided items land cancelled INSIDE the same staged commit.
+      this.cancelUndecidedUploadItems(appDecision.transferId)
+    }
     if (toolMsg) {
       this.rewriteChatTransferToolMessage(
         managed,
@@ -13458,9 +13618,7 @@ export class SessionManager implements ISessionManager {
         this.buildChatTransferPayload(appDecision, cancelNow
           ? { status: 'cancelled', choice }
           : { status: 'executing', choice }),
-        cancelNow
-          ? i18n.t('chat.appDecision.record.cancelled')
-          : i18n.t('chat.appDecision.record.executing'),
+        this.chatTransferAnswerRecordLine(appDecision, cancelNow),
       )
     }
     managed.pendingQuestion = undefined
@@ -13489,7 +13647,7 @@ export class SessionManager implements ISessionManager {
 
     // Post-flush: consume the token one-shot (a replayed answer can never
     // resolve twice) and publish the events.
-    const consumed = consumeAppDecisionToken(appDecision.transferId, this.appDecisionTokenScope(managed))
+    const consumed = this.consumeAnyAppDecisionToken(appDecision.transferId, this.appDecisionTokenScope(managed))
     this.sendEvent({
       type: 'question_resolved',
       sessionId,
@@ -13506,8 +13664,19 @@ export class SessionManager implements ISessionManager {
       return { result: { status: 'accepted' }, resume: false }
     }
 
-    // D13 #4: respondToQuestion returns immediately; the install runs in the
-    // main process and lands the terminal row itself.
+    // D13 #4: respondToQuestion returns immediately; the decided work runs in
+    // the main process and lands the terminal row itself. POO-332 T4: upload
+    // decisions dispatch to their own executor — which may CONTINUE THE CHAIN
+    // (先确认、后同名, D13 #5) instead of uploading right away.
+    if (this.isUploadDecisionToken(consumed)) {
+      return {
+        result: { status: 'accepted' },
+        resume: false,
+        afterCommit: () => {
+          void this.continueUploadDecisionAfterAnswer(sessionId, consumed, choice)
+        },
+      }
+    }
     return {
       result: { status: 'accepted' },
       resume: false,
@@ -13517,23 +13686,63 @@ export class SessionManager implements ISessionManager {
     }
   }
 
+  /** The readable record line of ONE answered decision (kind-aware copy). */
+  private chatTransferAnswerRecordLine(decision: AppDecisionRequest, cancelled: boolean): string {
+    if (this.isUploadDecisionKind(decision.kind)) {
+      return cancelled
+        ? i18n.t('chat.appDecision.record.uploadCancelled')
+        : i18n.t('chat.appDecision.record.uploadExecuted')
+    }
+    return cancelled
+      ? i18n.t('chat.appDecision.record.cancelled')
+      : i18n.t('chat.appDecision.record.executing')
+  }
+
+  /**
+   * POO-332 T4: a cancelled/refused upload decision lands its UNDECIDED items
+   * `cancelled` inside the SAME commit as the marker rewrite — the direct
+   * (P5) items already settled during the facade's in-turn pass, so every
+   * still-`pending` item in the job is exactly a question item that will
+   * never run.
+   */
+  private cancelUndecidedUploadItems(transferId: string): void {
+    const job = getChatTransferJobByTransferId(transferId)
+    if (!job) return
+    for (const item of job.items) {
+      if (item.status === 'pending' || item.status === 'uploading') {
+        item.status = 'cancelled'
+        item.reason = undefined
+        item.sentBytes = undefined
+      }
+    }
+  }
+
   /**
    * An unanswered app decision whose token can no longer resolve (restart,
    * expiry): the row lands `expired`, the pending question is dropped, and
-   * the events publish the settled world.
+   * the events publish the settled world. POO-332 T4: kind-aware — an upload
+   * row keeps its counts/rows (the P5 direct items' outcome survives).
    */
   private async expireOrphanedAppDecisionLocked(managed: ManagedSession, transferId: string): Promise<void> {
     const toolMsg = this.findChatTransferToolMessageByTransferId(managed, transferId)
+    const marker = toolMsg ? parseChatTransferResultMarker(toolMsg.toolResult) : undefined
+    const isUpload = marker?.kind === 'upload'
+      || marker?.decisionKind === 'upload_confirm' || marker?.decisionKind === 'file_conflict'
     if (toolMsg) {
       this.rewriteChatTransferToolMessage(
         managed,
         toolMsg,
-        { v: 1, transferId, kind: 'install', status: 'expired' },
-        i18n.t('chat.appDecision.record.expired'),
+        isUpload
+          ? this.buildChatTransferUploadPayload(transferId, {
+            kind: marker?.decisionKind === 'file_conflict' ? 'file_conflict' : 'upload_confirm',
+            ...(marker?.fileConflicts?.length ? { conflicts: marker.fileConflicts } : {}),
+          }, { status: 'expired' })
+          : { v: 1, transferId, kind: 'install', status: 'expired' },
+        i18n.t(isUpload ? 'chat.appDecision.record.uploadExpired' : 'chat.appDecision.record.expired'),
       )
     }
     managed.pendingQuestion = undefined
-    dropAppDecisionToken(transferId)
+    this.dropAnyAppDecisionToken(transferId)
     try {
       this.persistSession(managed)
       await this.flushSession(managed.id)
@@ -13645,6 +13854,302 @@ export class SessionManager implements ISessionManager {
     return installProjectSkillFromLocal(deps, ctx as never, input)
   }
 
+  // ==========================================================================
+  // POO-332 T4 — upload decision execution (D5/D6/D13 #4/#5) and the chain.
+  //
+  // The user's answer reaches the main process as ids only; EVERYTHING the
+  // execution needs comes from the consumed UploadDecisionToken (exact item
+  // manifest, frozen replace bindings, scope) and the job registry entry the
+  // facade registered at call time. A confirm decision whose manifest still
+  // carries conflict items CONTINUES THE CHAIN (D13 #5: 先确认、后同名) by
+  // landing the second question under a fresh token — same transferId, new
+  // question id — instead of uploading.
+  // ==========================================================================
+
+  /** Dispatch after an upload answer: continue the chain or run the pass. */
+  private async continueUploadDecisionAfterAnswer(
+    sessionId: string,
+    token: UploadDecisionToken,
+    choice: string,
+  ): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    const chainConflictItems = token.kind === 'upload_confirm' && choice === 'upload'
+      ? token.manifest.filter(item => item.replaceAssetId !== undefined)
+      : []
+    if (chainConflictItems.length > 0) {
+      // D13 #5: the 'upload' answer already decided the non-conflict items —
+      // they upload NOW (用户附件立即传的 P5 sibling); the conflict items then
+      // ask the second question. The chained landing rewrites the row to
+      // awaiting_user WITHOUT touching the just-finished items (counts/rows
+      // come from the live job).
+      await this.executeAppDecisionUpload(sessionId, token, 'upload', chainConflictItems.map(item => item.path))
+      const landed = await this.landChainedUploadConflictQuestion(managed, sessionId, token)
+      if (!landed) {
+        // The chained question could not land (a NEW question took the slot
+        // between the two commits): the honest outcome is「不传」 — the row
+        // lands cancelled; the user re-runs the tool for the conflict items.
+        sessionLog.warn(`Chained upload conflict question ${token.transferId} for session ${sessionId} could not land; row lands cancelled`)
+        await this.landUploadCancelledForQuestionItems(managed, token, chainConflictItems.map(item => item.path))
+      }
+      return
+    }
+    await this.executeAppDecisionUpload(sessionId, token, choice)
+  }
+
+  /**
+   * D13 #5 chain step 2 — land the 同名文件 question under a FRESH token
+   * (same transferId, new question id) derived INSIDE the main process from
+   * the consumed confirm token. No turn is active, so there is no interrupt
+   * tail: the question_request + tool_result events publish it directly.
+   * Returns false when a gate refused (a new question took the slot).
+   */
+  private async landChainedUploadConflictQuestion(
+    managed: ManagedSession,
+    sessionId: string,
+    consumed: UploadDecisionToken,
+  ): Promise<boolean> {
+    return this.withQuestionStateLock(sessionId, async () => {
+      // Gates: session identity, lifecycle tombstone, mutex (D13 #6), token.
+      if (this.sessions.get(sessionId) !== managed) return false
+      if (managed.questionLifecycleTombstone) return false
+      if (managed.pendingQuestion) {
+        sessionLog.warn(`Chained upload question ${consumed.transferId} refused: another question is pending (${managed.pendingQuestion.requestId})`)
+        return false
+      }
+      const conflictItems = consumed.manifest.filter(item => item.replaceAssetId !== undefined)
+      if (conflictItems.length === 0) return false
+      const allowedOptionIds = conflictItems.length === 1
+        ? [...APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS]
+        : [...APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS]
+      const chainToken: UploadDecisionToken = {
+        transferId: consumed.transferId,
+        kind: 'file_conflict',
+        sessionId: consumed.sessionId,
+        workspaceId: consumed.workspaceId,
+        productSpaceId: consumed.productSpaceId,
+        projectId: consumed.projectId,
+        allowedOptionIds,
+        manifest: conflictItems,
+        createdAt: Date.now(),
+        expiresAt: Math.min(consumed.expiresAt, Date.now() + CHAT_TRANSFER_REGISTRATION_TTL_MS),
+      }
+      registerUploadDecisionToken(chainToken)
+
+      const decision: AppDecisionRequest = {
+        appDecisionVersion: 1,
+        kind: 'file_conflict',
+        transferId: consumed.transferId,
+        projectName: consumed.projectId,
+        manifest: {
+          kind: 'file_batch',
+          name: conflictItems[0]!.name,
+          fileCount: conflictItems.length,
+          totalBytes: conflictItems.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
+          sampleNames: conflictItems.slice(0, 8).map(item => item.name),
+        },
+        allowedOptionIds,
+        conflicts: conflictItems.map(item => ({
+          name: item.name,
+          assetId: item.replaceAssetId as string,
+          revision: item.replaceExpectedRevision as number,
+        })),
+      }
+      const request: QuestionRequest = {
+        requestId: `q-${randomUUID()}`,
+        sessionId: managed.id,
+        createdAt: Date.now(),
+        questions: this.buildAppDecisionQuestions(decision),
+        invocationSource: managed.activeTurnSource ?? 'internal',
+        appDecision: decision,
+      }
+
+      const toolMsg = this.findChatTransferToolMessageByTransferId(managed, consumed.transferId)
+      const toolMsgSnapshot = toolMsg
+        ? { toolStatus: toolMsg.toolStatus, content: toolMsg.content, toolResult: toolMsg.toolResult }
+        : undefined
+      const previousPending = managed.pendingQuestion
+      if (toolMsg) {
+        this.rewriteChatTransferToolMessage(
+          managed,
+          toolMsg,
+          this.buildChatTransferUploadPayload(consumed.transferId, { kind: 'file_conflict', conflicts: decision.conflicts }, { status: 'awaiting_user' }),
+          this.chatTransferAwaitingFirstLine(decision),
+        )
+      }
+      managed.pendingQuestion = request
+      try {
+        this.persistSession(managed)
+        await this.flushSession(managed.id)
+      } catch (error) {
+        if (toolMsg && toolMsgSnapshot) {
+          toolMsg.toolStatus = toolMsgSnapshot.toolStatus
+          toolMsg.content = toolMsgSnapshot.content
+          toolMsg.toolResult = toolMsgSnapshot.toolResult
+        }
+        managed.pendingQuestion = previousPending
+        dropUploadDecisionToken(consumed.transferId)
+        sessionLog.error(`Failed to persist the chained upload question ${consumed.transferId} for session ${sessionId}:`, error)
+        return false
+      }
+      this.sendEvent({
+        type: 'question_request',
+        sessionId: managed.id,
+        request,
+      }, managed.workspace.id)
+      if (toolMsg) {
+        this.emitChatTransferToolResultEvent(managed, toolMsg)
+      }
+      return true
+    })
+  }
+
+  /**
+   * Execute a consumed UPLOAD decision token (D6): the item list and the
+   * replace bindings come from the TOKEN; the choice decides the mode. Runs
+   * one scoped pass through the job (only the token's items), re-running the
+   * full pc scope gate per file inside the service call, then lands the
+   * terminal row from the job's live counts (the P5 direct items included).
+   */
+  private async executeAppDecisionUpload(
+    sessionId: string,
+    token: UploadDecisionToken,
+    choice: string,
+    excludePaths: readonly string[] = [],
+  ): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    const job = getChatTransferJobByTransferId(token.transferId)
+    if (!job) {
+      sessionLog.warn(`No transfer job for upload decision ${token.transferId} in session ${sessionId}; landing failed`)
+      if (excludePaths.length === 0) {
+        await this.landAppDecisionTerminal(managed, token, { status: 'failed', choice, reason: 'executor_unavailable' })
+      }
+      return
+    }
+    const deps = this.projectContextFacadeDeps
+    if (!deps) {
+      if (excludePaths.length === 0) {
+        await this.landAppDecisionTerminal(managed, token, { status: 'failed', choice, reason: 'executor_unavailable' })
+      }
+      return
+    }
+    if (choice === 'ignore') {
+      // D5: 忽略 = the conflict items are skipped this call (not uploaded,
+      // not deleted) — the row lands terminal with the skip counted.
+      for (const item of job.items) {
+        if (token.manifest.some(manifestItem => manifestItem.path === item.sourcePath) && item.status === 'pending') {
+          item.status = 'skipped'
+          item.reason = 'ignored'
+        }
+      }
+      await this.landAppDecisionTerminal(managed, token, { status: this.uploadTerminalStatusOf(job), choice })
+      return
+    }
+    const mode: 'create' | 'replace' = choice === 'replace' || choice === 'replace_all' ? 'replace' : 'create'
+    const onlyIds = new Set(
+      job.items
+        .filter(item => token.manifest.some(manifestItem => manifestItem.path === item.sourcePath))
+        .filter(item => !excludePaths.includes(item.sourcePath))
+        .map(item => item.id),
+    )
+    if (onlyIds.size === 0) {
+      // Chain pre-pass with nothing decided left: the chained question lands
+      // next — no terminal row here.
+      if (excludePaths.length === 0) {
+        await this.landAppDecisionTerminal(managed, token, { status: this.uploadTerminalStatusOf(job), choice })
+      }
+      return
+    }
+    try {
+      await this.runTokenBoundUploadPass(deps, job, onlyIds, mode, event => {
+        if (this.sessions.get(sessionId) === managed) this.sendEvent(event, managed.workspace.id)
+      })
+      if (excludePaths.length === 0) {
+        await this.landAppDecisionTerminal(managed, token, { status: this.uploadTerminalStatusOf(job), choice })
+      }
+    } catch (error) {
+      sessionLog.warn(`Upload decision execution failed for session ${sessionId} (transfer ${token.transferId}):`, error)
+      if (excludePaths.length === 0) {
+        await this.landAppDecisionTerminal(managed, token, {
+          status: this.uploadTerminalStatusOf(job) === 'done' ? 'failed' : this.uploadTerminalStatusOf(job),
+          choice,
+          reason: deriveChatTransferFailureReason(error),
+        })
+      }
+    }
+  }
+
+  /** Terminal status of a job AFTER an answer pass (the P5 counts included). */
+  private uploadTerminalStatusOf(job: { items: Array<{ status: string }>; cancelRequested?: boolean }): 'done' | 'partial' | 'failed' | 'cancelled' {
+    if (job.cancelRequested) return 'cancelled'
+    let done = 0
+    let failed = 0
+    for (const item of job.items) {
+      if (item.status === 'done') done += 1
+      if (item.status === 'failed') failed += 1
+    }
+    if (done === 0 && failed > 0) return 'failed'
+    if (failed > 0) return 'partial'
+    return 'done'
+  }
+
+  /** A refused/cancelled chained upload lands its undecided items terminal. */
+  private async landUploadCancelledForQuestionItems(
+    managed: ManagedSession,
+    token: UploadDecisionToken,
+    paths: readonly string[],
+  ): Promise<void> {
+    const job = getChatTransferJobByTransferId(token.transferId)
+    if (job) {
+      for (const item of job.items) {
+        if (paths.includes(item.sourcePath) && (item.status === 'pending' || item.status === 'uploading')) {
+          item.status = 'cancelled'
+          item.reason = undefined
+          item.sentBytes = undefined
+        }
+      }
+    }
+    await this.landAppDecisionTerminal(managed, token, { status: 'cancelled' })
+  }
+
+  /**
+   * The single seam to the serial upload executor (tests stub exactly this —
+   * mirroring runTokenBoundSkillInstall). `mode` applies to every item in the
+   * pass: replace uses the FROZEN assetId/expectedRevision from the same-name
+   * check (D5), riding on the item; create starts a new asset.
+   */
+  private runTokenBoundUploadPass(
+    deps: HandlerDeps<ISessionManager>,
+    job: Parameters<typeof runChatTransferJob>[0],
+    onlyIds: ReadonlySet<string>,
+    mode: 'create' | 'replace',
+    emitProgress: (event: import('@polo-ai/session-tools-core').ChatTransferProgressEvent) => void,
+  ): Promise<'done' | 'partial' | 'failed' | 'cancelled'> {
+    const hooks: ChatTransferRunHooks = {
+      toolUseId: job.toolUseId ?? '',
+      onlyItemIds: onlyIds,
+      emitProgress,
+      uploadOne: (item, signal, onProgress) => chatTransferUploadOneFile(deps, { clientId: 'session-app-decision-executor', workspaceId: job.workspaceId, webContentsId: null } as never, {
+        workspaceId: job.workspaceId,
+        productSpaceId: job.productSpaceId,
+        projectId: job.projectId,
+        filePath: item.sourcePath,
+        name: item.name,
+        sizeBytes: item.sizeBytes ?? 1,
+        checksumSha256: item.sha256 ?? '',
+        mode: item.replaceAssetId !== undefined && mode === 'replace' ? 'replace' : 'create',
+        ...(item.replaceAssetId !== undefined && mode === 'replace'
+          ? { assetId: item.replaceAssetId, expectedRevision: item.replaceExpectedRevision }
+          : {}),
+        ...(job.sessionTitle ? { sourceNote: `来自对话：${job.sessionTitle}` } : { sourceNote: '来自对话' }),
+        signal,
+        onProgress,
+      }),
+    }
+    return runChatTransferJob(job, hooks)
+  }
+
   /** Short model-facing text per fixed failure reason (D8: honest, no raw innards). */
   private chatTransferFailureText(reason: string): string {
     const table: Record<string, string> = {
@@ -13664,12 +14169,14 @@ export class SessionManager implements ISessionManager {
   /**
    * Land the terminal row for a decided transfer: rewrite the SAME tool
    * message (head line + marker line only), persist + flush, and re-send the
-   * tool_result event — the「落定」of D7 #3, minimal form for this batch.
+   * tool_result event — the「落定」of D7 #3. POO-332 T4: upload decisions
+   * land their terminal too (done/partial/failed/cancelled), counts from the
+   * live job so the P5 direct items stay in the row.
    */
   private async landAppDecisionTerminal(
     managed: ManagedSession,
-    token: AppDecisionToken,
-    outcome: { status: 'done' | 'failed'; choice?: string; installed?: { name: string; fileCount: number }; reason?: string },
+    token: AppDecisionToken | UploadDecisionToken,
+    outcome: { status: 'done' | 'partial' | 'failed' | 'cancelled'; choice?: string; installed?: { name: string; fileCount: number }; reason?: string },
   ): Promise<void> {
     const toolMsg = this.findChatTransferToolMessageByTransferId(managed, token.transferId)
     if (!toolMsg) {
@@ -13677,9 +14184,11 @@ export class SessionManager implements ISessionManager {
       return
     }
     const payload = this.buildChatTransferPayloadFromToken(token, outcome)
-    const firstLine = outcome.status === 'done' && outcome.installed
-      ? `已按用户的选择完成：技能「${outcome.installed.name}」安装成功（共 ${outcome.installed.fileCount} 个文件），项目成员现在可以直接使用。`
-      : `技能没有装上（原因：${this.chatTransferFailureText(outcome.reason ?? 'unknown')}）。未修改项目里已有的技能；请把原因如实告诉用户，不要自动重试。`
+    const firstLine = token.kind === 'upload_confirm' || token.kind === 'file_conflict'
+      ? this.uploadTerminalFirstLine(payload)
+      : outcome.status === 'done' && outcome.installed
+        ? `已按用户的选择完成：技能「${outcome.installed.name}」安装成功（共 ${outcome.installed.fileCount} 个文件），项目成员现在可以直接使用。`
+        : `技能没有装上（原因：${this.chatTransferFailureText(outcome.reason ?? 'unknown')}）。未修改项目里已有的技能；请把原因如实告诉用户，不要自动重试。`
     this.rewriteChatTransferToolMessage(managed, toolMsg, payload, firstLine)
     try {
       this.persistSession(managed)
@@ -13692,11 +14201,57 @@ export class SessionManager implements ISessionManager {
     this.emitChatTransferToolResultEvent(managed, toolMsg)
   }
 
+  /** The model-facing head line of a terminal UPLOAD row (D8 — honest, never "Error:"-led). */
+  private uploadTerminalFirstLine(payload: ChatTransferResultPayload): string {
+    const done = payload.done ?? 0
+    const failed = payload.failed ?? 0
+    const skipped = payload.skipped ?? 0
+    if (payload.status === 'done') {
+      return `已按用户的选择上传完成：${done} 个文件已传入项目文件库${skipped ? `，另有 ${skipped} 个按规则跳过` : ''}。请如实转述结果；不要自动重试。`
+    }
+    if (payload.status === 'partial') {
+      return `上传完成了一部分：成功 ${done} 个，失败 ${failed} 个${skipped ? `，跳过 ${skipped} 个` : ''}。请把每一项的结果如实告诉用户；不要自动重试。`
+    }
+    if (payload.status === 'cancelled') {
+      return `上传没有继续：完成 ${done} 个，未再上传其余文件。请如实告诉用户。`
+    }
+    return `这次上传没有成功（失败 ${failed} 个）。请把原因如实告诉用户；不要自动重试。`
+  }
+
   /** Terminal payload built from the TOKEN (its decision context survives the answer). */
   private buildChatTransferPayloadFromToken(
-    token: AppDecisionToken,
-    outcome: { status: 'done' | 'failed'; choice?: string; installed?: { name: string; fileCount: number }; reason?: string },
+    token: AppDecisionToken | UploadDecisionToken,
+    outcome: { status: 'done' | 'partial' | 'failed' | 'cancelled'; choice?: string; installed?: { name: string; fileCount: number }; reason?: string },
   ): ChatTransferResultPayload {
+    if (token.kind === 'upload_confirm' || token.kind === 'file_conflict') {
+      const job = getChatTransferJobByTransferId(token.transferId)
+      return {
+        v: 1,
+        transferId: token.transferId,
+        kind: 'upload',
+        status: outcome.status,
+        ...(outcome.choice ? { choice: outcome.choice } : {}),
+        ...(outcome.reason ? { reason: outcome.reason as ChatTransferResultPayload['reason'] } : {}),
+        decisionKind: token.kind,
+        ...(job
+          ? {
+            total: job.items.length,
+            done: job.items.filter(item => item.status === 'done').length,
+            failed: job.items.filter(item => item.status === 'failed').length,
+            skipped: job.items.filter(item => item.status === 'skipped').length,
+            rows: job.items.slice(0, 200).map(item => ({
+              n: item.name,
+              ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
+              t: item.status === 'pending' && item.replaceAssetId !== undefined ? 'conflict' : item.status,
+              ...(item.reason ? { r: item.reason } : {}),
+              ...(item.assetId ? { a: item.assetId } : {}),
+              ...(item.version !== undefined ? { av: item.version } : {}),
+            })),
+            ...(job.items.length > 200 ? { truncated: true } : {}),
+          }
+          : {}),
+      }
+    }
     return {
       v: 1,
       transferId: token.transferId,
@@ -13731,13 +14286,14 @@ export class SessionManager implements ISessionManager {
       if (!isChatTransferToolName(msg.toolName)) continue
       const marker = parseChatTransferResultMarker(msg.toolResult)
       if (!marker) continue
+      const isUpload = marker.kind === 'upload'
       if (marker.status === 'awaiting_user') {
-        if (getAppDecisionToken(marker.transferId, scope)) continue
+        if (this.resolveAppDecisionToken(marker.transferId, scope)) continue
         this.rewriteChatTransferToolMessage(
           managed,
           msg,
           { v: 1, transferId: marker.transferId, kind: marker.kind, status: 'expired' },
-          i18n.t('chat.appDecision.record.expired'),
+          i18n.t(isUpload ? 'chat.appDecision.record.uploadExpired' : 'chat.appDecision.record.expired'),
         )
         changed += 1
       } else if (marker.status === 'executing') {
@@ -13745,7 +14301,7 @@ export class SessionManager implements ISessionManager {
           managed,
           msg,
           { v: 1, transferId: marker.transferId, kind: marker.kind, status: 'interrupted', ...(marker.choice ? { choice: marker.choice } : {}) },
-          i18n.t('chat.appDecision.record.interrupted'),
+          i18n.t(isUpload ? 'chat.appDecision.record.uploadInterrupted' : 'chat.appDecision.record.interrupted'),
         )
         changed += 1
       }
@@ -13763,22 +14319,28 @@ export class SessionManager implements ISessionManager {
    */
   private buildChatTransferModelContext(managed: ManagedSession): string | null {
     const lines: string[] = []
+    let sawUpload = false
     for (let i = managed.messages.length - 1; i >= 0; i -= 1) {
       const msg = managed.messages[i]!
       if (msg.role === 'assistant' && typeof msg.content === 'string' && msg.content.trim().length > 0) break
       if (msg.role !== 'tool' || !isChatTransferToolName(msg.toolName)) continue
       const marker = parseChatTransferResultMarker(msg.toolResult)
       if (!marker || !CHAT_TRANSFER_TERMINAL_STATUSES.has(marker.status)) continue
+      if (marker.kind === 'upload') sawUpload = true
       lines.unshift(this.describeChatTransferOutcomeForModel(marker))
       if (lines.length >= 8) break
     }
     if (lines.length === 0) return null
-    return `<system-reminder>${i18n.t('chat.appDecision.modelRecap')}\n${lines.join('\n')}</system-reminder>`
+    return `<system-reminder>${i18n.t(sawUpload ? 'chat.appDecision.modelRecapUpload' : 'chat.appDecision.modelRecap')}\n${lines.join('\n')}</system-reminder>`
   }
 
   /** One recap line: choice + outcome + counts/reason (fixed wording). */
   private describeChatTransferOutcomeForModel(marker: ChatTransferResultPayload): string {
-    const choiceText = marker.choice ? i18n.t(`chat.appDecision.option.${marker.choice}`) : ''
+    const isUpload = marker.kind === 'upload'
+    const choiceText = marker.choice ? this.appDecisionChoiceLabel(marker.decisionKind ?? (isUpload ? 'upload_confirm' : 'skill_conflict'), marker.choice) : ''
+    if (isUpload) {
+      return this.describeUploadOutcomeForModel(marker, choiceText)
+    }
     if (marker.status === 'done' && marker.installed) {
       return `- ${i18n.t('chat.appDecision.recap.done', { choice: choiceText, name: marker.installed.name, count: marker.installed.fileCount })}`
     }
@@ -13792,6 +14354,29 @@ export class SessionManager implements ISessionManager {
       return `- ${i18n.t('chat.appDecision.recap.interrupted')}`
     }
     return `- ${i18n.t('chat.appDecision.recap.failed', { choice: choiceText, reason: marker.reason ?? 'unknown' })}`
+  }
+
+  /** POO-332 T4: the upload recap lines — counts + choice, honest, no retry loops. */
+  private describeUploadOutcomeForModel(marker: ChatTransferResultPayload, choiceText: string): string {
+    const done = marker.done ?? 0
+    const failed = marker.failed ?? 0
+    const skipped = marker.skipped ?? 0
+    if (marker.status === 'done') {
+      return `- ${i18n.t('chat.appDecision.recap.uploadDone', { choice: choiceText, done })}${skipped > 0 ? ` ${i18n.t('chat.appDecision.recap.uploadSkipped', { skipped })}` : ''}`
+    }
+    if (marker.status === 'partial') {
+      return `- ${i18n.t('chat.appDecision.recap.uploadPartial', { choice: choiceText, done, failed })}${skipped > 0 ? ` ${i18n.t('chat.appDecision.recap.uploadSkipped', { skipped })}` : ''}`
+    }
+    if (marker.status === 'cancelled') {
+      return `- ${i18n.t('chat.appDecision.recap.uploadCancelled', { choice: choiceText, done })}`
+    }
+    if (marker.status === 'expired') {
+      return `- ${i18n.t('chat.appDecision.recap.expired')}`
+    }
+    if (marker.status === 'interrupted') {
+      return `- ${i18n.t('chat.appDecision.recap.interrupted')}`
+    }
+    return `- ${i18n.t('chat.appDecision.recap.uploadFailed', { choice: choiceText, failed })}`
   }
 
   /**
@@ -14317,6 +14902,8 @@ export class SessionManager implements ISessionManager {
         ? { toolStatus: appToolMsg.toolStatus, content: appToolMsg.content, toolResult: appToolMsg.toolResult }
         : undefined
       if (appDecision && appToolMsg) {
+        // POO-332 T4: the undecided upload items land cancelled in the same commit.
+        this.cancelUndecidedUploadItems(appDecision.transferId)
         this.rewriteChatTransferToolMessage(
           managed,
           appToolMsg,
@@ -14366,7 +14953,7 @@ export class SessionManager implements ISessionManager {
 
       // Post-flush: drop the token and publish the settled row.
       if (appDecision) {
-        dropAppDecisionToken(appDecision.transferId)
+        this.dropAnyAppDecisionToken(appDecision.transferId)
         if (appToolMsg) {
           this.emitChatTransferToolResultEvent(managed, appToolMsg)
         }
@@ -14988,6 +15575,8 @@ export class SessionManager implements ISessionManager {
       ? { toolStatus: appToolMsg.toolStatus, content: appToolMsg.content, toolResult: appToolMsg.toolResult }
       : undefined
     if (appDecision && appToolMsg) {
+      // POO-332 T4: the undecided upload items land cancelled in the same commit.
+      this.cancelUndecidedUploadItems(appDecision.transferId)
       this.rewriteChatTransferToolMessage(
         managed,
         appToolMsg,
@@ -15012,7 +15601,7 @@ export class SessionManager implements ISessionManager {
       }
       managed.pendingQuestion = undefined
       if (appDecision) {
-        dropAppDecisionToken(appDecision.transferId)
+        this.dropAnyAppDecisionToken(appDecision.transferId)
         if (appToolMsg) {
           this.emitChatTransferToolResultEvent(managed, appToolMsg)
         }

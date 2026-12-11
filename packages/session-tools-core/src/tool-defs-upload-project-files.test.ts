@@ -140,10 +140,12 @@ describe('POO-332 T3: handleUploadProjectFiles outcomes', () => {
       allowedOptionIds: ['replace', 'create', 'cancel'],
       conflicts: [{ name: '报告.md', assetId: 'as-1', revision: 4 }],
     }
-    const result = await handleUploadProjectFiles(
-      makeCtx(facadeReturning({ ok: true, status: 'awaiting_user', transferId: 'dt-1', decision, payload, firstLine: '项目文件库里已有 1 个同名文件…' })),
-      { paths: ['/tmp/报告.md'] },
-    )
+    const ctx = makeCtx(facadeReturning({ ok: true, status: 'awaiting_user', transferId: 'dt-1', decision, payload, firstLine: '项目文件库里已有 1 个同名文件…' }))
+    // The host asks channel is present (POO-332 T4 wires the handoff); a
+    // host WITHOUT the channel gets the honest decision_channel_unavailable
+    // stop instead of an awaiting marker.
+    ;(ctx.callbacks as unknown as Record<string, unknown>).onAppDecisionRequested = () => { }
+    const result = await handleUploadProjectFiles(ctx, { paths: ['/tmp/报告.md'] })
     const text = resultText(result)
     const parsed = parseChatTransferResultMarker(text)
     expect(parsed?.status).toBe('awaiting_user')
@@ -154,6 +156,96 @@ describe('POO-332 T3: handleUploadProjectFiles outcomes', () => {
     const markerLine = text.split('\n').find(line => line.startsWith(CHAT_TRANSFER_RESULT_V1)) ?? ''
     expect(markerLine!.length).toBeLessThan(8_000)
     void buildChatTransferToolResult
+  })
+
+  it('POO-332 T4: the awaiting decision hands the DATA-ONLY decision to onAppDecisionRequested with the turn generation', async () => {
+    const decision = {
+      appDecisionVersion: 1 as const,
+      kind: 'upload_confirm' as const,
+      transferId: 'dt-handoff-1',
+      projectName: 'P',
+      manifest: { kind: 'file_batch' as const, name: '报告.md', fileCount: 1, totalBytes: 3 },
+      allowedOptionIds: ['upload', 'cancel'],
+    }
+    const payload = {
+      v: 1 as const,
+      transferId: 'dt-handoff-1',
+      kind: 'upload' as const,
+      status: 'awaiting_user' as const,
+      total: 1,
+      done: 0,
+      failed: 0,
+      skipped: 0,
+      decisionKind: 'upload_confirm' as const,
+      allowedOptionIds: ['upload', 'cancel'],
+    }
+    const calls: Array<{ decision: unknown; generation: number }> = []
+    const ctx = makeCtx(facadeReturning({ ok: true, status: 'awaiting_user', transferId: 'dt-handoff-1', decision, payload, firstLine: '等待确认…' }))
+    ;(ctx.callbacks as unknown as Record<string, unknown>).onAppDecisionRequested = (d: unknown, g: number) => {
+      calls.push({ decision: d, generation: g })
+    }
+    ;(ctx as unknown as Record<string, unknown>).getTurnGeneration = () => 7
+    const result = await handleUploadProjectFiles(ctx, { paths: ['/tmp/报告.md'] })
+    expect(result.isError).toBeFalsy()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.generation).toBe(7)
+    // Data-only: identity never rides the decision (main process stamps it).
+    expect((calls[0]?.decision as Record<string, unknown>)).not.toHaveProperty('requestId')
+    expect((calls[0]?.decision as Record<string, unknown>).transferId).toBe('dt-handoff-1')
+    const parsed = parseChatTransferResultMarker(resultText(result))
+    expect(parsed?.status).toBe('awaiting_user')
+    expect(parsed?.decisionKind).toBe('upload_confirm')
+  })
+
+  it('POO-332 T4: a rejected handoff (mutex/persist failure) surfaces as a tool error with NO awaiting marker', async () => {
+    const decision = {
+      appDecisionVersion: 1 as const,
+      kind: 'upload_confirm' as const,
+      transferId: 'dt-handoff-2',
+      projectName: 'P',
+      manifest: { kind: 'file_batch' as const, name: '报告.md', fileCount: 1, totalBytes: 3 },
+      allowedOptionIds: ['upload', 'cancel'],
+    }
+    const payload = {
+      v: 1 as const,
+      transferId: 'dt-handoff-2',
+      kind: 'upload' as const,
+      status: 'awaiting_user' as const,
+    }
+    const ctx = makeCtx(facadeReturning({ ok: true, status: 'awaiting_user', transferId: 'dt-handoff-2', decision, payload, firstLine: '等待确认…' }))
+    ;(ctx.callbacks as unknown as Record<string, unknown>).onAppDecisionRequested = () => {
+      throw new Error('another question is already awaiting the user')
+    }
+    const result = await handleUploadProjectFiles(ctx, { paths: ['/tmp/报告.md'] })
+    expect(result.isError).toBe(true)
+    expect(parseChatTransferResultMarker(resultText(result))).toBeNull()
+    expect(resultText(result)).not.toContain('awaiting_user')
+  })
+
+  it('POO-332 T4: no asking channel → an honest stop (nothing of the decided items uploaded)', async () => {
+    const decision = {
+      appDecisionVersion: 1 as const,
+      kind: 'upload_confirm' as const,
+      transferId: 'dt-handoff-3',
+      projectName: 'P',
+      manifest: { kind: 'file_batch' as const, name: '报告.md', fileCount: 1, totalBytes: 3 },
+      allowedOptionIds: ['upload', 'cancel'],
+    }
+    const payload = {
+      v: 1 as const,
+      transferId: 'dt-handoff-3',
+      kind: 'upload' as const,
+      status: 'awaiting_user' as const,
+    }
+    const result = await handleUploadProjectFiles(
+      makeCtx(facadeReturning({ ok: true, status: 'awaiting_user', transferId: 'dt-handoff-3', decision, payload, firstLine: '等待确认…' })),
+      { paths: ['/tmp/报告.md'] },
+    )
+    expect(result.isError).toBeFalsy()
+    const text = resultText(result)
+    expect(parseChatTransferResultMarker(text)).toBeNull()
+    expect(text).toContain('decision_channel_unavailable')
+    expect(text).toContain('没有上传')
   })
 
   it('business failure: honest first line, never Error-led, no retry hint', async () => {

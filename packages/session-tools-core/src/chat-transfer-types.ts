@@ -198,6 +198,9 @@ export const ChatTransferProgressRowSchema = z.object({
   s: z.number().int().nonnegative().optional(),
   t: z.string().min(1),
   r: z.string().max(64).optional(),
+  /** POO-332 T5: bytes already sent for an `uploading` row — the expanded
+   * list's per-row percentage (absent = not yet streaming / unknown). */
+  b: z.number().int().nonnegative().optional(),
 }).strict();
 
 export type ChatTransferProgressRow = z.output<typeof ChatTransferProgressRowSchema>;

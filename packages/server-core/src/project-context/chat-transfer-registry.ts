@@ -55,6 +55,9 @@ export interface ChatTransferItem {
   /** Published asset reference (done rows). */
   assetId?: string
   version?: number
+  /** POO-332 T5: bytes already sent while `uploading` — rides the throttled
+   * progress event as the row's `b` field (the expanded list's percentage). */
+  sentBytes?: number
 }
 
 export type ChatTransferJobState = 'running' | 'terminal'
@@ -106,6 +109,32 @@ export function getRunningChatTransferJobForSession(sessionId: string): ChatTran
 export function getChatTransferJob(jobId: string): ChatTransferJob | null {
   sweepExpiredChatTransferJobs()
   return jobRegistry.get(jobId) ?? null
+}
+
+/**
+ * POO-332 T4: the job riding (or that rode) ONE decision token. The facade
+ * registers the job BEFORE the tool handler hands the decision to the
+ * SessionManager, so the awaiting rewrite / the answer execution / the
+ * lifecycle landings can all read the live item states by the marker's
+ * transferId (the P5 mixed batch's already-uploaded direct items must
+ * survive every rewrite).
+ */
+export function getChatTransferJobByTransferId(transferId: string): ChatTransferJob | null {
+  sweepExpiredChatTransferJobs()
+  for (const job of jobRegistry.values()) {
+    if (job.transferId === transferId) return job
+  }
+  return null
+}
+
+/**
+ * POO-332 T4: retry/cancel resolution by ANY id the marker carries — the
+ * direct path's marker uses the jobId (no token existed), a decision-path
+ * marker uses the token's transferId. The renderer only ever sends the
+ * opaque id it read off the row.
+ */
+export function resolveChatTransferJob(id: string): ChatTransferJob | null {
+  return getChatTransferJob(id) ?? getChatTransferJobByTransferId(id)
 }
 
 export interface ChatTransferScope {
@@ -243,6 +272,24 @@ const tokenRegistry = new Map<string, UploadDecisionToken>()
 export function registerUploadDecisionToken(token: UploadDecisionToken): UploadDecisionToken {
   sweepExpiredUploadDecisionTokens()
   tokenRegistry.set(token.transferId, token)
+  return token
+}
+
+/**
+ * Resolves an upload decision token WITHOUT consuming it (the SessionManager's
+ * landing gate + answer validation read it before the one-shot consume).
+ */
+export function getUploadDecisionToken(
+  transferId: string,
+  scope: ChatTransferScope,
+): UploadDecisionToken | null {
+  sweepExpiredUploadDecisionTokens()
+  const token = tokenRegistry.get(transferId)
+  if (!token) return null
+  if (token.sessionId !== scope.sessionId) return null
+  if (token.workspaceId !== scope.workspaceId) return null
+  if (token.productSpaceId !== scope.productSpaceId) return null
+  if (token.projectId !== scope.projectId) return null
   return token
 }
 
