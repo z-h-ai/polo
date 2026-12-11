@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { AlertCircle, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { DialogFooter } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import {
@@ -30,6 +31,14 @@ import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
  * 视图可见全文) instead of the old forbidden dead-end. The caller supplies
  * `canManage` from the member-panel source (the roster's viewer role); the
  * tab-carried `myRole` only fills in before the roster has spoken.
+ *
+ * POO-322: the view follows the workbench dialog composition — the caller
+ * renders it as a DIRECT DialogContent child (no scroll wrapper). The body
+ * (`project-settings-view`) and the read-only root carry px-[20px] to line up
+ * with the title and scroll themselves (max-h-[60vh]); the actions moved OUT
+ * of the scroll body into a sibling DialogFooter, which only gets the
+ * border-t / px-[20px] / py-[13px] rhythm as a direct DialogContent child —
+ * so the footer stays visible while the body scrolls.
  */
 
 export function ProjectSettingsView({ project, canManage, onSaved }: {
@@ -124,7 +133,7 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
   // never hides the content.
   if (!effectiveCanManage) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col gap-[12px] overflow-y-auto px-[4px] pb-[4px]" data-testid="project-settings-readonly">
+      <div className="flex min-h-0 max-h-[60vh] flex-col gap-[12px] overflow-y-auto px-[20px] pb-[20px]" data-testid="project-settings-readonly">
         <p
           role="note"
           data-testid="project-settings-readonly-hint"
@@ -148,79 +157,84 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
     )
   }
 
+  // POO-322: TWO sibling nodes — the body scrolls itself; the DialogFooter
+  // (sibling, direct DialogContent child at the call site) keeps the actions
+  // visible below the scroll area with the border-t composition rhythm.
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-[12px] overflow-y-auto px-[4px] pb-[4px]" data-testid="project-settings-view">
-      {errorKey ? (
-        <div
-          role="alert"
-          data-testid="project-settings-error"
-          className="flex items-start gap-[8px] rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
-        >
-          <AlertCircle className="mt-[2px] size-[14px] shrink-0" aria-hidden="true" />
-          <span>{t(errorKey)}</span>
-        </div>
-      ) : null}
+    <>
+      <div className="flex min-h-0 max-h-[60vh] flex-col gap-[12px] overflow-y-auto px-[20px]" data-testid="project-settings-view">
+        {errorKey ? (
+          <div
+            role="alert"
+            data-testid="project-settings-error"
+            className="flex items-start gap-[8px] rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-[12px] leading-[1.55] text-destructive"
+          >
+            <AlertCircle className="mt-[2px] size-[14px] shrink-0" aria-hidden="true" />
+            <span>{t(errorKey)}</span>
+          </div>
+        ) : null}
 
-      <label className="block shrink-0">
-        <span className="mb-[5px] flex items-baseline justify-between gap-[8px]">
-          <span className="text-[12px] font-medium text-foreground">
-            {t('createProject.field.nameLabel')}
+        <label className="block shrink-0">
+          <span className="mb-[5px] flex items-baseline justify-between gap-[8px]">
+            <span className="text-[12px] font-medium text-foreground">
+              {t('createProject.field.nameLabel')}
+            </span>
+            <CharCounter value={name.length} max={PROJECT_NAME_MAX_CHARS} testId="project-settings-name-count" />
           </span>
-          <CharCounter value={name.length} max={PROJECT_NAME_MAX_CHARS} testId="project-settings-name-count" />
-        </span>
-        <Input
-          data-testid="project-settings-name"
-          value={name}
-          maxLength={PROJECT_NAME_MAX_CHARS}
-          disabled={saving}
-          onChange={event => setName(event.target.value)}
-          aria-invalid={Boolean(fieldErrors.name)}
-        />
-        <span className="mt-[4px] block text-[11px] leading-[1.45] text-foreground-50">
-          {fieldErrors.name ? t(fieldErrors.name) : ''}
-        </span>
-      </label>
-
-      <label className="block shrink-0">
-        <span className="mb-[5px] flex items-baseline justify-between gap-[8px]">
-          <span className="text-[12px] font-medium text-foreground">
-            {t('createProject.field.purposeOptional')}
+          <Input
+            data-testid="project-settings-name"
+            value={name}
+            maxLength={PROJECT_NAME_MAX_CHARS}
+            disabled={saving}
+            onChange={event => setName(event.target.value)}
+            aria-invalid={Boolean(fieldErrors.name)}
+          />
+          <span className="mt-[4px] block text-[11px] leading-[1.45] text-foreground-50">
+            {fieldErrors.name ? t(fieldErrors.name) : ''}
           </span>
-          <CharCounter value={purpose.length} max={PROJECT_PURPOSE_MAX_CHARS} testId="project-settings-purpose-count" />
-        </span>
-        <Textarea
-          data-testid="project-settings-purpose"
-          value={purpose}
-          maxLength={PROJECT_PURPOSE_MAX_CHARS}
-          rows={3}
-          disabled={saving}
-          placeholder={t('poo205.settings.purposePlaceholder')}
-          onChange={event => setPurpose(event.target.value)}
-        />
-      </label>
+        </label>
 
-      <label className="block shrink-0">
-        <span className="mb-[5px] flex items-baseline justify-between gap-[8px]">
-          <span className="text-[12px] font-medium text-foreground">
-            {t('poo205.settings.instructionsLabel')}
+        <label className="block shrink-0">
+          <span className="mb-[5px] flex items-baseline justify-between gap-[8px]">
+            <span className="text-[12px] font-medium text-foreground">
+              {t('createProject.field.purposeOptional')}
+            </span>
+            <CharCounter value={purpose.length} max={PROJECT_PURPOSE_MAX_CHARS} testId="project-settings-purpose-count" />
           </span>
-          <CharCounter value={instructions.length} max={PROJECT_INSTRUCTIONS_MAX_CHARS} testId="project-settings-instructions-count" />
-        </span>
-        <Textarea
-          data-testid="project-settings-instructions"
-          value={instructions}
-          maxLength={PROJECT_INSTRUCTIONS_MAX_CHARS}
-          rows={6}
-          disabled={saving}
-          placeholder={t('poo205.settings.instructionsPlaceholder')}
-          onChange={event => setInstructions(event.target.value)}
-        />
-        <span className="mt-[4px] block text-[11px] leading-[1.45] text-foreground-50">
-          {t('poo205.settings.instructionsHint')}
-        </span>
-      </label>
+          <Textarea
+            data-testid="project-settings-purpose"
+            value={purpose}
+            maxLength={PROJECT_PURPOSE_MAX_CHARS}
+            rows={3}
+            disabled={saving}
+            placeholder={t('poo205.settings.purposePlaceholder')}
+            onChange={event => setPurpose(event.target.value)}
+          />
+        </label>
 
-      <div className="mt-auto flex shrink-0 items-center justify-end gap-2">
+        <label className="block shrink-0">
+          <span className="mb-[5px] flex items-baseline justify-between gap-[8px]">
+            <span className="text-[12px] font-medium text-foreground">
+              {t('poo205.settings.instructionsLabel')}
+            </span>
+            <CharCounter value={instructions.length} max={PROJECT_INSTRUCTIONS_MAX_CHARS} testId="project-settings-instructions-count" />
+          </span>
+          <Textarea
+            data-testid="project-settings-instructions"
+            value={instructions}
+            maxLength={PROJECT_INSTRUCTIONS_MAX_CHARS}
+            rows={6}
+            disabled={saving}
+            placeholder={t('poo205.settings.instructionsPlaceholder')}
+            onChange={event => setInstructions(event.target.value)}
+          />
+          <span className="mt-[4px] block text-[11px] leading-[1.45] text-foreground-50">
+            {t('poo205.settings.instructionsHint')}
+          </span>
+        </label>
+      </div>
+
+      <DialogFooter data-testid="project-settings-footer">
         {saving ? (
           <span className="mr-auto inline-flex items-center gap-[6px] text-[12px] text-muted-foreground" data-testid="project-settings-saving">
             <Loader2 className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -253,8 +267,8 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
         >
           {t('poo205.settings.save')}
         </Button>
-      </div>
-    </div>
+      </DialogFooter>
+    </>
   )
 }
 
