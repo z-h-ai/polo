@@ -110,6 +110,13 @@ export const RPC_CHANNELS = {
     READ_USER_ATTACHMENT: 'file:readUserAttachment',
     STORE_ATTACHMENT: 'file:storeAttachment',
     GENERATE_THUMBNAIL: 'file:generateThumbnail',
+    // POO-330 (D1): the path-based attachment flow. The renderer hands over the
+    // LOCAL POSITION of a file (OS drag-drop / file-picker path); the server
+    // streams it into the session attachment dir. The base64 channels above are
+    // untouched — positions never enter them. Both are LOCAL_ONLY: the paths
+    // are the user's local-machine paths, meaningless on a remote filesystem.
+    DESCRIBE_ATTACHMENT: 'file:describeAttachment',
+    STORE_ATTACHMENT_BY_PATH: 'file:storeAttachmentByPath',
   },
   fs: {
     SEARCH: 'fs:search',

@@ -834,6 +834,13 @@ export interface ElectronAPI {
    *  Used only by draft hydration for paths the user explicitly picked via OS dialog / drag. */
   readUserAttachment(path: string): Promise<FileAttachment | null>
   storeAttachment(sessionId: string, attachment: FileAttachment): Promise<import('../../../../packages/core/src/types/index.ts').StoredAttachment>
+  /** POO-330 (D1): describe a local file/folder POSITION for the path-flow gate —
+   *  metadata only, thumbnails for images only; content never crosses. */
+  describeAttachment(input: import('@polo-ai/shared/protocol').DescribeAttachmentRequest): Promise<import('@polo-ai/shared/protocol').DescribeAttachmentResult>
+  /** POO-330 (D1): stream-copy a LOCAL regular file into the session attachment dir
+   *  on the server side (renderer never reads the bytes). Returns the stored
+   *  metadata plus `originalPath` (pre-resize image copy) and `contentSha256`. */
+  storeAttachmentByPath(sessionId: string, input: import('@polo-ai/shared/protocol').StoreAttachmentByPathInput): Promise<import('../../../../packages/core/src/types/index.ts').StoredAttachment>
   generateThumbnail(base64: string, mimeType: string): Promise<string | null>
   /** Returns the absolute filesystem path for a File (only works for file-picker / OS-drag Files). */
   getFilePath(file: File): string | null

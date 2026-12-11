@@ -99,6 +99,9 @@ export const CHANNEL_MAP = {
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),
   storeAttachment: invoke(RPC_CHANNELS.file.STORE_ATTACHMENT),
+  // POO-330 (D1): the path-based attachment flow (LOCAL_ONLY — local positions).
+  describeAttachment: invoke(RPC_CHANNELS.file.DESCRIBE_ATTACHMENT),
+  storeAttachmentByPath: invoke(RPC_CHANNELS.file.STORE_ATTACHMENT_BY_PATH),
   generateThumbnail: invoke(RPC_CHANNELS.file.GENERATE_THUMBNAIL),
 
   // Theme

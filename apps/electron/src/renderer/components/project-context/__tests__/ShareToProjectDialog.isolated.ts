@@ -153,7 +153,7 @@ function makeHarness(options: { failNames?: string[] } = {}): Harness {
   return harness
 }
 
-function renderShare(options: { failNames?: string[] } = {}) {
+function renderShare(options: { failNames?: string[]; target?: ShareToProjectTarget } = {}) {
   const harness = makeHarness(options)
   const shared: PcAssetDto[][] = []
   render(createElement(
@@ -163,7 +163,7 @@ function renderShare(options: { failNames?: string[] } = {}) {
       open: true,
       scope: SCOPE,
       sessionId: 'sess-1',
-      target: makeTarget(),
+      target: options.target ?? makeTarget(),
       onClose: () => {},
       onShared: (assets: PcAssetDto[]) => shared.push(assets),
     }),
@@ -252,6 +252,34 @@ describe('ShareToProjectDialog (POO-196 S-01)', () => {
       expect(call.checksumSha256).toMatch(/^[0-9a-f]{64}$/)
     }
     expect(shared[0]!.map((asset) => asset.name).sort()).toEqual(['spec.md', '验收要点.md'])
+  })
+
+  it('POO-330 (D2): folder attachments are NOT share candidates — there is no file to land', async () => {
+    const folderAttachment = {
+      id: 'att-folder-1',
+      type: 'folder',
+      name: '设计素材包',
+      mimeType: 'inode/directory',
+      size: 36_700_160,
+      // A folder's storedPath IS its position — it would otherwise look like a
+      // perfectly shareable path, which is exactly the trap this excludes.
+      storedPath: '/Users/me/设计素材包',
+      sourcePath: '/Users/me/设计素材包',
+      fileCount: 12,
+    } as unknown as StoredAttachment
+    const { harness, shared } = renderShare({
+      target: { ...makeTarget(), attachments: [folderAttachment, makeTarget().attachments[0]!] },
+    })
+
+    // The regular file and the text artifact are candidates; the folder is not.
+    expect(await screen.findByTestId('pc-share-item-att:att-1')).toBeTruthy()
+    expect(screen.getByTestId('pc-share-item-text:message')).toBeTruthy()
+    expect(screen.queryByTestId('pc-share-item-att:att-folder-1')).toBeNull()
+    expect(screen.queryByText('设计素材包')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('pc-share-submit'))
+    await waitFor(() => expect(shared).toHaveLength(1))
+    expect(harness.uploads.map((call) => call.name).sort()).toEqual(['Message text.md', 'spec.md'])
   })
 
   it('a failing item no longer stops the run: the rest land, the failure is listed, and retry-failed completes the batch', async () => {

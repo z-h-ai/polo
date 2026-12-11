@@ -517,7 +517,8 @@ export function withCrossProcessFileLockSync<T>(
 }
 
 export interface FileAttachment {
-  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown';
+  /** POO-330 (D2): `folder` — position-only attachment, never copied. */
+  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown' | 'folder';
   path: string;
   name: string;
   mimeType: string;

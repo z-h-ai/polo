@@ -191,6 +191,7 @@ const EXPECTED_CHANNELS: string[] = [
   "drafts:set",
   "errorReporting:getEnabled",
   "errorReporting:setEnabled",
+  "file:describeAttachment",
   "file:extract-document-text",
   "file:generateThumbnail",
   "file:openDialog",
@@ -201,6 +202,7 @@ const EXPECTED_CHANNELS: string[] = [
   "file:readPreviewDataUrl",
   "file:readUserAttachment",
   "file:storeAttachment",
+  "file:storeAttachmentByPath",
   "fs:listDirectory",
   "fs:search",
   "genui:auditAppPin",
@@ -593,7 +595,7 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:checkSlug",
   "workspaces:create",
   "workspaces:get",
-  "workspaces:updateRemote",
+  "workspaces:updateRemote"
 ]
 
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length

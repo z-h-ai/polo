@@ -43,7 +43,9 @@ import { useUpdateChecker } from '@/hooks/useUpdateChecker'
 import { NavigationProvider } from '@/contexts/NavigationContext'
 import { navigate, openGlobalSettings, routes } from './lib/navigate'
 import { DEFAULT_SETTINGS_SUBPAGE } from '../shared/settings-registry'
-import { attachmentFromContentRef, toDraftRef } from './lib/drafts'
+import { attachmentFromContentRef, attachmentFromPathRef, toDraftRef } from './lib/drafts'
+import { buildModelAttachments, storeAttachmentsForSend } from './lib/attachment-send'
+import { applyAttachmentStoreProgress, beginAttachmentStoreProgress, endAttachmentStoreProgress } from './atoms/attachment-store'
 import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSessionRestore'
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 import { stripMarkdown } from './utils/text'
@@ -2143,6 +2145,17 @@ export default function App() {
         return
       }
 
+      // POO-330 (A4): transient path-flow store progress — drives the
+      // composer's storing chip (percent + thin bar). Renderer-internal UI
+      // state only: never persisted, never reaches the agent event processor,
+      // and the entry itself is removed when the store RPC settles
+      // (beginAttachmentStoreProgress / endAttachmentStoreProgress in
+      // handleSendMessage), so a session switch has nothing to restore.
+      if (event.type === 'attachment_store_progress') {
+        applyAttachmentStoreProgress(store, sessionId, event.progressKey, event.copiedBytes, event.totalBytes)
+        return
+      }
+
       const agentEvent = event as unknown as AgentEvent
 
       // Track activity for stale session watchdog
@@ -2627,35 +2640,30 @@ export default function App() {
       const sendingMidStream = store.get(sessionAtomFamily(sessionId))?.isProcessing === true
 
       // Step 1: Store attachments and get persistent metadata
+      // POO-330 (D1-2): the flow fork lives in lib/attachment-send — path-flow
+      // attachments (absolute OS path, no in-band content; composer describe
+      // gate or restored Track P draft) go through file:storeAttachmentByPath
+      // with a progressKey (A4 storing chip) and carry NO base64; everything
+      // else rides the unchanged base64 channel. One failure never kills the
+      // others, and failed names surface through the same warning path.
       let storedAttachments: StoredAttachment[] | undefined
       let processedAttachments: FileAttachment[] | undefined
 
       if (attachments?.length) {
-        // Store each attachment to disk (generates thumbnails, converts Office→markdown)
-        // Use allSettled so one failure doesn't kill all attachments
-        const storeResults = await Promise.allSettled(
-          attachments.map(a => window.electronAPI.storeAttachment(sessionId, a))
-        )
-
-        // Filter successful stores, warn about failures
-        storedAttachments = []
-        const successfulAttachments: FileAttachment[] = []
-        storeResults.forEach((result, i) => {
-          if (result.status === 'fulfilled') {
-            storedAttachments!.push(result.value)
-            successfulAttachments.push(attachments[i])
-          } else {
-            console.warn(`Failed to store attachment "${attachments[i].name}":`, result.reason)
-          }
+        const outcome = await storeAttachmentsForSend(sessionId, attachments, {
+          storeAttachment: (sid, a) => window.electronAPI.storeAttachment(sid, a),
+          storeAttachmentByPath: (sid, input) => window.electronAPI.storeAttachmentByPath(sid, input),
+          beginStoreProgress: entry => beginAttachmentStoreProgress(store, sessionId, entry),
+          endStoreProgress: progressKey => endAttachmentStoreProgress(store, sessionId, progressKey),
         })
+        storedAttachments = outcome.storedAttachments
 
         // Notify user about failed attachments
-        const failedCount = storeResults.filter(r => r.status === 'rejected').length
+        const failedCount = outcome.failedAttachments.length
         if (failedCount > 0) {
           console.warn(`${failedCount} attachment(s) failed to store`)
           // Add warning message to session so user knows some attachments weren't included
-          const failedNames = attachments
-            .filter((_, i) => storeResults[i].status === 'rejected')
+          const failedNames = outcome.failedAttachments
             .map(a => a.name)
             .join(', ')
           updateSessionById(sessionId, (s) => ({
@@ -2676,25 +2684,7 @@ export default function App() {
         // - Others: Use original FileAttachment
         // - All: Include storedPath so agent knows where files are stored
         // - Resized images: Use resizedBase64 instead of original large base64
-        processedAttachments = await Promise.all(
-          successfulAttachments.map(async (att, i) => {
-            const stored = storedAttachments?.[i]
-            if (!stored) {
-              console.error(`Missing stored attachment at index ${i}`)
-              return att // Fall back to original
-            }
-            // Include storedPath and markdownPath for all attachment types
-            // Agent will use Read tool to access text/office files via these paths
-            // If image was resized, use the resized base64 for Claude API
-            return {
-              ...att,
-              storedPath: stored.storedPath,
-              markdownPath: stored.markdownPath,
-              // Use resized base64 if available (for images that exceeded size limits)
-              base64: stored.resizedBase64 ?? att.base64,
-            }
-          })
-        )
+        processedAttachments = buildModelAttachments(outcome.storedAttachments, outcome.successfulAttachments)
       }
 
       // Step 3: Extract badges from mentions (sources/skills) with embedded icons
@@ -3148,9 +3138,12 @@ export default function App() {
 
   // Hydrate persisted attachment refs into full FileAttachment objects.
   //  - Track C (ref.content set): reconstruct directly from the inlined bytes.
-  //  - Track P (path-only): re-read from disk via the readUserAttachment RPC.
-  // Missing/moved files on Track P are silently dropped with a console warn — same
-  // UX as any other editor draft restore when the backing file is gone.
+  //    Its 20MB inline cap is unchanged (lib/drafts.ts CONTENT_PERSIST_CAP).
+  //  - Track P (path-only): POO-330 (A3) restores through file:describeAttachment —
+  //    metadata only, no content read (the old 50MB readUserAttachment whole-file
+  //    read is gone for path-backed drafts). Missing/moved/out-of-scope files are
+  //    silently dropped with a console warn — same UX as any other editor draft
+  //    restore when the backing file is gone.
   const hydrateDraftAttachments = useCallback(async (sessionId: string): Promise<FileAttachment[]> => {
     const attachments = sessionDraftsRef.current.get(sessionId)?.attachments
     const refs = Array.isArray(attachments) ? attachments : []
@@ -3161,7 +3154,10 @@ export default function App() {
           return attachmentFromContentRef(ref)
         }
         try {
-          const attachment = await window.electronAPI.readUserAttachment(ref.path)
+          const attachment = await attachmentFromPathRef(
+            ref,
+            input => window.electronAPI.describeAttachment(input),
+          )
           if (!attachment) {
             console.warn('[drafts] Attachment missing on restore, dropping:', ref.path)
             return null
