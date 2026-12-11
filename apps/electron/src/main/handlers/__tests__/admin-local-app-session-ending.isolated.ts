@@ -43,6 +43,48 @@ function createDeferred<T>() {
   return { promise, resolve, reject }
 }
 
+// Partial-mock baseline: load the real contract/type modules (not the mocked
+// barrel) so the barrel mocks below can expose the exports that product code
+// now imports from '@polo-ai/shared/admin' (POO-333 组B).
+const actualNativeInstallationsContract = await import(
+  '../../../../../../packages/shared/src/admin/native-installations-contract'
+)
+const actualSkillTurnContract = await import(
+  '../../../../../../packages/shared/src/admin/skill-turn-contract'
+)
+const actualProjectSkillsContract = await import(
+  '../../../../../../packages/shared/src/admin/project-skills-contract'
+)
+const actualAdminTypes = await import('../../../../../../packages/shared/src/admin/types')
+const actualCredentials = await import(
+  '../../../../../../packages/shared/src/credentials/index'
+)
+// Real server-core runtime namespaces, loaded through the relative (mock-linked)
+// graph. They are re-registered under their package specifiers below so every
+// package-spelled import in the electron chain binds the SAME instances the
+// relative-imported admin handler uses (single runtime-state graph).
+const actualServerCoreAdmin = await import(
+  '../../../../../../packages/server-core/src/handlers/rpc/admin'
+)
+const actualServerCoreRuntimeIndex = await import(
+  '../../../../../../packages/server-core/src/runtime/index'
+)
+const actualServerCoreProductSpaceExecutions = await import(
+  '../../../../../../packages/server-core/src/runtime/product-space-executions'
+)
+const actualServerCoreTrustedStartGate = await import(
+  '../../../../../../packages/server-core/src/runtime/trusted-start-gate'
+)
+const actualServerCoreCatalogAuthority = await import(
+  '../../../../../../packages/server-core/src/runtime/product-space-catalog-authority'
+)
+const actualServerCoreLegacyStateCleaners = await import(
+  '../../../../../../packages/server-core/src/runtime/legacy-state-cleaners'
+)
+const actualServerCorePublishBinding = await import(
+  '../../../../../../packages/server-core/src/runtime/publish-binding'
+)
+
 const scope: CatalogLocalAppScope = {
   kind: 'catalog',
   accountId: 'account\0a',
@@ -81,6 +123,20 @@ let getAppCatalogAdmin: (
 ) => Promise<unknown> = defaultGetAppCatalogAdmin
 let listOrganizationsAdmin: (accessToken: string) => Promise<unknown> =
   async () => ({ organizations: [] })
+// POO-333 组B: requireFreshAuthorizedCatalogApp now reads the negotiated
+// ProductSpace surfaces off the same AdminClient; default to the signed-in
+// active-space answer the session-ending tests assume.
+let listProductSpacesAdmin: (accessToken: string) => Promise<unknown> = async () => ({
+  productSpaces: [{
+    id: scope.organizationId,
+    accessMode: 'active',
+    kind: 'organization',
+  }],
+})
+let getProductSpaceCatalogAdmin: (
+  accessToken: string,
+  context: unknown,
+) => Promise<unknown> = async () => ({ entries: [] })
 let tokensExpired = false
 let denyCatalogCacheError: Error | null = null
 let saveCatalogError: Error | null = null
@@ -127,14 +183,13 @@ async function defaultGetAppCatalogAdmin(
     : { notModified: true }
 }
 
-class TestAdminError extends Error {
-  readonly errorCode: string
-  readonly status?: number
-
-  constructor(message: string, errorCode: string, options?: { status?: number }) {
-    super(message)
-    this.errorCode = errorCode
-    this.status = options?.status
+// Extends the REAL AdminError (loaded before the barrel mock below) so every
+// cross-module `instanceof AdminError` in product code — including modules
+// that import concrete files (authorization, secure-storage) rather than the
+// mocked barrel — recognizes test-thrown errors.
+class TestAdminError extends actualAdminTypes.AdminError {
+  constructor(message: string, errorCode: any, options?: { status?: number }) {
+    super(message, errorCode, options)
   }
 }
 
@@ -164,6 +219,14 @@ class TestAdminClient {
   listOrganizations(accessToken: string): Promise<unknown> {
     return listOrganizationsAdmin(accessToken)
   }
+
+  listProductSpaces(accessToken: string): Promise<unknown> {
+    return listProductSpacesAdmin(accessToken)
+  }
+
+  getProductSpaceCatalog(accessToken: string, context: unknown): Promise<unknown> {
+    return getProductSpaceCatalogAdmin(accessToken, context)
+  }
 }
 
 const credentialManager = {
@@ -178,6 +241,12 @@ const credentialManager = {
     tokens = null
     return existed
   },
+  // POO-333 组B: endAdminSession now proves deletion with a presence read.
+  async inspectAdminCredentialPresence(): Promise<
+    { status: 'absent' } | { status: 'found' } | { status: 'unreadable_or_invalid'; reason: string }
+  > {
+    return tokens === null ? { status: 'absent' } : { status: 'found' }
+  },
   async deleteLlmCredentials(): Promise<void> {},
   isExpired(): boolean {
     return tokensExpired
@@ -190,27 +259,80 @@ const credentialManager = {
   },
 }
 
-mock.module('@polo-ai/shared/credentials', () => ({
-  getCredentialManager: () => credentialManager,
+// app-sdk-service (loaded transitively via ../local-apps → app-sdk-service)
+// imports { app, ipcMain, shell } from 'electron' at module load; bun test has
+// no real electron runtime, so stub the surface these paths touch.
+mock.module('electron', () => ({
+  app: {
+    isPackaged: false,
+    getAppPath: () => process.cwd(),
+  },
+  ipcMain: {
+    handle: () => {},
+    handleOnce: () => {},
+    on: () => {},
+    once: () => {},
+    removeAllListeners: () => {},
+  },
+  shell: {
+    openExternal: async () => {},
+    openPath: async () => '',
+  },
 }))
 
-mock.module('@polo-ai/shared/config', () => ({
+// Dual registration (same pattern as admin.isolated.ts's commit-module mock):
+// bun keys mock re-binding by how the registering file resolves the specifier,
+// so the shared barrels are registered under BOTH the package spelling and the
+// file-path spelling server-core modules resolve to from their own tree.
+const credentialsMock = () => ({
+  // Real barrel namespace (CredentialStorageError and the rest of the value
+  // surface product modules import); only the manager itself is replaced.
+  ...actualCredentials,
+  getCredentialManager: () => credentialManager,
+  // App-SDK session/image services import this from the barrel at module
+  // load; session-ending tests never spawn an SDK session, so fail closed.
+  startInvocationCredentialProxy: async () => {
+    throw new Error('Invocation credential proxy is not available in this test')
+  },
+})
+mock.module('@polo-ai/shared/credentials', credentialsMock)
+mock.module(
+  '../../../../../../packages/shared/src/credentials/index',
+  credentialsMock,
+)
+
+const configMock = () => ({
   getAdminUrl: () => 'https://admin.example.com',
   getAdminConfigVersion: () => undefined,
   setAdminConfigVersion: () => {},
   getLlmConnections: () => [],
+  getLlmConnection: () => null,
   addLlmConnection: () => true,
   updateLlmConnection: () => true,
   deleteLlmConnection: () => true,
   setDefaultLlmConnection: () => true,
+  setBrowserFastDeciderEnabled: () => {},
+  setGenerativeUiRemoteCapability: () => {},
+  setWebAppArtifactPolicy: () => {},
+  // native-installations runtime reads CONFIG_DIR at module load
+  CONFIG_DIR: '/tmp/polo-test-config',
   // Trusted caller-Workspace existence check (POO-54 START path); session
   // ending tests never start a ProductSpace runtime.
   getWorkspaceByNameOrId: () => null,
-}))
+})
+mock.module('@polo-ai/shared/config', configMock)
+mock.module('../../../../../../packages/shared/src/config/index', configMock)
 
-mock.module('@polo-ai/shared/admin', () => ({
+const adminBarrelMock = () => ({
   AdminClient: TestAdminClient,
   AdminError: TestAdminError,
+  // Value exports product modules now import from the barrel (POO-333 组B):
+  // contract schemas/types and the local error-code table are the real
+  // module namespaces so behavior stays closed.
+  ...actualNativeInstallationsContract,
+  ...actualSkillTurnContract,
+  ...actualProjectSkillsContract,
+  ...actualAdminTypes,
   analyzeCreatorAppPayload: () => ({ status: 'invalid', message: 'not configured' }),
   createCanonicalCreatorAppBundle: () => { throw new Error('not configured') },
   decodeCreatorAppPayloadZip: () => { throw new Error('not configured') },
@@ -315,7 +437,21 @@ mock.module('@polo-ai/shared/admin', () => ({
     }
     return [catalog]
   },
-}))
+})
+mock.module('@polo-ai/shared/admin', adminBarrelMock)
+mock.module('../../../../../../packages/shared/src/admin/index', adminBarrelMock)
+
+// Identity re-registration: expose the relative-graph real namespaces under
+// their package specifiers so electron modules (local-app-runtime/index,
+// local-apps.ts, app-sdk-service.ts) resolve the SAME admin handler and
+// runtime-state instances as the test (single graph, shared state).
+mock.module('@polo-ai/server-core/handlers/rpc/admin', () => actualServerCoreAdmin)
+mock.module('@polo-ai/server-core/runtime', () => actualServerCoreRuntimeIndex)
+mock.module('@polo-ai/server-core/runtime/product-space-executions', () => actualServerCoreProductSpaceExecutions)
+mock.module('@polo-ai/server-core/runtime/trusted-start-gate', () => actualServerCoreTrustedStartGate)
+mock.module('@polo-ai/server-core/runtime/product-space-catalog-authority', () => actualServerCoreCatalogAuthority)
+mock.module('@polo-ai/server-core/runtime/legacy-state-cleaners', () => actualServerCoreLegacyStateCleaners)
+mock.module('@polo-ai/server-core/runtime/publish-binding', () => actualServerCorePublishBinding)
 
 mock.module('../../local-app-runtime', () => ({
   getScopedLocalAppRuntimeRegistry: () => {
@@ -329,13 +465,27 @@ mock.module('../../local-app-runtime', () => ({
     throw new Error('ProductSpace runtime coordinator is not available in this test')
   },
   hasLocalAppRuntimeCoordinator: () => false,
+  // app-sdk-service imports these from the barrel at module load; the
+  // session-ending tests never create App SDK sessions, so path stubs mirroring
+  // the real layout (userData/local-apps/...) are sufficient.
+  createCatalogRuntimeAppId,
+  getLocalAppDataDir: (appId: string) => `/tmp/polo-test-local-apps/apps/${appId}/data`,
+  getLocalAppVersionDir: (appId: string, version: string) =>
+    `/tmp/polo-test-local-apps/apps/${appId}/versions/${version}`,
   LocalAppRuntimeError,
   MAX_CATALOG_STATUS_SCOPES,
   validateCatalogLocalAppScope,
 }))
 
+// NOTE: admin.ts must be imported by RELATIVE path. bun mock.module bindings
+// registered from this electron test only re-link server-core modules pulled
+// in through a relative specifier; the package-spelled import binds the REAL
+// credential manager and every test then reads "Admin session is not logged
+// in". The identity re-registrations above route the package-spelled imports
+// of the electron chain (local-app-runtime/index, local-apps.ts,
+// app-sdk-service.ts) to these SAME instances, so runtime state stays shared.
 const { registerAdminHandlers } = await import(
-  '@polo-ai/server-core/handlers/rpc/admin'
+  '../../../../../../packages/server-core/src/handlers/rpc/admin'
 )
 const { registerLocalAppHandlers } = await import('../local-apps')
 const {
@@ -346,7 +496,7 @@ const {
   setRuntimeActiveProductSpaceAccount,
   stopRegisteredProductSpaceExecutionsForAccount,
 } = await import(
-  '@polo-ai/server-core/runtime/product-space-executions'
+  '../../../../../../packages/server-core/src/runtime/product-space-executions'
 )
 
 function createSignedInTokens(): StoredTokens {
@@ -1472,11 +1622,21 @@ describe('Admin session and scoped local app production wiring', () => {
     })
     tokens = createSignedInTokens()
     accessMode = 'online'
-    getAppCatalogAdmin = async () => ({
-      notModified: false,
-      appConfigVersion: 'catalog-v2',
-      apps: [],
-    })
+    // The START flow now re-checks a fresh Catalog before entering the
+    // runtime: serve the retained app until the start has entered, then
+    // withdraw it for the in-flight sync (POO-333 组B fixture update).
+    let withdrawAfterEnter = false
+    getAppCatalogAdmin = async () => withdrawAfterEnter
+      ? {
+          notModified: false,
+          appConfigVersion: 'catalog-v2',
+          apps: [],
+        }
+      : {
+          notModified: false,
+          appConfigVersion: 'catalog-v1',
+          apps: [catalog.apps[0]!],
+        }
     const { handlers, context } = registerProductionHandlers(root, {
       onAdminCatalogAppsWithdrawn: (
         accountId,
@@ -1500,6 +1660,7 @@ describe('Admin session and scoped local app production wiring', () => {
 
     const pendingStart = start(context, scope)
     await startEntered.promise
+    withdrawAfterEnter = true
     const pendingSync = sync(
       context,
       scope.organizationId,
@@ -1741,7 +1902,9 @@ describe('Admin session and scoped local app production wiring', () => {
     expect(managerFactoryCalls).toBe(1)
     expect(managerCalls).toEqual(['stop', 'uninstall'])
 
-    const { availability: _availability, ...networkApp } = catalog.apps[0]!
+    // POO-333 组B: keep availability — the START flow's fresh Catalog re-check
+    // now requires the replacement app to be available.
+    const networkApp = catalog.apps[0]!
     saveCatalogError = null
     getAppCatalogAdmin = async () => ({
       notModified: false,
@@ -1838,18 +2001,29 @@ describe('Admin session and scoped local app production wiring', () => {
     })
     tokens = createSignedInTokens()
     accessMode = 'online'
-    const { availability: _availability, ...networkApp } = catalog.apps[0]!
-    getAppCatalogAdmin = async () => ({
-      notModified: false,
-      appConfigVersion: 'catalog-v2',
-      apps: [networkApp],
-    })
+    // The START flow now re-checks a fresh Catalog before entering: serve the
+    // retained app at the cached version until the start has entered, then
+    // let the sync refresh to catalog-v2 with the app still retained
+    // (POO-333 组B fixture update; availability must stay on the app).
+    let refreshedAfterEnter = false
+    getAppCatalogAdmin = async () => refreshedAfterEnter
+      ? {
+          notModified: false,
+          appConfigVersion: 'catalog-v2',
+          apps: [{ ...catalog.apps[0]! }],
+        }
+      : {
+          notModified: false,
+          appConfigVersion: 'catalog-v1',
+          apps: [catalog.apps[0]!],
+        }
     const { handlers, context } = registerProductionHandlers(root)
     const start = handlers.get(RPC_CHANNELS.localApps.START)!
     const sync = handlers.get(RPC_CHANNELS.admin.SYNC_APP_CATALOG)!
 
     const pendingStart = start(context, scope)
     await startEntered.promise
+    refreshedAfterEnter = true
     await expect(sync(context, scope.organizationId, { force: true }))
       .resolves.toMatchObject({
         success: true,
@@ -1900,19 +2074,31 @@ describe('Admin session and scoped local app production wiring', () => {
     tokens = createSignedInTokens()
     accessMode = 'online'
     const currentApp = catalog.apps[0]!
-    getAppCatalogAdmin = async () => ({
-      notModified: false,
-      appConfigVersion: 'catalog-v2',
-      apps: [{
-        ...currentApp,
-        deliveryMode: 'remote_url',
-        remoteUrl: 'https://catalog.example/changed-mode',
-        currentRelease: undefined,
-      }],
-    })
+    // The START flow now re-checks a fresh Catalog before entering: serve the
+    // mode-changed app at the CACHED version until the start has entered, then
+    // fail the fetch so the in-flight sync degrades to the cache instead of
+    // refreshing over the entered local runtime (POO-333 组B fixture update).
+    let failCatalogFetch = false
+    getAppCatalogAdmin = async () => {
+      if (failCatalogFetch) {
+        // Temporary admin failure so the sync degrades to the offline cache.
+        throw new TestAdminError('catalog unreachable', 'SERVER_ERROR')
+      }
+      return {
+        notModified: false,
+        appConfigVersion: 'catalog-v1',
+        apps: [{
+          ...currentApp,
+          deliveryMode: 'remote_url',
+          remoteUrl: 'https://catalog.example/changed-mode',
+          currentRelease: undefined,
+        }],
+      }
+    }
     const { handlers, context } = registerProductionHandlers(root)
     const pendingStart = handlers.get(RPC_CHANNELS.localApps.START)!(context, scope)
     await startEntered.promise
+    failCatalogFetch = true
 
     await expect(handlers.get(RPC_CHANNELS.admin.SYNC_APP_CATALOG)!(
       context,
@@ -1971,23 +2157,30 @@ describe('Admin session and scoped local app production wiring', () => {
     })
     tokens = createSignedInTokens()
     accessMode = 'online'
-    const currentApp = catalog.apps[0]!
-    getAppCatalogAdmin = async () => ({
-      notModified: false,
-      appConfigVersion: 'catalog-v2',
-      apps: [{
-        ...currentApp,
-        deliveryMode: 'remote_url',
-        remoteUrl: 'https://catalog.example/changed-mode',
-        currentRelease: undefined,
-      }],
-    })
+    // The INSTALL flow now re-checks a fresh Catalog before entering, and a
+    // mode change to remote_url (no local release) is refused before any
+    // runtime is entered. The entered-install premise therefore moves to the
+    // sync: once the install has entered, the fetch fails with a temporary
+    // admin failure so the sync degrades to the offline cache and the local
+    // install completes undisturbed (POO-333 组B fixture update).
+    let failCatalogFetch = false
+    getAppCatalogAdmin = async () => {
+      if (failCatalogFetch) {
+        throw new TestAdminError('catalog unreachable', 'SERVER_ERROR')
+      }
+      return {
+        notModified: false,
+        appConfigVersion: 'catalog-v1',
+        apps: [catalog.apps[0]!],
+      }
+    }
     const { handlers, context } = registerProductionHandlers(root)
     const pendingInstall = handlers.get(RPC_CHANNELS.localApps.INSTALL)!(
       context,
       installRequest(),
     )
     await installEntered.promise
+    failCatalogFetch = true
 
     await expect(handlers.get(RPC_CHANNELS.admin.SYNC_APP_CATALOG)!(
       context,
@@ -2057,11 +2250,21 @@ describe('Admin session and scoped local app production wiring', () => {
     })
     tokens = createSignedInTokens()
     accessMode = 'online'
-    getAppCatalogAdmin = async () => ({
-      notModified: false,
-      appConfigVersion: 'catalog-v2',
-      apps: [],
-    })
+    // The INSTALL flow now re-checks a fresh Catalog before entering: serve
+    // the retained app until the install has entered, then withdraw it for
+    // the in-flight sync (POO-333 组B fixture update).
+    let withdrawAfterEnter = false
+    getAppCatalogAdmin = async () => withdrawAfterEnter
+      ? {
+          notModified: false,
+          appConfigVersion: 'catalog-v2',
+          apps: [],
+        }
+      : {
+          notModified: false,
+          appConfigVersion: 'catalog-v1',
+          apps: [catalog.apps[0]!],
+        }
     const { handlers, context } = registerProductionHandlers(root)
     const install = handlers.get(RPC_CHANNELS.localApps.INSTALL)!
     const sync = handlers.get(RPC_CHANNELS.admin.SYNC_APP_CATALOG)!
@@ -2072,6 +2275,7 @@ describe('Admin session and scoped local app production wiring', () => {
       (error: unknown) => ({ success: false as const, error }),
     )
     await installEntered.promise
+    withdrawAfterEnter = true
     await expect(sync(context, scope.organizationId, { force: true }))
       .resolves.toMatchObject({
         success: true,
@@ -2157,11 +2361,21 @@ describe('Admin session and scoped local app production wiring', () => {
         sortOrder: index + 1,
       })),
     }
-    getAppCatalogAdmin = async () => ({
-      notModified: false,
-      appConfigVersion: 'catalog-v2',
-      apps: [],
-    })
+    // The INSTALL flow now re-checks a fresh Catalog before entering: serve
+    // the retained app until the install has entered, then withdraw it for
+    // the in-flight sync (POO-333 组B fixture update).
+    let withdrawAfterEnter = false
+    getAppCatalogAdmin = async () => withdrawAfterEnter
+      ? {
+          notModified: false,
+          appConfigVersion: 'catalog-v2',
+          apps: [],
+        }
+      : {
+          notModified: false,
+          appConfigVersion: 'catalog-v1',
+          apps: [catalog.apps[0]!],
+        }
     let retainedScans = 0
     const { handlers, context } = registerProductionHandlers(root, {
       getRetainedCatalogAppIds: async (accountId, organizationId) => {
@@ -2182,6 +2396,7 @@ describe('Admin session and scoped local app production wiring', () => {
       installRequest(),
     )
     await installEntered.promise
+    withdrawAfterEnter = true
     const pendingSync = handlers.get(RPC_CHANNELS.admin.SYNC_APP_CATALOG)!(
       context,
       scope.organizationId,

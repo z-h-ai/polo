@@ -27,7 +27,12 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 // Bun does not execute Vite import.meta.glob in the theme loader.
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 
-GlobalRegistrator.register()
+// Register only when no window exists yet (shared bun test process): another
+// test file may have registered Happy DOM first — see
+// HomePage.real-hook-runtime-boundary.test.ts for the same pattern.
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register()
+}
 HTMLElement.prototype.scrollIntoView ??= () => {}
 setupI18n()
 
@@ -49,16 +54,15 @@ const MYAPPS_CONTRACT = 'poo205-contract-r1'
 let appCatalogHook: any
 let installedApps: Array<Record<string, unknown>> = []
 /**
- * R16 dialog: the AppShell surface is mocked so the dialog's
- * useActiveWorkspace resolves (a real provider is app-level). It ALSO hands
- * useMyApps its workspaceId scope leg — which under RTL's synchronous act
- * flush makes the hook's scope-identity guard discard its first response and
- * stick the section in `home-my-apps-loading`. So the flag stays FALSE (the
- * hook idles honestly: loading=false, errorCode=null — `myAppsReady`) for
- * every layout test, and flips true only in the one test that needs the
- * workspace-scoped dialog open, plus the deliberate loading-not-merge case.
+ * The AppShell surface is mocked so the dialog's useActiveWorkspace resolves
+ * (a real provider is app-level). Since POO-205 C12 the 我的应用 partition
+ * gates on the hook's COMMITTED scope — whose workspace leg comes from this
+ * mock — so the shell value is ALWAYS present: without it `myApps.scope`
+ * stays null and the partition (home-my-apps / home-myapp-card /
+ * home-my-apps-empty) never mounts at all. The deliberate loading-not-merge
+ * case keeps the same leg and simply never resolves `myAppsList`.
  */
-let appShellAvailable = false
+let appShellAvailable = true
 
 mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
@@ -226,8 +230,29 @@ function workApp(
   }
 }
 
-/** A catalog row that lands in the 我的应用 partition: a `self` source whose
- * catalogEntryId sits in the trusted memberCatalogEntryIds index. */
+/** One myapps:list row (C12: the partition renders the LIST rows directly —
+ * each row IS a MyAppSummary, no catalog-row correlation anymore). */
+function myAppRow(appId: string, name: string): Record<string, unknown> {
+  return {
+    appId,
+    name,
+    description: `${name} description`,
+    ownerAccountId: ACCOUNT_ID,
+    runtime: 'static',
+    publishedEntryId: null,
+    publishedAt: null,
+    version: '1.0.0',
+    sizeBytes: 1024,
+    createdAt: '2026-11-09T00:00:00.000Z',
+    updatedAt: '2026-11-09T00:00:00.000Z',
+  }
+}
+
+/** A published member work as the Catalog carries it: a `self` source whose
+ * catalogEntryId sits in the trusted memberCatalogEntryIds index — the
+ * projection splits it out of the shared grid (it feeds the phase count and
+ * the split-vacuum contract), while the partition's row renders from the
+ * myapps:list wire. */
 function memberDirectoryApp(): CatalogApp {
   return workApp('my-entry', '我的画布应用', 0, {
     catalogSources: [{ kind: 'self', name: 'self' }],
@@ -317,7 +342,7 @@ beforeEach(async () => {
   productSpaceListSkills.mockReset()
   getSkills.mockClear()
   installedApps = []
-  appShellAvailable = false
+  appShellAvailable = true
   myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
     contractVersion: MYAPPS_CONTRACT,
     productSpaceId: scope.productSpaceId,
@@ -409,10 +434,16 @@ describe('C11 IA 顺序 (R15)', () => {
   })
 
   it('我的应用分区行渲染在共享网格之后（工具栏 → 网格行 → myapp 行）', async () => {
+    // C12 (R14): the partition's rows come from the myapps:list wire — the
+    // catalog holds only the shared row, the list supplies the member row.
+    myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
+      contractVersion: MYAPPS_CONTRACT,
+      productSpaceId: scope.productSpaceId,
+      apps: [myAppRow('my-app-1', '我的画布应用')],
+    }))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
       workApp('shared-1', 'Shared App', 0),
-      memberDirectoryApp(),
-    ]), {}, { memberCatalogEntryIds: { 'my-entry': { publishedAt: '2026-11-09T00:00:00.000Z' } } })
+    ]))
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-myapp-card')).toBeTruthy())
     expectOrdered(testidOrder([
@@ -446,6 +477,16 @@ describe('C11 空态合并 (R15)', () => {
   })
 
   it('仅共享目录为空而我的应用有行：共享空态 face + 我的应用行，不合并', async () => {
+    // C12 state shape: the partition's ROW renders from the myapps:list wire,
+    // while the published member Catalog entry (split by the trusted
+    // memberCatalogEntryIds index) keeps the projection phase at 'ready' —
+    // a space holding only member rows is READY, so the shared grid shows
+    // its own split vacuum instead of the merged page vacuum.
+    myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
+      contractVersion: MYAPPS_CONTRACT,
+      productSpaceId: scope.productSpaceId,
+      apps: [myAppRow('my-app-1', '我的画布应用')],
+    }))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
       memberDirectoryApp(),
     ]), {}, { memberCatalogEntryIds: { 'my-entry': {} } })
@@ -466,14 +507,10 @@ describe('C11 空态合并 (R15)', () => {
   })
 
   it('我的应用读取未完成绝不参与合并：分区自己的 loading face + 共享空态保留合并前文案', async () => {
-    // The hook reads myApps only when the workspace scope leg exists
-    // (appShellAvailable); under RTL's synchronous act flush its scope-
-    // identity guard makes a COMPLETED read unreachable (the first response
-    // is discarded), so the reachable "not verifiably empty" state here is
-    // the pending read — the same myAppsReady=false branch the error face
-    // takes. A never-resolving wire keeps the section in its own face while
-    // the shared vacuum must keep the PRE-merge copy.
-    appShellAvailable = true
+    // A never-resolving myapps wire keeps the partition verifiably
+    // NOT-empty-proof (loading=true → myAppsReady=false — the same branch
+    // the error face takes), so the shared vacuum must keep the PRE-merge
+    // copy while the section shows its own loading face.
     myAppsList.mockImplementation(() => new Promise(() => {}))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))

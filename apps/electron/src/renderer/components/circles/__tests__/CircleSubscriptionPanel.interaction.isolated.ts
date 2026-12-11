@@ -83,13 +83,25 @@ const {
 
 const CONTROLLED_ORIGIN = 'https://creator.polo.z-h-ai.com'
 
+/**
+ * Relative fixture instants: an IN-PERIOD paid subscription must sit ahead of
+ * the real clock, so its period end (and the renewal preview window) is
+ * generated from Date.now() instead of a hardcoded date that ages into the
+ * past. UTC ISO strings keep formatSubscriptionDate's calendar display
+ * deterministic. Explicit past dates stay hardcoded where the fixture MEANS a
+ * past instant (natural expiry, historical order records).
+ */
+function isoDaysFromNow(days: number): string {
+  return new Date(Date.now() + days * 86_400_000).toISOString()
+}
+
 function circleFixture(overrides: Partial<MemberCircleSnapshot> = {}): MemberCircleSnapshot {
   return {
     membershipId: 'membership-monthly-fixture',
     status: 'active',
     billingKind: 'paid',
     modeTransitionEndsAt: null,
-    currentPeriodEnd: '2026-11-02T00:00:00.000Z',
+    currentPeriodEnd: isoDaysFromNow(30),
     joinSource: 'share_link',
     joinedAt: '2026-09-01T00:00:00.000Z',
     circle: {
@@ -110,7 +122,7 @@ function membershipFixture(overrides: Partial<MemberMembership> = {}): MemberMem
     status: 'active',
     billingKind: 'paid',
     modeTransitionEndsAt: null,
-    currentPeriodEnd: '2026-11-02T00:00:00.000Z',
+    currentPeriodEnd: isoDaysFromNow(30),
     suspendedReason: null,
     joinedAt: '2026-09-01T00:00:00.000Z',
     updatedAt: '2026-09-01T00:00:00.000Z',
@@ -181,10 +193,11 @@ function previewFixture(overrides: Partial<MemberCircleRenewalPreview> = {}): Me
     periodKind: 'calendar_month',
     priceMinor: 3900,
     currency: 'CNY',
-    anchorAt: '2026-11-02T00:00:00.000Z',
-    projectedPeriodStartAt: '2026-11-02T00:00:00.000Z',
-    projectedPeriodEndAt: '2026-12-02T00:00:00.000Z',
-    periodCapEndAt: '2027-11-02T00:00:00.000Z',
+    // The renewal window starts at the CURRENT period's end (ahead of now).
+    anchorAt: isoDaysFromNow(30),
+    projectedPeriodStartAt: isoDaysFromNow(30),
+    projectedPeriodEndAt: isoDaysFromNow(60),
+    periodCapEndAt: isoDaysFromNow(395),
     canRenew: true,
     capReason: null,
     ...overrides,
@@ -349,7 +362,8 @@ describe('subscription display helpers', () => {
 
 describe('P70-SUBSCRIPTION-01: identity, single occurrence, authoritative period', () => {
   it('shows circle identity and effective status in the header; monthly wording from preview', async () => {
-    renderPanel()
+    const membership = membershipFixture()
+    renderPanel({ membership })
     expect(screen.getByTestId('circle-subscription-circle-name').textContent).toBe('晨星设计圈')
     const status = await screen.findByTestId('circle-subscription-status')
     expect(status.getAttribute('data-status')).toBe('active')
@@ -357,47 +371,49 @@ describe('P70-SUBSCRIPTION-01: identity, single occurrence, authoritative period
     expect(period.textContent).toContain('月度订阅')
     expect(period.textContent).toContain(price(3900))
     expect(period.textContent).toContain('/ 月')
-    // Validity is the membership currentPeriodEnd, rendered ONCE.
+    // Validity is the membership currentPeriodEnd, rendered ONCE — the same
+    // UTC calendar date formatSubscriptionDate derives from the fixture.
     const validity = screen.getByTestId('circle-subscription-validity-value')
-    expect(validity.textContent).toContain('有效至 2026-11-02')
+    expect(validity.textContent).toContain(`有效至 ${formatSubscriptionDate(membership.currentPeriodEnd!)}`)
   })
 
   it('stays active while the current paid period runs and only the renewal order is pending', async () => {
-    renderPanel({
-      membership: membershipFixture({
-        paymentOrders: [
-          {
-            orderId: 'order-renewal-pending',
-            storedStatus: 'pending',
-            amountMinor: 3900,
-            currency: 'CNY',
-            effectivePaymentStatus: 'pending',
-            correction: null,
-          },
-          {
-            orderId: 'order-current-paid',
-            storedStatus: 'paid',
-            amountMinor: 3900,
-            currency: 'CNY',
-            effectivePaymentStatus: 'paid',
-            correction: null,
-          },
-        ],
-      }),
+    const membership = membershipFixture({
+      paymentOrders: [
+        {
+          orderId: 'order-renewal-pending',
+          storedStatus: 'pending',
+          amountMinor: 3900,
+          currency: 'CNY',
+          effectivePaymentStatus: 'pending',
+          correction: null,
+        },
+        {
+          orderId: 'order-current-paid',
+          storedStatus: 'paid',
+          amountMinor: 3900,
+          currency: 'CNY',
+          effectivePaymentStatus: 'paid',
+          correction: null,
+        },
+      ],
     })
+    renderPanel({ membership })
     const status = await screen.findByTestId('circle-subscription-status')
     expect(status.getAttribute('data-status')).toBe('active')
     expect(screen.getByTestId('circle-subscription-validity-value').textContent)
-      .toContain('有效至 2026-11-02')
+      .toContain(`有效至 ${formatSubscriptionDate(membership.currentPeriodEnd!)}`)
   })
 
   it('renders price and period exactly once (no duplication anywhere in the section)', async () => {
-    const { container } = renderPanel()
+    const membership = membershipFixture()
+    const { container } = renderPanel({ membership })
     await screen.findByTestId('circle-subscription-renew')
+    const validUntil = `有效至 ${formatSubscriptionDate(membership.currentPeriodEnd!)}`
     const occurrences = container.textContent!.split(price(3900)).length - 1
     expect(occurrences).toBe(1)
     expect(container.textContent!.split('月度订阅').length - 1).toBe(1)
-    expect(container.textContent!.split('有效至 2026-11-02').length - 1).toBe(1)
+    expect(container.textContent!.split(validUntil).length - 1).toBe(1)
   })
 
   it('takes yearly wording from the preview period union, never from the list layer', async () => {
@@ -461,17 +477,19 @@ describe('P70-SUBSCRIPTION-01: identity, single occurrence, authoritative period
   })
 
   it('shows the authoritative next-period price fact once when provided', async () => {
+    // The next price takes effect at a FUTURE instant relative to the clock.
+    const nextPriceEffectiveAt = isoDaysFromNow(20)
     renderPanel({
       membership: membershipFixture({
         circle: {
           ...membershipFixture().circle,
           nextPeriodPriceMinor: 4900,
-          nextPriceEffectiveAt: '2026-12-01T00:00:00.000Z',
+          nextPriceEffectiveAt,
         },
       }),
     })
     const note = await screen.findByTestId('circle-subscription-next-price')
-    expect(note.textContent).toContain('2026-12-01')
+    expect(note.textContent).toContain(formatSubscriptionDate(nextPriceEffectiveAt))
     expect(note.textContent).toContain(price(4900))
   })
 
@@ -599,11 +617,14 @@ describe('P70-SUBSCRIPTION-03: expired recovery, order display, exit region', ()
   })
 
   it('POO-70 visual review R1 F3: a leave-ended membership (period still running) shows the restore badge and the revoked validity fact, and NO projected renewal', async () => {
+    // F1 leave receipt shape: expired while the paid period is still ahead —
+    // the leave/early-termination display state (period end generated ahead
+    // of the clock; the revocation fact must replace the date, not sit beside
+    // it).
+    const periodEnd = isoDaysFromNow(21)
     renderPanel({
       circle: circleFixture({ status: 'expired' }),
-      // F1 leave receipt shape: expired while the paid period (2026-10-25)
-      // is still ahead — the leave/early-termination display state.
-      membership: membershipFixture({ status: 'expired', currentPeriodEnd: '2026-10-25T00:00:00.000Z' }),
+      membership: membershipFixture({ status: 'expired', currentPeriodEnd: periodEnd }),
     })
     const status = await screen.findByTestId('circle-subscription-status')
     expect(status.getAttribute('data-status')).toBe('expired')
@@ -614,7 +635,8 @@ describe('P70-SUBSCRIPTION-03: expired recovery, order display, exit region', ()
     // future date; the 续费恢复 recovery entry stays.
     const validity = await screen.findByTestId('circle-subscription-validity-revoked')
     expect(validity.textContent).toContain('授权已撤销')
-    expect(screen.getByTestId('circle-subscription-validity-value').textContent).not.toContain('2026-10-25')
+    expect(screen.getByTestId('circle-subscription-validity-value').textContent)
+      .not.toContain(formatSubscriptionDate(periodEnd))
     const restore = await screen.findByTestId('circle-subscription-renew-restore')
     expect(restore.textContent).toContain('续费恢复')
     // The projected 续期 block contradicts the revoked authorization — hidden.

@@ -207,6 +207,14 @@ mock.module('@/context/TabShellContext', () => ({
   }),
 }))
 
+// The R8 block mounts the production HomePage, which in the real app always
+// runs inside the app shell. The 我的应用 partition's scope triple needs the
+// shell's activeWorkspaceId — without a shell context the partition gates
+// off (POO-205 C12) and its testid can never serve as the mount marker.
+mock.module('@/context/AppShellContext', () => ({
+  useOptionalAppShellContext: () => ({ activeWorkspaceId: 'unit-workspace' }),
+}))
+
 const {
   act,
   cleanup,
