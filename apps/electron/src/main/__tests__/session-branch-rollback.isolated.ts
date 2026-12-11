@@ -1,4 +1,11 @@
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
+
+// v0.57.0 的模块图开始有模块经 config barrel 取 CONFIG_DIR——mock 命名空间必须带上它，
+// 否则整链命名空间塌陷（bun 报 Export not found）。用私有临时目录，遵循审查 P3 的封闭性惯例。
+const mockConfigDir = mkdtempSync(join(tmpdir(), 'poo333-session-branch-config-'))
 
 const workspaceRootPath = '/tmp/ws-rollback'
 const workspace = {
@@ -66,6 +73,7 @@ function createTestSessionStorage() {
 }
 
 // Partial-mock baseline: import real modules via file paths (avoids recursive mock imports)
+const actualSharedConfigModule = await import('../../../../../packages/shared/src/config/index.ts')
 const actualSharedAgentModule = await import('../../../../../packages/shared/src/agent/index.ts')
 const actualSharedAgentBackendModule = await import('../../../../../packages/shared/src/agent/backend/index.ts')
 
@@ -109,7 +117,11 @@ mock.module('../logger', () => {
   }
 })
 
+// 真实命名空间展开（v0.57.0 后链上新增导出会逐个冒 SyntaxError，展开一次根治），
+// 再叠测试语义覆盖；CONFIG_DIR 指向私有临时目录，避免触碰真实 ~/.polo-ai。
 mock.module('@polo-ai/shared/config', () => ({
+  ...actualSharedConfigModule,
+  CONFIG_DIR: mockConfigDir,
   getWorkspaceByNameOrId: (id: string) => (id === workspace.id ? workspace : null),
   getWorkspaces: () => [workspace],
   loadConfigDefaults: () => ({
