@@ -27,9 +27,13 @@ export interface ProjectFactsTrashSectionProps {
   active?: boolean
   /** 「← 返回」 — back to the merged list (the library resets both sources). */
   onBack: () => void
+  /** After any restore/purge/refresh here: the HOST's merged list re-syncs
+   * too (its facts hook never left the active view, so a restored entry must
+   * not wait for the light poll to rejoin it). */
+  onEntryMutated?: () => void
 }
 
-export function ProjectFactsTrashSection({ scope, active = true, onBack }: ProjectFactsTrashSectionProps) {
+export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntryMutated }: ProjectFactsTrashSectionProps) {
   const { t } = useTranslation()
   const appShell = useAppShellContext()
   const isCompactMode = appShell.isCompactMode ?? false
@@ -54,7 +58,8 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack }: Proje
 
   const refresh = React.useCallback(() => {
     void facts.refresh()
-  }, [facts])
+    onEntryMutated?.()
+  }, [facts, onEntryMutated])
 
   const detailPanel = (variant: 'wide' | 'compact') => (
     <FactDetailPanel

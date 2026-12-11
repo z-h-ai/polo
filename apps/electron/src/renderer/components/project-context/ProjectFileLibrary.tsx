@@ -1048,6 +1048,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             scope={scope}
             active={active}
             onBack={() => setView('active')}
+            onEntryMutated={factsRefresh}
           />
         )}
         {confirmElement}
