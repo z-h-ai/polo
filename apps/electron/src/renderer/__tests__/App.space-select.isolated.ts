@@ -38,6 +38,35 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
   default: 'data:application/javascript,',
 }))
 
+// bun test has no Vite svg loader: the App import chain (ProviderSelectStep,
+// lib/provider-icons, MessagingPlatformIcon, PoloAiAppIcon) imports .svg
+// assets directly, so bun parses them as JSX and fails with "Expected JSX
+// element name but found "?"". Register a data-URL stub for every svg module
+// specifier before App is imported (POO-333 组B).
+const SVG_DATA_URL = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E'
+for (const svgSpec of [
+  '@/assets/polo_ai_logo_c.svg',
+  '@/assets/messaging-icons/telegram.svg',
+  '@/assets/messaging-icons/whatsapp.svg',
+  '@/assets/messaging-icons/lark.svg',
+  '@/assets/provider-icons/aws.svg',
+  '@/assets/provider-icons/azure.svg',
+  '@/assets/provider-icons/claude.svg',
+  '@/assets/provider-icons/copilot.svg',
+  '@/assets/provider-icons/google.svg',
+  '@/assets/provider-icons/huggingface.svg',
+  '@/assets/provider-icons/kimi.svg',
+  '@/assets/provider-icons/minimax.svg',
+  '@/assets/provider-icons/mistral.svg',
+  '@/assets/provider-icons/ollama.svg',
+  '@/assets/provider-icons/openai.svg',
+  '@/assets/provider-icons/openrouter.svg',
+  '@/assets/provider-icons/pi.svg',
+  '@/assets/provider-icons/vercel.svg',
+]) {
+  mock.module(svgSpec, () => ({ default: SVG_DATA_URL }))
+}
+
 const themeContextStub = {
   mode: 'light', colorTheme: 'default', font: 'system',
   setMode: () => {}, setColorTheme: () => {}, setFont: () => {},
