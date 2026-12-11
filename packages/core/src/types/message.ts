@@ -296,6 +296,16 @@ export interface StoredAttachment {
   markdownPath?: string;         // For Office files: converted markdown for Claude
   wasResized?: boolean;          // True if image was auto-resized for Claude API limits
   resizedBase64?: string;        // Base64 of resized image (only when wasResized=true, for Claude API)
+  /**
+   * POO-330 (D1): path-flow only — the ORIGINAL (pre-resize) image copy in the
+   * session attachment dir. Undefined when no resize happened.
+   */
+  originalPath?: string;
+  /**
+   * POO-330 (D1): sha256 of the ORIGINAL source file bytes, computed while the
+   * path-flow stream copy ran. Ground truth for later content comparisons.
+   */
+  contentSha256?: string;
 }
 
 /**

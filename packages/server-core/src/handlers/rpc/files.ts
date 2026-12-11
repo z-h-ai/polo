@@ -19,16 +19,25 @@ import {
   parse as parsePath,
   relative,
   sep,
+  basename,
 } from 'path'
 import { homedir } from 'os'
 import { validatePathFormat } from '../../utils/path-validation'
-import { randomUUID } from 'crypto'
-import { RPC_CHANNELS, type FileAttachment, type DirectoryListingResult } from '@polo-ai/shared/protocol'
+import { createHash, randomUUID } from 'crypto'
+import {
+  RPC_CHANNELS,
+  type FileAttachment,
+  type DirectoryListingResult,
+  type DescribeAttachmentRequest,
+  type DescribeAttachmentResult,
+  type StoreAttachmentByPathInput,
+} from '@polo-ai/shared/protocol'
 import type { StoredAttachment } from '@polo-ai/core/types'
-import { readFileAttachment, validateImageForClaudeAPI, IMAGE_LIMITS, IMAGE_TRANSCODE_UNSUPPORTED, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
+import { readFileAttachment, getFileType, getMimeType, validateImageForClaudeAPI, IMAGE_LIMITS, IMAGE_TRANSCODE_UNSUPPORTED, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
 import { validateSessionId } from '@polo-ai/shared/sessions'
 import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
+import type { PlatformServices } from '../../runtime/platform'
 import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import { MarkItDown } from 'markitdown-js'
 import type { RpcServer } from '@polo-ai/server-core/transport'
@@ -51,6 +60,8 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.file.READ_USER_ATTACHMENT,
   RPC_CHANNELS.file.STORE_ATTACHMENT,
   RPC_CHANNELS.file.GENERATE_THUMBNAIL,
+  RPC_CHANNELS.file.DESCRIBE_ATTACHMENT,
+  RPC_CHANNELS.file.STORE_ATTACHMENT_BY_PATH,
   RPC_CHANNELS.fs.SEARCH,
   RPC_CHANNELS.fs.LIST_DIRECTORY,
 ] as const
@@ -253,6 +264,295 @@ function classifyAttachmentStoreError(stage: AttachmentStoreStage, error: unknow
   if (stage === 'image_process') return 'invalid_image'
   if (stage === 'write_file') return 'write_failed'
   return 'unknown'
+}
+
+/** POO-330 (D1): describeAttachment's bounded folder walk — at most this many
+ * files are counted; beyond it the walk stops with `truncated: true`. Mutable
+ * bundle so unit tests can shrink the cap; production always runs 10,000. */
+export const DESCRIBE_FOLDER_STATS_LIMITS = {
+  maxFiles: 10_000,
+}
+
+/** POO-330 (D1): path-flow copy chunk — the source is streamed in blocks of
+ * this size, never read whole into the main process (POO-318's lesson). */
+const STREAM_COPY_CHUNK_BYTES = 1024 * 1024
+
+/** The session attachment store a path-flow (or base64) store writes into. */
+interface ResolvedSessionAttachmentStore {
+  storage: SessionStorage
+  sessionsRoot: string
+  attachmentsDir: string
+  isProjectSession: boolean
+}
+
+/**
+ * ONE session-attachment-dir setup for both attachment store handlers
+ * (POO-330 A1 extracted it from STORE_ATTACHMENT verbatim — same checks, same
+ * order, same error messages so the POO-255 diag classification is unchanged):
+ * caller workspace → sessionId validation → storage resolver → session identity
+ * (the caller's workspace must be able to derive the session's real directory)
+ * → symlink-refusing artifact-path assertions → private attachments dir.
+ * `workspaceId` is the CALLER's already-resolved workspace id.
+ */
+async function resolveSessionAttachmentStore(
+  deps: HandlerDeps,
+  workspaceId: string,
+  sessionId: string,
+  setStage: (stage: AttachmentStoreStage) => void,
+  /** POO-255: the project-session flag is decided the moment the store root
+   * is known — BEFORE the identity check can throw — so a failure unwinding
+   * through this helper still records it. */
+  onStoreRootKnown?: (isProjectSession: boolean) => void,
+): Promise<ResolvedSessionAttachmentStore> {
+  // SECURITY: Validate sessionId to prevent path traversal attacks
+  // This must happen before using sessionId in any file path operations
+  validateSessionId(sessionId)
+
+  const storage = deps.sessionStorage
+  if (!storage) throw new Error('Session storage resolver is unavailable')
+  setStage('resolve_session')
+  const workspace = deps.sessionManager.getWorkspaces()
+    .find(candidate => candidate.id === workspaceId)
+  if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
+  const managedSessionPath = deps.sessionManager.getSessionPath(sessionId)
+  if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
+  const storeRoot = deps.sessionManager.getSessionStoreRoot(sessionId)
+  onStoreRootKnown?.(storeRoot != null && storeRoot !== workspace.rootPath)
+  // POO-205 C5: the session's real directory must be one the CALLER's
+  // workspace can derive — the legacy root or one of its project stores.
+  const sessionPath = storeRoot
+    ? storage.listSessionDirCandidates(workspace.rootPath, sessionId)
+      .find(candidate => resolve(candidate) === resolve(managedSessionPath))
+    : undefined
+  if (!storeRoot || !sessionPath) {
+    throw new Error(`Session storage identity mismatch: ${sessionId}`)
+  }
+  // Every storage path is derived from the session's ACTUAL store root
+  // (project sessions live under project-sessions/{projectId}/) — never
+  // from `workspace.rootPath`, which would point them at the legacy root.
+  const sessionsRoot = storage.getSessionsRoot(storeRoot)
+  await assertSafeSessionArtifactPath(storage, sessionsRoot, sessionPath, false)
+  setStage('prepare_dir')
+  const attachmentsDir = storage.getAttachmentsPath(storeRoot, sessionId)
+  await assertSafeSessionArtifactPath(storage, sessionsRoot, attachmentsDir, true)
+  try {
+    await mkdir(attachmentsDir, {
+      recursive: false,
+      mode: PRIVATE_DIRECTORY_MODE,
+    })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  }
+  await assertSafeSessionArtifactPath(storage, sessionsRoot, attachmentsDir, false)
+  if (process.platform !== 'win32') {
+    await chmod(attachmentsDir, PRIVATE_DIRECTORY_MODE)
+  }
+  return {
+    storage,
+    sessionsRoot,
+    attachmentsDir,
+    isProjectSession: storeRoot !== workspace.rootPath,
+  }
+}
+
+/**
+ * POO-330 (D1): bounded directory walk for `file:describeAttachment` — the
+ * folder's stats WITHOUT reading contents: symlinks are never followed
+ * (Dirent type comes from readdir, so a symlinked child is skipped before any
+ * stat), the file count stops at {@link DESCRIBE_FOLDER_STATS_LIMITS.maxFiles}
+ * and reports `truncated`. Unreadable subtrees are skipped, not fatal.
+ */
+async function describeFolderStats(
+  dirPath: string,
+): Promise<{ fileCount: number; totalBytes: number; truncated: boolean }> {
+  let fileCount = 0
+  let totalBytes = 0
+  let truncated = false
+  const queue: string[] = [dirPath]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    let entries: import('fs').Dirent[]
+    try {
+      entries = await readdir(current, { withFileTypes: true })
+    } catch {
+      // Permissions / vanished mid-walk — skip the subtree, stay bounded.
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        queue.push(join(current, entry.name))
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (fileCount >= DESCRIBE_FOLDER_STATS_LIMITS.maxFiles) {
+        truncated = true
+        queue.length = 0
+        break
+      }
+      fileCount += 1
+      try {
+        const info = await stat(join(current, entry.name))
+        totalBytes += info.size
+      } catch {
+        // Vanished between readdir and stat — still counted, size unknown (0).
+      }
+    }
+  }
+  return { fileCount, totalBytes, truncated }
+}
+
+/**
+ * POO-330 (D1): CHUNKED + ASYNC stream copy of a local regular file into the
+ * session attachment dir, with the source sha256 computed alongside. Same
+ * defenses as {@link writePrivateSessionArtifact} (symlink-refusing path
+ * assertions, O_EXCL|O_NOFOLLOW creation, private file mode, unlink-on-error)
+ * but the bytes flow in {@link STREAM_COPY_CHUNK_BYTES} blocks — the main
+ * process never holds the whole file (POO-318's stall lesson).
+ */
+async function streamCopyIntoSessionArtifact(
+  storage: SessionStorage,
+  sessionsRoot: string,
+  destPath: string,
+  sourcePath: string,
+): Promise<{ sha256: string; size: number }> {
+  await assertSafeSessionArtifactPath(storage, sessionsRoot, destPath, true)
+  const flags = fsConstants.O_WRONLY
+    | fsConstants.O_CREAT
+    | fsConstants.O_EXCL
+    | (fsConstants.O_NOFOLLOW ?? 0)
+  const dest = await open(destPath, flags, PRIVATE_FILE_MODE)
+  const source = await open(sourcePath, 'r')
+  const hash = createHash('sha256')
+  let size = 0
+  try {
+    await assertSafeSessionArtifactPath(storage, sessionsRoot, destPath, false)
+    const destInfo = await dest.stat()
+    if (!destInfo.isFile()) throw new Error(`Refusing non-file attachment target: ${destPath}`)
+    const chunk = Buffer.alloc(STREAM_COPY_CHUNK_BYTES)
+    for (;;) {
+      const { bytesRead } = await source.read(chunk, 0, chunk.length, null)
+      if (bytesRead === 0) break
+      const block = chunk.subarray(0, bytesRead)
+      hash.update(block)
+      let offset = 0
+      while (offset < block.length) {
+        const { bytesWritten } = await dest.write(block, offset, block.length - offset)
+        if (bytesWritten <= 0) throw new Error('Attachment copy stalled: destination is not accepting writes')
+        offset += bytesWritten
+      }
+      size += bytesRead
+    }
+    await dest.sync()
+    if (process.platform !== 'win32') await chmod(destPath, PRIVATE_FILE_MODE)
+  } catch (error) {
+    await dest.close().catch(() => {})
+    await source.close().catch(() => {})
+    await assertSafeSessionArtifactPath(storage, sessionsRoot, destPath, false)
+      .then(() => unlink(destPath))
+      .catch(() => {})
+    throw error
+  }
+  const result = { sha256: hash.digest('hex'), size }
+  await dest.close()
+  await source.close()
+  return result
+}
+
+/**
+ * ONE image validation + resize pipeline for both attachment store handlers
+ * (POO-330 A1 extracted it from STORE_ATTACHMENT verbatim — same checks, same
+ * order, same error messages). Only called for images: this is the ONE place
+ * attachment bytes are held in memory, bounded by the same IMAGE_LIMITS the
+ * base64 flow always enforced. Returns the model-facing buffer and whether a
+ * resize happened — the CALLER decides where each version lands on disk.
+ */
+async function processImageForAttachment(
+  decoded: Buffer,
+  mimeType: string,
+  originalSize: number,
+  platform: PlatformServices,
+): Promise<{ buffer: Buffer; wasResized: boolean }> {
+  const log = platform.logger
+  const imageInspection = await inspectImageBuffer(decoded, platform.imageProcessor)
+  const imageSize = imageInspection.status === 'ok'
+    ? { width: imageInspection.width, height: imageInspection.height }
+    : null
+
+  // Determine if we should resize
+  let shouldResize = false
+  let targetSize: { width: number; height: number } | undefined
+
+  if (imageInspection.status === 'processor_unavailable') {
+    log.warn('Image processing unavailable while validating attachment:', imageInspection.error?.message ?? 'unknown error')
+    if (decoded.length > IMAGE_LIMITS.MAX_SIZE) {
+      throw new Error('Image processing is unavailable, so oversized images cannot be validated or resized automatically. Please attach a smaller image.')
+    }
+  } else if (imageInspection.status === 'invalid_image') {
+    throw new Error(imageInspection.error?.message || 'Invalid or unsupported image file')
+  } else {
+    // Validate image for Claude API
+    const validation = validateImageForClaudeAPI(decoded.length, imageSize!.width, imageSize!.height)
+
+    shouldResize = validation.needsResize ?? false
+    targetSize = validation.suggestedSize
+
+    if (!validation.valid && validation.errorCode === 'dimension_exceeded') {
+      // Image exceeds 8000px limit - calculate resize to fit within limits
+      const maxDim = IMAGE_LIMITS.MAX_DIMENSION
+      const scale = Math.min(maxDim / imageSize!.width, maxDim / imageSize!.height)
+      targetSize = {
+        width: Math.floor(imageSize!.width * scale),
+        height: Math.floor(imageSize!.height * scale),
+      }
+      shouldResize = true
+      log.info(`Image exceeds ${maxDim}px limit (${imageSize!.width}x${imageSize!.height}), will resize to ${targetSize.width}x${targetSize.height}`)
+    } else if (!validation.valid && validation.errorCode === 'size_exceeded') {
+      // File >5MB — try resize+compress instead of rejecting
+      shouldResize = true
+      log.info(`Image exceeds 5MB (${(decoded.length / 1024 / 1024).toFixed(1)}MB), will attempt resize`)
+    } else if (!validation.valid) {
+      throw new Error(validation.error)
+    }
+  }
+
+  if (!shouldResize) return { buffer: decoded, wasResized: false }
+
+  const isPhoto = mimeType === 'image/jpeg'
+
+  if (targetSize) {
+    // Dimension-exceeded: resize to specific target dimensions
+    log.info(`Resizing image from ${imageSize!.width}x${imageSize!.height} to ${targetSize.width}x${targetSize.height}`)
+    try {
+      let resized: Buffer = await platform.imageProcessor.process(decoded, {
+        resize: { width: targetSize.width, height: targetSize.height },
+        format: isPhoto ? 'jpeg' : 'png',
+        quality: isPhoto ? IMAGE_LIMITS.JPEG_QUALITY_HIGH : undefined,
+      })
+
+      // Re-validate final size after resize
+      if (resized.length > IMAGE_LIMITS.MAX_SIZE) {
+        resized = await platform.imageProcessor.process(resized, { format: 'jpeg', quality: IMAGE_LIMITS.JPEG_QUALITY_FALLBACK })
+        if (resized.length > IMAGE_LIMITS.MAX_SIZE) {
+          throw new Error(`Image still too large after resize (${(resized.length / 1024 / 1024).toFixed(1)}MB). Please use a smaller image.`)
+        }
+      }
+      log.info(`Image resized: ${originalSize} -> ${resized.length} bytes (${Math.round((1 - resized.length / originalSize) * 100)}% reduction)`)
+      return { buffer: resized, wasResized: true }
+    } catch (resizeError) {
+      log.error('Image resize failed:', resizeError)
+      const reason = resizeError instanceof Error ? resizeError.message : String(resizeError)
+      throw new Error(`Image too large (${imageSize!.width}x${imageSize!.height}) and automatic resize failed: ${reason}. Please manually resize it before attaching.`)
+    }
+  }
+
+  // Size-exceeded or optimal resize — use shared utility for full pipeline
+  const result = await resizeImageForAPI(decoded, { isPhoto })
+  if (!result) {
+    throw new Error(`Image too large (${(decoded.length / 1024 / 1024).toFixed(1)}MB) and could not be compressed enough. Please use a smaller image.`)
+  }
+  log.info(`Image resized: ${originalSize} -> ${result.buffer.length} bytes (${Math.round((1 - result.buffer.length / originalSize) * 100)}% reduction)`)
+  return { buffer: result.buffer, wasResized: true }
 }
 
 async function assertSafeSessionArtifactPath(
@@ -614,57 +914,19 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       if (!workspaceId) {
         throw new Error('Cannot determine workspace for attachment storage')
       }
-      // SECURITY: Validate sessionId to prevent path traversal attacks
-      // This must happen before using sessionId in any file path operations
-      validateSessionId(sessionId)
-
-      const storage = deps.sessionStorage
-      if (!storage) throw new Error('Session storage resolver is unavailable')
-      stage = 'resolve_session'
-      const workspace = deps.sessionManager.getWorkspaces()
-        .find(candidate => candidate.id === workspaceId)
-      if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
-      const managedSessionPath = deps.sessionManager.getSessionPath(sessionId)
-      if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
-      const storeRoot = deps.sessionManager.getSessionStoreRoot(sessionId)
-      // POO-255: decided the moment the store root is known — the catch block
-      // records the flag only after the failure has already unwound, and the
-      // identity-mismatch throw below never reaches its own successor lines.
-      isProjectSession = storeRoot != null && storeRoot !== workspace.rootPath
-      // POO-205 C5: the session's real directory must be one the CALLER's
-      // workspace can derive — the legacy root or one of its project stores.
-      // This keeps the trust anchor the pre-POO-205 comparison gave (a
-      // session that belongs to another workspace is refused) while a project
-      // session's project-sessions/{projectId}/ directory now matches instead
-      // of tripping. Keeping the matched candidate as `sessionPath` ensures
-      // the path validated below is the exact candidate matched above.
-      const sessionPath = storeRoot
-        ? storage.listSessionDirCandidates(workspace.rootPath, sessionId)
-          .find(candidate => resolve(candidate) === resolve(managedSessionPath))
-        : undefined
-      if (!storeRoot || !sessionPath) {
-        throw new Error(`Session storage identity mismatch: ${sessionId}`)
-      }
-      // Every storage path is derived from the session's ACTUAL store root
-      // (project sessions live under project-sessions/{projectId}/) — never
-      // from `workspace.rootPath`, which would point them at the legacy root.
-      const sessionsRoot = storage.getSessionsRoot(storeRoot)
-      await assertSafeSessionArtifactPath(storage, sessionsRoot, sessionPath, false)
-      stage = 'prepare_dir'
-      const attachmentsDir = storage.getAttachmentsPath(storeRoot, sessionId)
-      await assertSafeSessionArtifactPath(storage, sessionsRoot, attachmentsDir, true)
-      try {
-        await mkdir(attachmentsDir, {
-          recursive: false,
-          mode: PRIVATE_DIRECTORY_MODE,
-        })
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      }
-      await assertSafeSessionArtifactPath(storage, sessionsRoot, attachmentsDir, false)
-      if (process.platform !== 'win32') {
-        await chmod(attachmentsDir, PRIVATE_DIRECTORY_MODE)
-      }
+      // POO-330 (A1): the session-dir setup (identity + private attachments
+      // dir) is shared verbatim with the path-flow store handler; `setStage`
+      // keeps the POO-255 diag phase mapping identical, and `onStoreRootKnown`
+      // keeps the project-session flag recorded even when the identity check
+      // throws (decided the moment the store root is known).
+      const resolved = await resolveSessionAttachmentStore(
+        deps,
+        workspaceId,
+        sessionId,
+        s => { stage = s },
+        flag => { isProjectSession = flag },
+      )
+      const { storage, sessionsRoot, attachmentsDir } = resolved
 
       // Generate unique ID for this attachment
       const id = randomUUID()
@@ -689,90 +951,14 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
         stage = 'image_process'
         // For images: validate and resize if needed for Claude API compatibility
+        // POO-330 (A1): the pipeline lives in processImageForAttachment, shared
+        // verbatim with the path-flow store handler.
         if (attachment.type === 'image') {
-          const imageInspection = await inspectImageBuffer(decoded, deps.platform.imageProcessor)
-          const imageSize = imageInspection.status === 'ok'
-            ? { width: imageInspection.width, height: imageInspection.height }
-            : null
-
-          // Determine if we should resize
-          let shouldResize = false
-          let targetSize: { width: number; height: number } | undefined
-
-          if (imageInspection.status === 'processor_unavailable') {
-            deps.platform.logger.warn('Image processing unavailable while validating attachment:', imageInspection.error?.message ?? 'unknown error')
-            if (decoded.length > IMAGE_LIMITS.MAX_SIZE) {
-              throw new Error('Image processing is unavailable, so oversized images cannot be validated or resized automatically. Please attach a smaller image.')
-            }
-          } else if (imageInspection.status === 'invalid_image') {
-            throw new Error(imageInspection.error?.message || 'Invalid or unsupported image file')
-          } else {
-            // Validate image for Claude API
-            const validation = validateImageForClaudeAPI(decoded.length, imageSize!.width, imageSize!.height)
-
-            shouldResize = validation.needsResize ?? false
-            targetSize = validation.suggestedSize
-
-            if (!validation.valid && validation.errorCode === 'dimension_exceeded') {
-              // Image exceeds 8000px limit - calculate resize to fit within limits
-              const maxDim = IMAGE_LIMITS.MAX_DIMENSION
-              const scale = Math.min(maxDim / imageSize!.width, maxDim / imageSize!.height)
-              targetSize = {
-                width: Math.floor(imageSize!.width * scale),
-                height: Math.floor(imageSize!.height * scale),
-              }
-              shouldResize = true
-              deps.platform.logger.info(`Image exceeds ${maxDim}px limit (${imageSize!.width}x${imageSize!.height}), will resize to ${targetSize.width}x${targetSize.height}`)
-            } else if (!validation.valid && validation.errorCode === 'size_exceeded') {
-              // File >5MB — try resize+compress instead of rejecting
-              shouldResize = true
-              deps.platform.logger.info(`Image exceeds 5MB (${(decoded.length / 1024 / 1024).toFixed(1)}MB), will attempt resize`)
-            } else if (!validation.valid) {
-              throw new Error(validation.error)
-            }
-          }
-
-          // If resize is needed (either recommended or required), do it now
-          if (shouldResize) {
-            const isPhoto = attachment.mimeType === 'image/jpeg'
-
-            if (targetSize) {
-              // Dimension-exceeded: resize to specific target dimensions
-              deps.platform.logger.info(`Resizing image from ${imageSize!.width}x${imageSize!.height} to ${targetSize.width}x${targetSize.height}`)
-              try {
-                decoded = await deps.platform.imageProcessor.process(decoded, {
-                  resize: { width: targetSize.width, height: targetSize.height },
-                  format: isPhoto ? 'jpeg' : 'png',
-                  quality: isPhoto ? IMAGE_LIMITS.JPEG_QUALITY_HIGH : undefined,
-                })
-                wasResized = true
-                finalSize = decoded.length
-
-                // Re-validate final size after resize
-                if (decoded.length > IMAGE_LIMITS.MAX_SIZE) {
-                  decoded = await deps.platform.imageProcessor.process(decoded, { format: 'jpeg', quality: IMAGE_LIMITS.JPEG_QUALITY_FALLBACK })
-                  finalSize = decoded.length
-                  if (decoded.length > IMAGE_LIMITS.MAX_SIZE) {
-                    throw new Error(`Image still too large after resize (${(decoded.length / 1024 / 1024).toFixed(1)}MB). Please use a smaller image.`)
-                  }
-                }
-              } catch (resizeError) {
-                deps.platform.logger.error('Image resize failed:', resizeError)
-                const reason = resizeError instanceof Error ? resizeError.message : String(resizeError)
-                throw new Error(`Image too large (${imageSize!.width}x${imageSize!.height}) and automatic resize failed: ${reason}. Please manually resize it before attaching.`)
-              }
-            } else {
-              // Size-exceeded or optimal resize — use shared utility for full pipeline
-              const result = await resizeImageForAPI(decoded, { isPhoto })
-              if (!result) {
-                throw new Error(`Image too large (${(decoded.length / 1024 / 1024).toFixed(1)}MB) and could not be compressed enough. Please use a smaller image.`)
-              }
-              decoded = result.buffer
-              wasResized = true
-              finalSize = decoded.length
-            }
-
-            deps.platform.logger.info(`Image resized: ${attachment.size} -> ${finalSize} bytes (${Math.round((1 - finalSize / attachment.size) * 100)}% reduction)`)
+          const processed = await processImageForAttachment(decoded, attachment.mimeType, attachment.size, deps.platform)
+          decoded = processed.buffer
+          if (processed.wasResized) {
+            wasResized = true
+            finalSize = decoded.length
 
             // Store resized base64 to return to renderer
             // This is used when sending to Claude API instead of original large base64
@@ -882,6 +1068,256 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
         errorSummary,
         isProjectSession,
         attachmentType: attachment?.type,
+      })
+      throw new Error(`Failed to store attachment: ${message}`)
+    }
+  })
+
+  // POO-330 (D1): describe a LOCAL file/folder POSITION for the renderer's
+  // path-flow gate. Read-only metadata — file CONTENT never crosses; only
+  // images get a small in-memory thumbnail. `allowed` mirrors
+  // validateFilePath (allowed dirs ∪ not on the sensitive list); the renderer
+  // falls back to the base64 flow whenever it is false.
+  server.handle(RPC_CHANNELS.file.DESCRIBE_ATTACHMENT, async (ctx, input: DescribeAttachmentRequest): Promise<DescribeAttachmentResult> => {
+    try {
+      if (!input || typeof input.path !== 'string' || !isAbsolute(input.path)) {
+        return { status: 'missing' }
+      }
+      const requestedPath = input.path
+      const info = await lstat(requestedPath).catch(() => null)
+      if (!info) return { status: 'missing' }
+      const name = basename(requestedPath)
+      const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
+      const allowed = await validateFilePath(requestedPath, getWorkspaceAllowedDirs(workspaceId))
+        .then(() => true)
+        .catch(() => false)
+
+      if (info.isDirectory()) {
+        if (!allowed || input.includeFolderStats === false) {
+          return {
+            status: 'directory',
+            allowed,
+            path: requestedPath,
+            name,
+            fileCount: 0,
+            totalBytes: 0,
+            truncated: false,
+            statsIncluded: false,
+          }
+        }
+        const stats = await describeFolderStats(requestedPath)
+        return { status: 'directory', allowed, path: requestedPath, name, ...stats, statsIncluded: true }
+      }
+
+      // Sockets / fifos / devices are not attachable positions.
+      if (!info.isFile()) return { status: 'missing' }
+
+      const type = getFileType(requestedPath)
+      const mimeType = getMimeType(requestedPath)
+      let thumbnailBase64: string | undefined
+      if (type === 'image') {
+        // Images ONLY (D1-3) — every other type gets the renderer's icon fallback.
+        try {
+          const thumbBuffer = await deps.platform.imageProcessor.process(requestedPath, {
+            resize: { width: 200, height: 200 },
+            format: 'png',
+          })
+          thumbnailBase64 = thumbBuffer.toString('base64')
+        } catch (thumbError) {
+          deps.platform.logger.info('describeAttachment thumbnail failed (using fallback):', thumbError instanceof Error ? thumbError.message : thumbError)
+        }
+      }
+      return {
+        status: 'file',
+        allowed,
+        path: requestedPath,
+        name,
+        size: info.size,
+        mimeType,
+        type,
+        thumbnailBase64,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error'
+      deps.platform.logger.error('describeAttachment error:', message)
+      throw new Error(`Failed to describe attachment: ${message}`)
+    }
+  })
+
+  // POO-330 (D1): store an attachment FROM A LOCAL PATH — the renderer never
+  // reads the bytes. Same session-dir defenses as STORE_ATTACHMENT (identity
+  // check, symlink-refusing artifact paths, private modes), but non-image
+  // sources are CHUNKED + ASYNC stream copies with the source sha256 computed
+  // alongside (`contentSha256`). Only IMAGES are read into memory (current
+  // validation + resize); on resize the model-facing version occupies
+  // `storedPath` and the original is kept beside it as `originalPath`. The
+  // return value intentionally carries NO resizedBase64 — bytes never travel
+  // back to the renderer.
+  server.handle(RPC_CHANNELS.file.STORE_ATTACHMENT_BY_PATH, async (ctx, sessionId: string, input: StoreAttachmentByPathInput): Promise<StoredAttachment> => {
+    // Track files we've written for cleanup on error — same pattern as STORE_ATTACHMENT
+    const filesToCleanup: string[] = []
+    let workspaceId: string | null | undefined
+    let stage: AttachmentStoreStage = 'validate'
+    let isProjectSession = false
+
+    try {
+      if (!input || typeof input.sourcePath !== 'string' || !input.sourcePath) {
+        throw new Error('Cannot attach without a source path')
+      }
+
+      // Get workspace slug from the calling window
+      workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
+      if (!workspaceId) {
+        throw new Error('Cannot determine workspace for attachment storage')
+      }
+
+      // Path validation FIRST (allowed dirs + sensitive list), then the
+      // regular-file check — a directory or special file is never a source.
+      stage = 'validate'
+      const sourcePath = await validateFilePath(input.sourcePath, getWorkspaceAllowedDirs(workspaceId))
+      const sourceInfo = await stat(sourcePath)
+      if (!sourceInfo.isFile()) {
+        throw new Error('Refusing non-file attachment source')
+      }
+      if (sourceInfo.size === 0) {
+        throw new Error('Cannot attach empty file')
+      }
+
+      stage = 'resolve_session'
+      const resolved = await resolveSessionAttachmentStore(
+        deps,
+        workspaceId,
+        sessionId,
+        s => { stage = s },
+        flag => { isProjectSession = flag },
+      )
+      const { storage, sessionsRoot, attachmentsDir } = resolved
+
+      // Generate unique ID for this attachment
+      const id = randomUUID()
+      const safeName = sanitizeFilename(input.name)
+      const storedPath = join(attachmentsDir, `${id}_${safeName}`)
+
+      let wasResized = false
+      let finalSize: number
+      let contentSha256: string | undefined
+      let originalPath: string | undefined
+
+      if (input.type === 'image') {
+        // Images only: the ORIGINAL bytes are read into memory for the current
+        // validation + resize pipeline (bounded by the same IMAGE_LIMITS the
+        // base64 flow always enforced); the sha256 of those bytes is the
+        // attachment's ground-truth content hash.
+        stage = 'image_process'
+        const original = await readFile(sourcePath)
+        contentSha256 = createHash('sha256').update(original).digest('hex')
+        const processed = await processImageForAttachment(original, input.mimeType, sourceInfo.size, deps.platform)
+        wasResized = processed.wasResized
+        finalSize = processed.buffer.length
+
+        stage = 'write_file'
+        await writePrivateSessionArtifact(storage, sessionsRoot, storedPath, processed.buffer)
+        filesToCleanup.push(storedPath)
+        if (wasResized) {
+          // The model-facing (resized) version occupies storedPath; keep the
+          // untouched original beside it and hand its path back.
+          originalPath = join(attachmentsDir, `${id}_original_${safeName}`)
+          await writePrivateSessionArtifact(storage, sessionsRoot, originalPath, original)
+          filesToCleanup.push(originalPath)
+        }
+      } else {
+        stage = 'write_file'
+        const copied = await streamCopyIntoSessionArtifact(storage, sessionsRoot, storedPath, sourcePath)
+        filesToCleanup.push(storedPath)
+        finalSize = copied.size
+        contentSha256 = copied.sha256
+      }
+
+      // Thumbnail — IMAGES ONLY in the path flow (PDFs/Office get the icon fallback)
+      let thumbnailPath: string | undefined
+      let thumbnailBase64: string | undefined
+      if (input.type === 'image') {
+        const thumbPath = join(attachmentsDir, `${id}_thumb.png`)
+        try {
+          const pngBuffer = await deps.platform.imageProcessor.process(storedPath, {
+            resize: { width: 200, height: 200 },
+            format: 'png',
+          })
+          await writePrivateSessionArtifact(storage, sessionsRoot, thumbPath, pngBuffer)
+          thumbnailPath = thumbPath
+          thumbnailBase64 = pngBuffer.toString('base64')
+          filesToCleanup.push(thumbPath)
+        } catch (thumbError) {
+          // Thumbnail generation failed (corrupt image) — icon fallback
+          deps.platform.logger.info('Thumbnail generation failed (using fallback):', thumbError instanceof Error ? thumbError.message : thumbError)
+        }
+      }
+
+      // Convert Office files to markdown FROM THE STORED COPY (D1-3) —
+      // Claude can't read raw Office binary.
+      let markdownPath: string | undefined
+      if (input.type === 'office') {
+        stage = 'office_convert'
+        const mdFileName = `${id}_${safeName}.md`
+        const mdPath = join(attachmentsDir, mdFileName)
+        try {
+          const markitdown = new MarkItDown()
+          const result = await markitdown.convert(storedPath)
+          if (!result || !result.textContent) {
+            throw new Error('Conversion returned empty result')
+          }
+          await writePrivateSessionArtifact(storage, sessionsRoot, mdPath, result.textContent)
+          markdownPath = mdPath
+          filesToCleanup.push(mdPath)
+          deps.platform.logger.info(`Converted Office file to markdown: ${mdPath}`)
+        } catch (convertError) {
+          // Conversion failed - throw so user knows the file can't be processed
+          const errorMsg = convertError instanceof Error ? convertError.message : String(convertError)
+          deps.platform.logger.error('Office to markdown conversion failed:', errorMsg)
+          throw new Error(`Failed to convert "${input.name}" to readable format: ${errorMsg}`)
+        }
+      }
+
+      // Return StoredAttachment metadata + the path-flow extras.
+      // NOTE (D1-3): NO resizedBase64 — resized bytes stay on the server side.
+      return {
+        id,
+        type: input.type,
+        name: input.name,
+        mimeType: input.mimeType,
+        size: finalSize,
+        originalSize: wasResized ? sourceInfo.size : undefined,
+        storedPath,
+        thumbnailPath,
+        thumbnailBase64,
+        markdownPath,
+        wasResized,
+        originalPath,
+        contentSha256,
+      }
+    } catch (error) {
+      // Clean up any files we've written before the error
+      if (filesToCleanup.length > 0) {
+        deps.platform.logger.info(`Cleaning up ${filesToCleanup.length} orphaned file(s) after storage error`)
+        await Promise.all(filesToCleanup.map(f => unlink(f).catch(() => {})))
+      }
+
+      const message = error instanceof Error ? error.message : 'Unknown error'
+      deps.platform.logger.error('storeAttachmentByPath error:', message)
+      const pathless = pathlessDiagSummary(message, error)
+      let errorSummary = pathless
+      if (pathless === message) {
+        if (input?.name) errorSummary = errorSummary.split(input.name).join('[name]')
+        if (sessionId) errorSummary = errorSummary.split(sessionId).join('[session]')
+        if (workspaceId) errorSummary = errorSummary.split(workspaceId).join('[workspace]')
+      }
+      writeDiagEvent({
+        event: 'attachment_store_failed',
+        stage,
+        errorCode: classifyAttachmentStoreError(stage, error),
+        errorSummary,
+        isProjectSession,
+        attachmentType: input?.type,
       })
       throw new Error(`Failed to store attachment: ${message}`)
     }

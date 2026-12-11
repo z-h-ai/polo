@@ -571,6 +571,80 @@ export interface FileAttachment {
   text?: string
   size: number
   thumbnailBase64?: string
+  /**
+   * POO-330 (D1-4): session-attachment-dir copy of a path-flow attachment.
+   * Set INSTEAD of `base64` when the bytes never crossed to the renderer; the
+   * server hydrates the model input from this path inside the session
+   * attachment dir (see SessionManager.sendMessage). Never set by the old
+   * base64 flow.
+   */
+  storedPath?: string
+}
+
+// ---------------------------------------------------------------------------
+// POO-330 (D1): path-based attachment channels (LOCAL_ONLY)
+// ---------------------------------------------------------------------------
+
+/** Input of `file:describeAttachment`. */
+export interface DescribeAttachmentRequest {
+  /** Absolute local path (OS drag-drop / file picker). */
+  path: string
+  /** Skip the bounded directory walk when the caller does not need stats yet. */
+  includeFolderStats?: boolean
+}
+
+/**
+ * Result of `file:describeAttachment` — a closed set so the renderer can gate
+ * the path-based flow on `status` + `allowed` and fall back to the base64
+ * flow otherwise. `allowed` mirrors `validateFilePath` (allowed dirs ∪ not on
+ * the sensitive list); a thumbnail is generated for IMAGES ONLY.
+ */
+export type DescribeAttachmentResult =
+  | { status: 'missing' }
+  | {
+      status: 'file'
+      /** True when the path may take the path-based flow. */
+      allowed: boolean
+      /** Absolute local path of the file (as requested, normalized). */
+      path: string
+      name: string
+      size: number
+      mimeType: string
+      type: FileAttachment['type']
+      /** Small PNG preview — images only, undefined otherwise. */
+      thumbnailBase64?: string
+    }
+  | {
+      status: 'directory'
+      /** True when the path may take the path-based flow. */
+      allowed: boolean
+      /** Absolute local path of the directory (as requested, normalized). */
+      path: string
+      name: string
+      /**
+       * Bounded walk: symlinks are never followed and at most 10,000 files
+       * are counted (server-side cap). `fileCount`/`totalBytes` are 0 when
+       * `statsIncluded` is false.
+       */
+      fileCount: number
+      totalBytes: number
+      /** True when the walk stopped at the file cap. */
+      truncated: boolean
+      statsIncluded: boolean
+    }
+
+/** Input of `file:storeAttachmentByPath` (second argument, after sessionId). */
+export interface StoreAttachmentByPathInput {
+  /** Absolute local path of a REGULAR file to copy into the session dir. */
+  sourcePath: string
+  name: string
+  mimeType: string
+  type: FileAttachment['type']
+  /**
+   * Caller-chosen key for future `attachment_store_progress` events
+   * (POO-330 A4); accepted now so the wire shape is stable.
+   */
+  progressKey?: string
 }
 
 export interface SessionFile {

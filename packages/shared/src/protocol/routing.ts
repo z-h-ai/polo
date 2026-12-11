@@ -52,6 +52,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // — even when the workspace itself lives on a remote server. Routing this REMOTE_ELIGIBLE
   // would send the local path to a remote filesystem that can't resolve it.
   RPC_CHANNELS.file.READ_USER_ATTACHMENT,
+  // POO-330 (D1): the path-based attachment flow — describe a local file/folder
+  // position and stream-copy it into the session attachment dir on the LOCAL
+  // server. The source paths are the user's local-machine paths (OS drag-drop /
+  // file picker), exactly like READ_USER_ATTACHMENT above: a remote workspace
+  // server can't resolve them, so these never proxy.
+  RPC_CHANNELS.file.DESCRIBE_ATTACHMENT,
+  RPC_CHANNELS.file.STORE_ATTACHMENT_BY_PATH,
 
   // dialog — native folder dialog
   RPC_CHANNELS.dialog.OPEN_FOLDER,
