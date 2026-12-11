@@ -2,9 +2,10 @@
 // 运行：bun test apps/electron/e2e/live-admin/launch.test.ts
 import { describe, expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import {
   assertOutsideRepo,
   attachStderrTail,
@@ -22,6 +23,7 @@ import {
   terminateLaunched,
   toFailureResult,
   validateAdminUrl,
+  validateInstanceRoot,
   verifyAfterLaunch,
   LiveAdminError,
 } from './launch.ts'
@@ -447,6 +449,69 @@ describe('pickEvidenceDir（环境变量兜底）', () => {
   test('两边都没有返回 null；空白值按没有算', () => {
     expect(pickEvidenceDir(undefined, {})).toBeNull()
     expect(pickEvidenceDir('   ', { POLO_ACCEPTANCE_EVIDENCE_DIR: '   ' })).toBeNull()
+  })
+})
+
+describe('--instance-root（实例根目录）', () => {
+  test('指定时实例目录是 <root>/instance-<N>；不指定时仍是 base/live-admin/<tag>/instance-<N>', () => {
+    const root = '/Users/example/polo-acceptance-907'
+    expect(resolveInstanceDir(REPO_ROOT, 907, root)).toBe(join(root, 'instance-907'))
+    expect(resolveInstanceDir(REPO_ROOT, 908, `${root}/`)).toBe(join(root, 'instance-908')) // 尾斜杠归一
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = '/tmp/polo-live-admin-base'
+    try {
+      const tag = createHash('sha256').update(realpathSync(REPO_ROOT)).digest('hex').slice(0, 8)
+      expect(resolveInstanceDir(REPO_ROOT, 907)).toBe(join('/tmp/polo-live-admin-base', 'live-admin', tag, 'instance-907'))
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+    }
+  })
+
+  test('--instance-root 指到 /var、/tmp、/private 开头（含拼写干净的软链祖先）报 INSTANCE_ROOT_UNSAFE（退出码 2）', () => {
+    for (const root of ['/var', '/var/folders/xx', '/tmp/polo-root', '/private', '/private/var/root', tmpdir()]) {
+      try {
+        validateInstanceRoot(root)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('INSTANCE_ROOT_UNSAFE')
+        expect((error as LiveAdminError).exitCode).toBe(2)
+      }
+    }
+    // 拼写干净但软链指进 /var 的路径同样拒：产品侧 validateFilePath 按真实路径比对允许根，
+    // 软链祖先下的实例 HOME 会被全判「允许范围外」（POO-330 动机）。家目录拼写不带这些前缀。
+    const holder = mkdtempSync(join(homedir(), 'polo-live-admin-root-link-'))
+    try {
+      const link = join(holder, 'into-var')
+      symlinkSync(tmpdir(), link)
+      try {
+        validateInstanceRoot(link)
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('INSTANCE_ROOT_UNSAFE')
+        expect((error as LiveAdminError).exitCode).toBe(2)
+      }
+    } finally {
+      rmSync(holder, { recursive: true, force: true })
+    }
+  })
+
+  test('真实目录放行（不存在也行，启动时才建）；launch 与 stop 的 parseCliArgs 都收 --instance-root', () => {
+    // 合法根的夹具放家目录：macOS 的 tmpdir 在 /var(folders) 软链祖先下，正是要拒的那种路径。
+    const base = mkdtempSync(join(homedir(), 'polo-live-admin-root-ok-'))
+    try {
+      const root = join(base, 'acceptance') // 不存在也放行：目录由启动时创建（mode 0700）
+      expect(validateInstanceRoot(root)).toBe(resolve(root))
+      const parsed = parseCliArgs(['--fake-admin', '--instance-root', root])
+      const instanceRoot = (parsed.options as { instanceRoot?: string }).instanceRoot
+      expect(instanceRoot).toBe(resolve(root))
+      expect(resolveInstanceDir(REPO_ROOT, 907, instanceRoot)).toBe(join(resolve(root), 'instance-907'))
+      const stop = parseCliArgs(['stop', '--purge', '--instance-root', root])
+      expect((stop.options as { instanceRoot?: string }).instanceRoot).toBe(resolve(root))
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 })
 

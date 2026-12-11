@@ -267,9 +267,11 @@ async function main(): Promise<void> {
 
     const instance = Number.parseInt(getArg('--instance') ?? process.env.POLO_LIVE_ADMIN_INSTANCE ?? '907', 10)
     const profileName = getArg('--account') ?? ''
+    // 与 launch/stop 同一个 --instance-root：推回同一实例目录才能找到会话文件。
+    const instanceRoot = getArg('--instance-root')
 
     // 1) 读会话文件；进程还在且调试端口能连。
-    const instanceDir = resolveInstanceDir(repoRoot, instance)
+    const instanceDir = resolveInstanceDir(repoRoot, instance, instanceRoot)
     const sessionFile = join(instanceDir, 'session.json')
     clientStderrPath = join(instanceDir, 'run', 'client-stderr.log')
     if (!existsSync(sessionFile)) {
