@@ -41,7 +41,6 @@ import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
-import { ProjectFactsPane } from '@/components/project-context/ProjectFactsPane'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
@@ -984,10 +983,13 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     setPcRefHighlightAssetId({ id: assetId, nonce: pcRefJumpNonceRef.current })
     setProjectTab('files')
   }, [])
+  // POO-328 D10: the entry jump lands on the FILES view — the facts page
+  // merged into it; the library flips its type filter to 事实 and opens the
+  // entry's detail (fetching it directly when it is not on a loaded page).
   const handleOpenProjectEntry = React.useCallback((entryId: string) => {
     pcRefJumpNonceRef.current += 1
     setPcRefInitialEntryId({ id: entryId, nonce: pcRefJumpNonceRef.current })
-    setProjectTab('facts')
+    setProjectTab('files')
   }, [])
   const handlePcRefHighlightConsumed = React.useCallback(() => setPcRefHighlightAssetId(null), [])
   const handlePcRefEntryConsumed = React.useCallback(() => setPcRefInitialEntryId(null), [])
@@ -1434,6 +1436,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               </div>
               {showProjectTabs && projectScope && (
                 <>
+                  {/* POO-328 D2/D10: the MERGED library (files + fact
+                      entries) is the only content pane. 「参考了」 entry
+                      jumps ride initialEntryId; file jumps highlight the row. */}
                   <div className={projectPaneVisible && projectTab === 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
                     <ProjectFileLibrary
                       key={projectPaneKey}
@@ -1442,18 +1447,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       sessionId={sessionId}
                       highlightAssetId={pcRefHighlightAssetId}
                       onHighlightConsumed={handlePcRefHighlightConsumed}
-                    />
-                  </div>
-                  {/* POO-261 C4: the facts page (entries + fact-source files).
-                      「在文件页查看」 hops to the files view through the same
-                      setProjectTab the header buttons use. C7: 「参考了」
-                      entry jumps open the detail through initialEntryId. */}
-                  <div className={projectPaneVisible && projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-                    <ProjectFactsPane
-                      key={projectPaneKey}
-                      scope={projectScope}
-                      active={projectPaneVisible && projectTab === 'facts'}
-                      onOpenInFiles={() => setProjectTab('files')}
                       initialEntryId={pcRefInitialEntryId}
                       onInitialEntryConsumed={handlePcRefEntryConsumed}
                     />
@@ -1578,6 +1571,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
           </div>
           {showProjectTabs && projectScope && (
             <>
+              {/* POO-328 D2/D10: the MERGED library (files + fact entries)
+                  is the only content pane. 「参考了」 entry jumps ride
+                  initialEntryId; file jumps highlight the row. */}
               <div className={projectPaneVisible && projectTab === 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
                 <ProjectFileLibrary
                   key={projectPaneKey}
@@ -1586,18 +1582,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   sessionId={sessionId}
                   highlightAssetId={pcRefHighlightAssetId}
                   onHighlightConsumed={handlePcRefHighlightConsumed}
-                />
-              </div>
-              {/* POO-261 C4: the facts page (entries + fact-source files).
-                  「在文件页查看」 hops to the files view through the same
-                  setProjectTab the header buttons use. C7: 「参考了」
-                  entry jumps open the detail through initialEntryId. */}
-              <div className={projectPaneVisible && projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-                <ProjectFactsPane
-                  key={projectPaneKey}
-                  scope={projectScope}
-                  active={projectPaneVisible && projectTab === 'facts'}
-                  onOpenInFiles={() => setProjectTab('files')}
                   initialEntryId={pcRefInitialEntryId}
                   onInitialEntryConsumed={handlePcRefEntryConsumed}
                 />
