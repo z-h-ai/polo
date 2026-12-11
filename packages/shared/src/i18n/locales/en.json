@@ -2242,6 +2242,7 @@
   "projectContext.actions.unpin": "Unpin",
   "projectContext.actions.unsetConfirmed": "Remove fact source",
   "projectContext.actions.viewVersions": "Version history",
+  "projectContext.backToChat": "Back to chat",
   "projectContext.capability.forbiddenHint": "Ask the workspace administrator for access to this space.",
   "projectContext.capability.forbiddenTitle": "You do not have access to project files",
   "projectContext.capability.notConfiguredHint": "An administrator can enable the project library for this space.",

@@ -9,6 +9,7 @@ import { ProjectTabHomeButton } from '@/components/app-shell/project-corner-home
 import { PermissionModeDropdown } from '@/components/app-shell/ActiveOptionBadges'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
+import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectFactsPane } from '@/components/project-context/ProjectFactsPane'
 import {
@@ -533,14 +534,23 @@ export function ProjectConversationEmptyState({
           // (rightSidebarButton is null there); when this landing panel is
           // the leftmost visible column (host = 'panel'), the corner 返回首页
           // button leads the start cluster instead.
+          // POO-327: while the 文件/事实 content view is showing (desktop,
+          // non-compact), the「返回对话」arrow leads the cluster — before the
+          // corner home button — and clicking lands back on the landing view.
+          // The cluster rides a spaced flex wrapper, same as ChatPage's.
           // NO titlePrefix: the landing shows the project name alone.
           rightSidebarButton={rightSidebarButton}
-          startActions={projectCornerHomeHost === 'panel' ? (
-            <>
-              <ProjectTabHomeButton />
+          startActions={(
+            <div className="flex items-center gap-0.5">
+              {projectPaneVisible && !isCompactMode && (
+                <ProjectViewBackButton onClick={() => setProjectTab('messages')} />
+              )}
+              {projectCornerHomeHost === 'panel' && (
+                <ProjectTabHomeButton />
+              )}
               {sessionListToggleButton}
-            </>
-          ) : sessionListToggleButton}
+            </div>
+          )}
           actions={projectScope ? (
             // POO-221 D2 (POO-261): on desktop the 文件/事实 icon buttons ride
             // the header's right cluster; compact keeps the tab strip below

@@ -42,6 +42,7 @@ import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectFactsPane } from '@/components/project-context/ProjectFactsPane'
+import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
@@ -959,9 +960,12 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       sessionTitle: displayTitle,
     })
   }, [displayTitle])
+  // POO-327: a full success keeps the user in the CONVERSATION — the toast is
+  // the confirmation and the header's 文件 icon is the visible door to the
+  // files view. (Pre-327 this flipped projectTab to 'files' and dragged the
+  // user off the chat.) Partial failures stay inside the dialog for retry.
   const handleSharedToProject = React.useCallback((shared: import('@polo-ai/shared/protocol').PcAssetDto[]) => {
     setShareTarget(null)
-    setProjectTab('files')
     toast.success(t('projectContext.toast.shared', { count: shared.length }))
   }, [t])
 
@@ -1217,12 +1221,20 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // auto-hidden/focused), the corner 返回首页 button leads the header's
   // start cluster, before the session-list restore toggle. Any other host
   // keeps the toggle alone (non-project tabs unchanged).
-  const headerStartActions = projectCornerHomeHost === 'panel' ? (
-    <>
-      <ProjectTabHomeButton />
+  // POO-327: while a project content view is showing (文件/事实 — desktop,
+  // non-compact), the「返回对话」arrow leads the start cluster; in the corner
+  // form (POO-301) it precedes the 返回首页 button. The whole cluster rides a
+  // spaced flex wrapper — same treatment as PanelHeader's leadingAction — so
+  // an extra button no longer glues to its neighbor.
+  const headerStartActions = (
+    <div className="flex items-center gap-0.5">
+      {projectPaneVisible && !isCompactMode && (
+        <ProjectViewBackButton onClick={() => setProjectTab('messages')} />
+      )}
+      {projectCornerHomeHost === 'panel' && <ProjectTabHomeButton />}
       {sessionListToggleButton}
-    </>
-  ) : sessionListToggleButton
+    </div>
+  )
 
   // POO-221 D2 (POO-261): Esc returns from the 文件/事实 content view to
   // messages.

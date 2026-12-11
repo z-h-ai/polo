@@ -2242,6 +2242,7 @@
   "projectContext.actions.unpin": "Lösen",
   "projectContext.actions.unsetConfirmed": "Faktquelle aufheben",
   "projectContext.actions.viewVersions": "Versionsverlauf",
+  "projectContext.backToChat": "Zurück zum Chat",
   "projectContext.capability.forbiddenHint": "Bitte bei der Workspace-Verwaltung Zugriff auf diesen Bereich anfragen.",
   "projectContext.capability.forbiddenTitle": "Kein Zugriff auf Projektdateien",
   "projectContext.capability.notConfiguredHint": "Die Verwaltung kann die Projektbibliothek für diesen Bereich aktivieren.",

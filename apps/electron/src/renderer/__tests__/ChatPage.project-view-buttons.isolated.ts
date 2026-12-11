@@ -51,6 +51,15 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
 mock.module('@sentry/electron/renderer', () => new Proxy({}, {
   get: () => () => {},
 }))
+// POO-327: capture toasts — the share-success test asserts the success
+// message fires while the view STAYS on messages. A Proxy so any toast.*
+// method reached elsewhere in the graph stays callable.
+const toastCalls: Array<{ method: string; message: string }> = []
+mock.module('sonner', () => ({
+  toast: new Proxy({}, {
+    get: (_target, method: string) => (message: string) => { toastCalls.push({ method, message }) },
+  }),
+}))
 mock.module('@/components/app-shell/input/InputContainer', () => ({
   InputContainer: (props: Record<string, unknown>) =>
     createElement('div', { 'data-testid': 'input-container-stub', 'data-disabled': String(props.disabled ?? 'false') }),
@@ -175,6 +184,27 @@ mock.module('@/components/project-context/ProjectFileLibrary', () => ({
 mock.module('@/components/project-context/ProjectFactsPane', () => ({
   ProjectFactsPane: () => createElement('div', { 'data-testid': 'pc-facts-stub' }),
 }))
+// POO-327: the share dialog's own behavior belongs to
+// ShareToProjectDialog.isolated — here a structural stub exposes the onShared
+// callback as a button so the post-success navigation test can fire it
+// deterministically (the real dialog calls onShared only when EVERY item
+// succeeded).
+mock.module('@/components/project-context/ShareToProjectDialog', () => ({
+  ShareToProjectDialog: (props: { onShared?: (shared: Array<{ id: string }>) => void }) =>
+    createElement('button', {
+      type: 'button',
+      'data-testid': 'share-dialog-stub-shared',
+      onClick: () => props.onShared?.([{ id: 'asset-1' }]),
+    }),
+}))
+// POO-327: the corner 返回首页 button only renders in the corner form
+// (projectCornerHomeHost='panel'); the real one pulls the TabShell context —
+// outside this harness's graph. The stub carries the same testid so the
+// start-cluster ORDER assertion is meaningful (the button's own click
+// contract is POO-301's business, covered by the empty-state harness).
+mock.module('@/components/app-shell/project-corner-home', () => ({
+  ProjectTabHomeButton: () => createElement('button', { type: 'button', 'data-testid': 'project-home-button' }),
+}))
 
 // Real ChatInputZone — loaded before the ChatDisplay shim so the shim's
 // factory can forward into it at ChatPage's import time (same as the
@@ -235,6 +265,9 @@ let skeletonSessionUnloaded = false
 let isCompactMode = false
 let isSessionListOverlayMode: boolean | undefined = undefined
 let isSessionListOverlayOpen: boolean | undefined = undefined
+// POO-327: the corner form (POO-301) — 'panel' renders the 返回首页 button in
+// the start cluster; any other value keeps it out.
+let projectCornerHomeHost: 'panel' | 'sidebar' | undefined = undefined
 let toggleSessionListOverlayCalls = 0
 let restoreSessionListCalls = 0
 let useRestoreSessionList = false
@@ -295,6 +328,7 @@ mock.module('@/context/AppShellContext', () => ({
   useAppShellContext: () => ({
     ...BASE_CONTEXT,
     isCompactMode,
+    projectCornerHomeHost,
     isSessionListOverlayMode,
     isSessionListOverlayOpen,
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
@@ -374,6 +408,8 @@ beforeEach(async () => {
   isCompactMode = false
   isSessionListOverlayMode = undefined
   isSessionListOverlayOpen = undefined
+  projectCornerHomeHost = undefined
+  toastCalls.length = 0
   toggleSessionListOverlayCalls = 0
   restoreSessionListCalls = 0
   useRestoreSessionList = false
@@ -652,5 +688,74 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     } as unknown as Session
     renderChatPage(PROJECT_SESSION.id)
     expect(screen.getByTestId('panel-header-title-prefix').textContent).toBe('华东区核心资料库')
+  })
+
+  // POO-327: the「返回对话」arrow in the header's start cluster.
+  it('POO-327: 对话视图没有返回箭头；进文件页后左簇第一个是 pc-back-to-chat（aria=projectContext.backToChat），点击回到消息', () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    // In the conversation view the arrow does not exist at all.
+    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
+
+    // Enter the files view → the arrow leads the start cluster and its
+    // accessible name is the projectContext.backToChat copy.
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    const back = screen.getByTestId('pc-back-to-chat')
+    expect(back.getAttribute('aria-label')).toBe(String(i18n.t('projectContext.backToChat')))
+    const cluster = back.parentElement as HTMLElement
+    expect(Array.from(cluster.children).map(child => (child as HTMLElement).getAttribute('data-testid'))[0]).toBe('pc-back-to-chat')
+
+    // Click → back to messages (same state Esc reaches): the files icon
+    // unpresses and the files pane wrapper flips back to hidden.
+    fireEvent.click(back)
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('false')
+    expect((screen.getByTestId('pc-library-stub').parentElement as HTMLElement).className).toContain('hidden')
+    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
+  })
+
+  it('POO-327: 非项目会话没有返回箭头', () => {
+    renderChatPage(PLAIN_SESSION.id)
+
+    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
+    expect(screen.queryByTestId('pc-tab-files')).toBeNull()
+  })
+
+  it('POO-327: 角落形态（projectCornerHomeHost=panel）下顺序 = 返回对话箭头 → 返回首页 → 会话列表开关', () => {
+    projectCornerHomeHost = 'panel'
+    isSessionListOverlayMode = true
+    isSessionListOverlayOpen = false
+    renderChatPage(PROJECT_SESSION.id)
+
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+
+    const cluster = (screen.getByTestId('pc-back-to-chat').parentElement) as HTMLElement
+    expect(Array.from(cluster.children).map(child => (child as HTMLElement).getAttribute('data-testid')))
+      .toEqual(['pc-back-to-chat', 'project-home-button', 'chat-session-list-toggle'])
+  })
+
+  it('POO-327: compact 态不渲染返回箭头', () => {
+    isCompactMode = true
+    renderChatPage(PROJECT_SESSION.id)
+
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
+  })
+
+  it('POO-327: 沉淀成功回调后仍停留在消息视图（文件页不出现），并弹成功提示', () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    // The stub dialog fires onShared directly (real dialog: only after EVERY
+    // item succeeded).
+    fireEvent.click(screen.getByTestId('share-dialog-stub-shared'))
+
+    // Still on messages: the 文件 icon stays unpressed, the files pane
+    // wrapper stays hidden, and no arrow exists (not a project content view).
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('false')
+    expect((screen.getByTestId('pc-library-stub').parentElement as HTMLElement).className).toContain('hidden')
+    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
+
+    // The success toast is the user-visible confirmation (copy unchanged).
+    const message = String(i18n.t('projectContext.toast.shared', { count: 1 }))
+    expect(toastCalls.some(entry => entry.method === 'success' && entry.message === message)).toBe(true)
   })
 })
