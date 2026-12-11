@@ -2713,6 +2713,7 @@
   "projectSettings.charCount": "{{count}}/{{max}}",
   "projectSettings.notSet": "Not set",
   "projectSettings.saved": "Saved",
+  "projectSettings.saving": "Saving…",
   "projectSkills.addButton": "Add skill",
   "projectSkills.adoptAndUpdate": "Adopt and update",
   "projectSkills.backToChat": "Back to chat",

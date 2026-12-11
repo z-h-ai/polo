@@ -2713,6 +2713,7 @@
   "projectSettings.charCount": "{{count}}/{{max}}",
   "projectSettings.notSet": "Nincs megadva",
   "projectSettings.saved": "Mentve",
+  "projectSettings.saving": "Mentés…",
   "projectSkills.addButton": "Képesség hozzáadása",
   "projectSkills.adoptAndUpdate": "Elfogadás és frissítés",
   "projectSkills.backToChat": "Vissza a csevegéshez",

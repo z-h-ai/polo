@@ -2713,6 +2713,7 @@
   "projectSettings.charCount": "{{count}}/{{max}}",
   "projectSettings.notSet": "未设置",
   "projectSettings.saved": "已保存",
+  "projectSettings.saving": "正在保存…",
   "projectSkills.addButton": "添加技能",
   "projectSkills.adoptAndUpdate": "采纳并更新",
   "projectSkills.backToChat": "返回对话",

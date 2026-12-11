@@ -2713,6 +2713,7 @@
   "projectSettings.charCount": "{{count}}/{{max}}",
   "projectSettings.notSet": "Sin establecer",
   "projectSettings.saved": "Guardado",
+  "projectSettings.saving": "Guardando…",
   "projectSkills.addButton": "Añadir habilidad",
   "projectSkills.adoptAndUpdate": "Adoptar y actualizar",
   "projectSkills.backToChat": "Volver al chat",
