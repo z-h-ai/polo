@@ -86,9 +86,10 @@ describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review
     expect(items.map(i => i.id)).toEqual(['show-in-files-page'])
   })
 
-  it('a fact entry offers only the facts-page jump', () => {
+  it('a fact entry offers only the fact-entry jump (POO-328 D11: 「查看这条事实」 on the merged files page)', () => {
     const items = fileTabActionMenuItems({ url: 'polo-ref://entry/en-1', file: { state: 'entry', entryId: 'en-1', version: null } })
     expect(items.map(i => i.id)).toEqual(['show-in-facts-page'])
+    expect(items.map(i => i.i18nKey)).toEqual(['browserArea.file.viewFactEntry'])
   })
 
   it('a missing tab offers only 复制路径 (定案 final-q4-a keeps the ⋯ on its address line)', () => {

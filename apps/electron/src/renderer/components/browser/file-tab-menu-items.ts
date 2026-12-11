@@ -9,7 +9,9 @@
  *   the address box; BrowserAreaNavRow renders it; U4a review m12: the file
  *   tab has exactly ONE 「⋯」, this one). POO-304 (D11 / FP-22) recomposes it per
  *   sub-state and eats the WHOLE tab:
- *     · fact entry   = 「在事实页打开」
+ *     · fact entry   = 「查看这条事实」 (POO-328 D11: renamed from 「在事实页
+ *       打开」 — the facts page merged into the files page, so the jump lands
+ *       there with the type filter on 事实)
  *     · project file = 「在文件页中显示」 + (once BOUND to its local copy)
  *       「用默认应用打开」「在 Finder 中显示」「复制路径」
  *     · local file   = 「用默认应用打开」「在 Finder 中显示」「复制路径」
@@ -90,7 +92,8 @@ export type FileTabMenuItemId =
   | 'open-in-system-browser'
   /** POO-304 (D11): locate this project file's row in the main window's files page. */
   | 'show-in-files-page'
-  /** POO-304 (D11): open this fact entry in the main window's facts page. */
+  /** POO-304 (D11): open this fact entry in the main window's files page
+   * (POO-328: the entry's detail opens there — the facts page merged in). */
   | 'show-in-facts-page'
   /** POO-304 (D11 / FP-22): copy the file's absolute path. */
   | 'copy-path'
@@ -110,7 +113,7 @@ const REVEAL_IN_FOLDER: FileTabMenuItem = { id: 'reveal-in-folder', i18nKey: 'br
 const VIEW_SOURCE: FileTabMenuItem = { id: 'view-source', i18nKey: 'browserPane.sidebar.viewSource', renderedDocumentOnly: true }
 const OPEN_IN_SYSTEM_BROWSER: FileTabMenuItem = { id: 'open-in-system-browser', i18nKey: 'browserArea.file.openInSystemBrowser', renderedDocumentOnly: true }
 const SHOW_IN_FILES_PAGE: FileTabMenuItem = { id: 'show-in-files-page', i18nKey: 'browserArea.file.showInFilesPage' }
-const SHOW_IN_FACTS_PAGE: FileTabMenuItem = { id: 'show-in-facts-page', i18nKey: 'browserArea.file.showInFactsPage' }
+const SHOW_IN_FACTS_PAGE: FileTabMenuItem = { id: 'show-in-facts-page', i18nKey: 'browserArea.file.viewFactEntry' }
 const COPY_PATH: FileTabMenuItem = { id: 'copy-path', i18nKey: 'browserArea.file.copyPath' }
 
 /**
@@ -118,7 +121,8 @@ const COPY_PATH: FileTabMenuItem = { id: 'copy-path', i18nKey: 'browserArea.file
  * FP-22 — order is part of the acceptance; POO-304 U2 review P2-UI aligns
  * the missing tab with the `final-q4-a-*` 定案图, which keeps the ⋯ on its
  * address line):
- * fact entry = 「在事实页打开」; project file = 「在文件页中显示」 first, the
+ * fact entry = 「查看这条事实」 (POO-328 D11 rename — the jump lands on the
+ * merged files page); project file = 「在文件页中显示」 first, the
  * OS trio only once the local copy is BOUND; local file = the OS trio, with
  * 「查看源码」 kept after them for browser-rendered documents; a `missing`
  * tab = 「复制路径」 only (its face carries the session folder).

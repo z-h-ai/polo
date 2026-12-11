@@ -40,6 +40,7 @@ import {
   pcFetchProjectFile,
   parsePcInput,
 } from '../../project-context/service'
+import { PC_LIST_PROCESSING_FILTERS } from '@polo-ai/shared/admin/project-context-contract'
 // POO-261 C2: the entry-family wire schemas live at the protocol layer (C1)
 // and wrap the GENERATED contract inputs — parsing here goes through them so
 // no field is ever hand-copied at the RPC boundary.
@@ -147,6 +148,12 @@ const ListQuerySchema = WorkspaceScopeSchema.extend({
   // source; "false" filters nothing (same as absent). Pure passthrough — the
   // list response shape is unchanged.
   factSource: z.enum(['true', 'false']).optional(),
+  // The renderer always sends the status filter as `processing` (POO-261 X10:
+  // filtered before pagination); the strict schema dropped it, so every
+  // status-filtered list died in pc_validation_error at the local wire while
+  // the fixture-backed e2e stayed green (found by the POO-328 staging
+  // walkthrough). Same vocabulary the admin list accepts.
+  processing: z.enum(PC_LIST_PROCESSING_FILTERS).optional(),
   q: z.string().max(2_048).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().max(512).optional(),

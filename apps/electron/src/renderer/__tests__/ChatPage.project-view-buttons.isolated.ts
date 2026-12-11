@@ -1,10 +1,11 @@
-/** POO-221 T'' (POO-261): ChatPage wiring for the project view controls.
+/** POO-221 T'' (POO-261, POO-328 revision): ChatPage wiring for the project
+ * view controls.
  *
- * - D2: on a DESKTOP project session the 文件/事实 icon buttons
- *   (pc-view-buttons / pc-tab-files / pc-tab-facts) ride the header's right
- *   cluster and the tab strip (pc-tabs) disappears; compact mode keeps the
- *   strip and gets no icon cluster. Esc (view.projectContextBack) returns to
- *   messages from a non-default view.
+ * - D2 (D1): on a DESKTOP project session the single 文件 icon button
+ *   (pc-view-buttons / pc-tab-files) rides the header's right cluster and the
+ *   tab strip (pc-tabs) disappears; compact mode keeps the 消息/文件 strip and
+ *   gets no icon cluster. Esc (view.projectContextBack) returns to messages
+ *   from a non-default view.
  * - D7: with the shell in session-list-overlay mode a「列表」toggle rides the
  *   header's startActions (same handler as ⌘B); without the mode it is gone.
  * - D9: pure focus mode hides the whole header — no focus toggle, no view
@@ -177,12 +178,6 @@ mock.module('@/components/ui/styled-dropdown', () => ({
 // applies).
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
   ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library-stub' }),
-}))
-// POO-261 C4: the facts pane is the real ProjectFactsPane now (list/detail/
-// editor + the dismissible-layer bridge) — the placeholder is gone, so the
-// pane gets the same heavy-subtree stub the files pane has.
-mock.module('@/components/project-context/ProjectFactsPane', () => ({
-  ProjectFactsPane: () => createElement('div', { 'data-testid': 'pc-facts-stub' }),
 }))
 // POO-327: the share dialog's own behavior belongs to
 // ShareToProjectDialog.isolated — here a structural stub exposes the onShared
@@ -439,7 +434,8 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
 
     const filesButton = screen.getByTestId('pc-tab-files')
     expect(filesButton.getAttribute('aria-pressed')).toBe('false')
-    expect(screen.getByTestId('pc-tab-facts').getAttribute('aria-pressed')).toBe('false')
+    // POO-328 D1: the facts icon is gone — the merged files page owns it.
+    expect(screen.queryByTestId('pc-tab-facts')).toBeNull()
 
     // Click 文件 → the button flips pressed and the files pane mounts.
     fireEvent.click(filesButton)

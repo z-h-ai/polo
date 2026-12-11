@@ -32,6 +32,12 @@ const alias = {
   // directly, the same alias the app's own vite.config.ts carries (the
   // HomePage graph reaches ProductSpaceSkillsDialog → this subpath).
   '@polo-ai/shared/product-spaces': join(repo, 'packages/shared/src/product-spaces/index.ts'),
+  // POO-328: the worktree's node_modules symlinks @polo-ai/shared to the
+  // DEV tree, whose locales predate this task's new keys — pin the i18n
+  // entries to THIS repo's source (same pinning the protocol alias does).
+  '@polo-ai/shared/i18n': join(repo, 'packages/shared/src/i18n/index.ts'),
+  '@polo-ai/shared/i18n/registry': join(repo, 'packages/shared/src/i18n/registry.ts'),
+  '@polo-ai/shared/i18n/setupI18n': join(repo, 'packages/shared/src/i18n/setupI18n.ts'),
   'fixture-data': join(here, 'fixture-data.ts'),
   react: join(repo, 'node_modules/react'),
   'react-dom': join(repo, 'node_modules/react-dom'),
@@ -82,6 +88,12 @@ await esbuild({
   nodePaths: [join(repo, 'node_modules')],
   alias: {
     '@polo-ai/shared/protocol': join(repo, 'packages/shared/src/protocol/index.ts'),
+    // POO-328: the worktree's node_modules symlinks @polo-ai/shared to the
+    // DEV tree, whose locales predate this task's new keys — pin the i18n
+    // entries to THIS repo's source (same pinning the protocol alias does).
+    '@polo-ai/shared/i18n': join(repo, 'packages/shared/src/i18n/index.ts'),
+    '@polo-ai/shared/i18n/registry': join(repo, 'packages/shared/src/i18n/registry.ts'),
+    '@polo-ai/shared/i18n/setupI18n': join(repo, 'packages/shared/src/i18n/setupI18n.ts'),
   },
 })
 

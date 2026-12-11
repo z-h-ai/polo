@@ -11,7 +11,6 @@ import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
-import { ProjectFactsPane } from '@/components/project-context/ProjectFactsPane'
 import {
   ProjectMembersEntryLabel,
   ProjectMembersPanel,
@@ -650,27 +649,16 @@ export function ProjectConversationEmptyState({
             />
           </div>
         </div>
+        {/* POO-328 D2: the merged library (files + fact entries) is the only
+            content pane on the landing page too. */}
         {projectPaneVisible && (
-          <>
-            <div className={projectTab === 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-              <ProjectFileLibrary
-                key={projectPaneKey}
-                scope={{ workspaceId, productSpaceId, projectId: projectScope!.projectId }}
-                active={projectTab === 'files'}
-              />
-            </div>
-            {/* POO-261 C4: the facts page (entries + fact-source files).
-                「在文件页查看」 hops to the files view through the same
-                setProjectTab the tabs use. */}
-            <div className={projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-              <ProjectFactsPane
-                key={projectPaneKey}
-                scope={{ workspaceId, productSpaceId, projectId: projectScope!.projectId }}
-                active={projectTab === 'facts'}
-                onOpenInFiles={() => setProjectTab('files')}
-              />
-            </div>
-          </>
+          <div className={projectTab === 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
+            <ProjectFileLibrary
+              key={projectPaneKey}
+              scope={{ workspaceId, productSpaceId, projectId: projectScope!.projectId }}
+              active={projectTab === 'files'}
+            />
+          </div>
         )}
       </div>
       {/* POO-269 UI-2b (D13): no members panel for a personal project. */}

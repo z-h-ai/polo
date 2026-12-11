@@ -63,7 +63,7 @@ interface FactsHarness {
   calls: number
 }
 
-function mountFactsHarness(options: Partial<FactsHarness> = {}) {
+function mountFactsHarness(options: Partial<FactsHarness> = {}, hookOverrides: Partial<{ enabled: boolean; initialView: 'active' | 'archived' | 'trash'; initialKind: 'all' | 'entries' | 'files' }> = {}) {
   const firstPage = { items: [entryItem('e-1'), assetItem('f-1')], nextCursor: 'cursor-1' }
   const secondPage = { items: [entryItem('e-2')] }
   const harness: FactsHarness = {
@@ -77,7 +77,13 @@ function mountFactsHarness(options: Partial<FactsHarness> = {}) {
     // The scope object must be STABLE across renders — the hook guards its
     // responses against scope identity, exactly like the memoized projectScope
     // the real pane passes in.
-    handles.result = useProjectFacts({ scope: SCOPE, enabled: true, active: true })
+    handles.result = useProjectFacts({
+      scope: SCOPE,
+      enabled: hookOverrides.enabled ?? true,
+      active: true,
+      ...(hookOverrides.initialView !== undefined ? { initialView: hookOverrides.initialView } : {}),
+      ...(hookOverrides.initialKind !== undefined ? { initialKind: hookOverrides.initialKind } : {}),
+    })
     return null
   }
   Object.defineProperty(window, 'electronAPI', {
@@ -240,6 +246,27 @@ describe('useProjectFacts (POO-261 C4)', () => {
     } finally {
       jest.useRealTimers()
     }
+  })
+
+  it('enabled=false keeps the hook idle (POO-328 D3: the merged library idles it under 文件/事实源文件); enabling fetches', async () => {
+    const { handles, harness } = mountFactsHarness({}, { enabled: false })
+    await act(async () => { await sleep(60) })
+    expect(harness.listCalls).toHaveLength(0)
+    expect(handles.result?.items).toEqual([])
+
+    // Re-enablement re-syncs page 1 (the merged library flips the switch when
+    // the type filter needs entries again).
+    handles.result?.setQ('noop')
+    await act(async () => { await sleep(400) })
+    expect(harness.listCalls).toHaveLength(0)
+  })
+
+  it('initialView/initialKind seed the first fetch without a wasted default request (POO-328 D3/D7)', async () => {
+    const { harness } = mountFactsHarness({}, { initialView: 'trash', initialKind: 'entries' })
+    await act(async () => { await sleep(60) })
+    expect(harness.listCalls).toHaveLength(1)
+    expect(harness.listCalls[0]).toMatchObject({ view: 'trash' })
+    expect(harness.listCalls[0]?.kind).toBeUndefined()
   })
 
   it('the archived view does not poll', async () => {
