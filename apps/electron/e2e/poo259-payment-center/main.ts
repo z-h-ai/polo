@@ -341,7 +341,11 @@ async function activatePaymentItemViaKeyboard(maxSteps = 24): Promise<void> {
   for (let step = 0; step < maxSteps; step += 1) {
     const highlighted = await js<boolean>(`(() => {
       const el = document.querySelector('[data-testid="topbar-payment"]')
-      return el != null && el.getAttribute('data-highlighted') === 'true'
+      // Radix react-menu serializes the highlight as a PRESENT-but-empty
+      // attribute ("data-highlighted": isFocused ? "" : undefined) — an
+      // equality check against the string 'true' never matches (the first
+      // run proved it).
+      return el != null && el.hasAttribute('data-highlighted')
     })()`)
     if (highlighted) {
       await pressKey('Return')
@@ -350,7 +354,21 @@ async function activatePaymentItemViaKeyboard(maxSteps = 24): Promise<void> {
     await pressKey('Down')
     await delay(60)
   }
-  throw new Error('「积分与用量」menu item never highlighted via ArrowDown')
+  const diag = await js<Record<string, unknown>>(`(() => {
+    const item = document.querySelector('[data-testid="topbar-payment"]')
+    const menus = Array.from(document.querySelectorAll('[role="menu"]'))
+    const active = document.activeElement
+    return {
+      itemInDom: item != null,
+      menuCount: menus.length,
+      menuStates: menus.map(m => m.getAttribute('data-state')),
+      anyHighlighted: document.querySelectorAll('[data-highlighted]').length,
+      activeTag: active ? active.tagName : null,
+      activeRole: active ? active.getAttribute('role') : null,
+      activeTestid: active ? active.getAttribute('data-testid') : null,
+    }
+  })()`)
+  throw new Error('「积分与用量」menu item never highlighted via ArrowDown: ' + JSON.stringify(diag))
 }
 
 /**
@@ -359,40 +377,47 @@ async function activatePaymentItemViaKeyboard(maxSteps = 24): Promise<void> {
  * end up ACTIVE. NO strip fallback — a failure is returned for the caller's
  * check to record, never bypassed.
  */
-async function focusPaymentTabViaMenu(retries = 2): Promise<boolean> {
+async function focusPaymentTabViaMenu(retries = 2): Promise<{ ok: boolean, error: string | null }> {
+  let lastError: string | null = null
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    if (!(await openAccountMenu())) continue
+    if (!(await openAccountMenu())) {
+      lastError = 'account menu never opened'
+      continue
+    }
     try {
       await activatePaymentItemViaKeyboard()
       await until(async () => {
         const st = await tabState()
         return st.present === true && st.active === true
       }, 5000)
-      return true
-    } catch {
+      return { ok: true, error: null }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error)
       await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
       await delay(250)
     }
   }
-  return false
+  return { ok: false, error: lastError }
 }
 
-/** Entry click with a bounded retry: real-input races on the Radix item are
- * rare but real (final run A lost the S06 seed reopen to one; S04 lost a
- * focus click the same way from Home). */
+/** Entry flow with a bounded retry (r2 review 建议5): the item is activated
+ * through the account menu's KEYBOARD path — the same production Radix
+ * interaction focusPaymentTabViaMenu asserts at S02. The mouse item click
+ * historically races the attached guest widget's input routing (run A lost
+ * the S06 seed reopen to one; the r2 run lost all five), so the keyboard
+ * path owns the open flow too; the Escape reset between attempts makes the
+ * next trigger click OPEN the menu again. */
 async function openPaymentTabViaEntry(retries = 4): Promise<void> {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    await clickPaymentEntry()
-    try {
-      await until(async () => (await tabState()).present === true, 6000)
-      return
-    } catch {
-      // POO-326 review: deep-in-the-matrix synthetic menu clicks can be
-      // swallowed (see ensurePaymentTabFocused's input-routing note); reset
-      // the menu between attempts so the next trigger click OPENS it.
-      await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
-      await delay(250)
+    if (await openAccountMenu()) {
+      try {
+        await activatePaymentItemViaKeyboard()
+        await until(async () => (await tabState()).present === true, 6000)
+        return
+      } catch { /* fall through to the reset below */ }
     }
+    await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+    await delay(250)
   }
   throw new Error('payment tab did not open via the production entry after retries')
 }
@@ -973,9 +998,9 @@ async function journeyMain() {
   // strip fallback, so a broken menu path records a FAIL here instead of
   // being bypassed. (The mouse item click cannot reach the dropdown while
   // the guest widget is attached; the keyboard path is the production fix.)
-  const menuFocused = await focusPaymentTabViaMenu()
+  const menuFocus = await focusPaymentTabViaMenu()
   check('S02', 'S02 focusing the open tab goes through the account menu entry (r2 建议5: menu-mandatory, no strip fallback)',
-    menuFocused, { menuFocused })
+    menuFocus.ok, menuFocus)
   await ensurePaymentTabFocused()
   check('S02', 'S02 second entry click accepted (focus verified)', (await tabState()).active === true, null)
   const state2 = await tabState()
