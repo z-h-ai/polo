@@ -17,10 +17,11 @@
  * A3 loop and rides the path flow at send time too.
  */
 
-import type { DescribeAttachmentResult, FileAttachment } from '../../shared/types'
+import { FOLDER_ATTACHMENT_MIME_TYPE, type DescribeAttachmentResult, type FileAttachment, type FolderStats } from '@polo-ai/shared/protocol'
 import { isAbsolutePath } from './drafts'
 
 type DescribedFile = Extract<DescribeAttachmentResult, { status: 'file' }>
+export type DescribedDirectory = Extract<DescribeAttachmentResult, { status: 'directory' }>
 
 /**
  * True when the attachment rides the path-based flow: a REAL local path and
@@ -50,5 +51,29 @@ export function pathFlowAttachmentFromDescribe(described: DescribedFile, overrid
     ...(described.thumbnailBase64 !== undefined
       ? { thumbnailBase64: described.thumbnailBase64 }
       : {}),
+  }
+}
+
+/**
+ * POO-330 (D2): build the staged FOLDER attachment from an allowed directory
+ * `file:describeAttachment` result — the folder is staged BY POSITION like any
+ * path-flow attachment (absolute path, no base64/text), plus the bounded-walk
+ * stats snapshot for the chip's「N 个文件 · X MB」line. The folder is never
+ * copied: at send time the persisted entry's `storedPath` IS this location.
+ */
+export function folderFlowAttachmentFromDescribe(described: DescribedDirectory): FileAttachment {
+  const folderStats: FolderStats = {
+    fileCount: described.fileCount,
+    totalBytes: described.totalBytes,
+    truncated: described.truncated,
+    statsIncluded: described.statsIncluded,
+  }
+  return {
+    type: 'folder',
+    path: described.path,
+    name: described.name,
+    mimeType: FOLDER_ATTACHMENT_MIME_TYPE,
+    size: described.totalBytes,
+    folderStats,
   }
 }

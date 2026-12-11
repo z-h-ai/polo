@@ -54,7 +54,7 @@ import {
 } from '@/components/ui/label-menu'
 import type { LabelConfig } from '@polo-ai/shared/labels'
 import { parseMentions } from '@/lib/mentions'
-import { pathFlowAttachmentFromDescribe } from '@/lib/path-attachment'
+import { folderFlowAttachmentFromDescribe, pathFlowAttachmentFromDescribe } from '@/lib/path-attachment'
 import { isAbsolutePath } from '@/lib/drafts'
 import { attachmentStoreProgressAtomFamily } from '@/atoms/attachment-store'
 import { RichTextInput, type RichTextInputHandle } from '@/components/ui/rich-text-input'
@@ -1442,6 +1442,13 @@ export function FreeFormInput({
   // Check if running in Electron environment (has electronAPI)
   const hasElectronAPI = typeof window !== 'undefined' && !!window.electronAPI
 
+  // POO-330 (D2): folder chips whose bounded stats walk (describe with
+  // includeFolderStats) is still in flight — the chip shows the folder icon,
+  // the dropped name and 「正在统计…」 until the RPC returns (q4-a-counting).
+  // Composer-local and transient: cleared in a finally, never persisted.
+  const [countingFolders, setCountingFolders] = React.useState<Array<{ key: string; name: string }>>([])
+  const countingFolderSeq = React.useRef(0)
+
   // POO-330 (D1-2): the path-flow gate — DECIDED BEFORE ANY READ. Only when
   // the file has a real OS path (OS drag-drop / file picker), the workspace
   // is NOT remote, and file:describeAttachment answers `file` + `allowed`
@@ -1456,7 +1463,22 @@ export function FreeFormInput({
     const realPath = window.electronAPI.getFilePath?.(file) ?? null
     if (!realPath || !isAbsolutePath(realPath)) return null
     try {
-      const described = await window.electronAPI.describeAttachment({ path: realPath })
+      // POO-330 (D2): fast probe first (includeFolderStats:false — lstat only,
+      // no walk) so FILES never see the counting chip. A directory that is
+      // allowed then shows 「正在统计…」 while the bounded stats walk runs.
+      const described = await window.electronAPI.describeAttachment({ path: realPath, includeFolderStats: false })
+      if (described.status === 'directory') {
+        if (!described.allowed) return null
+        const countingKey = `counting-folder-${++countingFolderSeq.current}`
+        setCountingFolders(prev => [...prev, { key: countingKey, name: described.name }])
+        try {
+          const withStats = await window.electronAPI.describeAttachment({ path: realPath, includeFolderStats: true })
+          if (withStats.status !== 'directory' || !withStats.allowed) return null
+          return folderFlowAttachmentFromDescribe(withStats)
+        } finally {
+          setCountingFolders(prev => prev.filter(entry => entry.key !== countingKey))
+        }
+      }
       if (described.status !== 'file' || !described.allowed) return null
       return pathFlowAttachmentFromDescribe(described, overrideName)
     } catch {
@@ -2289,6 +2311,7 @@ export function FreeFormInput({
           disabled={disabled}
           loadingCount={loadingCount}
           storing={storingAttachments}
+          counting={countingFolders}
         />
 
         {/* POO-135: picked web element references queued for the next send.

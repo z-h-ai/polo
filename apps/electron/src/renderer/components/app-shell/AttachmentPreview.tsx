@@ -1,6 +1,8 @@
 import * as React from "react"
 import { X, Image as ImageIcon } from "lucide-react"
-import { Spinner, FileTypeIcon, getFileTypeLabel } from "@polo-ai/ui"
+import { useTranslation } from "react-i18next"
+import { Spinner, FileTypeIcon, getFileTypeLabel, FolderAttachmentIcon, folderCountLabel } from "@polo-ai/ui"
+import { formatBytes } from "@polo-ai/shared/utils"
 import { cn } from "@/lib/utils"
 import type { FileAttachment } from "../../../shared/types"
 import type { StoringAttachmentProgress } from "@/atoms/attachment-store"
@@ -15,6 +17,8 @@ interface AttachmentPreviewProps {
   loadingCount?: number
   /** POO-330 (A4): path-flow stores in flight — percent + thin bar (q5-a). */
   storing?: StoringAttachmentProgress[]
+  /** POO-330 (D2): folder stats walks in flight — 「正在统计…」 chip (q4-a-counting). */
+  counting?: Array<{ key: string; name: string }>
 }
 
 /**
@@ -23,12 +27,13 @@ interface AttachmentPreviewProps {
  * Shows attached files as small bubbles above the textarea:
  * - Image thumbnails for image files (48x48px)
  * - Icon + filename for text/PDF/code files
+ * - Folder chips (POO-330 D2): folder icon + name + gray「N 个文件 · X MB」
  * - X button on hover to remove
  * - Horizontally scrollable when many files
  * - Loading placeholders while files are being read
  */
-export function AttachmentPreview({ attachments, onRemove, disabled, loadingCount = 0, storing }: AttachmentPreviewProps) {
-  if (attachments.length === 0 && loadingCount === 0 && (storing?.length ?? 0) === 0) return null
+export function AttachmentPreview({ attachments, onRemove, disabled, loadingCount = 0, storing, counting }: AttachmentPreviewProps) {
+  if (attachments.length === 0 && loadingCount === 0 && (storing?.length ?? 0) === 0 && (counting?.length ?? 0) === 0) return null
 
   return (
     <div className="flex gap-2 px-4 py-3 border-b border-border/50 overflow-x-auto">
@@ -39,6 +44,12 @@ export function AttachmentPreview({ attachments, onRemove, disabled, loadingCoun
           onRemove={() => onRemove(index)}
           disabled={disabled}
         />
+      ))}
+      {/* POO-330 (D2): a folder whose bounded stats walk is still running —
+          folder icon + name + 「正在统计…」 (q4-a-counting). Transient; the
+          composer removes it when the describe RPC settles. */}
+      {counting?.map(entry => (
+        <CountingFolderBubble key={entry.key} name={entry.name} />
       ))}
       {/* POO-330 (A4): path-flow stores in flight — percent + thin bar, gone
           when the store RPC returns. Transient; no remove affordance (the
@@ -58,6 +69,32 @@ function LoadingBubble() {
   return (
     <div className="h-16 w-16 rounded-[8px] bg-background shadow-minimal flex items-center justify-center shrink-0">
       <Spinner className="text-muted-foreground" />
+    </div>
+  )
+}
+
+/**
+ * POO-330 (D2): the folder chip while its bounded stats walk (describe with
+ * includeFolderStats) is in flight — folder icon + name + 「正在统计…」
+ * (design q4-a-counting). Same document-bubble layout as the settled chip.
+ */
+function CountingFolderBubble({ name }: { name: string }) {
+  const { t } = useTranslation()
+  return (
+    <div className="relative group shrink-0 select-none" data-testid="counting-folder">
+      <div className="h-16 flex items-center gap-2.5 rounded-[8px] bg-foreground/5 pl-1.5 pr-3">
+        <div className="h-12 w-9 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+          <FolderAttachmentIcon className="h-5 w-5" />
+        </div>
+        <div className="flex flex-col min-w-0 max-w-[160px]">
+          <span className="text-xs font-medium truncate" title={name}>
+            {name}
+          </span>
+          <span className="text-[14px] text-muted-foreground">
+            {t('chat.attachmentFolder.counting')}
+          </span>
+        </div>
+      </div>
     </div>
   )
 }
@@ -112,7 +149,9 @@ interface AttachmentBubbleProps {
 }
 
 function AttachmentBubble({ attachment, onRemove, disabled }: AttachmentBubbleProps) {
+  const { t } = useTranslation()
   const isImage = attachment.type === 'image'
+  const isFolder = attachment.type === 'folder'
   const hasThumbnail = !!attachment.thumbnailBase64
   const hasImageBase64 = isImage && attachment.base64
 
@@ -143,7 +182,26 @@ function AttachmentBubble({ attachment, onRemove, disabled }: AttachmentBubblePr
         </button>
       )}
 
-      {isImage ? (
+      {isFolder ? (
+        /* POO-330 (D2) FOLDER: folder icon + name + gray「N 个文件 · X MB」
+           (design q4-a). The size uses formatBytes; a walk that hit the 10k
+           cap shows the capped「1 万+ 个文件」wording. */
+        <div className="h-16 flex items-center gap-2.5 rounded-[8px] bg-foreground/5 pl-1.5 pr-3">
+          <div className="h-12 w-9 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+            <FolderAttachmentIcon className="h-5 w-5" />
+          </div>
+          <div className="flex flex-col min-w-0 max-w-[160px]">
+            <span className="text-xs font-medium line-clamp-2 break-all" title={attachment.name}>
+              {attachment.name}
+            </span>
+            <span className="text-[14px] text-muted-foreground" data-testid="folder-stats-line">
+              {attachment.folderStats
+                ? `${folderCountLabel(attachment.folderStats, t)} · ${formatBytes(attachment.folderStats.totalBytes)}`
+                : t('chat.attachmentFolder.counting')}
+            </span>
+          </div>
+        </div>
+      ) : isImage ? (
         /* IMAGE: Square thumbnail only */
         <div className="h-16 w-16 rounded-[8px] overflow-hidden bg-background shadow-minimal">
           {imageSrc ? (

@@ -93,6 +93,22 @@ const pastedImage: FileAttachment = {
   size: 5,
 }
 
+/** POO-330 (D2): the composer's folderFlowAttachmentFromDescribe output —
+ *  position-only, no in-band content, bounded stats snapshot attached. */
+const droppedFolder: FileAttachment = {
+  type: 'folder',
+  path: '/Users/me/设计素材包',
+  name: '设计素材包',
+  mimeType: 'inode/directory',
+  size: 36_700_160,
+  folderStats: {
+    fileCount: 12,
+    totalBytes: 36_700_160,
+    truncated: false,
+    statsIncluded: true,
+  },
+}
+
 describe('isPathFlowAttachment (POO-330 D1-2 recognition)', () => {
   it('recognizes describe-gate output and restored Track P drafts; byte-flow shapes are excluded', () => {
     expect(isPathFlowAttachment(describeGateOutput)).toBe(true)
@@ -101,6 +117,16 @@ describe('isPathFlowAttachment (POO-330 D1-2 recognition)', () => {
     expect(isPathFlowAttachment({ ...describeGateOutput, base64: 'aGk=' })).toBe(false)
     expect(isPathFlowAttachment({ ...describeGateOutput, text: 'inline' })).toBe(false)
     expect(isPathFlowAttachment({ ...describeGateOutput, path: 'pasted-image-1.png' })).toBe(false)
+  })
+
+  it('POO-330 (D2): the folder marker rides the same recognition — absolute path + no base64/text', () => {
+    // The composer's folder gate stages exactly this shape (folderFlowAttachmentFromDescribe),
+    // so the single "absolute path + no content" criterion recognizes folders too —
+    // no extra flag field.
+    expect(isPathFlowAttachment(droppedFolder)).toBe(true)
+    expect(isPathFlowAttachment({ ...droppedFolder, base64: 'aGk=' })).toBe(false)
+    expect(isPathFlowAttachment({ ...droppedFolder, text: 'inline' })).toBe(false)
+    expect(isPathFlowAttachment({ ...droppedFolder, path: 'just-a-name' })).toBe(false)
   })
 
   it('progress keys are unique', () => {
@@ -198,5 +224,70 @@ describe('storeAttachmentsForSend (POO-330 D1-2 send fork)', () => {
     expect(io.byPathCalls).toHaveLength(1)
     expect(io.byPathCalls[0]!.input.sourcePath).toBe('/Users/me/Exports/annual-report-500mb.pdf')
     expect(outcome.failedAttachments).toHaveLength(0)
+  })
+})
+
+describe('storeAttachmentsForSend folder flow (POO-330 D2)', () => {
+  it('a folder attachment calls NEITHER store channel — the persisted entry is the position itself', async () => {
+    const io = makeIo()
+    const outcome = await storeAttachmentsForSend('s1', [droppedFolder], io)
+
+    // No copy, no bytes, no progress chip — zero channel traffic of any kind.
+    expect(io.byteCalls).toHaveLength(0)
+    expect(io.byPathCalls).toHaveLength(0)
+    expect(io.began).toHaveLength(0)
+    expect(io.ended).toHaveLength(0)
+
+    expect(outcome.failedAttachments).toHaveLength(0)
+    expect(outcome.successfulAttachments).toEqual([droppedFolder])
+    const stored = outcome.storedAttachments[0]!
+    expect(stored.type).toBe('folder')
+    expect(stored.name).toBe('设计素材包')
+    expect(stored.mimeType).toBe('inode/directory')
+    expect(stored.storedPath).toBe('/Users/me/设计素材包') // the location IS the storage
+    expect(stored.sourcePath).toBe('/Users/me/设计素材包')
+    expect(stored.fileCount).toBe(12)
+    expect(stored.size).toBe(36_700_160) // the bounded walk's total bytes
+    expect(stored.contentSha256).toBeUndefined() // nothing was hashed — nothing was read
+  })
+
+  it('PROBE: the model-facing folder attachment carries the location and no content anywhere', async () => {
+    const io = makeIo()
+    const outcome = await storeAttachmentsForSend('s1', [droppedFolder], io)
+    const modelAttachments = buildModelAttachments(outcome.storedAttachments, outcome.successfulAttachments)
+
+    const probe = modelAttachments[0]!
+    expect(probe.type).toBe('folder')
+    expect(probe.storedPath).toBe('/Users/me/设计素材包')
+    expect(probe.base64).toBeUndefined()
+    expect(probe.text).toBeUndefined()
+    const serialized = JSON.stringify({ attachments: outcome.storedAttachments, model: modelAttachments })
+    expect(serialized).not.toMatch(/"base64"\s*:/)
+  })
+
+  it('a mixed batch keeps order: folder (no channel) + path-flow file + paste each take their own lane', async () => {
+    const io = makeIo()
+    const outcome = await storeAttachmentsForSend('s1', [droppedFolder, describeGateOutput, pastedImage], io)
+
+    expect(io.byPathCalls).toHaveLength(1) // the file
+    expect(io.byteCalls).toHaveLength(1) // the paste
+    expect(outcome.storedAttachments).toHaveLength(3)
+    expect(outcome.storedAttachments[0]!.type).toBe('folder')
+    expect(outcome.storedAttachments[0]!.storedPath).toBe('/Users/me/设计素材包')
+    expect(outcome.storedAttachments[1]!.contentSha256).toBe('abc123') // the path-flow copy
+    expect(outcome.failedAttachments).toHaveLength(0)
+  })
+
+  it('a folder without stats still persists the position (stats are display metadata, not the payload)', async () => {
+    const io = makeIo()
+    const bare: FileAttachment = { ...droppedFolder, folderStats: undefined, size: 0 }
+    const outcome = await storeAttachmentsForSend('s1', [bare], io)
+
+    expect(io.byteCalls).toHaveLength(0)
+    expect(io.byPathCalls).toHaveLength(0)
+    const stored = outcome.storedAttachments[0]!
+    expect(stored.storedPath).toBe('/Users/me/设计素材包')
+    expect(stored.fileCount).toBeUndefined()
+    expect(stored.size).toBe(0)
   })
 })

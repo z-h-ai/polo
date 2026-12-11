@@ -16,9 +16,10 @@ import { Clock } from 'lucide-react'
 import type { StoredAttachment, ContentBadge, SkillMentionResolution } from '@polo-ai/core'
 import { normalizePath } from '@polo-ai/core/utils'
 import { findSkillMentionMarkers, parseMentions } from '@polo-ai/shared/mentions'
+import { formatBytes } from '@polo-ai/shared/utils'
 import { cn } from '../../lib/utils'
 import { Markdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
-import { FileTypeIcon, getFileTypeLabel } from './attachment-helpers'
+import { FileTypeIcon, getFileTypeLabel, FolderAttachmentIcon, folderCountLabel } from './attachment-helpers'
 import { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider } from '../tooltip'
 import { useTranslation } from 'react-i18next'
 
@@ -562,16 +563,41 @@ export function UserMessageBubble({
         <div className="flex gap-2 justify-end max-w-[80%] flex-wrap">
           {attachments!.map((att, i) => {
             const isImage = att.type === 'image'
+            const isFolder = att.type === 'folder'
             const hasThumbnail = !!att.thumbnailBase64
 
             return (
               <div
                 key={att.id || i}
-                className="shrink-0 cursor-pointer hover:opacity-80 transition-opacity"
-                onClick={() => att.storedPath && onFileClick?.(att.storedPath)}
-                title={t('chat.clickToOpen', { name: att.name })}
+                className={cn(
+                  "shrink-0 transition-opacity",
+                  // POO-330 (D2): a folder label is informational — clicking it
+                  // must NOT open a preview, so no pointer affordance at all.
+                  isFolder ? "" : "cursor-pointer hover:opacity-80"
+                )}
+                onClick={isFolder ? undefined : () => att.storedPath && onFileClick?.(att.storedPath)}
+                title={isFolder ? undefined : t('chat.clickToOpen', { name: att.name })}
               >
-                {isImage ? (
+                {isFolder ? (
+                  /* POO-330 (D2) FOLDER: folder icon + name + gray
+                     「N 个文件 · X MB」 (design q4-a) — the third attachment
+                     branch, no preview, no click target. */
+                  <div className="flex items-center gap-2.5 rounded-[8px] bg-user-message-bubble pl-1.5 pr-3 py-1.5">
+                    <div className="h-11 w-8 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+                      <FolderAttachmentIcon className="h-5 w-5" />
+                    </div>
+                    <div className="flex flex-col min-w-0 max-w-[120px]">
+                      <span className="text-xs font-medium line-clamp-2 break-all" title={att.name}>
+                        {att.name}
+                      </span>
+                      <span className="text-[14px] text-muted-foreground" data-testid="message-folder-stats">
+                        {typeof att.fileCount === 'number'
+                          ? `${folderCountLabel({ fileCount: att.fileCount }, t)} · ${formatBytes(att.size)}`
+                          : formatBytes(att.size)}
+                      </span>
+                    </div>
+                  </div>
+                ) : isImage ? (
                   /* IMAGE: Square thumbnail only */
                   <div className="h-14 w-14 rounded-[8px] overflow-hidden bg-background shadow-minimal">
                     {hasThumbnail ? (

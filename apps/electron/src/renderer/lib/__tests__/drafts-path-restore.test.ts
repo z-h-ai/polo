@@ -102,18 +102,83 @@ describe('attachmentFromPathRef (POO-330 A3 draft restore fork)', () => {
     expect(await attachmentFromPathRef(pathRef, describe)).toBeNull()
   })
 
-  it('drops the attachment for a directory result (folders are not draft attachments here)', async () => {
+  it('POO-330 (D2): restores a DIRECTORY ref as a folder attachment with the bounded stats', async () => {
     const describe = makeDescribe({
       status: 'directory',
       allowed: true,
-      path: '/Users/me/DropHere',
-      name: 'DropHere',
-      fileCount: 3,
-      totalBytes: 100,
+      path: '/Users/me/设计素材包',
+      name: '设计素材包',
+      fileCount: 12,
+      totalBytes: 36_700_160,
       truncated: false,
       statsIncluded: true,
     })
-    expect(await attachmentFromPathRef(pathRef, describe)).toBeNull()
+    const attachment = await attachmentFromPathRef({ path: '/Users/me/设计素材包', name: '设计素材包' }, describe)
+
+    expect(attachment).not.toBeNull()
+    expect(attachment!.type).toBe('folder')
+    expect(attachment!.path).toBe('/Users/me/设计素材包')
+    expect(attachment!.name).toBe('设计素材包')
+    expect(attachment!.mimeType).toBe('inode/directory')
+    expect(attachment!.size).toBe(36_700_160)
+    expect(attachment!.folderStats).toEqual({
+      fileCount: 12,
+      totalBytes: 36_700_160,
+      truncated: false,
+      statsIncluded: true,
+    })
+    // Position-only, like every path-flow attachment: no content rides along.
+    expect(attachment!.base64).toBeUndefined()
+    expect(attachment!.text).toBeUndefined()
+    expect(attachment!.thumbnailBase64).toBeUndefined()
+    expect(describe.calls).toEqual([{ path: '/Users/me/设计素材包' }])
+  })
+
+  it('POO-330 (D2): a directory ref WITHOUT stats still restores the position (chip falls back gracefully)', async () => {
+    const describe = makeDescribe({
+      status: 'directory',
+      allowed: true,
+      path: '/Users/me/EmptyFolder',
+      name: 'EmptyFolder',
+      fileCount: 0,
+      totalBytes: 0,
+      truncated: false,
+      statsIncluded: false,
+    })
+    const attachment = await attachmentFromPathRef({ path: '/Users/me/EmptyFolder', name: 'EmptyFolder' }, describe)
+    expect(attachment!.type).toBe('folder')
+    expect(attachment!.folderStats!.statsIncluded).toBe(false)
+    expect(attachment!.folderStats!.fileCount).toBe(0)
+  })
+
+  it('POO-330 (D2): carries a truncated (10k-capped) walk through to the chip wording flag', async () => {
+    const describe = makeDescribe({
+      status: 'directory',
+      allowed: true,
+      path: '/Users/me/Huge',
+      name: 'Huge',
+      fileCount: 10_000,
+      totalBytes: 5_000_000_000,
+      truncated: true,
+      statsIncluded: true,
+    })
+    const attachment = await attachmentFromPathRef({ path: '/Users/me/Huge', name: 'Huge' }, describe)
+    expect(attachment!.folderStats!.truncated).toBe(true)
+    expect(attachment!.folderStats!.fileCount).toBe(10_000)
+  })
+
+  it('drops a DIRECTORY ref when it is outside the allowed scope', async () => {
+    const describe = makeDescribe({
+      status: 'directory',
+      allowed: false,
+      path: '/private/etc',
+      name: 'etc',
+      fileCount: 0,
+      totalBytes: 0,
+      truncated: false,
+      statsIncluded: false,
+    })
+    expect(await attachmentFromPathRef({ path: '/private/etc', name: 'etc' }, describe)).toBeNull()
   })
 
   it('drops the attachment when the describe call rejects (channel error) instead of throwing', async () => {

@@ -23,7 +23,7 @@ export { ProjectReferencesRow, type ProjectReferencesRowProps } from './ProjectR
 export type { ProjectRefItem, ProjectRefsResult, ProjectRefSourceMessage } from './project-refs'
 
 // Attachment helpers
-export { FileTypeIcon, getFileTypeLabel, type FileTypeIconProps } from './attachment-helpers'
+export { FileTypeIcon, getFileTypeLabel, FolderAttachmentIcon, folderCountLabel, type FileTypeIconProps } from './attachment-helpers'
 
 // Accept plan dropdown (for plan cards)
 export { AcceptPlanDropdown } from './AcceptPlanDropdown'

@@ -81,9 +81,14 @@ function textItemName(t: (key: string) => string): string {
   return `${label.replace(/[/\\:]+/g, '_')}.md`
 }
 
-function shareItemsOf(target: ShareToProjectTarget, t: (key: string) => string): ShareItem[] {
+/** One shareable candidate derived from the message (exported for tests). */
+export function shareItemsOf(target: ShareToProjectTarget, t: (key: string) => string): ShareItem[] {
   const items: ShareItem[] = []
   for (const attachment of target.attachments) {
+    // POO-330 (D2): folder attachments record a POSITION, not a session-dir
+    // copy — there is no file to land in the library, so they are excluded
+    // from the share candidates entirely.
+    if (attachment.type === 'folder') continue
     if (!attachment.storedPath) continue
     items.push({
       id: `att:${attachment.id}`,
