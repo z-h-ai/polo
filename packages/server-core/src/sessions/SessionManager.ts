@@ -186,6 +186,7 @@ import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, translateTaskChainToSubscriptions, type TaskSubscriptionSpec } from '@polo-ai/shared/task-events'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
+import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -11447,6 +11448,22 @@ export class SessionManager implements ISessionManager {
           message: `Image attachment${modelInputAttachments.omittedImages.length === 1 ? '' : 's'} not sent because image input is disabled for ${messageBackendContext.resolvedModel}.`,
           level: 'warning',
         }, managed.workspace.id)
+      }
+
+      // POO-330 (D1-4): attachments that rode the path-based flow carry
+      // `storedPath` — their copy inside this session's attachment dir —
+      // instead of base64, because the bytes never crossed to the renderer.
+      // This is the ONE hydration point: it sits on the sendMessage main
+      // path AFTER the model-input filter, so direct sends, queued replays
+      // and auth retries all pass through it. Only copies INSIDE the
+      // session attachment dir are read; oversized PDFs ride by path only.
+      const sessionStoreRoot = this.getSessionStoreRoot(sessionId)
+      if (sessionStoreRoot && this.sessionStorage) {
+        const attachmentsDir = this.sessionStorage.getAttachmentsPath(sessionStoreRoot, sessionId)
+        modelInputAttachments.attachments = await hydrateStoredPathAttachmentBytes(
+          modelInputAttachments.attachments,
+          attachmentsDir,
+        )
       }
 
       sendSpan.mark('chat.starting')
