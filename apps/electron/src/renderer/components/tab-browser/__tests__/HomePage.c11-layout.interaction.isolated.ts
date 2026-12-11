@@ -27,7 +27,12 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 // Bun does not execute Vite import.meta.glob in the theme loader.
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 
-GlobalRegistrator.register()
+// Register only when no window exists yet (shared bun test process): another
+// test file may have registered Happy DOM first — see
+// HomePage.real-hook-runtime-boundary.test.ts for the same pattern.
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register()
+}
 HTMLElement.prototype.scrollIntoView ??= () => {}
 setupI18n()
 
