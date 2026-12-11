@@ -590,6 +590,8 @@ export async function handleProposeProjectPrompt(ctx: SessionToolContext, args: 
   try {
     emitResult = await facade.proposePrompt({
       name: parsed.data.name,
+      // POO-324: optional — absent (undefined) means the server-core facade
+      // derives the description from the body's first non-blank line.
       description: parsed.data.description,
       body: parsed.data.body,
     });

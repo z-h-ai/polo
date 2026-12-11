@@ -301,8 +301,13 @@ export const PROPOSE_PROJECT_PROMPT_MAX_BODY_CHARS = 100 * 1024;
 export const ProposeProjectPromptArgsSchema = z.object({
   name: z.string().trim().min(1).max(PROPOSE_PROJECT_PROMPT_MAX_NAME_CHARS)
     .describe('The prompt display name — it IS the /name invocation token. Chinese characters, letters, digits, "-" and "_" only; no whitespace, no "/"'),
-  description: z.string().trim().min(1).max(PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS)
-    .describe('What the prompt does and when to use it (required)'),
+  // POO-324: optional — the system derives the description from the body's
+  // first non-blank line when omitted. The key STAYS for models that still
+  // send one (trimmed, capped by the contract's description bound); `null`
+  // (what models commonly send when told not to fill a field) is folded to
+  // `undefined` — it is equivalent to omission, not a schema error.
+  description: z.string().trim().max(PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS).nullish().transform(value => value ?? undefined)
+    .describe('Optional. What the prompt does — omit it; the system derives a summary from the body\'s first line automatically'),
   body: z.string().min(1).max(PROPOSE_PROJECT_PROMPT_MAX_BODY_CHARS)
     .describe('Instruction body. Use $ARGUMENTS to mark where the arguments the user typed after /name are inserted'),
 }).strict();
@@ -311,7 +316,9 @@ export type ProposeProjectPromptArgs = z.output<typeof ProposeProjectPromptArgsS
 
 export interface ProposeProjectPromptDraftInput {
   name: string;
-  description: string;
+  /** POO-324: optional — absent means the server-core facade derives it from
+   * `body` (the same first-non-blank-line rule as every other write path). */
+  description?: string;
   body: string;
 }
 

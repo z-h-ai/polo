@@ -128,7 +128,10 @@ describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
     expect(screen.queryByTestId('project-prompt-draft-list')).toBeNull()
     receiveDraft(makeDraftEvent())
     expect(screen.getByTestId('project-prompt-draft-list')).toBeTruthy()
+    // POO-324: the name stays the baseline display-only h4; the description
+    // input/glyph is gone.
     expect(screen.getByTestId('project-prompt-draft-name').textContent).toBe('整理本周周报')
+    expect(screen.queryByTestId('project-prompt-draft-description')).toBeNull()
     expect(screen.getByTestId('project-prompt-draft-badge').textContent).toBe('草稿')
   })
 
@@ -143,17 +146,20 @@ describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
     expect(screen.getByTestId('project-prompt-draft-card-draft-2')).toBeTruthy()
   })
 
-  it('保存到项目 rides ppromptCreate with the scoped input; success flips the badge', async () => {
+  it('保存到项目 rides ppromptCreate with the scoped input and the DERIVED description; success flips the badge', async () => {
     const saved: string[] = []
     await renderCard({ onPromptSaved: (prompt: ProjectPrompt) => { saved.push(prompt.name) } })
     receiveDraft(makeDraftEvent())
     fireEvent.click(screen.getByTestId('project-prompt-draft-save'))
     await waitFor(() => expect(createCalls).toHaveLength(1))
+    // POO-324: description = the body's first non-blank line (the draft's
+    // description field is gone); the name rides the draft verbatim — the
+    // card's name is display-only, nothing to edit.
     expect(createCalls[0]).toMatchObject({
       workspaceId: SCOPE.workspaceId,
       productSpaceId: SCOPE.productSpaceId,
       projectId: SCOPE.projectId,
-      input: { name: '整理本周周报', description: '把本周会话与文件整理成周报' },
+      input: { name: '整理本周周报', description: '请整理本周会话与文件成周报。重点：$ARGUMENTS' },
     })
     await waitFor(() => expect(screen.getByTestId('project-prompt-draft-badge').textContent).toBe('已保存'))
     expect(saved).toEqual(['整理本周周报'])
