@@ -3742,6 +3742,7 @@ function AppShellContent({
       <div
         ref={shellRef}
         data-assistant-shell="true"
+        data-shell-compact={isAutoCompact || undefined}
         className="flex items-stretch relative"
         style={{
           height: '100%',

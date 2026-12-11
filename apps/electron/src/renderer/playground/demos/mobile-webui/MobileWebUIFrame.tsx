@@ -58,6 +58,7 @@ export function MobileWebUIFrame({
         )}
         <div
           data-mobile-menu-root="true"
+          data-shell-compact="true"
           className="@container/shell @container/panel relative flex-1 min-h-0 overflow-hidden bg-background"
         >
           {children}
