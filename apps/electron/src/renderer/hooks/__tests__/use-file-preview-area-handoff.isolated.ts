@@ -107,11 +107,29 @@ mock.module('@polo-ai/ui', () => {
     Markdown: passthrough('div'),
     classifyFile,
     usePlatform,
+    // The pane graph also names these barrel exports; none are exercised by
+    // this suite's assertions, so null stubs keep the imports closed
+    // (POO-333 组B).
+    Spinner: () => null,
+    FileTypeIcon: () => null,
+    getFileTypeLabel: () => 'File',
+    OfficePreview: () => null,
+    OfficeTextVersion: () => null,
+    MultiDiffPreviewOverlay: () => null,
+    TerminalPreviewOverlay: () => null,
+    GenericOverlay: () => null,
+    DataTableOverlay: () => null,
+    DocumentFormattedMarkdownOverlay: () => null,
+    ActivityCardsOverlay: () => null,
   }
 })
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
   GENUI_APP_PIN_EVENT: 'craft:pin-genui-app',
   dispatchGenUiAppPin: () => {},
+}))
+// ChatDisplay imports this sibling subpath (POO-333 组B).
+mock.module('@polo-ai/ui/chat/genuiToolInputDeltas', () => ({
+  clearGenUiToolInputDeltasForSession: () => {},
 }))
 
 // Relative to THIS test file (bun resolves mock.module specifiers from here).
