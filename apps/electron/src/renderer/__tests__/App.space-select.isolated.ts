@@ -66,6 +66,12 @@ for (const svgSpec of [
 ]) {
   mock.module(svgSpec, () => ({ default: SVG_DATA_URL }))
 }
+// TopBar/AppIcon import the app icon as a RELATIVE png asset (bun has no
+// loader for that either); the specifier below resolves from this test to the
+// same absolute file both importers mean (POO-333 组B).
+mock.module('../../../resources/icon.png', () => ({
+  default: 'data:image/png;base64,',
+}))
 
 const themeContextStub = {
   mode: 'light', colorTheme: 'default', font: 'system',
