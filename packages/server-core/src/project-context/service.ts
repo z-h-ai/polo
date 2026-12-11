@@ -539,6 +539,125 @@ export async function pcUploadFile(
   }
 }
 
+export interface ChatTransferUploadOneInput {
+  workspaceId: string
+  productSpaceId: string
+  projectId: string
+  /** Absolute local path the bytes stream from (original image when compressed). */
+  filePath: string
+  /** The asset name this upload creates/replaces. */
+  name: string
+  sizeBytes: number
+  checksumSha256: string
+  mime?: string
+  mode: 'create' | 'replace'
+  assetId?: string
+  expectedRevision?: number
+  /** POO-332: the「来自对话：<title>」 source note (share-dialog source shape). */
+  sourceNote?: string
+  onProgress?: (sentBytes: number, totalBytes: number) => void
+  signal?: AbortSignal
+}
+
+export type ChatTransferUploadOneResult =
+  | { ok: true; assetId: string; version: number; name: string }
+  | { ok: false; reason: 'source_unreadable' | 'payload_too_large' | 'not_authorized' | 'service_unavailable' | 'unknown'; cancelled?: boolean }
+
+/**
+ * POO-332 T1 — one chat-transfer file upload: grant → streaming PUT (progress
+ * + abort) → complete. The FULL `requireProjectContextScope` gate re-runs on
+ * EVERY call (D6 — the retry path re-authorizes per file too); failures map
+ * onto the fixed reason vocabulary, never raw server innards (D8).
+ */
+export async function chatTransferUploadOneFile(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ChatTransferUploadOneInput,
+): Promise<ChatTransferUploadOneResult> {
+  let scope: ProjectContextScope
+  try {
+    scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+    assertRequestedSpace(scope, input.productSpaceId)
+    assertRequestedProject(input.projectId)
+    assertWritable(scope)
+  } catch (error) {
+    const code = (error as { code?: unknown }).code
+    if (code === 'OFFLINE_READ_ONLY' || code === 'pc_read_only' || code === 'pc_signin_required' || code === 'not_authorized') {
+      return { ok: false, reason: 'not_authorized' }
+    }
+    if (code === 'PRODUCT_SPACE_CONTEXT_REQUIRED' || code === 'workspace_context_mismatch') {
+      return { ok: false, reason: 'not_authorized' }
+    }
+    return { ok: false, reason: 'service_unavailable' }
+  }
+  const mime = input.mime ?? 'application/octet-stream'
+  const source: { kind: 'file' | 'url' | 'session'; note?: string } = {
+    kind: 'session',
+    ...(input.sourceNote ? { note: input.sourceNote.slice(0, 512) } : {}),
+  }
+  const aborted = (error: unknown): boolean => {
+    const code = (error as { code?: unknown }).code
+    if (code === 'aborted') return true
+    if (error instanceof Error && (error.name === 'AbortError' || (error as NodeJS.ErrnoException).code === 'ABORT_ERR')) return true
+    return false
+  }
+  try {
+    const grant = input.mode === 'replace'
+      ? await theAdmin().createUpload(
+        input.productSpaceId,
+        input.projectId,
+        input.assetId ?? '',
+        parsePcInput(PcCreateUploadInputSchema, {
+          expectedRevision: input.expectedRevision ?? 0,
+          sizeBytes: input.sizeBytes,
+          mime,
+          checksumSha256: input.checksumSha256,
+        }),
+      )
+      : await theAdmin().createAsset(input.productSpaceId, input.projectId, parsePcInput(PcCreateAssetInputSchema, {
+        name: input.name,
+        tags: [],
+        source,
+        sizeBytes: input.sizeBytes,
+        mime,
+        checksumSha256: input.checksumSha256,
+      }))
+    try {
+      await putProjectContextFile({
+        grant,
+        filePath: input.filePath,
+        onProgress: input.onProgress ? sent => input.onProgress?.(sent, input.sizeBytes) : undefined,
+        signal: input.signal,
+      })
+    } catch (putError) {
+      if (aborted(putError)) return { ok: false, reason: 'service_unavailable', cancelled: true }
+      throw putError
+    }
+    const result = await theAdmin().completeUpload(input.productSpaceId, input.projectId, grant.assetId, grant.uploadId)
+    assertScopeCurrent(scope)
+    return { ok: true, assetId: result.asset.id, version: result.asset.currentVersion, name: result.asset.name }
+  } catch (error) {
+    if (aborted(error)) return { ok: false, reason: 'service_unavailable', cancelled: true }
+    const code = (error as { code?: unknown }).code
+    if (code === 'not_a_file' || code === 'size_drift') return { ok: false, reason: 'source_unreadable' }
+    const errno = (error as NodeJS.ErrnoException | null)?.code
+    if (typeof errno === 'string' && ['ENOENT', 'EACCES', 'EPERM', 'EISDIR'].includes(errno)) {
+      return { ok: false, reason: 'source_unreadable' }
+    }
+    if (error instanceof ProjectContextAdminUnavailableError) {
+      return { ok: false, reason: error.code === 'pc_signed_out' ? 'not_authorized' : 'service_unavailable' }
+    }
+    const pcCode = projectContextErrorCodeOf(error)
+    if (pcCode === 'pc_signin_required') return { ok: false, reason: 'not_authorized' }
+    if (pcCode === 'pc_payload_too_large') return { ok: false, reason: 'payload_too_large' }
+    if (pcCode) return { ok: false, reason: 'service_unavailable' }
+    const status = (error as { status?: unknown }).status
+    if (status === 413) return { ok: false, reason: 'payload_too_large' }
+    deps.platform.logger?.warn(`PC_CHAT_UPLOAD: ${error instanceof Error ? error.message : String(error)}`)
+    return { ok: false, reason: 'service_unavailable' }
+  }
+}
+
 export async function pcUpdateAsset(
   deps: HandlerDeps,
   ctx: RequestContext,

@@ -7657,6 +7657,18 @@ export class SessionManager implements ISessionManager {
                     draft,
                   )
                 },
+                // POO-332 T3: the transient chat_transfer_progress session
+                // event (upload progress, D5) — same live-session guard and
+                // workspace addressing; never persisted. The whole POO-332
+                // SessionManager wiring is THIS ONE BLOCK (plus nothing else).
+                emitChatTransferProgress: (event) => {
+                  if (this.sessions.get(managed.id) !== managed) return
+                  this.eventSink?.(
+                    RPC_CHANNELS.sessions.EVENT,
+                    { to: 'workspace', workspaceId: managed.workspace.id },
+                    event,
+                  )
+                },
               }),
           }
           : {}),

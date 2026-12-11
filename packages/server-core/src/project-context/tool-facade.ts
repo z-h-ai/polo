@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { basename, join } from 'node:path'
+import { lstat, realpath } from 'node:fs/promises'
 import type {
+  AppDecisionRequest,
+  ChatTransferProgressEvent,
+  ChatTransferResultPayload,
   ProjectContextFacade,
   ProjectContextReadResult,
   ProjectContextSearchHit,
@@ -9,8 +14,10 @@ import type {
   ProposeProjectPromptResult,
   ProjectSkillInspectResult,
   ProjectSkillInstallResult,
+  UploadProjectFilesResult,
 } from '@polo-ai/session-tools-core'
 import type {
+  PcAssetListResponse,
   PcEntryMutationResponse,
   PcReadPageResponse,
   PcScopedSearchResponse,
@@ -18,20 +25,25 @@ import type {
 import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
 import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES, deriveProjectPromptDescription } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
-import type { AppDecisionRequest } from '@polo-ai/session-tools-core'
 import {
+  APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS,
+  APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS,
   APP_DECISION_NOTE_MAX_CHARS,
   APP_DECISION_RENAME_MAX_CHARS,
   APP_DECISION_SKILL_CONFLICT_OPTIONS,
+  APP_DECISION_UPLOAD_CONFIRM_OPTIONS,
 } from '@polo-ai/session-tools-core'
 import { randomUUID as randomDecisionId } from 'node:crypto'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
-import { validateFilePath } from '../handlers/utils'
+import { isSensitiveFilePath, validateFilePath } from '../handlers/utils'
 import {
+  chatTransferUploadOneFile,
   isProjectSessionAuthorizedNow,
+  pcCapabilities,
   pcFetchProjectFile,
   pcGetEntry,
+  pcListAssets,
   pcReadAsset,
   pcSearchAssets,
 } from './service'
@@ -42,6 +54,28 @@ import {
   type ProjectSkillChatInstallInput,
 } from '../project-skills/service'
 import { registerAppDecisionToken } from '../project-skills/decision-registry'
+import {
+  collectUserAttachmentIndex,
+  fetchSameNameAssetIndex,
+  fileConflictsOf,
+  getRunningChatTransferJobForSession,
+  judgeUserAttachment,
+  manifestItemsOf,
+  matchSameNameConflicts,
+  registerChatTransferJob,
+  registerUploadDecisionToken,
+  CHAT_TRANSFER_REGISTRATION_TTL_MS,
+  type ChatTransferItem,
+  type ChatTransferJob,
+  type ChatTransferScope,
+} from './chat-transfer-registry'
+import {
+  buildUploadResultPayload,
+  progressEventOf,
+  runChatTransferJob,
+  uploadResultFirstLine,
+} from './chat-transfer-upload'
+import { scanFolderBatch } from './batch-source'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -95,6 +129,8 @@ type ProjectBoundSessionRecord = {
   productSpaceId?: string
   projectId?: string
   origin?: string
+  /** Session display title (the 「来自对话：<title>」 source note). */
+  name?: string
   /** POO-205: the committed project identity snapshot (name at minimum). */
   projectContext?: { name?: string }
 }
@@ -114,6 +150,13 @@ export interface ProjectContextToolFacadeInput {
    * (CMD-06) — same ephemeral discipline.
    */
   emitProjectPromptDraft?: (draft: ProjectPromptDraftProposedEvent) => void
+  /**
+   * POO-332 T3: host-owned emitter for the transient `chat_transfer_progress`
+   * session event (D5). Same live-session guard discipline as the draft
+   * emitters; the event is never persisted. The toolUseId rides the event
+   * once the app-question landing wires it (D7 #5) — absent in this batch.
+   */
+  emitChatTransferProgress?: (event: ChatTransferProgressEvent) => void
 }
 
 /**
@@ -139,6 +182,36 @@ function skillToolFailure(error: unknown): { ok: false; error: string; message?:
     error: typeof code === 'string' && code.length > 0 ? code : 'source_path_rejected',
     ...(message ? { message } : {}),
   }
+}
+
+/**
+ * POO-332 T3: wraps the resolved items into a registered transfer job (the
+ * per-session task table entry — bindings, abort controller, 24h TTL).
+ */
+function buildUploadJob(parts: {
+  items: ChatTransferItem[]
+  sessionId: string
+  workspaceId: string
+  productSpaceId: string
+  projectId: string
+  sessionTitle?: string
+  transferId?: string
+}): ChatTransferJob {
+  const now = Date.now()
+  return registerChatTransferJob({
+    jobId: `ct-${randomUUID()}`,
+    sessionId: parts.sessionId,
+    workspaceId: parts.workspaceId,
+    productSpaceId: parts.productSpaceId,
+    projectId: parts.projectId,
+    ...(parts.sessionTitle ? { sessionTitle: parts.sessionTitle } : {}),
+    ...(parts.transferId ? { transferId: parts.transferId } : {}),
+    items: parts.items,
+    controller: new AbortController(),
+    createdAt: now,
+    expiresAt: now + CHAT_TRANSFER_REGISTRATION_TTL_MS,
+    state: 'running',
+  })
 }
 export function createProjectContextToolFacade(input: ProjectContextToolFacadeInput): ProjectContextFacade | null {
   const { deps, sessionId, workspaceId } = input
@@ -469,6 +542,290 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       } catch (error) {
         return skillToolFailure(error)
       }
+    },
+
+    // POO-332 T3: chat-to-project file upload. Resolves every path (folders
+    // through scanFolderBatch; sensitive-list filter per included entry),
+    // judges user attachments against the session's PERSISTED messages (the
+    // ONLY免确认 basis — path + content-hash re-check, D6), runs ONE paged
+    // same-name pull (exact case-sensitive), and either uploads the direct
+    // case in-turn (all user attachments, no conflicts) or returns the
+    // STRUCTURED pending decision (this batch stops before the app question;
+    // the D13 landing consumes the token from the next batch on).
+    async uploadProjectFiles(args: { paths: string[] }): Promise<UploadProjectFilesResult> {
+      const current = deps.sessionManager
+        .getSessions()
+        .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+      const productSpaceId = current?.productSpaceId
+      const projectId = current?.projectId
+      if (current?.origin === 'edit-popover') {
+        return { ok: false, error: 'popover_session_unsupported', message: '文件上传不支持在划词编辑浮层会话中使用' }
+      }
+      if (!isProjectSessionAuthorizedNow({
+        workspaceId,
+        sessionProductSpaceId: productSpaceId ?? null,
+        sessionProjectId: projectId ?? null,
+      }) || !productSpaceId || !projectId) {
+        return { ok: false, error: 'not_authorized' }
+      }
+      // D5: the same session runs AT MOST ONE transfer job.
+      if (getRunningChatTransferJobForSession(sessionId)) {
+        return { ok: false, error: 'transfer_already_running', message: '这个会话已有一个上传任务在进行，等它结束后再试' }
+      }
+
+      // D6: the judgment index builds from the session's PERSISTED messages —
+      // the jsonl on disk, which the model cannot write into this set.
+      const sessionPath = deps.sessionManager.getSessionPath(sessionId)
+      const userAttachmentIndex = sessionPath
+        ? collectUserAttachmentIndex(join(sessionPath, 'session.jsonl'))
+        : { files: new Map(), folders: new Map() }
+      const sessionTitle = current?.name
+      const sourceNote = `来自对话${sessionTitle ? `：${sessionTitle}` : ''}`
+
+      // The library limits (per-file ceiling for the folder scan) — one call.
+      let maxUploadBytes: number | undefined
+      try {
+        const ctx = facadeRequestContext(workspaceId)
+        const capabilities = await pcCapabilities(deps, ctx, { workspaceId, productSpaceId, projectId }) as { limits?: { maxUploadBytes?: number } }
+        maxUploadBytes = capabilities?.limits?.maxUploadBytes
+      } catch (error) {
+        const code = (error as { code?: unknown }).code
+        if (code === 'pc_signin_required' || code === 'PRODUCT_SPACE_CONTEXT_REQUIRED') {
+          return { ok: false, error: 'not_authorized', message: '项目文件库现在不可写，请登录并进入项目后再试' }
+        }
+        return { ok: false, error: 'service_unavailable', message: '项目文件库暂时不可达，请稍后再试' }
+      }
+
+      // ---- Item resolution: per-path stat / folder scan / sensitive filter ----
+      const items: ChatTransferItem[] = []
+      const makeItem = (partial: Omit<ChatTransferItem, 'id'>): ChatTransferItem => {
+        const item: ChatTransferItem = { id: `it-${items.length + 1}`, ...partial }
+        items.push(item)
+        return item
+      }
+      const skipReasonOfValidationError = (error: unknown): string => {
+        const message = error instanceof Error ? error.message : String(error)
+        return /sensitive/i.test(message) ? 'not_authorized' : 'source_unreadable'
+      }
+      // The folder-position records the scan judged as user attachments (D6:
+      // directory comparison — entries inherit免确认, no per-file hash basis).
+      const userAttachmentFolders = new Set<string>()
+
+      for (const requestedPath of args.paths) {
+        let info
+        try {
+          info = await lstat(requestedPath)
+        } catch {
+          makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'failed', reason: 'source_unreadable', isUserAttachment: false })
+          continue
+        }
+        if (info.isDirectory()) {
+          // The folder POSITION judgment first (D6 — 按目录比对).
+          let folderIsUserAttachment = false
+          try {
+            const judgment = await judgeUserAttachment(requestedPath, userAttachmentIndex)
+            folderIsUserAttachment = judgment.isUserAttachment
+          } catch { /* missing folder position — treated as not an attachment */ }
+          if (folderIsUserAttachment) {
+            try {
+              userAttachmentFolders.add(await realpath(requestedPath))
+            } catch { /* keep the raw spelling when realpath fails */ }
+          }
+          // Top-level folder path still passes the shared path boundary —
+          // a folder OUTSIDE the allowed dirs (or sensitive) is refused even
+          // when it matched a position (fail closed).
+          try {
+            await validateFilePath(requestedPath)
+          } catch (error) {
+            makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'skipped', reason: skipReasonOfValidationError(error), isUserAttachment: folderIsUserAttachment })
+            continue
+          }
+          const scan = await scanFolderBatch(requestedPath, { maxEntryBytes: maxUploadBytes ?? Number.MAX_SAFE_INTEGER })
+          if (!scan.ok) {
+            makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'failed', reason: 'source_unreadable', isUserAttachment: folderIsUserAttachment })
+            continue
+          }
+          for (const entry of scan.entries) {
+            if (!entry.included) {
+              // Scanner exclusion — the stable scanner vocabulary rides verbatim (D5).
+              makeItem({ name: entry.displayName, sourcePath: entry.sourcePath, sizeBytes: entry.sizeBytes, status: 'skipped', reason: entry.reason ?? 'hidden', isUserAttachment: folderIsUserAttachment })
+              continue
+            }
+            // Tool-layer sensitive filter per included entry (D5/P10).
+            let sensitive = false
+            try {
+              sensitive = isSensitiveFilePath(await realpath(entry.sourcePath))
+            } catch { sensitive = false }
+            if (sensitive) {
+              makeItem({ name: entry.displayName, sourcePath: entry.sourcePath, sizeBytes: entry.sizeBytes, status: 'skipped', reason: 'not_authorized', isUserAttachment: folderIsUserAttachment })
+              continue
+            }
+            makeItem({ name: entry.displayName, sourcePath: entry.sourcePath, sizeBytes: entry.sizeBytes, status: 'pending', isUserAttachment: folderIsUserAttachment })
+          }
+        } else if (info.isFile()) {
+          let realPath: string
+          try {
+            realPath = await validateFilePath(requestedPath)
+          } catch (error) {
+            makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'skipped', reason: skipReasonOfValidationError(error), isUserAttachment: false })
+            continue
+          }
+          // THE免确认 judgment (D6): path match + content-hash re-check; the
+          // judgment also selects the upload source (original image first)
+          // and computes the fresh sha256 the create grant binds.
+          try {
+            const judgment = await judgeUserAttachment(realPath, userAttachmentIndex)
+            makeItem({
+              // The attachment's ORIGINAL file name is the asset name — the
+              // session-dir copy's name (…_small.png) is never user-visible.
+              name: judgment.name ?? basename(requestedPath),
+              sourcePath: judgment.uploadPath ?? realPath,
+              status: 'pending',
+              isUserAttachment: judgment.isUserAttachment,
+              // The grant binds BOTH the fresh checksum and the CURRENT size
+              // (the original image's size, not the stored copy's).
+              ...(judgment.sha256 ? { sha256: judgment.sha256 } : {}),
+              ...(judgment.size !== undefined ? { sizeBytes: judgment.size } : {}),
+            })
+          } catch {
+            makeItem({ name: basename(requestedPath), sourcePath: realPath, status: 'pending', isUserAttachment: false })
+          }
+        } else {
+          makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'failed', reason: 'source_unreadable', isUserAttachment: false })
+        }
+      }
+
+      const pendingItems = items.filter(item => item.status === 'pending')
+      if (pendingItems.length === 0) {
+        // Nothing valid to upload — honest terminal snapshot with only skips/failures.
+        const job = buildUploadJob({ items, sessionId, workspaceId, productSpaceId, projectId, sessionTitle })
+        const payload = buildUploadResultPayload(job)
+        return { ok: true, status: 'uploaded', jobId: job.jobId, payload, firstLine: uploadResultFirstLine(payload) }
+      }
+
+      // ---- Same-name check: ONE paged full pull, exact case-sensitive (D5) ----
+      const ctx = facadeRequestContext(workspaceId)
+      let assetIndex: Map<string, { assetId: string; revision: number }>
+      try {
+        assetIndex = await fetchSameNameAssetIndex(async (query) => {
+          const result = await pcListAssets(deps, ctx, {
+            workspaceId,
+            productSpaceId,
+            projectId,
+            limit: query.limit,
+            ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
+          }) as PcAssetListResponse
+          return {
+            assets: result.assets.map(asset => ({ id: asset.id, name: asset.name, revision: asset.revision })),
+            ...(result.nextCursor !== undefined ? { nextCursor: result.nextCursor } : {}),
+          }
+        })
+      } catch (error) {
+        const code = (error as { code?: unknown }).code
+        if (code === 'pc_signin_required' || code === 'PRODUCT_SPACE_CONTEXT_REQUIRED') {
+          return { ok: false, error: 'not_authorized', message: '项目文件库现在不可写，请登录并进入项目后再试' }
+        }
+        return { ok: false, error: 'service_unavailable', message: '项目文件库暂时不可达，请稍后再试' }
+      }
+      const conflicts = matchSameNameConflicts(pendingItems, assetIndex)
+      for (const { item, binding } of conflicts) {
+        // The conflict item does NOT upload this call (D5); the frozen id +
+        // revision bind the「替换为新版本」resolution at token time.
+        item.replaceAssetId = binding.assetId
+        item.replaceExpectedRevision = binding.revision
+      }
+
+      const needsConfirm = pendingItems.some(item => !item.isUserAttachment)
+      if (needsConfirm || conflicts.length > 0) {
+        // ---- Structured pending decision (this batch's shape; the token is
+        // registered with the FULL D6 properties — bindings, exact manifest,
+        // allowed options, one-shot, 24h). Nothing uploads. ----
+        const kind = needsConfirm ? 'upload_confirm' as const : 'file_conflict' as const
+        const allowedOptionIds = needsConfirm
+          ? [...APP_DECISION_UPLOAD_CONFIRM_OPTIONS]
+          : conflicts.length === 1
+            ? [...APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS]
+            : [...APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS]
+        const transferId = `dt-${randomDecisionId()}`
+        const scope: ChatTransferScope = { sessionId, workspaceId, productSpaceId, projectId }
+        registerUploadDecisionToken({
+          transferId,
+          kind,
+          sessionId,
+          workspaceId,
+          productSpaceId,
+          projectId,
+          allowedOptionIds,
+          manifest: manifestItemsOf(pendingItems),
+          createdAt: Date.now(),
+          expiresAt: Date.now() + CHAT_TRANSFER_REGISTRATION_TTL_MS,
+        })
+        const decision: AppDecisionRequest = {
+          appDecisionVersion: 1,
+          kind,
+          transferId,
+          projectName: current?.projectContext?.name || projectId,
+          manifest: {
+            kind: 'file_batch',
+            name: pendingItems[0]?.name ?? 'files',
+            fileCount: pendingItems.length,
+            totalBytes: pendingItems.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
+            sampleNames: pendingItems.slice(0, 8).map(item => item.name),
+          },
+          allowedOptionIds,
+          ...(conflicts.length > 0 ? { conflicts: fileConflictsOf(conflicts.map(c => c.item)) } : {}),
+        }
+        const skippedCount = items.length - pendingItems.length
+        const payload: ChatTransferResultPayload = {
+          v: 1,
+          transferId,
+          kind: 'upload',
+          status: 'awaiting_user',
+          total: items.length,
+          done: 0,
+          failed: 0,
+          skipped: skippedCount,
+          decisionKind: kind,
+          allowedOptionIds,
+          ...(conflicts.length > 0 ? { fileConflicts: fileConflictsOf(conflicts.map(c => c.item)) } : {}),
+          rows: items.slice(0, 200).map(item => ({
+            n: item.name,
+            ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
+            t: item.status === 'pending' && item.replaceAssetId !== undefined ? 'conflict' : item.status,
+            ...(item.reason ? { r: item.reason } : {}),
+          })),
+          ...(items.length > 200 ? { truncated: true } : {}),
+        }
+        const firstLine = needsConfirm
+          ? `这次的清单里有 ${pendingItems.filter(item => !item.isUserAttachment).length} 个文件不是你在这场对话里附带的，应用已在输入区向你确认是否上传——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
+          : `项目文件库里已有 ${conflicts.length} 个同名文件，应用已在输入区向你确认如何处理——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
+        return { ok: true, status: 'awaiting_user', transferId, decision, payload, firstLine }
+      }
+
+      // ---- Direct execution: every valid item is a user attachment and
+      // nothing conflicts — upload serially in-turn (D5 执行模型). ----
+      const job = buildUploadJob({ items, sessionId, workspaceId, productSpaceId, projectId, sessionTitle })
+      await runChatTransferJob(job, {
+        toolUseId: '',
+        emitProgress: (event) => {
+          if (typeof input.emitChatTransferProgress === 'function') input.emitChatTransferProgress(event)
+        },
+        uploadOne: (item, signal, onProgress) => chatTransferUploadOneFile(deps, ctx, {
+          workspaceId,
+          productSpaceId,
+          projectId,
+          filePath: item.sourcePath,
+          name: item.name,
+          sizeBytes: item.sizeBytes ?? 1,
+          checksumSha256: item.sha256 ?? '',
+          mode: 'create',
+          sourceNote,
+          signal,
+          onProgress,
+        }),
+      })
+      const payload = buildUploadResultPayload(job)
+      return { ok: true, status: 'uploaded', jobId: job.jobId, payload, firstLine: uploadResultFirstLine(payload) }
     },
 
     // POO-253 / POO-331 S6: stage a project skill draft from a LOCAL package.

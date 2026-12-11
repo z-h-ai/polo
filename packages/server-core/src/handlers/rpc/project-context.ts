@@ -1,9 +1,13 @@
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import type { ChatTransferControlInput, ChatTransferControlResult } from '@polo-ai/shared/protocol'
+import { pushTyped } from '@polo-ai/server-core/transport'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import type { ISessionManager } from '../session-manager-interface'
+import { sessionOutsideActiveScope } from './sessions'
 import {
+  chatTransferUploadOneFile,
   pcCapabilities,
   pcSummary,
   pcListAssets,
@@ -39,6 +43,7 @@ import {
   pcRelatedEntries,
   pcFetchProjectFile,
   parsePcInput,
+  pcError,
 } from '../../project-context/service'
 import { PC_LIST_PROCESSING_FILTERS } from '@polo-ai/shared/admin/project-context-contract'
 // POO-261 C2: the entry-family wire schemas live at the protocol layer (C1)
@@ -62,6 +67,8 @@ import {
   PcUpdateEntryIpcSchema,
 } from '@polo-ai/shared/protocol'
 import { cleanStagingRoot } from '../../project-context/batch-staging'
+import { getChatTransferJob, beginChatTransferCancel, beginChatTransferRetry } from '../../project-context/chat-transfer-registry'
+import { runChatTransferJob } from '../../project-context/chat-transfer-upload'
 import { z } from 'zod'
 
 /**
@@ -119,6 +126,9 @@ export const PROJECT_CONTEXT_HANDLED_CHANNELS = [
   // POO-261 C6: fetch-to-local project folder (Agent original reads and the
   // 「下载到本机」 menu action).
   RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
+  // POO-332: chat-side transfer controls (upload_project_files jobs).
+  RPC_CHANNELS.chatTransfer.CANCEL,
+  RPC_CHANNELS.chatTransfer.RETRY,
 ] as const
 
 const WorkspaceScopeSchema = z.object({
@@ -208,6 +218,12 @@ const ScanFolderSchema = WorkspaceScopeSchema.extend({
 
 const StageCleanupSchema = z.object({
   batchId: z.string().regex(/^[0-9a-f]{32}$/),
+}).strict()
+
+/** POO-332: the chatTransfer control channels' payload — session + opaque id. */
+const ChatTransferControlInputSchema = z.object({
+  sessionId: z.string().min(1).max(512),
+  transferId: z.string().min(1).max(128),
 }).strict()
 
 function parseOrThrow<T>(schema: { safeParse(input: unknown): { success: boolean; data?: T } }, raw: unknown): T {
@@ -394,6 +410,76 @@ export function registerProjectContextHandlers(
   server.handle(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parseOrThrow(PcFetchProjectFileInputSchema, rawInput)
     return pcFetchProjectFile(deps, ctx, input)
+  })
+
+  // ------------------------------------------------------------------
+  // POO-332 — chatTransfer:cancel / chatTransfer:retry (accept-and-return).
+  // The job table lives in THIS process (chat-transfer-registry.ts); the
+  // renderer sends only opaque ids. Session-scope authorization rides the
+  // ONE shared Main-owned predicate (R38-3 discipline); each retried upload
+  // re-runs the FULL pc scope gate inside the service call (D6).
+  // ------------------------------------------------------------------
+  const callerWorkspaceIdOf = (ctx: RequestContext): string | null | undefined => {
+    if (ctx.workspaceId) return ctx.workspaceId
+    if (ctx.webContentsId == null) return undefined
+    return deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId) ?? null
+  }
+
+  server.handle(RPC_CHANNELS.chatTransfer.CANCEL, async (ctx: RequestContext, rawInput: unknown): Promise<ChatTransferControlResult> => {
+    const input = parseOrThrow(ChatTransferControlInputSchema, rawInput)
+    if (sessionOutsideActiveScope(deps.sessionManager, input.sessionId, callerWorkspaceIdOf(ctx))) {
+      throw pcError('PRODUCT_SPACE_CONTEXT_REQUIRED', 'The session is outside the caller scope')
+    }
+    const job = getChatTransferJob(input.transferId)
+    if (!job || job.sessionId !== input.sessionId) return { status: 'not_found' }
+    const outcome = beginChatTransferCancel(input.transferId, {
+      sessionId: job.sessionId,
+      workspaceId: job.workspaceId,
+      productSpaceId: job.productSpaceId,
+      projectId: job.projectId,
+    })
+    return { status: outcome }
+  })
+
+  server.handle(RPC_CHANNELS.chatTransfer.RETRY, async (ctx: RequestContext, rawInput: unknown): Promise<ChatTransferControlResult> => {
+    const input = parseOrThrow(ChatTransferControlInputSchema, rawInput)
+    if (sessionOutsideActiveScope(deps.sessionManager, input.sessionId, callerWorkspaceIdOf(ctx))) {
+      throw pcError('PRODUCT_SPACE_CONTEXT_REQUIRED', 'The session is outside the caller scope')
+    }
+    const job = getChatTransferJob(input.transferId)
+    if (!job || job.sessionId !== input.sessionId) return { status: 'not_found' }
+    const outcome = beginChatTransferRetry(input.transferId, {
+      sessionId: job.sessionId,
+      workspaceId: job.workspaceId,
+      productSpaceId: job.productSpaceId,
+      projectId: job.projectId,
+    })
+    if (outcome.status !== 'started') return { status: outcome.status }
+    // The retry pass runs detached in THIS process: the channel returns
+    // `started` immediately and progress keeps flowing on the same session
+    // event stream. Every per-file upload re-runs the full pc scope gate.
+    const retryJob = outcome.job
+    const ctxForRetry: RequestContext = { clientId: 'chat-transfer-retry', workspaceId: retryJob.workspaceId, webContentsId: null }
+    void runChatTransferJob(retryJob, {
+      toolUseId: retryJob.toolUseId ?? '',
+      emitProgress: (event) => {
+        pushTyped(server, RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: retryJob.workspaceId }, event)
+      },
+      uploadOne: (item, signal, onProgress) => chatTransferUploadOneFile(deps, ctxForRetry, {
+        workspaceId: retryJob.workspaceId,
+        productSpaceId: retryJob.productSpaceId,
+        projectId: retryJob.projectId,
+        filePath: item.sourcePath,
+        name: item.name,
+        sizeBytes: item.sizeBytes ?? 1,
+        checksumSha256: item.sha256 ?? '',
+        mode: 'create',
+        sourceNote: `来自对话${retryJob.sessionTitle ? `：${retryJob.sessionTitle}` : ''}`,
+        signal,
+        onProgress,
+      }),
+    }).catch(() => {})
+    return { status: 'started' }
   })
 
   // POO-210: a crashed previous process leaves staging debris under the
