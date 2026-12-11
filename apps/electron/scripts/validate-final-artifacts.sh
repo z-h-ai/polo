@@ -223,9 +223,10 @@ validate_app_bundle() {
   local resources_root="$2"
   local require_run_helpers="${3:-true}"
   local run_cli_smoke="${4:-true}"
-  # POO-265 U3b r1 (review M2): current releases must ship the three Electron
-  # preload artifacts. Previous-release upgrade preflights pass false — older
-  # POO-14-era predecessors predate the overlay preload.
+  # POO-265 U3b r1 (review M2) + POO-318: this gate covers artifacts that
+  # current releases must ship but earlier published artifacts may lack —
+  # the five Electron preload bridges and the POO-318 document-text worker
+  # chunk. Previous-release upgrade preflights pass false.
   local require_preloads="${5:-true}"
   local app_root="$resources_root/app"
   local bun="$resources_root/vendor/bun/bun"
@@ -289,14 +290,18 @@ validate_app_bundle() {
         return 1
       fi
     done
-  fi
-  # POO-318: the document-text conversion worker chunk must ship next to
-  # main.cjs — existence and non-empty only (the build pipeline verifies its
-  # syntax; the handler refuses in-process conversion without it). Not part of
-  # the preload list above: it is a worker entry, not a preload bridge.
-  if [ ! -s "$app_root/dist/document-text-worker.cjs" ]; then
-    echo "$label is missing a non-empty document-text worker artifact: $app_root/dist/document-text-worker.cjs" >&2
-    return 1
+    # POO-318: the document-text conversion worker chunk must ship next to
+    # main.cjs — existence and non-empty only (the build pipeline verifies
+    # its syntax; the handler refuses in-process conversion without it). It
+    # is a worker entry, not a preload bridge, but like the preloads it is a
+    # current-release-only artifact, so it lives behind the same gate:
+    # published predecessors before v0.56.0 do not contain it, and the
+    # previous-release upgrade preflights (which pass false) must not reject
+    # them for its absence.
+    if [ ! -s "$app_root/dist/document-text-worker.cjs" ]; then
+      echo "$label is missing a non-empty document-text worker artifact: $app_root/dist/document-text-worker.cjs" >&2
+      return 1
+    fi
   fi
   local uv_version
   uv_version="$(cd "$TEMP_ROOT/clean-cwd" && "$uv" --version)"
