@@ -353,7 +353,13 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'draft_channel_unavailable' }
       }
 
-      const description = draft.description ?? deriveProjectPromptDescription(draft.body)
+      // POO-324: the description is no longer a tool argument — an absent one
+      // is derived from the body's first non-blank line (the same rule as
+      // every other write path), then rides the contract check and the event.
+      // An EXPLICIT blank/whitespace description falls back to the derivation
+      // too (the tool schema trims; `''` would otherwise fail the contract's
+      // nonBlank check where the old `.min(1)` used to reject it up front).
+      const description = draft.description?.trim() || deriveProjectPromptDescription(draft.body)
       const contractCheck = CreateProjectPromptInputSchema.safeParse({
         name: draft.name,
         description,

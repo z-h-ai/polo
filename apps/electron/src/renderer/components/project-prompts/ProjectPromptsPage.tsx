@@ -68,10 +68,9 @@ export interface ProjectPromptEditorDialogProps {
 /** The create / edit form — 名称 / 指令正文 (POO-324: the description is
  * derived from the body, not asked), gated by the contract's field rules
  * client-side (CMD-08) before the wire ever sees it. P3-14: the name/body
- * reasons render inline (a disabled save alone never said WHY) — gated so a
- * freshly opened, untouched dialog shows no red lines: an issue line appears
- * only once its field was changed (differs from the initial value) or the
- * user attempted a save. */
+ * reasons render inline (a disabled save alone never said WHY) — gated at
+ * the FORM level so a freshly opened, untouched dialog shows no red lines:
+ * once ANY field changed, every current reason shows. */
 export function ProjectPromptEditorDialog({
   open,
   editing,
@@ -121,8 +120,10 @@ export function ProjectPromptEditorDialog({
   const canSave = issues.length === 0 && !saving && !countLimitReached
 
   const handleSave = () => {
-    // POO-324: a click on save always reveals the field reasons — even when
-    // the click cannot go through (the greyed button), the user sees WHY.
+    // POO-324: record the save attempt for the gating below. Note the greyed
+    // button never fires this handler while issues exist (a disabled button
+    // swallows the click) — the visible reveal of the reasons rides the
+    // form-level touched gate, not this marker.
     setAttemptedSave(true)
     if (!canSave) return
     // The wire input carries the TRIMMED name (the contract trims names too);
@@ -130,12 +131,12 @@ export function ProjectPromptEditorDialog({
     onSave(buildProjectPromptWriteInput({ name, body }))
   }
 
-  // POO-324 gating: an untouched field stays silent (no red wall on open);
-  // once the user edited the field or attempted a save, its reasons show.
-  const nameTouched = name !== initialName
-  const bodyTouched = body !== initialBody
-  const showNameIssues = nameTouched || attemptedSave
-  const showBodyIssues = bodyTouched || attemptedSave
+  // POO-324 form-level gating: a freshly opened, untouched dialog shows no
+  // red lines; once ANY field changed, every current reason shows (a greyed
+  // save button alone never said WHY — P3-14). An untouched edit-mode form
+  // stays silent too.
+  const touched = name !== initialName || body !== initialBody
+  const showIssues = touched || attemptedSave
 
   const issueLine = (issue: ProjectPromptFieldIssue) => t(`projectPrompts.issue.${issue}`)
 
@@ -181,17 +182,17 @@ export function ProjectPromptEditorDialog({
               placeholder={t('projectPrompts.namePlaceholder')}
               className={FIELD_INPUT_CLASS}
             />
-            {showNameIssues && issues.some(issue => issue === 'name_conflicts_with_existing') && (
+            {showIssues && issues.some(issue => issue === 'name_conflicts_with_existing') && (
               <p data-testid="project-prompt-name-conflict" className="m-0 text-[11px] text-destructive">
                 {issueLine('name_conflicts_with_existing')}
               </p>
             )}
-            {showNameIssues && issues.some(issue => issue === 'name_reserved') && (
+            {showIssues && issues.some(issue => issue === 'name_reserved') && (
               <p data-testid="project-prompt-name-reserved" className="m-0 text-[11px] text-destructive">
                 {issueLine('name_reserved')}
               </p>
             )}
-            {showNameIssues && (issues.some(issue => issue === 'name_invalid_characters' || issue === 'name_too_long') && !issues.includes('name_blank')) && (
+            {showIssues && (issues.some(issue => issue === 'name_invalid_characters' || issue === 'name_too_long') && !issues.includes('name_blank')) && (
               <p data-testid="project-prompt-name-invalid" className="m-0 text-[11px] text-destructive">
                 {issues.includes('name_invalid_characters')
                   ? issueLine('name_invalid_characters')
@@ -213,12 +214,12 @@ export function ProjectPromptEditorDialog({
               rows={8}
               className={cn(FIELD_INPUT_CLASS, 'min-h-[160px] resize-y font-mono')}
             />
-            {showBodyIssues && issues.some(issue => issue === 'body_blank') && (
+            {showIssues && issues.some(issue => issue === 'body_blank') && (
               <p data-testid="project-prompt-body-blank" className="m-0 text-[11px] text-destructive">
                 {issueLine('body_blank')}
               </p>
             )}
-            {showBodyIssues && issues.some(issue => issue === 'body_too_large') && (
+            {showIssues && issues.some(issue => issue === 'body_too_large') && (
               <p data-testid="project-prompt-body-too-large" className="m-0 text-[11px] text-destructive">
                 {issueLine('body_too_large')}
               </p>

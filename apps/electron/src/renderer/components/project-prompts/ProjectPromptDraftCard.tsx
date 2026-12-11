@@ -3,9 +3,9 @@
  * `propose_project_prompt` call lands here as an ephemeral
  * `pprompt:draftProposed` event (UI-only: no DB write, no disk write); the
  * user's 保存到项目 runs `ppromptCreate` — only then does anything persist.
- * POO-324: the card offers two fields — the editable name and the body
- * preview; the description is derived from the body's first non-blank line
- * on save.
+ * POO-324: the editable description input is gone — the card shows the
+ * proposed name (display-only h4, baseline behavior) and the body preview;
+ * the description is derived from the body's first non-blank line on save.
  *
  * Same-session discipline: a NEW draft event for the same session REPLACES
  * the previous card (继续对话修改后再保存 — the newest proposal is the one
@@ -121,7 +121,8 @@ function ProjectPromptDraftCardItem({
       data-draft-card="true"
       className="rounded-[10px] border border-border bg-background/95 p-3.5 shadow-minimal space-y-3"
     >
-      {/* Header: icon + editable name + badge (POO-324: no description line) */}
+      {/* Header: icon + display-only name + badge (POO-324: the editable
+          description input is gone; the name stays the baseline h4) */}
       <div className="flex items-start gap-2.5">
         <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-[8px] bg-foreground/[0.06]">
           <NotebookPen className="size-4 text-muted-foreground" aria-hidden="true" />
@@ -129,24 +130,12 @@ function ProjectPromptDraftCardItem({
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            {!isSaved ? (
-              <input
-                type="text"
-                data-testid="project-prompt-draft-name"
-                value={editableName}
-                onChange={(e) => setEditableName(e.target.value)}
-                disabled={saving}
-                aria-label={t('projectPrompts.nameLabel')}
-                className="min-w-0 flex-1 rounded-[6px] border border-transparent bg-transparent px-0 py-0 text-[14px] font-semibold text-foreground outline-none hover:border-border focus:border-border disabled:opacity-50"
-              />
-            ) : (
-              <h4
-                data-testid="project-prompt-draft-name"
-                className="m-0 truncate text-[14px] font-semibold text-foreground"
-              >
-                {savedPrompt?.name}
-              </h4>
-            )}
+            <h4
+              data-testid="project-prompt-draft-name"
+              className="m-0 truncate text-[14px] font-semibold text-foreground"
+            >
+              {savedPrompt?.name ?? editableName}
+            </h4>
             <span
               data-testid="project-prompt-draft-badge"
               className={cn(

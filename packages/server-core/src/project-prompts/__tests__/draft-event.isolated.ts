@@ -161,6 +161,22 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     expect(emitted[0]!.description).toBe('显式给出的描述')
   })
 
+  it('POO-324 (复核修正): an explicit BLANK description falls back to the body-derived one and passes the contract check', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    // The tool schema trims, so a model sending '' or whitespace arrives as
+    // '' — the facade must derive instead of failing the nonBlank check.
+    const draft = {
+      name: '整理本周周报',
+      description: '   ',
+      body: '正文第一行\n第二行',
+    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
+    const result = await facade.proposePrompt!(draft)
+    expect(result.ok).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.description).toBe('正文第一行')
+  })
+
   it('POO-324: a blank-only body yields an empty derived description and fails the contract check', async () => {
     const emitted: ProjectPromptDraftProposedEvent[] = []
     const facade = buildFacade(emitted)

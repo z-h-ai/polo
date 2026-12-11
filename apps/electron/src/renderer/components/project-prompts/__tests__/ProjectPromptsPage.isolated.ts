@@ -306,10 +306,10 @@ describe('ProjectPromptEditorDialog — CMD-08 预检', () => {
     expect(saved[0]).toEqual({ name: '发布周报', description: '整理并发布 $ARGUMENTS', body: '整理并发布 $ARGUMENTS\n\n详细步骤。' })
   })
 
-  // POO-324 — the two-field form with issue gating: a freshly opened dialog
-  // shows NO red lines; a field's reasons appear once it was changed or a
-  // save was attempted.
-  it('opens without any validation line, shows none when only the body changed, and reveals all reasons after a save attempt', async () => {
+  // POO-324 (复核修正) — form-level gating: a fresh dialog is silent; once
+  // ANY field changed every current reason shows (a greyed save alone never
+  // said WHY — P3-14); an untouched edit-mode form stays silent.
+  it('opens without any validation line, reveals the body reason after typing only the name, and keeps an untouched edit form silent', async () => {
     const saved: Array<Record<string, unknown>> = []
     await renderEditor({ onSave: (input: Record<string, unknown>) => { saved.push(input) } })
     // Fresh dialog: blank fields, greyed save, and no red line anywhere.
@@ -319,19 +319,22 @@ describe('ProjectPromptEditorDialog — CMD-08 预检', () => {
     expect(screen.queryByTestId('project-prompt-name-reserved')).toBeNull()
     expect(screen.queryByTestId('project-prompt-body-blank')).toBeNull()
 
-    // Only the body changes: its (whitespace) blank reason shows, the name
-    // stays silent — an untouched field is never called out.
-    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '   ' } })
+    // Only the name is typed: the untouched-but-blank body still explains
+    // itself (form-level gate) and save stays greyed — the greyed button
+    // itself offers no click to reveal anything.
+    fireEvent.change(screen.getByTestId('project-prompt-name'), { target: { value: '新提示词' } })
     expect(screen.getByTestId('project-prompt-body-blank').textContent).toContain('不能为空')
+    expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
+    expect(saved).toHaveLength(0)
+
+    cleanup()
+
+    // Untouched EDIT mode: prefilled valid name/body — no red lines at all.
+    await renderEditor({ editing: PROMPTS[0] })
+    expect(screen.queryByTestId('project-prompt-body-blank')).toBeNull()
     expect(screen.queryByTestId('project-prompt-name-invalid')).toBeNull()
     expect(screen.queryByTestId('project-prompt-name-conflict')).toBeNull()
-    expect(screen.queryByTestId('project-prompt-name-reserved')).toBeNull()
-
-    // A save attempt (the greyed button) must not reach onSave, and the
-    // reasons stay visible afterwards (attemptedSave).
-    fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
-    expect(saved).toHaveLength(0)
-    expect(screen.getByTestId('project-prompt-body-blank')).toBeTruthy()
+    expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('P3-11: the per-project count ceiling blocks create with its own line', async () => {
