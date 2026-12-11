@@ -43,7 +43,9 @@ mock.module('sonner', () => ({
 }))
 
 // The frozen TabShell surface double: the home branch is active, no web app
-// tabs, the Polo assistant never opens.
+// tabs, no pinned canvas apps (POO-154's installedApps feeds the home pinned
+// section — an absent list crashes PinnedCanvasApps and unmounts the tree),
+// the Polo assistant never opens.
 const openAppSpy = jest.fn()
 mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
@@ -55,6 +57,8 @@ mock.module('@/context/TabShellContext', () => ({
     activateHome: jest.fn(),
     activateTab: jest.fn(),
     closeTab: jest.fn(),
+    installedApps: [] as never[],
+    removeApp: () => Promise.resolve(),
   }),
   useOptionalTabShell: () => null,
 }))
@@ -421,6 +425,20 @@ const userEvent = (await import('@testing-library/user-event')).default
 const { ClientPageProvider, clientPageScopeKey, useOptionalClientPage } = await import('@/context/ClientPageContext')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 const { TabContent } = await import('@/components/tab-browser/TabContent')
+// The SAME UTC calendar formatter the C6 subscription panel renders dates with.
+const { formatSubscriptionDate } = await import('../CircleSubscriptionPanel')
+
+/**
+ * Relative fixture instants: an IN-PERIOD paid relation's period end is
+ * generated ahead of the real clock — a hardcoded calendar date ages into the
+ * past and flips the heading/validity into the expired or leave-ended shape.
+ * Assertions derive the displayed date through the product formatter so the
+ * expected string stays the one actually rendered. Explicit past dates stay
+ * hardcoded where a fixture MEANS a past instant (leave receipts, join dates).
+ */
+function isoDaysFromNow(days: number): string {
+  return new Date(Date.now() + days * 86_400_000).toISOString()
+}
 
 afterEach(() => {
   cleanup()
@@ -504,6 +522,16 @@ async function navigateToDetail(circleId = 'circle-1', section: 'content' | 'upd
   })
 }
 
+/** Opens the WorkbenchSelect listbox and clicks the option with that value
+ * (the same interaction contract the MyCirclesPage tests use). */
+async function chooseOption(trigger: HTMLElement, value: string) {
+  fireEvent.keyDown(trigger, { key: 'Enter' })
+  const list = await screen.findByRole('listbox')
+  const option = Array.from(list.querySelectorAll<HTMLElement>('[role="option"]')).find(item => item.dataset.value === value)
+  if (!option) throw new Error(`Missing option: ${value}`)
+  fireEvent.click(option)
+}
+
 beforeEach(() => {
   productSpaceContextState = personalBinding('account-a', 1)
   currentAccount = 'account-a'
@@ -585,13 +613,13 @@ describe('outer route assembly (P70-CIRCLE-DETAIL-01)', () => {
       circle.billingKind = billingKind
       membership.billingKind = billingKind
       if (billingKind === 'paid') {
-        circle.currentPeriodEnd = membership.currentPeriodEnd = '2028-10-18T00:00:00.000Z'
+        circle.currentPeriodEnd = membership.currentPeriodEnd = isoDaysFromNow(45)
       }
       await renderAssembly()
       await navigateToDetail('circle-1', 'subscription')
       await waitFor(() => expect(screen.getByTestId('circle-subscription-validity-value')).toBeTruthy())
       expect(screen.queryByTestId('circle-detail-term')).toBeNull()
-      const fact = billingKind === 'free' ? i18n.t('poo70.c6.detail.freeTerm') : '2028-10-18'
+      const fact = billingKind === 'free' ? i18n.t('poo70.c6.detail.freeTerm') : formatSubscriptionDate(membership.currentPeriodEnd!)
       expect(screen.getByTestId('circle-subscription-validity-value').textContent).toContain(fact)
       expect(screen.getByTestId('circle-detail-page').textContent!.split(fact)).toHaveLength(2)
       expect(screen.getByTestId('circle-detail-status')).toBeTruthy()
@@ -658,10 +686,11 @@ describe('outer route assembly (P70-CIRCLE-DETAIL-01)', () => {
     await waitFor(() => {
       expect(screen.getByTestId('my-circles-page')).toBeTruthy()
     })
-    await act(async () => {
-      fireEvent.change(screen.getByTestId('my-circles-search'), { target: { value: '晨星' } })
-      fireEvent.change(screen.getByTestId('my-circles-filter'), { target: { value: 'valid' } })
-    })
+    // The entitlement filter is the WorkbenchSelect option field (not a
+    // native <select>): options are chosen through its listbox and the
+    // restored value reads from the trigger's data-value.
+    fireEvent.change(screen.getByTestId('my-circles-search'), { target: { value: '晨星' } })
+    await chooseOption(screen.getByTestId('my-circles-filter'), 'valid')
     await act(async () => {
       probeClientPage!.navigate({ kind: 'circle-detail', circleId: 'circle-1', section: 'content' })
     })
@@ -671,7 +700,7 @@ describe('outer route assembly (P70-CIRCLE-DETAIL-01)', () => {
     fireEvent.click(screen.getByTestId('circle-detail-back'))
     await waitFor(() => {
       expect(screen.getByTestId('my-circles-search').getAttribute('value')).toBe('晨星')
-      expect((screen.getByTestId('my-circles-filter') as HTMLSelectElement).value).toBe('valid')
+      expect(screen.getByTestId('my-circles-filter').getAttribute('data-value')).toBe('valid')
     })
   })
 
@@ -857,7 +886,7 @@ describe('post-leave heading state (POO-70 visual review R1 F3)', () => {
     membershipsByAccount['account-a'] = [
       {
         ...membershipFixture({ circleId: 'circle-1', membershipId: 'ms-1', billingKind: 'paid' }),
-        currentPeriodEnd: '2026-11-01T00:00:00.000Z',
+        currentPeriodEnd: isoDaysFromNow(30),
         paymentOrders: [
           {
             orderId: 'order-renewal-pending',
@@ -882,19 +911,21 @@ describe('post-leave heading state (POO-70 visual review R1 F3)', () => {
     await navigateToDetail('circle-1', 'content')
 
     expect(screen.getByTestId('circle-detail-heading-status').getAttribute('data-status')).toBe('valid')
-    expect(screen.getByTestId('circle-detail-term').textContent).toContain('2026-11-01')
+    expect(screen.getByTestId('circle-detail-term').textContent)
+      .toContain(formatSubscriptionDate(membershipsByAccount['account-a']![0]!.currentPeriodEnd!))
   })
 
   it('a leave-ended membership renders ONE restore badge with the ended/rejoin note instead of a duplicated 待恢复', async () => {
     // F1 leave receipt shape: active→expired while the paid period keeps
-    // running (currentPeriodEnd still ahead).
+    // running (currentPeriodEnd generated ahead of the clock — the
+    // early-termination shape, not a natural expiry).
     circlesByAccount['account-a'] = [
       circleFixture({ circleId: 'circle-1', membershipId: 'ms-1', name: '晨星增长圈', billingKind: 'paid', status: 'expired' }),
     ]
     membershipsByAccount['account-a'] = [
       {
         ...membershipFixture({ circleId: 'circle-1', membershipId: 'ms-1', billingKind: 'paid', status: 'expired' }),
-        currentPeriodEnd: '2026-10-25T00:00:00.000Z',
+        currentPeriodEnd: isoDaysFromNow(21),
       },
     ]
     await renderAssembly()
