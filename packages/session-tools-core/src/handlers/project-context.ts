@@ -33,6 +33,9 @@ import {
   type ProjectContextSearchHit,
   type ProjectContextSuggestion,
 } from '../project-context-types.ts';
+// POO-331 S3: the awaiting_user marker line builder (chat-transfer-types.ts is
+// a leaf — no cycle).
+import { buildChatTransferToolResult } from '../chat-transfer-types.ts';
 
 const PROJECT_CONTEXT_TOOLS_UNAVAILABLE = '当前会话不在项目文件库范围内';
 
@@ -443,11 +446,14 @@ export async function handleInspectProjectSkill(ctx: SessionToolContext, args: u
 }
 
 /**
- * POO-331 S2 — install_project_skill: install a local skill package into the
- * session's project. A same-slug skill is a PENDING DECISION returned as a
- * structured conflict result (the app asks the user in the input box — the
- * asking hand-off lands in the next batch); this batch's contract is that the
- * model STOPS and waits when it sees `status: 'conflict'`. Safe-mode blocked.
+ * POO-331 S2/S3 — install_project_skill: install a local skill package into
+ * the session's project. A direct install returns ONE sentence the model
+ * relays (no marker line — the model saw the result in-turn). A same-slug
+ * conflict hands the DATA-ONLY AppDecisionRequest to the host callback
+ * (`onAppDecisionRequested`): the SessionManager registers around the opaque
+ * transferId, lands the durable handoff in a single commit, and this tool
+ * returns an `awaiting_user` CHAT_TRANSFER_RESULT_V1 snapshot — the turn is
+ * interrupted and the app asks the user in the input box. Safe-mode blocked.
  */
 export async function handleInstallProjectSkill(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
   const facade = ctx.getProjectContext?.();
@@ -469,28 +475,58 @@ export async function handleInstallProjectSkill(ctx: SessionToolContext, args: u
   }
 
   if (!result.ok) {
-    // Business failure (validation/limits/missing/read-only session): honest
-    // first line, normal result — never "Error:"-led, never auto-retried.
+    // Business failure (validation/limits/missing/read-only session/popover):
+    // honest first line, normal result — never "Error:"-led, never auto-retried.
     const payload = JSON.stringify({ status: 'failed', error: result.error });
     return successResponse(`技能没有装上：${result.message ?? result.error}。请把原因如实告诉用户；不要自动重试。\n${payload}`);
   }
 
   if (result.status === 'conflict') {
-    // Pending decision: STOP and wait for the user's choice in the input box.
-    const payload = JSON.stringify({
-      status: 'conflict',
-      skillName: result.skillName,
-      fileCount: result.fileCount,
-      existingSkillName: result.existingSkillName,
-      existingSkillVersion: result.existingSkillVersion,
-      canDirectEdit: result.canDirectEdit,
-      suggestedSlug: result.suggestedSlug,
-    });
-    return successResponse(`项目里已有同名技能「${result.existingSkillName}」（当前版本 ${result.existingSkillVersion}）。已停下等待用户在输入区做出选择——不要重复调用本工具，也不要替用户决定。\n${payload}`);
+    const decision = result.decision;
+    const generationAtRequest = ctx.getTurnGeneration ? ctx.getTurnGeneration() : 0;
+    if (!decision || typeof ctx.callbacks.onAppDecisionRequested !== 'function') {
+      // No asking channel in this host: degrade to an honest stop — nothing
+      // was installed, nothing will be, and the model must not retry.
+      return successResponse(
+        `项目里已有同名技能「${result.existingSkillName}」（当前版本 ${result.existingSkillVersion}）。无法在本会话中发起选择，未安装、未修改任何内容；请把情况如实告诉用户，不要重复调用本工具。`
+        + `\n${JSON.stringify({ status: 'failed', error: 'decision_channel_unavailable' })}`,
+      );
+    }
+    try {
+      // The durable handoff (token + pending question + single commit) must
+      // complete before this tool reports the awaiting snapshot — a rejection
+      // (mutex held, persist failure) surfaces as a tool error with NO
+      // question shown and NO awaiting marker left behind.
+      await ctx.callbacks.onAppDecisionRequested(decision, generationAtRequest);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return errorResponse(
+        `install_project_skill failed: ${message}. Nothing was installed and the user was NOT asked. `
+        + 'Do not retry the tool now; wait for the user.',
+      );
+    }
+    // Awaiting snapshot: head line for the model + CHAT_TRANSFER_RESULT_V1
+    // marker line for the app (the user's choice lands here later via the
+    // same tool message being rewritten).
+    const payload = {
+      v: 1 as const,
+      transferId: decision.transferId,
+      kind: 'install' as const,
+      status: 'awaiting_user' as const,
+      conflict: {
+        existingName: result.existingSkillName,
+        existingVersion: result.existingSkillVersion,
+        canDirectEdit: result.canDirectEdit,
+        suggestedSlug: result.suggestedSlug,
+      },
+    };
+    const firstLine = `项目里已有同名技能「${result.existingSkillName}」（当前版本 ${result.existingSkillVersion}）。应用已在输入区向用户发起选择——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`;
+    return successResponse(buildChatTransferToolResult(firstLine, payload));
   }
 
   // Success: ONE sentence the model can relay — skill name + file count, no
-  // internal words (no paths, no channels).
+  // internal words (no paths, no channels). No marker line: the model saw the
+  // result in-turn.
   const payload = JSON.stringify({ status: 'installed', skillName: result.skillName, fileCount: result.fileCount });
   return successResponse(`已安装技能「${result.skillName}」（共 ${result.fileCount} 个文件），项目成员现在可以直接使用。\n${payload}`);
 }

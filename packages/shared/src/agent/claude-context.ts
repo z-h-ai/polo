@@ -82,6 +82,12 @@ export interface ClaudeContextOptions {
   onAuthRequest: (request: unknown) => void;
   onQuestionRequested?: (questions: import('@polo-ai/session-tools-core').RequestUserInputQuestionArgs[], generationAtRequest: number) => void | Promise<void>;
   /**
+   * POO-331 S3: app-decision asking channel (install_project_skill conflict).
+   * The handler awaits the host's durable handoff; the generation was
+   * snapshotted at tool-call initiation by the handler and is forwarded as-is.
+   */
+  onAppDecisionRequested?: (decision: import('@polo-ai/session-tools-core').AppDecisionRequest, generationAtRequest: number) => void | Promise<void>;
+  /**
    * POO-134: goal_update report channel (Goal turns only). The handler awaits
    * the host's durable accounting; the generation was snapshotted at tool-call
    * initiation by the handler and is forwarded as-is.
@@ -125,7 +131,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -150,6 +156,7 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
     onPlanSubmitted,
     onAuthRequest: (request) => onAuthRequest(request),
     ...(onQuestionRequested ? { onQuestionRequested } : {}),
+    ...(onAppDecisionRequested ? { onAppDecisionRequested } : {}),
     ...(onGoalUpdateReport ? { onGoalUpdateReport } : {}),
   };
 

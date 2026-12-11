@@ -219,8 +219,8 @@ describe('handleInstallProjectSkill (POO-331 S2)', () => {
     assertNoContentPayload(text);
   });
 
-  it('conflict: structured pending decision (existing skill info + suggested slug), stop-and-wait wording', async () => {
-    const facade = baseFacade(async () => ({
+  function makeConflictResult(): ProjectSkillInstallResult {
+    return {
       ok: true,
       status: 'conflict',
       skillName: '接口核对清单',
@@ -229,25 +229,81 @@ describe('handleInstallProjectSkill (POO-331 S2)', () => {
       existingSkillVersion: 3,
       canDirectEdit: false,
       suggestedSlug: 'release-notes-2',
-    }));
+      decision: {
+        appDecisionVersion: 1 as const,
+        kind: 'skill_conflict' as const,
+        transferId: 'dt-test-1',
+        projectName: '测试项目',
+        manifest: { kind: 'skill_package' as const, name: '接口核对清单', fileCount: 6, totalBytes: 4096 },
+        allowedOptionIds: ['overwrite', 'rename', 'cancel'],
+        canDirectEdit: false,
+        existingSkillName: '接口核对清单',
+        existingSkillVersion: 3,
+        suggestedSlug: 'release-notes-2',
+        followUp: { rename: { required: true, maxChars: 256 }, note: { required: true, maxChars: 500 } },
+      },
+    };
+  }
 
+  it('conflict WITHOUT an asking channel: honest stop, nothing installed, no marker line', async () => {
+    const facade = baseFacade(async () => makeConflictResult());
     const result = await handleInstallProjectSkill(makeCtx(() => facade), { sourcePath: '/Users/u/Downloads/api-check.zip' });
     expect(result.isError).toBe(false);
+    const text = textOf(result);
+    const firstLine = text.split('\n')[0]!;
+    expect(firstLine.startsWith('Error:')).toBe(false);
+    expect(firstLine).toContain('已有同名技能');
+    expect(firstLine).toContain('未安装');
+    expect(text).toContain('decision_channel_unavailable');
+    expect(text).not.toContain('CHAT_TRANSFER_RESULT_V1');
+    assertNoContentPayload(text);
+  });
+
+  it('conflict WITH the asking channel: awaits the durable handoff, then returns the awaiting_user CHAT_TRANSFER_RESULT_V1 snapshot', async () => {
+    const facade = baseFacade(async () => makeConflictResult());
+    const decisions: Array<{ transferId: string; generation: number }> = [];
+    const ctx = makeCtx(() => facade);
+    (ctx.callbacks as unknown as Record<string, unknown>).onAppDecisionRequested = (decision: { transferId: string }, generation: number) => {
+      decisions.push({ transferId: decision.transferId, generation });
+    };
+
+    const result = await handleInstallProjectSkill(ctx, { sourcePath: '/Users/u/Downloads/api-check.zip' });
+    expect(result.isError).toBe(false);
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]!.transferId).toBe('dt-test-1');
 
     const text = textOf(result);
     const firstLine = text.split('\n')[0]!;
     expect(firstLine.startsWith('Error:')).toBe(false);
     expect(firstLine).toContain('已有同名技能');
-    expect(firstLine).toContain('等待用户');
+    expect(firstLine).toContain('输入区');
+    const markerLine = text.split('\n').find(line => line.startsWith('CHAT_TRANSFER_RESULT_V1 '));
+    expect(markerLine).toBeDefined();
+    const payload = JSON.parse(markerLine!.slice('CHAT_TRANSFER_RESULT_V1 '.length)) as Record<string, unknown>;
+    expect(payload.v).toBe(1);
+    expect(payload.transferId).toBe('dt-test-1');
+    expect(payload.kind).toBe('install');
+    expect(payload.status).toBe('awaiting_user');
+    const conflict = payload.conflict as Record<string, unknown>;
+    expect(conflict.existingName).toBe('接口核对清单');
+    expect(conflict.existingVersion).toBe(3);
+    expect(conflict.canDirectEdit).toBe(false);
+    expect(conflict.suggestedSlug).toBe('release-notes-2');
+    assertNoContentPayload(text);
+  });
 
-    const payloadLine = text.split('\n').find(line => line.startsWith('{'));
-    expect(payloadLine).toBeDefined();
-    const payload = JSON.parse(payloadLine!) as Record<string, unknown>;
-    expect(payload.status).toBe('conflict');
-    expect(payload.existingSkillName).toBe('接口核对清单');
-    expect(payload.existingSkillVersion).toBe(3);
-    expect(payload.canDirectEdit).toBe(false);
-    expect(payload.suggestedSlug).toBe('release-notes-2');
+  it('conflict with a REJECTED handoff (mutex/persist failure): tool error, no awaiting snapshot left behind', async () => {
+    const facade = baseFacade(async () => makeConflictResult());
+    const ctx = makeCtx(() => facade);
+    (ctx.callbacks as unknown as Record<string, unknown>).onAppDecisionRequested = () => {
+      throw new Error('App decision rejected: another question is already awaiting the user');
+    };
+
+    const result = await handleInstallProjectSkill(ctx, { sourcePath: '/Users/u/Downloads/api-check.zip' });
+    expect(result.isError).toBe(true);
+    const text = textOf(result);
+    expect(text).toContain('another question is already awaiting');
+    expect(text).not.toContain('CHAT_TRANSFER_RESULT_V1');
     assertNoContentPayload(text);
   });
 

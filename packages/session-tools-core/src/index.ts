@@ -206,6 +206,46 @@ export type {
   ProjectSkillInstallResult,
 } from './project-context-types.ts';
 
+// Chat transfer result markers + app-decision payload (POO-331 S3)
+export {
+  CHAT_TRANSFER_RESULT_V1,
+  CHAT_TRANSFER_MARKER_TAIL_WINDOW_CHARS,
+  CHAT_TRANSFER_MARKER_LINE_MAX_CHARS,
+  CHAT_TRANSFER_TOOL_RESULT_MAX_CHARS,
+  CHAT_TRANSFER_STATUSES,
+  CHAT_TRANSFER_TERMINAL_STATUSES,
+  CHAT_TRANSFER_FAILURE_REASONS,
+  ChatTransferResultRowSchema,
+  ChatTransferResultPayloadSchema,
+  buildChatTransferMarkerLine,
+  buildChatTransferToolResult,
+  parseChatTransferResultMarker,
+  isChatTransferToolName,
+  APP_DECISION_SKILL_CONFIRM_OPTIONS,
+  APP_DECISION_SKILL_CONFLICT_OPTIONS,
+  AppDecisionManifestSummarySchema,
+  AppDecisionFollowUpSpecSchema,
+  AppDecisionFollowUpSpecsSchema,
+  APP_DECISION_RENAME_MAX_CHARS,
+  APP_DECISION_NOTE_MAX_CHARS,
+  AppDecisionRequestSchema,
+  validateAppDecisionFollowUpText,
+  deriveChatTransferFailureReason,
+} from './chat-transfer-types.ts';
+
+export type {
+  ChatTransferStatus,
+  ChatTransferKind,
+  ChatTransferFailureReason,
+  ChatTransferResultRow,
+  ChatTransferResultPayload,
+  AppDecisionKind,
+  AppDecisionManifestSummary,
+  AppDecisionFollowUpSpec,
+  AppDecisionFollowUpSpecs,
+  AppDecisionRequest,
+} from './chat-transfer-types.ts';
+
 // Session MCP server spawn spec (dependency-free leaf — see spawn-spec.ts)
 export { buildSessionMcpServerArgs } from './spawn-spec.ts';
 export type { SessionMcpSpawnOptions } from './spawn-spec.ts';

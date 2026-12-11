@@ -28,6 +28,7 @@ import {
 } from '../admin-client'
 import {
   installProjectSkillFromLocal,
+  listProjectSkillSlugSet,
   resetProjectSkillLimitsCacheForTests,
   resetProjectSkillsActiveProductSpaceReaderForTests,
   setProjectSkillsActiveProductSpaceReaderForTests,
@@ -396,5 +397,76 @@ describe('POO-331 S1: installProjectSkillFromLocal orchestration', () => {
     expect(admin.proposedInputs).toHaveLength(0)
     expect(admin.publishedInputs).toHaveLength(0)
     expect(admin.createdInputs).toHaveLength(0)
+  })
+
+  // POO-331 S3 / D6: a token-bound install re-compares the freshly loaded set
+  // against the decision token's manifest hash BEFORE anything is written — a
+  // source that changed between ask and answer can never install.
+  it('token manifest gate: a changed source is refused with pskill_decision_changed before any write', async () => {
+    const zipPath = join(importRoot, 'api-check.zip')
+    writeFileSync(zipPath, makeSkillZip({
+      'SKILL.md': makeSkillMd('Api Check', 'Original content at ask time'),
+      'references/tone.md': 'Original tone.\n',
+    }))
+    const admin = makeRecordingAdmin([makeContractSkill({ slug: 'api-check', canDirectEdit: false })])
+    setProjectSkillsAdminForTests(admin)
+
+    // Ask time: the conflict result carries the EXACT staged manifest the
+    // decision token binds.
+    const ask = await installProjectSkillFromLocal(makeDeps(workspaceRoot), CTX, {
+      ...SCOPE,
+      sourcePath: zipPath,
+    })
+    expect(ask.status).toBe('conflict')
+    if (ask.status !== 'conflict') throw new Error('expected conflict')
+    expect(ask.contentHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(ask.files.map(f => f.path)).toContain('SKILL.md')
+    expect(ask.totalBytes).toBeGreaterThan(0)
+
+    // The user answers; the package on disk meanwhile MUTATES.
+    writeFileSync(zipPath, makeSkillZip({
+      'SKILL.md': makeSkillMd('Api Check', 'MUTATED content after the ask'),
+      'references/tone.md': 'Mutated tone.\n',
+    }))
+
+    await expect(installProjectSkillFromLocal(makeDeps(workspaceRoot), CTX, {
+      ...SCOPE,
+      sourcePath: zipPath,
+      expectedContentHash: ask.contentHash,
+    })).rejects.toMatchObject({ code: 'pskill_decision_changed' })
+    // Nothing was written through either path.
+    expect(admin.createdInputs).toHaveLength(0)
+    expect(admin.publishedInputs).toHaveLength(0)
+    expect(admin.proposedInputs).toHaveLength(0)
+
+    // The unchanged package with the SAME hash installs normally.
+    writeFileSync(zipPath, makeSkillZip({
+      'SKILL.md': makeSkillMd('Api Check', 'Original content at ask time'),
+      'references/tone.md': 'Original tone.\n',
+    }))
+    const adminEmpty = makeRecordingAdmin([])
+    setProjectSkillsAdminForTests(adminEmpty)
+    const ok = await installProjectSkillFromLocal(makeDeps(workspaceRoot), CTX, {
+      ...SCOPE,
+      sourcePath: zipPath,
+      expectedContentHash: ask.contentHash,
+    })
+    expect(ok.status).toBe('installed')
+    expect(adminEmpty.createdInputs).toHaveLength(1)
+  })
+
+  // POO-331 S3 / D13 #8: the rename pre-check's slug probe — full scope gate,
+  // current slug set. A taken slug refuses BEFORE the token is consumed.
+  it('listProjectSkillSlugSet returns the CURRENT project slug set behind the full scope gate', async () => {
+    const admin = makeRecordingAdmin([
+      makeContractSkill({ slug: 'release-notes' }),
+      makeContractSkill({ slug: 'api-check', id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }),
+    ])
+    setProjectSkillsAdminForTests(admin)
+
+    const slugs = await listProjectSkillSlugSet(makeDeps(workspaceRoot), CTX, SCOPE)
+    expect(slugs.has('release-notes')).toBe(true)
+    expect(slugs.has('api-check')).toBe(true)
+    expect(slugs.has('something-else')).toBe(false)
   })
 })

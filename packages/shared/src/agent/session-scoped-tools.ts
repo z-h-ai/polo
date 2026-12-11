@@ -355,6 +355,12 @@ export function getSessionScopedTools(
         const callbacks = getSessionScopedToolCallbacks(sessionId);
         return callbacks?.onQuestionRequested?.(questions, generationAtRequest);
       },
+      // POO-331 S3: same promise-propagating discipline — the install tool
+      // only reports the awaiting snapshot after the durable handoff landed.
+      onAppDecisionRequested: (decision, generationAtRequest) => {
+        const callbacks = getSessionScopedToolCallbacks(sessionId);
+        return callbacks?.onAppDecisionRequested?.(decision, generationAtRequest);
+      },
       onGoalUpdateReport: (report, generationAtRequest) => {
         // Same discipline as onQuestionRequested: the handler awaits the
         // host's durable accounting of the report, and the generation was

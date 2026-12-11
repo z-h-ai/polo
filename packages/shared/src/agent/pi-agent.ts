@@ -1851,6 +1851,12 @@ export class PiAgent extends BaseAgent {
         // FORWARD the immutable handler snapshot — never re-read the field.
         return this.onQuestionRequested?.(questions, generationAtRequest);
       },
+      // POO-331 S3: forward the app-decision handoff with the same immutable
+      // snapshot discipline as onQuestionRequested.
+      onAppDecisionRequested: (decision, generationAtRequest) => {
+        this.onDebug?.(`[PiAgent] onAppDecisionRequested received: ${decision.kind}`);
+        return this.onAppDecisionRequested?.(decision, generationAtRequest);
+      },
       onGoalUpdateReport: (report, generationAtRequest) => {
         this.onDebug?.(`[PiAgent] onGoalUpdateReport received: ${report.kind}`);
         // FORWARD the immutable handler snapshot — never re-read the field.
@@ -2453,6 +2459,10 @@ export class PiAgent extends BaseAgent {
           onPlanSubmitted: (planPath) => this.onPlanSubmitted?.(planPath),
           onAuthRequest: (request) => this.onAuthRequest?.(request),
           onQuestionRequested: (questions) => this.onQuestionRequested?.(questions, generationAtRegistration),
+          // POO-331 S3: the per-turn merge carries the SAME generation capture
+          // — a proxy-forwarded app decision of this turn always carries THIS
+          // turn's immutable value, even if a newer turn re-stamped the field.
+          onAppDecisionRequested: (decision) => this.onAppDecisionRequested?.(decision, generationAtRegistration),
           getTurnGeneration: () => this.sessionTurnGeneration,
           // POO-196: same live factory forward the Claude registration uses —
           // the facade resolves at tool-call time, never cached in the record.

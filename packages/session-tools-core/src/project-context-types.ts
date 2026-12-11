@@ -12,6 +12,7 @@
  */
 
 import { z } from 'zod';
+import type { AppDecisionRequest } from './chat-transfer-types.ts';
 
 // ============================================================
 // Facade Interface
@@ -334,9 +335,11 @@ export type ProjectSkillInspectResult =
 
 /**
  * Result of the install tool (facade → tool handler). A same-slug skill is a
- * PENDING DECISION (`status: 'conflict'`) — the app asks the user in the
- * input box (the asking hand-off lands in the next batch); it is not an error
- * and must not be retried.
+ * PENDING DECISION (`status: 'conflict'`) — the facade registers a decision
+ * token around an opaque `transferId` and returns the DATA-ONLY
+ * {@link AppDecisionRequest}; the handler hands it to
+ * `ctx.callbacks.onAppDecisionRequested` and the app asks the user in the
+ * input box. Not an error, and must not be retried.
  */
 export type ProjectSkillInstallResult =
   | { ok: true; status: 'installed'; skillName: string; fileCount: number }
@@ -352,6 +355,11 @@ export type ProjectSkillInstallResult =
     canDirectEdit: boolean;
     /** A conflict-free slug suggestion for the rename resolution. */
     suggestedSlug: string;
+    /**
+     * POO-331 S3: the app-decision payload (kind + data). The token is
+     * already registered main-process side; identity never rides here.
+     */
+    decision: AppDecisionRequest;
   }
   | { ok: false; error: string; message?: string };
 

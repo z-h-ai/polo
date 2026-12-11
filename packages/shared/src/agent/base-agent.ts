@@ -292,6 +292,14 @@ export abstract class BaseAgent implements AgentBackend {
    */
   onQuestionRequested: ((questions: RequestUserInputQuestionArgs[], generationAtRequest: number) => void | Promise<void>) | null = null;
   /**
+   * POO-331 S3: app-decision asking channel (chat-side write tools —
+   * install_project_skill conflict). Same generation-binding discipline as
+   * onQuestionRequested: the tool handler snapshots the issuing turn's
+   * generation AT TOOL-CALL INITIATION and carries it immutably, so the
+   * SessionManager can reject a callback whose turn was stopped/superseded.
+   */
+  onAppDecisionRequested: ((decision: import('@polo-ai/session-tools-core').AppDecisionRequest, generationAtRequest: number) => void | Promise<void>) | null = null;
+  /**
    * POO-134: goal_update report channel. Only wired on Goal turns; the
    * SessionManager's GoalController re-validates every report against the
    * GoalID/runGeneration captured when the turn started, so a stale or

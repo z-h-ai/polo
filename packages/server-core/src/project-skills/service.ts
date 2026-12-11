@@ -1484,6 +1484,14 @@ export interface ProjectSkillChatInstallInput {
   overwriteSkillId?: string
   /** Required for the proposal path (a member without direct-edit rights). */
   note?: string
+  /**
+   * POO-331 S3 / D6: when the install rides a decision token, the token's
+   * manifest hash is passed here and re-compared against the freshly loaded
+   * package BEFORE anything is written — a changed source (R7) fails with the
+   * structured `pskill_decision_changed` code instead of installing mutated
+   * content.
+   */
+  expectedContentHash?: string
 }
 
 export type ProjectSkillChatInstallResult =
@@ -1502,6 +1510,14 @@ export type ProjectSkillChatInstallResult =
     fileCount: number
     existing: { skillId: string; slug: string; name: string; version: number; canDirectEdit: boolean }
     suggestedSlug: string
+    /**
+     * POO-331 S3 / D6: the staged set's content hash + path/size manifest —
+     * the decision token's EXACT清单. Execution re-loads the package and
+     * compares this hash before writing anything.
+     */
+    contentHash: string
+    totalBytes: number
+    files: Array<{ path: string; sizeBytes: number }>
   }
 
 /**
@@ -1523,6 +1539,27 @@ function suggestAlternativeProjectSkillSlug(takenSlugs: ReadonlySet<string>, bas
   return `${base}-${digest}`
 }
 
+/**
+ * POO-331 S3 / D13 #8: the rename pre-check's slug availability probe. Runs
+ * the FULL skills scope gate (fresh trusted token, fence binding, requested
+ * -space equality — the same gate execution will re-run) and returns the
+ * project's current slug set, so an answer whose derived slug is ALREADY
+ * taken is refused BEFORE the token is consumed and the question stays
+ * pending in the form ("换个名字" re-ask).
+ */
+export async function listProjectSkillSlugSet(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string },
+): Promise<Set<string>> {
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  const list = await fetchFreshProjectSkillList(scope, input.projectId)
+  assertScopeCurrent(scope)
+  return new Set(list.skills.map(row => row.slug))
+}
+
 export async function installProjectSkillFromLocal(
   deps: HandlerDeps,
   ctx: RequestContext,
@@ -1536,6 +1573,21 @@ export async function installProjectSkillFromLocal(
   const loaded = await loadAndValidateLocalSkillPackage(input.sourcePath)
   assertScopeCurrent(scope)
   const frontmatter = parseFrontmatterMetadata(loaded.skillMdContent)
+
+  // POO-331 S3 / D6: token-bound installs re-compare the freshly loaded set
+  // against the decision token's manifest hash BEFORE anything is written —
+  // a source that changed between ask and answer can never install (R7).
+  if (input.expectedContentHash !== undefined) {
+    const actualHash = computeProjectSkillFilesHash(loaded.files)
+    if (actualHash !== input.expectedContentHash) {
+      // POO-331 S3 / D6: the stable `pskill_decision_changed` code is what the
+      // executor maps onto the fixed `manifest_changed` reason vocabulary.
+      throw Object.assign(
+        new Error('The local skill package changed since the user was asked; nothing was installed'),
+        { code: 'pskill_decision_changed' },
+      )
+    }
+  }
 
   const list = await fetchFreshProjectSkillList(scope, input.projectId)
 
@@ -1587,7 +1639,8 @@ export async function installProjectSkillFromLocal(
   if (existing) {
     // POO-331: a same-slug skill is a pending decision, not a throw — the
     // tool layer surfaces it as a structured conflict result (the app-ask
-    // hand-off lands in the next batch).
+    // hand-off lands in the next batch). POO-331 S3: the result now carries
+    // the exact manifest (hash + path/sizes) the decision token binds.
     return {
       status: 'conflict',
       slug,
@@ -1601,6 +1654,9 @@ export async function installProjectSkillFromLocal(
         canDirectEdit: existing.canDirectEdit,
       },
       suggestedSlug: suggestAlternativeProjectSkillSlug(new Set(list.skills.map(row => row.slug)), slug),
+      contentHash: computeProjectSkillFilesHash(loaded.files),
+      totalBytes: loaded.files.reduce((sum, file) => sum + file.bytes.byteLength, 0),
+      files: loaded.files.map(file => ({ path: file.path, sizeBytes: file.bytes.byteLength })),
     }
   }
 

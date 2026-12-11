@@ -18,6 +18,13 @@ import type {
 import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
 import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES, deriveProjectPromptDescription } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
+import type { AppDecisionRequest } from '@polo-ai/session-tools-core'
+import {
+  APP_DECISION_NOTE_MAX_CHARS,
+  APP_DECISION_RENAME_MAX_CHARS,
+  APP_DECISION_SKILL_CONFLICT_OPTIONS,
+} from '@polo-ai/session-tools-core'
+import { randomUUID as randomDecisionId } from 'node:crypto'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
 import { validateFilePath } from '../handlers/utils'
@@ -34,6 +41,7 @@ import {
   stageProjectSkillDraft,
   type ProjectSkillChatInstallInput,
 } from '../project-skills/service'
+import { registerAppDecisionToken } from '../project-skills/decision-registry'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -86,6 +94,9 @@ type ProjectBoundSessionRecord = {
   id: string
   productSpaceId?: string
   projectId?: string
+  origin?: string
+  /** POO-205: the committed project identity snapshot (name at minimum). */
+  projectContext?: { name?: string }
 }
 
 export interface ProjectContextToolFacadeInput {
@@ -351,18 +362,25 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       }
     },
 
-    // POO-331 S2: install a local skill package into the session's project.
+    // POO-331 S2/S3: install a local skill package into the session's project.
     // Re-verifies authorization, runs the shared path validation, then rides
     // the chat-install orchestration (fresh/rename import mirrors the page
-    // import; overwrite resolution would ride the app-ask hand-off landing in
-    // the next batch). A same-slug skill comes back as a STRUCTURED conflict,
-    // not an error and not an install.
+    // import). A same-slug skill is NOT an error and NOT an install: the
+    // facade registers a decision token (D6 — session/space/project bound,
+    // exact manifest, allowed options, one-shot, 24h) and returns the
+    // DATA-ONLY AppDecisionRequest; the handler hands it to the host callback
+    // and the app asks the user in the input box.
+    // POO-331 S3 / D13 #12: Edit-Popover sessions are refused outright — the
+    // popover's ChatDisplay can never render the result row's jump callback.
     async installProjectSkill(input: { sourcePath: string }): Promise<ProjectSkillInstallResult> {
       const current = deps.sessionManager
         .getSessions()
         .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
       const productSpaceId = current?.productSpaceId
       const projectId = current?.projectId
+      if (current?.origin === 'edit-popover') {
+        return { ok: false, error: 'popover_session_unsupported', message: '技能安装不支持在划词编辑浮层会话中使用' }
+      }
       if (!isProjectSessionAuthorizedNow({
         workspaceId,
         sessionProductSpaceId: productSpaceId ?? null,
@@ -384,6 +402,57 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       try {
         const result = await installProjectSkillFromLocal(deps, facadeRequestContext(workspaceId), installInput)
         if (result.status === 'conflict') {
+          const transferId = `dt-${randomDecisionId()}`
+          // D6: the token — session + workspace + space + project + EXACT
+          // manifest (source path, content hash, file count) + allowed
+          // options + creation time. The model/renderer only ever see the
+          // opaque transferId.
+          registerAppDecisionToken({
+            transferId,
+            kind: 'skill_conflict',
+            sessionId,
+            workspaceId,
+            productSpaceId,
+            projectId,
+            existingSkillId: result.existing.skillId,
+            existingSkillVersion: result.existing.version,
+            suggestedSlug: result.suggestedSlug,
+            canDirectEdit: result.existing.canDirectEdit,
+            allowedOptionIds: APP_DECISION_SKILL_CONFLICT_OPTIONS,
+            manifest: {
+              sourcePath: input.sourcePath,
+              contentHash: result.contentHash,
+              fileCount: result.fileCount,
+              totalBytes: result.totalBytes,
+              name: result.incomingName,
+            },
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+          })
+          const decision: AppDecisionRequest = {
+            appDecisionVersion: 1,
+            kind: 'skill_conflict',
+            transferId,
+            projectName: current?.projectContext?.name || projectId,
+            manifest: {
+              kind: 'skill_package',
+              name: result.incomingName,
+              fileCount: result.fileCount,
+              totalBytes: result.totalBytes,
+            },
+            allowedOptionIds: [...APP_DECISION_SKILL_CONFLICT_OPTIONS],
+            canDirectEdit: result.existing.canDirectEdit,
+            existingSkillName: result.existing.name,
+            existingSkillVersion: result.existing.version,
+            suggestedSlug: result.suggestedSlug,
+            followUp: {
+              // D13 #8: rename asks for a new display name (contract name cap);
+              // a member without direct-edit rights must also fill a change
+              // note for the pending proposal (page "submit local copy" rule).
+              rename: { required: true, maxChars: APP_DECISION_RENAME_MAX_CHARS },
+              ...(result.existing.canDirectEdit ? {} : { note: { required: true, maxChars: APP_DECISION_NOTE_MAX_CHARS } }),
+            },
+          }
           return {
             ok: true,
             status: 'conflict',
@@ -393,6 +462,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
             existingSkillVersion: result.existing.version,
             canDirectEdit: result.existing.canDirectEdit,
             suggestedSlug: result.suggestedSlug,
+            decision,
           }
         }
         return { ok: true, status: 'installed', skillName: result.skill.name, fileCount: result.fileCount }
