@@ -1850,11 +1850,9 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
     forensic = await js<string>(`(() => {
       const tab = (() => {
         const files = document.querySelector('[data-testid="pc-tab-files"]')?.getAttribute('aria-pressed')
-        const facts = document.querySelector('[data-testid="pc-tab-facts"]')?.getAttribute('aria-pressed')
         if (files === 'true') return 'files'
-        if (facts === 'true') return 'facts'
         const strip = document.querySelector('[data-testid="pc-tabs"] [data-state="active"]')?.getAttribute('data-testid') ?? 'none'
-        return (files === undefined && facts === undefined) ? strip : 'messages'
+        return files === undefined ? strip : 'messages'
       })()
       const lib = Boolean(document.querySelector('[data-testid="pc-library"]'))
       const libRoot = document.querySelector('[data-testid="pc-library"], [data-testid="pc-library-blocked"], [data-testid="pc-library-trash"]')
@@ -1867,7 +1865,7 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
       const err = document.querySelector('[data-testid="pc-error"], [data-testid="pc-facts-error"], [data-testid="pc-trash-error"]')?.textContent ?? ''
       const input = (document.querySelector('[data-tutorial="chat-input"]')?.textContent ?? '').slice(0, 40)
       const renderLog = (window.__poo196 && window.__poo196.renderLog) ? JSON.stringify(window.__poo196.renderLog().slice(-8)) : '[]'
-      const factsPane = Boolean(document.querySelector('[data-testid="pc-facts-pane"]'))
+      const kind = Array.from(document.querySelectorAll('[data-testid^="pc-kind-filter-"]')).find(b => b.getAttribute('aria-pressed') === 'true')?.getAttribute('data-testid') ?? 'none'
       const toolbar = Array.from(document.querySelectorAll('[data-testid="pc-library"] button')).slice(0, 6).map(b => (b.getAttribute('data-testid') ?? b.textContent.trim()).slice(0, 12)).join(',')
       const toastRegion = document.querySelector('[data-sonner-toaster]')
       const toast = (toastRegion ? (toastRegion.innerText ?? '') : '').slice(0, 50)
@@ -1896,7 +1894,7 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
       const trashVis = trashEl ? getComputedStyle(trashEl).display : 'none'
       const mainEl = document.querySelector('[data-testid="pc-library"]')
       const mainVis = mainEl ? getComputedStyle(mainEl).display : 'none'
-      return \`pm=\${pmInfo} create=\${cdInfo} overlays=\${overlays} trashVis=\${trashVis} mainVis=\${mainVis} tab=\${tab} libRoot=\${libRootName} notice=\${notice} factsPane=\${factsPane} rows=\${rows} popover=\${popoverInfo} \${dialog} err=\${err} input=\${JSON.stringify(input)} toast=\${JSON.stringify(toast)} toolbar=[\${toolbar}] r3=\${r3surface}/pend=\${r3pending}/switch=\${r3switch}/nav=\${r3nav}/route=\${navRoute}/rh=\${routeHist}/shell=\${shellInfo}/oi=\${oi}/ep=\${ep} renderLog=\${renderLog}\`
+      return \`pm=\${pmInfo} create=\${cdInfo} overlays=\${overlays} trashVis=\${trashVis} mainVis=\${mainVis} tab=\${tab} libRoot=\${libRootName} notice=\${notice} kind=\${kind} rows=\${rows} popover=\${popoverInfo} \${dialog} err=\${err} input=\${JSON.stringify(input)} toast=\${JSON.stringify(toast)} toolbar=[\${toolbar}] r3=\${r3surface}/pend=\${r3pending}/switch=\${r3switch}/nav=\${r3nav}/route=\${navRoute}/rh=\${routeHist}/shell=\${shellInfo}/oi=\${oi}/ep=\${ep} renderLog=\${renderLog}\`
     })()`)
   } catch (e) {
     forensic = `forensic failed: ${String(e).slice(0, 80)}`
@@ -1973,10 +1971,10 @@ const T = {
   viewButtons: '[data-testid="pc-view-buttons"]',
   tabMessages: '[data-testid="pc-tab-messages"]',
   tabFiles: '[data-testid="pc-tab-files"]',
-  // POO-261: the pins tab is gone — the third view is the FACTS page.
-  tabFacts: '[data-testid="pc-tab-facts"]',
-  factsPane: '[data-testid="pc-facts-pane"]',
-  factSourceFilter: '[data-testid="pc-factsource-filter"]',
+  // POO-328: the facts pane is gone (merged into the files page) — the type
+  // filter's 事实源文件 owns the retired pc-factsource-filter wire param.
+  kindOf: (kind: string) => `[data-testid="pc-kind-filter-${kind}"]`,
+  trashKindFiles: '[data-testid="pc-trash-kind-files"]',
   bookmarkOf: (assetId: string) => `[data-testid="pc-asset-bookmark-${assetId}"]`,
   library: '[data-testid="pc-library"]',
   trashButton: '[data-testid="pc-trash-button"]',
@@ -2178,24 +2176,24 @@ const clickTab = async (testId: string) => {
     await delay(250)
     return
   }
-  const pressedOf = (tab: 'files' | 'facts') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
+  // POO-328 D1: ONE view button (文件) — clicking the active one returns to
+  // messages (production semantics, no Esc side effects). The Radix tab strip
+  // (消息/文件) stays as the compact fallback.
+  const pressedOf = (tab: 'files') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
   const tabId = testId.replace('[data-testid="', '').replace('"]', '')
   const short = tabId.replace('pc-tab-', '')
   if (short === 'messages') {
-    // Back to the default view: click whichever ACTIVE view button (compact:
-    // the messages trigger). Already-default is a no-op.
+    // Back to the default view: click the ACTIVE view button (compact: the
+    // messages trigger). Already-default is a no-op.
     const filesPressed = await pressedOf('files')
-    const factsPressed = await pressedOf('facts')
-    if (filesPressed !== 'true' && factsPressed !== 'true') return
-    if (filesPressed === 'true') await js<boolean>(`window.__poo196.click('${T.tabFiles}')`)
-    else await js<boolean>(`window.__poo196.click('${T.tabFacts}')`)
-    const back = await probeUntil(async () =>
-      (await pressedOf('files')) === 'false' && (await pressedOf('facts')) === 'false', 3000)
+    if (filesPressed !== 'true') return
+    await js<boolean>(`window.__poo196.click('${T.tabFiles}')`)
+    const back = await probeUntil(async () => (await pressedOf('files')) === 'false', 3000)
     if (!back) throw new Error('view buttons never returned to messages')
     mark('tab=messages')
     return
   }
-  const shortId = short as 'files' | 'facts'
+  const shortId = short as 'files'
   // Already on this view → nothing to do (clicking the active button would
   // navigate BACK on the desktop form).
   if (await pressedOf(shortId) === 'true') { mark(`tab=${short}/already`); return }
@@ -2365,21 +2363,18 @@ async function scenarioSessionSwitch() {
   // 未按压）；compact 形态退回 Radix 三 tab strip。
   const onDesktop = await js<boolean>(`window.__poo196.q('${T.viewButtons}')`)
   if (onDesktop) {
-    check('[S1] 项目会话出现顶栏文件/事实视图按钮（消息=默认面）', true)
+    check('[S1] 项目会话出现顶栏文件视图按钮（消息=默认面）', true)
     const filesLabel = await js<string>(`document.querySelector('${T.tabFiles}')?.getAttribute('aria-label') ?? ''`)
-    const factsLabel = await js<string>(`document.querySelector('${T.tabFacts}')?.getAttribute('aria-label') ?? ''`)
     const filesPressed = await js<string>(`document.querySelector('${T.tabFiles}')?.getAttribute('aria-pressed') ?? 'missing'`)
-    const factsPressed = await js<string>(`document.querySelector('${T.tabFacts}')?.getAttribute('aria-pressed') ?? 'missing'`)
-    // POO-261：第三分区是「事实」（pins 已随标签置顶一起删除）。
-    const tabsFactsCopyS1 = (await i18nText('projectContext.tabs.facts')).trim()
+    const factsIconCount = await js<number>(`window.__poo196.count('[data-testid="pc-tab-facts"]')`)
+    // POO-328 D1: single icon — the facts icon is gone (merged into files).
     const tabsFilesCopyS1 = (await i18nText('projectContext.tabs.files')).trim()
-    check('[S1] 视图按钮文案齐全(文件/事实)且默认消息面', filesLabel === tabsFilesCopyS1 && factsLabel === tabsFactsCopyS1
-      && filesPressed === 'false' && factsPressed === 'false', { filesLabel, factsLabel, filesPressed, factsPressed })
+    check('[S1] 只有文件一个视图按钮且默认消息面（事实图标已并入）', filesLabel === tabsFilesCopyS1 && filesPressed === 'false' && factsIconCount === 0, { filesLabel, filesPressed, factsIconCount })
   } else {
-    check('[S1] 项目会话出现三 tab strip（compact 形态）', true)
+    check('[S1] 项目会话出现两 tab strip（compact 形态）', true)
     const tabsText = await js<string>(`Array.from(document.querySelectorAll('${T.tabs} [role="tab"]')).map(el => el.textContent.trim()).join('|')`)
-    const tabsFactsCopyS1 = (await i18nText('projectContext.tabs.facts')).trim()
-    check('[S1] 三 tab 文案齐全(消息/文件/事实)', tabsText.includes('消息') && tabsText.includes('文件') && tabsText.includes(tabsFactsCopyS1), { tabsText, tabsFactsCopyS1 })
+    const tabsCount = await js<number>(`window.__poo196.count('${T.tabs} [role="tab"]')`)
+    check('[S1] 两 tab 文案齐全(消息/文件)', tabsCount === 2 && tabsText.includes('消息') && tabsText.includes('文件'), { tabsText, tabsCount })
   }
   await capture('s1-project-session-tabs')
 }
@@ -2392,14 +2387,17 @@ async function scenarioTabLoop() {
   check('[S2] 文件 tab 打开出现资产行', true)
   await capture('s2-files-open')
 
-  // POO-261: the third view is the FACTS page — the active view lists active
-  // entries (none seeded) plus fact-source FILES (as-req-doc's current
-  // version is confirmed).
-  await clickTab(T.tabFacts)
-  await until(() => js<boolean>(`window.__poo196.q('${T.factsPane}')`), 10000)
-  await until(async () => (await js<number>(`window.__poo196.count('[data-testid^="pc-fact-row-asset-"]')`)) >= 1, 10000)
-  check('[S2] 事实 tab 打开呈现事实源文件行', true)
+  // POO-328: the facts page merged into files — the 事实源文件 type filter
+  // shows the fact-source FILES (as-req-doc's current version is confirmed).
+  await js<boolean>(`window.__poo196.click('${T.kindOf('factsource')}')`)
+  await delay(500)
+  await until(async () => (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 1, 10000)
+  const factSourceOnlyRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-fact-row-"]')`)
+  check('[S2] 事实源文件类型只留文件行', factSourceOnlyRows === 0, { factSourceOnlyRows })
+  check('[S2] 事实源文件筛选打开呈现文件行', true)
   await capture('s2-facts-open')
+  await js<boolean>(`window.__poo196.click('${T.kindOf('all')}')`)
+  await delay(400)
 
   // The draft must be typed on the VISIBLE messages tab (focus() on the
   // display:none composer is a no-op — that is production behavior too).
@@ -2408,8 +2406,6 @@ async function scenarioTabLoop() {
   await typeInto(T.input, 'tab回路草稿')
   await delay(150)
   await clickTab(T.tabFiles)
-  await delay(120)
-  await clickTab(T.tabFacts)
   await delay(120)
   await clickTab(T.tabMessages)
   await delay(200)
@@ -2466,7 +2462,9 @@ async function scenarioUploadJourney() {
   // fixture: 索引完成 → 用户切 tab 触发 refetch →（POO-261）indexed 是健康
   // 默认：行上不再出现任何状态徽标。
   await runProgramDirect({ op: 'indexAsset', args: { assetId: newRow.replace('pc-asset-row-', '') } })
-  await clickTab(T.tabFacts)
+  // POO-328: the messages↔files toggle is the refetch trigger now (the facts
+  // view button is gone).
+  await clickTab(T.tabMessages)
   await clickTab(T.tabFiles)
   await delay(600)
   const readyBadgeCount = await js<number>(`window.__poo196.count('[data-testid="${newRow}"] [data-testid^="pc-asset-status-"]')`)
@@ -2655,16 +2653,16 @@ async function scenarioRowActionsAndPins() {
   check('[S5] 书签标记 toast=「已设为事实源」', confirmedToastSeen, { toastNow: (await toastText()).slice(0, 120) })
   await capture('s5-bookmark-marked')
 
-  // 「只看事实源」筛选回路（原 pc-tag-filter-confirmed 的接棒者，wire=
+  // 类型筛选「事实源文件」回路（POO-328：接棒「只看事实源」，wire=
   // factSource=true）：as-req-doc（基线已标记）+ 刚标记的 as-design-home ≥2 行。
-  await js<boolean>(`window.__poo196.click('${T.factSourceFilter}')`)
+  await js<boolean>(`window.__poo196.click('${T.kindOf('factsource')}')`)
   await delay(700)
   const factSourceRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)
-  check('[S5] 只看事实源过滤只留已标记行', factSourceRows >= 2, { factSourceRows })
+  check('[S5] 事实源文件类型只留已标记行', factSourceRows >= 2, { factSourceRows })
   await capture('s5-filter-factsource')
-  await js<boolean>(`window.__poo196.click('${T.factSourceFilter}')`)
+  await js<boolean>(`window.__poo196.click('${T.kindOf('all')}')`)
   await delay(500)
-  check('[S5] 再点事实源筛选取消过滤（选↔消）', (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 7)
+  check('[S5] 类型回「全部」恢复整表', (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 7)
 
   // 书签复位（as-design-home 回到未标记，后续场景按基线夹具驱动）。
   await js<boolean>(`window.__poo196.click('${T.bookmarkOf('as-design-home')}')`)
@@ -2689,9 +2687,13 @@ async function scenarioRowActionsAndPins() {
   await delay(500)
   const failedRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)
   check('[S5] 失败过滤切换生效', failedRows === 1, { failedRows })
-  await js<boolean>(`window.__poo196.click('[data-testid="pc-status-filter-all"]')`)
+  // POO-328 补定: no 全部 chip — clicking the selected chip again deselects.
+  const failedChipPressed = await js<string>(`document.querySelector('[data-testid="pc-status-filter-failed"]')?.getAttribute('aria-pressed') ?? 'missing'`)
+  await js<boolean>(`window.__poo196.click('[data-testid="pc-status-filter-failed"]')`)
   await delay(500)
-  check('[S5] 回到全部过滤', (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 7)
+  check('[S5] 再点选中 chip 取消状态过滤（无全部 chip）', failedChipPressed === 'true'
+    && (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 7
+    && (await js<number>(`window.__poo196.count('[data-testid="pc-status-filter-all"]')`)) === 0)
 
   // POO-261 徽标语义：indexed=健康默认无徽标；处理中/失败/仅存储保留。
   mark('S5:status-badges')
@@ -3126,10 +3128,9 @@ async function scenarioLifecycle() {
   await delay(200)
   const tabAfterSwitch = await js<string>(`[
     document.querySelector('${T.tabFiles}')?.getAttribute('aria-pressed') ?? 'missing',
-    document.querySelector('${T.tabFacts}')?.getAttribute('aria-pressed') ?? 'missing',
     document.querySelector('${T.tabs} [data-state="active"]')?.getAttribute('data-testid') ?? '',
   ].join('|')`)
-  check('[S8] 切回项目会话视图重置为消息', tabAfterSwitch === 'false|false|' || tabAfterSwitch === 'missing|missing|pc-tab-messages', { tabAfterSwitch })
+  check('[S8] 切回项目会话视图重置为消息', tabAfterSwitch === 'false|' || tabAfterSwitch === 'missing|pc-tab-messages', { tabAfterSwitch })
   const draftAfter = await js<number>('window.__poo196.draftRefs(window.__poo196.sessions.project).length')
   check('[S8] 未发送草稿按会话留存（切回仍在）', draftAfter === 1, { draftAfter })
   await clearInput()
@@ -3288,9 +3289,11 @@ async function scenarioVisualMatrix() {
       await capture(`s11-rowmenu-${theme}-${lang}`)
       await pressEscape()
 
-      await clickTab(T.tabFacts)
-      await until(() => js<boolean>(`window.__poo196.q('${T.factsPane}')`), 10000)
+      await js<boolean>(`window.__poo196.click('${T.kindOf('facts')}')`)
+      await delay(500)
       await capture(`s11-facts-${theme}-${lang}`)
+      await js<boolean>(`window.__poo196.click('${T.kindOf('all')}')`)
+      await delay(400)
 
       await clickTab(T.tabMessages)
       await delay(150)
@@ -3576,7 +3579,7 @@ async function scenarioR8aSurfaceScan() {
   const surfaces: Array<{ label: string; prepare: () => Promise<void>; cleanup?: () => Promise<unknown> }> = [
     { label: 'messages', prepare: async () => { await clickTab(T.tabMessages); await delay(250) } },
     { label: 'files', prepare: async () => { await clickTab(T.tabMessages); await delay(150); await clickTab(T.tabFiles); await until(() => js<boolean>(`window.__poo196.q('${T.list}')`), 10000) } },
-    { label: 'facts', prepare: async () => { await clickTab(T.tabFacts); await until(() => js<boolean>(`window.__poo196.q('${T.factsPane}')`), 10000) } },
+    { label: 'facts', prepare: async () => { await clickTab(T.tabMessages); await delay(150); await clickTab(T.tabFiles); await until(() => js<boolean>(`window.__poo196.q('${T.list}')`), 10000); await js<boolean>(`window.__poo196.click('${T.kindOf('facts')}')`); await delay(400) } },
     {
       label: 'trash',
       prepare: async () => {
@@ -4710,7 +4713,7 @@ async function scenarioCreateLoops() {
     'projectContext.statusFilter.available': '已就绪',
     'projectContext.statusFilter.processing': '正在准备',
     'projectContext.statusFilter.failed': '处理失败',
-    'projectContext.library.factSourceOnly': '只看事实源',
+    'projectContext.kindFilter.factSourceFiles': '事实源文件',
     'projectContext.row.storeOnly': '仅存储',
     'projectContext.share.sourceNote': '来自对话：{{title}}',
     'project.entry.historyFailed': '无法读取项目对话，请重新加载',
