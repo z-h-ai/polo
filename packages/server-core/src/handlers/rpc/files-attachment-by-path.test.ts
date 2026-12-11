@@ -15,7 +15,16 @@ import type { StoredAttachment } from '@polo-ai/core/types'
 import type { RpcServer } from '../../transport'
 import { SessionManager, createManagedSession } from '../../sessions/SessionManager.ts'
 import type { HandlerDeps } from '../handler-deps'
-import { DESCRIBE_FOLDER_STATS_LIMITS, registerFilesHandlers } from './files.ts'
+import { ATTACHMENT_STORE_PROGRESS_LIMITS, DESCRIBE_FOLDER_STATS_LIMITS, registerFilesHandlers } from './files.ts'
+
+/** A4 — the shape of one captured `attachment_store_progress` event. */
+interface StoreProgressEvent {
+  type: 'attachment_store_progress'
+  sessionId: string
+  progressKey: string
+  copiedBytes: number
+  totalBytes: number
+}
 
 const tempDirs: string[] = []
 
@@ -54,9 +63,15 @@ function registerPathHandlers(input: {
   const callerWorkspaceId = input.callerWorkspaceId ?? 'workspace-1'
   const callerWorkspaceRoot = input.callerWorkspaceRoot ?? input.workspaceRoot
   const handlers = new Map<string, (...args: any[]) => Promise<unknown>>()
+  // POO-330 (A4): captured pushes — progress events ride
+  // RPC_CHANNELS.sessions.EVENT targeted at the invoking client.
+  const pushes: Array<{ channel: string; target: unknown; args: unknown[] }> = []
   const server = {
     handle(channel: string, handler: (...args: any[]) => Promise<unknown>) {
       handlers.set(channel, handler)
+    },
+    push(channel: string, target: unknown, ...args: unknown[]) {
+      pushes.push({ channel, target, args })
     },
   } as unknown as RpcServer
   const logger = {
@@ -100,6 +115,8 @@ function registerPathHandlers(input: {
       describeHandler(ctx, req) as Promise<DescribeAttachmentResult>,
     storeByPath: (sessionId: string, req: StoreAttachmentByPathInput) =>
       storeHandler(ctx, sessionId, req) as Promise<StoredAttachment>,
+    /** A4 — sessions.EVENT pushes captured from the fake server. */
+    pushes,
   }
 }
 
@@ -595,6 +612,154 @@ describe('file:storeAttachmentByPath (POO-330 A1)', () => {
     if (process.platform !== 'win32') {
       expect((await stat(stored.storedPath)).mode & 0o777).toBe(0o600)
     }
+  })
+})
+
+describe('file:storeAttachmentByPath progress events (POO-330 A4)', () => {
+  function readProgressEvents(pushes: Array<{ channel: string; target: unknown; args: unknown[] }>): StoreProgressEvent[] {
+    return pushes
+      .filter(p => p.channel === RPC_CHANNELS.sessions.EVENT)
+      .map(p => p.args[0] as StoreProgressEvent)
+      .filter(e => e?.type === 'attachment_store_progress')
+  }
+
+  it('emits the FIRST block immediately and one COMPLETION event for a multi-chunk copy', async () => {
+    const { sourceDir, workspaceRoot } = setupWorkspaceFixture()
+    const storage = new WorkspaceSessionStorage()
+    const sessionId = 'session-progress-first-done'
+    storage.ensureSession(workspaceRoot, sessionId)
+    const { storeByPath, pushes } = registerPathHandlers({ storage, workspaceRoot, sessionId })
+
+    // ~2.5 MB → three 1 MiB blocks (first immediate, middle throttled out,
+    // completion forced at the end — at least first + done, per the plan).
+    const payload = Buffer.alloc(2_500_000, 7)
+    const sourcePath = join(sourceDir, 'progress-big.bin')
+    await Bun.write(sourcePath, payload)
+
+    const stored = await storeByPath(sessionId, {
+      sourcePath,
+      name: 'progress-big.bin',
+      mimeType: 'application/octet-stream',
+      type: 'unknown',
+      progressKey: 'key-first-done',
+    })
+    expect(stored.size).toBe(payload.length)
+
+    const events = readProgressEvents(pushes)
+    expect(events.length).toBeGreaterThanOrEqual(2)
+    // FIRST block: emitted immediately, exactly one chunk in.
+    const first = events[0]!
+    expect(first).toMatchObject({
+      type: 'attachment_store_progress',
+      sessionId,
+      progressKey: 'key-first-done',
+      copiedBytes: 1024 * 1024,
+      totalBytes: payload.length,
+    })
+    // COMPLETION: the final emission carries the whole file.
+    const last = events[events.length - 1]!
+    expect(last).toMatchObject({
+      type: 'attachment_store_progress',
+      sessionId,
+      progressKey: 'key-first-done',
+      copiedBytes: payload.length,
+      totalBytes: payload.length,
+    })
+    // Monotonic progress between the ends.
+    for (let i = 1; i < events.length; i += 1) {
+      expect(events[i]!.copiedBytes).toBeGreaterThan(events[i - 1]!.copiedBytes)
+    }
+    // Client-targeted to the invoking renderer, on the session event stream.
+    const targets = pushes
+      .filter(p => p.channel === RPC_CHANNELS.sessions.EVENT)
+      .map(p => p.target) as Array<{ to: string; clientId?: string }>
+    expect(targets.every(t => t.to === 'client' && t.clientId === 'client-1')).toBe(true)
+  })
+
+  it('THROTTLES to first + completion when every block lands inside the interval window', async () => {
+    const { sourceDir, workspaceRoot } = setupWorkspaceFixture()
+    const storage = new WorkspaceSessionStorage()
+    const sessionId = 'session-progress-throttle'
+    storage.ensureSession(workspaceRoot, sessionId)
+    const { storeByPath, pushes } = registerPathHandlers({ storage, workspaceRoot, sessionId })
+
+    const payload = Buffer.alloc(2_500_000, 3)
+    const sourcePath = join(sourceDir, 'progress-throttled.bin')
+    await Bun.write(sourcePath, payload)
+
+    const previousInterval = ATTACHMENT_STORE_PROGRESS_LIMITS.minIntervalMs
+    // Every block copies within a second of the first → only the first block
+    // and the forced completion may pass the gate (plan: 节流不低于 200ms).
+    ATTACHMENT_STORE_PROGRESS_LIMITS.minIntervalMs = 1000
+    try {
+      await storeByPath(sessionId, {
+        sourcePath,
+        name: 'progress-throttled.bin',
+        mimeType: 'application/octet-stream',
+        type: 'unknown',
+        progressKey: 'key-throttled',
+      })
+    } finally {
+      ATTACHMENT_STORE_PROGRESS_LIMITS.minIntervalMs = previousInterval
+    }
+
+    const events = readProgressEvents(pushes)
+    expect(events).toHaveLength(2) // first block + completion, nothing between
+    expect(events[0]!.copiedBytes).toBe(1024 * 1024)
+    expect(events[1]!.copiedBytes).toBe(payload.length)
+    expect(events[0]!.progressKey).toBe('key-throttled')
+    expect(events[1]!.progressKey).toBe('key-throttled')
+  })
+
+  it('emits NO progress events without a progressKey, and none from the IMAGE branch', async () => {
+    const { sourceDir, workspaceRoot } = setupWorkspaceFixture()
+    const storage = new WorkspaceSessionStorage()
+    const sessionId = 'session-progress-silent'
+    storage.ensureSession(workspaceRoot, sessionId)
+    // Small dimensions → the image stays on the in-memory (no-resize) branch.
+    const imageProcessor = makeImageProcessor({ getMetadata: async () => ({ width: 64, height: 64 }) })
+    const { storeByPath, pushes } = registerPathHandlers({ storage, workspaceRoot, sessionId, imageProcessor })
+
+    const payload = Buffer.alloc(2_500_000, 5)
+    const plainPath = join(sourceDir, 'progress-plain.bin')
+    await Bun.write(plainPath, payload)
+    await storeByPath(sessionId, {
+      sourcePath: plainPath,
+      name: 'progress-plain.bin',
+      mimeType: 'application/octet-stream',
+      type: 'unknown',
+    })
+    expect(readProgressEvents(pushes)).toHaveLength(0) // no progressKey → silent
+
+    const imagePath = join(sourceDir, 'progress-photo.png')
+    await Bun.write(imagePath, Buffer.from('fake-png-bytes'))
+    await storeByPath(sessionId, {
+      sourcePath: imagePath,
+      name: 'progress-photo.png',
+      mimeType: 'image/png',
+      type: 'image',
+      progressKey: 'key-image',
+    })
+    expect(readProgressEvents(pushes)).toHaveLength(0) // in-memory image branch → no copy events
+  })
+
+  it('emits NO completion event when the copy FAILS — the RPC rejection is the terminal signal', async () => {
+    const { sourceDir, workspaceRoot } = setupWorkspaceFixture()
+    const storage = new WorkspaceSessionStorage()
+    const sessionId = 'session-progress-failed'
+    storage.ensureSession(workspaceRoot, sessionId)
+    const { storeByPath, pushes } = registerPathHandlers({ storage, workspaceRoot, sessionId })
+
+    const missingPath = join(sourceDir, 'progress-gone.bin')
+    await expect(storeByPath(sessionId, {
+      sourcePath: missingPath,
+      name: 'progress-gone.bin',
+      mimeType: 'application/octet-stream',
+      type: 'unknown',
+      progressKey: 'key-failed',
+    })).rejects.toThrow()
+
+    expect(readProgressEvents(pushes)).toHaveLength(0)
   })
 })
 

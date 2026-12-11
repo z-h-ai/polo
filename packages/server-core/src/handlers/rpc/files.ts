@@ -30,6 +30,7 @@ import {
   type DirectoryListingResult,
   type DescribeAttachmentRequest,
   type DescribeAttachmentResult,
+  type SessionEvent,
   type StoreAttachmentByPathInput,
 } from '@polo-ai/shared/protocol'
 import type { StoredAttachment } from '@polo-ai/core/types'
@@ -42,7 +43,7 @@ import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs } from '@po
 import { MarkItDown } from 'markitdown-js'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
-import { requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
+import { pushTyped, requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
 import type { SessionStorage } from '@polo-ai/shared/sessions'
 // Type-only on purpose: the VALUE side of the worker entry (and its
 // markitdown-js bundle) must stay out of the main bundle — the worker is a
@@ -277,6 +278,51 @@ export const DESCRIBE_FOLDER_STATS_LIMITS = {
  * this size, never read whole into the main process (POO-318's lesson). */
 const STREAM_COPY_CHUNK_BYTES = 1024 * 1024
 
+/**
+ * POO-330 (A4/D1-5): minimum interval between two `attachment_store_progress`
+ * emissions for one stream copy (plan: 节流不低于 200ms). Mutable bundle so
+ * unit tests can shrink the budget; production always runs 200.
+ */
+export const ATTACHMENT_STORE_PROGRESS_LIMITS = {
+  minIntervalMs: 200,
+}
+
+/** POO-330 (A4): the throttled per-copy progress emitter contract. */
+export interface AttachmentStoreProgressSink {
+  onBlock: (copiedBytes: number) => void
+  /** Unconditional final emission (the copy's last block / total size). */
+  onDone: (copiedBytes: number) => void
+}
+
+/**
+ * POO-330 (A4): build the throttled `attachment_store_progress` emitter for
+ * ONE stream copy. The FIRST block goes out immediately (the composer's chip
+ * appears at once), later blocks at most every
+ * {@link ATTACHMENT_STORE_PROGRESS_LIMITS.minIntervalMs}, and `onDone` always
+ * emits the final byte count. Returns null when the caller passed no
+ * progressKey — the event is purely a UI affordance, never required.
+ */
+export function createAttachmentStoreProgressSink(
+  progressKey: string | undefined,
+  emit: (progressKey: string, copiedBytes: number) => void,
+): AttachmentStoreProgressSink | null {
+  if (!progressKey) return null
+  let lastSentAt = Number.NEGATIVE_INFINITY
+  let lastSentBytes = -1
+  const maybeSend = (copiedBytes: number, force: boolean) => {
+    if (copiedBytes === lastSentBytes) return
+    const now = Date.now()
+    if (!force && now - lastSentAt < ATTACHMENT_STORE_PROGRESS_LIMITS.minIntervalMs) return
+    lastSentAt = now
+    lastSentBytes = copiedBytes
+    emit(progressKey, copiedBytes)
+  }
+  return {
+    onBlock: copiedBytes => maybeSend(copiedBytes, false),
+    onDone: copiedBytes => maybeSend(copiedBytes, true),
+  }
+}
+
 /** The session attachment store a path-flow (or base64) store writes into. */
 interface ResolvedSessionAttachmentStore {
   storage: SessionStorage
@@ -415,6 +461,8 @@ async function streamCopyIntoSessionArtifact(
   sessionsRoot: string,
   destPath: string,
   sourcePath: string,
+  /** POO-330 (A4): called once per copied block with the running byte total. */
+  onProgress?: (copiedBytes: number) => void,
 ): Promise<{ sha256: string; size: number }> {
   await assertSafeSessionArtifactPath(storage, sessionsRoot, destPath, true)
   const flags = fsConstants.O_WRONLY
@@ -442,6 +490,7 @@ async function streamCopyIntoSessionArtifact(
         offset += bytesWritten
       }
       size += bytesRead
+      onProgress?.(size)
     }
     await dest.sync()
     if (process.platform !== 'win32') await chmod(destPath, PRIVATE_FILE_MODE)
@@ -1227,7 +1276,30 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
         }
       } else {
         stage = 'write_file'
-        const copied = await streamCopyIntoSessionArtifact(storage, sessionsRoot, storedPath, sourcePath)
+        // POO-330 (A4): throttled per-block progress for the composer's
+        // storing chip — first block immediate, then ≥200 ms apart, one
+        // completion emission after the copy. Client-targeted (the invoking
+        // renderer is the one showing the chip); transient, never persisted.
+        // Images take the in-memory branch above and skip progress events —
+        // their copy is bounded by the same IMAGE_LIMITS the base64 flow
+        // always enforced.
+        const progressSink = createAttachmentStoreProgressSink(input.progressKey, (key, copiedBytes) => {
+          pushTyped(server, RPC_CHANNELS.sessions.EVENT, { to: 'client', clientId: ctx.clientId }, {
+            type: 'attachment_store_progress',
+            sessionId,
+            progressKey: key,
+            copiedBytes,
+            totalBytes: sourceInfo.size,
+          } satisfies SessionEvent)
+        })
+        const copied = await streamCopyIntoSessionArtifact(
+          storage,
+          sessionsRoot,
+          storedPath,
+          sourcePath,
+          progressSink ? bytes => progressSink.onBlock(bytes) : undefined,
+        )
+        progressSink?.onDone(copied.size)
         filesToCleanup.push(storedPath)
         finalSize = copied.size
         contentSha256 = copied.sha256

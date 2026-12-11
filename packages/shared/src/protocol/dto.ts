@@ -414,6 +414,20 @@ export type SessionEvent =
   //      and capped (GENUI_TOOL_INPUT_DELTA_MAX_TOTAL_CHARS); the completed
   //      tool_start/tool_result pair remains the authoritative payload path.
   | { type: 'tool_input_delta'; sessionId: string; toolUseId: string; toolName: string; delta: string; seq: number; timestamp?: number }
+  // POO-330 (A4/D1-5): live copy progress for ONE path-flow attachment being
+  // stream-copied into the session attachment dir by `file:storeAttachmentByPath`.
+  //
+  // TRANSIENT UI CHANNEL — same discipline as tool_input_delta:
+  //   1. NEVER added to the tab protocol page whitelist (PoloaiProtocolEvent
+  //      union / toProtocolEvent fan-out) — it is purely the composer's
+  //      attachment-chip affordance.
+  //   2. NEVER persisted — no message is created; a session switch does not
+  //      restore it (in-flight progress is ephemeral).
+  //   3. Emitted client-targeted by the store handler (first block immediate,
+  //      then ≥200 ms apart, completion once), keyed by the caller-chosen
+  //      `progressKey`; the store RPC's own return/rejection is the terminal
+  //      signal the UI clears on.
+  | { type: 'attachment_store_progress'; sessionId: string; progressKey: string; copiedBytes: number; totalBytes: number }
 
 export interface SendMessageOptions {
   skillSlugs?: string[]
@@ -641,8 +655,10 @@ export interface StoreAttachmentByPathInput {
   mimeType: string
   type: FileAttachment['type']
   /**
-   * Caller-chosen key for future `attachment_store_progress` events
-   * (POO-330 A4); accepted now so the wire shape is stable.
+   * Caller-chosen key for `attachment_store_progress` events (POO-330 A4).
+   * When set, the stream-copy phase of the store emits throttled progress
+   * events under this key (first block immediate, then ≥200 ms apart, one
+   * completion event). Omit for stores the caller does not visualize.
    */
   progressKey?: string
 }
