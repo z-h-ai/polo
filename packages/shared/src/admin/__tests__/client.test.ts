@@ -594,13 +594,16 @@ describe('AdminClient', () => {
     expect(fetchCalls[0]!.init.body).toBeUndefined();
   });
 
-  // POO-326 U5 (rule 14): the embedded console logout — the console side's
-  // session cookie value rides as the request credential and the
-  // `x-logout-client` header names the console client to revoke.
+  // POO-326 U5 (rule 14) + acceptance fix (2026-12-11 staging walkthrough):
+  // the embedded console logout — the `x-logout-client` header names the
+  // console client to revoke, and the side's session cookie value rides as a
+  // COOKIE header (the logout route's side-aware branch reads the named
+  // cookie from the request's Cookie header; the Bearer path is desktop-only
+  // and was never consulted once the side header was present).
   it.each([
-    ['enterprise-admin' as const],
-    ['creator-workbench' as const],
-  ])('logs out a console session with the %s x-logout-client header', async (logoutClient) => {
+    ['enterprise-admin' as const, 'enterprise_session'],
+    ['creator-workbench' as const, 'creator_session'],
+  ])('logs out a console session with the %s header and the side cookie', async (logoutClient, cookieName) => {
     mockJsonFetch({ success: true });
 
     const client = new AdminClient('https://admin.example.com');
@@ -610,11 +613,12 @@ describe('AdminClient', () => {
     expect(fetchCalls[0]!.init.method).toBe('POST');
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
-      Authorization: 'Bearer console-cookie-token',
       'x-logout-client': logoutClient,
+      Cookie: `${cookieName}=console-cookie-token`,
       [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBeUndefined();
+    expect((fetchCalls[0]!.init.headers as Record<string, string>).Authorization).toBeUndefined();
   });
 
   it('throws AdminError for server error responses', async () => {

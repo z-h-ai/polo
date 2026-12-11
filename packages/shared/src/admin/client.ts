@@ -946,20 +946,30 @@ export class AdminClient {
 
   /**
    * POO-326 U5 (rule 14): log out an EMBEDDED console session. Same endpoint
-   * as `logout`, but the access token is the console side's session cookie
-   * value (not the desktop Bearer) and the `x-logout-client` header names the
-   * console client whose session the server should revoke
+   * as `logout`, and the `x-logout-client` header names the console client
+   * whose session the server should revoke
    * (`enterprise-admin` | `creator-workbench`), per the two-repo contract.
+   *
+   * Acceptance fix (POO-326, 2026-12-11 staging walkthrough): the logout
+   * route's `getLogoutAuth` resolves the side from `x-logout-client` FIRST and
+   * reads that side's session from the request's COOKIE header — with the side
+   * header present the Bearer path is never consulted (it is the desktop
+   * logout path). Sending the console cookie value as the Bearer therefore
+   * revoked nothing (server saw no side cookie: "Admin session is no longer
+   * valid"). The console session value now rides as a Cookie header, exactly
+   * where the side-aware branch reads it.
    */
   async logoutConsoleSession(
     consoleSessionToken: string,
     logoutClient: 'enterprise-admin' | 'creator-workbench',
   ): Promise<void> {
+    const cookieName = logoutClient === 'enterprise-admin' ? 'enterprise_session' : 'creator_session';
     await this.request('/api/auth/logout', {
       method: 'POST',
-      headers: { 'x-logout-client': logoutClient },
-      // The console cookie value rides as the request's access credential.
-      accessToken: consoleSessionToken,
+      headers: {
+        'x-logout-client': logoutClient,
+        Cookie: `${cookieName}=${consoleSessionToken}`,
+      },
     });
   }
 
