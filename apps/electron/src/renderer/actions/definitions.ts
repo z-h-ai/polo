@@ -123,6 +123,28 @@ export const actions = {
   // ═══════════════════════════════════════════
   // View
   // ═══════════════════════════════════════════
+  // POO-326 U2: zoom as global shortcuts. On macOS the native menu-bar roles
+  // stay the only responder (probe fallback — handlers below register with
+  // enabled: !isWebUI && !isMac); focus inside embedded webview pages never
+  // reaches the registry, so those pages keep their own zoom behavior.
+  'view.zoomIn': {
+    id: 'view.zoomIn',
+    label: 'Zoom In',
+    defaultHotkey: 'mod+=',
+    category: 'View',
+  },
+  'view.zoomOut': {
+    id: 'view.zoomOut',
+    label: 'Zoom Out',
+    defaultHotkey: 'mod+-',
+    category: 'View',
+  },
+  'view.zoomReset': {
+    id: 'view.zoomReset',
+    label: 'Reset Zoom',
+    defaultHotkey: 'mod+0',
+    category: 'View',
+  },
   'view.toggleSessionList': {
     id: 'view.toggleSessionList',
     label: 'Toggle Session List',
