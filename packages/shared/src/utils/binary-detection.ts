@@ -10,6 +10,13 @@
 import { chmodSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 
+// formatBytes lives in a browser-safe leaf module so the renderer can import
+// it without dragging node:fs/node:path into the vite graph (POO-330).
+// Imported (not `export ... from`) so the internal use below stays bound.
+import { formatBytes } from './format-bytes.ts';
+
+export { formatBytes };
+
 // ============================================================
 // Constants
 // ============================================================
@@ -268,16 +275,6 @@ export function extractBase64Binary(text: string): Base64ExtractionResult | null
 // ============================================================
 // File Saving
 // ============================================================
-
-/** Format bytes to human-readable string. */
-export function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  const size = bytes / Math.pow(k, i);
-  return `${size.toFixed(i > 0 ? 1 : 0)} ${sizes[i]}`;
-}
 
 /** Sanitize filename by removing unsafe characters. */
 export function sanitizeFilename(filename: string): string {
