@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { useAtomValue } from 'jotai'
 import { useTranslation } from "react-i18next"
 import { toast } from 'sonner'
 import { Command as CommandPrimitive } from 'cmdk'
@@ -53,6 +54,9 @@ import {
 } from '@/components/ui/label-menu'
 import type { LabelConfig } from '@polo-ai/shared/labels'
 import { parseMentions } from '@/lib/mentions'
+import { pathFlowAttachmentFromDescribe } from '@/lib/path-attachment'
+import { isAbsolutePath } from '@/lib/drafts'
+import { attachmentStoreProgressAtomFamily } from '@/atoms/attachment-store'
 import { RichTextInput, type RichTextInputHandle } from '@/components/ui/rich-text-input'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@polo-ai/ui'
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover'
@@ -586,6 +590,19 @@ export function FreeFormInput({
   const appShellContext = useOptionalAppShellContext()
   const isFocusedPanel = appShellContext?.isFocusedPanel ?? true
 
+  // POO-330 (D1-2): the path-based attachment flow is a LOCAL capability — a
+  // remote workspace's server cannot resolve this machine's paths, so its
+  // sessions always ride the base64 flow. Same criterion as the other
+  // local-only affordances (e.g. SkillsListPanel's canRevealLocally): the
+  // session's workspace carries `remoteServer`. Falls back to the window's
+  // active workspace when the composer has no session-bound workspace.
+  const isRemoteWorkspace = React.useMemo(() => {
+    if (!appShellContext) return false
+    const id = workspaceId ?? appShellContext.activeWorkspaceId
+    if (!id) return false
+    return !!appShellContext.workspaces.find(w => w.id === id)?.remoteServer
+  }, [appShellContext, workspaceId])
+
   // Shuffle placeholder order once per mount so each session feels fresh.
   // In compact mode, suppress desktop-keyboard guidance that is noisy or misleading
   // on narrow/mobile-like layouts.
@@ -621,6 +638,13 @@ export function FreeFormInput({
   // Sync TO parent on blur/submit (debounced persistence)
   const [input, setInput] = React.useState(() => coerceInputText(inputValue))
   const [attachments, setAttachments] = React.useState<FileAttachment[]>(attachmentsValue ?? [])
+
+  // POO-330 (A4): path-flow attachments being stream-copied by
+  // file:storeAttachmentByPath at send time. The chip rides this transient
+  // atom (percent + thin bar, design q5-a) — the composer's own attachment
+  // state is already cleared by the submit, and the entry disappears when
+  // the store RPC settles. Ephemeral: no restore on session switch.
+  const storingAttachments = useAtomValue(attachmentStoreProgressAtomFamily(sessionId ?? ''))
 
   // Ref to track current attachments for use in event handlers (avoids stale closure issues)
   const attachmentsRef = React.useRef<FileAttachment[]>([])
@@ -1418,10 +1442,41 @@ export function FreeFormInput({
   // Check if running in Electron environment (has electronAPI)
   const hasElectronAPI = typeof window !== 'undefined' && !!window.electronAPI
 
+  // POO-330 (D1-2): the path-flow gate — DECIDED BEFORE ANY READ. Only when
+  // the file has a real OS path (OS drag-drop / file picker), the workspace
+  // is NOT remote, and file:describeAttachment answers `file` + `allowed`
+  // does the composer stage the attachment BY POSITION: metadata only, the
+  // bytes never cross to the renderer. Every other case (paste, web-drag,
+  // describe failure, out-of-scope / sensitive-list paths, remote workspace)
+  // returns null and the existing base64 flow runs unchanged below.
+  const tryPathFlowAttachment = async (file: File, overrideName?: string): Promise<FileAttachment | null> => {
+    if (!hasElectronAPI || isRemoteWorkspace) return null
+    // Capture the absolute OS path at attach time — the same webUtils-backed
+    // capture readFileAsAttachment does; null for clipboard and web-drag.
+    const realPath = window.electronAPI.getFilePath?.(file) ?? null
+    if (!realPath || !isAbsolutePath(realPath)) return null
+    try {
+      const described = await window.electronAPI.describeAttachment({ path: realPath })
+      if (described.status !== 'file' || !described.allowed) return null
+      return pathFlowAttachmentFromDescribe(described, overrideName)
+    } catch {
+      // Describe failure → the current base64 flow decides (and surfaces).
+      return null
+    }
+  }
+
   // Shared helper: read a File, add as attachment, decrement loading count
   const processFileAttachment = async (file: File, overrideName?: string) => {
     const displayName = overrideName || file.name
     try {
+      // POO-330 (D1-2): the gate runs first. A staged path-flow attachment
+      // skips the FileReader entirely — its content is never read here.
+      const pathFlowAttachment = await tryPathFlowAttachment(file, overrideName)
+      if (pathFlowAttachment) {
+        setAttachments(prev => [...prev, pathFlowAttachment])
+        setLoadingCount(prev => prev - 1)
+        return
+      }
       const attachment = await readFileAsAttachment(file, overrideName)
       if (attachment) {
         setAttachments(prev => [...prev, attachment])
@@ -2233,6 +2288,7 @@ export function FreeFormInput({
           onRemove={handleRemoveAttachment}
           disabled={disabled}
           loadingCount={loadingCount}
+          storing={storingAttachments}
         />
 
         {/* POO-135: picked web element references queued for the next send.
