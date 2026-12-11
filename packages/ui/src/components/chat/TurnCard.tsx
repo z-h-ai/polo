@@ -42,6 +42,8 @@ import { GenUICard, mergeGenUiComponents, parseGenUiComponents } from './GenUICa
 import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
+import { ChatTransferRows } from './ChatTransferRow'
+import { chatTransferMemoSignature } from './chat-transfer-result'
 import { extractGenUiSkeletons, isRenderUiActivityToolName, type GenUiSkeleton } from './genuiSkeleton'
 import { useGenUiToolInputPartials, getGenUiToolInputPartials, clearGenUiToolInputDelta } from './genuiToolInputDeltas'
 import {
@@ -3458,6 +3460,14 @@ export const TurnCard = React.memo(function TurnCard({
           onOpenEntry={(entryId, item) => onOpenProjectEntry?.(entryId, item)}
         />
       )}
+
+      {/* POO-331 S5 (D7): the chat-side transfer result rows — the
+          app-decision lifecycle rides the install tool messages'
+          CHAT_TRANSFER_RESULT_V1 marker lines, re-derived from the message
+          result on every「落定」rewrite. Same slot as the 「参考了 N 项」
+          row; a turn with no response body keeps the row under the activity
+          bar. done renders nothing (定案题1-B). */}
+      <ChatTransferRows activities={sortedActivities} />
     </div>
   )
 }, (prev, next) => {
@@ -3506,6 +3516,14 @@ export const TurnCard = React.memo(function TurnCard({
   // binds late — same stale-callback hazard as onOpenSourceUrl.
   if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
   if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
+
+  // POO-331 S5 (D7 #3/#5): the transfer result row re-derives from the
+  // transfer tool messages' RESULT — the「落定」rewrite re-delivers
+  // `tool_result` for the SAME message id, and awaiting_user→executing is
+  // the pending→executing flip of that message. Compare the transfer tools'
+  // result content and status explicitly so a rewritten marker re-renders
+  // the row even when the activities array identity is preserved.
+  if (chatTransferMemoSignature(prev.activities) !== chatTransferMemoSignature(next.activities)) return false
 
   // For complete, non-streaming turns: skip re-render only when both
   // session and turn identities match. Prevents stale local UI state from
