@@ -376,3 +376,47 @@ describe('refreshProductSpacesIfStale 触发与节流 (POO-326 U4, AMN-11/12)', 
     expect(result.current.membershipListVerified).toBe(true)
   })
 })
+
+describe('成员丢失兜底在带围栏读取下照常发布 (POO-326 review fix)', () => {
+  const personalOnly = (): ListResult => ({
+    success: true,
+    personalProductSpaceId: personalId,
+    productSpaces: [personalSpace],
+  })
+
+  it('带围栏读取遇到活动空间从服务端列表消失：回个人空间并发布最新服务端列表', async () => {
+    const { result } = renderHook(useHarness)
+    expect(await boot(result)).toBe('ready')
+    expect(result.current.activeProductSpaceId).toBe('space-ent')
+
+    // Past the throttle window the server list no longer contains the
+    // active enterprise: membership was removed, the personal fallback
+    // transaction must commit AND the latest server list must be published.
+    fakeNow += 60_000
+    listResult = personalOnly()
+    await act(async () => {
+      expect(await result.current.refreshProductSpacesIfStale()).not.toBeNull()
+    })
+    expect(declaredActiveSpace).toBe(personalId)
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+    expect(result.current.allProductSpaces.map(space => space.id as string)).toEqual([personalId])
+    expect(result.current.membershipListVerified).toBe(true)
+    expect(result.current.flowState).toBe('ready')
+  })
+
+  it('无围栏调用方行为不变：同一场景修后与带围栏路径一致', async () => {
+    const { result } = renderHook(useHarness)
+    expect(await boot(result)).toBe('ready')
+    expect(result.current.activeProductSpaceId).toBe('space-ent')
+
+    listResult = personalOnly()
+    await act(async () => {
+      expect(await result.current.refreshProductSpaces()).not.toBeNull()
+    })
+    expect(declaredActiveSpace).toBe(personalId)
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+    expect(result.current.allProductSpaces.map(space => space.id as string)).toEqual([personalId])
+    expect(result.current.membershipListVerified).toBe(true)
+    expect(result.current.flowState).toBe('ready')
+  })
+})

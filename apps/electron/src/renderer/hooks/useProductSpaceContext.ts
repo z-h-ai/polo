@@ -979,7 +979,20 @@ export function useProductSpaceContextState() {
           setFlowState('error')
           return null
         }
-        if (!fenceIntact()) return null
+        // POO-326 review fix: the fallback transaction legitimately advances
+        // the switch generation (the beginSwitchOperation inside
+        // executeAtomicSwitch), so re-comparing the pre-transaction
+        // generation here can never hold for a fenced read and the verified
+        // membership-loss result was silently discarded — the stale list
+        // with the removed enterprise stayed published until the next
+        // 60-second window. The transaction's own advance is not a conflict;
+        // the hazards left between the committed transaction and this
+        // publish are exactly: a switch REQUEST that appeared mid-read (the
+        // intent epoch, bumped before any await) and an account-scope
+        // teardown/replacement — the same post-await CAS every other
+        // publication in this refresh applies.
+        if (fence && switchIntentRef.current !== fence.switchIntent) return null
+        if (!isCurrentAccountScope(scope)) return null
         if (restrictionRecovery) setFlowState('ready')
         applyListResponse({ productSpaces: fetched.list, personalProductSpaceId: fetched.personalId })
         persistVerifiedContext(accountId, fetched.list, fetched.personalId, fetched.personalId)
@@ -1003,7 +1016,7 @@ export function useProductSpaceContextState() {
     } finally {
       refreshInFlightRef.current = false
     }
-  }, [applyListResponse, applySpaceSelection, enterContractBlocked, fetchProductSpaces, markMembershipListVerified, persistVerifiedContext])
+  }, [applyListResponse, applySpaceSelection, enterContractBlocked, fetchProductSpaces, isCurrentAccountScope, markMembershipListVerified, persistVerifiedContext])
 
   /**
    * POO-326 U4 (rule 08): the silent automatic read behind the window-focus,
