@@ -1171,7 +1171,7 @@ Only files whose content is indexed can be read as text; when the content is not
   propose_project_prompt: `Propose a new project prompt (常用提示词) draft to the user for review and confirmation. Call this when the user asks to save a reusable prompt for the project — e.g. "帮我建一条常用提示词" — or when a drafted prompt is ready to be saved. The draft is shown to the user as a confirmation card; NOTHING is saved until the user confirms.
 
 **Requirements:**
-- Provide name (the /name invocation token — Chinese, letters, digits, "-" and "_" only; no whitespace or "/"; unique in the project, case-insensitive), description (required, what it does), and body (the instruction text).
+- Provide name (the /name invocation token — Chinese, letters, digits, "-" and "_" only; no whitespace or "/"; unique in the project, case-insensitive) and body (the instruction text). Do NOT write a separate description — the system takes the body's first line as the summary automatically.
 - Mark the arguments slot in the body with \`$ARGUMENTS\` — it is replaced with whatever the user types after \`/name\`. Omit \`$ARGUMENTS\` when the prompt takes no arguments.
 - Keep names distinct from the built-in commands (safe, ask, allow-all, compact, goal, goal-end).
 - When the user asks to modify a previously proposed draft, call this tool again with the full updated content — the newest draft replaces the older one in the UI.`,

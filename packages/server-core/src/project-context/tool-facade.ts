@@ -14,7 +14,7 @@ import type {
   PcScopedSearchResponse,
 } from '@polo-ai/shared/admin/project-context-contract'
 import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
-import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES } from '@polo-ai/shared/protocol'
+import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES, deriveProjectPromptDescription } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
@@ -333,6 +333,9 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
     // pattern/length/reserved, description, body, NUL guard, UTF-8 byte
     // ceiling) re-validate here — server-core owns the contract import; the
     // dependency-free session-tools-core only carries the structural shape.
+    // POO-324: the description is no longer a tool argument — an absent one
+    // is derived from the body's first non-blank line (the same rule as
+    // every other write path), then rides the contract check and the event.
     async proposePrompt(draft: ProposeProjectPromptDraftInput): Promise<ProposeProjectPromptResult> {
       const current = deps.sessionManager
         .getSessions()
@@ -350,9 +353,10 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'draft_channel_unavailable' }
       }
 
+      const description = draft.description ?? deriveProjectPromptDescription(draft.body)
       const contractCheck = CreateProjectPromptInputSchema.safeParse({
         name: draft.name,
-        description: draft.description,
+        description,
         body: draft.body,
       })
       if (!contractCheck.success) {
@@ -371,7 +375,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         productSpaceId,
         projectId,
         name: draft.name,
-        description: draft.description,
+        description,
         body: draft.body,
         createdAt: new Date().toISOString(),
       }

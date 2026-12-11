@@ -97,6 +97,29 @@ describe('handleProposeProjectPrompt structural validation and facade hand-off',
     expect(facadeCalls).toBe(0);
   });
 
+  // POO-324: the description is optional — an omitted one reaches the facade
+  // as undefined (the server-core facade then derives it from the body).
+  it('hands the draft to the facade with description undefined when omitted', async () => {
+    const received: ProposeProjectPromptDraftInput[] = [];
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      read: async () => ({ ok: false, error: 'pc_not_found' }),
+      suggest: async () => ({ ok: true }),
+      proposePrompt: async (draft) => {
+        received.push(draft);
+        return { ok: true, draftId: 'draft-pp-2' };
+      },
+    };
+
+    const result = await handleProposeProjectPrompt(makeCtx(() => facade), {
+      name: '整理本周周报',
+      body: '整理 $ARGUMENTS',
+    });
+    expect(result.isError).toBe(false);
+    expect(received).toHaveLength(1);
+    expect(received[0]).toEqual({ name: '整理本周周报', description: undefined, body: '整理 $ARGUMENTS' });
+  });
+
   it('trims name/description and hands the draft to the facade without touching anything', async () => {
     const received: ProposeProjectPromptDraftInput[] = [];
     const facade: ProjectContextFacade = {

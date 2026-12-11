@@ -128,6 +128,53 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     rmSync(workspaceRoot, { recursive: true, force: true })
   })
 
+  it('POO-324: an omitted description is DERIVED from the body and passes the contract check', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    // description omitted — the facade derives it from the first non-blank
+    // body line (the same rule as every other write path). The cast is
+    // TYPE-LEVEL ONLY: this package's tsc resolves @polo-ai/session-tools-core
+    // through the shared node_modules symlink (the dev worktree), whose stale
+    // types still require `description`; at runtime the object reaches the
+    // facade verbatim. The optionality of the type itself is pinned by
+    // session-tools-core's own tsc and tests.
+    const draft = {
+      name: '整理本周周报',
+      body: '\n  把本周会话与文件整理成周报  \n\n重点：$ARGUMENTS',
+    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
+    const result = await facade.proposePrompt!(draft)
+    expect(result.ok).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.description).toBe('把本周会话与文件整理成周报')
+  })
+
+  it('POO-324: an explicit description still rides verbatim (older callers unchanged)', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    const result = await facade.proposePrompt!({
+      name: '整理本周周报',
+      description: '显式给出的描述',
+      body: '正文第一行\n第二行',
+    })
+    expect(result.ok).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.description).toBe('显式给出的描述')
+  })
+
+  it('POO-324: a blank-only body yields an empty derived description and fails the contract check', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    // Same type-level-only cast as above (stale cross-package types).
+    const draft = {
+      name: '整理本周周报',
+      body: '   \n\t ',
+    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
+    const denied = await facade.proposePrompt!(draft)
+    expect(denied.ok).toBe(false)
+    expect((denied as { ok: false; error: string }).error).toContain('pprompt_validation_error')
+    expect(emitted).toEqual([])
+  })
+
   it('rejects reserved build-in command names against the contract', async () => {
     const emitted: ProjectPromptDraftProposedEvent[] = []
     const facade = buildFacade(emitted)
