@@ -42,6 +42,8 @@ export declare const SkillValidationIssueSchema: z.ZodObject<{
     field: z.ZodOptional<z.ZodString>;
     message: z.ZodString;
     suggestion: z.ZodOptional<z.ZodString>;
+    actual: z.ZodOptional<z.ZodNumber>;
+    limit: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;
 /** Decodes persisted metadata through the same Creator Skill constraint core. */
 export declare const SkillVersionMetadataSchema: z.ZodPipe<z.ZodUnknown, z.ZodTransform<import("./metadata.ts").CreatorSkillMetadata, unknown>>;
@@ -177,6 +179,8 @@ export declare const CreatorArtifactDetailVersionSchema: z.ZodObject<{
         field: z.ZodOptional<z.ZodString>;
         message: z.ZodString;
         suggestion: z.ZodOptional<z.ZodString>;
+        actual: z.ZodOptional<z.ZodNumber>;
+        limit: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strip>>>>, z.ZodTransform<{
         code: string;
         severity: "error" | "warning";
@@ -184,6 +188,8 @@ export declare const CreatorArtifactDetailVersionSchema: z.ZodObject<{
         message: string;
         field?: string | undefined;
         suggestion?: string | undefined;
+        actual?: number | undefined;
+        limit?: number | undefined;
     }[] | undefined, {
         code: string;
         severity: "error" | "warning";
@@ -191,6 +197,8 @@ export declare const CreatorArtifactDetailVersionSchema: z.ZodObject<{
         message: string;
         field?: string | undefined;
         suggestion?: string | undefined;
+        actual?: number | undefined;
+        limit?: number | undefined;
     }[] | null | undefined>>>;
 }, z.core.$strip>;
 export declare const CreatorArtifactVersionSchema: z.ZodObject<{
@@ -250,6 +258,8 @@ export declare const CreatorArtifactVersionSchema: z.ZodObject<{
         field: z.ZodOptional<z.ZodString>;
         message: z.ZodString;
         suggestion: z.ZodOptional<z.ZodString>;
+        actual: z.ZodOptional<z.ZodNumber>;
+        limit: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strip>>>>, z.ZodTransform<{
         code: string;
         severity: "error" | "warning";
@@ -257,6 +267,8 @@ export declare const CreatorArtifactVersionSchema: z.ZodObject<{
         message: string;
         field?: string | undefined;
         suggestion?: string | undefined;
+        actual?: number | undefined;
+        limit?: number | undefined;
     }[] | undefined, {
         code: string;
         severity: "error" | "warning";
@@ -264,6 +276,8 @@ export declare const CreatorArtifactVersionSchema: z.ZodObject<{
         message: string;
         field?: string | undefined;
         suggestion?: string | undefined;
+        actual?: number | undefined;
+        limit?: number | undefined;
     }[] | null | undefined>>>;
     uploadGeneration: z.ZodNumber;
 }, z.core.$strip>;
@@ -481,6 +495,8 @@ export declare const CreatorArtifactDetailSchema: z.ZodObject<{
             field: z.ZodOptional<z.ZodString>;
             message: z.ZodString;
             suggestion: z.ZodOptional<z.ZodString>;
+            actual: z.ZodOptional<z.ZodNumber>;
+            limit: z.ZodOptional<z.ZodNumber>;
         }, z.core.$strip>>>>, z.ZodTransform<{
             code: string;
             severity: "error" | "warning";
@@ -488,6 +504,8 @@ export declare const CreatorArtifactDetailSchema: z.ZodObject<{
             message: string;
             field?: string | undefined;
             suggestion?: string | undefined;
+            actual?: number | undefined;
+            limit?: number | undefined;
         }[] | undefined, {
             code: string;
             severity: "error" | "warning";
@@ -495,6 +513,8 @@ export declare const CreatorArtifactDetailSchema: z.ZodObject<{
             message: string;
             field?: string | undefined;
             suggestion?: string | undefined;
+            actual?: number | undefined;
+            limit?: number | undefined;
         }[] | null | undefined>>>;
     }, z.core.$strip>>;
     selectedVersion: z.ZodOptional<z.ZodPipe<z.ZodOptional<z.ZodNullable<z.ZodString>>, z.ZodTransform<string | undefined, string | null | undefined>>>;
@@ -646,6 +666,8 @@ export declare const CreatorArtifactVersionMutationResponseSchema: z.ZodObject<{
             field: z.ZodOptional<z.ZodString>;
             message: z.ZodString;
             suggestion: z.ZodOptional<z.ZodString>;
+            actual: z.ZodOptional<z.ZodNumber>;
+            limit: z.ZodOptional<z.ZodNumber>;
         }, z.core.$strip>>>>, z.ZodTransform<{
             code: string;
             severity: "error" | "warning";
@@ -653,6 +675,8 @@ export declare const CreatorArtifactVersionMutationResponseSchema: z.ZodObject<{
             message: string;
             field?: string | undefined;
             suggestion?: string | undefined;
+            actual?: number | undefined;
+            limit?: number | undefined;
         }[] | undefined, {
             code: string;
             severity: "error" | "warning";
@@ -660,6 +684,8 @@ export declare const CreatorArtifactVersionMutationResponseSchema: z.ZodObject<{
             message: string;
             field?: string | undefined;
             suggestion?: string | undefined;
+            actual?: number | undefined;
+            limit?: number | undefined;
         }[] | null | undefined>>>;
         uploadGeneration: z.ZodNumber;
     }, z.core.$strip>;
@@ -732,6 +758,8 @@ export declare const CreatorArtifactVersionCreatedResponseSchema: z.ZodObject<{
             field: z.ZodOptional<z.ZodString>;
             message: z.ZodString;
             suggestion: z.ZodOptional<z.ZodString>;
+            actual: z.ZodOptional<z.ZodNumber>;
+            limit: z.ZodOptional<z.ZodNumber>;
         }, z.core.$strip>>>>, z.ZodTransform<{
             code: string;
             severity: "error" | "warning";
@@ -739,6 +767,8 @@ export declare const CreatorArtifactVersionCreatedResponseSchema: z.ZodObject<{
             message: string;
             field?: string | undefined;
             suggestion?: string | undefined;
+            actual?: number | undefined;
+            limit?: number | undefined;
         }[] | undefined, {
             code: string;
             severity: "error" | "warning";
@@ -746,6 +776,8 @@ export declare const CreatorArtifactVersionCreatedResponseSchema: z.ZodObject<{
             message: string;
             field?: string | undefined;
             suggestion?: string | undefined;
+            actual?: number | undefined;
+            limit?: number | undefined;
         }[] | null | undefined>>>;
         uploadGeneration: z.ZodNumber;
     }, z.core.$strip>;

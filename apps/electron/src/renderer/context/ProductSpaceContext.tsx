@@ -48,18 +48,13 @@ export interface ProductSpaceContextValue {
     options?: { knownSpaces?: ReadonlyArray<{ id: string }> },
   ) => Promise<void>
   /**
-   * Fire-and-forget for existing consumers; awaitable for callers that need
-   * the returned list (`null` means the refresh failed or was superseded —
-   * never a successful empty list).
-   */
-  onRefreshProductSpaces: () => void | Promise<ProductSpaceSummary[] | null>
-  /**
    * POO-326 U4 (rule 08): the SILENT automatic read — 60-second throttle
    * bound to the account, skipped while a switch or refresh is in flight or
    * the flow is not ready, and fail-silent everywhere. Triggers: window
    * focus/visibility, account menu open, and (with POO-326 U5/U7) leaving an
-   * embedded console tab. Optional until every host provides it; callers
-   * must null-check.
+   * embedded console tab. The manual「刷新项目」entries were removed in
+   * POO-326 U3; this is the only refresh channel consumers can reach.
+   * Optional; callers must null-check.
    */
   onRefreshProductSpacesIfStale?: () => void | Promise<ProductSpaceSummary[] | null>
   /** POO-196 追加轮 D-D 1: open the shared create-project dialog. The dialog

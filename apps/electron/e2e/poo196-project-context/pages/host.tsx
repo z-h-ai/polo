@@ -395,14 +395,6 @@ function SpaceContextHost({ children, onOpenCreateProject }: { children: React.R
       bumpOverride()
       spaceSwitchLog.push(`committed:${productSpaceId}`)
     },
-    onRefreshProductSpaces: async () => {
-      spaceRefreshLog.push(Date.now())
-      const list = await (window as unknown as { electronAPI: { productSpaceList: () => Promise<Array<Record<string, unknown>>> } }).electronAPI.productSpaceList()
-      if (!Array.isArray(list) || list.length === 0) return null
-      for (const item of list) registerSpaceName(item)
-      const spaces = list as unknown as ProductSpaceContextValue['productSpaces']
-      return refreshMissingId ? spaces.filter(item => item.id !== refreshMissingId) : spaces
-    },
   }), [overrideTick])
   return (
     <ProductSpaceProvider value={value as unknown as ProductSpaceContextValue}>

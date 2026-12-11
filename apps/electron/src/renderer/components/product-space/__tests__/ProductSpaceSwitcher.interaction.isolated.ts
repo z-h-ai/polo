@@ -73,7 +73,6 @@ function makeContextValue(overrides: Record<string, unknown> = {}) {
     contextVersion: 1,
     pendingSwitch: null,
     onSelectProductSpace: mock(() => {}),
-    onRefreshProductSpaces: mock(() => {}),
     onConfirmStopAndSwitch: mock(() => {}),
     onRetryFailedStops: mock(() => {}),
     onRetryTargetLoad: mock(() => {}),
@@ -143,13 +142,15 @@ describe('ProductSpaceSwitcher', () => {
     expect(items[2]!.textContent).toContain('受限')
   })
 
-  it('POO-196 R3 P11: the create entry is GONE from the menu and refresh stays', () => {
+  it('POO-196 R3 P11 + POO-326 U3: create AND manual refresh are GONE from the menu', () => {
     const onOpenCreateProject = mock(() => {})
     renderWithContext(makeContextValue({ onOpenCreateProject }))
     // The home「项目」区域 is the only create entry (consensus P11) — the
     // menu must not offer a second one, even when the callback exists.
     expect(screen.queryByTestId('product-space-create-project')).toBeNull()
-    expect(screen.getByTestId('product-space-refresh')).toBeTruthy()
+    // POO-326 U3 (rule 08): the manual「刷新项目」entry is gone; the list
+    // stays fresh through the automatic triggers.
+    expect(screen.queryByTestId('product-space-refresh')).toBeNull()
   })
 })
 

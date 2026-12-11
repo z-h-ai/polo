@@ -3913,12 +3913,10 @@ export default function App() {
     void requestSwitch(productSpaceId)
   }, [requestSwitch])
 
-  // POO-142 contract: the returned list (or null on failure) is awaitable for
-  // consumers that need the refresh outcome.
-  const handleRefreshProductSpaces = useCallback(() => refreshProductSpaces(), [refreshProductSpaces])
-
   // POO-326 U4: the silent automatic read for focus / account-menu-open
   // triggers (throttled + switch-fenced + fail-silent inside the hook).
+  // POO-326 U3: the manual「刷新项目」channel is gone — the deep-link
+  // refresh below is the only remaining direct refreshProductSpaces caller.
   const handleRefreshProductSpacesIfStale = useCallback(
     () => refreshProductSpacesIfStale(),
     [refreshProductSpacesIfStale],
@@ -3947,7 +3945,6 @@ export default function App() {
       pendingSwitch: productSpace.pendingSwitch,
       onSelectProductSpace: handleSelectProductSpace,
       onRequestSwitch: requestSwitch,
-      onRefreshProductSpaces: handleRefreshProductSpaces,
       onRefreshProductSpacesIfStale: handleRefreshProductSpacesIfStale,
       onOpenCreateProject: handleOpenCreateProject,
       onRecoverActiveProductSpace: productSpace.recoverActiveProductSpace,
@@ -3973,7 +3970,6 @@ export default function App() {
     currentAdminUser?.userId,
     dismissTargetAccessLost,
     handleOpenCreateProject,
-    handleRefreshProductSpaces,
     handleRefreshProductSpacesIfStale,
     handleSelectProductSpace,
     requestSwitch,

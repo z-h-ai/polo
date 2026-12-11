@@ -56,7 +56,6 @@ function tree(withAutoRefresh = true) {
       personalProductSpaceId: personal.id, productSpaces: [personal], allProductSpaces: [personal],
       productSpaceContextKey: JSON.stringify(['product-space', 1, 'account-a', personal.id]), contextVersion: 1,
       pendingSwitch: null, onSelectProductSpace: () => {}, onRequestSwitch: async () => {},
-      onRefreshProductSpaces: () => {},
       ...(withAutoRefresh ? { onRefreshProductSpacesIfStale: refreshIfStale } : {}),
       onConfirmStopAndSwitch: () => {}, onRetryFailedStops: () => {}, onCancelSwitch: () => {},
       onStopSwitchExecution: () => {}, onRetryTargetLoad: () => {}, onDismissTargetAccessLost: () => {},

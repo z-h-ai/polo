@@ -240,14 +240,14 @@ describe('ProductSpaceSelectScreen · 键盘（listbox 语义）', () => {
   })
 })
 
-describe('ProductSpaceSelectScreen · 创建入口收敛（POO-196 R3 P11）', () => {
-  // P11: the gate keeps refresh only — the home「项目」区域 is the sole
-  // create entry, even when the hosted-dialog callback exists.
+describe('ProductSpaceSelectScreen · 创建入口收敛（POO-196 R3 P11 + POO-326 U3）', () => {
+  // P11: the home「项目」区域 is the sole create entry; U3 (rule 15) removed
+  // the manual refresh button too — the gate's list comes from the
+  // login-start verified read plus the automatic triggers.
   function renderWithContext(overrides: Record<string, unknown> = {}) {
     const onConfirm = mock(() => {})
     const onLogout = mock(() => {})
     const onOpenCreateProject = mock(() => {})
-    const onRefreshProductSpaces = mock(() => {})
     const Provider = ProductSpaceProvider as unknown as (props: Record<string, unknown>) => ReactElement
     const utils = render(createElement(
       I18nextProvider,
@@ -266,7 +266,6 @@ describe('ProductSpaceSelectScreen · 创建入口收敛（POO-196 R3 P11）', (
             contextVersion: 1,
             pendingSwitch: null,
             onSelectProductSpace: mock(() => {}),
-            onRefreshProductSpaces,
             onOpenCreateProject,
             onConfirmStopAndSwitch: mock(() => {}),
             onRetryFailedStops: mock(() => {}),
@@ -287,15 +286,19 @@ describe('ProductSpaceSelectScreen · 创建入口收敛（POO-196 R3 P11）', (
         }),
       ),
     ))
-    return { onConfirm, onLogout, onOpenCreateProject, onRefreshProductSpaces, ...utils }
+    return { onConfirm, onLogout, onOpenCreateProject, ...utils }
   }
 
-  it('选择屏无创建入口（product-space-select-create-project 不存在），刷新保留', () => {
-    const { onOpenCreateProject, onRefreshProductSpaces } = renderWithContext()
+  it('选择屏无创建入口、无手动刷新按钮（AMN-17：列表与角色仍正确）', () => {
+    const { onOpenCreateProject } = renderWithContext()
     expect(screen.queryByTestId('product-space-select-create-project')).toBeNull()
-    const refresh = screen.getByTestId('product-space-select-refresh')
-    fireEvent.click(refresh)
+    expect(screen.queryByTestId('product-space-select-refresh')).toBeNull()
+    // The gate still lists spaces with their roles (AMN-17 assertion half).
+    // Order is not pinned here: fresh-login puts the recommended enterprise
+    // first — assert the pair, not the sequence.
+    const items = screen.getAllByTestId('product-space-select-item')
+    expect(items).toHaveLength(2)
+    expect(items.map(item => item.getAttribute('data-space-kind')).sort()).toEqual(['enterprise', 'personal'])
     expect(onOpenCreateProject).not.toHaveBeenCalled()
-    expect(onRefreshProductSpaces).toHaveBeenCalled()
   })
 })

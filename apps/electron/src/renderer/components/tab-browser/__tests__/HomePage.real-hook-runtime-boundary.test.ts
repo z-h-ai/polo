@@ -195,7 +195,6 @@ describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47
       contextVersion: 7,
       pendingSwitch: null,
       onSelectProductSpace: () => {},
-      onRefreshProductSpaces: () => {},
       onConfirmStopAndSwitch: () => {},
       onRetryFailedStops: () => {},
       onRetryTargetLoad: () => {},

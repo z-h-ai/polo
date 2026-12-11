@@ -103,7 +103,6 @@ const PERSONAL_SPACE_CTX = {
   pendingSwitch: null,
   onSelectProductSpace: () => {},
   onRequestSwitch: async () => {},
-  onRefreshProductSpaces: async () => [],
   onConfirmStopAndSwitch: () => {},
   onRetryFailedStops: () => {},
   onRetryTargetLoad: () => {},

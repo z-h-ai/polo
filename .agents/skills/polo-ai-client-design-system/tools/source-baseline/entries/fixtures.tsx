@@ -105,7 +105,8 @@ export const productSpaceFixture: ProductSpaceContextValue = {
   contextVersion: 1,
   pendingSwitch: null,
   onSelectProductSpace: () => {},
-  onRefreshProductSpaces: () => {},
+  // POO-326 U3: the manual refresh channel is gone; only the silent
+  // onRefreshProductSpacesIfStale remains (optional, omitted here).
   // POO-196: knownSpaces rides the switch transaction so a lagging context
   // list can't silently drop the entry (requestSwitch guard).
   onRequestSwitch: () => Promise.resolve(),

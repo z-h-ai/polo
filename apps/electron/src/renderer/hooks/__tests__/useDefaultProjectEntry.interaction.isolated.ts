@@ -139,7 +139,6 @@ function contextValueFor(space: Record<string, unknown>): Record<string, unknown
     pendingSwitch: null,
     onSelectProductSpace: () => {},
     onRequestSwitch: async () => {},
-    onRefreshProductSpaces: async () => [],
     onConfirmStopAndSwitch: () => {},
     onRetryFailedStops: () => {},
     onRetryTargetLoad: () => {},
