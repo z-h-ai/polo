@@ -859,17 +859,23 @@ export function installWebviewSecurityHandlers(): void {
       // popup stays in the SAME tab — the popup window is denied and this
       // guest navigates itself to the URL (the system browser holds no
       // console session, so opening there would only land on a login page).
-      // Cross-origin popups fall through to the external-open path below.
+      // POO-326 裁决2: with the webview layer now passing popup requests
+      // through (`allowpopups`), this handler is the ONE policy point — only
+      // a cross-origin http(s) address falls through to the external-open
+      // path; every other scheme (about:, blob:, file:, …) is denied here:
+      // a popup that cannot resolve in a system browser is never handed out.
       if (adminConsoleGuestSessions.has(contents.session)) {
-        let sameOriginHttp = false
+        let parsedUrl: URL | null = null
         try {
-          const parsed = new URL(details.url)
-          sameOriginHttp = (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-            && adminConsolePolicy !== null
-            && parsed.origin === adminConsolePolicy.adminOrigin
+          parsedUrl = new URL(details.url)
         } catch {
-          sameOriginHttp = false
+          parsedUrl = null
         }
+        const isHttp = parsedUrl !== null && (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:')
+        const sameOriginHttp = isHttp
+          && adminConsolePolicy !== null
+          && parsedUrl !== null
+          && parsedUrl.origin === adminConsolePolicy.adminOrigin
         if (sameOriginHttp) {
           windowLog.info(
             '[webview-security] admin console same-origin popup stays in its tab',
@@ -881,6 +887,13 @@ export function installWebviewSecurityHandlers(): void {
               describePopupUrlForLog(details.url),
             )
           })
+          return { action: 'deny' }
+        }
+        if (!isHttp) {
+          windowLog.warn(
+            '[webview-security] blocked admin console popup (non-http scheme)',
+            describePopupUrlForLog(details.url),
+          )
           return { action: 'deny' }
         }
       }

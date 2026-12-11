@@ -2583,13 +2583,47 @@ export function registerAdminHandlers(
         message: 'Console handoff landing path is invalid',
       }
     }
-    return callOrganization('consoleHandoff', async (client, accessToken, accountId) => {
-      const ticket = await client.issueConsoleHandoff(accessToken, target)
+    // POO-326 review 建议1: 401 `source_session_invalid` is a TICKET-level
+    // refusal (contract §2: the renderer falls back to the system browser on
+    // a click) — it must NOT end the desktop login the way a bare 401 does.
+    // The scoped-read classifier maps EVERY 401 to a session end, so this
+    // handler intercepts that one code inside the callback: the refusal is
+    // carried as a result and re-wrapped below, before any session teardown
+    // can run. The other rows keep the scoped-read behavior exactly (403×3,
+    // 404, 429 → error envelope; a true 401 unauthorized/token_revoked still
+    // ends the desktop login).
+    const outcome = await callOrganization('consoleHandoff', async (client, accessToken, accountId) => {
+      let ticket
+      try {
+        ticket = await client.issueConsoleHandoff(accessToken, target)
+      } catch (error) {
+        if (error instanceof AdminError && error.errorCode === 'source_session_invalid') {
+          return {
+            sourceSessionInvalid: {
+              message: getSafeAdminErrorMessage(error.errorCode, error.status),
+              ...(typeof error.status === 'number' ? { status: error.status } : {}),
+            },
+          }
+        }
+        throw error
+      }
       if (ticket.accountId !== accountId || ticket.target !== target) {
         throw new AdminError('Console handoff ticket does not match the current account', 'FORBIDDEN')
       }
       return { url: consoleHandoffUrl(requireAdminUrl(), landing, ticket), accountId, target }
     }, { scopedRead: true })
+    const refusal = outcome.success && 'sourceSessionInvalid' in outcome
+      ? outcome.sourceSessionInvalid
+      : undefined
+    if (refusal) {
+      return {
+        success: false as const,
+        errorCode: 'source_session_invalid',
+        message: refusal.message,
+        ...(typeof refusal.status === 'number' ? { status: refusal.status } : {}),
+      }
+    }
+    return outcome
   })
 
 

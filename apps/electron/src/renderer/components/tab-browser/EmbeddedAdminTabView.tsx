@@ -21,7 +21,9 @@
  * (restart-restored). The probe uses the console classifier
  * (`lib/admin-console-session.ts`): expired marker, login-page paths,
  * `signedOut=1`, the landed-back-to-bare-landing rule. A
- * `phone_verification_required` refusal is remembered per (account, kind) —
+ * `phone_verification_required` refusal is remembered per (account, kind) in
+ * the APP-level memory (`adminConsoleRejectionMemory` — 裁决1: closing the
+ * tab does not lift the memory) —
  * the tab then mounts that side's ticket-free page (enterprise login /
  * enterprise create) with no overlay and never auto-renews until the guest
  * leaves the login path or the user reloads. `creator_qualification_required`
@@ -65,17 +67,19 @@ import {
 } from '@/lib/payment-center-session'
 import {
   AdminConsoleCreationTracker,
-  AdminConsoleRejectionMemory,
   ADMIN_CONSOLE_PROBE_SCRIPT,
   adminConsoleLoginPathForSide,
+  adminConsoleRejectionMemory,
   classifyAdminConsoleProbe,
   consoleHandoffCapabilityForTarget,
   parseAdminConsoleProbeSnapshot,
   wasAdminConsoleClickRecent,
   type AdminConsoleProbeSnapshot,
+  type AdminConsoleRejectionMemory,
 } from '@/lib/admin-console-session'
 import { adminConsoleSideForKind, type AdminConsoleTabKind } from '../../../shared/tab-browser-types'
 import type { TabInstance } from '../../../shared/tab-browser-types'
+import { createCreatorCenterUrl } from '@/lib/enterprise-workflow-url'
 import type { AdminEntries } from '@polo-ai/shared/admin/types'
 import type { ProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 
@@ -177,8 +181,12 @@ interface LiveScopeSnapshot {
   activeProductSpaceId: string
   contextVersion: number
   pendingSwitch: unknown
-  /** Space-list ids of the last visible read (creation-tracker pre-jump snapshot). */
-  spaceIds: string[]
+  /**
+   * Enterprise ids of the last visible read (creation-tracker pre-jump
+   * snapshot) — the backend's console URLs carry `Enterprise.id`, NOT the
+   * ProductSpace.id (POO-326 review 阻塞1).
+   */
+  enterpriseIds: string[]
 }
 
 type PaymentLoadPhase = 'idle' | 'resolving' | 'guest' | 'error'
@@ -204,11 +212,27 @@ function isAdminFallbackCode(code: string): boolean {
     && code !== 'EMBEDDED_NOT_CAPABLE'
 }
 
-/** A fallback route must be a single-`/` in-site path (creator.entry contract). */
-function isValidAdminConsoleSitePath(path: string): boolean {
-  return path.startsWith('/') && !path.startsWith('//')
-    && !path.includes('?') && !path.includes('#') && !path.includes('\\')
+/**
+ * 建议6: the 429 / 5xx / network row of the 错误面 contract says the automatic
+ * renewal just「放弃这一轮」— no toast (the one-shot「提示一次」belongs to the
+ * 403/401-source/404 row only). Codes are the envelope's own spellings
+ * (registered `rate_limited`, status-derived SERVER_ERROR, transport
+ * failures).
+ */
+function isTransientRenewalGiveUpCode(code: string): boolean {
+  return code === 'rate_limited' || code === 'RATE_LIMITED'
+    || code === 'SERVER_ERROR' || code === 'NETWORK_ERROR' || code === 'TIMEOUT'
 }
+
+/**
+ * POO-326 裁决2: React's built-in webview typings declare `allowpopups` a
+ * boolean, but React DOM only WRITES non-standard attributes from a string
+ * (a boolean `true` is dropped with a dev warning) and Electron keys popup
+ * enabling on attribute PRESENCE. The cast is the seam between the two —
+ * the DOM carries `allowpopups="true"` exactly as the attribute contract
+ * needs.
+ */
+const WEBVIEW_ALLOWPOPUPS = 'true' as unknown as boolean
 
 export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTabViewProps): JSX.Element | null {
   const { t } = useTranslation()
@@ -261,8 +285,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   const wasActiveRef = useRef(false)
   const bootstrapStartedRef = useRef(false)
   const lastThemeRef = useRef<'dark' | 'light' | null>(null)
-  const rejectionMemoryRef = useRef<AdminConsoleRejectionMemory | null>(null)
-  if (!rejectionMemoryRef.current) rejectionMemoryRef.current = new AdminConsoleRejectionMemory()
+  const rejectionMemoryRef = useRef<AdminConsoleRejectionMemory>(adminConsoleRejectionMemory())
   const creationTrackerRef = useRef<AdminConsoleCreationTracker | null>(null)
   if (!creationTrackerRef.current) creationTrackerRef.current = new AdminConsoleCreationTracker()
   // The entries payload of the LATEST resolution attempt — the error face
@@ -288,7 +311,12 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
           activeProductSpaceId: liveProductSpace.activeProductSpaceId,
           contextVersion: liveProductSpace.contextVersion,
           pendingSwitch: liveProductSpace.pendingSwitch,
-          spaceIds: liveProductSpace.productSpaces?.map(space => space.id) ?? [],
+          // POO-326 review 阻塞1: the pre-jump exclusion list holds ENTERPRISE
+          // ids — the create page's console URLs navigate to
+          // /enterprise/<Enterprise.id>/…, a value disjoint from space ids.
+          enterpriseIds: liveProductSpace.productSpaces
+            ?.filter(space => space.kind === 'enterprise')
+            .map(space => space.enterpriseId) ?? [],
         }
       : null
   })
@@ -372,8 +400,10 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
    * POO-326 U7: resolve an admin-console entry — always a fresh console
    * handoff ticket (决定 3a: no direct state). The landing path comes from a
    * FRESH entries read (a restart-restored tab cannot rely on the shared
-   * cache being warm). Mid-flight the account is re-checked — the admin
-   * fence is account-only by design (中途换账号防护).
+   * cache being warm). Mid-flight ONLY the account is re-checked — the admin
+   * fence is account-only by design (中途换账号防护, Plan 接口约定; review
+   * 建议2: a pending switch during the handoff must not fail/close the
+   * resident tab, only a real account change may).
    */
   const mintAdminEntryUrl = useCallback(async (): Promise<string> => {
     const admin = adminTab
@@ -391,12 +421,12 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     if (liveAtStart && liveAtStart.accountId !== admin.accountId) throw new AdminEntryFlowError('ACCOUNT_CHANGED')
     const capability = entries ? consoleHandoffCapabilityForTarget(entries.consoleHandoff, adminSide) : null
     if (!capability) throw new AdminEntryFlowError('EMBEDDED_NOT_CAPABLE')
-    if (rejectionMemoryRef.current!.isRejected(admin.accountId, admin.kind)) {
+    if (rejectionMemoryRef.current.isRejected(admin.accountId, admin.kind)) {
       throw new AdminEntryFlowError('REJECTED_PHONE')
     }
     const result = await window.electronAPI.adminConsoleHandoff({ target: adminSide, landing: capability.landing })
     const liveNow = liveScopeRef.current
-    if (!liveNow || liveNow.pendingSwitch || liveNow.accountId !== admin.accountId) {
+    if (!liveNow || liveNow.accountId !== admin.accountId) {
       throw new AdminEntryFlowError('ACCOUNT_CHANGED')
     }
     if (!result.success) throw new AdminEntryFlowError(result.errorCode)
@@ -429,10 +459,17 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   const adminFallbackUrl = useCallback(async (): Promise<string | null> => {
     if (adminKind === 'create-enterprise') return adminOriginUrl('/enterprise/create')
     if (adminKind === 'creator-center') {
+      // POO-326 建议7: `createCreatorCenterUrl` owns the single-`/` in-site
+      // validation (creator.entry contract) — no duplicate check here.
       const entry = lastEntriesRef.current?.creator.entry
-      return typeof entry === 'string' && isValidAdminConsoleSitePath(entry)
-        ? adminOriginUrl(entry)
-        : null
+      if (typeof entry !== 'string') return null
+      try {
+        const status = await window.electronAPI.adminGetStatus()
+        if (!status.loggedIn || !status.adminUrl) return null
+        return createCreatorCenterUrl(status.adminUrl, entry)
+      } catch {
+        return null
+      }
     }
     if (adminKind === 'enterprise-console') {
       const active = liveProductSpace?.activeProductSpace
@@ -465,7 +502,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     // renewal loop. The overlay comes off so the login page is visible.
     if (code === 'REJECTED_PHONE' || code === 'phone_verification_required') {
       if (code === 'phone_verification_required') {
-        rejectionMemoryRef.current!.markRejected(admin.accountId, admin.kind)
+        rejectionMemoryRef.current.markRejected(admin.accountId, admin.kind)
       }
       const ticketFree = await adminTicketFreeUrl()
       if (ticketFree) {
@@ -512,9 +549,12 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       return
     }
     // Restored tab (or renewal): keep the tab, show the placeholder —
-    // no system-browser window is popped at the user without a click.
+    // no system-browser window is popped at the user without a click. A
+    // 429/5xx/network give-up during an automatic renewal stays SILENT (契约
+    // 该行只写「放弃这一轮」; the one-shot toast belongs to the
+    // 403/401-source/404 row) — 建议6.
     setOverlaySeen(true)
-    fail()
+    fail({ silent: stage === 'renewal' && isTransientRenewalGiveUpCode(code) })
   }, [adminTab, adminTicketFreeUrl, adminFallbackUrl, closeTab, tab.id, fail, t, config])
 
   const startBootstrap = useCallback(() => {
@@ -571,7 +611,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     if (phase === 'resolving') return
     if (adminTab) {
       // Manual retry re-runs entry resolution with cleared memories (决定 3e).
-      rejectionMemoryRef.current!.clearFor(adminTab.accountId, adminTab.kind)
+      rejectionMemoryRef.current.clearFor(adminTab.accountId, adminTab.kind)
       creationTrackerRef.current!.reset()
     }
     bootstrapStartedRef.current = false
@@ -604,7 +644,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     if (!admin || !adminSide) return
     // A remembered phone rejection never renews — the guest sits on (or is
     // heading to) the ticket-free page; the overlay comes off instead.
-    if (rejectionMemoryRef.current!.isRejected(admin.accountId, admin.kind)) {
+    if (rejectionMemoryRef.current.isRejected(admin.accountId, admin.kind)) {
       setOverlaySeen(true)
       return
     }
@@ -669,7 +709,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       // clears a remembered phone rejection (决定 3e: the user finished
       // verification in-tab).
       if (snapshot && snapshot.path !== adminConsoleLoginPathForSide(adminSide)) {
-        rejectionMemoryRef.current!.clearFor(admin.accountId, admin.kind)
+        rejectionMemoryRef.current.clearFor(admin.accountId, admin.kind)
       }
       if (snapshot && snapshot.path !== '/console/handoff') {
         landedRef.current = true
@@ -685,7 +725,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     }
     // expired: a remembered rejection suppresses the renewal; the overlay
     // comes off so the login page stays usable.
-    if (rejectionMemoryRef.current!.isRejected(admin.accountId, admin.kind)) {
+    if (rejectionMemoryRef.current.isRejected(admin.accountId, admin.kind)) {
       setOverlaySeen(true)
       return
     }
@@ -713,9 +753,25 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   })
 
   // Activation segment: fresh renewal budget, one probe (or the first boot).
+  // POO-326 建议6: the loading cover re-arms EVERY activation segment —
+  // `overlaySeen` was once-only, so from the second segment on a renewal
+  // remounted the guest with no cover and the login page could paint
+  // uncovered (场景 13「全程不出现登录页」rides this). The probe's verdict
+  // (ok / signed-out / remembered refusal) takes it off again. The reset is
+  // keyed on the active TRANSITION (not the effect's identity — startBootstrap
+  // renews when the space context re-renders) so a mid-segment re-run never
+  // re-covers a settled page.
+  const overlaySegmentArmedRef = useRef(false)
   useEffect(() => {
-    if (!active) return
+    if (!active) {
+      overlaySegmentArmedRef.current = false
+      return
+    }
     budgetRef.current!.beginSegment()
+    if (!overlaySegmentArmedRef.current) {
+      overlaySegmentArmedRef.current = true
+      setOverlaySeen(false)
+    }
     const webview = webviewRef.current
     if (webview) {
       probeRef.current()
@@ -804,8 +860,8 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
         if (typeof rawUrl === 'string') {
           try {
             const path = new URL(rawUrl).pathname
-            const spaceIds = liveScopeRef.current?.spaceIds ?? []
-            const outcome = creationTrackerRef.current!.notePath(path, spaceIds)
+            const enterpriseIds = liveScopeRef.current?.enterpriseIds ?? []
+            const outcome = creationTrackerRef.current!.notePath(path, enterpriseIds)
             if (outcome.leftCreatePage) {
               void spaceRefreshRef.current?.({ force: true })
             }
@@ -920,7 +976,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
         // Admin manual reload re-runs entry resolution — never a plain
         // reload of the current page (决定 3e). Rejection memory and the
         // creation tracker reset with the fresh resolution.
-        rejectionMemoryRef.current!.clearFor(adminTab.accountId, adminTab.kind)
+        rejectionMemoryRef.current.clearFor(adminTab.accountId, adminTab.kind)
         creationTrackerRef.current!.reset()
         budgetRef.current!.resetAfterManualReload()
         bootstrapStartedRef.current = false
@@ -970,6 +1026,14 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
           src={entryUrl ?? ''}
           partition={embeddedPartition ?? undefined}
           webpreferences="contextIsolation=yes,nodeIntegration=no,sandbox=yes"
+          // POO-326 裁决2: WITHOUT `allowpopups` Electron's webview layer
+          // silently swallows every `window.open` — Main's
+          // setWindowOpenHandler (same-origin in-tab, cross-origin external,
+          // other schemes denied) is never reached and rule 12 is dead code.
+          // The admin kinds opt in (custom-element boolean attribute →
+          // string); the PAYMENT kind is untouched (its popups stay
+          // layer-disabled, the shipped behavior).
+          allowpopups={isPaymentView ? undefined : WEBVIEW_ALLOWPOPUPS}
           className="h-full w-full"
         />
       )}

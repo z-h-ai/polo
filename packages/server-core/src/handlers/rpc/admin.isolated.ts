@@ -6025,6 +6025,48 @@ describe('POO-326 admin-entries and console handoff', () => {
     expect(await h.listAdminEntries({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
       .toMatchObject({ success: true })
   })
+
+  it('passes 401 source_session_invalid through as a ticket-level refusal WITHOUT ending the desktop login (建议1)', async () => {
+    const h = await setup()
+    // The scoped-read classifier maps EVERY 401 to a session end; this one
+    // code is the contract's system-browser fallback row and must surface as
+    // the refusal envelope instead.
+    adminClientBehavior.issueConsoleHandoff = async () => {
+      throw new TestAdminError('source session invalid', 'source_session_invalid', { status: 401 })
+    }
+    const result = await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )
+    expect(result).toMatchObject({ success: false, errorCode: 'source_session_invalid', status: 401 })
+    // The desktop login survives — the very next trusted call still rides
+    // the SAME stored session, no re-login.
+    adminClientBehavior.issueConsoleHandoff = async () => ({ ...consoleTicket })
+    expect(await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )).toMatchObject({ success: true, url: expect.stringContaining('#ticket=') })
+  })
+
+  it('a TRUE 401 (unauthorized) still ends the desktop login in this handler', async () => {
+    const h = await setup()
+    adminClientBehavior.issueConsoleHandoff = async () => {
+      throw new TestAdminError('session gone', 'UNAUTHORIZED', { status: 401 })
+    }
+    // Session-ending: the envelope degrades to the stale/unauthorized shape,
+    // and a follow-up call no longer succeeds without a fresh login.
+    const result = await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )
+    expect(result.success).toBe(false)
+    adminClientBehavior.issueConsoleHandoff = async () => ({ ...consoleTicket })
+    const after = await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )
+    expect(after).toMatchObject({ success: false })
+  })
 })
 
 describe('App publish binding ticket stays bound to the signed-in account (POO-229)', () => {

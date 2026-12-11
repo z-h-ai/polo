@@ -14,8 +14,16 @@
  * failure never touches it. `canCreate` and `consoleHandoff` are interpreted
  * by the capability/gate helpers in `lib/admin-console-session.ts` — a
  * missing or malformed value degrades that one gate only.
+ *
+ * POO-326 review 阻塞4: the cache, the 60s throttle clock and the single
+ * flight are bound to the ACCOUNT — any account change (login, switch,
+ * logout) drops the previous account's gates and clock and forces one read,
+ * so a 60s-window account switch can never show the previous account's
+ * eligibility, and a new account's failed read cannot keep riding the old
+ * cache. The same account-generation guard strands an in-flight read of the
+ * outgoing account so a late answer cannot repopulate the cache.
  */
-import { useCallback, useInsertionEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useInsertionEffect, useRef, useState } from 'react'
 import type { AdminEntries } from '@polo-ai/shared/admin/types'
 
 /** Minimum spacing between two throttled entries reads (rule 08 cadence). */
@@ -41,7 +49,7 @@ export interface AdminEntriesController {
   refreshNow: () => void
 }
 
-export function useAdminEntries(): AdminEntriesController {
+export function useAdminEntries(accountId: string | null): AdminEntriesController {
   const [entries, setEntries] = useState<AdminEntries | null>(null)
   const [usable, setUsable] = useState(false)
   const inFlightRef = useRef(false)
@@ -51,11 +59,27 @@ export function useAdminEntries(): AdminEntriesController {
     entriesRef.current = entries
   })
 
+  // Account generation: bumped on every account change; a read whose answer
+  // lands under a stale generation is discarded whole (blocked single-flight
+  // is freed so the NEW account's forced read can start).
+  const generationRef = useRef(0)
+
+  // The account identity mirror (set by the effect below BEFORE any read can
+  // run) — reads answer "is this account still the one?" and refuse to mint
+  // an RPC while signed out.
+  const accountRef = useRef<string | null | undefined>(undefined)
+
   const read = useCallback(async () => {
+    // No entries RPC for a signed-out account (阻塞4: the gates are dead
+    // while the identity is gone; a trigger leaking past the callers must
+    // not mint a doomed read).
+    if (!accountRef.current) return
     if (inFlightRef.current) return
     inFlightRef.current = true
+    const generation = generationRef.current
     try {
       const result = await window.electronAPI.adminListEntries()
+      if (generation !== generationRef.current) return // account changed mid-flight
       if (result.success) {
         const { success: _success, ...payload } = result
         setEntries(payload)
@@ -66,11 +90,27 @@ export function useAdminEntries(): AdminEntriesController {
         setUsable(entriesRef.current !== null)
       }
     } catch {
+      if (generation !== generationRef.current) return
       setUsable(entriesRef.current !== null)
     } finally {
-      inFlightRef.current = false
+      if (generation === generationRef.current) inFlightRef.current = false
     }
   }, [])
+
+  // 阻塞4: any account change clears the cache, the clock and the single
+  // flight, then forces ONE read (undefined sentinel → the first effect run
+  // counts as a change, which is the login-ready read itself).
+  useEffect(() => {
+    if (accountRef.current === accountId) return
+    accountRef.current = accountId
+    generationRef.current += 1
+    inFlightRef.current = false
+    lastSuccessAtRef.current = 0
+    setEntries(null)
+    setUsable(false)
+    entriesRef.current = null
+    if (accountId) void read()
+  }, [accountId, read])
 
   const refreshIfStale = useCallback(() => {
     if (inFlightRef.current) return

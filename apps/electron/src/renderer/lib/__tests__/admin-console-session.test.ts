@@ -1,15 +1,18 @@
-import { describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import {
   AdminConsoleCreationTracker,
   AdminConsoleRejectionMemory,
   ADMIN_CONSOLE_PROBE_SCRIPT,
   adminConsoleLoginPathForSide,
+  adminConsoleRejectionMemory,
   classifyAdminConsoleProbe,
+  clearAdminConsoleRejectionsForAccount,
   consoleHandoffCapabilityForTarget,
   isValidAdminConsoleLanding,
   markAdminConsoleClickOrigin,
   parseAdminConsoleProbeSnapshot,
   wasAdminConsoleClickRecent,
+  __resetAdminConsoleRejectionMemoryForTests,
 } from '../admin-console-session'
 
 /** POO-326 U7: the pure console-session logic — classification order, the
@@ -31,6 +34,17 @@ describe('isValidAdminConsoleLanding', () => {
     expect(isValidAdminConsoleLanding('/console/handoffx')).toBe(false)
     expect(isValidAdminConsoleLanding('/enterprise/console/handoff')).toBe(false)
     expect(isValidAdminConsoleLanding('')).toBe(false)
+  })
+
+  it.each([
+    ['literal dot segment', '/console/handoff/../pay/handoff'],
+    ['single-encoded dot segment', '/console/handoff/%2e%2e/pay/handoff'],
+    ['single-encoded upper case', '/console/handoff/%2E%2E/pay/handoff'],
+    ['double-encoded dot segment', '/console/handoff/%252e%252e/pay/handoff'],
+    ['encoded current segment', '/console/handoff/%2e/pay'],
+    ['undecodable escaping', '/console/handoff/%zz'],
+  ] as const)('rejects the dot-segment escape (%s)', (_name, landing) => {
+    expect(isValidAdminConsoleLanding(landing)).toBe(false)
   })
 })
 
@@ -142,6 +156,40 @@ describe('AdminConsoleRejectionMemory (决定 3e)', () => {
   })
 })
 
+describe('app-level rejection memory (裁决1)', () => {
+  beforeEach(() => {
+    __resetAdminConsoleRejectionMemoryForTests()
+  })
+
+  afterEach(() => {
+    __resetAdminConsoleRejectionMemoryForTests()
+  })
+
+  it('is a process-wide instance shared by every reader', () => {
+    adminConsoleRejectionMemory().markRejected('account-a', 'enterprise-console')
+    expect(adminConsoleRejectionMemory().isRejected('account-a', 'enterprise-console')).toBe(true)
+    // A DIFFERENT instance (the class, as a per-view ref would construct)
+    // does not see it — the app-level singleton is the one the views share.
+    expect(new AdminConsoleRejectionMemory().isRejected('account-a', 'enterprise-console')).toBe(false)
+  })
+
+  it('survives a closed tab: nothing but the explicit clears lifts it', () => {
+    adminConsoleRejectionMemory().markRejected('account-a', 'enterprise-console')
+    // ...the view unmounted (tab closed) and a new view opened...
+    expect(adminConsoleRejectionMemory().isRejected('account-a', 'enterprise-console')).toBe(true)
+    adminConsoleRejectionMemory().clearFor('account-a', 'enterprise-console')
+    expect(adminConsoleRejectionMemory().isRejected('account-a', 'enterprise-console')).toBe(false)
+  })
+
+  it('an account change clears only the OUTGOING account (裁决1 clearing rule)', () => {
+    adminConsoleRejectionMemory().markRejected('account-a', 'enterprise-console')
+    adminConsoleRejectionMemory().markRejected('account-b', 'creator-center')
+    clearAdminConsoleRejectionsForAccount('account-a')
+    expect(adminConsoleRejectionMemory().isRejected('account-a', 'enterprise-console')).toBe(false)
+    expect(adminConsoleRejectionMemory().isRejected('account-b', 'creator-center')).toBe(true)
+  })
+})
+
 describe('AdminConsoleCreationTracker (决定 4)', () => {
   it('arms on the create page and fires on the jump to a fresh enterprise id', () => {
     const tracker = new AdminConsoleCreationTracker()
@@ -151,15 +199,13 @@ describe('AdminConsoleCreationTracker (决定 4)', () => {
       .toEqual({ createdId: 'org-new', leftCreatePage: true })
   })
 
-  it('judges against the pre-jump space list captured on the create page', () => {
+  it('judges against the pre-jump ENTERPRISE-id list captured on the create page (阻塞1)', () => {
     const tracker = new AdminConsoleCreationTracker()
-    tracker.notePath('/enterprise/create', ['personal', 'org-known'])
-    // A read landing mid-jump updated the visible list; the tracker still
-    // judges against the snapshot taken while the guest sat on the create
-    // page, so the fresh id is reported even though it is now in the list.
-    expect(tracker.notePath('/enterprise/org-fresh/overview', ['personal', 'org-known', 'org-fresh']).createdId)
+    // The visible list passes its ENTERPRISE ids (Enterprise.id ≠ ProductSpace.id).
+    tracker.notePath('/enterprise/create', ['personal-ent', 'org-known'])
+    expect(tracker.notePath('/enterprise/org-fresh/overview', ['personal-ent', 'org-known', 'org-fresh']).createdId)
       .toBe('org-fresh')
-    expect(tracker.notePath('/enterprise/org-known/overview', ['personal']).createdId)
+    expect(tracker.notePath('/enterprise/org-known/overview', ['personal-ent']).createdId)
       .toBeNull()
   })
 
@@ -184,6 +230,22 @@ describe('AdminConsoleCreationTracker (决定 4)', () => {
     expect(tracker.notePath('/enterprise/org-y/overview', ['personal']).createdId).toBeNull()
     tracker.notePath('/enterprise/create', ['personal'])
     expect(tracker.notePath('/enterprise/org-y/overview', ['personal']).createdId).toBe('org-y')
+  })
+
+  it('reports leftCreatePage ONCE per departure (建议3: rule 08 reads once)', () => {
+    const tracker = new AdminConsoleCreationTracker()
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.notePath('/enterprise/org-a/overview', ['personal']).leftCreatePage).toBe(true)
+    // Every later navigation of the segment is NOT another departure.
+    expect(tracker.notePath('/enterprise/org-a/billing', ['personal']).leftCreatePage).toBe(false)
+    expect(tracker.notePath('/creator-center', ['personal']).leftCreatePage).toBe(false)
+    // A fresh visit to the create page re-arms the next departure.
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.notePath('/enterprise/org-b/overview', ['personal']).leftCreatePage).toBe(true)
+    // reset() (manual reload) re-arms too.
+    tracker.reset()
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.notePath('/settings', ['personal']).leftCreatePage).toBe(true)
   })
 })
 

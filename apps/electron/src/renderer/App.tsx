@@ -14,7 +14,7 @@ import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '
 import { openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-browser'
 import { useAdminEntries } from './hooks/useAdminEntries'
 import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
-import { markAdminConsoleClickOrigin } from './lib/admin-console-session'
+import { clearAdminConsoleRejectionsForAccount, markAdminConsoleClickOrigin } from './lib/admin-console-session'
 import type { AdminConsoleTabKind } from '../shared/types'
 import type { SessionDraft, DraftAttachmentRef } from '@polo-ai/shared/config'
 import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOptions'
@@ -2961,9 +2961,32 @@ export default function App() {
   }, [store])
 
   // POO-326 U7: the shared admin-entries read (one instance for the whole
-  // app) and the creation toast controller.
-  const { entries: adminEntries, refreshIfStale: refreshAdminEntriesIfStale, refreshNow: refreshAdminEntriesNow } = useAdminEntries()
-  const { showEnterpriseCreatedToast } = useEnterpriseCreatedNotice()
+  // app) and the creation toast controller. 阻塞4: the hook is bound to the
+  // account — a change drops the previous account's cache and 60s clock and
+  // forces one read (the login-ready read included).
+  const adminUserId = currentAdminUser?.userId ?? null
+  const { entries: adminEntries, refreshIfStale: refreshAdminEntriesIfStale, refreshNow: refreshAdminEntriesNow } = useAdminEntries(adminUserId)
+  // POO-326 阻塞1 (App 级真链路用例揭出的缺陷): useEnterpriseCreatedNotice
+  // needs the TabShell context (closeTab), but the ONLY TabShellProvider
+  // mounts INSIDE this component's JSX — calling the hook here crashes the
+  // whole renderer at boot. The controller is therefore published by the
+  // bridge INSIDE TabShellProvider (the same inner-half delegation the e2e
+  // harness mirrors) and read through this ref.
+  const showEnterpriseCreatedToastRef = useRef<((enterprise: { id: string; name: string }, switchToSpace: (enterpriseId: string) => void) => void) | null>(null)
+  const onCreationToastBridgeController = useCallback((fn: ((enterprise: { id: string; name: string }, switchToSpace: (enterpriseId: string) => void) => void) | null) => {
+    showEnterpriseCreatedToastRef.current = fn
+  }, [])
+
+  // POO-326 裁决1: the ticket-rejection memory is app-level and keyed by
+  // account — an account change clears the OUTGOING account's keys (the
+  // entries hook owns the gates reset above; the two resets ride the same
+  // identity change).
+  const lastAdminUserIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    const previous = lastAdminUserIdRef.current
+    lastAdminUserIdRef.current = adminUserId
+    if (previous && previous !== adminUserId) clearAdminConsoleRejectionsForAccount(previous)
+  }, [adminUserId])
 
   // POO-326 U7: the three console entries' tab flow — mark the click origin
   // (the view's error face distinguishes a click-opened tab from a
@@ -2996,29 +3019,25 @@ export default function App() {
   }, [refreshAdminEntriesIfStale, refreshAdminEntriesNow])
 
   // POO-326 U7 (rule 07): the create-enterprise tab reported a fresh
-  // enterprise. Force-read the space list (interval bypassed — rule 08) and
-  // the entries once, resolve the name from the FRESH list, and show the
-  // toast. No name → no toast (failure silent, 决定 4).
+  // ENTERPRISE id (the backend console URL's second segment — `Enterprise.id`,
+  // NOT `ProductSpace.id`; POO-326 review 阻塞1). Force-read the space list
+  // (interval bypassed — rule 08) and the entries once, resolve the name by
+  // `space.kind === 'enterprise' && space.enterpriseId === enterpriseId`, and
+  // show the toast; the switch then rides the matched space's OWN
+  // `space.id` (`requestSwitch` consumes ProductSpace ids). No name → no
+  // toast (failure silent, 决定 4).
   const onEnterpriseCreated = useCallback((enterpriseId: string) => {
     void (async () => {
       const list = await refreshProductSpacesIfStale({ force: true })
       refreshAdminEntriesNow()
       const source = list ?? productSpaceRef.current.productSpaces
-      const name = source.find(space => space.id === enterpriseId)?.name
-      if (!name) return
-      showEnterpriseCreatedToast({ id: enterpriseId, name }, (targetId) => {
-        void requestSwitch(targetId)
+      const space = source.find(item => item.kind === 'enterprise' && item.enterpriseId === enterpriseId)
+      if (!space) return
+      showEnterpriseCreatedToastRef.current?.({ id: enterpriseId, name: space.name }, () => {
+        void requestSwitch(space.id)
       })
     })()
-  }, [refreshProductSpacesIfStale, refreshAdminEntriesNow, showEnterpriseCreatedToast, requestSwitch])
-
-  // POO-326 U7: the entries read rides login readiness — a fresh account
-  // always gets one throttled read; the previous account's cache is dropped
-  // by the account change (gates fail closed until the read lands).
-  const adminUserId = currentAdminUser?.userId ?? null
-  useEffect(() => {
-    if (adminUserId) refreshAdminEntriesIfStale()
-  }, [adminUserId, refreshAdminEntriesIfStale])
+  }, [refreshProductSpacesIfStale, refreshAdminEntriesNow, requestSwitch])
 
   // POO-259 PAY-TAB-11: leaving the payment tab silently re-checks billing
   // through the same canonical read as the banner. Wrapped in an arrow
@@ -4562,6 +4581,7 @@ export default function App() {
                   renderer — retained previews are closed on entry (effect at
                   the useNarrowViewport declaration) so the POO-43 Home
                   surface can never be overlaid by a preview. */}
+              <CreationToastBridge onController={onCreationToastBridgeController} />
             </TabShellProvider>
             </ClientPageProvider>
             </MemberCatalogProvider>
@@ -4601,6 +4621,23 @@ function MaybeProductSpaceProvider({
   return value
     ? <ProductSpaceProvider value={value}>{children}</ProductSpaceProvider>
     : <>{children}</>
+}
+
+/**
+ * POO-326 阻塞1: publishes the creation-toast controller from INSIDE the
+ * TabShellProvider scope up to App's App-level callback (the hook needs
+ * closeTab, which only exists under the provider — see the ref wiring at the
+ * useAdminEntries call). Renders nothing.
+ */
+function CreationToastBridge({ onController }: {
+  onController: (fn: ((enterprise: { id: string; name: string }, switchToSpace: (enterpriseId: string) => void) => void) | null) => void
+}) {
+  const { showEnterpriseCreatedToast } = useEnterpriseCreatedNotice()
+  useEffect(() => {
+    onController(showEnterpriseCreatedToast)
+    return () => onController(null)
+  }, [onController, showEnterpriseCreatedToast])
+  return null
 }
 
 /**

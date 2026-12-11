@@ -427,6 +427,41 @@ describe('webview-security admin console gate (POO-326 U5)', () => {
     expect(serialized).toContain('"path":"/console/handoff"')
   })
 
+  it('with the webview layer now letting popup requests through (裁决2 allowpopups), cross-origin STILL goes external and blob:/about: are denied', () => {
+    // The renderer admin webview now carries `allowpopups` — requests REACH
+    // this handler. The policy outcome per scheme must be exactly:
+    // same-origin http(s) → in-tab; cross-origin http(s) → external; other
+    // schemes (blob:, about:, file:, javascript:) → denied outright.
+    const host = makeHostWindow(1)
+    webContentsCreated?.({}, host)
+    expect(attachWebview(host, ENTERPRISE_PARTITION, `${ADMIN_ORIGIN}/console/handoff`).prevented).toBe(false)
+    const guest = makeGuestWebview(1, ENTERPRISE_PARTITION)
+    webContentsCreated?.({}, guest)
+
+    // blob: URLs (renderer-scoped, same-origin-looking) are DENIED — never
+    // in-tab, never external.
+    guest.windowOpenHandler!({ url: `blob:${ADMIN_ORIGIN}/generated-preview` })
+    expect(inTabNavigations).toEqual([])
+    expect(openExternalCalls).toEqual([])
+
+    // about: is denied the same way.
+    guest.windowOpenHandler!({ url: 'about:blank' })
+    expect(inTabNavigations).toEqual([])
+    expect(openExternalCalls).toEqual([])
+
+    // file:/javascript: dangerous schemes: denied without any external open.
+    guest.windowOpenHandler!({ url: 'file:///etc/passwd' })
+    guest.windowOpenHandler!({ url: 'javascript:alert(1)' })
+    expect(inTabNavigations).toEqual([])
+    expect(openExternalCalls).toEqual([])
+
+    // Cross-origin http(s) STILL goes to the system browser (裁决2: 放开
+    // allowpopups 不改变跨源外开的策略结果).
+    guest.windowOpenHandler!({ url: 'https://docs.example.com/help' })
+    expect(openExternalCalls).toEqual(['https://docs.example.com/help'])
+    expect(inTabNavigations).toEqual([])
+  })
+
   it('redirects a misrouted admin partition from the generic webview policy to the narrowed console set, leaving the payment redirect intact', () => {
     // A future call site that misroutes an admin partition into the generic
     // attach handler must land on the narrowed console set — never on the

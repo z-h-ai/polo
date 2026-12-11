@@ -257,6 +257,9 @@ describe('PaymentCenterView', () => {
     expect(guest.getAttribute('partition')).toBe(PARTITION)
     expect(guest.getAttribute('src')).toBe(DIRECT_URL)
     expect(guest.getAttribute('webpreferences')).toBe('contextIsolation=yes,nodeIntegration=no,sandbox=yes')
+    // POO-326 裁决2: the PAYMENT webview stays WITHOUT allowpopups — its
+    // popups keep the shipped layer-disabled behavior.
+    expect(guest.hasAttribute('allowpopups')).toBe(false)
     // Overlay is up until the first ok.
     expect(screen.getByTestId('payment-center-overlay')).not.toBeNull()
     // Activation alone must not mint a ticket for a direct entry.

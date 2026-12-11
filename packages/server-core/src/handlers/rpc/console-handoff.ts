@@ -18,11 +18,35 @@ export const AdminConsoleHandoffRpcInputSchema = z.object({
 export type AdminConsoleHandoffRpcInput = z.infer<typeof AdminConsoleHandoffRpcInputSchema>
 
 /**
+ * Dot segments are never legitimate in the landing path: `/console/handoff/../pay/handoff`
+ * climbs out of the landing prefix, and URL resolvers normalize it AFTER any
+ * prefix check would have passed. Literal, single-encoded (`%2e`) and
+ * double-encoded (`%252e`) spellings are all rejected — the same discipline
+ * the backend's shared landing rule applies (POO-326 review 建议5).
+ */
+function hasDisguisedDotSegment(path: string): boolean {
+  let candidate = path
+  for (let round = 0; round < 4; round += 1) {
+    if (candidate.split('/').some(segment => segment === '.' || segment === '..')) return true
+    // ANY percent sign triggers a decode attempt: an invalid escaping (bare
+    // `%zz`) throws and counts as hostile, never as a landing path.
+    if (!candidate.includes('%')) return false
+    try {
+      candidate = decodeURIComponent(candidate)
+    } catch {
+      return true
+    }
+  }
+  return candidate.split('/').some(segment => segment === '.' || segment === '..')
+}
+
+/**
  * The landing-path rule shared by all three trust layers (renderer capability
  * check, this validation, the Main webview gate's initial-src rule):
  * - starts with exactly one `/` (no protocol-relative `//`),
  * - starts with `/console/handoff`, followed by end-of-string or `/`,
- * - no query, no fragment, no backslash.
+ * - no query, no fragment, no backslash, no dot segment in any spelling
+ *   (literal, single- or double-encoded).
  * Anything else means the capability field is malformed or hostile; the
  * handoff is refused without touching the admin backend.
  */
@@ -33,7 +57,8 @@ export function isValidConsoleHandoffLanding(landing: string): boolean {
   const prefix = '/console/handoff'
   if (!landing.startsWith(prefix)) return false
   const rest = landing.slice(prefix.length)
-  return rest === '' || rest.startsWith('/')
+  if (rest !== '' && !rest.startsWith('/')) return false
+  return !hasDisguisedDotSegment(landing)
 }
 
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '::1'])

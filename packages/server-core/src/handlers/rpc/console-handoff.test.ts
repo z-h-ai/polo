@@ -31,6 +31,15 @@ describe('isValidConsoleHandoffLanding', () => {
     ['prefix without boundary', '/console/handoff-evil'],
     ['prefix not at start', '/enterprise/console/handoff'],
     ['different route', '/console/handoff-extras/..'],
+    // POO-326 review 建议5: dot segments in any spelling climb out of the
+    // landing prefix after URL normalization — rejected before the ticket
+    // is ever minted.
+    ['literal dot segment', '/console/handoff/../pay/handoff'],
+    ['single-encoded dot segment', '/console/handoff/%2e%2e/pay/handoff'],
+    ['single-encoded upper case', '/console/handoff/%2E%2E/pay/handoff'],
+    ['double-encoded dot segment', '/console/handoff/%252e%252e/pay/handoff'],
+    ['encoded current segment', '/console/handoff/%2e/pay'],
+    ['undecodable escaping', '/console/handoff/%zz'],
   ] as const)('rejects %s (%s)', (_name, landing) => {
     expect(isValidConsoleHandoffLanding(landing)).toBe(false)
   })

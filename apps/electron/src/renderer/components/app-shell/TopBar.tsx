@@ -45,7 +45,7 @@ import { navigate, routes } from "@/lib/navigate"
 import { cn } from "@/lib/utils"
 import { isMac, isWebUI } from "@/lib/platform"
 import { requestNewMainWindow } from "@/lib/new-window-request"
-import { createEnterpriseWorkflowUrl, createNewEnterpriseUrl, createCreatorCenterUrl } from "@/lib/enterprise-workflow-url"
+import { createEnterpriseMembersUrl, createNewEnterpriseUrl, createCreatorCenterUrl } from "@/lib/enterprise-workflow-url"
 import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
 import { getSessionTitle } from "@/utils/session"
 import { ChevronRight, UserRound } from "lucide-react"
@@ -58,7 +58,7 @@ import {
 import { CurrentProductSpaceLabel } from "@/components/product-space/ProductSpaceSwitcher"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { WorkbenchAccountMenu } from "../app-menu/WorkbenchAccountMenu"
-import { PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
+import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
 import { localizedTabTitle } from "@/lib/tab-display-name"
 import { projectScopedUnreadSessions } from "./unread-scope"
 import poloAppIcon from "../../../../resources/icon.png"
@@ -191,7 +191,7 @@ export function TopBar() {
    * account, and that the lease is still alive after the await. Only after
    * that do the embedded and system-browser paths diverge.
    */
-  const openEnterpriseWorkflow = async (workflow: 'members') => {
+  const openEnterpriseAdmin = async () => {
     const scope = visibleProductSpaceRef.current
     if (!scope || scope.pendingSwitch || enterpriseWorkflowInFlight.current) return
     const space = scope.activeProductSpace
@@ -232,7 +232,7 @@ export function TopBar() {
           return
         }
       }
-      await window.electronAPI.openUrl(createEnterpriseWorkflowUrl(status.adminUrl, clickLease.enterpriseId))
+      await window.electronAPI.openUrl(createEnterpriseMembersUrl(status.adminUrl, clickLease.enterpriseId))
     } catch {
       toast.error(t('topbar.account.enterpriseOpenFailed'))
     } finally {
@@ -441,10 +441,18 @@ export function TopBar() {
 
         {stripTabs.map((tab) => {
           const active = tab.id === activeTabId
+          // POO-326 建议8: the Plan's interface contract gives every
+          // singleton kind its own strip testid (production only had the
+          // payment one; the E2E harness probed localized titles).
+          const stripTestId = tab.id === PAYMENT_CENTER_TAB_ID ? "topbar-tab-payment-center"
+            : tab.id === ADMIN_CONSOLE_ENTERPRISE_TAB_ID ? "topbar-tab-admin-console-enterprise"
+              : tab.id === ADMIN_CONSOLE_CREATOR_TAB_ID ? "topbar-tab-creator-center"
+                : tab.id === ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID ? "topbar-tab-create-enterprise"
+                  : undefined
           return (
             <div
               key={tab.id}
-              data-testid={tab.id === PAYMENT_CENTER_TAB_ID ? "topbar-tab-payment-center" : undefined}
+              data-testid={stripTestId}
               className={cn(
                 "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-[9px] px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px] group/tab",
                 active
@@ -624,7 +632,7 @@ export function TopBar() {
               canOpenPayment={canOpenPayment ?? undefined}
               onOpenPayment={() => { void openPayment() }}
               canOpenEnterpriseAdmin={canOpenEnterpriseAdmin}
-              onOpenEnterpriseAdmin={() => { void openEnterpriseWorkflow('members') }}
+              onOpenEnterpriseAdmin={() => { void openEnterpriseAdmin() }}
               canOpenCreatorCenter={canOpenCreatorCenter}
               onOpenCreatorCenter={() => { void openCreatorCenter() }}
               canCreateEnterprise={appShell?.adminEntries?.enterprise.canCreate === true}

@@ -26,16 +26,41 @@ export const ADMIN_CONSOLE_ENTERPRISE_CREATE_PATH = '/enterprise/create'
 const SIGNED_OUT_QUERY_FLAG = 'signedOut=1'
 
 /**
+ * Dot segments are never legitimate in the landing path: `/console/handoff/../pay/handoff`
+ * climbs out of the landing prefix, and URL resolvers normalize it AFTER the
+ * prefix check would have passed. Literal, single-encoded (`%2e`) and
+ * double-encoded (`%252e`) spellings are all rejected — the same discipline
+ * the backend's shared landing rule applies (POO-326 review 建议5).
+ */
+function hasDisguisedDotSegment(path: string): boolean {
+  let candidate = path
+  for (let round = 0; round < 4; round += 1) {
+    if (candidate.split('/').some(segment => segment === '.' || segment === '..')) return true
+    // ANY percent sign triggers a decode attempt: an invalid escaping (bare
+    // `%zz`) throws and counts as hostile, never as a landing path.
+    if (!candidate.includes('%')) return false
+    try {
+      candidate = decodeURIComponent(candidate)
+    } catch {
+      return true
+    }
+  }
+  return candidate.split('/').some(segment => segment === '.' || segment === '..')
+}
+
+/**
  * The landing-path rule shared with server-core (`isValidConsoleHandoffLanding`)
  * and the Main gate: single leading `/`, starts with `/console/handoff`
- * followed by end-of-string or `/`, no query, no fragment, no backslash.
+ * followed by end-of-string or `/`, no query, no fragment, no backslash, no
+ * dot segment in any spelling (literal, single- or double-encoded).
  */
 export function isValidAdminConsoleLanding(landing: string): boolean {
   if (!landing.startsWith('/') || landing.startsWith('//')) return false
   if (landing.includes('?') || landing.includes('#') || landing.includes('\\')) return false
   if (!landing.startsWith(ADMIN_CONSOLE_HANDOFF_PATH)) return false
   const rest = landing.slice(ADMIN_CONSOLE_HANDOFF_PATH.length)
-  return rest === '' || rest.startsWith('/')
+  if (rest !== '' && !rest.startsWith('/')) return false
+  return !hasDisguisedDotSegment(landing)
 }
 
 /**
@@ -138,12 +163,24 @@ export function consoleHandoffCapabilityForTarget(
 ): { landing: string } | null {
   if (typeof consoleHandoff !== 'object' || consoleHandoff === null) return null
   const record = consoleHandoff as Record<string, unknown>
-  if (typeof record.landing !== 'string') return null
-  if (!Array.isArray(record.targets)) return null
-  for (const item of record.targets) {
-    if (!CONSOLE_HANDOFF_TARGETS.includes(item as AdminConsoleSide)) return null
+  if (typeof record.landing !== 'string') {
+    console.warn('[admin-console] consoleHandoff field malformed: landing is not a string — field treated as missing')
+    return null
   }
-  if (!isValidAdminConsoleLanding(record.landing)) return null
+  if (!Array.isArray(record.targets)) {
+    console.warn('[admin-console] consoleHandoff field malformed: targets is not an array — field treated as missing')
+    return null
+  }
+  for (const item of record.targets) {
+    if (!CONSOLE_HANDOFF_TARGETS.includes(item as AdminConsoleSide)) {
+      console.warn('[admin-console] consoleHandoff field malformed: unknown target value — field treated as missing')
+      return null
+    }
+  }
+  if (!isValidAdminConsoleLanding(record.landing)) {
+    console.warn('[admin-console] consoleHandoff landing path failed the shared rule — field unsupported, no ticket request is minted')
+    return null
+  }
   if (!record.targets.includes(target)) return null
   return { landing: record.landing }
 }
@@ -181,6 +218,38 @@ export class AdminConsoleRejectionMemory {
       if (key.startsWith(`${accountId}\u0000`)) this.rejected.delete(key)
     }
   }
+
+  /** Test-only: the app-level instance is process-global; suites reset it. */
+  clearAllForTests(): void {
+    this.rejected.clear()
+  }
+}
+
+/**
+ * POO-326 review 裁决1: the memory lives at the APP level — one instance for
+ * the whole renderer lifetime, shared by every admin tab (the click-origin
+ * registry below follows the same module-singleton pattern). A closed tab
+ * must NOT forget a remembered refusal: reopening it would mint a ticket the
+ * backend provably refuses (S03's「returning does not re-issue」). Clearing
+ * stays exactly: the guest leaving the login path, a manual reload (both in
+ * the view), and — new — an account change (App clears the outgoing
+ * account's keys).
+ */
+const appConsoleRejectionMemory = new AdminConsoleRejectionMemory()
+
+/** The app-level memory every admin tab reads and writes. */
+export function adminConsoleRejectionMemory(): AdminConsoleRejectionMemory {
+  return appConsoleRejectionMemory
+}
+
+/** POO-326 裁决1: an account change clears that account's remembered refusals. */
+export function clearAdminConsoleRejectionsForAccount(accountId: string): void {
+  appConsoleRejectionMemory.clearAccount(accountId)
+}
+
+/** Test-only: the memory is process-global; isolated suites reset it per test. */
+export function __resetAdminConsoleRejectionMemoryForTests(): void {
+  appConsoleRejectionMemory.clearAllForTests()
 }
 
 // ── create-enterprise success detection (决定 4) ───────────────────────────
@@ -192,7 +261,11 @@ const CREATE_STATIC_SEGMENTS = new Set(['create', 'login', 'register', 'access',
 export interface CreationTrackerEvent {
   /** Freshly created enterprise id, when THIS navigation is the creation jump. */
   createdId: string | null
-  /** True when this navigation left the create page (any target — rule 08's forced space read). */
+  /**
+   * True ONLY on the navigation that departs the create page (rule 08's ONE
+   * forced space read per departure; later navigations of the segment answer
+   * false — 建议3).
+   */
   leftCreatePage: boolean
 }
 
@@ -201,45 +274,58 @@ export interface CreationTrackerEvent {
  * just create an enterprise?". The guest must first visit
  * `/enterprise/create`; afterwards, ANY navigation (full page or in-page) to
  * `/enterprise/<id>/…` where the second segment is not a static route name
- * and the id was not already in the space list counts as a fresh creation.
- * The pre-jump space list is the one captured while the guest sat on the
- * create page (a read landing mid-jump must not whitelist the fresh id).
- * Fires once per id; `reset()` re-arms the tracker (manual reload re-runs
- * entry resolution).
+ * and the id was not already in the exclusion list counts as a fresh
+ * creation. The exclusion list is the ENTERPRISE ids captured while the
+ * guest sat on the create page — the backend's console URLs carry
+ * `Enterprise.id`, which is a DIFFERENT value from the ProductSpace.id
+ * (POO-326 review 阻塞1: comparing the reported segment against space ids
+ * never matched). Fires once per id; `reset()` re-arms the tracker (manual
+ * reload re-runs entry resolution).
  */
 export class AdminConsoleCreationTracker {
   private sawCreatePage = false
-  private spaceIdsAtCreate: readonly string[] = []
+  private enterpriseIdsAtCreate: readonly string[] = []
   private readonly reported = new Set<string>()
+  /**
+   * 建议3: rule 08's forced space read fires ONCE per departure from the
+   * create page — not on every later navigation of the segment. A fresh
+   * visit to the create page re-arms it (that is a new departure waiting to
+   * happen); `reset()` (manual reload) re-arms too.
+   */
+  private forcedReadFired = false
 
   /**
-   * Records one navigation path with the CURRENT space-list ids. While on the
-   * create page the ids are captured as the pre-jump snapshot; a subsequent
-   * `/enterprise/<id>/…` path is judged against that snapshot.
+   * Records one navigation path with the CURRENT visible ENTERPRISE ids.
+   * While on the create page the ids are captured as the pre-jump snapshot;
+   * a subsequent `/enterprise/<id>/…` path is judged against that snapshot.
    */
-  notePath(path: string, currentSpaceIds: readonly string[]): CreationTrackerEvent {
+  notePath(path: string, currentEnterpriseIds: readonly string[]): CreationTrackerEvent {
     const segments = path.split('/').filter(Boolean)
     if (segments[0] === 'enterprise' && segments[1] === 'create') {
       if (!this.sawCreatePage) {
         this.sawCreatePage = true
-        this.spaceIdsAtCreate = currentSpaceIds
+        this.enterpriseIdsAtCreate = currentEnterpriseIds
       }
+      this.forcedReadFired = false
       return { createdId: null, leftCreatePage: false }
     }
     if (!this.sawCreatePage) return { createdId: null, leftCreatePage: false }
     const candidate = segments[0] === 'enterprise' && segments.length >= 2 ? segments[1] : null
+    const leftCreatePage = !this.forcedReadFired
+    this.forcedReadFired = true
     if (candidate !== null && !CREATE_STATIC_SEGMENTS.has(candidate)
-      && !this.spaceIdsAtCreate.includes(candidate) && !this.reported.has(candidate)) {
+      && !this.enterpriseIdsAtCreate.includes(candidate) && !this.reported.has(candidate)) {
       this.reported.add(candidate)
-      return { createdId: candidate, leftCreatePage: true }
+      return { createdId: candidate, leftCreatePage }
     }
-    return { createdId: null, leftCreatePage: true }
+    return { createdId: null, leftCreatePage }
   }
 
   /** Manual reload: entry resolution starts over, so the create-page visit must too. */
   reset(): void {
     this.sawCreatePage = false
-    this.spaceIdsAtCreate = []
+    this.enterpriseIdsAtCreate = []
+    this.forcedReadFired = false
   }
 }
 

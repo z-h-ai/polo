@@ -104,8 +104,10 @@ function adminTab(kind: 'enterprise-console' | 'creator-center' | 'create-enterp
 const { render, cleanup, screen, act, waitFor } = await import('@testing-library/react')
 const { EmbeddedAdminTabView } =
   await import('../EmbeddedAdminTabView') as typeof import('../EmbeddedAdminTabView')
-const { __resetAdminConsoleClickOriginsForTests } =
-  await import('../../../lib/admin-console-session') as typeof import('../../../lib/admin-console-session')
+const {
+  __resetAdminConsoleClickOriginsForTests,
+  __resetAdminConsoleRejectionMemoryForTests,
+} = await import('../../../lib/admin-console-session') as typeof import('../../../lib/admin-console-session')
 
 function renderView(tab: TabInstance) {
   return render(createElement(I18nextProvider, { i18n }, createElement(EmbeddedAdminTabView, { tab, active: true })))
@@ -138,6 +140,7 @@ async function settleProbes() {
 
 beforeEach(() => {
   __resetAdminConsoleClickOriginsForTests()
+  __resetAdminConsoleRejectionMemoryForTests()
   adminListEntries.mockClear()
   adminConsoleHandoff.mockClear()
   adminGetStatus.mockClear()
@@ -168,7 +171,28 @@ describe('EmbeddedAdminTabView enterprise-console kind (POO-326 U7)', () => {
     })
     expect(adminConsoleHandoff).toHaveBeenCalledWith({ target: 'enterprise', landing: '/console/handoff' })
     expect(guest()!.getAttribute('partition')).toBe(ADMIN_PARTITION)
+    // POO-326 裁决2: the admin webview carries `allowpopups` so the popup
+    // requests reach Main's setWindowOpenHandler (rule 12).
+    expect(guest()!.hasAttribute('allowpopups')).toBe(true)
     expect(openUrl).not.toHaveBeenCalled()
+  })
+
+  it('a remembered refusal survives a closed tab: the reopened tab mounts the ticket-free page directly (裁决1)', async () => {
+    adminConsoleHandoff.mockImplementation(async () => ({
+      success: false as const, errorCode: 'phone_verification_required', message: 'no phone',
+    }))
+    const first = renderView(adminTab('enterprise-console'))
+    await waitFor(() => expect(guest()?.getAttribute('src')).toBe('https://admin.example.com/enterprise/login'))
+    expect(adminConsoleHandoff).toHaveBeenCalledTimes(1)
+    // The tab is CLOSED — the view unmounts with it. The app-level memory keeps
+    // the refusal (a per-view ref would forget it here).
+    first.unmount()
+    adminConsoleHandoff.mockClear()
+    renderView(adminTab('enterprise-console'))
+    // Reopening does NOT re-issue: the memory answers before any ticket mint,
+    // and the ticket-free login page mounts straight away.
+    await waitFor(() => expect(guest()?.getAttribute('src')).toBe('https://admin.example.com/enterprise/login'))
+    expect(adminConsoleHandoff).not.toHaveBeenCalled()
   })
 
   it('routes a phone refusal to the ticket-free login page without an error and remembers it', async () => {

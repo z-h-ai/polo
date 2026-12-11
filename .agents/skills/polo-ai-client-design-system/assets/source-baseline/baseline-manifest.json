@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "6451608234dab9ff87db3deeae5e9e4b97d88f9234140f6f828517b3f97548ed"
+    "entries/baseline.html": "6871741e0cdd594f5269af471b282b48e3366b39344eafcfb9f222f2d5e97ded"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "d2fce194572d230ca1ac8740819007f5b0f547f107906ad7664dd3f68fb36390",
+  "input_fingerprint": "cb3fe4ae35137a8d68b2a1177c4158616d0d6e1b30409c7b073972ade080dbd1",
   "inputs": {
     "lockfiles": {
       "bun.lock": "b16dcacdd2488e060b9993031933a5a1fa1575b908aada360d4aa9e5b6073887",
@@ -400,7 +400,7 @@
       "apps/electron/resources/themes/solarized.json": "ce21497fbb79f4b1dd9b954aa5d5246be99c2dbe837299dee16b84acfbbc222e",
       "apps/electron/resources/themes/tokyo-night.json": "d3d80a8320fe8a625ca85cfc9c0a7380100a91e7730c8a317812a1c3381023ae",
       "apps/electron/resources/themes/vitesse.json": "fb46aa74800bbe47d7c0b71372887fdcbbd9b55ef538750d905af49ad6c89b39",
-      "apps/electron/src/renderer/App.tsx": "ef12d13313e547182c01ad461d5d442c038e6f6c6f1182134ed375439c0ce137",
+      "apps/electron/src/renderer/App.tsx": "8e30a746d106d64874eadf3f81817fbccae611d16ec3a0cc467fc3a9adcbff30",
       "apps/electron/src/renderer/actions/definitions.ts": "3396bbc8eec528efe37fb802b9351f1fa7fa3ebe7857ee297b0e83fa35f29dbe",
       "apps/electron/src/renderer/actions/index.ts": "34d93cbb4e011daf08d3f9449eebefe54e83ecb327c5ca3d497e0b7711c12bf9",
       "apps/electron/src/renderer/actions/keybinding-context.ts": "61db4785e74105e82691fa7c2f2fdfcd23ec61b25b76e9058ebad0f22e28bf6d",
@@ -486,7 +486,7 @@
       "apps/electron/src/renderer/components/app-shell/SourceMenu.tsx": "3ac83b7d9bab7a890659ad81cb6f0ddf75e59b72646e61b3ce9afe6d53b79ace",
       "apps/electron/src/renderer/components/app-shell/SourcesListPanel.tsx": "987329e6f0439193858f9b28ef193a97f93f117a43f2ed101e04351f79344572",
       "apps/electron/src/renderer/components/app-shell/TaskActionMenu.tsx": "e231a6ed7677fc91c1150bf4657353d4bbc8d9fb5adb6579c57d5c3f427c96a9",
-      "apps/electron/src/renderer/components/app-shell/TopBar.tsx": "5099f4a8213e609e2caa98f5869d38faa4c50eebd94ad9068fcb6e03a3417d87",
+      "apps/electron/src/renderer/components/app-shell/TopBar.tsx": "b31b8a3350125c3e55fe95e61f57eb3779069b2a8b423e83aa5831105d07830a",
       "apps/electron/src/renderer/components/app-shell/TransportConnectionBanner.tsx": "898acac5d33544f88bd2baf3ea0de9b3d3d24858756af1ad375db9b59ad2b7af",
       "apps/electron/src/renderer/components/app-shell/UserMessageRecap.tsx": "63f58aa85a9b984685018a3dfb151f7f595277a7db861fe2f12a653b7c64e53d",
       "apps/electron/src/renderer/components/app-shell/WorkspaceSwitcher.tsx": "64a83b9b7b3a1bba9b5cfcbfee3a4e015c7a1db4f3577b5d7873257807ee7a3d",
@@ -872,7 +872,7 @@
       "apps/electron/src/renderer/components/support/availability.ts": "43b12bc8fa426486996d598865598a8fa472231c8d5a2817a9bb0142856f1674",
       "apps/electron/src/renderer/components/tab-browser/AllAppsView.tsx": "5b2459b8c2cf30ab9bf83451077fe7e5e8ce0f04de831d2603916d22f70a7cbc",
       "apps/electron/src/renderer/components/tab-browser/AppIcon.tsx": "aa065938e4cc72477ea9f40ff4e98e3463eafe4ba3b19dbbcbb9bf4944b801a2",
-      "apps/electron/src/renderer/components/tab-browser/EmbeddedAdminTabView.tsx": "0342bcca849e979aef82deae55f53b0014ec77a9bf507bcf269d8d31ba7784ce",
+      "apps/electron/src/renderer/components/tab-browser/EmbeddedAdminTabView.tsx": "9fa0408a1d0c01e8aa76372161fcf2d7c3cc40214576fe02103faf7e7e687079",
       "apps/electron/src/renderer/components/tab-browser/GenUiAppPinBridge.tsx": "dee4d43c0fb1015cedbc91f7c3e6ac12af586bdc638c45cc02b8042fb6acea54",
       "apps/electron/src/renderer/components/tab-browser/GenUiAppPublishBridge.tsx": "7d89b72f728bcc7d4c05cdeffee077be9a2addea81edc36af2d40197f3e7e50b",
       "apps/electron/src/renderer/components/tab-browser/GenUiCanvasBridge.tsx": "35f4b0cb85e89c5c3cf179b566d74cb212c3e12a85989fac10a5d97d8745da53",
@@ -888,7 +888,7 @@
       "apps/electron/src/renderer/components/tab-browser/TabContent.tsx": "1e294b33e0970f74aec158d87319e0738efdf25c72774a0adf827e2daca86470",
       "apps/electron/src/renderer/components/tab-browser/TabShell.tsx": "8005f478acd6705c5c23d0d8f22f9d6c1d4f21601d3e5c1e1369dc83ccaebe1b",
       "apps/electron/src/renderer/components/tab-browser/WebAppView.tsx": "e472d121f571fd88becf49fb2267df3e62f0c290ab6864b8180db4a9742d78b0",
-      "apps/electron/src/renderer/components/tab-browser/__tests__/AdminConsoleView.isolated.ts": "a396d81af25292ee4dc217f2246ae70933426f3be8c9556413a8be8c373d09c7",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/AdminConsoleView.isolated.ts": "d05857af4a82e36da62a6a107b18a77a5e7f2a04b06e6357527efa892109aaab",
       "apps/electron/src/renderer/components/tab-browser/__tests__/AllAppsView.interaction.isolated.ts": "d4bf4d32e432ab67997b1075b7e9726d58420ed5f79355f4e6edb7c7920595f5",
       "apps/electron/src/renderer/components/tab-browser/__tests__/GenUiAppPinBridge.isolated.ts": "55612214f908fa49bb6eeec3f1d6cdd08a9aef557e7b6eba8d54fdfddc42d1ba",
       "apps/electron/src/renderer/components/tab-browser/__tests__/GenUiCanvasBridge.card-reconcile.interaction.isolated.ts": "cebbaeb017e077b03c8210641d98dd085300a2743d550b0b094e5285fd187b96",
@@ -902,7 +902,7 @@
       "apps/electron/src/renderer/components/tab-browser/__tests__/HomePage.round2.interaction.isolated.ts": "0a22f054b4d2569510c2764950ebd2ef7406818abaaeb9c47bbd34511eef1983",
       "apps/electron/src/renderer/components/tab-browser/__tests__/ManageHomeAppsDialog.interaction.isolated.ts": "60a1c601c60516effc98b9771fd2fc2cb93597a1f5a294d1e07d8e3286003e58",
       "apps/electron/src/renderer/components/tab-browser/__tests__/MemberAppCard.interaction.isolated.ts": "2f5d8916864bfd1645cd3ed8ea824060e44fd948a160179d74cbcd2ef1df678f",
-      "apps/electron/src/renderer/components/tab-browser/__tests__/PaymentCenterView.isolated.ts": "8745ed7389dea6842a6eafd4056c20ec12cad534dcacebf06974db067da9d832",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/PaymentCenterView.isolated.ts": "b312dc74faae90031e9290791d99352b3adc1f5ac8d0ee9301b2c3ee6b7f4302",
       "apps/electron/src/renderer/components/tab-browser/__tests__/PinnedCanvasApps.isolated.ts": "de91d2c156b534dfa1b10de0bdfbcacab1b073d6d3b2c7b51630f78309813a32",
       "apps/electron/src/renderer/components/tab-browser/__tests__/TabShell.enterprise-scope.interaction.isolated.ts": "f2156d778dad8193e2f4599785da5192c9a313c7be4f46efc4711676c0c9de52",
       "apps/electron/src/renderer/components/tab-browser/__tests__/TabShell.focus-toggle-no-reroute.interaction.isolated.ts": "c11ea8578a572911cd137b8106c5d3f6ecffe42abf6496eeb5d2bb37b01cb777",
@@ -1051,7 +1051,7 @@
       "apps/electron/src/renderer/hooks/__tests__/use-project-file-source.isolated.ts": "990cb5eb3b41861c52c034871c74e317f72922245c7b0284dcfae4e3bddb3802",
       "apps/electron/src/renderer/hooks/__tests__/use-project-reference-reveal.isolated.ts": "92209d49a09e4ba95f3a35b84f146fbb588f430824f5ee1fc74764f1d6cee73f",
       "apps/electron/src/renderer/hooks/__tests__/use-update-checker-copy.test.ts": "60f9ee76f5293b69d00da47393634858c752cf28a23c029c8f9812ec36ce9f48",
-      "apps/electron/src/renderer/hooks/__tests__/useAdminEntries.isolated.ts": "143e7caba842ee532eb6da89707f6ade6bbf3aee049c4cef2582e12ab2ec308c",
+      "apps/electron/src/renderer/hooks/__tests__/useAdminEntries.isolated.ts": "c3a57b9e713d39a7686f1d82cdb5d7a53645b561278c9288c206e8bf4e230e66",
       "apps/electron/src/renderer/hooks/__tests__/useAdminPassword.test.ts": "ff279aef664e707d48422a41dbee733d4ac428d55da4ff1bfedda529a3b9ff22",
       "apps/electron/src/renderer/hooks/__tests__/useAdminPaymentHandoff.isolated.ts": "73f1bb375863d788ea4d7a5c60447f5ebd9c9c51b96cd2b83b4af4bf0b455b18",
       "apps/electron/src/renderer/hooks/__tests__/useAppCatalog.interaction.isolated.ts": "a0e1b107615d7f0fd2e0ffe7dc2d9958537ce9bf80b0d21f3af5661c9241adb9",
@@ -1095,7 +1095,7 @@
       "apps/electron/src/renderer/hooks/use-project-file-source.ts": "57a9c53c4d772d7d1b40aa3a2551f2ff5fd897968c11a02f1e45310e2d033aea",
       "apps/electron/src/renderer/hooks/use-project-reference-reveal.ts": "121af0c43a9e9e994fa0611a49f1340a30185374dade008861d12644874afc32",
       "apps/electron/src/renderer/hooks/useAdminAuthCompletion.ts": "0736f6cbce6bc849e743e414707fc4607654e5ab67d3f5991a6f5d2bf68cd2bd",
-      "apps/electron/src/renderer/hooks/useAdminEntries.ts": "79874acee6ee43fff540cd4c693fd8f6ef54a02ce95e45b37fea5b8848041b46",
+      "apps/electron/src/renderer/hooks/useAdminEntries.ts": "70f69b7e0797530e2c1aab6d25bb253673f2260c2847db3ca9a08cfd2c3713fd",
       "apps/electron/src/renderer/hooks/useAdminPassword.ts": "44e93544479bb55e13901d972fe6e22aa20622a79bd327777c97e614cdb759a1",
       "apps/electron/src/renderer/hooks/useAdminPaymentHandoff.ts": "25a6973ec3f95ec0a0ba6fb66c01ef501baba10959b50710d13247395929b7c5",
       "apps/electron/src/renderer/hooks/useAppCatalog.ts": "a26a330b8efd3593185998811589c20b30e6a9870f98afcac3b63811d34794db",
@@ -1148,7 +1148,7 @@
       "apps/electron/src/renderer/hooks/useWorkspaceIcon.ts": "bf7016c0d7c849ce193b08cf402e4d787288d484a98bbdb27eb0997dd4f69b4d",
       "apps/electron/src/renderer/index.css": "a4a77b5bfc6ebbde16c16678beb83f24a255de7047e8f9e733af2cb86cb7dfb5",
       "apps/electron/src/renderer/lib/admin-auth-failure.ts": "6bad3df713ba1bde971b42ebb3abc5cc2e878c402a502811d66133fbcea409b5",
-      "apps/electron/src/renderer/lib/admin-console-session.ts": "0564a9ae6a15b42a993543ba240bd08b3df649416cb3287aa3277525567cf30e",
+      "apps/electron/src/renderer/lib/admin-console-session.ts": "38088d2556260d99334b6812d2452b888ba647de0ec6b2759c6758fb83fe223e",
       "apps/electron/src/renderer/lib/chat-billing-error.ts": "9621fd4f48239e031f33e8ee39c4561f4464cb4c562c1f3ed0ad1dad539ef0d1",
       "apps/electron/src/renderer/lib/chat-link-routing.ts": "b74ce9679ac56dbda2692e43a7eadf972b4836ec328c1f75686f3f1d230533e7",
       "apps/electron/src/renderer/lib/circle-purchase-url.ts": "9ccd8c5f6a1d32c6d53b116853f3da9ed93e7505123f20a3d22e56b178eab205",
@@ -1158,7 +1158,7 @@
       "apps/electron/src/renderer/lib/creator-skill-safety-display.ts": "5c946356c9816bf2d89eb7e2eb55ac14000683a7da7ad387683bca655e13e577",
       "apps/electron/src/renderer/lib/dismissible-layer-bridge.ts": "129a95d33c0cc211bb663e8a4554ba3b6bd763c5936016b13519b2051550584f",
       "apps/electron/src/renderer/lib/editor-identity.ts": "9a4d5953d1243cd71ec20dd4336ac7bdc96e6b72d4d7e9b8be7c5cc6d20f5ece",
-      "apps/electron/src/renderer/lib/enterprise-workflow-url.ts": "d7bc1badffeb0f12c6fd4a4100de3444e00bf32cb5dbff8ee02c0dffe12f311b",
+      "apps/electron/src/renderer/lib/enterprise-workflow-url.ts": "562d3cac993b789635f1119ee50c61ca07b95326b5e476305d39d35edd424934",
       "apps/electron/src/renderer/lib/file-changes.ts": "79e779d02bd456bd965bdd7cd2da73054b1fa26a7f5a2fe9b9cddd93ef4f0cc2",
       "apps/electron/src/renderer/lib/format-subscription-price.ts": "dd53494b5ee1c92d76e57abb65cf62d27494fe71b49c4f3a8fb8bec6e08cb2e3",
       "apps/electron/src/renderer/lib/home-app-directory.ts": "2bfcc321780a12d96d98f90ad2b5740638042aa417049ec1d85a27bf4a0e08ab",
@@ -1789,8 +1789,18 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "48baeaa6b85ca5d461aa2b8f533d822e0a1c2d3f",
-    "head_dirty": [],
+    "head": "2093847cf94817a6028b9d85fcfd3b92420bd9ab",
+    "head_dirty": [
+      "apps/electron/src/renderer/App.tsx",
+      "apps/electron/src/renderer/components/app-shell/TopBar.tsx",
+      "apps/electron/src/renderer/components/tab-browser/EmbeddedAdminTabView.tsx",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/AdminConsoleView.isolated.ts",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/PaymentCenterView.isolated.ts",
+      "apps/electron/src/renderer/hooks/__tests__/useAdminEntries.isolated.ts",
+      "apps/electron/src/renderer/hooks/useAdminEntries.ts",
+      "apps/electron/src/renderer/lib/admin-console-session.ts",
+      "apps/electron/src/renderer/lib/enterprise-workflow-url.ts"
+    ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }

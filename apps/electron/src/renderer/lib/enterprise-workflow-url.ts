@@ -10,15 +10,13 @@
  * `creator.entry` (an in-site path validated by the caller), and the
  * create-enterprise fallback is the backend's own create page. The old
  * `/organization-apps` publishing route is gone — the creator center entry
- * no longer opens the organization app console.
+ * no longer opens the organization app console. POO-326 建议7: the members
+ * builder drops the never-read `_workflow` parameter.
  */
 
-export type EnterpriseWorkflow = 'members'
-
-export function createEnterpriseWorkflowUrl(
+export function createEnterpriseMembersUrl(
   adminUrl: string,
   enterpriseId: string,
-  _workflow?: EnterpriseWorkflow,
 ): string {
   // Same contract as the payment handoff (server-core payment-handoff.ts):
   // console pages live at the origin root of the trusted admin URL — a path

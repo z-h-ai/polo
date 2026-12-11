@@ -1,26 +1,26 @@
 import { describe, expect, it } from 'bun:test'
-import { createEnterpriseWorkflowUrl, createCreatorCenterUrl, createNewEnterpriseUrl } from './enterprise-workflow-url'
+import { createEnterpriseMembersUrl, createCreatorCenterUrl, createNewEnterpriseUrl } from './enterprise-workflow-url'
 
-describe('createEnterpriseWorkflowUrl (POO-119, POO-326 fallback)', () => {
+describe('createEnterpriseMembersUrl (POO-119, POO-326 fallback)', () => {
   it('builds the member-management route of the clicked enterprise', () => {
-    expect(createEnterpriseWorkflowUrl('https://admin.example.com', 'org-a', 'members'))
+    expect(createEnterpriseMembersUrl('https://admin.example.com', 'org-a'))
       .toBe('https://admin.example.com/enterprise/org-a/members')
   })
 
   it('encodes the enterprise id into the path segment', () => {
-    expect(createEnterpriseWorkflowUrl('https://admin.example.com', 'org/.. id'))
+    expect(createEnterpriseMembersUrl('https://admin.example.com', 'org/.. id'))
       .toBe('https://admin.example.com/enterprise/org%2F..%20id/members')
   })
 
   it('always lands on the admin origin root, matching the payment-handoff contract', () => {
     // A sub-path stored on adminUrl must not compose with (or be replaced by)
     // the workflow route — same rule as server-core payment-handoff.ts.
-    expect(createEnterpriseWorkflowUrl('https://admin.example.com/console/', 'org-a'))
+    expect(createEnterpriseMembersUrl('https://admin.example.com/console/', 'org-a'))
       .toBe('https://admin.example.com/enterprise/org-a/members')
   })
 
   it('keeps a crafted-looking enterprise id on the trusted origin', () => {
-    const url = new URL(createEnterpriseWorkflowUrl('https://admin.example.com', '../../evil'))
+    const url = new URL(createEnterpriseMembersUrl('https://admin.example.com', '../../evil'))
     expect(url.origin).toBe('https://admin.example.com')
     expect(url.pathname).toBe('/enterprise/..%2F..%2Fevil/members')
   })
