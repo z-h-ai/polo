@@ -54,9 +54,11 @@ export interface ProductSpaceContextValue {
    * focus/visibility, account menu open, and (with POO-326 U5/U7) leaving an
    * embedded console tab. The manual「刷新项目」entries were removed in
    * POO-326 U3; this is the only refresh channel consumers can reach.
+   * `{ force: true }` bypasses ONLY the 60s interval (POO-326 U7's
+   * creation-success read), never the in-flight/switch/ready fences.
    * Optional; callers must null-check.
    */
-  onRefreshProductSpacesIfStale?: () => void | Promise<ProductSpaceSummary[] | null>
+  onRefreshProductSpacesIfStale?: (options?: { force?: boolean }) => void | Promise<ProductSpaceSummary[] | null>
   /** POO-196 追加轮 D-D 1: open the shared create-project dialog. The dialog
    * itself is hosted once by App; both the account/space menu and the select
    * screen call this, so the entry stays reachable for personal-only

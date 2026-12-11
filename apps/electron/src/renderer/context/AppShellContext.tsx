@@ -107,6 +107,28 @@ export interface AppShellContextType {
    * away or the tab closed while active). App re-checks billing silently —
    * no toasts. Optional for the same reason. */
   onPaymentCenterLeft?: () => void
+  /** POO-326 U7 (rule 08): open (or focus — each console kind is a singleton)
+   * the embedded admin console tab for one verified account. Only the
+   * non-secret identity enters the tab model; the handoff URL and its ticket
+   * are resolved (and kept) inside the view. Optional: WebUI and shells
+   * without the tab strip keep the system-browser flow. */
+  openAdminConsoleTab?: (scope: { accountId: string; kind: import('../../shared/types').AdminConsoleTabKind }) => void
+  /** POO-326 U7 (rule 08): the user left an embedded admin console tab —
+   * silent, throttled space-list read AND admin-entries read (both fenced
+   * inside their hooks). Optional for the same reasons as onPaymentCenterLeft. */
+  onAdminConsoleLeft?: () => void
+  /** POO-326 U7: admin-entries gates for the three embedded consoles
+   * (contract C6) — the shared single read owned by App. Null = no cache
+   * (failed read or not logged in). */
+  adminEntries?: import('@polo-ai/shared/admin/types').AdminEntries | null
+  /** POO-326 U7: admin-entries read — throttled by default; `{ force: true }`
+   * skips the 60s window (creation success, qualification refusal). */
+  refreshAdminEntries?: (options?: { force?: boolean }) => void
+  /** POO-326 U7 (rule 07): the create-enterprise tab reports a fresh
+   * enterprise id — App force-reads the space list and the entries, resolves
+   * the name and shows the「已创建企业」toast (silent when the name cannot be
+   * resolved). */
+  onEnterpriseCreated?: (enterpriseId: string) => void
   /** Signed-in Admin user, when Admin auth is configured */
   currentAdminUser?: Pick<AdminStatusResult, 'userId' | 'username' | 'displayName'> | null
   /** Log out the current Admin user and return to login */

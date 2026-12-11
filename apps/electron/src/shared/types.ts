@@ -425,6 +425,7 @@ export type {
   OrganizationType,
 } from '@polo-ai/shared/admin/types'
 import type { AppDefinition } from './tab-browser-types'
+export type { AdminConsoleTabKind } from './tab-browser-types'
 
 /**
  * Audit record for pinning a generate_app canvas app into the tab browser

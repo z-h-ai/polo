@@ -1023,19 +1023,21 @@ export function useProductSpaceContextState() {
    * account-menu-open and (later) embedded-console triggers. Skips while a
    * refresh is in flight, a switch request/transaction is active, or the
    * flow is not in its ready state; skips within 60 seconds of the last
-   * SUCCESSFUL online read (bound to the account). Runs the SAME verified
-   * refresh as every other caller under a read fence — a switch requested
-   * mid-read discards the result — and returns `null` on skip or failure
-   * with no user-facing error anywhere (rule 08: fail silent).
+   * SUCCESSFUL online read (bound to the account) unless `{ force: true }` —
+   * the U7 creation-success read bypasses only the interval, never the
+   * fence. Runs the SAME verified refresh as every other caller under a read
+   * fence — a switch requested mid-read discards the result — and returns
+   * `null` on skip or failure with no user-facing error anywhere (rule 08:
+   * fail silent).
    */
-  const refreshProductSpacesIfStale = useCallback(async (): Promise<ProductSpaceSummary[] | null> => {
+  const refreshProductSpacesIfStale = useCallback(async (options?: { force?: boolean }): Promise<ProductSpaceSummary[] | null> => {
     const accountId = accountIdRef.current
     if (!accountId) return null
     if (refreshInFlightRef.current) return null
     if (pendingTargetRef.current || pendingSwitchRef.current) return null
     if (flowStateRef.current !== 'ready') return null
     const last = lastSuccessfulOnlineReadRef.current
-    if (last.accountId === accountId && Date.now() - last.at < AUTO_REFRESH_MIN_INTERVAL_MS) return null
+    if (!options?.force && last.accountId === accountId && Date.now() - last.at < AUTO_REFRESH_MIN_INTERVAL_MS) return null
     return refreshProductSpaces({
       switchIntent: switchIntentRef.current,
       switchGeneration: switchGenerationRef.current,

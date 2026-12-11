@@ -51,9 +51,18 @@ export interface WorkbenchAccountMenuProps {
    * same TopBar-owned lifetime — the visibility gate AND the fail-closed
    * click-time lease check (admin session + unchanged space context) live in
    * the TopBar, which survives menu close/reopen.
+   * POO-326 U7: the two entries have INDEPENDENT gates — the enterprise
+   * console stays on the enterprise owner/manager condition, the creator
+   * center follows the account's creator qualification (space-independent).
+   * 「新建企业空间」is its own third gate (`enterprise.canCreate`), rendered
+   * inside the space switcher.
    */
-  canOpenEnterpriseWorkflows?: boolean
-  onOpenEnterpriseWorkflow?: (workflow: 'members' | 'publishing') => void
+  canOpenEnterpriseAdmin?: boolean
+  onOpenEnterpriseAdmin?: () => void
+  canOpenCreatorCenter?: boolean
+  onOpenCreatorCenter?: () => void
+  canCreateEnterprise?: boolean
+  onOpenCreateEnterprise?: () => void
   /**
    * Danger guard: intercepts the logout leaf so the host can confirm first.
    * The dialog must live OUTSIDE the dropdown content — Radix unmounts this
@@ -113,7 +122,7 @@ function renderDebugSubmenu(t: (key: string) => string): React.ReactNode {
   )
 }
 
-export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPayment, canOpenEnterpriseWorkflows, onOpenEnterpriseWorkflow, onLogoutRequest }: WorkbenchAccountMenuProps) {
+export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPayment, canOpenEnterpriseAdmin, onOpenEnterpriseAdmin, canOpenCreatorCenter, onOpenCreatorCenter, canCreateEnterprise, onOpenCreateEnterprise, onLogoutRequest }: WorkbenchAccountMenuProps) {
   const { t } = useTranslation()
   const appShell = useOptionalAppShellContext()
   const theme = useOptionalTheme()
@@ -151,29 +160,32 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
           {t("topbar.account.payment")}
         </StyledDropdownMenuItem>
       )}
-      {/* POO-119 ENTMENU-01/02: enterprise-scope console entries. Visibility is
-          TopBar-gated (enterprise space + owner/manager only — ENTMENU-03
-          members and ENTMENU-04 personal spaces see neither); the click goes
-          through the TopBar lease check before any browser handoff. */}
-      {canOpenEnterpriseWorkflows && (
-        <>
-          <StyledDropdownMenuItem
-            data-testid="topbar-enterprise-admin"
-            onClick={() => onOpenEnterpriseWorkflow?.('members')}
-          >
-            <Icons.Building2 className="h-4 w-4" />
-            {t("topbar.account.enterpriseAdmin")}
-          </StyledDropdownMenuItem>
-          <StyledDropdownMenuItem
-            data-testid="topbar-creator-center"
-            onClick={() => onOpenEnterpriseWorkflow?.('publishing')}
-          >
-            <Icons.Palette className="h-4 w-4" />
-            {t("topbar.account.creatorCenter")}
-          </StyledDropdownMenuItem>
-        </>
+      {/* POO-119 ENTMENU-01/02, POO-326 U7: the two console entries now have
+          INDEPENDENT gates — the enterprise admin stays on the enterprise
+          owner/manager condition (AMN-04), the creator center follows the
+          account qualification (AMN-06). Both clicks go through the TopBar
+          lease check before any tab or browser handoff. */}
+      {canOpenEnterpriseAdmin && (
+        <StyledDropdownMenuItem
+          data-testid="topbar-enterprise-admin"
+          onClick={() => onOpenEnterpriseAdmin?.()}
+        >
+          <Icons.Building2 className="h-4 w-4" />
+          {t("topbar.account.enterpriseAdmin")}
+        </StyledDropdownMenuItem>
       )}
-      <ProductSpaceSwitcher />
+      {canOpenCreatorCenter && (
+        <StyledDropdownMenuItem
+          data-testid="topbar-creator-center"
+          onClick={() => onOpenCreatorCenter?.()}
+        >
+          <Icons.Palette className="h-4 w-4" />
+          {t("topbar.account.creatorCenter")}
+        </StyledDropdownMenuItem>
+      )}
+      {/* POO-326 U7 (rule 05/06): the switcher's bottom「新建企业空间」entry
+          only renders for `canCreate === true` — no separator without it. */}
+      <ProductSpaceSwitcher createEnterpriseAction={canCreateEnterprise && onOpenCreateEnterprise ? { onOpen: onOpenCreateEnterprise } : null} />
       {theme && (
         <StyledDropdownMenuItem
           onClick={() => theme.setMode(theme.resolvedMode === "dark" ? "light" : "dark")}

@@ -45,7 +45,8 @@ import { navigate, routes } from "@/lib/navigate"
 import { cn } from "@/lib/utils"
 import { isMac, isWebUI } from "@/lib/platform"
 import { requestNewMainWindow } from "@/lib/new-window-request"
-import { createEnterpriseWorkflowUrl } from "@/lib/enterprise-workflow-url"
+import { createEnterpriseWorkflowUrl, createNewEnterpriseUrl, createCreatorCenterUrl } from "@/lib/enterprise-workflow-url"
+import { consoleHandoffCapabilityForTarget } from "@/lib/admin-console-session"
 import { getSessionTitle } from "@/utils/session"
 import { ChevronRight, UserRound } from "lucide-react"
 import {
@@ -158,19 +159,39 @@ export function TopBar() {
     return () => { visibleProductSpaceRef.current = null }
   }, [productSpace])
 
-  // POO-119 ENTMENU-01/02: the enterprise admin console and creator center
-  // live in the account menu, gated to enterprise spaces whose role may manage
-  // (owner/manager — ENTMENU-03 keeps members out, ENTMENU-04 keeps personal
-  // spaces out). A mid-switch scope never offers the entries.
+  // POO-119 ENTMENU-01/02: the enterprise admin console entry lives in the
+  // account menu, gated to enterprise spaces whose role may manage (owner/
+  // manager — ENTMENU-03 keeps members out, ENTMENU-04 keeps personal spaces
+  // out). A mid-switch scope never offers the entry.
+  // POO-326 U7: the creator center is its OWN gate (creator.visible from the
+  // entries read, space-independent); the two entries no longer share one
+  // visibility flag.
   const activeSpace = productSpace?.activeProductSpace
-  const canOpenEnterpriseWorkflows = Boolean(
+  const canOpenEnterpriseAdmin = Boolean(
     productSpace && !productSpace.pendingSwitch
     && activeSpace?.kind === 'enterprise'
     && (activeSpace.role === 'owner' || activeSpace.role === 'manager'),
   )
+  const adminEntries = appShell?.adminEntries ?? null
+  const canOpenCreatorCenter = adminEntries?.creator.visible === true
+  // Entries mirror with bar lifetime — the async click-time recheck reads the
+  // capability / creator entry from THIS mirror, not a possibly-stale render.
+  const adminEntriesRef = useRef(adminEntries)
+  useInsertionEffect(() => {
+    adminEntriesRef.current = adminEntries
+  }, [adminEntries])
   // One console handoff at a time, mirroring openPayment.
   const enterpriseWorkflowInFlight = useRef(false)
-  const openEnterpriseWorkflow = async (workflow: 'members' | 'publishing') => {
+
+  /**
+   * POO-326 U7: the click-time recheck BOTH entry paths share (接口约定).
+   * Records the lease (account, no pending switch, display right re-derived
+   * from the live scope), confirms via `adminGetStatus` that the session is
+   * logged in, the trusted admin origin exists and belongs to the same
+   * account, and that the lease is still alive after the await. Only after
+   * that do the embedded and system-browser paths diverge.
+   */
+  const openEnterpriseWorkflow = async (workflow: 'members') => {
     const scope = visibleProductSpaceRef.current
     if (!scope || scope.pendingSwitch || enterpriseWorkflowInFlight.current) return
     const space = scope.activeProductSpace
@@ -200,7 +221,98 @@ export function TopBar() {
         toast.error(t('topbar.account.enterpriseOpenFailed'), { description: t('homeApps.errors.staleContext') })
         return
       }
-      await window.electronAPI.openUrl(createEnterpriseWorkflowUrl(status.adminUrl, clickLease.enterpriseId, workflow))
+      // Embedded/system-browser split: WebUI and shells without the tab flow
+      // keep the browser; the console capability decides per target.
+      const openTabFromShell = appShell?.openAdminConsoleTab
+      const tabFlow = !isWebUI && typeof openTabFromShell === 'function'
+      if (tabFlow) {
+        const capability = consoleHandoffCapabilityForTarget(adminEntriesRef.current?.consoleHandoff, 'enterprise')
+        if (capability) {
+          openTabFromShell?.({ accountId: clickLease.accountId, kind: 'enterprise-console' })
+          return
+        }
+      }
+      await window.electronAPI.openUrl(createEnterpriseWorkflowUrl(status.adminUrl, clickLease.enterpriseId))
+    } catch {
+      toast.error(t('topbar.account.enterpriseOpenFailed'))
+    } finally {
+      enterpriseWorkflowInFlight.current = false
+    }
+  }
+
+  /** POO-326 U7: the creator center entry — own gate, own click-time recheck. */
+  const openCreatorCenter = async () => {
+    const scope = visibleProductSpaceRef.current
+    if (!scope || scope.pendingSwitch || enterpriseWorkflowInFlight.current) return
+    const clickLease = { accountId: scope.accountId }
+    enterpriseWorkflowInFlight.current = true
+    try {
+      const status = await window.electronAPI.adminGetStatus()
+      const live = visibleProductSpaceRef.current
+      const leaseAlive = live
+        && live.accountId === clickLease.accountId
+        && !live.pendingSwitch
+      if (!leaseAlive || !status.loggedIn || !status.adminUrl || status.userId !== clickLease.accountId) {
+        toast.error(t('topbar.account.enterpriseOpenFailed'), { description: t('homeApps.errors.staleContext') })
+        return
+      }
+      const openTabFromShell = appShell?.openAdminConsoleTab
+      const tabFlow = !isWebUI && typeof openTabFromShell === 'function'
+      if (tabFlow) {
+        const capability = consoleHandoffCapabilityForTarget(adminEntriesRef.current?.consoleHandoff, 'creator')
+        if (capability) {
+          openTabFromShell?.({ accountId: clickLease.accountId, kind: 'creator-center' })
+          return
+        }
+      }
+      // System-browser fallback: the server-advertised creator entry (a
+      // single-`/` in-site path), never a guessed route.
+      const entry = adminEntriesRef.current?.creator.entry
+      const fallbackUrl = typeof entry === 'string' ? createCreatorCenterUrl(status.adminUrl, entry) : null
+      if (!fallbackUrl) {
+        toast.error(t('topbar.account.enterpriseOpenFailed'))
+        return
+      }
+      await window.electronAPI.openUrl(fallbackUrl)
+    } catch {
+      toast.error(t('topbar.account.enterpriseOpenFailed'))
+    } finally {
+      enterpriseWorkflowInFlight.current = false
+    }
+  }
+
+  /**
+   * POO-326 U7 (rule 06): the「新建企业空间」entry — the switcher renders it
+   * only for `canCreate === true`; this handler is the shared click-time
+   * recheck the two menu paths use, then the embedded/system-browser split
+   * (the create page works without a ticket in the browser too — it is the
+   * backend's own public page).
+   */
+  const openCreateEnterprise = async () => {
+    const scope = visibleProductSpaceRef.current
+    if (!scope || scope.pendingSwitch || enterpriseWorkflowInFlight.current) return
+    const clickLease = { accountId: scope.accountId }
+    enterpriseWorkflowInFlight.current = true
+    try {
+      const status = await window.electronAPI.adminGetStatus()
+      const live = visibleProductSpaceRef.current
+      const leaseAlive = live
+        && live.accountId === clickLease.accountId
+        && !live.pendingSwitch
+      if (!leaseAlive || !status.loggedIn || !status.adminUrl || status.userId !== clickLease.accountId) {
+        toast.error(t('topbar.account.enterpriseOpenFailed'), { description: t('homeApps.errors.staleContext') })
+        return
+      }
+      const openTabFromShell = appShell?.openAdminConsoleTab
+      const tabFlow = !isWebUI && typeof openTabFromShell === 'function'
+      if (tabFlow) {
+        const capability = consoleHandoffCapabilityForTarget(adminEntriesRef.current?.consoleHandoff, 'enterprise')
+        if (capability) {
+          openTabFromShell?.({ accountId: clickLease.accountId, kind: 'create-enterprise' })
+          return
+        }
+      }
+      await window.electronAPI.openUrl(createNewEnterpriseUrl(status.adminUrl))
     } catch {
       toast.error(t('topbar.account.enterpriseOpenFailed'))
     } finally {
@@ -506,8 +618,12 @@ export function TopBar() {
               onNewWindow={() => { void requestNewMainWindow() }}
               canOpenPayment={canOpenPayment ?? undefined}
               onOpenPayment={() => { void openPayment() }}
-              canOpenEnterpriseWorkflows={canOpenEnterpriseWorkflows}
-              onOpenEnterpriseWorkflow={(workflow) => { void openEnterpriseWorkflow(workflow) }}
+              canOpenEnterpriseAdmin={canOpenEnterpriseAdmin}
+              onOpenEnterpriseAdmin={() => { void openEnterpriseWorkflow('members') }}
+              canOpenCreatorCenter={canOpenCreatorCenter}
+              onOpenCreatorCenter={() => { void openCreatorCenter() }}
+              canCreateEnterprise={appShell?.adminEntries?.enterprise.canCreate === true}
+              onOpenCreateEnterprise={() => { void openCreateEnterprise() }}
               onLogoutRequest={() => {
                 void requestLogoutConfirm({
                   testId: "topbar-logout-confirm",

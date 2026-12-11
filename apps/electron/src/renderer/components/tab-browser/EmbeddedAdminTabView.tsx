@@ -1,36 +1,40 @@
 /**
- * POO-326 U5: the embedded console tab controller, generalized from the
- * POO-259 payment view into one kind-driven component with a per-kind config
- * table. This first step is a PURE MOVE: the only kind is `payment`, the
- * behavior is byte-for-byte the old PaymentCenterView behavior (same probe
- * schedule, renewal budget, fencing, events, testids), and no admin-console
- * kind is mounted anywhere yet — TabContent still gates on `tab.paymentCenter`
- * exactly as before.
+ * POO-326: the embedded console tab controller — one kind-driven component
+ * with a per-kind config table. U5 moved the POO-259 payment view here as a
+ * pure move (same probe schedule, renewal budget, fencing, events, testids);
+ * U7 adds the three admin-console kinds on the console-handoff contract
+ * (polo-admin POL-353).
  *
- * State machine (unchanged from plan「PaymentCenterView 状态机」): the view
- * mounts as a plain loading placeholder. On FIRST activation — and only while
- * the live scope still matches `tab.paymentCenter` — it mirrors the renderer
- * theme into the `polo_theme` cookie (`paymentCenterSetTheme`), resolves the
- * entry (`paymentCenterResolveEntry`; `direct` uses Main's URL, `handoff`
- * mints a fresh ticket through `adminPaymentHandoff` with the same
- * account/space consistency checks `useAdminPaymentHandoff` applies) and
- * mounts the guest webview. The handoff URL (with its `#ticket` fragment)
- * lives ONLY in this component's state — never in an atom, never in
- * localStorage, never logged.
+ * Payment kind (byte-identical U5 behavior): mounts as a plain loading
+ * placeholder. On FIRST activation — and only while the live scope still
+ * matches `tab.paymentCenter` — it mirrors the renderer theme into the
+ * `polo_theme` cookie (`paymentCenterSetTheme`), resolves the entry
+ * (`paymentCenterResolveEntry`; `direct` uses Main's URL, `handoff` mints a
+ * fresh ticket through `adminPaymentHandoff` with the same account/space
+ * consistency checks `useAdminPaymentHandoff` applies) and mounts the guest.
  *
- * After every load the session is probed (`lib/payment-center-session`):
- * `ok` closes the overlay — and refills the renewal budget only on a REAL
- * landing (never on the handoff page, which probes `ok` while still
- * expired); `expired` triggers at most ONE budgeted renewal per activation
- * segment (fresh entry + remount via `key` — never a src swap on an
- * attached webview); `unknown` (probe threw mid-navigation) does nothing. A
- * cancelled load (did-fail-load with ERR_ABORTED, e.g. after the X control)
- * and subframe failures are ignored; a guest that never attaches (Main
- * gate-blocked attach fires no event) fails via a 10s did-attach watchdog.
- * Theme flips rewrite the cookie and reload the guest. Leaving the tab
- * (deactivation or unmount-while-active) reports back through
- * `onPaymentCenterLeft` exactly once per activation; a background close is
- * silent.
+ * Admin-console kinds (U7): the tab mounts ONLY through a freshly minted
+ * console-handoff ticket (`adminConsoleHandoff({ target, landing })`; no
+ * direct state). The landing path comes from a fresh entries read's
+ * `consoleHandoff` capability; without it the kind degrades to the
+ * system-browser fallback (click-originated) or the error placeholder
+ * (restart-restored). The probe uses the console classifier
+ * (`lib/admin-console-session.ts`): expired marker, login-page paths,
+ * `signedOut=1`, the landed-back-to-bare-landing rule. A
+ * `phone_verification_required` refusal is remembered per (account, kind) —
+ * the tab then mounts that side's ticket-free page (enterprise login /
+ * enterprise create) with no overlay and never auto-renews until the guest
+ * leaves the login path or the user reloads. `creator_qualification_required`
+ * closes the tab and re-reads the entries once. Any other handoff refusal on
+ * a click-originated tab closes it and opens the fallback in the system
+ * browser; a restart-restored tab keeps its error placeholder with retry;
+ * automatic renewals give up for the segment with one toast and keep the
+ * tab. The create-enterprise kind additionally watches navigations for the
+ * create→`/enterprise/<new id>/…` transition and reports the fresh id once
+ * (rule 07). Page titles and favicons are never written back for admin
+ * kinds — the tab title/icon stay the per-kind constants. The handoff URL
+ * (with its `#ticket` fragment) lives ONLY in this component's state —
+ * never in an atom, never in localStorage, never logged.
  */
 import {
   useCallback,
@@ -59,8 +63,21 @@ import {
   type PaymentCenterProbeSnapshot,
   type PaymentCenterTimerPort,
 } from '@/lib/payment-center-session'
+import {
+  AdminConsoleCreationTracker,
+  AdminConsoleRejectionMemory,
+  ADMIN_CONSOLE_PROBE_SCRIPT,
+  adminConsoleLoginPathForSide,
+  classifyAdminConsoleProbe,
+  consoleHandoffCapabilityForTarget,
+  parseAdminConsoleProbeSnapshot,
+  wasAdminConsoleClickRecent,
+  type AdminConsoleProbeSnapshot,
+} from '@/lib/admin-console-session'
 import { adminConsoleSideForKind, type AdminConsoleTabKind } from '../../../shared/tab-browser-types'
 import type { TabInstance } from '../../../shared/tab-browser-types'
+import type { AdminEntries } from '@polo-ai/shared/admin/types'
+import type { ProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 
 /** How long a mounted guest element may stay un-attached before the view
  * fails (R2 review): a gate-blocked attach fires NO event at all. */
@@ -77,13 +94,10 @@ export interface EmbeddedAdminTabViewProps {
 }
 
 /**
- * POO-326 U5: per-kind configuration. The payment kind drives the moved
- * POO-259 state machine. The three admin-console kinds are the BASE only:
- * this unit ships no visible entry and no entry resolution — an admin tab
- * renders its partition-aware placeholder, the guest mount (handoff ticket,
- * probe, renewal) and the per-kind flows arrive with the later POO-326
- * units. Only the user-visible seams (copy keys, testids) are configured
- * per kind.
+ * Per-kind configuration. The payment kind drives the moved POO-259 state
+ * machine; the three admin-console kinds drive the console-handoff flows.
+ * Only the user-visible seams (copy keys, testids) and the per-side
+ * handoff/fallback facts are configured per kind.
  */
 interface EmbeddedTabKindConfig {
   kind: 'payment' | AdminConsoleTabKind
@@ -93,6 +107,10 @@ interface EmbeddedTabKindConfig {
   errorCopyKey: string
   /** Retry button testid on the error placeholder. */
   retryTestId: string
+  /** Admin kinds: which console side the handoff ticket is minted for. */
+  adminSide?: 'enterprise' | 'creator'
+  /** Admin kinds: the create-enterprise kind watches for the creation jump. */
+  tracksCreation?: boolean
 }
 
 const EMBEDDED_TAB_KINDS: Record<'payment' | AdminConsoleTabKind, EmbeddedTabKindConfig> = {
@@ -105,20 +123,24 @@ const EMBEDDED_TAB_KINDS: Record<'payment' | AdminConsoleTabKind, EmbeddedTabKin
   'enterprise-console': {
     kind: 'enterprise-console',
     overlayTestId: 'admin-console-overlay',
-    errorCopyKey: 'common.error',
+    errorCopyKey: 'topbar.account.adminConsoleError',
     retryTestId: 'admin-console-retry',
+    adminSide: 'enterprise',
   },
   'creator-center': {
     kind: 'creator-center',
     overlayTestId: 'admin-console-overlay',
-    errorCopyKey: 'common.error',
+    errorCopyKey: 'topbar.account.adminConsoleError',
     retryTestId: 'admin-console-retry',
+    adminSide: 'creator',
   },
   'create-enterprise': {
     kind: 'create-enterprise',
     overlayTestId: 'admin-console-overlay',
-    errorCopyKey: 'common.error',
+    errorCopyKey: 'topbar.account.adminConsoleError',
     retryTestId: 'admin-console-retry',
+    adminSide: 'enterprise',
+    tracksCreation: true,
   },
 }
 
@@ -155,16 +177,49 @@ interface LiveScopeSnapshot {
   activeProductSpaceId: string
   contextVersion: number
   pendingSwitch: unknown
+  /** Space-list ids of the last visible read (creation-tracker pre-jump snapshot). */
+  spaceIds: string[]
 }
 
 type PaymentLoadPhase = 'idle' | 'resolving' | 'guest' | 'error'
+
+/** Internal flow error: carries the machine code the error face branches on. */
+class AdminEntryFlowError extends Error {
+  constructor(readonly code: string) {
+    super(code)
+  }
+}
+
+/** Codes that degrade to "close tab + system browser" on a click-originated tab. */
+function isAdminFallbackCode(code: string): boolean {
+  return code !== 'phone_verification_required'
+    && code !== 'creator_qualification_required'
+    && code !== 'unauthorized'
+    && code !== 'token_revoked'
+    && code !== 'UNAUTHORIZED'
+    && code !== 'TOKEN_REVOKED'
+    && code !== 'ACCOUNT_CHANGED'
+    && code !== 'HANDOFF_MISMATCH'
+    && code !== 'REJECTED_PHONE'
+    && code !== 'EMBEDDED_NOT_CAPABLE'
+}
+
+/** A fallback route must be a single-`/` in-site path (creator.entry contract). */
+function isValidAdminConsoleSitePath(path: string): boolean {
+  return path.startsWith('/') && !path.startsWith('//')
+    && !path.includes('?') && !path.includes('#') && !path.includes('\\')
+}
 
 export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTabViewProps): JSX.Element | null {
   const { t } = useTranslation()
   // `paymentCenterPartition` is derived by TabShell from the CURRENT scope;
   // null means the scope is incomplete and the guest must never mount.
-  const { paymentCenterPartition, adminConsolePartitionScope, registerWebAppNavigation, updateTabInfo } = useTabShell()
-  const onPaymentCenterLeft = useOptionalAppShellContext()?.onPaymentCenterLeft
+  const { paymentCenterPartition, adminConsolePartitionScope, registerWebAppNavigation, updateTabInfo, closeTab } = useTabShell()
+  const appShell = useOptionalAppShellContext()
+  const onPaymentCenterLeft = appShell?.onPaymentCenterLeft
+  const onAdminConsoleLeft = appShell?.onAdminConsoleLeft
+  const refreshAdminEntries = appShell?.refreshAdminEntries
+  const onEnterpriseCreated = appShell?.onEnterpriseCreated
   const isDark = useOptionalTheme()?.isDark ?? false
   const liveProductSpace = useOptionalProductSpaceContext()
 
@@ -186,6 +241,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   // are decided entirely by Main's setWindowOpenHandler (same-origin in-tab,
   // cross-origin external), so the registration is dead code there.
   const isPaymentView = config?.kind === 'payment'
+  const adminSide = config?.adminSide ?? null
   const adminPartition = tab.adminConsole && adminConsolePartitionScope
     && adminConsolePartitionScope.accountId === tab.adminConsole.accountId
     ? adminConsolePartitionScope[adminConsoleSideForKind(tab.adminConsole.kind)]
@@ -205,6 +261,13 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   const wasActiveRef = useRef(false)
   const bootstrapStartedRef = useRef(false)
   const lastThemeRef = useRef<'dark' | 'light' | null>(null)
+  const rejectionMemoryRef = useRef<AdminConsoleRejectionMemory | null>(null)
+  if (!rejectionMemoryRef.current) rejectionMemoryRef.current = new AdminConsoleRejectionMemory()
+  const creationTrackerRef = useRef<AdminConsoleCreationTracker | null>(null)
+  if (!creationTrackerRef.current) creationTrackerRef.current = new AdminConsoleCreationTracker()
+  // The entries payload of the LATEST resolution attempt — the error face
+  // reads the creator fallback address from it.
+  const lastEntriesRef = useRef<AdminEntries | null>(null)
 
   const [phase, setPhase] = useState<PaymentLoadPhase>('idle')
   // The entry URL (handoff ones carry the `#ticket`) lives ONLY here — never
@@ -225,12 +288,29 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
           activeProductSpaceId: liveProductSpace.activeProductSpaceId,
           contextVersion: liveProductSpace.contextVersion,
           pendingSwitch: liveProductSpace.pendingSwitch,
+          spaceIds: liveProductSpace.productSpaces?.map(space => space.id) ?? [],
         }
       : null
   })
   const onLeftRef = useRef(onPaymentCenterLeft)
   useInsertionEffect(() => {
     onLeftRef.current = onPaymentCenterLeft
+  })
+  const onAdminLeftRef = useRef(onAdminConsoleLeft)
+  useInsertionEffect(() => {
+    onAdminLeftRef.current = onAdminConsoleLeft
+  })
+  const refreshEntriesRef = useRef(refreshAdminEntries)
+  useInsertionEffect(() => {
+    refreshEntriesRef.current = refreshAdminEntries
+  })
+  const onCreatedRef = useRef(onEnterpriseCreated)
+  useInsertionEffect(() => {
+    onCreatedRef.current = onEnterpriseCreated
+  })
+  const spaceRefreshRef = useRef<((options?: { force?: boolean }) => void | Promise<ProductSpaceSummary[] | null>) | undefined>(undefined)
+  useInsertionEffect(() => {
+    spaceRefreshRef.current = liveProductSpace?.onRefreshProductSpacesIfStale
   })
   const isDarkRef = useRef(isDark)
   useInsertionEffect(() => {
@@ -243,6 +323,8 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   // budget refill) on unrelated title/favicon writes.
   const scopeAccountId = tab.paymentCenter?.accountId
   const scopeSpaceId = tab.paymentCenter?.productSpaceId
+  const adminTab = tab.adminConsole ?? null
+  const adminKind = adminTab?.kind ?? null
 
   /**
    * The live scope must still be the scope the tab was opened for. Without a
@@ -286,17 +368,179 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     return result.url
   }, [liveScopeDrifted, scopeAccountId, scopeSpaceId])
 
+  /**
+   * POO-326 U7: resolve an admin-console entry — always a fresh console
+   * handoff ticket (决定 3a: no direct state). The landing path comes from a
+   * FRESH entries read (a restart-restored tab cannot rely on the shared
+   * cache being warm). Mid-flight the account is re-checked — the admin
+   * fence is account-only by design (中途换账号防护).
+   */
+  const mintAdminEntryUrl = useCallback(async (): Promise<string> => {
+    const admin = adminTab
+    if (!admin || !adminSide) throw new AdminEntryFlowError('EMBEDDED_NOT_CAPABLE')
+    const entriesResult = await window.electronAPI.adminListEntries().catch(() => null)
+    const entries: AdminEntries | null = entriesResult && entriesResult.success
+      ? {
+          enterprise: entriesResult.enterprise,
+          creator: entriesResult.creator,
+          ...(entriesResult.consoleHandoff !== undefined ? { consoleHandoff: entriesResult.consoleHandoff } : {}),
+        }
+      : null
+    lastEntriesRef.current = entries
+    const liveAtStart = liveScopeRef.current
+    if (liveAtStart && liveAtStart.accountId !== admin.accountId) throw new AdminEntryFlowError('ACCOUNT_CHANGED')
+    const capability = entries ? consoleHandoffCapabilityForTarget(entries.consoleHandoff, adminSide) : null
+    if (!capability) throw new AdminEntryFlowError('EMBEDDED_NOT_CAPABLE')
+    if (rejectionMemoryRef.current!.isRejected(admin.accountId, admin.kind)) {
+      throw new AdminEntryFlowError('REJECTED_PHONE')
+    }
+    const result = await window.electronAPI.adminConsoleHandoff({ target: adminSide, landing: capability.landing })
+    const liveNow = liveScopeRef.current
+    if (!liveNow || liveNow.pendingSwitch || liveNow.accountId !== admin.accountId) {
+      throw new AdminEntryFlowError('ACCOUNT_CHANGED')
+    }
+    if (!result.success) throw new AdminEntryFlowError(result.errorCode)
+    if (result.accountId !== admin.accountId || result.target !== adminSide) {
+      throw new AdminEntryFlowError('HANDOFF_MISMATCH')
+    }
+    return result.url
+  }, [adminTab, adminSide])
+
+  /** The trusted admin origin + one in-site path (ticket-free pages and fallbacks). */
+  const adminOriginUrl = useCallback(async (path: string): Promise<string | null> => {
+    try {
+      const status = await window.electronAPI.adminGetStatus()
+      if (!status.loggedIn || !status.adminUrl) return null
+      return new URL(path, new URL(status.adminUrl).origin).toString()
+    } catch {
+      return null
+    }
+  }, [])
+
+  /** The side's ticket-free page: enterprise login for the console, the create page for create-enterprise. */
+  const adminTicketFreeUrl = useCallback(async (): Promise<string | null> => {
+    const path = adminKind === 'create-enterprise'
+      ? '/enterprise/create'
+      : adminConsoleLoginPathForSide(adminSide ?? 'enterprise')
+    return adminOriginUrl(path)
+  }, [adminKind, adminSide, adminOriginUrl])
+
+  /** The system-browser fallback address for one admin kind (回落地址). */
+  const adminFallbackUrl = useCallback(async (): Promise<string | null> => {
+    if (adminKind === 'create-enterprise') return adminOriginUrl('/enterprise/create')
+    if (adminKind === 'creator-center') {
+      const entry = lastEntriesRef.current?.creator.entry
+      return typeof entry === 'string' && isValidAdminConsoleSitePath(entry)
+        ? adminOriginUrl(entry)
+        : null
+    }
+    if (adminKind === 'enterprise-console') {
+      const active = liveProductSpace?.activeProductSpace
+      const enterpriseId = active?.kind === 'enterprise' ? active.enterpriseId : null
+      return enterpriseId ? adminOriginUrl(`/enterprise/${encodeURIComponent(enterpriseId)}/members`) : null
+    }
+    return null
+  }, [adminKind, adminOriginUrl, liveProductSpace])
+
   /** Entry resolution failed — surface once, keep the guest (if any) visible. */
-  const fail = useCallback(() => {
+  const fail = useCallback((options?: { silent?: boolean }) => {
     setPhase('error')
-    toast.error(t(config?.errorCopyKey ?? 'topbar.account.paymentError'))
+    if (!options?.silent) toast.error(t(config?.errorCopyKey ?? 'topbar.account.paymentError'))
   }, [t, config])
+
+  /**
+   * POO-326 U7: the handoff error face (接口约定表). `stage` distinguishes the
+   * user-click bootstrap from the automatic renewal; the table gives them
+   * different columns.
+   */
+  const handleAdminEntryError = useCallback(async (error: unknown, stage: 'bootstrap' | 'renewal') => {
+    const admin = adminTab
+    if (!admin) {
+      fail()
+      return
+    }
+    const code = error instanceof AdminEntryFlowError ? error.code : 'UNKNOWN_ERROR'
+    // Phone gate refused (remembered): mount the side's ticket-free page and
+    // let the user finish verification in-tab — never an error, never a
+    // renewal loop. The overlay comes off so the login page is visible.
+    if (code === 'REJECTED_PHONE' || code === 'phone_verification_required') {
+      if (code === 'phone_verification_required') {
+        rejectionMemoryRef.current!.markRejected(admin.accountId, admin.kind)
+      }
+      const ticketFree = await adminTicketFreeUrl()
+      if (ticketFree) {
+        landedRef.current = false
+        setEntryUrl(ticketFree)
+        setLoadKey(key => key + 1)
+        setPhase('guest')
+        setOverlaySeen(true)
+        return
+      }
+      fail({ silent: stage === 'renewal' })
+      return
+    }
+    // No creator qualification: the tab never opens; entries are re-read once.
+    if (code === 'creator_qualification_required') {
+      closeTab(tab.id)
+      refreshEntriesRef.current?.({ force: true })
+      return
+    }
+    // The desktop session itself is gone — the client's original 401 flow
+    // owns this (session ended server-side); no toast, no fallback.
+    if (code === 'unauthorized' || code === 'token_revoked'
+      || code === 'UNAUTHORIZED' || code === 'TOKEN_REVOKED') {
+      fail({ silent: true })
+      return
+    }
+    // Account changed mid-flight, or the returned ticket binds another
+    // account/target: fail closed by closing the tab (中途换账号防护).
+    if (code === 'ACCOUNT_CHANGED' || code === 'HANDOFF_MISMATCH') {
+      closeTab(tab.id)
+      return
+    }
+    // Anything else — including "backend does not advertise this embedded
+    // target" and 404 not-upgraded — is the system-browser fallback for a
+    // click-originated tab, and a kept-tab error placeholder with retry for
+    // a restart-restored one or an automatic renewal.
+    if (stage === 'bootstrap'
+      && (code === 'EMBEDDED_NOT_CAPABLE' || isAdminFallbackCode(code))
+      && wasAdminConsoleClickRecent(admin.accountId, admin.kind)) {
+      const fallback = await adminFallbackUrl()
+      closeTab(tab.id)
+      if (fallback) void window.electronAPI.openUrl(fallback)
+      else toast.error(t(config?.errorCopyKey ?? 'topbar.account.adminConsoleError'))
+      return
+    }
+    // Restored tab (or renewal): keep the tab, show the placeholder —
+    // no system-browser window is popped at the user without a click.
+    setOverlaySeen(true)
+    fail()
+  }, [adminTab, adminTicketFreeUrl, adminFallbackUrl, closeTab, tab.id, fail, t, config])
 
   const startBootstrap = useCallback(() => {
     if (bootstrapStartedRef.current) return
-    // POO-326 U5: admin console kinds have NO entry resolution yet (the
-    // handoff RPC and visible entries are later units) — they stay in the
-    // pre-entry state and never run the payment bootstrap.
+    if (adminTab && adminSide) {
+      // POO-326 U5/U7: the admin guest mounts on the account-derived
+      // partition only; the account gate mirrors the Main process.
+      if (!adminPartition) return
+      const live = liveScopeRef.current
+      if (live && (live.pendingSwitch || live.accountId !== adminTab.accountId)) {
+        fail()
+        return
+      }
+      bootstrapStartedRef.current = true
+      setPhase('resolving')
+      void (async () => {
+        try {
+          const url = await mintAdminEntryUrl()
+          setEntryUrl(url)
+          setPhase('guest')
+        } catch (error) {
+          await handleAdminEntryError(error, 'bootstrap')
+        }
+      })()
+      return
+    }
     if (config?.kind !== 'payment') return
     // Scope gate: the partition derives from the live scope; a mismatch means
     // this tab instance belongs to another account/space — fail closed.
@@ -318,19 +562,24 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
         fail()
       }
     })()
-  }, [config, fail, liveScopeMatchesTab, mintEntryUrl, paymentCenterPartition])
+  }, [config, fail, liveScopeMatchesTab, mintEntryUrl, paymentCenterPartition, adminTab, adminSide, adminPartition, mintAdminEntryUrl, handleAdminEntryError])
 
   const retry = useCallback(() => {
     // A bootstrap is already in flight (its entry resolution may be minting
     // a handoff ticket): a retry here would race it and mint a second
     // ticket — no-op while resolving.
     if (phase === 'resolving') return
+    if (adminTab) {
+      // Manual retry re-runs entry resolution with cleared memories (决定 3e).
+      rejectionMemoryRef.current!.clearFor(adminTab.accountId, adminTab.kind)
+      creationTrackerRef.current!.reset()
+    }
     bootstrapStartedRef.current = false
     setPhase('idle')
     startBootstrap()
-  }, [startBootstrap, phase])
+  }, [startBootstrap, phase, adminTab])
 
-  /** One budgeted renewal: fresh entry (new ticket for handoff), remount via key. */
+  /** One budgeted payment renewal: fresh entry (new ticket for handoff), remount via key. */
   const attemptRenewal = useCallback(async () => {
     const budget = budgetRef.current!
     if (!budget.shouldRenew()) return
@@ -347,6 +596,45 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     // until the next activation or manual reload.
     toast.error(t(config?.errorCopyKey ?? 'topbar.account.paymentError'))
   }, [mintEntryUrl, t, config])
+
+  /** One budgeted admin renewal, with the console error face on failure. */
+  const attemptAdminRenewal = useCallback(async () => {
+    const budget = budgetRef.current!
+    const admin = adminTab
+    if (!admin || !adminSide) return
+    // A remembered phone rejection never renews — the guest sits on (or is
+    // heading to) the ticket-free page; the overlay comes off instead.
+    if (rejectionMemoryRef.current!.isRejected(admin.accountId, admin.kind)) {
+      setOverlaySeen(true)
+      return
+    }
+    if (!budget.shouldRenew()) {
+      // This segment will not renew again — the overlay must come off.
+      setOverlaySeen(true)
+      return
+    }
+    const completed = await budget.run(async () => {
+      try {
+        const url = await mintAdminEntryUrl()
+        landedRef.current = false
+        setEntryUrl(url)
+        setLoadKey((key) => key + 1)
+        return true
+      } catch (error) {
+        // The budget swallows attempt errors into `false`; route the flow
+        // error through the error face here so a renewal-path refusal (a
+        // fresh phone rejection, a qualification withdrawal, …) still gets
+        // its contracted outcome.
+        await handleAdminEntryError(error, 'renewal')
+        return false
+      }
+    })
+    if (completed) return
+    // Whatever the flow decided (ticket-free page mounted, tab closed, or
+    // kept placeholder), the overlay must never stay stuck on a page the
+    // user has to act on.
+    setOverlaySeen(true)
+  }, [adminTab, adminSide, mintAdminEntryUrl, handleAdminEntryError])
 
   const applyProbeSnapshot = useCallback((snapshot: PaymentCenterProbeSnapshot | null) => {
     const state = classifyPaymentCenterProbe(snapshot, landedRef.current)
@@ -370,18 +658,56 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     void attemptRenewal()
   }, [attemptRenewal])
 
+  const applyAdminProbeSnapshot = useCallback((snapshot: AdminConsoleProbeSnapshot | null) => {
+    const admin = adminTab
+    if (!admin || !adminSide) return
+    const state = classifyAdminConsoleProbe(snapshot, landedRef.current, adminSide)
+    if (state === 'unknown') return // a thrown/unparseable probe never counts as expired
+    if (state === 'ok') {
+      // A real console page: arm the landed-back rule and refill the budget
+      // once the guest is OFF the landing path. Leaving the login path also
+      // clears a remembered phone rejection (决定 3e: the user finished
+      // verification in-tab).
+      if (snapshot && snapshot.path !== adminConsoleLoginPathForSide(adminSide)) {
+        rejectionMemoryRef.current!.clearFor(admin.accountId, admin.kind)
+      }
+      if (snapshot && snapshot.path !== '/console/handoff') {
+        landedRef.current = true
+        budgetRef.current!.reset()
+      }
+      setOverlaySeen(true)
+      return
+    }
+    if (state === 'signed-out') {
+      // The user signed out inside the page: never renew, show the login page.
+      setOverlaySeen(true)
+      return
+    }
+    // expired: a remembered rejection suppresses the renewal; the overlay
+    // comes off so the login page stays usable.
+    if (rejectionMemoryRef.current!.isRejected(admin.accountId, admin.kind)) {
+      setOverlaySeen(true)
+      return
+    }
+    void attemptAdminRenewal()
+  }, [adminTab, adminSide, attemptAdminRenewal])
+
   const runProbe = useCallback(async () => {
     const webview = webviewRef.current
     if (!webview?.executeJavaScript) return
+    const script = isPaymentView ? PAYMENT_CENTER_PROBE_SCRIPT : ADMIN_CONSOLE_PROBE_SCRIPT
     let raw: unknown
     try {
-      raw = await webview.executeJavaScript(PAYMENT_CENTER_PROBE_SCRIPT)
+      raw = await webview.executeJavaScript(script)
     } catch {
-      applyProbeSnapshot(null) // navigation in flight / guest torn down → unknown
+      // navigation in flight / guest torn down → unknown
+      if (isPaymentView) applyProbeSnapshot(null)
+      else applyAdminProbeSnapshot(null)
       return
     }
-    applyProbeSnapshot(parsePaymentCenterProbeSnapshot(raw))
-  }, [applyProbeSnapshot])
+    if (isPaymentView) applyProbeSnapshot(parsePaymentCenterProbeSnapshot(raw))
+    else applyAdminProbeSnapshot(parseAdminConsoleProbeSnapshot(raw))
+  }, [applyProbeSnapshot, applyAdminProbeSnapshot, isPaymentView])
   useInsertionEffect(() => {
     probeRef.current = () => void runProbe()
   })
@@ -399,9 +725,10 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   }, [active, startBootstrap])
 
   // Theme flip: rewrite the cookie, then reload the live guest (the bootstrap
-  // already applied the theme active at first load).
+  // already applied the theme active at first load). Payment kind only — the
+  // admin consoles keep the backend's own (light) theme this cycle.
   useEffect(() => {
-    if (!bootstrapStartedRef.current) return
+    if (!bootstrapStartedRef.current || !isPaymentView) return
     const theme = isDark ? 'dark' : 'light'
     if (lastThemeRef.current === theme) return
     lastThemeRef.current = theme
@@ -413,10 +740,12 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       }
       callWebviewMethod(webviewRef.current, 'reload')
     })()
-  }, [isDark])
+  }, [isDark, isPaymentView])
 
   // Leaving: deactivation or unmount-while-active reports exactly once per
-  // activation; a background (inactive) close stays silent.
+  // activation; a background (inactive) close stays silent. Payment reports
+  // onPaymentCenterLeft; admin consoles report onAdminConsoleLeft (rule 08's
+  // leaving-the-console trigger).
   useEffect(() => {
     if (active) {
       wasActiveRef.current = true
@@ -424,12 +753,16 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     }
     if (wasActiveRef.current) {
       wasActiveRef.current = false
-      onLeftRef.current?.()
+      if (isPaymentView) onLeftRef.current?.()
+      else onAdminLeftRef.current?.()
     }
-  }, [active])
+  }, [active, isPaymentView])
   useEffect(() => () => {
-    if (wasActiveRef.current) onLeftRef.current?.()
-  }, [])
+    if (wasActiveRef.current) {
+      if (isPaymentView) onLeftRef.current?.()
+      else onAdminLeftRef.current?.()
+    }
+  }, [isPaymentView])
 
   // Guest event wiring — re-attached per mount (key remounts included).
   // The element that has actually attached (`did-attach`): a re-run of this
@@ -459,17 +792,39 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       updateNavigationState()
       scheduleRef.current!.scheduleAfterStopLoading()
     }
-    const navigated = () => {
+    const navigated = (event: Event) => {
       updateNavigationState()
       probeRef.current()
+      // create-enterprise only: watch the create→`/enterprise/<new id>/…`
+      // jump (full page AND in-page routes both land here). Any jump off the
+      // create page is rule 08's forced space-list read (interval bypassed
+      // inside the space context).
+      if (config?.tracksCreation) {
+        const rawUrl = (event as any).url
+        if (typeof rawUrl === 'string') {
+          try {
+            const path = new URL(rawUrl).pathname
+            const spaceIds = liveScopeRef.current?.spaceIds ?? []
+            const outcome = creationTrackerRef.current!.notePath(path, spaceIds)
+            if (outcome.leftCreatePage) {
+              void spaceRefreshRef.current?.({ force: true })
+            }
+            if (outcome.createdId) onCreatedRef.current?.(outcome.createdId)
+          } catch {
+            // A non-URL navigation payload is ignored — never a creation.
+          }
+        }
+      }
     }
     const titleUpdated = (event: Event) => {
       const title = (event as any).title as string | undefined
-      if (title) updateTabInfo({ id: tab.id, title })
+      // Admin tabs never take the page's title — the tab title stays the
+      // per-kind constant (render-time resolved).
+      if (title && isPaymentView) updateTabInfo({ id: tab.id, title })
     }
     const faviconUpdated = (event: Event) => {
       const favicons = (event as any).favicons as string[] | undefined
-      if (favicons?.[0]) updateTabInfo({ id: tab.id, favicon: favicons[0] })
+      if (favicons?.[0] && isPaymentView) updateTabInfo({ id: tab.id, favicon: favicons[0] })
     }
     const newWindow = (event: Event) => {
       event.preventDefault()
@@ -539,7 +894,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       clearAttachWatchdog()
       scheduleRef.current!.cancel()
     }
-  }, [entryUrl, isPaymentView, loadKey, phase, tab.id, updateTabInfo, fail, watchdogTimers])
+  }, [entryUrl, isPaymentView, loadKey, phase, tab.id, updateTabInfo, fail, watchdogTimers, config])
 
   // Nav controls are registered ALWAYS (even before the guest exists), so the
   // top bar shows ←/→/reload for this tab from the start.
@@ -561,6 +916,18 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
         callWebviewMethod(webview, 'stop')
         return
       }
+      if (adminTab) {
+        // Admin manual reload re-runs entry resolution — never a plain
+        // reload of the current page (决定 3e). Rejection memory and the
+        // creation tracker reset with the fresh resolution.
+        rejectionMemoryRef.current!.clearFor(adminTab.accountId, adminTab.kind)
+        creationTrackerRef.current!.reset()
+        budgetRef.current!.resetAfterManualReload()
+        bootstrapStartedRef.current = false
+        setPhase('idle')
+        startBootstrap()
+        return
+      }
       // Manual reload refills the renewal budget (explicit user retry).
       budgetRef.current!.resetAfterManualReload()
       callWebviewMethod(webview, 'reload')
@@ -569,7 +936,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     // No guest yet: bump the remount key and re-run entry resolution.
     setLoadKey((key) => key + 1)
     retry()
-  }, [retry, tab.isLoading])
+  }, [retry, tab.isLoading, adminTab, startBootstrap])
 
   const navigationControls = useMemo<WebAppNavigationControls>(() => ({
     canGoBack,

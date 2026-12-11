@@ -11,7 +11,11 @@ import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredA
 import type { WebElementReference } from '@polo-ai/core/types'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
-import { openPaymentCenterTabAtom } from '@/atoms/tab-browser'
+import { openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-browser'
+import { useAdminEntries } from './hooks/useAdminEntries'
+import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
+import { markAdminConsoleClickOrigin } from './lib/admin-console-session'
+import type { AdminConsoleTabKind } from '../shared/types'
 import type { SessionDraft, DraftAttachmentRef } from '@polo-ai/shared/config'
 import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOptions'
 import { defaultSessionOptions, mergeSessionOptions } from './hooks/useSessionOptions'
@@ -2956,6 +2960,66 @@ export default function App() {
     store.set(openPaymentCenterTabAtom, { ...scope, title: i18n.t('topbar.account.payment') })
   }, [store])
 
+  // POO-326 U7: the shared admin-entries read (one instance for the whole
+  // app) and the creation toast controller.
+  const { entries: adminEntries, refreshIfStale: refreshAdminEntriesIfStale, refreshNow: refreshAdminEntriesNow } = useAdminEntries()
+  const { showEnterpriseCreatedToast } = useEnterpriseCreatedNotice()
+
+  // POO-326 U7: the three console entries' tab flow — mark the click origin
+  // (the view's error face distinguishes a click-opened tab from a
+  // restart-restored one) then open-or-focus the kind's singleton tab. Only
+  // the identity enters the tab model; the handoff ticket stays in the view.
+  const openAdminConsoleTab = useCallback((scope: { accountId: string; kind: AdminConsoleTabKind }) => {
+    markAdminConsoleClickOrigin(scope.accountId, scope.kind)
+    const titleKey = scope.kind === 'creator-center'
+      ? 'topbar.account.creatorCenter'
+      : scope.kind === 'create-enterprise'
+        ? 'productSpace.switcher.createEnterprise'
+        : 'topbar.account.enterpriseAdmin'
+    store.set(openAdminConsoleTabAtom, { accountId: scope.accountId, kind: scope.kind, title: i18n.t(titleKey) })
+  }, [store])
+
+  // POO-326 U7 (rule 08): leaving an embedded admin console tab — the silent,
+  // throttled space-list read AND admin-entries read. Skipped mid-switch
+  // (the space hook fences the rest).
+  const onAdminConsoleLeft = useCallback(() => {
+    if (!productSpaceRef.current.activeProductSpaceId || productSpaceRef.current.pendingSwitch) return
+    void refreshProductSpacesIfStale()
+    refreshAdminEntriesIfStale()
+  }, [refreshProductSpacesIfStale, refreshAdminEntriesIfStale])
+
+  // POO-326 U7: the entries read — throttled by default, `{ force: true }`
+  // for the creation-success and qualification-refusal re-reads.
+  const refreshAdminEntries = useCallback((options?: { force?: boolean }) => {
+    if (options?.force) refreshAdminEntriesNow()
+    else refreshAdminEntriesIfStale()
+  }, [refreshAdminEntriesIfStale, refreshAdminEntriesNow])
+
+  // POO-326 U7 (rule 07): the create-enterprise tab reported a fresh
+  // enterprise. Force-read the space list (interval bypassed — rule 08) and
+  // the entries once, resolve the name from the FRESH list, and show the
+  // toast. No name → no toast (failure silent, 决定 4).
+  const onEnterpriseCreated = useCallback((enterpriseId: string) => {
+    void (async () => {
+      const list = await refreshProductSpacesIfStale({ force: true })
+      refreshAdminEntriesNow()
+      const source = list ?? productSpaceRef.current.productSpaces
+      const name = source.find(space => space.id === enterpriseId)?.name
+      if (!name) return
+      showEnterpriseCreatedToast({ id: enterpriseId, name }, (targetId) => {
+        void requestSwitch(targetId)
+      })
+    })()
+  }, [refreshProductSpacesIfStale, refreshAdminEntriesNow, showEnterpriseCreatedToast, requestSwitch])
+
+  // POO-326 U7: the entries read rides login readiness — a fresh account
+  // always gets one throttled read; the previous account's cache is dropped
+  // by the account change (gates fail closed until the read lands).
+  const adminUserId = currentAdminUser?.userId ?? null
+  useEffect(() => {
+    if (adminUserId) refreshAdminEntriesIfStale()
+  }, [adminUserId, refreshAdminEntriesIfStale])
+
   // POO-259 PAY-TAB-11: leaving the payment tab silently re-checks billing
   // through the same canonical read as the banner. Wrapped in an arrow
   // function on purpose — handleRecheckBilling takes an options object, and
@@ -3802,6 +3866,12 @@ export default function App() {
     // POO-259: the embedded payment center entry + its leave hook.
     openPaymentCenter,
     onPaymentCenterLeft,
+    // POO-326 U7: the three embedded console entries.
+    openAdminConsoleTab,
+    onAdminConsoleLeft,
+    adminEntries,
+    refreshAdminEntries,
+    onEnterpriseCreated,
     currentAdminUser,
     onAdminLogout: handleAdminLogout,
     refreshLlmConnections,
@@ -3868,6 +3938,11 @@ export default function App() {
     billingRefresh.busy,
     openPaymentCenter,
     onPaymentCenterLeft,
+    openAdminConsoleTab,
+    onAdminConsoleLeft,
+    adminEntries,
+    refreshAdminEntries,
+    onEnterpriseCreated,
     currentAdminUser,
     handleAdminLogout,
     refreshLlmConnections,
