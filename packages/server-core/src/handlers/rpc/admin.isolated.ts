@@ -6919,4 +6919,26 @@ describe('POO-334 LIST_ORGANIZATIONS embedded-refresh regression', () => {
     expect(adminSessionEnding).toHaveBeenCalledTimes(1)
     expect(adminSessionEnding).toHaveBeenCalledWith('user-1')
   })
+
+  it('gives the roster HTTP 401 priority over a conflicting body code=FORBIDDEN and ends the session instead of the POL-88 empty roster', async () => {
+    signedIn()
+    adminClientBehavior.listOrganizations = async () => {
+      // The shared client surfaces an HTTP 401 whose body carries an
+      // organization-level code as an AdminError holding BOTH the status and
+      // that code (client.ts createError) — the 401 status must win over the
+      // body code, so this ends the session instead of degrading to the
+      // POL-88 "no publish target" empty roster.
+      throw new TestAdminError('forbidden', 'FORBIDDEN', { status: 401 })
+    }
+    const { listOrganizations } = createHarness()
+
+    expect(await listOrganizations(context)).toMatchObject({
+      success: false,
+      errorCode: 'FORBIDDEN',
+      status: 401,
+    })
+    expect(managerState.tokens).toBeNull()
+    expect(adminSessionEnding).toHaveBeenCalledTimes(1)
+    expect(adminSessionEnding).toHaveBeenCalledWith('user-1')
+  })
 })
