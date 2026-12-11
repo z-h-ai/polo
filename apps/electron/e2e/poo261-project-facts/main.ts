@@ -924,7 +924,7 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
     forensic = await js<string>(`(() => {
       const tab = document.querySelector('[data-testid="pc-tabs"] [data-state="active"]')?.getAttribute('data-testid') ?? 'none'
       const lib = Boolean(document.querySelector('[data-testid="pc-library"]'))
-      const facts = Boolean(document.querySelector('[data-testid="pc-facts-pane"]'))
+      const kind = Array.from(document.querySelectorAll('[data-testid^="pc-kind-filter-"]')).find(b => b.getAttribute('aria-pressed') === 'true')?.getAttribute('data-testid') ?? 'none'
       const rows = document.querySelectorAll('[data-testid^="pc-asset-row-"]').length
       const factRows = document.querySelectorAll('[data-testid^="pc-fact-row-"]').length
       const detail = document.querySelector('[data-testid="pc-fact-detail"], [data-testid="pc-fact-detail-create"], [data-testid="pc-entry-editor"]')
@@ -934,7 +934,7 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
       const distill = Boolean(document.querySelector('[data-testid="pc-distill-card"]'))
       const refs = Boolean(document.querySelector('[data-testid="pc-refs-row"]'))
       const related = document.querySelector('[data-testid="pc-related-box"]')?.getAttribute('data-state') ?? 'absent'
-      return \`tab=\${tab} lib=\${lib} facts=\${facts} rows=\${rows} factRows=\${factRows} detail=\${Boolean(detail)} err=\${err} toast=\${JSON.stringify(toast)} distill=\${distill} refs=\${refs} related=\${related}\`
+      return \`tab=\${tab} lib=\${lib} kind=\${kind} rows=\${rows} factRows=\${factRows} detail=\${Boolean(detail)} err=\${err} toast=\${JSON.stringify(toast)} distill=\${distill} refs=\${refs} related=\${related}\`
     })()`)
   } catch (e) {
     forensic = `forensic failed: ${String(e).slice(0, 80)}`
@@ -980,13 +980,17 @@ const T = {
   tabFiles: '[data-testid="pc-tab-files"]',
   tabFacts: '[data-testid="pc-tab-facts"]',
   library: '[data-testid="pc-library"]',
-  factsPane: '[data-testid="pc-facts-pane"]',
+  // POO-328: the facts pane is gone — the merged library's list is pc-list
+  // and its trash facts page keeps pc-facts-list.
+  list: '[data-testid="pc-list"]',
   factsList: '[data-testid="pc-facts-list"]',
   factsNew: '[data-testid="pc-facts-new"]',
-  factsSearch: '[data-testid="pc-facts-search"]',
-  factKindOf: (kind: string) => `[data-testid="pc-facts-kind-${kind}"]`,
+  // POO-328 D13: the merged library's type filter (替代 pc-facts-kind-*) —
+  // 全部 / 文件 / 事实源文件 / 事实.
+  kindOf: (kind: string) => `[data-testid="pc-kind-filter-${kind}"]`,
   factViewArchived: '[data-testid="pc-facts-view-archived"]',
-  factViewTrash: '[data-testid="pc-facts-view-trash"]',
+  trashKindFiles: '[data-testid="pc-trash-kind-files"]',
+  trashKindFacts: '[data-testid="pc-trash-kind-facts"]',
   factRowOf: (kind: string, id: string) => `[data-testid="pc-fact-row-${kind}-${id}"]`,
   factMenuOf: (id: string) => `[data-testid="pc-fact-menu-${id}"]`,
   factDetail: '[data-testid="pc-fact-detail"]',
@@ -1006,8 +1010,8 @@ const T = {
   relatedList: '[data-testid="pc-related-list"]',
   sourceNoticeIcon: '[data-testid="pc-source-notice-icon"]',
   uploadButton: '[data-testid="pc-upload-button"]',
+  trashButtonOf: '[data-testid="pc-trash-button"]',
   search: '[data-testid="pc-search"]',
-  factSourceFilter: '[data-testid="pc-factsource-filter"]',
   bookmarkOf: (assetId: string) => `[data-testid="pc-asset-bookmark-${assetId}"]`,
   rowMenu: (assetId: string) => `[data-testid="pc-asset-menu-${assetId}"]`,
   rowAction: (assetId: string, action: string) => `[data-testid="pc-asset-action-${action}-${assetId}"]`,
@@ -1044,22 +1048,21 @@ const clickTab = async (testId: string) => {
     await delay(250)
     return
   }
-  const pressedOf = (tab: 'files' | 'facts') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
+  // POO-328 D1: ONE view button (文件) — clicking the active one returns to
+  // messages. Radix strip = compact fallback (消息/文件).
+  const pressedOf = (tab: 'files') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
   const tabId = testId.replace('[data-testid="', '').replace('"]', '')
   const short = tabId.replace('pc-tab-', '')
   if (short === 'messages') {
     const filesPressed = await pressedOf('files')
-    const factsPressed = await pressedOf('facts')
-    if (filesPressed !== 'true' && factsPressed !== 'true') return
-    if (filesPressed === 'true') await js<boolean>(`window.__poo261.click('${T.tabFiles}')`)
-    else await js<boolean>(`window.__poo261.click('${T.tabFacts}')`)
-    const back = await probeUntil(async () =>
-      (await pressedOf('files')) === 'false' && (await pressedOf('facts')) === 'false', 3000)
+    if (filesPressed !== 'true') return
+    await js<boolean>(`window.__poo261.click('${T.tabFiles}')`)
+    const back = await probeUntil(async () => (await pressedOf('files')) === 'false', 3000)
     if (!back) throw new Error('view buttons never returned to messages')
     mark('tab=messages')
     return
   }
-  const shortId = short as 'files' | 'facts'
+  const shortId = short as 'files'
   if (await pressedOf(shortId) === 'true') { mark(`tab=${short}/already`); return }
   for (const mode of ['pointer', 'key', 'click']) {
     if (mode === 'key') await js<boolean>(`window.__poo261.pressEnterOn('${testId}')`)
@@ -1154,25 +1157,30 @@ async function scenarioSmoke() {
   check('[S0] C2/C6 新通道全数暴露', await js<boolean>(`['pcListAssetVersions','pcListFacts','pcCreateEntry','pcUpdateEntry','pcDeleteEntry','pcListEntryVersions','pcGetEntryVersion','pcRestoreEntryVersion','pcArchiveEntry','pcUnarchiveEntry','pcRestoreEntry','pcRelatedEntries','pcGetDigest','pcFetchProjectFile'].every(m => typeof window.electronAPI[m] === 'function')`))
   check('[S0] 挂载面所需 electronAPI 方法齐备', await js<boolean>(`['getSessionMessages','getSessions','readPreferences','getHomeDir','getWindowFocusState','onWindowFocusChange','getSendMessageKey','getPendingPlanExecution'].every(m => typeof window.electronAPI[m] === 'function')`))
   // The project session mounts the project surface (fixture session carries
-  // projectId — the POO-205 project-surface gate). POO-221 D2 desktop form:
-  // 文件/事实 ride the header's ViewButtons.
+  // projectId — the POO-205 project-surface gate). POO-328 D1 desktop form:
+  // ONE 文件 icon rides the header's ViewButtons.
   await until(projectSurfaceReady, 15000)
   const viewButtonCount = await js<number>(`window.__poo261.count('${T.viewButtons} button')`)
   const stripTabCount = await js<number>(`window.__poo261.count('${T.tabs} [role="tab"]')`)
-  check('[S0] 项目会话三分区视图面挂载（桌面=文件/事实按钮）', viewButtonCount === 2 || stripTabCount === 3, { viewButtonCount, stripTabCount })
+  const factsIconCount = await js<number>(`window.__poo261.count('${T.tabFacts}')`)
+  check('[S0] 项目会话视图面挂载（桌面=单个文件图标，事实图标已并入）', viewButtonCount === 1 || stripTabCount === 2, { viewButtonCount, stripTabCount, factsIconCount })
+  check('[S0] 头部无事实图标（POO-328 D1）', factsIconCount === 0, { factsIconCount })
   await capture('s0-smoke-facts-messages')
 }
 
-/** PF-18 前半: 顶栏「文件/事实」切换。 */
+/** PF-18 前半（POO-328 迁移）: 顶栏只有「文件」一个图标；消息↔文件切换。 */
 async function scenarioViewButtons() {
   await clickTab(T.tabFiles)
   await until(() => js<boolean>(`window.__poo261.q('${T.library}')`), 10000)
   await until(async () => (await js<number>(`window.__poo261.count('[data-testid^="pc-asset-row-"]')`)) >= 5, 10000)
   const filesPressed = await js<string>(`document.querySelector('${T.tabFiles}')?.getAttribute('aria-pressed') ?? 'missing'`)
   check('[PF-18a] 文件分区打开且顶栏文件按钮按压态', filesPressed === 'true', { filesPressed })
-  const factsHiddenOnFiles = await js<number>(`window.__poo261.count('${T.factsPane}')`)
-  const factsPaneDisplay = await js<string>(`document.querySelector('${T.factsPane}') ? getComputedStyle(document.querySelector('${T.factsPane}').parentElement).display : 'absent'`)
-  check('[PF-18a] 文件分区下事实页不渲染（面板 keep-mounted 隐藏）', factsHiddenOnFiles === 0 || factsPaneDisplay === 'none', { factsHiddenOnFiles, factsPaneDisplay })
+  // POO-328 D1: no second icon — the facts icon is gone from the header.
+  const factsIconOnFiles = await js<number>(`window.__poo261.count('${T.tabFacts}')`)
+  check('[PF-18a] 头部只有文件一个视图图标（无事实图标）', factsIconOnFiles === 0, { factsIconOnFiles })
+  // The merged library shows the type filter row (全部 default).
+  const kindSelected = await js<string>(`Array.from(document.querySelectorAll('[data-testid^="pc-kind-filter-"]')).find(b => b.getAttribute('aria-pressed') === 'true')?.getAttribute('data-testid') ?? 'none'`)
+  check('[PF-18a] 合并库筛选条默认「全部」', kindSelected === 'pc-kind-filter-all', { kindSelected })
   await capture('pf18-files-view')
 
   // The draft must be typed on the VISIBLE messages tab first.
@@ -1180,13 +1188,11 @@ async function scenarioViewButtons() {
   await delay(150)
   await js<boolean>(`window.__poo261.typeInto('[data-tutorial="chat-input"]', '分区切换草稿')`)
   await delay(150)
-  await clickTab(T.tabFacts)
-  await until(() => js<boolean>(`window.__poo261.q('${T.factsPane}')`), 10000)
-  check('[PF-18a] 事实分区打开出现事实页', await js<boolean>(`window.__poo261.q('${T.factsPane}')`))
+  await clickTab(T.tabFiles)
+  await until(() => js<boolean>(`window.__poo261.q('${T.library}')`), 10000)
+  check('[PF-18a] 文件分区再次打开出现合并库', await js<boolean>(`window.__poo261.q('${T.library}')`))
   await capture('pf18-facts-view')
 
-  await clickTab(T.tabFiles)
-  await delay(120)
   await clickTab(T.tabMessages)
   await delay(200)
   const inputAfterLoop = await js<string>('window.__poo261.inputValue()')
@@ -1194,55 +1200,69 @@ async function scenarioViewButtons() {
   await js<boolean>(`(() => { const el = document.querySelector('[data-tutorial="chat-input"]'); el.focus(); document.execCommand('selectAll'); document.execCommand('insertText', false, ''); return true })()`)
 }
 
-/** PF-18: 事实页分段筛选 + 已归档/回收站 + 点条目右侧详情。 */
+/** PF-18（POO-328 迁移）: 类型筛选 + 已归档开关 + 回收站「文件 | 事实」切换 + 点条目右侧详情。 */
 async function scenarioFactsSegments() {
-  await clickTab(T.tabFacts)
-  await until(() => js<boolean>(`window.__poo261.q('${T.factsList}')`), 10000)
+  await clickTab(T.tabFiles)
+  await until(() => js<boolean>(`window.__poo261.q('${T.list}')`), 10000)
 
-  // 全部：条目 4 + 事实源文件 1（as-facts-req 已标记）。
+  // 全部（默认）：混排 = 活跃文件行（5，旧规格已回收）+ 条目行（4）——合并页
+  // 的文件一律是文件行样式。
   const allEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
-  const allAssets = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-asset-"]')`)
-  check('[PF-18] 全部分段=条目+文件混合', allEntries === 4 && allAssets === 1, { allEntries, allAssets })
-
-  // 条目分段：只有条目行。
-  await js<boolean>(`window.__poo261.click('${T.factKindOf('entries')}')`)
-  await delay(500)
-  const entryKindEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
-  const entryKindAssets = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-asset-"]')`)
-  check('[PF-18] 条目分段只留条目行', entryKindEntries === 4 && entryKindAssets === 0, { entryKindEntries, entryKindAssets })
+  const allAssets = await js<number>(`window.__poo261.count('[data-testid^="pc-asset-row-"]')`)
+  check('[PF-18] 全部类型=文件行+条目行混排', allEntries === 4 && allAssets === 5, { allEntries, allAssets })
   await capture('pf18-kind-entries')
 
-  // 文件分段：只有文件行（事实源）。
-  await js<boolean>(`window.__poo261.click('${T.factKindOf('files')}')`)
+  // 事实类型：只剩条目行。
+  await js<boolean>(`window.__poo261.click('${T.kindOf('facts')}')`)
   await delay(500)
-  const fileKindEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
-  const fileKindAssets = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-asset-"]')`)
-  check('[PF-18] 文件分段只留事实源文件行', fileKindEntries === 0 && fileKindAssets === 1, { fileKindEntries, fileKindAssets })
-  await capture('pf18-kind-files')
+  const factsKindEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
+  const factsKindAssets = await js<number>(`window.__poo261.count('[data-testid^="pc-asset-row-"]')`)
+  check('[PF-18] 事实类型只留条目行', factsKindEntries === 4 && factsKindAssets === 0, { factsKindEntries, factsKindAssets })
+  await capture('pf18-kind-facts')
 
-  // 回到全部；分段 chips 只在活跃视图出现。
-  await js<boolean>(`window.__poo261.click('${T.factKindOf('all')}')`)
+  // 事实源文件类型：只剩被标记的文件（AssetRow）。
+  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
+  await delay(500)
+  const factSourceEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
+  const factSourceAssets = await js<number>(`window.__poo261.count('[data-testid^="pc-asset-row-"]')`)
+  check('[PF-18] 事实源文件类型只留已标记文件', factSourceEntries === 0 && factSourceAssets === 1, { factSourceEntries, factSourceAssets })
+  await capture('pf18-kind-factsource')
+
+  // 回到全部；状态筛选三 chip 在（无「全部」chip）。
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
   await delay(400)
+  const statusChips = await js<number>(`window.__poo261.count('[data-testid^="pc-status-filter-"]')`)
+  const statusAllChip = await js<number>(`window.__poo261.count('[data-testid="pc-status-filter-all"]')`)
+  check('[PF-18] 状态筛选三 chip 且无「全部」chip', statusChips === 3 && statusAllChip === 0, { statusChips, statusAllChip })
 
-  // 已归档视图（右端）：只有已归档条目，分段 chips 消失。
+  // 已归档开关（右端）：只有已归档条目，类型与状态筛选隐藏。
   await js<boolean>(`window.__poo261.click('${T.factViewArchived}')`)
   await delay(600)
   const archivedEntries = await js<number>(`window.__poo261.count('[data-testid="pc-fact-row-entry-fe-archived-note"]')`)
-  const archivedSegments = await js<number>(`window.__poo261.count('${T.factKindOf('all')}')`)
-  check('[PF-18] 已归档视图只有归档条目且分段隐藏', archivedEntries === 1 && archivedSegments === 0, { archivedEntries, archivedSegments })
+  const archivedKinds = await js<number>(`window.__poo261.count('${T.kindOf('all')}')`)
+  const archivedStatus = await js<number>(`window.__poo261.count('[data-testid^="pc-status-filter-"]')`)
+  check('[PF-18] 已归档视图只有归档条目且类型/状态筛选隐藏', archivedEntries === 1 && archivedKinds === 0 && archivedStatus === 0, { archivedEntries, archivedKinds, archivedStatus })
   await capture('pf18-view-archived')
 
-  // 回收站视图：只有回收站条目。
-  await js<boolean>(`window.__poo261.click('${T.factViewTrash}')`)
-  await delay(600)
-  const trashedEntries = await js<number>(`window.__poo261.count('[data-testid="pc-fact-row-entry-fe-trashed-note"]')`)
-  check('[PF-18] 回收站视图只有回收站条目', trashedEntries === 1, { trashedEntries })
-  await capture('pf18-view-trash')
-
-  // 回到活跃视图 → 点条目 → 右侧详情（宽窗口 detail column）。
-  await js<boolean>(`window.__poo261.click('${T.factViewTrash}')`)
+  // 关掉开关回默认列表。
+  await js<boolean>(`window.__poo261.click('${T.factViewArchived}')`)
   await delay(500)
   await until(() => js<boolean>(`window.__poo261.q('${T.factRowOf('entry', 'fe-conclusion')}')`), 8000)
+
+  // 回收站：工具栏单入口 → 「文件 | 事实」切换（默认文件）。
+  await js<boolean>(`window.__poo261.click('${T.trashButtonOf}')`)
+  await until(() => js<boolean>(`window.__poo261.q('[data-testid="pc-library-trash"]')`), 8000)
+  const filesKindPressed = await js<string>(`document.querySelector('${T.trashKindFiles}')?.getAttribute('aria-pressed') ?? 'missing'`)
+  check('[PF-18] 回收站默认在「文件」页', filesKindPressed === 'true', { filesKindPressed })
+  await js<boolean>(`window.__poo261.click('${T.trashKindFacts}')`)
+  await until(() => js<boolean>(`window.__poo261.q('${T.factsList}')`), 8000)
+  const trashedEntries = await js<number>(`window.__poo261.count('[data-testid="pc-fact-row-entry-fe-trashed-note"]')`)
+  check('[PF-18] 回收站「事实」页只有回收站条目', trashedEntries === 1, { trashedEntries })
+  await capture('pf18-view-trash')
+
+  // 页内「← 返回」回到列表 → 点条目 → 右侧详情（宽窗口 detail column）。
+  await js<boolean>(`window.__poo261.click('[data-testid="pc-facts-trash-back"]')`)
+  await until(() => js<boolean>(`window.__poo261.q('${T.list}')`), 8000)
   await js<boolean>(`window.__poo261.click('${T.factRowOf('entry', 'fe-conclusion')}')`)
   await until(() => js<boolean>(`window.__poo261.q('${T.factDetail}')`), 8000)
   const detailKind = await js<string>(`document.querySelector('${T.factDetail}')?.getAttribute('data-detail-kind')`)
@@ -1264,6 +1284,10 @@ async function scenarioFactsSegments() {
 async function scenarioFileRows() {
   await clickTab(T.tabFiles)
   await until(() => js<boolean>(`window.__poo261.q('${T.library}')`), 8000)
+  // POO-328: the merged page persists its type filter across scenarios —
+  // force 全部 before any row-count expectation.
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
+  await delay(400)
   await until(async () => (await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)) >= 5, 10000)
 
   // 副行来源（PF-01/05）。
@@ -1296,16 +1320,48 @@ async function scenarioFileRows() {
   check('[PF-17] 书签标记 toast=「已设为事实源」', (await toastText()).includes(confirmedToastCopy), { toastNow: (await toastText()).slice(0, 120) })
   await capture('pf17-bookmark-marked')
 
-  // 书签复位（fixture 回到基线：该文件不进事实页文件分组）。
+  // 书签复位（fixture 回到基线：该文件不进事实源分组），PF-17 序列再重标。
   await js<boolean>(`window.__poo261.click('${T.bookmarkOf('as-facts-design')}')`)
   await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'false', 8000)
 
-  // 「只看事实源」筛选（PF-17 的文件页入口）。
-  await js<boolean>(`window.__poo261.click('${T.factSourceFilter}')`)
+  // ── PF-17 重写（POO-328）: 类型筛选「事实源文件」替代「只看事实源」。──
+  // 夹具基线唯一确认文件是 as-facts-req。进页面不勾选时混排含条目；
+  // 点「事实源文件」只剩 as-facts-req；书签标记 as-facts-design 后变 2 行，
+  // 复位后回 1 行。
+  await until(async () => (await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)) >= 1, 8000)
+  const mixedEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
+  check('[PF-17] 进页面不勾选时混排含事实条目', mixedEntries >= 1, { mixedEntries })
+
+  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
   await delay(600)
   const factSourceRows = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)
-  check('[PF-17] 只看事实源只留已标记文件', factSourceRows === 1, { factSourceRows })
-  await js<boolean>(`window.__poo261.click('${T.factSourceFilter}')`)
+  const factSourceFactRows = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-fact-row-"]')`)
+  check('[PF-17] 事实源文件类型只留 as-facts-req', factSourceRows === 1 && factSourceFactRows === 0
+    && Boolean(await js<boolean>(`window.__poo261.q('[data-testid="pc-asset-row-as-facts-req"]')`)), { factSourceRows, factSourceFactRows })
+  await capture('pf17-kind-factsource')
+
+  // 回「全部」标记第二个文件，再回「事实源文件」看 2 行。
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
+  await delay(500)
+  await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'false', 8000)
+  await js<boolean>(`window.__poo261.click('${T.bookmarkOf('as-facts-design')}')`)
+  await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'true', 8000)
+  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
+  await delay(600)
+  const factSourceRowsAfterMark = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)
+  check('[PF-17] 标记第二个文件后事实源类型=2 行', factSourceRowsAfterMark === 2, { factSourceRowsAfterMark })
+  await capture('pf17-factsource-two-rows')
+
+  // 书签复位（fixture 回到基线），类型复位后回 1 行。
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
+  await delay(400)
+  await js<boolean>(`window.__poo261.click('${T.bookmarkOf('as-facts-design')}')`)
+  await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'false', 8000)
+  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
+  await delay(600)
+  const factSourceRowsAfterReset = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)
+  check('[PF-17] 复位后事实源类型回 1 行', factSourceRowsAfterReset === 1, { factSourceRowsAfterReset })
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
   await delay(400)
 }
 
@@ -1313,6 +1369,10 @@ async function scenarioFileRows() {
 async function scenarioVersionsPopover() {
   await clickTab(T.tabFiles)
   await until(() => js<boolean>(`window.__poo261.q('${T.library}')`), 8000)
+  // POO-328: the merged page persists its type filter across scenarios —
+  // force 全部 before any row-count expectation.
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
+  await delay(400)
   await clickMenuAction('as-facts-req', 'versions')
   await until(() => js<boolean>(`window.__poo261.q('${T.versionsPopover}')`), 8000)
   const titleCopy = (await i18nText('projectContext.versions.title')).trim()
@@ -1342,10 +1402,14 @@ async function scenarioVersionsPopover() {
   check('[PF-02] 关闭后浮层收起', !(await js<boolean>(`window.__poo261.q('${T.versionsOverlay}')`)))
 }
 
-/** PF-06/08 界面侧: 新建条目保存 wire + 相关条目盒防抖与失败降级。 */
+/** PF-06/08 界面侧（POO-328 迁移）: 新建条目保存 wire + 相关条目盒防抖与失败降级。 */
 async function scenarioEntryCreateAndRelated() {
-  await clickTab(T.tabFacts)
-  await until(() => js<boolean>(`window.__poo261.q('${T.factsList}')`), 10000)
+  await clickTab(T.tabFiles)
+  await until(() => js<boolean>(`window.__poo261.q('${T.list}')`), 10000)
+  // 类型切到「事实」再新建——保存后新条目出现在同一张列表。
+  await js<boolean>(`window.__poo261.click('${T.kindOf('facts')}')`)
+  await delay(500)
+  await until(() => js<boolean>(`window.__poo261.q('${T.factRowOf('entry', 'fe-conclusion')}')`), 10000)
 
   // 新建条目 → 编辑器出现在详情位。
   await js<boolean>(`window.__poo261.click('${T.factsNew}')`)
@@ -1385,8 +1449,8 @@ async function scenarioEntryCreateAndRelated() {
   await js<boolean>(`window.__poo261.click('${T.entrySave}')`)
   await until(async () => (await toastText()).includes('已保存'), 10000)
   check('[PF-06] 保存走 pcCreateEntry wire', pcMethodCount('pcCreateEntry') === createCallsBefore + 1, { before: createCallsBefore, after: pcMethodCount('pcCreateEntry') })
-  await until(async () => (await js<number>(`window.__poo261.count('${T.factsList}')`)) >= 1
-    && (await js<string>(`document.querySelector('${T.factsList}')?.textContent ?? ''`)).includes('验收环境的隔离约定二'), 10000)
+  await until(async () => (await js<number>(`window.__poo261.count('${T.list}')`)) >= 1
+    && (await js<string>(`document.querySelector('${T.list}')?.textContent ?? ''`)).includes('验收环境的隔离约定二'), 10000)
   check('[PF-06] 保存后列表出现新条目', true)
   await capture('pf06-entry-saved')
 
@@ -1468,21 +1532,23 @@ async function scenarioReferencesRow() {
   check('[PF-14] 文件项带层次标注（事实/资料）', listText.includes(materialLabel) && listText.includes('文件 v3'), { listText: listText.slice(0, 120) })
   await capture('pf14-refs-expanded')
 
-  const viewButtonPressed = (tab: 'files' | 'facts') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
+  // POO-328 D1: only the files view button exists now; the merged library is
+  // keep-mounted, so 隐藏与否按 VISIBILITY 判断（面板常驻挂载时 DOM 恒存在）。
+  const viewButtonPressed = (tab: 'files') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
+  const visibleLibraries = () => js<number>(`Array.from(document.querySelectorAll('${T.library}')).filter(el => el.getBoundingClientRect().width > 0).length`)
   const browserAreaRefCalls = (refId: string) => result.pcCalls.filter((call) => call.method === 'browserArea.openFile'
     && call.outcome === 'ok'
     && call.summary.includes(`"id":"${refId}"`)).length
 
   // POO-304 P2 review: 文件项点击 → 右侧栏开页签（browserArea.openFile 带
-  // ref），**不切分区**——文件页/事实页的视图按钮保持未按下。
+  // ref），**不切分区**——文件视图按钮保持未按下、合并库保持不可见。
   await js<boolean>(`window.__poo261.click('${T.refsItemOf('asset', 'as-facts-req')}')`)
   await until(async () => browserAreaRefCalls('as-facts-req') >= 1, 8000)
   check('[PF-14] 文件项点击走 browserArea.openFile wire（ref）', true, { calls: browserAreaRefCalls('as-facts-req') })
   await delay(400)
   const filesPressedAfterAsset = await viewButtonPressed('files')
-  const factsPressedAfterAsset = await viewButtonPressed('facts')
-  const libraryStillHidden = await js<number>(`window.__poo261.count('${T.library}')`)
-  check('[PF-14] 文件项点击不切分区（右侧栏页签承担预览）', filesPressedAfterAsset !== 'true' && factsPressedAfterAsset !== 'true' && libraryStillHidden === 0, { filesPressedAfterAsset, factsPressedAfterAsset, libraryStillHidden })
+  const libraryStillHidden = await visibleLibraries()
+  check('[PF-14] 文件项点击不切分区（右侧栏页签承担预览）', filesPressedAfterAsset !== 'true' && libraryStillHidden === 0, { filesPressedAfterAsset, libraryStillHidden })
   await capture('pf14-asset-opens-tab')
 
   // 条目项点击 → 同一 wire（ref: fact-entry），同样不切分区。
@@ -1491,8 +1557,8 @@ async function scenarioReferencesRow() {
   check('[PF-14] 条目项点击走 browserArea.openFile wire（ref）', true, { calls: browserAreaRefCalls('fe-acceptance') })
   await delay(400)
   const filesPressedAfterEntry = await viewButtonPressed('files')
-  const factsPressedAfterEntry = await viewButtonPressed('facts')
-  check('[PF-14] 条目项点击不切分区', filesPressedAfterEntry !== 'true' && factsPressedAfterEntry !== 'true', { filesPressedAfterEntry, factsPressedAfterEntry })
+  const libraryHiddenAfterEntry = await visibleLibraries()
+  check('[PF-14] 条目项点击不切分区', filesPressedAfterEntry !== 'true' && libraryHiddenAfterEntry === 0, { filesPressedAfterEntry, libraryHiddenAfterEntry })
   await capture('pf14-entry-opens-tab')
 
   // 页签菜单「在文件页中显示」：经 Main 戳在广播上的 revealRequest
@@ -1508,7 +1574,8 @@ async function scenarioReferencesRow() {
   check('[PF-14] 页签菜单「在文件页中显示」（revealRequest）→文件页并高亮该行', true)
   await capture('pf14-reveal-files')
 
-  // 页签菜单「在事实页打开」：同一路径，条目 → 事实页详情。
+  // 页签菜单「查看这条事实」（POO-328 D11 改名）：同一路径，条目 → 合并库
+  // 类型「事实」+ 详情打开。
   host.webContents.send('stub:browserAreaStateChanged', {
     workspaceId: WORKSPACE_ID,
     sessionId: SESSION_FACTS,
@@ -1516,16 +1583,20 @@ async function scenarioReferencesRow() {
     revealRequest: { kind: 'entry', id: 'fe-acceptance', nonce: Date.now() + 1 },
   })
   await until(() => js<boolean>(`window.__poo261.q('${T.factDetail}')`), 8000)
+  const revealKind = await js<string>(`Array.from(document.querySelectorAll('[data-testid^="pc-kind-filter-"]')).find(b => b.getAttribute('aria-pressed') === 'true')?.getAttribute('data-testid') ?? 'none'`)
   const detailTitle = (await js<string>(`document.querySelector('${T.factDetailTitle}')?.textContent ?? ''`)).trim()
-  check('[PF-14] 页签菜单「在事实页打开」（revealRequest）→事实页详情', detailTitle.includes('验收以三分区一致性为准'), { detailTitle })
+  check('[PF-14] 页签菜单「查看这条事实」（revealRequest）→合并库类型「事实」且详情打开', revealKind === 'pc-kind-filter-facts' && detailTitle.includes('验收以三分区一致性为准'), { revealKind, detailTitle })
   await capture('pf14-reveal-facts')
   await js<boolean>(`window.__poo261.click('${T.factDetailClose}')`)
   await delay(200)
 }
 
-/** PF-09 界面侧: 来源已变更图标（读时推导）+ 悬停说明。 */
+/** PF-09 界面侧（POO-328 迁移）: 来源已变更图标（读时推导）+ 悬停说明。 */
 async function scenarioSourceNotice() {
-  await clickTab(T.tabFacts)
+  await clickTab(T.tabFiles)
+  await until(() => js<boolean>(`window.__poo261.q('${T.list}')`), 10000)
+  await js<boolean>(`window.__poo261.click('${T.kindOf('facts')}')`)
+  await delay(500)
   await until(() => js<boolean>(`window.__poo261.q('${T.factRowOf('entry', 'fe-source-updated')}')`), 10000)
 
   // 读时推导：updated（来源文件已到 v3，条目指向 v2）与 deleted（来源已回收）。
@@ -1549,6 +1620,10 @@ async function scenarioSourceNotice() {
 async function scenarioFetchToLocal() {
   await clickTab(T.tabFiles)
   await until(() => js<boolean>(`window.__poo261.q('${T.library}')`), 8000)
+  // POO-328: the merged page persists its type filter across scenarios —
+  // force 全部 before any row-count expectation.
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
+  await delay(400)
   await until(async () => (await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)) >= 5, 10000)
 
   // 菜单项存在（带悬停说明：下载到项目文件夹并在文件夹中显示）。

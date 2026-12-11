@@ -3,11 +3,13 @@ import { useTranslation } from 'react-i18next'
 import { useAtomValue } from 'jotai'
 import * as Icons from 'lucide-react'
 import { toast } from 'sonner'
-import type { PcAssetDto } from '@polo-ai/shared/protocol'
+import type { PcAssetDto, PcEntryDto, PcEntrySummaryDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
+import { useAppShellContext } from '@/context/AppShellContext'
+import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useTheme } from '@/hooks/useTheme'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
@@ -21,6 +23,12 @@ import { AssetVersionsPopover } from './AssetVersionsPopover'
 import { ProjectAssetPreviewOverlay } from './ProjectAssetPreviewOverlay'
 import { ProjectCapabilityNotice } from './ProjectCapabilityNotice'
 import { ProjectTrashView } from './ProjectTrashView'
+import { FactDetailPanel } from './FactDetailPanel'
+import { FactListItem } from './FactListItem'
+import { ProjectFactsTrashSection } from './ProjectFactsTrashSection'
+import { ProjectLibraryFilterBar, PROJECT_LIBRARY_CHIP_IDLE, PROJECT_LIBRARY_CHIP_SELECTED, type ProjectLibraryKindFilter } from './ProjectLibraryFilterBar'
+import { mergeLibraryRows, type FactEntryItem } from './merge-library-rows'
+import { factsErrorKey, useProjectFacts, type FactItem } from './useProjectFacts'
 import {
   isPcCapabilityBlocked,
   projectContextErrorKey,
@@ -31,21 +39,21 @@ import {
 } from './useProjectAssets'
 
 /**
- * The files tab of the project surface (POO-196, POO-261): the team library
- * and the knowledge projection in ONE list — search, the 只看事实源 toggle,
- * the processing-status filter, upload (when the enterprise aggregate allows
- * sharing), the trash view and per-row actions. Every server mutation is
- * permission-checked server-side; this surface renders outcomes and maps
- * `pc_*` failures to user copy via useProjectAssets' shared table.
+ * The files page of the project surface (POO-196 → POO-328): the MERGED
+ * library — files and fact entries in ONE newest-first list behind a single
+ * search box, with the type filter (全部 / 文件 / 事实源文件 / 事实), the
+ * files-only processing-status chips, the right-end 已归档 toggle and ONE
+ * trash entry whose inside switches 「文件 | 事实」. The old facts page is
+ * gone (POO-328 D2): its hook (useProjectFacts) and its row/detail
+ * components carry over — a fact-entry click opens the 380px detail column
+ * beside the list (a list-covering detail layer when the shell is compact),
+ * a file click opens the browser-area preview as before. Every server
+ * mutation is permission-checked server-side; this surface renders outcomes
+ * and maps `pc_*` failures to user copy via the shared error tables.
  *
  * A disabled/unusable capability (consensus S-08+E-3) replaces the whole pane
  * with neutral guidance instead of an error face.
  */
-
-/** 状态 chips (Spec R8): 全部 / 可用 / 处理中 / 失败. `available` means
- * indexed + unsupported — a stored file that cannot be indexed is still
- * usable, never relabelled as full-text searchable (consensus S-09). */
-const STATUS_FILTERS: readonly PcStatusFilter[] = ['all', 'available', 'processing', 'failed']
 
 export interface ProjectFileLibraryProps {
   scope: PcScope
@@ -82,10 +90,23 @@ export interface ProjectFileLibraryProps {
   highlightAssetId?: { id: string } | null
   /**
    * POO-261 review fix (F8): acknowledges the jump — the library has taken
-   * the request over (reset its filters and highlighted the row), so the
-   * host can clear its own jump state.
+   * the request over (reset its filters and highlighted the row), so the host
+   * can clear its own jump state.
    */
   onHighlightConsumed?: () => void
+  /**
+   * POO-328 D10: the 「参考了」 fact-entry jump (carried over from the deleted
+   * facts pane). The library resets the page (type 事实, search/status/archived
+   * cleared), waits for the re-read, and opens the entry's detail; when the
+   * target is not on the loaded pages it is fetched directly (pcGetEntry) —
+   * no more waiting forever.
+   */
+  initialEntryId?: { id: string } | null
+  /**
+   * POO-328 D10: acknowledges the jump — the library has taken the request
+   * over, so the host can clear its own jump state.
+   */
+  onInitialEntryConsumed?: () => void
 }
 
 /** POO-304 (D10): the no-session overlay payload — `path` = the downloaded
@@ -105,10 +126,19 @@ interface PreviewState {
   sizeBytes?: number | null
 }
 
-export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed }: ProjectFileLibraryProps) {
+/** What the visible list shows, derived from the filter row (D3/D6). */
+type LibraryDisplayMode =
+  | 'merged'      // 全部, no status: files + entries, watermark-merged
+  | 'files-only'  // 文件 / 事实源文件, or 全部 with a status chip
+  | 'facts-only'  // 事实
+  | 'archived'    // the 已归档 toggle
+
+export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed, initialEntryId, onInitialEntryConsumed }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
+  const appShell = useAppShellContext()
+  const isCompactMode = appShell.isCompactMode ?? false
 
   const library = useProjectAssets({ scope, enabled: true, active })
   const {
@@ -147,6 +177,44 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   const [versionsAsset, setVersionsAsset] = React.useState<PcAssetDto | null>(null)
   const [preview, setPreview] = React.useState<PreviewState | null>(null)
   const [previewLoading, setPreviewLoading] = React.useState(false)
+
+  /* ── POO-328: the merged facts half (hook + filter state) ─────────────── */
+
+  const [kindFilter, setKindFilter] = React.useState<ProjectLibraryKindFilter>('all')
+  const [archivedOpen, setArchivedOpen] = React.useState(false)
+  const [trashKind, setTrashKind] = React.useState<'files' | 'facts'>('files')
+  const [selected, setSelected] = React.useState<FactItem | null>(null)
+  const [creating, setCreating] = React.useState(false)
+
+  // D3: the files hook stays on for the upload capability; the FACTS hook
+  // only issues requests (and polls) when entries are needed — 全部 without a
+  // status chip and 事实 need entries; 文件 / 事实源文件 and 全部-with-status
+  // don't; the archived view is entries-only again. One search box (D5) feeds
+  // both hooks; each keeps its own 300ms debounce.
+  const factsWanted = archivedOpen
+    || kindFilter === 'facts'
+    || (kindFilter === 'all' && filters.status === 'all')
+  const facts = useProjectFacts({ scope, enabled: factsWanted, active, initialKind: 'entries' })
+  const { setView: setFactsView } = facts
+
+  // The 已归档 toggle rides the hook's view (the wire answers archived
+  // entries only; the toggle itself closes the entry filter row).
+  React.useEffect(() => {
+    setFactsView(archivedOpen ? 'archived' : 'active')
+  }, [archivedOpen, setFactsView])
+
+  // D3: the 事实源文件 type rides the assets wire as `factSource=true` (the
+  // param of the retired 只看事实源 toggle); every other type clears it.
+  React.useEffect(() => {
+    const want = kindFilter === 'factsource' ? 'true' : null
+    setFilters((prev) => (prev.factSource === want ? prev : { ...prev, factSource: want }))
+  }, [kindFilter, setFilters])
+
+  // The facts trash section mounts its own hook instance (view: trash) — this
+  // main instance never enters trash.
+  React.useEffect(() => {
+    if (view === 'trash') setTrashKind('files')
+  }, [view])
 
   // Review R-11: the pane stays MOUNTED while hidden (X6), so a preview left
   // open would keep its document-level capture Esc listener registered —
@@ -628,29 +696,300 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     setFilters((prev) => ({ ...prev, ...patch }))
   }
 
-  const filtersActive = filters.factSource !== null || filters.status !== 'all' || debouncedQ.length > 0
+  /** D5: the ONE search box feeds both hooks (each debounces its own wire). */
+  const handleSearchChange = (value: string) => {
+    handleFiltersChange({ q: value })
+    facts.setQ(value)
+  }
+
+  const filtersActive = debouncedQ.length > 0 || filters.status !== 'all' || kindFilter !== 'all'
 
   // POO-261 review fix (F8): the 「参考了」 file jump — a jump into a filtered
-  // list (只看事实源 on, a search narrowing the view) would highlight a row
-  // that is not even rendered. The jump therefore RESETS those two filters
-  // first, then highlights the row; the request is consumed immediately (the
-  // highlight itself lives HERE until the next jump, so the host can clear
-  // its copy and a second click on the same reference fires afresh).
+  // list (a narrowed type filter, a search) would highlight a row that is not
+  // even rendered. The jump therefore RESETS the page first (POO-328: type
+  // 全部, archived closed, search/status cleared), then highlights the row;
+  // the request is consumed immediately (the highlight itself lives HERE until
+  // the next jump, so the host can clear its copy and a second click on the
+  // same reference fires afresh).
   const [highlightedAssetId, setHighlightedAssetId] = React.useState<string | null>(null)
   const onHighlightConsumedRef = React.useRef(onHighlightConsumed)
   onHighlightConsumedRef.current = onHighlightConsumed
   React.useEffect(() => {
     if (!highlightAssetId) return
-    // POO-261 review follow-up: the trash view and the status filter can hide
-    // the target row just like the fact-source toggle and search do, so the
-    // jump resets all of them (landing on the default active view).
-    setFilters((prev) => (prev.factSource === null && prev.q === '' && prev.status === 'all'
-      ? prev
-      : { ...prev, factSource: null, q: '', status: 'all' }))
+    // The trash view can hide the target row just like the filters do, so the
+    // jump lands on the default active view.
+    setKindFilter('all')
+    setArchivedOpen(false)
+    setFilters((prev) => (prev.q === '' && prev.status === 'all' ? prev : { ...prev, q: '', status: 'all' }))
+    if (facts.q !== '') facts.setQ('')
     if (view !== 'active') setView('active')
     setHighlightedAssetId(highlightAssetId.id)
     onHighlightConsumedRef.current?.()
-  }, [highlightAssetId, view, setView])
+  }, [highlightAssetId, view, setView, facts])
+
+  /* ── POO-328: merged list, detail, quick actions ───────────────────────── */
+
+  const entryItems = React.useMemo(
+    () => facts.items.filter((item): item is FactEntryItem => item.kind === 'entry'),
+    [facts.items],
+  )
+
+  // D4: the watermark merge — only the 全部 view (no status chip) shows both
+  // sources at once; the other modes render a single source straight through.
+  const displayMode: LibraryDisplayMode = archivedOpen
+    ? 'archived'
+    : kindFilter === 'facts'
+      ? 'facts-only'
+      : (kindFilter === 'all' && filters.status === 'all') ? 'merged' : 'files-only'
+  const mergedPage = React.useMemo(
+    () => mergeLibraryRows(assets, entryItems, { assetsHasMore: hasMore, entriesHasMore: facts.hasMore }),
+    [assets, entryItems, hasMore, facts.hasMore],
+  )
+  // Local safety net for the 事实源文件 type (same rationale as the hook's
+  // local status filter): the wire filters factSource BEFORE pagination, but
+  // a locally upserted row (e.g. a processing poll answer for a non-marked
+  // file) would otherwise sneak back into the filtered view.
+  const visibleAssets = React.useMemo(
+    () => (kindFilter === 'factsource' ? assets.filter((asset) => asset.current.confirmedAt !== null) : assets),
+    [assets, kindFilter],
+  )
+  const visibleRowCount = displayMode === 'merged'
+    ? mergedPage.rows.length
+    : displayMode === 'files-only' ? visibleAssets.length : entryItems.length
+  const pendingLoad = loading || (factsWanted && facts.loading)
+
+  const closeDetail = React.useCallback(() => {
+    setCreating(false)
+    setSelected(null)
+  }, [])
+  const detailOpen = creating || selected !== null
+
+  // Compact: the detail covers the list, so it owns Esc through the shared
+  // dismissible-layer bridge — the action registry's projectContextBack
+  // yields while the layer is open (PanelStackContainer's overlay contract),
+  // and the history popover's own capture-phase listener still wins first.
+  useRegisterDismissibleLayer(
+    isCompactMode && active && detailOpen
+      ? { id: 'pc-library-compact-detail', type: 'custom' as const, isOpen: true, close: closeDetail }
+      : null,
+  )
+
+  // A display-mode switch re-targets the list — the open detail may no longer
+  // belong to what is shown (e.g. an entry selected under 全部, now on 文件).
+  React.useEffect(() => {
+    closeDetail()
+  }, [displayMode, closeDetail])
+
+  const factsRefresh = React.useCallback(() => {
+    void facts.refresh()
+  }, [facts])
+
+  // Entry quick actions (row 「⋯」 menu; active entries only — archived/trash
+  // rows are bare): same writes and copy the old facts pane used.
+  const handleQuickArchive = (entry: PcEntrySummaryDto) => {
+    const activeScope = scopeRef.current
+    window.electronAPI.pcArchiveEntry({
+      workspaceId: activeScope.workspaceId,
+      productSpaceId: activeScope.productSpaceId,
+      projectId: activeScope.projectId,
+      entryId: entry.id,
+      input: { expectedRevision: entry.revision },
+    }).then(() => {
+      toast.success(t('projectContext.toast.entryArchived'))
+      factsRefresh()
+    }).catch((error: unknown) => {
+      toast.error(t(factsErrorKey(error)))
+    })
+  }
+
+  const handleQuickDelete = (entry: PcEntrySummaryDto) => {
+    const activeScope = scopeRef.current
+    void requestConfirm({
+      testId: 'pc-entry-delete-confirm',
+      title: t('projectContext.entryDelete.title', { title: entry.title }),
+      description: t('projectContext.entryDelete.description'),
+      confirmLabel: t('projectContext.entryDelete.confirm'),
+      cancelLabel: t('projectContext.entry.cancel'),
+      onConfirm: async () => {
+        try {
+          await window.electronAPI.pcDeleteEntry({
+            workspaceId: activeScope.workspaceId,
+            productSpaceId: activeScope.productSpaceId,
+            projectId: activeScope.projectId,
+            entryId: entry.id,
+            input: { expectedRevision: entry.revision },
+          })
+          toast.success(t('projectContext.toast.trashed'))
+          factsRefresh()
+        } catch (error) {
+          throw new Error(t(factsErrorKey(error)))
+        }
+      },
+    })
+  }
+
+  const handleEntryCreated = (created: PcEntryDto) => {
+    // The created entry becomes the open detail; the list re-syncs.
+    setCreating(false)
+    setSelected({ kind: 'entry', entry: created })
+    factsRefresh()
+  }
+
+  const selectedRef = React.useRef(selected)
+  selectedRef.current = selected
+
+  // D8: 「在文件页查看」 stays on THIS page — type 文件, search cleared, detail
+  // closed; the source file (when known) gets the row highlight.
+  const handleOpenSourceInFiles = React.useCallback((assetId?: string) => {
+    const target = assetId ?? (selectedRef.current?.kind === 'asset' ? selectedRef.current.asset.id : undefined)
+    setKindFilter('files')
+    setFilters((prev) => (prev.q === '' && prev.status === 'all' ? prev : { ...prev, q: '', status: 'all' }))
+    if (facts.q !== '') facts.setQ('')
+    if (target) setHighlightedAssetId(target)
+    closeDetail()
+  }, [closeDetail, facts])
+
+  /* ── POO-328 D10: the 「参考了」 entry jump ─────────────────────────────── */
+
+  const [pendingEntryRequest, setPendingEntryRequest] = React.useState<{ id: string } | null>(null)
+  const lastHandledRequestRef = React.useRef<{ id: string } | null>(null)
+  const onInitialEntryConsumedRef = React.useRef(onInitialEntryConsumed)
+  onInitialEntryConsumedRef.current = onInitialEntryConsumed
+  /** True while the post-reset re-read has not STARTED-FINISHED yet: the
+   * loaded list is still the pre-reset one, so it cannot be trusted for the
+   * in-page lookup. */
+  const awaitFactsSettleRef = React.useRef(false)
+  /** The direct-fetch fallback fires at most once per request. */
+  const entryFallbackAttemptedRef = React.useRef(false)
+
+  React.useEffect(() => {
+    if (!initialEntryId || initialEntryId === lastHandledRequestRef.current) return
+    lastHandledRequestRef.current = initialEntryId
+    entryFallbackAttemptedRef.current = false
+    setPendingEntryRequest(initialEntryId)
+    // D10 reset: type 事实, search & status cleared, archived closed, any open
+    // detail dismissed. The list must be re-trusted only after the re-read the
+    // reset triggers has come and gone — a refetch follows whenever the facts
+    // hook was idle (type flips), the committed query narrows the view, or the
+    // archived view was open (view flips).
+    awaitFactsSettleRef.current = !factsWanted || debouncedQ.length > 0 || archivedOpen
+    closeDetail()
+    setArchivedOpen(false)
+    setKindFilter('facts')
+    setFilters((prev) => (prev.q === '' && prev.status === 'all' ? prev : { ...prev, q: '', status: 'all' }))
+    if (facts.q !== '') facts.setQ('')
+    onInitialEntryConsumedRef.current?.()
+  }, [initialEntryId, factsWanted, debouncedQ, archivedOpen, closeDetail, facts])
+
+  // Honor the pending jump once the (re-read) list has settled and carries the
+  // entry. A later list refresh never re-opens it — the pending state clears.
+  // NOT on the loaded pages: fetch this entry directly and open its detail
+  // without a row highlight (the old facts page just waited forever here).
+  React.useEffect(() => {
+    if (!pendingEntryRequest || !factsWanted) return
+    if (awaitFactsSettleRef.current) {
+      if (facts.loading) awaitFactsSettleRef.current = false
+      return
+    }
+    const hit = entryItems.find((item) => item.entry.id === pendingEntryRequest.id)
+    if (hit) {
+      setPendingEntryRequest(null)
+      setCreating(false)
+      setSelected(hit)
+      return
+    }
+    if (entryFallbackAttemptedRef.current) return
+    entryFallbackAttemptedRef.current = true
+    const activeScope = scopeRef.current
+    window.electronAPI.pcGetEntry({
+      workspaceId: activeScope.workspaceId,
+      productSpaceId: activeScope.productSpaceId,
+      projectId: activeScope.projectId,
+      entryId: pendingEntryRequest.id,
+    }).then((response) => {
+      setPendingEntryRequest(null)
+      setCreating(false)
+      setSelected({ kind: 'entry', entry: response.entry })
+    }).catch((error: unknown) => {
+      // The entry vanished (or the fetch failed): the shared facts-error copy
+      // toasts; no new face is invented for it.
+      setPendingEntryRequest(null)
+      toast.error(t(factsErrorKey(error)))
+    })
+  }, [pendingEntryRequest, factsWanted, facts.loading, entryItems, t])
+
+  /* ── faces ─────────────────────────────────────────────────────────────── */
+
+  const loadMoreVisible = displayMode === 'merged'
+    ? mergedPage.hasMore
+    : displayMode === 'files-only' ? hasMore : facts.hasMore
+  const handleLoadMore = () => {
+    // D4: 加载更多 gives EVERY still-paginating source one more page (at most
+    // two requests), then the rows re-merge.
+    if (displayMode === 'merged') {
+      void loadMore()
+      void facts.loadMore()
+    } else if (displayMode === 'files-only') {
+      void loadMore()
+    } else {
+      void facts.loadMore()
+    }
+  }
+
+  const renderAssetRow = (asset: PcAssetDto) => (
+    <AssetRow
+      key={asset.id}
+      asset={asset}
+      highlight={highlightedAssetId === asset.id}
+      busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
+      canManage={canManage}
+      // POO-261 D4: replace and per-file retry are member actions now
+      // — the uploader/manager presentation gates are gone (the admin
+      // re-checks authoritatively); canShare still guards replace.
+      canReplace={canShare}
+      canIndexRetry
+      prepTimedOut={timedOutIds.has(asset.id)}
+      onRecheck={(target) => recheckAsset(target.id)}
+      onPreview={handlePreview}
+      onDownload={(target) => void handleDownload(target)}
+      onFetchToLocal={(target) => void handleFetchToLocal(target)}
+      onReplace={handleReplace}
+      onSetConfirmed={handleSetConfirmed}
+      onShowVersions={handleShowVersions}
+      onDelete={handleDelete}
+      onRebuild={handleRebuild}
+      onIndexRetry={handleIndexRetry}
+    />
+  )
+
+  const renderFactRow = (item: FactEntryItem) => (
+    <FactListItem
+      key={`entry-${item.entry.id}`}
+      item={item}
+      selected={selected !== null
+        && item.kind === selected.kind
+        && (item.kind === 'entry' ? item.entry.id === selected.entry.id : false)}
+      onSelect={(next) => {
+        setCreating(false)
+        setSelected(next)
+      }}
+      onArchive={displayMode === 'archived' ? undefined : handleQuickArchive}
+      onDelete={displayMode === 'archived' ? undefined : handleQuickDelete}
+    />
+  )
+
+  const detailPanel = (variant: 'wide' | 'compact') => (
+    <FactDetailPanel
+      scope={scope}
+      selection={selected}
+      createMode={creating}
+      onBack={variant === 'compact' ? closeDetail : undefined}
+      onClose={variant === 'wide' ? closeDetail : undefined}
+      onChanged={factsRefresh}
+      onCreated={handleEntryCreated}
+      onOpenInFiles={handleOpenSourceInFiles}
+    />
+  )
 
   // S-08+E-3: an unusable capability replaces the whole pane with neutral
   // guidance — no error face, no engine words. None of these states offers a
@@ -668,19 +1007,50 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
 
   if (view === 'trash') {
     return (
-      <div className="flex min-h-0 flex-1 flex-col px-3 py-2" data-testid="pc-library-trash">
-        <ProjectTrashView
-          assets={trashAssets}
-          loading={trashLoading}
-          errorKey={trashErrorKey}
-          busyAssetId={busyAssetId}
-          hasMore={trashHasMore}
-          loadingMore={trashLoadingMore}
-          onLoadMore={() => void loadMoreTrash()}
-          onRestore={handleRestore}
-          onRefresh={() => void refreshTrash()}
-          onBack={() => setView('active')}
-        />
+      <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 py-2" data-testid="pc-library-trash">
+        {/* D7: ONE trash entry; inside, the 「文件 | 事实」 switch (default
+            文件). Each page keeps its own rows, restore and (entries) purge. */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            aria-pressed={trashKind === 'files'}
+            onClick={() => setTrashKind('files')}
+            data-testid="pc-trash-kind-files"
+            className={trashKind === 'files' ? PROJECT_LIBRARY_CHIP_SELECTED : PROJECT_LIBRARY_CHIP_IDLE}
+          >
+            {t('projectContext.tabs.files')}
+          </button>
+          <button
+            type="button"
+            aria-pressed={trashKind === 'facts'}
+            onClick={() => setTrashKind('facts')}
+            data-testid="pc-trash-kind-facts"
+            className={trashKind === 'facts' ? PROJECT_LIBRARY_CHIP_SELECTED : PROJECT_LIBRARY_CHIP_IDLE}
+          >
+            {t('projectContext.tabs.facts')}
+          </button>
+        </div>
+        {trashKind === 'files' ? (
+          <ProjectTrashView
+            assets={trashAssets}
+            loading={trashLoading}
+            errorKey={trashErrorKey}
+            busyAssetId={busyAssetId}
+            hasMore={trashHasMore}
+            loadingMore={trashLoadingMore}
+            onLoadMore={() => void loadMoreTrash()}
+            onRestore={handleRestore}
+            onRefresh={() => void refreshTrash()}
+            onBack={() => setView('active')}
+          />
+        ) : (
+          <ProjectFactsTrashSection
+            scope={scope}
+            active={active}
+            onBack={() => setView('active')}
+            onEntryMutated={factsRefresh}
+          />
+        )}
         {confirmElement}
       </div>
     )
@@ -688,14 +1058,14 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 py-2" data-testid="pc-library">
-      {/* Toolbar: search / fact-source toggle / status / upload / trash */}
+      {/* Toolbar: search / upload / new fact / trash (D2 ordering). */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[180px] flex-1">
           <Icons.Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
           <Input
             value={filters.q}
-            onChange={(event) => handleFiltersChange({ q: event.target.value })}
-            placeholder={t('projectContext.library.searchPlaceholder')}
+            onChange={(event) => handleSearchChange(event.target.value)}
+            placeholder={t('projectContext.library.searchPlaceholderMerged')}
             className="h-8 pl-8"
             data-testid="pc-search"
           />
@@ -714,6 +1084,17 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           </Button>
         )}
         <Button
+          className="h-8 gap-1.5 px-3 text-[12px]"
+          onClick={() => {
+            closeDetail()
+            setCreating(true)
+          }}
+          data-testid="pc-facts-new"
+        >
+          <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          {t('projectContext.facts.newEntry')}
+        </Button>
+        <Button
           variant="ghost"
           className="h-8 gap-1.5 px-2 text-[12px] text-muted-foreground"
           onClick={() => setView('trash')}
@@ -724,126 +1105,135 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         </Button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5" data-testid="pc-filter-row">
-        {/* POO-261: the 只看事实源 toggle rides the wire as factSource=true —
-            filtering happens BEFORE pagination server-side. */}
-        <button
-          type="button"
-          aria-pressed={filters.factSource === 'true'}
-          onClick={() => handleFiltersChange({ factSource: filters.factSource === 'true' ? null : 'true' })}
-          data-testid="pc-factsource-filter"
-          className={
-            filters.factSource === 'true'
-              ? 'rounded-full border border-accent bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] px-2.5 py-0.5 text-[12px] text-accent'
-              : 'rounded-full border border-border px-2.5 py-0.5 text-[12px] text-foreground-70 hover:bg-foreground/5'
-          }
-        >
-          <Icons.Bookmark className="mr-1 inline h-3 w-3 align-[-2px]" aria-hidden="true" />
-          {t('projectContext.library.factSourceOnly')}
-        </button>
-        <div className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
-        {STATUS_FILTERS.map((status) => {
-          const selected = filters.status === status
-          return (
-            <button
-              key={status}
-              type="button"
-              aria-pressed={selected}
-              onClick={() => handleFiltersChange({ status })}
-              data-testid={`pc-status-filter-${status}`}
-              className={
-                selected
-                  ? 'rounded-full bg-foreground/10 px-2.5 py-0.5 text-[12px] font-medium text-foreground'
-                  : 'rounded-full px-2.5 py-0.5 text-[12px] text-muted-foreground hover:bg-foreground/5'
-              }
-            >
-              {t(`projectContext.statusFilter.${status}`)}
-            </button>
-          )
-        })}
-      </div>
+      <ProjectLibraryFilterBar
+        kind={kindFilter}
+        onKindChange={setKindFilter}
+        status={filters.status}
+        onStatusChange={(status) => handleFiltersChange({ status })}
+        archived={archivedOpen}
+        onArchivedToggle={() => setArchivedOpen((open) => !open)}
+      />
 
-      {errorKey && (
-        <div
-          className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
-          role="alert"
-          data-testid="pc-error"
-        >
-          <span className="flex-1">{t(errorKey)}</span>
-          <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={() => void refresh()} data-testid="pc-error-retry">
-            {t('projectContext.library.retry')}
-          </Button>
+      {isCompactMode && detailOpen ? (
+        /* Compact (PFMERGE-14): the detail covers the list — back + Esc out. */
+        <div className="flex min-h-0 flex-1 flex-col" data-testid="pc-facts-detail-overlay">
+          {detailPanel('compact')}
         </div>
-      )}
+      ) : (
+        <div className="flex min-h-0 flex-1 gap-2">
+          {/* D9: the list column MUST be shrinkable (min-w-0) — a long entry
+              preview must never push the 380px detail column off screen. */}
+          <div className="flex min-h-0 flex-1 flex-col min-w-0">
+            {errorKey && (
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+                role="alert"
+                data-testid="pc-error"
+              >
+                <span className="flex-1">{t(errorKey)}</span>
+                <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={() => void refresh()} data-testid="pc-error-retry">
+                  {t('projectContext.library.retry')}
+                </Button>
+              </div>
+            )}
 
-      {/* Loading / empty / list — the three required faces */}
-      {loading && assets.length === 0 && (
-        <p className="py-6 text-center text-[13px] text-muted-foreground" role="status" data-testid="pc-loading">
-          {t('projectContext.library.loading')}
-        </p>
-      )}
+            {factsWanted && facts.errorKey && (
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
+                role="alert"
+                data-testid="pc-facts-error"
+              >
+                <span className="flex-1">{t(facts.errorKey)}</span>
+                <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={factsRefresh} data-testid="pc-facts-error-retry">
+                  {t('projectContext.library.retry')}
+                </Button>
+              </div>
+            )}
 
-      {!loading && !errorKey && assets.length === 0 && (
-        filtersActive ? (
-          <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty-filtered">
-            <Icons.SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
-            <p className="text-[13px] text-foreground">{t('projectContext.library.noMatchesTitle')}</p>
-            <p className="text-[12px] text-muted-foreground">{t('projectContext.library.noMatchesHint')}</p>
-          </div>
-        ) : (
-          <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
-            <Icons.FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
-            <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitle')}</p>
-            <p className="text-[12px] text-muted-foreground">
-              {isPersonalSpace ? t('projectContext.library.emptyHintPersonal') : t('projectContext.library.emptyHint')}
-            </p>
-            {canShare && (isPersonalSpace || libraryReady) && (
-              <Button className="mt-1 h-8 gap-1.5 px-3 text-[12px]" onClick={() => setUploadOpen(true)} data-testid="pc-empty-upload">
-                <Icons.Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                {t('projectContext.library.upload')}
-              </Button>
+            {/* Loading / empty / list — the three required faces. */}
+            {pendingLoad && visibleRowCount === 0 && (
+              <p className="py-6 text-center text-[13px] text-muted-foreground" role="status" data-testid="pc-loading">
+                {t('projectContext.library.loading')}
+              </p>
+            )}
+
+            {!pendingLoad && visibleRowCount === 0 && !errorKey && !(factsWanted && facts.errorKey) && (
+              displayMode === 'archived' ? (
+                <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
+                  <Icons.Archive className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                  <p className="text-[13px] text-foreground">{t('projectContext.facts.archivedEmptyTitle')}</p>
+                  <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.archivedEmptyHint')}</p>
+                </div>
+              ) : displayMode === 'facts-only' ? (
+                debouncedQ.length > 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty-filtered">
+                    <Icons.SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                    <p className="text-[13px] text-foreground">{t('projectContext.facts.noMatchesTitle')}</p>
+                    <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.noMatchesHint')}</p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-facts-empty">
+                    <Icons.BookmarkCheck className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                    <p className="text-[13px] text-foreground">{t('projectContext.facts.emptyTitle')}</p>
+                    <p className="text-[12px] text-muted-foreground">{t('projectContext.facts.emptyHint')}</p>
+                  </div>
+                )
+              ) : filtersActive ? (
+                <div className="flex flex-col items-center justify-center gap-1 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty-filtered">
+                  <Icons.SearchX className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                  <p className="text-[13px] text-foreground">{t('projectContext.library.noMatchesTitle')}</p>
+                  <p className="text-[12px] text-muted-foreground">{t('projectContext.library.noMatchesHint')}</p>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
+                  <Icons.FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+                  <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitleMerged')}</p>
+                  <p className="text-[12px] text-muted-foreground">
+                    {isPersonalSpace ? t('projectContext.library.emptyHintMergedPersonal') : t('projectContext.library.emptyHintMerged')}
+                  </p>
+                  {canShare && (isPersonalSpace || libraryReady) && (
+                    <Button className="mt-1 h-8 gap-1.5 px-3 text-[12px]" onClick={() => setUploadOpen(true)} data-testid="pc-empty-upload">
+                      <Icons.Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t('projectContext.library.upload')}
+                    </Button>
+                  )}
+                  <Button className="h-8 gap-1.5 px-3 text-[12px]" onClick={() => setCreating(true)} data-testid="pc-empty-new-fact">
+                    <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t('projectContext.facts.newEntry')}
+                  </Button>
+                </div>
+              )
+            )}
+
+            {visibleRowCount > 0 && (
+              <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pb-2" data-testid="pc-list">
+                {displayMode === 'merged' && mergedPage.rows.map((row) =>
+                  row.kind === 'asset' ? renderAssetRow(row.asset) : renderFactRow(row.fact))}
+                {displayMode === 'files-only' && visibleAssets.map((asset) => renderAssetRow(asset))}
+                {(displayMode === 'facts-only' || displayMode === 'archived') && entryItems.map((item) => renderFactRow(item))}
+                {loadMoreVisible && (
+                  <Button
+                    variant="ghost"
+                    className="h-8 text-[12px] text-muted-foreground"
+                    onClick={handleLoadMore}
+                    disabled={loadingMore || facts.loadingMore}
+                    data-testid="pc-load-more"
+                  >
+                    {loadingMore || facts.loadingMore ? t('projectContext.library.loadingMore') : t('projectContext.library.loadMore')}
+                  </Button>
+                )}
+              </div>
             )}
           </div>
-        )
-      )}
 
-      {assets.length > 0 && (
-        <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pb-2" data-testid="pc-list">
-          {assets.map((asset) => (
-            <AssetRow
-              key={asset.id}
-              asset={asset}
-              highlight={highlightedAssetId === asset.id}
-              busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
-              canManage={canManage}
-              // POO-261 D4: replace and per-file retry are member actions now
-              // — the uploader/manager presentation gates are gone (the admin
-              // re-checks authoritatively); canShare still guards replace.
-              canReplace={canShare}
-              canIndexRetry
-              prepTimedOut={timedOutIds.has(asset.id)}
-              onRecheck={(target) => recheckAsset(target.id)}
-              onPreview={handlePreview}
-              onDownload={(target) => void handleDownload(target)}
-              onFetchToLocal={(target) => void handleFetchToLocal(target)}
-              onReplace={handleReplace}
-              onSetConfirmed={handleSetConfirmed}
-              onShowVersions={handleShowVersions}
-              onDelete={handleDelete}
-              onRebuild={handleRebuild}
-              onIndexRetry={handleIndexRetry}
-            />
-          ))}
-          {hasMore && (
-            <Button
-              variant="ghost"
-              className="h-8 text-[12px] text-muted-foreground"
-              onClick={() => void loadMore()}
-              disabled={loadingMore}
-              data-testid="pc-load-more"
+          {/* Wide (PFMERGE-06): the entry detail opens beside the list. */}
+          {!isCompactMode && detailOpen && (
+            <div
+              className="flex w-[380px] shrink-0 flex-col rounded-[12px] border border-border p-3"
+              data-testid="pc-facts-detail-column"
             >
-              {loadingMore ? t('projectContext.library.loadingMore') : t('projectContext.library.loadMore')}
-            </Button>
+              {detailPanel('wide')}
+            </div>
           )}
         </div>
       )}

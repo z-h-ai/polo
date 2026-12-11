@@ -231,7 +231,7 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     expect(openMenuLabels()).toEqual([label('browserArea.file.showInFilesPage')])
   })
 
-  it('a FACT ENTRY: only 在事实页打开, NO address text and NO copy button (定案)', async () => {
+  it('a FACT ENTRY: only 查看这条事实 (POO-328 D11 rename), NO address text and NO copy button (定案)', async () => {
     const view = renderRow(tabFixture({
       title: '排期约定',
       url: 'polo-ref://entry/en-1',
@@ -243,7 +243,7 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     expect(view.queryByLabelText('browserArea.file.copyPath')).toBeNull()
 
     await openMenuWithPointerClick(view)
-    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.showInFactsPage')]))
+    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.viewFactEntry')]))
   })
 
   it('a MISSING tab keeps the copy button and the ⋯ (复制路径 only — 定案 final-q4-a)', async () => {
@@ -271,7 +271,7 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     expect(address.className).not.toContain('border')
     expect(view.queryByLabelText('browserArea.file.copyPath')).toBeNull()
     await openMenuWithPointerClick(view)
-    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.showInFactsPage')]))
+    await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.viewFactEntry')]))
   })
 
   it('the canvas ⋯ menu opens with a real pointer click too (same FP-22 fix)', async () => {
