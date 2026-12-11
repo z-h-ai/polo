@@ -45,8 +45,8 @@ const LOCAL_CALLBACKS = new Set([
   'backend.canonicalSkills.authorize', 'agent.queryLlm', 'agent.onDebug',
   'agent.onBackendAuthRequired', 'agent.onPermissionRequest',
   'agent.onPermissionModeChange', 'agent.onPlanSubmitted', 'agent.onAuthRequest',
-  'agent.onQuestionRequested', 'getTurnGeneration', 'getProjectContext', 'queryFn',
-  'onPlanSubmitted', 'onAuthRequest', 'onQuestionRequested',
+  'agent.onQuestionRequested', 'agent.onAppDecisionRequested', 'getTurnGeneration', 'getProjectContext', 'queryFn',
+  'onPlanSubmitted', 'onAuthRequest', 'onQuestionRequested', 'onAppDecisionRequested',
 ])
 
 function freezeTree<T>(value: T): T {
