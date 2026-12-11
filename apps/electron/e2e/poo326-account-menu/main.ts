@@ -193,23 +193,25 @@ function hostGuests(): Electron.WebContents[] {
 
 const OVERLAY_PROBE = `Boolean(document.querySelector('[data-testid="admin-console-overlay"]'))`
 const TAB_STRIP_PROBE = `(() => {
-  // The production TopBar sets a data-testid ONLY on the payment strip item
-  // (topbar-tab-payment-center); the admin items carry none. Identify the
-  // admin items by their LOCALIZED TITLE among the home tab's siblings —
-  // the same DOM structure the boot probe reads (topbar-home-tab).
+  // POO-326 建议8: the production TopBar now carries the Plan's strip testids
+  // (topbar-tab-admin-console-enterprise / -creator-center / -create-
+  // enterprise). Resolve by testid FIRST and keep the localized-title probe
+  // as the fallback — whichever matches, the SAME DOM structure (siblings of
+  // topbar-home-tab) is read.
   const home = document.querySelector('[data-testid="topbar-home-tab"]')
   const items = home && home.parentElement
     ? Array.from(home.parentElement.children).filter(el => el !== home)
     : []
   const firstLine = (el) => ((el.innerText || '').trim().split('\\n')[0] || '')
   const spec = {
-    'admin-console-enterprise': '企业管理后台',
-    'admin-console-creator': '创作者中心',
-    'admin-console-create-enterprise': '新建企业空间',
+    'admin-console-enterprise': { testid: 'topbar-tab-admin-console-enterprise', title: '企业管理后台' },
+    'admin-console-creator': { testid: 'topbar-tab-creator-center', title: '创作者中心' },
+    'admin-console-create-enterprise': { testid: 'topbar-tab-create-enterprise', title: '新建企业空间' },
   }
   const out = {}
-  for (const [id, title] of Object.entries(spec)) {
-    const item = items.find(el => firstLine(el) === title)
+  for (const [id, wanted] of Object.entries(spec)) {
+    const item = items.find(el => el.getAttribute('data-testid') === wanted.testid)
+      ?? items.find(el => firstLine(el) === wanted.title)
     out[id] = item ? { present: true, active: String(item.className || '').includes('bg-background'),
       title: firstLine(item),
       icon: item.querySelector('svg') ? 'svg' : '' } : { present: false }
@@ -469,6 +471,18 @@ async function journeyMain() {
   await waitConsoleGuest('enterprise-login', EXPECTED_ENTERPRISE_PARTITION)
   const issuesAfterReturn = (await consoleState()).consoleIssuesByTarget.enterprise
   check('S03', 'rejection remembered: returning does not re-issue', issuesAfterReturn === issuesAfter03, { issues: issuesAfterReturn })
+  // POO-326 裁决1 semantics epilogue: the memory is APP-level and survives
+  // the tab close (the check above proved it), so before S04 re-opens the
+  // console the user finishes phone verification IN-TAB — the contract's
+  // other clearing rule (the guest LEAVES the login path) lifts the memory.
+  // The S02 enterprise session cookie is still alive here, so the overview
+  // page renders as a real console page (no expired marker).
+  const phoneGuestForClear = hostGuests()[hostGuests().length - 1]!
+  await phoneGuestForClear.executeJavaScript(`location.assign(${JSON.stringify(`${ADMIN_ORIGIN}/enterprise/org-fixture/overview`)})`, true).catch(() => {})
+  await until(async () => {
+    const state = await phoneGuestForClear.executeJavaScript(GUEST_PAGE_PROBE(phoneGuestForClear), true) as Record<string, unknown>
+    return state.console === true && !state.meta
+  }, 15000)
   await js<boolean>(`window.__poo326.closeConsoleTab('enterprise-console')`)
   stub!.setConsoleMode('ok')
   await delay(300)
@@ -978,7 +992,12 @@ async function main() {
     adminSendPhoneAuthCode: { accepted: true }, adminSetPassword: { success: true },
     adminSyncConnections: { success: true }, adminValidate: { valid: true },
     adminVerifyPhoneAuthCode: { success: true },
-    logout: { success: true }, openFile: true, openSessionInNewWindow: true, memberCircles: {},
+    logout: { success: true }, openFile: true, openSessionInNewWindow: true,
+    // POO-326 review (harness 缺陷): `memberCircles` is an OBJECT with the
+    // bridge method shape — a bare object without `list` made
+    // `api.list()` throw "not a function" (unhandled rejection at boot).
+    'memberCircles.list': { success: false, errorCode: 'session_unavailable', message: 'Member circles unavailable in the fixture' },
+    'memberCircles.listMemberships': { success: false, errorCode: 'session_unavailable', message: 'Member memberships unavailable in the fixture' },
     broadcastThemePreferences: true, broadcastWorkspaceThemeChange: true,
     setDraft: true, setHomeQuickAccess: true, readFile: null, readFileDataUrl: null,
     readFilePreviewDataUrl: null, readUserAttachment: null, writeWorkspaceImage: true,

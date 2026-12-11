@@ -129,7 +129,9 @@ const fixtureSpaceContext = {
  * marker, the REAL creation toast). */
 function AppShellHost({ children }: { children: React.ReactNode }) {
   const store = useStore()
-  const { entries: adminEntries, refreshIfStale, refreshNow } = useAdminEntries()
+  // POO-326 review 阻塞4 parity: the entries hook is bound to the account —
+  // the login-ready read is the hook's own account-change forced read.
+  const { entries: adminEntries, refreshIfStale, refreshNow } = useAdminEntries('u-fixture-lin')
   refreshEntriesNowRef.current = refreshNow
 
   const openAdminConsoleTab = useCallback((scope: { accountId: string; kind: AdminConsoleTabKind }) => {
@@ -156,12 +158,8 @@ function AppShellHost({ children }: { children: React.ReactNode }) {
     // the fixture space context is static, so this harness records only.
   }, [])
 
-  // App.tsx parity: the entries read rides login readiness — one throttled
-  // read as soon as the signed-in user is known (and after every reload).
-  const adminUserId = 'u-fixture-lin'
-  useEffect(() => {
-    if (adminUserId) refreshIfStale()
-  }, [adminUserId, refreshIfStale])
+  // App.tsx parity: the hook's account binding owns the login-ready read
+  // (阻塞4) — no separate effect here.
 
   const onEnterpriseCreated = useCallback((enterpriseId: string) => {
     refreshEntriesCalls.push({ force: true, ts: Date.now() })
