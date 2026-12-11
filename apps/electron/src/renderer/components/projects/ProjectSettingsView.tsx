@@ -162,7 +162,7 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
   // visible below the scroll area with the border-t composition rhythm.
   return (
     <>
-      <div className="flex min-h-0 max-h-[60vh] flex-col gap-[12px] overflow-y-auto px-[20px]" data-testid="project-settings-view">
+      <div className="flex min-h-0 max-h-[60vh] flex-col gap-[12px] overflow-y-auto px-[20px] pb-[6px]" data-testid="project-settings-view">
         {errorKey ? (
           <div
             role="alert"
@@ -238,7 +238,7 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
         {saving ? (
           <span className="mr-auto inline-flex items-center gap-[6px] text-[12px] text-muted-foreground" data-testid="project-settings-saving">
             <Loader2 className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-            {t('createProject.submitting')}
+            {t('projectSettings.saving')}
           </span>
         ) : null}
         <Button

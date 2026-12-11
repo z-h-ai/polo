@@ -2713,6 +2713,7 @@
   "projectSettings.charCount": "{{count}}/{{max}}",
   "projectSettings.notSet": "未設定",
   "projectSettings.saved": "保存しました",
+  "projectSettings.saving": "保存中…",
   "projectSkills.addButton": "スキルを追加",
   "projectSkills.adoptAndUpdate": "採用して更新",
   "projectSkills.backToChat": "チャットに戻る",

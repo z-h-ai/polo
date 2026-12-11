@@ -2731,6 +2731,7 @@
   "projectSettings.charCount": "{{count}}/{{max}}",
   "projectSettings.notSet": "Nie ustawiono",
   "projectSettings.saved": "Zapisano",
+  "projectSettings.saving": "Zapisywanie…",
   "projectSkills.addButton": "Dodaj umiejętność",
   "projectSkills.adoptAndUpdate": "Zatwierdź i zaktualizuj",
   "projectSkills.backToChat": "Wróć do czatu",

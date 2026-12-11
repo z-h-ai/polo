@@ -29,7 +29,7 @@ import type { SidebarItem } from '../LeftSidebar'
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 mock.module('@/components/ui/client-workbench', () => ({
   clientWorkbenchFocusClassName: '',
-  clientWorkbenchDialogClassName: '',
+  clientWorkbenchDialogClassName: '__client_workbench_dialog__',
   clientWorkbenchOverlayClassName: '',
   clientWorkbenchMenuClassName: '',
   clientWorkbenchPrimaryClassName: '',
@@ -568,10 +568,17 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
     expect(content).toBeTruthy()
     expect(body.parentElement).toBe(content)
     expect(footer.parentElement).toBe(content)
+    // Host contract: the workbench composition class really travels on the
+    // DialogContent (body/footer common parent). The marker-string mock turns
+    // a dropped `clientWorkbenchDialogClassName` wiring red — an empty-string
+    // mock let it vanish without failing.
+    expect(content!.className).toContain('__client_workbench_dialog__')
 
-    // The body aligns with the title (px-[20px]) and scrolls itself; the old
-    // scroll wrapper (max-h-[60vh] + pr-[2px] around the view) is GONE.
+    // The body aligns with the title (px-[20px]), keeps a bottom pad above
+    // the footer's border-t (the CreateProjectDialog rhythm), and scrolls
+    // itself; the old scroll wrapper (max-h-[60vh] + pr-[2px]) is GONE.
     expect(body.className).toContain('px-[20px]')
+    expect(body.className).toContain('pb-[6px]')
     expect(body.className).not.toContain('px-[4px]')
     expect(body.className).toContain('max-h-[60vh]')
     expect(body.className).toContain('overflow-y-auto')
@@ -598,7 +605,10 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
     expect((screen.getByTestId('project-settings-name') as HTMLInputElement).value).toBe('华东区资料库')
     expect(save().disabled).toBe(true)
     expect(reset().disabled).toBe(true)
-    // A disabled save never fired anything.
+    // The DISABLED save is actually clicked — a disabled button must not fire
+    // the update and must not close the dialog either.
+    fireEvent.click(save())
     expect(harness.updateCalls).toHaveLength(0)
+    expect(screen.getByTestId('project-settings-view')).toBeTruthy()
   })
 })
