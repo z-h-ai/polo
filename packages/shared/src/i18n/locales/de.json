@@ -2746,6 +2746,7 @@
   "projectSkills.discardSuccess": "Lokale Änderungen verworfen",
   "projectSkills.draft.badge": "Skill-Entwurf",
   "projectSkills.draft.continueEditing": "Weiter bearbeiten",
+  "projectSkills.draft.draftChanged": "Das Skript-Paket hat sich seit dem Entwurf geändert oder der Entwurf ist abgelaufen. Bitte den Assistenten, den Skill erneut vorzuschlagen.",
   "projectSkills.draft.filesTitle": "Enthaltene Dateien ({{count}})",
   "projectSkills.draft.previewHide": "SKILL.md-Vorschau ausblenden",
   "projectSkills.draft.previewShow": "SKILL.md-Vorschau anzeigen",

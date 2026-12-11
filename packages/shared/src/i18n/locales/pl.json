@@ -2764,6 +2764,7 @@
   "projectSkills.discardSuccess": "Odrzucono zmiany lokalne",
   "projectSkills.draft.badge": "Szkic umiejętności",
   "projectSkills.draft.continueEditing": "Kontynuuj edycję",
+  "projectSkills.draft.draftChanged": "Pakiet umiejętności zmienił się po utworzeniu szkicu albo szkic wygasł. Poproś asystenta o ponowne zaproponowanie umiejętności.",
   "projectSkills.draft.filesTitle": "Dołączone pliki ({{count}})",
   "projectSkills.draft.previewHide": "Ukryj podgląd SKILL.md",
   "projectSkills.draft.previewShow": "Podgląd SKILL.md",

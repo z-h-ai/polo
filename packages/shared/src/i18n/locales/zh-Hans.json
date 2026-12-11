@@ -2746,6 +2746,7 @@
   "projectSkills.discardSuccess": "已放弃本地改动",
   "projectSkills.draft.badge": "技能草稿",
   "projectSkills.draft.continueEditing": "继续修改",
+  "projectSkills.draft.draftChanged": "技能包在草稿发出后发生了变化，或草稿已失效。请让助手重新发起一次技能草稿。",
   "projectSkills.draft.filesTitle": "包含文件（{{count}}）",
   "projectSkills.draft.previewHide": "收起 SKILL.md 预览",
   "projectSkills.draft.previewShow": "展开 SKILL.md 预览",

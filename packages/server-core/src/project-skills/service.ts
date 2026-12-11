@@ -16,6 +16,7 @@ import {
   PROJECT_SKILL_PROJECT_ID_PATTERN,
   PROJECT_SKILL_SLUG_MAX_CHARS,
   PROJECT_SKILL_SLUG_PATTERN,
+  PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS,
   PublishProjectSkillVersionInputSchema,
   SetProjectSkillEnablementInputSchema,
   SubmitProjectSkillProposalInputSchema,
@@ -28,6 +29,8 @@ import {
   type ListProjectSkillsResponse,
   type ProjectSkillCopySpaceSkillIpcInput,
   type ProjectSkillCreateIpcInput,
+  type ProjectSkillCreateIpcInputUnion,
+  type ProjectSkillCreateFromDraftIpcInput,
   type ProjectSkillDecideProposalIpcInput,
   type ProjectSkillDeleteIpcInput,
   type ProjectSkillExportAllIpcInput,
@@ -98,6 +101,12 @@ import {
   type ProjectSkillsAdmin,
 } from './admin-client'
 import { computeProjectSkillFilesHash } from './local-copy'
+import {
+  getProjectSkillDraft,
+  consumeProjectSkillDraft,
+  PROJECT_SKILL_DRAFT_TTL_MS,
+  registerProjectSkillDraft,
+} from './draft-registry'
 import {
   clearProjectSkillLocalState,
   evaluateProjectSkillLocalStates,
@@ -1077,12 +1086,19 @@ export async function pskillGetFiles(
 export async function pskillCreate(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: ProjectSkillCreateIpcInput,
+  input: ProjectSkillCreateIpcInputUnion,
 ): Promise<ProjectSkillMutationResponse> {
   assertRequestedProject(input.projectId)
   const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertWritable(scope)
+
+  // POO-331 S6: the draft branch — the draft card sends the staged draft id
+  // plus the (possibly user-edited) display fields; the package bytes are
+  // re-read server-side from the registered source path.
+  if ('draftId' in input) {
+    return pskillCreateFromDraft(deps, scope, input)
+  }
 
   const parsedPayload = parsePskillInput(CreateProjectSkillInputSchema, input.input)
   const policy = await resolveRuntimeProjectSkillPolicy()
@@ -1105,6 +1121,62 @@ export async function pskillCreate(
   }
   assertScopeCurrent(scope)
 
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, undefined, scope.accountId)
+  return response
+}
+
+/**
+ * POO-331 S6 — the draft branch of `pskill:create` (D4). Re-validates the
+ * scope, resolves the staged draft (unknown / expired / scope drift all answer
+ * `pskill_draft_changed`), re-reads the package from the staged source path
+ * with the exact page-import gates, and compares content hashes — a package
+ * that moved or changed between staging and confirmation never reaches the
+ * project (R7). On match it creates with the「对话创建」source ('chat') and
+ * consumes the registration.
+ */
+async function pskillCreateFromDraft(
+  deps: HandlerDeps,
+  scope: ProjectSkillsScope,
+  input: ProjectSkillCreateFromDraftIpcInput,
+): Promise<ProjectSkillMutationResponse> {
+  const draft = getProjectSkillDraft(input.draftId, {
+    workspaceId: input.workspaceId,
+    productSpaceId: input.productSpaceId,
+    projectId: input.projectId,
+  })
+  if (!draft) {
+    throw pskillError('pskill_draft_changed', 'The staged skill draft is no longer available (expired, scope changed, or the app restarted); ask the agent to propose the skill again')
+  }
+
+  assertScopeCurrent(scope)
+  const loaded = await loadAndValidateLocalSkillPackage(draft.sourcePath)
+  const reloadedHash = computeProjectSkillFilesHash(loaded.files)
+  if (reloadedHash !== draft.contentHash) {
+    throw pskillError('pskill_draft_changed', 'The staged skill package changed since the draft was proposed; ask the agent to propose the skill again')
+  }
+
+  const payload = parsePskillInput(CreateProjectSkillInputSchema, {
+    slug: input.input.slug,
+    ...(input.input.name?.trim() ? { name: input.input.name.trim() } : { name: draft.name }),
+    description: draft.description,
+    ...(draft.icon ? { icon: draft.icon } : {}),
+    source: 'chat',
+    files: loaded.files.map(file => ({
+      path: file.path,
+      content: Buffer.from(file.bytes).toString('base64'),
+      encoding: 'base64' as const,
+    })),
+  })
+
+  let response: ProjectSkillMutationResponse
+  try {
+    response = await theAdmin().createProjectSkill(input.projectId, payload)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+
+  consumeProjectSkillDraft(input.draftId)
   await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, undefined, scope.accountId)
   return response
 }
@@ -1425,6 +1497,9 @@ export type ProjectSkillChatInstallResult =
     /** Slug pre-check hit an existing skill — a pending decision, NOT an error. */
     status: 'conflict'
     slug: string
+    /** Display name derived from the incoming package (SKILL.md frontmatter or slug). */
+    incomingName: string
+    fileCount: number
     existing: { skillId: string; slug: string; name: string; version: number; canDirectEdit: boolean }
     suggestedSlug: string
   }
@@ -1506,6 +1581,8 @@ export async function installProjectSkillFromLocal(
     throw pskillImportError('pskill_validation_error', 'Unable to determine a valid kebab-case skill slug; please provide one explicitly', { reason: 'slug_invalid' })
   }
 
+  const displayName = newName ?? frontmatter.name
+
   const existing = list.skills.find(candidate => candidate.slug === slug)
   if (existing) {
     // POO-331: a same-slug skill is a pending decision, not a throw — the
@@ -1514,6 +1591,8 @@ export async function installProjectSkillFromLocal(
     return {
       status: 'conflict',
       slug,
+      incomingName: displayName ?? slug,
+      fileCount: loaded.files.length,
       existing: {
         skillId: existing.id,
         slug: existing.slug,
@@ -1525,7 +1604,6 @@ export async function installProjectSkillFromLocal(
     }
   }
 
-  const displayName = newName ?? frontmatter.name
   const payload = parsePskillInput(CreateProjectSkillInputSchema, {
     slug,
     ...(displayName ? { name: displayName } : {}),
@@ -1558,6 +1636,106 @@ export async function installProjectSkillFromLocal(
       version: response.skill.version,
     },
     fileCount: loaded.files.length,
+  }
+}
+
+/** One package file in the inspect summary — path + size, NEVER content. */
+export interface ProjectSkillPackageFileSummary {
+  path: string
+  sizeBytes: number
+}
+
+export interface ProjectSkillPackageSummary {
+  name: string
+  description: string
+  icon?: string
+  files: ProjectSkillPackageFileSummary[]
+  totalBytes: number
+}
+
+/**
+ * POO-331 S2: read-only local package summary for the inspect tool — the
+ * EXACT page-import load/validate gates, then metadata + a path/size manifest.
+ * Performs no write and never returns file contents.
+ */
+export async function inspectLocalSkillPackageSummary(sourcePath: string): Promise<ProjectSkillPackageSummary> {
+  const loaded = await loadAndValidateLocalSkillPackage(sourcePath)
+  const meta = parseFrontmatterMetadata(loaded.skillMdContent)
+  const files = loaded.files.map(file => ({ path: file.path, sizeBytes: file.bytes.byteLength }))
+  return {
+    name: meta.name ?? loaded.inferredSlug ?? 'skill',
+    description: meta.description ?? '',
+    ...(meta.icon ? { icon: meta.icon } : {}),
+    files,
+    totalBytes: files.reduce((sum, file) => sum + file.sizeBytes, 0),
+  }
+}
+
+// ============================================================================
+// POO-331 S6 — draft staging for `propose_project_skill`. The tool hands over
+// the package's LOCATION plus display fields; this half loads and validates
+// the package with the exact page-import gates, registers the draft in the
+// main-process registry (24h TTL), and returns the manifest the draft event
+// carries: paths + sizes and one bounded SKILL.md preview — never bytes.
+// ============================================================================
+
+export interface StageProjectSkillDraftInput {
+  sessionId: string
+  workspaceId: string
+  productSpaceId: string
+  projectId: string
+  sourcePath: string
+  /** Display name from the tool call (what the draft card shows). */
+  name: string
+  /** Description from the tool call (what the draft card shows). */
+  description: string
+  icon?: string
+}
+
+export interface StagedProjectSkillDraftSummary {
+  draftId: string
+  fileCount: number
+  totalBytes: number
+  /** SKILL.md text preview, capped at PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS. */
+  skillMdPreview: string
+  files: Array<{ path: string; sizeBytes: number }>
+}
+
+/**
+ * Loads and validates the local package, registers the draft (main-process
+ * memory, 24h), and returns the event-facing summary. NO disk or DB write —
+ * the package bytes stay untouched at `sourcePath`; the save branch re-reads
+ * them and compares hashes.
+ */
+export async function stageProjectSkillDraft(input: StageProjectSkillDraftInput): Promise<StagedProjectSkillDraftSummary> {
+  const loaded = await loadAndValidateLocalSkillPackage(input.sourcePath)
+  const files = loaded.files.map(file => ({ path: file.path, sizeBytes: file.bytes.byteLength }))
+  const contentHash = computeProjectSkillFilesHash(loaded.files)
+  const draftId = randomUUID()
+  registerProjectSkillDraft({
+    draftId,
+    sessionId: input.sessionId,
+    workspaceId: input.workspaceId,
+    productSpaceId: input.productSpaceId,
+    projectId: input.projectId,
+    name: input.name,
+    description: input.description,
+    ...(input.icon ? { icon: input.icon } : {}),
+    sourcePath: input.sourcePath,
+    contentHash,
+    fileCount: files.length,
+    totalBytes: files.reduce((sum, file) => sum + file.sizeBytes, 0),
+    skillMdPreview: loaded.skillMdContent.slice(0, PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS),
+    files,
+    createdAt: new Date().toISOString(),
+    expiresAt: Date.now() + PROJECT_SKILL_DRAFT_TTL_MS,
+  })
+  return {
+    draftId,
+    fileCount: files.length,
+    totalBytes: files.reduce((sum, file) => sum + file.sizeBytes, 0),
+    skillMdPreview: loaded.skillMdContent.slice(0, PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS),
+    files,
   }
 }
 

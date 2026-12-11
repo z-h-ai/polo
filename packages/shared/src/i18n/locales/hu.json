@@ -2746,6 +2746,7 @@
   "projectSkills.discardSuccess": "Helyi módosítások elvetve",
   "projectSkills.draft.badge": "Képesség piszkozat",
   "projectSkills.draft.continueEditing": "Szerkesztés folytatása",
+  "projectSkills.draft.draftChanged": "A képesség csomagja a vázlat elkészülte után megváltozott, vagy a vázlat lejárt. Kérd meg az asszisztenst a képesség újbóli javaslatára.",
   "projectSkills.draft.filesTitle": "Tartalmazott fájlok ({{count}})",
   "projectSkills.draft.previewHide": "SKILL.md előnézet elrejtése",
   "projectSkills.draft.previewShow": "SKILL.md előnézet",

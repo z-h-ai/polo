@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import {
   CreateProjectSkillInputSchema,
+  ProjectSkillSlugSchema,
   PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS,
   PROJECT_SKILL_DESCRIPTION_MAX_CHARS,
   PROJECT_SKILL_ICON_MAX_CHARS,
@@ -35,6 +36,12 @@ export const PROJECT_SKILLS_LOCAL_ERROR_CODES = [
   // unfinished discard re-sync) — a stale copy must never bypass conflict
   // protection, so it never rides the admin wire either.
   'pskill_local_state_unknown',
+  // POO-331 S6: the chat-side draft registration no longer matches (unknown,
+  // expired, scope drift, or the staged package's content hash changed before
+  // the user confirmed). Raised locally by pskill:create's draft branch — the
+  // bytes are re-read from the staged source path at save time, so the admin
+  // wire is never involved.
+  'pskill_draft_changed',
 ] as const
 export type ProjectSkillsLocalErrorCode = (typeof PROJECT_SKILLS_LOCAL_ERROR_CODES)[number]
 
@@ -153,6 +160,33 @@ export const ProjectSkillCreateIpcInputSchema = ProjectSkillsScopeSchema.extend(
   input: CreateProjectSkillInputSchema,
 }).strict()
 export type ProjectSkillCreateIpcInput = z.output<typeof ProjectSkillCreateIpcInputSchema>
+
+// ---------------------------------------------------------------------------
+// POO-331 S6: pskill:create's draft branch. The agent's `propose_project_skill`
+// no longer carries bytes — the package lives at a local path registered in the
+// main process. The draft card only ever sends the draft id plus the (possibly
+// user-edited) display fields; the service re-reads the package from the
+// registered source path, compares content hashes, and creates with the
+//「对话创建」source. No new pskill channel.
+// ---------------------------------------------------------------------------
+
+export const ProjectSkillCreateFromDraftInputSchema = z.object({
+  slug: ProjectSkillSlugSchema,
+  name: nonBlank(PROJECT_SKILL_NAME_MAX_CHARS).optional(),
+}).strict()
+export type ProjectSkillCreateFromDraftInput = z.output<typeof ProjectSkillCreateFromDraftInputSchema>
+
+export const ProjectSkillCreateFromDraftIpcInputSchema = ProjectSkillsScopeSchema.extend({
+  draftId: nonBlank(128),
+  input: ProjectSkillCreateFromDraftInputSchema,
+}).strict()
+export type ProjectSkillCreateFromDraftIpcInput = z.output<typeof ProjectSkillCreateFromDraftIpcInputSchema>
+
+export const ProjectSkillCreateIpcInputUnionSchema = z.union([
+  ProjectSkillCreateIpcInputSchema,
+  ProjectSkillCreateFromDraftIpcInputSchema,
+])
+export type ProjectSkillCreateIpcInputUnion = z.output<typeof ProjectSkillCreateIpcInputUnionSchema>
 
 export const ProjectSkillUpdateIpcInputSchema = ProjectSkillsScopeSchema.extend({
   skillId: nonBlank(128),
@@ -324,16 +358,30 @@ export type ProjectSkillSubmitLocalCopyResult =
 // Draft proposal event (propose_project_skill tool → renderer)
 // ---------------------------------------------------------------------------
 
+/**
+ * POO-331 S6: one package file in a draft event — path + size ONLY. The bytes
+ * stay on disk at the registered source path; they never ride the event.
+ */
 export interface ProjectSkillDraftFile {
   path: string
-  content_base64: string
   sizeBytes: number
 }
+
+/**
+ * Upper bound for the SKILL.md preview carried by a draft event (the only
+ * package text the renderer receives — the card's expandable preview).
+ */
+export const PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS = 16_384
 
 /**
  * Structured draft event emitted when the agent invokes `propose_project_skill`
  * inside an authorized enterprise project session. Ephemeral by design: never
  * written to disk or DB; discarded automatically when the session ends/cancels.
+ *
+ * POO-331 S6: no base64 anywhere. The event carries the package's file list
+ * (paths + sizes), a bounded SKILL.md preview, and the draft id the card's
+ * save action hands back to `pskill:create`'s draft branch — the bytes are
+ * re-read server-side from the registered source path.
  */
 export interface ProjectSkillDraftProposedEvent {
   draftId: string
@@ -344,6 +392,8 @@ export interface ProjectSkillDraftProposedEvent {
   name: string
   description: string
   icon?: string
+  /** SKILL.md text (capped at PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS). */
+  skillMdPreview: string
   files: ProjectSkillDraftFile[]
   createdAt: string
 }

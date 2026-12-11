@@ -391,7 +391,7 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     expect(harness.state.proposalListReads).toBe(0)
   })
 
-  it('review coverage: all 21 request channels run the OPEN gate in the personal space — 18 pass, only the 3 proposal channels refuse', async () => {
+  it('review coverage: all 22 request channels run the OPEN gate in the personal space — 19 pass, only the 3 proposal channels refuse', async () => {
     // Materialize the projection once so the source/files channels see content.
     await pskillGetLocalState(deps(), ctx(), scopeOf())
     writeFileSync(join(importSourceDir, 'SKILL.md'), makeSkillMd('imported', 'Imported skill', 'IMPORT BODY'), 'utf-8')
@@ -399,9 +399,11 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     const skillMd = makeSkillMd('imported-skill', 'Imported skill', 'BODY')
     const proposalId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
     // One minimal VALID payload per request channel; the channel list itself
-    // comes from RPC_CHANNELS (channels.ts), never hand-copied.
+    // comes from RPC_CHANNELS (channels.ts), never hand-copied. (22 request
+    // channels = 23 manifest entries minus the push-only DRAFT_PROPOSED.)
     const payloads: Record<string, Record<string, unknown>> = {
       [RPC_CHANNELS.projectSkills.LIST]: {},
+      [RPC_CHANNELS.projectSkills.LIST_CALLABLE]: {},
       [RPC_CHANNELS.projectSkills.GET_SOURCE]: { slug: 'my-skill' },
       [RPC_CHANNELS.projectSkills.GET_FILES]: { slug: 'my-skill' },
       [RPC_CHANNELS.projectSkills.CREATE]: {
@@ -432,7 +434,7 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
 
     const requestChannels = Object.values(RPC_CHANNELS.projectSkills)
       .filter(channel => channel !== RPC_CHANNELS.projectSkills.DRAFT_PROPOSED)
-    expect(requestChannels).toHaveLength(21)
+    expect(requestChannels).toHaveLength(22)
     for (const channel of requestChannels) {
       expect(`missing payload for ${channel}: ${payloads[channel] === undefined}`).toBe(`missing payload for ${channel}: false`)
     }

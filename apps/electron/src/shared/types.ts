@@ -1661,7 +1661,8 @@ export interface ElectronAPI {
   pskillListCallable(input: import('@polo-ai/shared/protocol').ProjectSkillListCallableIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillListCallableResult>
   pskillGetSource(input: import('@polo-ai/shared/protocol').ProjectSkillGetSourceIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetSourceResult>
   pskillGetFiles(input: import('@polo-ai/shared/protocol').ProjectSkillGetFilesIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetFilesResult>
-  pskillCreate(input: import('@polo-ai/shared/protocol').ProjectSkillCreateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  // POO-331 S6: a UNION — the page's inline/archive create or the chat draft branch (draftId + display fields).
+  pskillCreate(input: import('@polo-ai/shared/protocol').ProjectSkillCreateIpcInputUnion): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   pskillUpdate(input: import('@polo-ai/shared/protocol').ProjectSkillUpdateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   pskillDelete(input: import('@polo-ai/shared/protocol').ProjectSkillDeleteIpcInput): Promise<import('@polo-ai/shared/protocol').DeleteProjectSkillResponse>
   pskillSetEnablement(input: import('@polo-ai/shared/protocol').ProjectSkillSetEnablementIpcInput): Promise<import('@polo-ai/shared/protocol').SetProjectSkillEnablementResponse>

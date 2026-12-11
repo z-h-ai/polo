@@ -57,8 +57,8 @@ import {
   handleListTaskSubscriptions,
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
-import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt } from './handlers/project-context.ts';
-import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME } from './project-context-types.ts';
+import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill } from './handlers/project-context.ts';
+import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -1159,12 +1159,14 @@ Only files whose content is indexed can be read as text; when the content is not
 
 **Entry rules:** 1-5 entries per call; each title ≤ 200 chars; each body ≤ 10000 chars.`,
 
-  propose_project_skill: `Propose a new project skill draft to the user for review and confirmation (POO-253). Calling this validates the skill package structure and emits a structured draft event to the UI; NOTHING is saved to disk or database until the user confirms.
+  // POO-331 S6: the draft tool takes a LOCATION too — the app loads and
+  // validates the package itself, so the model never handles file content.
+  propose_project_skill: `Propose a new project skill draft to the user for review and confirmation. Call this when a skill's files live in a local folder or archive and the user wants it saved as a project skill. The app validates the package, registers the draft, and shows the user a confirmation card; NOTHING is saved to the project until the user confirms.
 
-**Requirements:**
-- Provide a clear display name, description, optional emoji icon, and an array of package files (base64-encoded).
-- Must include a non-empty UTF-8 root \`SKILL.md\` (YAML frontmatter is optional; companion folders for scripts, images, fonts, JSON, or Office docs are allowed).
-- Use safe relative paths only (no leading slash, no \`..\`, no executable binaries or nested archives).`,
+**Rules:**
+- Pass ONLY the location (sourcePath) plus a clear display name, description, and optional emoji icon. Never read, unzip, or encode file contents yourself.
+- The package must be a .zip archive or a folder containing a root \`SKILL.md\`.
+- If the package fails validation, tell the user the reason honestly; never retry automatically.`,
 
   // POO-305 (CMD-06): the model-side contract — call this when the user wants
   // a reusable project prompt saved; it never writes until the user confirms.
@@ -1175,6 +1177,25 @@ Only files whose content is indexed can be read as text; when the content is not
 - Mark the arguments slot in the body with \`$ARGUMENTS\` — it is replaced with whatever the user types after \`/name\`. Omit \`$ARGUMENTS\` when the prompt takes no arguments.
 - Keep names distinct from the built-in commands (safe, ask, allow-all, compact, goal, goal-end).
 - When the user asks to modify a previously proposed draft, call this tool again with the full updated content — the newest draft replaces the older one in the UI.`,
+
+  // POO-331 S2: the two skill tools take a LOCATION and nothing else — the
+  // packages are loaded and validated app-side; no file content ever crosses
+  // the model boundary. These four rules (explicit intent only, location only,
+  // honest failures without auto-retry, stop-and-wait on pending decisions)
+  // are the model-side contract — keep them in the descriptions.
+  inspect_project_skill: `Inspect a local skill package (.zip archive or a folder containing SKILL.md) WITHOUT installing anything: it reports the skill name, description, file list (path + size) and total size. Use this ONLY when the user explicitly asks what a skill package contains — merely mentioning a package is not a reason to call it. Installing is a separate, explicit request handled by install_project_skill.
+
+**Rules:**
+- Pass ONLY the location (sourcePath). Never read, unzip, or encode file contents yourself.
+- The check is read-only — nothing is installed and nothing changes.
+- If the package fails the check, tell the user the reason honestly; never retry automatically. Never claim a package is valid when the result does not say so.`,
+
+  install_project_skill: `Install a local skill package (.zip archive or a folder containing SKILL.md) into the current project. Call this ONLY when the user explicitly asks to install it — never merely because a package was mentioned or inspected.
+
+**Rules:**
+- Pass ONLY the location (sourcePath). Never read, unzip, or encode file contents yourself.
+- When the result reports an existing same-name skill (a pending decision), STOP and wait — the app will ask the user to decide in the input box; do not call the tool again and do not decide for the user.
+- If the install fails, report the reason honestly; never retry automatically, and never claim a skill was installed when the result does not say so.`,
 
   // POO-286 main-assistant host tools (desktop-executed). The path contract
   // (workdir-relative or absolute inside it, max 8 segments), the no-auto-retry
@@ -1344,6 +1365,15 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // nothing until the user confirms. Same gates (allowProjectContext, safe
   // mode block).
   { name: PROPOSE_PROJECT_PROMPT_TOOL_NAME, description: TOOL_DESCRIPTIONS.propose_project_prompt, inputSchema: ProposeProjectPromptArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleProposeProjectPrompt },
+  // POO-331 S2: read-only local skill-package inspection — loads and
+  // validates the package app-side and reports name/description/file list.
+  // No write of any kind, so it stays AVAILABLE in safe mode like the other
+  // project lookups.
+  { name: INSPECT_PROJECT_SKILL_TOOL_NAME, description: TOOL_DESCRIPTIONS.inspect_project_skill, inputSchema: InspectProjectSkillArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleInspectProjectSkill },
+  // POO-331 S2: local skill-package installation — a WRITE into the project
+  // (create, publish or proposal). Gated by allowProjectContext and blocked
+  // in safe mode exactly like the other user-disposition tools.
+  { name: INSTALL_PROJECT_SKILL_TOOL_NAME, description: TOOL_DESCRIPTIONS.install_project_skill, inputSchema: InstallProjectSkillArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleInstallProjectSkill },
 ];
 
 export interface SessionToolFilterOptions {
@@ -1444,7 +1474,11 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     if (!allowGoalUpdate && def.name === GOAL_UPDATE_TOOL_NAME) {
       return false;
     }
-    if (!allowProjectContext && (def.name === 'project_context_search' || def.name === 'project_context_read' || def.name === 'project_context_suggest' || def.name === PROPOSE_PROJECT_SKILL_TOOL_NAME || def.name === PROPOSE_PROJECT_PROMPT_TOOL_NAME)) {
+    // POO-331 S2: the project-session tool names collapsed into the ONE
+    // PROJECT_CONTEXT_TOOL_NAMES constant (see project-context-types.ts) —
+    // the Pi adapter re-checks the same list, so the two copies can no longer
+    // drift apart.
+    if (!allowProjectContext && PROJECT_CONTEXT_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     if (!allowHostTools && ASSISTANT_HOST_TOOL_NAME_SET.has(def.name)) {

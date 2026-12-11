@@ -203,6 +203,18 @@ function makeRecordingAdmin(
         },
       }
     },
+    // Unreachable from the orchestration — fail loudly like the other pskill
+    // test mocks do.
+    async updateProjectSkill() { throw new Error('unexpected updateProjectSkill') },
+    async deleteProjectSkill() { throw new Error('unexpected deleteProjectSkill') },
+    async setProjectSkillEnablement() { throw new Error('unexpected setProjectSkillEnablement') },
+    async exportProjectSkill() { throw new Error('unexpected exportProjectSkill') },
+    async exportAllProjectSkills() { throw new Error('unexpected exportAllProjectSkills') },
+    async listProjectSkillVersions() { throw new Error('unexpected listProjectSkillVersions') },
+    async rollbackProjectSkillVersion() { throw new Error('unexpected rollbackProjectSkillVersion') },
+    async listProjectSkillProposals() { throw new Error('unexpected listProjectSkillProposals') },
+    async getProjectSkillProposalFiles() { throw new Error('unexpected getProjectSkillProposalFiles') },
+    async decideProjectSkillProposal() { throw new Error('unexpected decideProjectSkillProposal') },
   }
   return admin
 }

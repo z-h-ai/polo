@@ -2746,6 +2746,7 @@
   "projectSkills.discardSuccess": "Cambios locales descartados",
   "projectSkills.draft.badge": "Borrador de habilidad",
   "projectSkills.draft.continueEditing": "Seguir editando",
+  "projectSkills.draft.draftChanged": "El paquete de la habilidad cambió después de proponer el borrador, o el borrador expiró. Pide al asistente que proponga la habilidad de nuevo.",
   "projectSkills.draft.filesTitle": "Archivos incluidos ({{count}})",
   "projectSkills.draft.previewHide": "Ocultar vista previa de SKILL.md",
   "projectSkills.draft.previewShow": "Previsualizar SKILL.md",

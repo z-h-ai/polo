@@ -2746,6 +2746,7 @@
   "projectSkills.discardSuccess": "ローカル変更を破棄しました",
   "projectSkills.draft.badge": "スキル下書き",
   "projectSkills.draft.continueEditing": "編集を続ける",
+  "projectSkills.draft.draftChanged": "スキルパッケージが下書きの作成後から変更されたか、下書きが期限切れです。アシスタントにもう一度スキルを提案してもらってください。",
   "projectSkills.draft.filesTitle": "含まれるファイル（{{count}}）",
   "projectSkills.draft.previewHide": "SKILL.md プレビューを閉じる",
   "projectSkills.draft.previewShow": "SKILL.md をプレビュー",

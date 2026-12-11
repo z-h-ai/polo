@@ -8,20 +8,8 @@ import {
   getSessionSafeBlockedToolNames,
 } from './tool-defs.ts';
 import { handleProposeProjectSkill } from './handlers/project-context.ts';
-import { PROPOSE_PROJECT_SKILL_TOOL_NAME, type ProjectContextFacade, type ProposeProjectSkillDraftInput } from './project-context-types.ts';
+import { PROPOSE_PROJECT_SKILL_TOOL_NAME, ProposeProjectSkillArgsSchema, type ProjectContextFacade, type ProposeProjectSkillDraftInput } from './project-context-types.ts';
 import type { SessionToolContext } from './context.ts';
-
-const VALID_SKILL_MD = `---
-name: "API Review Helper"
-description: "Reviews API schemas before merge"
----
-
-Check OpenAPI spec and backward compatibility.
-`;
-
-function b64(text: string): string {
-  return Buffer.from(text, 'utf-8').toString('base64');
-}
 
 function makeCtx(getProjectContext?: () => ProjectContextFacade | null): SessionToolContext {
   return {
@@ -48,7 +36,7 @@ function makeCtx(getProjectContext?: () => ProjectContextFacade | null): Session
   } as SessionToolContext;
 }
 
-describe('propose_project_skill tool gating and metadata (POO-253)', () => {
+describe('propose_project_skill tool gating and metadata (POO-253 / POO-331 S6)', () => {
   it('fails closed when allowProjectContext is omitted or false', () => {
     expect(getSessionToolNames().has(PROPOSE_PROJECT_SKILL_TOOL_NAME)).toBe(false);
     expect(getSessionToolDefs({ allowProjectContext: false }).some(d => d.name === PROPOSE_PROJECT_SKILL_TOOL_NAME)).toBe(false);
@@ -68,30 +56,72 @@ describe('propose_project_skill tool gating and metadata (POO-253)', () => {
   });
 });
 
-describe('handleProposeProjectSkill structural validation and facade hand-off', () => {
+describe('propose_project_skill S6 schema: location only, no bytes ever', () => {
+  it('parses the new { name, description, icon?, sourcePath } shape and trims the strings', () => {
+    const parsed = ProposeProjectSkillArgsSchema.safeParse({
+      name: '  API Review Helper  ',
+      description: 'Reviews API schemas before merge',
+      icon: '🧭',
+      sourcePath: '  /Users/u/Downloads/api-review.zip  ',
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.name).toBe('API Review Helper');
+      expect(parsed.data.sourcePath).toBe('/Users/u/Downloads/api-review.zip');
+      expect(parsed.data.icon).toBe('🧭');
+    }
+  });
+
+  it('REJECTS the removed files/content_base64 fields (strict schema — file content can no longer ride the tool)', () => {
+    // The old shape: an inline files array — rejected outright.
+    expect(ProposeProjectSkillArgsSchema.safeParse({
+      name: 'X',
+      description: 'Y',
+      files: [{ path: 'SKILL.md', content_base64: Buffer.from('hello').toString('base64') }],
+    }).success).toBe(false);
+    // A stray content_base64 key alongside sourcePath — rejected.
+    expect(ProposeProjectSkillArgsSchema.safeParse({
+      name: 'X',
+      description: 'Y',
+      sourcePath: '/tmp/a.zip',
+      content_base64: Buffer.from('hello').toString('base64'),
+    }).success).toBe(false);
+    // Extra unknown key — rejected.
+    expect(ProposeProjectSkillArgsSchema.safeParse({
+      name: 'X',
+      description: 'Y',
+      sourcePath: '/tmp/a.zip',
+      confirm: true,
+    }).success).toBe(false);
+    // Missing sourcePath — rejected.
+    expect(ProposeProjectSkillArgsSchema.safeParse({ name: 'X', description: 'Y' }).success).toBe(false);
+  });
+});
+
+describe('handleProposeProjectSkill: location hand-off to stageSkillDraft', () => {
   it('fails closed when facade is missing or returns null', async () => {
     const r1 = await handleProposeProjectSkill(makeCtx(), {
       name: 'My Skill',
       description: 'Does things',
-      files: [{ path: 'SKILL.md', content_base64: b64(VALID_SKILL_MD) }],
+      sourcePath: '/Users/u/Downloads/my-skill.zip',
     });
     expect(r1.isError).toBe(true);
 
     const r2 = await handleProposeProjectSkill(makeCtx(() => null), {
       name: 'My Skill',
       description: 'Does things',
-      files: [{ path: 'SKILL.md', content_base64: b64(VALID_SKILL_MD) }],
+      sourcePath: '/Users/u/Downloads/my-skill.zip',
     });
     expect(r2.isError).toBe(true);
   });
 
-  it('validates structure and emits draft through facade without touching disk', async () => {
+  it('forwards the location + display fields to stageSkillDraft verbatim and reports the draft id', async () => {
     const received: ProposeProjectSkillDraftInput[] = [];
     const facade: ProjectContextFacade = {
       search: async () => ({ degraded: false, hits: [] }),
       read: async () => ({ ok: false, error: 'pc_not_found' }),
       suggest: async () => ({ ok: true }),
-      proposeSkill: async (draft) => {
+      stageSkillDraft: async (draft) => {
         received.push(draft);
         return { ok: true, draftId: 'draft-123' };
       },
@@ -101,111 +131,42 @@ describe('handleProposeProjectSkill structural validation and facade hand-off', 
       name: 'API Review Helper',
       description: 'Reviews API schemas before merge',
       icon: '🧭',
-      files: [
-        { path: 'SKILL.md', content_base64: b64(VALID_SKILL_MD) },
-        { path: 'references/checklist.md', content_base64: b64('- Check versioning\n') },
-      ],
+      sourcePath: '/Users/u/Downloads/api-review.zip',
     });
 
     expect(result.isError).toBe(false);
     expect(received.length).toBe(1);
     expect(received[0]!.name).toBe('API Review Helper');
+    expect(received[0]!.description).toBe('Reviews API schemas before merge');
     expect(received[0]!.icon).toBe('🧭');
-    expect(received[0]!.files.map(f => f.path)).toEqual(['SKILL.md', 'references/checklist.md']);
-    expect(received[0]!.files[0]!.sizeBytes).toBe(Buffer.byteLength(VALID_SKILL_MD, 'utf-8'));
+    expect(received[0]!.sourcePath).toBe('/Users/u/Downloads/api-review.zip');
 
-    const payload = JSON.parse((result.content[0] as { text: string }).text);
+    const text = (result.content[0] as { text: string }).text;
+    const payload = JSON.parse(text);
     expect(payload.draftId).toBe('draft-123');
     expect(payload.saved).toBe(false);
-    expect(payload.fileCount).toBe(2);
+    // D8 probes: the tool result carries NO file content and no base64.
+    expect(text).not.toMatch(/base64/i);
+    expect(text).not.toMatch(/content_base64/);
+    expect(text).not.toContain('/Users/u');
   });
 
-  it('rejects missing SKILL.md, path traversal, duplicates, bad base64, nested zips, and executable binaries before calling facade', async () => {
-    let called = 0;
+  it('carries a staging failure as an invalid-arguments-style error without retry advice', async () => {
     const facade: ProjectContextFacade = {
       search: async () => ({ degraded: false, hits: [] }),
       read: async () => ({ ok: false, error: 'pc_not_found' }),
       suggest: async () => ({ ok: true }),
-      proposeSkill: async () => {
-        called += 1;
-        return { ok: true, draftId: 'never' };
-      },
+      stageSkillDraft: async () => ({ ok: false, error: 'pskill_invalid_package' }),
     };
-    const ctx = makeCtx(() => facade);
-
-    const invalidPayloads = [
-      // Missing SKILL.md
-      { name: 'X', description: 'Y', files: [{ path: 'README.md', content_base64: b64('hello') }] },
-      // Path traversal
-      { name: 'X', description: 'Y', files: [{ path: 'SKILL.md', content_base64: b64(VALID_SKILL_MD) }, { path: '../escape.txt', content_base64: b64('x') }] },
-      // Absolute path
-      { name: 'X', description: 'Y', files: [{ path: '/SKILL.md', content_base64: b64(VALID_SKILL_MD) }] },
-      // Case-insensitive duplicate path
-      { name: 'X', description: 'Y', files: [{ path: 'SKILL.md', content_base64: b64(VALID_SKILL_MD) }, { path: 'skill.md', content_base64: b64('dup') }] },
-      // Invalid base64
-      { name: 'X', description: 'Y', files: [{ path: 'SKILL.md', content_base64: '!!!not-base64!!!' }] },
-      // Nested archive
-      { name: 'X', description: 'Y', files: [{ path: 'SKILL.md', content_base64: b64(VALID_SKILL_MD) }, { path: 'nested.zip', content_base64: b64('PK\x03\x04') }] },
-      // ELF binary
-      { name: 'X', description: 'Y', files: [{ path: 'SKILL.md', content_base64: b64(VALID_SKILL_MD) }, { path: 'bin/run', content_base64: Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02]).toString('base64') }] },
-    ];
-
-    for (const payload of invalidPayloads) {
-      const res = await handleProposeProjectSkill(ctx, payload);
-      expect(res.isError).toBe(true);
-    }
-    expect(called).toBe(0);
-  });
-
-  it('[P1-5 / POO-268] accepts plain Markdown SKILL.md and case variants while still rejecting ---js (without executing JS) and malformed YAML', async () => {
-    const markerKey = '__poo253_p1_5_draft_rce__' as const;
-    const g = globalThis as unknown as Record<string, unknown>;
-    delete g[markerKey];
-
-    let called = 0;
-    const facade: ProjectContextFacade = {
-      search: async () => ({ degraded: false, hits: [] }),
-      read: async () => ({ ok: false, error: 'pc_not_found' }),
-      suggest: async () => ({ ok: true }),
-      proposeSkill: async () => {
-        called += 1;
-        return { ok: true, draftId: `draft-${called}` };
-      },
-    };
-    const ctx = makeCtx(() => facade);
-
-    // Relaxed valid forms: plain markdown, optional name/description/body, case-insensitive Skill.md
-    const okSkillMds = [
-      { path: 'SKILL.md', md: '# No Frontmatter\nJust instructions.' },
-      { path: 'Skill.md', md: '---\ndescription: "Has description only"\n---\n\nBody here.\n' },
-      { path: 'skill.md', md: '---\nname: "Has name only"\n---\n' },
-    ];
-    for (const entry of okSkillMds) {
-      const res = await handleProposeProjectSkill(ctx, {
-        name: 'Draft',
-        description: 'Desc',
-        files: [{ path: entry.path, content_base64: b64(entry.md) }],
-      });
-      expect(res.isError).toBe(false);
-    }
-    expect(called).toBe(okSkillMds.length);
-
-    // Unsafe or malformed frontmatter must still be rejected without executing JS.
-    const badSkillMds = [
-      `---js\n((() => { globalThis.${markerKey} = true; return { name: "x", description: "y" } })())\n---\n\nBody.\n`,
-      '---\nname: [unterminated\n---\n\nBody.\n',
-    ];
-    for (const md of badSkillMds) {
-      const res = await handleProposeProjectSkill(ctx, {
-        name: 'Draft',
-        description: 'Desc',
-        files: [{ path: 'SKILL.md', content_base64: b64(md) }],
-      });
-      expect(res.isError).toBe(true);
-      expect((res.content[0] as { text: string }).text).toContain('SKILL.md');
-    }
-
-    expect(g[markerKey]).toBeUndefined();
-    expect(called).toBe(okSkillMds.length);
+    const result = await handleProposeProjectSkill(makeCtx(() => facade), {
+      name: 'Broken',
+      description: 'Fails validation',
+      sourcePath: '/Users/u/Downloads/broken.zip',
+    });
+    expect(result.isError).toBe(true);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('pskill_invalid_package');
+    // No fabricated success anywhere.
+    expect(text).not.toContain('draft-');
   });
 });

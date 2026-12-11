@@ -169,10 +169,6 @@ export {
   PC_REFS_V1_MARKER,
   buildProjectRefsLine,
   PROPOSE_PROJECT_SKILL_TOOL_NAME,
-  PROPOSE_PROJECT_SKILL_MAX_FILES,
-  PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES,
-  PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES,
-  ProposeProjectSkillFileSchema,
   ProposeProjectSkillArgsSchema,
   // Project prompt draft tool (propose_project_prompt) — POO-305
   PROPOSE_PROJECT_PROMPT_TOOL_NAME,
@@ -180,6 +176,13 @@ export {
   PROPOSE_PROJECT_PROMPT_MAX_DESCRIPTION_CHARS,
   PROPOSE_PROJECT_PROMPT_MAX_BODY_CHARS,
   ProposeProjectPromptArgsSchema,
+  // POO-331 S2: inspect/install skill tools + the ONE project tool name list
+  INSPECT_PROJECT_SKILL_TOOL_NAME,
+  INSTALL_PROJECT_SKILL_TOOL_NAME,
+  InspectProjectSkillArgsSchema,
+  InstallProjectSkillArgsSchema,
+  PROJECT_CONTEXT_TOOL_NAMES,
+  PROJECT_CONTEXT_TOOL_NAME_SET,
 } from './project-context-types.ts';
 
 export type {
@@ -190,12 +193,17 @@ export type {
   ProjectContextSuggestArgs,
   ProjectContextSuggestion,
   ProposeProjectSkillArgs,
-  ProposeProjectSkillDraftFile,
   ProposeProjectSkillDraftInput,
   ProposeProjectSkillResult,
   ProposeProjectPromptArgs,
   ProposeProjectPromptDraftInput,
   ProposeProjectPromptResult,
+  // POO-331 S2: inspect/install tool types
+  InspectProjectSkillArgs,
+  InstallProjectSkillArgs,
+  ProjectSkillPackageFileInfo,
+  ProjectSkillInspectResult,
+  ProjectSkillInstallResult,
 } from './project-context-types.ts';
 
 // Session MCP server spawn spec (dependency-free leaf — see spawn-spec.ts)

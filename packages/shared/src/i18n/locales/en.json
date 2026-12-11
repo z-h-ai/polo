@@ -2746,6 +2746,7 @@
   "projectSkills.discardSuccess": "Local changes discarded",
   "projectSkills.draft.badge": "Skill draft",
   "projectSkills.draft.continueEditing": "Continue editing",
+  "projectSkills.draft.draftChanged": "The skill package changed since the draft was proposed, or the draft expired. Ask the assistant to propose the skill again.",
   "projectSkills.draft.filesTitle": "Included files ({{count}})",
   "projectSkills.draft.previewHide": "Hide SKILL.md preview",
   "projectSkills.draft.previewShow": "Preview SKILL.md",

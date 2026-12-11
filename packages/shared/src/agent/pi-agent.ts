@@ -139,6 +139,7 @@ import {
   SESSION_BACKEND_TOOL_NAMES,
   SESSION_TOOL_REGISTRY,
   GOAL_UPDATE_TOOL_NAME,
+  PROJECT_CONTEXT_TOOL_NAME_SET,
   type ToolResult as SessionToolResult,
 } from '@polo-ai/session-tools-core';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
@@ -1916,7 +1917,11 @@ export class PiAgent extends BaseAgent {
       // POO-215: the distillation suggestion rides the same gate.
       // POO-253: propose_project_skill rides the same project-session gate.
       // POO-305: propose_project_prompt rides it too (CMD-06).
-      if ((toolName === 'project_context_search' || toolName === 'project_context_read' || toolName === 'project_context_suggest' || toolName === 'propose_project_skill' || toolName === 'propose_project_prompt') && !this.allowProjectContext) {
+      // POO-331 S2: the name list collapsed into the ONE
+      // PROJECT_CONTEXT_TOOL_NAMES constant exported by session-tools-core
+      // (this file used to hardcode a second copy that had to be edited in
+      // lockstep with tool-defs.ts).
+      if (PROJECT_CONTEXT_TOOL_NAME_SET.has(toolName) && !this.allowProjectContext) {
         return {
           content: '当前会话不在项目共享范围内',
           isError: true,
