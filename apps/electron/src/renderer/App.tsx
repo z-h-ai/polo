@@ -46,6 +46,7 @@ import { DEFAULT_SETTINGS_SUBPAGE } from '../shared/settings-registry'
 import { attachmentFromContentRef, attachmentFromPathRef, toDraftRef } from './lib/drafts'
 import { buildModelAttachments, storeAttachmentsForSend } from './lib/attachment-send'
 import { applyAttachmentStoreProgress, beginAttachmentStoreProgress, endAttachmentStoreProgress } from './atoms/attachment-store'
+import { applyChatTransferProgress, clearChatTransferProgress } from './atoms/chat-transfer-progress'
 import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSessionRestore'
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 import { stripMarkdown } from './utils/text'
@@ -2131,6 +2132,7 @@ export default function App() {
         // clear unconditionally so no stale card survives in any window
         // (repeated events are idempotent).
         applyPendingQuestions(prev => clearPendingQuestionForDeletedSession(prev, sessionId, pendingQuestionGuardRef.current))
+        clearChatTransferProgress(store, sessionId)
         removeSession(sessionId)
         return
       }
@@ -2153,6 +2155,15 @@ export default function App() {
       // handleSendMessage), so a session switch has nothing to restore.
       if (event.type === 'attachment_store_progress') {
         applyAttachmentStoreProgress(store, sessionId, event.progressKey, event.copiedBytes, event.totalBytes)
+        return
+      }
+
+      // POO-332 T5 (D7 #5): transient chat-transfer progress — overlays the
+      // upload result rows' per-item progress. Renderer-internal UI state
+      // only: never persisted, dropped on the job's terminal event (the
+      // landed marker row re-renders from the settled tool result).
+      if (event.type === 'chat_transfer_progress') {
+        applyChatTransferProgress(store, sessionId, event)
         return
       }
 

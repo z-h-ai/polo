@@ -13,6 +13,7 @@
     "./chat/TurnCard": "./src/components/chat/TurnCard.tsx",
     "./chat/GenUiAppCard": "./src/components/chat/GenUiAppCard.tsx",
     "./chat/genuiToolInputDeltas": "./src/components/chat/genuiToolInputDeltas.ts",
+    "./chat/ChatTransferRow": "./src/components/chat/ChatTransferRow.tsx",
     "./chat/turn-utils": "./src/components/chat/turn-utils.ts",
     "./markdown": "./src/components/markdown/index.ts",
     "./markdown/link-target": "./src/components/markdown/link-target.ts",

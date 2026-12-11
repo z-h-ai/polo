@@ -42,6 +42,11 @@ import {
   type DiffViewerSettings,
 } from "@polo-ai/ui"
 import { clearGenUiToolInputDeltasForSession } from "@polo-ai/ui/chat/genuiToolInputDeltas"
+// POO-332 T5 (D7 #5): the live transfer progress snapshots (transient atom
+// store) + the row actions type the TurnCard mounts pass through.
+import { useAtomValue } from "jotai"
+import { chatTransferProgressAtomFamily } from "@/atoms/chat-transfer-progress"
+import type { ChatTransferRowActions } from "@polo-ai/ui/chat/ChatTransferRow"
 import { useFocusZone } from "@/hooks/keyboard"
 import { useTheme } from "@/hooks/useTheme"
 import type { Session, Message, FileAttachment, StoredAttachment, PermissionRequest, CredentialRequest, CredentialResponse, LoadedSource, LoadedSkill } from "../../../shared/types"
@@ -323,6 +328,13 @@ interface ChatDisplayProps {
    * (D12): the read-only sidebar entry tab (same loose ride). */
   onOpenProjectEntry?: (entryId: string, item?: { version?: number | null; name?: string }) => void
   /**
+   * POO-332 T5 (丙卡 P9): the transfer result rows' jump — the file PAGE with
+   * the row highlighted (NOT the sidebar preview; that is onOpenProjectAsset).
+   * ChatPage passes handleOpenProjectAsset. Absent → done rows render inert
+   * names.
+   */
+  onOpenProjectFile?: (assetId: string, item?: { version?: number | null; name?: string }) => void
+  /**
    * POO-196 UB4 (U13): the project-composer presentation (stable placeholder
    * following the real sendMessageKey preference + the「输入帮助」toolbar
    * affordance). ChatPage passes its committed-scope authority; when absent
@@ -603,11 +615,27 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onLoadRelatedEntry,
   onOpenProjectAsset,
   onOpenProjectEntry,
+  onOpenProjectFile,
   projectComposer,
   projectSkillDraftCard,
   projectPromptDraftCard,
 }, ref) {
   const { t, i18n: i18nInstance } = useTranslation()
+
+  // POO-332 T5 (D7 #5): the live chat-transfer progress snapshots (keyed by
+  // the invoking tool call's id) overlay the upload rows; the retry/cancel
+  // clicks ride the accept-and-return chatTransfer channels and the row then
+  // refreshes from the settled marker. Transient — never persisted.
+  const chatTransferProgressByToolUseId = useAtomValue(chatTransferProgressAtomFamily(session?.id ?? ''))
+  const chatTransferActions = useMemo<ChatTransferRowActions>(() => ({
+    onRetry: transferId => {
+      void window.electronAPI.chatTransferRetry({ sessionId: session?.id ?? '', transferId }).catch(() => { })
+    },
+    onCancel: transferId => {
+      void window.electronAPI.chatTransferCancel({ sessionId: session?.id ?? '', transferId }).catch(() => { })
+    },
+    onOpenAsset: (assetId, item) => onOpenProjectFile?.(assetId, item),
+  }), [session?.id, onOpenProjectFile])
 
   // POO-304 (D2): the unified conversation-reference opener. Project-file /
   // fact-entry links in chat markdown open through `browserArea.openFile`
@@ -2224,6 +2252,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         // adapted onto the loose chip callback shape.
                         onOpenProjectAsset={(assetId, item) => onOpenProjectAsset?.(assetId, item)}
                         onOpenProjectEntry={(entryId, item) => onOpenProjectEntry?.(entryId, item)}
+                        // POO-332 T5: the transfer rows' live progress + retry/
+                        // cancel/jump actions.
+                        chatTransferProgressByToolUseId={chatTransferProgressByToolUseId}
+                        chatTransferActions={chatTransferActions}
                         onOpenFile={onOpenFile}
                         onOpenUrl={onOpenUrl}
                         onOpenSourceUrl={onOpenSourceUrl}

@@ -22,7 +22,7 @@ if (typeof window === 'undefined') {
 setupI18n()
 i18n.changeLanguage('zh-Hans')
 
-const { render, screen, cleanup } = await import('@testing-library/react')
+const { render, screen, cleanup, fireEvent } = await import('@testing-library/react')
 const { ChatTransferRows } = await import('../ChatTransferRow')
 const { chatTransferMemoSignature } = await import('../chat-transfer-result')
 
@@ -166,5 +166,73 @@ describe('TurnCard memo comparator seam (D7 #5) — signature flips on 落定', 
     const after = [transferTool({ content: EXECUTING })]
     expect(chatTransferMemoSignature(before)).not.toEqual(chatTransferMemoSignature(after))
     expect(chatTransferMemoSignature(before)).toEqual(chatTransferMemoSignature([transferTool({ content: AWAITING })]))
+  })
+})
+
+// ==========================================================================
+// POO-332 T5 — the upload mount: progress snapshots join by toolUseId and
+// host actions flow through to the row buttons.
+// ==========================================================================
+describe('POO-332 T5 — the upload mount with progress overlay + actions', () => {
+  const UPLOAD_EXECUTING = `正在按你的选择上传…\nCHAT_TRANSFER_RESULT_V1 {"v":1,"transferId":"dt-up","kind":"upload","status":"executing","choice":"upload","total":2,"done":0,"failed":0,"skipped":0,"decisionKind":"upload_confirm"}`
+  const UPLOAD_DONE = `已按用户的选择上传完成。\nCHAT_TRANSFER_RESULT_V1 {"v":1,"transferId":"dt-up","kind":"upload","status":"done","choice":"upload","total":1,"done":1,"failed":0,"skipped":0,"rows":[{"n":"a.md","s":10,"t":"done","a":"as-a","av":1}]}`
+
+  function mountUpload(activities: Array<Record<string, unknown>>, extras: {
+    progressByToolUseId?: Map<string, Record<string, unknown>>
+    actions?: Record<string, unknown>
+  } = {}) {
+    return render(createElement(
+      I18nextProvider,
+      { i18n },
+      createElement(ChatTransferRows, {
+        activities: activities as never,
+        progressByToolUseId: extras.progressByToolUseId as never,
+        actions: extras.actions as never,
+      }),
+    ))
+  }
+
+  it('the live snapshot keys on the activity toolUseId — the collapsed line shows 正在传 done/total', () => {
+    mountUpload(
+      [{ id: 't1', type: 'tool', status: 'completed', toolName: 'upload_project_files', toolUseId: 'tu-up-1', content: UPLOAD_EXECUTING }],
+      { progressByToolUseId: new Map([['tu-up-1', { toolUseId: 'tu-up-1', status: 'executing', total: 2, done: 1, failed: 0, skipped: 0, isTerminal: false }]]) },
+    )
+    expect(screen.getByTestId('chat-transfer-toggle').textContent).toBe('正在传 1/2')
+  })
+
+  it('a snapshot for ANOTHER toolUseId does not overlay this row; a terminal upload still renders its collapsed line', () => {
+    mountUpload(
+      [{ id: 't2', type: 'tool', status: 'completed', toolName: 'upload_project_files', toolUseId: 'tu-up-2', content: UPLOAD_DONE }],
+      { progressByToolUseId: new Map([['tu-other', { toolUseId: 'tu-other', status: 'executing', total: 9, done: 3, failed: 0, skipped: 0, isTerminal: false }]]) },
+    )
+    expect(screen.getByTestId('chat-transfer-toggle').textContent).toBe('已传 1 项')
+  })
+
+  it('the retry/cancel actions wire through: clicking the failed row\'s 重试 calls onRetry with the marker transferId', () => {
+    const retryIds: string[] = []
+    const cancelIds: string[] = []
+    mountUpload(
+      [{
+        id: 't3', type: 'tool', status: 'completed', toolName: 'upload_project_files', toolUseId: 'tu-up-3',
+        content: `上传完成了一部分。\nCHAT_TRANSFER_RESULT_V1 {"v":1,"transferId":"dt-part","kind":"upload","status":"partial","choice":"upload","total":2,"done":1,"failed":1,"skipped":0,"retryable":true,"rows":[{"n":"a.md","t":"done"},{"n":"b.md","t":"failed","r":"service_unavailable"}]}`,
+      }],
+      { actions: { onRetry: (id: string) => retryIds.push(id), onCancel: (id: string) => cancelIds.push(id) } },
+    )
+    expect(screen.getByTestId('chat-transfer-toggle').textContent).toBe('已传 1 项，1 项失败')
+    fireEvent.click(screen.getByTestId('chat-transfer-toggle'))
+    fireEvent.click(screen.getByTestId('chat-transfer-retry'))
+    expect(retryIds).toEqual(['dt-part'])
+    expect(cancelIds).toEqual([])
+  })
+
+  it('the executing upload cancel button calls onCancel with the marker transferId', () => {
+    const cancelIds: string[] = []
+    mountUpload(
+      [{ id: 't4', type: 'tool', status: 'completed', toolName: 'upload_project_files', toolUseId: 'tu-up-4', content: UPLOAD_EXECUTING }],
+      { actions: { onCancel: (id: string) => cancelIds.push(id) } },
+    )
+    fireEvent.click(screen.getByTestId('chat-transfer-toggle'))
+    fireEvent.click(screen.getByTestId('chat-transfer-cancel'))
+    expect(cancelIds).toEqual(['dt-up'])
   })
 })

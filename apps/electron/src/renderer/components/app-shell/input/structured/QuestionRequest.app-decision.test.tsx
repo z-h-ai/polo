@@ -456,3 +456,79 @@ function fireEventChange(element: HTMLElement, value: string) {
   setter?.call(element, value)
   element.dispatchEvent(event)
 }
+
+// ==========================================================================
+// POO-332 T4 — the two UPLOAD decision kinds ride the SAME form: the
+// main process builds the question/labels per kind (chat.appDecision.option
+// .upload.* / .fileConflict.*); the form stays kind-agnostic — no 「其他」,
+// only the allowed options, single select, one-shot submit.
+// ==========================================================================
+describe('QuestionRequest app decision — POO-332 upload kinds', () => {
+  function uploadRequest(kind: 'upload_confirm' | 'file_conflict'): QuestionRequestType {
+    const options = kind === 'upload_confirm'
+      ? [
+        { id: 'upload', label: '上传', description: '把这些文件传到项目文件库' },
+        { id: 'cancel', label: '先不上传', description: '不上传，项目文件库无变化' },
+      ]
+      : [
+        { id: 'replace', label: '替换为新版本', description: '给现有同名文件上传新版本' },
+        { id: 'create', label: '新建一个', description: '保留现有文件，另传一份' },
+        { id: 'cancel', label: '先不上传', description: '同名文件不上传，其余不受影响' },
+      ]
+    const appDecision = {
+      appDecisionVersion: 1 as const,
+      kind,
+      transferId: 'dt-up-1',
+      projectName: '示例项目',
+      manifest: { kind: 'file_batch' as const, name: '报告.md', fileCount: 2, totalBytes: 30 },
+      allowedOptionIds: options.map(o => o.id),
+      ...(kind === 'file_conflict' ? { conflicts: [{ name: '报告.md', assetId: 'as-1', revision: 4 }] } : {}),
+    }
+    return {
+      requestId: 'q-up-1',
+      sessionId: 's-1',
+      createdAt: Date.now(),
+      questions: [{
+        id: 'app',
+        header: kind === 'upload_confirm' ? '上传文件' : '同名文件',
+        question: kind === 'upload_confirm'
+          ? '要把 2 个文件上传到项目文件库「示例项目」吗？'
+          : '项目文件库里已有「报告.md」，这次上传怎么处理？',
+        options,
+      }],
+      appDecision,
+    }
+  }
+
+  it('upload_confirm: the header/question render, options are the closed upload/cancel set, submit rides ids only', async () => {
+    const { harness } = renderQuestion({ request: uploadRequest('upload_confirm') })
+    expect(screen.getByTestId('question-request').textContent).toContain('上传文件')
+    expect(screen.getByTestId('question-request').textContent).toContain('要把 2 个文件上传到项目文件库「示例项目」吗？')
+    const uploadBtn = option('question-option-app-upload')
+    expect(option('question-option-app-cancel').textContent).toContain('先不上传')
+    // P14: no free-text Other on an app decision.
+    expect(screen.queryByTestId('question-option-app-__other__')).toBeNull()
+    await act(async () => { uploadBtn.click() })
+    await act(async () => { (screen.getByTestId(CONFIRM) as HTMLButtonElement).click() })
+    await waitFor(() => expect(harness.onSubmitCalls).toHaveLength(1))
+    expect(harness.onSubmitCalls[0]).toMatchObject({
+      requestId: 'q-up-1',
+      answers: [{ questionId: 'app', selectedOptionIds: ['upload'] }],
+    })
+  })
+
+  it('file_conflict: the three-choice shape renders and a choice submits as ids', async () => {
+    const { harness } = renderQuestion({ request: uploadRequest('file_conflict') })
+    expect(screen.getByTestId('question-request').textContent).toContain('同名文件')
+    expect(option('question-option-app-replace').textContent).toContain('替换为新版本')
+    expect(option('question-option-app-create').textContent).toContain('新建一个')
+    // P15 (丙卡出入 #3): 「新建一个」 does NOT claim 自动改名.
+    expect(option('question-option-app-create').textContent).not.toContain('自动改名')
+    await act(async () => { option('question-option-app-replace').click() })
+    await act(async () => { (screen.getByTestId(CONFIRM) as HTMLButtonElement).click() })
+    await waitFor(() => expect(harness.onSubmitCalls).toHaveLength(1))
+    expect(harness.onSubmitCalls[0]).toMatchObject({
+      answers: [{ questionId: 'app', selectedOptionIds: ['replace'] }],
+    })
+  })
+})

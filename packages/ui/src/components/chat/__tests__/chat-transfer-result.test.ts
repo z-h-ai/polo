@@ -94,9 +94,9 @@ describe('isChatTransferRowToolName — D7 #2 tool gate', () => {
     expect(isChatTransferRowToolName('mcp__session__install_project_skill')).toBe(true)
   })
 
-  it('rejects other tools, prefixes, and the upload tool (POO-332)', () => {
-    expect(isChatTransferRowToolName('upload_project_files')).toBe(false)
-    expect(isChatTransferToolNameCheck('mcp__session__upload_project_files')).toBe(false)
+  it('accepts BOTH write tools (POO-332 T5) and rejects other tools/prefixes', () => {
+    expect(isChatTransferRowToolName('upload_project_files')).toBe(true)
+    expect(isChatTransferRowToolName('mcp__session__upload_project_files')).toBe(true)
     expect(isChatTransferToolNameCheck('session__install_project_skill')).toBe(false)
     expect(isChatTransferToolNameCheck('Read')).toBe(false)
     expect(isChatTransferToolNameCheck(undefined)).toBe(false)
@@ -190,5 +190,76 @@ describe('chatTransferMemoSignature — TurnCard memo comparator (D7 #5)', () =>
     expect(chatTransferMemoSignature([toolActivity({ toolName: 'Read' })])).toBe('')
     expect(chatTransferMemoSignature([{ id: 'u', type: 'user', content: 'hi' }])).toBe('')
     expect(chatTransferMemoSignature([])).toBe('')
+  })
+})
+
+// ==========================================================================
+// POO-332 T5 — the upload payload shape (counts / retryable / truncated /
+// decisionKind / av rows / fileConflicts) and the toolUseId join key.
+// ==========================================================================
+describe('POO-332 T5: upload payload parsing', () => {
+  it('the awaiting upload marker parses with decisionKind, allowed options, conflict bindings and counts', () => {
+    const content = `等待确认。\n${markerLine({
+      v: 1, transferId: 'dt-up-1', kind: 'upload', status: 'awaiting_user',
+      total: 8, done: 3, failed: 0, skipped: 1,
+      decisionKind: 'upload_confirm',
+      allowedOptionIds: ['upload', 'cancel'],
+      rows: [
+        { n: '附带.md', s: 16, t: 'done', a: 'as-attached', av: 2 },
+        { n: 'generated.md', t: 'pending' },
+      ],
+    })}`
+    const payload = parseChatTransferResultMarker(content)
+    expect(payload?.kind).toBe('upload')
+    expect(payload?.status).toBe('awaiting_user')
+    expect(payload?.decisionKind).toBe('upload_confirm')
+    expect(payload?.allowedOptionIds).toEqual(['upload', 'cancel'])
+    expect(payload?.done).toBe(3)
+    const models = buildChatTransferRowModels([{ id: 'm-up', type: 'tool', status: 'completed', toolName: 'upload_project_files', toolUseId: 'tu-up-1', content }])
+    expect(models).toHaveLength(1)
+    expect(models[0]?.toolUseId).toBe('tu-up-1')
+    expect(models[0]?.counts).toEqual({ total: 8, done: 3, failed: 0, skipped: 1 })
+    expect(models[0]?.items[0]).toMatchObject({ name: '附带.md', assetId: 'as-attached', version: 2 })
+  })
+
+  it('the file_conflict marker parses the frozen bindings; the mcp__session__ prefix variant counts', () => {
+    const content = `同名。\n${markerLine({
+      v: 1, transferId: 'dt-up-2', kind: 'upload', status: 'awaiting_user',
+      decisionKind: 'file_conflict',
+      allowedOptionIds: ['replace', 'create', 'cancel'],
+      fileConflicts: [{ name: '报告.md', assetId: 'as-existing', revision: 4 }],
+      rows: [{ n: '报告.md', t: 'conflict' }],
+    })}`
+    const models = buildChatTransferRowModels([{ id: 'm-up2', type: 'tool', status: 'completed', toolName: 'mcp__session__upload_project_files', content }])
+    expect(models).toHaveLength(1)
+    expect(models[0]?.decisionKind).toBe('file_conflict')
+    void content
+  })
+
+  it('the terminal upload payload parses counts/retryable/truncated; a wrong-shaped counts field voids the line', () => {
+    const good = parseChatTransferResultMarker(markerLine({
+      v: 1, transferId: 'dt-up-3', kind: 'upload', status: 'partial',
+      total: 8, done: 5, failed: 2, skipped: 1, retryable: true, truncated: true,
+      rows: [{ n: 'a.md', t: 'done' }, { n: 'b.md', t: 'failed', r: 'service_unavailable' }],
+    }))
+    expect(good?.status).toBe('partial')
+    expect(good?.retryable).toBe(true)
+    expect(good?.truncated).toBe(true)
+    const bad = parseChatTransferResultMarker(markerLine({
+      v: 1, transferId: 'dt-up-4', kind: 'upload', status: 'done',
+      done: -3,
+    }))
+    expect(bad).toBeNull()
+  })
+
+  it('chatTransferToolUseIdsOf — the snapshot join keys (D7 #5)', async () => {
+    const { chatTransferToolUseIdsOf } = await import('../chat-transfer-result')
+    expect(chatTransferToolUseIdsOf([
+      { id: 'a', type: 'tool', status: 'completed', toolName: 'upload_project_files', toolUseId: 'tu-1', content: '' },
+      { id: 'b', type: 'tool', status: 'completed', toolName: 'install_project_skill', toolUseId: 'tu-2', content: '' },
+      { id: 'c', type: 'tool', status: 'completed', toolName: 'Read', toolUseId: 'tu-3', content: '' },
+      { id: 'd', type: 'tool', status: 'completed', toolName: 'upload_project_files', content: '' },
+    ])).toEqual(['tu-1', 'tu-2'])
+    expect(chatTransferToolUseIdsOf(undefined)).toEqual([])
   })
 })

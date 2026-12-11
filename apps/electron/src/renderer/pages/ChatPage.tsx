@@ -1429,6 +1429,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
                   // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
                   onOpenProjectAsset={handlePreviewProjectAsset}
+                  onOpenProjectFile={handleOpenProjectAsset}
                   onOpenProjectEntry={handlePreviewProjectEntry}
                   projectSkillDraftCard={projectSkillDraftCard}
                   projectPromptDraftCard={projectPromptDraftCard}
@@ -1564,6 +1565,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
               // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
               onOpenProjectAsset={handlePreviewProjectAsset}
+              onOpenProjectFile={handleOpenProjectAsset}
               onOpenProjectEntry={handlePreviewProjectEntry}
               projectSkillDraftCard={projectSkillDraftCard}
               projectPromptDraftCard={projectPromptDraftCard}
