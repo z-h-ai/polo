@@ -223,9 +223,10 @@ validate_app_bundle() {
   local resources_root="$2"
   local require_run_helpers="${3:-true}"
   local run_cli_smoke="${4:-true}"
-  # POO-265 U3b r1 (review M2): current releases must ship the three Electron
-  # preload artifacts. Previous-release upgrade preflights pass false — older
-  # POO-14-era predecessors predate the overlay preload.
+  # POO-265 U3b r1 (review M2) + POO-318: this gate covers artifacts that
+  # current releases must ship but earlier published artifacts may lack —
+  # the five Electron preload bridges and the POO-318 document-text worker
+  # chunk. Previous-release upgrade preflights pass false.
   local require_preloads="${5:-true}"
   local app_root="$resources_root/app"
   local bun="$resources_root/vendor/bun/bun"

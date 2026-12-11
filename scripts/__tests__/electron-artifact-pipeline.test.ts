@@ -194,9 +194,23 @@ describe('Electron final artifact validation pipeline', () => {
     expect(closingIndex).toBeGreaterThan(gateIndex)
 
     const workerCheck = 'if [ ! -s "$app_root/dist/document-text-worker.cjs" ]; then'
-    const workerIndex = lines.findIndex((line) => line.trim() === workerCheck)
-    expect(workerIndex).toBeGreaterThan(gateIndex)
-    expect(workerIndex).toBeLessThan(closingIndex)
+    // Exactly ONE occurrence, and the single hit must sit inside the gate:
+    // a merge leftover that leaves an unconditional duplicate outside the
+    // gate stays invisible to a first-hit-only findIndex assertion.
+    const workerIndices = lines.reduce<number[]>(
+      (indices, line, index) => (line.trim() === workerCheck ? [...indices, index] : indices),
+      [],
+    )
+    expect(workerIndices.length).toBe(1)
+    expect(workerIndices[0]).toBeGreaterThan(gateIndex)
+    expect(workerIndices[0]).toBeLessThan(closingIndex)
+
+    // PINS behind "the current artifact is still checked": the gate must
+    // default ON (5th positional arg), and both previous-release preflight
+    // call sites (macOS previous ZIP, Linux previous AppImage) must pass it
+    // false — exactly those two.
+    expect(validator).toContain('local require_preloads="${5:-true}"')
+    expect(validator.split('"$previous_resources" false false false').length - 1).toBe(2)
 
     // BEHAVIORAL: extract the gate verbatim and execute it under real bash
     // with label/app_root/require_preloads supplied through the environment,
@@ -246,6 +260,14 @@ describe('Electron final artifact validation pipeline', () => {
       expect(current.stderr.toString()).toContain('is missing a non-empty document-text worker artifact')
       // The failure is the worker check itself, not an earlier preload miss.
       expect(current.stderr.toString()).not.toContain('Electron preload artifact')
+
+      // Current-release shape, complete: the five preloads AND the worker
+      // chunk all present with require_preloads=true — the gate passes
+      // without any diagnostic.
+      writeFileSync(join(distDir, 'document-text-worker.cjs'), 'worker sentinel')
+      const complete = runGate(currentAppRoot, 'true')
+      expect(complete.exitCode).toBe(0)
+      expect(complete.stderr.toString()).not.toContain('missing')
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }
