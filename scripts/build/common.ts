@@ -341,6 +341,21 @@ export async function verifySha256(filePath: string, expectedHash: string): Prom
 }
 
 /**
+ * Unpack the downloaded Bun release zip into `destDir`.
+ * Windows runners dropped the `unzip` binary (runner image 20261207.335 and
+ * later), so win32 extracts with PowerShell's Expand-Archive — the same call
+ * downloadUv() relies on for the uv zip. Other platforms keep `unzip -o`.
+ */
+export async function extractBunArchive(zipPath: string, destDir: string, platform: Platform): Promise<void> {
+  if (platform === 'win32') {
+    // Use PowerShell on Windows for consistent extraction support.
+    await $`powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${destDir}' -Force"`;
+    return;
+  }
+  await $`unzip -o ${zipPath} -d ${destDir}`.quiet();
+}
+
+/**
  * Download and verify Bun binary
  * Uses curl for downloads (more reliable in CI than fetch + Bun.write)
  */
@@ -391,14 +406,19 @@ export async function downloadBun(config: BuildConfig): Promise<void> {
     }
     console.log('  Checksum verified ✓');
 
-    // Extract
+    // Extract. Windows runners dropped the unzip binary (runner image
+    // 20261207.335 and later), so win32 goes through PowerShell instead.
     console.log('  Extracting...');
-    await $`unzip -o ${zipPath} -d ${tempDir}`.quiet();
+    await extractBunArchive(zipPath, tempDir, platform);
 
     // Copy binary
     const bunBinary = platform === 'win32' ? 'bun.exe' : 'bun';
     const sourcePath = join(tempDir, bunDownload, bunBinary);
     const destPath = join(vendorDir, bunBinary);
+
+    if (!existsSync(sourcePath)) {
+      throw new Error(`Bun archive extracted but ${sourcePath} is missing`);
+    }
 
     copyFileSync(sourcePath, destPath);
 

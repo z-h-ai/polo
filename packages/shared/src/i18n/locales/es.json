@@ -2242,6 +2242,7 @@
   "projectContext.actions.unpin": "Dejar de fijar",
   "projectContext.actions.unsetConfirmed": "Quitar la fuente de hechos",
   "projectContext.actions.viewVersions": "Historial de versiones",
+  "projectContext.backToChat": "Volver al chat",
   "projectContext.capability.forbiddenHint": "Pide acceso a este espacio a quien administra el espacio de trabajo.",
   "projectContext.capability.forbiddenTitle": "No tienes acceso a los archivos del proyecto",
   "projectContext.capability.notConfiguredHint": "La administración puede activar la biblioteca del proyecto para este espacio.",

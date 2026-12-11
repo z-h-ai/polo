@@ -2242,6 +2242,7 @@
   "projectContext.actions.unpin": "Kitűzés megszüntetése",
   "projectContext.actions.unsetConfirmed": "Tényforrás megszüntetése",
   "projectContext.actions.viewVersions": "Verzióelőzmények",
+  "projectContext.backToChat": "Vissza a csevegéshez",
   "projectContext.capability.forbiddenHint": "Kérd el a területhez való hozzáférést a munkaterület gondozójától.",
   "projectContext.capability.forbiddenTitle": "Nincs hozzáférésed a projektfájlokhoz",
   "projectContext.capability.notConfiguredHint": "A gondozó engedélyezheti a projektkönyvtárat ehhez a területhez.",

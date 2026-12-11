@@ -2242,6 +2242,7 @@
   "projectContext.actions.unpin": "取消置顶",
   "projectContext.actions.unsetConfirmed": "取消事实源",
   "projectContext.actions.viewVersions": "版本记录",
+  "projectContext.backToChat": "返回对话",
   "projectContext.capability.forbiddenHint": "请联系工作区管理员开通该空间的访问。",
   "projectContext.capability.forbiddenTitle": "暂无项目文件访问权限",
   "projectContext.capability.notConfiguredHint": "管理员可以为该空间启用项目文件库。",
