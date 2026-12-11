@@ -177,11 +177,13 @@ export function RecoveredNotice({ path }: { path: string }) {
   const { t } = useTranslation()
   const [dismissed, setDismissed] = useState(() => dismissedRecoveredPaths.has(path))
   if (dismissed) return null
+  // POO-323: pl-3/pr-1.5 puts the dismiss × on the same right edge as the
+  // tab strip's and nav row's last icons (both rows use px-1.5).
   return (
     <div
       role="status"
       data-testid="browser-area-file-recovered-notice"
-      className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-[12px]"
+      className="flex items-center gap-2 border-b border-border bg-muted/40 py-1.5 pl-3 pr-1.5 text-[12px]"
     >
       <span className="min-w-0 flex-1 truncate" title={path}>{t('browserArea.file.recovered', { path })}</span>
       <button

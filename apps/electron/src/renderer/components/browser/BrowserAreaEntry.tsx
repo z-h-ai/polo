@@ -15,6 +15,7 @@
 import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ExternalLink, Globe } from 'lucide-react'
+import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { cn } from '@/lib/utils'
 
 export type BrowserAreaEntryState = 'hidden' | 'toggle' | 'popout'
@@ -104,8 +105,13 @@ export function BrowserAreaEntry({
   const expanded = !collapsed
   const agentLook = !expanded && agentControlActive
   const name = expanded ? t('browserArea.entry.collapse') : t('browserArea.entry.open')
+  // POO-323: the toggle globe is the SAME icon button as the conversation
+  // header's 「文件 / 事实」 (PanelHeaderCenterButton / .panel-header-btn) —
+  // one geometry (p-1.5 rounded-[6px]), one hover/active vocabulary — so
+  // opening the right sidebar (or anything else in that row) can never make
+  // the two drift apart.
   return (
-    <button
+    <PanelHeaderCenterButton
       type="button"
       data-testid="browser-area-entry-toggle"
       data-host={host}
@@ -118,18 +124,18 @@ export function BrowserAreaEntry({
       aria-describedby={agentLook ? stateDescriptionId : undefined}
       title={name}
       onClick={onToggle}
+      icon={
+        <>
+          <Globe className="size-4" aria-hidden="true" />
+          {agentLook && (
+            <span id={stateDescriptionId} className="sr-only">{t('browserArea.entry.agentActive')}</span>
+          )}
+        </>
+      }
       className={cn(
-        'flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors',
-        'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04]',
-        'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         expanded && 'text-foreground bg-foreground/[0.06]',
         agentLook && 'text-primary bg-primary/15',
       )}
-    >
-      <Globe className="size-4" aria-hidden="true" />
-      {agentLook && (
-        <span id={stateDescriptionId} className="sr-only">{t('browserArea.entry.agentActive')}</span>
-      )}
-    </button>
+    />
   )
 }

@@ -57,16 +57,26 @@ mock.module('sonner', () => ({
 
 // The REAL SimpleDropdown (the menu mechanics under test) + the REAL
 // BrowserControls; the barrel's preview overlays are omitted — the nav row
-// only needs these four exports.
+// only needs these exports. POO-323: the row-end copy / ⋯ buttons are
+// HeaderIconButtons now, and HeaderIconButton imports the Tooltip trio from
+// the same barrel — passthrough stubs keep the named imports resolvable
+// (tooltip content is decorative here).
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
   const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const { createElement } = require('react')
+  const Tooltip = ({ children }: any) => children ?? null
+  const TooltipTrigger = ({ children }: any) => children ?? null
+  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
   return {
     BrowserControls,
     SimpleDropdown,
     SimpleDropdownItem,
+    Tooltip,
+    TooltipTrigger,
+    TooltipContent,
     usePlatform,
   }
 })
@@ -279,5 +289,59 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
       fireEvent.click(trigger)
     })
     await waitFor(() => expect(screen.getByText('genui.app.pin')).toBeTruthy())
+  })
+})
+
+describe('POO-323: the row-end actions live OUTSIDE the address box, in the tab strip row-end geometry', () => {
+  it('copy + ⋯ are row children (siblings of the address box), not descendants of it', () => {
+    const view = renderRow(tabFixture({
+      url: '/Users/me/Polo/项目文件/space/需求说明.md',
+      file: { state: 'project', assetId: 'as-9', version: 3, refVersion: 1 },
+    }))
+    const row = view.getByTestId('browser-area-nav-row')
+    const address = view.getByTestId('browser-area-address-readonly')
+    const copy = view.getByTestId('browser-area-file-copy')
+    const menuTrigger = view.getByTestId('browser-area-file-menu')
+
+    // OUTSIDE the address box; the box keeps only the address text.
+    expect(address.contains(copy)).toBe(false)
+    expect(address.contains(menuTrigger)).toBe(false)
+    expect(address.textContent).toContain('browserArea.file.projectAddress')
+
+    // DIRECT children of the row container. SimpleDropdown wraps its trigger
+    // in ONE extra div (the toggle layer) — that wrapper is the row child.
+    expect(copy.parentElement).toBe(row)
+    const menuWrapper = menuTrigger.parentElement!
+    expect(menuWrapper.parentElement).toBe(row)
+    expect(copy.nextElementSibling).toBe(menuWrapper)
+    expect(row.lastElementChild).toBe(menuWrapper)
+
+    // The SimpleDropdown wrapper must not add width of its own: it is a bare
+    // inline-flex layer (no padding/margin/gap utilities), and the trigger
+    // keeps the tab strip's fixed row-end geometry (h-7 w-6 shrink-0).
+    expect(menuWrapper.className).toContain('inline-flex')
+    expect(/\b(?:p|px|py|pl|pr|pt|pb|mx|my|ml|mr|mt|mb|gap)-/.test(menuWrapper.className)).toBe(false)
+    expect(copy.className).toContain('h-7')
+    expect(copy.className).toContain('w-6')
+    expect(copy.className).toContain('shrink-0')
+    expect(menuTrigger.className).toContain('h-7')
+    expect(menuTrigger.className).toContain('w-6')
+    expect(menuTrigger.className).toContain('shrink-0')
+    // Same right-edge construction as the tab strip row: gap-1 + px-1.5.
+    expect(row.className).toContain('gap-1')
+    expect(row.className).toContain('px-1.5')
+  })
+
+  it('the row-end copy button still writes the decoded path to the clipboard', async () => {
+    const written: string[] = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => { written.push(text) } },
+    })
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
+    const copy = view.getByTestId('browser-area-file-copy')
+    await act(async () => { fireEvent.click(copy) })
+    await Promise.resolve()
+    expect(written).toEqual(['/tmp/sess/notes.txt'])
   })
 })
