@@ -2486,6 +2486,13 @@ export function registerAdminHandlers(
     })
     try {
       const response = await client.listOrganizations(tokenResult.tokens.accessToken)
+      // POO-334 (FIX-03): post-await session fence — an in-flight roster read
+      // for account A must never answer success (nor commit catalog deny
+      // writes from A's snapshot) once the login switched to B. Same
+      // isCurrent-after-await convention as the other handlers in this file.
+      if (!await sessions.isCurrent(manager, tokenResult.session)) {
+        return staleAdminSessionResult()
+      }
       const accountId = tokenResult.session.tokens.userId
       invalidateCreatorArtifactCache(accountId)
       const scopedOrganizationIds = catalogOrganizationIdsForAccount(accountId)
@@ -2504,7 +2511,23 @@ export function registerAdminHandlers(
       if (error instanceof AdminError && (error.status === 403 || error.errorCode === 'FORBIDDEN')) {
         return { success: true, organizations: [] }
       }
-      throw error
+      // POO-334 (FIX-04): align with the callOrganization mapping
+      // (CREATE_ORGANIZATION et al.) — a session-ending auth failure (a true
+      // HTTP 401) ends the login session and answers a structured error
+      // instead of rethrowing a raw rejection at the renderer.
+      if (isSessionEndingAuthFailure(error)) {
+        const ended = await endAdminSession(
+          manager,
+          deps,
+          sessions,
+          tokenResult.session,
+          'organization_request_failed',
+        )
+        if (!ended) return staleAdminSessionResult()
+      }
+      const adminError = toAdminRpcError(error)
+      log?.warn('[Admin] listOrganizations failed:', adminError.message)
+      return { success: false, ...adminError }
     }
   })
 
