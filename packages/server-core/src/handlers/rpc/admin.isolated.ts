@@ -3670,7 +3670,15 @@ describe('registerAdminHandlers', () => {
     expect(adminClientCalls.map(call => call.method)).toEqual(['validate'])
   })
 
-  it('fails closed when an expired-token refresh returns a non-temporary client error', async () => {
+  it('keeps the expired identity in offline mode when refresh returns an undiagnosed client error (POO-314)', async () => {
+    // Updated by POO-333 组E: this test pinned the PRE-POO-314 contract
+    // ("a non-temporary client refresh error deletes the credentials").
+    // POO-314 (definite-only credential deletion) reclassified refresh
+    // errors: only a bare 401, the definite session codes, or the
+    // boundary FORBIDDEN/HTTP-403 verdict end the session — a 4xx client
+    // error with no such verdict is undiagnosed and rides offline mode
+    // with the stored credentials kept for retry (pinned identically by
+    // admin.test.ts "keeps tokens in offline mode when refresh …").
     const cases = [
       { errorCode: 'BAD_REQUEST', status: 400 },
       { errorCode: 'VALIDATION_ERROR', status: 400 },
@@ -3703,12 +3711,16 @@ describe('registerAdminHandlers', () => {
       })
 
       expect(result).toMatchObject({
-        loggedIn: false,
-        errorCode: testCase.errorCode,
-        status: testCase.status,
+        loggedIn: true,
+        offline: true,
+        user: { id: 'user-1', username: 'admin' },
       })
-      expect(managerState.tokens).toBeNull()
-      expect(adminSessionEnding).toHaveBeenCalledWith('user-1')
+      expect(managerState.tokens).not.toBeNull()
+      expect(managerState.tokens).toMatchObject({
+        userId: 'user-1',
+        refreshToken: `refresh-${testCase.errorCode}`,
+      })
+      expect(adminSessionEnding).not.toHaveBeenCalled()
     }
   })
 
