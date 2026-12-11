@@ -53,6 +53,15 @@ export interface ProductSpaceContextValue {
    * never a successful empty list).
    */
   onRefreshProductSpaces: () => void | Promise<ProductSpaceSummary[] | null>
+  /**
+   * POO-326 U4 (rule 08): the SILENT automatic read — 60-second throttle
+   * bound to the account, skipped while a switch or refresh is in flight or
+   * the flow is not ready, and fail-silent everywhere. Triggers: window
+   * focus/visibility, account menu open, and (with POO-326 U5/U7) leaving an
+   * embedded console tab. Optional until every host provides it; callers
+   * must null-check.
+   */
+  onRefreshProductSpacesIfStale?: () => void | Promise<ProductSpaceSummary[] | null>
   /** POO-196 追加轮 D-D 1: open the shared create-project dialog. The dialog
    * itself is hosted once by App; both the account/space menu and the select
    * screen call this, so the entry stays reachable for personal-only

@@ -550,6 +550,7 @@ export default function App() {
     resetAccountState: resetProductSpaceAccountState,
     clearAccount: clearProductSpaceAccount,
     refreshProductSpaces,
+    refreshProductSpacesIfStale,
     retryBootstrap: retryProductSpaceBootstrap,
     requestSwitch,
     confirmStopAndSwitch,
@@ -2996,9 +2997,17 @@ export default function App() {
   //    return happens before it is raised, so none can strand it.
   const focusRefreshInFlightRef = useRef(false)
   const lastFocusBillingRecheckAtRef = useRef<number | null>(null)
+  // POO-326 U4 (rule 08): the silent space-list read on window focus /
+  // visibility. Assigned per render like productSpaceDeepLinkHandlersRef so
+  // runThrottledFocusRefresh stays a stable callback.
+  const productSpaceAutoRefreshRef = useRef<() => void>(() => {})
+  productSpaceAutoRefreshRef.current = () => { void refreshProductSpacesIfStale() }
   const runThrottledFocusRefresh = useCallback(() => {
     if (!productSpaceRef.current.activeProductSpaceId || productSpaceRef.current.pendingSwitch) return
     const now = Date.now()
+    // Part 3 — space list auto refresh (POO-326 U4 rule 08): silent, 60s
+    // throttled and switch-fenced inside the hook itself.
+    productSpaceAutoRefreshRef.current()
     // Part 1 — billing latch recheck (read-only canonical read).
     if (
       runtimeChatAccessIssueRef.current != null
@@ -3908,6 +3917,13 @@ export default function App() {
   // consumers that need the refresh outcome.
   const handleRefreshProductSpaces = useCallback(() => refreshProductSpaces(), [refreshProductSpaces])
 
+  // POO-326 U4: the silent automatic read for focus / account-menu-open
+  // triggers (throttled + switch-fenced + fail-silent inside the hook).
+  const handleRefreshProductSpacesIfStale = useCallback(
+    () => refreshProductSpacesIfStale(),
+    [refreshProductSpacesIfStale],
+  )
+
   const productSpaceContextValue = useMemo<ProductSpaceContextValue | null>(() => {
     if (
       !currentAdminUser?.userId
@@ -3932,6 +3948,7 @@ export default function App() {
       onSelectProductSpace: handleSelectProductSpace,
       onRequestSwitch: requestSwitch,
       onRefreshProductSpaces: handleRefreshProductSpaces,
+      onRefreshProductSpacesIfStale: handleRefreshProductSpacesIfStale,
       onOpenCreateProject: handleOpenCreateProject,
       onRecoverActiveProductSpace: productSpace.recoverActiveProductSpace,
       onConfirmStopAndSwitch: () => {
@@ -3957,6 +3974,7 @@ export default function App() {
     dismissTargetAccessLost,
     handleOpenCreateProject,
     handleRefreshProductSpaces,
+    handleRefreshProductSpacesIfStale,
     handleSelectProductSpace,
     requestSwitch,
     productSpace.activeProductSpace,

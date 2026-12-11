@@ -479,7 +479,14 @@ export function TopBar() {
           </WorkbenchMenuContent>
         </DropdownMenu>
 
-        <DropdownMenu>
+        <DropdownMenu
+          onOpenChange={(open) => {
+            // POO-326 U4 (rule 08): opening the account menu is an auto-read
+            // trigger — silent, throttled (60s since the last successful
+            // online read) and switch-fenced inside the hook.
+            if (open) void productSpace?.onRefreshProductSpacesIfStale?.()
+          }}
+        >
           <DropdownMenuTrigger asChild>
             <button
               type="button"
