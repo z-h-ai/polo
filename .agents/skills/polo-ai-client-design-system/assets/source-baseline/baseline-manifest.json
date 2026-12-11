@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "bf72467575399ba3026247a7c02ab8a740b8c9be60cfdbbcbe36de20e40a45a8",
+  "input_fingerprint": "1e29eefa8a64b879130c8579a7479a5ff7e6203e27049895a68d491878b4cf7e",
   "inputs": {
     "lockfiles": {
       "bun.lock": "b16dcacdd2488e060b9993031933a5a1fa1575b908aada360d4aa9e5b6073887",
@@ -6610,7 +6610,7 @@
       "apps/electron/src/renderer/hooks/__tests__/useMultiSelect.test.ts": "795eb794b1db1b9c6afb5fcfaf9b16682a9f1fd8b59333511d54e606e4d7eac8",
       "apps/electron/src/renderer/hooks/__tests__/useMyApps.interaction.isolated.ts": "9f82403a11dd75255b5ff84b53b7c5dbf637e4c8915eff3535e7fa7095589263",
       "apps/electron/src/renderer/hooks/__tests__/useOnboarding.test.ts": "1d661eda8a0326a3f1c999d8ff2a24c22db666f88a8323e822ed9eee7c0f9dbc",
-      "apps/electron/src/renderer/hooks/__tests__/useProductSpaceContext.auto-refresh.isolated.ts": "bffad5c99f9d6050d9ba2042ec63c691ad35a4d32f4bf585f3d88779c15d78fb",
+      "apps/electron/src/renderer/hooks/__tests__/useProductSpaceContext.auto-refresh.isolated.ts": "f1be6cd9b8f67bed0858771b18557eb77abf19a98d9f4bef84fdf5e112fd27ab",
       "apps/electron/src/renderer/hooks/__tests__/useProductSpaceContext.interaction.isolated.ts": "a90f9691bff3e7e9de20d3534bd4a732ddbb641051603f5aa55739e42c057fbc",
       "apps/electron/src/renderer/hooks/__tests__/useProductSpaceContext.verified.isolated.ts": "2cc3344eb9477d00638a717755e7b9590645c1baa45c9addc86071d92354cfda",
       "apps/electron/src/renderer/hooks/__tests__/useProjectTabSidebarCollapse.isolated.ts": "03f03449c01feaba60479e14984f161d5450b7090372e1b4620bbcbb9e5b2910",
@@ -7224,11 +7224,8 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "8b0ab4de836e5c94f497d323d31da9eb8d316b9a",
-    "head_dirty": [
-      "apps/electron/src/renderer/components/tab-browser/EmbeddedAdminTabView.tsx",
-      "apps/electron/src/renderer/context/TabShellContext.tsx"
-    ],
+    "head": "b047706a1b7bd3d30a6b09c3760d64b212a79c48",
+    "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
