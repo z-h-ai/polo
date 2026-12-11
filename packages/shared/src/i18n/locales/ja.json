@@ -2360,7 +2360,6 @@
   "projectContext.library.emptyHintPersonal": "最初のファイルをアップロードして、資料をプロジェクトに入れましょう。",
   "projectContext.library.emptyTitle": "プロジェクトファイルはまだありません",
   "projectContext.library.emptyTitleMerged": "ファイルとファクトはまだありません",
-  "projectContext.library.factSourceOnly": "ファクトソースのみ",
   "projectContext.library.loadMore": "さらに読み込む",
   "projectContext.library.loading": "ファイルを読み込んでいます…",
   "projectContext.library.loadingMore": "読み込み中…",

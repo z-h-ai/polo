@@ -2360,7 +2360,6 @@
   "projectContext.library.emptyHintPersonal": "Lade die erste Datei hoch, um deine Materialien ins Projekt zu legen.",
   "projectContext.library.emptyTitle": "Noch keine Projektdateien",
   "projectContext.library.emptyTitleMerged": "Noch keine Dateien oder Fakten",
-  "projectContext.library.factSourceOnly": "Nur Faktquellen",
   "projectContext.library.loadMore": "Mehr laden",
   "projectContext.library.loading": "Dateien werden geladen…",
   "projectContext.library.loadingMore": "Wird geladen…",

@@ -2360,7 +2360,6 @@
   "projectContext.library.emptyHintPersonal": "Upload the first file to put your materials in the project.",
   "projectContext.library.emptyTitle": "No project files yet",
   "projectContext.library.emptyTitleMerged": "No files or facts yet",
-  "projectContext.library.factSourceOnly": "Fact sources only",
   "projectContext.library.loadMore": "Load more",
   "projectContext.library.loading": "Loading files…",
   "projectContext.library.loadingMore": "Loading…",

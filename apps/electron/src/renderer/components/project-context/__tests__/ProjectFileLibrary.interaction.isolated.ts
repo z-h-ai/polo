@@ -9,9 +9,12 @@ import { fileURLToPath } from 'node:url'
 /**
  * POO-196 ProjectFileLibrary interaction (isolated happy-dom render, same
  * pattern as KnowledgeBaseApp.upload-guard.isolated.ts):
- * capability gating of the upload entry, the 只看事实源 toggle wiring
- * (POO-261), the debounced search reaching the wire, the trash view's restore
- * semantics and the three required faces (loading / empty / list).
+ * capability gating of the upload entry, the debounced search reaching the
+ * wire, the trash view's restore semantics and the three required faces
+ * (loading / empty / list). POO-328: the 只看事实源 toggle is retired (the
+ * type filter's 事实源文件 owns that wire param — covered by
+ * ProjectFileLibrary.facts-merge.isolated.ts), and the merged page also
+ * mounts the facts hook, so the harness stubs pcListFacts.
  */
 
 GlobalRegistrator.register()
@@ -56,6 +59,12 @@ mock.module('@/context/ThemeContext', () => ({
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
+    // POO-328: FactDetailPanel (merged into this graph) pulls SourceNoticeIcon,
+    // whose tooltip primitives come from the same barrel — inert stand-ins.
+    Tooltip: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
+    TooltipTrigger: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) => createElement('div', props, children),
+    TooltipContent: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
+    TooltipProvider: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
     CodeBlock: () => null,
     FullscreenOverlayBaseHeader: () => null,
     CodePreviewOverlay: () => null,
@@ -92,6 +101,11 @@ const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@test
 const { createElement } = await import('react')
 const { getDefaultStore } = await import('jotai')
 const { committedSpaceKindAtom } = await import('@/atoms/tab-browser')
+// POO-328: the merged library reads the shell's compact flag and registers
+// its compact detail layer — both need their providers (same wrapping the
+// deleted facts-pane harness used).
+const { AppShellProvider } = await import('@/context/AppShellContext')
+const { DismissibleLayerProvider } = await import('@/context/DismissibleLayerContext')
 const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
 
 const SCOPE = { workspaceId: 'ws-pc', productSpaceId: 'ps-1' }
@@ -179,19 +193,35 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
         }
         return { jobId: `job-${harness.indexRetryCalls.length}` }
       },
+      // POO-328: the merged page mounts the facts hook too (idle under the
+      // 文件/事实源文件 type filters, entries-only otherwise). Entries are
+      // inert here — the facts-side behavior is covered by
+      // ProjectFileLibrary.facts-merge.isolated.ts.
+      pcListFacts: async () => ({ items: [] }),
+      pcGetEntry: async (input: Record<string, unknown>) => ({ entry: { id: String(input.entryId), title: 'x', bodyPreview: '', source: null, sourceNotice: null, status: 'active', revision: 1, version: 1, createdById: 'u', createdByName: null, createdAt: '', lastEditedById: null, lastEditedByName: null, lastEditedAt: '', archivedAt: null, archivedById: null, archivedByName: null, trashedAt: null, trashExpiresAt: null, deletedById: null, deletedByName: null, body: '' } }),
     },
   })
   return harness
 }
 
 function renderLibrary(harness: Harness, currentUserId: string | null = 'user-a') {
+  const AppProvider = AppShellProvider as unknown as (props: { children?: React.ReactNode; value?: unknown }) => React.ReactElement
+  const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement
   return render(createElement(
-    I18nextProvider,
-    { i18n },
-    createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
-      scope: SCOPE,
-      currentUserId,
-    }),
+    AppProvider,
+    { value: { isCompactMode: false } },
+    createElement(
+      LayerProvider,
+      {},
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
+          scope: SCOPE,
+          currentUserId,
+        }),
+      ),
+    ),
   ))
 }
 
@@ -229,22 +259,6 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(await screen.findByTestId('pc-empty')).toBeTruthy()
     // canShare=true → the guide offers the upload entry.
     expect(screen.getByTestId('pc-empty-upload')).toBeTruthy()
-  })
-
-  it('the 只看事实源 toggle re-queries with factSource=true; clicking it again clears the filter', async () => {
-    const harness = makeHarness()
-    renderLibrary(harness)
-    await screen.findByTestId('pc-asset-row-a-1')
-    const baseCalls = harness.listCalls.length
-
-    fireEvent.click(screen.getByTestId('pc-factsource-filter'))
-    await waitFor(() => expect(harness.listCalls.length).toBe(baseCalls + 1))
-    expect(harness.listCalls.at(-1)).toMatchObject({ factSource: 'true' })
-
-    // Clicking the active toggle again clears the filter.
-    fireEvent.click(screen.getByTestId('pc-factsource-filter'))
-    await waitFor(() => expect(harness.listCalls.length).toBe(baseCalls + 2))
-    expect(harness.listCalls.at(-1)?.factSource).toBeUndefined()
   })
 
   it('search is debounced onto the wire (300ms) and status filtering keeps failed rows only', async () => {
@@ -479,9 +493,9 @@ describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => 
     // The empty face offers the upload entry on the same canShare gate.
     const emptyUpload = screen.getByTestId('pc-empty-upload') as HTMLButtonElement
     expect(emptyUpload.disabled).toBe(false)
-    // The personal empty hint replaces the team phrasing.
-    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintPersonal'))
-    expect(screen.getByTestId('pc-empty').textContent).not.toContain(i18n.t('projectContext.library.emptyHint'))
+    // The personal merged empty hint replaces the team phrasing (POO-328).
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMergedPersonal'))
+    expect(screen.getByTestId('pc-empty').textContent).not.toContain(i18n.t('projectContext.library.emptyHintMerged'))
   })
 
   it('the ENTERPRISE gate keeps libraryReady: the same fixture stays disabled', async () => {
@@ -497,7 +511,7 @@ describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => 
     expect(upload.disabled).toBe(true)
     // The empty-face upload entry requires a ready library in an enterprise.
     expect(screen.queryByTestId('pc-empty-upload')).toBeNull()
-    // The enterprise hint (team phrasing) is untouched.
-    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHint'))
+    // The enterprise hint (team phrasing) is untouched (POO-328 merged copy).
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMerged'))
   })
 })

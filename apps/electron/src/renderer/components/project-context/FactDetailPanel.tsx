@@ -38,8 +38,11 @@ export interface FactDetailPanelProps {
   /** Create mode only: the saved entry — the pane swaps the editor out for
    * the new detail. */
   onCreated?: (entry: PcEntryDto) => void
-  /** 「在文件页查看」 — switches to the files view (wired from ChatPage). */
-  onOpenInFiles: () => void
+  /** 「在文件页查看」 — POO-328 D8: stays on the merged files page (type 文件
+   * + highlight). The SOURCE file's id rides along when the detail knows it
+   * (the asset face's own file, the entry's asset source), so the host can
+   * highlight that row. */
+  onOpenInFiles: (assetId?: string) => void
 }
 
 export function FactDetailPanel({ scope, selection, createMode = false, onBack, onClose, onChanged, onCreated, onOpenInFiles }: FactDetailPanelProps) {
@@ -312,7 +315,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
             <Button
               variant="outline"
               className="h-8 gap-1.5 px-3 text-[12px]"
-              onClick={onOpenInFiles}
+              onClick={() => onOpenInFiles(asset.id)}
               data-testid="pc-fact-detail-view-in-files"
             >
               <Icons.FolderClosed className="h-3.5 w-3.5" aria-hidden="true" />
@@ -396,7 +399,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 {sourceAsset && (
                   <button
                     type="button"
-                    onClick={onOpenInFiles}
+                    onClick={() => onOpenInFiles(sourceAsset.id)}
                     className="cursor-pointer border-0 bg-transparent p-0 font-medium text-accent underline underline-offset-2 hover:text-accent/80"
                     data-testid="pc-fact-detail-view-in-files"
                   >
@@ -513,7 +516,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 </Button>
               </>
             )}
-            {(current.status === 'active' || current.status === 'archived') && (
+            {(current.status === 'active' || current.status === 'archived' || current.status === 'trashed') && (
               <Button
                 variant="outline"
                 className="h-8 gap-1.5 px-3 text-[12px] text-destructive hover:text-destructive"

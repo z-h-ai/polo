@@ -2360,7 +2360,6 @@
   "projectContext.library.emptyHintPersonal": "Sube el primer archivo para guardar tus materiales en el proyecto.",
   "projectContext.library.emptyTitle": "Aún no hay archivos de proyecto",
   "projectContext.library.emptyTitleMerged": "Aún no hay archivos ni hechos",
-  "projectContext.library.factSourceOnly": "Solo fuentes de hechos",
   "projectContext.library.loadMore": "Cargar más",
   "projectContext.library.loading": "Cargando archivos…",
   "projectContext.library.loadingMore": "Cargando…",

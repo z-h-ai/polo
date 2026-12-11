@@ -54,6 +54,16 @@ interface UseProjectFactsOptions {
   /** False pauses the light poll and refreshes (pane hidden); re-activation
    * re-syncs (same discipline as useProjectAssets X6). */
   active?: boolean
+  /** POO-328 D7: the view the hook STARTS in. The facts trash section mounts
+   * straight into the trash view, so it seeds `trash` instead of paying a
+   * wasted active-view first fetch (the section's hook instance is its own —
+   * unmounting resets to whatever the next mount seeds). */
+  initialView?: FactView
+  /** POO-328 D3: the segment the hook STARTS in. The merged library only
+   * ever displays ENTRY rows from this hook (its files come from
+   * useProjectAssets), so it seeds `entries` — seeding post-mount via
+   * setKind would pay a wasted kind:'all' first fetch. */
+  initialKind?: FactKind
 }
 
 export interface UseProjectFactsResult {
@@ -80,13 +90,13 @@ interface FactsPage {
   nextCursor: string | null
 }
 
-export function useProjectFacts({ scope, enabled, active = true }: UseProjectFactsOptions): UseProjectFactsResult {
+export function useProjectFacts({ scope, enabled, active = true, initialView = 'active', initialKind = 'all' }: UseProjectFactsOptions): UseProjectFactsResult {
   const [page, setPage] = React.useState<FactsPage | null>(null)
   const [loading, setLoading] = React.useState(false)
   const [errorKey, setErrorKey] = React.useState<string | null>(null)
   const [loadingMore, setLoadingMore] = React.useState(false)
-  const [view, setViewState] = React.useState<FactView>('active')
-  const [kind, setKind] = React.useState<FactKind>('all')
+  const [view, setViewState] = React.useState<FactView>(initialView)
+  const [kind, setKind] = React.useState<FactKind>(initialKind)
   const [q, setQ] = React.useState('')
   const [debouncedQ, setDebouncedQ] = React.useState('')
 

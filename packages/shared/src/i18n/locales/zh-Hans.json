@@ -2360,7 +2360,6 @@
   "projectContext.library.emptyHintPersonal": "上传第一个文件，把资料放进项目。",
   "projectContext.library.emptyTitle": "还没有项目文件",
   "projectContext.library.emptyTitleMerged": "还没有文件和事实",
-  "projectContext.library.factSourceOnly": "只看事实源",
   "projectContext.library.loadMore": "加载更多",
   "projectContext.library.loading": "正在加载文件…",
   "projectContext.library.loadingMore": "加载中…",
