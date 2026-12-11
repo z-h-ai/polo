@@ -444,6 +444,12 @@ export const CHANNEL_MAP = {
   // folder (the 「下载到本机」 action). codedErrors carries pc_local_file_failed.
   pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
 
+  // POO-332: chat-side transfer controls (upload_project_files jobs) —
+  // accept-and-return (`started`/`not_found`/`not_running`); the structured
+  // result needs no coded-error bridging.
+  chatTransferCancel: invoke(RPC_CHANNELS.chatTransfer.CANCEL),
+  chatTransferRetry: invoke(RPC_CHANNELS.chatTransfer.RETRY),
+
   // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
   // wire codes across the Electron context bridge.
   pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),

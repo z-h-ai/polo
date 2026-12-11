@@ -449,6 +449,40 @@ export type SessionEvent =
   //      `progressKey`; the store RPC's own return/rejection is the terminal
   //      signal the UI clears on.
   | { type: 'attachment_store_progress'; sessionId: string; progressKey: string; copiedBytes: number; totalBytes: number }
+  // POO-332 T3 (D5): live progress for ONE chat-side upload job
+  // (`upload_project_files`). TRANSIENT UI CHANNEL — the same discipline as
+  // attachment_store_progress above:
+  //   1. NEVER persisted — the renderer keys the latest snapshot by toolUseId.
+  //   2. Emitted by the chat-transfer executor through the facade seam
+  //      (status transitions forced, byte ticks ≥300 ms apart, one terminal
+  //      event), at most 200 non-terminal or failed rows per event.
+  //   3. `toolUseId` rides the event once the app-question landing wires it
+  //      (D7 #5) — absent in the direct-execution-only batch.
+  | { type: 'chat_transfer_progress'; sessionId: string; jobId: string; transferId?: string; toolUseId?: string; status: string; total: number; done: number; failed: number; skipped: number; rows?: Array<{ n: string; s?: number; t: string; r?: string }>; isTerminal: boolean }
+
+// ---------------------------------------------------------------------------
+// POO-332 T3: chatTransfer:cancel / chatTransfer:retry (LOCAL_ONLY,
+// accept-and-return — the job table lives in the local server's memory).
+// ---------------------------------------------------------------------------
+
+/** Input of `chatTransfer:cancel` / `chatTransfer:retry`. */
+export interface ChatTransferControlInput {
+  sessionId: string
+  /** The opaque transfer/job id (the marker payload's transferId). */
+  transferId: string
+}
+
+/**
+ * Result of `chatTransfer:cancel` / `chatTransfer:retry` — accept-and-return:
+ * `started` means the control was ACCEPTED (the abort fired / the retry pass
+ * began); it never waits for the transfer to actually stop or finish.
+ * `not_found` = unknown/expired id (or out of this session's scope);
+ * `not_running` = the job is not in a state that can take the control
+ * (already terminal without failed rows for retry, not running for cancel).
+ */
+export interface ChatTransferControlResult {
+  status: 'started' | 'not_found' | 'not_running'
+}
 
 export interface SendMessageOptions {
   skillSlugs?: string[]

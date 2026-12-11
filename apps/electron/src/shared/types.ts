@@ -845,6 +845,12 @@ export interface ElectronAPI {
   /** Returns the absolute filesystem path for a File (only works for file-picker / OS-drag Files). */
   getFilePath(file: File): string | null
 
+  // POO-332: chat-side transfer controls (upload_project_files jobs) —
+  // accept-and-return (`started`/`not_found`/`not_running`); the job table
+  // lives in the local server process.
+  chatTransferCancel(input: import('@polo-ai/shared/protocol').ChatTransferControlInput): Promise<import('@polo-ai/shared/protocol').ChatTransferControlResult>
+  chatTransferRetry(input: import('@polo-ai/shared/protocol').ChatTransferControlInput): Promise<import('@polo-ai/shared/protocol').ChatTransferControlResult>
+
   // Filesystem search (for @ mention file selection)
   searchFiles(basePath: string, query: string): Promise<FileSearchResult[]>
 

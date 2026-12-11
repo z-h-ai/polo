@@ -139,6 +139,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // never supplies a path component, so it can never be workspace-routable.
   RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
 
+  // POO-332 — chat-side transfer controls (upload_project_files jobs). The
+  // job table lives in THIS process's memory (chat-transfer-registry.ts) and
+  // the abort controller fires here; a remote server cannot reach either, so
+  // both channels are accept-and-return LOCAL_ONLY.
+  RPC_CHANNELS.chatTransfer.CANCEL,
+  RPC_CHANNELS.chatTransfer.RETRY,
+
   // pskill — Enterprise Project Skills (POO-253). Every channel runs on the
   // local Electron main/server side through the device's trusted Admin session;
   // local import/export and personal-skill picker read/write local OS disk and

@@ -155,6 +155,8 @@ const EXPECTED_CHANNELS: string[] = [
   "canvas-pane:set-embed-occlusion",
   "canvas-pane:state-changed",
   "canvas-pane:unembed",
+  "chatTransfer:cancel",
+  "chatTransfer:retry",
   "chatgpt:cancelOAuth",
   "chatgpt:completeOAuth",
   "chatgpt:getAuthStatus",

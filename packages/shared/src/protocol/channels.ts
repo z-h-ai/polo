@@ -566,6 +566,16 @@ export const RPC_CHANNELS = {
     // consumption only, no DB write.
     DRAFT_PROPOSED: 'pprompt:draftProposed',
   },
+  // Chat-side transfers into the project file library (POO-332): the cancel
+  // and retry controls for the upload_project_files tool's jobs. Both are
+  // LOCAL_ONLY accept-and-return — the job table lives in the local server's
+  // memory (chat-transfer-registry.ts); the renderer only ever sends opaque
+  // ids. The progress itself is the chat_transfer_progress SESSION EVENT, not
+  // a channel.
+  chatTransfer: {
+    CANCEL: 'chatTransfer:cancel',
+    RETRY: 'chatTransfer:retry',
+  },
   // Enterprise project members (POO-196 追加轮): the account-scoped create and
   // create-receipt commands plus the committed-space roster/invitation reads.
   // Every channel is LOCAL_ONLY (see routing.ts) and carries coded errors;
