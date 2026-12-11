@@ -2481,16 +2481,21 @@ export function registerAdminHandlers(
       if (tokenResult.authError) return { success: false, message: tokenResult.authError.message }
       return { success: false, message: 'Admin session is not logged in' }
     }
-    const client = createAuthenticatedAdminClient(adminUrl, manager, sessions, {
-      session: tokenResult.session,
-    })
+    // POO-334 review P1: hold the named request context (same convention as
+    // callOrganization/VALIDATE above) so an embedded token refresh inside the
+    // client's 401→refresh→retry writes the advanced snapshot back HERE — the
+    // guard and the session-ending mapping below must judge the refreshed
+    // session, never a stale inline literal that isCurrent() rejects forever
+    // once advanceGeneration() ran.
+    const requestContext: AdminRequestContext = { session: tokenResult.session }
+    const client = createAuthenticatedAdminClient(adminUrl, manager, sessions, requestContext)
     try {
       const response = await client.listOrganizations(tokenResult.tokens.accessToken)
       // POO-334 (FIX-03): post-await session fence — an in-flight roster read
       // for account A must never answer success (nor commit catalog deny
       // writes from A's snapshot) once the login switched to B. Same
       // isCurrent-after-await convention as the other handlers in this file.
-      if (!await sessions.isCurrent(manager, tokenResult.session)) {
+      if (!await sessions.isCurrent(manager, requestContext.session)) {
         return staleAdminSessionResult()
       }
       const accountId = tokenResult.session.tokens.userId
@@ -2508,7 +2513,15 @@ export function registerAdminHandlers(
       }
       return { success: true, ...response }
     } catch (error) {
-      if (error instanceof AdminError && (error.status === 403 || error.errorCode === 'FORBIDDEN')) {
+      // POO-334 review P3: an HTTP 401 whose body carries code=FORBIDDEN is a
+      // session-ending answer (the 401 status outranks the body code, same
+      // precedence as classifyAdminAuthorizationFailure) — it must reach the
+      // mapping below, never degrade to the POL-88 empty roster.
+      if (
+        error instanceof AdminError
+        && error.status !== 401
+        && (error.status === 403 || error.errorCode === 'FORBIDDEN')
+      ) {
         return { success: true, organizations: [] }
       }
       // POO-334 (FIX-04): align with the callOrganization mapping
@@ -2520,7 +2533,7 @@ export function registerAdminHandlers(
           manager,
           deps,
           sessions,
-          tokenResult.session,
+          requestContext.session,
           'organization_request_failed',
         )
         if (!ended) return staleAdminSessionResult()
