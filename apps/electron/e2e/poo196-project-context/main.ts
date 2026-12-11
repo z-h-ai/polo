@@ -3368,10 +3368,10 @@ async function scenarioMembersAndCreate() {
 
   // D11: 「成员」是 PanelHeader 的入口按钮，不在 tab strip 内，也不许有第二个。
   await until(projectSurfaceReady, 10000)
-  // POO-221 D2 桌面形态：视图项=顶栏两个按钮（文件/事实），成员不是视图项；
-  // compact 形态退回三 tab strip。
-  check('[S13] 项目视图项恒为文件/事实两个（成员不是视图项）', (await js<number>(`window.__poo196.count('${T.viewButtons} button')`)) === 2
-    || (await js<number>(`window.__poo196.count('${T.tabs} [role="tab"]')`)) === 3)
+  // POO-221 D2 / POO-328 D1 桌面形态：视图项=顶栏单个文件按钮（事实图标已
+  // 并入文件页），成员不是视图项；compact 形态退回消息/文件两 tab strip。
+  check('[S13] 项目视图项恒为文件一个（成员不是视图项）', (await js<number>(`window.__poo196.count('${T.viewButtons} button')`)) === 1
+    || (await js<number>(`window.__poo196.count('${T.tabs} [role="tab"]')`)) === 2)
   check('[S13] 「成员」入口唯一且不在 tablist 内', (await js<number>(`window.__poo196.count('${T.membersButton}')`)) === 1
     && !(await js<boolean>(`window.__poo196.q('${T.tabs} ${T.membersButton}')`)))
 
@@ -3579,7 +3579,13 @@ async function scenarioR8aSurfaceScan() {
   const surfaces: Array<{ label: string; prepare: () => Promise<void>; cleanup?: () => Promise<unknown> }> = [
     { label: 'messages', prepare: async () => { await clickTab(T.tabMessages); await delay(250) } },
     { label: 'files', prepare: async () => { await clickTab(T.tabMessages); await delay(150); await clickTab(T.tabFiles); await until(() => js<boolean>(`window.__poo196.q('${T.list}')`), 10000) } },
-    { label: 'facts', prepare: async () => { await clickTab(T.tabMessages); await delay(150); await clickTab(T.tabFiles); await until(() => js<boolean>(`window.__poo196.q('${T.list}')`), 10000); await js<boolean>(`window.__poo196.click('${T.kindOf('facts')}')`); await delay(400) } },
+    {
+      label: 'facts',
+      prepare: async () => { await clickTab(T.tabMessages); await delay(150); await clickTab(T.tabFiles); await until(() => js<boolean>(`window.__poo196.q('${T.list}')`), 10000); await js<boolean>(`window.__poo196.click('${T.kindOf('facts')}')`); await delay(400) },
+      // POO-328: the type filter persists — reset to 全部 so the following
+      // surfaces (and scenarios) see the full library again.
+      cleanup: async () => { await js<boolean>(`window.__poo196.click('${T.kindOf('all')}')`); await delay(400) },
+    },
     {
       label: 'trash',
       prepare: async () => {
