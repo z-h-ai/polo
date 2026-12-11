@@ -57,16 +57,26 @@ mock.module('sonner', () => ({
 
 // The REAL SimpleDropdown (the menu mechanics under test) + the REAL
 // BrowserControls; the barrel's preview overlays are omitted — the nav row
-// only needs these four exports.
+// only needs these exports. POO-323: the row-end copy / ⋯ buttons are
+// HeaderIconButtons now, and HeaderIconButton imports the Tooltip trio from
+// the same barrel — passthrough stubs keep the named imports resolvable
+// (tooltip content is decorative here).
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
   const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const { createElement } = require('react')
+  const Tooltip = ({ children }: any) => children ?? null
+  const TooltipTrigger = ({ children }: any) => children ?? null
+  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
   return {
     BrowserControls,
     SimpleDropdown,
     SimpleDropdownItem,
+    Tooltip,
+    TooltipTrigger,
+    TooltipContent,
     usePlatform,
   }
 })
@@ -97,6 +107,7 @@ const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@test
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
+const { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } = await import('../browser-area-row-geometry')
 
 const SESSION = 'sess-menu'
 const FILE_MANAGER = 'Finder' // getFileManagerName() on the darwin test host
@@ -273,11 +284,63 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
       app: { appId: 'app-1', title: 'Weather Card', indexPath: '/x/index.html', version: 2 },
     }, { onPinCanvas: () => {} })
     const trigger = view.getByTestId('browser-area-canvas-menu')
+    // The canvas ⋯ is the nav row's third trailing icon — same geometry.
+    expect(trigger.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
     await act(async () => {
       fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
       fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
       fireEvent.click(trigger)
     })
     await waitFor(() => expect(screen.getByText('genui.app.pin')).toBeTruthy())
+  })
+})
+
+describe('POO-323: the row-end actions live OUTSIDE the address box, in the tab strip row-end geometry', () => {
+  it('copy + ⋯ are row children (siblings of the address box), not descendants of it', () => {
+    const view = renderRow(tabFixture({
+      url: '/Users/me/Polo/项目文件/space/需求说明.md',
+      file: { state: 'project', assetId: 'as-9', version: 3, refVersion: 1 },
+    }))
+    const row = view.getByTestId('browser-area-nav-row')
+    const address = view.getByTestId('browser-area-address-readonly')
+    const copy = view.getByTestId('browser-area-file-copy')
+    const menuTrigger = view.getByTestId('browser-area-file-menu')
+
+    // OUTSIDE the address box; the box keeps only the address text.
+    expect(address.contains(copy)).toBe(false)
+    expect(address.contains(menuTrigger)).toBe(false)
+    expect(address.textContent).toContain('browserArea.file.projectAddress')
+
+    // DIRECT children of the row container. SimpleDropdown wraps its trigger
+    // in ONE extra div (the toggle layer) — that wrapper is the row child.
+    expect(copy.parentElement).toBe(row)
+    const menuWrapper = menuTrigger.parentElement!
+    expect(menuWrapper.parentElement).toBe(row)
+    expect(copy.nextElementSibling).toBe(menuWrapper)
+    expect(row.lastElementChild).toBe(menuWrapper)
+
+    // The row container carries the shared row base, and the row-end buttons
+    // carry the shared trailing-icon geometry — compared against the IMPORTED
+    // constants (browser-area-row-geometry), so a one-sided geometry change
+    // goes red on either row. The SimpleDropdown wrapper's own classes are
+    // packages/ui internals — harmless-refactor noise, not asserted.
+    expect(row.className).toContain(BROWSER_AREA_ROW_BASE_CLASSNAME)
+    expect(copy.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
+    expect(copy.className).toContain('shrink-0')
+    expect(menuTrigger.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
+    expect(menuTrigger.className).toContain('shrink-0')
+  })
+
+  it('the row-end copy button still writes the decoded path to the clipboard', async () => {
+    const written: string[] = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => { written.push(text) } },
+    })
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
+    const copy = view.getByTestId('browser-area-file-copy')
+    await act(async () => { fireEvent.click(copy) })
+    await Promise.resolve()
+    expect(written).toEqual(['/tmp/sess/notes.txt'])
   })
 })

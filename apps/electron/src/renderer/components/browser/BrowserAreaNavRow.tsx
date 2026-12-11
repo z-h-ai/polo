@@ -13,10 +13,14 @@
  *
  * Address bar per tab kind (Spec D1): web = editable (⌘L focuses via the
  * `focusAddress` handle, U7); local file = the DECODED absolute path,
- * read-only + copy + the 「⋯」 menu (U8b — open with the default app / show
- * in the file manager / view source for rendered documents; exactly ONE
- * ⋯ per file tab, U4a review m12); canvas (U5) = 「app · vN」 read-only plus
- * a ⋯ menu whose 「固定到标签页」 runs the existing pin flow (Spec D10).
+ * read-only, with the copy button and the 「⋯」 menu (U8b — open with the
+ * default app / show in the file manager / view source for rendered
+ * documents; exactly ONE ⋯ per file tab, U4a review m12) parked at the ROW
+ * END after the address box (POO-323: same `HeaderIconButton` h-7 w-6
+ * geometry, gap and px-1.5 right inset as the tab strip's row-end icons, so
+ * the two rows' last icons share one right edge); canvas (U5) = 「app · vN」
+ * read-only plus a ⋯ menu whose 「固定到标签页」 runs the existing pin flow
+ * (Spec D10).
  *
  * POO-304 (D4) sub-states, aligned with the final 定案图 (U2 review P2-UI):
  * project files show 「项目文件 · vN」 (never the cache path; copy appears
@@ -53,9 +57,11 @@ import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/bro
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { getFileManagerName } from '@/lib/platform'
+import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabActionMenuItems, fileTabPathFromUrl, fileTabRevealRef, isFileTabUnboundReference, type FileTabMenuItem, type FileTabMenuItemId } from './file-tab-menu-items'
+import { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } from './browser-area-row-geometry'
 
 /** POO-304 (D11): per-item icons for the recomposed 「⋯」 menu. */
 const MENU_ITEM_ICONS: Record<FileTabMenuItemId, typeof Code> = {
@@ -327,7 +333,8 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
         data-agent-locked={agentControlActive || undefined}
         aria-disabled={agentControlActive || undefined}
         className={cn(
-          'flex h-9 items-center gap-1 border-b border-border bg-background/80 px-1.5',
+          BROWSER_AREA_ROW_BASE_CLASSNAME,
+          'border-b border-border bg-background/80',
           agentControlActive && 'pointer-events-none opacity-60',
         )}
       >
@@ -375,40 +382,46 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
           // address text at all (定案 final-q6-a: a borderless empty row with
           // only the 「⋯」 at the far end — not a bordered empty box), and
           // missing / recovered / source-only tabs show the clicked path.
-          <div
-            className={cn(
-              'flex h-7 min-w-0 flex-1 items-center gap-1',
-              !(tab.kind === 'file-html' && tab.file?.state === 'entry') && 'rounded-[8px] border border-foreground/5 px-2',
-            )}
-            data-testid="browser-area-address-readonly"
-          >
-            {tab.kind !== 'file-html' || tab.file?.state !== 'entry' ? (
-              <span className="truncate text-[13px] text-foreground/60" title={addressTitleFor(tab)}>
-                {addressTextFor(tab, t)}
-              </span>
-            ) : null}
+          // POO-323: the row-end actions (copy / 「⋯」) are SIBLINGS of the
+          // address box, direct children of the row — the box keeps only the
+          // address text / canvas version, and the actions share the tab
+          // strip's h-7 w-6 HeaderIconButton geometry so both rows' last
+          // icons land on the same right edge (row gap-1 + px-1.5).
+          <>
+            <div
+              className={cn(
+                'flex h-7 min-w-0 flex-1 items-center gap-1',
+                !(tab.kind === 'file-html' && tab.file?.state === 'entry') && 'rounded-[8px] border border-foreground/5 px-2',
+              )}
+              data-testid="browser-area-address-readonly"
+            >
+              {tab.kind !== 'file-html' || tab.file?.state !== 'entry' ? (
+                <span className="truncate text-[13px] text-foreground/60" title={addressTitleFor(tab)}>
+                  {addressTextFor(tab, t)}
+                </span>
+              ) : null}
+              {tab.kind === 'canvas' && typeof tab.app?.version === 'number' && (
+                <span className="ml-auto shrink-0 text-[11px] text-muted-foreground/50 tabular-nums" data-testid="browser-area-canvas-version">
+                  {`v${tab.app.version}`}
+                </span>
+              )}
+            </div>
             {tab.kind === 'file-html' && addressCopyable(tab) && (
-              <button
-                type="button"
-                className="ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              <HeaderIconButton
+                icon={<Copy className="size-3.5" aria-hidden="true" />}
                 aria-label={t('browserArea.file.copyPath')}
+                data-testid="browser-area-file-copy"
                 onClick={copyPath}
-              >
-                <Copy className="size-3.5" aria-hidden="true" />
-              </button>
+                className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+              />
             )}
             {tab.kind === 'file-html' && (
-              <FileTabMenu tab={tab} sessionId={sessionId} disabled={agentControlActive} className={addressCopyable(tab) ? undefined : 'ml-auto'} />
-            )}
-            {tab.kind === 'canvas' && typeof tab.app?.version === 'number' && (
-              <span className="ml-auto shrink-0 text-[11px] text-muted-foreground/50 tabular-nums" data-testid="browser-area-canvas-version">
-                {`v${tab.app.version}`}
-              </span>
+              <FileTabMenu tab={tab} sessionId={sessionId} disabled={agentControlActive} />
             )}
             {tab.kind === 'canvas' && onPinCanvas && tab.app && (
               <CanvasPinMenu tab={tab} disabled={agentControlActive} onPin={pinCanvas} />
             )}
-          </div>
+          </>
         ) : (
           <div className="h-7 flex-1" data-testid="browser-area-nav-empty" />
         )}
@@ -437,17 +450,15 @@ function CanvasPinMenu({ tab, disabled, onPin }: {
       onOpenChange={setOpen}
       disabled={disabled}
       trigger={
-        <button
-          type="button"
+        <HeaderIconButton
+          icon={<MoreHorizontal className="size-3.5" aria-hidden="true" />}
           aria-label={t('browserArea.file.menu')}
           aria-haspopup="menu"
           aria-expanded={open}
           data-testid="browser-area-canvas-menu"
           disabled={disabled}
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
-        >
-          <MoreHorizontal className="size-3.5" aria-hidden="true" />
-        </button>
+          className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+        />
       }
     >
       <SimpleDropdownItem onClick={onPin}>
@@ -460,29 +471,28 @@ function CanvasPinMenu({ tab, disabled, onPin }: {
   )
 }
 /**
- * U8b — the file tab's 「⋯」 menu (U4a review m12: exactly ONE, and it lives
- * HERE in the read-only address, replacing the U4a placeholder). The item
- * definitions come from the pure module (file-tab-menu-items); the handlers
- * stay here where the bridges live: open with the default application /
- * reveal in the file manager / copy path mirror App's error toasts, the
- * POO-304 (D11) jump items dispatch `openFile({ sessionId, ref, reveal:
- * true })` (Main stamps the one-shot revealRequest; the main window locates
- * the row), and view source (rendered documents only) flips the shared atom —
- * FileTabContent withdraws the native view around the source overlay.
- * Nothing navigates the file tab away from its first document (Plan decision
- * F). U7's context menu consumes `fileTabContextMenuItems` from the same
- * module.
+ * U8b — the file tab's 「⋯」 menu (U4a review m12: exactly ONE, and since
+ * POO-323 it lives at the ROW'S END right after the address box, in the tab
+ * strip's row-end icon geometry). The item definitions come from the pure
+ * module (file-tab-menu-items); the handlers stay here where the bridges
+ * live: open with the default application / reveal in the file manager /
+ * copy path mirror App's error toasts, the POO-304 (D11) jump items dispatch
+ * `openFile({ sessionId, ref, reveal: true })` (Main stamps the one-shot
+ * revealRequest; the main window locates the row), and view source (rendered
+ * documents only) flips the shared atom — FileTabContent withdraws the
+ * native view around the source overlay. Nothing navigates the file tab away
+ * from its first document (Plan decision F). U7's context menu consumes
+ * `fileTabContextMenuItems` from the same module.
  *
  * POO-304 (FP-22) 「⋯」鼠标点不开修复: the trigger button no longer
  * stopPropagation()s its clicks — the wrapper div's `onClick={handleToggle}`
  * (SimpleDropdown) is what opens the menu on a real pointer click; the
  * swallowed click used to leave mouse users with keyboard-only access.
  */
-function FileTabMenu({ tab, sessionId, disabled, className }: {
+function FileTabMenu({ tab, sessionId, disabled }: {
   tab: BrowserAreaTabInfo
   sessionId?: string
   disabled?: boolean
-  className?: string
 }) {
   const { t } = useTranslation()
   const store = useStore()
@@ -540,17 +550,15 @@ function FileTabMenu({ tab, sessionId, disabled, className }: {
       onOpenChange={setOpen}
       disabled={disabled}
       trigger={
-        <button
-          type="button"
+        <HeaderIconButton
+          icon={<MoreHorizontal className="size-3.5" aria-hidden="true" />}
           aria-label={t('browserArea.file.menu')}
           aria-haspopup="menu"
           aria-expanded={open}
           data-testid="browser-area-file-menu"
           disabled={disabled}
-          className={cn('flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40', className)}
-        >
-          <MoreHorizontal className="size-3.5" aria-hidden="true" />
-        </button>
+          className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+        />
       }
     >
       {items.map((item) => {

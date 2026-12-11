@@ -4,9 +4,10 @@
  * definitions live here, separated from every menu implementation).
  *
  * Two lists over the same tab input:
- * - `fileTabActionMenuItems` — the 「⋯」 menu in the nav row's read-only
- *   address (BrowserAreaNavRow renders it; U4a review m12: the file tab has
- *   exactly ONE 「⋯」, this one). POO-304 (D11 / FP-22) recomposes it per
+ * - `fileTabActionMenuItems` — the 「⋯」 menu at the nav row's ROW END, a
+ *   sibling node AFTER the read-only address box (POO-323 moved it out of
+ *   the address box; BrowserAreaNavRow renders it; U4a review m12: the file
+ *   tab has exactly ONE 「⋯」, this one). POO-304 (D11 / FP-22) recomposes it per
  *   sub-state and eats the WHOLE tab:
  *     · fact entry   = 「在事实页打开」
  *     · project file = 「在文件页中显示」 + (once BOUND to its local copy)
