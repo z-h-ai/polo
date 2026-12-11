@@ -338,7 +338,7 @@ describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions thr
 })
 
 describe('F3 (final review): the carrier root error boundary', () => {
-   it('a child render throw renders the readable fallback card, not a blank window', () => {
+  it('a child render throw renders the readable fallback card, not a blank window', () => {
     // React logs the caught error through console.error — silence it for the
     // assertion (the boundary's own log + React's internal one).
     const consoleErr = mock((_msg: string, _err?: unknown) => {})
