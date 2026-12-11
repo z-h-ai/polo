@@ -132,17 +132,11 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     const emitted: ProjectPromptDraftProposedEvent[] = []
     const facade = buildFacade(emitted)
     // description omitted — the facade derives it from the first non-blank
-    // body line (the same rule as every other write path). The cast is
-    // TYPE-LEVEL ONLY: this package's tsc resolves @polo-ai/session-tools-core
-    // through the shared node_modules symlink (the dev worktree), whose stale
-    // types still require `description`; at runtime the object reaches the
-    // facade verbatim. The optionality of the type itself is pinned by
-    // session-tools-core's own tsc and tests.
-    const draft = {
+    // body line (the same rule as every other write path).
+    const result = await facade.proposePrompt!({
       name: '整理本周周报',
       body: '\n  把本周会话与文件整理成周报  \n\n重点：$ARGUMENTS',
-    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
-    const result = await facade.proposePrompt!(draft)
+    })
     expect(result.ok).toBe(true)
     expect(emitted).toHaveLength(1)
     expect(emitted[0]!.description).toBe('把本周会话与文件整理成周报')
@@ -166,12 +160,11 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     const facade = buildFacade(emitted)
     // The tool schema trims, so a model sending '' or whitespace arrives as
     // '' — the facade must derive instead of failing the nonBlank check.
-    const draft = {
+    const result = await facade.proposePrompt!({
       name: '整理本周周报',
       description: '   ',
       body: '正文第一行\n第二行',
-    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
-    const result = await facade.proposePrompt!(draft)
+    })
     expect(result.ok).toBe(true)
     expect(emitted).toHaveLength(1)
     expect(emitted[0]!.description).toBe('正文第一行')
@@ -180,12 +173,10 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
   it('POO-324: a blank-only body yields an empty derived description and fails the contract check', async () => {
     const emitted: ProjectPromptDraftProposedEvent[] = []
     const facade = buildFacade(emitted)
-    // Same type-level-only cast as above (stale cross-package types).
-    const draft = {
+    const denied = await facade.proposePrompt!({
       name: '整理本周周报',
       body: '   \n\t ',
-    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
-    const denied = await facade.proposePrompt!(draft)
+    })
     expect(denied.ok).toBe(false)
     expect((denied as { ok: false; error: string }).error).toContain('pprompt_validation_error')
     expect(emitted).toEqual([])
