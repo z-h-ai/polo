@@ -43,7 +43,7 @@ import { useUpdateChecker } from '@/hooks/useUpdateChecker'
 import { NavigationProvider } from '@/contexts/NavigationContext'
 import { navigate, openGlobalSettings, routes } from './lib/navigate'
 import { DEFAULT_SETTINGS_SUBPAGE } from '../shared/settings-registry'
-import { attachmentFromContentRef, toDraftRef } from './lib/drafts'
+import { attachmentFromContentRef, attachmentFromPathRef, toDraftRef } from './lib/drafts'
 import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSessionRestore'
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 import { stripMarkdown } from './utils/text'
@@ -3148,9 +3148,12 @@ export default function App() {
 
   // Hydrate persisted attachment refs into full FileAttachment objects.
   //  - Track C (ref.content set): reconstruct directly from the inlined bytes.
-  //  - Track P (path-only): re-read from disk via the readUserAttachment RPC.
-  // Missing/moved files on Track P are silently dropped with a console warn — same
-  // UX as any other editor draft restore when the backing file is gone.
+  //    Its 20MB inline cap is unchanged (lib/drafts.ts CONTENT_PERSIST_CAP).
+  //  - Track P (path-only): POO-330 (A3) restores through file:describeAttachment —
+  //    metadata only, no content read (the old 50MB readUserAttachment whole-file
+  //    read is gone for path-backed drafts). Missing/moved/out-of-scope files are
+  //    silently dropped with a console warn — same UX as any other editor draft
+  //    restore when the backing file is gone.
   const hydrateDraftAttachments = useCallback(async (sessionId: string): Promise<FileAttachment[]> => {
     const attachments = sessionDraftsRef.current.get(sessionId)?.attachments
     const refs = Array.isArray(attachments) ? attachments : []
@@ -3161,7 +3164,10 @@ export default function App() {
           return attachmentFromContentRef(ref)
         }
         try {
-          const attachment = await window.electronAPI.readUserAttachment(ref.path)
+          const attachment = await attachmentFromPathRef(
+            ref,
+            input => window.electronAPI.describeAttachment(input),
+          )
           if (!attachment) {
             console.warn('[drafts] Attachment missing on restore, dropping:', ref.path)
             return null
