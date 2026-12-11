@@ -897,7 +897,14 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     const app = workApp('bundle-1', 'Bundle App', 0, { deliveryMode: 'resolve_launch' })
     delete (app as Partial<CatalogApp>).remoteUrl
     const launch = resolvedBundleLaunch(app)
-    const resolveLaunch = jest.fn(async () => launch)
+    // Each resolve returns a DISTINCT grant (resolveId tags it) so the publish
+    // assertion can tell WHICH resolve was published — it must be the LAST
+    // (post-install, #3) one, never an earlier or locally fabricated grant
+    // (POO-333 审查修复 P3-2).
+    const resolveLaunch = jest.fn()
+      .mockResolvedValueOnce({ ...launch, resolveId: 1 })
+      .mockResolvedValueOnce({ ...launch, resolveId: 2 })
+      .mockResolvedValue({ ...launch, resolveId: 3 })
     const installProductSpaceBundle = jest.fn(async () => {})
     appCatalogHook = hookWithCatalog(
       enterpriseCatalogWith([app]),
@@ -914,7 +921,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
         { accountId: 'account-a', productSpaceId: 'organization-a' },
         7,
         'account-a',
-        launch,
+        { ...launch, resolveId: 3 },
       )
     })
     // The install step completes with its success feedback; nothing
