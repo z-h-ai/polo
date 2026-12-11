@@ -934,6 +934,25 @@ export class AdminClient {
   }
 
   /**
+   * POO-326 U5 (rule 14): log out an EMBEDDED console session. Same endpoint
+   * as `logout`, but the access token is the console side's session cookie
+   * value (not the desktop Bearer) and the `x-logout-client` header names the
+   * console client whose session the server should revoke
+   * (`enterprise-admin` | `creator-workbench`), per the two-repo contract.
+   */
+  async logoutConsoleSession(
+    consoleSessionToken: string,
+    logoutClient: 'enterprise-admin' | 'creator-workbench',
+  ): Promise<void> {
+    await this.request('/api/auth/logout', {
+      method: 'POST',
+      headers: { 'x-logout-client': logoutClient },
+      // The console cookie value rides as the request's access credential.
+      accessToken: consoleSessionToken,
+    });
+  }
+
+  /**
    * POO-226 (OBS-FB-03): one-click feedback to polo-admin's public endpoint.
    * `accessToken` is optional — the endpoint takes anonymous submissions, and
    * the body is the package the user confirmed in the dialog verbatim

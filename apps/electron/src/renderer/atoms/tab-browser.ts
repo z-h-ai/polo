@@ -1,5 +1,6 @@
 import { atom } from 'jotai'
 import {
+  adminConsoleTabId,
   createTabId,
   HOME_TAB_ID,
   normalizeInstalledApps,
@@ -8,6 +9,7 @@ import {
   POLO_TAB,
   POLO_TAB_ID,
   projectTabId,
+  type AdminConsoleTabKind,
   type AppDefinition,
   type TabInstance,
 } from '../../shared/tab-browser-types'
@@ -206,6 +208,54 @@ export const openPaymentCenterTabAtom = atom(
     // [Home, ...visible tabs] and must not renumber mid-session).
     set(openTabsAtom, [...tabs, tab])
     set(activeTabIdAtom, PAYMENT_CENTER_TAB_ID)
+  },
+)
+
+/**
+ * POO-326 U5: open-or-focus an embedded admin console tab (「企业管理后台」 /
+ * 「创作者中心」 / 「新建企业空间」). Same singleton pattern as the payment
+ * tab: the constant per-kind id plus the scope-keyed TabShellProvider make
+ * each kind a per-scope singleton — re-opening focuses the existing tab.
+ *
+ * SECURITY (contract §2): the tab model carries ONLY the non-secret account
+ * identity and the kind. The handoff landing URL and its `#ticket` fragment
+ * are view-local state — never an atom field, never localStorage, never a
+ * log line. The visible entries and the entry resolution arrive with a later
+ * POO-326 unit; nothing calls this atom yet.
+ */
+export const openAdminConsoleTabAtom = atom(
+  null,
+  (get, set, scope: {
+    accountId: string
+    kind: AdminConsoleTabKind
+    /** Display title for the freshly created tab; restored tabs re-resolve
+     * the title at render time (localizedTabTitle). */
+    title: string
+  }) => {
+    const tabId = adminConsoleTabId(scope.kind)
+    const tabs = get(openTabsAtom)
+    const existing = tabs.find((tab) => tab.id === tabId)
+    if (existing) {
+      // Already open: just activate — never stack a duplicate, never refresh
+      // the carried snapshot (the view owns entry resolution).
+      set(activeTabIdAtom, tabId)
+      return
+    }
+    const tab: TabInstance = {
+      id: tabId,
+      appId: tabId,
+      type: 'webapp',
+      title: scope.title,
+      isLoading: false,
+      adminConsole: {
+        accountId: scope.accountId,
+        kind: scope.kind,
+      },
+    }
+    // Append like every other tab (POO-205 C4 R6: the ⌘-digit mapping is
+    // [Home, ...visible tabs] and must not renumber mid-session).
+    set(openTabsAtom, [...tabs, tab])
+    set(activeTabIdAtom, tabId)
   },
 )
 

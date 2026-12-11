@@ -2271,6 +2271,7 @@
   "productSpace.switch.stoppedCount": "Stopped {{stopped}} / {{total}}",
   "productSpace.switch.stopping": "Stopping…",
   "productSpace.switch.title": "Switch to {{name}}",
+  "productSpace.switcher.createEnterprise": "Create enterprise space",
   "productSpace.switcher.label": "Switch ProductSpace",
   "productSpace.switcher.menuLabel": "Switch space",
   "productSpace.target.accessLostDesc": "Contact the admin to restore access",

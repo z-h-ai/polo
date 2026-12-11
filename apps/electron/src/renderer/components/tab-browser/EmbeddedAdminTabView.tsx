@@ -59,6 +59,7 @@ import {
   type PaymentCenterProbeSnapshot,
   type PaymentCenterTimerPort,
 } from '@/lib/payment-center-session'
+import { adminConsoleSideForKind, type AdminConsoleTabKind } from '../../../shared/tab-browser-types'
 import type { TabInstance } from '../../../shared/tab-browser-types'
 
 /** How long a mounted guest element may stay un-attached before the view
@@ -76,14 +77,16 @@ export interface EmbeddedAdminTabViewProps {
 }
 
 /**
- * POO-326 U5: per-kind configuration. Today the table holds exactly one kind
- * — `payment` — and only the user-visible seams (copy keys, testids) differ
- * per kind. The admin-console kinds (enterprise console / creator center /
- * create-enterprise) join this table in a later unit of POO-326; nothing in
- * this file may gain admin behavior before that unit lands.
+ * POO-326 U5: per-kind configuration. The payment kind drives the moved
+ * POO-259 state machine. The three admin-console kinds are the BASE only:
+ * this unit ships no visible entry and no entry resolution — an admin tab
+ * renders its partition-aware placeholder, the guest mount (handoff ticket,
+ * probe, renewal) and the per-kind flows arrive with the later POO-326
+ * units. Only the user-visible seams (copy keys, testids) are configured
+ * per kind.
  */
 interface EmbeddedTabKindConfig {
-  kind: 'payment'
+  kind: 'payment' | AdminConsoleTabKind
   /** Loading overlay testid (e2e + isolated tests assert on it). */
   overlayTestId: string
   /** Copy key for resolve/renewal failures and the error placeholder. */
@@ -92,12 +95,30 @@ interface EmbeddedTabKindConfig {
   retryTestId: string
 }
 
-const EMBEDDED_TAB_KINDS: Record<'payment', EmbeddedTabKindConfig> = {
+const EMBEDDED_TAB_KINDS: Record<'payment' | AdminConsoleTabKind, EmbeddedTabKindConfig> = {
   payment: {
     kind: 'payment',
     overlayTestId: 'payment-center-overlay',
     errorCopyKey: 'topbar.account.paymentError',
     retryTestId: 'payment-center-retry',
+  },
+  'enterprise-console': {
+    kind: 'enterprise-console',
+    overlayTestId: 'admin-console-overlay',
+    errorCopyKey: 'common.error',
+    retryTestId: 'admin-console-retry',
+  },
+  'creator-center': {
+    kind: 'creator-center',
+    overlayTestId: 'admin-console-overlay',
+    errorCopyKey: 'common.error',
+    retryTestId: 'admin-console-retry',
+  },
+  'create-enterprise': {
+    kind: 'create-enterprise',
+    overlayTestId: 'admin-console-overlay',
+    errorCopyKey: 'common.error',
+    retryTestId: 'admin-console-retry',
   },
 }
 
@@ -142,14 +163,29 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   const { t } = useTranslation()
   // `paymentCenterPartition` is derived by TabShell from the CURRENT scope;
   // null means the scope is incomplete and the guest must never mount.
-  const { paymentCenterPartition, registerWebAppNavigation, updateTabInfo } = useTabShell()
+  const { paymentCenterPartition, adminConsolePartitionScope, registerWebAppNavigation, updateTabInfo } = useTabShell()
   const onPaymentCenterLeft = useOptionalAppShellContext()?.onPaymentCenterLeft
   const isDark = useOptionalTheme()?.isDark ?? false
   const liveProductSpace = useOptionalProductSpaceContext()
 
-  // POO-326 U5: the mounted kind. The tab model carries `paymentCenter`
-  // (still the only embedded kind); an unknown/absent kind renders nothing.
-  const config = tab.paymentCenter ? EMBEDDED_TAB_KINDS.payment : null
+  // POO-326 U5: the mounted kind comes from the tab model. An admin tab
+  // mounts the guest on the partition derived from the LIVE scope account
+  // for its kind's side — only while the tab's account still matches the
+  // live scope (a drifted tab can never mount a guest that would pass the
+  // Main gate, which re-derives the partition from its trusted account).
+  // Unavailable → the placeholder below, never the generic webapp view.
+  const config = tab.paymentCenter
+    ? EMBEDDED_TAB_KINDS.payment
+    : tab.adminConsole
+      ? EMBEDDED_TAB_KINDS[tab.adminConsole.kind]
+      : null
+  const adminPartition = tab.adminConsole && adminConsolePartitionScope
+    && adminConsolePartitionScope.accountId === tab.adminConsole.accountId
+    ? adminConsolePartitionScope[adminConsoleSideForKind(tab.adminConsole.kind)]
+    : null
+  const embeddedPartition = tab.paymentCenter
+    ? paymentCenterPartition
+    : adminPartition
 
   const webviewRef = useRef<PaymentWebviewElement | null>(null)
   const probeRef = useRef<() => void>(() => {})
@@ -251,9 +287,13 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
 
   const startBootstrap = useCallback(() => {
     if (bootstrapStartedRef.current) return
+    // POO-326 U5: admin console kinds have NO entry resolution yet (the
+    // handoff RPC and visible entries are later units) — they stay in the
+    // pre-entry state and never run the payment bootstrap.
+    if (config?.kind !== 'payment') return
     // Scope gate: the partition derives from the live scope; a mismatch means
     // this tab instance belongs to another account/space — fail closed.
-    if (!config || !paymentCenterPartition || !liveScopeMatchesTab()) {
+    if (!paymentCenterPartition || !liveScopeMatchesTab()) {
       fail()
       return
     }
@@ -535,7 +575,11 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     return () => registerWebAppNavigation(tab.id, null)
   }, [navigationControls, registerWebAppNavigation, tab.id])
 
-  const guestMounted = phase === 'guest' && Boolean(entryUrl) && Boolean(paymentCenterPartition)
+  const guestMounted = phase === 'guest' && Boolean(entryUrl) && Boolean(embeddedPartition)
+  // POO-326 U5: an admin console tab without its partition scope renders the
+  // dedicated placeholder — NEVER the generic webapp view (TabContent routes
+  // admin tabs here unconditionally) and never a guest on a wrong jar.
+  const adminPartitionUnavailable = tab.adminConsole != null && !adminPartition
 
   return (
     // `isolate` gives the root its own stacking context, so the loading
@@ -547,12 +591,21 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
           key={loadKey}
           ref={webviewRef as RefObject<any>}
           src={entryUrl ?? ''}
-          partition={paymentCenterPartition ?? undefined}
+          partition={embeddedPartition ?? undefined}
           webpreferences="contextIsolation=yes,nodeIntegration=no,sandbox=yes"
           className="h-full w-full"
         />
       )}
-      {!guestMounted && (phase === 'error'
+      {!guestMounted && adminPartitionUnavailable && (
+        <div
+          data-testid="admin-console-placeholder"
+          role="status"
+          className="flex h-full items-center justify-center p-6 text-muted-foreground"
+        >
+          {t('common.loading')}
+        </div>
+      )}
+      {!guestMounted && !adminPartitionUnavailable && (phase === 'error'
         ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-muted-foreground" role="status">
               <span>{t(config?.errorCopyKey ?? 'topbar.account.paymentError')}</span>

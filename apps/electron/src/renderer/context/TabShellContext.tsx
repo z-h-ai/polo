@@ -34,7 +34,7 @@ import { GenUiAppPublishBridge } from '@/components/tab-browser/GenUiAppPublishB
 import { GenUiCardRegistryBridge } from '@/components/tab-browser/GenUiCardRegistryBridge'
 import { GenUiCanvasBridge } from '@/components/tab-browser/GenUiCanvasBridge'
 import { GENUI_PINNED_APP_ID_PREFIX } from '../../shared/types'
-import { paymentCenterPartitionForScope, tabAppPartitionForScope } from '../../shared/tab-browser-partition'
+import { adminConsolePartitionForAccount, paymentCenterPartitionForScope, tabAppPartitionForScope } from '../../shared/tab-browser-partition'
 import {
   activeProjectRefOf,
   clearActiveProjectIfStale,
@@ -78,6 +78,17 @@ interface TabShellContextValue {
    * compile untouched.
    */
   paymentCenterPartition?: string | null
+  /**
+   * POO-326 U5: the embedded admin console partitions for this scope, per
+   * side (`create-enterprise` rides the enterprise side). Derived from the
+   * LIVE scope account — the SAME name Main re-derives from its trusted
+   * account at `will-attach-webview`, so a tab whose `adminConsole.accountId`
+   * drifted away from the live account can never mount a guest that would
+   * pass the gate. Null when the scope is incomplete (the console view then
+   * renders its placeholder, never the generic webapp view). Optional so
+   * existing context mocks compile untouched.
+   */
+  adminConsolePartitionScope?: { accountId: string; enterprise: string; creator: string } | null
   activateHome: () => void
   activateTab: (tabId: string) => void
   openApp: (app: AppDefinition) => void
@@ -115,11 +126,25 @@ interface TabShellProviderProps {
  * ticket can never reach localStorage and a stale URL can never pre-empt
  * the entry resolution. No-op for every other tab (their `url`/`isLoading`
  * are the ordinary restoreable strip state).
+ *
+ * POO-326 U5: an embedded admin console tab is under the same rule (its
+ * handoff landing URL carries the `#ticket` fragment) — url/isLoading are
+ * stripped on BOTH boundaries too.
  */
-function stripPaymentTabEphemeralState(tab: TabInstance): TabInstance {
-  if (tab.id !== PAYMENT_CENTER_TAB_ID) return tab
+function stripEmbeddedTabEphemeralState(tab: TabInstance): TabInstance {
+  if (tab.id !== PAYMENT_CENTER_TAB_ID && !tab.adminConsole) return tab
   const { url: _url, isLoading: _isLoading, ...rest } = tab
   return rest
+}
+
+/**
+ * POO-326 U5 (rule 11): 「企业管理后台」 and 「创作者中心」 tabs survive a
+ * restart; the 「新建企业空间」 tab NEVER persists (a stale create flow must
+ * not resurrect). The restore side drops any persisted create-enterprise tab
+ * from an older snapshot; the persist side filters it before the write.
+ */
+function isPersistedAdminConsoleTab(tab: TabInstance): boolean {
+  return tab.adminConsole?.kind !== 'create-enterprise'
 }
 
 function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance[] {
@@ -137,9 +162,12 @@ function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance
     // it. It keeps across restarts (the tab itself survives; the entry
     // resolution runs fresh on first activation).
     if (tab.id === PAYMENT_CENTER_TAB_ID) return true
+    // POO-326 U5 (rule 11): the two resident console tabs restore; the
+    // create-enterprise tab never does.
+    if (tab.adminConsole) return isPersistedAdminConsoleTab(tab)
     if (tab.type !== 'webapp') return false
     return appIds.has(tab.appId)
-  }).map(stripPaymentTabEphemeralState)
+  }).map(stripEmbeddedTabEphemeralState)
 
   const hasPolo = restored.some((tab) => tab.id === POLO_TAB_ID || tab.type === 'polo')
   return hasPolo ? restored : [POLO_TAB, ...restored]
@@ -203,6 +231,16 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
         workspaceId: workspaceId || 'default',
       })
     : null
+  // POO-326 U5: the embedded admin console partitions (one per side), keyed
+  // to the LIVE scope account — identical derivation Main re-does from its
+  // trusted account at the gate. Null without a committed scope.
+  const adminConsolePartitionScope = productSpaceScope
+    ? {
+        accountId: productSpaceScope.accountId,
+        enterprise: adminConsolePartitionForAccount(productSpaceScope.accountId, 'enterprise'),
+        creator: adminConsolePartitionForAccount(productSpaceScope.accountId, 'creator'),
+      }
+    : null
 
   useEffect(() => {
     let cancelled = false
@@ -248,7 +286,10 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
         KEYS.tabs,
         openTabs
           .filter(tab => !tab.productSpaceApp)
-          .map(stripPaymentTabEphemeralState),
+          // POO-326 U5 (rule 11): the create-enterprise console tab is never
+          // written — any failure mid-write can never park it on disk.
+          .filter(isPersistedAdminConsoleTab)
+          .map(stripEmbeddedTabEphemeralState),
         storageScope,
       )
     }, 150)
@@ -364,6 +405,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     activeWebAppNavigation,
     webAppPartition,
     paymentCenterPartition,
+    adminConsolePartitionScope,
     activateHome: () => activateTabWrite(HOME_TAB_ID),
     activateTab: activateTabWrite,
     openApp: openAppTab,
@@ -404,6 +446,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     updateTabInfo,
     webAppPartition,
     paymentCenterPartition,
+    adminConsolePartitionScope,
   ])
 
   return (

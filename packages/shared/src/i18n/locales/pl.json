@@ -2277,6 +2277,7 @@
   "productSpace.switch.stoppedCount": "Zatrzymano {{stopped}} / {{total}}",
   "productSpace.switch.stopping": "Zatrzymywanie…",
   "productSpace.switch.title": "Przełącz na {{name}}",
+  "productSpace.switcher.createEnterprise": "Utwórz przestrzeń firmową",
   "productSpace.switcher.label": "Przełącz przestrzeń produktu",
   "productSpace.switcher.menuLabel": "Przełącz przestrzeń",
   "productSpace.target.accessLostDesc": "Skontaktuj się z administratorem, aby przywrócić dostęp",

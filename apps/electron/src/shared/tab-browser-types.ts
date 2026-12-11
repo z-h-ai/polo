@@ -5,6 +5,14 @@ export type AppDefinitionType = 'builtin' | 'webapp'
 export type TabInstanceType = 'home' | 'polo' | 'webapp' | 'project'
 
 /**
+ * POO-326 U5: the embedded admin console tab kinds. `create-enterprise`
+ * rides the ENTERPRISE console side (same session partition); it alone never
+ * persists. Entry resolution, capability gating and the visible menu entries
+ * are later units of POO-326 — this base carries none of them.
+ */
+export type AdminConsoleTabKind = 'enterprise-console' | 'creator-center' | 'create-enterprise'
+
+/**
  * Non-secret, immutable identity handed to the POO-47 Runtime boundary.
  * Delivery credentials deliberately stay out of persisted tab state.
  */
@@ -47,6 +55,16 @@ export interface TabInstance {
    * handoff ticket must never be written here — they stay view-local state.
    */
   paymentCenter?: { accountId: string; productSpaceId: string }
+  /**
+   * POO-326 U5: present exactly when this tab hosts an embedded ADMIN console
+   * (`type` stays `'webapp'`, `id` is one of the three constants below). The
+   * model carries only the non-secret account identity and the kind; the
+   * handoff landing URL and its `#ticket` fragment are view-local state and
+   * never reach persistence or logs through the tab model. One tab per kind
+   * (re-opening focuses); `enterprise-console` and `creator-center` survive a
+   * restart, `create-enterprise` never persists.
+   */
+  adminConsole?: { accountId: string; kind: AdminConsoleTabKind }
   /** POO-205 §10: the project this tab hosts. Present exactly when
    * type === 'project'; the tab title mirrors `name` and refreshes with it.
    * POO-269 D11: a PERSONAL project (committed personal space, owner = the
@@ -77,6 +95,31 @@ export const POLO_TAB_ID = 'polo-ai-tab'
  * opening again focuses the existing tab instead of stacking a duplicate.
  */
 export const PAYMENT_CENTER_TAB_ID = 'payment-center'
+
+/**
+ * POO-326 U5: stable singleton ids of the three embedded admin console tabs.
+ * One tab per kind — re-opening focuses the existing tab; the
+ * scope-keyed TabShellProvider scopes them per account+ProductSpace provider
+ * instance like the payment tab.
+ */
+export const ADMIN_CONSOLE_ENTERPRISE_TAB_ID = 'admin-console-enterprise'
+export const ADMIN_CONSOLE_CREATOR_TAB_ID = 'admin-console-creator'
+export const ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID = 'admin-console-create-enterprise'
+
+/** Tab id for an admin console kind. */
+export function adminConsoleTabId(kind: AdminConsoleTabKind): string {
+  switch (kind) {
+    case 'enterprise-console': return ADMIN_CONSOLE_ENTERPRISE_TAB_ID
+    case 'creator-center': return ADMIN_CONSOLE_CREATOR_TAB_ID
+    case 'create-enterprise': return ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID
+  }
+}
+
+/** The console session side a kind rides: create-enterprise shares the
+ * enterprise console's end, session and partition. */
+export function adminConsoleSideForKind(kind: AdminConsoleTabKind): 'enterprise' | 'creator' {
+  return kind === 'creator-center' ? 'creator' : 'enterprise'
+}
 
 export const POLO_APP_DEFINITION: AppDefinition = {
   id: POLO_APP_ID,

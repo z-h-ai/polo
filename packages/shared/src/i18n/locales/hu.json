@@ -2271,6 +2271,7 @@
   "productSpace.switch.stoppedCount": "Leállítva {{stopped}} / {{total}}",
   "productSpace.switch.stopping": "Leállítás…",
   "productSpace.switch.title": "Váltás ide: {{name}}",
+  "productSpace.switcher.createEnterprise": "Vállalati tér létrehozása",
   "productSpace.switcher.label": "Munkaterület váltása",
   "productSpace.switcher.menuLabel": "Tér váltása",
   "productSpace.target.accessLostDesc": "Lépj kapcsolatba az adminnal a hozzáférés helyreállításához",

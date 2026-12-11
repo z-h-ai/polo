@@ -45,8 +45,11 @@ export type PaymentCenterDeps = TrustedScopeWorkspaceResolver
 
 let paymentCenterDeps: PaymentCenterDeps = {}
 
-/** The admin origin of the configured adminUrl, or null when unusable. */
-function resolveAdminOrigin(): string | null {
+/** The admin origin of the configured adminUrl, or null when unusable.
+ * POO-326 U5: exported so the admin console module (admin-console.ts) reuses
+ * the exact same origin resolution — the two embedded surfaces always gate
+ * on the same configured origin. */
+export function resolveAdminOrigin(): string | null {
   const adminUrl = getAdminUrl()
   if (!adminUrl) return null
   try {

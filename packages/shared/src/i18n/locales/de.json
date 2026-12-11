@@ -2271,6 +2271,7 @@
   "productSpace.switch.stoppedCount": "Gestoppt {{stopped}} / {{total}}",
   "productSpace.switch.stopping": "Wird gestoppt…",
   "productSpace.switch.title": "Wechseln zu {{name}}",
+  "productSpace.switcher.createEnterprise": "Unternehmensbereich erstellen",
   "productSpace.switcher.label": "Produktbereich wechseln",
   "productSpace.switcher.menuLabel": "Bereich wechseln",
   "productSpace.target.accessLostDesc": "Kontaktiere den Admin, um den Zugriff wiederherzustellen",

@@ -2271,6 +2271,7 @@
   "productSpace.switch.stoppedCount": "Detenidos {{stopped}} / {{total}}",
   "productSpace.switch.stopping": "Deteniendo…",
   "productSpace.switch.title": "Cambiar a {{name}}",
+  "productSpace.switcher.createEnterprise": "Crear espacio de empresa",
   "productSpace.switcher.label": "Cambiar espacio de producto",
   "productSpace.switcher.menuLabel": "Cambiar de espacio",
   "productSpace.target.accessLostDesc": "Contacta al administrador para recuperar el acceso",

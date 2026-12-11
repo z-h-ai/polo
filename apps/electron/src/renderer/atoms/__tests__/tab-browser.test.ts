@@ -4,6 +4,7 @@ import {
   activeTabIdAtom,
   closeTabAtom,
   committedSpaceKindAtom,
+  openAdminConsoleTabAtom,
   openAppTabAtom,
   openPaymentCenterTabAtom,
   openProjectTabAtom,
@@ -12,6 +13,9 @@ import {
   visibleTabsAtom,
 } from '../tab-browser'
 import {
+  ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID,
+  ADMIN_CONSOLE_CREATOR_TAB_ID,
+  ADMIN_CONSOLE_ENTERPRISE_TAB_ID,
   HOME_TAB_ID,
   PAYMENT_CENTER_TAB_ID,
   POLO_TAB_ID,
@@ -324,5 +328,50 @@ describe('openPaymentCenterTabAtom (POO-259 payment center singleton)', () => {
     expect(paymentTabs[0]!.paymentCenter).toEqual({ accountId: 'account-a', productSpaceId: 'space-1' })
     expect(paymentTabs[0]!.url).toBeUndefined()
     expect(store.get(activeTabIdAtom)).toBe(PAYMENT_CENTER_TAB_ID)
+  })
+})
+
+
+// POO-326 U5: the embedded admin console opens as a per-kind scope singleton.
+// The tab model carries ONLY the non-secret account identity and the kind —
+// the handoff landing URL and its `#ticket` fragment must never enter the
+// atom (they stay view-local state).
+describe('openAdminConsoleTabAtom (POO-326 admin console singletons)', () => {
+  const baseScope = { accountId: 'account-a', title: '企业管理后台' }
+
+  it('appends one webapp singleton tab per kind with the constant id, without any url, and activates it', () => {
+    const store = createStore()
+    store.set(openAppTabAtom, app)
+
+    store.set(openAdminConsoleTabAtom, { ...baseScope, kind: 'enterprise-console' })
+    store.set(openAdminConsoleTabAtom, { accountId: 'account-a', title: '创作者中心', kind: 'creator-center' })
+    store.set(openAdminConsoleTabAtom, { accountId: 'account-a', title: '新建企业空间', kind: 'create-enterprise' })
+
+    const strip = store.get(openTabsAtom)
+    expect(strip.filter(tab => tab.id === ADMIN_CONSOLE_ENTERPRISE_TAB_ID)).toHaveLength(1)
+    expect(strip.filter(tab => tab.id === ADMIN_CONSOLE_CREATOR_TAB_ID)).toHaveLength(1)
+    expect(strip.filter(tab => tab.id === ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID)).toHaveLength(1)
+    expect(strip[strip.length - 1]!.id).toBe(ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID)
+    expect(store.get(activeTabIdAtom)).toBe(ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID)
+
+    const enterprise = strip.find(tab => tab.id === ADMIN_CONSOLE_ENTERPRISE_TAB_ID)!
+    expect(enterprise.type).toBe('webapp')
+    expect(enterprise.adminConsole).toEqual({ accountId: 'account-a', kind: 'enterprise-console' })
+    expect(enterprise.url).toBeUndefined()
+  })
+
+  it('re-opening a kind only focuses its existing singleton — no duplicate', () => {
+    const store = createStore()
+    store.set(openAdminConsoleTabAtom, { ...baseScope, kind: 'enterprise-console' })
+    store.set(activeTabIdAtom, HOME_TAB_ID)
+
+    store.set(openAdminConsoleTabAtom, { accountId: 'account-other', title: '别的账号的后台', kind: 'enterprise-console' })
+
+    const enterpriseTabs = store.get(openTabsAtom).filter(tab => tab.id === ADMIN_CONSOLE_ENTERPRISE_TAB_ID)
+    expect(enterpriseTabs).toHaveLength(1)
+    // The carried snapshot is untouched — refresh is the view's business.
+    expect(enterpriseTabs[0]!.adminConsole).toEqual({ accountId: 'account-a', kind: 'enterprise-console' })
+    expect(enterpriseTabs[0]!.title).toBe('企业管理后台')
+    expect(store.get(activeTabIdAtom)).toBe(ADMIN_CONSOLE_ENTERPRISE_TAB_ID)
   })
 })

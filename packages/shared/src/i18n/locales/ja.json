@@ -2271,6 +2271,7 @@
   "productSpace.switch.stoppedCount": "停止済み {{stopped}} / {{total}}",
   "productSpace.switch.stopping": "停止中…",
   "productSpace.switch.title": "{{name}} に切り替える",
+  "productSpace.switcher.createEnterprise": "企業スペースを作成",
   "productSpace.switcher.label": "プロダクトスペースを切り替える",
   "productSpace.switcher.menuLabel": "スペースを切り替える",
   "productSpace.target.accessLostDesc": "アクセスを復元するには管理者に連絡してください",

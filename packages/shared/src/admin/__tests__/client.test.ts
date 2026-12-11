@@ -594,6 +594,29 @@ describe('AdminClient', () => {
     expect(fetchCalls[0]!.init.body).toBeUndefined();
   });
 
+  // POO-326 U5 (rule 14): the embedded console logout — the console side's
+  // session cookie value rides as the request credential and the
+  // `x-logout-client` header names the console client to revoke.
+  it.each([
+    ['enterprise-admin' as const],
+    ['creator-workbench' as const],
+  ])('logs out a console session with the %s x-logout-client header', async (logoutClient) => {
+    mockJsonFetch({ success: true });
+
+    const client = new AdminClient('https://admin.example.com');
+    await client.logoutConsoleSession('console-cookie-token', logoutClient);
+
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/logout');
+    expect(fetchCalls[0]!.init.method).toBe('POST');
+    expect(fetchCalls[0]!.init.headers).toEqual({
+      Accept: 'application/json',
+      Authorization: 'Bearer console-cookie-token',
+      'x-logout-client': logoutClient,
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
+    });
+    expect(fetchCalls[0]!.init.body).toBeUndefined();
+  });
+
   it('throws AdminError for server error responses', async () => {
     mockJsonFetch({
       errorCode: 'INVALID_CREDENTIALS',

@@ -2271,6 +2271,7 @@
   "productSpace.switch.stoppedCount": "已终止 {{stopped}} / {{total}}",
   "productSpace.switch.stopping": "正在终止…",
   "productSpace.switch.title": "切换到{{name}}",
+  "productSpace.switcher.createEnterprise": "新建企业空间",
   "productSpace.switcher.label": "切换空间",
   "productSpace.switcher.menuLabel": "切换空间",
   "productSpace.target.accessLostDesc": "联系管理员恢复访问",
