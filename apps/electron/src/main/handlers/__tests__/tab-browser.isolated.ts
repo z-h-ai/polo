@@ -1,7 +1,20 @@
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
+
+// Isolate the config store BEFORE anything in this file's import graph can
+// capture CONFIG_DIR (same pattern as payment-center.isolated.ts): the seeded
+// tab-browser partitions must land in a throwaway POLO_AI_CONFIG_DIR, not in
+// the developer's real ~/.polo-ai. updateStoredConfig() also refuses to
+// mutate a config.json without a workspaces array, so beforeEach seeds a
+// minimal valid config instead of relying on whatever the host machine has.
+const originalConfigDir = process.env.POLO_AI_CONFIG_DIR
+const tempConfigDir = mkdtempSync(join(tmpdir(), 'tab-browser-test-config-'))
+process.env.POLO_AI_CONFIG_DIR = tempConfigDir
 
 type Handler = (
   context: { clientId: string; webContentsId: number | null; signal: AbortSignal },
@@ -37,6 +50,21 @@ describe('tab-browser installed-apps scope derivation (Main-trusted)', () => {
 
   beforeEach(() => {
     handlers.clear()
+    // Seed a minimal valid config.json (workspaces array is load-bearing for
+    // updateStoredConfig) plus minimal defaults, both inside the temp dir.
+    writeFileSync(
+      join(tempConfigDir, 'config-defaults.json'),
+      JSON.stringify({
+        version: '1.0',
+        description: 'test',
+        defaults: {},
+        workspaceDefaults: { thinkingLevel: 'medium', permissionMode: 'ask', cyclablePermissionModes: ['safe', 'ask'] },
+      }),
+    )
+    writeFileSync(
+      join(tempConfigDir, 'config.json'),
+      JSON.stringify({ workspaces: [], activeWorkspaceId: null, activeSessionId: null }),
+    )
     const server = {
       handle(channel: string, handler: Handler) {
         handlers.set(channel, handler)
@@ -166,5 +194,14 @@ describe('tab-browser installed-apps scope derivation (Main-trusted)', () => {
     expect(await getApps(context)).toEqual([
       expect.objectContaining({ id: 'legacy-app' }),
     ])
+  })
+
+  afterAll(() => {
+    if (originalConfigDir === undefined) {
+      delete process.env.POLO_AI_CONFIG_DIR
+    } else {
+      process.env.POLO_AI_CONFIG_DIR = originalConfigDir
+    }
+    rmSync(tempConfigDir, { recursive: true, force: true })
   })
 })
