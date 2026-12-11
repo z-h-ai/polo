@@ -142,8 +142,14 @@ function stripEmbeddedTabEphemeralState(tab: TabInstance): TabInstance {
  * restart; the 「新建企业空间」 tab NEVER persists (a stale create flow must
  * not resurrect). The restore side drops any persisted create-enterprise tab
  * from an older snapshot; the persist side filters it before the write.
+ *
+ * POO-326 review fix: renamed from `isPersistedAdminConsoleTab` — the check
+ * also answers TRUE for every non-admin tab (which both callers want: the
+ * restore side guards it behind `tab.adminConsole`, and the persist side
+ * keeps every ordinary restorable tab), so the old name claimed a narrower
+ * contract than the function implements.
  */
-function isPersistedAdminConsoleTab(tab: TabInstance): boolean {
+function isRestorableTab(tab: TabInstance): boolean {
   return tab.adminConsole?.kind !== 'create-enterprise'
 }
 
@@ -164,7 +170,7 @@ function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance
     if (tab.id === PAYMENT_CENTER_TAB_ID) return true
     // POO-326 U5 (rule 11): the two resident console tabs restore; the
     // create-enterprise tab never does.
-    if (tab.adminConsole) return isPersistedAdminConsoleTab(tab)
+    if (tab.adminConsole) return isRestorableTab(tab)
     if (tab.type !== 'webapp') return false
     return appIds.has(tab.appId)
   }).map(stripEmbeddedTabEphemeralState)
@@ -234,13 +240,19 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
   // POO-326 U5: the embedded admin console partitions (one per side), keyed
   // to the LIVE scope account — identical derivation Main re-does from its
   // trusted account at the gate. Null without a committed scope.
-  const adminConsolePartitionScope = productSpaceScope
-    ? {
-        accountId: productSpaceScope.accountId,
-        enterprise: adminConsolePartitionForAccount(productSpaceScope.accountId, 'enterprise'),
-        creator: adminConsolePartitionForAccount(productSpaceScope.accountId, 'creator'),
+  // POO-326 review fix: memoized on the account id — the per-render object
+  // literal sat in the context value's useMemo deps, so every Provider
+  // render re-notified every consumer without any state change.
+  const adminConsoleAccountId = productSpaceScope?.accountId ?? null
+  const adminConsolePartitionScope = useMemo(() => (
+    adminConsoleAccountId
+      ? {
+        accountId: adminConsoleAccountId,
+        enterprise: adminConsolePartitionForAccount(adminConsoleAccountId, 'enterprise'),
+        creator: adminConsolePartitionForAccount(adminConsoleAccountId, 'creator'),
       }
-    : null
+      : null
+  ), [adminConsoleAccountId])
 
   useEffect(() => {
     let cancelled = false
@@ -288,7 +300,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
           .filter(tab => !tab.productSpaceApp)
           // POO-326 U5 (rule 11): the create-enterprise console tab is never
           // written — any failure mid-write can never park it on disk.
-          .filter(isPersistedAdminConsoleTab)
+          .filter(isRestorableTab)
           .map(stripEmbeddedTabEphemeralState),
         storageScope,
       )

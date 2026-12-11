@@ -179,6 +179,13 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     : tab.adminConsole
       ? EMBEDDED_TAB_KINDS[tab.adminConsole.kind]
       : null
+  // POO-326 review: only the payment kind keeps the legacy webview-tag
+  // `new-window` → external-open wiring (POO-259 behavior, byte-identical).
+  // Electron 39's webview tag no longer fires that event, and the Plan closes
+  // the always-external rule for the background console kinds — their popups
+  // are decided entirely by Main's setWindowOpenHandler (same-origin in-tab,
+  // cross-origin external), so the registration is dead code there.
+  const isPaymentView = config?.kind === 'payment'
   const adminPartition = tab.adminConsole && adminConsolePartitionScope
     && adminConsolePartitionScope.accountId === tab.adminConsole.accountId
     ? adminConsolePartitionScope[adminConsoleSideForKind(tab.adminConsole.kind)]
@@ -511,7 +518,10 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     webview.addEventListener('did-navigate-in-page', navigated)
     webview.addEventListener('page-title-updated', titleUpdated)
     webview.addEventListener('page-favicon-updated', faviconUpdated)
-    webview.addEventListener('new-window', newWindow)
+    // Electron 39 no longer fires the webview-tag `new-window` event; the
+    // payment kind keeps its (inert) registration untouched, the background
+    // console kinds drop it entirely (see isPaymentView above).
+    if (isPaymentView) webview.addEventListener('new-window', newWindow)
     webview.addEventListener('did-fail-load', failLoad)
     webview.addEventListener('did-attach', guestAttached)
 
@@ -523,13 +533,13 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       webview.removeEventListener('did-navigate-in-page', navigated)
       webview.removeEventListener('page-title-updated', titleUpdated)
       webview.removeEventListener('page-favicon-updated', faviconUpdated)
-      webview.removeEventListener('new-window', newWindow)
+      if (isPaymentView) webview.removeEventListener('new-window', newWindow)
       webview.removeEventListener('did-fail-load', failLoad)
       webview.removeEventListener('did-attach', guestAttached)
       clearAttachWatchdog()
       scheduleRef.current!.cancel()
     }
-  }, [entryUrl, loadKey, phase, tab.id, updateTabInfo, fail, watchdogTimers])
+  }, [entryUrl, isPaymentView, loadKey, phase, tab.id, updateTabInfo, fail, watchdogTimers])
 
   // Nav controls are registered ALWAYS (even before the guest exists), so the
   // top bar shows ←/→/reload for this tab from the start.

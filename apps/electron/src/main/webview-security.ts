@@ -678,6 +678,11 @@ function decideTabAppAttach(
  * Genui canvas partitions are redirected to their own deny-all + fenced
  * policy: the loose `allow` set must never govern a generated bundle, no
  * matter which future call site passes the partition name in.
+ *
+ * POO-326 review: the embedded console partitions are redirected the same
+ * way as the payment partition — a future call site that misroutes an admin
+ * console partition here must land on the narrowed permission set, never on
+ * the loose browser `allow` list.
  */
 function attachWebviewPermissionHandlers(partitionName: string): void {
   if (isGenUiAppPartition(partitionName)) {
@@ -686,6 +691,10 @@ function attachWebviewPermissionHandlers(partitionName: string): void {
   }
   if (isPaymentCenterPartition(partitionName)) {
     attachPaymentCenterPermissionHandlers(partitionName)
+    return
+  }
+  if (isAdminConsolePartition(partitionName)) {
+    attachAdminConsolePermissionHandlers(partitionName)
     return
   }
   if (handledPartitions.has(partitionName)) return
@@ -1009,6 +1018,17 @@ export function installWebviewSecurityHandlers(): void {
       webPreferences.sandbox = true
       const requestedPartition = webPreferences.partition
       const decision = decideTabAppAttach(contents.id)
+      // POO-326 review: the generic attach-block logs below record the src of
+      // a webview the renderer MISLABELED — when the wrong partition name
+      // arrives, the src can be a ticketed embedded-console landing URL, so a
+      // requested payment/admin partition switches to the origin/path/
+      // hasTicket descriptor exactly like the dedicated branches' own logs.
+      // (The guest session sets are not usable here: at will-attach the
+      // guest is not registered yet, and `contents.session` is the host's.)
+      const describeAttachSrcForLog = isPaymentCenterPartition(requestedPartition)
+        || isAdminConsolePartition(requestedPartition)
+        ? describePaymentUrlForLog
+        : describeUrlForLog
 
       // Genui canvas guests: the ephemeral genui-app-* namespace is allowed in
       // every resolvable window mode (its storage is in-memory only), while an
@@ -1138,7 +1158,7 @@ export function installWebviewSecurityHandlers(): void {
           event.preventDefault()
           windowLog.warn(
             '[webview-security] blocked webview with unexpected partition',
-            `${describeUrlForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'} expected=${decision.partition}`,
+            `${describeAttachSrcForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'} expected=${decision.partition}`,
           )
           return
         }
@@ -1154,7 +1174,7 @@ export function installWebviewSecurityHandlers(): void {
           event.preventDefault()
           windowLog.warn(
             '[webview-security] blocked webview partition in local-account mode',
-            `${describeUrlForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
+            `${describeAttachSrcForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
           )
         }
         return
@@ -1164,7 +1184,7 @@ export function installWebviewSecurityHandlers(): void {
       event.preventDefault()
       windowLog.warn(
         '[webview-security] blocked webview for an incomplete ProductSpace scope',
-        `${describeUrlForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
+        `${describeAttachSrcForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
       )
     })
   })

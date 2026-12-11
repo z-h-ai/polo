@@ -178,6 +178,42 @@ describe('TabShell admin console partitions (POO-326 U5)', () => {
     await waitReady()
     expect(captured!.adminConsolePartitionScope).toBeNull()
   })
+
+  it('context value identity survives an equivalent re-render (POO-326 review fix: partition scope memoized on the account)', async () => {
+    // A fresh element per call: re-rendering with the SAME element object
+    // lets React bail out entirely, which would prove nothing.
+    const shellElement = () => createElement(I18nextProvider, { i18n }, createElement(TabShellProvider, {
+      workspaceId: WORKSPACE_ID,
+      productSpaceScope: SCOPE,
+      children: createElement(Probe),
+    }))
+    const view = render(shellElement())
+    await waitReady()
+
+    // Hydration resets the atoms; a visible non-polo active tab keeps
+    // contextActiveTab atom-stable so the ONLY per-render identity break
+    // left is the admin partition scope object.
+    const activeTab: TabInstance = {
+      id: 'tab-fixture-webapp',
+      appId: 'app-fixture',
+      type: 'webapp',
+      title: 'Fixture',
+    }
+    act(() => {
+      const store = getDefaultStore()
+      store.set(openTabsAtom, [POLO_TAB, activeTab])
+      store.set(activeTabIdAtom, activeTab.id)
+    })
+    const before = captured
+    expect(before).not.toBeNull()
+    expect(before!.adminConsolePartitionScope).not.toBeNull()
+
+    // An equivalent re-render (identical props, no state change) must not
+    // re-notify consumers with a new context value.
+    view.rerender(shellElement())
+
+    expect(captured).toBe(before)
+  })
 })
 
 describe('TabShell admin console restore (POO-326 U5, rule 11)', () => {

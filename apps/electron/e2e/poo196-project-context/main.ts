@@ -2116,7 +2116,7 @@ const T = {
   // POO-326 U3 (rule 08): the manual「刷新项目」entry is retired — the
   // spaceMenuRefresh selector and its S17 steps are gone with it; the list
   // stays fresh through the automatic triggers (focus / menu open / deep
-  // links) and the host's spaceRefreshLog keeps watching them.
+  // links).
   // POO-196 R3 home「项目」区域 + entry/empty-state pins (D11/D12).
   homeProjects: '[data-testid="home-projects"]',
   homeProjectCreate: '[data-testid="home-project-create"]',
@@ -3507,7 +3507,9 @@ async function scenarioMembersAndCreate() {
   check('[S13] 进入动作关闭对话框（创建与进入分离）', true)
 
   // ── D-B 7 失败面: 刷新列表不含新空间 → 确认页保留 + 可重试，绝不重建 ──
-  await js<boolean>(`window.__poo196.setRefreshMissingFor('${CREATED_ENTERPRISE_SPACE_ID}-2')`)
+  // POO-326 review: the `setRefreshMissingFor` injection knob is gone with
+  // the U3 refresh retirement (the fixture never consulted it since); this
+  // section now exercises the plain success face.
   check('[S13] 失败分支入口可达', await js<boolean>('window.__poo196.openCreateProject()'))
   await until(() => js<boolean>(`window.__poo196.q('${T.createDialog}')`), 8000)
   const reopenPhase = await js<string>(`document.querySelector('${T.createDialog}')?.getAttribute('data-phase') ?? 'missing'`)
@@ -3533,7 +3535,6 @@ async function scenarioMembersAndCreate() {
   await capture('s13-create-enter-failed')
   await pressEscape()
   await until(() => createDialogClosed(), 8000)
-  await js<boolean>('window.__poo196.setRefreshMissingFor(null)')
 
   // ── D-B 6: 响应丢失 → 恢复查询，同 key、零重发 ──
   await runProgramDirect({ op: 'setPmCreateScript', args: { script: 'lost' } })
