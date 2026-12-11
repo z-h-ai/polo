@@ -2248,6 +2248,7 @@
   "projectContext.actions.unpin": "Odepnij",
   "projectContext.actions.unsetConfirmed": "Usuń status źródła faktów",
   "projectContext.actions.viewVersions": "Historia wersji",
+  "projectContext.backToChat": "Wróć do czatu",
   "projectContext.capability.forbiddenHint": "Poproś administratora obszaru roboczego o dostęp do tej przestrzeni.",
   "projectContext.capability.forbiddenTitle": "Brak dostępu do plików projektu",
   "projectContext.capability.notConfiguredHint": "Administrator może włączyć bibliotekę projektu dla tej przestrzeni.",

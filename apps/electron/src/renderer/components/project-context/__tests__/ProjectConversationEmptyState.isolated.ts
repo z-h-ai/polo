@@ -598,6 +598,58 @@ describe('ProjectConversationEmptyState 返回首页按钮 (POO-301)', () => {
 })
 
 /**
+ * POO-327: the「返回对话」arrow on the LANDING page. Entering the 文件 view
+ * from「开始项目对话」shows the arrow leading the start cluster; clicking it
+ * lands back on the landing view (projectTab → messages, same state the
+ * 文件 icon toggle and Esc reach). The conversation view itself shows no
+ * arrow, and the POO-301 corner button keeps leading on the messages view.
+ */
+describe('ProjectConversationEmptyState 返回对话箭头 (POO-327)', () => {
+  const BASE_CONTEXT_VALUE = {
+    onCreateSession: async () => ({ id: 'x' }),
+    onSendMessage: () => {},
+    filePreview: null,
+    filePreviewVisible: false,
+  }
+
+  it('落地（对话）视图没有箭头；进文件视图出现箭头（aria=projectContext.backToChat），点击回到落地视图', () => {
+    makeHarness()
+    renderEmptyState({ ...BASE_CONTEXT_VALUE })
+
+    // Landing view: no arrow.
+    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
+
+    // Enter the files view → the arrow leads the start cluster.
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    const back = screen.getByTestId('pc-back-to-chat')
+    expect(back.getAttribute('aria-label')).toBe(String(i18n.t('projectContext.backToChat')))
+
+    // Click → back to the landing view: the arrow is gone, the 文件 icon
+    // unpresses, and the landing content (composer) is visible again.
+    fireEvent.click(back)
+    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('false')
+    expect(screen.getByTestId('empty-state-composer').closest('.hidden')).toBeNull()
+  })
+
+  it("host='panel'：进文件视图后顺序 = 返回对话箭头 → 返回首页（→ 会话列表开关）", () => {
+    makeHarness()
+    renderEmptyState({
+      ...BASE_CONTEXT_VALUE,
+      projectCornerHomeHost: 'panel',
+      isSessionListOverlayMode: true,
+      isSessionListOverlayOpen: false,
+    }, { tabShell: true })
+
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+
+    const cluster = (screen.getByTestId('pc-back-to-chat').parentElement) as HTMLElement
+    expect(Array.from(cluster.children).map(child => (child as HTMLElement).getAttribute('data-testid')))
+      .toEqual(['pc-back-to-chat', 'project-home-button', 'chat-session-list-toggle'])
+  })
+})
+
+/**
  * UB2 (U11): the entry-in-flight composer gate over the SHARED state.
  */
 describe('ProjectConversationEmptyState 发送准入 (U11)', () => {

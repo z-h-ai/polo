@@ -2242,6 +2242,7 @@
   "projectContext.actions.unpin": "ピン留めを解除",
   "projectContext.actions.unsetConfirmed": "ファクトソースの設定を解除",
   "projectContext.actions.viewVersions": "バージョン履歴",
+  "projectContext.backToChat": "チャットに戻る",
   "projectContext.capability.forbiddenHint": "このスペースへのアクセスはワークスペース管理者に問い合わせてください。",
   "projectContext.capability.forbiddenTitle": "プロジェクトファイルへのアクセス権がありません",
   "projectContext.capability.notConfiguredHint": "管理者がこのスペースでプロジェクトライブラリを有効にできます。",

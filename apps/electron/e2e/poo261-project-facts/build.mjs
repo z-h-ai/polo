@@ -43,6 +43,10 @@ await viteBuild({
   root: join(here, 'pages'),
   base: './',
   plugins: [react(), tailwind()],
+  // POO-304's @extend-ai/react-xlsx ships code-split ESM; vite's default
+  // iife worker format rejects split worker builds (same fix as the app
+  // config and the design-material build since 8715e4cae).
+  worker: { format: 'es' },
   resolve: { alias, dedupe },
   define: {
     global: 'globalThis',
