@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, afterEach, describe, expect, it, mock } from 'bun:test'
+import { mkdtempSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -123,14 +124,16 @@ let getAppCatalogAdmin: (
 ) => Promise<unknown> = defaultGetAppCatalogAdmin
 let listOrganizationsAdmin: (accessToken: string) => Promise<unknown> =
   async () => ({ organizations: [] })
-// POO-333 组B: requireFreshAuthorizedCatalogApp now reads the negotiated
-// ProductSpace surfaces off the same AdminClient; default to the signed-in
-// active-space answer the session-ending tests assume.
+// POO-333 组B: ProductSpace launch admission (requireLegacyLaunchAdmission,
+// local-apps.ts:1898/:1903) reads the negotiated ProductSpace surfaces off the
+// same AdminClient; default to the signed-in active-space answer the
+// session-ending tests assume. 'enterprise' is the real wire kind —
+// 'organization' is not in the ProductSpaceRefSchema enum (POO-333 审查修复).
 let listProductSpacesAdmin: (accessToken: string) => Promise<unknown> = async () => ({
   productSpaces: [{
     id: scope.organizationId,
     accessMode: 'active',
-    kind: 'organization',
+    kind: 'enterprise',
   }],
 })
 let getProductSpaceCatalogAdmin: (
@@ -301,6 +304,11 @@ mock.module(
   credentialsMock,
 )
 
+// The native-installations runtime reads CONFIG_DIR at module load. Point it
+// at a private per-process temp dir instead of a fixed shared path, and remove
+// it in afterAll (POO-333 审查修复 P3-1, consistent with the other suites).
+const configDirRoot = mkdtempSync(join(tmpdir(), 'polo-test-config-'))
+
 const configMock = () => ({
   getAdminUrl: () => 'https://admin.example.com',
   getAdminConfigVersion: () => undefined,
@@ -314,8 +322,7 @@ const configMock = () => ({
   setBrowserFastDeciderEnabled: () => {},
   setGenerativeUiRemoteCapability: () => {},
   setWebAppArtifactPolicy: () => {},
-  // native-installations runtime reads CONFIG_DIR at module load
-  CONFIG_DIR: '/tmp/polo-test-config',
+  CONFIG_DIR: configDirRoot,
   // Trusted caller-Workspace existence check (POO-54 START path); session
   // ending tests never start a ProductSpace runtime.
   getWorkspaceByNameOrId: () => null,
@@ -669,6 +676,10 @@ async function createAuthorizationHarness() {
     managerFactoryCalls: () => managerFactoryCalls,
   }
 }
+
+afterAll(async () => {
+  await rm(configDirRoot, { recursive: true, force: true })
+})
 
 afterEach(async () => {
   runtimeRegistry = null
@@ -1902,8 +1913,11 @@ describe('Admin session and scoped local app production wiring', () => {
     expect(managerFactoryCalls).toBe(1)
     expect(managerCalls).toEqual(['stop', 'uninstall'])
 
-    // POO-333 组B: keep availability — the START flow's fresh Catalog re-check
-    // now requires the replacement app to be available.
+    // POO-333 组B: keep availability on the fresh-catalog row. Real wire
+    // payloads carry no such field (CatalogAppSchema safeParse strips it);
+    // serving it here is a test fixture workaround for the POO-335 product
+    // gap — the START flow's fresh re-check still expects 'available' — not a
+    // product contract.
     const networkApp = catalog.apps[0]!
     saveCatalogError = null
     getAppCatalogAdmin = async () => ({
@@ -2004,7 +2018,9 @@ describe('Admin session and scoped local app production wiring', () => {
     // The START flow now re-checks a fresh Catalog before entering: serve the
     // retained app at the cached version until the start has entered, then
     // let the sync refresh to catalog-v2 with the app still retained
-    // (POO-333 组B fixture update; availability must stay on the app).
+    // (POO-333 组B fixture update). The availability kept on the fresh row is
+    // a fixture workaround for the POO-335 product gap — real wire payloads
+    // have no such field (safeParse strips it) — not a product requirement.
     let refreshedAfterEnter = false
     getAppCatalogAdmin = async () => refreshedAfterEnter
       ? {
@@ -2074,31 +2090,33 @@ describe('Admin session and scoped local app production wiring', () => {
     tokens = createSignedInTokens()
     accessMode = 'online'
     const currentApp = catalog.apps[0]!
-    // The START flow now re-checks a fresh Catalog before entering: serve the
-    // mode-changed app at the CACHED version until the start has entered, then
-    // fail the fetch so the in-flight sync degrades to the cache instead of
-    // refreshing over the entered local runtime (POO-333 组B fixture update).
-    let failCatalogFetch = false
-    getAppCatalogAdmin = async () => {
-      if (failCatalogFetch) {
-        // Temporary admin failure so the sync degrades to the offline cache.
-        throw new TestAdminError('catalog unreachable', 'SERVER_ERROR')
-      }
-      return {
-        notModified: false,
-        appConfigVersion: 'catalog-v1',
-        apps: [{
-          ...currentApp,
-          deliveryMode: 'remote_url',
-          remoteUrl: 'https://catalog.example/changed-mode',
-          currentRelease: undefined,
-        }],
-      }
-    }
+    // The START flow re-checks a fresh Catalog before entering: serve the
+    // unchanged local-mode app at catalog v1 until the start has entered, then
+    // flip to the mode-changed row. The in-flight sync must refuse the
+    // local-to-remote replacement itself — the degraded cache result below is
+    // produced by the product's delivery-mode conflict fence, not by an
+    // injected transport failure (POO-333 审查修复 P1-1).
+    let changedAfterEnter = false
+    getAppCatalogAdmin = async () => changedAfterEnter
+      ? {
+          notModified: false,
+          appConfigVersion: 'catalog-v2',
+          apps: [{
+            ...currentApp,
+            deliveryMode: 'remote_url',
+            remoteUrl: 'https://catalog.example/changed-mode',
+            currentRelease: undefined,
+          }],
+        }
+      : {
+          notModified: false,
+          appConfigVersion: 'catalog-v1',
+          apps: [currentApp],
+        }
     const { handlers, context } = registerProductionHandlers(root)
     const pendingStart = handlers.get(RPC_CHANNELS.localApps.START)!(context, scope)
     await startEntered.promise
-    failCatalogFetch = true
+    changedAfterEnter = true
 
     await expect(handlers.get(RPC_CHANNELS.admin.SYNC_APP_CATALOG)!(
       context,
@@ -2157,30 +2175,37 @@ describe('Admin session and scoped local app production wiring', () => {
     })
     tokens = createSignedInTokens()
     accessMode = 'online'
-    // The INSTALL flow now re-checks a fresh Catalog before entering, and a
-    // mode change to remote_url (no local release) is refused before any
-    // runtime is entered. The entered-install premise therefore moves to the
-    // sync: once the install has entered, the fetch fails with a temporary
-    // admin failure so the sync degrades to the offline cache and the local
-    // install completes undisturbed (POO-333 组B fixture update).
-    let failCatalogFetch = false
-    getAppCatalogAdmin = async () => {
-      if (failCatalogFetch) {
-        throw new TestAdminError('catalog unreachable', 'SERVER_ERROR')
-      }
-      return {
-        notModified: false,
-        appConfigVersion: 'catalog-v1',
-        apps: [catalog.apps[0]!],
-      }
-    }
+    // The INSTALL flow re-checks a fresh Catalog before entering, and a mode
+    // change to remote_url (no local release) is refused before any runtime is
+    // entered — so the unchanged local-mode app stays at catalog v1 until the
+    // install has entered, then the fixture flips to the mode-changed row. The
+    // in-flight sync must refuse the local-to-remote replacement itself and
+    // degrade to the offline cache so the local install completes undisturbed
+    // (POO-333 审查修复 P1-1).
+    let changedAfterEnter = false
+    getAppCatalogAdmin = async () => changedAfterEnter
+      ? {
+          notModified: false,
+          appConfigVersion: 'catalog-v2',
+          apps: [{
+            ...catalog.apps[0]!,
+            deliveryMode: 'remote_url',
+            remoteUrl: 'https://catalog.example/changed-mode',
+            currentRelease: undefined,
+          }],
+        }
+      : {
+          notModified: false,
+          appConfigVersion: 'catalog-v1',
+          apps: [catalog.apps[0]!],
+        }
     const { handlers, context } = registerProductionHandlers(root)
     const pendingInstall = handlers.get(RPC_CHANNELS.localApps.INSTALL)!(
       context,
       installRequest(),
     )
     await installEntered.promise
-    failCatalogFetch = true
+    changedAfterEnter = true
 
     await expect(handlers.get(RPC_CHANNELS.admin.SYNC_APP_CATALOG)!(
       context,
