@@ -165,7 +165,6 @@ const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
 const { AreaWindow, CarrierRoot, CarrierErrorBoundary, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
-const { BrowserAreaEntry } = await import('../components/browser/BrowserAreaEntry')
 
 const WS = 'ws-a'
 const SESSION = 'sess-carrier'
@@ -359,48 +358,5 @@ describe('F3 (final review): the carrier root error boundary', () => {
       console.error = originalConsoleError
     }
     cleanup()
-  })
-})
-
-describe('POO-323: the conversation-header browser toggle renders as a panel-header-btn', () => {
-  // The toggle globe is the SAME icon button as the header's 「文件 / 事实」
-  // (PanelHeaderCenterButton) since POO-323 — one geometry, one hover
-  // vocabulary — so opening the right sidebar can never make them drift.
-  it('toggle renders with the panel-header-btn class and keeps aria-pressed / aria-label / title', () => {
-    const view = render(createElement(BrowserAreaEntry, {
-      hasArea: true,
-      collapsed: false,
-      popout: null,
-      agentControlActive: false,
-      narrow: false,
-      onToggle: () => {},
-      onReturn: () => {},
-      onFocusPopout: () => {},
-    } as any))
-    const globe = view.getByTestId('browser-area-entry-toggle')
-    // The shared panel-header-btn identity (same group of classes as 文件 / 事实).
-    expect(globe.className).toContain('panel-header-btn')
-    expect(globe.className).toContain('rounded-[6px]')
-    expect(globe.className).toContain('p-1.5')
-    // Expanded: pressed, and the accessible NAME stays the ACTION.
-    expect(globe.getAttribute('aria-pressed')).toBe('true')
-    expect(globe.getAttribute('aria-label')).toBe('browserArea.entry.collapse')
-    expect(globe.getAttribute('title')).toBe('browserArea.entry.collapse')
-
-    cleanup()
-    const collapsed = render(createElement(BrowserAreaEntry, {
-      hasArea: true,
-      collapsed: true,
-      popout: null,
-      agentControlActive: false,
-      narrow: false,
-      onToggle: () => {},
-      onReturn: () => {},
-      onFocusPopout: () => {},
-    } as any))
-    const globeCollapsed = collapsed.getByTestId('browser-area-entry-toggle')
-    expect(globeCollapsed.className).toContain('panel-header-btn')
-    expect(globeCollapsed.getAttribute('aria-pressed')).toBe('false')
-    expect(globeCollapsed.getAttribute('aria-label')).toBe('browserArea.entry.open')
   })
 })

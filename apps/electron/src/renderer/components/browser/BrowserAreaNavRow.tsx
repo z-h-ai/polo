@@ -61,6 +61,7 @@ import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabActionMenuItems, fileTabPathFromUrl, fileTabRevealRef, isFileTabUnboundReference, type FileTabMenuItem, type FileTabMenuItemId } from './file-tab-menu-items'
+import { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } from './browser-area-row-geometry'
 
 /** POO-304 (D11): per-item icons for the recomposed 「⋯」 menu. */
 const MENU_ITEM_ICONS: Record<FileTabMenuItemId, typeof Code> = {
@@ -332,7 +333,8 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
         data-agent-locked={agentControlActive || undefined}
         aria-disabled={agentControlActive || undefined}
         className={cn(
-          'flex h-9 items-center gap-1 border-b border-border bg-background/80 px-1.5',
+          BROWSER_AREA_ROW_BASE_CLASSNAME,
+          'border-b border-border bg-background/80',
           agentControlActive && 'pointer-events-none opacity-60',
         )}
       >
@@ -410,7 +412,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
                 aria-label={t('browserArea.file.copyPath')}
                 data-testid="browser-area-file-copy"
                 onClick={copyPath}
-                className="h-7 w-6"
+                className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
               />
             )}
             {tab.kind === 'file-html' && (
@@ -455,7 +457,7 @@ function CanvasPinMenu({ tab, disabled, onPin }: {
           aria-expanded={open}
           data-testid="browser-area-canvas-menu"
           disabled={disabled}
-          className="h-7 w-6"
+          className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
         />
       }
     >
@@ -555,7 +557,7 @@ function FileTabMenu({ tab, sessionId, disabled }: {
           aria-expanded={open}
           data-testid="browser-area-file-menu"
           disabled={disabled}
-          className="h-7 w-6"
+          className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
         />
       }
     >

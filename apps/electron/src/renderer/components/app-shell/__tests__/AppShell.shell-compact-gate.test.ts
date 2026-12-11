@@ -19,48 +19,66 @@ const appShellTsx = (await import('../AppShell.tsx?raw')).default
 const indexCss = (await import('../../../index.css?raw')).default
 const mobileFrameTsx = (await import('../../../playground/demos/mobile-webui/MobileWebUIFrame.tsx?raw')).default
 
-/** Brace-matched `@container shell (max-width: 768px) { … }` block, marker included. */
-function extractShellContainerBlock(css: string): string {
-  const start = css.indexOf('@container shell (max-width: 768px)')
-  if (start === -1) return ''
-  const bodyStart = css.indexOf('{', start)
-  let depth = 0
-  for (let i = bodyStart; i < css.length; i++) {
-    if (css[i] === '{') depth += 1
-    else if (css[i] === '}') {
-      depth -= 1
-      if (depth === 0) return css.slice(start, i + 1)
+/** All brace-matched `@container shell (max-width: 768px) { … }` blocks, marker included. */
+function extractShellContainerBlocks(css: string): string[] {
+  const blocks: string[] = []
+  let searchFrom = 0
+  for (;;) {
+    const start = css.indexOf('@container shell (max-width: 768px)', searchFrom)
+    if (start === -1) return blocks
+    const bodyStart = css.indexOf('{', start)
+    let end = -1
+    let depth = 0
+    for (let i = bodyStart; i < css.length; i++) {
+      if (css[i] === '{') depth += 1
+      else if (css[i] === '}') {
+        depth -= 1
+        if (depth === 0) {
+          end = i
+          break
+        }
+      }
     }
+    if (end === -1) return blocks
+    blocks.push(css.slice(start, end + 1))
+    searchFrom = end + 1
   }
-  return ''
 }
 
-/** Every selector of every rule in the block (comments stripped, per-selector split). */
-function ruleSelectors(block: string): string[] {
+/** Every rule in the block body (comments stripped). Rule bodies are single-level, so the flat regex is safe. */
+function blockRules(block: string): { selector: string; body: string }[] {
   const body = block.slice(block.indexOf('{') + 1, block.lastIndexOf('}'))
   const withoutComments = body.replace(/\/\*[\s\S]*?\*\//g, '')
-  const selectors: string[] = []
-  const ruleRe = /([^{}]+)\{[^{}]*\}/g
+  const rules: { selector: string; body: string }[] = []
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g
   let match: RegExpExecArray | null
   while ((match = ruleRe.exec(withoutComments)) !== null) {
-    for (const selector of match[1]!.split(',')) {
-      const trimmed = selector.trim()
-      if (trimmed) selectors.push(trimmed)
-    }
+    rules.push({ selector: match[1]!.trim(), body: match[2]!.trim() })
   }
-  return selectors
+  return rules
+}
+
+/** The per-selector split of one rule's selector list (`, ` groups). */
+function ruleSelectorList(selector: string): string[] {
+  return selector.split(',').map((part) => part.trim()).filter((part) => part.length > 0)
 }
 
 describe('POO-323: the shell-container phone scaling is gated on the JS compact verdict', () => {
-  it('every selector inside @container shell (max-width: 768px) starts with [data-shell-compact]', () => {
-    const block = extractShellContainerBlock(indexCss)
-    expect(block).not.toBe('')
-    const selectors = ruleSelectors(block)
-    // Lower bound only: the block must not collapse to something vacuous
-    // (POO-323 touched 12 rules / 14 selectors).
-    expect(selectors.length).toBeGreaterThanOrEqual(10)
-    const unguarded = selectors.filter((selector) => !selector.startsWith('[data-shell-compact]'))
-    expect(unguarded).toEqual([])
+  it('every selector in EVERY @container shell (max-width: 768px) block starts with [data-shell-compact] (each block: 12 rules / 15 selectors)', () => {
+    // ALL blocks, not just the first: a second same-condition block appended
+    // later with bare selectors must fail here, not hide behind the first.
+    const blocks = extractShellContainerBlocks(indexCss)
+    expect(blocks.length).toBeGreaterThanOrEqual(1)
+    for (const block of blocks) {
+      const rules = blockRules(block)
+      // Exact counts (POO-323 touched 12 rules / 15 selectors): adding or
+      // dropping a rule updates this deliberately instead of drifting past.
+      expect(rules.length).toBe(12)
+      const selectors = rules.flatMap((rule) => ruleSelectorList(rule.selector))
+      expect(selectors.length).toBe(15)
+      const unguarded = selectors.filter((selector) => !selector.startsWith('[data-shell-compact]'))
+      expect(unguarded).toEqual([])
+    }
   })
 
   it('the outer assistant shell writes data-shell-compact from isAutoCompact (the same box useContainerWidth measures)', () => {

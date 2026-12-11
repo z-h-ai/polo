@@ -107,6 +107,7 @@ const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@test
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
+const { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } = await import('../browser-area-row-geometry')
 
 const SESSION = 'sess-menu'
 const FILE_MANAGER = 'Finder' // getFileManagerName() on the darwin test host
@@ -283,6 +284,8 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
       app: { appId: 'app-1', title: 'Weather Card', indexPath: '/x/index.html', version: 2 },
     }, { onPinCanvas: () => {} })
     const trigger = view.getByTestId('browser-area-canvas-menu')
+    // The canvas ⋯ is the nav row's third trailing icon — same geometry.
+    expect(trigger.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
     await act(async () => {
       fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
       fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
@@ -316,20 +319,16 @@ describe('POO-323: the row-end actions live OUTSIDE the address box, in the tab 
     expect(copy.nextElementSibling).toBe(menuWrapper)
     expect(row.lastElementChild).toBe(menuWrapper)
 
-    // The SimpleDropdown wrapper must not add width of its own: it is a bare
-    // inline-flex layer (no padding/margin/gap utilities), and the trigger
-    // keeps the tab strip's fixed row-end geometry (h-7 w-6 shrink-0).
-    expect(menuWrapper.className).toContain('inline-flex')
-    expect(/\b(?:p|px|py|pl|pr|pt|pb|mx|my|ml|mr|mt|mb|gap)-/.test(menuWrapper.className)).toBe(false)
-    expect(copy.className).toContain('h-7')
-    expect(copy.className).toContain('w-6')
+    // The row container carries the shared row base, and the row-end buttons
+    // carry the shared trailing-icon geometry — compared against the IMPORTED
+    // constants (browser-area-row-geometry), so a one-sided geometry change
+    // goes red on either row. The SimpleDropdown wrapper's own classes are
+    // packages/ui internals — harmless-refactor noise, not asserted.
+    expect(row.className).toContain(BROWSER_AREA_ROW_BASE_CLASSNAME)
+    expect(copy.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
     expect(copy.className).toContain('shrink-0')
-    expect(menuTrigger.className).toContain('h-7')
-    expect(menuTrigger.className).toContain('w-6')
+    expect(menuTrigger.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
     expect(menuTrigger.className).toContain('shrink-0')
-    // Same right-edge construction as the tab strip row: gap-1 + px-1.5.
-    expect(row.className).toContain('gap-1')
-    expect(row.className).toContain('px-1.5')
   })
 
   it('the row-end copy button still writes the decoded path to the clipboard', async () => {

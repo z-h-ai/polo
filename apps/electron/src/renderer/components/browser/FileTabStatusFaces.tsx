@@ -178,7 +178,10 @@ export function RecoveredNotice({ path }: { path: string }) {
   const [dismissed, setDismissed] = useState(() => dismissedRecoveredPaths.has(path))
   if (dismissed) return null
   // POO-323: pl-3/pr-1.5 puts the dismiss × on the same right edge as the
-  // tab strip's and nav row's last icons (both rows use px-1.5).
+  // tab strip's and nav row's last icons (both rows use px-1.5). The ×
+  // button box is 24 wide (h-5 w-6 — same box width as those rows' h-7 w-6
+  // trailing buttons, not 20) so the 14px glyph centers to the SAME right
+  // edge as the neighboring 14px glyphs; row height is unchanged.
   return (
     <div
       role="status"
@@ -194,7 +197,7 @@ export function RecoveredNotice({ path }: { path: string }) {
           rememberDismissedRecoveredPath(path)
           setDismissed(true)
         }}
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="flex h-5 w-6 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <X className="size-3.5" aria-hidden="true" />
       </button>

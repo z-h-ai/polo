@@ -50,6 +50,7 @@ import { useTranslation } from 'react-i18next'
 import { Bookmark, ChevronDown, ExternalLink, FileText, Globe, Layout, PanelRightClose, Plus, X } from 'lucide-react'
 import { SimpleDropdown, SimpleDropdownItem } from '@polo-ai/ui'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
+import { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } from './browser-area-row-geometry'
 import { useRovingTabIndex } from '@/hooks/keyboard/useRovingTabIndex'
 import {
   agentControlEngaged,
@@ -539,7 +540,7 @@ export function BrowserAreaTabStrip({
 
   return (
     <div
-      className="flex h-9 items-center gap-1 border-b border-border bg-background/60 px-1.5"
+      className={`${BROWSER_AREA_ROW_BASE_CLASSNAME} border-b border-border bg-background/60`}
       data-testid="browser-area-tab-strip"
       data-host={host}
     >
@@ -682,21 +683,21 @@ export function BrowserAreaTabStrip({
         tooltip={t('browserArea.tabStrip.newTab')}
         aria-label={t('browserArea.tabStrip.newTab')}
         onClick={onOpenNewTab}
-        className="h-7 w-6"
+        className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
       />
       <HeaderIconButton
         icon={<ExternalLink className="size-3.5" aria-hidden="true" />}
         tooltip={t('browserArea.tabStrip.popOut')}
         aria-label={t('browserArea.tabStrip.popOut')}
         onClick={onPopOut}
-        className="h-7 w-6"
+        className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
       />
       <HeaderIconButton
         icon={<PanelRightClose className="size-4" aria-hidden="true" />}
         tooltip={t('browserArea.tabStrip.collapse')}
         aria-label={t('browserArea.tabStrip.collapse')}
         onClick={onCollapse}
-        className="h-7 w-6"
+        className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
       />
     </div>
   )
@@ -723,7 +724,7 @@ function OverflowMenu({ tabs, activeTabId, onActivateTab }: {
           aria-label={t('browserArea.tabStrip.overflow')}
           aria-haspopup="menu"
           aria-expanded={open}
-          className="h-7 w-6"
+          className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
         />
       }
     >
