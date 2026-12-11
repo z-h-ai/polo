@@ -20,6 +20,7 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import { chmodSync, mkdirSync } from 'node:fs';
 import type { AgentEvent } from '@polo-ai/core/types';
 import type { FileAttachment } from '../utils/files.ts';
+import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import { getProxyEnvVars } from '../config/proxy-env.ts';
 import { createSafeRuntimeEnvironment } from '../utils/runtime-env.ts';
 
@@ -2552,7 +2553,12 @@ export class PiAgent extends BaseAgent {
       const attachmentParts: string[] = [];
       const images: Array<{ type: string; data: string; mimeType: string }> = [];
       for (const att of attachments || []) {
-        if (att.mimeType?.startsWith('image/') && att.base64) {
+        if (att.type === 'folder') {
+          // POO-330 (D2): folders ride by POSITION only — a distinct two-line
+          // block, no copy, no bytes (attachment-prompt-lines.ts).
+          const folderLines = attachmentPromptLines(att);
+          if (folderLines) attachmentParts.push(folderLines);
+        } else if (att.mimeType?.startsWith('image/') && att.base64) {
           images.push({
             type: 'image',
             data: att.base64,
@@ -2563,11 +2569,8 @@ export class PiAgent extends BaseAgent {
         } else if (att.mimeType === 'application/pdf' && att.storedPath) {
           attachmentParts.push(`[Attached PDF: ${att.name}]\n[Stored at: ${att.storedPath}]`);
         } else if (att.storedPath) {
-          let pathInfo = `[Attached file: ${att.name}]\n[Stored at: ${att.storedPath}]`;
-          if (att.markdownPath) {
-            pathInfo += `\n[Markdown version: ${att.markdownPath}]`;
-          }
-          attachmentParts.push(pathInfo);
+          const pathInfo = attachmentPromptLines(att);
+          if (pathInfo) attachmentParts.push(pathInfo);
         }
       }
 

@@ -116,8 +116,11 @@ export interface SkillMentionResolution {
 
 /**
  * Attachment type categories
+ * POO-330 (D2): `folder` — a folder attachment records the folder's POSITION
+ * only; the folder is never copied into the session dir (`storedPath` IS the
+ * location) and no bytes ever ride with the message.
  */
-export type AttachmentType = 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown';
+export type AttachmentType = 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown' | 'folder';
 
 /**
  * Attachment preview for display in user messages (runtime, before storage)
@@ -306,6 +309,19 @@ export interface StoredAttachment {
    * path-flow stream copy ran. Ground truth for later content comparisons.
    */
   contentSha256?: string;
+  /**
+   * POO-330 (D2): folder attachments ONLY — the folder's original location on
+   * disk. Folders are never copied, so `storedPath` equals the location too;
+   * `sourcePath` keeps the original-position semantics explicit for consumers
+   * (upload tooling) that distinguish a session-dir copy from a position.
+   */
+  sourcePath?: string;
+  /**
+   * POO-330 (D2): folder attachments ONLY — number of regular files inside the
+   * folder, from the bounded server-side walk (symlinks never followed, cap
+   * 10,000; `size` carries the summed bytes of those files).
+   */
+  fileCount?: number;
 }
 
 /**

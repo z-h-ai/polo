@@ -33,6 +33,7 @@ import {
 } from '../credentials/index.ts';
 import { loadPreferences, formatPreferencesForPrompt, getCoAuthorPreference } from '../config/preferences.ts';
 import type { FileAttachment } from '../utils/files.ts';
+import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import type { LLMQueryRequest, LLMQueryOptions, LLMQueryResult } from './llm-tool.ts';
 import { consumeLlmQueryMessages } from './claude-llm-query.ts';
 import { debug } from '../utils/debug.ts';
@@ -2687,13 +2688,14 @@ This is a branched conversation. All prior messages in this conversation are par
     // Text files are NOT embedded inline to prevent context overflow from large files
     if (attachments) {
       for (const attachment of attachments) {
-        if (attachment.storedPath) {
-          let pathInfo = `[Attached file: ${attachment.name}]`;
-          pathInfo += `\n[Stored at: ${attachment.storedPath}]`;
-          if (attachment.markdownPath) {
-            pathInfo += `\n[Markdown version: ${attachment.markdownPath}]`;
-          }
-          parts.push(pathInfo);
+        if (attachment.type === 'folder') {
+          // POO-330 (D2): folders ride by POSITION only — a distinct two-line
+          // block, no copy, no bytes (attachment-prompt-lines.ts).
+          const folderLines = attachmentPromptLines(attachment);
+          if (folderLines) parts.push(folderLines);
+        } else if (attachment.storedPath) {
+          const pathInfo = attachmentPromptLines(attachment);
+          if (pathInfo) parts.push(pathInfo);
         }
       }
     }
@@ -2737,15 +2739,24 @@ This is a branched conversation. All prior messages in this conversation are par
       for (const attachment of attachments) {
         // Add path info text block so the agent knows where the file is stored
         // This enables the agent to use the Read tool to access text/office files
-        if (attachment.storedPath) {
-          let pathInfo = `[Attached file: ${attachment.name}]\n[Stored at: ${attachment.storedPath}]`;
-          if (attachment.markdownPath) {
-            pathInfo += `\n[Markdown version: ${attachment.markdownPath}]`;
+        if (attachment.type === 'folder') {
+          // POO-330 (D2): folders ride by POSITION only — a distinct two-line
+          // block, no copy, no bytes (attachment-prompt-lines.ts).
+          const folderLines = attachmentPromptLines(attachment);
+          if (folderLines) {
+            contentBlocks.push({
+              type: 'text',
+              text: folderLines,
+            });
           }
-          contentBlocks.push({
-            type: 'text',
-            text: pathInfo,
-          });
+        } else if (attachment.storedPath) {
+          const pathInfo = attachmentPromptLines(attachment);
+          if (pathInfo) {
+            contentBlocks.push({
+              type: 'text',
+              text: pathInfo,
+            });
+          }
         }
 
         // Only images and PDFs are uploaded inline (agent cannot read these with Read tool)

@@ -576,8 +576,30 @@ export interface DirectoryListingResult {
 // File types
 // ---------------------------------------------------------------------------
 
+/**
+ * POO-330 (D2): mimeType recorded on folder attachments — folders carry a
+ * position, never a byte payload.
+ */
+export const FOLDER_ATTACHMENT_MIME_TYPE = 'inode/directory'
+
+/** POO-330 (D2): the bounded folder-stats walk — at most this many files are
+ * counted (server-side cap, `truncated` marks the stop). */
+export const FOLDER_ATTACHMENT_MAX_FILES = 10_000
+
+/** POO-330 (D2): folder stats snapshot carried on a staged folder attachment. */
+export interface FolderStats {
+  /** Regular files counted by the bounded walk (symlinks never followed). */
+  fileCount: number
+  /** Summed bytes of the counted files. */
+  totalBytes: number
+  /** True when the walk stopped at {@link FOLDER_ATTACHMENT_MAX_FILES}. */
+  truncated: boolean
+  /** False when the stats walk was skipped (zeros, no display data yet). */
+  statsIncluded: boolean
+}
+
 export interface FileAttachment {
-  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown'
+  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown' | 'folder'
   path: string
   name: string
   mimeType: string
@@ -590,9 +612,12 @@ export interface FileAttachment {
    * Set INSTEAD of `base64` when the bytes never crossed to the renderer; the
    * server hydrates the model input from this path inside the session
    * attachment dir (see SessionManager.sendMessage). Never set by the old
-   * base64 flow.
+   * base64 flow. FOLDER attachments (D2): `storedPath` IS the folder's
+   * location — folders are never copied into the session dir.
    */
   storedPath?: string
+  /** POO-330 (D2): folder attachments only — the bounded-walk stats snapshot. */
+  folderStats?: FolderStats
 }
 
 // ---------------------------------------------------------------------------
