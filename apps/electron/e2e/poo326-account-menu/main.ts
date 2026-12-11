@@ -612,6 +612,13 @@ async function journeyMain() {
   check('S07', '切换过去 closes the create-enterprise tab',
     stripAfterSwitch['admin-console-create-enterprise']?.present !== true, stripAfterSwitch)
   check('S07', '切换过去 switches the space (fixture recorded)', c07.switches >= 1, c07)
+  // r2 review 建议6: the creation chain is production-isomorphic — the
+  // reported fresh id is an ENTERPRISE id, matched by
+  // kind==='enterprise' && enterpriseId (not the ProductSpace id). The stub's
+  // fresh enterprise has no static fixture entry, so the recorded target is
+  // the enterprise id itself.
+  check('S07', '切换过去 records the fresh ENTERPRISE id (r2 建议6: kind+enterpriseId match, not space.id)',
+    c07.switchTargets.includes('org-stub-1'), c07)
   const entriesAfter07 = (await consoleState()).entriesRequests
   check('S07', 'creation force-read the entries (不受间隔限制)', entriesAfter07 > entriesBefore07, { entries: entriesAfter07 })
   // Full-page jump variant. The second tab is a FRESH document — the stub's

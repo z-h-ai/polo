@@ -224,6 +224,14 @@ const electronApiExplicit: Record<string, unknown> = {
   adminLogout: async () => { authenticated = false; return { success: true } },
   logout: async () => ({ success: true }),
   productSpaceRevokeActiveContext: async () => ({ success: true }),
+  // The relogin screen's support-availability probe only typeof-checks these
+  // (components/support/availability.ts) — they are never CALLED in this
+  // journey, so the bodies stay fail-fast like the rest of the fixture.
+  supportPreviewReport: async () => { throw new Error('supportPreviewReport is not reachable in the enterprise-created journey fixture') },
+  supportSubmitReport: async () => { throw new Error('supportSubmitReport is not reachable in the enterprise-created journey fixture') },
+  supportDiagnosticsInfo: async () => { throw new Error('supportDiagnosticsInfo is not reachable in the enterprise-created journey fixture') },
+  getErrorReportingEnabled: async () => false,
+  setErrorReportingEnabled: async () => {},
   circleReturn: {
     getPending: async () => ({ status: 'none' }) as const,
     ack: async () => ({ status: 'not_found' }) as const,
@@ -471,5 +479,32 @@ describe('real-App creation chain (POO-326 阻塞1: Enterprise.id ≠ ProductSpa
     expect(switched).not.toBe(OWNER_SPACE_ID)
     expect(switched).not.toBe(NEW_ENTERPRISE_ID)
     expect(switched).toBe(NEW_SPACE_ID)
+  })
+})
+
+// ── r2 review 建议7: the App-level rejection-memory clear rides the identity
+// change (裁决1). The single-account client's only in-lifetime non-null
+// transition is the identity → null one (auth failure / logout) — that is
+// the「登出全清」half; the「换账号清出账账号」half is the same clear being
+// account-scoped, so a stale key of ANOTHER account survives it. ──
+describe('App rejection-memory clear on identity change (裁决1, r2 建议7)', () => {
+  it('logout clears EVERY remembered refusal of the signed-out account, and only that account', async () => {
+    const { adminConsoleRejectionMemory } = await import('@/lib/admin-console-session')
+    await bootToHome()
+    adminConsoleRejectionMemory().markRejected(FIXTURE_ACCOUNT_ID, 'enterprise-console')
+    adminConsoleRejectionMemory().markRejected(FIXTURE_ACCOUNT_ID, 'create-enterprise')
+    // A stale key of a DIFFERENT account (never producible while signed in,
+    // but the scoped-clear contract says it must survive the logout clear).
+    adminConsoleRejectionMemory().markRejected('account-other', 'creator-center')
+    expect(adminConsoleRejectionMemory().isRejected(FIXTURE_ACCOUNT_ID, 'enterprise-console')).toBe(true)
+
+    await act(async () => { await capturedShellValue!.onAdminLogout!() })
+
+    // The identity effect (adminUserId → null) cleared the OUTGOING account:
+    // both kinds gone — the memory holds nothing of the signed-out account.
+    expect(adminConsoleRejectionMemory().isRejected(FIXTURE_ACCOUNT_ID, 'enterprise-console')).toBe(false)
+    expect(adminConsoleRejectionMemory().isRejected(FIXTURE_ACCOUNT_ID, 'create-enterprise')).toBe(false)
+    // ...and only the outgoing account: the other account's key survives.
+    expect(adminConsoleRejectionMemory().isRejected('account-other', 'creator-center')).toBe(true)
   })
 })

@@ -702,7 +702,16 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     const admin = adminTab
     if (!admin || !adminSide) return
     const state = classifyAdminConsoleProbe(snapshot, landedRef.current, adminSide)
-    if (state === 'unknown') return // a thrown/unparseable probe never counts as expired
+    if (state === 'unknown') {
+      // A thrown/unparseable probe never counts as expired — but the r2
+      // review reproduced an activation whose probe throws (navigation in
+      // flight): the segment re-armed cover would stay stuck ON. The admin
+      // kinds take the cover off so the guest's own face stays reachable
+      // (payment keeps its shipped behavior: unknown never moves the
+      // overlay).
+      setOverlaySeen(true)
+      return
+    }
     if (state === 'ok') {
       // A real console page: arm the landed-back rule and refill the budget
       // once the guest is OFF the landing path. Leaving the login path also
@@ -753,14 +762,18 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   })
 
   // Activation segment: fresh renewal budget, one probe (or the first boot).
-  // POO-326 建议6: the loading cover re-arms EVERY activation segment —
-  // `overlaySeen` was once-only, so from the second segment on a renewal
-  // remounted the guest with no cover and the login page could paint
-  // uncovered (场景 13「全程不出现登录页」rides this). The probe's verdict
-  // (ok / signed-out / remembered refusal) takes it off again. The reset is
-  // keyed on the active TRANSITION (not the effect's identity — startBootstrap
-  // renews when the space context re-renders) so a mid-segment re-run never
-  // re-covers a settled page.
+  // POO-326 建议6 (r2 review 必修: gated per kind): the ADMIN kinds re-arm the
+  // loading cover EVERY activation segment — `overlaySeen` was once-only, so
+  // from the second segment on a renewal remounted the guest with no cover
+  // and the login page could paint uncovered (场景 13「全程不出现登录页」
+  // rides this). The probe's verdict (ok / signed-out / remembered refusal)
+  // takes it off again. PAYMENT keeps the shipped POO-259 behavior exactly:
+  // its overlay lifts once and never re-arms — the reviewer's probe
+  // measurements showed a per-segment re-cover would hide the expired login
+  // card on renewal failure there (不变项 1). The reset is keyed on the
+  // active TRANSITION (not the effect's identity — startBootstrap renews when
+  // the space context re-renders) so a mid-segment re-run never re-covers a
+  // settled page.
   const overlaySegmentArmedRef = useRef(false)
   useEffect(() => {
     if (!active) {
@@ -770,7 +783,7 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     budgetRef.current!.beginSegment()
     if (!overlaySegmentArmedRef.current) {
       overlaySegmentArmedRef.current = true
-      setOverlaySeen(false)
+      if (!isPaymentView) setOverlaySeen(false)
     }
     const webview = webviewRef.current
     if (webview) {

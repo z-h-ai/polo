@@ -37,6 +37,12 @@ function hasDisguisedDotSegment(path: string): boolean {
       return true
     }
   }
+  // POO-326 r2 review: percent signs surviving the decode budget mean the
+  // encoding depth exceeded it (a 5+-layer `%2525…2e` dot segment would only
+  // surface after more rounds). Fail closed — the backend never advertises
+  // an encoded landing, and a path with a legitimate literal `%` (`%25`)
+  // already fails the throw branch one round in, so nothing honest is lost.
+  if (candidate.includes('%')) return true
   return candidate.split('/').some(segment => segment === '.' || segment === '..')
 }
 
@@ -45,8 +51,8 @@ function hasDisguisedDotSegment(path: string): boolean {
  * check, this validation, the Main webview gate's initial-src rule):
  * - starts with exactly one `/` (no protocol-relative `//`),
  * - starts with `/console/handoff`, followed by end-of-string or `/`,
- * - no query, no fragment, no backslash, no dot segment in any spelling
- *   (literal, single- or double-encoded).
+ * - no query, no fragment, no backslash, no control character, no dot
+ *   segment in any spelling (literal, single- or double-encoded).
  * Anything else means the capability field is malformed or hostile; the
  * handoff is refused without touching the admin backend.
  */
@@ -54,6 +60,10 @@ export function isValidConsoleHandoffLanding(landing: string): boolean {
   if (!landing.startsWith('/')) return false
   if (landing.startsWith('//')) return false
   if (landing.includes('?') || landing.includes('#') || landing.includes('\\')) return false
+  // POO-326 r2 review: WHATWG URL parsing strips TAB/LF/CR BEFORE dot-segment
+  // normalization, so `/console/handoff/\t../pay/handoff` reaches the guest
+  // as `/console/pay/handoff` — control characters are hostile outright.
+  if (/[\t\n\r]/.test(landing)) return false
   const prefix = '/console/handoff'
   if (!landing.startsWith(prefix)) return false
   const rest = landing.slice(prefix.length)

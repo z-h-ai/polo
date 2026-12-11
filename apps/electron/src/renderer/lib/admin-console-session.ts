@@ -45,6 +45,12 @@ function hasDisguisedDotSegment(path: string): boolean {
       return true
     }
   }
+  // POO-326 r2 review: percent signs surviving the decode budget mean the
+  // encoding depth exceeded it (a 5+-layer `%2525…2e` dot segment would only
+  // surface after more rounds). Fail closed — the backend never advertises
+  // an encoded landing, and a path with a legitimate literal `%` (`%25`)
+  // already fails the throw branch one round in, so nothing honest is lost.
+  if (candidate.includes('%')) return true
   return candidate.split('/').some(segment => segment === '.' || segment === '..')
 }
 
@@ -52,11 +58,16 @@ function hasDisguisedDotSegment(path: string): boolean {
  * The landing-path rule shared with server-core (`isValidConsoleHandoffLanding`)
  * and the Main gate: single leading `/`, starts with `/console/handoff`
  * followed by end-of-string or `/`, no query, no fragment, no backslash, no
- * dot segment in any spelling (literal, single- or double-encoded).
+ * control character, no dot segment in any spelling (literal, single- or
+ * double-encoded).
  */
 export function isValidAdminConsoleLanding(landing: string): boolean {
   if (!landing.startsWith('/') || landing.startsWith('//')) return false
   if (landing.includes('?') || landing.includes('#') || landing.includes('\\')) return false
+  // POO-326 r2 review: WHATWG URL parsing strips TAB/LF/CR BEFORE dot-segment
+  // normalization, so `/console/handoff/\t../pay/handoff` reaches the guest
+  // as `/console/pay/handoff` — control characters are hostile outright.
+  if (/[\t\n\r]/.test(landing)) return false
   if (!landing.startsWith(ADMIN_CONSOLE_HANDOFF_PATH)) return false
   const rest = landing.slice(ADMIN_CONSOLE_HANDOFF_PATH.length)
   if (rest !== '' && !rest.startsWith('/')) return false

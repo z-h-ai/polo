@@ -36,7 +36,7 @@ const spaceFixture: {
   accountId: string
   activeProductSpaceId: string
   contextVersion: number
-  pendingSwitch: null
+  pendingSwitch: null | Record<string, string>
   activeProductSpace: { kind: string; enterpriseId?: string } | null
   productSpaces: Array<{ id: string }>
 } = {
@@ -141,6 +141,7 @@ async function settleProbes() {
 beforeEach(() => {
   __resetAdminConsoleClickOriginsForTests()
   __resetAdminConsoleRejectionMemoryForTests()
+  spaceFixture.pendingSwitch = null
   adminListEntries.mockClear()
   adminConsoleHandoff.mockClear()
   adminGetStatus.mockClear()
@@ -309,6 +310,32 @@ describe('EmbeddedAdminTabView enterprise-console kind (POO-326 U7)', () => {
     expect(screen.queryByTestId('admin-console-overlay')).toBeNull()
   })
 
+  it('a thrown probe lifts the segment cover instead of leaving it stuck (r2 review 必修)', async () => {
+    renderView(adminTab('enterprise-console'))
+    await waitFor(() => expect(guest()).toBeTruthy())
+    // The activation segment re-armed the cover; a probe that THROWS
+    // (navigation in flight / guest torn down — the reviewer's reproduced
+    // case) must take it off again: unknown never renews, but the overlay
+    // must never be the only thing the user can see.
+    const minted = adminConsoleHandoff.mock.calls.length
+    await act(async () => {
+      const element = guest()!
+      Object.defineProperty(element, 'executeJavaScript', {
+        configurable: true,
+        value: async () => {
+          throw new Error('navigation in flight')
+        },
+      })
+      element.dispatchEvent(new Event('did-stop-loading'))
+      element.dispatchEvent(new Event('did-attach'))
+    })
+    await settleProbes()
+    expect(screen.queryByTestId('admin-console-overlay')).toBeNull()
+    // Unknown never counts as expired: no renewal was minted for it.
+    expect(adminConsoleHandoff).toHaveBeenCalledTimes(minted)
+    expect(toastCalls).toEqual([])
+  })
+
   it('leaving the tab reports onAdminConsoleLeft (rule 08 trigger)', async () => {
     const onAdminConsoleLeft = mock(() => {})
     shellFixture.onAdminConsoleLeft = onAdminConsoleLeft
@@ -316,6 +343,27 @@ describe('EmbeddedAdminTabView enterprise-console kind (POO-326 U7)', () => {
     await waitFor(() => expect(guest()).toBeTruthy())
     view.rerender(createElement(I18nextProvider, { i18n }, createElement(EmbeddedAdminTabView, { tab: adminTab('enterprise-console'), active: false })))
     expect(onAdminConsoleLeft).toHaveBeenCalledTimes(1)
+  })
+
+  it('a pending switch neither closes the tab nor blocks the renewal (裁决2: the ticket fence is account-only)', async () => {
+    // r1 建议2 locked the fence to the ACCOUNT; this locks the resident-tab
+    // half of it: a switch going pending mid-segment must not close the
+    // resident tab and must not strand the renewal (only a real account
+    // change may).
+    const view = renderView(adminTab('enterprise-console'))
+    await waitFor(() => expect(guest()).toBeTruthy())
+    expect(adminConsoleHandoff).toHaveBeenCalledTimes(1)
+    spaceFixture.pendingSwitch = { targetSpaceId: 'owned' }
+    view.rerender(createElement(I18nextProvider, { i18n }, createElement(EmbeddedAdminTabView, { tab: adminTab('enterprise-console'), active: true })))
+    await act(async () => {
+      stubProbe([{ expired: true, path: '/enterprise/org-a/members', hash: '', search: '' }])
+      guest()!.dispatchEvent(new Event('did-stop-loading'))
+      guest()!.dispatchEvent(new Event('did-attach'))
+    })
+    await settleProbes()
+    await waitFor(() => expect(adminConsoleHandoff).toHaveBeenCalledTimes(2))
+    expect(tabShellFixture.closeTab).not.toHaveBeenCalled()
+    expect(toastCalls).toEqual([])
   })
 })
 

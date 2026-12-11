@@ -269,6 +269,10 @@ interface Poo326Bridge {
     refreshEntries: number
     forcedRefreshEntries: number
     switches: number
+    /** The recorded 切换过去 targets: the matched space's own ProductSpace id
+     * when the fresh enterprise has a fixture entry, else the enterprise id
+     * (r2 review 建议6: production-isomorphic creation chain). */
+    switchTargets: string[]
     logouts: number
   }
   activeTabId: () => string
@@ -322,15 +326,22 @@ function WorkbenchBridge() {
   useEffect(() => { watchWebviews() }, [])
 
   // The inner half of the U7 wiring (inside TabShellProvider): the REAL
-  // creation toast with the fixture name lookup and the fixture switch.
+  // creation toast, isomorphic with App.tsx's r1 阻塞1 fix — the reported id
+  // is an ENTERPRISE id, so the name lookup matches
+  // `kind === 'enterprise' && enterpriseId` (NOT the ProductSpace id), and
+  // the switch rides the matched space's OWN space id. The createdNames map
+  // stands in for the fresh list read: the stub's dynamic ids
+  // (org-stub-<n>) have no static fixture entry, and for those the recorder
+  // notes the enterprise id itself (there is no ProductSpace id to know).
   const { showEnterpriseCreatedToast } = useEnterpriseCreatedNotice()
   useEffect(() => {
     onEnterpriseCreatedImpl.current = (enterpriseId: string) => {
-      const name = createdNames.get(enterpriseId)
-        ?? (fixtureSpaceContext.productSpaces as Array<{ id: string; name: string }>).find(s => s.id === enterpriseId)?.name
+      const space = (fixtureSpaceContext.productSpaces as Array<{ id: string; kind: string; enterpriseId?: string; name: string }>)
+        .find(s => s.kind === 'enterprise' && s.enterpriseId === enterpriseId)
+      const name = createdNames.get(enterpriseId) ?? space?.name
       if (!name) return
-      showEnterpriseCreatedToast({ id: enterpriseId, name }, (targetId) => {
-        switchSpaceCalls.push(targetId)
+      showEnterpriseCreatedToast({ id: enterpriseId, name }, () => {
+        switchSpaceCalls.push(space?.id ?? enterpriseId)
       })
     }
   }, [showEnterpriseCreatedToast])
@@ -363,6 +374,7 @@ function WorkbenchBridge() {
         refreshEntries: refreshEntriesCalls.length,
         forcedRefreshEntries: refreshEntriesCalls.filter(c => c.force).length,
         switches: switchSpaceCalls.length,
+        switchTargets: [...switchSpaceCalls],
         logouts: logoutCalls.length,
       }),
       activeTabId: () => activeTabId,

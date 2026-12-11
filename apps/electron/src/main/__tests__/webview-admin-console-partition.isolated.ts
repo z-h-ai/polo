@@ -149,7 +149,7 @@ function makeHostWindow(id: number): Record<string, unknown> & Emitting {
   }
 }
 
-type WindowOpenHandler = (details: { url: string }) => unknown
+type WindowOpenHandler = (details: { url: string, postBody?: { data: unknown[] } }) => unknown
 
 function makeGuestWebview(
   hostId: number,
@@ -460,6 +460,52 @@ describe('webview-security admin console gate (POO-326 U5)', () => {
     guest.windowOpenHandler!({ url: 'https://docs.example.com/help' })
     expect(openExternalCalls).toEqual(['https://docs.example.com/help'])
     expect(inTabNavigations).toEqual([])
+  })
+
+  it('denies an http popup outright while the console policy is missing (r2 review 建议2: same guard condition as will-navigate)', () => {
+    // Without the injected policy the same-origin rule is unresolvable —
+    // the navigation guard blocks in the same condition; the popup path
+    // must fail closed too, never reach the external open with a URL the
+    // gate can no longer vouch for.
+    const host = makeHostWindow(1)
+    webContentsCreated?.({}, host)
+    expect(attachWebview(host, ENTERPRISE_PARTITION, `${ADMIN_ORIGIN}/console/handoff`).prevented).toBe(false)
+    const guest = makeGuestWebview(1, ENTERPRISE_PARTITION)
+    webContentsCreated?.({}, guest)
+
+    setAdminConsolePolicy(null)
+    guest.windowOpenHandler!({ url: `${ADMIN_ORIGIN}/enterprise/org-2/members` })
+    expect(inTabNavigations).toEqual([])
+    expect(openExternalCalls).toEqual([])
+    // The denial is logged with the redacted origin/path/hasTicket descriptor.
+    const serialized = JSON.stringify(logEntries)
+    expect(serialized).toContain('console policy not injected')
+    expect(serialized).toContain('"origin":"https://polo-admin.example.com"')
+    expect(serialized).not.toContain('?')
+    expect(serialized).not.toContain('#')
+  })
+
+  it('denies a same-origin popup carrying a POST body (r2 review 建议3: loadURL would downgrade it to GET)', () => {
+    // <form method="POST" target="_blank">: an in-tab loadURL replays only
+    // the URL — the form body would be silently dropped. Deny the popup;
+    // the page's own flow owns the failure.
+    const host = makeHostWindow(1)
+    webContentsCreated?.({}, host)
+    expect(attachWebview(host, ENTERPRISE_PARTITION, `${ADMIN_ORIGIN}/console/handoff`).prevented).toBe(false)
+    const guest = makeGuestWebview(1, ENTERPRISE_PARTITION)
+    webContentsCreated?.({}, guest)
+
+    guest.windowOpenHandler!({
+      url: `${ADMIN_ORIGIN}/enterprise/export`,
+      postBody: { data: [{ type: 'rawData', data: Uint8Array.from([1, 2, 3]) }] },
+    })
+    expect(inTabNavigations).toEqual([])
+    expect(openExternalCalls).toEqual([])
+    const serialized = JSON.stringify(logEntries)
+    expect(serialized).toContain('POST body cannot be replayed in-tab')
+    // A POST popup without the body flag still navigates in-tab (rule 12).
+    guest.windowOpenHandler!({ url: `${ADMIN_ORIGIN}/enterprise/org-2/members` })
+    expect(inTabNavigations).toEqual([`${ADMIN_ORIGIN}/enterprise/org-2/members`])
   })
 
   it('redirects a misrouted admin partition from the generic webview policy to the narrowed console set, leaving the payment redirect intact', () => {

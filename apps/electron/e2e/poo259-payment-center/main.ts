@@ -299,22 +299,82 @@ async function clickSelector(selector: string): Promise<boolean> {
  * no synthetic close events (a stray mousedown can race Radix's async item
  * onClick and swallow the selection; see openPaymentTabViaEntry for retries). */
 async function clickPaymentEntry(): Promise<boolean> {
+  if (!(await openAccountMenu())) return false
+  return clickSelector('[data-testid="topbar-payment"]')
+}
+
+/** Opens the account menu and waits for the「积分与用量」item to render
+ * (bounded trigger-click retries; the topbar trigger sits OUTSIDE the guest
+ * widget's bounds, so this half survives the attached guest). */
+async function openAccountMenu(): Promise<boolean> {
   host!.show()
   host!.focus()
   await delay(150)
-  // The trigger click occasionally fails to open the dropdown under load —
-  // retry the OPEN until the item is in the DOM (bounded).
-  let opened = false
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (!(await clickSelector('[data-testid="topbar-account"]'))) return false
     try {
       await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-payment"]'))`), 3500)
-      opened = true
-      break
+      return true
     } catch { await delay(500) }
   }
-  if (!opened) return false
-  return clickSelector('[data-testid="topbar-payment"]')
+  return false
+}
+
+/** Real key events into the host webContents (menu keyboard navigation). */
+async function pressKey(keyCode: string) {
+  const wc = host!.webContents
+  wc.sendInputEvent({ type: 'keyDown', keyCode } as unknown as Electron.KeyboardInputEvent)
+  wc.sendInputEvent({ type: 'keyUp', keyCode } as unknown as Electron.KeyboardInputEvent)
+}
+
+/**
+ * r2 review 建议5 (菜单聚焦断言恢复 — why the mouse item click fails): once
+ * the payment guest widget is attached (open tab, hidden or active), a
+ * synthetic click whose coordinates land inside the dropdown is routed INTO
+ * the guest's embedded widget — elementFromPoint still reports the menu item
+ * and the menu is open, but the click never reaches it (r1 note). Keyboard
+ * events ride the HOST webContents' focus, which the open Radix menu owns,
+ * so the item is highlighted with ArrowDown and selected with Enter — the
+ * production keyboard path, dispatching the very same item onClick.
+ */
+async function activatePaymentItemViaKeyboard(maxSteps = 24): Promise<void> {
+  for (let step = 0; step < maxSteps; step += 1) {
+    const highlighted = await js<boolean>(`(() => {
+      const el = document.querySelector('[data-testid="topbar-payment"]')
+      return el != null && el.getAttribute('data-highlighted') === 'true'
+    })()`)
+    if (highlighted) {
+      await pressKey('Return')
+      return
+    }
+    await pressKey('Down')
+    await delay(60)
+  }
+  throw new Error('「积分与用量」menu item never highlighted via ArrowDown')
+}
+
+/**
+ * The menu-MANDATORY focus path (r2 review 建议5): opens the account menu,
+ * activates「积分与用量」via the keyboard path, and requires the open tab to
+ * end up ACTIVE. NO strip fallback — a failure is returned for the caller's
+ * check to record, never bypassed.
+ */
+async function focusPaymentTabViaMenu(retries = 2): Promise<boolean> {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (!(await openAccountMenu())) continue
+    try {
+      await activatePaymentItemViaKeyboard()
+      await until(async () => {
+        const st = await tabState()
+        return st.present === true && st.active === true
+      }, 5000)
+      return true
+    } catch {
+      await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+      await delay(250)
+    }
+  }
+  return false
 }
 
 /** Entry click with a bounded retry: real-input races on the Radix item are
@@ -338,31 +398,38 @@ async function openPaymentTabViaEntry(retries = 4): Promise<void> {
 }
 
 /** Entry click that must leave the payment tab OPEN AND ACTIVE (bounded
- * retry — a swallowed item click leaves the previously active tab in place). */
+ * retry — a swallowed item click leaves the previously active tab in place).
+ * The item is activated through the account menu's KEYBOARD path (the mouse
+ * item click is routed into the attached guest widget — see
+ * activatePaymentItemViaKeyboard); the strip item click below is the
+ * precondition fallback only. The menu path itself is ASSERTED at S02
+ * (focusPaymentTabViaMenu, no fallback) — r2 review 建议5. */
 async function ensurePaymentTabFocused(retries = 4): Promise<void> {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    await clickPaymentEntry()
+    if (await openAccountMenu()) {
+      try {
+        await activatePaymentItemViaKeyboard()
+        await until(async () => {
+          const st = await tabState()
+          return st.present === true && st.active === true
+        }, 5000)
+        return
+      } catch { /* fall through to the menu reset + strip fallback */ }
+    }
+    // Menu path failed: reset the menu, then activate via the STRIP item —
+    // the topbar region is outside the guest's view bounds, so the same real
+    // input lands on the host page (the strip click is the shipped tab-focus
+    // path; the entry click's own recheck is asserted at S01).
+    await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+    await delay(250)
+    await clickSelector('[data-testid="topbar-tab-payment-center"]')
     try {
       await until(async () => {
         const st = await tabState()
         return st.present === true && st.active === true
       }, 5000)
       return
-    } catch {
-      // POO-326 review (harness input routing): with the (hidden) payment
-      // guest widget attached, synthetic clicks at the account-menu item's
-      // coordinates can be routed INTO the guest's widget even though the
-      // DOM hit-test says the item is on top (observed: elementFromPoint =
-      // the item, menu open, click swallowed, open callback never fired).
-      // A real user's click is unaffected (window hit-testing honors the
-      // DOM). Reset the menu, then activate via the STRIP item — the topbar
-      // region is outside the guest's view bounds, so the same real input
-      // lands on the host page (the strip click is the shipped tab-focus
-      // path; the entry click's own recheck is asserted at S01).
-      await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
-      await delay(250)
-      await clickSelector('[data-testid="topbar-tab-payment-center"]')
-    }
+    } catch { await delay(400) }
   }
   throw new Error('payment tab did not focus via the production entry after retries')
 }
@@ -901,6 +968,14 @@ async function journeyMain() {
   /* ── S02: singleton — second entry focuses, ⌘-digit focuses ─────────── */
   const ticketsBeforeS02 = (await stubState()).ticketsIssued
   const redeemsBeforeS02 = (await stubState()).redeems
+  // r2 review 建议5: the「从账户菜单聚焦已打开的支付标签」guarantee is asserted
+  // again — this helper goes through the account menu's keyboard path with NO
+  // strip fallback, so a broken menu path records a FAIL here instead of
+  // being bypassed. (The mouse item click cannot reach the dropdown while
+  // the guest widget is attached; the keyboard path is the production fix.)
+  const menuFocused = await focusPaymentTabViaMenu()
+  check('S02', 'S02 focusing the open tab goes through the account menu entry (r2 建议5: menu-mandatory, no strip fallback)',
+    menuFocused, { menuFocused })
   await ensurePaymentTabFocused()
   check('S02', 'S02 second entry click accepted (focus verified)', (await tabState()).active === true, null)
   const state2 = await tabState()

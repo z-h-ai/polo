@@ -40,12 +40,29 @@ describe('isValidConsoleHandoffLanding', () => {
     ['double-encoded dot segment', '/console/handoff/%252e%252e/pay/handoff'],
     ['encoded current segment', '/console/handoff/%2e/pay'],
     ['undecodable escaping', '/console/handoff/%zz'],
+    // POO-326 r2 review: WHATWG parsing strips TAB/LF/CR before dot-segment
+    // normalization, so these reach the guest as `/console/pay/handoff`.
+    ['tab-disguised dot segment', '/console/handoff/\t../pay/handoff'],
+    ['newline-disguised dot segment', '/console/handoff/\n../pay/handoff'],
+    ['carriage-return-disguised dot segment', '/console/handoff/\r../pay/handoff'],
+    // A 5-layer-encoded dot segment exceeds the 4-round decode budget: the
+    // residual `%` after the loop fails closed.
+    ['five-layer-encoded dot segment', '/console/handoff/%252525252e%252525252e/pay/handoff'],
   ] as const)('rejects %s (%s)', (_name, landing) => {
     expect(isValidConsoleHandoffLanding(landing)).toBe(false)
   })
 
   it('rejects a landing path that starts with the prefix but continues without a slash', () => {
     expect(isValidConsoleHandoffLanding('/console/handoffx')).toBe(false)
+  })
+
+  it('fails closed on a legit single-encoded `%` path too (intentional; never advertised by the backend)', () => {
+    // A landing that honestly carries one literal `%` would decode to a bare
+    // `%` and then throw — already hostile per the throw branch. The backend
+    // advertises `/console/handoff` verbatim, so nothing legitimate is lost;
+    // the fail-closed direction is deliberate (contract C6: the client uses
+    // the server-provided landing unmodified).
+    expect(isValidConsoleHandoffLanding('/console/handoff/a%25b')).toBe(false)
   })
 })
 

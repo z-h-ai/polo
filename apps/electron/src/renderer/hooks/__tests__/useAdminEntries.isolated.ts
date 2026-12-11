@@ -241,4 +241,41 @@ describe('useAdminEntries (POO-326 U7)', () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(adminListEntries).toHaveBeenCalledTimes(1)
   })
+
+  it('an in-flight read at LOGOUT lands into dead gates and never flips usable (r2 review 建议7)', async () => {
+    let release!: () => void
+    adminListEntries.mockImplementation(() => new Promise(resolve => {
+      release = () => resolve(okEntries)
+    }))
+    renderHarness()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(adminListEntries).toHaveBeenCalledTimes(1)
+    // The identity disappears while the login-ready read is still in flight.
+    setHarnessAccount(null)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(rendered.at(-1)).toEqual({ usable: false, enterpriseVisible: undefined, canCreate: undefined, accountId: null })
+    // The straggler answer lands — the account-generation guard discards it
+    // whole and the gates stay dead (usable never flips true).
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(rendered.at(-1)).toEqual({ usable: false, enterpriseVisible: undefined, canCreate: undefined, accountId: null })
+    expect(adminListEntries).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshNow after logout mints zero RPC (r2 review 建议7)', async () => {
+    renderHarness()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(adminListEntries).toHaveBeenCalledTimes(1)
+    setHarnessAccount(null)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    // Both triggers on a signed-out account — unthrottled (refreshNow) and
+    // throttled (refreshIfStale) — read nothing (阻塞4: the hook refuses to
+    // mint an RPC without an identity, whatever the caller's urgency).
+    fireEvent.dblClick(screen.getByTestId('probe'))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    fireEvent.click(screen.getByTestId('probe'))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(adminListEntries).toHaveBeenCalledTimes(1)
+    expect(rendered.at(-1)?.usable).toBe(false)
+  })
 })

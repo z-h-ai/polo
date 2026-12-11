@@ -877,6 +877,17 @@ export function installWebviewSecurityHandlers(): void {
           && parsedUrl !== null
           && parsedUrl.origin === adminConsolePolicy.adminOrigin
         if (sameOriginHttp) {
+          // POO-326 r2 review: a same-origin POST popup (<form method="POST"
+          // target="_blank">) cannot be replayed in-tab — loadURL carries only
+          // the URL, silently downgrading the submit to a GET and dropping
+          // the form body. Deny it; the page's own flow surfaces the failure.
+          if (details.postBody) {
+            windowLog.warn(
+              '[webview-security] blocked admin console popup (POST body cannot be replayed in-tab)',
+              describePopupUrlForLog(details.url),
+            )
+            return { action: 'deny' }
+          }
           windowLog.info(
             '[webview-security] admin console same-origin popup stays in its tab',
             describePopupUrlForLog(details.url),
@@ -889,9 +900,15 @@ export function installWebviewSecurityHandlers(): void {
           })
           return { action: 'deny' }
         }
-        if (!isHttp) {
+        // POO-326 r2 review: without an injected policy the same-origin rule
+        // is unresolvable — the navigation guard blocks outright in the same
+        // condition (`!policy` fails closed), so an http popup must not fall
+        // through to the external-open path either.
+        if (!isHttp || adminConsolePolicy === null) {
           windowLog.warn(
-            '[webview-security] blocked admin console popup (non-http scheme)',
+            isHttp
+              ? '[webview-security] blocked admin console popup (console policy not injected)'
+              : '[webview-security] blocked admin console popup (non-http scheme)',
             describePopupUrlForLog(details.url),
           )
           return { action: 'deny' }

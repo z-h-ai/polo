@@ -2598,6 +2598,15 @@ export function registerAdminHandlers(
         ticket = await client.issueConsoleHandoff(accessToken, target)
       } catch (error) {
         if (error instanceof AdminError && error.errorCode === 'source_session_invalid') {
+          // POO-326 r2 review 建议4: this ticket-level refusal leaves the
+          // handler as a RESULT (a bare 401 would end the desktop login
+          // through the scoped-read classifier), so the shared failure-path
+          // warn below never sees it — one diagnostic line keeps the refusal
+          // observable. The sanitized message only; never a ticket or token.
+          log?.warn(
+            '[Admin] consoleHandoff failed: source session refused the ticket (source_session_invalid)',
+            getSafeAdminErrorMessage(error.errorCode, error.status),
+          )
           return {
             sourceSessionInvalid: {
               message: getSafeAdminErrorMessage(error.errorCode, error.status),
