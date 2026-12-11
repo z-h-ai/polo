@@ -105,6 +105,14 @@ function makeDeps(opts: {
       // POO-265 U3b: the agent-control jump forward — no test in this file
       // drives one, so a no-op subscription stubs it.
       onAgentControlActivated: () => {},
+      // POO-265 U7: area shortcut dispatch (single slot) — no test in this
+      // file dispatches one, so a no-op subscription stubs it.
+      onAreaShortcut: () => {},
+      // U6U7-r1: context-menu 「在新标签页打开链接」 — same single-slot
+      // contract; no test in this file drives one.
+      onOpenLinkInNewTab: () => {},
+      // U7: findInPage result relay (renderer find-bar mirror) — ditto.
+      onFindResult: () => {},
     } as unknown as NonNullable<HandlerDeps['browserPaneManager']>,
     oauthFlowStore: {} as HandlerDeps['oauthFlowStore'],
   }
