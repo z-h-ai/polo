@@ -93,6 +93,17 @@ mock.module('@/context/TabShellContext', () => ({
   }),
 }))
 
+// POO-205 C12: the 我的应用 partition gates on the hook's COMMITTED scope —
+// whose workspace leg comes from AppShellContext (useMyApps reads
+// useOptionalAppShellContext). The provider is app-level in production; the
+// isolated mount gets a minimal shell value (same fixture pattern as
+// HomePage.myapps-partition.test.ts) so the partition can mount.
+mock.module('@/context/AppShellContext', () => ({
+  AppShellProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useOptionalAppShellContext: () => ({ activeWorkspaceId: 'workspace-round2' }),
+  useAppShellContext: () => ({ activeWorkspaceId: 'workspace-round2' }),
+}))
+
 // Per-tree hook override: lets one test mount HomePages on DIFFERENT
 // contexts simultaneously without the module-global leaking between them.
 const hookOverrideContext = createContext<any>(null)
@@ -872,7 +883,12 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(openApp).not.toHaveBeenCalled()
   })
 
-  it('prepares a resolved bundle through the install dialog and publishes the re-resolved launch', async () => {
+  it('prepares a resolved bundle through the direct install step and publishes the re-resolved launch', async () => {
+    // POO-237: opening an uninstalled bundle App installs INSIDE the open —
+    // no confirmation dialog, no second click. The single card click runs
+    // resolve #1 (open grant), resolve #2 (install authorization), resolve
+    // #3 (the fresh post-install grant) — and the PUBLISHED launch is the
+    // LAST one, never a locally fabricated grant.
     const app = workApp('bundle-1', 'Bundle App', 0, { deliveryMode: 'resolve_launch' })
     delete (app as Partial<CatalogApp>).remoteUrl
     const launch = resolvedBundleLaunch(app)
@@ -885,12 +901,10 @@ describe('HomePage complete directory (POO-70 H3)', () => {
 
     renderHome()
     fireEvent.click(directoryCard(dirKeyFor(app)))
-    await waitFor(() => expect(screen.getByText('Install Bundle App')).toBeTruthy())
-    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
 
     await waitFor(() => {
       expect(installProductSpaceBundle).toHaveBeenCalledWith(app)
-      expect(resolveLaunch).toHaveBeenCalledTimes(2)
+      expect(resolveLaunch).toHaveBeenCalledTimes(3)
       expect(storePublish).toHaveBeenCalledWith(
         { accountId: 'account-a', productSpaceId: 'organization-a' },
         7,
@@ -898,6 +912,9 @@ describe('HomePage complete directory (POO-70 H3)', () => {
         launch,
       )
     })
+    // The install step completes with its success feedback; nothing
+    // navigates — the launch goes through the sealed handoff only.
+    expect(toastSuccessSpy).toHaveBeenCalledWith('Bundle App is ready to open')
     expect(openApp).not.toHaveBeenCalled()
   })
 
@@ -937,12 +954,21 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     })
     expect(screen.getByText('Live App')).toBeTruthy()
 
-    // The tombstone is NOT launchable: the open gate refuses per-row facts.
-    fireEvent.click(directoryCard(dirKeyFor(installedTombstone)))
-    await waitFor(() => {
-      expect(toastErrorSpy).toHaveBeenCalled()
-    })
+    // The tombstone is NOT launchable: POO-70 visual review R1 F2 renders an
+    // already-blocked row VISIBLY blocked instead of toasting on click — the
+    // card is open-disabled (its Open button disabled, a click is a silent
+    // no-op) and the reason line sits under the card.
+    const tombstoneCard = directoryCard(dirKeyFor(installedTombstone))
+    expect(tombstoneCard.getAttribute('data-open-disabled')).toBe('true')
+    expect((tombstoneCard.querySelector('button') as HTMLButtonElement | null)?.disabled).toBe(true)
+    expect(screen.getByTestId(`home-directory-app-unavailable-${dirKeyFor(installedTombstone)}`).textContent)
+      .toBe('Authorization for this App has ended or distribution has stopped.')
+    fireEvent.click(tombstoneCard)
+    await act(async () => {})
     expect(resolveLaunch).not.toHaveBeenCalled()
+    expect(storePublish).not.toHaveBeenCalled()
+    expect(openApp).not.toHaveBeenCalled()
+    expect(toastErrorSpy).not.toHaveBeenCalled()
 
     // The retained local installation keeps its uninstall entry, through the
     // SAME uninstall dialog as before.
