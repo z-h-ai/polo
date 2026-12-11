@@ -42,9 +42,10 @@ mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_
 // Capture the props TopBar hands to the avatar menu; WorkbenchAccountMenu has
 // its own coverage (menu-schema-driven rendering) and this file only asserts
 // the TopBar wiring — POO-117 moved the app menu into this one component.
-let accountMenuProps: { onNewChat: () => void; onNewWindow: () => void } | null = null
+// POO-326 U1: the onNewChat prop is gone with the Polo AI group.
+let accountMenuProps: { onNewWindow: () => void } | null = null
 mock.module('@/components/app-menu/WorkbenchAccountMenu', () => ({
-  WorkbenchAccountMenu: (props: { onNewChat: () => void; onNewWindow: () => void }) => {
+  WorkbenchAccountMenu: (props: { onNewWindow: () => void }) => {
     accountMenuProps = props
     return createElement('div', { 'data-testid': 'topbar-account-menu' })
   },
@@ -93,12 +94,6 @@ describe('TopBar corner and avatar menu (POO-117, POO-202)', () => {
   it('mounts WorkbenchAccountMenu inside the avatar dropdown', async () => {
     await openAccountMenu()
     expect(accountMenuProps).toBeTruthy()
-  })
-
-  it('wires newChat to the same global navigate event the assistant tab surfaces on', async () => {
-    await openAccountMenu()
-    accountMenuProps!.onNewChat()
-    expect(navigateMock).toHaveBeenCalledWith(routes.action.newSession())
   })
 
   it('wires newWindow to the outcome-checked menuNewWindow RPC', async () => {

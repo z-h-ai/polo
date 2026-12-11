@@ -492,11 +492,10 @@ export function TopBar() {
           </DropdownMenuTrigger>
           <WorkbenchMenuContent className="w-[min(294px,calc(100vw-24px))]" align="end" minWidth="min-w-0">
             {/* POO-117 P117-02/P117-03: the single workbench menu — account
-                entries plus the migrated app menu, in one place. The bar sits
-                above NavigationProvider, so new chat routes through the global
-                navigate() event (same contract as openSessionFromNotification). */}
+                entries plus the migrated app menu, in one place.
+                POO-326 U1: the Polo AI group is gone; New Window is a plain
+                leaf wired to the shared new-window helper. */}
             <WorkbenchAccountMenu
-              onNewChat={() => navigate(routes.action.newSession())}
               onNewWindow={() => { void requestNewMainWindow() }}
               canOpenPayment={canOpenPayment ?? undefined}
               onOpenPayment={() => { void openPayment() }}
