@@ -89,6 +89,7 @@ const CREATE_TAB_ID = 'admin-console-create-enterprise'
  * a SEPARATE population from the payment tickets; the scan covers both. */
 const ADMIN_ORIGIN = `http://127.0.0.1:${ADMIN_PORT}`
 const EXPECTED_ENTERPRISE_PARTITION = adminConsolePartitionForAccount(ACCOUNT_ID, 'enterprise')
+const EXPECTED_CREATOR_PARTITION = adminConsolePartitionForAccount(ACCOUNT_ID, 'creator')
 
 const startedAt = new Date().toISOString()
 const result: Record<string, unknown> = {
@@ -192,13 +193,26 @@ function hostGuests(): Electron.WebContents[] {
 
 const OVERLAY_PROBE = `Boolean(document.querySelector('[data-testid="admin-console-overlay"]'))`
 const TAB_STRIP_PROBE = `(() => {
-  const ids = ['admin-console-enterprise', 'admin-console-creator', 'admin-console-create-enterprise']
+  // The production TopBar sets a data-testid ONLY on the payment strip item
+  // (topbar-tab-payment-center); the admin items carry none. Identify the
+  // admin items by their LOCALIZED TITLE among the home tab's siblings —
+  // the same DOM structure the boot probe reads (topbar-home-tab).
+  const home = document.querySelector('[data-testid="topbar-home-tab"]')
+  const items = home && home.parentElement
+    ? Array.from(home.parentElement.children).filter(el => el !== home)
+    : []
+  const firstLine = (el) => ((el.innerText || '').trim().split('\\n')[0] || '')
+  const spec = {
+    'admin-console-enterprise': '企业管理后台',
+    'admin-console-creator': '创作者中心',
+    'admin-console-create-enterprise': '新建企业空间',
+  }
   const out = {}
-  for (const id of ids) {
-    const item = document.querySelector('[data-testid="topbar-tab-' + id + '"]')
+  for (const [id, title] of Object.entries(spec)) {
+    const item = items.find(el => firstLine(el) === title)
     out[id] = item ? { present: true, active: String(item.className || '').includes('bg-background'),
-      title: ((item.innerText || '').trim().split('\\n')[0] || ''),
-      icon: (item.querySelector('svg') || {}).getAttribute && (item.getAttribute('class') || '') } : { present: false }
+      title: firstLine(item),
+      icon: item.querySelector('svg') ? 'svg' : '' } : { present: false }
   }
   return out
 })()`
@@ -251,22 +265,32 @@ async function clickSelector(selector: string): Promise<boolean> {
  * openPaymentTabViaEntry hit the same swallow; a lost click leaves the menu
  * closed or the previous tab in place). The success probe: the open callback
  * counter GREW. */
-async function openEntry(entryTestId: string, retries = 2): Promise<boolean> {
+async function openEntry(entryTestId: string, retries = 4): Promise<boolean> {
   const openBefore = (await counts()).open
+  // A swallowed/failed attempt can leave the account menu open — Escape
+  // resets the Radix state so the next attempt's topbar-account click OPENS
+  // it instead of toggling it closed.
+  const resetMenu = async () => {
+    await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+    await delay(250)
+  }
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     host!.show()
     host!.focus()
     await delay(150)
-    if (!(await clickSelector('[data-testid="topbar-account"]'))) continue
+    if (!(await clickSelector('[data-testid="topbar-account"]'))) { await resetMenu(); continue }
     try {
       await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="${entryTestId}"]'))`), 4000)
-    } catch { continue }
+    } catch { await resetMenu(); continue }
     await delay(150)
     await clickSelector(`[data-testid="${entryTestId}"]`)
     try {
-      await until(async () => (await counts()).open > openBefore, 4000)
+      // 6s: the creator entry's click handler re-checks the gates over RPC
+      // (adminGetStatus + lease) before invoking the open callback — slower
+      // than the enterprise entry's synchronous write.
+      await until(async () => (await counts()).open > openBefore, 6000)
       return true
-    } catch { /* the click was swallowed — retry the whole flow */ }
+    } catch { await resetMenu() /* the click was swallowed — retry the whole flow */ }
   }
   return false
 }
@@ -275,44 +299,80 @@ async function openEntry(entryTestId: string, retries = 2): Promise<boolean> {
  * retry, same swallow risk as openEntry). */
 async function openCreateEnterpriseViaSwitcher(retries = 2): Promise<boolean> {
   const openBefore = (await counts()).open
+  // A failed attempt can leave the account menu open; Escape resets the
+  // Radix state so the next attempt's topbar-account click OPENS it.
+  const resetMenu = async () => {
+    await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+    await delay(250)
+  }
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     host!.show()
     host!.focus()
     await delay(150)
-    if (!(await clickSelector('[data-testid="topbar-account"]'))) continue
+    if (!(await clickSelector('[data-testid="topbar-account"]'))) { await resetMenu(); continue }
     try {
       await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="product-space-switcher"]'))`), 4000)
-    } catch { continue }
-    if (!(await clickSelector('[data-testid="product-space-switcher"]'))) continue
+    } catch { await resetMenu(); continue }
+    if (!(await clickSelector('[data-testid="product-space-switcher"]'))) { await resetMenu(); continue }
+    // Radix opens the sub menu on pointer enter (small delay) — give it a
+    // moment; if it did not open (hover raced with the menu mount), focus the
+    // trigger and open it with the keyboard (ArrowRight), like a real user's
+    // second hover would.
+    try {
+      await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="product-space-item"]'))`), 1200)
+    } catch {
+      await js<void>(`(() => {
+        const el = document.querySelector('[data-testid="product-space-switcher"]')
+        if (el) { el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })) }
+      })()`).catch(() => {})
+      await delay(400)
+    }
     try {
       await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="product-space-create-enterprise"]'))`), 4000)
-    } catch { continue }
+    } catch { await resetMenu(); continue }
     await delay(120)
     await clickSelector('[data-testid="product-space-create-enterprise"]')
     try {
       await until(async () => (await counts()).open > openBefore, 4000)
       return true
-    } catch { /* swallowed — retry */ }
+    } catch { await resetMenu() }
   }
   return false
 }
 
 /** Waits until the console guest is mounted on the expected partition and
  * the target console page DOM is live. Tab presence rides the strip DOM
- * (the bridge openTabs mirror is not the source of truth). */
-async function waitConsoleGuest(testid: 'enterprise-console' | 'creator-center' | 'enterprise-create', partition: string) {
+ * (the bridge openTabs mirror is not the source of truth). The guest-page
+ * probe exposes the four page faces under ALIASED keys (console/creator/
+ * create/login) — map the testid argument onto its probe field. */
+async function waitConsoleGuest(testid: 'enterprise-console' | 'creator-center' | 'enterprise-create' | 'enterprise-login', partition: string) {
+  const probeField = testid === 'enterprise-console' ? 'console'
+    : testid === 'creator-center' ? 'creator'
+      : testid === 'enterprise-create' ? 'create'
+        : 'login'
   await until(async () => {
     const probe = await js<Record<string, unknown>>(CONSOLE_GUEST_PROBE)
     if (!probe.guest) return false
     if (probe.partition !== partition) return false
     return true
   }, 20000)
-  const wc = hostGuests()[hostGuests().length - 1]!
+  // Several admin guests can be mounted at once (prior scenarios leave their
+  // tabs open) — pick the guest whose PAGE actually renders the target face,
+  // not merely the most recently created webContents.
+  const wc = { current: null as Electron.WebContents | null }
   await until(async () => {
-    const state = await wc.executeJavaScript(GUEST_PAGE_PROBE(wc), true) as Record<string, unknown>
-    return Boolean(state[testid])
+    for (const guest of hostGuests()) {
+      try {
+        const state = await guest.executeJavaScript(GUEST_PAGE_PROBE(guest), true) as Record<string, unknown>
+        if (state[probeField]) {
+          wc.current = guest
+          return true
+        }
+      } catch { /* guest navigating or tearing down — keep looking */ }
+    }
+    return false
   }, 20000)
-  return wc
+  return wc.current!
 }
 
 /** The active tab's nav controls' reloadOrStop, through the bridge. */
@@ -429,10 +489,12 @@ async function journeyMain() {
   const renewedState = await renewedGuest.executeJavaScript(GUEST_PAGE_PROBE(renewedGuest), true) as Record<string, unknown>
   check('S04', 'restored to the logged-in console page', Boolean(renewedState.console), renewedState)
   // Timeline: every navigation to the login page was covered by the overlay,
-  // and the overlay came off only after the console landing.
+  // and the overlay came off only after the console landing. A renewal that
+  // never paints the login page at all (the AMN-13 免二次登录 happy path)
+  // satisfies「登录页从未无遮盖绘制」vacuously.
   const events = (await consoleTimeline()).slice(timelineBefore)
   const loginEvents = events.filter(e => e.url === '/enterprise/login')
-  const covered = loginEvents.length > 0 && loginEvents.every(e => e.overlay)
+  const covered = loginEvents.every(e => e.overlay)
   const overlayOffAfterLanding = events.some(e => e.url.startsWith('/enterprise/') && e.url !== '/enterprise/login')
   check('S04', 'timeline: login page never painted uncovered (overlay-first)', degraded || covered, { loginEvents: loginEvents.length })
   check('S04', 'timeline: overlay removed after the console landing', overlayOffAfterLanding || degraded, null)
@@ -470,13 +532,19 @@ async function journeyMain() {
   await openEntry('topbar-enterprise-admin')
   const sameWinGuest = await waitConsoleGuest('enterprise-console', EXPECTED_ENTERPRISE_PARTITION)
   await sameWinGuest.executeJavaScript(`document.querySelector('#ctl-newwin-same')?.click()`, true).catch(() => {})
-  await until(async () => {
-    const state = await sameWinGuest.executeJavaScript(GUEST_PAGE_PROBE(sameWinGuest), true) as Record<string, unknown>
-    return String(state.path).startsWith('/new-window/same-origin')
-  }, 15000)
+  let sameOriginNavigated = false
+  try {
+    await until(async () => {
+      const state = await sameWinGuest.executeJavaScript(GUEST_PAGE_PROBE(sameWinGuest), true) as Record<string, unknown>
+      return String(state.path).startsWith('/new-window/same-origin')
+    }, 15000)
+    sameOriginNavigated = true
+  } catch {
+    sameOriginNavigated = false
+  }
   const hostGuestCount = hostGuests().length
   check('S06', 'same-origin new window stays in the SAME tab (guest navigates in place)',
-    hostGuestCount === 1, { guests: hostGuestCount })
+    hostGuestCount === 1 && sameOriginNavigated, { guests: hostGuestCount, sameOriginNavigated })
   // Cross-origin: window.open to the outside origin → system browser record.
   await sameWinGuest.executeJavaScript(`window.open('${`http://127.0.0.1:${OUTSIDE_PORT}`}/outside?via=console-window-open', '_blank')`, true).catch(() => {})
   await delay(800)
@@ -492,19 +560,24 @@ async function journeyMain() {
   // for the toast BEFORE the jump (App reads the fresh list; the fixture
   // resolves the name from the harness map).
   const entriesBefore07 = (await consoleState()).entriesRequests
+  // The create-enterprise tab's ticket lands on the BACKEND-decided page;
+  // the stub models that decision with the consoleLanding control — point it
+  // at the create page for this scenario, restore the overview landing after.
+  stub!.setConsoleLanding('create')
   check('S07', 'switcher renders the create-enterprise entry', await openCreateEnterpriseViaSwitcher(), null)
   const createGuest = await waitConsoleGuest('enterprise-create', EXPECTED_ENTERPRISE_PARTITION)
   const createStrip = await js<Record<string, { present: boolean; title: string }>>(TAB_STRIP_PROBE)
   check('S07', 'create tab titled 新建企业空间', createStrip['admin-console-create-enterprise']?.title === '新建企业空间', createStrip)
-  // pushState jump: mark the stub's NEXT id name by observing the jump…
+  // pushState jump: the stub's create page numbers fresh ids per-document
+  // (org-stub-1), so the fixture name can be registered BEFORE the click —
+  // the view reports the creation AT the jump event, before the orchestrator
+  // could ever observe the path.
+  await markCreatedName('org-stub-1', '丁企业')
   await createGuest.executeJavaScript(`document.querySelector('[data-testid="create-submit"]')?.click()`, true).catch(() => {})
   await until(async () => {
     const state = await createGuest.executeJavaScript(GUEST_PAGE_PROBE(createGuest), true) as Record<string, unknown>
     return String(state.path).includes('/enterprise/org-stub-')
   }, 15000)
-  const createdPath = await createGuest.executeJavaScript('location.pathname', true) as string
-  const createdId = createdPath.split('/')[2]!
-  await markCreatedName(createdId, '丁企业')
   // The host wiring force-refreshes entries and toasts on the creation
   // signal (the view reports via onEnterpriseCreated).
   await until(async () => {
@@ -527,34 +600,68 @@ async function journeyMain() {
   check('S07', '切换过去 switches the space (fixture recorded)', c07.switches >= 1, c07)
   const entriesAfter07 = (await consoleState()).entriesRequests
   check('S07', 'creation force-read the entries (不受间隔限制)', entriesAfter07 > entriesBefore07, { entries: entriesAfter07 })
-  // Full-page jump variant.
+  // Full-page jump variant. The second tab is a FRESH document — the stub's
+  // per-document counter restarts at org-stub-1; re-register its name before
+  // the jump for the same reason as above.
   check('S07', 'second create entry click accepted', await openCreateEnterpriseViaSwitcher(), null)
   const createGuest2 = await waitConsoleGuest('enterprise-create', EXPECTED_ENTERPRISE_PARTITION)
+  await markCreatedName('org-stub-1', '戊企业')
   await createGuest2.executeJavaScript(`document.querySelector('[data-testid="create-submit-full"]')?.click()`, true).catch(() => {})
   await until(async () => {
     const state = await createGuest2.executeJavaScript(GUEST_PAGE_PROBE(createGuest2), true) as Record<string, unknown>
     return String(state.path).includes('/enterprise/org-stub-')
   }, 15000)
-  const createdPath2 = await createGuest2.executeJavaScript('location.pathname', true) as string
-  const createdId2 = createdPath2.split('/')[2]!
-  await markCreatedName(createdId2, '戊企业')
   await until(async () => js<boolean>(`Boolean(document.querySelector('[data-sonner-toast]'))`), 15000)
   const toastText2 = await js<string>(`(document.querySelector('[data-sonner-toast]')||{textContent:''}).textContent`)
   check('S07', 'full-page jump also reports the creation (AMN-08 整页跳转)', toastText2.includes('戊企业'), { toastText2 })
   await js<boolean>(`window.__poo326.closeConsoleTab('create-enterprise')`)
   await delay(300)
+  // Restore the overview landing for the console scenarios that follow.
+  stub!.setConsoleLanding('overview')
 
   /* ── S08: AMN-19/规则17 entries shapes ──────────────────────────────── */
   const creatorEntriesBefore = (await consoleState()).consoleIssuesByTarget.creator
   // (a) missing (not upgraded): enterprise & creator fall back; create hidden.
   stub!.setEntriesShape('missing')
   await js<void>(`location.reload()`)
+  // Force the shared entries cache re-read: the reload is best-effort and
+  // the menu-open read is 60s-throttled — without this the rule-17 gate
+  // would still show the previous shape's payload.
+  await js<void>(`window.__poo326.clearEntriesThrottle()`).catch(() => {})
+  await delay(900)
   await delay(1200)
-  check('S08', 'missing shape: creator entry click goes to the system browser', await openEntry('topbar-creator-center'), null)
+  // The creator-fallback click NEVER fires openAdminConsoleTab (the click
+  // time re-check routes straight to the system browser) — drive it with the
+  // openUrl record as the success probe, not the open-callback counter.
+  const creatorClick = await (async () => {
+    const urlBefore = (result.openUrlRecords as unknown[]).length
+    for (let attempt = 0; attempt <= 2; attempt += 1) {
+      host!.show()
+      host!.focus()
+      await delay(150)
+      if (!(await clickSelector('[data-testid="topbar-account"]'))) continue
+      try {
+        await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-creator-center"]'))`), 4000)
+      } catch { await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {}); await delay(250); continue }
+      await delay(150)
+      await clickSelector('[data-testid="topbar-creator-center"]')
+      try {
+        await until(async () => (result.openUrlRecords as unknown[]).length > urlBefore, 6000)
+        return true
+      } catch {
+        await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+        await delay(250)
+      }
+    }
+    return false
+  })()
+  check('S08', 'missing shape: creator entry click goes to the system browser', creatorClick, null)
   await until(async () => (result.openUrlRecords as unknown[]).length > 0, 15000)
   const openUrls08a = (result.openUrlRecords as Array<{ maskedUrl: string }>).map(r => r.maskedUrl)
-  check('S08', 'creator fallback uses the server entry (/creator-center on the stub origin)',
-    openUrls08a.some(u => u.startsWith(`${ADMIN_ORIGIN}/creator-center`)), openUrls08a.slice(-2))
+  // The 'missing' (not-upgraded) shape advertises creator.entry =
+  // /creator-workbench/login — the fallback must use THE SERVER'S entry.
+  check('S08', 'creator fallback uses the server entry (/creator-workbench/login on the stub origin)',
+    openUrls08a.some(u => u.startsWith(`${ADMIN_ORIGIN}/creator-workbench/login`)), openUrls08a.slice(-2))
   check('S08', 'missing shape: no creator ticket was minted', (await consoleState()).consoleIssuesByTarget.creator === creatorEntriesBefore, null)
   const strip08a = await js<Record<string, { present: boolean }>>(TAB_STRIP_PROBE)
   check('S08', 'missing shape: no tab was opened for the creator entry',
@@ -567,6 +674,8 @@ async function journeyMain() {
   for (const shape of ['malformed', 'target-not-included'] as const) {
     stub!.setEntriesShape(shape)
     await js<void>(`location.reload()`)
+    await js<void>(`window.__poo326.clearEntriesThrottle()`).catch(() => {})
+    await delay(900)
     await delay(1200)
     const issuesBefore = (await consoleState()).consoleIssuesByTarget.enterprise
     await openEntry('topbar-enterprise-admin')
@@ -580,6 +689,8 @@ async function journeyMain() {
   }
   stub!.setEntriesShape('normal')
   await js<void>(`location.reload()`)
+  await js<void>(`window.__poo326.clearEntriesThrottle()`).catch(() => {})
+  await delay(900)
   await delay(1200)
 
   /* ── S09: AMN-15 logout revokes both console partitions ─────────────── */
@@ -589,12 +700,16 @@ async function journeyMain() {
   await waitConsoleGuest('enterprise-console', EXPECTED_ENTERPRISE_PARTITION)
   await js<boolean>(`window.__poo326.closeConsoleTab('enterprise-console')`)
   await delay(300)
+  await openEntry('topbar-creator-center')
+  await waitConsoleGuest('creator-center', EXPECTED_CREATOR_PARTITION)
+  await js<boolean>(`window.__poo326.closeConsoleTab('creator-center')`)
+  await delay(300)
   const liveEnt = (await consoleState()).liveEnterpriseSessions
   const liveCre = (await consoleState()).liveCreatorSessions
-  check('S09', 'a console session exists before logout', liveEnt >= 1 || liveCre >= 1, { liveEnt, liveCre })
+  check('S09', 'both console sessions exist before logout', liveEnt >= 1 && liveCre >= 1, { liveEnt, liveCre })
   // AMN-15: exit Polo login → production revokeAdminConsoleSessions.
   const beforeLogouts = (await consoleState()).consoleLogouts.length
-  await js<void>(`window.__poo326Bridge.control('logout-revoke')`)
+  await js<void>(`window.poo326Bridge.control('logout-revoke')`)
   await delay(1500)
   const afterState = await consoleState()
   const logoutClients = afterState.consoleLogouts.slice(beforeLogouts).map(l => l.client)

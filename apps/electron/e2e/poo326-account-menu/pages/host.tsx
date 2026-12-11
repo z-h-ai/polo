@@ -24,7 +24,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Provider as JotaiProvider, createStore, useStore } from 'jotai'
-// (useStore re-imported inside WorkbenchBridge scope below)
 import { Toaster } from 'sonner'
 import { TooltipProvider } from '@polo-ai/ui'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
@@ -70,9 +69,6 @@ const switchSpaceCalls: string[] = []
 const logoutCalls: number[] = []
 
 const harnessStore = createStore()
-// POO-326 harness diagnostics: a module-scoped marker atom — if the store
-// object serving the page ever changes, the marker reverts to its initial.
-const markerAtom = { id: 'poo326-marker' } as unknown as ReturnType<typeof import('jotai').atom<string>>
 
 
 /** The create-enterprise toast lives INSIDE TabShellProvider
@@ -80,6 +76,9 @@ const markerAtom = { id: 'poo326-marker' } as unknown as ReturnType<typeof impor
  * assembled ABOVE it — App.tsx owns both scopes at once, this harness
  * delegates through a ref that the inner wiring publishes on mount. */
 const onEnterpriseCreatedImpl: { current: (enterpriseId: string) => void } = { current: () => {} }
+/** The AppShellHost's unthrottled entries read, for the bridge's
+ * clearEntriesThrottle (the entries hook lives ABOVE the TabShell scope). */
+const refreshEntriesNowRef: { current: (() => void) | null } = { current: null }
 
 /** The committed space fixture: an ENTERPRISE OWNER space (the admin entry's
  * owner/manager gate), listing the personal space too (AMN-16 shape). */
@@ -131,6 +130,7 @@ const fixtureSpaceContext = {
 function AppShellHost({ children }: { children: React.ReactNode }) {
   const store = useStore()
   const { entries: adminEntries, refreshIfStale, refreshNow } = useAdminEntries()
+  refreshEntriesNowRef.current = refreshNow
 
   const openAdminConsoleTab = useCallback((scope: { accountId: string; kind: AdminConsoleTabKind }) => {
     openConsoleCalls.push({ ...scope, ts: Date.now() })
@@ -373,7 +373,7 @@ function WorkbenchBridge() {
       markCreatedName: (enterpriseId: string, name: string) => { createdNames.set(enterpriseId, name) },
       // Test-only throttle bypass for the entries hook: the orchestrator runs
       // several scenarios inside one 60s window and the gates must re-read.
-      clearEntriesThrottle: () => { void refreshNow },
+      clearEntriesThrottle: () => { refreshEntriesNowRef.current?.() },
     }
     window.__poo326.ready = isReady
   }, [isReady, activeWebAppNavigation, closeTab, openTabs, activeTabId, theme])

@@ -833,15 +833,25 @@ document.getElementById('ctl-console-logout').addEventListener('click', function
         })
         return
       }
+      // canCreate rides INSIDE the enterprise object (the wire contract the
+      // AdminClient schema parses — adminEntries.enterprise.canCreate); a
+      // top-level canCreate is an unknown key and normalizes away.
+      const upgradedBase = {
+        enterprise: { ...base.enterprise, canCreate: true },
+        creator: base.creator,
+      }
       if (entriesShape.value === 'malformed') {
-        sendJson(res, 200, { ...base, canCreate: true, consoleHandoff: { landing: 42, targets: 'enterprise' } })
+        sendJson(res, 200, { ...upgradedBase, consoleHandoff: { landing: 42, targets: 'enterprise' } })
         return
       }
       if (entriesShape.value === 'target-not-included') {
-        sendJson(res, 200, { ...base, canCreate: true, consoleHandoff: { landing: '/console/handoff', targets: ['enterprise'] } })
+        // 「目标不在列表」excludes the ENTERPRISE side — the requested target
+        // of this shape's S08 scenario — so its entry falls back and mints
+        // nothing (requested-target-missing semantics, contract C6).
+        sendJson(res, 200, { ...upgradedBase, consoleHandoff: { landing: '/console/handoff', targets: ['creator'] } })
         return
       }
-      sendJson(res, 200, { ...base, canCreate: true, consoleHandoff: { landing: '/console/handoff', targets: ['enterprise', 'creator'] } })
+      sendJson(res, 200, { ...upgradedBase, consoleHandoff: { landing: '/console/handoff', targets: ['enterprise', 'creator'] } })
       return
     }
 
@@ -895,7 +905,11 @@ document.getElementById('ctl-console-logout').addEventListener('click', function
       sendJson(res, 200, {
         ticket,
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        accountId: 'account-a',
+        // The ticket binds THE fixture desktop account — the same id every
+        // harness fixture (host pages + orchestrators) trusts. The desktop
+        // side re-checks this field against its trusted account (production
+        // console-handoff semantics), so it must not drift to a local alias.
+        accountId: 'fixture-account',
         target,
       })
       return
@@ -1036,16 +1050,17 @@ document.getElementById('ctl-console-logout').addEventListener('click', function
         ? req.headers['x-logout-client']
         : null
       if (logoutClient === 'enterprise-admin' || logoutClient === 'creator-workbench') {
-        const jar = parseCookies(req)
-        const token = logoutClient === 'enterprise-admin'
-          ? jar['enterprise_session'] ?? null
-          : jar['creator_session'] ?? null
-        const sideLive = typeof token === 'string'
-          && (logoutClient === 'enterprise-admin' ? enterpriseSessions : creatorSessions).get(token)?.revoked === false
-        if (sideLive) {
-          (logoutClient === 'enterprise-admin'
-            ? enterpriseSessions.get(token!)!
-            : creatorSessions.get(token!)!).revoked = true
+        // The side logout mirrors the REAL backend semantics: the console
+        // session is ACCOUNT-level per side, so a logout invalidates EVERY
+        // token that side ever minted (not just the cookie's latest one —
+        // the harness scenarios mint several sessions before logging out).
+        const sideMap = logoutClient === 'enterprise-admin' ? enterpriseSessions : creatorSessions
+        let sideLive = false
+        for (const record of sideMap.values()) {
+          if (!record.revoked) {
+            record.revoked = true
+            sideLive = true
+          }
         }
         consoleLogouts.push({ client: logoutClient, live: sideLive, ts: Date.now() })
         persistState()
