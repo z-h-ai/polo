@@ -30,9 +30,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// ../../../dev/node_modules/yaml/dist/nodes/identity.js
+// ../../node_modules/yaml/dist/nodes/identity.js
 var require_identity = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/identity.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/identity.js"(exports2) {
     "use strict";
     var ALIAS = Symbol.for("yaml.alias");
     var DOC = Symbol.for("yaml.document");
@@ -87,9 +87,9 @@ var require_identity = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/visit.js
+// ../../node_modules/yaml/dist/visit.js
 var require_visit = __commonJS({
-  "../../../dev/node_modules/yaml/dist/visit.js"(exports2) {
+  "../../node_modules/yaml/dist/visit.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var BREAK = Symbol("break visit");
@@ -245,9 +245,9 @@ var require_visit = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/doc/directives.js
+// ../../node_modules/yaml/dist/doc/directives.js
 var require_directives = __commonJS({
-  "../../../dev/node_modules/yaml/dist/doc/directives.js"(exports2) {
+  "../../node_modules/yaml/dist/doc/directives.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var visit = require_visit();
@@ -416,9 +416,9 @@ var require_directives = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/doc/anchors.js
+// ../../node_modules/yaml/dist/doc/anchors.js
 var require_anchors = __commonJS({
-  "../../../dev/node_modules/yaml/dist/doc/anchors.js"(exports2) {
+  "../../node_modules/yaml/dist/doc/anchors.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var visit = require_visit();
@@ -486,9 +486,9 @@ var require_anchors = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/doc/applyReviver.js
+// ../../node_modules/yaml/dist/doc/applyReviver.js
 var require_applyReviver = __commonJS({
-  "../../../dev/node_modules/yaml/dist/doc/applyReviver.js"(exports2) {
+  "../../node_modules/yaml/dist/doc/applyReviver.js"(exports2) {
     "use strict";
     function applyReviver(reviver, obj, key, val) {
       if (val && typeof val === "object") {
@@ -536,9 +536,9 @@ var require_applyReviver = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/toJS.js
+// ../../node_modules/yaml/dist/nodes/toJS.js
 var require_toJS = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/toJS.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/toJS.js"(exports2) {
     "use strict";
     var identity = require_identity();
     function toJS(value, arg, ctx) {
@@ -566,9 +566,9 @@ var require_toJS = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/Node.js
+// ../../node_modules/yaml/dist/nodes/Node.js
 var require_Node = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/Node.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/Node.js"(exports2) {
     "use strict";
     var applyReviver = require_applyReviver();
     var identity = require_identity();
@@ -607,9 +607,9 @@ var require_Node = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/Alias.js
+// ../../node_modules/yaml/dist/nodes/Alias.js
 var require_Alias = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/Alias.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/Alias.js"(exports2) {
     "use strict";
     var anchors = require_anchors();
     var visit = require_visit();
@@ -721,9 +721,9 @@ var require_Alias = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/Scalar.js
+// ../../node_modules/yaml/dist/nodes/Scalar.js
 var require_Scalar = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/Scalar.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/Scalar.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Node = require_Node();
@@ -751,9 +751,9 @@ var require_Scalar = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/doc/createNode.js
+// ../../node_modules/yaml/dist/doc/createNode.js
 var require_createNode = __commonJS({
-  "../../../dev/node_modules/yaml/dist/doc/createNode.js"(exports2) {
+  "../../node_modules/yaml/dist/doc/createNode.js"(exports2) {
     "use strict";
     var Alias = require_Alias();
     var identity = require_identity();
@@ -826,9 +826,9 @@ var require_createNode = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/Collection.js
+// ../../node_modules/yaml/dist/nodes/Collection.js
 var require_Collection = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/Collection.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/Collection.js"(exports2) {
     "use strict";
     var createNode = require_createNode();
     var identity = require_identity();
@@ -969,9 +969,9 @@ var require_Collection = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/stringifyComment.js
+// ../../node_modules/yaml/dist/stringify/stringifyComment.js
 var require_stringifyComment = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/stringifyComment.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/stringifyComment.js"(exports2) {
     "use strict";
     var stringifyComment = (str2) => str2.replace(/^(?!$)(?: $)?/gm, "#");
     function indentComment(comment, indent) {
@@ -986,9 +986,9 @@ var require_stringifyComment = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/foldFlowLines.js
+// ../../node_modules/yaml/dist/stringify/foldFlowLines.js
 var require_foldFlowLines = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/foldFlowLines.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/foldFlowLines.js"(exports2) {
     "use strict";
     var FOLD_FLOW = "flow";
     var FOLD_BLOCK = "block";
@@ -1122,9 +1122,9 @@ ${indent}${text.slice(fold + 1, end2)}`;
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/stringifyString.js
+// ../../node_modules/yaml/dist/stringify/stringifyString.js
 var require_stringifyString = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/stringifyString.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/stringifyString.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     var foldFlowLines = require_foldFlowLines();
@@ -1405,9 +1405,9 @@ ${indent}`);
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/stringify.js
+// ../../node_modules/yaml/dist/stringify/stringify.js
 var require_stringify = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/stringify.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/stringify.js"(exports2) {
     "use strict";
     var anchors = require_anchors();
     var identity = require_identity();
@@ -1528,9 +1528,9 @@ ${ctx.indent}${str2}`;
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/stringifyPair.js
+// ../../node_modules/yaml/dist/stringify/stringifyPair.js
 var require_stringifyPair = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/stringifyPair.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/stringifyPair.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Scalar = require_Scalar();
@@ -1661,9 +1661,9 @@ ${ctx.indent}`;
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/log.js
+// ../../node_modules/yaml/dist/log.js
 var require_log = __commonJS({
-  "../../../dev/node_modules/yaml/dist/log.js"(exports2) {
+  "../../node_modules/yaml/dist/log.js"(exports2) {
     "use strict";
     var node_process = require("process");
     function debug(logLevel, ...messages) {
@@ -1683,9 +1683,9 @@ var require_log = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/merge.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/merge.js
 var require_merge = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/merge.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/merge.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Scalar = require_Scalar();
@@ -1740,9 +1740,9 @@ var require_merge = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/addPairToJSMap.js
+// ../../node_modules/yaml/dist/nodes/addPairToJSMap.js
 var require_addPairToJSMap = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/addPairToJSMap.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/addPairToJSMap.js"(exports2) {
     "use strict";
     var log = require_log();
     var merge2 = require_merge();
@@ -1804,9 +1804,9 @@ var require_addPairToJSMap = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/Pair.js
+// ../../node_modules/yaml/dist/nodes/Pair.js
 var require_Pair = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/Pair.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/Pair.js"(exports2) {
     "use strict";
     var createNode = require_createNode();
     var stringifyPair = require_stringifyPair();
@@ -1844,9 +1844,9 @@ var require_Pair = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/stringifyCollection.js
+// ../../node_modules/yaml/dist/stringify/stringifyCollection.js
 var require_stringifyCollection = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/stringifyCollection.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/stringifyCollection.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var stringify = require_stringify();
@@ -1988,9 +1988,9 @@ ${indent}${end}`;
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/YAMLMap.js
+// ../../node_modules/yaml/dist/nodes/YAMLMap.js
 var require_YAMLMap = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/YAMLMap.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/YAMLMap.js"(exports2) {
     "use strict";
     var stringifyCollection = require_stringifyCollection();
     var addPairToJSMap = require_addPairToJSMap();
@@ -2132,9 +2132,9 @@ var require_YAMLMap = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/common/map.js
+// ../../node_modules/yaml/dist/schema/common/map.js
 var require_map = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/common/map.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/common/map.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var YAMLMap = require_YAMLMap();
@@ -2154,9 +2154,9 @@ var require_map = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/nodes/YAMLSeq.js
+// ../../node_modules/yaml/dist/nodes/YAMLSeq.js
 var require_YAMLSeq = __commonJS({
-  "../../../dev/node_modules/yaml/dist/nodes/YAMLSeq.js"(exports2) {
+  "../../node_modules/yaml/dist/nodes/YAMLSeq.js"(exports2) {
     "use strict";
     var createNode = require_createNode();
     var stringifyCollection = require_stringifyCollection();
@@ -2270,9 +2270,9 @@ var require_YAMLSeq = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/common/seq.js
+// ../../node_modules/yaml/dist/schema/common/seq.js
 var require_seq = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/common/seq.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/common/seq.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var YAMLSeq = require_YAMLSeq();
@@ -2292,9 +2292,9 @@ var require_seq = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/common/string.js
+// ../../node_modules/yaml/dist/schema/common/string.js
 var require_string = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/common/string.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/common/string.js"(exports2) {
     "use strict";
     var stringifyString = require_stringifyString();
     var string4 = {
@@ -2311,9 +2311,9 @@ var require_string = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/common/null.js
+// ../../node_modules/yaml/dist/schema/common/null.js
 var require_null = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/common/null.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/common/null.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     var nullTag = {
@@ -2329,9 +2329,9 @@ var require_null = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/core/bool.js
+// ../../node_modules/yaml/dist/schema/core/bool.js
 var require_bool = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/core/bool.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/core/bool.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     var boolTag = {
@@ -2353,9 +2353,9 @@ var require_bool = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/stringifyNumber.js
+// ../../node_modules/yaml/dist/stringify/stringifyNumber.js
 var require_stringifyNumber = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/stringifyNumber.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/stringifyNumber.js"(exports2) {
     "use strict";
     function stringifyNumber({ format, minFractionDigits, tag, value }) {
       if (typeof value === "bigint")
@@ -2380,9 +2380,9 @@ var require_stringifyNumber = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/core/float.js
+// ../../node_modules/yaml/dist/schema/core/float.js
 var require_float = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/core/float.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/core/float.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     var stringifyNumber = require_stringifyNumber();
@@ -2426,9 +2426,9 @@ var require_float = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/core/int.js
+// ../../node_modules/yaml/dist/schema/core/int.js
 var require_int = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/core/int.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/core/int.js"(exports2) {
     "use strict";
     var stringifyNumber = require_stringifyNumber();
     var intIdentify = (value) => typeof value === "bigint" || Number.isInteger(value);
@@ -2471,9 +2471,9 @@ var require_int = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/core/schema.js
+// ../../node_modules/yaml/dist/schema/core/schema.js
 var require_schema = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/core/schema.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/core/schema.js"(exports2) {
     "use strict";
     var map2 = require_map();
     var _null4 = require_null();
@@ -2499,9 +2499,9 @@ var require_schema = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/json/schema.js
+// ../../node_modules/yaml/dist/schema/json/schema.js
 var require_schema2 = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/json/schema.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/json/schema.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     var map2 = require_map();
@@ -2566,9 +2566,9 @@ var require_schema2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/binary.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/binary.js
 var require_binary = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/binary.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/binary.js"(exports2) {
     "use strict";
     var node_buffer = require("buffer");
     var Scalar = require_Scalar();
@@ -2632,9 +2632,9 @@ var require_binary = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/pairs.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/pairs.js
 var require_pairs = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/pairs.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/pairs.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Pair = require_Pair();
@@ -2710,9 +2710,9 @@ ${cn.comment}` : item.comment;
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/omap.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/omap.js
 var require_omap = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/omap.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/omap.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var toJS = require_toJS();
@@ -2788,9 +2788,9 @@ var require_omap = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/bool.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/bool.js
 var require_bool2 = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/bool.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/bool.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     function boolStringify({ value, source }, ctx) {
@@ -2820,9 +2820,9 @@ var require_bool2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/float.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/float.js
 var require_float2 = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/float.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/float.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     var stringifyNumber = require_stringifyNumber();
@@ -2869,9 +2869,9 @@ var require_float2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/int.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/int.js
 var require_int2 = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/int.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/int.js"(exports2) {
     "use strict";
     var stringifyNumber = require_stringifyNumber();
     var intIdentify = (value) => typeof value === "bigint" || Number.isInteger(value);
@@ -2948,9 +2948,9 @@ var require_int2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/set.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/set.js
 var require_set = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/set.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/set.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Pair = require_Pair();
@@ -3037,9 +3037,9 @@ var require_set = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/timestamp.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/timestamp.js
 var require_timestamp = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/timestamp.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/timestamp.js"(exports2) {
     "use strict";
     var stringifyNumber = require_stringifyNumber();
     function parseSexagesimal(str2, asBigInt) {
@@ -3125,9 +3125,9 @@ var require_timestamp = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/yaml-1.1/schema.js
+// ../../node_modules/yaml/dist/schema/yaml-1.1/schema.js
 var require_schema3 = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/yaml-1.1/schema.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/yaml-1.1/schema.js"(exports2) {
     "use strict";
     var map2 = require_map();
     var _null4 = require_null();
@@ -3169,9 +3169,9 @@ var require_schema3 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/tags.js
+// ../../node_modules/yaml/dist/schema/tags.js
 var require_tags = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/tags.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/tags.js"(exports2) {
     "use strict";
     var map2 = require_map();
     var _null4 = require_null();
@@ -3263,9 +3263,9 @@ var require_tags = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/schema/Schema.js
+// ../../node_modules/yaml/dist/schema/Schema.js
 var require_Schema = __commonJS({
-  "../../../dev/node_modules/yaml/dist/schema/Schema.js"(exports2) {
+  "../../node_modules/yaml/dist/schema/Schema.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var map2 = require_map();
@@ -3295,9 +3295,9 @@ var require_Schema = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/stringify/stringifyDocument.js
+// ../../node_modules/yaml/dist/stringify/stringifyDocument.js
 var require_stringifyDocument = __commonJS({
-  "../../../dev/node_modules/yaml/dist/stringify/stringifyDocument.js"(exports2) {
+  "../../node_modules/yaml/dist/stringify/stringifyDocument.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var stringify = require_stringify();
@@ -3375,9 +3375,9 @@ var require_stringifyDocument = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/doc/Document.js
+// ../../node_modules/yaml/dist/doc/Document.js
 var require_Document = __commonJS({
-  "../../../dev/node_modules/yaml/dist/doc/Document.js"(exports2) {
+  "../../node_modules/yaml/dist/doc/Document.js"(exports2) {
     "use strict";
     var Alias = require_Alias();
     var Collection = require_Collection();
@@ -3684,9 +3684,9 @@ var require_Document = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/errors.js
+// ../../node_modules/yaml/dist/errors.js
 var require_errors = __commonJS({
-  "../../../dev/node_modules/yaml/dist/errors.js"(exports2) {
+  "../../node_modules/yaml/dist/errors.js"(exports2) {
     "use strict";
     var YAMLError = class extends Error {
       constructor(name, pos, code, message) {
@@ -3749,9 +3749,9 @@ ${pointer}
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/resolve-props.js
+// ../../node_modules/yaml/dist/compose/resolve-props.js
 var require_resolve_props = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/resolve-props.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/resolve-props.js"(exports2) {
     "use strict";
     function resolveProps(tokens, { flow, indicator, next, offset, onError, parentIndent, startOnNewline }) {
       let spaceBefore = false;
@@ -3883,9 +3883,9 @@ var require_resolve_props = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/util-contains-newline.js
+// ../../node_modules/yaml/dist/compose/util-contains-newline.js
 var require_util_contains_newline = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/util-contains-newline.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/util-contains-newline.js"(exports2) {
     "use strict";
     function containsNewline(key) {
       if (!key)
@@ -3925,9 +3925,9 @@ var require_util_contains_newline = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/util-flow-indent-check.js
+// ../../node_modules/yaml/dist/compose/util-flow-indent-check.js
 var require_util_flow_indent_check = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/util-flow-indent-check.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/util-flow-indent-check.js"(exports2) {
     "use strict";
     var utilContainsNewline = require_util_contains_newline();
     function flowIndentCheck(indent, fc, onError) {
@@ -3943,9 +3943,9 @@ var require_util_flow_indent_check = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/util-map-includes.js
+// ../../node_modules/yaml/dist/compose/util-map-includes.js
 var require_util_map_includes = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/util-map-includes.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/util-map-includes.js"(exports2) {
     "use strict";
     var identity = require_identity();
     function mapIncludes(ctx, items, search) {
@@ -3959,9 +3959,9 @@ var require_util_map_includes = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/resolve-block-map.js
+// ../../node_modules/yaml/dist/compose/resolve-block-map.js
 var require_resolve_block_map = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/resolve-block-map.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/resolve-block-map.js"(exports2) {
     "use strict";
     var Pair = require_Pair();
     var YAMLMap = require_YAMLMap();
@@ -4067,9 +4067,9 @@ var require_resolve_block_map = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/resolve-block-seq.js
+// ../../node_modules/yaml/dist/compose/resolve-block-seq.js
 var require_resolve_block_seq = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/resolve-block-seq.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/resolve-block-seq.js"(exports2) {
     "use strict";
     var YAMLSeq = require_YAMLSeq();
     var resolveProps = require_resolve_props();
@@ -4118,9 +4118,9 @@ var require_resolve_block_seq = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/resolve-end.js
+// ../../node_modules/yaml/dist/compose/resolve-end.js
 var require_resolve_end = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/resolve-end.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/resolve-end.js"(exports2) {
     "use strict";
     function resolveEnd(end, offset, reqSpace, onError) {
       let comment = "";
@@ -4161,9 +4161,9 @@ var require_resolve_end = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/resolve-flow-collection.js
+// ../../node_modules/yaml/dist/compose/resolve-flow-collection.js
 var require_resolve_flow_collection = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/resolve-flow-collection.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/resolve-flow-collection.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Pair = require_Pair();
@@ -4355,9 +4355,9 @@ var require_resolve_flow_collection = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/compose-collection.js
+// ../../node_modules/yaml/dist/compose/compose-collection.js
 var require_compose_collection = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/compose-collection.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/compose-collection.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Scalar = require_Scalar();
@@ -4420,9 +4420,9 @@ var require_compose_collection = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/resolve-block-scalar.js
+// ../../node_modules/yaml/dist/compose/resolve-block-scalar.js
 var require_resolve_block_scalar = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/resolve-block-scalar.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/resolve-block-scalar.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     function resolveBlockScalar(ctx, scalar, onError) {
@@ -4603,9 +4603,9 @@ var require_resolve_block_scalar = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/resolve-flow-scalar.js
+// ../../node_modules/yaml/dist/compose/resolve-flow-scalar.js
 var require_resolve_flow_scalar = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/resolve-flow-scalar.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/resolve-flow-scalar.js"(exports2) {
     "use strict";
     var Scalar = require_Scalar();
     var resolveEnd = require_resolve_end();
@@ -4822,9 +4822,9 @@ var require_resolve_flow_scalar = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/compose-scalar.js
+// ../../node_modules/yaml/dist/compose/compose-scalar.js
 var require_compose_scalar = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/compose-scalar.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/compose-scalar.js"(exports2) {
     "use strict";
     var identity = require_identity();
     var Scalar = require_Scalar();
@@ -4903,9 +4903,9 @@ var require_compose_scalar = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/util-empty-scalar-position.js
+// ../../node_modules/yaml/dist/compose/util-empty-scalar-position.js
 var require_util_empty_scalar_position = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/util-empty-scalar-position.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/util-empty-scalar-position.js"(exports2) {
     "use strict";
     function emptyScalarPosition(offset, before, pos) {
       if (before) {
@@ -4933,9 +4933,9 @@ var require_util_empty_scalar_position = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/compose-node.js
+// ../../node_modules/yaml/dist/compose/compose-node.js
 var require_compose_node = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/compose-node.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/compose-node.js"(exports2) {
     "use strict";
     var Alias = require_Alias();
     var identity = require_identity();
@@ -5034,9 +5034,9 @@ var require_compose_node = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/compose-doc.js
+// ../../node_modules/yaml/dist/compose/compose-doc.js
 var require_compose_doc = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/compose-doc.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/compose-doc.js"(exports2) {
     "use strict";
     var Document = require_Document();
     var composeNode = require_compose_node();
@@ -5077,9 +5077,9 @@ var require_compose_doc = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/compose/composer.js
+// ../../node_modules/yaml/dist/compose/composer.js
 var require_composer = __commonJS({
-  "../../../dev/node_modules/yaml/dist/compose/composer.js"(exports2) {
+  "../../node_modules/yaml/dist/compose/composer.js"(exports2) {
     "use strict";
     var node_process = require("process");
     var directives = require_directives();
@@ -5283,9 +5283,9 @@ ${end.comment}` : end.comment;
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/parse/cst-scalar.js
+// ../../node_modules/yaml/dist/parse/cst-scalar.js
 var require_cst_scalar = __commonJS({
-  "../../../dev/node_modules/yaml/dist/parse/cst-scalar.js"(exports2) {
+  "../../node_modules/yaml/dist/parse/cst-scalar.js"(exports2) {
     "use strict";
     var resolveBlockScalar = require_resolve_block_scalar();
     var resolveFlowScalar = require_resolve_flow_scalar();
@@ -5468,9 +5468,9 @@ var require_cst_scalar = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/parse/cst-stringify.js
+// ../../node_modules/yaml/dist/parse/cst-stringify.js
 var require_cst_stringify = __commonJS({
-  "../../../dev/node_modules/yaml/dist/parse/cst-stringify.js"(exports2) {
+  "../../node_modules/yaml/dist/parse/cst-stringify.js"(exports2) {
     "use strict";
     var stringify = (cst) => "type" in cst ? stringifyToken(cst) : stringifyItem(cst);
     function stringifyToken(token) {
@@ -5529,9 +5529,9 @@ var require_cst_stringify = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/parse/cst-visit.js
+// ../../node_modules/yaml/dist/parse/cst-visit.js
 var require_cst_visit = __commonJS({
-  "../../../dev/node_modules/yaml/dist/parse/cst-visit.js"(exports2) {
+  "../../node_modules/yaml/dist/parse/cst-visit.js"(exports2) {
     "use strict";
     var BREAK = Symbol("break visit");
     var SKIP = Symbol("skip children");
@@ -5591,9 +5591,9 @@ var require_cst_visit = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/parse/cst.js
+// ../../node_modules/yaml/dist/parse/cst.js
 var require_cst = __commonJS({
-  "../../../dev/node_modules/yaml/dist/parse/cst.js"(exports2) {
+  "../../node_modules/yaml/dist/parse/cst.js"(exports2) {
     "use strict";
     var cstScalar = require_cst_scalar();
     var cstStringify = require_cst_stringify();
@@ -5693,9 +5693,9 @@ var require_cst = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/parse/lexer.js
+// ../../node_modules/yaml/dist/parse/lexer.js
 var require_lexer = __commonJS({
-  "../../../dev/node_modules/yaml/dist/parse/lexer.js"(exports2) {
+  "../../node_modules/yaml/dist/parse/lexer.js"(exports2) {
     "use strict";
     var cst = require_cst();
     function isEmpty(ch) {
@@ -6272,9 +6272,9 @@ var require_lexer = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/parse/line-counter.js
+// ../../node_modules/yaml/dist/parse/line-counter.js
 var require_line_counter = __commonJS({
-  "../../../dev/node_modules/yaml/dist/parse/line-counter.js"(exports2) {
+  "../../node_modules/yaml/dist/parse/line-counter.js"(exports2) {
     "use strict";
     var LineCounter = class {
       constructor() {
@@ -6303,9 +6303,9 @@ var require_line_counter = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/parse/parser.js
+// ../../node_modules/yaml/dist/parse/parser.js
 var require_parser = __commonJS({
-  "../../../dev/node_modules/yaml/dist/parse/parser.js"(exports2) {
+  "../../node_modules/yaml/dist/parse/parser.js"(exports2) {
     "use strict";
     var node_process = require("process");
     var cst = require_cst();
@@ -7170,9 +7170,9 @@ var require_parser = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/public-api.js
+// ../../node_modules/yaml/dist/public-api.js
 var require_public_api = __commonJS({
-  "../../../dev/node_modules/yaml/dist/public-api.js"(exports2) {
+  "../../node_modules/yaml/dist/public-api.js"(exports2) {
     "use strict";
     var composer = require_composer();
     var Document = require_Document();
@@ -7267,9 +7267,9 @@ var require_public_api = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yaml/dist/index.js
+// ../../node_modules/yaml/dist/index.js
 var require_dist = __commonJS({
-  "../../../dev/node_modules/yaml/dist/index.js"(exports2) {
+  "../../node_modules/yaml/dist/index.js"(exports2) {
     "use strict";
     var composer = require_composer();
     var Document = require_Document();
@@ -7319,9 +7319,9 @@ var require_dist = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/kind-of/index.js
+// ../../node_modules/kind-of/index.js
 var require_kind_of = __commonJS({
-  "../../../dev/node_modules/kind-of/index.js"(exports2, module2) {
+  "../../node_modules/kind-of/index.js"(exports2, module2) {
     var toString = Object.prototype.toString;
     module2.exports = function kindOf(val) {
       if (val === void 0) return "undefined";
@@ -7440,9 +7440,9 @@ var require_kind_of = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/is-extendable/index.js
+// ../../node_modules/is-extendable/index.js
 var require_is_extendable = __commonJS({
-  "../../../dev/node_modules/is-extendable/index.js"(exports2, module2) {
+  "../../node_modules/is-extendable/index.js"(exports2, module2) {
     "use strict";
     module2.exports = function isExtendable(val) {
       return typeof val !== "undefined" && val !== null && (typeof val === "object" || typeof val === "function");
@@ -7450,9 +7450,9 @@ var require_is_extendable = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/extend-shallow/index.js
+// ../../node_modules/extend-shallow/index.js
 var require_extend_shallow = __commonJS({
-  "../../../dev/node_modules/extend-shallow/index.js"(exports2, module2) {
+  "../../node_modules/extend-shallow/index.js"(exports2, module2) {
     "use strict";
     var isObject2 = require_is_extendable();
     module2.exports = function extend2(o) {
@@ -7481,9 +7481,9 @@ var require_extend_shallow = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/section-matter/index.js
+// ../../node_modules/section-matter/index.js
 var require_section_matter = __commonJS({
-  "../../../dev/node_modules/section-matter/index.js"(exports2, module2) {
+  "../../node_modules/section-matter/index.js"(exports2, module2) {
     "use strict";
     var typeOf = require_kind_of();
     var extend2 = require_extend_shallow();
@@ -7588,9 +7588,9 @@ var require_section_matter = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/common.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/common.js
 var require_common = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/common.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/common.js"(exports2, module2) {
     "use strict";
     function isNothing(subject) {
       return typeof subject === "undefined" || subject === null;
@@ -7633,9 +7633,9 @@ var require_common = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/exception.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/exception.js
 var require_exception = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/exception.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/exception.js"(exports2, module2) {
     "use strict";
     function YAMLException(reason, mark) {
       Error.call(this);
@@ -7663,9 +7663,9 @@ var require_exception = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/mark.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/mark.js
 var require_mark = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/mark.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/mark.js"(exports2, module2) {
     "use strict";
     var common = require_common();
     function Mark(name, buffer, position, line, column) {
@@ -7721,9 +7721,9 @@ var require_mark = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type.js
 var require_type = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type.js"(exports2, module2) {
     "use strict";
     var YAMLException = require_exception();
     var TYPE_CONSTRUCTOR_OPTIONS = [
@@ -7780,9 +7780,9 @@ var require_type = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema.js
 var require_schema4 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema.js"(exports2, module2) {
     "use strict";
     var common = require_common();
     var YAMLException = require_exception();
@@ -7868,9 +7868,9 @@ var require_schema4 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/str.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/str.js
 var require_str = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/str.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/str.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     module2.exports = new Type("tag:yaml.org,2002:str", {
@@ -7882,9 +7882,9 @@ var require_str = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/seq.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/seq.js
 var require_seq2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/seq.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/seq.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     module2.exports = new Type("tag:yaml.org,2002:seq", {
@@ -7896,9 +7896,9 @@ var require_seq2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/map.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/map.js
 var require_map2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/map.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/map.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     module2.exports = new Type("tag:yaml.org,2002:map", {
@@ -7910,9 +7910,9 @@ var require_map2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/failsafe.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/failsafe.js
 var require_failsafe = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/failsafe.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/failsafe.js"(exports2, module2) {
     "use strict";
     var Schema = require_schema4();
     module2.exports = new Schema({
@@ -7925,9 +7925,9 @@ var require_failsafe = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/null.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/null.js
 var require_null2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/null.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/null.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     function resolveYamlNull(data) {
@@ -7965,9 +7965,9 @@ var require_null2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/bool.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/bool.js
 var require_bool3 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/bool.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/bool.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     function resolveYamlBoolean(data) {
@@ -8002,9 +8002,9 @@ var require_bool3 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/int.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/int.js
 var require_int3 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/int.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/int.js"(exports2, module2) {
     "use strict";
     var common = require_common();
     var Type = require_type();
@@ -8135,9 +8135,9 @@ var require_int3 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/float.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/float.js
 var require_float3 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/float.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/float.js"(exports2, module2) {
     "use strict";
     var common = require_common();
     var Type = require_type();
@@ -8230,9 +8230,9 @@ var require_float3 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/json.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/json.js
 var require_json = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/json.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/json.js"(exports2, module2) {
     "use strict";
     var Schema = require_schema4();
     module2.exports = new Schema({
@@ -8249,9 +8249,9 @@ var require_json = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/core.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/core.js
 var require_core = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/core.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/core.js"(exports2, module2) {
     "use strict";
     var Schema = require_schema4();
     module2.exports = new Schema({
@@ -8262,9 +8262,9 @@ var require_core = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/timestamp.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/timestamp.js
 var require_timestamp2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/timestamp.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/timestamp.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     var YAML_DATE_REGEXP = new RegExp(
@@ -8323,9 +8323,9 @@ var require_timestamp2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/merge.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/merge.js
 var require_merge2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/merge.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/merge.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     function resolveYamlMerge(data) {
@@ -8338,9 +8338,9 @@ var require_merge2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/binary.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/binary.js
 var require_binary2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/binary.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/binary.js"(exports2, module2) {
     "use strict";
     var NodeBuffer;
     try {
@@ -8431,9 +8431,9 @@ var require_binary2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/omap.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/omap.js
 var require_omap2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/omap.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/omap.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     var _hasOwnProperty = Object.prototype.hasOwnProperty;
@@ -8468,9 +8468,9 @@ var require_omap2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/pairs.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/pairs.js
 var require_pairs2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/pairs.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/pairs.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     var _toString = Object.prototype.toString;
@@ -8506,9 +8506,9 @@ var require_pairs2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/set.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/set.js
 var require_set2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/set.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/set.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     var _hasOwnProperty = Object.prototype.hasOwnProperty;
@@ -8533,9 +8533,9 @@ var require_set2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_safe.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_safe.js
 var require_default_safe = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_safe.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_safe.js"(exports2, module2) {
     "use strict";
     var Schema = require_schema4();
     module2.exports = new Schema({
@@ -8556,9 +8556,9 @@ var require_default_safe = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/undefined.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/undefined.js
 var require_undefined = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/undefined.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/undefined.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     function resolveJavascriptUndefined() {
@@ -8583,9 +8583,9 @@ var require_undefined = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/regexp.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/regexp.js
 var require_regexp = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/regexp.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/regexp.js"(exports2, module2) {
     "use strict";
     var Type = require_type();
     function resolveJavascriptRegExp(data) {
@@ -8627,9 +8627,9 @@ var require_regexp = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/function.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/function.js
 var require_function = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/function.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/type/js/function.js"(exports2, module2) {
     "use strict";
     var esprima;
     try {
@@ -8682,9 +8682,9 @@ var require_function = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_full.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_full.js
 var require_default_full = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_full.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/schema/default_full.js"(exports2, module2) {
     "use strict";
     var Schema = require_schema4();
     module2.exports = Schema.DEFAULT = new Schema({
@@ -8700,9 +8700,9 @@ var require_default_full = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/loader.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/loader.js
 var require_loader = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/loader.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/loader.js"(exports2, module2) {
     "use strict";
     var common = require_common();
     var YAMLException = require_exception();
@@ -9819,9 +9819,9 @@ var require_loader = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/dumper.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/dumper.js
 var require_dumper = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/dumper.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml/dumper.js"(exports2, module2) {
     "use strict";
     var common = require_common();
     var YAMLException = require_exception();
@@ -10367,9 +10367,9 @@ var require_dumper = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml.js
 var require_js_yaml = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/lib/js-yaml.js"(exports2, module2) {
     "use strict";
     var loader = require_loader();
     var dumper = require_dumper();
@@ -10402,18 +10402,18 @@ var require_js_yaml = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/node_modules/js-yaml/index.js
+// ../../node_modules/gray-matter/node_modules/js-yaml/index.js
 var require_js_yaml2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/node_modules/js-yaml/index.js"(exports2, module2) {
+  "../../node_modules/gray-matter/node_modules/js-yaml/index.js"(exports2, module2) {
     "use strict";
     var yaml2 = require_js_yaml();
     module2.exports = yaml2;
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/engines.js
+// ../../node_modules/gray-matter/lib/engines.js
 var require_engines = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/engines.js"(exports, module) {
+  "../../node_modules/gray-matter/lib/engines.js"(exports, module) {
     "use strict";
     var yaml = require_js_yaml2();
     var engines = exports = module.exports;
@@ -10449,9 +10449,9 @@ var require_engines = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/strip-bom-string/index.js
+// ../../node_modules/strip-bom-string/index.js
 var require_strip_bom_string = __commonJS({
-  "../../../dev/node_modules/strip-bom-string/index.js"(exports2, module2) {
+  "../../node_modules/strip-bom-string/index.js"(exports2, module2) {
     "use strict";
     module2.exports = function(str2) {
       if (typeof str2 === "string" && str2.charAt(0) === "\uFEFF") {
@@ -10462,9 +10462,9 @@ var require_strip_bom_string = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/utils.js
+// ../../node_modules/gray-matter/lib/utils.js
 var require_utils = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/utils.js"(exports2) {
+  "../../node_modules/gray-matter/lib/utils.js"(exports2) {
     "use strict";
     var stripBom = require_strip_bom_string();
     var typeOf = require_kind_of();
@@ -10502,9 +10502,9 @@ var require_utils = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/defaults.js
+// ../../node_modules/gray-matter/lib/defaults.js
 var require_defaults = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/defaults.js"(exports2, module2) {
+  "../../node_modules/gray-matter/lib/defaults.js"(exports2, module2) {
     "use strict";
     var engines2 = require_engines();
     var utils = require_utils();
@@ -10521,9 +10521,9 @@ var require_defaults = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/engine.js
+// ../../node_modules/gray-matter/lib/engine.js
 var require_engine = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/engine.js"(exports2, module2) {
+  "../../node_modules/gray-matter/lib/engine.js"(exports2, module2) {
     "use strict";
     module2.exports = function(name, options2) {
       let engine = options2.engines[name] || options2.engines[aliase(name)];
@@ -10555,9 +10555,9 @@ var require_engine = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/stringify.js
+// ../../node_modules/gray-matter/lib/stringify.js
 var require_stringify2 = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/stringify.js"(exports2, module2) {
+  "../../node_modules/gray-matter/lib/stringify.js"(exports2, module2) {
     "use strict";
     var typeOf = require_kind_of();
     var getEngine = require_engine();
@@ -10608,9 +10608,9 @@ var require_stringify2 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/excerpt.js
+// ../../node_modules/gray-matter/lib/excerpt.js
 var require_excerpt = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/excerpt.js"(exports2, module2) {
+  "../../node_modules/gray-matter/lib/excerpt.js"(exports2, module2) {
     "use strict";
     var defaults = require_defaults();
     module2.exports = function(file2, options2) {
@@ -10635,9 +10635,9 @@ var require_excerpt = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/to-file.js
+// ../../node_modules/gray-matter/lib/to-file.js
 var require_to_file = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/to-file.js"(exports2, module2) {
+  "../../node_modules/gray-matter/lib/to-file.js"(exports2, module2) {
     "use strict";
     var typeOf = require_kind_of();
     var stringify = require_stringify2();
@@ -10669,9 +10669,9 @@ var require_to_file = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/lib/parse.js
+// ../../node_modules/gray-matter/lib/parse.js
 var require_parse = __commonJS({
-  "../../../dev/node_modules/gray-matter/lib/parse.js"(exports2, module2) {
+  "../../node_modules/gray-matter/lib/parse.js"(exports2, module2) {
     "use strict";
     var getEngine = require_engine();
     var defaults = require_defaults();
@@ -10686,9 +10686,9 @@ var require_parse = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/gray-matter/index.js
+// ../../node_modules/gray-matter/index.js
 var require_gray_matter = __commonJS({
-  "../../../dev/node_modules/gray-matter/index.js"(exports2, module2) {
+  "../../node_modules/gray-matter/index.js"(exports2, module2) {
     "use strict";
     var fs = require("fs");
     var sections = require_section_matter();
@@ -10802,9 +10802,9 @@ var require_gray_matter = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/pend/index.js
+// ../../node_modules/pend/index.js
 var require_pend = __commonJS({
-  "../../../dev/node_modules/pend/index.js"(exports2, module2) {
+  "../../node_modules/pend/index.js"(exports2, module2) {
     module2.exports = Pend;
     function Pend() {
       this.pending = 0;
@@ -10857,9 +10857,9 @@ var require_pend = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/fd-slicer/index.js
+// ../../node_modules/fd-slicer/index.js
 var require_fd_slicer = __commonJS({
-  "../../../dev/node_modules/fd-slicer/index.js"(exports2) {
+  "../../node_modules/fd-slicer/index.js"(exports2) {
     var fs = require("fs");
     var util = require("util");
     var stream = require("stream");
@@ -11116,9 +11116,9 @@ var require_fd_slicer = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/buffer-crc32/index.js
+// ../../node_modules/buffer-crc32/index.js
 var require_buffer_crc32 = __commonJS({
-  "../../../dev/node_modules/buffer-crc32/index.js"(exports2, module2) {
+  "../../node_modules/buffer-crc32/index.js"(exports2, module2) {
     var Buffer2 = require("buffer").Buffer;
     var CRC_TABLE = [
       0,
@@ -11423,9 +11423,9 @@ var require_buffer_crc32 = __commonJS({
   }
 });
 
-// ../../../dev/node_modules/yauzl/index.js
+// ../../node_modules/yauzl/index.js
 var require_yauzl = __commonJS({
-  "../../../dev/node_modules/yauzl/index.js"(exports2) {
+  "../../node_modules/yauzl/index.js"(exports2) {
     var fs = require("fs");
     var zlib = require("zlib");
     var fd_slicer = require_fd_slicer();
@@ -12114,7 +12114,6 @@ __export(creator_skills_exports, {
   DeleteSkillRpcInputSchema: () => DeleteSkillRpcInputSchema,
   EMPTY_SKILL_CONTENT_MESSAGE: () => EMPTY_SKILL_CONTENT_MESSAGE,
   EMPTY_SKILL_CONTENT_SUGGESTION: () => EMPTY_SKILL_CONTENT_SUGGESTION,
-  HARD_PROJECT_SKILL_ARCHIVE_POLICY: () => HARD_PROJECT_SKILL_ARCHIVE_POLICY,
   HARD_SKILL_ARCHIVE_POLICY: () => HARD_SKILL_ARCHIVE_POLICY,
   HARD_WEBAPP_BUNDLE_POLICY: () => HARD_WEBAPP_BUNDLE_POLICY,
   INVALID_YAML_FRONTMATTER_MESSAGE: () => INVALID_YAML_FRONTMATTER_MESSAGE,
@@ -12134,7 +12133,6 @@ __export(creator_skills_exports, {
   clampWebAppArtifactPolicy: () => clampWebAppArtifactPolicy,
   copyCreatorSkillBackupForTesting: () => copyCreatorSkillBackupForTesting,
   creatorSkillBackupTimestamp: () => creatorSkillBackupTimestamp,
-  decodeZipEntryName: () => decodeZipEntryName,
   deleteCreatorSkillBackups: () => deleteCreatorSkillBackups,
   directorySize: () => directorySize,
   downloadCreatorSkillArchive: () => downloadCreatorSkillArchive,
@@ -12199,7 +12197,7 @@ var HARD_WEBAPP_BUNDLE_POLICY = {
   maxFileCount: 1
 };
 
-// ../../../dev/node_modules/zod/v4/classic/external.js
+// ../../node_modules/zod/v4/classic/external.js
 var external_exports = {};
 __export(external_exports, {
   $brand: () => $brand,
@@ -12440,7 +12438,7 @@ __export(external_exports, {
   xor: () => xor
 });
 
-// ../../../dev/node_modules/zod/v4/core/index.js
+// ../../node_modules/zod/v4/core/index.js
 var core_exports2 = {};
 __export(core_exports2, {
   $ZodAny: () => $ZodAny,
@@ -12718,7 +12716,7 @@ __export(core_exports2, {
   version: () => version
 });
 
-// ../../../dev/node_modules/zod/v4/core/core.js
+// ../../node_modules/zod/v4/core/core.js
 var NEVER = Object.freeze({
   status: "aborted"
 });
@@ -12793,7 +12791,7 @@ function config(newConfig) {
   return globalConfig;
 }
 
-// ../../../dev/node_modules/zod/v4/core/util.js
+// ../../node_modules/zod/v4/core/util.js
 var util_exports = {};
 __export(util_exports, {
   BIGINT_FORMAT_RANGES: () => BIGINT_FORMAT_RANGES,
@@ -13472,7 +13470,7 @@ var Class = class {
   }
 };
 
-// ../../../dev/node_modules/zod/v4/core/errors.js
+// ../../node_modules/zod/v4/core/errors.js
 var initializer = (inst, def) => {
   inst.name = "$ZodError";
   Object.defineProperty(inst, "_zod", {
@@ -13608,7 +13606,7 @@ function prettifyError(error48) {
   return lines.join("\n");
 }
 
-// ../../../dev/node_modules/zod/v4/core/parse.js
+// ../../node_modules/zod/v4/core/parse.js
 var _parse = (_Err) => (schema, value, _ctx, _params) => {
   const ctx = _ctx ? Object.assign(_ctx, { async: false }) : { async: false };
   const result = schema._zod.run({ value, issues: [] }, ctx);
@@ -13696,7 +13694,7 @@ var _safeDecodeAsync = (_Err) => async (schema, value, _ctx) => {
 };
 var safeDecodeAsync = /* @__PURE__ */ _safeDecodeAsync($ZodRealError);
 
-// ../../../dev/node_modules/zod/v4/core/regexes.js
+// ../../node_modules/zod/v4/core/regexes.js
 var regexes_exports = {};
 __export(regexes_exports, {
   base64: () => base64,
@@ -13853,7 +13851,7 @@ var sha512_hex = /^[0-9a-fA-F]{128}$/;
 var sha512_base64 = /* @__PURE__ */ fixedBase64(86, "==");
 var sha512_base64url = /* @__PURE__ */ fixedBase64url(86);
 
-// ../../../dev/node_modules/zod/v4/core/checks.js
+// ../../node_modules/zod/v4/core/checks.js
 var $ZodCheck = /* @__PURE__ */ $constructor("$ZodCheck", (inst, def) => {
   var _a2;
   inst._zod ?? (inst._zod = {});
@@ -14401,7 +14399,7 @@ var $ZodCheckOverwrite = /* @__PURE__ */ $constructor("$ZodCheckOverwrite", (ins
   };
 });
 
-// ../../../dev/node_modules/zod/v4/core/doc.js
+// ../../node_modules/zod/v4/core/doc.js
 var Doc = class {
   constructor(args = []) {
     this.content = [];
@@ -14437,14 +14435,14 @@ var Doc = class {
   }
 };
 
-// ../../../dev/node_modules/zod/v4/core/versions.js
+// ../../node_modules/zod/v4/core/versions.js
 var version = {
   major: 4,
   minor: 3,
   patch: 5
 };
 
-// ../../../dev/node_modules/zod/v4/core/schemas.js
+// ../../node_modules/zod/v4/core/schemas.js
 var $ZodType = /* @__PURE__ */ $constructor("$ZodType", (inst, def) => {
   var _a2;
   inst ?? (inst = {});
@@ -16415,7 +16413,7 @@ function handleRefineResult(result, payload, input, inst) {
   }
 }
 
-// ../../../dev/node_modules/zod/v4/locales/index.js
+// ../../node_modules/zod/v4/locales/index.js
 var locales_exports = {};
 __export(locales_exports, {
   ar: () => ar_default,
@@ -16469,7 +16467,7 @@ __export(locales_exports, {
   zhTW: () => zh_TW_default
 });
 
-// ../../../dev/node_modules/zod/v4/locales/ar.js
+// ../../node_modules/zod/v4/locales/ar.js
 var error = () => {
   const Sizable = {
     string: { unit: "\u062D\u0631\u0641", verb: "\u0623\u0646 \u064A\u062D\u0648\u064A" },
@@ -16576,7 +16574,7 @@ function ar_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/az.js
+// ../../node_modules/zod/v4/locales/az.js
 var error2 = () => {
   const Sizable = {
     string: { unit: "simvol", verb: "olmal\u0131d\u0131r" },
@@ -16682,7 +16680,7 @@ function az_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/be.js
+// ../../node_modules/zod/v4/locales/be.js
 function getBelarusianPlural(count, one, few, many) {
   const absCount = Math.abs(count);
   const lastDigit = absCount % 10;
@@ -16839,7 +16837,7 @@ function be_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/bg.js
+// ../../node_modules/zod/v4/locales/bg.js
 var error4 = () => {
   const Sizable = {
     string: { unit: "\u0441\u0438\u043C\u0432\u043E\u043B\u0430", verb: "\u0434\u0430 \u0441\u044A\u0434\u044A\u0440\u0436\u0430" },
@@ -16960,7 +16958,7 @@ function bg_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ca.js
+// ../../node_modules/zod/v4/locales/ca.js
 var error5 = () => {
   const Sizable = {
     string: { unit: "car\xE0cters", verb: "contenir" },
@@ -17069,7 +17067,7 @@ function ca_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/cs.js
+// ../../node_modules/zod/v4/locales/cs.js
 var error6 = () => {
   const Sizable = {
     string: { unit: "znak\u016F", verb: "m\xEDt" },
@@ -17181,7 +17179,7 @@ function cs_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/da.js
+// ../../node_modules/zod/v4/locales/da.js
 var error7 = () => {
   const Sizable = {
     string: { unit: "tegn", verb: "havde" },
@@ -17297,7 +17295,7 @@ function da_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/de.js
+// ../../node_modules/zod/v4/locales/de.js
 var error8 = () => {
   const Sizable = {
     string: { unit: "Zeichen", verb: "zu haben" },
@@ -17406,7 +17404,7 @@ function de_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/en.js
+// ../../node_modules/zod/v4/locales/en.js
 var error9 = () => {
   const Sizable = {
     string: { unit: "characters", verb: "to have" },
@@ -17515,7 +17513,7 @@ function en_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/eo.js
+// ../../node_modules/zod/v4/locales/eo.js
 var error10 = () => {
   const Sizable = {
     string: { unit: "karaktrojn", verb: "havi" },
@@ -17625,7 +17623,7 @@ function eo_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/es.js
+// ../../node_modules/zod/v4/locales/es.js
 var error11 = () => {
   const Sizable = {
     string: { unit: "caracteres", verb: "tener" },
@@ -17758,7 +17756,7 @@ function es_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/fa.js
+// ../../node_modules/zod/v4/locales/fa.js
 var error12 = () => {
   const Sizable = {
     string: { unit: "\u06A9\u0627\u0631\u0627\u06A9\u062A\u0631", verb: "\u062F\u0627\u0634\u062A\u0647 \u0628\u0627\u0634\u062F" },
@@ -17873,7 +17871,7 @@ function fa_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/fi.js
+// ../../node_modules/zod/v4/locales/fi.js
 var error13 = () => {
   const Sizable = {
     string: { unit: "merkki\xE4", subject: "merkkijonon" },
@@ -17986,7 +17984,7 @@ function fi_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/fr.js
+// ../../node_modules/zod/v4/locales/fr.js
 var error14 = () => {
   const Sizable = {
     string: { unit: "caract\xE8res", verb: "avoir" },
@@ -18095,7 +18093,7 @@ function fr_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/fr-CA.js
+// ../../node_modules/zod/v4/locales/fr-CA.js
 var error15 = () => {
   const Sizable = {
     string: { unit: "caract\xE8res", verb: "avoir" },
@@ -18203,7 +18201,7 @@ function fr_CA_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/he.js
+// ../../node_modules/zod/v4/locales/he.js
 var error16 = () => {
   const TypeNames = {
     string: { label: "\u05DE\u05D7\u05E8\u05D5\u05D6\u05EA", gender: "f" },
@@ -18398,7 +18396,7 @@ function he_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/hu.js
+// ../../node_modules/zod/v4/locales/hu.js
 var error17 = () => {
   const Sizable = {
     string: { unit: "karakter", verb: "legyen" },
@@ -18507,7 +18505,7 @@ function hu_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/hy.js
+// ../../node_modules/zod/v4/locales/hy.js
 function getArmenianPlural(count, one, many) {
   return Math.abs(count) === 1 ? one : many;
 }
@@ -18655,7 +18653,7 @@ function hy_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/id.js
+// ../../node_modules/zod/v4/locales/id.js
 var error19 = () => {
   const Sizable = {
     string: { unit: "karakter", verb: "memiliki" },
@@ -18762,7 +18760,7 @@ function id_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/is.js
+// ../../node_modules/zod/v4/locales/is.js
 var error20 = () => {
   const Sizable = {
     string: { unit: "stafi", verb: "a\xF0 hafa" },
@@ -18872,7 +18870,7 @@ function is_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/it.js
+// ../../node_modules/zod/v4/locales/it.js
 var error21 = () => {
   const Sizable = {
     string: { unit: "caratteri", verb: "avere" },
@@ -18981,7 +18979,7 @@ function it_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ja.js
+// ../../node_modules/zod/v4/locales/ja.js
 var error22 = () => {
   const Sizable = {
     string: { unit: "\u6587\u5B57", verb: "\u3067\u3042\u308B" },
@@ -19089,7 +19087,7 @@ function ja_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ka.js
+// ../../node_modules/zod/v4/locales/ka.js
 var error23 = () => {
   const Sizable = {
     string: { unit: "\u10E1\u10D8\u10DB\u10D1\u10DD\u10DA\u10DD", verb: "\u10E3\u10DC\u10D3\u10D0 \u10E8\u10D4\u10D8\u10EA\u10D0\u10D5\u10D3\u10D4\u10E1" },
@@ -19202,7 +19200,7 @@ function ka_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/km.js
+// ../../node_modules/zod/v4/locales/km.js
 var error24 = () => {
   const Sizable = {
     string: { unit: "\u178F\u17BD\u17A2\u1780\u17D2\u179F\u179A", verb: "\u1782\u17BD\u179A\u1798\u17B6\u1793" },
@@ -19313,12 +19311,12 @@ function km_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/kh.js
+// ../../node_modules/zod/v4/locales/kh.js
 function kh_default() {
   return km_default();
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ko.js
+// ../../node_modules/zod/v4/locales/ko.js
 var error25 = () => {
   const Sizable = {
     string: { unit: "\uBB38\uC790", verb: "to have" },
@@ -19430,7 +19428,7 @@ function ko_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/lt.js
+// ../../node_modules/zod/v4/locales/lt.js
 var capitalizeFirstCharacter = (text) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
@@ -19634,7 +19632,7 @@ function lt_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/mk.js
+// ../../node_modules/zod/v4/locales/mk.js
 var error27 = () => {
   const Sizable = {
     string: { unit: "\u0437\u043D\u0430\u0446\u0438", verb: "\u0434\u0430 \u0438\u043C\u0430\u0430\u0442" },
@@ -19744,7 +19742,7 @@ function mk_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ms.js
+// ../../node_modules/zod/v4/locales/ms.js
 var error28 = () => {
   const Sizable = {
     string: { unit: "aksara", verb: "mempunyai" },
@@ -19852,7 +19850,7 @@ function ms_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/nl.js
+// ../../node_modules/zod/v4/locales/nl.js
 var error29 = () => {
   const Sizable = {
     string: { unit: "tekens", verb: "heeft" },
@@ -19963,7 +19961,7 @@ function nl_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/no.js
+// ../../node_modules/zod/v4/locales/no.js
 var error30 = () => {
   const Sizable = {
     string: { unit: "tegn", verb: "\xE5 ha" },
@@ -20072,7 +20070,7 @@ function no_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ota.js
+// ../../node_modules/zod/v4/locales/ota.js
 var error31 = () => {
   const Sizable = {
     string: { unit: "harf", verb: "olmal\u0131d\u0131r" },
@@ -20182,7 +20180,7 @@ function ota_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ps.js
+// ../../node_modules/zod/v4/locales/ps.js
 var error32 = () => {
   const Sizable = {
     string: { unit: "\u062A\u0648\u06A9\u064A", verb: "\u0648\u0644\u0631\u064A" },
@@ -20297,7 +20295,7 @@ function ps_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/pl.js
+// ../../node_modules/zod/v4/locales/pl.js
 var error33 = () => {
   const Sizable = {
     string: { unit: "znak\xF3w", verb: "mie\u0107" },
@@ -20407,7 +20405,7 @@ function pl_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/pt.js
+// ../../node_modules/zod/v4/locales/pt.js
 var error34 = () => {
   const Sizable = {
     string: { unit: "caracteres", verb: "ter" },
@@ -20516,7 +20514,7 @@ function pt_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ru.js
+// ../../node_modules/zod/v4/locales/ru.js
 function getRussianPlural(count, one, few, many) {
   const absCount = Math.abs(count);
   const lastDigit = absCount % 10;
@@ -20673,7 +20671,7 @@ function ru_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/sl.js
+// ../../node_modules/zod/v4/locales/sl.js
 var error36 = () => {
   const Sizable = {
     string: { unit: "znakov", verb: "imeti" },
@@ -20783,7 +20781,7 @@ function sl_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/sv.js
+// ../../node_modules/zod/v4/locales/sv.js
 var error37 = () => {
   const Sizable = {
     string: { unit: "tecken", verb: "att ha" },
@@ -20894,7 +20892,7 @@ function sv_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ta.js
+// ../../node_modules/zod/v4/locales/ta.js
 var error38 = () => {
   const Sizable = {
     string: { unit: "\u0B8E\u0BB4\u0BC1\u0BA4\u0BCD\u0BA4\u0BC1\u0B95\u0BCD\u0B95\u0BB3\u0BCD", verb: "\u0B95\u0BCA\u0BA3\u0BCD\u0B9F\u0BBF\u0BB0\u0BC1\u0B95\u0BCD\u0B95 \u0BB5\u0BC7\u0BA3\u0BCD\u0B9F\u0BC1\u0BAE\u0BCD" },
@@ -21005,7 +21003,7 @@ function ta_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/th.js
+// ../../node_modules/zod/v4/locales/th.js
 var error39 = () => {
   const Sizable = {
     string: { unit: "\u0E15\u0E31\u0E27\u0E2D\u0E31\u0E01\u0E29\u0E23", verb: "\u0E04\u0E27\u0E23\u0E21\u0E35" },
@@ -21116,7 +21114,7 @@ function th_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/tr.js
+// ../../node_modules/zod/v4/locales/tr.js
 var error40 = () => {
   const Sizable = {
     string: { unit: "karakter", verb: "olmal\u0131" },
@@ -21222,7 +21220,7 @@ function tr_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/uk.js
+// ../../node_modules/zod/v4/locales/uk.js
 var error41 = () => {
   const Sizable = {
     string: { unit: "\u0441\u0438\u043C\u0432\u043E\u043B\u0456\u0432", verb: "\u043C\u0430\u0442\u0438\u043C\u0435" },
@@ -21331,12 +21329,12 @@ function uk_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ua.js
+// ../../node_modules/zod/v4/locales/ua.js
 function ua_default() {
   return uk_default();
 }
 
-// ../../../dev/node_modules/zod/v4/locales/ur.js
+// ../../node_modules/zod/v4/locales/ur.js
 var error42 = () => {
   const Sizable = {
     string: { unit: "\u062D\u0631\u0648\u0641", verb: "\u06C1\u0648\u0646\u0627" },
@@ -21447,7 +21445,7 @@ function ur_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/uz.js
+// ../../node_modules/zod/v4/locales/uz.js
 var error43 = () => {
   const Sizable = {
     string: { unit: "belgi", verb: "bo\u2018lishi kerak" },
@@ -21557,7 +21555,7 @@ function uz_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/vi.js
+// ../../node_modules/zod/v4/locales/vi.js
 var error44 = () => {
   const Sizable = {
     string: { unit: "k\xFD t\u1EF1", verb: "c\xF3" },
@@ -21666,7 +21664,7 @@ function vi_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/zh-CN.js
+// ../../node_modules/zod/v4/locales/zh-CN.js
 var error45 = () => {
   const Sizable = {
     string: { unit: "\u5B57\u7B26", verb: "\u5305\u542B" },
@@ -21776,7 +21774,7 @@ function zh_CN_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/zh-TW.js
+// ../../node_modules/zod/v4/locales/zh-TW.js
 var error46 = () => {
   const Sizable = {
     string: { unit: "\u5B57\u5143", verb: "\u64C1\u6709" },
@@ -21884,7 +21882,7 @@ function zh_TW_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/locales/yo.js
+// ../../node_modules/zod/v4/locales/yo.js
 var error47 = () => {
   const Sizable = {
     string: { unit: "\xE0mi", verb: "n\xED" },
@@ -21992,7 +21990,7 @@ function yo_default() {
   };
 }
 
-// ../../../dev/node_modules/zod/v4/core/registries.js
+// ../../node_modules/zod/v4/core/registries.js
 var _a;
 var $output = Symbol("ZodOutput");
 var $input = Symbol("ZodInput");
@@ -22042,7 +22040,7 @@ function registry() {
 (_a = globalThis).__zod_globalRegistry ?? (_a.__zod_globalRegistry = registry());
 var globalRegistry = globalThis.__zod_globalRegistry;
 
-// ../../../dev/node_modules/zod/v4/core/api.js
+// ../../node_modules/zod/v4/core/api.js
 // @__NO_SIDE_EFFECTS__
 function _string(Class2, params) {
   return new Class2({
@@ -23081,7 +23079,7 @@ function _stringFormat(Class2, format, fnOrRegex, _params = {}) {
   return inst;
 }
 
-// ../../../dev/node_modules/zod/v4/core/to-json-schema.js
+// ../../node_modules/zod/v4/core/to-json-schema.js
 function initializeContext(params) {
   let target = params?.target ?? "draft-2020-12";
   if (target === "draft-4")
@@ -23433,7 +23431,7 @@ var createStandardJSONSchemaMethod = (schema, io, processors = {}) => (params) =
   return finalize(ctx, schema);
 };
 
-// ../../../dev/node_modules/zod/v4/core/json-schema-processors.js
+// ../../node_modules/zod/v4/core/json-schema-processors.js
 var formatMap = {
   guid: "uuid",
   url: "uri",
@@ -23984,7 +23982,7 @@ function toJSONSchema(input, params) {
   return finalize(ctx, input);
 }
 
-// ../../../dev/node_modules/zod/v4/core/json-schema-generator.js
+// ../../node_modules/zod/v4/core/json-schema-generator.js
 var JSONSchemaGenerator = class {
   /** @deprecated Access via ctx instead */
   get metadataRegistry() {
@@ -24059,10 +24057,10 @@ var JSONSchemaGenerator = class {
   }
 };
 
-// ../../../dev/node_modules/zod/v4/core/json-schema.js
+// ../../node_modules/zod/v4/core/json-schema.js
 var json_schema_exports = {};
 
-// ../../../dev/node_modules/zod/v4/classic/schemas.js
+// ../../node_modules/zod/v4/classic/schemas.js
 var schemas_exports2 = {};
 __export(schemas_exports2, {
   ZodAny: () => ZodAny,
@@ -24231,7 +24229,7 @@ __export(schemas_exports2, {
   xor: () => xor
 });
 
-// ../../../dev/node_modules/zod/v4/classic/checks.js
+// ../../node_modules/zod/v4/classic/checks.js
 var checks_exports2 = {};
 __export(checks_exports2, {
   endsWith: () => _endsWith,
@@ -24265,7 +24263,7 @@ __export(checks_exports2, {
   uppercase: () => _uppercase
 });
 
-// ../../../dev/node_modules/zod/v4/classic/iso.js
+// ../../node_modules/zod/v4/classic/iso.js
 var iso_exports = {};
 __export(iso_exports, {
   ZodISODate: () => ZodISODate,
@@ -24306,7 +24304,7 @@ function duration2(params) {
   return _isoDuration(ZodISODuration, params);
 }
 
-// ../../../dev/node_modules/zod/v4/classic/errors.js
+// ../../node_modules/zod/v4/classic/errors.js
 var initializer2 = (inst, issues) => {
   $ZodError.init(inst, issues);
   inst.name = "ZodError";
@@ -24346,7 +24344,7 @@ var ZodRealError = $constructor("ZodError", initializer2, {
   Parent: Error
 });
 
-// ../../../dev/node_modules/zod/v4/classic/parse.js
+// ../../node_modules/zod/v4/classic/parse.js
 var parse3 = /* @__PURE__ */ _parse(ZodRealError);
 var parseAsync2 = /* @__PURE__ */ _parseAsync(ZodRealError);
 var safeParse2 = /* @__PURE__ */ _safeParse(ZodRealError);
@@ -24360,7 +24358,7 @@ var safeDecode2 = /* @__PURE__ */ _safeDecode(ZodRealError);
 var safeEncodeAsync2 = /* @__PURE__ */ _safeEncodeAsync(ZodRealError);
 var safeDecodeAsync2 = /* @__PURE__ */ _safeDecodeAsync(ZodRealError);
 
-// ../../../dev/node_modules/zod/v4/classic/schemas.js
+// ../../node_modules/zod/v4/classic/schemas.js
 var ZodType = /* @__PURE__ */ $constructor("ZodType", (inst, def) => {
   $ZodType.init(inst, def);
   Object.assign(inst["~standard"], {
@@ -25439,7 +25437,7 @@ function preprocess(fn, schema) {
   return pipe(transform(fn), schema);
 }
 
-// ../../../dev/node_modules/zod/v4/classic/compat.js
+// ../../node_modules/zod/v4/classic/compat.js
 var ZodIssueCode = {
   invalid_type: "invalid_type",
   too_big: "too_big",
@@ -25465,7 +25463,7 @@ var ZodFirstPartyTypeKind;
 /* @__PURE__ */ (function(ZodFirstPartyTypeKind2) {
 })(ZodFirstPartyTypeKind || (ZodFirstPartyTypeKind = {}));
 
-// ../../../dev/node_modules/zod/v4/classic/from-json-schema.js
+// ../../node_modules/zod/v4/classic/from-json-schema.js
 var z = {
   ...schemas_exports2,
   ...checks_exports2,
@@ -25939,7 +25937,7 @@ function fromJSONSchema(schema, params) {
   return convertSchema(schema, ctx);
 }
 
-// ../../../dev/node_modules/zod/v4/classic/coerce.js
+// ../../node_modules/zod/v4/classic/coerce.js
 var coerce_exports = {};
 __export(coerce_exports, {
   bigint: () => bigint3,
@@ -25964,7 +25962,7 @@ function date4(params) {
   return _coercedDate(ZodDate, params);
 }
 
-// ../../../dev/node_modules/zod/v4/classic/external.js
+// ../../node_modules/zod/v4/classic/external.js
 config(en_default());
 
 // src/creator-skills/metadata.ts
@@ -26310,9 +26308,7 @@ var SkillValidationIssueSchema = external_exports.object({
   path: external_exports.string().max(4096),
   field: external_exports.string().max(256).optional(),
   message: external_exports.string().min(1).max(4096),
-  suggestion: external_exports.string().max(4096).optional(),
-  actual: external_exports.number().int().nonnegative().optional(),
-  limit: external_exports.number().int().nonnegative().optional()
+  suggestion: external_exports.string().max(4096).optional()
 });
 var SkillVersionMetadataSchema = external_exports.unknown().transform((value, ctx) => {
   try {
@@ -26802,7 +26798,6 @@ var EXECUTABLE_MAGICS = [
   Buffer.from([190, 186, 254, 202])
 ];
 var NESTED_ARCHIVE_EXTENSIONS = [".zip", ".tar", ".tgz", ".tar.gz"];
-var PROJECT_SKILL_NESTED_ARCHIVE_EXTENSIONS = [".zip", ".tar", ".tgz", ".tar.gz", ".7z", ".rar"];
 var HARD_MAX_ARCHIVE_ENTRIES = HARD_SKILL_ARCHIVE_POLICY.maxFileCount;
 var CreatorSkillArchiveError = class extends Error {
   code;
@@ -26814,15 +26809,14 @@ var CreatorSkillArchiveError = class extends Error {
     this.issues = issues;
   }
 };
-function issue2(code, path, message, field, suggestion, severity = "error", measured) {
+function issue2(code, path, message, field, suggestion, severity = "error") {
   return {
     code,
     severity,
     path,
     ...field ? { field } : {},
     message,
-    ...suggestion ? { suggestion } : {},
-    ...measured ? measured : {}
+    ...suggestion ? { suggestion } : {}
   };
 }
 async function prepareSafeExtractionPath(destination, outputPath, archivePath) {
@@ -27080,61 +27074,14 @@ function inspectArchiveDirectory(rawEntries, policy, slug) {
   }
   return { normalizedEntries, warnings };
 }
-var CP437 = "\0\u263A\u263B\u2665\u2666\u2663\u2660\u2022\u25D8\u25CB\u25D9\u2642\u2640\u266A\u266B\u263C\u25BA\u25C4\u2195\u203C\xB6\xA7\u25AC\u21A8\u2191\u2193\u2192\u2190\u221F\u2194\u25B2\u25BC !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u2302\xC7\xFC\xE9\xE2\xE4\xE0\xE5\xE7\xEA\xEB\xE8\xEF\xEE\xEC\xC4\xC5\xC9\xE6\xC6\xF4\xF6\xF2\xFB\xF9\xFF\xD6\xDC\xA2\xA3\xA5\u20A7\u0192\xE1\xED\xF3\xFA\xF1\xD1\xAA\xBA\xBF\u2310\xAC\xBD\xBC\xA1\xAB\xBB\u2591\u2592\u2593\u2502\u2524\u2561\u2562\u2556\u2555\u2563\u2551\u2557\u255D\u255C\u255B\u2510\u2514\u2534\u252C\u251C\u2500\u253C\u255E\u255F\u255A\u2554\u2569\u2566\u2560\u2550\u256C\u2567\u2568\u2564\u2565\u2559\u2558\u2552\u2553\u256B\u256A\u2518\u250C\u2588\u2584\u258C\u2590\u2580\u03B1\xDF\u0393\u03C0\u03A3\u03C3\xB5\u03C4\u03A6\u0398\u03A9\u03B4\u221E\u03C6\u03B5\u2229\u2261\xB1\u2265\u2264\u2320\u2321\xF7\u2248\xB0\u2219\xB7\u221A\u207F\xB2\u25A0\xA0";
-function decodeZipEntryName(raw, utf8Flag) {
-  if (utf8Flag || raw.length === 0) return raw.toString("utf8");
-  let asciiOnly = true;
-  for (const byte of raw) {
-    if (byte >= 128) {
-      asciiOnly = false;
-      break;
-    }
-  }
-  if (asciiOnly) return raw.toString("latin1");
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(raw);
-  } catch {
-    let decoded = "";
-    for (const byte of raw) decoded += CP437[byte];
-    return decoded;
-  }
-}
-var ZIP_OPEN_OPTIONS = {
-  lazyEntries: true,
-  autoClose: false,
-  decodeStrings: false,
-  strictFileNames: false,
-  validateEntrySizes: false
-};
-function crc32OfBuffer(buffer) {
-  let crc = 4294967295;
-  for (const byte of buffer) crc = CRC32_TABLE[(crc ^ byte) & 255] ^ crc >>> 8;
-  return (crc ^ 4294967295) >>> 0;
-}
-var UNICODE_PATH_EXTRA_FIELD_ID = 28789;
-function unicodePathExtraFieldName(entry, rawName) {
-  for (const extraField of entry.extraFields) {
-    if (extraField.id !== UNICODE_PATH_EXTRA_FIELD_ID) continue;
-    if (extraField.data.length < 6) continue;
-    if (extraField.data.readUInt8(0) !== 1) continue;
-    if (crc32OfBuffer(rawName) !== extraField.data.readUInt32LE(1)) continue;
-    return extraField.data.subarray(5).toString("utf8");
-  }
-  return void 0;
-}
-function resolveEntryFileName(entry) {
-  const rawName = entry.fileName;
-  const utf8Flag = (entry.generalPurposeBitFlag & 2048) !== 0;
-  let fileName = decodeZipEntryName(rawName, utf8Flag);
-  const unicodeName = utf8Flag ? void 0 : unicodePathExtraFieldName(entry, rawName);
-  if (unicodeName !== void 0) fileName = unicodeName;
-  entry.fileName = fileName.replace(/\\/g, "/");
-  return entry.fileName;
-}
 function openZip(archivePath) {
   return new Promise((resolvePromise, reject) => {
     import_yauzl.default.open(archivePath, {
-      ...ZIP_OPEN_OPTIONS
+      lazyEntries: true,
+      autoClose: false,
+      decodeStrings: true,
+      strictFileNames: false,
+      validateEntrySizes: true
     }, (error48, zipFile) => {
       if (error48 || !zipFile) {
         reject(new CreatorSkillArchiveError(
@@ -27172,7 +27119,6 @@ function readEntries(zipFile, maxEntries = HARD_MAX_ARCHIVE_ENTRIES) {
     zipFile.once("error", fail);
     zipFile.on("entry", (entry) => {
       if (settled) return;
-      resolveEntryFileName(entry);
       if (entries.length >= maxEntries) {
         zipFile.removeListener("error", fail);
         rejectOnce(new CreatorSkillArchiveError(
@@ -27185,26 +27131,6 @@ function readEntries(zipFile, maxEntries = HARD_MAX_ARCHIVE_ENTRIES) {
           )]
         ));
         return;
-      }
-      if (entry.compressionMethod === 0) {
-        const expectedCompressedSize = entry.uncompressedSize + (entry.isEncrypted() ? 12 : 0);
-        if (entry.compressedSize !== expectedCompressedSize) {
-          zipFile.removeListener("error", fail);
-          rejectOnce(new CreatorSkillArchiveError(
-            "invalid_skill_archive",
-            "Archive entry declares inconsistent stored sizes",
-            [issue2(
-              "entry_read_failed",
-              entry.fileName,
-              `Stored entry declares compressed size ${entry.compressedSize} but uncompressed size ${entry.uncompressedSize}`,
-              void 0,
-              void 0,
-              "error",
-              { actual: entry.compressedSize, limit: entry.uncompressedSize }
-            )]
-          ));
-          return;
-        }
       }
       entries.push(entry);
       zipFile.readEntry();
@@ -27230,85 +27156,33 @@ function readEntries(zipFile, maxEntries = HARD_MAX_ARCHIVE_ENTRIES) {
     zipFile.readEntry();
   });
 }
-function wrapEntryReadError(error48, entry) {
-  if (error48 instanceof CreatorSkillArchiveError) return error48;
-  const message = error48 instanceof Error ? error48.message : String(error48);
-  return new CreatorSkillArchiveError(
-    "invalid_skill_archive",
-    "Unable to decompress archive entry",
-    [issue2("entry_read_failed", entry.fileName, message)]
-  );
-}
 function readEntry(zipFile, entry, maxBytes) {
   return new Promise((resolvePromise, reject) => {
-    let settled = false;
-    const rejectOnce = (error48) => {
-      if (settled) return;
-      settled = true;
-      reject(error48);
-    };
-    const openOptions = entry.isCompressed() ? { decompress: false, decrypt: null, start: null, end: null } : { decompress: null, decrypt: null, start: null, end: null };
-    zipFile.openReadStream(entry, openOptions, (openError, rawStream) => {
-      if (openError || !rawStream) {
-        rejectOnce(new CreatorSkillArchiveError(
+    zipFile.openReadStream(entry, (openError, stream) => {
+      if (openError || !stream) {
+        reject(new CreatorSkillArchiveError(
           "invalid_skill_archive",
           "Unable to decompress archive entry",
           [issue2("entry_read_failed", entry.fileName, openError?.message ?? "No entry stream")]
         ));
         return;
       }
-      let stream = rawStream;
-      if (entry.isCompressed()) {
-        const inflate = (0, import_node_zlib.createInflateRaw)();
-        rawStream.once("error", (error48) => {
-          if (!settled) inflate.destroy(error48);
-        });
-        rawStream.pipe(inflate);
-        stream = inflate;
-      }
       const chunks = [];
       let size = 0;
       stream.on("data", (chunk) => {
-        if (settled) return;
         size += chunk.length;
         if (size > maxBytes) {
-          const error48 = new CreatorSkillArchiveError(
+          stream.destroy(new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Archive entry exceeds the size policy",
-            [issue2("max_file_bytes_exceeded", entry.fileName, "File exceeds the configured size limit", void 0, void 0, "error", { actual: size, limit: maxBytes })]
-          );
-          rawStream.destroy();
-          stream.destroy();
-          rejectOnce(error48);
+            [issue2("max_file_bytes_exceeded", entry.fileName, "File exceeds the configured size limit")]
+          ));
           return;
         }
         chunks.push(chunk);
       });
-      stream.once("error", (error48) => {
-        rejectOnce(wrapEntryReadError(error48, entry));
-        rawStream.destroy();
-      });
-      stream.once("end", () => {
-        if (settled) return;
-        if (size !== entry.uncompressedSize) {
-          rejectOnce(new CreatorSkillArchiveError(
-            "invalid_skill_archive",
-            "Archive entry size does not match its declared size",
-            [issue2(
-              "entry_read_failed",
-              entry.fileName,
-              `Declared ${entry.uncompressedSize} bytes but read ${size}`,
-              void 0,
-              void 0,
-              "error",
-              { actual: size, limit: entry.uncompressedSize }
-            )]
-          ));
-          return;
-        }
-        settled = true;
-        resolvePromise(Buffer.concat(chunks, size));
-      });
+      stream.once("error", reject);
+      stream.once("end", () => resolvePromise(Buffer.concat(chunks, size)));
     });
   });
 }
@@ -27321,11 +27195,6 @@ function isNestedArchive(path, data) {
   if (startsWith(data, Buffer.from([80, 75, 3, 4])) || startsWith(data, Buffer.from([80, 75, 5, 6])) || startsWith(data, Buffer.from([80, 75, 7, 8]))) {
     return true;
   }
-  return data.length >= 262 && data.subarray(257, 262).toString("ascii") === "ustar";
-}
-function isProjectSkillNestedArchive(path, data) {
-  const lower = path.toLowerCase();
-  if (PROJECT_SKILL_NESTED_ARCHIVE_EXTENSIONS.some((extension) => lower.endsWith(extension))) return true;
   return data.length >= 262 && data.subarray(257, 262).toString("ascii") === "ustar";
 }
 function isExecutableBinary(data) {
@@ -27795,21 +27664,19 @@ function hasArchiveLikeExtension(path) {
   return NESTED_ARCHIVE_EXTENSIONS.some((extension) => lower.endsWith(extension)) || (0, import_node_path.extname)(lower) === ".gz";
 }
 var DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY = {
-  maxArchiveBytes: 50 * 1024 * 1024,
+  maxArchiveBytes: 5 * 1024 * 1024,
   maxFiles: 200,
-  maxFileBytes: 20 * 1024 * 1024,
-  maxUncompressedBytes: 100 * 1024 * 1024
-};
-var HARD_PROJECT_SKILL_ARCHIVE_POLICY = {
-  maxArchiveBytes: 100 * 1024 * 1024,
-  maxFiles: 2e3,
-  maxFileBytes: 50 * 1024 * 1024,
-  maxUncompressedBytes: 200 * 1024 * 1024
+  maxFileBytes: 2 * 1024 * 1024,
+  maxUncompressedBytes: 10 * 1024 * 1024
 };
 function openZipFromBuffer(buffer) {
   return new Promise((resolvePromise, reject) => {
     import_yauzl.default.fromBuffer(buffer, {
-      ...ZIP_OPEN_OPTIONS
+      lazyEntries: true,
+      autoClose: false,
+      decodeStrings: true,
+      strictFileNames: false,
+      validateEntrySizes: true
     }, (error48, zipFile) => {
       if (error48 || !zipFile) {
         reject(new CreatorSkillArchiveError(
@@ -27839,7 +27706,7 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
     throw new CreatorSkillArchiveError(
       "archive_policy_exceeded",
       "Project skill contains too many files",
-      [issue2("max_file_count_exceeded", "", `Skill must contain at most ${policy.maxFiles} files`, void 0, void 0, "error", { actual: rawFiles.length, limit: policy.maxFiles })]
+      [issue2("max_file_count_exceeded", "", `Skill must contain at most ${policy.maxFiles} files`)]
     );
   }
   const exactPaths = /* @__PURE__ */ new Map();
@@ -27874,6 +27741,7 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
       );
     }
     exactPaths.set(normalized, entry.path);
+    pathKinds.set(normalized, "file");
     const portable = normalized.toLocaleLowerCase("en-US");
     const previousPortable = portablePaths.get(portable);
     if (previousPortable) {
@@ -27883,15 +27751,13 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
         [issue2("portable_path_conflict", normalized, `Conflicts with '${previousPortable}'`)]
       );
     }
-    const canonicalPath = portable === "skill.md" ? "SKILL.md" : normalized;
-    portablePaths.set(portable, canonicalPath);
-    pathKinds.set(canonicalPath, "file");
+    portablePaths.set(portable, normalized);
     const bytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
     if (bytes.byteLength > policy.maxFileBytes) {
       throw new CreatorSkillArchiveError(
         "archive_policy_exceeded",
         "Project skill file exceeds the maximum file size",
-        [issue2("max_file_bytes_exceeded", canonicalPath, `File must be at most ${policy.maxFileBytes} bytes`, void 0, void 0, "error", { actual: bytes.byteLength, limit: policy.maxFileBytes })]
+        [issue2("max_file_bytes_exceeded", normalized, `File must be at most ${policy.maxFileBytes} bytes`)]
       );
     }
     expandedBytes += bytes.byteLength;
@@ -27899,30 +27765,33 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
       throw new CreatorSkillArchiveError(
         "archive_policy_exceeded",
         "Project skill exceeds the maximum uncompressed size",
-        [issue2("max_expanded_bytes_exceeded", canonicalPath, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`, void 0, void 0, "error", { actual: expandedBytes, limit: policy.maxUncompressedBytes })]
+        [issue2("max_expanded_bytes_exceeded", normalized, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`)]
       );
     }
     const dataBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (isProjectSkillNestedArchive(canonicalPath, dataBuf)) {
+    if (isNestedArchive(normalized, dataBuf)) {
       throw new CreatorSkillArchiveError(
         "invalid_skill_archive",
         "Nested archives are not allowed in project skills",
-        [issue2("nested_archive", canonicalPath, "Archive files (.zip, .tar, .tgz, .tar.gz, .7z, .rar) cannot be bundled inside a project skill")]
+        [issue2("nested_archive", normalized, "ZIP and TAR payloads cannot be bundled inside a project skill")]
       );
     }
     if (isExecutableBinary(dataBuf)) {
       throw new CreatorSkillArchiveError(
         "invalid_skill_archive",
         "Executable binaries are not allowed in project skills",
-        [issue2("executable_binary", canonicalPath, "ELF, PE, and Mach-O binaries are rejected")]
+        [issue2("executable_binary", normalized, "ELF, PE, and Mach-O binaries are rejected")]
       );
     }
-    if (canonicalPath === "SKILL.md") {
+    if (normalized === "icon.png") {
+      validatePngIcon(dataBuf, normalized);
+    }
+    if (normalized === "SKILL.md") {
       skillMdBytes = bytes;
     }
     const sha256 = (0, import_node_crypto.createHash)("sha256").update(bytes).digest("hex");
-    files.push({ path: canonicalPath, bytes, sizeBytes: bytes.byteLength, sha256 });
-    manifest.push({ path: canonicalPath, size: bytes.byteLength, sha256 });
+    files.push({ path: normalized, bytes, sizeBytes: bytes.byteLength, sha256 });
+    manifest.push({ path: normalized, size: bytes.byteLength, sha256 });
   }
   for (const [normalizedPath] of pathKinds) {
     const parts = normalizedPath.split("/");
@@ -27944,16 +27813,7 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
       [issue2("missing_skill_md", "SKILL.md", "SKILL.md is required at the root of the skill package")]
     );
   }
-  let skillMdContent;
-  try {
-    skillMdContent = new TextDecoder("utf-8", { fatal: true }).decode(skillMdBytes);
-  } catch {
-    throw new CreatorSkillArchiveError(
-      "skill_validation_failed",
-      "SKILL.md must be valid UTF-8 text",
-      [issue2("skill_md_invalid", "SKILL.md", "SKILL.md must contain valid UTF-8 text")]
-    );
-  }
+  const skillMdContent = new TextDecoder("utf-8", { fatal: true }).decode(skillMdBytes);
   if (skillMdContent.trim().length === 0) {
     throw new CreatorSkillArchiveError(
       "skill_validation_failed",
@@ -27979,15 +27839,7 @@ async function extractAndValidateProjectSkillArchive(args) {
     throw new CreatorSkillArchiveError(
       "archive_policy_exceeded",
       "Project skill ZIP exceeds the archive size policy",
-      [issue2(
-        "max_archive_bytes_exceeded",
-        "",
-        `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`,
-        void 0,
-        void 0,
-        "error",
-        { actual: archiveBuffer.byteLength, limit: policy.maxArchiveBytes }
-      )]
+      [issue2("max_archive_bytes_exceeded", "", `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`)]
     );
   }
   const archiveChecksum = (0, import_node_crypto.createHash)("sha256").update(archiveBuffer).digest("hex");
@@ -28003,7 +27855,7 @@ async function extractAndValidateProjectSkillArchive(args) {
   }
   const zipFile = await openZipFromBuffer(archiveBuffer);
   try {
-    const rawEntries = await readEntries(zipFile, Math.max(HARD_MAX_ARCHIVE_ENTRIES, policy.maxFiles * 4));
+    const rawEntries = await readEntries(zipFile);
     const normalizedEntries = [];
     let declaredExpandedBytes = 0;
     let fileCount = 0;
@@ -28026,21 +27878,21 @@ async function extractAndValidateProjectSkillArchive(args) {
           throw new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Project skill ZIP contains too many files",
-            [issue2("max_file_count_exceeded", normalizedPath, `Archive must contain at most ${policy.maxFiles} files`, void 0, void 0, "error", { actual: fileCount, limit: policy.maxFiles })]
+            [issue2("max_file_count_exceeded", normalizedPath, `Archive must contain at most ${policy.maxFiles} files`)]
           );
         }
         if (entry.uncompressedSize > policy.maxFileBytes) {
           throw new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Project skill ZIP contains a file over the size limit",
-            [issue2("max_file_bytes_exceeded", normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`, void 0, void 0, "error", { actual: entry.uncompressedSize, limit: policy.maxFileBytes })]
+            [issue2("max_file_bytes_exceeded", normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`)]
           );
         }
         if (declaredExpandedBytes > policy.maxUncompressedBytes) {
           throw new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Project skill ZIP expands beyond the size policy",
-            [issue2("max_expanded_bytes_exceeded", normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`, void 0, void 0, "error", { actual: declaredExpandedBytes, limit: policy.maxUncompressedBytes })]
+            [issue2("max_expanded_bytes_exceeded", normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)]
           );
         }
       }
@@ -28055,7 +27907,7 @@ async function extractAndValidateProjectSkillArchive(args) {
         [issue2("empty_archive", "", "ZIP must contain SKILL.md")]
       );
     }
-    const hasFlatSkillMd = fileEntries.some((entry) => entry.normalizedPath.toLocaleLowerCase("en-US") === "skill.md");
+    const hasFlatSkillMd = fileEntries.some((entry) => entry.normalizedPath === "SKILL.md");
     let stripPrefix = "";
     let inferredSlug;
     if (!hasFlatSkillMd) {
@@ -28074,8 +27926,7 @@ async function extractAndValidateProjectSkillArchive(args) {
       }
       if (topLevels.size === 1) {
         const onlyRoot = [...topLevels][0];
-        const rootSkillMdLower = `${onlyRoot.toLocaleLowerCase("en-US")}/skill.md`;
-        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some((e) => e.normalizedPath.toLocaleLowerCase("en-US") === rootSkillMdLower))) {
+        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some((e) => e.normalizedPath === `${onlyRoot}/SKILL.md`))) {
           stripPrefix = `${onlyRoot}/`;
           inferredSlug = onlyRoot;
         }
@@ -28091,7 +27942,7 @@ async function extractAndValidateProjectSkillArchive(args) {
         throw new CreatorSkillArchiveError(
           "archive_policy_exceeded",
           "Project skill ZIP expands beyond the size policy",
-          [issue2("max_expanded_bytes_exceeded", relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`, void 0, void 0, "error", { actual: actualExpandedBytes, limit: policy.maxUncompressedBytes })]
+          [issue2("max_expanded_bytes_exceeded", relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)]
         );
       }
       extractedRaw.push({ path: relativePath, bytes: data });
@@ -30296,7 +30147,6 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   DeleteSkillRpcInputSchema,
   EMPTY_SKILL_CONTENT_MESSAGE,
   EMPTY_SKILL_CONTENT_SUGGESTION,
-  HARD_PROJECT_SKILL_ARCHIVE_POLICY,
   HARD_SKILL_ARCHIVE_POLICY,
   HARD_WEBAPP_BUNDLE_POLICY,
   INVALID_YAML_FRONTMATTER_MESSAGE,
@@ -30316,7 +30166,6 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   clampWebAppArtifactPolicy,
   copyCreatorSkillBackupForTesting,
   creatorSkillBackupTimestamp,
-  decodeZipEntryName,
   deleteCreatorSkillBackups,
   directorySize,
   downloadCreatorSkillArchive,
