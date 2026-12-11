@@ -160,6 +160,97 @@ describe('Electron final artifact validation pipeline', () => {
     expect(validator).toContain('macOS terminal integration uninstall left managed state:')
   })
 
+  // POO-318 release-gate regression: the document-text worker check must sit
+  // behind the require_preloads gate next to the preload artifacts. The
+  // previous-release upgrade preflights call validate_app_bundle with
+  // require_preloads=false, and every published predecessor before v0.56.0
+  // lacks the worker chunk — an unconditional check turns every
+  // cross-version release validation into a guaranteed failure.
+  it('requires the POO-318 document-text worker chunk only for the current release, never for a previous-release preflight', () => {
+    const validator = read('apps/electron/scripts/validate-final-artifacts.sh')
+    const lines = validator.split('\n')
+
+    // STRUCTURAL: the worker check must live between the require_preloads
+    // gate opening and the `fi` that MATCHES it. The matching `fi` is found
+    // by keyword pairing — every trimmed `if ...; then` line increments the
+    // depth, every standalone `fi` decrements it (`for`/`done` are
+    // transparent). "The next fi" is the preload loop's inner `fi` and too
+    // fragile.
+    const gateIndex = lines.findIndex((line) => line.trim() === 'if [ "$require_preloads" = "true" ]; then')
+    expect(gateIndex).toBeGreaterThan(-1)
+    let closingIndex = -1
+    let depth = 1
+    for (let index = gateIndex + 1; index < lines.length; index += 1) {
+      const line = lines[index].trim()
+      if (/^if .*; ?then$/.test(line)) depth += 1
+      if (line === 'fi') {
+        depth -= 1
+        if (depth === 0) {
+          closingIndex = index
+          break
+        }
+      }
+    }
+    expect(closingIndex).toBeGreaterThan(gateIndex)
+
+    const workerCheck = 'if [ ! -s "$app_root/dist/document-text-worker.cjs" ]; then'
+    const workerIndex = lines.findIndex((line) => line.trim() === workerCheck)
+    expect(workerIndex).toBeGreaterThan(gateIndex)
+    expect(workerIndex).toBeLessThan(closingIndex)
+
+    // BEHAVIORAL: extract the gate verbatim and execute it under real bash
+    // with label/app_root/require_preloads supplied through the environment,
+    // the same way validate_app_bundle receives them.
+    const gateScript = ['gate() {', ...lines.slice(gateIndex, closingIndex + 1), '}', 'gate', ''].join('\n')
+    const tempRoot = mkdtempSync(join(tmpdir(), 'polo-document-text-worker-gate-'))
+    const gatePath = join(tempRoot, 'gate.sh')
+    writeFileSync(gatePath, gateScript)
+    const runGate = (appRoot: string, requirePreloads: string) =>
+      Bun.spawnSync(['bash', gatePath], {
+        env: {
+          ...process.env,
+          label: 'gate probe',
+          app_root: appRoot,
+          require_preloads: requirePreloads,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 30000,
+      })
+    try {
+      // Previous-release shape: NO preload artifacts and NO worker chunk at
+      // all — the upgrade preflight must pass such a container.
+      const previousAppRoot = join(tempRoot, 'previous-app')
+      mkdirSync(previousAppRoot, { recursive: true })
+      const previous = runGate(previousAppRoot, 'false')
+      expect(previous.exitCode).toBe(0)
+      expect(previous.stdout.toString()).not.toContain('document-text worker')
+      expect(previous.stderr.toString()).not.toContain('document-text worker')
+
+      // Current-release shape: all five preloads present, worker chunk
+      // missing — the gate must fail on exactly the worker artifact.
+      const currentAppRoot = join(tempRoot, 'current-app', 'app')
+      const distDir = join(currentAppRoot, 'dist')
+      mkdirSync(distDir, { recursive: true })
+      for (const preload of [
+        'bootstrap-preload.cjs',
+        'app-sdk-preload.cjs',
+        'browser-toolbar-preload.cjs',
+        'browser-overlay-preload.cjs',
+        'browser-file-tab-preload.cjs',
+      ]) {
+        writeFileSync(join(distDir, preload), 'preload sentinel')
+      }
+      const current = runGate(currentAppRoot, 'true')
+      expect(current.exitCode).not.toBe(0)
+      expect(current.stderr.toString()).toContain('is missing a non-empty document-text worker artifact')
+      // The failure is the worker check itself, not an earlier preload miss.
+      expect(current.stderr.toString()).not.toContain('Electron preload artifact')
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
   it('validates the installed NSIS container and real previous-to-current lifecycle', () => {
     const validator = read('apps/electron/scripts/validate-final-artifacts.ps1')
     const validatorBytes = readFileSync(join(root, 'apps/electron/scripts/validate-final-artifacts.ps1'))

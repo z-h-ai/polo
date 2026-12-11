@@ -289,14 +289,18 @@ validate_app_bundle() {
         return 1
       fi
     done
-  fi
-  # POO-318: the document-text conversion worker chunk must ship next to
-  # main.cjs — existence and non-empty only (the build pipeline verifies its
-  # syntax; the handler refuses in-process conversion without it). Not part of
-  # the preload list above: it is a worker entry, not a preload bridge.
-  if [ ! -s "$app_root/dist/document-text-worker.cjs" ]; then
-    echo "$label is missing a non-empty document-text worker artifact: $app_root/dist/document-text-worker.cjs" >&2
-    return 1
+    # POO-318: the document-text conversion worker chunk must ship next to
+    # main.cjs — existence and non-empty only (the build pipeline verifies
+    # its syntax; the handler refuses in-process conversion without it). It
+    # is a worker entry, not a preload bridge, but like the preloads it is a
+    # current-release-only artifact, so it lives behind the same gate:
+    # published predecessors before v0.56.0 do not contain it, and the
+    # previous-release upgrade preflights (which pass false) must not reject
+    # them for its absence.
+    if [ ! -s "$app_root/dist/document-text-worker.cjs" ]; then
+      echo "$label is missing a non-empty document-text worker artifact: $app_root/dist/document-text-worker.cjs" >&2
+      return 1
+    fi
   fi
   local uv_version
   uv_version="$(cd "$TEMP_ROOT/clean-cwd" && "$uv" --version)"
