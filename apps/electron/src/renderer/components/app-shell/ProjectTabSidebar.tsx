@@ -255,13 +255,14 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
               {t('poo205.settings.titleNamed', { name: project.name })}
             </DialogTitle>
           </DialogHeader>
-          <div className="max-h-[60vh] overflow-y-auto pr-[2px]">
-            <ProjectSettingsView
-              project={settingsProject}
-              canManage={canManage}
-              onSaved={handleSaved}
-            />
-          </div>
+          {/* POO-322: the view IS the direct DialogContent child — its body
+              scrolls itself and its DialogFooter only gets the border-t /
+              px-[20px] / py-[13px] composition as a DIRECT child. No wrapper. */}
+          <ProjectSettingsView
+            project={settingsProject}
+            canManage={canManage}
+            onSaved={handleSaved}
+          />
         </DialogContent>
       </Dialog>
     </>

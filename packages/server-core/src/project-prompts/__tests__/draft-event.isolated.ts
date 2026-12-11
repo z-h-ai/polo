@@ -128,6 +128,60 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     rmSync(workspaceRoot, { recursive: true, force: true })
   })
 
+  it('POO-324: an omitted description is DERIVED from the body and passes the contract check', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    // description omitted — the facade derives it from the first non-blank
+    // body line (the same rule as every other write path).
+    const result = await facade.proposePrompt!({
+      name: '整理本周周报',
+      body: '\n  把本周会话与文件整理成周报  \n\n重点：$ARGUMENTS',
+    })
+    expect(result.ok).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.description).toBe('把本周会话与文件整理成周报')
+  })
+
+  it('POO-324: an explicit description is used as given (trimmed), not the body-derived one', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    const result = await facade.proposePrompt!({
+      name: '整理本周周报',
+      description: '显式给出的描述',
+      body: '正文第一行\n第二行',
+    })
+    expect(result.ok).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.description).toBe('显式给出的描述')
+  })
+
+  it('POO-324 (复核修正): an explicit BLANK description falls back to the body-derived one and passes the contract check', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    // The tool schema trims, so a model sending '' or whitespace arrives as
+    // '' — the facade must derive instead of failing the nonBlank check.
+    const result = await facade.proposePrompt!({
+      name: '整理本周周报',
+      description: '   ',
+      body: '正文第一行\n第二行',
+    })
+    expect(result.ok).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]!.description).toBe('正文第一行')
+  })
+
+  it('POO-324: a blank-only body yields an empty derived description and fails the contract check', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    const denied = await facade.proposePrompt!({
+      name: '整理本周周报',
+      body: '   \n\t ',
+    })
+    expect(denied.ok).toBe(false)
+    expect((denied as { ok: false; error: string }).error).toContain('pprompt_validation_error')
+    expect(emitted).toEqual([])
+  })
+
   it('rejects reserved build-in command names against the contract', async () => {
     const emitted: ProjectPromptDraftProposedEvent[] = []
     const facade = buildFacade(emitted)
@@ -184,5 +238,22 @@ describe('POO-305: prompt draft facade — contract validation + ephemeral emiss
     expect(facade).not.toBeNull()
     const denied = await facade!.proposePrompt!({ name: 'ok名', description: 'd', body: 'b' })
     expect(denied).toEqual({ ok: false, error: 'draft_channel_unavailable' })
+  })
+
+  // POO-324 (review fix): a blank-only body must name the BODY in the failure
+  // — the contract check alone would blame the derived (empty) description
+  // field, which reads as if the optional description were the problem.
+  it('POO-324: a blank-only body fails with a body reason, not a description one', async () => {
+    const emitted: ProjectPromptDraftProposedEvent[] = []
+    const facade = buildFacade(emitted)
+    // Same type-level-only cast as above (stale cross-package types).
+    const draft = {
+      name: '整理本周周报',
+      body: '   \n\t ',
+    } as unknown as Parameters<NonNullable<typeof facade.proposePrompt>>[0]
+    const denied = await facade.proposePrompt!(draft)
+    expect(denied.ok).toBe(false)
+    expect((denied as { ok: false; error: string }).error).toContain('body must contain non-blank text')
+    expect(emitted).toEqual([])
   })
 })

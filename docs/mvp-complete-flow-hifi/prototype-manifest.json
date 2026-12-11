@@ -455,12 +455,12 @@
   "default_story": "UI-refinement",
   "design": {
     "revision": "native-materials-r7-client-design-system-20261101",
-    "sha256": "c6e63ab48a436df30183c509e910781e21721f2e669976871383bd98550a1c03",
+    "sha256": "60805610b3aad9cd79f5a879ce325f888b8ba4e21dfdd77c27dab5563f867a3e",
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sources": [
       {
         "path": "docs/client-journey-review/spec.md",
-        "sha256": "78a58ccf361c29919da7242db6bdea0fcbd3ece9575db8c22428a7b659b76341"
+        "sha256": "aae68ed455721bcbdc3a531b105bde39e4de81407ab2224212aafa9d609776d3"
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/references/foundations.md",
@@ -476,7 +476,7 @@
       },
       {
         "path": "apps/electron/src/renderer/index.css",
-        "sha256": "09b5dafc3023822c5f599b17171816455a2d06f1bceddd051298543149bf081f"
+        "sha256": "a4a77b5bfc6ebbde16c16678beb83f24a255de7047e8f9e733af2cb86cb7dfb5"
       },
       {
         "path": "docs/mvp-complete-flow-hifi/sources/g4-product.css",
@@ -520,7 +520,7 @@
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs",
-        "sha256": "8ee2ead08fa1bcce8c2cea675fea02e15e989cc2d42c2461c07cc14194e452f4"
+        "sha256": "11175dc4f8865ddd81dda877b9bb3517827404888a1b0574a86827e9ca6d017c"
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.scene-ids.config.mjs",
@@ -45551,7 +45551,7 @@
       "label": "当前唯一客户端产品说明",
       "path": "docs/client-journey-review/spec.md",
       "revision": "master-r15-closure（2026-10-03）",
-      "sha256": "78a58ccf361c29919da7242db6bdea0fcbd3ece9575db8c22428a7b659b76341"
+      "sha256": "aae68ed455721bcbdc3a531b105bde39e4de81407ab2224212aafa9d609776d3"
     },
     {
       "id": "skill-terminology-review-r11",
@@ -45649,7 +45649,7 @@
       "path": ".agents/skills/polo-ai-client-design-system/references/design-system.json",
       "label": "当前客户端设计模型",
       "revision": "native-materials-r7-client-design-system-20261101",
-      "sha256": "dec4c37c1359f1d7125165dced3f84e8f6edbd3784824186cccdf5200456eaee"
+      "sha256": "5982f17a55f27580224b99ec3e68c11e3c101e32f16be5dc72e2482b4553a238"
     },
     {
       "id": "client-design-foundations",

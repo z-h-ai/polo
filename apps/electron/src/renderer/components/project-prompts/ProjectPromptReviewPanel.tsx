@@ -1,10 +1,11 @@
 /**
  * POO-305 D7 (CMD-05) — the reviewer's review surface. Lists every pending
  * proposal the viewer may review (`ppromptListProposals`, newest first):
- * prompt name, submitter, suggested name/description, and the 当前 → 建议
- * body comparison. 采纳 / 拒绝 ride `ppromptDecideProposal`; a base that
- * moved under the proposal (409 pprompt_version_conflict) surfaces the
- * re-base message and keeps the entry until refreshed.
+ * prompt name, submitter, suggested name, and the 当前 → 建议 body
+ * comparison. POO-324: the description fragment is gone (it is derived from
+ * the body). 采纳 / 拒绝 ride `ppromptDecideProposal`; a base that moved
+ * under the proposal (409 pprompt_version_conflict) surfaces the re-base
+ * message and keeps the entry until refreshed.
  */
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -192,10 +193,10 @@ export function ProjectPromptReviewPanel({
                   </div>
                 </div>
 
+                {/* POO-324: suggested name only — the description fragment is
+                    gone (it is derived from the body's first line). */}
                 <div className="text-[12px] text-muted-foreground">
                   {t('projectPrompts.review.suggestedName')}: <span className="font-medium text-foreground">{proposal.name}</span>
-                  {' · '}
-                  {t('projectPrompts.descriptionLabel')}: <span className="text-foreground">{proposal.description}</span>
                 </div>
 
                 {/* 当前 → 建议 body comparison (the CURRENT body rides the

@@ -1463,12 +1463,25 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 /* ==========================================================================
    1.3× touch target scaling on mobile (shell ≤ 768px)
    Formula: round(desktop_value × 1.3)
+
+   POO-323: this block used to key on the PANEL-STACK container's width alone
+   (the @container/shell nodes in PanelStackContainer, which exclude the right
+   sidebar). On desktop, opening the right sidebar squeezes that container
+   below 768px too, so the phone scaling kicked in while the JS compact
+   verdict (AppShell's isAutoCompact, measured with useContainerWidth on the
+   OUTER [data-assistant-shell] box that DOES include the sidebar) stayed
+   desktop — the two disagreed and the same icon row mixed 44px and 26px
+   buttons. Every selector below therefore ALSO requires the outer shell to
+   carry [data-shell-compact], which AppShell writes from the SAME
+   isAutoCompact verdict measured on the SAME box. MobileWebUIFrame (the
+   playground phone frame that names its own shell container) carries the
+   attribute permanently so the demo keeps its touch scaling.
    ========================================================================== */
 @container shell (max-width: 768px) {
   /* Panel header buttons: X, share, back chevron.
      Apple HIG minimum tap target is 44pt; min-width/height enforces the floor
      even if internal padding alone wouldn't reach it. */
-  .panel-header-btn {
+  [data-shell-compact] .panel-header-btn {
     padding: 10px;
     border-radius: 10px;
     min-width: 44px;
@@ -1477,32 +1490,32 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 
   /* Compact panel header icons: keep desktop icons at their caller-provided
      size, but make compact-mode icons read clearly inside the 44px target. */
-  [data-compact] .panel-header-btn > svg,
-  [data-compact-navigator] .panel-header-btn > svg {
+  [data-shell-compact] [data-compact] .panel-header-btn > svg,
+  [data-shell-compact] [data-compact-navigator] .panel-header-btn > svg {
     width: 24px;
     height: 24px;
   }
 
   /* Session/source/skill list rows (desktop: py-3 = 12px → 16px) */
-  .entity-row-btn {
+  [data-shell-compact] .entity-row-btn {
     padding-top: 16px;
     padding-bottom: 16px;
   }
 
   /* TopBar icon buttons: +, ?, nav arrows (desktop: 28×28 → 36×36) */
-  .header-icon-btn {
+  [data-shell-compact] .header-icon-btn {
     width: 36px;
     height: 36px;
   }
 
   /* Input toolbar items: attach, task, workspace pill, model picker (desktop: h-7 = 28px → 36px) */
-  .input-toolbar-btn {
+  [data-shell-compact] .input-toolbar-btn {
     height: 36px;
     min-width: 36px;
   }
 
   /* Send button (desktop: 28×28 → 36×36) */
-  .send-btn {
+  [data-shell-compact] .send-btn {
     width: 36px;
     height: 36px;
   }
@@ -1511,9 +1524,9 @@ html.dark[data-scenic] .fullscreen-overlay-background {
      The 16px font-size prevents iOS Safari from auto-zooming into the field
      on focus (it triggers below 16px). Compact-only override so desktop stays
      at the original tighter sizing. */
-  [data-layout="settings-row"] [data-slot="select-trigger"],
-  [data-layout="settings-row"] [data-slot="input"],
-  [data-layout="settings-row"] [data-slot="textarea"] {
+  [data-shell-compact] [data-layout="settings-row"] [data-slot="select-trigger"],
+  [data-shell-compact] [data-layout="settings-row"] [data-slot="input"],
+  [data-shell-compact] [data-layout="settings-row"] [data-slot="textarea"] {
     min-height: 44px;
     font-size: 16px;
   }
@@ -1524,7 +1537,7 @@ html.dark[data-scenic] .fullscreen-overlay-background {
      Adding `data-touch-reveal="true"` opts the element into always-visible
      in compact. Desktop keeps the hover-reveal behavior unchanged.
      `!important` is necessary to beat Tailwind's `opacity-0` utility. */
-  [data-touch-reveal="true"] {
+  [data-shell-compact] [data-touch-reveal="true"] {
     opacity: 1 !important;
   }
 
@@ -1533,23 +1546,23 @@ html.dark[data-scenic] .fullscreen-overlay-background {
      so the last row never sits underneath the floating action button.
      Other list roles (sources/skills/automations) only need the iOS
      safe-area inset since they don't have a FAB. */
-  [data-list-role] {
+  [data-shell-compact] [data-list-role] {
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
-  [data-list-role="sessions"] {
+  [data-shell-compact] [data-list-role="sessions"] {
     padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
   }
 
   /* Top safe area: keep the navigator's first row clear of the iOS notch
      when the app runs as a PWA / mobile webui. Desktop builds report 0px
      for the inset so this is a no-op there. */
-  [data-panel-role="navigator"] {
+  [data-shell-compact] [data-panel-role="navigator"] {
     padding-top: env(safe-area-inset-top, 0px);
   }
 
   /* Workspace pill chevron: 12px is hard to read at narrow widths,
      bump to 16px so the dropdown affordance is clearly tappable. */
-  [data-workspace-switcher="topbar"] [data-slot="chevron"] {
+  [data-shell-compact] [data-workspace-switcher="topbar"] [data-slot="chevron"] {
     width: 16px;
     height: 16px;
   }

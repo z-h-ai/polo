@@ -13,7 +13,8 @@
  * dirs under the real home), plus fixture read channels that carry the
  * PRODUCTION read semantics (validate → bytes; HEIC/HEIF/TIFF transcode via
  * the Electron imageProcessor with the coded refusal; MarkItDown text
- * extraction with the production limits) and a fixture project store with a
+ * extraction with the production limits — since POO-318 ON A worker_threads
+ * worker, like the production handler) and a fixture project store with a
  * stubbed admin (getAsset/getDownload) behind the REAL
  * PC_FETCH_CONFIRM_BYTES gate.
  *
@@ -32,15 +33,20 @@ import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
-import { IMAGE_TRANSCODE_UNSUPPORTED } from '@polo-ai/shared/utils'
+import { IMAGE_TRANSCODE_UNSUPPORTED, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
 import { validateFilePath, resolvePreviewableFilePath } from '@polo-ai/server-core/handlers'
 // PC_FETCH_CONFIRM_BYTES lives in server-core's local-files module, which the
 // package exports map does not expose as a subpath (esbuild's src-layout probe
 // would find it, but tsc cannot) — a relative import into THIS worktree's
 // sources keeps both resolvers honest.
 import { PC_FETCH_CONFIRM_BYTES } from '../../../../packages/server-core/src/project-context/local-files'
-import { EXTRACT_DOCUMENT_TEXT_LIMITS } from '@polo-ai/server-core/handlers/rpc/files'
-import { MarkItDown } from 'markitdown-js'
+// POO-318 WT-01: the conversion-seam factory rides the SAME module as the
+// limits — the factory bundled here is the PRODUCTION one, so resolveScript()
+// looks for `document-text-worker.cjs` beside this bundled main (build.mjs
+// emits it there). The worker ENTRY's value side stays out of this bundle —
+// only its types cross over, via the runner below (structural typing: the
+// exported DocumentTextWorkerHandle already carries the request/reply types).
+import { documentTextWorkerFactory, EXTRACT_DOCUMENT_TEXT_LIMITS } from '@polo-ai/server-core/handlers/rpc/files'
 import { encodeRpcErrorCodeInMessage, readRpcErrorCode } from '../../src/shared/rpc-error-bridge'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
@@ -407,6 +413,83 @@ function configurePcAssets(assets: Array<Partial<PcAssetConfig> & { id: string }
   }
 }
 
+// ── POO-318: the document-text conversion runs OFF the main loop ──────────
+// Local mirror of server-core files.ts's PRIVATE runner + serial queue (the
+// module exports only the factory/limits seams, and packages/ is outside this
+// harness's change scope). The semantics follow files.ts verbatim so the
+// WT-01 probe exercises the production shape, not a harness approximation:
+// - ONE conversion at a time (the queue); concurrent conversions never STACK;
+// - one one-shot worker per conversion; every outcome terminates the thread;
+// - budget expiry → REAL `worker.terminate()` (markitdown-js' synchronous xlsx
+//   parse is only killable on a worker thread);
+// - the closed status set is the ONLY thing that crosses back; the raw
+//   converter error text stays in this (harness main's) log.
+
+/** One conversion at a time — files.ts enqueueDocumentTextConversion, kept. */
+let documentTextConversion: Promise<unknown> = Promise.resolve()
+function enqueueDocumentTextConversion<T>(task: () => Promise<T>): Promise<T> {
+  // Whichever way the previous conversion settled, the next one starts fresh.
+  const run = documentTextConversion.then(task, task)
+  documentTextConversion = run.catch(() => undefined)
+  return run
+}
+
+/** One conversion on one one-shot worker — files.ts convertDocumentTextInWorker,
+ * with the deps.platform.logger calls mapped onto the harness console. */
+function convertDocumentTextInWorker(workerScript: string, safePath: string): Promise<ExtractDocumentTextResult> {
+  return new Promise<ExtractDocumentTextResult>((resolveResult) => {
+    const worker = documentTextWorkerFactory.create(workerScript)
+    let settled = false
+    let budgetTimer: ReturnType<typeof setTimeout> | undefined
+
+    const settle = (result: ExtractDocumentTextResult): Promise<void> => {
+      if (settled) return Promise.resolve()
+      settled = true
+      if (budgetTimer !== undefined) clearTimeout(budgetTimer)
+      // One-shot lifecycle — the worker never answers twice. Await terminate
+      // so the 'exit' event lands BEFORE the caller's promise resolves.
+      return Promise.resolve(worker.terminate()).catch(() => {}).then(() => resolveResult(result))
+    }
+
+    budgetTimer = setTimeout(
+      () => void settle({ status: 'timeout' }),
+      EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs,
+    )
+
+    worker.on('message', (reply) => {
+      if (!reply || reply.ok !== true) {
+        const message = reply && reply.ok === false ? reply.message : 'malformed worker reply'
+        console.warn('[poo304-file-preview] extractDocumentText: worker conversion failed:', message)
+        void settle({ status: 'failed' })
+        return
+      }
+      if (!reply.text) {
+        void settle({ status: 'unsupported' })
+        return
+      }
+      const truncated = reply.text.length > EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars
+      void settle({
+        status: 'ok',
+        text: truncated ? reply.text.slice(0, EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars) : reply.text,
+        truncated,
+      })
+    })
+    worker.on('error', (error) => {
+      console.warn('[poo304-file-preview] extractDocumentText: worker errored:', error instanceof Error ? error.message : error)
+      void settle({ status: 'failed' })
+    })
+    worker.on('exit', (exitCode) => {
+      // Died without a reply and without the budget firing (crash / kill).
+      if (!settled) {
+        console.warn(`[poo304-file-preview] extractDocumentText: worker exited unexpectedly (code ${exitCode})`)
+        void settle({ status: 'failed' })
+      }
+    })
+
+    worker.postMessage({ path: safePath })
+  })
+}
+
 // ── File channels (PRODUCTION read semantics over fixture transport) ──────
 // validateFilePath is the REAL shared validator; the preview scope dirs are
 // the session dir ∪ workspace (RAW spellings — the POO-304 口径).
@@ -457,23 +540,24 @@ async function fixtureFileChannel(method: string, args: unknown[]): Promise<unkn
   if (method === 'generateThumbnail') return null
   if (method === 'extractDocumentText') {
     // Verbatim semantics of server-core's file:extractDocumentText: validate
-    // → 100 MB cap → one conversion at a time → MarkItDown against a 20 s
-    // budget → 2 M character cap. Only the closed status set crosses back.
+    // → 100 MB cap → one conversion at a time → a 20 s budget → 2 M character
+    // cap. Only the closed status set crosses back. POO-318 (WT-01): the
+    // conversion itself now runs the PRODUCTION way — on a worker_threads
+    // worker against the document-text-worker chunk beside this bundled main —
+    // so markitdown-js' synchronous xlsx parse blocks the WORKER's loop, not
+    // this main loop the WT-01 probe samples. Deliberately NO in-process
+    // fallback: that refusal is the whole point of POO-318.
     try {
       const safePath = await validateFilePath(path, previewScopeDirs())
       const info = statSync(safePath)
       if (!info.isFile() || info.size > EXTRACT_DOCUMENT_TEXT_LIMITS.maxBytes) return { status: 'failed' }
-      const convert = new MarkItDown().convert(safePath)
-      let timeout: ReturnType<typeof setTimeout> | undefined
-      const budget = new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error('timeout')), EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs)
+      return await enqueueDocumentTextConversion(async () => {
+        const workerScript = documentTextWorkerFactory.resolveScript()
+        return await convertDocumentTextInWorker(workerScript, safePath)
       })
-      const raced = await Promise.race([convert, budget]) as { textContent?: string } | undefined
-      if (timeout !== undefined) clearTimeout(timeout)
-      if (!raced || !raced.textContent) return { status: 'unsupported' }
-      const truncated = raced.textContent.length > EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars
-      return { status: 'ok', text: truncated ? raced.textContent.slice(0, EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars) : raced.textContent, truncated }
     } catch (error) {
+      // resolveScript's explicit chunk-missing error, a worker construction
+      // failure, or an abnormal exit — all map to 'failed'.
       console.warn(`[poo304-file-preview] extractDocumentText failed:`, error instanceof Error ? error.message : error)
       return { status: 'failed' }
     }
@@ -486,6 +570,59 @@ function evidence(name: string, data?: unknown): string {
   const path = join(OUT, `${sanitize(name)}.json`)
   writeFileSync(path, JSON.stringify({ name, sourceRef: SOURCE_REF, capturedAt: new Date().toISOString(), data: data ?? null }, null, 2))
   result.evidenceFiles.push(path)
+  return path
+}
+
+/** Capture a HOST-PAGE ELEMENT region: resolve the element's bounding rect in
+ * the page, capture the full page, crop with nativeImage. Returns null when
+ * the selector misses or the rect is empty (the caller records that as a
+ * check, not an error). The run pins force-device-scale-factor=1; the page's
+ * devicePixelRatio is recorded anyway and the rect is scaled by it, with the
+ * crop clamped into the bitmap. */
+async function captureRegion(name: string, selector: string): Promise<string | null> {
+  const rect = await js<{ x: number; y: number; width: number; height: number; dpr: number } | null>(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)})
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height), dpr: window.devicePixelRatio }
+  })()`).catch(() => null)
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null
+  const wc = host!.webContents
+  const image = await wc.capturePage()
+  const png = image.toPNG()
+  const full = nativeImage.createFromBuffer(png)
+  const bitmap = full.getSize()
+  const dpr = Number(rect.dpr) > 0 ? Number(rect.dpr) : 1
+  const x = Math.max(0, Math.min(Math.round(rect.x * dpr), bitmap.width - 1))
+  const y = Math.max(0, Math.min(Math.round(rect.y * dpr), bitmap.height - 1))
+  const width = Math.max(1, Math.min(Math.round(rect.width * dpr), bitmap.width - x))
+  const height = Math.max(1, Math.min(Math.round(rect.height * dpr), bitmap.height - y))
+  const croppedPng = full.crop({ x, y, width, height }).toPNG()
+  const path = join(OUT, `${sanitize(name)}.png`)
+  writeFileSync(path, croppedPng)
+  const receipt = {
+    schema_version: 1,
+    name,
+    capturedAt: new Date().toISOString(),
+    sourceRef: SOURCE_REF,
+    method: `capturePage + nativeImage.crop (host page element region: ${selector})`,
+    selector,
+    elementRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    dpr,
+    // capturePage 只截视口：crop 比 element×dpr 小说明元素（部分）在视口外，
+    // 调用方应当先 scrollIntoView——这个字段让收据自己交代截断。
+    clamped: width !== Math.round(rect.width * dpr) || height !== Math.round(rect.height * dpr),
+    crop: { x, y, width, height },
+    bitmapSize: bitmap,
+    webContentsId: wc.id,
+    url: wc.isDestroyed() ? null : wc.getURL(),
+    size: { width, height },
+    sha256: createHash('sha256').update(croppedPng).digest('hex'),
+    bytes: croppedPng.length,
+  }
+  const receiptPath = path.replace(/\.png$/, '.capture.json')
+  writeFileSync(receiptPath, JSON.stringify(receipt, null, 2))
+  result.captures.push({ path, capture: receiptPath, webContentsId: wc.id, kind: receipt.method })
   return path
 }
 
@@ -960,10 +1097,17 @@ async function main(): Promise<number> {
     workspaceId: WORKSPACE_ID,
     evidence,
     capture,
+    captureRegion,
     check: () => { throw new Error('ctx.check must be called from within a scenario run(ctx)') },
     guestConsoleErrors: () => {
       const currentId = currentScenario ? (currentScenario.id as string) : null
       return result.guestConsoleErrors.filter(e => e.scenario === currentId).map(e => ({ ...e }))
+    },
+    consoleErrors: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      return result.consoleErrors
+        .filter(e => e.scenario === currentId)
+        .map(e => ({ webContentsId: e.webContentsId, message: e.message, url: e.url }))
     },
     osOpens: () => {
       const currentId = currentScenario ? (currentScenario.id as string) : null

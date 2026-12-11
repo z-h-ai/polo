@@ -193,6 +193,19 @@ describe('POO-304 U2: the RecoveredNotice dismissal survives a remount (module-l
     expect(span.title).toBe('/tmp/sess/notice-line.md')
   })
 
+  it('POO-323: the notice insets match the two browser rows (pl-3 / pr-1.5) and the × glyph box is 24 wide (h-5 w-6)', () => {
+    const view = render(createElement(RecoveredNotice as unknown as (props: Record<string, unknown>) => React.ReactElement, { path: '/tmp/sess/notice-edge.md' }))
+    const notice = view.getByTestId('browser-area-file-recovered-notice')
+    // Same right-edge construction as the tab strip / nav row (px-1.5), with
+    // pl-3 keeping the text clear of the border.
+    expect(notice.className).toContain('pl-3')
+    expect(notice.className).toContain('pr-1.5')
+    // The × button box is 24 wide — same box as the rows' h-7 w-6 trailing
+    // icons — so the 14px glyph shares their glyph right edge.
+    const dismiss = view.getByTestId('browser-area-file-recovered-dismiss')
+    expect(dismiss.className).toContain('h-5 w-6')
+  })
+
   it('清理批: the dismissal memory is CAPPED — the oldest evicted path re-notifies, the newest stays dismissed', async () => {
     // Dismiss 201 distinct paths: the module-level set keeps the LAST 200,
     // so the FIRST eviction resurrects its notice while the last stays gone.

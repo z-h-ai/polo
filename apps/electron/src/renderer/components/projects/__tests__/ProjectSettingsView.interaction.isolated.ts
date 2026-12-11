@@ -29,7 +29,7 @@ mock.module('sonner', () => ({
 
 mock.module('@/components/ui/client-workbench', () => ({
   clientWorkbenchFocusClassName: '',
-  clientWorkbenchDialogClassName: '',
+  clientWorkbenchDialogClassName: '__client_workbench_dialog__',
   clientWorkbenchOverlayClassName: '',
   clientWorkbenchMenuClassName: '',
   clientWorkbenchPrimaryClassName: '',
@@ -276,5 +276,145 @@ describe('ProjectSettingsView (POO-269 U6 / PSP-09 — R2 union inputs)', () => 
     expect((screen.getByTestId('project-settings-name') as HTMLInputElement).value).toBe('改名尝试')
     expect(screen.getByTestId('project-settings-save')).toBeTruthy()
     window.electronAPI.pmUpdateProject = original
+  })
+})
+
+// =============================================================================
+// POO-322 — the workbench dialog composition: the body lines up with the
+// title (px-[20px]) and scrolls itself; the actions live in a DialogFooter
+// SIBLING (the caller renders both as direct DialogContent children, which
+// is what turns on the footer's border-t / px-[20px] / py-[13px] rhythm).
+// =============================================================================
+
+describe('ProjectSettingsView (POO-322 — body/footer siblings, px-[20px])', () => {
+  it('the editable face: body and footer are SIBLINGS; footer is a dialog-footer slot holding the actions; body carries px-[20px] and scrolls itself', async () => {
+    renderSettings({
+      project: personalProject({ purpose: '放常用资料' }),
+      activeSpace: personalSpace,
+    })
+    const body = await screen.findByTestId('project-settings-view')
+    const footer = screen.getByTestId('project-settings-footer')
+
+    // The footer slot marker — the workbench composition class targets
+    // `[data-slot=dialog-footer]`, so the marker must be on the node itself.
+    expect(footer.getAttribute('data-slot')).toBe('dialog-footer')
+    // Siblings: both fragment children land in the same host container —
+    // no wrapper div between them (the caller renders them as direct
+    // DialogContent children).
+    expect(footer.parentElement).toBeTruthy()
+    expect(footer.parentElement).toBe(body.parentElement)
+
+    // Body: aligned with the title (px-[20px]), self-scrolling with a bottom
+    // pad above the footer's border-t (the CreateProjectDialog rhythm), and
+    // it does NOT hold the actions anymore.
+    expect(body.className).toContain('px-[20px]')
+    expect(body.className).toContain('pb-[6px]')
+    expect(body.className).not.toContain('px-[4px]')
+    expect(body.className).toContain('max-h-[60vh]')
+    expect(body.className).toContain('overflow-y-auto')
+    expect(body.contains(screen.getByTestId('project-settings-reset'))).toBe(false)
+    expect(body.contains(screen.getByTestId('project-settings-save'))).toBe(false)
+    // The footer holds BOTH actions (and the saving hint rides it when saving).
+    expect(footer.contains(screen.getByTestId('project-settings-reset'))).toBe(true)
+    expect(footer.contains(screen.getByTestId('project-settings-save'))).toBe(true)
+    expect(screen.queryByTestId('project-settings-saving')).toBeNull()
+  })
+
+  it('while the update is in flight: the footer shows the「保存中」hint, every control is disabled, and onSaved waits for the wire answer', async () => {
+    // A HAND-PENDING promise typed as the REAL wire answer — the save stays
+    // in flight until this test resolves it, so the intermediate UI state is
+    // observable.
+    type UpdateResponse = Awaited<ReturnType<typeof window.electronAPI.pmUpdateProject>>
+    type UpdateInput = Parameters<typeof window.electronAPI.pmUpdateProject>[0]
+    let resolveUpdate: (value: UpdateResponse) => void = () => {}
+    const { onSaved } = renderSettings({
+      project: personalProject({ purpose: '放常用资料' }),
+      activeSpace: personalSpace,
+    })
+    await screen.findByTestId('project-settings-view')
+    window.electronAPI.pmUpdateProject = async (input: UpdateInput) => {
+      updateCalls.push(input)
+      return new Promise<UpdateResponse>(resolve => { resolveUpdate = resolve })
+    }
+
+    fill('project-settings-name', '保存中的项目')
+    fireEvent.click(screen.getByTestId('project-settings-save'))
+    expect(updateCalls).toHaveLength(1)
+
+    // The saving hint rides the FOOTER (the sibling bar), not the body.
+    const saving = screen.getByTestId('project-settings-saving')
+    expect(screen.getByTestId('project-settings-footer').contains(saving)).toBe(true)
+    expect(saving.textContent).toContain(i18n.t('projectSettings.saving'))
+    // Every control is disabled while the save is in flight.
+    expect((screen.getByTestId('project-settings-name') as HTMLInputElement).disabled).toBe(true)
+    expect((screen.getByTestId('project-settings-purpose') as HTMLTextAreaElement).disabled).toBe(true)
+    expect((screen.getByTestId('project-settings-instructions') as HTMLTextAreaElement).disabled).toBe(true)
+    expect((screen.getByTestId('project-settings-reset') as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByTestId('project-settings-save') as HTMLButtonElement).disabled).toBe(true)
+    // The promise has NOT resolved yet — the success continuation must not run.
+    expect(onSaved).not.toHaveBeenCalled()
+
+    resolveUpdate({
+      contractVersion: 'poo205-contract-r2',
+      project: {
+        id: 'pj-personal',
+        name: '保存中的项目',
+        createdByAccountId: ACCOUNT_ID,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 1,
+      },
+    })
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
+    // Landed: the hint disappears.
+    expect(screen.queryByTestId('project-settings-saving')).toBeNull()
+  })
+
+  it('the read-only face: root carries px-[20px] + pb-[20px], self-scrolls, and offers no footer', async () => {
+    renderSettings({
+      project: personalProject({ instructions: '全文可见' }),
+      activeSpace: personalSpace,
+      canManage: false,
+    })
+    const root = await screen.findByTestId('project-settings-readonly')
+    expect(root.className).toContain('px-[20px]')
+    expect(root.className).toContain('pb-[20px]')
+    expect(root.className).not.toContain('px-[4px]')
+    expect(root.className).toContain('max-h-[60vh]')
+    expect(root.className).toContain('overflow-y-auto')
+    // Members get no action bar at all.
+    expect(screen.queryByTestId('project-settings-footer')).toBeNull()
+    expect(screen.queryByTestId('project-settings-save')).toBeNull()
+  })
+
+  it('还原/保存 start disabled, a change enables them, reset restores the draft and re-disables, and a post-reset save still lands', async () => {
+    const { onSaved } = renderSettings({
+      project: personalProject({ purpose: '放常用资料' }),
+      activeSpace: personalSpace,
+    })
+    await screen.findByTestId('project-settings-view')
+
+    // Not dirty yet: both actions disabled.
+    const save = () => screen.getByTestId('project-settings-save') as HTMLButtonElement
+    const reset = () => screen.getByTestId('project-settings-reset') as HTMLButtonElement
+    expect(save().disabled).toBe(true)
+    expect(reset().disabled).toBe(true)
+
+    fill('project-settings-name', '改过的名字')
+    expect(save().disabled).toBe(false)
+    expect(reset().disabled).toBe(false)
+
+    fireEvent.click(reset())
+    expect((screen.getByTestId('project-settings-name') as HTMLInputElement).value).toBe('默认项目')
+    expect(save().disabled).toBe(true)
+    expect(reset().disabled).toBe(true)
+
+    // Behavior not regressed: a fresh change still saves through the footer.
+    fill('project-settings-name', '再改一次')
+    fireEvent.click(save())
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(updateCalls).toHaveLength(1))
+    expect(updateCalls[0]!.command).toEqual({ name: '再改一次' })
   })
 })

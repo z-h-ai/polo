@@ -114,7 +114,14 @@ mock.module('@polo-ai/ui', () => {
     onOpenFileExternal: (path: string) => { platformActionCalls.push({ action: 'openFileExternal', path }) },
     onRevealInFinder: (path: string) => { platformActionCalls.push({ action: 'revealInFinder', path }) },
   })
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, classifyFile, usePlatform }
+  // POO-321 复查 (P2-6): FileTabContent → OfficeDocumentView imports these
+  // two office components from the same barrel — without the named exports
+  // the whole suite died at link time (`Export named 'OfficeTextVersion'
+  // not found`) since ecc274eb8. Passthroughs: the office dispatch itself is
+  // covered by the REALDOC/OFFICE harness; here only the import must resolve.
+  const OfficePreview = ({ children }: any) => createElement('div', null, children ?? null)
+  const OfficeTextVersion = ({ children }: any) => createElement('div', null, children ?? null)
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, usePlatform }
 })
 
 const toastCalls: Record<string, string | undefined> = {}
@@ -187,6 +194,7 @@ const { Provider, createStore, useAtomValue, getDefaultStore } = await import('j
 const { browserAreaMirrorsAtom, areaKey, displayTabs, makeAgentControl, upsertAreaInfo } = await import('@/atoms/browser-area')
 const { activeElementPickingAtom } = await import('@/atoms/sidebar-browser')
 const { BrowserAreaTabStrip, computeStripLayout, computeDropIndex, reorderIds, mapRenderedDropIndexToFull, TAB_ICON_MIN, TAB_STRIP_GAP, TAB_TRUNCATED_MIN } = await import('../BrowserAreaTabStrip')
+const { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } = await import('../browser-area-row-geometry')
 const { BrowserAreaEntry, deriveEntryState } = await import('../BrowserAreaEntry')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
 const { BrowserAreaChrome } = await import('../BrowserAreaChrome')
@@ -1141,6 +1149,22 @@ describe('BrowserAreaContent (POO-265 U4a, r1 M3)', () => {
   })
 })
 
+describe('POO-323: the tab strip row shares one geometry with the nav row (browser-area-row-geometry)', () => {
+  it('the row container carries BROWSER_AREA_ROW_BASE_CLASSNAME and the ＋ / 弹出 / 收起 buttons carry BROWSER_AREA_TRAILING_ICON_CLASSNAME', () => {
+    mountStrip(createStore())
+
+    const strip = screen.getByTestId('browser-area-tab-strip')
+    expect(strip.className).toContain(BROWSER_AREA_ROW_BASE_CLASSNAME)
+
+    // The three row-end icons, compared against the IMPORTED constants — if
+    // either side (strip or nav row) changes its geometry alone, one of the
+    // two row suites goes red.
+    for (const label of ['browserArea.tabStrip.newTab', 'browserArea.tabStrip.popOut', 'browserArea.tabStrip.collapse']) {
+      expect(screen.getByLabelText(label).className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
+    }
+  })
+})
+
 describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
   const entryProps = (overrides: Record<string, unknown> = {}) => ({
     hasArea: true,
@@ -1173,6 +1197,20 @@ describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
     expect(globe.getAttribute('aria-label')).toBe('browserArea.entry.collapse')
     fireEvent.click(globe)
     expect(calls).toEqual(['toggle'])
+  })
+
+  it('POO-323: the toggle globe renders as a panel-header-btn (the header 「文件 / 事实」 geometry) and carries data-host', () => {
+    render(createElement(BrowserAreaEntry, entryProps() as any))
+    const globe = screen.getByTestId('browser-area-entry-toggle')
+    // PanelHeaderCenterButton identity: one geometry with the header's other
+    // icon buttons, so opening the right sidebar can never make them drift.
+    expect(globe.getAttribute('type')).toBe('button')
+    expect(globe.className).toContain('panel-header-btn')
+    expect(globe.className).toContain('rounded-[6px]')
+    expect(globe.className).toContain('p-1.5')
+    // The host passthrough the component forwards (BrowserAreaEntryHost,
+    // default 'sidebar').
+    expect(globe.getAttribute('data-host')).toBe('sidebar')
   })
 
   it('collapsed + assistant operating: active look + visually-hidden state, and the accessible NAME stays the action (r1 m7)', () => {

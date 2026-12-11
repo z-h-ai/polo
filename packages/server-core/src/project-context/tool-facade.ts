@@ -14,7 +14,7 @@ import type {
   PcScopedSearchResponse,
 } from '@polo-ai/shared/admin/project-context-contract'
 import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
-import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES } from '@polo-ai/shared/protocol'
+import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES, deriveProjectPromptDescription } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
@@ -350,9 +350,22 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'draft_channel_unavailable' }
       }
 
+      // POO-324: the description is no longer required — an absent one
+      // is derived from the body's first non-blank line (the same rule as
+      // every other write path), then rides the contract check and the event.
+      // An EXPLICIT blank/whitespace description falls back to the derivation
+      // too (the tool schema trims; `''` would otherwise fail the contract's
+      // nonBlank check where the old `.min(1)` used to reject it up front).
+      const description = draft.description?.trim() || deriveProjectPromptDescription(draft.body)
+      // A blank-only body derives an EMPTY description — the contract check
+      // would name the description field ("Too small"), which reads as if the
+      // optional description were the problem. Fail with a body reason first.
+      if (draft.body.trim().length === 0) {
+        return { ok: false, error: 'pprompt_validation_error: body must contain non-blank text — the summary is derived from its first line' }
+      }
       const contractCheck = CreateProjectPromptInputSchema.safeParse({
         name: draft.name,
-        description: draft.description,
+        description,
         body: draft.body,
       })
       if (!contractCheck.success) {
@@ -371,7 +384,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         productSpaceId,
         projectId,
         name: draft.name,
-        description: draft.description,
+        description,
         body: draft.body,
         createdAt: new Date().toISOString(),
       }

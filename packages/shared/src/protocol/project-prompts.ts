@@ -2,6 +2,7 @@ import { z } from 'zod'
 import {
   CreateProjectPromptInputSchema,
   DecideProjectPromptProposalInputSchema,
+  PROJECT_PROMPT_DESCRIPTION_MAX_CHARS,
   SubmitProjectPromptProposalInputSchema,
   UpdateProjectPromptInputSchema,
   type DecideProjectPromptProposalResponse,
@@ -34,6 +35,26 @@ export type ProjectPromptsLocalErrorCode = (typeof PROJECT_PROMPTS_LOCAL_ERROR_C
 
 export const PROJECT_PROMPT_PROJECT_ID_PATTERN =
   /^prj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/**
+ * POO-324: the description is no longer a user field — EVERY write path
+ * (editor dialog, submit-proposal dialog, draft card, and the server-core
+ * facade for `propose_project_prompt`) derives it from the body through THIS
+ * single function: the first non-blank line (split on `\r\n` / `\n` / `\r`),
+ * trimmed, truncated to PROJECT_PROMPT_DESCRIPTION_MAX_CHARS CODE POINTS.
+ * The result satisfies the generated contract's `nonBlank(500)` description
+ * rule whenever the body itself has a non-blank line (the body has its own
+ * non-blank gate on every write path); a body of only blank lines yields ''
+ * — callers must reject such bodies before persisting.
+ */
+export function deriveProjectPromptDescription(body: string): string {
+  const firstNonBlankLine = body.split(/\r\n|\n|\r/).find(line => line.trim().length > 0)
+  const line = (firstNonBlankLine ?? '').trim()
+  const codePoints = [...line]
+  return codePoints.length > PROJECT_PROMPT_DESCRIPTION_MAX_CHARS
+    ? codePoints.slice(0, PROJECT_PROMPT_DESCRIPTION_MAX_CHARS).join('')
+    : line
+}
 
 const nonBlank = (maxLength: number) => z.string()
   .max(maxLength)

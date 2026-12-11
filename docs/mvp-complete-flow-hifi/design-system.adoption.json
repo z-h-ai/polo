@@ -22,7 +22,7 @@
   "sources": [
     {
       "path": "docs/client-journey-review/spec.md",
-      "sha256": "78a58ccf361c29919da7242db6bdea0fcbd3ece9575db8c22428a7b659b76341",
+      "sha256": "aae68ed455721bcbdc3a531b105bde39e4de81407ab2224212aafa9d609776d3",
       "role": "authority",
       "scope": "当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列"
     },
@@ -46,7 +46,7 @@
     },
     {
       "path": "apps/electron/src/renderer/index.css",
-      "sha256": "09b5dafc3023822c5f599b17171816455a2d06f1bceddd051298543149bf081f",
+      "sha256": "a4a77b5bfc6ebbde16c16678beb83f24a255de7047e8f9e733af2cb86cb7dfb5",
       "role": "implementation",
       "scope": "本轮工作树Renderer样式事实；不是发布版或新的产品设计授权"
     },
@@ -112,7 +112,7 @@
     },
     {
       "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs",
-      "sha256": "8ee2ead08fa1bcce8c2cea675fea02e15e989cc2d42c2461c07cc14194e452f4",
+      "sha256": "11175dc4f8865ddd81dda877b9bb3517827404888a1b0574a86827e9ca6d017c",
       "role": "implementation",
       "scope": "当前实现基线生成器：vite 配置（alias @→renderer 源码，单文件内联，模块图与 watch 文件收集入输入指纹，确定性构建无时间戳）"
     },
