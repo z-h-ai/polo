@@ -1,16 +1,18 @@
 /**
  * POO-305 D5 (CMD-07) — the project prompts page: the navigator list (search
  * + one row per prompt, name first), the detail overlay (name / creator /
- * updated time / description / read-only body), the create & edit form, and
- * the delete confirmation. Layout discipline mirrors the project skills page
- * (the list rides the navigator slot; the detail overlays the content panels
- * through AppShell's contentOverlay).
+ * updated time / read-only body), the create & edit form, and the delete
+ * confirmation. Layout discipline mirrors the project skills page (the list
+ * rides the navigator slot; the detail overlays the content panels through
+ * AppShell's contentOverlay).
  *
- * Editing is a SERVER-BACKED form (name / description / body — DB rows, no
- * file backing), so unlike the skills page the mini-editor is a dedicated
- * dialog, not the file-backed EditPopover; the field rules come from the
- * generated contract through `collectProjectPromptDraftIssues` (CMD-08) and
- * the server stays authoritative.
+ * Editing is a SERVER-BACKED form (name / body — DB rows, no file backing),
+ * so unlike the skills page the mini-editor is a dedicated dialog, not the
+ * file-backed EditPopover; the field rules come from the generated contract
+ * through `collectProjectPromptDraftIssues` (CMD-08) and the server stays
+ * authoritative. POO-324: the description is no longer a user field — the
+ * write input is built by `buildProjectPromptWriteInput`, which derives it
+ * from the body's first non-blank line.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -23,7 +25,7 @@ import { filterBySearchQuery } from '@polo-ai/shared/search'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { formatSkillRelativeTime } from '@/components/project-skills/project-skills-utils'
-import { collectProjectPromptDraftIssues, type ProjectPromptFieldIssue } from '@/lib/project-prompts'
+import { buildProjectPromptWriteInput, collectProjectPromptDraftIssues, type ProjectPromptFieldIssue } from '@/lib/project-prompts'
 import { PROJECT_PROMPT_COUNT_SOFT_LIMIT } from '@polo-ai/shared/protocol'
 import { extractPpromptErrorCode, getPpromptErrorMessage } from './project-prompts-utils'
 import { ProjectPromptSubmitDialog } from './ProjectPromptSubmitDialog'
@@ -63,10 +65,13 @@ export interface ProjectPromptEditorDialogProps {
   onSave: (input: CreateProjectPromptInput) => void
 }
 
-/** The create / edit form — 名称 / 描述 / 指令正文, gated by the contract's
- * field rules client-side (CMD-08) before the wire ever sees it. P3-14: the
- * description/body reasons render inline (disabled save alone never said
- * WHY). */
+/** The create / edit form — 名称 / 指令正文 (POO-324: the description is
+ * derived from the body, not asked), gated by the contract's field rules
+ * client-side (CMD-08) before the wire ever sees it. P3-14: the name/body
+ * reasons render inline (a disabled save alone never said WHY) — gated so a
+ * freshly opened, untouched dialog shows no red lines: an issue line appears
+ * only once its field was changed (differs from the initial value) or the
+ * user attempted a save. */
 export function ProjectPromptEditorDialog({
   open,
   editing,
@@ -79,8 +84,10 @@ export function ProjectPromptEditorDialog({
 }: ProjectPromptEditorDialogProps) {
   const { t } = useTranslation()
   const [name, setName] = useState('')
-  const [description, setDescription] = useState('')
   const [body, setBody] = useState('')
+  const [initialName, setInitialName] = useState('')
+  const [initialBody, setInitialBody] = useState('')
+  const [attemptedSave, setAttemptedSave] = useState(false)
 
   // Fresh dialog, fresh fields — EXCEPT a failed save, which keeps the dialog
   // (and the typed fields) open so nothing typed is lost. P1-3: the reset keys
@@ -90,9 +97,13 @@ export function ProjectPromptEditorDialog({
   useEffect(() => {
     if (!open) return
     if (errorMessage) return
-    setName(editing?.name ?? '')
-    setDescription(editing?.description ?? '')
-    setBody(editing?.body ?? '')
+    const nextName = editing?.name ?? ''
+    const nextBody = editing?.body ?? ''
+    setName(nextName)
+    setBody(nextBody)
+    setInitialName(nextName)
+    setInitialBody(nextBody)
+    setAttemptedSave(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- P1-3: identity
     // (id+version) is the reset trigger; the object reference is deliberately
     // not a dependency.
@@ -101,25 +112,30 @@ export function ProjectPromptEditorDialog({
   const issues = useMemo(
     () => collectProjectPromptDraftIssues({
       name,
-      description,
       body,
       existingNames,
       ...(editing ? { ignoreExistingName: editing.name } : {}),
     }),
-    [name, description, body, existingNames, editing],
+    [name, body, existingNames, editing],
   )
   const canSave = issues.length === 0 && !saving && !countLimitReached
 
   const handleSave = () => {
+    // POO-324: a click on save always reveals the field reasons — even when
+    // the click cannot go through (the greyed button), the user sees WHY.
+    setAttemptedSave(true)
     if (!canSave) return
-    // The wire input is the TRIMMED values (the contract trims names too);
-    // the body travels verbatim.
-    onSave({
-      name: name.trim(),
-      description: description.trim(),
-      body,
-    })
+    // The wire input carries the TRIMMED name (the contract trims names too);
+    // the body travels verbatim and the description is derived from it.
+    onSave(buildProjectPromptWriteInput({ name, body }))
   }
+
+  // POO-324 gating: an untouched field stays silent (no red wall on open);
+  // once the user edited the field or attempted a save, its reasons show.
+  const nameTouched = name !== initialName
+  const bodyTouched = body !== initialBody
+  const showNameIssues = nameTouched || attemptedSave
+  const showBodyIssues = bodyTouched || attemptedSave
 
   const issueLine = (issue: ProjectPromptFieldIssue) => t(`projectPrompts.issue.${issue}`)
 
@@ -165,45 +181,21 @@ export function ProjectPromptEditorDialog({
               placeholder={t('projectPrompts.namePlaceholder')}
               className={FIELD_INPUT_CLASS}
             />
-            {issues.some(issue => issue === 'name_conflicts_with_existing') && (
+            {showNameIssues && issues.some(issue => issue === 'name_conflicts_with_existing') && (
               <p data-testid="project-prompt-name-conflict" className="m-0 text-[11px] text-destructive">
                 {issueLine('name_conflicts_with_existing')}
               </p>
             )}
-            {issues.some(issue => issue === 'name_reserved') && (
+            {showNameIssues && issues.some(issue => issue === 'name_reserved') && (
               <p data-testid="project-prompt-name-reserved" className="m-0 text-[11px] text-destructive">
                 {issueLine('name_reserved')}
               </p>
             )}
-            {(issues.some(issue => issue === 'name_invalid_characters' || issue === 'name_too_long') && !issues.includes('name_blank')) && (
+            {showNameIssues && (issues.some(issue => issue === 'name_invalid_characters' || issue === 'name_too_long') && !issues.includes('name_blank')) && (
               <p data-testid="project-prompt-name-invalid" className="m-0 text-[11px] text-destructive">
                 {issues.includes('name_invalid_characters')
                   ? issueLine('name_invalid_characters')
                   : issueLine('name_too_long')}
-              </p>
-            )}
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor="project-prompt-description" className={FIELD_LABEL_CLASS}>
-              {t('projectPrompts.descriptionLabel')}
-            </label>
-            <textarea
-              id="project-prompt-description"
-              data-testid="project-prompt-description"
-              value={description}
-              disabled={saving}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder={t('projectPrompts.descriptionPlaceholder')}
-              rows={2}
-              className={cn(FIELD_INPUT_CLASS, 'resize-none')}
-            />
-            {/* P3-14: the description reasons render — a greyed save button
-                alone never said why. */}
-            {issues.some(issue => issue === 'description_blank' || issue === 'description_too_long') && (
-              <p data-testid="project-prompt-description-issue" className="m-0 text-[11px] text-destructive">
-                {issues.includes('description_blank')
-                  ? issueLine('description_blank')
-                  : issueLine('description_too_long')}
               </p>
             )}
           </div>
@@ -221,12 +213,12 @@ export function ProjectPromptEditorDialog({
               rows={8}
               className={cn(FIELD_INPUT_CLASS, 'min-h-[160px] resize-y font-mono')}
             />
-            {issues.some(issue => issue === 'body_blank') && (
+            {showBodyIssues && issues.some(issue => issue === 'body_blank') && (
               <p data-testid="project-prompt-body-blank" className="m-0 text-[11px] text-destructive">
                 {issueLine('body_blank')}
               </p>
             )}
-            {issues.some(issue => issue === 'body_too_large') && (
+            {showBodyIssues && issues.some(issue => issue === 'body_too_large') && (
               <p data-testid="project-prompt-body-too-large" className="m-0 text-[11px] text-destructive">
                 {issueLine('body_too_large')}
               </p>
@@ -645,16 +637,8 @@ export function ProjectPromptDetailPage({
             </div>
           </div>
 
-          {/* Description */}
-          <div className="rounded-[10px] border border-border/60 bg-background p-3 shadow-minimal">
-            <div className="text-[12px] font-medium text-muted-foreground">{t('projectPrompts.descriptionLabel')}</div>
-            <p
-              data-testid="project-prompt-detail-description"
-              className="m-0 mt-1 whitespace-pre-wrap break-words text-[13px] leading-[1.5] text-foreground"
-            >
-              {prompt.description}
-            </p>
-          </div>
+          {/* POO-324: the standalone description card is gone — the derived
+              description still rides the navigator list's second line. */}
 
           {/* Read-only body */}
           <div className="rounded-[10px] border border-border/60 bg-background p-3 shadow-minimal">

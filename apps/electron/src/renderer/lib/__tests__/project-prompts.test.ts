@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  buildProjectPromptWriteInput,
   collectProjectPromptDraftIssues,
   expandPromptInvocation,
   formatPromptInvocation,
@@ -107,7 +108,9 @@ describe('name helpers', () => {
 })
 
 describe('collectProjectPromptDraftIssues — CMD-08 预检', () => {
-  const valid = { name: '整理本周周报', description: '把本周会话整理成周报', body: '整理 $ARGUMENTS' }
+  // POO-324: the description is no longer a draft field — there is nothing
+  // left to pre-check for it.
+  const valid = { name: '整理本周周报', body: '整理 $ARGUMENTS' }
 
   it('accepts a valid draft', () => {
     expect(collectProjectPromptDraftIssues({ ...valid, existingNames: ['其他'] })).toEqual([])
@@ -144,15 +147,15 @@ describe('collectProjectPromptDraftIssues — CMD-08 预检', () => {
     ).toEqual([])
   })
 
-  it('flags description problems', () => {
-    expect(collectProjectPromptDraftIssues({ ...valid, description: '' })).toEqual(['description_blank'])
-    expect(
-      collectProjectPromptDraftIssues({ ...valid, description: '长'.repeat(501) }),
-    ).toEqual(['description_too_long'])
+  it('never reports description issues (POO-324: derived from the body)', () => {
+    const issues = collectProjectPromptDraftIssues(valid)
+    expect(issues.some(issue => issue.startsWith('description_'))).toBe(false)
   })
 
-  it('flags body problems: blank, NUL byte, over the 100KB UTF-8 ceiling', () => {
+  it('flags body problems: blank (empty OR whitespace-only), NUL byte, over the 100KB UTF-8 ceiling', () => {
     expect(collectProjectPromptDraftIssues({ ...valid, body: '' })).toEqual(['body_blank'])
+    // POO-324: a whitespace-only body has no derivable description — it is blank.
+    expect(collectProjectPromptDraftIssues({ ...valid, body: '  \n ' })).toEqual(['body_blank'])
     expect(collectProjectPromptDraftIssues({ ...valid, body: 'a\u0000b' })).toEqual(['body_contains_nul'])
     const big = 'x'.repeat(100 * 1024 + 1)
     expect(collectProjectPromptDraftIssues({ ...valid, body: big })).toEqual(['body_too_large'])
@@ -164,13 +167,22 @@ describe('collectProjectPromptDraftIssues — CMD-08 预检', () => {
     ])
   })
 
-  it('a whitespace-only body passes the contract-shaped pre-check (P3-14: the wire is min(1))', () => {
-    expect(collectProjectPromptDraftIssues({ ...valid, body: '  \n ' })).toEqual([])
-  })
-
   it('collects several issues at once, name first', () => {
     expect(
-      collectProjectPromptDraftIssues({ name: '', description: '', body: '' }),
-    ).toEqual(['name_blank', 'description_blank', 'body_blank'])
+      collectProjectPromptDraftIssues({ name: '', body: '   ' }),
+    ).toEqual(['name_blank', 'body_blank'])
+  })
+})
+
+describe('buildProjectPromptWriteInput — POO-324 写入构造', () => {
+  it('trims the name, keeps the body verbatim, derives the description from the first non-blank line', () => {
+    expect(
+      buildProjectPromptWriteInput({ name: '  发布周报  ', body: '  第一步：整理会话  \n\n第二步：发送  ' }),
+    ).toEqual({ name: '发布周报', description: '第一步：整理会话', body: '  第一步：整理会话  \n\n第二步：发送  ' })
+  })
+
+  it('the derived description satisfies the contract bound (trimmed, ≤500 code points)', () => {
+    const input = buildProjectPromptWriteInput({ name: 'n', body: `${'长'.repeat(600)}\n第二行` })
+    expect(input.description).toBe('长'.repeat(500))
   })
 })

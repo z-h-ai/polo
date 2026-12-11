@@ -179,10 +179,10 @@ describe('ProjectPromptsPage — 导航列表', () => {
 })
 
 describe('ProjectPromptDetailPage — 详情', () => {
-  it('renders the read-only body, description and meta', async () => {
+  it('renders the read-only body and meta, without a description card (POO-324)', async () => {
     await renderDetail({ prompt: PROMPTS[0] })
     expect(screen.getByTestId('project-prompt-detail-name').textContent).toBe('整理本周周报')
-    expect(screen.getByTestId('project-prompt-detail-description').textContent).toContain('整理成周报')
+    expect(screen.queryByTestId('project-prompt-detail-description')).toBeNull()
     expect(screen.getByTestId('project-prompt-detail-body').textContent).toContain('$ARGUMENTS')
     expect(screen.getByTestId('project-prompt-detail-meta').textContent).toContain('创建人')
   })
@@ -198,18 +198,21 @@ describe('ProjectPromptDetailPage — 详情', () => {
     expect(screen.queryByTestId('project-prompt-detail-delete')).toBeNull()
   })
 
-  it('edit: the dialog opens prefilled and save rides ppromptUpdate with expectedVersion', async () => {
+  it('edit: the dialog opens prefilled (two fields) and save rides ppromptUpdate with the derived description', async () => {
     const calls = setupElectronApi()
     await renderDetail({ prompt: PROMPTS[0] })
     fireEvent.click(screen.getByTestId('project-prompt-detail-edit'))
     expect((screen.getByTestId('project-prompt-name') as HTMLInputElement).value).toBe('整理本周周报')
-    fireEvent.change(screen.getByTestId('project-prompt-description'), { target: { value: '把会话整理成周报（改）' } })
+    expect(screen.queryByTestId('project-prompt-description')).toBeNull()
+    // POO-324: the description is derived from the body's first non-blank line.
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '  把会话整理成周报（改）\n后续行' } })
     fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
     await waitFor(() => expect(calls.update).toHaveLength(1))
-    const payload = calls.update[0] as { promptId: string; input: { expectedVersion: number; description: string } }
+    const payload = calls.update[0] as { promptId: string; input: { expectedVersion: number; description: string; body: string } }
     expect(payload.promptId).toBe(PROMPTS[0]!.id)
     expect(payload.input.expectedVersion).toBe(3)
     expect(payload.input.description).toBe('把会话整理成周报（改）')
+    expect(payload.input.body).toBe('  把会话整理成周报（改）\n后续行')
     // Success closes the dialog.
     await waitFor(() => expect(screen.queryByTestId('project-prompt-editor-dialog')).toBeNull())
   })
@@ -226,6 +229,8 @@ describe('ProjectPromptDetailPage — 详情', () => {
     })
     await renderDetail({ prompt: PROMPTS[0] })
     fireEvent.click(screen.getByTestId('project-prompt-detail-edit'))
+    // The prefilled prompt is valid as-is (name + body) — save goes through
+    // and fails on the wire.
     fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
     await waitFor(() => expect(screen.getByTestId('project-prompt-editor-error').textContent).toContain('刷新'))
     // The dialog (and the typed fields) survive the failure.
@@ -286,40 +291,52 @@ describe('ProjectPromptEditorDialog — CMD-08 预检', () => {
   it('a case-insensitive conflict with an existing name is flagged and blocks save', async () => {
     await renderEditor()
     fireEvent.change(screen.getByTestId('project-prompt-name'), { target: { value: '整理本周周报' } })
-    fireEvent.change(screen.getByTestId('project-prompt-description'), { target: { value: 'd' } })
-    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: 'b' } })
     expect(screen.getByTestId('project-prompt-name-conflict')).toBeTruthy()
     expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('a valid create reaches onSave with the trimmed values', async () => {
+  it('a valid create reaches onSave with the trimmed name and the derived description', async () => {
     const saved: Array<Record<string, unknown>> = []
     await renderEditor({ onSave: (input: Record<string, unknown>) => { saved.push(input) } })
     fireEvent.change(screen.getByTestId('project-prompt-name'), { target: { value: '  发布周报  ' } })
-    fireEvent.change(screen.getByTestId('project-prompt-description'), { target: { value: ' 发周报 ' } })
-    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '整理并发布 $ARGUMENTS' } })
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '整理并发布 $ARGUMENTS\n\n详细步骤。' } })
     fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
     expect(saved).toHaveLength(1)
-    expect(saved[0]).toEqual({ name: '发布周报', description: '发周报', body: '整理并发布 $ARGUMENTS' })
+    // POO-324: description = the body's first non-blank line; body travels verbatim.
+    expect(saved[0]).toEqual({ name: '发布周报', description: '整理并发布 $ARGUMENTS', body: '整理并发布 $ARGUMENTS\n\n详细步骤。' })
   })
 
-  // P3-14 — the description/body reasons render beside the greyed save.
-  it('the empty description and body each show their own reason line, and they clear when filled', async () => {
-    await renderEditor()
-    expect(screen.getByTestId('project-prompt-description-issue').textContent).toContain('不能为空')
-    expect(screen.getByTestId('project-prompt-body-blank').textContent).toContain('不能为空')
+  // POO-324 — the two-field form with issue gating: a freshly opened dialog
+  // shows NO red lines; a field's reasons appear once it was changed or a
+  // save was attempted.
+  it('opens without any validation line, shows none when only the body changed, and reveals all reasons after a save attempt', async () => {
+    const saved: Array<Record<string, unknown>> = []
+    await renderEditor({ onSave: (input: Record<string, unknown>) => { saved.push(input) } })
+    // Fresh dialog: blank fields, greyed save, and no red line anywhere.
     expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
-    fireEvent.change(screen.getByTestId('project-prompt-description'), { target: { value: 'd' } })
-    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '   ' } })
-    // A whitespace-only body passes the contract-shaped pre-check (P3-14).
-    expect(screen.queryByTestId('project-prompt-description-issue')).toBeNull()
+    expect(screen.queryByTestId('project-prompt-name-invalid')).toBeNull()
+    expect(screen.queryByTestId('project-prompt-name-conflict')).toBeNull()
+    expect(screen.queryByTestId('project-prompt-name-reserved')).toBeNull()
     expect(screen.queryByTestId('project-prompt-body-blank')).toBeNull()
+
+    // Only the body changes: its (whitespace) blank reason shows, the name
+    // stays silent — an untouched field is never called out.
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: '   ' } })
+    expect(screen.getByTestId('project-prompt-body-blank').textContent).toContain('不能为空')
+    expect(screen.queryByTestId('project-prompt-name-invalid')).toBeNull()
+    expect(screen.queryByTestId('project-prompt-name-conflict')).toBeNull()
+    expect(screen.queryByTestId('project-prompt-name-reserved')).toBeNull()
+
+    // A save attempt (the greyed button) must not reach onSave, and the
+    // reasons stay visible afterwards (attemptedSave).
+    fireEvent.click(screen.getByTestId('project-prompt-editor-save'))
+    expect(saved).toHaveLength(0)
+    expect(screen.getByTestId('project-prompt-body-blank')).toBeTruthy()
   })
 
   it('P3-11: the per-project count ceiling blocks create with its own line', async () => {
     await renderEditor({ countLimitReached: true })
     fireEvent.change(screen.getByTestId('project-prompt-name'), { target: { value: '新提示词' } })
-    fireEvent.change(screen.getByTestId('project-prompt-description'), { target: { value: 'd' } })
     fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: 'b' } })
     expect(screen.getByTestId('project-prompt-editor-count-limit').textContent).toContain('100')
     expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
@@ -339,8 +356,6 @@ describe('P3-14 — 编辑模式的重名预检覆盖全部已有提示词', () 
     })
     fireEvent.click(screen.getByTestId('project-prompt-detail-edit'))
     fireEvent.change(screen.getByTestId('project-prompt-name'), { target: { value: '发布检查清单' } })
-    fireEvent.change(screen.getByTestId('project-prompt-description'), { target: { value: 'd' } })
-    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: 'b' } })
     expect(screen.getByTestId('project-prompt-name-conflict')).toBeTruthy()
     expect((screen.getByTestId('project-prompt-editor-save') as HTMLButtonElement).disabled).toBe(true)
   })
@@ -465,9 +480,9 @@ describe('P1-3 — 编辑中途列表刷新，输入保留', () => {
     setupElectronApi()
     const { view } = await renderDetail({ prompt: PROMPTS[0] })
     fireEvent.click(screen.getByTestId('project-prompt-detail-edit'))
-    const typed = '把会话整理成周报（改到一半）'
-    fireEvent.change(screen.getByTestId('project-prompt-description'), { target: { value: typed } })
-    expect((screen.getByTestId('project-prompt-description') as HTMLTextAreaElement).value).toBe(typed)
+    const typed = '改到一半的正文'
+    fireEvent.change(screen.getByTestId('project-prompt-body'), { target: { value: typed } })
+    expect((screen.getByTestId('project-prompt-body') as HTMLTextAreaElement).value).toBe(typed)
 
     // The refreshed directory hands the page a NEW object with the SAME
     // identity (id + version) — exactly what a background refresh produces.
@@ -483,7 +498,7 @@ describe('P1-3 — 编辑中途列表刷新，输入保留', () => {
         } as never),
       ),
     )
-    expect((screen.getByTestId('project-prompt-description') as HTMLTextAreaElement).value).toBe(typed)
+    expect((screen.getByTestId('project-prompt-body') as HTMLTextAreaElement).value).toBe(typed)
     expect((screen.getByTestId('project-prompt-name') as HTMLInputElement).value).toBe('整理本周周报')
   })
 })

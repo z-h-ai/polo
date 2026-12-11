@@ -3,6 +3,9 @@
  * `propose_project_prompt` call lands here as an ephemeral
  * `pprompt:draftProposed` event (UI-only: no DB write, no disk write); the
  * user's 保存到项目 runs `ppromptCreate` — only then does anything persist.
+ * POO-324: the card offers two fields — the editable name and the body
+ * preview; the description is derived from the body's first non-blank line
+ * on save.
  *
  * Same-session discipline: a NEW draft event for the same session REPLACES
  * the previous card (继续对话修改后再保存 — the newest proposal is the one
@@ -16,7 +19,7 @@ import { AlertCircle, Check, ChevronDown, ChevronRight, ExternalLink, NotebookPe
 import { toast } from 'sonner'
 import type { ProjectPrompt, ProjectPromptDraftProposedEvent } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
-import { collectProjectPromptDraftIssues } from '@/lib/project-prompts'
+import { buildProjectPromptWriteInput, collectProjectPromptDraftIssues } from '@/lib/project-prompts'
 import { getPpromptErrorMessage, type ProjectPromptsViewScope } from './project-prompts-utils'
 
 export interface ProjectPromptDraftCardProps {
@@ -56,7 +59,6 @@ function ProjectPromptDraftCardItem({
   const { t } = useTranslation()
 
   const [editableName, setEditableName] = useState(draft.name)
-  const [editableDescription, setEditableDescription] = useState(draft.description)
   const [previewExpanded, setPreviewExpanded] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -67,10 +69,9 @@ function ProjectPromptDraftCardItem({
   const precheckIssues = useMemo(() => (
     savedPrompt ? [] : collectProjectPromptDraftIssues({
       name: editableName,
-      description: editableDescription,
       body: draft.body,
     })
-  ), [editableName, editableDescription, draft.body, savedPrompt])
+  ), [editableName, draft.body, savedPrompt])
 
   const handleSave = useCallback(async () => {
     if (saving || savedPrompt) return
@@ -81,11 +82,9 @@ function ProjectPromptDraftCardItem({
         workspaceId: scope.workspaceId,
         productSpaceId: scope.productSpaceId,
         projectId: scope.projectId,
-        input: {
-          name: editableName.trim(),
-          description: editableDescription.trim(),
-          body: draft.body,
-        },
+        // POO-324: the description is derived from the body's first
+        // non-blank line — the card never asks for it.
+        input: buildProjectPromptWriteInput({ name: editableName, body: draft.body }),
       })
       setSavedPrompt(res.prompt)
       toast.success(t('projectPrompts.draft.saveSuccess'))
@@ -97,7 +96,7 @@ function ProjectPromptDraftCardItem({
     } finally {
       setSaving(false)
     }
-  }, [saving, savedPrompt, scope, editableName, editableDescription, draft.body, t, onPromptSaved])
+  }, [saving, savedPrompt, scope, editableName, draft.body, t, onPromptSaved])
 
   const handleContinueEditing = useCallback(() => {
     if (saving) return
@@ -122,20 +121,32 @@ function ProjectPromptDraftCardItem({
       data-draft-card="true"
       className="rounded-[10px] border border-border bg-background/95 p-3.5 shadow-minimal space-y-3"
     >
-      {/* Header: icon + name + badge + description */}
+      {/* Header: icon + editable name + badge (POO-324: no description line) */}
       <div className="flex items-start gap-2.5">
         <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-[8px] bg-foreground/[0.06]">
           <NotebookPen className="size-4 text-muted-foreground" aria-hidden="true" />
         </div>
 
-        <div className="min-w-0 flex-1 space-y-1">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h4
-              data-testid="project-prompt-draft-name"
-              className="m-0 truncate text-[14px] font-semibold text-foreground"
-            >
-              {savedPrompt?.name ?? editableName}
-            </h4>
+            {!isSaved ? (
+              <input
+                type="text"
+                data-testid="project-prompt-draft-name"
+                value={editableName}
+                onChange={(e) => setEditableName(e.target.value)}
+                disabled={saving}
+                aria-label={t('projectPrompts.nameLabel')}
+                className="min-w-0 flex-1 rounded-[6px] border border-transparent bg-transparent px-0 py-0 text-[14px] font-semibold text-foreground outline-none hover:border-border focus:border-border disabled:opacity-50"
+              />
+            ) : (
+              <h4
+                data-testid="project-prompt-draft-name"
+                className="m-0 truncate text-[14px] font-semibold text-foreground"
+              >
+                {savedPrompt?.name}
+              </h4>
+            )}
             <span
               data-testid="project-prompt-draft-badge"
               className={cn(
@@ -148,25 +159,6 @@ function ProjectPromptDraftCardItem({
               {isSaved ? t('projectPrompts.draft.savedBadge') : t('projectPrompts.draft.badge')}
             </span>
           </div>
-
-          {!isSaved ? (
-            <input
-              type="text"
-              data-testid="project-prompt-draft-description"
-              value={editableDescription}
-              onChange={(e) => setEditableDescription(e.target.value)}
-              disabled={saving}
-              placeholder={t('projectPrompts.descriptionPlaceholder')}
-              className="w-full rounded-[6px] border border-transparent bg-transparent px-0 py-0 text-[12px] leading-relaxed text-muted-foreground outline-none hover:border-border focus:border-border focus:text-foreground disabled:opacity-50"
-            />
-          ) : (
-            <p
-              data-testid="project-prompt-draft-description"
-              className="m-0 text-[12px] leading-relaxed text-muted-foreground"
-            >
-              {savedPrompt.description}
-            </p>
-          )}
         </div>
       </div>
 

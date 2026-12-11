@@ -128,7 +128,10 @@ describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
     expect(screen.queryByTestId('project-prompt-draft-list')).toBeNull()
     receiveDraft(makeDraftEvent())
     expect(screen.getByTestId('project-prompt-draft-list')).toBeTruthy()
-    expect(screen.getByTestId('project-prompt-draft-name').textContent).toBe('整理本周周报')
+    // POO-324: the name is the card's only editable field; the description
+    // input/glyph is gone.
+    expect((screen.getByTestId('project-prompt-draft-name') as HTMLInputElement).value).toBe('整理本周周报')
+    expect(screen.queryByTestId('project-prompt-draft-description')).toBeNull()
     expect(screen.getByTestId('project-prompt-draft-badge').textContent).toBe('草稿')
   })
 
@@ -138,25 +141,40 @@ describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
     receiveDraft(makeDraftEvent({ draftId: 'draft-2', name: '整理双周周报' }))
     const rows = screen.getAllByTestId('project-prompt-draft-name')
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.textContent).toBe('整理双周周报')
+    expect((rows[0] as HTMLInputElement).value).toBe('整理双周周报')
     expect(screen.queryByTestId('project-prompt-draft-card-draft-1')).toBeNull()
     expect(screen.getByTestId('project-prompt-draft-card-draft-2')).toBeTruthy()
   })
 
-  it('保存到项目 rides ppromptCreate with the scoped input; success flips the badge', async () => {
+  it('保存到项目 rides ppromptCreate with the scoped input and the DERIVED description; success flips the badge', async () => {
     const saved: string[] = []
     await renderCard({ onPromptSaved: (prompt: ProjectPrompt) => { saved.push(prompt.name) } })
     receiveDraft(makeDraftEvent())
     fireEvent.click(screen.getByTestId('project-prompt-draft-save'))
     await waitFor(() => expect(createCalls).toHaveLength(1))
+    // POO-324: description = the body's first non-blank line (the draft's
+    // description field is gone).
     expect(createCalls[0]).toMatchObject({
       workspaceId: SCOPE.workspaceId,
       productSpaceId: SCOPE.productSpaceId,
       projectId: SCOPE.projectId,
-      input: { name: '整理本周周报', description: '把本周会话与文件整理成周报' },
+      input: { name: '整理本周周报', description: '请整理本周会话与文件成周报。重点：$ARGUMENTS' },
     })
     await waitFor(() => expect(screen.getByTestId('project-prompt-draft-badge').textContent).toBe('已保存'))
     expect(saved).toEqual(['整理本周周报'])
+  })
+
+  it('POO-324: an edited name rides the save payload; the body stays the draft\'s verbatim', async () => {
+    await renderCard()
+    receiveDraft(makeDraftEvent())
+    fireEvent.change(screen.getByTestId('project-prompt-draft-name'), { target: { value: '  改名后的周报  ' } })
+    fireEvent.click(screen.getByTestId('project-prompt-draft-save'))
+    await waitFor(() => expect(createCalls).toHaveLength(1))
+    expect((createCalls[0] as { input: { name: string; description: string; body: string } }).input).toEqual({
+      name: '改名后的周报',
+      description: '请整理本周会话与文件成周报。重点：$ARGUMENTS',
+      body: '请整理本周会话与文件成周报。重点：$ARGUMENTS',
+    })
   })
 
   it('a FAILED save keeps the card and shows the localized conflict reason', async () => {
