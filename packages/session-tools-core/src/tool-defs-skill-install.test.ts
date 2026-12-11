@@ -89,7 +89,9 @@ describe('inspect_project_skill / install_project_skill registration and gating 
     expect(allowed.has(INSTALL_PROJECT_SKILL_TOOL_NAME)).toBe(false);
   });
 
-  it('the ONE project tool name constant carries all seven gated names and drives the filter', () => {
+  it('the ONE project tool name constant carries all eight gated names and drives the filter', () => {
+    // POO-332 T3: upload_project_files joins as the third chat-side write tool
+    // (Plan D11-T3 名单常量加第三项) — the tuple is intentionally eight now.
     expect(PROJECT_CONTEXT_TOOL_NAMES).toEqual([
       'project_context_search',
       'project_context_read',
@@ -98,6 +100,7 @@ describe('inspect_project_skill / install_project_skill registration and gating 
       'propose_project_prompt',
       'inspect_project_skill',
       'install_project_skill',
+      'upload_project_files',
     ]);
     for (const name of PROJECT_CONTEXT_TOOL_NAMES) {
       expect(PROJECT_CONTEXT_TOOL_NAME_SET.has(name)).toBe(true);

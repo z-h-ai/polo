@@ -181,6 +181,9 @@ export {
   INSTALL_PROJECT_SKILL_TOOL_NAME,
   InspectProjectSkillArgsSchema,
   InstallProjectSkillArgsSchema,
+  // POO-332 T3: the chat-to-project upload tool
+  UPLOAD_PROJECT_FILES_TOOL_NAME,
+  UploadProjectFilesArgsSchema,
   PROJECT_CONTEXT_TOOL_NAMES,
   PROJECT_CONTEXT_TOOL_NAME_SET,
 } from './project-context-types.ts';
@@ -204,9 +207,12 @@ export type {
   ProjectSkillPackageFileInfo,
   ProjectSkillInspectResult,
   ProjectSkillInstallResult,
+  // POO-332 T3: upload tool types
+  UploadProjectFilesArgs,
+  UploadProjectFilesResult,
 } from './project-context-types.ts';
 
-// Chat transfer result markers + app-decision payload (POO-331 S3)
+// Chat transfer result markers + app-decision payload (POO-331 S3 / POO-332 T3)
 export {
   CHAT_TRANSFER_RESULT_V1,
   CHAT_TRANSFER_MARKER_TAIL_WINDOW_CHARS,
@@ -217,12 +223,20 @@ export {
   CHAT_TRANSFER_FAILURE_REASONS,
   ChatTransferResultRowSchema,
   ChatTransferResultPayloadSchema,
+  CHAT_TRANSFER_UPLOAD_ROW_STATUSES,
+  ChatTransferProgressRowSchema,
+  ChatTransferProgressEventSchema,
+  isNonTerminalUploadRowStatus,
   buildChatTransferMarkerLine,
   buildChatTransferToolResult,
   parseChatTransferResultMarker,
   isChatTransferToolName,
   APP_DECISION_SKILL_CONFIRM_OPTIONS,
   APP_DECISION_SKILL_CONFLICT_OPTIONS,
+  APP_DECISION_UPLOAD_CONFIRM_OPTIONS,
+  APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS,
+  APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS,
+  AppDecisionFileConflictSchema,
   AppDecisionManifestSummarySchema,
   AppDecisionFollowUpSpecSchema,
   AppDecisionFollowUpSpecsSchema,
@@ -239,8 +253,12 @@ export type {
   ChatTransferFailureReason,
   ChatTransferResultRow,
   ChatTransferResultPayload,
+  ChatTransferUploadRowStatus,
+  ChatTransferProgressRow,
+  ChatTransferProgressEvent,
   AppDecisionKind,
   AppDecisionManifestSummary,
+  AppDecisionFileConflict,
   AppDecisionFollowUpSpec,
   AppDecisionFollowUpSpecs,
   AppDecisionRequest,

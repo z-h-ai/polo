@@ -27,6 +27,7 @@ import {
   ProposeProjectPromptArgsSchema,
   InspectProjectSkillArgsSchema,
   InstallProjectSkillArgsSchema,
+  UploadProjectFilesArgsSchema,
   PC_DISTILL_RESULT_MARKER,
   buildProjectRefsLine,
   type ProjectContextRefItem,
@@ -529,6 +530,52 @@ export async function handleInstallProjectSkill(ctx: SessionToolContext, args: u
   // result in-turn.
   const payload = JSON.stringify({ status: 'installed', skillName: result.skillName, fileCount: result.fileCount });
   return successResponse(`已安装技能「${result.skillName}」（共 ${result.fileCount} 个文件），项目成员现在可以直接使用。\n${payload}`);
+}
+
+/**
+ * POO-332 T3 — upload_project_files: upload local files/folders into the
+ * session's project file library. The facade (server-core) resolves every
+ * path, judges user attachments, checks same names and — for the direct
+ * case — runs the whole serial upload in-turn. Three honest outcomes:
+ *
+ * - terminal snapshot (`uploaded`): first line + CHAT_TRANSFER_RESULT_V1
+ *   marker line (done/partial/failed/cancelled) — the model saw the result
+ *   in-turn;
+ * - structured pending decision (`awaiting_user`): first line + marker line
+ *   with the decision data (kind/manifest/conflicts/allowed options). THIS
+ *   batch stops here — the app-question landing rides the next batch;
+ * - business failure: honest first line, normal result — never "Error:"-led,
+ *   never a retry suggestion (D8).
+ */
+export async function handleUploadProjectFiles(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.uploadProjectFiles !== 'function') {
+    return errorResponse('当前会话不在项目文件库范围内，无法上传文件');
+  }
+
+  const parsed = parseArgs(UploadProjectFilesArgsSchema, args);
+  if (!parsed.ok) {
+    return errorResponse(`Invalid upload_project_files arguments: ${parsed.error}`);
+  }
+
+  let result: Awaited<ReturnType<NonNullable<typeof facade.uploadProjectFiles>>>;
+  try {
+    result = await facade.uploadProjectFiles({ paths: parsed.data.paths });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`upload_project_files failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    // Business failure (scope/popover/session mutex/limits): honest first
+    // line, normal result — never "Error:"-led (D8), never auto-retried.
+    const payload = JSON.stringify({ status: 'failed', error: result.error });
+    return successResponse(`这次没有上传任何文件：${result.message ?? result.error}。请把原因如实告诉用户；不要自动重试。\n${payload}`);
+  }
+
+  // Both state-snapshot outcomes carry the marker line (the app owns the
+  // state; direct terminal uploads re-render the row from it).
+  return successResponse(buildChatTransferToolResult(result.firstLine, result.payload));
 }
 
 /**

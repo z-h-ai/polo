@@ -57,8 +57,8 @@ import {
   handleListTaskSubscriptions,
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
-import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill } from './handlers/project-context.ts';
-import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
+import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill, handleUploadProjectFiles } from './handlers/project-context.ts';
+import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, UploadProjectFilesArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, UPLOAD_PROJECT_FILES_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -1197,6 +1197,19 @@ Only files whose content is indexed can be read as text; when the content is not
 - When the result reports an existing same-name skill (a pending decision), STOP and wait — the app will ask the user to decide in the input box; do not call the tool again and do not decide for the user.
 - If the install fails, report the reason honestly; never retry automatically, and never claim a skill was installed when the result does not say so.`,
 
+  // POO-332 T3: the upload tool takes LOCATIONS only — the app streams the
+  // bytes main-process side; no file content ever crosses the model boundary.
+  // Same four model-side rules as the skill tools, plus the attachment rule
+  // (D8): files the user attached in this conversation upload directly; any
+  // other location needs the user's confirmation in the input box.
+  upload_project_files: `Upload local files or folders into the current project's file library so project members can find them. Call this ONLY when the user explicitly asks to upload/save them — never merely because files were mentioned.
+
+**Rules:**
+- Pass ONLY the locations (absolute paths). Never read, unzip, or encode file contents yourself.
+- Files the user attached in this conversation upload directly. Any other location (files you generated, or paths the user typed) needs the user's confirmation — the app will ask in the input box; when the result says a decision is pending, STOP and wait: do not call the tool again and do not decide for the user.
+- If the result reports same-name files in the library, STOP and wait the same way — the app will ask how to handle them.
+- If the upload fails, report the reason honestly; never retry automatically, and never claim files were uploaded when the result does not say so.`,
+
   // POO-286 main-assistant host tools (desktop-executed). The path contract
   // (workdir-relative or absolute inside it, max 8 segments), the no-auto-retry
   // rule, the publish confirmation semantics and the honest-failure rule are
@@ -1374,6 +1387,10 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // (create, publish or proposal). Gated by allowProjectContext and blocked
   // in safe mode exactly like the other user-disposition tools.
   { name: INSTALL_PROJECT_SKILL_TOOL_NAME, description: TOOL_DESCRIPTIONS.install_project_skill, inputSchema: InstallProjectSkillArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleInstallProjectSkill },
+  // POO-332 T3: chat-to-project file upload — a WRITE into the project's file
+  // library (grant → streaming PUT → complete per file). Gated by
+  // allowProjectContext and blocked in safe mode like install_project_skill.
+  { name: UPLOAD_PROJECT_FILES_TOOL_NAME, description: TOOL_DESCRIPTIONS.upload_project_files, inputSchema: UploadProjectFilesArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleUploadProjectFiles },
 ];
 
 export interface SessionToolFilterOptions {

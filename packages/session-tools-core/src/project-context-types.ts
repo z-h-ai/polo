@@ -12,7 +12,7 @@
  */
 
 import { z } from 'zod';
-import type { AppDecisionRequest } from './chat-transfer-types.ts';
+import type { AppDecisionRequest, ChatTransferResultPayload } from './chat-transfer-types.ts';
 
 // ============================================================
 // Facade Interface
@@ -134,6 +134,14 @@ export interface ProjectContextFacade {
    * pending decision (status 'conflict'), never an error and never an install.
    */
   installProjectSkill?(input: { sourcePath: string }): Promise<ProjectSkillInstallResult>;
+  /**
+   * POO-332 T3: upload local files/folders into the session's project file
+   * library. Takes LOCATIONS only — bytes never ride the arguments. Direct
+   * execution happens for all-user-attachment batches with no same-name
+   * conflicts; anything needing the user's decision returns the STRUCTURED
+   * pending result (status 'awaiting_user' + decision data), never an error.
+   */
+  uploadProjectFiles?(input: { paths: string[] }): Promise<UploadProjectFilesResult>;
   /**
    * POO-305: emit a structured project prompt draft event to the renderer for
    * user confirmation (CMD-06). Performs NO database write; the contract's
@@ -315,6 +323,47 @@ export const InstallProjectSkillArgsSchema = z.object({
 export type InspectProjectSkillArgs = z.output<typeof InspectProjectSkillArgsSchema>;
 export type InstallProjectSkillArgs = z.output<typeof InstallProjectSkillArgsSchema>;
 
+// ============================================================
+// POO-332 T3 — upload_project_files
+// ============================================================
+
+export const UPLOAD_PROJECT_FILES_TOOL_NAME = 'upload_project_files' as const;
+
+/**
+ * POO-332 T3: the tool takes ONLY locations — 1 to 50 absolute paths (files
+ * or folders). Strict: no boolean confirmation flags, no content fields, so
+ * file content can never cross the model boundary through this tool.
+ */
+export const UploadProjectFilesArgsSchema = z.object({
+  paths: z.array(
+    z.string().trim().min(2).max(4096).startsWith('/').describe(
+      'Absolute local path to ONE file or folder. Pass the LOCATION only — never read or encode the files yourself.',
+    ),
+  ).min(1).max(50).describe(
+    '1 to 50 absolute local paths (files or folders) to upload into the project file library.',
+  ),
+}).strict();
+
+export type UploadProjectFilesArgs = z.output<typeof UploadProjectFilesArgsSchema>;
+
+/**
+ * Result of the upload tool (facade → tool handler).
+ *
+ * - `status: 'uploaded'` — the direct-execution chain ran in-turn; `payload`
+ *   carries the terminal CHAT_TRANSFER_RESULT_V1 snapshot (done/partial/
+ *   failed/cancelled).
+ * - `status: 'awaiting_user'` — the batch needs the user (non-attachment
+ *   confirmation, or same-name conflicts). `decision` carries kind/manifest/
+ *   conflicts/allowed options DATA-ONLY; the token is already registered
+ *   main-process side. Nothing was uploaded.
+ * - `status: 'failed'` — the call could not even start (scope, popover,
+ *   per-session transfer mutex, resolution). Nothing was uploaded.
+ */
+export type UploadProjectFilesResult =
+  | { ok: true; status: 'uploaded'; jobId: string; payload: ChatTransferResultPayload; firstLine: string }
+  | { ok: true; status: 'awaiting_user'; transferId: string; decision: AppDecisionRequest; payload: ChatTransferResultPayload; firstLine: string }
+  | { ok: false; error: string; message?: string };
+
 /** One package file reported by the inspect tool — path + size, NEVER content. */
 export interface ProjectSkillPackageFileInfo {
   path: string;
@@ -426,6 +475,7 @@ export const PROJECT_CONTEXT_TOOL_NAMES = [
   PROPOSE_PROJECT_PROMPT_TOOL_NAME,
   INSPECT_PROJECT_SKILL_TOOL_NAME,
   INSTALL_PROJECT_SKILL_TOOL_NAME,
+  UPLOAD_PROJECT_FILES_TOOL_NAME,
 ] as const;
 
 /** Set form for membership checks (tool filtering and per-call re-checks). */

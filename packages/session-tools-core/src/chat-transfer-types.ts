@@ -110,6 +110,17 @@ export function deriveChatTransferFailureReason(error: unknown): ChatTransferFai
   return 'service_unavailable'
 }
 
+/** One same-name binding captured at the same-name check (D5/P3): the id +
+ * revision the「替换为新版本」resolution targets — frozen at check time.
+ * Declared BEFORE the payload schema (which references it). */
+export const AppDecisionFileConflictSchema = z.object({
+  name: z.string().min(1).max(256),
+  assetId: z.string().min(1).max(128),
+  revision: z.number().int().min(1),
+}).strict();
+
+export type AppDecisionFileConflict = z.output<typeof AppDecisionFileConflictSchema>;
+
 /** One manifest row inside the payload (`n`名称 `s`字节 `t`状态 `r`原因 `a`资产 id 与版本 `p`处理状态). */
 export const ChatTransferResultRowSchema = z.object({
   n: z.string().min(1),
@@ -117,6 +128,8 @@ export const ChatTransferResultRowSchema = z.object({
   t: z.string().min(1),
   r: z.string().max(64).optional(),
   a: z.string().max(256).optional(),
+  /** POO-332: the published asset version — the row's jump target needs id + version. */
+  av: z.number().int().min(1).optional(),
   p: z.string().max(64).optional(),
 }).strict();
 
@@ -150,9 +163,77 @@ export const ChatTransferResultPayloadSchema = z.object({
   reason: z.enum(CHAT_TRANSFER_FAILURE_REASONS).optional(),
   retryable: z.boolean().optional(),
   rows: z.array(ChatTransferResultRowSchema).max(200).optional(),
+  /** POO-332 T3: the pending upload decision's kind and allowed options —
+   * the structured awaiting shape this batch returns in place of a landed
+   * question (the app-question wiring lands with the next batch). */
+  decisionKind: z.enum(['upload_confirm', 'file_conflict']).optional(),
+  allowedOptionIds: z.array(z.string().min(1).max(64)).max(8).optional(),
+  /** The same-name bindings frozen at the same-name check (D5). */
+  fileConflicts: z.array(AppDecisionFileConflictSchema).max(50).optional(),
+  /** True when rows were dropped to fit the budget — the count is honest. */
+  truncated: z.boolean().optional(),
 }).strict();
 
 export type ChatTransferResultPayload = z.output<typeof ChatTransferResultPayloadSchema>;
+
+// ============================================================
+// POO-332 T3 — upload row vocabulary (registry / progress events)
+// ============================================================
+
+/** Per-item states of an upload job (the registry's item state machine). */
+export const CHAT_TRANSFER_UPLOAD_ROW_STATUSES = [
+  'pending',
+  'uploading',
+  'done',
+  'failed',
+  'skipped',
+  'cancelled',
+] as const;
+
+export type ChatTransferUploadRowStatus = (typeof CHAT_TRANSFER_UPLOAD_ROW_STATUSES)[number];
+
+/** One non-terminal row of a `chat_transfer_progress` event (name/size/state/reason). */
+export const ChatTransferProgressRowSchema = z.object({
+  n: z.string().min(1),
+  s: z.number().int().nonnegative().optional(),
+  t: z.string().min(1),
+  r: z.string().max(64).optional(),
+}).strict();
+
+export type ChatTransferProgressRow = z.output<typeof ChatTransferProgressRowSchema>;
+
+/**
+ * The `chat_transfer_progress` session event payload (D5/接口草案): session id,
+ * job id, toolUseId, status, summary counts, at most 200 non-terminal rows,
+ * terminal flag. Transient — never persisted (same discipline as
+ * attachment_store_progress).
+ */
+export const ChatTransferProgressEventSchema = z.object({
+  type: z.literal('chat_transfer_progress'),
+  sessionId: z.string().min(1),
+  jobId: z.string().min(1),
+  /** Present once a decision token was issued for this job (next batch). */
+  transferId: z.string().min(1).max(128).optional(),
+  toolUseId: z.string().min(1),
+  status: z.enum(CHAT_TRANSFER_STATUSES),
+  total: z.number().int().nonnegative(),
+  done: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  /** Non-terminal or failed rows, capped at 200. */
+  rows: z.array(ChatTransferProgressRowSchema).max(200).optional(),
+  isTerminal: z.boolean(),
+}).strict();
+
+export type ChatTransferProgressEvent = z.output<typeof ChatTransferProgressEventSchema>;
+
+/**
+ * True when an upload row state still moves (drives which rows the progress
+ * event carries — at most 200 non-terminal or failed rows ride the wire).
+ */
+export function isNonTerminalUploadRowStatus(status: ChatTransferUploadRowStatus): boolean {
+  return status === 'pending' || status === 'uploading' || status === 'failed';
+}
 
 // ============================================================
 // Builders / parser
@@ -220,19 +301,38 @@ export function isChatTransferToolName(toolName: string | undefined | null): boo
 // App decision payload (D13 #3 / #7 — kind + data, copy lives in the renderer)
 // ============================================================
 
-export type AppDecisionKind = 'skill_install_confirm' | 'skill_conflict';
+/**
+ * POO-332 T3: the two upload kinds join the skill kinds. The tool layer issues
+ * them DATA-ONLY; the app-question wiring (D13 landing) rides the same chain
+ * the skill kinds already use. This batch returns the structured pending
+ * result without landing a question — the shape is ready for it.
+ */
+export type AppDecisionKind = 'skill_install_confirm' | 'skill_conflict' | 'upload_confirm' | 'file_conflict';
 
 /** The allowed option ids per kind (D13 #7). */
 export const APP_DECISION_SKILL_CONFIRM_OPTIONS = ['install', 'cancel'] as const;
 export const APP_DECISION_SKILL_CONFLICT_OPTIONS = ['overwrite', 'rename', 'cancel'] as const;
+/** POO-332 (D13 #7): confirm-upload question — upload now, or not yet. */
+export const APP_DECISION_UPLOAD_CONFIRM_OPTIONS = ['upload', 'cancel'] as const;
+/** Same-name file, exactly ONE conflict (D13 #7). */
+export const APP_DECISION_FILE_CONFLICT_SINGLE_OPTIONS = ['replace', 'create', 'cancel'] as const;
+/** Same-name files, TWO OR MORE conflicts (D13 #7). */
+export const APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS = ['replace_all', 'create_all', 'ignore'] as const;
 
-/** Manifest summary — counts and names only, never paths the user did not supply and never content. */
+/**
+ * Manifest summary — counts and names only, never paths the user did not
+ * supply and never content. POO-332: `file_batch` joins `skill_package`
+ * (strictly additive; `name` stays required — a batch fills it with its
+ * first file name, `sampleNames` carries up to 8 for the question form).
+ */
 export const AppDecisionManifestSummarySchema = z.object({
-  kind: z.literal('skill_package'),
-  /** Display name derived from the package (SKILL.md frontmatter or slug). */
+  kind: z.enum(['skill_package', 'file_batch']),
+  /** Skill packages: the package name. File batches: the first file name. */
   name: z.string().min(1).max(256),
   fileCount: z.number().int().min(1),
   totalBytes: z.number().int().min(0),
+  /** File batches: up to 8 sample names for the question form. */
+  sampleNames: z.array(z.string().min(1).max(256)).max(8).optional(),
 }).strict();
 
 export type AppDecisionManifestSummary = z.output<typeof AppDecisionManifestSummarySchema>;
@@ -264,7 +364,7 @@ export const APP_DECISION_NOTE_MAX_CHARS = 500;
  */
 export const AppDecisionRequestSchema = z.object({
   appDecisionVersion: z.literal(1),
-  kind: z.enum(['skill_install_confirm', 'skill_conflict']),
+  kind: z.enum(['skill_install_confirm', 'skill_conflict', 'upload_confirm', 'file_conflict']),
   /** Opaque decision token id — the model/renderer never sees anything else about the token. */
   transferId: z.string().min(1).max(128),
   projectName: z.string().min(1).max(256),
@@ -274,6 +374,8 @@ export const AppDecisionRequestSchema = z.object({
   existingSkillName: z.string().min(1).max(256).optional(),
   existingSkillVersion: z.number().int().min(1).optional(),
   suggestedSlug: z.string().min(1).max(128).optional(),
+  /** POO-332 (file_conflict): the same-name bindings frozen at check time. */
+  conflicts: z.array(AppDecisionFileConflictSchema).max(50).optional(),
   followUp: AppDecisionFollowUpSpecsSchema.optional(),
 }).strict();
 

@@ -71,7 +71,9 @@ function registerTokenFor(decision: AppDecisionRequest, sessionId: string, overr
 } = {}): void {
   registerAppDecisionToken({
     transferId: decision.transferId,
-    kind: decision.kind,
+    // POO-332 widened AppDecisionKind with the two upload kinds; this helper
+    // only ever builds SKILL tokens — the cast narrows back to the skill kinds.
+    kind: decision.kind as 'skill_install_confirm' | 'skill_conflict',
     sessionId,
     workspaceId: WORKSPACE_ID,
     productSpaceId: SPACE_ID,
