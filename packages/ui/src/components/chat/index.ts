@@ -22,6 +22,24 @@ export { DistillSuggestionCard, parseDistillSuggestions, isDistillSuggestToolNam
 export { ProjectReferencesRow, type ProjectReferencesRowProps } from './ProjectReferencesRow'
 export type { ProjectRefItem, ProjectRefsResult, ProjectRefSourceMessage } from './project-refs'
 
+// POO-331 S5 (D7): the chat-side transfer result row + its parser/view-model
+// seam (packages/ui twin of session-tools-core's marker — no runtime import).
+export { ChatTransferRow, ChatTransferRows, type ChatTransferRowProps } from './ChatTransferRow'
+export { useChatTransferRows } from './useChatTransferRows'
+export {
+  CHAT_TRANSFER_RESULT_MARKER,
+  buildChatTransferRowModels,
+  chatTransferMemoSignature,
+  isChatTransferRowToolName,
+  parseChatTransferResultMarker,
+  type ChatTransferFailureReason,
+  type ChatTransferMarkerPayload,
+  type ChatTransferMarkerRowWire,
+  type ChatTransferRowModel,
+  type ChatTransferRowSourceMessage,
+  type ChatTransferStatus,
+} from './chat-transfer-result'
+
 // Attachment helpers
 export { FileTypeIcon, getFileTypeLabel, FolderAttachmentIcon, folderCountLabel, type FileTypeIconProps } from './attachment-helpers'
 

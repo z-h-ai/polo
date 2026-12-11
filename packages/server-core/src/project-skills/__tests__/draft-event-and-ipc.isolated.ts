@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
 import {
   LOCAL_ONLY_CHANNELS,
   RPC_CHANNELS,
+  PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS,
   type ListProjectSkillsResponse,
   type ProjectSkill,
   type ProjectSkillDraftProposedEvent,
@@ -46,6 +47,7 @@ import {
   setProjectSkillsPersonalRootForTests,
   setProjectSkillsSpaceSkillsLoaderForTests,
 } from '../service'
+import { resetProjectSkillDraftRegistryForTests } from '../draft-registry'
 import { projectSkillsProjectionRoot } from '../projection'
 import {
   PROJECT_SKILLS_HANDLED_CHANNELS,
@@ -112,11 +114,16 @@ function createMockRpcServer() {
   return { server, handlers }
 }
 
-describe('POO-253 Part 3: Host draft event emission via createProjectContextToolFacade', () => {
+describe('POO-331 S6: draft staging via createProjectContextToolFacade (location, no bytes)', () => {
   let workspaceRoot: string
+  let fixtureRoot: string
 
   beforeEach(() => {
     workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-draft-'))
+    // Fixture root UNDER HOME — `validateFilePath` accepts home ∪ tmp ∪ extra
+    // dirs, but on macOS `os.tmpdir()` spellings reject their own realpaths,
+    // so home is the only root the real path boundary takes deterministically.
+    fixtureRoot = mkdtempSync(join(homedir(), '.polo-poo331-draft-'))
     setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
     setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
     setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
@@ -128,22 +135,30 @@ describe('POO-253 Part 3: Host draft event emission via createProjectContextTool
 
   afterEach(() => {
     resetProjectContextActiveProductSpaceReaderForTests()
+    resetProjectSkillDraftRegistryForTests()
     setRuntimeActiveProductSpace(null)
     setRuntimeActiveProductSpaceAccount(null)
     setSyncTrustedProductSpaceAccountId(null)
     setTrustedProductSpaceAccountProvider(async () => null)
     rmSync(workspaceRoot, { recursive: true, force: true })
+    rmSync(fixtureRoot, { recursive: true, force: true })
   })
 
-  it('emits structured ProjectSkillDraftProposedEvent without writing to disk', async () => {
-    const emitted: ProjectSkillDraftProposedEvent[] = []
-    const deps = {
+  function makeDeps(sessions: Array<Record<string, unknown>> = [
+    { id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID },
+  ]): HandlerDeps<ISessionManager> {
+    return {
       sessionManager: {
-        getSessions: () => [{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }],
+        getSessions: () => sessions,
         getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
       },
       platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
     } as unknown as HandlerDeps<ISessionManager>
+  }
+
+  it('stages a local package and emits a draft event WITHOUT file content (paths + sizes + bounded preview)', async () => {
+    const emitted: ProjectSkillDraftProposedEvent[] = []
+    const deps = makeDeps()
 
     const facade = createProjectContextToolFacade({
       deps,
@@ -153,12 +168,18 @@ describe('POO-253 Part 3: Host draft event emission via createProjectContextTool
     })
     expect(facade).not.toBeNull()
 
-    const skillBytes = Buffer.from(makeSkillMd('Release Notes', 'Drafts release notes'), 'utf-8')
-    const result = await facade!.proposeSkill!({
+    const skillMd = makeSkillMd('Release Notes', 'Drafts release notes', '# Steps\nSummarize PRs.')
+    const zipPath = join(fixtureRoot, 'release-notes.zip')
+    writeFileSync(zipPath, zipSync({
+      'SKILL.md': new TextEncoder().encode(skillMd),
+      'templates/weekly.md': new TextEncoder().encode('## Highlights\n- Item 1'),
+    }))
+
+    const result = await facade!.stageSkillDraft!({
       name: 'Release Notes',
       description: 'Drafts release notes',
       icon: '🚀',
-      files: [{ path: 'SKILL.md', content_base64: skillBytes.toString('base64'), sizeBytes: skillBytes.byteLength }],
+      sourcePath: zipPath,
     })
 
     expect(result.ok).toBe(true)
@@ -172,12 +193,66 @@ describe('POO-253 Part 3: Host draft event emission via createProjectContextTool
     expect(event.name).toBe('Release Notes')
     expect(event.description).toBe('Drafts release notes')
     expect(event.icon).toBe('🚀')
-    expect(event.files).toHaveLength(1)
-    expect(event.files[0]!.path).toBe('SKILL.md')
-    expect(event.files[0]!.sizeBytes).toBe(skillBytes.byteLength)
     expect(Date.parse(event.createdAt)).not.toBeNaN()
-    // Zero disk writes under workspace root
+
+    // The file list carries paths + sizes ONLY — no content field survives.
+    expect(event.files.map(f => f.path).sort()).toEqual(['SKILL.md', 'templates/weekly.md'])
+    expect(event.files[0]!.sizeBytes).toBe(Buffer.byteLength(skillMd, 'utf-8'))
+    const serialized = JSON.stringify(event)
+    expect(serialized).not.toMatch(/content_base64/)
+    expect(serialized).not.toMatch(/base64/i)
+    expect(serialized).not.toMatch(/[A-Za-z0-9+/]{80,}={0,2}/)
+    // The single sanctioned text is the bounded SKILL.md preview.
+    expect(event.skillMdPreview).toContain('# Steps')
+    expect(event.skillMdPreview.length).toBeLessThanOrEqual(PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS)
+
+    // Zero disk writes: the projection tree was never created.
     expect(existsSync(projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID))).toBe(false)
+  })
+
+  it('caps the SKILL.md preview at PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS', async () => {
+    const emitted: ProjectSkillDraftProposedEvent[] = []
+    const longBody = `# Long\n${'x'.repeat(PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS + 4096)}`
+    const zipPath = join(fixtureRoot, 'long-preview.zip')
+    writeFileSync(zipPath, zipSync({
+      'SKILL.md': new TextEncoder().encode(makeSkillMd('Long Skill', 'Very long body', longBody)),
+    }))
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps(),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+      emitProjectSkillDraft: (event) => emitted.push(event),
+    })
+
+    const result = await facade!.stageSkillDraft!({
+      name: 'Long Skill',
+      description: 'Very long body',
+      sourcePath: zipPath,
+    })
+    expect(result.ok).toBe(true)
+    expect(emitted[0]!.skillMdPreview.length).toBe(PROJECT_SKILL_DRAFT_PREVIEW_MAX_CHARS)
+  })
+
+  it('rejects an invalid package before emitting any event', async () => {
+    const emitted: ProjectSkillDraftProposedEvent[] = []
+    const badZipPath = join(fixtureRoot, 'corrupt.zip')
+    writeFileSync(badZipPath, 'definitely not a zip archive')
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps(),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+      emitProjectSkillDraft: (event) => emitted.push(event),
+    })
+
+    const result = await facade!.stageSkillDraft!({
+      name: 'Broken',
+      description: 'Should fail',
+      sourcePath: badZipPath,
+    })
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error('expected staging failure')
+    expect(result.error).toBe('pskill_invalid_package')
+    expect(emitted).toEqual([])
   })
 
   it('fails closed when session has no projectId or scope leaves the project mid-turn', async () => {
@@ -196,7 +271,7 @@ describe('POO-253 Part 3: Host draft event emission via createProjectContextTool
     // Non-project enterprise session -> facade is null
     expect(createProjectContextToolFacade({ deps, sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })).toBeNull()
 
-    // Now bind projectId, build facade, then revoke scope before calling proposeSkill
+    // Now bind projectId, build facade, then revoke scope before calling stageSkillDraft
     sessions = [{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID }]
     const facade = createProjectContextToolFacade({
       deps,
@@ -207,13 +282,257 @@ describe('POO-253 Part 3: Host draft event emission via createProjectContextTool
     expect(facade).not.toBeNull()
 
     setRuntimeActiveProductSpace(null)
-    const denied = await facade!.proposeSkill!({
+    const denied = await facade!.stageSkillDraft!({
       name: 'Late Draft',
       description: 'Should be blocked',
-      files: [{ path: 'SKILL.md', content_base64: Buffer.from('body').toString('base64'), sizeBytes: 4 }],
+      sourcePath: join(fixtureRoot, 'whatever.zip'),
     })
     expect(denied).toEqual({ ok: false, error: 'not_authorized' })
     expect(emitted).toEqual([])
+  })
+})
+
+describe('POO-331 S6: pskill:create draft branch (hash match creates; drift refuses)', () => {
+  let workspaceRoot: string
+  let fixtureRoot: string
+
+  beforeEach(() => {
+    workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-draftcreate-'))
+    fixtureRoot = mkdtempSync(join(homedir(), '.polo-poo331-draftcreate-'))
+    setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+    setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+    setProjectContextActiveProductSpaceReaderForTests((acc, sp) =>
+      acc === ACCOUNT_ID && sp === SPACE_ID ? ENTERPRISE_SPACE : null,
+    )
+    setProjectSkillsActiveProductSpaceReaderForTests((acc, sp) =>
+      acc === ACCOUNT_ID && sp === SPACE_ID ? ENTERPRISE_SPACE : null,
+    )
+  })
+
+  afterEach(() => {
+    resetProjectContextActiveProductSpaceReaderForTests()
+    resetProjectSkillsActiveProductSpaceReaderForTests()
+    resetProjectSkillsAdminForTests()
+    resetProjectSkillDraftRegistryForTests()
+    setRuntimeActiveProductSpace(null)
+    setRuntimeActiveProductSpaceAccount(null)
+    setSyncTrustedProductSpaceAccountId(null)
+    setTrustedProductSpaceAccountProvider(async () => null)
+    rmSync(workspaceRoot, { recursive: true, force: true })
+    rmSync(fixtureRoot, { recursive: true, force: true })
+  })
+
+  function makeDeps(): HandlerDeps<ISessionManager> {
+    return {
+      sessionManager: {
+        getSessions: () => [{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }],
+        getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
+      },
+      platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+    } as unknown as HandlerDeps<ISessionManager>
+  }
+
+  function makeCreateRecordingAdmin(): ProjectSkillsAdmin & { created: Array<Record<string, unknown>> } {
+    // The projection sync reads the list again after a create and downloads
+    // the new skill via exportProjectSkill, so a working list + export pair
+    // (with the real bytes) is part of the harness.
+    const skillsState: ProjectSkill[] = []
+    const archivesById = new Map<string, Uint8Array>()
+    const admin = {
+      created: [] as Array<Record<string, unknown>>,
+      async listProjectSkills() {
+        return {
+          contractVersion: 2,
+          projectId: PROJECT_ID,
+          revision: `rev-${skillsState.length}`,
+          skills: skillsState,
+          enablements: [],
+          pendingReviewCount: 0,
+        }
+      },
+      async createProjectSkill(_projectId: string, input: Record<string, unknown>) {
+        admin.created.push(input)
+        const files = (input.files as Array<{ path: string; content: string; encoding?: string }> | undefined) ?? []
+        const manifest = files.map((file) => {
+          const bytes = file.encoding === 'base64' ? Buffer.from(file.content, 'base64') : Buffer.from(file.content, 'utf-8')
+          return { path: file.path, sizeBytes: bytes.byteLength, sha256: sha256Hex(bytes) }
+        })
+        const skill: ProjectSkill = {
+          id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+          projectId: PROJECT_ID,
+          slug: input.slug as string,
+          name: (input.name as string) ?? (input.slug as string),
+          description: (input.description as string) ?? '',
+          icon: null,
+          source: input.source as ProjectSkill['source'],
+          files: manifest,
+          checksum: `sha256:${sha256Hex(JSON.stringify(manifest))}`,
+          createdByAccountId: ACCOUNT_ID,
+          createdAt: '2026-12-02T00:00:00.000Z',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+          version: 1,
+          versionCount: 1,
+          canDirectEdit: true,
+          pendingProposalCount: 0,
+        }
+        skillsState.push(skill)
+        archivesById.set(skill.id, zipSync(Object.fromEntries(files.map((file) => [
+          file.path,
+          file.encoding === 'base64' ? new Uint8Array(Buffer.from(file.content, 'base64')) : new TextEncoder().encode(file.content),
+        ]))))
+        return { contractVersion: 2 as const, revision: 'rev-draft-created', skill }
+      },
+      async updateProjectSkill() { throw new Error('unexpected updateProjectSkill') },
+      async deleteProjectSkill() { throw new Error('unexpected deleteProjectSkill') },
+      async setProjectSkillEnablement() { throw new Error('unexpected setProjectSkillEnablement') },
+      async exportProjectSkill(_projectId: string, skillId: string) {
+        const bytes = archivesById.get(skillId)
+        if (!bytes) throw new Error('unexpected exportProjectSkill for unknown id')
+        const skill = skillsState.find(candidate => candidate.id === skillId)
+        return { bytes, checksum: skill?.checksum ?? `sha256:${'4'.repeat(64)}`, etag: '"draft-create"' }
+      },
+      async exportAllProjectSkills() { throw new Error('unexpected exportAllProjectSkills') },
+      async publishProjectSkillVersion() { throw new Error('unexpected publishProjectSkillVersion') },
+      async listProjectSkillVersions() { throw new Error('unexpected listProjectSkillVersions') },
+      async rollbackProjectSkillVersion() { throw new Error('unexpected rollbackProjectSkillVersion') },
+      async submitProjectSkillProposal() { throw new Error('unexpected submitProjectSkillProposal') },
+      async listProjectSkillProposals() { throw new Error('unexpected listProjectSkillProposals') },
+      async getProjectSkillProposalFiles() { throw new Error('unexpected getProjectSkillProposalFiles') },
+      async decideProjectSkillProposal() { throw new Error('unexpected decideProjectSkillProposal') },
+    }
+    return admin as unknown as ProjectSkillsAdmin & { created: Array<Record<string, unknown>> }
+  }
+
+  async function stageFixtureZip(): Promise<string> {
+    const zipPath = join(fixtureRoot, 'chat-created.zip')
+    writeFileSync(zipPath, zipSync({
+      'SKILL.md': new TextEncoder().encode(makeSkillMd('Chat Created', 'Saved from the draft card')),
+      'notes.md': new TextEncoder().encode('companion'),
+    }))
+    return zipPath
+  }
+
+  async function stageDraft(zipPath: string): Promise<ProjectSkillDraftProposedEvent> {
+    const emitted: ProjectSkillDraftProposedEvent[] = []
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps(),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+      emitProjectSkillDraft: (event) => emitted.push(event),
+    })
+    const result = await facade!.stageSkillDraft!({
+      name: 'Chat Created',
+      description: 'Saved from the draft card',
+      icon: '🚀',
+      sourcePath: zipPath,
+    })
+    expect(result.ok).toBe(true)
+    expect(emitted).toHaveLength(1)
+    return emitted[0]!
+  }
+
+  it('hash match: creates with source chat and the package files; the edited name wins; the draft is consumed', async () => {
+    const zipPath = await stageFixtureZip()
+    const draft = await stageDraft(zipPath)
+    const admin = makeCreateRecordingAdmin()
+    setProjectSkillsAdminForTests(admin)
+
+    const { server, handlers } = createMockRpcServer()
+    registerProjectSkillsHandlers(server, makeDeps())
+    const ctx: RequestContext = { clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null }
+    const scope = { workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID }
+
+    const response = await handlers.get(RPC_CHANNELS.projectSkills.CREATE)!(ctx, {
+      ...scope,
+      draftId: draft.draftId,
+      input: { slug: 'chat-created', name: 'Chat Created (renamed)' },
+    }) as ProjectSkillMutationResponse
+
+    expect(response.skill.slug).toBe('chat-created')
+    expect(response.skill.name).toBe('Chat Created (renamed)')
+    expect(admin.created).toHaveLength(1)
+    const payload = admin.created[0]!
+    expect(payload.source).toBe('chat')
+    expect(payload.name).toBe('Chat Created (renamed)')
+    expect(payload.description).toBe(draft.description)
+    expect(payload.icon).toBe('🚀')
+    // The files come from the package on disk — the card never sent bytes.
+    expect((payload.files as Array<{ path: string }>).map(f => f.path).sort()).toEqual(['SKILL.md', 'notes.md'])
+
+    // The projection sync wrote the created skill; the draft registration is
+    // consumed — a second save with the same draftId is refused.
+    expect(existsSync(join(projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID), 'chat-created', 'SKILL.md'))).toBe(true)
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.CREATE)!(ctx, {
+        ...scope,
+        draftId: draft.draftId,
+        input: { slug: 'chat-created' },
+      }),
+    ).rejects.toMatchObject({ code: 'pskill_draft_changed' })
+    expect(admin.created).toHaveLength(1)
+  })
+
+  it('hash mismatch: a package modified after staging refuses with pskill_draft_changed and no admin write', async () => {
+    const zipPath = await stageFixtureZip()
+    const draft = await stageDraft(zipPath)
+    const admin = makeCreateRecordingAdmin()
+    setProjectSkillsAdminForTests(admin)
+
+    // The package changed between staging and confirmation (R7).
+    writeFileSync(zipPath, zipSync({
+      'SKILL.md': new TextEncoder().encode(makeSkillMd('Chat Created', 'MUTATED DESCRIPTION — different bytes')),
+    }))
+
+    const { server, handlers } = createMockRpcServer()
+    registerProjectSkillsHandlers(server, makeDeps())
+    const ctx: RequestContext = { clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null }
+    const scope = { workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID }
+
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.CREATE)!(ctx, {
+        ...scope,
+        draftId: draft.draftId,
+        input: { slug: 'chat-created' },
+      }),
+    ).rejects.toMatchObject({ code: 'pskill_draft_changed' })
+    expect(admin.created).toHaveLength(0)
+  })
+
+  it('unknown draft id and scope drift both answer pskill_draft_changed', async () => {
+    const zipPath = await stageFixtureZip()
+    await stageDraft(zipPath)
+    const admin = makeCreateRecordingAdmin()
+    setProjectSkillsAdminForTests(admin)
+
+    const { server, handlers } = createMockRpcServer()
+    registerProjectSkillsHandlers(server, makeDeps())
+    const ctx: RequestContext = { clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null }
+    const scope = { workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID }
+
+    // Unknown id
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.CREATE)!(ctx, {
+        ...scope,
+        draftId: '00000000-0000-4000-8000-000000000000',
+        input: { slug: 'chat-created' },
+      }),
+    ).rejects.toMatchObject({ code: 'pskill_draft_changed' })
+
+    // Scope drift: the draft was staged for PROJECT_ID, the save names another
+    // project in the same workspace/space.
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.CREATE)!(ctx, {
+        workspaceId: WORKSPACE_ID,
+        productSpaceId: SPACE_ID,
+        projectId: 'prj_22222222-2222-4222-8222-222222222222',
+        draftId: (await stageDraft(zipPath)).draftId,
+        input: { slug: 'chat-created' },
+      }),
+    ).rejects.toMatchObject({ code: 'pskill_draft_changed' })
+
+    expect(admin.created).toHaveLength(0)
   })
 })
 

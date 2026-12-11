@@ -1,6 +1,6 @@
 ---
 name: "Install a Skill into the Project"
-description: "Guide for installing a Skill package into the current enterprise project. Use when a member in a project conversation drops in or attaches a Skill zip, gives a local Skill folder path, and asks to install it into the project."
+description: "Guide for handling local Skill packages in a project conversation: installing a Skill zip or folder into the current enterprise project when a member asks, or answering what a package contains without installing. Use when a member drops in or attaches a Skill zip or folder, names a local Skill path, and asks to install it or to take a look."
 icon: "📦"
 ---
 
@@ -8,77 +8,68 @@ icon: "📦"
 
 ## When to use this Skill
 
-A member, inside a **project conversation**, drops in or attaches a Skill zip,
-or names a local Skill folder path, and asks to install it into the project.
+A member, inside a **project conversation**, drops in or attaches a Skill zip
+or folder, names a local Skill path, and asks one of two things:
+
+- "Take a look" — what does this package contain, is it valid?
+- "Install it" — put this Skill into the project so members can use it.
 
 ## Current availability (read this first)
 
 - This flow applies ONLY to enterprise project sessions — sessions where the
-  `propose_project_skill` tool is available to you. The tool may appear in
-  your session under a prefixed name (for example
-  `mcp__session__propose_project_skill`); a prefixed variant of the tool
-  counts as available too. If neither the plain nor a prefixed
-  `propose_project_skill` tool is in your toolset (personal space,
-  non-project sessions, or any other context), this Skill does not apply:
-  say so and stop.
-- You never install anything yourself. The member installs it by confirming
-  the draft card the platform shows after you call `propose_project_skill`.
+  `inspect_project_skill` and `install_project_skill` tools are available to
+  you. The tools may appear under a prefixed name (for example
+  `mcp__session__install_project_skill`); a prefixed variant counts too.
+- If neither the plain nor a prefixed form of these tools is in your toolset
+  (personal space, non-project sessions, or any other context), this Skill
+  does not apply: say so, and point the member to the project's Skills page —
+  the Import button there accepts the same zip or folder directly.
 
 ## Locate the material
 
-- An attachment arrives in the user message as
-  `[Attached file: xxx.zip]` followed by `[Stored at: <absolute path>]`.
-  The stored path lives under `<session directory>/attachments/<uuid>_<name>`.
-- A local folder is wherever the member says it is; use their path as given.
-- Never guess a path, and never scan beyond the path the member pointed at.
+Materials reach you in exactly three forms:
 
-## Read the package
+- An attachment in the user message, shown as `[Attached file: xxx.zip]`
+  followed by `[Stored at: <absolute path>]`.
+- A folder the member shared, at the path given in their message.
+- A local path the member typed or picked themselves.
 
-- For a zip, run `unzip -l` first to list the archive, then extract it into a
-  temporary directory under the session working directory.
-- Keep the root `SKILL.md` (case-insensitive variants like `Skill.md` / `skill.md`
-  should be carried as `SKILL.md`) plus the Skill's companion files and folders
-  (scripts, references, templates, images, fonts, JSON, Office documents, etc.).
-- Exclude only packaging noise and disallowed security entries: `__MACOSX/`,
-  `.DS_Store`, symbolic links, native compiled executables (ELF / PE / Mach-O),
-  and nested archive files (`.zip`, `.tar`, `.tgz`, `.tar.gz`, `.7z`, `.rar`).
-- Read every kept file and carry it as base64.
+Use the path exactly as given. Never guess a path, and never scan beyond the
+path the member pointed at.
 
-## Propose the Skill
+## Hand the location to the tool — nothing else
 
-Call the `propose_project_skill` tool with:
+The app reads and validates the package itself. Your only job is to pass the
+LOCATION:
 
-- `name` and `description` taken from `SKILL.md` frontmatter when present; if
-  the Skill has no frontmatter, derive a concise name and description from the
-  first heading/paragraph of `SKILL.md` or the folder/archive name.
-- `icon` from the frontmatter when present.
-- `files`: one entry per kept file, `{ path, content_base64 }`.
+- Only "take a look": call `inspect_project_skill` with `sourcePath`. It is
+  read-only — it reports the Skill name, description, file list, and size, and
+  changes nothing.
+- Only when the member explicitly asks to install: call
+  `install_project_skill` with `sourcePath`. Never install merely because a
+  package was mentioned or inspected.
+- To save a Skill you authored yourself in this session, call
+  `propose_project_skill` with the folder location plus the display name,
+  description, and optional icon — the member confirms the draft card before
+  anything is saved.
 
-Default package limits (configurable by platform operators in Polo Admin): at
-most 200 files, 20 MiB per file, 100 MiB uncompressed total, and 50 MiB for the
-uploaded ZIP archive. The slug is derived by the platform — never rewrite the
-Skill's identity yourself.
+Never read, unzip, extract, or encode package files yourself, and never paste
+their contents into a reply, a code block, or another tool's arguments.
 
-When a package exceeds the active project skill limits (a single file, total
-uncompressed size, file count, or ZIP archive size), tell the member the exact
-offending file/limit from the error and how to proceed:
+## Rules for results and waiting
 
-- Remove unnecessary oversized assets (or split/host large media or datasets
-  externally) and re-try, or ask an admin to raise the Project Skill Policy
-  limits in the Admin console if the larger package is legitimately needed.
-- For large packages containing many binary assets (images, fonts, Office
-  templates) that are within the configured limits, the member can also use the
-  Import button on the Project Skills page directly without sending all base64
-  bytes through the model context.
+- Relay tool results honestly. If a check or install fails, tell the member
+  the reason the result gives, and stop — never retry automatically, and never
+  claim a Skill is installed or valid when the result does not say so.
+- If the result reports an existing same-name Skill, STOP and wait: the app
+  asks the member to decide in the input box. Do not call the tool again, do
+  not decide for the member, and do not restate the pending confirmation.
+- Do not repeat the member's local file paths back in your answer; the app's
+  result line already says what happened.
 
-## Report and wait
+## After the install succeeds
 
-After the tool call succeeds, report exactly:
-
-- One line: "✓ Unpacked and validated:" followed by the kept file list.
-- One line: "Once confirmed, it will be installed into the current project's
-  skill directory and become available to all project members."
-
-Then STOP and wait for the member to confirm the draft card. Do NOT claim the
-Skill is installed, do NOT write into any project or skill directory yourself,
-and do NOT call any admin or management API.
+Relay the result's one-line summary (the Skill's name and file count). There
+is nothing else to do: the app makes the Skill available to project members
+and surfaces it on the Skills page. Do NOT write into any project or Skill
+directory yourself and do NOT call any admin or management API.

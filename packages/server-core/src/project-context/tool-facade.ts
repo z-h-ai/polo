@@ -7,6 +7,8 @@ import type {
   ProposeProjectSkillResult,
   ProposeProjectPromptDraftInput,
   ProposeProjectPromptResult,
+  ProjectSkillInspectResult,
+  ProjectSkillInstallResult,
 } from '@polo-ai/session-tools-core'
 import type {
   PcEntryMutationResponse,
@@ -16,8 +18,16 @@ import type {
 import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
 import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES, deriveProjectPromptDescription } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
+import type { AppDecisionRequest } from '@polo-ai/session-tools-core'
+import {
+  APP_DECISION_NOTE_MAX_CHARS,
+  APP_DECISION_RENAME_MAX_CHARS,
+  APP_DECISION_SKILL_CONFLICT_OPTIONS,
+} from '@polo-ai/session-tools-core'
+import { randomUUID as randomDecisionId } from 'node:crypto'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
+import { validateFilePath } from '../handlers/utils'
 import {
   isProjectSessionAuthorizedNow,
   pcFetchProjectFile,
@@ -25,6 +35,13 @@ import {
   pcReadAsset,
   pcSearchAssets,
 } from './service'
+import {
+  installProjectSkillFromLocal,
+  inspectLocalSkillPackageSummary,
+  stageProjectSkillDraft,
+  type ProjectSkillChatInstallInput,
+} from '../project-skills/service'
+import { registerAppDecisionToken } from '../project-skills/decision-registry'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -77,6 +94,9 @@ type ProjectBoundSessionRecord = {
   id: string
   productSpaceId?: string
   projectId?: string
+  origin?: string
+  /** POO-205: the committed project identity snapshot (name at minimum). */
+  projectContext?: { name?: string }
 }
 
 export interface ProjectContextToolFacadeInput {
@@ -102,6 +122,24 @@ export interface ProjectContextToolFacadeInput {
  * host (SessionManager) closes over its HandlerDeps and calls this per agent
  * construction; the returned facade re-authorizes on every call.
  */
+
+/**
+ * POO-331 S2: map a thrown pskill/path error into the tools' structured
+ * failure. The raw message keeps its human head but loses the machine
+ * `[pskill-import …]` detail tail and any stack — the model never sees raw
+ * server error innards (D8).
+ */
+function skillToolFailure(error: unknown): { ok: false; error: string; message?: string } {
+  const code = (error as { code?: unknown } | null)?.code
+  const raw = error instanceof Error ? error.message : String(error)
+  const markerIndex = raw.lastIndexOf('[pskill-import ')
+  const message = (markerIndex >= 0 ? raw.slice(0, markerIndex) : raw).trim()
+  return {
+    ok: false,
+    error: typeof code === 'string' && code.length > 0 ? code : 'source_path_rejected',
+    ...(message ? { message } : {}),
+  }
+}
 export function createProjectContextToolFacade(input: ProjectContextToolFacadeInput): ProjectContextFacade | null {
   const { deps, sessionId, workspaceId } = input
 
@@ -292,10 +330,155 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       return { ok: true }
     },
 
-    // POO-253: emit a structured project skill draft event to the renderer for
-    // user confirmation. Performs NO DB write and NO disk write — re-verifies
-    // the session's current project authorization before emitting.
-    async proposeSkill(draft: ProposeProjectSkillDraftInput): Promise<ProposeProjectSkillResult> {
+    // POO-331 S2: read-only local package inspection. Re-verifies the
+    // session's CURRENT project authorization, runs the shared path
+    // validation (allowed dirs + sensitive list), then loads and validates
+    // the package with the exact page-import gates. ZERO writes; the result
+    // carries paths and sizes only, never file contents.
+    async inspectProjectSkillPackage(input: { sourcePath: string }): Promise<ProjectSkillInspectResult> {
+      const current = deps.sessionManager
+        .getSessions()
+        .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+      if (!isProjectSessionAuthorizedNow({
+        workspaceId,
+        sessionProductSpaceId: current?.productSpaceId ?? null,
+        sessionProjectId: current?.projectId ?? null,
+      })) {
+        return { ok: false, error: 'not_authorized' }
+      }
+      try {
+        await validateFilePath(input.sourcePath)
+        const summary = await inspectLocalSkillPackageSummary(input.sourcePath)
+        return {
+          ok: true,
+          name: summary.name,
+          description: summary.description,
+          ...(summary.icon ? { icon: summary.icon } : {}),
+          files: summary.files,
+          totalBytes: summary.totalBytes,
+        }
+      } catch (error) {
+        return skillToolFailure(error)
+      }
+    },
+
+    // POO-331 S2/S3: install a local skill package into the session's project.
+    // Re-verifies authorization, runs the shared path validation, then rides
+    // the chat-install orchestration (fresh/rename import mirrors the page
+    // import). A same-slug skill is NOT an error and NOT an install: the
+    // facade registers a decision token (D6 — session/space/project bound,
+    // exact manifest, allowed options, one-shot, 24h) and returns the
+    // DATA-ONLY AppDecisionRequest; the handler hands it to the host callback
+    // and the app asks the user in the input box.
+    // POO-331 S3 / D13 #12: Edit-Popover sessions are refused outright — the
+    // popover's ChatDisplay can never render the result row's jump callback.
+    async installProjectSkill(input: { sourcePath: string }): Promise<ProjectSkillInstallResult> {
+      const current = deps.sessionManager
+        .getSessions()
+        .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+      const productSpaceId = current?.productSpaceId
+      const projectId = current?.projectId
+      if (current?.origin === 'edit-popover') {
+        return { ok: false, error: 'popover_session_unsupported', message: '技能安装不支持在划词编辑浮层会话中使用' }
+      }
+      if (!isProjectSessionAuthorizedNow({
+        workspaceId,
+        sessionProductSpaceId: productSpaceId ?? null,
+        sessionProjectId: projectId ?? null,
+      }) || !productSpaceId || !projectId) {
+        return { ok: false, error: 'not_authorized' }
+      }
+      try {
+        await validateFilePath(input.sourcePath)
+      } catch (error) {
+        return skillToolFailure(error)
+      }
+      const installInput: ProjectSkillChatInstallInput = {
+        workspaceId,
+        productSpaceId,
+        projectId,
+        sourcePath: input.sourcePath,
+      }
+      try {
+        const result = await installProjectSkillFromLocal(deps, facadeRequestContext(workspaceId), installInput)
+        if (result.status === 'conflict') {
+          const transferId = `dt-${randomDecisionId()}`
+          // D6: the token — session + workspace + space + project + EXACT
+          // manifest (source path, content hash, file count) + allowed
+          // options + creation time. The model/renderer only ever see the
+          // opaque transferId.
+          registerAppDecisionToken({
+            transferId,
+            kind: 'skill_conflict',
+            sessionId,
+            workspaceId,
+            productSpaceId,
+            projectId,
+            existingSkillId: result.existing.skillId,
+            existingSkillVersion: result.existing.version,
+            suggestedSlug: result.suggestedSlug,
+            canDirectEdit: result.existing.canDirectEdit,
+            allowedOptionIds: APP_DECISION_SKILL_CONFLICT_OPTIONS,
+            manifest: {
+              sourcePath: input.sourcePath,
+              contentHash: result.contentHash,
+              fileCount: result.fileCount,
+              totalBytes: result.totalBytes,
+              name: result.incomingName,
+            },
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+          })
+          const decision: AppDecisionRequest = {
+            appDecisionVersion: 1,
+            kind: 'skill_conflict',
+            transferId,
+            projectName: current?.projectContext?.name || projectId,
+            manifest: {
+              kind: 'skill_package',
+              name: result.incomingName,
+              fileCount: result.fileCount,
+              totalBytes: result.totalBytes,
+            },
+            allowedOptionIds: [...APP_DECISION_SKILL_CONFLICT_OPTIONS],
+            canDirectEdit: result.existing.canDirectEdit,
+            existingSkillName: result.existing.name,
+            existingSkillVersion: result.existing.version,
+            suggestedSlug: result.suggestedSlug,
+            followUp: {
+              // D13 #8: rename asks for a new display name (contract name cap);
+              // a member without direct-edit rights must also fill a change
+              // note for the pending proposal (page "submit local copy" rule).
+              rename: { required: true, maxChars: APP_DECISION_RENAME_MAX_CHARS },
+              ...(result.existing.canDirectEdit ? {} : { note: { required: true, maxChars: APP_DECISION_NOTE_MAX_CHARS } }),
+            },
+          }
+          return {
+            ok: true,
+            status: 'conflict',
+            skillName: result.incomingName,
+            fileCount: result.fileCount,
+            existingSkillName: result.existing.name,
+            existingSkillVersion: result.existing.version,
+            canDirectEdit: result.existing.canDirectEdit,
+            suggestedSlug: result.suggestedSlug,
+            decision,
+          }
+        }
+        return { ok: true, status: 'installed', skillName: result.skill.name, fileCount: result.fileCount }
+      } catch (error) {
+        return skillToolFailure(error)
+      }
+    },
+
+    // POO-253 / POO-331 S6: stage a project skill draft from a LOCAL package.
+    // Re-verifies the session's current project authorization, runs the shared
+    // path validation, loads and validates the package with the exact
+    // page-import gates (structural validation moved here from the tool
+    // layer), registers the draft in main-process memory (24h), and emits the
+    // draft event — paths + sizes and a bounded SKILL.md preview, never bytes.
+    // NO DB write and NO disk write.
+    async stageSkillDraft(draft: ProposeProjectSkillDraftInput): Promise<ProposeProjectSkillResult> {
       const current = deps.sessionManager
         .getSessions()
         .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
@@ -311,9 +494,28 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       if (typeof input.emitProjectSkillDraft !== 'function') {
         return { ok: false, error: 'draft_channel_unavailable' }
       }
-      const draftId = randomUUID()
+      try {
+        await validateFilePath(draft.sourcePath)
+      } catch (error) {
+        return skillToolFailure(error)
+      }
+      let staged: Awaited<ReturnType<typeof stageProjectSkillDraft>>
+      try {
+        staged = await stageProjectSkillDraft({
+          sessionId,
+          workspaceId,
+          productSpaceId,
+          projectId,
+          sourcePath: draft.sourcePath,
+          name: draft.name,
+          description: draft.description,
+          ...(draft.icon ? { icon: draft.icon } : {}),
+        })
+      } catch (error) {
+        return skillToolFailure(error)
+      }
       const event: ProjectSkillDraftProposedEvent = {
-        draftId,
+        draftId: staged.draftId,
         sessionId,
         workspaceId,
         productSpaceId,
@@ -321,11 +523,12 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         name: draft.name,
         description: draft.description,
         ...(draft.icon ? { icon: draft.icon } : {}),
-        files: draft.files,
+        skillMdPreview: staged.skillMdPreview,
+        files: staged.files,
         createdAt: new Date().toISOString(),
       }
       input.emitProjectSkillDraft(event)
-      return { ok: true, draftId }
+      return { ok: true, draftId: staged.draftId }
     },
 
     // POO-305 (CMD-06): emit a structured project prompt draft to the

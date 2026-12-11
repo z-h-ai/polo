@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   AlertCircle,
@@ -17,7 +17,6 @@ import type {
 } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
 import {
-  decodeBase64Utf8,
   deriveProjectSkillSlug,
   extractProjectSkillErrorCode,
   formatSkillFileSize,
@@ -66,11 +65,9 @@ function ProjectSkillDraftCardItem({
   const [saving, setSaving] = useState(false)
   const [savedSkill, setSavedSkill] = useState<ProjectSkill | null>(null)
 
-  const skillMdPreview = useMemo(() => {
-    const entry = draft.files.find((file) => file.path === 'SKILL.md')
-    if (!entry) return ''
-    return decodeBase64Utf8(entry.content_base64)
-  }, [draft.files])
+  // POO-331 S6: the SKILL.md preview rides the event as bounded plain text —
+  // the package bytes never reach the renderer.
+  const skillMdPreview = draft.skillMdPreview
 
   const handleSave = useCallback(async () => {
     const trimmedName = editableName.trim()
@@ -79,21 +76,18 @@ function ProjectSkillDraftCardItem({
     setSaving(true)
     try {
       const slug = deriveProjectSkillSlug(trimmedName, draft.draftId)
+      // Save via pskill:create's draft branch: the card sends ONLY the draft id
+      // plus the (possibly edited) display fields — the service re-reads the
+      // package from the staged path, compares hashes, and creates with the
+      //「对话创建」source. No bytes cross this boundary.
       const res = await window.electronAPI.pskillCreate({
         workspaceId: scope.workspaceId,
         productSpaceId: scope.productSpaceId,
         projectId: scope.projectId,
+        draftId: draft.draftId,
         input: {
           slug,
           name: trimmedName,
-          description: draft.description,
-          ...(draft.icon ? { icon: draft.icon } : {}),
-          source: 'chat',
-          files: draft.files.map((file) => ({
-            path: file.path,
-            content: file.content_base64,
-            encoding: 'base64' as const,
-          })),
         },
       })
       setSlugConflict(false)
@@ -105,6 +99,8 @@ function ProjectSkillDraftCardItem({
       if (code === 'pskill_slug_conflict') {
         setSlugConflict(true)
         toast.error(t('projectSkills.draft.slugConflict'))
+      } else if (code === 'pskill_draft_changed') {
+        toast.error(t('projectSkills.draft.draftChanged'))
       } else {
         toast.error(t('projectSkills.draft.saveFailed'))
       }

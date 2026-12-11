@@ -26,6 +26,10 @@ import type {
 } from '../agent/index'
 import type { GoalProjection } from './goal'
 import type { ProjectAssetReference } from './project-context'
+// POO-331 S3: the appDecision payload shape is canonicalized in the
+// dependency-free session-tools-core (this import direction is the ONLY
+// allowed one — session-tools-core never imports @polo-ai/shared).
+import type { AppDecisionRequest } from '@polo-ai/session-tools-core'
 
 // Re-export generateMessageId for handler convenience
 export { generateMessageId } from '@polo-ai/core/types'
@@ -290,6 +294,17 @@ export interface QuestionRequest {
   createdAt: number
   questions: QuestionRequestQuestion[]
   invocationSource?: InvocationSource
+  /**
+   * POO-331 S3: app-issued decision request (a chat-side write tool asking the
+   * user to decide in the input box). ONLY the main process writes this field
+   * — a model-side `request_user_input` question NEVER carries it, and the
+   * renderer cannot choose which branch a later answer takes: the durable
+   * branch decision reads ONLY the persisted question. The payload is kind +
+   * data (an opaque transferId, project name, manifest summary, allowed
+   * option ids, follow-up specs) — execution resolves the main-process token,
+   * never anything the caller sent.
+   */
+  appDecision?: AppDecisionRequest
 }
 
 /** The answer to a single question. */
@@ -298,6 +313,12 @@ export interface QuestionAnswer {
   selectedOptionIds: string[]
   /** Free-text "Other" answer (UI-reserved `__other__` option). */
   otherText?: string
+  /**
+   * POO-331 S3: follow-up text for an app decision (rename's new name /
+   * overwrite's change note). Only read on the persisted-appDecision branch;
+   * length and requiredness are validated main-process side per the token.
+   */
+  text?: string
 }
 
 /** Structured answer payload delivered through respondToQuestion. */

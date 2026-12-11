@@ -776,6 +776,13 @@ export class ClaudeAgent extends BaseAgent {
         this.onDebug?.(`[ClaudeAgent] onQuestionRequested received: ${questions.length} question(s)`);
         return this.onQuestionRequested?.(questions, generationAtRequest);
       },
+      // POO-331 S3: forward the app-decision handoff with the generation the
+      // handler snapshotted at tool-call initiation — this registration never
+      // re-reads the mutable current generation at execution time.
+      onAppDecisionRequested: (decision, generationAtRequest) => {
+        this.onDebug?.(`[ClaudeAgent] onAppDecisionRequested received: ${decision.kind}`);
+        return this.onAppDecisionRequested?.(decision, generationAtRequest);
+      },
       // POO-134: forward the goal report with the generation the handler
       // snapshotted at tool-call initiation — this registration never re-reads
       // the mutable current generation at execution time.
