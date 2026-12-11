@@ -3,6 +3,7 @@ import { X, Image as ImageIcon } from "lucide-react"
 import { Spinner, FileTypeIcon, getFileTypeLabel } from "@polo-ai/ui"
 import { cn } from "@/lib/utils"
 import type { FileAttachment } from "../../../shared/types"
+import type { StoringAttachmentProgress } from "@/atoms/attachment-store"
 
 // Re-export for backward compatibility
 export { FileTypeIcon, getFileTypeLabel }
@@ -12,6 +13,8 @@ interface AttachmentPreviewProps {
   onRemove: (index: number) => void
   disabled?: boolean
   loadingCount?: number
+  /** POO-330 (A4): path-flow stores in flight — percent + thin bar (q5-a). */
+  storing?: StoringAttachmentProgress[]
 }
 
 /**
@@ -24,8 +27,8 @@ interface AttachmentPreviewProps {
  * - Horizontally scrollable when many files
  * - Loading placeholders while files are being read
  */
-export function AttachmentPreview({ attachments, onRemove, disabled, loadingCount = 0 }: AttachmentPreviewProps) {
-  if (attachments.length === 0 && loadingCount === 0) return null
+export function AttachmentPreview({ attachments, onRemove, disabled, loadingCount = 0, storing }: AttachmentPreviewProps) {
+  if (attachments.length === 0 && loadingCount === 0 && (storing?.length ?? 0) === 0) return null
 
   return (
     <div className="flex gap-2 px-4 py-3 border-b border-border/50 overflow-x-auto">
@@ -36,6 +39,12 @@ export function AttachmentPreview({ attachments, onRemove, disabled, loadingCoun
           onRemove={() => onRemove(index)}
           disabled={disabled}
         />
+      ))}
+      {/* POO-330 (A4): path-flow stores in flight — percent + thin bar, gone
+          when the store RPC returns. Transient; no remove affordance (the
+          send has already consumed the attachment). */}
+      {storing?.map(progress => (
+        <StoringAttachmentBubble key={progress.progressKey} storing={progress} />
       ))}
       {/* Loading placeholders */}
       {Array.from({ length: loadingCount }).map((_, i) => (
@@ -49,6 +58,49 @@ function LoadingBubble() {
   return (
     <div className="h-16 w-16 rounded-[8px] bg-background shadow-minimal flex items-center justify-center shrink-0">
       <Spinner className="text-muted-foreground" />
+    </div>
+  )
+}
+
+/**
+ * POO-330 (A4): a path-flow attachment being stream-copied into the session
+ * dir at send time — same document-bubble layout as the staged chip, with
+ * the type-label row replaced by a thin progress bar + percentage (design
+ * q5-a). Existing tokens only (h-1 bar, bg-muted track, bg-accent fill,
+ * muted-foreground percent — the GenUICard running-progress pattern).
+ */
+function StoringAttachmentBubble({ storing }: { storing: StoringAttachmentProgress }) {
+  const percent = storing.totalBytes > 0
+    ? Math.min(100, Math.floor((storing.copiedBytes / storing.totalBytes) * 100))
+    : 0
+
+  return (
+    <div
+      className="relative group shrink-0 select-none"
+      data-testid="storing-attachment"
+      data-storing-key={storing.progressKey}
+    >
+      <div className="h-16 flex items-center gap-2.5 rounded-[8px] bg-foreground/5 pl-1.5 pr-3">
+        {/* A4-like preview */}
+        <div className="h-12 w-9 rounded-[6px] overflow-hidden bg-background shadow-minimal flex items-center justify-center shrink-0">
+          <FileTypeIcon type={storing.type} mimeType={storing.mimeType} className="h-5 w-5" />
+        </div>
+        {/* Filename + thin progress bar + percent */}
+        <div className="flex flex-col min-w-0 max-w-[160px] gap-1.5">
+          <span className="text-xs font-medium truncate" title={storing.name}>
+            {storing.name}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <div className="h-1 flex-1 rounded-full bg-muted overflow-hidden">
+              <div
+                className="h-full rounded-full bg-accent transition-all duration-300"
+                style={{ width: `${percent}%` }}
+              />
+            </div>
+            <span className="shrink-0 text-[14px] text-muted-foreground tabular-nums">{percent}%</span>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
