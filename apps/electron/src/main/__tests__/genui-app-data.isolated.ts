@@ -473,10 +473,11 @@ describe('P2-1 declared-file auto-refresh', () => {
     // Initial injection already delivered v1.
     expect(fake.uiStates.length).toBe(1)
     // Settle before the watched write: observeWithWatch's writeAppDocument
-    // rewrote index.html inside the SAME watched directory, and the platform
-    // watcher coalesces near-simultaneous writes into ONE event that may
-    // carry the other path's name — which the product's basename filter
-    // (correctly) drops. The gap keeps the v2 event attributable.
+    // rewrote index.html in the nested genui-apps/app-1 subdirectory of the
+    // SAME watched tree, and the platform watcher coalesces near-simultaneous
+    // writes into ONE event that may carry the other path's name — which the
+    // product's basename filter (correctly) drops. The gap keeps the v2 event
+    // attributable.
     await new Promise(resolve => setTimeout(resolve, 500))
 
     writeFileSync(join(dataDir, 'state.json'), '{"v":2}', 'utf-8')
@@ -506,8 +507,9 @@ describe('P2-1 declared-file auto-refresh', () => {
     writeFileSync(join(dataDir, 'state.json'), '{"v":0}', 'utf-8')
     observeWithWatch(fake.bridge)
     // Same settle rationale as the single-change test above: separate the
-    // observe-time index.html write from the watched writes so burst events
-    // stay attributable to state.json.
+    // observe-time index.html write (nested genui-apps/app-1 subdirectory of
+    // the watched tree) from the watched writes so burst events stay
+    // attributable to state.json.
     await new Promise(resolve => setTimeout(resolve, 500))
 
     // Rapid-fire writes inside one debounce window.
@@ -529,7 +531,10 @@ describe('P2-1 declared-file auto-refresh', () => {
     // declaration match, not by which bridge happens to be installed.
     const fake = createFakeBridge()
     writeFileSync(join(dataDir, 'state.json'), '{"v":1}', 'utf-8')
-    writeFileSync(join(dataDir, 'theirs.json'), '{"v":1}', 'utf-8')
+    // Distinguishable from state.json's content, so any sess-other push whose
+    // state is not exactly its own declared file's content is a broadcast
+    // (POO-333 审查修复 P2-2).
+    writeFileSync(join(dataDir, 'theirs.json'), '{"v":1,"file":"theirs"}', 'utf-8')
     setGenUiAppDataDeps({
       bridge: fake.bridge,
       resolveSessionDataPath: () => dataDir,
@@ -550,12 +555,12 @@ describe('P2-1 declared-file auto-refresh', () => {
     // Both cards hold their attach-time injection now.
     const pushesAfterMount = fake.uiStates.length
     // Settle before the watched write: observe #2's writeAppDocument rewrites
-    // index.html inside the SAME watched directory, and the platform watcher
-    // coalesces near-simultaneous writes into ONE event that may carry the
-    // OTHER path's name — the product's basename filter (correctly) drops
-    // such an unattributable event. The settle gap keeps the change event
-    // attributable to state.json. This is fixture-write hygiene, not a
-    // behavior change.
+    // index.html in the nested genui-apps/app-1 subdirectory of the SAME
+    // watched tree, and the platform watcher coalesces near-simultaneous
+    // writes into ONE event that may carry the OTHER path's name — the
+    // product's basename filter (correctly) drops such an unattributable
+    // event. The settle gap keeps the change event attributable to state.json.
+    // This is fixture-write hygiene, not a behavior change.
     await new Promise(resolve => setTimeout(resolve, 500))
 
     writeFileSync(join(dataDir, 'state.json'), '{"v":2}', 'utf-8')
@@ -563,12 +568,18 @@ describe('P2-1 declared-file auto-refresh', () => {
       fake.uiStates.some(push => push.sessionId === SESSION_ID && (push.state as { v?: number })?.v === 2))
     expect(delivered).toBe(true)
     // The other session's card — which declared theirs.json, not state.json —
-    // must never receive the changed file's content: point-to-point per
-    // declaration, never a broadcast. (A platform replay of its OWN pre-watch
-    // theirs.json write may legitimately re-push its own v1 — that is
-    // declaration-matched routing too, not a broadcast.)
-    expect(fake.uiStates.slice(pushesAfterMount).filter(push =>
-      push.sessionId === 'sess-other' && (push.state as { v?: number })?.v === 2).length).toBe(0)
+    // must only ever receive the content of its OWN declared file: every
+    // post-mount sess-other push equals theirs.json's content exactly. A
+    // state.json value ({v:1} or the fresh {v:2}) reaching sess-other would be
+    // a broadcast. (A platform replay of sess-other's own pre-watch theirs.json
+    // write legitimately re-pushes {v:1,file:'theirs'} — declaration-matched
+    // routing, covered by this equality.)
+    const otherPushes = fake.uiStates
+      .slice(pushesAfterMount)
+      .filter(push => push.sessionId === 'sess-other')
+    for (const push of otherPushes) {
+      expect(push.state).toEqual({ v: 1, file: 'theirs' })
+    }
   })
 
   it('stops pushing after the guest is released and unregisters the watcher', async () => {
