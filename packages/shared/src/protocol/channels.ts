@@ -315,6 +315,14 @@ export const RPC_CHANNELS = {
     // POO-177 QUOTA-01: manual billing refresh, preflight read on the local
     // trusted Admin session.
     REFRESH_BILLING: 'admin:refreshBilling',
+    // POO-326: display gates for the three embedded console entries; a
+    // preflight read bound to the local trusted Admin session.
+    LIST_ADMIN_ENTRIES: 'admin:listAdminEntries',
+    // POO-326: console handoff ticket (polo-admin POL-353) — minted on the
+    // local trusted Admin session only; the ticket travels back as a URL
+    // fragment for the embedded console partition, never through a workspace
+    // server.
+    CONSOLE_HANDOFF: 'admin:consoleHandoff',
   },
   memberCircles: {
     // Member-side circle reads/writes (POO-70 C1). Trusted-session only:

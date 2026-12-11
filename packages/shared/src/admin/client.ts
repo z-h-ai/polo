@@ -280,6 +280,8 @@ import {
   type AdminRecordAppUsageResponse,
   type AdminFinishAppRunInput,
   type AdminFinishAppRunResponse,
+  type AdminEntries,
+  type ConsoleHandoffTarget,
 } from './types.ts';
 import { z, type ZodType } from 'zod';
 import {
@@ -299,6 +301,9 @@ import {
   AdminValidateResponseSchema,
   PaymentHandoffTicketSchema,
   type PaymentHandoffTicket,
+  AdminEntriesResponseSchema,
+  ConsoleHandoffTicketSchema,
+  type ConsoleHandoffTicket,
   AirdropSsoTicketSchema,
   type AirdropSsoTicket,
   SendPhoneAuthCodeResponseSchema,
@@ -393,6 +398,7 @@ import {
   LOCAL_ADMIN_ERROR_CODES,
   SUPPORT_REPORT_ERROR_CODES,
   SUPPORT_REPORT_RATE_LIMIT_WINDOWS,
+  CONSOLE_HANDOFF_ERROR_CODES,
   type SupportReportRateLimitWindow,
 } from './types.ts';
 import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
@@ -493,6 +499,11 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // POO-226: wire codes of the public feedback endpoint, so a refused report
   // lands in the diagnostic log as `rate_limited` rather than `VALIDATION_ERROR`.
   ...Object.values(SUPPORT_REPORT_ERROR_CODES),
+  // POO-326: console-handoff wire codes (POL-353). Without this registration
+  // a 403 `phone_verification_required` / `creator_qualification_required` or
+  // a 401 `source_session_invalid` would degrade to a status-derived code and
+  // the renderer could no longer tell the three handoff outcomes apart.
+  ...Object.values(CONSOLE_HANDOFF_ERROR_CODES),
 ]);
 
 const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
@@ -1015,6 +1026,51 @@ export class AdminClient {
     const parsed = PaymentHandoffTicketSchema.safeParse(data);
     if (!parsed.success) {
       throw new AdminError('Admin payment handoff response is invalid', 'SERVER_ERROR');
+    }
+    return parsed.data;
+  }
+
+  /**
+   * POO-326: reads the admin-entries display gates (contract C6). The
+   * response is parsed tolerantly — `canCreate` and `consoleHandoff` are
+   * optional and malformed values degrade to "not supported" at the consumer,
+   * never fail the whole read.
+   */
+  async listAdminEntries(accessToken: string, options?: { signal?: AbortSignal }): Promise<AdminEntries> {
+    const data = await this.request<unknown>('/api/me/admin-entries', {
+      method: 'GET',
+      accessToken,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const parsed = AdminEntriesResponseSchema.safeParse(data);
+    if (!parsed.success) {
+      throw new AdminError('Admin entries response is invalid', 'SERVER_ERROR');
+    }
+    const { enterprise, creator, consoleHandoff } = parsed.data;
+    return {
+      enterprise,
+      creator,
+      ...(consoleHandoff !== undefined ? { consoleHandoff } : {}),
+    };
+  }
+
+  /**
+   * POO-326: exchanges the current business Bearer for a single-use console
+   * handoff ticket (polo-admin POL-353, contract C1). Sent with
+   * `redirect: 'manual'` and parsed against the strict four-field DTO exactly
+   * like the payment handoff: a handoff endpoint never redirects, and a
+   * server answer with extra or missing fields fails closed.
+   */
+  async issueConsoleHandoff(accessToken: string, target: ConsoleHandoffTarget): Promise<ConsoleHandoffTicket> {
+    const data = await this.request<unknown>('/api/auth/console-handoff/issue', {
+      method: 'POST',
+      accessToken,
+      body: { target },
+      redirect: 'manual',
+    });
+    const parsed = ConsoleHandoffTicketSchema.safeParse(data);
+    if (!parsed.success) {
+      throw new AdminError('Admin console handoff response is invalid', 'SERVER_ERROR');
     }
     return parsed.data;
   }

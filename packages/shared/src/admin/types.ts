@@ -535,6 +535,72 @@ export type SupportReportErrorCode = (typeof SUPPORT_REPORT_ERROR_CODES)[keyof t
 export const SUPPORT_REPORT_RATE_LIMIT_WINDOWS = ['minute', 'day', 'global'] as const;
 export type SupportReportRateLimitWindow = (typeof SUPPORT_REPORT_RATE_LIMIT_WINDOWS)[number];
 
+/**
+ * POO-326: wire codes of the console-handoff endpoints (polo-admin POL-353,
+ * `POST /api/auth/console-handoff/issue`). Registered so the renderer and
+ * server-core branch on the real code instead of a status-derived fallback.
+ * `phone_verification_required` is shared with the client-enterprise contract
+ * (already joined via ClientEnterpriseErrorCode and registered through its
+ * spread); it is listed here as well so the handoff error surface stays in
+ * one place — the Set dedupes, the union literal is identical.
+ */
+export const CONSOLE_HANDOFF_ERROR_CODES = {
+  /** `target=enterprise` but the account has no verified phone number (403). */
+  phoneVerificationRequired: 'phone_verification_required',
+  /** `target=creator` but the account has no creator qualification row (403). */
+  creatorQualificationRequired: 'creator_qualification_required',
+  /** The desktop Bearer's source session is gone; the user must sign in again (401). */
+  sourceSessionInvalid: 'source_session_invalid',
+} as const;
+
+export type ConsoleHandoffErrorCode = (typeof CONSOLE_HANDOFF_ERROR_CODES)[keyof typeof CONSOLE_HANDOFF_ERROR_CODES];
+
+/** POO-326: which embedded console a handoff ticket/capability refers to. */
+export type ConsoleHandoffTarget = 'enterprise' | 'creator';
+
+/** POO-326 `GET /api/me/admin-entries` — the enterprise entry object. */
+export interface AdminEntriesEnterprise {
+  visible: boolean;
+  entry: string;
+  /** POL-354: per-space membership list when the server includes it. Not consumed by the desktop. */
+  enterprises?: readonly unknown[];
+  /** POL-354: true only when the account holds NO valid Owner/Manager role anywhere. */
+  canCreate?: boolean;
+}
+
+/** POO-326 `GET /api/me/admin-entries` — the creator entry object. */
+export interface AdminEntriesCreator {
+  visible: boolean;
+  qualification?: unknown;
+  entry: string;
+}
+
+/**
+ * POO-326: explicit "this backend supports embedded console handoff" marker
+ * (contract C6), AFTER the consumer's capability judgment: `landing` is a
+ * valid single-`/` path starting with `/console/handoff` and `targets` only
+ * carries known values. The wire field arrives unvalidated (see
+ * {@link AdminEntries}); missing or malformed both degrade to "not
+ * supported", so this type is the renderer's parsed result, not the wire
+ * shape.
+ */
+export interface AdminConsoleHandoffCapability {
+  landing: string;
+  targets: readonly ConsoleHandoffTarget[];
+}
+
+/** POO-326 `GET /api/me/admin-entries` normalized payload. */
+export interface AdminEntries {
+  enterprise: AdminEntriesEnterprise;
+  creator: AdminEntriesCreator;
+  /**
+   * Raw `consoleHandoff` wire value, unvalidated: missing = backend not
+   * upgraded; malformed = the consumer's capability judgment treats it as
+   * missing (with a diagnostic log). Never fails the whole response.
+   */
+  consoleHandoff?: unknown;
+}
+
 export type AdminErrorCode =
   | 'INVALID_CREDENTIALS'
   | 'ACCOUNT_DISABLED'
@@ -601,7 +667,10 @@ export type AdminErrorCode =
   | ProjectSkillsErrorCode
   | ProjectPromptsErrorCode
   | LocalAdminErrorCode
-  | SupportReportErrorCode;
+  | SupportReportErrorCode
+  // POO-326 console-handoff wire codes (POL-353); the safe-message map has no
+  // entries for these — callers branch on the code itself.
+  | ConsoleHandoffErrorCode;
 
 export interface AdminErrorDetails {
   retryAfter?: number;

@@ -2332,6 +2332,132 @@ describe('AdminClient POO-112 browser payment handoff', () => {
   });
 });
 
+describe('AdminClient POO-326 admin-entries', () => {
+  const entriesBase = {
+    enterprise: { visible: true, entry: '/enterprise/org-a/members', canCreate: false },
+    creator: { visible: true, qualification: 'active', entry: '/creator-center' },
+    consoleHandoff: { landing: '/console/handoff', targets: ['enterprise', 'creator'] },
+  };
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    fetchCalls = [];
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('reads the entries endpoint with the Bearer and returns the normalized payload', async () => {
+    mockJsonFetch(entriesBase);
+    const client = new AdminClient('https://admin.example.com');
+    const entries = await client.listAdminEntries('access-token');
+    expect(entries).toEqual(entriesBase);
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/me/admin-entries');
+    expect(fetchCalls[0]!.init.method).toBe('GET');
+    expect((fetchCalls[0]!.init.headers as Record<string, string>).Authorization).toBe('Bearer access-token');
+  });
+
+  it('keeps the response parseable when canCreate and consoleHandoff are missing (backend not upgraded)', async () => {
+    mockJsonFetch({
+      enterprise: { visible: true, entry: '/enterprise/org-a/members' },
+      creator: { visible: false, entry: '/creator-workbench/login' },
+    });
+    const client = new AdminClient('https://admin.example.com');
+    const entries = await client.listAdminEntries('access-token');
+    expect(entries.enterprise.visible).toBe(true);
+    expect(entries.enterprise.canCreate).toBeUndefined();
+    expect(entries.creator.entry).toBe('/creator-workbench/login');
+    expect(entries.consoleHandoff).toBeUndefined();
+  });
+
+  it('keeps unknown server fields without failing the read', async () => {
+    mockJsonFetch({
+      ...entriesBase,
+      enterprise: { ...entriesBase.enterprise, enterprises: [{ id: 'org-a', role: 'owner' }] },
+      newServerField: { whatever: true },
+    });
+    const client = new AdminClient('https://admin.example.com');
+    const entries = await client.listAdminEntries('access-token');
+    expect(entries.enterprise.canCreate).toBe(false);
+  });
+
+  it('fails closed when a core gate field is missing or of the wrong type', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    mockJsonFetch({ ...entriesBase, creator: { qualification: 'active', entry: '/creator-center' } });
+    await expect(client.listAdminEntries('access-token'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    mockJsonFetch({ ...entriesBase, enterprise: { visible: 'yes', entry: '/enterprise/x' } });
+    await expect(client.listAdminEntries('access-token'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+});
+
+describe('AdminClient POO-326 console handoff ticket', () => {
+  const ticketBase = {
+    ticket: 'A'.repeat(43),
+    expiresAt: '2026-12-11T12:01:00.000Z',
+    accountId: 'account-a',
+    target: 'enterprise' as const,
+  };
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    fetchCalls = [];
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('issues a handoff with the Bearer, the exact target, and a manual redirect policy', async () => {
+    mockJsonFetch(ticketBase);
+    const client = new AdminClient('https://admin.example.com');
+    const ticket = await client.issueConsoleHandoff('access-token', 'enterprise');
+    expect(ticket).toEqual(ticketBase);
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/console-handoff/issue');
+    expect(fetchCalls[0]!.init.method).toBe('POST');
+    expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({ target: 'enterprise' }));
+    expect((fetchCalls[0]!.init.headers as Record<string, string>).Authorization).toBe('Bearer access-token');
+    expect(fetchCalls[0]!.init.redirect).toBe('manual');
+  });
+
+  it('fails closed on a response that carries a URL, landing, or any extra field', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    mockJsonFetch({ ...ticketBase, url: 'https://admin.example.com/console/handoff' });
+    await expect(client.issueConsoleHandoff('access-token', 'enterprise'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    mockJsonFetch({ ...ticketBase, landing: '/console/handoff' });
+    await expect(client.issueConsoleHandoff('access-token', 'enterprise'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    mockJsonFetch({ ...ticketBase, target: 'workspace' });
+    await expect(client.issueConsoleHandoff('access-token', 'enterprise'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+
+  it('maps the three handoff wire codes without degrading them to status codes', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    // 403 phone_verification_required: no verified phone on the enterprise target.
+    mockJsonFetch({ errorCode: 'phone_verification_required' }, 403);
+    await expect(client.issueConsoleHandoff('access-token', 'enterprise'))
+      .rejects.toMatchObject({ errorCode: 'phone_verification_required', status: 403 });
+    // 403 creator_qualification_required: no creator qualification row.
+    mockJsonFetch({ errorCode: 'creator_qualification_required' }, 403);
+    await expect(client.issueConsoleHandoff('access-token', 'creator'))
+      .rejects.toMatchObject({ errorCode: 'creator_qualification_required', status: 403 });
+    // 401 source_session_invalid: the desktop Bearer's source session is gone.
+    mockJsonFetch({ errorCode: 'source_session_invalid' }, 401);
+    await expect(client.issueConsoleHandoff('access-token', 'enterprise'))
+      .rejects.toMatchObject({ errorCode: 'source_session_invalid', status: 401 });
+    // 404 not-upgraded backend: NOT_FOUND carries the status for the fallback.
+    mockJsonFetch({ error: 'not_found' }, 404);
+    await expect(client.issueConsoleHandoff('access-token', 'enterprise'))
+      .rejects.toMatchObject({ errorCode: 'NOT_FOUND', status: 404 });
+    // Each denial is backed by exactly one request — no silent retries.
+    expect(fetchCalls).toHaveLength(1);
+  });
+});
+
 describe('AdminClient POO-229 AirDrop single sign-on ticket', () => {
   const ticket = 'A'.repeat(43);
 

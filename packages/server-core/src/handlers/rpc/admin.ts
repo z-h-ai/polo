@@ -2,6 +2,11 @@ import { requireMemberCircleAppAdmission, MemberCircleAdmissionError } from '@po
 import {setBrowserPolicyReader} from '../../runtime/browser-policy'
 import { paymentHandoffUrl } from './payment-handoff'
 import {
+  AdminConsoleHandoffRpcInputSchema,
+  consoleHandoffUrl,
+  isValidConsoleHandoffLanding,
+} from './console-handoff'
+import {
   AdminClient,
   AdminError,
   type AdminErrorDetails,
@@ -289,6 +294,10 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.admin.PAYMENT_HANDOFF,
   // POO-177 QUOTA-01: manual billing refresh — a scoped preflight read.
   RPC_CHANNELS.admin.REFRESH_BILLING,
+  // POO-326: admin-entries gates + console handoff ticket — both resolve on
+  // the local trusted Admin session with scoped-read error semantics.
+  RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES,
+  RPC_CHANNELS.admin.CONSOLE_HANDOFF,
   RPC_CHANNELS.productSpace.LIST_SKILLS,
 ] as const
 
@@ -2535,6 +2544,52 @@ export function registerAdminHandlers(
       }
       return { url: paymentHandoffUrl(requireAdminUrl(), ticket), accountId, productSpaceId: space.id }
     })
+  })
+
+  // POO-326: admin-entries display gates (contract C6) for the three embedded
+  // console entries. A scoped read: a denied/failed read proves nothing about
+  // the session, so 403/404 stay in-page (the renderer falls back to cached
+  // gates or hides the entries) and only a true 401/account_disabled ends the
+  // desktop login.
+  server.handle(RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES, async () => {
+    return callOrganization('listAdminEntries', async (client, accessToken) => {
+      const entries = await client.listAdminEntries(accessToken)
+      return { ...entries }
+    }, { scopedRead: true })
+  })
+
+  // POO-326: single-use console handoff ticket (polo-admin POL-353, contract
+  // C1). Account-level, no ProductSpace fence — the renderer re-checks the
+  // account before and after. Scoped-read semantics: a handoff refusal (403
+  // phone/qualification, 404 not-upgraded, 429 rate limit) is an entry-level
+  // outcome the renderer acts on; it must NOT end the desktop login. The
+  // landing path is validated here against the shared rule before any admin
+  // call, and the returned ticket is re-checked against the trusted account
+  // and the requested target before the fragment URL leaves the process.
+  server.handle(RPC_CHANNELS.admin.CONSOLE_HANDOFF, async (_ctx, rawInput: unknown) => {
+    const parsedInput = AdminConsoleHandoffRpcInputSchema.safeParse(rawInput)
+    if (!parsedInput.success) {
+      return {
+        success: false as const,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Console handoff request is invalid',
+      }
+    }
+    const { target, landing } = parsedInput.data
+    if (!isValidConsoleHandoffLanding(landing)) {
+      return {
+        success: false as const,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Console handoff landing path is invalid',
+      }
+    }
+    return callOrganization('consoleHandoff', async (client, accessToken, accountId) => {
+      const ticket = await client.issueConsoleHandoff(accessToken, target)
+      if (ticket.accountId !== accountId || ticket.target !== target) {
+        throw new AdminError('Console handoff ticket does not match the current account', 'FORBIDDEN')
+      }
+      return { url: consoleHandoffUrl(requireAdminUrl(), landing, ticket), accountId, target }
+    }, { scopedRead: true })
   })
 
 

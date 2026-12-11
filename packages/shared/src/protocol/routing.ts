@@ -534,6 +534,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // The billing refresh is a preflight read bound to the device's own trusted
   // Admin session; it must never be proxied to a workspace server.
   RPC_CHANNELS.admin.REFRESH_BILLING,
+  // POO-326: admin-entries gates and the console handoff ticket resolve on
+  // the device's own trusted Admin session (same boundary as the payment
+  // handoff); the handoff ticket must never cross a workspace server.
+  RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES,
+  RPC_CHANNELS.admin.CONSOLE_HANDOFF,
   // POO-225: backs up and rebuilds the device's own unreadable credential
   // file under the local write lock; never proxied to a workspace server
   // (unlike credentials.HEALTH_CHECK, which is remote-eligible).
