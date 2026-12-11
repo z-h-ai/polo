@@ -102,8 +102,10 @@ mock.module('../deep-link-log', () => ({
 
 const {
   adminConsolePartitionForAccount,
+  paymentCenterPartitionForScope,
 } = await import('../../shared/tab-browser-partition')
 const {
+  __attachWebviewPermissionHandlersForTests,
   __resetWebviewSecurityForTests,
   installWebviewSecurityHandlers,
   setAdminConsoleDownloadInstaller,
@@ -423,5 +425,40 @@ describe('webview-security admin console gate (POO-326 U5)', () => {
     expect(serialized).toContain('"hasTicket":true')
     expect(serialized).toContain('"origin":"https://evil.example.com"')
     expect(serialized).toContain('"path":"/console/handoff"')
+  })
+
+  it('redirects a misrouted admin partition from the generic webview policy to the narrowed console set, leaving the payment redirect intact', () => {
+    // A future call site that misroutes an admin partition into the generic
+    // attach handler must land on the narrowed console set — never on the
+    // loose browser allow list (which allows everything denied below).
+    __attachWebviewPermissionHandlersForTests(ENTERPRISE_PARTITION)
+    const adminSes = sessions.get(ENTERPRISE_PARTITION)!
+    expect(adminSes.permissionChecks).toBe(1)
+    expect(adminSes.permissionRequests).toBe(1)
+    expect(adminSes.permissionCheckHandler!({}, 'clipboard-sanitized-write', ADMIN_ORIGIN)).toBe(true)
+    expect(adminSes.permissionCheckHandler!({}, 'fullscreen', ADMIN_ORIGIN)).toBe(true)
+    for (const denied of ['geolocation', 'media', 'notifications', 'clipboard-read', 'pointerLock', 'window-management', 'idle-detection']) {
+      expect(adminSes.permissionCheckHandler!({}, denied, ADMIN_ORIGIN)).toBe(false)
+    }
+    // The redirect path arms ONLY the permission handlers — the save-dialog
+    // download installer stays owned by the dedicated will-attach branch.
+    expect(downloadInstalls).toEqual([])
+
+    // The payment redirect through the same handler is unaffected: the
+    // partition lands on its own narrowed install, and the admin install
+    // above is not disturbed.
+    const paymentPartition = paymentCenterPartitionForScope({ accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: 'ws-1' })
+    __attachWebviewPermissionHandlersForTests(paymentPartition)
+    const paymentSes = sessions.get(paymentPartition)!
+    expect(paymentSes.permissionChecks).toBe(1)
+    expect(paymentSes.permissionRequests).toBe(1)
+    expect(paymentSes.permissionCheckHandler!({}, 'clipboard-sanitized-write', ADMIN_ORIGIN)).toBe(true)
+    expect(paymentSes.permissionCheckHandler!({}, 'geolocation', ADMIN_ORIGIN)).toBe(false)
+    expect(adminSes.permissionCheckHandler!({}, 'geolocation', ADMIN_ORIGIN)).toBe(false)
+    expect(downloadInstalls).toEqual([])
+
+    // Idempotent per partition: a repeat call does not reinstall.
+    __attachWebviewPermissionHandlersForTests(ENTERPRISE_PARTITION)
+    expect(sessions.get(ENTERPRISE_PARTITION)!.permissionChecks).toBe(1)
   })
 })

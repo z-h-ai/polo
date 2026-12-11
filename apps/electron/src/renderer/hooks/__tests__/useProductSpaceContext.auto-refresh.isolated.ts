@@ -420,3 +420,130 @@ describe('成员丢失兜底在带围栏读取下照常发布 (POO-326 review fi
     expect(result.current.flowState).toBe('ready')
   })
 })
+
+describe('兜底事务提交后的发布前丢弃保持静默 (POO-326 re-review)', () => {
+  const personalOnly = (): ListResult => ({
+    success: true,
+    personalProductSpaceId: personalId,
+    productSpaces: [personalSpace],
+  })
+
+  it('兜底事务期间发起切换：提交的个人选择保持，发布被静默丢弃，flowState 不改写为 error', async () => {
+    const { result } = renderHook(useHarness)
+    expect(await boot(result)).toBe('ready')
+    expect(result.current.activeProductSpaceId).toBe('space-ent')
+    const verifiedBefore = result.current.membershipListVerified
+
+    fakeNow += 60_000
+    listResult = personalOnly()
+
+    // Park the personal-fallback transaction on its trusted PREPARE: the
+    // hazard (a switch REQUEST) arrives while the transaction is in flight,
+    // after the pre-transaction fence checks have already passed.
+    let releasePrepare!: () => void
+    const gatedPrepare = new Promise<{ success: true; token: string; executions: never[] }>(resolve => {
+      releasePrepare = () => resolve({ success: true, token: `token-${personalId}`, executions: [] })
+    })
+    let prepareCalls = 0
+    Object.defineProperty(window.electronAPI, 'productSpacePrepareSwitch', {
+      configurable: true,
+      value: async (targetProductSpaceId: string) => {
+        prepareCalls += 1
+        return prepareCalls === 1
+          ? gatedPrepare
+          : { success: true as const, token: `token-${targetProductSpaceId}`, executions: [] }
+      },
+    })
+
+    let reading: Promise<ProductSpaceSummary[] | null> = Promise.resolve(null)
+    await act(async () => {
+      reading = result.current.refreshProductSpacesIfStale()
+    })
+    expect(prepareCalls).toBe(1)
+
+    // The request targets the STILL-ACTIVE space, so it stays a pure intent
+    // bump (requestSwitch returns before opening a competing transaction) —
+    // isolating the publication CAS under test from switch machinery.
+    await act(async () => {
+      await result.current.requestSwitch('space-ent')
+    })
+    expect(prepareCalls).toBe(1)
+
+    await act(async () => {
+      releasePrepare()
+      expect(await reading).toBeNull()
+    })
+
+    // The fallback transaction itself committed: Main moved to personal AND
+    // the committed selection stays the published projection.
+    expect(declaredActiveSpace).toBe(personalId)
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+    // The fetched personal-only list was NOT published: the stale projection
+    // stands, its verified marker untouched by the discard.
+    expect(result.current.allProductSpaces.map(space => space.id as string)).toEqual([personalId, 'space-ent'])
+    expect(result.current.membershipListVerified).toBe(verifiedBefore)
+    // The discard is silent — no error rewrite anywhere on this path.
+    expect(result.current.flowState).toBe('ready')
+    expect(result.current.error).toBeNull()
+  })
+
+  it('兜底事务期间换账号：结果同样静默丢弃，提交的个人选择保持', async () => {
+    const { result } = renderHook(useHarness)
+    expect(await boot(result)).toBe('ready')
+    expect(result.current.activeProductSpaceId).toBe('space-ent')
+
+    fakeNow += 60_000
+    listResult = personalOnly()
+
+    // Park the personal-fallback transaction on its trusted COMMIT: prepare
+    // and stop phases complete, the Main fence move is the one step in
+    // flight when the account scope is torn down.
+    let releasePrepare!: () => void
+    const gatedPrepare = new Promise<{ success: true; token: string; executions: never[] }>(resolve => {
+      releasePrepare = () => resolve({ success: true, token: `token-${personalId}`, executions: [] })
+    })
+    let releaseCommit!: () => void
+    const gatedCommit = new Promise<{ success: true }>(resolve => {
+      releaseCommit = () => resolve({ success: true })
+    })
+    Object.defineProperty(window.electronAPI, 'productSpacePrepareSwitch', {
+      configurable: true,
+      value: async () => gatedPrepare,
+    })
+    Object.defineProperty(window.electronAPI, 'productSpaceCommitSwitch', {
+      configurable: true,
+      value: async (token: string, targetProductSpaceId: string) => {
+        if (!token.startsWith('token-')) return { success: false as const, errorCode: 'SWITCH_TRANSACTION_INVALID' }
+        declaredActiveSpace = targetProductSpaceId
+        return gatedCommit
+      },
+    })
+
+    let reading: Promise<ProductSpaceSummary[] | null> = Promise.resolve(null)
+    await act(async () => {
+      reading = result.current.refreshProductSpacesIfStale()
+    })
+    await act(async () => {
+      releasePrepare()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    // Now parked inside the commit: tearing the account scope down here is
+    // the post-transaction hazard the publication CAS must catch.
+    await act(async () => {
+      result.current.clearAccount()
+    })
+    await act(async () => {
+      releaseCommit()
+      expect(await reading).toBeNull()
+    })
+
+    // Main moved to personal — the committed selection is kept — and the
+    // discarded refresh never published its fetched list over the torn-down
+    // projection, silently.
+    expect(declaredActiveSpace).toBe(personalId)
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+    expect(result.current.allProductSpaces).toEqual([])
+    expect(result.current.flowState).toBe('ready')
+    expect(result.current.error).toBeNull()
+  })
+})

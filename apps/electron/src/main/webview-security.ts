@@ -379,6 +379,30 @@ function describePaymentUrlForLog(url: string): { origin: string; path: string; 
 }
 
 /**
+ * Whether an attach src has the embedded-console shape whose landing URL may
+ * carry the handoff ticket in its fragment: http(s) on the configured admin
+ * origin, path under /pay/ or the /console/handoff landing (exactly, or with
+ * a trailing segment). This is ONLY the selection input for the generic
+ * attach-block log descriptor — never an allow rule; the dedicated branches
+ * keep their own stricter full-URL validation.
+ */
+function isEmbeddedConsoleSrcForLog(src: string): boolean {
+  if (src.length === 0) return false
+  let parsed: URL
+  try {
+    parsed = new URL(src)
+  } catch {
+    return false
+  }
+  const adminOrigin = paymentCenterPolicy?.adminOrigin ?? adminConsolePolicy?.adminOrigin
+  if (!adminOrigin) return false
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (parsed.origin !== adminOrigin) return false
+  const path = parsed.pathname
+  return path.startsWith('/pay/') || path === '/console/handoff' || path.startsWith('/console/handoff/')
+}
+
+/**
  * Whether the initial src of a payment center guest may load: http(s) on the
  * configured admin origin, path under /pay/. A missing policy fails closed.
  */
@@ -732,6 +756,15 @@ function attachWebviewPermissionHandlers(partitionName: string): void {
 }
 
 /**
+ * Test seam: the embedded-console redirects inside
+ * `attachWebviewPermissionHandlers` are pure defense in depth — the real
+ * attach flow routes those partitions through their dedicated will-attach
+ * branches first, so only a future misrouting call site can reach them.
+ * Exposed so the redirect itself stays under test.
+ */
+export const __attachWebviewPermissionHandlersForTests = attachWebviewPermissionHandlers
+
+/**
  * One-shot cleanup of the superseded 32-bit tab-app partitions: after the
  * digest change the old `persist:tab-app-<fnv>` cookies/storage are orphaned
  * (never loaded again), so they are cleared instead of lingering.
@@ -1020,13 +1053,18 @@ export function installWebviewSecurityHandlers(): void {
       const decision = decideTabAppAttach(contents.id)
       // POO-326 review: the generic attach-block logs below record the src of
       // a webview the renderer MISLABELED — when the wrong partition name
-      // arrives, the src can be a ticketed embedded-console landing URL, so a
-      // requested payment/admin partition switches to the origin/path/
-      // hasTicket descriptor exactly like the dedicated branches' own logs.
+      // arrives, the src can be a ticketed embedded-console landing URL. The
+      // descriptor is chosen by the SRC SHAPE, not by the requested partition:
+      // payment/admin partitions never reach these branches (the dedicated
+      // branches above return unconditionally), so only the src shape — a
+      // configured-admin-origin URL under /pay/ or /console/handoff — tells a
+      // ticketed landing URL apart and keeps it out of the log in full. The
+      // descriptor is passed to windowLog as its OWN argument (the dedicated
+      // branches' style): both descriptors return objects, and a template
+      // string would render them as a literal "[object Object]".
       // (The guest session sets are not usable here: at will-attach the
       // guest is not registered yet, and `contents.session` is the host's.)
-      const describeAttachSrcForLog = isPaymentCenterPartition(requestedPartition)
-        || isAdminConsolePartition(requestedPartition)
+      const describeAttachSrcForLog = isEmbeddedConsoleSrcForLog(params.src ?? '')
         ? describePaymentUrlForLog
         : describeUrlForLog
 
@@ -1158,7 +1196,8 @@ export function installWebviewSecurityHandlers(): void {
           event.preventDefault()
           windowLog.warn(
             '[webview-security] blocked webview with unexpected partition',
-            `${describeAttachSrcForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'} expected=${decision.partition}`,
+            describeAttachSrcForLog(params.src ?? ''),
+            `requested=${requestedPartition ?? '(none)'} expected=${decision.partition}`,
           )
           return
         }
@@ -1174,7 +1213,8 @@ export function installWebviewSecurityHandlers(): void {
           event.preventDefault()
           windowLog.warn(
             '[webview-security] blocked webview partition in local-account mode',
-            `${describeAttachSrcForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
+            describeAttachSrcForLog(params.src ?? ''),
+            `requested=${requestedPartition ?? '(none)'}`,
           )
         }
         return
@@ -1184,7 +1224,8 @@ export function installWebviewSecurityHandlers(): void {
       event.preventDefault()
       windowLog.warn(
         '[webview-security] blocked webview for an incomplete ProductSpace scope',
-        `${describeAttachSrcForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
+        describeAttachSrcForLog(params.src ?? ''),
+        `requested=${requestedPartition ?? '(none)'}`,
       )
     })
   })
