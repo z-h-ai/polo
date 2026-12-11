@@ -531,15 +531,26 @@ describe('P2-1 declared-file auto-refresh', () => {
     })
     // Both cards hold their attach-time injection now.
     const pushesAfterMount = fake.uiStates.length
+    // Settle before the watched write: observe #2's writeAppDocument rewrites
+    // index.html inside the SAME watched directory, and the platform watcher
+    // coalesces near-simultaneous writes into ONE event that may carry the
+    // OTHER path's name — the product's basename filter (correctly) drops
+    // such an unattributable event. The settle gap keeps the change event
+    // attributable to state.json. This is fixture-write hygiene, not a
+    // behavior change.
+    await new Promise(resolve => setTimeout(resolve, 500))
 
     writeFileSync(join(dataDir, 'state.json'), '{"v":2}', 'utf-8')
     const delivered = await waitFor(() =>
       fake.uiStates.some(push => push.sessionId === SESSION_ID && (push.state as { v?: number })?.v === 2))
     expect(delivered).toBe(true)
     // The other session's card — which declared theirs.json, not state.json —
-    // received nothing beyond its initial injection: point-to-point per
-    // declaration, never a broadcast.
-    expect(fake.uiStates.slice(pushesAfterMount).filter(push => push.sessionId === 'sess-other').length).toBe(0)
+    // must never receive the changed file's content: point-to-point per
+    // declaration, never a broadcast. (A platform replay of its OWN pre-watch
+    // theirs.json write may legitimately re-push its own v1 — that is
+    // declaration-matched routing too, not a broadcast.)
+    expect(fake.uiStates.slice(pushesAfterMount).filter(push =>
+      push.sessionId === 'sess-other' && (push.state as { v?: number })?.v === 2).length).toBe(0)
   })
 
   it('stops pushing after the guest is released and unregisters the watcher', async () => {
