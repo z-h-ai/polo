@@ -13,6 +13,11 @@
 // - lifecycle: the skill mutex rejects an upload landing; stop/archive land
 //   the row cancelled (kind upload preserved); the restart sweep expires an
 //   orphaned awaiting upload marker; the model recap speaks upload.
+// - POO-332 T6 (D7 #9 / P17): the done/partial landing arms the processing-
+//   status follow-up (files-page budget, pc:getAsset); a phase change re-lands
+//   the marker rows' `p` and re-sends tool_result; the budget keeps the last
+//   phases; stop/archive/delete terminate it; awaiting/executing never track;
+//   a hydrated orphan marker is never re-armed after a restart.
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -41,6 +46,11 @@ import {
   type ChatTransferJob,
   type UploadDecisionManifestItem,
 } from '../../project-context/chat-transfer-registry'
+import {
+  CHAT_TRANSFER_WATCH_LIMITS,
+  activeChatTransferProcessingWatchCount,
+  hasChatTransferProcessingWatch,
+} from '../../project-context/chat-transfer-watch'
 import { resetAppDecisionRegistryForTests } from '../../project-skills/decision-registry'
 
 setupI18n([])
@@ -184,6 +194,10 @@ async function waitFor(predicate: () => boolean, deadlineMs = 2000): Promise<voi
     if (Date.now() - start > deadlineMs) throw new Error('waitFor: condition not met in time')
     await new Promise(resolve => setTimeout(resolve, 10))
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 describe('POO-332 T4: upload decision landing (kind copy, P5 counts, toolUseId)', () => {
@@ -711,5 +725,271 @@ describe('POO-332 T4: lifecycle paths stay kind-agnostic', () => {
     expect(markerPayloadOf(toolMsg.toolResult)!.kind).toBe('upload')
     expect(markerStatusOf(toolMsg2.toolResult)).toBe('interrupted')
     expect(markerPayloadOf(toolMsg2.toolResult)!.choice).toBe('upload')
+  })
+})
+
+describe('POO-332 T6: the processing-status follow-up after the landing (D7 #9 / P17)', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let events: Array<Record<string, unknown>>
+  const realLimits = { intervalMs: 5_000, budgetMs: 60_000 }
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-uploadwatch-'))
+    sm = new SessionManager()
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    events = []
+    ;(sm as unknown as { sendEvent: (e: unknown) => void }).sendEvent = (e: unknown) => {
+      events.push(e as Record<string, unknown>)
+    }
+    ;(sm as unknown as { sendMessage: () => Promise<void> }).sendMessage = async () => { }
+    mkdirSync(join(tmpRoot, 'project-sessions', PROJECT_ID), { recursive: true })
+    realLimits.intervalMs = CHAT_TRANSFER_WATCH_LIMITS.intervalMs
+    realLimits.budgetMs = CHAT_TRANSFER_WATCH_LIMITS.budgetMs
+    CHAT_TRANSFER_WATCH_LIMITS.intervalMs = 20
+    CHAT_TRANSFER_WATCH_LIMITS.budgetMs = 400
+  })
+
+  afterEach(() => {
+    i18n.changeLanguage('zh-Hans')
+    // Also stops every armed follow-up (registry reset owns the watch teardown).
+    resetChatTransferRegistryForTests()
+    CHAT_TRANSFER_WATCH_LIMITS.intervalMs = realLimits.intervalMs
+    CHAT_TRANSFER_WATCH_LIMITS.budgetMs = realLimits.budgetMs
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function buildWorkspace() {
+    return { id: WORKSPACE_ID, name: 'WS', rootPath: tmpRoot, createdAt: Date.now() } as never
+  }
+
+  function seedLiveSession(messages: StoredMessage[] = []) {
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'watch session', createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    managed.messages = messages as never
+    managed.messagesLoaded = true
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    return managed
+  }
+
+  function stubUploadPass(): void {
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' }
+    ;(sm as unknown as {
+      runTokenBoundUploadPass: (
+        deps: unknown,
+        job: unknown,
+        onlyIds: ReadonlySet<string>,
+        mode: 'create' | 'replace',
+        emitProgress: (e: unknown) => void,
+      ) => Promise<'done' | 'partial' | 'failed' | 'cancelled'>
+    }).runTokenBoundUploadPass = async (_deps, job, onlyIds, _mode, _emitProgress) => {
+      const typedJob = job as ChatTransferJob
+      for (const item of typedJob.items) {
+        if (onlyIds.has(item.id)) {
+          item.status = 'done'
+          item.assetId = `as-${item.name}`
+          item.version = 1
+        }
+      }
+      return 'done'
+    }
+  }
+
+  /** The one seam the follow-up's asset reads go through — stubbed per test. */
+  function stubWatchGetAsset(impl: (assetId: string) => Promise<string>): { reads: string[] } {
+    const reads: string[] = []
+    ;(sm as unknown as {
+      chatTransferWatchGetAsset: (deps: unknown, scope: unknown, assetId: string) => Promise<string>
+    }).chatTransferWatchGetAsset = async (_deps, _scope, assetId) => {
+      reads.push(assetId)
+      return impl(assetId)
+    }
+    return { reads }
+  }
+
+  function toolResultEventsOf(toolUseId: string): Array<Record<string, unknown>> {
+    return events.filter(e => e.type === 'tool_result' && e.toolUseId === toolUseId)
+  }
+
+  function rowsOf(toolMsg: { toolResult?: string }): Array<Record<string, unknown>> {
+    return (markerPayloadOf(toolMsg.toolResult)!.rows ?? []) as Array<Record<string, unknown>>
+  }
+
+  /** Seeds a landed upload decision + the live session, answers `upload`, waits for the done row. */
+  async function landDoneUpload(parts: { getAssetImpl: (assetId: string) => Promise<string> }) {
+    const decision = makeDecision()
+    const decided = jobItem({ name: '报告.md' })
+    registerTokenFor(decision, [manifestItem({ name: '报告.md' })])
+    const job = makeJob([decided], decision.transferId)
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = seedLiveSession([toolMsg])
+    stubUploadPass()
+    const { reads } = stubWatchGetAsset(parts.getAssetImpl)
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+    const firstRequestId = sm.getPendingQuestion(SESSION_ID)!.requestId
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'upload'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+    // The terminal commit arms the follow-up slightly AFTER the marker flips
+    // (persist → flush → event → arm) — wait for the arm itself, never for
+    // the marker alone.
+    await waitFor(() => hasChatTransferProcessingWatch(decision.transferId))
+    return { decision, job, toolMsg, managed, reads }
+  }
+
+  it('done 落定后跟查启动：首轮观测把 rows[].p 落为 processing 并重发 tool_result；就绪后落为 indexed 并早停', async () => {
+    let answer = 'processing'
+    const { decision, toolMsg, reads } = await landDoneUpload({ getAssetImpl: async () => answer })
+    expect(hasChatTransferProcessingWatch(decision.transferId)).toBe(true)
+
+    // First observation (immediate): the absent p becomes the real phase, the
+    // marker row is re-landed, and the renderer gets a fresh tool_result.
+    await waitFor(() => rowsOf(toolMsg)[0]?.p === 'processing')
+    expect(reads).toEqual(['as-报告.md'])
+    const processingEvents = toolResultEventsOf(toolMsg.toolUseId!).filter(e => String(e.result).includes('"p":"processing"'))
+    expect(processingEvents.length).toBeGreaterThanOrEqual(1)
+    // The head line stays byte-identical; ONLY the marker's p moved.
+    expect(toolMsg.content).toContain('已按用户的选择上传完成')
+
+    // Second observation: processing → indexed (a terminal phase) — the row
+    // re-lands once more and the follow-up ends early (nothing left to track).
+    answer = 'indexed'
+    await waitFor(() => !hasChatTransferProcessingWatch(decision.transferId))
+    await waitFor(() => rowsOf(toolMsg)[0]?.p === 'indexed')
+    const readsAtStop = reads.length
+    await sleep(80)
+    expect(reads.length).toBe(readsAtStop)
+    expect(rowsOf(toolMsg)[0]).toMatchObject({ n: '报告.md', t: 'done', a: 'as-报告.md', av: 1, p: 'indexed' })
+  })
+
+  it('预算用完：跟查停止，末次状态保留在标记行，不再读资产也不再改写', async () => {
+    const { decision, toolMsg, reads } = await landDoneUpload({ getAssetImpl: async () => 'processing' })
+    await waitFor(() => rowsOf(toolMsg)[0]?.p === 'processing')
+    await waitFor(() => !hasChatTransferProcessingWatch(decision.transferId), 2000)
+    // The budget (400ms) ended the follow-up; the LAST observed phase stays.
+    expect(rowsOf(toolMsg)[0]?.p).toBe('processing')
+    const readsAtExpiry = reads.length
+    const eventCountAtExpiry = toolResultEventsOf(toolMsg.toolUseId!).length
+    await sleep(80)
+    expect(reads.length).toBe(readsAtExpiry)
+    expect(toolResultEventsOf(toolMsg.toolUseId!).length).toBe(eventCountAtExpiry)
+  })
+
+  it('停止生命周期终止跟查（clearPendingQuestionForSessionLocked），末次 p 保留', async () => {
+    const { decision, toolMsg, managed } = await landDoneUpload({ getAssetImpl: async () => 'processing' })
+    await waitFor(() => rowsOf(toolMsg)[0]?.p === 'processing')
+    expect(hasChatTransferProcessingWatch(decision.transferId)).toBe(true)
+
+    await (sm as unknown as {
+      clearPendingQuestionForSessionLocked: (m: unknown) => Promise<void>
+    }).clearPendingQuestionForSessionLocked(managed)
+
+    expect(hasChatTransferProcessingWatch(decision.transferId)).toBe(false)
+    // The row keeps whatever it landed (末态保留), head line untouched.
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('done')
+  })
+
+  it('归档终止跟查（archiveSession）', async () => {
+    const { decision } = await landDoneUpload({ getAssetImpl: async () => 'processing' })
+    expect(hasChatTransferProcessingWatch(decision.transferId)).toBe(true)
+    await sm.archiveSession(SESSION_ID)
+    expect(hasChatTransferProcessingWatch(decision.transferId)).toBe(false)
+  })
+
+  it('删除终止跟查（deleteSession），重启后载入孤儿标记不重启跟查', async () => {
+    const decision = makeDecision()
+    const decided = jobItem({ name: '报告.md' })
+    registerTokenFor(decision, [manifestItem({ name: '报告.md' })])
+    makeJob([decided], decision.transferId)
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = seedLiveSession([toolMsg])
+    stubUploadPass()
+    stubWatchGetAsset(async () => 'processing')
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+    const firstRequestId = sm.getPendingQuestion(SESSION_ID)!.requestId
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstRequestId, 'upload'))
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+    await waitFor(() => hasChatTransferProcessingWatch(decision.transferId))
+
+    await sm.deleteSession(SESSION_ID)
+    expect(hasChatTransferProcessingWatch(decision.transferId)).toBe(false)
+  })
+
+  it('重启后载入携带 done 标记（含末次 p）的孤儿会话：扫尾不动它，也不重启跟查', () => {
+    const toolMsg = makeUploadToolMessage(SESSION_ID, {
+      toolResult: `${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({
+        v: 1, transferId: 'ct-restart-1', kind: 'upload', status: 'done',
+        total: 1, done: 1, failed: 0, skipped: 0, retryable: false,
+        rows: [{ n: 'a.md', t: 'done', a: 'as-a', av: 1, p: 'processing' }],
+      })}`,
+    })
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' }
+    stubWatchGetAsset(async () => 'processing')
+    const managed = seedLiveSession([toolMsg])
+    // The session-load sweep only heals awaiting_user/executing markers — a
+    // done row keeps its last known p and NO watch is ever armed for it.
+    const changed = (sm as unknown as {
+      sweepOrphanedChatTransferMarkers: (m: unknown) => number
+    }).sweepOrphanedChatTransferMarkers(managed)
+    expect(changed).toBe(0)
+    expect(markerPayloadOf(toolMsg.toolResult)!.status).toBe('done')
+    expect((markerPayloadOf(toolMsg.toolResult)!.rows as Array<Record<string, unknown>>)[0]?.p).toBe('processing')
+    expect(hasChatTransferProcessingWatch('ct-restart-1')).toBe(false)
+  })
+
+  it('直传路径：tool_result 观察缝对 done/partial 启动跟查；awaiting_user/executing/cancelled 不跟查', async () => {
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' }
+    stubWatchGetAsset(async () => 'processing')
+    const toolMsg = makeUploadToolMessage(SESSION_ID, { toolStatus: 'completed' })
+    seedLiveSession([toolMsg])
+    const observe = (toolResult: string, toolName = 'upload_project_files') => (sm as unknown as {
+      observeChatTransferToolResultForProcessingWatch: (m: unknown, toolName: string, toolResult: string) => void
+    }).observeChatTransferToolResultForProcessingWatch(
+      (sm as unknown as { sessions: Map<string, unknown> }).sessions.get(SESSION_ID),
+      toolName,
+      toolResult,
+    )
+
+    // Awaiting/executing snapshots never track (要求 3).
+    observe(`${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({ v: 1, transferId: 'ct-direct-1', kind: 'upload', status: 'awaiting_user', decisionKind: 'upload_confirm' })}`)
+    observe(`${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({ v: 1, transferId: 'ct-direct-1', kind: 'upload', status: 'executing' })}`)
+    expect(hasChatTransferProcessingWatch('ct-direct-1')).toBe(false)
+
+    // The direct terminal: done with an asset row — armed through the SAME
+    // seam processEvent calls (the marker id is the direct jobId).
+    observe(`${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({
+      v: 1, transferId: 'ct-direct-1', kind: 'upload', status: 'done',
+      total: 1, done: 1, failed: 0, skipped: 0, retryable: false,
+      rows: [{ n: 'a.md', t: 'done', a: 'as-a', av: 1 }],
+    })}`)
+    expect(hasChatTransferProcessingWatch('ct-direct-1')).toBe(true)
+
+    // Any other tool's result is one cheap name check away — never parsed.
+    observe(`${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({ v: 1, transferId: 'ct-direct-2', kind: 'upload', status: 'done' })}`, 'read_file')
+    expect(hasChatTransferProcessingWatch('ct-direct-2')).toBe(false)
+    expect(hasChatTransferProcessingWatch('ct-direct-1')).toBe(true)
+
+    // The direct failed/cancelled outcome stops the follow-up.
+    observe(`${CHAT_TRANSFER_RESULT_V1} ${JSON.stringify({ v: 1, transferId: 'ct-direct-1', kind: 'upload', status: 'cancelled', total: 1, done: 0, failed: 0, skipped: 0 })}`)
+    expect(hasChatTransferProcessingWatch('ct-direct-1')).toBe(false)
+  })
+
+  it('安装结果（kind install）永远不跟查', async () => {
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' }
+    stubWatchGetAsset(async () => 'processing')
+    seedLiveSession([])
+    ;(sm as unknown as {
+      observeChatTransferTerminalForProcessingWatch: (m: unknown, payload: Record<string, unknown>) => void
+    }).observeChatTransferTerminalForProcessingWatch(
+      (sm as unknown as { sessions: Map<string, unknown> }).sessions.get(SESSION_ID),
+      { v: 1, transferId: 'dt-install-1', kind: 'install', status: 'done', installed: { name: 'X', fileCount: 2 } },
+    )
+    expect(activeChatTransferProcessingWatchCount()).toBe(0)
   })
 })

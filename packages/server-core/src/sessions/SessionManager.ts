@@ -45,7 +45,15 @@ import {
   type UploadDecisionToken,
 } from '../project-context/chat-transfer-registry'
 import { runChatTransferJob, type ChatTransferRunHooks } from '../project-context/chat-transfer-upload'
-import { chatTransferUploadOneFile } from '../project-context/service'
+// POO-332 T6: the processing-status follow-up module (D7 #9 / P17) + the SAME
+// pc:getAsset service call the files page's poll rides (never a copy).
+import {
+  startChatTransferProcessingWatch,
+  stopChatTransferProcessingWatch,
+  stopChatTransferProcessingWatchesForSession,
+  watchAssetsOfRows,
+} from '../project-context/chat-transfer-watch'
+import { chatTransferUploadOneFile, pcGetAsset } from '../project-context/service'
 // POO-331 S3: transfer marker builders/parser + the data-only decision payload.
 import {
   AppDecisionRequestSchema,
@@ -60,6 +68,7 @@ import {
   APP_DECISION_RENAME_MAX_CHARS,
   type AppDecisionRequest,
   type ChatTransferResultPayload,
+  type ChatTransferResultRow,
   type ChatTransferStatus,
 } from '@polo-ai/session-tools-core'
 import { deriveProjectSkillSlug } from '@polo-ai/shared/protocol'
@@ -8558,6 +8567,9 @@ export class SessionManager implements ISessionManager {
   async archiveSession(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (!managed) return
+    // POO-332 T6: 归档终止跟查 — an archived session's processing follow-ups
+    // stop here; the orphaned marker keeps its last known phases.
+    stopChatTransferProcessingWatchesForSession(sessionId)
 
     // LIFECYCLE-ATOMIC archive: the archive
     // flags, the pending-question clear and the answer→resume clear commit as
@@ -10028,6 +10040,10 @@ export class SessionManager implements ISessionManager {
    */
   private async cleanupDeletedSession(managed: ManagedSession): Promise<void> {
     const sessionId = managed.id
+    // POO-332 T6: 删除终止跟查 — a deleted session's processing follow-ups
+    // stop before any teardown; nothing resumes them (in-memory only, and a
+    // restart never re-arms one — the orphaned marker keeps its last phases).
+    stopChatTransferProcessingWatchesForSession(sessionId)
 
     // Immediately disarm any answer→resume retry — synchronously, BEFORE the
     // abort wait / share-revoke window. The identity guard
@@ -14199,6 +14215,102 @@ export class SessionManager implements ISessionManager {
       sessionLog.error(`Failed to persist terminal transfer row ${token.transferId} for session ${managed.id}:`, error)
     }
     this.emitChatTransferToolResultEvent(managed, toolMsg)
+    // POO-332 T6 (D7 #9 / P17): the upload terminal's processing-status
+    // follow-up. done/partial rows that carry asset references are followed
+    // with the files page's budget (60s, every 5s, pc:getAsset); any phase
+    // change re-lands this same marker. Other terminal outcomes (and the
+    // awaiting/executing snapshots on the way here) never track.
+    if (token.kind === 'upload_confirm' || token.kind === 'file_conflict') {
+      this.observeChatTransferTerminalForProcessingWatch(managed, payload)
+    }
+  }
+
+  /**
+   * POO-332 T6 — the terminal-observement seam: `done`/`partial` payloads arm
+   * the follow-up for their asset-referencing rows; every other terminal
+   * status (failed/cancelled/expired/interrupted) stops any armed watch for
+   * the transfer. `executing`/`awaiting_user` payloads never reach here.
+   */
+  private observeChatTransferTerminalForProcessingWatch(managed: ManagedSession, payload: ChatTransferResultPayload): void {
+    if (payload.status !== 'done' && payload.status !== 'partial') {
+      stopChatTransferProcessingWatch(payload.transferId)
+      return
+    }
+    const assets = watchAssetsOfRows(payload.rows)
+    if (assets.length === 0) return
+    const deps = this.projectContextFacadeDeps
+    if (!deps) return
+    const scope = { workspaceId: managed.workspace.id, productSpaceId: managed.productSpaceId ?? '', projectId: managed.projectId ?? '' }
+    startChatTransferProcessingWatch({
+      transferId: payload.transferId,
+      sessionId: managed.id,
+      assets,
+      getAsset: (assetId) => this.chatTransferWatchGetAsset(deps, scope, assetId),
+      onPhaseChange: (phases) => this.relandChatTransferProcessingPhases(managed.id, payload.transferId, phases),
+    })
+  }
+
+  /**
+   * The single seam to the pc:getAsset service (tests stub exactly this —
+   * mirroring runTokenBoundUploadPass): resolves ONE asset's CURRENT
+   * processing value, the same read the files page's poll performs.
+   */
+  private chatTransferWatchGetAsset(
+    deps: HandlerDeps<ISessionManager>,
+    scope: { workspaceId: string; productSpaceId: string; projectId: string },
+    assetId: string,
+  ): Promise<string> {
+    return pcGetAsset(deps, { clientId: 'chat-transfer-processing-watch', workspaceId: scope.workspaceId, webContentsId: null } as never, {
+      workspaceId: scope.workspaceId,
+      productSpaceId: scope.productSpaceId,
+      projectId: scope.projectId,
+      assetId,
+    }).then(result => ((result as { asset?: { current?: { processing?: string } } }).asset?.current?.processing ?? ''))
+  }
+
+  /**
+   * POO-332 T6 — the follow-up's re-finalize (再落定, D7 #3): rewrite the SAME
+   * tool message's marker with the refreshed `rows[].p` values (head line
+   * byte-identical), persist + flush, re-send the tool_result event. The
+   * rewrite rides the existing guard rails (transfer tool messages only,
+   * terminal snapshots only — R12 discipline).
+   */
+  private async relandChatTransferProcessingPhases(sessionId: string, transferId: string, phases: ReadonlyMap<string, string>): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    const toolMsg = this.findChatTransferToolMessageByTransferId(managed, transferId)
+    if (!toolMsg) return
+    const marker = parseChatTransferResultMarker(toolMsg.toolResult)
+    if (!marker || (marker.status !== 'done' && marker.status !== 'partial')) return
+    const rows: ChatTransferResultRow[] | undefined = marker.rows?.map((row) => {
+      const phase = row.a !== undefined ? phases.get(row.a) : undefined
+      return phase !== undefined && phase !== row.p ? { ...row, p: phase } : row
+    })
+    const payload: ChatTransferResultPayload = { ...marker, ...(rows !== undefined ? { rows } : {}) }
+    this.rewriteChatTransferToolMessage(managed, toolMsg, payload, toolMsg.content)
+    try {
+      this.persistSession(managed)
+      await this.flushSession(managed.id)
+    } catch (error) {
+      // The in-memory rewrite stays authoritative and the next persist
+      // captures it; the event still publishes the refreshed phases.
+      sessionLog.error(`Failed to persist processing phases for transfer ${transferId} in session ${managed.id}:`, error)
+    }
+    this.emitChatTransferToolResultEvent(managed, toolMsg)
+  }
+
+  /**
+   * POO-332 T6 — the DIRECT-execution seam: a `upload_project_files` tool
+   * result that completed in-turn carries its terminal snapshot as the marker
+   * line (done/partial), so the turn loop's tool_result handling observes it
+   * here. Direct cancel/failed outcomes stop any armed watch; awaiting_user
+   * and executing markers are ignored (they never track).
+   */
+  private observeChatTransferToolResultForProcessingWatch(managed: ManagedSession, toolName: string, toolResult: string): void {
+    if (!isChatTransferToolName(toolName)) return
+    const marker = parseChatTransferResultMarker(toolResult)
+    if (!marker || marker.kind !== 'upload') return
+    this.observeChatTransferTerminalForProcessingWatch(managed, marker)
   }
 
   /** The model-facing head line of a terminal UPLOAD row (D8 — honest, never "Error:"-led). */
@@ -15563,6 +15675,9 @@ export class SessionManager implements ISessionManager {
    * the generation bump.
    */
   private async clearPendingQuestionForSessionLocked(managed: ManagedSession): Promise<void> {
+    // POO-332 T6: a user stop ends the session's processing-status follow-ups
+    // (D7 #9 lifecycle — the watch dies with the session's live scope).
+    stopChatTransferProcessingWatchesForSession(managed.id)
     const pending = managed.pendingQuestion
     // POO-331 S3: an app decision's stop-time clear also lands its transfer
     // row terminal (`cancelled`) inside the SAME staged commit, and drops the
@@ -16357,6 +16472,11 @@ export class SessionManager implements ISessionManager {
 
         // Persist session after tool completes to prevent data loss on quit
         this.persistSession(managed)
+
+        // POO-332 T6: a completed upload tool result carries its terminal
+        // snapshot as the marker line — arm (or stop) the processing-status
+        // follow-up for it here. Cheap for every other tool: one name check.
+        this.observeChatTransferToolResultForProcessingWatch(managed, toolName, storedResult)
         break
       }
 

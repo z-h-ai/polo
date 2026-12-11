@@ -8,6 +8,11 @@ import type {
   AppDecisionFileConflict,
   ChatTransferUploadRowStatus,
 } from '@polo-ai/session-tools-core'
+import {
+  stopAllChatTransferProcessingWatches,
+  stopChatTransferProcessingWatch,
+  stopChatTransferProcessingWatchesForSession,
+} from './chat-transfer-watch'
 
 /**
  * POO-332 T2 — the chat-transfer task registry + the user-attachment
@@ -167,6 +172,10 @@ export function beginChatTransferCancel(
   if (job.state !== 'running') return 'not_running'
   job.cancelRequested = true
   job.controller.abort()
+  // POO-332 T6: 取消终止跟查 — a follow-up armed by an earlier terminal
+  // landing of THIS transfer dies with the accepted cancel (defensive: the
+  // watch normally only exists for already-terminal jobs).
+  stopChatTransferProcessingWatch(chatTransferMarkerIdOf(job))
   return 'started'
 }
 
@@ -203,9 +212,17 @@ export function beginChatTransferRetry(
     job.cancelRequested = undefined
     job.state = 'running'
     job.terminalStatus = undefined
+    // POO-332 T6: a retry re-lands the row later — the earlier landing's
+    // follow-up dies here so the re-land starts a fresh one (one writer).
+    stopChatTransferProcessingWatch(chatTransferMarkerIdOf(job))
     return { status: 'started', job }
   }
   return { status: 'not_running' }
+}
+
+/** The id the transfer's MARKER carries (decision tokens use it; direct markers the jobId). */
+function chatTransferMarkerIdOf(job: ChatTransferJob): string {
+  return job.transferId ?? job.jobId
 }
 
 /** Drops every job + token of one session (session delete/stop hooks). */
@@ -219,6 +236,8 @@ export function invalidateChatTransfersForSession(sessionId: string): number {
       removed += 1
     }
   }
+  // POO-332 T6: the session's processing follow-ups die with its transfers.
+  removed += stopChatTransferProcessingWatchesForSession(sessionId)
   removed += invalidateUploadDecisionTokensForSession(sessionId)
   return removed
 }
@@ -227,6 +246,7 @@ export function invalidateChatTransfersForSession(sessionId: string): number {
 export function resetChatTransferRegistryForTests(): void {
   jobRegistry.clear()
   resetUploadDecisionTokens()
+  stopAllChatTransferProcessingWatches()
 }
 
 function sweepExpiredChatTransferJobs(): void {
