@@ -48,8 +48,9 @@ function functionBody(source: string, signature: string): string {
   return lines.slice(start, end + 1).join('\n')
 }
 
+// Skipped on win32 hosts: fixtures are built with `zip` and extracted with the host's `unzip`, which Windows runner images no longer provide.
 describe('extractBunArchive', () => {
-  it('extracts a real zip on darwin', async () => {
+  it.skipIf(process.platform === 'win32')('extracts a real zip on darwin', async () => {
     const root = makeFixtureRoot()
     const zipPath = makeBunLikeZip(root)
     const destDir = join(root, 'dest-darwin')
@@ -62,7 +63,7 @@ describe('extractBunArchive', () => {
     expect(readFileSync(extracted, 'utf8')).toBe('#!/bin/sh\necho dummy bun\n')
   })
 
-  it('extracts a real zip on linux', async () => {
+  it.skipIf(process.platform === 'win32')('extracts a real zip on linux', async () => {
     const root = makeFixtureRoot()
     const zipPath = makeBunLikeZip(root)
     const destDir = join(root, 'dest-linux')
@@ -80,6 +81,7 @@ describe('extractBunArchive source contract (win32 branch, not executable on thi
   const source = readFileSync(join(import.meta.dir, '..', 'build', 'common.ts'), 'utf8')
   const extractBody = functionBody(source, 'export async function extractBunArchive')
   const downloadBunBody = functionBody(source, 'export async function downloadBun')
+  const downloadUvBody = functionBody(source, 'export async function downloadUv')
 
   it('uses Expand-Archive -LiteralPath in the win32 branch', () => {
     const win32Branch = extractBody.slice(0, extractBody.indexOf('return;'))
@@ -95,10 +97,21 @@ describe('extractBunArchive source contract (win32 branch, not executable on thi
     expect(afterReturn).toContain('unzip -o')
   })
 
-  it('matches the exact PowerShell call downloadUv() uses (exactly 2 occurrences)', () => {
-    const powershellCall = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \''
-    const occurrences = source.split(powershellCall).length - 1
-    expect(occurrences).toBe(2)
+  it('pins the full PowerShell command, the same one downloadUv() uses (exactly 2 occurrences)', () => {
+    const powershellPrefix = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \''
+    expect(source.split(powershellPrefix).length - 1).toBe(2)
+
+    // Variable placeholders stay literal so the exact command strings are pinned.
+    const bunCommand =
+      'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${zipPath}\' -DestinationPath \'${destDir}\' -Force"'
+    const uvCommand =
+      'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${assetPath}\' -DestinationPath \'${extractDir}\' -Force"'
+    expect(extractBody).toContain(bunCommand)
+    expect(downloadUvBody).toContain(uvCommand)
+
+    // Same flag set, in the same order, at both call sites.
+    const normalize = (command: string) => command.replace(/\$\{[^}]+\}/g, '<path>')
+    expect(normalize(bunCommand)).toBe(normalize(uvCommand))
   })
 
   it('downloadBun calls extractBunArchive and no longer shells out to unzip directly', () => {
