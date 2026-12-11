@@ -529,6 +529,11 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
     // …but the content is ALL there — the instructions in full.
     expect(screen.getByTestId('project-settings-readonly-instructions').textContent).toContain(INSTRUCTIONS_TEXT)
     expect(screen.getByTestId('project-settings-readonly-name').textContent).toContain('华东区资料库')
+    // POO-322: the read-only root aligns with the title (px-[20px], self-
+    // scrolling) and members get no action bar at all.
+    expect(screen.getByTestId('project-settings-readonly').className).toContain('px-[20px]')
+    expect(screen.getByTestId('project-settings-readonly').className).toContain('pb-[20px]')
+    expect(screen.queryByTestId('project-settings-footer')).toBeNull()
     expect(screen.queryByTestId('project-settings-save')).toBeNull()
     expect(screen.queryByTestId('project-settings-name')).toBeNull()
   })
@@ -547,5 +552,53 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
     expect(error.textContent).not.toContain('prj_forbidden')
     expect(error.textContent).toContain('没有权限')
     expect(toastSuccessCalls).toHaveLength(0)
+  })
+
+  it('POO-322: the body and the DialogFooter are SIBLING direct children of the dialog content — no scroll wrapper in between', async () => {
+    await renderSidebar()
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    const body = await screen.findByTestId('project-settings-view')
+    const footer = screen.getByTestId('project-settings-footer')
+
+    // The footer slot marker is what the workbench dialog composition targets
+    // ([&>[data-slot=dialog-footer]]:…) — border-t / px-[20px] / py-[13px]
+    // only apply to a DIRECT child of the DialogContent.
+    expect(footer.getAttribute('data-slot')).toBe('dialog-footer')
+    const content = body.closest<HTMLElement>('[data-slot="dialog-content"]')
+    expect(content).toBeTruthy()
+    expect(body.parentElement).toBe(content)
+    expect(footer.parentElement).toBe(content)
+
+    // The body aligns with the title (px-[20px]) and scrolls itself; the old
+    // scroll wrapper (max-h-[60vh] + pr-[2px] around the view) is GONE.
+    expect(body.className).toContain('px-[20px]')
+    expect(body.className).not.toContain('px-[4px]')
+    expect(body.className).toContain('max-h-[60vh]')
+    expect(body.className).toContain('overflow-y-auto')
+    expect(body.contains(screen.getByTestId('project-settings-save'))).toBe(false)
+    expect(footer.contains(screen.getByTestId('project-settings-save'))).toBe(true)
+    expect(footer.contains(screen.getByTestId('project-settings-reset'))).toBe(true)
+  })
+
+  it('POO-322: 还原/保存 stay disabled until a change, reset restores the draft and re-disables, no save fires while disabled', async () => {
+    const { harness } = await renderSidebar()
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await screen.findByTestId('project-settings-view')
+
+    const save = () => screen.getByTestId('project-settings-save') as HTMLButtonElement
+    const reset = () => screen.getByTestId('project-settings-reset') as HTMLButtonElement
+    expect(save().disabled).toBe(true)
+    expect(reset().disabled).toBe(true)
+
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '改名' } })
+    expect(save().disabled).toBe(false)
+    expect(reset().disabled).toBe(false)
+
+    fireEvent.click(reset())
+    expect((screen.getByTestId('project-settings-name') as HTMLInputElement).value).toBe('华东区资料库')
+    expect(save().disabled).toBe(true)
+    expect(reset().disabled).toBe(true)
+    // A disabled save never fired anything.
+    expect(harness.updateCalls).toHaveLength(0)
   })
 })
