@@ -1,3 +1,127 @@
+# journeys/apps-refactor.ts — 画布应用与生成式界面卡片重构旅程（POO-339）
+
+集中验收卡 POO-339 的旅程框架与三个在跑阶段（`converse`、`evidence`、`toggles`），
+外加 `home-scan`、`restart`、`conclude`。在真实项目会话里驱动真实模型（预发），
+覆盖 33 个验收场景中本框架阶段能产证据的部分；右栏页签、重启恢复、首页保存、
+打包形态、升级类场景属于集成后候选构建的面，结论里记 `not_run`。共享助手在
+`apps-refactor-lib.ts`（LABELS 收新旧两版文案，切到改名后的界面是纯数据改动）。
+只引用上游卡的 `../cdp.ts` 与 `../launch.ts`（不改它们）；不改任何产品代码。
+
+## 子命令
+
+| 子命令 | 参数 | 做什么 | 退出码 |
+|---|---|---|---|
+| `converse` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`（都必填）；`--project-id <编号>`（必填，企业验收项目）；`--label <运行标号>`（可选） | 进项目 → 「新建会话」→ 依次发 7 步消息（每轮 5 分钟上限、每轮只发一次、失败不重试）：① card 三按钮界面卡片 ② app1 加法计算器 ③ app2 摄氏转华氏 ④ share-q 问分享（只取证）⑤ big-table 25 行表（datatable 块 vs 新应用）⑥ card-click 点回第一张卡片的首个按钮 ⑦ named-skill 再开一条会话点名 `[skill:polo-create-app]`。每步写 `<E>/converse/<步骤>/result.json` + 截图，最后写 `<E>/converse/summary.json` | 0 全过；1 有步骤未过；2 用法 |
+| `evidence` | `--instance`；`--instance-root`；`--evidence-dir <E>`；`--session <id>`（必填）；`--session2 <id>`（可选，点名技能的会话） | 不发消息。在实例目录定位会话日志（`config/workspaces/<工作区>/project-sessions/<项目>/sessions/<id>/session.jsonl` 与会话目录里 `.pi-sessions/` 的 Pi 转录），解析每轮工具名序列与关键参数、技能发现块（是否列出 polo-create-app、source、readPath、是否内联正文）、技能先读后建的位置、大表轮是否调了 generate_app。技能缺席 → `status: "not_applicable_on_this_build"`，原文照录，不崩。写 `<E>/evidence/result.json` | 0 写出；1/2 同上 |
+| `toggles` | `--instance`；`--instance-root`；`--evidence-dir <E>`；`--project-id`（必填） | 打开 设置→工具页（顶栏账号菜单 → 设置… → `settings-item-tools`），截图并记录两个开关行标签（内联卡片「交互式界面卡片」、应用开关旧「画布应用」新「在对话中创建应用」）→ 关内联卡片开关：项目新建会话要三按钮卡片，断言没有卡片并截回复 → 拨回 ON → 关应用开关：新会话要计算器应用，断言没有应用卡片并记录回复是否提及该功能 → 拨回 ON。`finally` 与异常路径都强制恢复两个开关为 ON。写 `<E>/toggles/result.json` + 截图 | 0 全过；1 未过或阻塞；2 用法 |
+| `home-scan` | `--instance`；`--instance-root`；`--evidence-dir <E>`（必填） | 只读：回首页截图，记录目录标题、「我的应用」标题/副标题/计数/卡片数与 `document.body.innerText` 里「画布」出现事实；再进 设置→工具页 截图记录同一事实（本构建预期出现「画布」，只记录）。写 `<E>/home-scan/result.json` | 0 写出；1/2 同上 |
+| `restart` | `--instance`；`--instance-root`；`--new-port <P>`（必填） | 保留实例目录与登录态的重启：CDP `menuQuit` 干净退出 → 等进程消失 → 同一套隔离环境原地拉起 → 等新调试端口 → 更新 `<实例目录>/session.json` 的 pid/debug_port/cdp_ws_url（0600），`launch.ts stop` 仍可用。stdout 是 `{ ok, pid, debug_port, cdp_ws_url }` | 0 成功；1 失败；2 用法 |
+| `conclude` | `--evidence-dir <E>`（必填） | 读 `<E>/converse/summary.json`、各阶段 `*/result.json`，按 `cases/apps-refactor.json` 的 33 个场景逐一给 `passed / failed / not_run / not_applicable_on_this_build`（判定规则在 lib 的 `judgeScenario`，集成面 not_run），写 `<E>/ui-conclusions.json` | 0 写出；1 用例文件不合规/证据目录读不了；2 用法 |
+
+## 用法示例
+
+```sh
+C=/Users/wow/project/z-h-ai/polo-dir/POO-339/test/apps-refactor-acceptance
+E=/path/to/evidence-root
+R=/Users/wow/polo-acceptance-poo339-a        # 实例根目录（工作树之外）
+PID=prj_8004c9d9-bcf4-4c01-ba19-dfa85a7116ee # 企业验收项目「验收项目」
+
+# 先 launch.ts 起实例、login.ts 登录（见本目录上一节），然后：
+cd "$C"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts converse   --instance 961 --instance-root "$R" --evidence-dir "$E" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts evidence   --instance 961 --instance-root "$R" --evidence-dir "$E" --session <会话1> --session2 <会话2>
+bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts home-scan  --instance 961 --instance-root "$R" --evidence-dir "$E"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts toggles    --instance 961 --instance-root "$R" --evidence-dir "$E" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts restart    --instance 961 --instance-root "$R" --new-port 9223
+bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts conclude   --evidence-dir "$E"
+```
+
+## 证据布局
+
+```
+<E>/converse/summary.json                  会话 id、应用 id、逐步耗时与轮次摘要
+<E>/converse/<step>/result.json            步骤结果（card/app1/app2/share-q/big-table/card-click/named-skill）
+<E>/converse/<step>/*.png                  typed / turn-end / card-state / app*-card 等截图
+<E>/evidence/result.json                   会话日志路径、每轮工具序列、发现块核对、位置事实、大表轮
+<E>/toggles/result.json                    开关行标签、两个开关关闭后的回退读数、恢复状态
+<E>/home-scan/result.json                  首页分区标题、「画布」出现事实（首页与工具页）
+<E>/ui-conclusions.json                    33 个场景逐一的结论
+```
+
+## 副作用与红线
+
+- 证据目录必须在工作树之外（`assertOutsideRepo`）；落盘统一过 `redactSecrets`、文件 0600。
+- 本旅程只连预发会话（`ADMIN_URL_NOT_STAGING` 早退）；假服务实例没有真实模型，走不了。
+- **真实模型调用计费**：converse 一共 8 轮、toggles 2 轮，每轮只发一次消息，失败记
+  `TURN_FAILED`/`TURN_TIMEOUT` 不重试（重试请人工诊断转写后换新运行标号）。
+- toggles 改的是隔离实例自己的用户级设置（实例 HOME 下），不碰日常客户端；无论成败
+  两个开关都恢复 ON（异常路径也恢复）。
+- restart 拉起的进程 stdio 落 `<实例目录>/run/client-stderr-restart.log`；session.json
+  更新后 `launch.ts stop --purge` 照常收尾。
+- CDP 求值表达式里不出现密码；本旅程不接触凭据（launch.ts/login.ts 自己管）。
+
+## 错误码
+
+| 码 | 含义 | 阻塞类 |
+|---|---|---|
+| `ADMIN_URL_NOT_STAGING` | 会话地址不是预发 | 是 |
+| `SESSION_NOT_RUNNING` / `SESSION_CORRUPT` | 实例没起 / session.json 损坏 | 是（环境） |
+| `CASES_INVALID` | cases/apps-refactor.json 不合规（conclude 早退） | 是（环境） |
+| `TURN_FAILED` | 这轮没有助手输出且页面有错误横幅/限流字样（上游限流，不算产品失败，验收 Agent 手工判环境） | 否 |
+| `TURN_TIMEOUT` | 一轮 5 分钟没等到空闲 | 否 |
+| `CARD_BUTTONS_NOT_FOUND` / `CARD_NOT_FOUND` / `BUTTON_NOT_CLICKABLE` | 卡片步没等到三按钮 / 回点步没有第一张卡片或按钮不可点 | 否 |
+| `APP_CARD_NOT_FOUND` / `APP2_NOT_DISTINCT` | 没等到应用卡片 / 第二个应用不独立 | 否 |
+| `CLICKED_MESSAGE_NOT_SENT` | 点了卡片按钮但没等到新用户消息或轮次没跑完 | 否 |
+| `TOGGLE_ROWS_NOT_FOUND` | 工具页没读到两个开关行 | 是 |
+| `CARD_STILL_RENDERED` / `APP_CARD_STILL_APPEARED` | 关开关后仍渲染了卡片 / 仍出现应用卡片 | 否 |
+| `TOGGLES_ERROR` | toggles 中途异常（恢复逻辑已尽力执行，result.json 里有状态） | 视内容 |
+
+## 实测的 DOM 与落盘事实（本旅程依赖，后续任务直接引用）
+
+- 输入框：`[contenteditable="true"]`（点击聚焦后 `Input.insertText`）；发送：
+  `button[type="submit"][aria-label="发送消息"]`；轮次进行中该按钮消失、出现「停止」
+  按钮；**会话 id 只在第一条消息发出后才出现在路由里**
+  （`route=allSessions%2Fsession%2F<id>`），新建会话草稿态没有。
+- 用户消息气泡：带 `[data-testid^="pc-share-message-<消息id>"]` 的分享入口，气泡容器
+  类名含 `group/msg`；助手气泡没有 test id（轮次容器 = 用户气泡外两层）。
+- 界面卡片（render_ui 的 action-buttons）：按钮无 test id，按文字找；卡片容器是
+  `div.rounded-[8px].overflow-hidden.border`，外层块无 `data-gen-ui` 属性。
+- 应用卡片：webview `src` 为 `file://…/genui-apps/<appId>/index.html?…&poloSession=<id>`；
+  进右栏后变 `[data-genui-canvas-placeholder="<appId>"]` 占位（原生视图覆盖，主窗口
+  截图里该区域空白，要看应用本体需 `attachTarget` 到 webview 目标截图）。
+- **datatable 富文本块：`[data-ca-block-type="datatable"]`**（Markdown wrapBlock 的
+  `data-ca-block-type/path/id` 三件套）——大表步断言用。
+- 右栏（集成后）：`browser-area-tab-canvas:<sessionId>`、`browser-area-canvas-menu`、
+  `browser-area-entry-toggle`、拖拽条 `aria-label` 旧「调整画布宽度」新「调整面板宽度」。
+- 首页分区：目录标题 `[data-testid="home-directory-title"]`，我的应用分区
+  `home-my-apps` / `home-my-apps-title` / `home-myapp-card`（计数是 h2 邻接 span）。
+- 设置：顶栏账号菜单 `[data-testid="topbar-account"]` → `topbar-account-settings` 打开的
+  是 **Polo scope**（提交空间下没有 assistant 捷径行，POO-205 C4）；**工具页要用
+  `polo-ai-global-settings` 事件带 `subpage: 'tools'` 打开**（与 ⌘, 同路）；开关行是
+  `[data-layout="settings-row"]` + 行内 `[role="switch"]`；收起 `global-settings-back`。
+- 项目页签没有顶栏首页页签（frameless），回首页用 `[data-testid="project-home-button"]`
+  （角落返回首页）；项目卡片 `[data-testid="home-project-card"][data-product-space-id=…]`。
+- 会话落盘：`<实例目录>/config/workspaces/my-workspace/project-sessions/<项目 id>/sessions/<会话 id>/session.jsonl`
+  （首行头，之后每行一条记录；记录带 `type` 字段 **不是 `role`**；工具记录的
+  `toolName` 是 `Read` / `mcp__session__generate_app` / `mcp__session__render_ui` 这类
+  原名，归一后比较）；发给模型的完整上下文（含 `<native_skill_discovery>` 块）在
+  同目录 `.pi-sessions/*.jsonl` 的 Pi 转录里（JSON 转义形态）。用户目录的 genui 指南
+  在 `<实例目录>/home/.polo-ai/docs/genui.md`（模型第一步常读它）。
+
+## 测试
+
+```sh
+bun test apps/electron/e2e/live-admin/journeys/apps-refactor.test.ts
+```
+
+不起客户端：用例文件 33 条校验与阶段一致性、轮次空闲判定（夹具读数序列）、会话日志
+解析（内联 JSONL 夹具：分组、工具序列、技能先读后建的位置）、技能发现块核对（列出/
+bundled/readPath/不内联正文，含 Pi 转录的转义形态）、落盘脱敏与 0600、conclude 场景
+映射（not_run / not_applicable_on_this_build / 组合判定）、webview 源解析与按钮新旧
+文案归类。
+
+---
+
 # journeys/skill-import.ts — 技能导入界面旅程（POL-326）
 
 技能导入七条界面场景（六条外部场景编号）在隔离客户端上的执行脚本。只引用上游卡
