@@ -548,3 +548,27 @@ jobs:
       - name: Stop release after GitHub finalization failure
         if: steps.approved-draft-revalidate.outcome != 'success' || steps.github-publish.outcome != 'success' || steps.github-publish-state.outcome != 'success' || steps.github-finalization-compensation.outcome == 'failure' || steps.github-draft-restore.outcome == 'failure'
         run: exit 1
+      # POO-343 (POL-358 CERR-09): tell the "polo 监控告警" Feishu group how the
+      # release ended. The message text carries the keyword `polo` (the group
+      # bot's keyword security setting), the tag/version, the short commit, the
+      # job conclusion and the run URL. The webhook secret is optional: unset,
+      # the step skips silently. A notification failure is deliberately
+      # swallowed — this step always exits 0 so it can never change the
+      # release's conclusion. The production approval gate above is untouched.
+      - name: Notify the polo monitoring Feishu group of the release result
+        if: always()
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        shell: bash
+        run: |
+          if [ -z "${FEISHU_WEBHOOK_URL:-}" ]; then
+            echo "FEISHU_WEBHOOK_URL is not configured; skipping the polo release notification"
+            exit 0
+          fi
+          conclusion="${{ job.status }}"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          text="polo desktop release ${RELEASE_TAG} (version ${VERSION}, commit ${RELEASE_COMMIT:0:12}) finished: ${conclusion}. Run: ${run_url}"
+          payload="$(jq -nc --arg text "$text" '{msg_type:"text",content:{text:$text}}' || true)"
+          curl -sS --max-time 15 -X POST -H 'Content-Type: application/json' -d "$payload" "$FEISHU_WEBHOOK_URL" >/dev/null \
+            || echo "::warning::The polo release notification could not be delivered; the release conclusion is unaffected"
+          exit 0

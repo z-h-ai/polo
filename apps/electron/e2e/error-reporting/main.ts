@@ -398,6 +398,36 @@ async function readFixtureEnvelopes(): Promise<{ requestCount: number; envelopes
   return await response.json() as { requestCount: number; envelopes: RecordedEnvelope[] }
 }
 
+/** How many `/api/client-errors` mirror POSTs the fixture has received (POO-343). */
+async function readClientErrorsCount(): Promise<number> {
+  const response = await fetch(`${fixtureBaseUrl}/__e2e/client-errors`)
+  if (!response.ok) throw new Error(`Client-errors read refused: ${response.status}`)
+  const body = await response.json() as { posts: unknown[] }
+  return body.posts.length
+}
+
+/**
+ * Wait until the mirror's post count has held still: a batch already in
+ * flight when the toggle flips must have landed before the off-window's
+ * before/after comparison means anything.
+ */
+async function waitForMirrorQuiet(quietMs = 2_000, timeoutMs = 15_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let stableSince = Date.now()
+  let last = await readClientErrorsCount()
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 200))
+    const current = await readClientErrorsCount()
+    if (current !== last) {
+      last = current
+      stableSince = Date.now()
+      continue
+    }
+    if (Date.now() - stableSince >= quietMs) return last
+  }
+  throw new Error(`The mirror did not fall quiet within ${timeoutMs}ms (last post count ${last})`)
+}
+
 async function fixtureHasEvent(fragment: string): Promise<boolean> {
   const { envelopes } = await readFixtureEnvelopes()
   return envelopes.some(envelope => envelope.events.some(event => JSON.stringify(event).includes(fragment)))
@@ -529,6 +559,9 @@ async function runReporting(): Promise<void> {
     throw new Error(`setErrorReportingEnabled accepted a non-boolean (refused: ${refusedNonBoolean}, enabled: ${isErrorReportingEnabled()})`)
   }
   const beforeOff = await waitForQuietReceiver()
+  // POO-343: the polo-admin mirror shares the same gate — while the toggle
+  // is off, no client-errors batch leaves either (CERR-03).
+  const mirrorBeforeOff = await waitForMirrorQuiet()
   await setReportingThroughProductionChannel(false)
   Sentry.captureException(new Error(`captured while toggle off password=${TOGGLE_OFF_SECRET}`))
   await evaluate(`console.error('renderer console while toggle off token=${TOGGLE_OFF_SECRET}')`)
@@ -536,6 +569,10 @@ async function runReporting(): Promise<void> {
   const afterOff = (await readFixtureEnvelopes()).requestCount
   if (afterOff !== beforeOff) {
     throw new Error(`Envelopes left while the toggle was off: ${beforeOff} -> ${afterOff}`)
+  }
+  const mirrorAfterOff = await readClientErrorsCount()
+  if (mirrorAfterOff !== mirrorBeforeOff) {
+    throw new Error(`Client-error batches left while the toggle was off: ${mirrorBeforeOff} -> ${mirrorAfterOff}`)
   }
   // On again: reporting resumes.
   await setReportingThroughProductionChannel(true)

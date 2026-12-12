@@ -29,6 +29,11 @@
  *                    event after it carries the signed-in account's
  *                    (POO-227, third round); and the settings toggle (off:
  *                    nothing is sent; on: reporting resumes) (OBS-RPT-01..04).
+ *                    POO-343: the fixture also records `POST /api/client-errors`
+ *                    (the polo-admin mirror) and asserts a compact, scrubbed
+ *                    batch with the desktop identity header, no Bearer, the
+ *                    tag allowlist plus account_hash, and the field caps
+ *                    (CERR-01/02/04/05).
  * - `queue-stage`:   DSN = a port with no listener. One capture is queued
  *                    offline, then the toggle goes off (purge + gate).
  * - `queue-after`:   same config dir, DSN = the fixture again, toggle back on.
@@ -68,6 +73,16 @@ interface RecordedEnvelope {
   itemTypes: string[]
 }
 
+/** What the fixture recorded for one `/api/client-errors` mirror POST (POO-343). */
+interface RecordedClientErrorsPost {
+  /** The desktop identity header the ingest contract requires. */
+  poloClient: string | null
+  /** Must be absent: the mirror is anonymous by contract. */
+  authorization: string | null
+  traceId: string | null
+  body: { events?: unknown } | null
+}
+
 const state = {
   login: 'reject',
   sync: 'ok',
@@ -75,6 +90,7 @@ const state = {
   loginRefusals: 0,
   envelopeRequests: 0,
   envelopes: [] as RecordedEnvelope[],
+  clientErrorsPosts: [] as RecordedClientErrorsPost[],
 }
 let fixtureServer: ReturnType<typeof Bun.serve> | undefined
 let fixturePort = 0
@@ -130,6 +146,19 @@ function startFixture(): void {
       }
       if (url.pathname === '/__e2e/envelopes' && request.method === 'GET') {
         return json(200, { requestCount: state.envelopeRequests, envelopes: state.envelopes })
+      }
+      // POO-343: the second recorder — the polo-admin mirror ingest.
+      if (url.pathname === '/api/client-errors' && request.method === 'POST') {
+        state.clientErrorsPosts.push({
+          poloClient: request.headers.get('x-polo-client'),
+          authorization: request.headers.get('authorization'),
+          traceId: request.headers.get('x-polo-trace-id'),
+          body: await readJson(request),
+        })
+        return json(202, { accepted: 1, rejected: 0 })
+      }
+      if (url.pathname === '/__e2e/client-errors' && request.method === 'GET') {
+        return json(200, { posts: state.clientErrorsPosts })
       }
       // Admin auth routes (the shape the desktop's public admin client expects).
       if (url.pathname === '/api/auth/config' && request.method === 'GET') {
@@ -328,6 +357,14 @@ async function readFixtureEnvelopes(): Promise<{ requestCount: number; envelopes
   return await response.json() as { requestCount: number; envelopes: RecordedEnvelope[] }
 }
 
+/** What the fixture's second recorder has received so far (POO-343). */
+async function readClientErrorsPosts(): Promise<RecordedClientErrorsPost[]> {
+  const response = await fetch(`http://127.0.0.1:${fixturePort}/__e2e/client-errors`)
+  if (!response.ok) throw new Error(`Client-errors read refused: ${response.status}`)
+  const body = await response.json() as { posts: RecordedClientErrorsPost[] }
+  return body.posts
+}
+
 async function waitForCondition(description: string, predicate: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -484,6 +521,90 @@ function eventsWith(envelopes: RecordedEnvelope[], fragment: string): Array<Reco
 
 function tagsOf(event: Record<string, unknown>): Record<string, string> {
   return (event.tags ?? {}) as Record<string, string>
+}
+
+/**
+ * POO-343 (CERR-01..06): the mirror posts' shape, scrubbing and identity —
+ * the second recorder's view of the same run the envelopes came from.
+ */
+function assertClientErrorsMirror(posts: RecordedClientErrorsPost[]): void {
+  if (posts.length === 0) throw new Error('No /api/client-errors mirror POST reached the recorder')
+
+  const flattened = JSON.stringify(posts)
+  for (const secret of [...Object.values(e2eUserSecrets), ...consoleLineSecrets, TOGGLE_OFF_SECRET, 'e2e-access-', 'e2e-refresh-']) {
+    if (flattened.includes(secret)) throw new Error(`A secret leaked into the client-errors mirror: ${secret}`)
+  }
+
+  for (const post of posts) {
+    // CERR-01: the desktop identity header, an anonymous post with a trace id.
+    if (!post.poloClient || !post.poloClient.startsWith('desktop/')) {
+      throw new Error(`The mirror POST lacks the x-polo-client identity header: ${JSON.stringify(post.poloClient)}`)
+    }
+    if (post.authorization !== null) throw new Error('The mirror POST carried an Authorization header; it must be anonymous')
+    if (post.traceId === null) throw new Error('The mirror POST lacks the x-polo-trace-id header')
+    const events = post.body?.events
+    if (!Array.isArray(events) || events.length === 0 || events.length > 20) {
+      throw new Error(`The mirror POST carries an out-of-contract events array: ${JSON.stringify(events).slice(0, 200)}`)
+    }
+    for (const raw of events) {
+      const event = raw as Record<string, unknown>
+      // The compact shape only: no path, no breadcrumbs, no extra payload.
+      const keys = Object.keys(event)
+      for (const key of keys) {
+        if (!['occurredAt', 'level', 'kind', 'name', 'message', 'stack', 'requestId', 'tags'].includes(key)) {
+          throw new Error(`The mirror event carries a field outside the compact shape: ${key}`)
+        }
+      }
+      if (typeof event.occurredAt !== 'string' || Number.isNaN(Date.parse(event.occurredAt))) {
+        throw new Error(`The mirror event has no ISO occurredAt: ${JSON.stringify(event.occurredAt)}`)
+      }
+      if (event.level !== 'error' && event.level !== 'fatal') throw new Error(`The mirror event level is ${JSON.stringify(event.level)}`)
+      if (typeof event.kind !== 'string' || event.kind.length === 0) throw new Error('The mirror event has no kind')
+      const message = typeof event.message === 'string' ? event.message : ''
+      if (message.length === 0 || message.length > 301) throw new Error(`The mirror message length is out of contract: ${message.length}`)
+      if (event.stack !== undefined && (typeof event.stack !== 'string' || (event.stack as string).length > 601)) {
+        throw new Error(`The mirror stack length is out of contract: ${JSON.stringify(event.stack).length}`)
+      }
+      // CERR-05: the tag allowlist is closed; RUM-only tags never ride.
+      const tags = (event.tags ?? {}) as Record<string, unknown>
+      for (const [key, value] of Object.entries(tags)) {
+        if (!['error_code', 'auth_stage', 'issue_types', 'signal', 'status', 'request_id', 'account_hash'].includes(key)) {
+          throw new Error(`The mirror event carries a tag outside the allowlist: ${key}`)
+        }
+        if (typeof value !== 'string' || (value as string).length > 201) {
+          throw new Error(`The mirror tag ${key} is not a bounded string`)
+        }
+      }
+    }
+  }
+
+  // CERR-02: the injected main uncaught exception is in the mirror, scrubbed,
+  // as an uncaught_exception with the platform-independent compact fields.
+  const uncaught = posts.flatMap(post => (post.body?.events ?? []) as Array<Record<string, unknown>>)
+    .filter(event => typeof event.message === 'string' && (event.message as string).includes('main uncaught'))
+  if (uncaught.length === 0) throw new Error('The main uncaught exception never reached the mirror recorder')
+  for (const event of uncaught) {
+    if (event.kind !== 'uncaught_exception') throw new Error(`The mirrored uncaught exception has kind ${JSON.stringify(event.kind)}`)
+    const message = event.message as string
+    if (!message.includes('[REDACTED]')) throw new Error('The mirrored uncaught exception was not scrubbed')
+    if (JSON.stringify(event).includes(e2eUserSecrets.mainUncaught)) throw new Error('The mirrored exception carried the injected secret')
+  }
+
+  // The forwarded business failures keep their tags in the mirror.
+  const loginFailures = posts.flatMap(post => (post.body?.events ?? []) as Array<Record<string, unknown>>)
+    .filter(event => event.message === 'Login failed (server check)')
+  if (loginFailures.length === 0) throw new Error('The refused sign-in never reached the mirror recorder')
+  const loginTags = tagsOf(loginFailures[0]!)
+  if (loginTags.auth_stage !== 'server') throw new Error(`The mirrored login failure stage differs: ${JSON.stringify(loginTags)}`)
+  if (!loginTags.error_code) throw new Error('The mirrored login failure lacks its error code')
+  if ('account_hash' in loginTags) throw new Error(`The refused sign-in was mirrored with an account hash although nobody was signed in: ${JSON.stringify(loginTags)}`)
+
+  const syncFailures = posts.flatMap(post => (post.body?.events ?? []) as Array<Record<string, unknown>>)
+    .filter(event => event.message === 'Post-login sync failed')
+  if (syncFailures.length === 0) throw new Error('The post-login sync failure never reached the mirror recorder')
+  if (tagsOf(syncFailures[0]!).account_hash !== expectedAccountHash) {
+    throw Error(`The mirrored post-login sync failure lacks the account hash: ${JSON.stringify(tagsOf(syncFailures[0]))} != ${expectedAccountHash}`)
+  }
 }
 
 /** The exception values of an event, joined. */
@@ -682,6 +803,9 @@ async function main(): Promise<void> {
     assertStatusRecord(configDirectory, false)
     const { requestCount } = await readFixtureEnvelopes()
     if (requestCount !== 0) throw new Error(`Unconfigured build made ${requestCount} request(s)`)
+    // POO-343: no ingest URL ⇒ no mirror sink ⇒ the second recorder saw nothing.
+    const unconfiguredPosts = await readClientErrorsPosts()
+    if (unconfiguredPosts.length !== 0) throw new Error(`The unconfigured build posted ${unconfiguredPosts.length} client-errors batch(es)`)
     console.log(JSON.stringify({ event: 'error_reporting_e2e_unconfigured_verified', requestCount }))
   }
 
@@ -701,6 +825,12 @@ async function main(): Promise<void> {
     }, 30_000)
     const { envelopes } = await readFixtureEnvelopes()
     assertReportingEnvelopes(envelopes)
+    // POO-343: the same run's mirror batches on the second recorder.
+    await waitForCondition('the client-errors mirror batches', async () => {
+      const posts = await readClientErrorsPosts()
+      return JSON.stringify(posts).includes('main uncaught')
+    }, 30_000)
+    assertClientErrorsMirror(await readClientErrorsPosts())
     // One refused sign-in and one accepted one, both through the production UI.
     const logins = state.loginCount - loginsBefore
     const refusals = state.loginRefusals - refusalsBefore
@@ -752,7 +882,7 @@ async function main(): Promise<void> {
 
   console.log(JSON.stringify({
     event: 'error_reporting_e2e_complete',
-    fixture: { logins: state.loginCount, loginRefusals: state.loginRefusals, envelopeRequests: state.envelopeRequests },
+    fixture: { logins: state.loginCount, loginRefusals: state.loginRefusals, envelopeRequests: state.envelopeRequests, clientErrorsPosts: state.clientErrorsPosts.length },
     expectedAccountHash,
     rendererBuild: skipRendererBuild ? 'reused' : 'fresh',
   }))
