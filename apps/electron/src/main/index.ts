@@ -308,7 +308,9 @@ let browserAreaManager: BrowserAreaManager | null = null
 let canvasPopupManager: CanvasPopupManager | null = null
 // POO-341: the canvas-tab persistence (debounced per session; flushed on
 // quit) — created once, injected into the area manager and drained in
-// before-quit. No electron/session deps at construction time.
+// before-quit. Construction touches only the shared config store and the
+// main logger (electron-log) — the electron/session seams (windowManager's
+// quit flag, the resolver's session context) arrive later via injection.
 const canvasTabsPersister = createCanvasTabsPersister()
 // POO-151: hosts the SMS-login challenge issuer page in-app (never the
 // system browser). Created always; opens a real window only when the
@@ -1097,9 +1099,11 @@ app.whenReady().then(async () => {
           // POO-341: the canvas-tab restore resolver — derives every
           // persisted app's bundle path from the TRUSTED session context
           // (same anchor as the pin audit); a missing bundle file comes back
-          // null (dropped), an unresolvable context THROWS (transient — the
-          // hydration keeps the record). Requires both seams so another
-          // account's or workspace's records can never hydrate.
+          // null (dropped), an unresolvable context THROWS (the session
+          // cannot be resolved for this call — the hydration defers the
+          // entry, keeps the record and retries on the session's next
+          // activation). Requires both seams so another account's or
+          // workspace's records can never hydrate.
           browserAreaManager?.setCanvasTabsPersister(canvasTabsPersister)
           browserAreaManager?.setCanvasAppPathResolver(createCanvasAppPathResolver({
             windowManager: windowManager ?? undefined,

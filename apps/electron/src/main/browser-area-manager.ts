@@ -1777,15 +1777,31 @@ export class BrowserAreaManager {
 
   /**
    * POO-341 r1: area keys whose hydration could not resolve the session
-   * context for at least one stored entry (a TRANSIENT condition — see
-   * {@link hydrateCanvasTabs}). While set, ALL persistence work for the area
-   * is suppressed: saving the reduced strip would shrink the stored record,
-   * and forgetting it on the next empty snapshot would erase the user's tabs
-   * permanently. Session deletion ({@link destroyForSession}) and logout
-   * (which clears this set first) still forget — a gone session/account must
-   * not keep records.
+   * context for at least one stored entry (see {@link hydrateCanvasTabs} for
+   * the throw shapes). While set, ALL persistence work for the area is
+   * suppressed: saving the reduced strip would shrink the stored record, and
+   * forgetting it on the next empty snapshot would erase the user's tabs
+   * permanently. r2 (review Nit-2) the flag has a way out: the session's next
+   * ACTIVATION retries the hydration ({@link completeHydrationForArea}) and
+   * success lifts the flag, resuming persistence. Session deletion
+   * ({@link destroyForSession}) and logout (which clears this set first)
+   * still forget — a gone session/account must not keep records.
    */
   private canvasHydrationIncomplete = new Set<string>()
+
+  /**
+   * POO-341 r2 (review Medium-2): area keys whose hydration deferred at least
+   * one entry ONCE during this process run. The create-on-activation restore
+   * ({@link hydrateAreaForSession}) does not retry them until a restart (a
+   * fresh manager starts with an empty set): the deferral shape — the session
+   * context cannot be resolved RIGHT NOW — has no same-run moment to wait
+   * for, and an uncapped retry re-read the config and re-ran the resolver on
+   * EVERY activation of a record that never restored. An already-CREATED area
+   * flagged {@link canvasHydrationIncomplete} is deliberately NOT gated by
+   * this set — its re-activation retry ({@link completeHydrationForArea}) is
+   * the flag's way out. Cleared on logout with the other per-run state.
+   */
+  private canvasHydrationDeferredOnce = new Set<string>()
 
   /**
    * POO-341 r1: area keys with a KNOWN stored canvas-tab record (hydrated
@@ -1799,8 +1815,15 @@ export class BrowserAreaManager {
   /**
    * POO-341: derives one canvas app's bundle path from the TRUSTED session
    * context and proves the file exists (wired in main index.ts from
-   * `resolveTrustedSessionContext`); null = unresolvable / missing bundle —
-   * the persisted entry is dropped on restore, never surfaced as an error.
+   * `resolveTrustedSessionContext`). r2 (review Nit-6) the resolver contract
+   * the hydration consumes: a returned path restores the entry; `null` means
+   * the context resolved but the bundle FILE is missing (or the appId shape
+   * is invalid) — the persisted entry is DROPPED on restore; a THROW means
+   * the session context could not be resolved for this call (workspace
+   * unknown or unregistered, session not found or moved, storage identity
+   * mismatch — the `CodedError` shapes of `resolveTrustedSessionContext`) —
+   * the entry is DEFERRED and the record kept (see {@link hydrateCanvasTabs}).
+   * Nothing here is ever surfaced as an error dialog.
    */
   private canvasAppPathResolver: ((input: { sessionId: string; workspaceId: string | null; appId: string }) => string | null) | null = null
 
@@ -1863,18 +1886,26 @@ export class BrowserAreaManager {
    * - a resolved bundle path restores the tab;
    * - `null` means the trusted context resolved but the bundle FILE is gone —
    *   the intended APPTAB-06 drop (the next persist prunes the stale entry);
-   * - a THROWING resolver means the session context cannot be resolved RIGHT
-   *   NOW (storage not hydrated yet) — a transient failure. The entry is NOT
-   *   restored and NOT dropped: the area is flagged
-   *   {@link canvasHydrationIncomplete} so every persistence touch is
-   *   suppressed and the stored record survives for the next restore attempt
-   *   (r1 review High-5 — a transient failure must not permanently lose the
-   *   user's tabs).
+   * - a THROWING resolver means the session context could not be resolved for
+   *   this call (workspace unknown/unregistered, session not found or moved,
+   *   storage identity mismatch — the `CodedError` shapes of
+   *   `resolveTrustedSessionContext`; r2 review Nit-6 there is no "storage
+   *   not hydrated yet" form). The entry is NOT restored and NOT dropped: the
+   *   area is flagged {@link canvasHydrationIncomplete} so every persistence
+   *   touch is suppressed and the stored record survives (r1 review High-5 —
+   *   such a failure must not permanently lose the user's tabs). The
+   *   session's next activation retries (see {@link hydrateAreaForSession} /
+   *   {@link completeHydrationForArea}); a create-on-activation restore that
+   *   deferred once is capped for this run by
+   *   {@link canvasHydrationDeferredOnce} (r2 review Medium-2).
    *
    * Never a dialog, never a throw (untrusted input discipline). The active
-   * tab and collapsed flag come back with the tabs; when the recorded ACTIVE
-   * app was dropped, the FIRST restored app tab becomes active instead of
-   * leaving the area without one (r1 review High-8).
+   * tab and collapsed flag come back with the tabs; without a valid recorded
+   * ACTIVE app — `activeAppId` null (the active tab at save time was a web or
+   * file tab) or one naming a dropped entry — the FIRST restored app tab
+   * becomes active instead of leaving the area without one (r1 review High-8,
+   * r2 review Medium-1: a null activeAppId used to restore NO active tab, and
+   * the renderer showed the empty state over a strip full of restored apps).
    */
   private hydrateCanvasTabs(area: BrowserArea): void {
     const persister = this.canvasTabsPersister
@@ -1899,8 +1930,8 @@ export class BrowserAreaManager {
       try {
         indexPath = resolver({ sessionId: area.sessionId, workspaceId: area.workspaceId, appId: app.appId })
       } catch {
-        // Transient: the session context is unresolvable right now. Keep the
-        // stored entry (suppress persistence for this area below).
+        // Unresolvable context: keep the stored entry (suppress persistence
+        // for this area below) and cap same-run restore retries.
         deferred.push(app.appId)
         continue
       }
@@ -1908,16 +1939,7 @@ export class BrowserAreaManager {
         dropped.push(app.appId)
         continue
       }
-      restored.push({
-        id: browserAreaCanvasTabId(area.sessionId, app.appId),
-        kind: 'canvas',
-        role: 'user',
-        title: app.title,
-        url: '',
-        app: app.version !== undefined
-          ? { appId: app.appId, title: app.title, indexPath, version: app.version }
-          : { appId: app.appId, title: app.title, indexPath },
-      })
+      restored.push(this.restoredCanvasTab(area, app, indexPath))
     }
     if (dropped.length) {
       mainLog.warn(`[browser-area] canvas restore dropped ${dropped.length} app(s) with a missing bundle session=${area.sessionId}: ${dropped.join(', ')}`)
@@ -1925,16 +1947,33 @@ export class BrowserAreaManager {
     if (deferred.length) {
       mainLog.warn(`[browser-area] canvas restore deferred ${deferred.length} app(s) — session context unresolvable, stored record kept session=${area.sessionId}: ${deferred.join(', ')}`)
       this.canvasHydrationIncomplete.add(this.areaKeyOf(area))
+      this.canvasHydrationDeferredOnce.add(this.areaKeyOf(area))
     }
     if (!restored.length) return
     area.tabs.push(...restored)
     const active = record.activeAppId
       ? restored.find((t) => t.app?.appId === record!.activeAppId)
       : undefined
-    if (active) area.activeTabId = active.id
-    else if (record.activeAppId) area.activeTabId = restored[0]!.id
+    // r2 (review Medium-1): NO valid recorded active app — fall to the first
+    // restored tab in every case (a null activeAppId previously fell through
+    // both branches and left the area without an active tab at all).
+    area.activeTabId = active?.id ?? restored[0]!.id
     area.collapsed = record.collapsed === true
     mainLog.info(`[browser-area] restored canvas tabs session=${area.sessionId} apps=${restored.length}${active ? ` active=${active.app?.appId}` : ''}`)
+  }
+
+  /** One restored app tab (shared by {@link hydrateCanvasTabs} and {@link completeHydrationForArea}). */
+  private restoredCanvasTab(area: Pick<BrowserArea, 'sessionId'>, app: { appId: string; title: string; version?: number }, indexPath: string): BrowserAreaTab {
+    return {
+      id: browserAreaCanvasTabId(area.sessionId, app.appId),
+      kind: 'canvas',
+      role: 'user',
+      title: app.title,
+      url: '',
+      app: app.version !== undefined
+        ? { appId: app.appId, title: app.title, indexPath, version: app.version }
+        : { appId: app.appId, title: app.title, indexPath },
+    }
   }
 
   /**
@@ -1948,19 +1987,38 @@ export class BrowserAreaManager {
    * itself): session activation must never fail because of persistence
    * trouble.
    *
-   * Returns the restored area mirror for broadcasting, or null when an area
-   * already exists (its live tabs are kept — hydration never re-runs), the
-   * persister is unwired, or there is nothing restorable (no record, or no
-   * entry survived hydration — an EMPTY area is never announced: without a
-   * restorable app the activation behaves exactly as before this card).
+   * Returns the restored area mirror for broadcasting, or null when
+   *
+   * - an area already exists — its live tabs are kept (hydration never
+   *   re-runs over them), but a hydration-INCOMPLETE area gets its completion
+   *   retry here (r2 review Nit-2: {@link completeHydrationForArea});
+   * - the persister is unwired;
+   * - there is nothing restorable (no record);
+   * - this run already deferred the session's restore once
+   *   ({@link canvasHydrationDeferredOnce}, r2 review Medium-2);
+   * - no entry survived hydration — an EMPTY area is never announced: the
+   *   shell is dismantled and, when every entry was DROPPED (bundle files
+   *   gone), the record is cleared too (r2 review Medium-2 — with no area
+   *   there is no future snapshot to prune it, so it would otherwise be
+   *   re-read and re-resolved on EVERY activation forever).
    */
   hydrateAreaForSession(input: { workspaceId: string | null; sessionId: string }): BrowserAreaInfo | null {
     try {
       const bare = bareSessionId(input.sessionId)
       if (!bare) return null
-      const { local } = this.resolveAreaIds(input.workspaceId ?? null)
-      if (this.areas.has(this.areaKey(local, bare))) return null
       if (!this.canvasTabsPersister) return null
+      const { local } = this.resolveAreaIds(input.workspaceId ?? null)
+      const key = this.areaKey(local, bare)
+      // An EXISTING area is kept as-is; its flagged (incomplete) hydration is
+      // retried on this activation — the flag's only way out (r2 Nit-2).
+      const existing = this.areas.get(key)
+      if (existing) {
+        if (this.canvasHydrationIncomplete.has(key)) this.completeHydrationForArea(existing)
+        return null
+      }
+      // r2 (review Medium-2): a restore that already deferred once this run
+      // is not retried — see {@link canvasHydrationDeferredOnce}.
+      if (this.canvasHydrationDeferredOnce.has(key)) return null
       const record = this.canvasTabsPersister.load(local, bare)
       if (!record || !record.apps.length) return null
       // Restorable record — create the area (getOrCreateArea hydrates: tabs,
@@ -1968,14 +2026,25 @@ export class BrowserAreaManager {
       // the same spelling every other area-creating flow uses.
       const area = this.getOrCreateArea(input.workspaceId ?? null, bare)
       if (!area.tabs.length) {
-        // Hydration restored nothing (every entry dropped or deferred). The
-        // area was never announced — dismantle it so the next activation (a
-        // resolved context by then) can hydrate afresh instead of finding a
-        // permanently un-hydrated shell.
-        const key = this.areaKeyOf(area)
+        // Hydration restored nothing (every entry dropped or deferred) and the
+        // area was never announced — dismantle it so no un-hydrated shell
+        // lingers. With DEFERRED entries the record stays (the context may
+        // resolve on a next RUN; the cap above already stops same-run
+        // retries). With every entry DROPPED the record can never restore
+        // again — clear it instead of leaving a record every future
+        // activation re-reads for nothing (and that nothing else will prune:
+        // no area means no persistCanvasTabs snapshot).
+        const deferred = this.canvasHydrationIncomplete.has(key) // set by hydrateCanvasTabs iff an entry deferred THIS hydration
         this.areas.delete(key)
         this.canvasHydrationIncomplete.delete(key)
         this.canvasTabsRecordKeys.delete(key)
+        if (!deferred) {
+          try {
+            this.canvasTabsPersister.forget(local, bare)
+          } catch (error) {
+            mainLog.warn(`[browser-area] canvas tabs forget failed session=${bare}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
         return null
       }
       this.broadcastArea(area)
@@ -1983,6 +2052,70 @@ export class BrowserAreaManager {
     } catch (error) {
       mainLog.warn(`[browser-area] canvas tab restore on activation failed session=${input.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
       return null
+    }
+  }
+
+  /**
+   * POO-341 r2 (review Nit-2): the retry that gives a hydration-INCOMPLETE
+   * area a way out. While the flag stands the area's persistence is
+   * suppressed and its stored tabs are hidden, so a conversation that stays
+   * open could never resume saving; this runs when the session is ACTIVATED
+   * again (switch away and back), re-reads the record and restores whatever
+   * resolves now. No deferred entry any more → the flag is lifted and the
+   * broadcast's {@link persistCanvasTabs} saves the full strip again; a still
+   * unresolvable context keeps the flag (one warn per activation — user
+   * paced, not a loop). Tabs already in the area (opened while flagged) win —
+   * stored entries never duplicate a live tab id.
+   */
+  private completeHydrationForArea(area: BrowserArea): void {
+    const key = this.areaKeyOf(area)
+    try {
+      const persister = this.canvasTabsPersister
+      const resolver = this.canvasAppPathResolver
+      if (!persister || !resolver) {
+        this.canvasHydrationIncomplete.delete(key)
+        return
+      }
+      const record = persister.load(area.workspaceId, area.sessionId)
+      if (!record || !record.apps.length) {
+        // Nothing stored any more — nothing to stay incomplete about.
+        this.canvasHydrationIncomplete.delete(key)
+        return
+      }
+      this.canvasTabsRecordKeys.add(key)
+      const deferred: string[] = []
+      const restored: BrowserAreaTab[] = []
+      for (const app of record.apps) {
+        if (area.tabs.some((t) => t.id === browserAreaCanvasTabId(area.sessionId, app.appId))) continue
+        let indexPath: string | null = null
+        try {
+          indexPath = resolver({ sessionId: area.sessionId, workspaceId: area.workspaceId, appId: app.appId })
+        } catch {
+          deferred.push(app.appId)
+          continue
+        }
+        if (!indexPath) continue // bundle file gone — the intended APPTAB-06 drop
+        restored.push(this.restoredCanvasTab(area, app, indexPath))
+      }
+      if (deferred.length) {
+        mainLog.warn(`[browser-area] canvas restore still deferred ${deferred.length} app(s) — session context unresolvable, kept flagged session=${area.sessionId}: ${deferred.join(', ')}`)
+      }
+      if (restored.length) {
+        area.tabs.push(...restored)
+        // The live area has an active tab of its own by now; only a null
+        // activeTabId takes the first restored tab (r2 review Medium-1's
+        // fallback — never yank the user's current view).
+        if (!area.activeTabId) area.activeTabId = restored[0]!.id
+      }
+      if (!deferred.length) {
+        // Every stored entry is accounted for (restored, already live, or
+        // dropped for good) — lift the flag; persistence resumes.
+        this.canvasHydrationIncomplete.delete(key)
+        mainLog.info(`[browser-area] canvas hydration completed session=${area.sessionId} restored=${restored.length}`)
+      }
+      if (restored.length) this.broadcastArea(area)
+    } catch (error) {
+      mainLog.warn(`[browser-area] canvas hydration retry failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
@@ -2526,15 +2659,19 @@ export class BrowserAreaManager {
     // case: a DELETED session's records are stale no matter what the resolver
     // could do (it bypasses {@link persistCanvasTabs}'s suppression on
     // purpose); the tail deleteArea forget stays suppressed for it.
-    if (this.windowManager?.isAppQuitting?.() !== true) {
+    // r2 (review Nit-1): only for a KNOWN record — `forget` starts with a
+    // synchronous config read, and a session whose area never had canvas tabs
+    // (and has no stored record) must not pay it.
+    const key = this.areaKeyOf(area)
+    if (this.windowManager?.isAppQuitting?.() !== true && this.canvasTabsRecordKeys.has(key)) {
       try {
         this.canvasTabsPersister?.forget(area.workspaceId, area.sessionId)
       } catch (error) {
         mainLog.warn(`[browser-area] canvas tabs forget failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    this.canvasHydrationIncomplete.delete(this.areaKeyOf(area))
-    this.canvasTabsRecordKeys.delete(this.areaKeyOf(area))
+    this.canvasHydrationIncomplete.delete(key)
+    this.canvasTabsRecordKeys.delete(key)
     // Canvas tabs first: no BPM instance sits behind them, so
     // `removeTabFromArea` is the only retirement they get (their carrier dies
     // with the `canvasPopupManager.destroy` below). Web tabs are destroyed
@@ -2570,12 +2707,15 @@ export class BrowserAreaManager {
   /**
    * `onAllDestroyed` (logout): clear every area. Instances were already
    * destroyed by BPM. POO-341: the incomplete-hydration suppression is lifted
-   * FIRST so every record is forgotten (accepted logout semantics — records
-   * of live areas die with the account context; an unopened conversation's
-   * record was never in an area and keeps whatever the session teardown left).
+   * FIRST so every record is forgotten — including the flagged areas'
+   * (accepted logout semantics — records of live areas die with the account
+   * context; an unopened conversation's record was never in an area and keeps
+   * whatever the session teardown left). r2: the same-run restore-retry cap
+   * ({@link canvasHydrationDeferredOnce}) resets with the account context.
    */
   private handleAllDestroyed(): void {
     this.canvasHydrationIncomplete.clear()
+    this.canvasHydrationDeferredOnce.clear()
     for (const area of [...this.areas.values()]) this.deleteArea(area)
     this.currentSessionByWorkspace.clear()
     this.areaFocusByWorkspace.clear()
@@ -2647,8 +2787,9 @@ export class BrowserAreaManager {
       // EXISTING area is never re-hydrated — its live tabs win. New areas for
       // this session only come from a real open flow or
       // {@link hydrateAreaForSession} (the SET_ACTIVE_SESSION restore, r1);
-      // both hydrate right here, and a failed hydration dismantles the shell
-      // again (see hydrateAreaForSession) so a later attempt can retry.
+      // both hydrate right here, and a hydration that restored nothing
+      // dismantles the shell again (see hydrateAreaForSession) — same-run
+      // create-path retries are then capped (r2 Medium-2).
       this.hydrateCanvasTabs(area)
     }
     return area
@@ -2691,8 +2832,11 @@ export class BrowserAreaManager {
     // disk were never shown, so deleting them here would turn a transient
     // resolver failure into a permanent loss (logout clears the incomplete
     // set first and forgets everything, per the accepted record semantics).
+    // r2 (review Nit-1): only for a KNOWN record — `forget` starts with a
+    // synchronous config read, and an area without canvas tabs (and without a
+    // stored record) must not pay it.
     const hydrationIncomplete = this.canvasHydrationIncomplete.has(key)
-    if (this.windowManager?.isAppQuitting?.() !== true && !hydrationIncomplete) {
+    if (this.windowManager?.isAppQuitting?.() !== true && !hydrationIncomplete && this.canvasTabsRecordKeys.has(key)) {
       try {
         this.canvasTabsPersister?.forget(area.workspaceId, area.sessionId)
       } catch (error) {

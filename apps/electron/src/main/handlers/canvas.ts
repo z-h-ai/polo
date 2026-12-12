@@ -20,21 +20,24 @@ export const HANDLED_CHANNELS = [RPC_CHANNELS.canvasPane.EMBED, RPC_CHANNELS.can
  * moved or fabricated session, which is what keeps another account's or
  * workspace's persisted tabs from restoring).
  *
- * r1 review High-5 — the resolver DISTINGUISHES the two failure shapes so a
- * transient failure cannot permanently lose the user's tabs:
+ * r1 review High-5 — the resolver DISTINGUISHES the two failure shapes so an
+ * unresolvable context cannot permanently lose the user's tabs:
  * - returns the bundle path: the context resolved and the file exists;
  * - returns null: the trusted context resolved but the bundle FILE is gone
  *   (or the appId shape is invalid) — the intended APPTAB-06 drop;
- * - THROWS: the session context cannot be resolved RIGHT NOW — transient
- *   (storage not hydrated yet, resolver mid-wiring). The hydration skips the
- *   entry and KEEPS the stored record instead of dropping it.
+ * - THROWS: the session context cannot be resolved for this call — every
+ *   `resolveTrustedSessionContext` failure is a `CodedError` (workspace
+ *   unknown or unregistered, session not found or moved, storage identity
+ *   mismatch, an empty workspaceId; r2 review Nit-6 there is no "storage not
+ *   hydrated yet" form). The hydration skips the entry, KEEPS the stored
+ *   record and retries on the session's next activation.
  */
 export type CanvasAppPathResolver = (input: { sessionId: string; workspaceId: string | null; appId: string }) => string | null
 
 export function createCanvasAppPathResolver(deps: GenUiDeps): CanvasAppPathResolver {
   return ({ sessionId, workspaceId, appId }) => {
     if (!CANVAS_APP_ID_PATTERN.test(appId)) return null
-    // NOT caught: a failing trusted-context resolution is the TRANSIENT shape
+    // NOT caught: a failing trusted-context resolution is the DEFERRED shape
     // (see the type contract above) — only malformed ids and missing files
     // come back as null.
     const { dataPath } = resolveTrustedSessionContext({ workspaceId, webContentsId: null }, deps, sessionId)

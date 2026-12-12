@@ -15,7 +15,7 @@
  * in-memory store.
  */
 
-import { describe, it, expect } from 'bun:test'
+import { describe, it, expect, mock } from 'bun:test'
 import {
   CANVAS_TABS_MAX_SESSIONS,
   canvasTabsStorageKey,
@@ -24,6 +24,35 @@ import {
   type CanvasTabsSnapshot,
 } from '../browser-area-canvas-persistence'
 import type { StoredConfig } from '@polo-ai/shared/config/storage'
+
+// ── r2 Nit-4: the REAL-store seam ────────────────────────────────────────────
+// Every test below injects an in-memory store. To cover the DEFAULT seam too
+// (the missing/corrupt stored config — `updateStoredConfig` returning
+// undefined silently — r1 review High-7), the shared storage module and the
+// main logger are replaced for this file: the storage mock is controllable
+// and the logger captures warns. The injected-store tests never touch these.
+const persistedWarnings: unknown[][] = []
+let realUpdateResult: unknown = undefined // undefined = the write did NOT land
+mock.module('@polo-ai/shared/config/storage', () => ({
+  loadStoredConfigReadonly: () => null,
+  updateStoredConfig: (update: (config: StoredConfig) => unknown) => {
+    void update
+    return realUpdateResult
+  },
+}))
+mock.module('../logger', () => {
+  const stub = { info: () => {}, error: () => {}, debug: () => {} }
+  return {
+    mainLog: { ...stub, warn: (...args: unknown[]) => { persistedWarnings.push(args) } },
+    sessionLog: stub,
+    handlerLog: stub,
+    windowLog: stub,
+    agentLog: stub,
+    searchLog: stub,
+    isDebugMode: false,
+    getLogFilePath: () => undefined,
+  }
+})
 
 const APP_OK = { appId: 'app-1', title: 'Weather Card', version: 3 }
 
@@ -268,9 +297,15 @@ describe('createCanvasTabsPersister (in-memory store)', () => {
 
   it('r1 High-7: flushAll stays idempotent when the store cannot write (the pending queue still drains)', () => {
     let failWrites = true
+    const landed: Array<Record<string, unknown>> = []
     const failing = {
       read: () => null,
-      write: () => { if (failWrites) throw new Error('disk gone') },
+      write: (mutate: (config: StoredConfig) => void) => {
+        if (failWrites) throw new Error('disk gone')
+        const config = { tabBrowser: { installedApps: [], canvasTabsBySession: {} } } as unknown as StoredConfig
+        mutate(config)
+        landed.push(config.tabBrowser!.canvasTabsBySession!)
+      },
     }
     const persister = createCanvasTabsPersister({ debounceMs: 60_000, store: failing })
     persister.save(snapshotOf())
@@ -282,8 +317,25 @@ describe('createCanvasTabsPersister (in-memory store)', () => {
     failWrites = false
     expect(() => persister.flushAll()).not.toThrow()
     expect(() => persister.flushAll()).not.toThrow()
-    // Only the SECOND snapshot landed — the first was consumed by the first
-    // (failed) flush, exactly the debounced-replace semantics of a live queue.
+    // r2 Nit-4: the assertion the narrative above promised — only the SECOND
+    // snapshot lands, because the first was consumed by the first (failed)
+    // flush: exactly the debounced-replace semantics of a live queue.
+    expect(landed).toEqual([
+      { 'ws-a::sess-1': { apps: [{ appId: 'later', title: 'Later' }], activeAppId: 'later', collapsed: false, updatedAt: expect.any(Number) } },
+    ])
+  })
+
+  it('r2 Nit-4: a real store whose write does not land (updateStoredConfig → undefined) warns, never silent', () => {
+    const warnCountBefore = persistedWarnings.length
+    // NO injected store — the DEFAULT seam, mocked at the top of the file.
+    const persister = createCanvasTabsPersister({ debounceMs: 0 })
+    persister.save(snapshotOf())
+    // The write silently missing (missing/corrupt stored config) is logged at
+    // WARN through the main logger — not swallowed.
+    const warnTexts = persistedWarnings.slice(warnCountBefore).map((args) => args.map(String).join(' '))
+    expect(warnTexts.some((t) => t.includes('not persisted') && t.includes('missing or corrupt'))).toBe(true)
+    // Nothing was stored — a read back finds nothing.
+    expect(persister.load('ws-a', 'sess-1')).toBeNull()
   })
 
   it('forget drops the pending write and the stored record immediately', () => {
