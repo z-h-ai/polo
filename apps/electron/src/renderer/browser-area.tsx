@@ -212,7 +212,18 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
   // by the SENDING window (handlers/canvas.ts `findHost(ctx.webContentsId)` /
   // handlers/browser.ts `resolveHostWindow`), so the carrier reports for
   // itself — the same wiring RightSidebarPane mounts in the pane.
-  useNativePaneOcclusion(rootRef, true, activeTab?.id ?? null)
+  //
+  // r2 review Medium-A: paneVisible is `Boolean(mirror)`, NOT a constant —
+  // the carrier's FIRST frame is the empty card (the area mirror arrives via
+  // the async `list()` in use-browser-area-sync), so the ref'd root element
+  // does not exist yet and the hook's mount effect would find
+  // `rootRef.current === null` and arm NOTHING (its deps are stable — it
+  // never re-runs on its own; only the active-surface switch forces one
+  // scan). Flipping the boolean when the mirror lands re-runs the effect
+  // AFTER the commit that rendered the root, so the observers arm then. The
+  // value is a boolean primitive, so identity churn of the mirror object
+  // across broadcasts cannot re-arm it either.
+  useNativePaneOcclusion(rootRef, Boolean(mirror), activeTab?.id ?? null)
 
   if (!mirror) {
     return (

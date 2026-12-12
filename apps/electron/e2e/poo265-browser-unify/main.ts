@@ -1042,18 +1042,21 @@ async function main(): Promise<number> {
       })
     },
     // r2 (review Nit-1): the Main-side MOUNT truth for the session's canvas
-    // carrier — the webContents id of the window the embedded view currently
-    // lives in (null when unmounted). BROWSER-06 uses it the way the web tab
-    // uses `embeddedHostWindow`: the view moved with the popout, not merely
-    // that a placeholder rendered. Reads the manager's private carrier map —
+    // carrier — the webContents id of the window the requested app's embedded
+    // view currently lives in (null when unmounted). BROWSER-06 uses it the
+    // way the web tab uses `embeddedHostWindow`: the view moved with the
+    // popout, not merely that a placeholder rendered. r2 review Nit-C: keyed
+    // by appId — a session can carry more than one app, and "first entry"
+    // could read a sibling's window. Reads the manager's private carrier map —
     // the same read-through-a-cast the web-tab check does on BPM.
-    canvasMountedIn: () => {
+    canvasMountedIn: (appId: string) => {
       const carriers = (cpm as unknown as {
-        popouts?: Map<string, Map<string, { poppedOut: boolean; mountedIn: BrowserWindow | null }>>
+        popouts?: Map<string, Map<string, { poppedOut: boolean; mountedIn: BrowserWindow | null; app: { appId: string } }>>
       }).popouts?.get(SESSION)
       if (!carriers) return null
       for (const entry of carriers.values()) {
         if (entry.poppedOut) continue
+        if (appId && entry.app?.appId !== appId) continue
         const host = entry.mountedIn
         return host && !host.isDestroyed() ? host.webContents.id : null
       }

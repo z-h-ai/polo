@@ -120,11 +120,12 @@ export interface ScenarioContext {
   canvasCarrierReady(): boolean
   /**
    * r2 (review Nit-1): the Main-side mount truth for the session's canvas
-   * carrier — the webContents id of the window the embedded view currently
-   * lives in, null when unmounted. The web-tab counterpart is
+   * carrier — the webContents id of the window the REQUESTED APP's embedded
+   * view currently lives in, null when unmounted (r2 review Nit-C: keyed by
+   * appId — a session may carry several apps). The web-tab counterpart is
    * `(manager.getInstance(id) as any).embeddedHostWindow`.
    */
-  canvasMountedIn(): number | null
+  canvasMountedIn(appId: string): number | null
   /** POO-265 U5: the fixture canvas app payload (matches main.ts's laid-out bundle). */
   canvasApp(): { appId: string; title: string; indexPath: string; version?: number }
 }

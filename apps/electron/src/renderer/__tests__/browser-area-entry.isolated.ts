@@ -385,7 +385,7 @@ describe('POO-341: the carrier renders the active app tab native carrier', () =>
     }
   })
 
-  it('r2 Nit-3: 「收回」 tears the window down — the surface cleanup unembeds WITH its appId (the renderer never destroys)', async () => {
+  it('r2 Nit-3 (renamed r2 Nit-B): an UNMOUNT unembeds the mounted carrier WITH its appId — NOT the 「收回」 path', async () => {
     const store = createStore()
     seedCarrierTabs(store, [
       { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
@@ -395,10 +395,16 @@ describe('POO-341: the carrier renders the active app tab native carrier', () =>
     expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
     calls.canvasUnembed = []
     calls.canvasDestroy = []
-    // 「收回右栏」/window close destroys the CARRIER WINDOW in production —
-    // this React root unmounts and the keyed host's cleanup unembeds ITS
-    // appId so Main re-points the view at the pane alive. The renderer side
-    // never destroys the carrier (Main owns the guest).
+    // What this pins: the React cleanup that fires when the mounted carrier
+    // host unmounts (e.g. the area leaves the mirror, or the root unmounts
+    // for any renderer-side reason) unembeds with ITS appId so Main re-points
+    // the view alive, and the renderer never destroys the carrier (Main owns
+    // the guest).
+    // What this does NOT cover: the actual 「收回右栏」/window-close path —
+    // production tears the renderer process down directly (Main's
+    // `carrierWentAway` / teardown), so NO React cleanup runs there; Main
+    // re-embeds and resets the occlusion state itself (parkTab). There is no
+    // renderer-side assertion for that path by construction.
     view.unmount()
     await act(async () => {})
     expect(calls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]])
@@ -441,22 +447,41 @@ describe('POO-341: the carrier renders the active app tab native carrier', () =>
       return originalGetBoundingClientRect.call(this)
     }
     try {
-      // Before the mount scan runs: no hit — the hook treats a null probe
-      // point as "not covered".
+      // PRODUCTION ORDER (r2 review Medium-A): the carrier's first frame is
+      // the EMPTY card — the area mirror arrives later via the async
+      // `list()` — so mount against an EMPTY store first. The hook's mount
+      // effect runs while `paneVisible` is false (nothing armed); only the
+      // mirror's arrival flips `Boolean(mirror)` and re-runs the effect AFTER
+      // the commit that rendered the ref'd root. A pre-seeded store would
+      // never exercise that transition — the false-green the review called
+      // out.
       document.elementFromPoint = () => null
       const store = createStore()
+      const view = mountAreaWindow(store)
+      calls.setEmbedOcclusion = []
+      calls.canvasSetEmbedOcclusion = []
+      // Empty card: no chrome, no menu, and the hook must stay inert (no
+      // reports at all — `report(false)` is deduped on the initial state).
+      expect(view.getByTestId('browser-area-window-empty')).toBeTruthy()
+      await act(async () => {})
+      expect(calls.setEmbedOcclusion ?? []).toEqual([])
+      expect(calls.canvasSetEmbedOcclusion ?? []).toEqual([])
+
+      // The mirror arrives (canvas tab active) — the root element renders in
+      // THIS commit and the hook arms in its effect right after (the forced
+      // active-surface scan may legitimately report NOT-covered once — the
+      // hand-off report to the newly active view). What must never happen
+      // here is a COVERED report: nothing overlays the surface yet.
       seedCarrierTabs(store, [
         { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
         WEB_TAB,
       ], CANVAS_TAB_ID)
-      const view = mountAreaWindow(store)
+      await waitFor(() => expect(view.getByTestId('browser-area-canvas-menu')).toBeTruthy())
       const surface = view.getByTestId('browser-area-content-canvas')
-      // Baseline: the hit test lands on the carrier's own DOM — not covered,
-      // nothing reported.
       document.elementFromPoint = () => surface
-      await act(async () => {})
-      calls.setEmbedOcclusion = []
-      calls.canvasSetEmbedOcclusion = []
+      await act(async () => { window.dispatchEvent(new Event('resize')) })
+      expect((calls.setEmbedOcclusion ?? []).some(([covered]) => covered === true)).toBe(false)
+      expect((calls.canvasSetEmbedOcclusion ?? []).some(([covered]) => covered === true)).toBe(false)
 
       // Open the ⋯ menu (SimpleDropdown portals it to BODY — over the native
       // view): the scan now reports COVERED on both channels.

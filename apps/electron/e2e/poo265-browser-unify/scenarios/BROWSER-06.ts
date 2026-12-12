@@ -168,8 +168,9 @@ export const browser06: Scenario = {
         // the DECISIVE check is Main-side, like the web tab's
         // `embeddedHostWindow` above: the view's mount window IS the carrier.
         const carrierWcId = areaManager.getPopoutWindows()[0]!.webContents.id
-        await until(() => ctx.canvasMountedIn() === carrierWcId, 15000)
-        ctx.check('Main-side: the canvas view is mounted IN the carrier window (mountedIn)', ctx.canvasMountedIn() === carrierWcId, { mountedIn: ctx.canvasMountedIn(), carrierWcId })
+        const canvasAppId = ctx.canvasApp().appId
+        await until(() => ctx.canvasMountedIn(canvasAppId) === carrierWcId, 15000)
+        ctx.check('Main-side: the canvas view is mounted IN the carrier window (mountedIn)', ctx.canvasMountedIn(canvasAppId) === carrierWcId, { mountedIn: ctx.canvasMountedIn(canvasAppId), carrierWcId })
         await until(async () => {
           const carried = areaManager.getPopoutWindows()[0]
           if (!carried) return false
@@ -191,9 +192,9 @@ export const browser06: Scenario = {
         // before the mounted-in guard is even reached, and the view stays in
         // the carrier. The host sends the same canvasPane.unembed call a late
         // sidebar cleanup would.
-        const lateUnembed = await hostJs(`window.electronAPI.canvasPane.unembed(${JSON.stringify(ctx.session)}, ${JSON.stringify(ctx.canvasApp().appId)}).then(() => 'accepted', (e) => 'rejected: ' + String((e && e.message) || e))`) as string
+        const lateUnembed = await hostJs(`window.electronAPI.canvasPane.unembed(${JSON.stringify(ctx.session)}, ${JSON.stringify(canvasAppId)}).then(() => 'accepted', (e) => 'rejected: ' + String((e && e.message) || e))`) as string
         ctx.check('late unembed from the main window is REJECTED by the assertOwner gate', typeof lateUnembed === 'string' && lateUnembed.startsWith('rejected'), { lateUnembed })
-        ctx.check('the rejected unembed left the view mounted in the carrier (mountedIn unchanged)', ctx.canvasMountedIn() === carrierWcId, { mountedIn: ctx.canvasMountedIn(), carrierWcId })
+        ctx.check('the rejected unembed left the view mounted in the carrier (mountedIn unchanged)', ctx.canvasMountedIn(canvasAppId) === carrierWcId, { mountedIn: ctx.canvasMountedIn(canvasAppId), carrierWcId })
         const afterLateUnembed = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)
         ctx.check('the canvas guest is still alive and stateful after the rejected unembed', afterLateUnembed === 'm4-survives', { afterLateUnembed })
 
