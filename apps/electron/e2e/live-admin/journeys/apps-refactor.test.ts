@@ -19,6 +19,7 @@ import {
   nextIdleState,
   normalizeToolName,
   parseSessionJsonl,
+  pickDistinctButtons,
   skillReadPositionFacts,
   toolIsSkillFileRead,
   toolKeyArgs,
@@ -332,6 +333,45 @@ describe('落盘统一过 redactSecrets（writePrivateJson 0600）', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+// ------------------------------------------------------------------ 界面卡片按钮挑选
+
+describe('pickDistinctButtons（步骤 1 判三个按钮、步骤 6 点第一个）', () => {
+  const TEXTS = ['写周报', '整理笔记', '休息一下']
+  const button = (text: string, matched: string[]) => ({ text, matched_texts: matched })
+
+  test('卡片标题区同时包含全部按钮名时，三个文字各挑到自己的按钮（2026-12-12 最终候选实测）', () => {
+    // 实测 DOM 顺序：标题区在前，三个按钮在后；旧逻辑「第一个包含该文字的按钮」三个全指向标题区。
+    const buttons = [
+      button('1展示写周报、整理笔记、休息一下三个按钮，点击后作为下一条消息发送', TEXTS),
+      button('写周报', ['写周报']),
+      button('整理笔记', ['整理笔记']),
+      button('休息一下', ['休息一下']),
+    ]
+    const picked = pickDistinctButtons(buttons, TEXTS)
+    expect(picked.map((b) => b?.text)).toEqual(['写周报', '整理笔记', '休息一下'])
+  })
+
+  test('按钮带 emoji 前缀、候选顺序打乱时仍按请求顺序返回', () => {
+    const buttons = [
+      button('😴 休息一下', ['休息一下']),
+      button('📝 写周报', ['写周报']),
+      button('整理笔记（今天）', ['整理笔记']),
+    ]
+    expect(pickDistinctButtons(buttons, TEXTS).map((b) => b?.text)).toEqual(['📝 写周报', '整理笔记（今天）', '😴 休息一下'])
+  })
+
+  test('缺一个按钮时对应位置为 null，不会拿别的按钮顶替，也不会因此判过', () => {
+    const picked = pickDistinctButtons([button('写周报', ['写周报']), button('休息一下', ['休息一下'])], TEXTS)
+    expect(picked.map((b) => b?.text ?? null)).toEqual(['写周报', null, '休息一下'])
+    expect(picked.every((b) => b !== null)).toBe(false)
+  })
+
+  test('只有标题区、没有真正的按钮时全部为 null（不把标题区当按钮）', () => {
+    const picked = pickDistinctButtons([button('展示写周报、整理笔记、休息一下三个按钮', TEXTS)], TEXTS)
+    expect(picked.map((b) => b?.text ?? null)).toEqual([null, null, null])
   })
 })
 

@@ -1100,6 +1100,26 @@ export interface CardButtonFacts {
 }
 
 /**
+ * 每个请求文字挑一个按钮，且互不相同。同时包含多个请求文字的元素是卡片标题区或容器
+ * （2026-12-12 最终候选实测：「展示写周报、整理笔记、休息一下三个按钮…」排在三个按钮前面），
+ * 不作为候选——按「第一个包含它的按钮」取会三个文字全指向它，既误判成没有按钮，下一步又
+ * 点到标题区。其余候选按全文从短到长取最具体的。缺任何一个请求文字时对应位置为 null。
+ */
+export function pickDistinctButtons<T extends Pick<CardButtonFacts, 'text' | 'matched_texts'>>(
+  buttons: readonly T[],
+  texts: readonly string[],
+): Array<T | null> {
+  const used = new Set<T>()
+  return texts.map((text) => {
+    const best = buttons
+      .filter((b) => b.matched_texts.length === 1 && b.matched_texts[0] === text && !used.has(b))
+      .sort((a, b) => a.text.length - b.text.length)[0]
+    if (best) used.add(best)
+    return best ?? null
+  })
+}
+
+/**
  * 按「包含请求文字」找界面卡片的按钮（action-buttons 卡的按钮没有 test id；实测模型
  * 常给按钮加 emoji 前缀，精确相等会漏），并记录卡片 DOM 标记。
  * 排除用户消息气泡里的按钮——气泡里的按钮元素会带上整条消息文字，包含请求词时会把

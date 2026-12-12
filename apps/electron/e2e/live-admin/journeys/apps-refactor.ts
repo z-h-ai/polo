@@ -47,6 +47,7 @@ import {
   openHome,
   openSettingsTools,
   parseSessionJsonl,
+  pickDistinctButtons,
   readAppCardSummariesStable,
   readHomeSections,
   readSessionPointer,
@@ -387,19 +388,18 @@ async function cmdConverse(argv: string[]): Promise<void> {
       info('步骤 card：请求三按钮界面卡片')
       const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.card, dir)
       const buttons = await findButtonsByTexts(main, CARD_BUTTON_TEXTS)
-      const foundTexts = buttons.map((b) => b.text)
-      // 每个请求文字恰好命中一个按钮，且三个按钮互不相同（模型实测会给按钮加 emoji 前缀，
+      // 每个请求文字挑一个最具体的按钮，且三个按钮互不相同（模型实测会给按钮加 emoji 前缀，
       // 用包含匹配；旧精确相等把「📝 写周报」漏判成没渲染卡片）。
-      const firstIndexFor = CARD_BUTTON_TEXTS.map((text) => buttons.findIndex((b) => b.matched_texts.includes(text)))
-      const passed = outcomeBase.passed
-        && firstIndexFor.every((index) => index >= 0)
-        && new Set(firstIndexFor).size === CARD_BUTTON_TEXTS.length
+      const picked = pickDistinctButtons(buttons, CARD_BUTTON_TEXTS)
+      const chosen = picked.filter((b): b is NonNullable<typeof b> => b !== null)
+      const passed = outcomeBase.passed && picked.every((b) => b !== null)
       const outcome: StepOutcome = {
         ...outcomeBase,
         name: 'card',
         passed,
         code: passed ? undefined : (outcomeBase.code ?? 'CARD_BUTTONS_NOT_FOUND'),
-        buttons: foundTexts,
+        // 按请求顺序的三个按钮；步骤 6 点的就是 buttons[0]。
+        buttons: chosen.map((b) => b.text),
         button_details: buttons,
         card_test_ids: buttons.flatMap((b) => b.ancestors.filter((a) => a.startsWith('testid=') || a.startsWith('block='))),
         genui_cards: reading.genuiCards,
@@ -550,8 +550,9 @@ async function cmdConverse(argv: string[]): Promise<void> {
         return
       }
       const beforeReading = await readThread(main)
-      // clickTextButton 的参数是正则源；按钮全文（可能带 emoji 前缀）转义后再匹配。
-      const clicked = await clickTextButton(main, buttonText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      // clickTextButton 的参数是正则源；按钮全文（可能带 emoji 前缀）转义后整串锚定——
+      // 不锚定会命中排在它前面、文字包含全部按钮名的卡片标题区。
+      const clicked = await clickTextButton(main, `^${buttonText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)
       if (!clicked) {
         finishStep('card-click', { name: 'card-click', passed: false, code: 'BUTTON_NOT_CLICKABLE', button: buttonText })
         writePrivateJson(join(dir, 'result.json'), steps['card-click'])
