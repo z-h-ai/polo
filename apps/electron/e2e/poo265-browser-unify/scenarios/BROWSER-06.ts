@@ -158,11 +158,45 @@ export const browser06: Scenario = {
         await until(() => areaManager.getPopoutWindows().length === 1, 20000)
         const carriedState = await state()
         ctx.check('narrow: the canvas area auto-popped out (AUTO carrier)', carriedState.popout !== null && (carriedState.popout as { manual: boolean }).manual === false, carriedState)
+        // POO-341: the carrier PAGE hosts the app tab's carrier placeholder —
+        // the bounds-reporting surface whose canvasPane.embed moves the
+        // persistent view INTO this window (assertOwner accepts the registered
+        // area popout window). The defect this pins: the slot rendered empty,
+        // the view kept no mount point, the content area stayed blank. The
+        // renderer-side poll alone is weak (r2 review Nit-1) — a placeholder
+        // without a failure alert can pass before the async embed lands — so
+        // the DECISIVE check is Main-side, like the web tab's
+        // `embeddedHostWindow` above: the view's mount window IS the carrier.
+        const carrierWcId = areaManager.getPopoutWindows()[0]!.webContents.id
+        const canvasAppId = ctx.canvasApp().appId
+        await until(() => ctx.canvasMountedIn(canvasAppId) === carrierWcId, 15000)
+        ctx.check('Main-side: the canvas view is mounted IN the carrier window (mountedIn)', ctx.canvasMountedIn(canvasAppId) === carrierWcId, { mountedIn: ctx.canvasMountedIn(canvasAppId), carrierWcId })
+        await until(async () => {
+          const carried = areaManager.getPopoutWindows()[0]
+          if (!carried) return false
+          const probe = await carried.webContents.executeJavaScript(`(() => ({
+            surface: Boolean(document.querySelector('[data-testid="native-canvas-surface"]')),
+            failed: Boolean(document.querySelector('[data-testid="native-canvas-surface"] [role="alert"]')),
+          }))()`).catch(() => null) as { surface: boolean; failed: boolean } | null
+          return probe !== null && probe.surface && !probe.failed
+        }, 15000)
+        ctx.check('the carrier page renders the app carrier placeholder with no load failure alert', true)
         // The guest is reachable while carried — the view lives in the
         // CARRIER window now, and its state rode along (same webContents).
         const carriedDraft = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)
         ctx.check('canvas view alive and stateful inside the standalone window', carriedDraft === 'm4-survives', { carriedDraft })
         await ctx.capture('browser-06-carrier-canvas', areaManager.getPopoutWindows()[0]!.webContents)
+
+        // r2 (review Nit-2): the production UNEMBED gate — the MAIN window
+        // (a stale host once the view moved) must be REJECTED by assertOwner
+        // before the mounted-in guard is even reached, and the view stays in
+        // the carrier. The host sends the same canvasPane.unembed call a late
+        // sidebar cleanup would.
+        const lateUnembed = await hostJs(`window.electronAPI.canvasPane.unembed(${JSON.stringify(ctx.session)}, ${JSON.stringify(canvasAppId)}).then(() => 'accepted', (e) => 'rejected: ' + String((e && e.message) || e))`) as string
+        ctx.check('late unembed from the main window is REJECTED by the assertOwner gate', typeof lateUnembed === 'string' && lateUnembed.startsWith('rejected'), { lateUnembed })
+        ctx.check('the rejected unembed left the view mounted in the carrier (mountedIn unchanged)', ctx.canvasMountedIn(canvasAppId) === carrierWcId, { mountedIn: ctx.canvasMountedIn(canvasAppId), carrierWcId })
+        const afterLateUnembed = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)
+        ctx.check('the canvas guest is still alive and stateful after the rejected unembed', afterLateUnembed === 'm4-survives', { afterLateUnembed })
 
         // Widen: the AUTO carrier returns; the canvas view re-embeds into the
         // pane (carrierWentAway detached it alive and re-pointed the owner).

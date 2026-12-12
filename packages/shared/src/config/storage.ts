@@ -156,6 +156,17 @@ export interface StoredConfig {
     // the Main gate so a logout can revoke and clear every payment partition
     // of an account even after an app restart.
     paymentCenterPartitions?: Record<string, string[]>;
+    // POO-341: per-session canvas app tabs of the right-pane browser area,
+    // keyed `<workspaceId or '-'>::<sessionId>`. Only ids, titles and versions
+    // are stored — NEVER absolute paths (restores re-derive the bundle path
+    // Main-side from the trusted session context). Written best-effort by the
+    // main process (debounced per session; flushed on app quit).
+    canvasTabsBySession?: Record<string, {
+      apps: Array<{ appId: string; title: string; version?: number }>;
+      activeAppId: string | null;
+      collapsed: boolean;
+      updatedAt: number;
+    }>;
   };
   // One-shot migration markers. Used by migrations that should run at most
   // once per user (e.g. restoring a previously-removed model to connection

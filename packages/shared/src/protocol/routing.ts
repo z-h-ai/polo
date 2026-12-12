@@ -464,6 +464,8 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.canvasPane.DETACH_TO_POPUP,
   RPC_CHANNELS.canvasPane.ATTACH_FROM_POPUP,
   RPC_CHANNELS.canvasPane.FOCUS,
+  // POO-341 — one app's carrier reload (local view operation)
+  RPC_CHANNELS.canvasPane.RELOAD,
   RPC_CHANNELS.canvasPane.STATE_CHANGED,
 
   // gitbash — Windows-specific local

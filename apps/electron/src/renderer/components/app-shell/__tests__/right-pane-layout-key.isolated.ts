@@ -48,11 +48,12 @@ const stubT = (key: string, opts?: Record<string, unknown>) => {
 // barrel from node_modules, whose Markdown/PDF blocks use Vite-style ?url
 // asset imports bun cannot load — which is exactly the "usePlatform not found
 // in @polo-ai/ui" load failure. This suite never exercises the canvas-tab pin
-// dispatch, so a minimal stub keeps the load closed (POO-333 组B).
+// / save dispatches, so a minimal stub keeps the load closed (POO-333 组B).
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
   dispatchGenUiAppPin: () => {},
   dispatchGenUiAppPinResult: () => {},
   dispatchGenUiAppPinState: () => {},
+  dispatchGenUiAppPublish: () => {},
 }))
 // ChatDisplay imports this sibling subpath; same rationale — its real module
 // lives in the ui package whose barrel chain cannot load under bun.
