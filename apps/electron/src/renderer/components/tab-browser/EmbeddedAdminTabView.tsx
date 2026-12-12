@@ -33,10 +33,16 @@
  * automatic renewals give up for the segment with one toast and keep the
  * tab. The create-enterprise kind additionally watches navigations for the
  * create→`/enterprise/<new id>/…` transition and reports the fresh id once
- * (rule 07). Page titles and favicons are never written back for admin
- * kinds — the tab title/icon stay the per-kind constants. The handoff URL
- * (with its `#ticket` fragment) lives ONLY in this component's state —
- * never in an atom, never in localStorage, never logged.
+ * (rule 07) — and, because the staging backend STAYS on the「企业已创建」
+ * success panel instead of navigating (预发实测), it also polls the guest's
+ * success panel through a second probe script on the same executeJavaScript
+ * channel while the guest sits on the create page; the panel's creation
+ * receipt feeds the tracker with the same one-shot/dedupe semantics and the
+ * same downstream chain (第二信号). Page titles and favicons are never
+ * written back for admin kinds — the tab title/icon stay the per-kind
+ * constants. The handoff URL (with its `#ticket` fragment) lives ONLY in
+ * this component's state — never in an atom, never in localStorage, never
+ * logged.
  */
 import {
   useCallback,
@@ -67,11 +73,14 @@ import {
 } from '@/lib/payment-center-session'
 import {
   AdminConsoleCreationTracker,
+  ADMIN_CONSOLE_CREATE_PANEL_PROBE_SCRIPT,
+  ADMIN_CONSOLE_ENTERPRISE_CREATE_PATH,
   ADMIN_CONSOLE_PROBE_SCRIPT,
   adminConsoleLoginPathForSide,
   adminConsoleRejectionMemory,
   classifyAdminConsoleProbe,
   consoleHandoffCapabilityForTarget,
+  parseAdminConsoleCreatePanelProbe,
   parseAdminConsoleProbeSnapshot,
   wasAdminConsoleClickRecent,
   type AdminConsoleProbeSnapshot,
@@ -86,6 +95,20 @@ import type { ProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 /** How long a mounted guest element may stay un-attached before the view
  * fails (R2 review): a gate-blocked attach fires NO event at all. */
 const PAYMENT_CENTER_ATTACH_WATCHDOG_MS = 10_000
+
+/**
+ * 预发实测适配 (第二信号): the backend's create page can stay on the「企业已创建」
+ * success panel without navigating, so the in-page submit produces NO load
+ * events — the shipped probe burst ([0, 300, 1000]ms after did-stop-loading)
+ * ends long before the user finishes the form. While the create-enterprise
+ * guest sits on the create page, a dedicated light poll keeps sampling the
+ * success panel through the same executeJavaScript channel; it stops once the
+ * guest leaves the create page, the panel fires, or the guest is torn down.
+ */
+const ADMIN_CONSOLE_CREATE_PANEL_POLL_MS = 1_500
+/** Consecutive thrown panel probes tolerated before the poll stands down (a
+ * later load or activation re-arms it). */
+const ADMIN_CONSOLE_CREATE_PANEL_POLL_MAX_THROWS = 3
 
 export interface EmbeddedAdminTabViewProps {
   tab: TabInstance
@@ -288,6 +311,12 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
   const rejectionMemoryRef = useRef<AdminConsoleRejectionMemory>(adminConsoleRejectionMemory())
   const creationTrackerRef = useRef<AdminConsoleCreationTracker | null>(null)
   if (!creationTrackerRef.current) creationTrackerRef.current = new AdminConsoleCreationTracker()
+  // 预发实测适配 (第二信号): the create-success-panel poll — one pending timer
+  // handle (null = idle) and the tick indirection that breaks the arm↔tick
+  // callback cycle (the same pattern as probeRef above).
+  const createPanelPollHandleRef = useRef<unknown>(null)
+  const createPanelPollThrowsRef = useRef(0)
+  const createPanelTickRef = useRef<() => void>(() => {})
   // The entries payload of the LATEST resolution attempt — the error face
   // reads the creator fallback address from it.
   const lastEntriesRef = useRef<AdminEntries | null>(null)
@@ -741,6 +770,67 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
     void attemptAdminRenewal()
   }, [adminTab, adminSide, attemptAdminRenewal])
 
+  // ── create-success-panel poll (第二信号, 预发实测适配) ────────────────────
+  // The staging backend stays on the「企业已创建」success panel after the
+  // in-page submit — no navigation, no load events, so the navigation signal
+  // never fires there and the shipped probe burst ends long before the panel
+  // exists. While the guest sits on the create page, this poll samples the
+  // panel through the SAME executeJavaScript channel as the session probe and
+  // feeds the tracker; a fire runs the SAME downstream chain as the
+  // navigation signal (rule 08's forced space read + App's creation toast).
+
+  const clearCreatePanelPoll = useCallback(() => {
+    if (createPanelPollHandleRef.current === null) return
+    watchdogTimers.clearTimer(createPanelPollHandleRef.current)
+    createPanelPollHandleRef.current = null
+  }, [watchdogTimers])
+
+  const armCreatePanelPoll = useCallback(() => {
+    if (createPanelPollHandleRef.current !== null) return
+    createPanelPollHandleRef.current = watchdogTimers.setTimer(() => createPanelTickRef.current(), ADMIN_CONSOLE_CREATE_PANEL_POLL_MS)
+  }, [watchdogTimers])
+
+  const runCreatePanelProbeTick = useCallback(async () => {
+    createPanelPollHandleRef.current = null
+    const webview = webviewRef.current
+    const tracker = creationTrackerRef.current
+    if (!webview?.executeJavaScript || !tracker?.hasSeenCreatePage()) return
+    let raw: unknown
+    try {
+      raw = await webview.executeJavaScript(ADMIN_CONSOLE_CREATE_PANEL_PROBE_SCRIPT)
+      createPanelPollThrowsRef.current = 0
+    } catch {
+      // Navigation in flight or a torn-down guest: stand down after a few
+      // consecutive failures — the next probe cycle or activation re-arms.
+      createPanelPollThrowsRef.current += 1
+      if (createPanelPollThrowsRef.current <= ADMIN_CONSOLE_CREATE_PANEL_POLL_MAX_THROWS) armCreatePanelPoll()
+      return
+    }
+    const probe = parseAdminConsoleCreatePanelProbe(raw)
+    if (!probe || !probe.onCreatePage) return // guest left the create page — poll stops
+    if (!probe.panelPresent) {
+      // Still on the form — the panel may appear after the slow in-page POST.
+      armCreatePanelPoll()
+      return
+    }
+    const createdId = tracker.noteCreatePanel(probe.enterpriseId)
+    if (createdId) {
+      void spaceRefreshRef.current?.({ force: true })
+      onCreatedRef.current?.(createdId)
+      return // fired — one creation per guest; the poll stands down
+    }
+    // Panel without a fireable id (unreadable/stale receipt): keep sampling
+    // until the guest leaves the create page.
+    armCreatePanelPoll()
+  }, [armCreatePanelPoll])
+
+  useInsertionEffect(() => {
+    createPanelTickRef.current = () => { void runCreatePanelProbeTick() }
+  })
+
+  // The poll is segment-scoped machinery: it must never outlive the view.
+  useEffect(() => () => clearCreatePanelPoll(), [clearCreatePanelPoll])
+
   const runProbe = useCallback(async () => {
     const webview = webviewRef.current
     if (!webview?.executeJavaScript) return
@@ -754,9 +844,20 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       else applyAdminProbeSnapshot(null)
       return
     }
-    if (isPaymentView) applyProbeSnapshot(parsePaymentCenterProbeSnapshot(raw))
-    else applyAdminProbeSnapshot(parseAdminConsoleProbeSnapshot(raw))
-  }, [applyProbeSnapshot, applyAdminProbeSnapshot, isPaymentView])
+    if (isPaymentView) {
+      applyProbeSnapshot(parsePaymentCenterProbeSnapshot(raw))
+      return
+    }
+    const snapshot = parseAdminConsoleProbeSnapshot(raw)
+    applyAdminProbeSnapshot(snapshot)
+    // The create page hosts the in-page creation: keep the success-panel poll
+    // alive exactly while the guest sits there. A thrown probe (null) leaves
+    // the poll as it is; a later did-stop-loading burst re-arms it anyway.
+    if (config?.tracksCreation) {
+      if (snapshot?.path === ADMIN_CONSOLE_ENTERPRISE_CREATE_PATH) armCreatePanelPoll()
+      else clearCreatePanelPoll()
+    }
+  }, [applyProbeSnapshot, applyAdminProbeSnapshot, isPaymentView, config, armCreatePanelPoll, clearCreatePanelPoll])
   useInsertionEffect(() => {
     probeRef.current = () => void runProbe()
   })
@@ -962,8 +1063,9 @@ export function EmbeddedAdminTabView({ tab, active, timerPort }: EmbeddedAdminTa
       webview.removeEventListener('did-attach', guestAttached)
       clearAttachWatchdog()
       scheduleRef.current!.cancel()
+      clearCreatePanelPoll()
     }
-  }, [entryUrl, isPaymentView, loadKey, phase, tab.id, updateTabInfo, fail, watchdogTimers, config])
+  }, [entryUrl, isPaymentView, loadKey, phase, tab.id, updateTabInfo, fail, watchdogTimers, config, clearCreatePanelPoll])
 
   // Nav controls are registered ALWAYS (even before the guest exists), so the
   // top bar shows ←/→/reload for this tab from the start.

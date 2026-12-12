@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "ff00d1521a882fc3d9ea3ab779c15a2870c9d5cefd1a988ee11f6407759012f2"
+    "entries/baseline.html": "650ed8992d4a198326c456fdd524edd40b62d18f2f992703f21fa05e8a2cf777"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "b61353c2cf96917ad83b2f32718231bd7cf8c2add86e62b56956af830c8d9b88",
+  "input_fingerprint": "92573eba33db3d8065b9ff0d5556e7b675c3834acab003ed40253cb0cdc8feb3",
   "inputs": {
     "lockfiles": {
       "bun.lock": "b16dcacdd2488e060b9993031933a5a1fa1575b908aada360d4aa9e5b6073887",
@@ -879,7 +879,7 @@
       "apps/electron/src/renderer/components/support/availability.ts": "43b12bc8fa426486996d598865598a8fa472231c8d5a2817a9bb0142856f1674",
       "apps/electron/src/renderer/components/tab-browser/AllAppsView.tsx": "5b2459b8c2cf30ab9bf83451077fe7e5e8ce0f04de831d2603916d22f70a7cbc",
       "apps/electron/src/renderer/components/tab-browser/AppIcon.tsx": "aa065938e4cc72477ea9f40ff4e98e3463eafe4ba3b19dbbcbb9bf4944b801a2",
-      "apps/electron/src/renderer/components/tab-browser/EmbeddedAdminTabView.tsx": "460709840c2489789c6023a35b0d6b69da3a461bc902664c940088d576c17f8f",
+      "apps/electron/src/renderer/components/tab-browser/EmbeddedAdminTabView.tsx": "83bc1cc8e9086a6fb892eb7f4f6d43341941c283afd15a16eef00e09fbf46980",
       "apps/electron/src/renderer/components/tab-browser/GenUiAppPinBridge.tsx": "dee4d43c0fb1015cedbc91f7c3e6ac12af586bdc638c45cc02b8042fb6acea54",
       "apps/electron/src/renderer/components/tab-browser/GenUiAppPublishBridge.tsx": "7d89b72f728bcc7d4c05cdeffee077be9a2addea81edc36af2d40197f3e7e50b",
       "apps/electron/src/renderer/components/tab-browser/GenUiCanvasBridge.tsx": "35f4b0cb85e89c5c3cf179b566d74cb212c3e12a85989fac10a5d97d8745da53",
@@ -895,7 +895,7 @@
       "apps/electron/src/renderer/components/tab-browser/TabContent.tsx": "1e294b33e0970f74aec158d87319e0738efdf25c72774a0adf827e2daca86470",
       "apps/electron/src/renderer/components/tab-browser/TabShell.tsx": "8005f478acd6705c5c23d0d8f22f9d6c1d4f21601d3e5c1e1369dc83ccaebe1b",
       "apps/electron/src/renderer/components/tab-browser/WebAppView.tsx": "e472d121f571fd88becf49fb2267df3e62f0c290ab6864b8180db4a9742d78b0",
-      "apps/electron/src/renderer/components/tab-browser/__tests__/AdminConsoleView.isolated.ts": "f7f468d607e11ac965467c6ce6c7cc1e6ae3e015a95541bbaf7baec53d64ff12",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/AdminConsoleView.isolated.ts": "5dcdb5842d6a3b6bf74ae908cb3d832181efa6afd3eb189ecb0b3e288a5ab4b3",
       "apps/electron/src/renderer/components/tab-browser/__tests__/AllAppsView.interaction.isolated.ts": "d4bf4d32e432ab67997b1075b7e9726d58420ed5f79355f4e6edb7c7920595f5",
       "apps/electron/src/renderer/components/tab-browser/__tests__/GenUiAppPinBridge.isolated.ts": "55612214f908fa49bb6eeec3f1d6cdd08a9aef557e7b6eba8d54fdfddc42d1ba",
       "apps/electron/src/renderer/components/tab-browser/__tests__/GenUiCanvasBridge.card-reconcile.interaction.isolated.ts": "cebbaeb017e077b03c8210641d98dd085300a2743d550b0b094e5285fd187b96",
@@ -1155,7 +1155,7 @@
       "apps/electron/src/renderer/hooks/useWorkspaceIcon.ts": "bf7016c0d7c849ce193b08cf402e4d787288d484a98bbdb27eb0997dd4f69b4d",
       "apps/electron/src/renderer/index.css": "a4a77b5bfc6ebbde16c16678beb83f24a255de7047e8f9e733af2cb86cb7dfb5",
       "apps/electron/src/renderer/lib/admin-auth-failure.ts": "6bad3df713ba1bde971b42ebb3abc5cc2e878c402a502811d66133fbcea409b5",
-      "apps/electron/src/renderer/lib/admin-console-session.ts": "55ffe4e1d73923a1b2d25d3a3b60a384f07d72195c436799e79860bc6cfed6ba",
+      "apps/electron/src/renderer/lib/admin-console-session.ts": "72a630104c99f3ca7cbcf951dd37251450273328bb16ac55a80474beba8e7c0b",
       "apps/electron/src/renderer/lib/chat-billing-error.ts": "9621fd4f48239e031f33e8ee39c4561f4464cb4c562c1f3ed0ad1dad539ef0d1",
       "apps/electron/src/renderer/lib/chat-link-routing.ts": "b74ce9679ac56dbda2692e43a7eadf972b4836ec328c1f75686f3f1d230533e7",
       "apps/electron/src/renderer/lib/circle-purchase-url.ts": "9ccd8c5f6a1d32c6d53b116853f3da9ed93e7505123f20a3d22e56b178eab205",
@@ -1314,7 +1314,7 @@
       "packages/core/src/utils/debug.ts": "21ee44fc3a6a81de7c9e01d8d78403d6a4f926da483693dced5228e27434921a",
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
-      "packages/shared/dist/product-spaces/index.browser.mjs": "933aee23b8b66992a801b450cdffedd7ef1511de2289583d7d631ba2b196e5c8",
+      "packages/shared/dist/product-spaces/index.browser.mjs": "c26761a05a4a4996b59fba148218ec3c634f04fe00a61901aee217babf9ea5be",
       "packages/shared/package.json": "6d13dd7e11afec3ec020d1fd5b73ce434dd7b1603d353d00334361051fdb32a4",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "91304b9458d63809e523789d24af45680b4459db32cd4d570dba5251a05c5e6f",
@@ -1806,8 +1806,12 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "10ae28c36018bfc687d58d90e4f0ce2308e239e1",
-    "head_dirty": [],
+    "head": "6dde15c180ce1bd67b2c8a4177bafb00570284e4",
+    "head_dirty": [
+      "apps/electron/src/renderer/components/tab-browser/EmbeddedAdminTabView.tsx",
+      "apps/electron/src/renderer/components/tab-browser/__tests__/AdminConsoleView.isolated.ts",
+      "apps/electron/src/renderer/lib/admin-console-session.ts"
+    ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }

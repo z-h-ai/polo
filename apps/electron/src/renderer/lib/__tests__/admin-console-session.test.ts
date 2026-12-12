@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import {
   AdminConsoleCreationTracker,
   AdminConsoleRejectionMemory,
+  ADMIN_CONSOLE_CREATE_PANEL_PROBE_SCRIPT,
+  ADMIN_CONSOLE_ENTERPRISE_CREATE_PATH,
   ADMIN_CONSOLE_PROBE_SCRIPT,
   adminConsoleLoginPathForSide,
   adminConsoleRejectionMemory,
@@ -10,6 +12,7 @@ import {
   consoleHandoffCapabilityForTarget,
   isValidAdminConsoleLanding,
   markAdminConsoleClickOrigin,
+  parseAdminConsoleCreatePanelProbe,
   parseAdminConsoleProbeSnapshot,
   wasAdminConsoleClickRecent,
   __resetAdminConsoleRejectionMemoryForTests,
@@ -263,6 +266,96 @@ describe('AdminConsoleCreationTracker (决定 4)', () => {
     tracker.reset()
     tracker.notePath('/enterprise/create', ['personal'])
     expect(tracker.notePath('/settings', ['personal']).leftCreatePage).toBe(true)
+  })
+})
+
+describe('create-success panel probe (第二信号, 预发实测适配)', () => {
+  it('the panel probe script reads the create page testid and the refresh receipt', () => {
+    // The script mirrors the real backend's success panel (enterprise-create.tsx):
+    // `data-testid="enterprise-create-success"` renders ONLY in the created
+    // state, and acknowledge() writes the receipt to localStorage for the client.
+    expect(ADMIN_CONSOLE_CREATE_PANEL_PROBE_SCRIPT).toContain('enterprise-create-success')
+    expect(ADMIN_CONSOLE_CREATE_PANEL_PROBE_SCRIPT).toContain('polo.product-spaces.refresh')
+    expect(ADMIN_CONSOLE_CREATE_PANEL_PROBE_SCRIPT).toContain(ADMIN_CONSOLE_ENTERPRISE_CREATE_PATH)
+  })
+
+  it('parseAdminConsoleCreatePanelProbe accepts the exact shape and rejects the rest', () => {
+    expect(parseAdminConsoleCreatePanelProbe({ onCreatePage: true, panelPresent: true, enterpriseId: 'org-1' }))
+      .toEqual({ onCreatePage: true, panelPresent: true, enterpriseId: 'org-1' })
+    // An empty/absent receipt id is a valid "panel without readable id".
+    expect(parseAdminConsoleCreatePanelProbe({ onCreatePage: true, panelPresent: true, enterpriseId: null }))
+      .toEqual({ onCreatePage: true, panelPresent: true, enterpriseId: null })
+    // Session-shaped payloads (the OTHER probe's answer) never parse.
+    expect(parseAdminConsoleCreatePanelProbe({ expired: false, path: '/enterprise/create', hash: '', search: '' })).toBeNull()
+    expect(parseAdminConsoleCreatePanelProbe({ onCreatePage: 'yes', panelPresent: true, enterpriseId: null })).toBeNull()
+    expect(parseAdminConsoleCreatePanelProbe({ onCreatePage: true, panelPresent: 1, enterpriseId: null })).toBeNull()
+    expect(parseAdminConsoleCreatePanelProbe({ onCreatePage: true, panelPresent: true, enterpriseId: 42 })).toBeNull()
+    expect(parseAdminConsoleCreatePanelProbe(null)).toBeNull()
+  })
+
+  it('hasSeenCreatePage mirrors the armed state (gates the panel probe)', () => {
+    const tracker = new AdminConsoleCreationTracker()
+    expect(tracker.hasSeenCreatePage()).toBe(false)
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.hasSeenCreatePage()).toBe(true)
+    tracker.reset()
+    expect(tracker.hasSeenCreatePage()).toBe(false)
+  })
+
+  it('the panel signal fires the fresh receipt id once the create page was visited', () => {
+    const tracker = new AdminConsoleCreationTracker()
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.noteCreatePanel('org-fresh')).toBe('org-fresh')
+  })
+
+  it('never fires before the create page was visited (非创建页不误触发)', () => {
+    const tracker = new AdminConsoleCreationTracker()
+    // A hostile/stale receipt on any other page: no create-page visit, no fire.
+    expect(tracker.noteCreatePanel('org-fresh')).toBeNull()
+    tracker.notePath('/enterprise/org-other/overview', ['personal'])
+    expect(tracker.noteCreatePanel('org-fresh')).toBeNull()
+  })
+
+  it('ignores ids already visible before the create page (stale receipt rule, same as the nav signal)', () => {
+    const tracker = new AdminConsoleCreationTracker()
+    tracker.notePath('/enterprise/create', ['personal', 'org-known'])
+    expect(tracker.noteCreatePanel('org-known')).toBeNull()
+    expect(tracker.noteCreatePanel('org-fresh')).toBe('org-fresh')
+  })
+
+  it('a panel without a readable receipt id never fires (失败静默)', () => {
+    const tracker = new AdminConsoleCreationTracker()
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.noteCreatePanel(null)).toBeNull()
+    // A later probe cycle reading the id fires normally (the one-shot is
+    // consumed by a FIRE, not by a detection).
+    expect(tracker.noteCreatePanel('org-fresh')).toBe('org-fresh')
+  })
+
+  it('the two signals dedupe each other: whichever fires first, the same id never re-fires', () => {
+    // Panel first, then the nav jump (e.g. the user clicks 继续配置企业).
+    const panelFirst = new AdminConsoleCreationTracker()
+    panelFirst.notePath('/enterprise/create', ['personal'])
+    expect(panelFirst.noteCreatePanel('org-x')).toBe('org-x')
+    expect(panelFirst.notePath('/enterprise/org-x/overview', ['personal']).createdId).toBeNull()
+    // Nav first (a backend that auto-jumps), then a lingering panel detection.
+    const navFirst = new AdminConsoleCreationTracker()
+    navFirst.notePath('/enterprise/create', ['personal'])
+    expect(navFirst.notePath('/enterprise/org-x/overview', ['personal']).createdId).toBe('org-x')
+    expect(navFirst.noteCreatePanel('org-x')).toBeNull()
+  })
+
+  it('fires once per id across repeat panel detections; reset re-arms', () => {
+    const tracker = new AdminConsoleCreationTracker()
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.noteCreatePanel('org-y')).toBe('org-y')
+    expect(tracker.noteCreatePanel('org-y')).toBeNull()
+    tracker.reset()
+    // After a manual reload the create-page visit must happen again — and a
+    // fresh creation (new receipt id) reports again.
+    expect(tracker.noteCreatePanel('org-z')).toBeNull()
+    tracker.notePath('/enterprise/create', ['personal'])
+    expect(tracker.noteCreatePanel('org-z')).toBe('org-z')
   })
 })
 

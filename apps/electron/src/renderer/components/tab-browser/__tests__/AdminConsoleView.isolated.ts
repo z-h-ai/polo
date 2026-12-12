@@ -414,3 +414,105 @@ describe('EmbeddedAdminTabView create-enterprise kind (rule 07)', () => {
     expect(openUrl).not.toHaveBeenCalled()
   })
 })
+
+describe('EmbeddedAdminTabView create-enterprise panel signal (第二信号, 预发实测适配)', () => {
+  /** Script-aware probe stub: the session probe and the panel probe share the
+   * executeJavaScript channel; answers are keyed by the script's own marker. */
+  function stubProbesByScript(scripts: { session: Array<Record<string, unknown>>; panel: Array<Record<string, unknown>> }) {
+    const element = guest()
+    if (!element) throw new Error('no guest mounted')
+    let session = 0
+    let panel = 0
+    let panelCalls = 0
+    Object.defineProperty(element, 'executeJavaScript', {
+      configurable: true,
+      value: async (code: string) => {
+        if (code.includes('enterprise-create-success')) {
+          panelCalls += 1
+          const answer = scripts.panel[Math.min(panel, scripts.panel.length - 1)]
+          panel += 1
+          return answer
+        }
+        const answer = scripts.session[Math.min(session, scripts.session.length - 1)]
+        session += 1
+        return answer
+      },
+    })
+    return { panelCalls: () => panelCalls }
+  }
+
+  it('the poll samples the success panel and fires the receipt id through the SAME chain', async () => {
+    const onEnterpriseCreated = mock((_id: string) => {})
+    shellFixture.onEnterpriseCreated = onEnterpriseCreated
+    renderView(adminTab('create-enterprise'))
+    await waitFor(() => expect(guest()).toBeTruthy())
+    await act(async () => {
+      const element = guest()!
+      // The panel appears only on the SECOND poll tick (a slow in-page POST —
+      // the real-device timing the shipped 1s probe burst cannot cover).
+      const calls = stubProbesByScript({
+        session: [{ expired: false, path: '/enterprise/create', hash: '', search: '' }],
+        panel: [
+          { onCreatePage: true, panelPresent: false, enterpriseId: null },
+          { onCreatePage: true, panelPresent: true, enterpriseId: 'org-panel' },
+        ],
+      })
+      element.dispatchEvent(new Event('did-attach'))
+      element.dispatchEvent(Object.assign(new Event('did-navigate'), { url: 'https://admin.example.com/enterprise/create' }))
+      element.dispatchEvent(new Event('did-stop-loading'))
+      // One probe burst samples at ~1s; the poll then ticks every 1.5s.
+      await new Promise(resolve => setTimeout(resolve, 3600))
+      expect(calls.panelCalls()).toBeGreaterThanOrEqual(2)
+    })
+    expect(onEnterpriseCreated).toHaveBeenCalledTimes(1)
+    expect(onEnterpriseCreated).toHaveBeenCalledWith('org-panel')
+    // One creation per guest: later ticks must not re-fire.
+    await new Promise(resolve => setTimeout(resolve, 1800))
+    expect(onEnterpriseCreated).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('the panel probe never runs before the create page was reached (非创建页不误触发)', async () => {
+    const onEnterpriseCreated = mock((_id: string) => {})
+    shellFixture.onEnterpriseCreated = onEnterpriseCreated
+    renderView(adminTab('create-enterprise'))
+    await waitFor(() => expect(guest()).toBeTruthy())
+    await act(async () => {
+      const element = guest()!
+      // The session probe answers "on the create page" (which arms the poll)
+      // but NO navigation event ever reached the tracker: hasSeenCreatePage()
+      // is false, so the tick must not even execute the panel script.
+      const calls = stubProbesByScript({
+        session: [{ expired: false, path: '/enterprise/create', hash: '', search: '' }],
+        panel: [{ onCreatePage: true, panelPresent: true, enterpriseId: 'org-hostile' }],
+      })
+      element.dispatchEvent(new Event('did-attach'))
+      element.dispatchEvent(new Event('did-stop-loading'))
+      await new Promise(resolve => setTimeout(resolve, 3600))
+      expect(calls.panelCalls()).toBe(0)
+    })
+    expect(onEnterpriseCreated).not.toHaveBeenCalled()
+  }, 20_000)
+
+  it('a panel detection off the create page never fires and the poll stands down', async () => {
+    const onEnterpriseCreated = mock((_id: string) => {})
+    shellFixture.onEnterpriseCreated = onEnterpriseCreated
+    renderView(adminTab('create-enterprise'))
+    await waitFor(() => expect(guest()).toBeTruthy())
+    await act(async () => {
+      const element = guest()!
+      // The guest reaches the create page (tracker armed), then the probes
+      // answer "somewhere else": the poll stops without firing, and the
+      // navigation signal handles the segment instead.
+      const calls = stubProbesByScript({
+        session: [{ expired: false, path: '/enterprise/create', hash: '', search: '' }],
+        panel: [{ onCreatePage: false, panelPresent: false, enterpriseId: null }],
+      })
+      element.dispatchEvent(new Event('did-attach'))
+      element.dispatchEvent(Object.assign(new Event('did-navigate'), { url: 'https://admin.example.com/enterprise/create' }))
+      element.dispatchEvent(new Event('did-stop-loading'))
+      await new Promise(resolve => setTimeout(resolve, 3600))
+      expect(calls.panelCalls()).toBeGreaterThanOrEqual(1)
+    })
+    expect(onEnterpriseCreated).not.toHaveBeenCalled()
+  }, 20_000)
+})

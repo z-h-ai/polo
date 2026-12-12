@@ -263,7 +263,72 @@ export function __resetAdminConsoleRejectionMemoryForTests(): void {
   appConsoleRejectionMemory.clearAllForTests()
 }
 
-// ── create-enterprise success detection (决定 4) ───────────────────────────
+// ── create-enterprise success detection (决定 4 + 预发实测第二信号) ─────────
+
+/**
+ * Second creation signal (预发实测适配): the backend's create page can STAY on
+ * the「企业已创建」success panel instead of navigating to
+ * `/enterprise/<id>/…` — the staging deployment (v1.32.0) does exactly that,
+ * so the navigation-only detection never fires on a real device. Executed in
+ * the guest via the SAME `webview.executeJavaScript` channel as the
+ * session-state probe, this script answers whether the success panel is on
+ * screen and — only then — reads the creation receipt the panel flow itself
+ * wrote for the client (`enterprise-create.tsx` acknowledge():
+ * `localStorage.setItem("polo.product-spaces.refresh", …)` with
+ * `{ state: "created", enterpriseId, productSpaceId, createdAt }`). Everything
+ * is try-guarded: a guest mid-navigation answers
+ * `{ onCreatePage: false, panelPresent: false, enterpriseId: null }`.
+ */
+export const ADMIN_CONSOLE_CREATE_PANEL_PROBE_SCRIPT = `(() => {
+  let onCreatePage = false
+  let panelPresent = false
+  let enterpriseId = null
+  try {
+    onCreatePage = location.pathname === '${ADMIN_CONSOLE_ENTERPRISE_CREATE_PATH}'
+  } catch { onCreatePage = false }
+  if (onCreatePage) {
+    try {
+      panelPresent = Boolean(document.querySelector('[data-testid="enterprise-create-success"]'))
+    } catch { panelPresent = false }
+    if (panelPresent) {
+      try {
+        const raw = window.localStorage.getItem('polo.product-spaces.refresh')
+        if (raw) {
+          const receipt = JSON.parse(raw)
+          if (receipt && typeof receipt === 'object' && receipt.state === 'created'
+            && typeof receipt.enterpriseId === 'string' && receipt.enterpriseId) {
+            enterpriseId = receipt.enterpriseId
+          }
+        }
+      } catch { enterpriseId = null }
+    }
+  }
+  return { onCreatePage, panelPresent, enterpriseId }
+})()`
+
+/** Serializable guest answer of the create-success-panel probe. */
+export interface AdminConsoleCreatePanelProbe {
+  /** The guest is on `/enterprise/create` right now. */
+  onCreatePage: boolean
+  /** The backend's「企业已创建」success panel is rendered. */
+  panelPresent: boolean
+  /** The receipt's enterprise id, when readable — else null (失败静默). */
+  enterpriseId: string | null
+}
+
+/** Guest data is host-untrusted: only the exact shape is accepted, everything else is null. */
+export function parseAdminConsoleCreatePanelProbe(raw: unknown): AdminConsoleCreatePanelProbe | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const candidate = raw as Record<string, unknown>
+  if (typeof candidate.onCreatePage !== 'boolean') return null
+  if (typeof candidate.panelPresent !== 'boolean') return null
+  if (candidate.enterpriseId !== null && typeof candidate.enterpriseId !== 'string') return null
+  return {
+    onCreatePage: candidate.onCreatePage,
+    panelPresent: candidate.panelPresent,
+    enterpriseId: candidate.enterpriseId === '' ? null : candidate.enterpriseId,
+  }
+}
 
 /** Second path segments that are static routes, never a fresh enterprise id. */
 const CREATE_STATIC_SEGMENTS = new Set(['create', 'login', 'register', 'access', 'recovery'])
@@ -337,6 +402,37 @@ export class AdminConsoleCreationTracker {
     this.sawCreatePage = false
     this.enterpriseIdsAtCreate = []
     this.forcedReadFired = false
+  }
+
+  /**
+   * True once the guest visited the create page this segment — the gate that
+   * scopes the success-panel probe (the panel only means a creation after the
+   * create page was reached; a receipt on any other page is noise).
+   */
+  hasSeenCreatePage(): boolean {
+    return this.sawCreatePage
+  }
+
+  /**
+   * Second signal (预发实测适配): the backend can stay on the「企业已创建」
+   * success panel without navigating — the staging deployment does, so the
+   * navigation rule above never fires there. The panel probe reads the
+   * receipt id the panel flow wrote for the client and reports it here. The
+   * SAME one-shot/dedupe semantics as the navigation signal: the id must not
+   * be in the pre-jump snapshot (a stale localStorage receipt from an older
+   * creation was already visible before the create page) nor already reported
+   * (whichever of the two signals fired first wins); a readable id is
+   * required — a panel without one stays silent (失败静默, 决定 4) and does
+   * not consume the one-shot. Returns the freshly created enterprise id, or
+   * null when this detection must not fire.
+   */
+  noteCreatePanel(enterpriseId: string | null): string | null {
+    if (!this.sawCreatePage) return null
+    if (enterpriseId === null) return null
+    if (this.enterpriseIdsAtCreate.includes(enterpriseId)) return null
+    if (this.reported.has(enterpriseId)) return null
+    this.reported.add(enterpriseId)
+    return enterpriseId
   }
 }
 
