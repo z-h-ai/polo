@@ -77,6 +77,8 @@ interface UseOnboardingReturn {
   handleAdminCancelLogin: () => Promise<void>
   handleAdminSendPhoneCode: (phone: string) => Promise<AdminSendPhoneAuthCodeResult>
   handleAdminVerifyPhoneCode: (phone: string, code: string) => Promise<boolean>
+  /** POO-338: mints the browser-login flow, opens the browser, polls until ready. */
+  handleAdminBrowserLogin: () => Promise<void>
   handleAdminRelogin: (loginMessage?: string) => void
   showAdminKicked: () => void
   /** POO-225: runs the confirmed backup-and-reset of the local credential store. */
@@ -300,6 +302,60 @@ export function resolvePhoneAuthAvailability(
   )
 }
 
+/**
+ * POO-338: copy for the browser-login flow's own wire codes plus the two
+ * terminal poll outcomes. `denied` means the browser side refused the request
+ * (or the account is disabled there); `expired`/`flow_invalid` mean the flow
+ * is over and must be started again. Both leave the login card usable.
+ */
+export function mapAdminBrowserLoginError(error: unknown): string {
+  const errorLike = error as {
+    errorCode?: string
+    message?: string
+    status?: number
+  } | undefined
+
+  switch (errorLike?.errorCode) {
+    case 'browser_login_disabled':
+      return i18n.t('onboarding.adminLogin.browserLogin.disabled')
+    case 'rate_limited':
+      return i18n.t('onboarding.adminLogin.browserLogin.rateLimited')
+    case 'account_disabled':
+      return i18n.t('onboarding.adminLogin.accountDisabled')
+    case 'flow_denied':
+      return i18n.t('onboarding.adminLogin.browserLogin.denied')
+    case 'flow_expired':
+    case 'flow_invalid':
+      return i18n.t('onboarding.adminLogin.browserLogin.expired')
+    case 'NETWORK_ERROR':
+    case 'TIMEOUT':
+      return i18n.t('onboarding.adminLogin.networkError')
+  }
+
+  if (typeof errorLike?.status === 'number' && errorLike.status >= 500) {
+    return i18n.t('onboarding.adminLogin.browserLogin.unavailable')
+  }
+  if (
+    error instanceof Error && /network|fetch|failed to reach|connection/i.test(error.message)
+  ) {
+    return i18n.t('onboarding.adminLogin.networkError')
+  }
+  return fallbackWithCode('onboarding.adminLogin.genericErrorWithCode', errorLike?.errorCode)
+}
+
+/**
+ * POO-338: the poll loop's resilience budget. Transient failures (a network
+ * blip, a 5xx, a busy local server) are retried; past this many in a row the
+ * wait is abandoned with an error instead of spinning silently forever.
+ */
+export const MAX_BROWSER_LOGIN_POLL_FAILURES = 5
+
+/** Grace past `expiresAt` before the client-side expiry backstop fires. */
+const BROWSER_LOGIN_EXPIRY_GRACE_MS = 5_000
+
+/** Poll cadence floor: never hammer the server faster than once a second. */
+const MIN_BROWSER_LOGIN_POLL_INTERVAL_MS = 1_000
+
 export async function sendPhoneAuthCodeWithChallenge(
   phone: string,
   challengeProvider: UseOnboardingOptions['phoneAuthChallengeProvider'],
@@ -438,6 +494,8 @@ export function resolveAdminReloginState(state: OnboardingState, loginMessage?: 
     step: 'admin-login',
     loginStatus: 'idle',
     phoneAuthEnabled: undefined,
+    browserLoginEnabled: undefined,
+    browserLoginUrl: undefined,
     // POO-314 review F1: a relogin entered with a message (the idle-expired
     // session flow passes the localized sessionExpired copy) shows it on the
     // login step; every other entry stays blank as before.
@@ -636,6 +694,7 @@ export function useOnboarding({
           setState(s => ({
             ...s,
             phoneAuthEnabled,
+            browserLoginEnabled: result.browserLoginEnabled === true,
             ...(result.phoneAuthEnabled && !phoneAuthEnabled
               ? { errorMessage: mapAdminPhoneAuthError({ errorCode: 'phone_auth_configuration_error' }) }
               : {}),
@@ -644,7 +703,7 @@ export function useOnboarding({
       })
       .catch(() => {
         if (!cancelled) {
-          setState(s => ({ ...s, phoneAuthEnabled: false }))
+          setState(s => ({ ...s, phoneAuthEnabled: false, browserLoginEnabled: false }))
         }
       })
     return () => {
@@ -964,6 +1023,119 @@ export function useOnboarding({
       }))
       return false
     } finally {
+      if (authGateRef.current.isCurrent(epoch)) {
+        authInFlightRef.current = false
+      }
+    }
+  }, [finishAdminAuthentication])
+
+  /**
+   * POO-338: the browser-login flow. One INIT mints the two secrets (the
+   * public flowId and the private pollToken, both held only here — never in a
+   * URL), the authorize page opens in the user's default browser where their
+   * existing web session confirms in one click, and THIS loop is the login:
+   * it polls until the browser side approves (`ready` receipt finishes through
+   * the same completion chain as the password/code paths), refuses
+   * (`denied`), or gives up (`expired`). Every await re-checks the epoch gate,
+   * so cancel/relogin/kicked stops the loop at its next tick.
+   */
+  const handleAdminBrowserLogin = useCallback(async () => {
+    // Single-flight (P70-AUTH-03), the same fence as the other two paths.
+    if (authInFlightRef.current || authCompletedEpochRef.current === authGateRef.current.begin()) return
+    authInFlightRef.current = true
+    const epoch = authGateRef.current.begin()
+    setState(s => ({
+      ...s,
+      loginStatus: 'waiting',
+      errorMessage: undefined,
+      credentialStoreNotice: undefined,
+      browserLoginUrl: undefined,
+    }))
+
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+    try {
+      const init = await window.electronAPI.adminDesktopLoginInit()
+      if (!authGateRef.current.isCurrent(epoch)) return
+      if (!init.success) {
+        setState(s => ({ ...s, loginStatus: 'error', errorMessage: mapAdminBrowserLoginError(init) }))
+        return
+      }
+      // Open the authorize page best effort: a machine where the OS cannot
+      // launch a browser still has the copy-link escape hatch, and the poll
+      // loop runs either way.
+      try {
+        await window.electronAPI.openUrl(init.authorizeUrl)
+      } catch (error) {
+        console.warn('[Onboarding] Failed to open the authorize URL:', error)
+      }
+      if (!authGateRef.current.isCurrent(epoch)) return
+      setState(s => ({ ...s, browserLoginUrl: init.authorizeUrl }))
+
+      const intervalMs = Math.max(MIN_BROWSER_LOGIN_POLL_INTERVAL_MS, init.pollIntervalMs)
+      const expiresAtMs = Date.parse(init.expiresAt) + BROWSER_LOGIN_EXPIRY_GRACE_MS
+      let consecutiveFailures = 0
+
+      while (authGateRef.current.isCurrent(epoch)) {
+        await sleep(intervalMs)
+        if (!authGateRef.current.isCurrent(epoch)) return
+        if (Date.now() > expiresAtMs) {
+          setState(s => ({ ...s, loginStatus: 'error', errorMessage: i18n.t('onboarding.adminLogin.browserLogin.expired') }))
+          return
+        }
+
+        let poll: Awaited<ReturnType<typeof window.electronAPI.adminDesktopLoginPoll>>
+        try {
+          poll = await window.electronAPI.adminDesktopLoginPoll(init.flowId, init.pollToken)
+        } catch (error) {
+          consecutiveFailures += 1
+          if (consecutiveFailures > MAX_BROWSER_LOGIN_POLL_FAILURES) {
+            if (!authGateRef.current.isCurrent(epoch)) return
+            setState(s => ({ ...s, loginStatus: 'error', errorMessage: mapAdminBrowserLoginError(error) }))
+            return
+          }
+          continue
+        }
+        if (!poll.success) {
+          // Terminal codes end the wait immediately; everything else counts
+          // against the resilience budget.
+          const code = poll.errorCode
+          const terminal = code === 'browser_login_disabled' || code === 'rate_limited'
+            || code === 'flow_invalid' || code === 'flow_expired' || code === 'account_disabled'
+          if (terminal || consecutiveFailures + 1 > MAX_BROWSER_LOGIN_POLL_FAILURES) {
+            if (!authGateRef.current.isCurrent(epoch)) return
+            setState(s => ({ ...s, loginStatus: 'error', errorMessage: mapAdminBrowserLoginError(poll) }))
+            return
+          }
+          consecutiveFailures += 1
+          continue
+        }
+        consecutiveFailures = 0
+
+        if (poll.status === 'pending') continue
+        if (!authGateRef.current.isCurrent(epoch)) return
+        if (poll.status === 'ready') {
+          // The browser side approved: complete exactly like a password or
+          // code sign-in (snapshot, connection sync, App initialization).
+          finishAdminAuthentication(epoch, poll.user.id)
+          return
+        }
+        // denied / expired: terminal by design, with their own copy.
+        setState(s => ({
+          ...s,
+          loginStatus: 'error',
+          errorMessage: i18n.t(poll.status === 'denied'
+            ? 'onboarding.adminLogin.browserLogin.denied'
+            : 'onboarding.adminLogin.browserLogin.expired'),
+        }))
+        return
+      }
+    } catch (error) {
+      if (!authGateRef.current.isCurrent(epoch)) return
+      setState(s => ({ ...s, loginStatus: 'error', errorMessage: mapAdminBrowserLoginError(error) }))
+    } finally {
+      // Only this request may release the slot; if it was cancelled, a newer
+      // request already owns the slot.
       if (authGateRef.current.isCurrent(epoch)) {
         authInFlightRef.current = false
       }
@@ -1511,6 +1683,7 @@ export function useOnboarding({
     handleAdminCancelLogin,
     handleAdminSendPhoneCode,
     handleAdminVerifyPhoneCode,
+    handleAdminBrowserLogin,
     handleAdminRelogin,
     showAdminKicked,
     handleResetCredentialStore,

@@ -323,6 +323,13 @@ export const RPC_CHANNELS = {
     // fragment for the embedded console partition, never through a workspace
     // server.
     CONSOLE_HANDOFF: 'admin:consoleHandoff',
+    // POO-338: desktop browser-login flow (polo-admin POL-357). INIT mints
+    // the two-secret flow (device identity via POL-333 headers, session
+    // deliberately absent — the browser session is the consent authority);
+    // POLL presents BOTH secrets and either keeps waiting or delivers the
+    // exact password-login body. Credentials never cross a workspace server.
+    DESKTOP_LOGIN_INIT: 'admin:desktopLoginInit',
+    DESKTOP_LOGIN_POLL: 'admin:desktopLoginPoll',
   },
   memberCircles: {
     // Member-side circle reads/writes (POO-70 C1). Trusted-session only:

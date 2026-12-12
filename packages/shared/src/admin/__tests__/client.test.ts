@@ -129,9 +129,11 @@ describe('AdminClient', () => {
     }));
   });
 
-  it('returns only the supported auth config field', async () => {
+  it('returns only the supported auth config fields', async () => {
     mockJsonFetch({
       phoneAuthEnabled: true,
+      // POO-338: the browser-login flag rides the same public config body.
+      browserLoginEnabled: true,
       selfRegistrationEnabled: true,
       internalProvider: 'must-not-leak',
     });
@@ -139,9 +141,20 @@ describe('AdminClient', () => {
     const client = new AdminClient('https://admin.example.com');
     const result = await client.getAuthConfig();
 
-    expect(result).toEqual({ phoneAuthEnabled: true });
+    expect(result).toEqual({ phoneAuthEnabled: true, browserLoginEnabled: true });
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/config');
     expect(fetchCalls[0]!.init.method).toBe('GET');
+  });
+
+  // POO-338: a backend that predates the browser-login flag reads as "off" —
+  // the login screen keeps its existing forms untouched.
+  it('defaults the browser-login flag to false when absent', async () => {
+    mockJsonFetch({ phoneAuthEnabled: false });
+
+    const client = new AdminClient('https://admin.example.com');
+    const result = await client.getAuthConfig();
+
+    expect(result).toEqual({ phoneAuthEnabled: false, browserLoginEnabled: false });
   });
 
   it('discovers the public browser redirect challenge contract', async () => {
@@ -782,7 +795,7 @@ describe('AdminClient', () => {
       init?: RequestInit,
     ) => {
       capturedSignal = init?.signal as AbortSignal;
-      return new Response(JSON.stringify({ phoneAuthEnabled: true }), {
+      return new Response(JSON.stringify({ phoneAuthEnabled: true, browserLoginEnabled: false }), {
         status: 200,
       });
     }) as typeof globalThis.fetch;
@@ -792,6 +805,7 @@ describe('AdminClient', () => {
 
     await expect(client.getAuthConfig()).resolves.toEqual({
       phoneAuthEnabled: true,
+      browserLoginEnabled: false,
     });
     await Bun.sleep(20);
     expect(capturedSignal?.aborted).toBe(false);

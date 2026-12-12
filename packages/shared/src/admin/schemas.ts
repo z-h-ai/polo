@@ -427,6 +427,40 @@ export const VerifyPhoneAuthCodeRpcInputSchema = z.object({
   code: z.string().regex(/^\d{6}$/),
 })
 
+// POO-338: the desktop browser-login flow (polo-admin POL-357). The init call
+// carries NOTHING — device identity rides the POL-333 headers and the raw
+// User-Agent — so an empty strict object is the whole input. The poll call
+// carries the two base64url secrets from init; the bounds mirror the server's
+// own body schema (43-char base64url of 32 random bytes, slack for proxies).
+export const AdminDesktopLoginInitRpcInputSchema = z.object({}).strict()
+
+export const AdminDesktopLoginPollRpcInputSchema = z.object({
+  flowId: z.string().min(1).max(128),
+  pollToken: z.string().min(1).max(128),
+}).strict()
+
+/** Wire shape of `POST /api/auth/desktop-login/init` 200. */
+export const DesktopLoginInitResponseSchema = z.object({
+  flowId: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  pollToken: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  authorizeUrl: httpUrl,
+  pollIntervalMs: z.number().finite().int().min(250).max(60_000),
+  expiresAt: z.string().datetime({ offset: true }),
+})
+
+/**
+ * Wire shape of `POST /api/auth/desktop-login/poll` 200. `ready` extends the
+ * password-login body verbatim (AdminLoginResponseSchema) — the minted
+ * session must stay indistinguishable downstream.
+ */
+export const DesktopLoginPollResponseSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.enum(['pending', 'denied', 'expired']),
+    pollIntervalMs: z.number().finite().int().min(250).max(60_000).optional(),
+  }),
+  AdminLoginResponseSchema.extend({ status: z.literal('ready') }),
+])
+
 export const SetAdminPasswordRpcInputSchema = z.object({
   password: z.string().min(8).max(1_024),
 })

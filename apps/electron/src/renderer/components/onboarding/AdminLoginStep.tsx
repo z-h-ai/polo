@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { PhoneAuthStep } from "./PhoneAuthStep"
+import { BrowserLoginStep } from "./BrowserLoginStep"
 import { AdminLoginMethodSwitch } from "./AdminLoginMethodSwitch"
 import { LoginAgreementClause } from "./LoginAgreementClause"
 import { LoginTrustRow } from "./LoginTrustRow"
@@ -19,6 +20,7 @@ import {
   INITIAL_PHONE_AUTH_FORM_STATE,
   reducePhoneAuthForm,
   resolvePreferredAdminLoginMode,
+  type AdminLoginMode,
 } from "./phone-auth-utils"
 import type { AdminSendPhoneAuthCodeResult } from "../../../shared/types"
 import type { CredentialStoreRecovery, CredentialStoreResetOutcome } from "./OnboardingWizard"
@@ -27,10 +29,16 @@ interface AdminLoginStepProps {
   errorMessage?: string
   isLoading?: boolean
   phoneAuthEnabled?: boolean
+  /** POO-338: whether the deployment offers the browser-login flow at all. */
+  browserLoginEnabled?: boolean
+  /** POO-338: the live flow's authorize URL, for the copy-link escape hatch. */
+  browserLoginUrl?: string
   onClearError: () => void
   onSendPhoneCode: (phone: string) => Promise<AdminSendPhoneAuthCodeResult>
   onVerifyPhoneCode: (phone: string, code: string) => Promise<boolean>
   onSubmit: (identifier: string, password: string) => void
+  /** POO-338: mint the flow, open the browser, start polling. */
+  onStartBrowserLogin?: () => void
   onCancel?: () => void
   /**
    * Escape hatch for users who landed here by accident: invokes the existing
@@ -65,10 +73,13 @@ export function AdminLoginStep({
   errorMessage,
   isLoading = false,
   phoneAuthEnabled,
+  browserLoginEnabled,
+  browserLoginUrl,
   onClearError,
   onSendPhoneCode,
   onVerifyPhoneCode,
   onSubmit,
+  onStartBrowserLogin,
   onCancel,
   onQuitApp,
   credentialStoreRecovery,
@@ -88,8 +99,8 @@ export function AdminLoginStep({
   const [consented, setConsented] = useState(false)
   // Shares the card's one confirm dialog with the credential-store reset ask.
   const ensureConsentThen = useLoginAgreementConfirm(requestConfirm)
-  const [loginMode, setLoginMode] = useState<"phone" | "password">(
-    resolvePreferredAdminLoginMode(phoneAuthEnabled),
+  const [loginMode, setLoginMode] = useState<AdminLoginMode>(
+    resolvePreferredAdminLoginMode(phoneAuthEnabled, browserLoginEnabled),
   )
   const [phoneAuthResendDeadlines, setPhoneAuthResendDeadlines] = useState<
     ReadonlyMap<string, number>
@@ -104,10 +115,10 @@ export function AdminLoginStep({
   )
 
   useEffect(() => {
-    if (phoneAuthEnabled !== undefined) {
-      setLoginMode(resolvePreferredAdminLoginMode(phoneAuthEnabled))
+    if (phoneAuthEnabled !== undefined || browserLoginEnabled !== undefined) {
+      setLoginMode(resolvePreferredAdminLoginMode(phoneAuthEnabled, browserLoginEnabled))
     }
-  }, [phoneAuthEnabled])
+  }, [phoneAuthEnabled, browserLoginEnabled])
 
   useEffect(() => {
     if (!isLoading || !onCancel) return
@@ -130,9 +141,18 @@ export function AdminLoginStep({
     )
   }
 
-  const switchMode = (target: "phone" | "password") => {
+  const switchMode = (target: AdminLoginMode) => {
     setLoginMode(target)
     onClearError()
+  }
+
+  // POO-338: the browser view's start presses through the SAME agreement ask
+  // as the other two views — an unchecked clause opens the modal, which ticks
+  // the box and carries the start through (POO-220 discipline).
+  const handleStartBrowserLogin = () => {
+    void ensureConsentThen(consented, () => setConsented(true), () =>
+      onStartBrowserLogin?.()
+    )
   }
 
   // POO-225 (OBS-REC-01/02): the reason plus the one recovery action. The
@@ -332,6 +352,19 @@ export function AdminLoginStep({
             <div className="flex items-center justify-center py-10 text-muted-foreground" aria-label={t("common.loading")}>
               <Spinner />
             </div>
+          ) : loginMode === "browser" && browserLoginEnabled ? (
+            <BrowserLoginStep
+              isWaiting={isLoading}
+              authorizeUrl={browserLoginUrl}
+              errorNode={statusArea}
+              onStart={handleStartBrowserLogin}
+              onCancel={onCancel}
+              phoneAuthEnabled={phoneAuthEnabled === true}
+              onUsePhone={() => switchMode("phone")}
+              onUsePassword={() => switchMode("password")}
+              consented={consented}
+              onConsentedChange={setConsented}
+            />
           ) : loginMode === "phone" && phoneAuthEnabled ? (
             <PhoneAuthStep
               isLoading={isLoading}
@@ -444,13 +477,22 @@ export function AdminLoginStep({
                   </button>
                 ) : null}
 
-                {phoneAuthEnabled ? (
-                  <AdminLoginMethodSwitch
-                    target="phone"
-                    disabled={isLoading}
-                    onSwitch={() => switchMode("phone")}
-                  />
-                ) : null}
+                <div className="grid gap-[8px]">
+                  {phoneAuthEnabled ? (
+                    <AdminLoginMethodSwitch
+                      target="phone"
+                      disabled={isLoading}
+                      onSwitch={() => switchMode("phone")}
+                    />
+                  ) : null}
+                  {browserLoginEnabled && onStartBrowserLogin ? (
+                    <AdminLoginMethodSwitch
+                      target="browser"
+                      disabled={isLoading}
+                      onSwitch={() => switchMode("browser")}
+                    />
+                  ) : null}
+                </div>
               </form>
 
               {/* THE agreement clause of the login card — the SAME linked

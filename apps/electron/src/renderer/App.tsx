@@ -4292,6 +4292,7 @@ export default function App() {
             onAdminCancelLogin={onboarding.handleAdminCancelLogin}
             onAdminSendPhoneCode={onboarding.handleAdminSendPhoneCode}
             onAdminVerifyPhoneCode={onboarding.handleAdminVerifyPhoneCode}
+            onStartBrowserLogin={() => { void onboarding.handleAdminBrowserLogin() }}
             onAdminRelogin={onboarding.handleAdminRelogin}
             onQuitApp={() => { void window.electronAPI.menuQuit() }}
             onResetCredentialStore={onboarding.handleResetCredentialStore}

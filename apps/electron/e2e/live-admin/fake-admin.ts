@@ -44,6 +44,26 @@ const FAKE_USER = {
 
 const issuedTokens = new Set<string>()
 
+// POO-338：浏览器登录 flow 的假端点开关。未设（或 off）时 config 不带
+// browserLoginEnabled 字段——既有 E2E 的密码/验证码链路照旧；设 on 才打开。
+//   on                → 正常流程，等控制端点裁决
+//   init-disabled     → init 恒 403 browser_login_disabled
+//   init-rate-limited → init 恒 429 rate_limited
+const browserLoginMode = (() => {
+  const raw = process.env.POLO_FAKE_BROWSER_LOGIN?.trim() ?? ''
+  return (['on', 'init-disabled', 'init-rate-limited'].includes(raw) ? raw : 'off')
+})()
+
+interface FakeDesktopFlow {
+  flowId: string
+  pollToken: string
+  decision: 'pending' | 'approve' | 'deny'
+  createdAt: number
+}
+// 测试夹具，进程内存态；flowId 是公开标识，pollToken 是私密回执凭据。
+const desktopFlows = new Map<string, FakeDesktopFlow>()
+let boundOrigin = 'http://127.0.0.1:0'
+
 function logLine(logFile: string, fields: { method: string; path: string; status: number; xClient: string | null; hasToken: boolean }): void {
   const line = `${JSON.stringify({
     at: new Date().toISOString(),
@@ -117,7 +137,109 @@ export function startFakeAdminServer(options: FakeAdminOptions): Promise<FakeAdm
     }
 
     if (path === '/api/auth/config' && method === 'GET') {
-      finish(200, JSON.stringify({ phoneAuthEnabled: false, selfRegistrationEnabled: false }))
+      // browserLoginEnabled 只在显式开启时出现：缺省字段被客户端解析为 false，
+      // 部署开关默认关的契约由此钉住。
+      const browserLogin = browserLoginMode === 'off' ? {} : { browserLoginEnabled: true }
+      finish(200, JSON.stringify({ phoneAuthEnabled: false, selfRegistrationEnabled: false, ...browserLogin }))
+      return
+    }
+
+    // === POO-338：浏览器登录 flow（init / poll / 裁决控制端点 / authorize 页） ===
+    if (path === '/api/auth/desktop-login/init' && method === 'POST') {
+      if (browserLoginMode === 'init-disabled') {
+        finish(403, errorBody('browser_login_disabled', '假服务：浏览器登录已禁用'))
+        return
+      }
+      if (browserLoginMode === 'init-rate-limited') {
+        finish(429, errorBody('rate_limited', '假服务：请求过于频繁'))
+        return
+      }
+      // base64url(randomBytes(32)) 恰为 43 位，匹配客户端 schema 的正则。
+      const flowId = randomBytes(32).toString('base64url')
+      const pollToken = randomBytes(32).toString('base64url')
+      desktopFlows.set(flowId, { flowId, pollToken, decision: 'pending', createdAt: Date.now() })
+      finish(200, JSON.stringify({
+        flowId,
+        pollToken,
+        authorizeUrl: `${boundOrigin}/desktop-login/authorize?flow=${flowId}`,
+        pollIntervalMs: 500,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      }))
+      return
+    }
+
+    if (path === '/api/auth/desktop-login/poll' && method === 'POST') {
+      const body = await readBody(request)
+      let parsed: { flowId?: string; pollToken?: string } = {}
+      try { parsed = JSON.parse(body) as { flowId?: string; pollToken?: string } } catch { /* 保持空对象 */ }
+      const flow = parsed.flowId ? desktopFlows.get(parsed.flowId) : undefined
+      if (!flow || flow.pollToken !== parsed.pollToken) {
+        finish(403, errorBody('flow_invalid', '登录流程不存在或已失效'))
+        return
+      }
+      if (Date.now() > flow.createdAt + 5 * 60_000) {
+        desktopFlows.delete(flow.flowId)
+        finish(200, JSON.stringify({ status: 'expired' }))
+        return
+      }
+      if (flow.decision === 'deny') {
+        desktopFlows.delete(flow.flowId)
+        finish(200, JSON.stringify({ status: 'denied' }))
+        return
+      }
+      if (flow.decision === 'approve') {
+        desktopFlows.delete(flow.flowId)
+        const accessToken = randomBytes(24).toString('hex')
+        const refreshToken = randomBytes(24).toString('hex')
+        issuedTokens.add(accessToken)
+        finish(200, JSON.stringify({
+          status: 'ready',
+          accessToken,
+          refreshToken,
+          expiresIn: 3600,
+          user: FAKE_USER,
+        }))
+        return
+      }
+      finish(200, JSON.stringify({ status: 'pending', pollIntervalMs: 500 }))
+      return
+    }
+
+    // 测试裁决端点：E2E harness 用它扮演「用户在浏览器里点了同意/拒绝」，
+    // 不依赖真开浏览器交互。只绑回环，无鉴权。
+    if (path === '/api/auth/desktop-login/decide' && method === 'POST') {
+      const body = await readBody(request)
+      let parsed: { flowId?: string; decision?: string } = {}
+      try { parsed = JSON.parse(body) as { flowId?: string; decision?: string } } catch { /* 保持空对象 */ }
+      const flow = parsed.flowId ? desktopFlows.get(parsed.flowId) : undefined
+      if (!flow) {
+        finish(404, errorBody('flow_invalid', '流程不存在'))
+        return
+      }
+      if (parsed.decision !== 'approve' && parsed.decision !== 'deny') {
+        finish(400, errorBody('validation_error', 'decision 必须是 approve 或 deny'))
+        return
+      }
+      flow.decision = parsed.decision
+      finish(200, JSON.stringify({ ok: true, decision: flow.decision }))
+      return
+    }
+
+    // authorize 页：真实打开浏览器时可见的确认页；approve/deny 调上面的裁决端点。
+    if (path === '/desktop-login/authorize' && method === 'GET') {
+      const flowId = url.searchParams.get('flow') ?? ''
+      const flow = desktopFlows.get(flowId)
+      response.writeHead(flow ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' })
+      response.end(`<!doctype html><html lang="zh"><meta charset="utf-8"><title>Polo AI 浏览器登录</title>
+<body style="font-family: sans-serif; max-width: 420px; margin: 60px auto; text-align: center;">
+<h1>Polo AI 浏览器登录</h1>
+${flow
+  ? `<p>假服务确认页（测试夹具）。在应用里等待登录完成。</p>
+<button onclick="decide('approve')" style="padding:8px 24px; font-size:16px;">确认登录</button>
+<button onclick="decide('deny')" style="padding:8px 24px; font-size:16px;">拒绝</button>
+<script>function decide(d){fetch('/api/auth/desktop-login/decide',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({flowId:${JSON.stringify(flowId)},decision:d})}).then(()=>document.body.append(d==='approve'?'<p>已确认，回到应用。</p>':'<p>已拒绝，回到应用重试。</p>'))}</script>`
+  : '<p>登录流程不存在或已结束，请回到应用重新开始。</p>'}
+</body></html>`)
       return
     }
 
@@ -201,7 +323,8 @@ export function startFakeAdminServer(options: FakeAdminOptions): Promise<FakeAdm
     server.listen(0, '127.0.0.1', () => {
       const address = server.address()
       const port = typeof address === 'object' && address ? address.port : 0
-      const state: FakeAdminState = { port, pid: process.pid, origin: `http://127.0.0.1:${port}` }
+      boundOrigin = `http://127.0.0.1:${port}`
+      const state: FakeAdminState = { port, pid: process.pid, origin: boundOrigin }
       try {
         writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
       } catch (error) {

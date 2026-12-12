@@ -53,6 +53,10 @@ export interface OnboardingState {
   apiSetupMethod: ApiSetupMethod | null
   isExistingUser: boolean
   phoneAuthEnabled?: boolean
+  /** POO-338: whether the deployment offers the browser-login flow at all. */
+  browserLoginEnabled?: boolean
+  /** POO-338: the live flow's authorize URL, for the copy-link escape hatch. */
+  browserLoginUrl?: string
   errorMessage?: string
   gitBashStatus?: GitBashStatus
   isRecheckingGitBash?: boolean
@@ -78,6 +82,8 @@ interface OnboardingWizardProps {
   onAdminCancelLogin?: () => void
   onAdminSendPhoneCode?: (phone: string) => Promise<AdminSendPhoneAuthCodeResult>
   onAdminVerifyPhoneCode?: (phone: string, code: string) => Promise<boolean>
+  /** POO-338: mints the browser-login flow, opens the browser, starts polling. */
+  onStartBrowserLogin?: () => void
   onAdminRelogin?: () => void
   /** Quiet first-run escape hatch: forwards the existing app-quit channel. */
   onQuitApp?: () => void
@@ -178,6 +184,7 @@ export function OnboardingWizard({
   onAdminCancelLogin,
   onAdminSendPhoneCode,
   onAdminVerifyPhoneCode,
+  onStartBrowserLogin,
   onAdminRelogin,
   onQuitApp,
   onResetCredentialStore,
@@ -196,10 +203,13 @@ export function OnboardingWizard({
             errorMessage={state.errorMessage}
             isLoading={state.loginStatus === 'waiting'}
             phoneAuthEnabled={state.phoneAuthEnabled}
+            browserLoginEnabled={state.browserLoginEnabled}
+            browserLoginUrl={state.browserLoginUrl}
             onClearError={onClearError!}
             onSendPhoneCode={onAdminSendPhoneCode!}
             onVerifyPhoneCode={onAdminVerifyPhoneCode!}
             onSubmit={onAdminLogin!}
+            onStartBrowserLogin={onStartBrowserLogin}
             onCancel={onAdminCancelLogin}
             onQuitApp={onQuitApp}
             credentialStoreRecovery={state.credentialStoreRecovery}
