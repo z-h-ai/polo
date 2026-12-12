@@ -587,7 +587,7 @@ export const GenerateAppSchema = z.object({
     .string()
     .min(1)
     .describe(
-      'Complete single-file HTML document. Self-contained: no external http(s) resources, no @polo-ai/sdk, no poloai:// links. Hard limit 512KB.'
+      'Complete single-file HTML document. Self-contained: no external http(s) resources, no @polo-ai/sdk, and no poloai:// links other than poloai://action/ui-event/. Hard limit 512KB.'
     ),
   updateOf: z
     .string()
@@ -953,9 +953,9 @@ Use this instead of plain text when the answer is actionable or data-dense. The 
 - Prefer datatable/spreadsheet blocks for static display; prefer render_ui when the user should act.
 - View-state operations (filter/sort/group, chart legend/range) are handled client-side by the cards; reserve action-buttons for semantic follow-ups that need the model.`,
 
-  generate_app: `Create a self-contained single-file HTML app that renders in a sandboxed webview card in the chat.
+  generate_app: `Create an app for the user: a self-contained single-file HTML app that appears in the conversation. The user can later save it to this device or to the space.
 
-Use this when the user needs a small interactive artifact — a calculator, a visual dashboard mock, a converter, a playable demo — that declarative render_ui cards cannot express.
+Use it for a small interactive tool that declarative \`render_ui\` cards cannot express — a calculator, a converter, a playable demo. Before your first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\` (choice rules, how to iterate, how the user saves and shares). The contract below is the only authority for the HTML itself.
 
 **Contract (violations are rejected):**
 - \`html\` MUST be one complete HTML document, fully self-contained: inline CSS/JS only.
@@ -970,7 +970,7 @@ Use this when the user needs a small interactive artifact — a calculator, a vi
 
 If this tool returns a validation error, fix the html and retry once.`,
 
-  update_app_data: `Update the data file of an existing generate_app canvas app WITHOUT rewriting its HTML — the fast path for data iterations.
+  update_app_data: `Update the data file of an existing generate_app app WITHOUT rewriting its HTML — the fast path for data iterations.
 
 Use this whenever the change is only DATA (values, rows, series, options, labels) and the app's HTML already stays valid. Reserve generate_app + updateOf for STRUCTURAL changes (layout, new UI elements, changed logic).
 

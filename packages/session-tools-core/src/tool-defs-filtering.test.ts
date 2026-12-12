@@ -194,6 +194,7 @@ describe('update_app_data tool gating (P1-3 — shares the generate_app gate)', 
     expect(def?.description).toContain('polo-app-data');
     expect(def?.description).toContain('update_app_data');
     expect(def?.description).toContain('reserve updateOf for structural changes');
+    expect(def?.description).toContain('polo-create-app');
   });
 });
 

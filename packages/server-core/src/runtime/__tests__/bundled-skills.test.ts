@@ -119,9 +119,16 @@ it('the dev checkout ships both upload guide Skills and they state that upload i
   for (const [slug, icon, name] of [
     ['polo-upload-app', '📦', 'Upload an App to Polo'],
     ['polo-upload-skill', '🚀', 'Upload a Skill to Polo'],
+    ['polo-create-app', '🧩', 'Create an App in a Conversation'],
   ] as const) {
     const skill = parsed.find(row => row.slug === slug)
     expect(skill?.metadata.name).toBe(name)
     expect(skill?.metadata.icon).toBe(icon)
   }
+
+  // POO-342: the create-app guide ships with the create-app/iterate/save rules
+  // in its description so discovery can match converter/calculator requests.
+  const createApp = parsed.find(row => row.slug === 'polo-create-app')
+  expect(createApp?.metadata.description).toContain('when to use UI cards (render_ui) versus a self-contained HTML app (generate_app)')
+  expect(createApp?.metadata.description).toContain('Use before the first generate_app call in a conversation')
 })
