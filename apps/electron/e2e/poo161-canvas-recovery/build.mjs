@@ -39,6 +39,10 @@ await viteBuild({
   base: './',
   plugins: [react(), tailwind()],
   resolve: { alias, dedupe },
+  // POO-341 r1: the @polo-ai/ui barrel now pulls @extend-ai/react-xlsx, whose
+  // web workers must emit as ES modules — vite's default `iife` worker format
+  // fails the build ("Invalid value "iife" for option "worker.format"").
+  worker: { format: 'es' },
   build: {
     target: 'esnext',
     outDir: join(build, 'pages'),
