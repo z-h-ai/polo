@@ -71,6 +71,8 @@ import { buildTitlePrompt, buildRegenerateTitlePrompt, validateTitle } from '../
 import { parseMentions, resolveSkillMentions, resolveSourceMentions, resolveFileMentions } from '../mentions/index.ts';
 import { formatCanonicalSkillDiscovery } from './canonical-skill-discovery.ts';
 import { loadAllSkills, loadBundledSkills, loadEffectiveBundledSkills, GLOBAL_AGENT_SKILLS_DIR, PROJECT_AGENT_SKILLS_DIR } from '../skills/storage.ts';
+import { BUNDLED_CREATE_APP_SKILL_SLUG } from '../skills/bundled.ts';
+import { isGenerativeUiCanvasEnabled } from '../config/generative-ui.ts';
 
 // ============================================================
 // Mini Agent Configuration
@@ -1281,9 +1283,18 @@ ${formattedMessages}
     // that effective entry (and only it, no other global skills) so the
     // discovery readPath never disagrees with mentions and the list RPC. An
     // enterprise space reads the bundled tier directly and inherits nothing.
-    const discoverableBundled = allowLocal
+    // POO-342: with the create-app toggle off the `generate_app` tool is not
+    // in the tool list, so this Skill must not be advertised here either —
+    // otherwise the model reads it and then explains the missing tool to the
+    // user. In a personal space a same-slug user skill is the reachable
+    // version of the bundled concept, so the whole concept switches off:
+    // filter by slug across both bundled sources. Explicit `$polo-create-app`
+    // mentions still resolve — only the advertisement is gated.
+    const canvasAllowsCreateApp = isGenerativeUiCanvasEnabled();
+    const discoverableBundled = (allowLocal
       ? loadEffectiveBundledSkills(this.config.workspace?.rootPath ?? this.workingDirectory, this.config.session?.workingDirectory, this.config.localGlobalSkillsRoot)
-      : bundledSkills!;
+      : bundledSkills!
+    ).filter(skill => canvasAllowsCreateApp || skill.slug !== BUNDLED_CREATE_APP_SKILL_SLUG);
     const projectSkillSlugs = new Set(canonical.filter(skill => Boolean(skill.projectSkill)).map(skill => skill.slug));
     const effectiveBundled = projectSkillSlugs.size > 0
       ? discoverableBundled.filter(skill => !projectSkillSlugs.has(skill.slug))

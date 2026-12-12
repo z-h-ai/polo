@@ -132,11 +132,27 @@ Object.defineProperty(window, 'electronAPI', {
       unembed: capture('unembed'),
       setEmbedBounds: capture('setEmbedBounds'),
       setElementPicking: capture('setElementPicking'),
+      // r2 Medium-1: the carrier reports occlusion through BOTH channels —
+      // capture the browser-side reports too.
+      setEmbedOcclusion: capture('setEmbedOcclusion'),
       onStateChanged: () => () => {},
       onRemoved: () => () => {},
       onElementPickerEvent: () => () => {},
       onDownloadEvent: () => () => {},
       onOpenRequested: () => () => {},
+    },
+    // POO-341: the carrier's canvas slot mounts the REAL NativeCanvasSurface,
+    // whose bounds reporting drives canvasPane.embed — capture it here like
+    // the RightSidebarPane interaction file does.
+    canvasPane: {
+      embed: capture('canvasEmbed'),
+      unembed: capture('canvasUnembed'),
+      hide: capture('canvasHide'),
+      destroy: capture('canvasDestroy'),
+      reload: capture('canvasReload'),
+      setEmbedOcclusion: capture('canvasSetEmbedOcclusion'),
+      release: async () => {},
+      onStateChanged: () => () => {},
     },
     browserArea: {
       list: async () => [],
@@ -160,10 +176,10 @@ Object.defineProperty(window, 'electronAPI', {
   },
 })
 
-const { render, cleanup, fireEvent, act } = await import('@testing-library/react')
+const { render, cleanup, fireEvent, act, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
-const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
+const { browserAreaMirrorsAtom, upsertAreaInfo, removeArea } = await import('@/atoms/browser-area')
 const { AreaWindow, CarrierRoot, CarrierErrorBoundary, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
 
 const WS = 'ws-a'
@@ -249,6 +265,266 @@ describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
     )
     expect(view.getByTestId('browser-area-window-empty')).toBeTruthy()
     expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})
+
+describe('POO-341: the carrier renders the active app tab native carrier', () => {
+  const CANVAS_APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 }
+  const CANVAS_APP_B = { appId: 'app-2', title: 'Notes Card', indexPath: '/bundles/app-2/index.html', version: 1 }
+  // POO-341: one tab PER app — three-segment canvas tab ids (Main ↔ renderer contract).
+  const CANVAS_TAB_ID = `canvas:${SESSION}:${CANVAS_APP.appId}`
+  const CANVAS_TAB_ID_B = `canvas:${SESSION}:${CANVAS_APP_B.appId}`
+  const WEB_TAB = { id: 't-web', kind: 'web' as const, role: 'user' as const, title: 'Docs', url: 'https://example.com/docs' }
+
+  function seedCarrierTabs(
+    store: ReturnType<typeof createStore>,
+    tabs: unknown[],
+    activeTabId: string,
+  ): void {
+    const info = {
+      workspaceId: WS,
+      remoteWorkspaceId: null,
+      sessionId: SESSION,
+      tabs,
+      activeTabId,
+      collapsed: false,
+      recentlyClosed: [],
+      popout: { windowId: 4242, manual: true, bounds: null },
+    }
+    store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never))
+  }
+
+  it('the active app tab renders the canvas slot WITH the carrier surface; a web tab does not', async () => {
+    const store = createStore()
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      WEB_TAB,
+    ], CANVAS_TAB_ID)
+    const view = mountAreaWindow(store)
+    // The canvas slot carries the bounds-reporting surface (the empty slot
+    // would leave the native view nowhere to mount — the defect this fixes).
+    expect(view.getByTestId('browser-area-content-canvas').getAttribute('data-native-surface')).toBe('true')
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+
+    // Switch to the web tab: the canvas slot goes away entirely (and with it
+    // the carrier surface — Main parks the view until an app tab activates).
+    // The carrier entry's async mount effects make the jotai update land
+    // outside act, so the DOM catch-up is waited for, not assumed.
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      WEB_TAB,
+    ], 't-web')
+    await waitFor(() => expect(view.queryByTestId('browser-area-content-canvas')).toBeNull())
+    expect(view.queryByTestId('native-canvas-surface')).toBeNull()
+    expect(view.getByTestId('browser-area-content-web')).toBeTruthy()
+  })
+
+  it('A→B→A: the carrier host remounts PER APP TAB and each cleanup unembed names its OWN appId', async () => {
+    const store = createStore()
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', role: 'user', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+    ], CANVAS_TAB_ID)
+    const view = mountAreaWindow(store)
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    // The capture record only materializes keys on first call — pre-seed the
+    // two asserted ones so the never-destroyed assertion reads an array.
+    calls.canvasUnembed = []
+    calls.canvasDestroy = []
+    // Tag app-1's host node; a keyed remount must hand back a NEW node.
+    const surfaceA = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    ;(surfaceA as HTMLElement & { __poo341?: string }).__poo341 = 'app-1'
+
+    // A → B: app-1's host unmounts — its cleanup unembeds with ITS appId (the
+    // session-wide spelling would pull a sibling app's freshly mounted view).
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', role: 'user', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+    ], CANVAS_TAB_ID_B)
+    await waitFor(() => expect(calls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]]))
+    const surfaceB = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    expect((surfaceB as HTMLElement & { __poo341?: string }).__poo341).toBeUndefined()
+
+    // B → A: app-2's cleanup names app-2 — still no destroy (the guest state
+    // survives in Main for the next activation).
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', role: 'user', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+    ], CANVAS_TAB_ID)
+    await waitFor(() => expect(calls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId], [SESSION, CANVAS_APP_B.appId]]))
+    expect(calls.canvasDestroy).toEqual([])
+  })
+
+  it('the carrier surface reports bounds through canvasPane.embed carrying the app identity', async () => {
+    // happy-dom rects are zero-sized and the surface's <1px guard skips the
+    // report — give the surface a REAL rect so the embed fires (same
+    // discipline as the RightSidebarPane interaction file).
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.getAttribute?.('data-testid') === 'native-canvas-surface') {
+        return { x: 5, y: 60, width: 800, height: 600, top: 60, left: 5, right: 805, bottom: 660 } as DOMRect
+      }
+      return originalGetBoundingClientRect.call(this)
+    }
+    try {
+      const store = createStore()
+      seedCarrierTabs(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+        WEB_TAB,
+      ], CANVAS_TAB_ID)
+      mountAreaWindow(store)
+      await act(async () => {})
+      // embed(sessionId, app, bounds): the app identity rides along so Main's
+      // mountToHost moves THAT app's persistent view into this window.
+      expect(calls.canvasEmbed).toHaveLength(1)
+      expect(calls.canvasEmbed![0]![0]).toBe(SESSION)
+      expect((calls.canvasEmbed![0]![1] as { appId: string }).appId).toBe(CANVAS_APP.appId)
+      expect(calls.canvasEmbed![0]![2]).toMatchObject({ width: 800, height: 600 })
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalGetBoundingClientRect
+    }
+  })
+
+  it('r2 Nit-3 (renamed r2 Nit-B): an UNMOUNT unembeds the mounted carrier WITH its appId — NOT the 「收回」 path', async () => {
+    const store = createStore()
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      WEB_TAB,
+    ], CANVAS_TAB_ID)
+    const view = mountAreaWindow(store)
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    calls.canvasUnembed = []
+    calls.canvasDestroy = []
+    // What this pins: the React cleanup that fires when the mounted carrier
+    // host unmounts (e.g. the area leaves the mirror, or the root unmounts
+    // for any renderer-side reason) unembeds with ITS appId so Main re-points
+    // the view alive, and the renderer never destroys the carrier (Main owns
+    // the guest).
+    // What this does NOT cover: the actual 「收回右栏」/window-close path —
+    // production tears the renderer process down directly (Main's
+    // `carrierWentAway` / teardown), so NO React cleanup runs there; Main
+    // re-embeds and resets the occlusion state itself (parkTab). There is no
+    // renderer-side assertion for that path by construction.
+    view.unmount()
+    await act(async () => {})
+    expect(calls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]])
+    expect(calls.canvasDestroy).toEqual([])
+  })
+
+  it('r2 Nit-3: the area leaving the mirror renders the empty card and unembeds the carrier with its appId', async () => {
+    const store = createStore()
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      WEB_TAB,
+    ], CANVAS_TAB_ID)
+    const view = mountAreaWindow(store)
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    calls.canvasUnembed = []
+    // The area vanishes from the mirror (the session died while this window
+    // was still up): the carrier falls back to the empty card, the canvas
+    // slot unmounts, and the cleanup names the appId.
+    store.set(browserAreaMirrorsAtom, removeArea(store.get(browserAreaMirrorsAtom), { workspaceId: WS, remoteWorkspaceId: null, sessionId: SESSION }))
+    await waitFor(() => expect(view.queryByTestId('native-canvas-surface')).toBeNull())
+    expect(view.getByTestId('browser-area-window-empty')).toBeTruthy()
+    expect(calls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]])
+  })
+
+  it('r2 Medium-1: opening the ⋯ menu reports occlusion; closing or unmounting releases the views', async () => {
+    // The hook test's determinism recipe: the scan runs through SYNCHRONOUS
+    // rAF, and re-scan steps go through the resize listener (MutationObserver
+    // delivery across awaits is unreliable under happy-dom). happy-dom has no
+    // stylesheet, so the covering layer needs an INLINE background to paint.
+    const originalRaf = window.requestAnimationFrame
+    const originalCaf = window.cancelAnimationFrame
+    const originalElementFromPoint = document.elementFromPoint
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => { cb(0); return 0 }
+    window.cancelAnimationFrame = () => {}
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.getAttribute?.('data-native-surface') === 'true') {
+        return { x: 0, y: 60, width: 1000, height: 600, top: 60, left: 0, right: 1000, bottom: 660 } as DOMRect
+      }
+      return originalGetBoundingClientRect.call(this)
+    }
+    try {
+      // PRODUCTION ORDER (r2 review Medium-A): the carrier's first frame is
+      // the EMPTY card — the area mirror arrives later via the async
+      // `list()` — so mount against an EMPTY store first. The hook's mount
+      // effect runs while `paneVisible` is false (nothing armed); only the
+      // mirror's arrival flips `Boolean(mirror)` and re-runs the effect AFTER
+      // the commit that rendered the ref'd root. A pre-seeded store would
+      // never exercise that transition — the false-green the review called
+      // out.
+      document.elementFromPoint = () => null
+      const store = createStore()
+      const view = mountAreaWindow(store)
+      calls.setEmbedOcclusion = []
+      calls.canvasSetEmbedOcclusion = []
+      // Empty card: no chrome, no menu, and the hook must stay inert (no
+      // reports at all — `report(false)` is deduped on the initial state).
+      expect(view.getByTestId('browser-area-window-empty')).toBeTruthy()
+      await act(async () => {})
+      expect(calls.setEmbedOcclusion ?? []).toEqual([])
+      expect(calls.canvasSetEmbedOcclusion ?? []).toEqual([])
+
+      // The mirror arrives (canvas tab active) — the root element renders in
+      // THIS commit and the hook arms in its effect right after (the forced
+      // active-surface scan may legitimately report NOT-covered once — the
+      // hand-off report to the newly active view). What must never happen
+      // here is a COVERED report: nothing overlays the surface yet.
+      seedCarrierTabs(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+        WEB_TAB,
+      ], CANVAS_TAB_ID)
+      await waitFor(() => expect(view.getByTestId('browser-area-canvas-menu')).toBeTruthy())
+      const surface = view.getByTestId('browser-area-content-canvas')
+      document.elementFromPoint = () => surface
+      await act(async () => { window.dispatchEvent(new Event('resize')) })
+      expect((calls.setEmbedOcclusion ?? []).some(([covered]) => covered === true)).toBe(false)
+      expect((calls.canvasSetEmbedOcclusion ?? []).some(([covered]) => covered === true)).toBe(false)
+
+      // Open the ⋯ menu (SimpleDropdown portals it to BODY — over the native
+      // view): the scan now reports COVERED on both channels.
+      fireEvent.keyDown(view.getByTestId('browser-area-canvas-menu'), { key: 'Enter' })
+      await waitFor(() => expect(document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]')).toBeTruthy())
+      // The portal menu div: item span → SimpleDropdownItem button → menu.
+      const menuDiv = (document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]') as HTMLElement).parentElement!.parentElement!
+      menuDiv.style.backgroundColor = 'rgb(250, 250, 251)' // inline paint (no stylesheet under happy-dom)
+      document.elementFromPoint = () => menuDiv
+      await act(async () => { window.dispatchEvent(new Event('resize')) })
+      expect(calls.setEmbedOcclusion).toContainEqual([true])
+      expect(calls.canvasSetEmbedOcclusion).toContainEqual([true])
+
+      // Close the menu (Esc) → the portal is gone, the views come back.
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }) })
+      document.elementFromPoint = () => surface
+      await act(async () => { window.dispatchEvent(new Event('resize')) })
+      expect(calls.setEmbedOcclusion).toContainEqual([false])
+      expect(calls.canvasSetEmbedOcclusion).toContainEqual([false])
+
+      // Covered again, then UNMOUNT: the cleanup releases the views (the
+      // unmount branch of the release contract).
+      fireEvent.keyDown(view.getByTestId('browser-area-canvas-menu'), { key: 'Enter' })
+      await waitFor(() => expect(document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]')).toBeTruthy())
+      const menuDiv2 = (document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]') as HTMLElement).parentElement!.parentElement!
+      menuDiv2.style.backgroundColor = 'rgb(250, 250, 251)'
+      document.elementFromPoint = () => menuDiv2
+      calls.setEmbedOcclusion = []
+      calls.canvasSetEmbedOcclusion = []
+      await act(async () => { window.dispatchEvent(new Event('resize')) })
+      expect(calls.setEmbedOcclusion).toContainEqual([true])
+      calls.setEmbedOcclusion = []
+      calls.canvasSetEmbedOcclusion = []
+      view.unmount()
+      await act(async () => {})
+      expect(calls.setEmbedOcclusion).toEqual([[false]])
+      expect(calls.canvasSetEmbedOcclusion).toEqual([[false]])
+    } finally {
+      window.requestAnimationFrame = originalRaf
+      window.cancelAnimationFrame = originalCaf
+      document.elementFromPoint = originalElementFromPoint
+      HTMLElement.prototype.getBoundingClientRect = originalGetBoundingClientRect
+    }
   })
 })
 

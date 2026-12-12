@@ -162,7 +162,7 @@ const WORKSPACES = [{ id: 'ws-a' }, { id: 'ws-b' }]
 const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 }
 const canvasTabId = (sessionId: string) => `canvas:${sessionId}`
 
-function createHarness() {
+function createHarness(options: { windowManager?: any } = {}) {
   const bpm = new BrowserPaneManager()
   bpm.setWindowManager(createMockWindowManager() as any)
   const carrierDestroy = mock((_sessionId: string, _notify?: boolean) => {})
@@ -172,6 +172,9 @@ function createHarness() {
     // The production canvas seam (main/index.ts setCanvasPopupManager): the
     // teardown must reach the carrier through it.
     canvasPopupManager: { destroy: carrierDestroy },
+    // POO-341 r1 (review Medium-9): the quit flag lives on the window
+    // manager; tests that exercise the quit gate hand a minimal double in.
+    ...(options.windowManager ? { windowManager: options.windowManager } : {}),
   })
   const areaChanged: any[] = []
   const areaRemoved: any[] = []
@@ -271,5 +274,41 @@ describe('U5 r1 M1: session teardown retires canvas tabs and canvas-only areas',
     expect(h.areaRemoved).toHaveLength(1)
     expect(h.carrierDestroy.mock.calls.some((c) => c[0] === 'sess-mix2')).toBe(true)
     expect(canvasTabId('sess-mix2')).toBe('canvas:sess-mix2')
+  })
+
+  it('POO-341 r1 Medium-9: destroyForSession KEEPS the persisted record during an app quit and forgets it otherwise', () => {
+    const createFakePersister = () => {
+      const forgotten: string[] = []
+      return {
+        forgotten,
+        persister: {
+          save: () => {},
+          forget: (workspaceId: string | null, sessionId: string) => { forgotten.push(`${workspaceId ?? '-'}::${sessionId}`) },
+          load: () => null,
+          flushAll: () => {},
+        },
+      }
+    }
+
+    // Not quitting (the SessionManager deleteSession path): the session is
+    // gone — its stale canvas-tab record goes with it.
+    const live = createHarness()
+    const liveFake = createFakePersister()
+    live.manager.setCanvasTabsPersister(liveFake.persister as never)
+    live.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-del', app: APP })
+    live.manager.destroyForSession('ws-b', 'sess-del')
+    expect(live.manager.list()).toHaveLength(0)
+    expect(liveFake.forgotten).toContain('ws-b::sess-del')
+
+    // Quitting (the quit-time teardown may tear sessions down as a side
+    // effect): the area dies but the record SURVIVES for the restart restore
+    // (APPTAB-05).
+    const quitting = createHarness({ windowManager: { isAppQuitting: () => true } })
+    const quittingFake = createFakePersister()
+    quitting.manager.setCanvasTabsPersister(quittingFake.persister as never)
+    quitting.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-quit', app: APP })
+    quitting.manager.destroyForSession('ws-b', 'sess-quit')
+    expect(quitting.manager.list()).toHaveLength(0)
+    expect(quittingFake.forgotten).toHaveLength(0)
   })
 })

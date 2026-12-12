@@ -107,8 +107,12 @@ function NativeCanvasSurface({ sessionId, app }: { sessionId: string; app: Canva
       window.removeEventListener('resize', sync)
       // Switching away (tab switch, collapse) UNMOUNTS the carrier view but
       // never destroys it — the guest keeps its state and the same view
-      // re-attaches when the canvas tab activates again (U5).
-      void window.electronAPI.canvasPane.unembed(sessionId).catch(() => {})
+      // re-attaches when the canvas tab activates again (U5). POO-341 r1
+      // (review Minor-12): the cleanup names THIS component's appId — the
+      // session-wide spelling would yield every mounted carrier of the
+      // session, so a late cleanup could pull a sibling app's freshly
+      // embedded view off the pane.
+      void window.electronAPI.canvasPane.unembed(sessionId, app.appId).catch(() => {})
     }
   }, [sessionId, app.appId, app.indexPath, attempt])
   useEffect(() => {

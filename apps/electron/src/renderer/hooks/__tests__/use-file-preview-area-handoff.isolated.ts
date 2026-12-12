@@ -126,6 +126,9 @@ mock.module('@polo-ai/ui', () => {
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
   GENUI_APP_PIN_EVENT: 'craft:pin-genui-app',
   dispatchGenUiAppPin: () => {},
+  // RightSidebarPane's ⋯ menu 「保存到空间」 dispatch — the pane imports it
+  // from this module path, so the stub must name it for the load to close.
+  dispatchGenUiAppPublish: () => {},
 }))
 // ChatDisplay imports this sibling subpath (POO-333 组B).
 mock.module('@polo-ai/ui/chat/genuiToolInputDeltas', () => ({

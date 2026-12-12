@@ -65,8 +65,12 @@ export interface BrowserAreaChromeProps {
    * area inside itself and renders nothing here.
    */
   onReturnToSidebar?: () => void
-  /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
+  /** POO-341 menu 「保存到本机」: the save-to-device audit+install flow. */
   onPinCanvas?: (tab: BrowserAreaTabInfo) => void
+  /** POO-341 menu 「刷新」: reload this app's carrier page. */
+  onRefreshCanvas?: (tab: BrowserAreaTabInfo) => void
+  /** POO-341 menu 「保存到空间」: the save-into-my-apps flow. */
+  onSaveCanvasToSpace?: (tab: BrowserAreaTabInfo) => void
 }
 
 export function BrowserAreaChrome({
@@ -100,6 +104,8 @@ export function BrowserAreaChrome({
   onPickElement,
   onReturnToSidebar,
   onPinCanvas,
+  onRefreshCanvas,
+  onSaveCanvasToSpace,
 }: BrowserAreaChromeProps) {
   const { t } = useTranslation()
   const activeTabResolved = activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null
@@ -121,6 +127,12 @@ export function BrowserAreaChrome({
   )
   const handlePickElement = useCallback((tab: BrowserAreaTabInfo) => onPickElement?.(tab), [onPickElement])
   const handlePinCanvas = useCallback((tab: BrowserAreaTabInfo) => onPinCanvas?.(tab), [onPinCanvas])
+  const handleRefreshCanvas = useCallback((tab: BrowserAreaTabInfo) => onRefreshCanvas?.(tab), [onRefreshCanvas])
+  const handleSaveCanvasToSpace = useCallback((tab: BrowserAreaTabInfo) => onSaveCanvasToSpace?.(tab), [onSaveCanvasToSpace])
+  // POO-341 menu 「回到对话中显示」: closing THIS tab rides the SAME close
+  // path as the tab strip's ✕ button — Main owns the 「AI 正在使用」
+  // confirmation — and the inline card becomes the host again.
+  const handleBackToChat = useCallback((tab: BrowserAreaTabInfo) => onCloseTab(tab.id), [onCloseTab])
 
   const returnToSidebarSlot = onReturnToSidebar ? (
     <button
@@ -178,6 +190,9 @@ export function BrowserAreaChrome({
         onPickElement={onPickElement ? handlePickElement : undefined}
         trailingSlot={returnToSidebarSlot}
         onPinCanvas={onPinCanvas ? handlePinCanvas : undefined}
+        onRefreshCanvas={onRefreshCanvas ? handleRefreshCanvas : undefined}
+        onSaveCanvasToSpace={onSaveCanvasToSpace ? handleSaveCanvasToSpace : undefined}
+        onBackToChat={handleBackToChat}
       />
     </div>
   )

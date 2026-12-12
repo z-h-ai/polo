@@ -38,6 +38,13 @@ import {
   resolvePoloFileUrlPath,
 } from '../browser-file-protocol'
 import { mainLog } from '../logger'
+// POO-341 r1 (review clean-up): THE canvas appId shape, shared with
+// handlers/canvas.ts and browser-area-canvas-persistence.ts (one copy so the
+// gates cannot drift). The persistence module is dependency-light (shared
+// config storage + the main logger) — unlike handlers/canvas.ts, whose genui
+// trust-anchor import chain stays out of this file's module graph on purpose
+// (see the openCanvasTab lazy-import note below).
+import { CANVAS_APP_ID_PATTERN } from '../browser-area-canvas-persistence'
 import type {
   BrowserAreaCloseTabRequest,
   BrowserAreaFocusPopoutRequest,
@@ -120,15 +127,6 @@ function validateOpenFileRef(ref: unknown): boolean {
 export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps): void {
   const manager = deps.browserAreaManager
   if (!manager) return
-
-  /**
-   * U5 r1 (review Minor1): the canvas appId shape, copied verbatim from the
-   * legacy canvasPane.embed gate (handlers/canvas.ts CANVAS_APP_ID_PATTERN —
-   * NOT imported from there on purpose: canvas.ts statically pulls the genui
-   * trust-anchor module, and this file's lazy-import discipline keeps that
-   * dependency chain out of every area RPC consumer's module graph).
-   */
-  const CANVAS_APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
   /**
    * String-typed payload fields (r1 Minor6): truthiness alone lets a number
@@ -387,6 +385,19 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     requireString(input?.sessionId, 'sessionId', 'setActiveSession')
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     manager.setActiveSession({ workspaceId, sessionId: input.sessionId })
+    // POO-341 r1 (review High-1): reopening a conversation is ONLY a
+    // setActiveSession — no other call creates the session's area, so the
+    // restart restore (APPTAB-05) must hook in here. When the session has no
+    // area and a restorable persisted record, the manager creates the area
+    // (which hydrates) and broadcasts it; conversations without a record
+    // behave exactly as before (no area, no event). Wrapped in try/catch:
+    // session activation must NEVER fail because of persistence trouble
+    // (the manager method itself never throws either — belt and braces).
+    try {
+      manager.hydrateAreaForSession({ workspaceId, sessionId: input.sessionId })
+    } catch (error) {
+      mainLog.warn(`[browser-area] canvas tab restore on session activation failed session=${input.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
   })
 
   server.handle(RPC_CHANNELS.browserArea.SET_AREA_FOCUS, async (ctx, input: BrowserAreaSetAreaFocusRequest) => {

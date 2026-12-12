@@ -123,23 +123,32 @@ mock.module('@polo-ai/ui', () => {
   }
 })
 
-// The pane imports dispatchGenUiAppPin from the GenUiAppCard module path —
-// capture the dispatched pin event here (the ⋯ menu's contract).
+// The pane imports dispatchGenUiAppPin / dispatchGenUiAppPublish from the
+// GenUiAppCard module path — capture the dispatched save events here (the ⋯
+// menu's contract). The REAL CanvasPaneCard is deliberately NOT mocked (see
+// below), so the module's other exports it needs are stubbed at link level.
 const pinEvents: unknown[] = []
+const publishEvents: unknown[] = []
 mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
   GENUI_APP_PIN_EVENT: 'craft:pin-genui-app',
   dispatchGenUiAppPin: (detail: unknown) => { pinEvents.push(detail) },
-}))
-
-// Relative to THIS test file (bun resolves mock.module specifiers from here).
-mock.module('../CanvasPane', () => ({
-  CanvasPaneCard: () => (createElement as any)('div', { 'data-testid': 'canvas-pane-card' }, 'canvas'),
+  GENUI_APP_PUBLISH_EVENT: 'craft:publish-genui-app',
+  dispatchGenUiAppPublish: (detail: unknown) => { publishEvents.push(detail) },
+  // CanvasPane's imports (the guest webview hook and naming helpers — the
+  // guest webview itself is out of scope here).
+  GENUI_APP_CANVAS_FOCUS_EVENT: 'craft:focus-genui-canvas',
+  GENUI_SESSION_ID_PATTERN: /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/,
+  buildGenUiAppSrc: (indexPath?: string) => indexPath ?? 'data:text/html,<p>x</p>',
+  createMountNonce: () => 'test-nonce',
+  getGenUiAppPartition: (sessionId: string | null) => `genui-app-${sessionId ?? 'unknown'}`,
+  useGenUiGuestWebview: () => {},
 }))
 
 // --- electronAPI capture -------------------------------------------------------
 
 const paneCalls: Record<string, unknown[][]> = {
   embed: [], unembed: [], setEmbedBounds: [], setElementPicking: [], navigate: [],
+  canvasEmbed: [], canvasUnembed: [], canvasHide: [], canvasDestroy: [], canvasReload: [], canvasFocus: [],
 }
 const areaCalls: Record<string, unknown[][]> = {}
 
@@ -152,6 +161,8 @@ function capture(record: Record<string, unknown[][]>, name: string) {
 }
 
 let seededList: unknown[] = []
+/** POO-341 「刷新」: Main rejects when the app has no live carrier. */
+let canvasReloadRejects = false
 
 Object.defineProperty(window, 'electronAPI', {
   configurable: true,
@@ -173,6 +184,20 @@ Object.defineProperty(window, 'electronAPI', {
       onElementPickerEvent: (_cb: unknown) => () => {},
       onDownloadEvent: (_cb: unknown) => () => {},
       onOpenRequested: (_cb: unknown) => () => {},
+    },
+    canvasPane: {
+      embed: capture(paneCalls, 'canvasEmbed'),
+      unembed: capture(paneCalls, 'canvasUnembed'),
+      hide: capture(paneCalls, 'canvasHide'),
+      destroy: capture(paneCalls, 'canvasDestroy'),
+      focus: capture(paneCalls, 'canvasFocus'),
+      reload: async (...args: unknown[]) => {
+        paneCalls.canvasReload.push(args)
+        if (canvasReloadRejects) throw new Error('Open the canvas before reloading it')
+      },
+      setEmbedOcclusion: async () => {},
+      release: async () => {},
+      onStateChanged: (_cb: unknown) => () => {},
     },
     browserArea: {
       list: async () => [],
@@ -217,7 +242,10 @@ const SESSION = 'sess-1'
 const KEY = areaKey(WS, SESSION)
 const WIDTH_KEY = `${WS}:${SESSION}`
 const CANVAS_APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 }
-const CANVAS_TAB_ID = `canvas:${SESSION}`
+const CANVAS_APP_B = { appId: 'app-2', title: 'Notes Card', indexPath: '/bundles/app-2/index.html', version: 1 }
+// POO-341: one tab PER app — three-segment canvas tab ids.
+const CANVAS_TAB_ID = `canvas:${SESSION}:${CANVAS_APP.appId}`
+const CANVAS_TAB_ID_B = `canvas:${SESSION}:${CANVAS_APP_B.appId}`
 
 type TabSeed = { id: string; kind?: 'web' | 'file-html' | 'canvas'; role?: 'agent' | 'user'; title?: string; url?: string; app?: { appId: string; title: string; indexPath: string; version?: number } }
 
@@ -306,6 +334,9 @@ afterEach(() => {
   toastError.mockClear()
   seededList = []
   pinEvents.length = 0
+  publishEvents.length = 0
+  canvasReloadRejects = false
+  window.localStorage.clear()
 })
 
 describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
@@ -335,7 +366,7 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
 
     expect(view.queryByTestId('browser-area-chrome')).toBeNull()
     expect(view.queryByTestId('browser-area-content-web')).toBeNull()
-    expect(view.queryByTestId('canvas-pane-card')).toBeNull()
+    expect(view.queryByTestId('native-canvas-surface')).toBeNull()
     const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
     expect(pane.getAttribute('data-motion-width')).toBe('0%')
   })
@@ -352,7 +383,7 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(view.queryByTestId('browser-area-chrome')).toBeNull()
   })
 
-  it('U5: an active canvas tab renders the area chrome AND the canvas slot carrier', () => {
+  it('U5: an active app tab renders the area chrome AND the canvas slot carrier', () => {
     const store = createStore()
     seedArea(store, [
       { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
@@ -364,41 +395,125 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(view.getByRole('tab', { name: 'Weather Card' })).toBeTruthy()
     // The canvas slot renders the carrier; no 「画布 | 浏览器」switch strip and
     // no pop-out entry exist anywhere (Spec D10).
-    expect(view.getByTestId('canvas-pane-card')).toBeTruthy()
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
     expect(view.queryByTestId('right-pane-tabs')).toBeNull()
-    expect(view.queryByTestId('canvas-pane-card-popout')).toBeNull()
     // Address bar shows the app title + version read-only.
     expect(view.getByTestId('browser-area-address-readonly').textContent).toContain('Weather Card')
     expect(view.getByTestId('browser-area-canvas-version').textContent).toBe('v3')
-    // ⋯ menu exists on the canvas tab (the pin entry lives in it).
+    // ⋯ menu exists on the app tab (the POO-341 four items live in it).
     expect(view.getByTestId('browser-area-canvas-menu')).toBeTruthy()
   })
 
-  it('U5: switching from the canvas tab to a web tab swaps the slot; back again restores it', async () => {
+  it('POO-341: switching between two app tabs REMOUNTS the carrier host per tab and only unembeds (never destroys)', async () => {
     const store = createStore()
     seedArea(store, [
-      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
       { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
     ], { activeTabId: CANVAS_TAB_ID })
     const view = mountPane(store)
-    expect(view.getByTestId('canvas-pane-card')).toBeTruthy()
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
 
+    // Tag app-1's host element; a keyed remount must hand back a NEW node.
+    const surfaceA = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    ;(surfaceA as HTMLElement & { __poo341?: string }).__poo341 = 'app-1'
+    expect(paneCalls.canvasUnembed).toEqual([])
+    expect(paneCalls.canvasDestroy).toEqual([])
+
+    // A → B: app-1's keyed host unmounts (its cleanup unembeds the mounted
+    // carrier — Main keeps the guest alive), app-2's own host mounts.
     seedArea(store, [
-      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
       { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+    ], { activeTabId: CANVAS_TAB_ID_B })
+    await act(async () => {})
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    const surfaceB = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    expect((surfaceB as HTMLElement & { __poo341?: string }).__poo341).toBeUndefined()
+    // r1 Minor-12: the cleanup unembeds with the component's OWN appId — the
+    // session-wide spelling would yield a sibling app's freshly mounted carrier.
+    expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]])
+    expect(paneCalls.canvasDestroy).toEqual([])
+
+    // B → web tab → back to B: only unembeds, still no destroy — the guest
+    // state survives the web tab in between.
+    seedArea(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
     ], { activeTabId: 't-web' })
     await act(async () => {})
-    expect(view.getByTestId('browser-area-content-web')).toBeTruthy()
     expect(view.queryByTestId('browser-area-content-canvas')).toBeNull()
-    expect(view.queryByTestId('canvas-pane-card')).toBeNull()
+    expect(view.queryByTestId('native-canvas-surface')).toBeNull()
 
     seedArea(store, [
-      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
       { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
-    ], { activeTabId: CANVAS_TAB_ID })
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+    ], { activeTabId: CANVAS_TAB_ID_B })
     await act(async () => {})
-    expect(view.getByTestId('browser-area-content-canvas')).toBeTruthy()
-    expect(view.getByTestId('canvas-pane-card')).toBeTruthy()
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId], [SESSION, CANVAS_APP_B.appId]])
+    expect(paneCalls.canvasDestroy).toEqual([])
+  })
+
+  it('POO-341: the A→B→web→B embed sequence re-embeds B (never A) when the web tab hands back', async () => {
+    // happy-dom rects are zero-sized, which the carrier's bounds report
+    // legitimately skips (< 1px guard) — give the surface a REAL rect so the
+    // canvasPane.embed calls actually fire and the sequence is observable.
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.getAttribute?.('data-testid') === 'native-canvas-surface') {
+        return { x: 10, y: 20, width: 640, height: 480, top: 20, left: 10, right: 650, bottom: 500 } as DOMRect
+      }
+      return originalGetBoundingClientRect.call(this)
+    }
+    try {
+      const store = createStore()
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: CANVAS_TAB_ID })
+      const view = mountPane(store)
+      await act(async () => {})
+      // A active: embed carries the app identity (second arg), not just the session.
+      expect(paneCalls.canvasEmbed.map((args) => (args[1] as { appId: string }).appId)).toEqual([CANVAS_APP.appId])
+
+      // A → B: B's carrier embeds; A only unembeds.
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: CANVAS_TAB_ID_B })
+      await act(async () => {})
+      expect(paneCalls.canvasEmbed.map((args) => (args[1] as { appId: string }).appId)).toEqual([CANVAS_APP.appId, CANVAS_APP_B.appId])
+
+      // B → web tab: unembed, no embed.
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: 't-web' })
+      await act(async () => {})
+      expect(paneCalls.canvasEmbed).toHaveLength(2)
+      expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId], [SESSION, CANVAS_APP_B.appId]])
+
+      // web → B: the re-embed is B — NOT a stale A carrier.
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: CANVAS_TAB_ID_B })
+      await act(async () => {})
+      expect(paneCalls.canvasEmbed.map((args) => (args[1] as { appId: string }).appId)).toEqual([
+        CANVAS_APP.appId, CANVAS_APP_B.appId, CANVAS_APP_B.appId,
+      ])
+      expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalGetBoundingClientRect
+    }
   })
 
   it('U5: closing the canvas tab asks Main (the AI-in-use confirm lives there) via closeTab on the derived id', async () => {
@@ -414,22 +529,23 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(areaCalls.closeTab).toEqual([[{ sessionId: SESSION, tabId: CANVAS_TAB_ID }]])
   })
 
-  it('U5: the canvas ⋯ menu 「保存到本机」 (genui.app.pin, ex 固定到标签页) dispatches the shared pin event', async () => {
+  /** Open the app tab ⋯ menu (SimpleDropdown keyboard contract) and click an item by test id. */
+  async function openCanvasMenuAndClick(view: ReturnType<typeof render>, itemId: string) {
+    const trigger = view.getByTestId('browser-area-canvas-menu')
+    await act(async () => { fireEvent.keyDown(trigger, { key: 'Enter' }) })
+    await waitFor(() => expect(document.querySelector(`[data-testid="${itemId}"]`)).toBeTruthy())
+    await act(async () => { fireEvent.click(document.querySelector(`[data-testid="${itemId}"]`)!) })
+    await act(async () => {})
+  }
+
+  it('POO-341: the ⋯ menu 「保存到本机」 dispatches the shared save-to-device event', async () => {
     const store = createStore()
     seedArea(store, [
       { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
     ])
     const view = mountPane(store)
 
-    // The trigger carries the generic ⋯ name; SimpleDropdown opens on Enter /
-    // Space / ArrowDown over a closed trigger (U4a r1 keyboard contract) —
-    // then the item fires the SAME `craft:pin-genui-app` event the inline
-    // card dispatches (GenUiAppPinBridge runs audit + install + open).
-    const trigger = view.getByTestId('browser-area-canvas-menu')
-    await act(async () => { fireEvent.keyDown(trigger, { key: 'Enter' }) })
-    const item = await waitFor(() => view.getByText('genui.app.pin'))
-    fireEvent.click(item)
-    await act(async () => {})
+    await openCanvasMenuAndClick(view, 'browser-area-canvas-menu-save-device')
     expect(pinEvents).toEqual([{
       requestId: expect.any(String),
       sessionId: SESSION,
@@ -440,13 +556,70 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     }])
   })
 
+  it('POO-341: the ⋯ menu 「保存到空间」 dispatches the shared publish event', async () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+    ])
+    const view = mountPane(store)
+
+    await openCanvasMenuAndClick(view, 'browser-area-canvas-menu-save-space')
+    expect(publishEvents).toEqual([{
+      requestId: expect.any(String),
+      sessionId: SESSION,
+      appId: CANVAS_APP.appId,
+      title: CANVAS_APP.title,
+    }])
+    expect(pinEvents).toEqual([])
+  })
+
+  it('POO-341: the ⋯ menu 「刷新」 reloads the carrier per app; a rejection falls back to a re-embed remount', async () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+    ])
+    const view = mountPane(store)
+    expect(paneCalls.canvasUnembed).toEqual([])
+
+    // Success path: reload rides (sessionId, app) — no remount, no unembed.
+    await openCanvasMenuAndClick(view, 'browser-area-canvas-menu-refresh')
+    expect(paneCalls.canvasReload).toEqual([[SESSION, CANVAS_APP]])
+    expect(paneCalls.canvasUnembed).toEqual([])
+
+    // Carrier missing (Main rejects) → the fallback remounts the keyed host:
+    // the old surface's cleanup unembeds, the fresh one re-embeds from
+    // bounds. Never a raw error.
+    canvasReloadRejects = true
+    const surfaceBefore = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    ;(surfaceBefore as HTMLElement & { __poo341?: string }).__poo341 = 'before'
+    await openCanvasMenuAndClick(view, 'browser-area-canvas-menu-refresh')
+    const surfaceAfter = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    expect(surfaceAfter).toBeTruthy()
+    expect((surfaceAfter as HTMLElement & { __poo341?: string }).__poo341).toBeUndefined()
+    // r1 Minor-12: the cleanup unembeds with the component's OWN appId — the
+    // session-wide spelling would yield a sibling app's freshly mounted carrier.
+    expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]])
+  })
+
+  it('POO-341: the ⋯ menu 「回到对话中显示」 closes THIS tab through the ✕ close path', async () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+    ], { activeTabId: CANVAS_TAB_ID })
+    const view = mountPane(store)
+
+    await openCanvasMenuAndClick(view, 'browser-area-canvas-menu-back-to-chat')
+    expect(areaCalls.closeTab).toEqual([[{ sessionId: SESSION, tabId: CANVAS_TAB_ID }]])
+  })
+
   it('U5: an ACTIVE canvas tab + collapsed area folds the pane to 0% with no slot (the carrier unmounts, Main keeps it)', async () => {
     const store = createStore()
     seedArea(store, [
       { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
     ])
     const view = mountPane(store)
-    expect(view.getByTestId('canvas-pane-card')).toBeTruthy()
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
 
     // Collapse (Spec D4: tabs stay alive) — the canvas carrier unmounts
     // (NativeCanvasSurface's cleanup runs canvasPane.unembed) and Main keeps
@@ -459,7 +632,8 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(pane.getAttribute('data-motion-width')).toBe('0%')
     expect(view.queryByTestId('browser-area-chrome')).toBeNull()
     expect(view.queryByTestId('browser-area-content-canvas')).toBeNull()
-    expect(view.queryByTestId('canvas-pane-card')).toBeNull()
+    expect(view.queryByTestId('native-canvas-surface')).toBeNull()
+    expect(paneCalls.canvasDestroy).toEqual([])
   })
 
   it('U5 (M6 shape): a file preview + a COLLAPSED area shows only the file slot — no chrome, no embed', () => {
@@ -528,6 +702,82 @@ describe('RightSidebarPane width memory and sash (Spec D1)', () => {
     // Returning to the first conversation restores its remembered ratio.
     mountPane(store)
     expect(paneWidthPercent()).toBe(60)
+  })
+
+  it('POO-341: a fresh conversation key starts from the localStorage ratio (restart restore)', () => {
+    // Seed the persisted width BEFORE the first family access for this key —
+    // exactly what a restarted app sees.
+    window.localStorage.setItem(`craft-right-pane-layout:ws-a:sess-w`, JSON.stringify(0.55))
+    const store = createStore()
+    seedArea(store, [{ id: 't-w', title: 'Other', url: 'https://example.com/w' }], {}, 'sess-w')
+
+    mountPane(store, { layoutKey: 'ws-a:sess-w', currentSessionId: 'sess-w' })
+    expect(paneWidthPercent()).toBeCloseTo(55, 5)
+  })
+
+  it('POO-341: width changes persist to localStorage under the per-conversation key (debounced)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store)
+
+    // What the sash / keyboard paths write through (the width atom).
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.58)
+    await act(async () => {})
+    // Debounce window (300ms) + slack.
+    await new Promise((resolve) => setTimeout(resolve, 420))
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.58')
+    view.unmount()
+  })
+
+  it('POO-341 r2: an unmount inside the debounce window FLUSHES the pending width (it is not dropped)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store)
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.62)
+    await act(async () => {})
+    // Unmount BEFORE the 300ms debounce lands — the cleanup must flush the
+    // pending write, not cancel it away.
+    view.unmount()
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.62')
+  })
+
+  it('POO-341 r2: a conversation switch inside the debounce window flushes under the OLD key', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedArea(store, [{ id: 't9', title: 'Other', url: 'https://example.com/9' }], {}, 'sess-2')
+    const view = mountPane(store)
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.66)
+    await act(async () => {})
+    // Switch conversations before the debounce lands: the pending write must
+    // land under the key it was scheduled for (sess-1), not the new one.
+    view.rerender(createElement(Provider, { store }, createElement(RightSidebarPane, {
+      layoutKey: 'ws-a:sess-2', getLayoutRect: () => null,
+      currentSessionId: 'sess-2', activeWorkspaceId: WS, remoteWorkspaceId: null, visible: true,
+    } as never)))
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.66')
+    view.unmount()
+  })
+
+  it('POO-341 r2: consecutive ratio changes land exactly ONE write (a drag cannot flush per mousemove)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store)
+    // Three ratio changes inside one debounce window — the drag shape. The
+    // pre-fix (r2 Nit-3) cleanup flushed on EVERY ratio change, so the FIRST
+    // change was already synchronously on disk here.
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.5)
+    await act(async () => {})
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBeNull()
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.55)
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.6)
+    await act(async () => {})
+    // Still nothing: the changes only (re)schedule the one debounced write.
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBeNull()
+    // Debounce window (300ms) + slack: the single debounced write, carrying
+    // the LAST ratio.
+    await new Promise((resolve) => setTimeout(resolve, 420))
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.6')
+    view.unmount()
   })
 
   it('dragging the sash converts pointer x into a clamped ratio of the shell row', async () => {

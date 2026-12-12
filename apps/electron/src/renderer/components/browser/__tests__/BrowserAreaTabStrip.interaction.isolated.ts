@@ -1431,9 +1431,10 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('Notes app')
     expect(screen.getByTestId('browser-area-canvas-version').textContent).toBe('v3')
     // Enter over the closed trigger opens the ⋯ menu (SimpleDropdown keyboard
-    // contract, U4a r1); the item fires the caller's onPinCanvas.
+    // contract, U4a r1); the item fires the caller's onPinCanvas — by TEST ID
+    // (the item labels are owned by the rename card, never asserted here).
     fireEvent.keyDown(screen.getByTestId('browser-area-canvas-menu'), { key: 'Enter' })
-    fireEvent.click(screen.getByText('genui.app.pin'))
+    fireEvent.click(screen.getByTestId('browser-area-canvas-menu-save-device'))
     expect(pinned).toBeTruthy()
   })
 

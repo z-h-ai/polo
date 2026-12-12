@@ -33,9 +33,13 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import { RPC_CHANNELS, type BrowserAreaInfo } from '@polo-ai/shared/protocol'
 
+// POO-341: the canvasPane RELOAD gate resolves the EMBED-style owner window
+// through BrowserWindow.getAllWindows — mutable so tests can stage a host.
+const mockAllWindows: Array<{ webContents: { id: number }; isDestroyed: () => boolean }> = []
+
 mock.module('electron', () => ({
   ipcMain: { handle: () => {}, on: () => {} },
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => mockAllWindows },
   // The real BrowserAreaManager (r1 real-manager tests) imports `dialog`;
   // user-tab closes never reach it.
   dialog: { showMessageBox: async () => ({ response: 0 }) },
@@ -57,13 +61,18 @@ mock.module('electron', () => ({
 // pull genui's heavy dependency chain (webview-security et al).
 // U5 r1 (review Minor1): the dataPath points at a REAL temp directory — the
 // openCanvasTab gate now also requires the bundle FILE to exist (existsSync).
+// POO-341 r1: an UNKNOWN session id throws — the transient shape the restore
+// resolver must distinguish from a missing bundle file (review High-5).
 const auditCalls: unknown[][] = []
 let mockDataPath = '/tmp/mock-data'
 mock.module('../genui', () => ({
-  resolveTrustedSessionContext: (_ctx: unknown, _deps: unknown, sessionId: string) => ({
-    sessionPath: `/tmp/mock-session/${sessionId}`,
-    dataPath: mockDataPath,
-  }),
+  resolveTrustedSessionContext: (_ctx: unknown, _deps: unknown, sessionId: string) => {
+    if (sessionId === 'unknown-session') throw new Error('session not found in storage')
+    return {
+      sessionPath: `/tmp/mock-session/${sessionId}`,
+      dataPath: mockDataPath,
+    }
+  },
   auditGenUiAppPin: (_ctx: unknown, _deps: unknown, request: unknown) => {
     auditCalls.push([request])
     return Promise.resolve({ ok: true })
@@ -136,6 +145,7 @@ function makeManagerStub(overrides: Record<string, any> = {}): Record<string, an
     moveTab: mock(() => makeAreaInfo('s1', 'ws-a')),
     setCollapsed: mock(() => makeAreaInfo('s1', 'ws-a')),
     setActiveSession: mock(() => undefined),
+    hydrateAreaForSession: mock(() => null),
     setAreaFocus: mock(() => undefined),
     setControlSupported: mock(() => undefined),
     openFile: mock(() => ({ status: 'opened', tabId: 'tab-1', area: makeAreaInfo('s1', 'ws-a') })),
@@ -239,6 +249,8 @@ describe('browserArea handlers — request forwarding (decision C)', () => {
 
     await recorder.handlers.get(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION)!(CTX, { sessionId: 's1' })
     expect(manager.setActiveSession).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1' })
+    // POO-341 r1 (review High-1): the activation restore rides the same call.
+    expect(manager.hydrateAreaForSession).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1' })
 
     await recorder.handlers.get(RPC_CHANNELS.browserArea.SET_AREA_FOCUS)!(CTX, { sessionId: 's1', focused: true })
     expect(manager.setAreaFocus).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1', focused: true })
@@ -463,6 +475,103 @@ describe('browserArea handlers — real-manager guarantees (r1 Minor2 / Minor1)'
     await handler(CTX, { sessionId: 's-unknown', url: 'http://example.com/x' })
     await handler(CTX, { sessionId: 's-unknown', url: 'about:blank' })
     expect(manager.list()[0].tabs).toHaveLength(3)
+  })
+})
+
+describe('POO-341 r1 High-1: SET_ACTIVE_SESSION restores the persisted canvas tabs (real RPC handler)', () => {
+  /**
+   * Reopening a conversation sends ONLY setActiveSession — before the
+   * hydrateAreaForSession hook, the restart restore (APPTAB-05) never ran
+   * unless the user opened another tab first. These tests drive the REAL
+   * handler → REAL BrowserAreaManager behind it, with the REAL persister
+   * over an in-memory store (same isolation discipline as
+   * browser-area-canvas-persistence.test.ts).
+   */
+  const APPS = [
+    { appId: 'app-1', title: 'Weather Card', version: 3 },
+    { appId: 'app-2', title: 'Chart' },
+  ]
+
+  async function setupWithPersister(loadThrowing = false) {
+    const recorder = makeServer()
+    const { BrowserAreaManager } = await import('../../browser-area-manager')
+    const { createCanvasTabsPersister } = await import('../../browser-area-canvas-persistence')
+    const fakeBpm = {
+      listInstances: () => [],
+      navigate: async () => ({ url: '', title: '' }),
+      createAreaTab: () => `tab-${Math.random()}`,
+      activateAreaTab: () => {},
+      destroyAreaTab: () => {},
+      onSessionDestroyed: () => {},
+      onAllDestroyed: () => {},
+      onStateChange: () => {},
+      onRemoved: () => {},
+      onOpenRequested: () => {},
+      isAutomaticPresentationEligible: () => true,
+    }
+    const manager = new BrowserAreaManager({
+      browserPaneManager: fakeBpm as any,
+      listWorkspaces: () => [{ id: 'ws-a' }],
+    })
+    let config = { workspaces: [], activeWorkspaceId: null, activeSessionId: null, tabBrowser: { installedApps: [] } } as import('@polo-ai/shared/config/storage').StoredConfig
+    const persister = createCanvasTabsPersister({
+      debounceMs: 0,
+      store: {
+        read: () => config,
+        write: (mutate) => { mutate(config) },
+      },
+    })
+    manager.setCanvasTabsPersister(loadThrowing
+      ? { save: () => {}, forget: () => {}, load: () => { throw new Error('disk gone') }, flushAll: () => {} }
+      : persister)
+    // The trusted restore resolver: same shape as the production seam
+    // (createCanvasAppPathResolver) — derives a path per appId.
+    manager.setCanvasAppPathResolver(({ appId }) => `/bundles/${appId}/index.html`)
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager as any))
+    const writeRecord = (value: unknown) => {
+      ;(config.tabBrowser ??= { installedApps: [] }).canvasTabsBySession = { 'ws-a::sess-1': value } as never
+    }
+    return { recorder, manager, writeRecord }
+  }
+
+  it('(a) a persisted record + ONLY setActiveSession → the area exists with its tabs, active tab and collapsed state, broadcast', async () => {
+    const { recorder, writeRecord } = await setupWithPersister()
+    // Simulate the previous run's state sitting in the config.
+    writeRecord({ apps: APPS, activeAppId: 'app-2', collapsed: true, updatedAt: 42 })
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION)!
+    await expect(handler(CTX, { sessionId: 'sess-1' })).resolves.toBeUndefined()
+
+    // The real manager behind the handler now holds the restored area.
+    const list = (recorder.handlers.get(RPC_CHANNELS.browserArea.LIST)!() as BrowserAreaInfo[])
+    expect(list).toHaveLength(1)
+    const area = list[0]!
+    expect(area.tabs.map((t) => t.id)).toEqual(['canvas:sess-1:app-1', 'canvas:sess-1:app-2'])
+    expect(area.tabs[0]!.app).toMatchObject({ appId: 'app-1', indexPath: '/bundles/app-1/index.html', version: 3 })
+    expect(area.activeTabId).toBe('canvas:sess-1:app-2')
+    expect(area.collapsed).toBe(true)
+    // An area event was broadcast (STATE_CHANGED to all renderers).
+    const statePush = recorder.pushes.find((p) => p.channel === RPC_CHANNELS.browserArea.STATE_CHANGED)
+    expect(statePush).toBeDefined()
+    expect(statePush!.target).toEqual({ to: 'all' })
+    expect(statePush!.args[0]).toMatchObject({ sessionId: 'sess-1', collapsed: true })
+  })
+
+  it('(b) no record → no area, no event', async () => {
+    const { recorder } = await setupWithPersister()
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION)!
+    await expect(handler(CTX, { sessionId: 'sess-none' })).resolves.toBeUndefined()
+    expect(recorder.handlers.get(RPC_CHANNELS.browserArea.LIST)!()).toHaveLength(0)
+    expect(recorder.pushes.find((p) => p.channel === RPC_CHANNELS.browserArea.STATE_CHANGED)).toBeUndefined()
+  })
+
+  it('(c) a throwing persister → activation still succeeds, nothing created', async () => {
+    const { recorder } = await setupWithPersister(true)
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION)!
+    await expect(handler(CTX, { sessionId: 'sess-1' })).resolves.toBeUndefined()
+    expect(recorder.handlers.get(RPC_CHANNELS.browserArea.LIST)!()).toHaveLength(0)
+    expect(recorder.pushes.find((p) => p.channel === RPC_CHANNELS.browserArea.STATE_CHANGED)).toBeUndefined()
   })
 })
 
@@ -783,5 +892,132 @@ describe('POO-265 U5: canvas tab handlers (Spec D10)', () => {
     const handlers = await setupCanvas()
     await expect(handlers.get(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB)!({}, { sessionId: 'sess-1', app: {} })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
     await expect(handlers.get(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB)!({}, { sessionId: '', app: APP })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+  })
+})
+
+describe('POO-341: canvasPane.RELOAD gate (handlers/canvas.ts)', () => {
+  // Same fixture discipline as the U5 block above: the dataPath points at a
+  // REAL temp dir and the bundle file must exist (the EMBED-style gate).
+  let dataRoot: string
+  const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '', version: 3 }
+
+  beforeEach(() => {
+    dataRoot = mkdtempSync(join(tmpdir(), 'canvas-reload-gate-'))
+    mockDataPath = dataRoot
+    const appDir = join(dataRoot, 'genui-apps', 'app-1')
+    mkdirSync(appDir, { recursive: true })
+    APP.indexPath = join(appDir, 'index.html')
+    writeFileSync(APP.indexPath, '<html><body>app</body></html>', 'utf-8')
+    // A SECOND, real bundle — the "foreign app" fixture for the identity gate.
+    const otherDir = join(dataRoot, 'genui-apps', 'app-2')
+    mkdirSync(otherDir, { recursive: true })
+    writeFileSync(join(otherDir, 'index.html'), '<html><body>other</body></html>', 'utf-8')
+    // The RELOAD gate resolves the owner window exactly like EMBED: the
+    // caller's window must map to ctx.workspaceId.
+    mockAllWindows.length = 0
+    mockAllWindows.push({ webContents: { id: CTX.webContentsId }, isDestroyed: () => false })
+  })
+
+  afterEach(() => {
+    mockDataPath = '/tmp/mock-data'
+    rmSync(dataRoot, { recursive: true, force: true })
+    mockAllWindows.length = 0
+  })
+
+  async function setupReload(managerOverrides: Record<string, any> = {}) {
+    const { server, handlers } = makeServer()
+    const manager = {
+      embed: mock(async () => {}),
+      reload: mock(() => {}),
+      assertOwner: mock(() => undefined),
+      onStateChanged: mock((_cb: unknown) => {}),
+      ...managerOverrides,
+    }
+    const { registerCanvasPaneHandlers } = await import('../canvas')
+    const deps = makeDeps(manager as unknown as Record<string, any>)
+    const getWorkspaceForWindow = mock((_wcId: number) => 'ws-a')
+    ;(deps.windowManager as any).getWorkspaceForWindow = getWorkspaceForWindow
+    // canvasPane handlers consume deps.canvasPopupManager, not browserAreaManager.
+    ;(deps as any).canvasPopupManager = manager
+    registerCanvasPaneHandlers(server, deps as unknown as HandlerDeps)
+    return { manager, handlers, getWorkspaceForWindow }
+  }
+
+  it('a matching bundle identity forwards reload(sessionId, app) to the manager', async () => {
+    const { manager, handlers } = await setupReload()
+    await handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', APP)
+    expect(manager.reload).toHaveBeenCalledWith('sess-1', APP)
+  })
+
+  it('a bundle path OUTSIDE the session data dir is refused before the manager sees it', async () => {
+    const { manager, handlers } = await setupReload()
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { ...APP, indexPath: '/somewhere/else/index.html' })).rejects.toThrow('Canvas bundle identity mismatch')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a traversal appId is refused by the SHAPE gate before any path comparison', async () => {
+    const { manager, handlers } = await setupReload()
+    const appId = '../../../../../../tmp/evil'
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { ...APP, appId, indexPath: join(dataRoot, 'genui-apps', appId, 'index.html') })).rejects.toThrow('Canvas bundle identity mismatch')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a FOREIGN app\'s bundle path is refused — the appId and the path must name the same app', async () => {
+    const { manager, handlers } = await setupReload()
+    const foreignPath = join(dataRoot, 'genui-apps', 'app-2', 'index.html')
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { ...APP, indexPath: foreignPath })).rejects.toThrow('Canvas bundle identity mismatch')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a caller whose window does not map to ctx.workspaceId is refused (EMBED ownership check)', async () => {
+    const { manager, handlers } = await setupReload()
+    mockAllWindows.length = 0 // no host window at all
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', APP)).rejects.toThrow('Canvas owner window is unavailable')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('r1 Medium-3: a window mapped to ANOTHER workspace is refused before the manager sees anything', async () => {
+    const { manager, handlers, getWorkspaceForWindow } = await setupReload()
+    // The sender's window belongs to a different workspace than ctx claims.
+    ;(getWorkspaceForWindow as any).mockImplementation(() => 'ws-OTHER')
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', APP)).rejects.toThrow('Canvas owner window is unavailable')
+    expect(manager.reload).not.toHaveBeenCalled()
+    expect(manager.assertOwner).not.toHaveBeenCalled()
+  })
+
+  it('r1 Medium-3: an UNKNOWN session is refused — the trusted context resolution throws', async () => {
+    const { manager, handlers } = await setupReload()
+    // The mocked genui module throws for 'unknown-session' (the transient
+    // unresolved-context shape) — RELOAD must not swallow it.
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!({ ...CTX, workspaceId: 'ws-a' }, 'unknown-session', { ...APP, indexPath: '/bundles/unknown-session/app-1/index.html' })).rejects.toThrow('session not found in storage')
+    expect(manager.reload).not.toHaveBeenCalled()
+    expect(manager.assertOwner).not.toHaveBeenCalled()
+  })
+
+  it('r1 Medium-3: assertOwner runs before the reload with the sender host, caller workspace and appId pinned', async () => {
+    const { manager, handlers } = await setupReload()
+    await handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', APP)
+    // The SAME ownership check EMBED gets through mountToHost, called
+    // explicitly: (sessionId, sender webContents id, ctx.workspaceId, appId).
+    expect(manager.assertOwner).toHaveBeenCalledWith('sess-1', CTX.webContentsId, 'ws-a', 'app-1')
+    // The reload only ran because the gate passed (assertOwner resolved).
+    expect(manager.reload).toHaveBeenCalledWith('sess-1', APP)
+    expect(manager.reload).toHaveBeenCalledTimes(1)
+  })
+
+  it('r1 Medium-3: an assertOwner rejection aborts the reload', async () => {
+    const { manager, handlers } = await setupReload({
+      assertOwner: mock(() => { throw new Error('Canvas belongs to another window or workspace') }),
+    })
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', APP)).rejects.toThrow('Canvas belongs to another window or workspace')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a malformed payload (missing appId / indexPath / sessionId) is refused', async () => {
+    const { manager, handlers } = await setupReload()
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { title: 'x' })).rejects.toThrow('Invalid canvas reload request')
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { appId: 'app-1', title: 'x' })).rejects.toThrow('Invalid canvas reload request')
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, '', APP)).rejects.toThrow('Invalid canvas reload request')
+    expect(manager.reload).not.toHaveBeenCalled()
   })
 })
