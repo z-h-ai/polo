@@ -414,7 +414,7 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(areaCalls.closeTab).toEqual([[{ sessionId: SESSION, tabId: CANVAS_TAB_ID }]])
   })
 
-  it('U5: the canvas ⋯ menu 「固定到标签页」 dispatches the shared pin event', async () => {
+  it('U5: the canvas ⋯ menu 「保存到本机」 (genui.app.pin, ex 固定到标签页) dispatches the shared pin event', async () => {
     const store = createStore()
     seedArea(store, [
       { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },

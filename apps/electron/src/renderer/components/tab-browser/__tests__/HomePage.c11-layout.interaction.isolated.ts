@@ -382,14 +382,13 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('C11 IA 顺序 (R15)', () => {
-  it('enterprise: 项目区 < 已固定画布 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
+  it('enterprise: 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用（本机项在 myapps 网格首位）', async () => {
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
     expectOrdered(testidOrder([
       'home-projects',
-      'home-canvas-apps-section',
       'home-apps-title',
       'home-directory-toolbar',
       'home-directory-app',
@@ -404,9 +403,12 @@ describe('C11 IA 顺序 (R15)', () => {
     ])
     expect(gridRow).toBeLessThan(myApps)
     expect(toolbar).toBeLessThan(gridRow)
+    // POO-340: the device-local item renders INSIDE the 我的应用 grid, after
+    // the shared row (POO-154's standalone section is gone).
+    expect(screen.getByTestId('home-myapp-local-gen-ui-app-c11')).toBeTruthy()
   })
 
-  it('personal (POO-269 D12): 项目区在 hero 之后；hero < 项目区 < 已固定画布 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
+  it('personal (POO-269 D12): 项目区在 hero 之后；hero < 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
       // The row must carry the PERSONAL space id — a row addressed to another
@@ -424,7 +426,6 @@ describe('C11 IA 顺序 (R15)', () => {
     expectOrdered(testidOrder([
       'home-quick-access-section',
       'home-projects',
-      'home-canvas-apps-section',
       'home-apps-title',
       'home-directory-toolbar',
       'home-directory-app',

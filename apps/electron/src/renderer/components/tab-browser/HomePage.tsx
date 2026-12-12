@@ -51,11 +51,12 @@ import {
   type ProjectDirectoryEntry,
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
-import { PinnedCanvasApps } from './PinnedCanvasApps'
+import { useTabShell } from '@/context/TabShellContext'
 import {
   catalogStateMessage,
   homeAppErrorPresentation,
 } from '@/lib/home-app-errors'
+import { pinnedCanvasAppLabel, selectPinnedCanvasApps } from '@/lib/pinned-apps'
 import { HomeAppErrorToastDescription } from './HomeAppErrorToastDescription'
 import {
   hasOnlyLostCircleSources,
@@ -1001,6 +1002,13 @@ export function HomePage({ onEnterProject }: {
   // refuses it anyway — double safeguard).
   const myApps = useMyApps()
 
+  // POO-340: the device-local apps (保存到本机, the POO-154 list) now render
+  // INSIDE the 我的应用 grid, before the space rows. The list is a local fact
+  // independent of the catalog phases, so it is read straight from the tab
+  // shell exactly like the former standalone section did.
+  const { installedApps, openApp, removeApp } = useTabShell()
+  const localApps = useMemo(() => selectPinnedCanvasApps(installedApps), [installedApps])
+
   const usage = useMemo(
     () => new Map(loadHomeAppUsage(usageContextKey)),
     [usageContextKey],
@@ -1283,8 +1291,10 @@ export function HomePage({ onEnterProject }: {
   // own load finished without an error: loading and failure keep their own
   // faces and never merge into an honest-vacuum claim.
   const myAppsReady = !myApps.state.loading && !myApps.state.errorCode
+  // POO-340: device-local items count as partition rows too — a non-empty
+  // local list keeps the page out of the merged vacuum.
   const bothPartitionsEmpty = directoryEmpty && !directoryRejected
-    && myAppsReady && myApps.state.apps.length === 0
+    && myAppsReady && myApps.state.apps.length === 0 && localApps.length === 0
 
   return (
     // Frozen POO-41 `.main` mirror: the centered 1260px column with the
@@ -1725,11 +1735,10 @@ export function HomePage({ onEnterProject }: {
         </section>
       )}
 
-      {/* POO-154: 本机固定的画布应用 — the always-available re-open entry for
-      pinned canvas apps. Device-local truth, independent of the catalog
-      phases below (a closed pinned tab must never orphan its app). Renders
-      nothing while nothing is pinned. */}
-      <PinnedCanvasApps />
+      {/* POO-340: the standalone device-local section (POO-154) is merged
+      into the 我的应用 grid below — the local items render there FIRST, still
+      read from the tab shell (a local fact, independent of the catalog
+      phases). */}
 
       {/* POO-196 R3 (P1): the「应用」分区标题 marks the app region so the
       project section above and the app toolbar below have clearly scoped
@@ -2115,14 +2124,18 @@ export function HomePage({ onEnterProject }: {
       {/* POO-205 (Q7/Q11) 「我的应用」分区 — AFTER the shared directory
       (C11/R15 IA order): the partition sits AFTER the shared app grid so
       the toolbar-filtered grid stays adjacent to its toolbar in one
-      segment. The member's own saved canvas apps of THIS space, each with
-      the open action and (enterprise spaces only) the explicit publish /
-      withdraw actions. The partition carries its own title, vacuum and
-      failure faces; a personal space renders the same partition WITHOUT
-      the publish entry. C12 (R14): the partition gates on the LIST's
-      committed scope — the member apps render in personal AND enterprise
-      spaces alike; only the publish entry stays enterprise-only. */}
-      {myApps.scope && (
+      segment. POO-340: ONE merged list — the device-local apps (保存到本机)
+      render FIRST, then the space-saved rows, each row marked 「仅本机」 /
+      「已保存到空间」. The space rows keep the open action and (enterprise
+      spaces only) the explicit publish / withdraw actions. The partition
+      carries its own title, vacuum and failure faces; a personal space
+      renders the same partition WITHOUT the publish entry. C12 (R14): the
+      space rows gate on the LIST's committed scope — the member apps render
+      in personal AND enterprise spaces alike; only the publish entry stays
+      enterprise-only. POO-340 visibility: the partition renders when the
+      member is signed in to a space OR at least one device-local app
+      exists (signed-out homes keep their local re-open entry). */}
+      {(myApps.scope || localApps.length > 0) && (
         <section className="mb-[36px]" data-testid="home-my-apps">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
             <div className="flex min-w-0 items-center gap-[10px]">
@@ -2133,14 +2146,16 @@ export function HomePage({ onEnterProject }: {
                 {t('poo205.myApps.title')}
               </h2>
               <span className="inline-flex min-h-[20px] items-center rounded-full bg-foreground-5 px-[8px] text-[12px] font-medium text-muted-foreground">
-                {myApps.state.apps.length}
+                {localApps.length + myApps.state.apps.length}
               </span>
             </div>
             <p className="m-0 min-w-0 flex-1 text-[13px] leading-[1.5] text-foreground-60">
               {/* POO-269 UI-2b (D12): a PERSONAL space cannot publish, so the
               subtitle swaps to the personal key without the publish clause;
-              enterprise keeps the production key. */}
-              {spaceKind === 'personal' ? t('poo205.myApps.subtitlePersonal') : t('poo205.myApps.subtitle')}
+              enterprise keeps the production key. POO-340: a signed-out home
+              (no space kind) reads the personal key too — there is no space
+              to publish into. */}
+              {spaceKind === 'enterprise' ? t('poo205.myApps.subtitle') : t('poo205.myApps.subtitlePersonal')}
             </p>
           </div>
           {myApps.state.loading ? (
@@ -2168,11 +2183,12 @@ export function HomePage({ onEnterProject }: {
                 {t('homeApps.actions.tryAgain')}
               </button>
             </div>
-          ) : myApps.state.apps.length === 0 && !bothPartitionsEmpty ? (
+          ) : myApps.state.apps.length === 0 && localApps.length === 0 && !bothPartitionsEmpty ? (
             /* C11 (R15): this own vacuum only renders when the shared
             directory still has rows — with BOTH partitions empty the page's
             single merged empty state (in the shared-grid section above)
-            speaks for both, so the partition keeps just its header row. */
+            speaks for both, so the partition keeps just its header row.
+            POO-340: device-local items count as rows here too. */
             <div
               className="rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
               data-testid="home-my-apps-empty"
@@ -2181,10 +2197,65 @@ export function HomePage({ onEnterProject }: {
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
+              {/* POO-340: the device-local apps FIRST (the POO-154 tile
+              treatment — name, 「仅本机」 badge, open, remove — now inside the
+              merged grid). Open/remove go through the same TabShell paths the
+              standalone section used, so the transcript card's saved-state
+              mirror stays one truth. */}
+              {localApps.map((app) => {
+                const label = pinnedCanvasAppLabel(app, t)
+                return (
+                  <div key={app.id} className="group relative flex flex-col">
+                    <article
+                      data-testid={`home-myapp-local-${app.id}`}
+                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]"
+                      onClick={() => openApp(app)}
+                    >
+                      <div className="mb-[18px] flex items-start justify-between gap-[8px]">
+                        {/* Device-local rows carry no iconUrl either — the
+                        Shapes glyph tile is the local face (ex POO-154). */}
+                        <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent">
+                          <Icons.Shapes className="size-[18px]" aria-hidden="true" />
+                        </span>
+                        <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground">
+                          {t('poo205.myApps.badge.local')}
+                        </span>
+                      </div>
+                      <h3 className="m-0 min-w-0 truncate text-[16px] font-bold leading-[normal]" title={label}>{label}</h3>
+                      <div className="mt-auto flex items-center justify-end gap-[7px] pt-[14px]">
+                        <button
+                          type="button"
+                          data-testid={`home-myapp-local-remove-${app.id}`}
+                          className={clientWorkbenchButtonClassName}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void removeApp(app.id)
+                          }}
+                        >
+                          {t('poo205.myApps.removeLocalAction')}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`home-myapp-local-open-${app.id}`}
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[box-shadow,transform] duration-200 hover:-translate-y-[1px] hover:shadow-middle"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            openApp(app)
+                          }}
+                        >
+                          {t('homeApps.canvas.open')}
+                        </button>
+                      </div>
+                    </article>
+                  </div>
+                )
+              })}
               {/* C12 (R14): each row IS a myapps:list entry — no catalog-row
               correlation. The published badge and the withdraw entry read
               `publishedEntryId` straight off the row; open keys on the
-              member-app id DIRECTLY. */}
+              member-app id DIRECTLY. POO-340: every row here is also a
+              saved-to-space app, so it carries the 「已保存到空间」 marker
+              next to the publish state. */}
               {myApps.state.apps.map((app) => {
                 const publishing = myApps.state.publishingAppIds.has(app.appId)
                 const withdrawing = myApps.state.withdrawingAppIds.has(app.appId)
@@ -2206,21 +2277,31 @@ export function HomePage({ onEnterProject }: {
                         <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent">
                           <span className="text-[17px] font-semibold">{app.name.slice(0, 1)}</span>
                         </span>
-                        {/* Published state reads the ROW (C12, R14): a
-                        non-null publishedEntryId IS published — no pairing
-                        with the catalog projection. */}
-                        <span
-                          data-testid={`home-myapp-badge-${app.appId}`}
-                          className={
-                            published
-                              ? 'inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-success/10 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-success'
-                              : 'inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground'
-                          }
-                        >
-                          {published
-                            ? t('poo205.myApps.badge.published')
-                            : t('poo205.myApps.badge.unpublished')}
-                        </span>
+                        {/* POO-340: the space-saved marker distinguishes the
+                        row from the device-local items rendered first; the
+                        published state reads the ROW (C12, R14): a non-null
+                        publishedEntryId IS published — no pairing with the
+                        catalog projection. */}
+                        <div className="flex shrink-0 items-center gap-[6px]">
+                          <span
+                            data-testid={`home-myapp-badge-saved-${app.appId}`}
+                            className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground"
+                          >
+                            {t('poo205.myApps.badge.saved')}
+                          </span>
+                          <span
+                            data-testid={`home-myapp-badge-${app.appId}`}
+                            className={
+                              published
+                                ? 'inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-success/10 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-success'
+                                : 'inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground'
+                            }
+                          >
+                            {published
+                              ? t('poo205.myApps.badge.published')
+                              : t('poo205.myApps.badge.unpublished')}
+                          </span>
+                        </div>
                       </div>
                       <h3 className="m-0 min-w-0 truncate text-[16px] font-bold leading-[normal]">{app.name}</h3>
                       <p className="mt-[17px] line-clamp-3 min-h-[4.8em] text-[14px] leading-[1.6] text-muted-foreground">

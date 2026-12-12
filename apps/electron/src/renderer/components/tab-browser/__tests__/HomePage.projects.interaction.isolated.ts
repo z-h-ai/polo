@@ -1628,7 +1628,7 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     expect(screen.getByTestId('home-quick-access-section').textContent).toContain('把资料放进项目，随时开聊。')
     // 「我的应用」副标题（个人不带发布分句）。
     await waitFor(() => expect(screen.getByTestId('home-my-apps')).toBeTruthy())
-    expect(screen.getByTestId('home-my-apps').textContent).toContain('你在这个空间保存的画布应用。')
+    expect(screen.getByTestId('home-my-apps').textContent).toContain('你在对话里做出来的应用。')
     expect(screen.getByTestId('home-my-apps').textContent).not.toContain('发布后空间成员可见')
   })
 
