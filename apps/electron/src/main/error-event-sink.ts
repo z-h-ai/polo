@@ -16,8 +16,9 @@
  * - queue cap 100, oldest dropped on overflow;
  * - a flush fires at 10 queued events or every 10 seconds while events wait;
  * - at most 5 events per signature per hour per process, the rest dropped;
- * - message ≤ 300 characters, stack ≤ 600 characters and its head 5 frames;
- * - tags pass a fixed allowlist, values ≤ 200 characters.
+ * - message at most 300 characters, stack at most 600 characters and its
+ *   head 5 frames (the caps include the truncation ellipsis, exactly);
+ * - tags pass a fixed allowlist, values at most 200 characters.
  *
  * The signature is `kind|name|normalized message`, with the same
  * normalization the server applies before hashing (digits, hex runs, UUIDs
@@ -27,7 +28,14 @@
  * Everything here is best-effort and silent: enqueue never throws, a failed
  * flush drops its batch (never retries) and writes one coalescable
  * `error_event_sink_failed` diagnostic record. Without an admin URL (the
- * same source the one-click feedback flow uses) the whole sink is inert.
+ * same source the one-click feedback flow uses) the whole sink is inert —
+ * with one POO-343 review exception: a config that cannot be READ yet (the
+ * startup order can enqueue events before `ensureConfigDir()` has produced
+ * `config-defaults.json`, which makes the loader throw) is treated as
+ * "not known yet", not "unconfigured": those events are queued (bounded by
+ * the cap) and the flush re-resolves the URL lazily, so first-launch events
+ * are mirrored once the config exists. A readable "no admin URL" stays
+ * inert, exactly as the card specifies.
  */
 import { AdminClient } from '@polo-ai/shared/admin'
 import type { ClientErrorEventPayload, ClientErrorsReceipt } from '@polo-ai/shared/admin'
@@ -45,6 +53,13 @@ export const ERROR_EVENT_SINK_FLUSH_INTERVAL_MS = 10_000
 export const ERROR_EVENT_SINK_MAX_PER_SIGNATURE_PER_HOUR = 5
 /** How long one signature's hourly window lasts. */
 const SIGNATURE_WINDOW_MS = 60 * 60 * 1000
+/**
+ * POO-343 review (P3): above this many live signature windows, enqueue sweeps
+ * the expired ones so a process that sees thousands of distinct signatures
+ * cannot accumulate windows forever — the same bound the diagnostic log's
+ * coalescer applies to its buckets (`COALESCE_BUCKET_SWEEP_THRESHOLD`).
+ */
+const SIGNATURE_WINDOW_SWEEP_THRESHOLD = 512
 /** The mirror keeps the first N frames of the stack. */
 export const ERROR_EVENT_SINK_MAX_STACK_FRAMES = 5
 /** The mirrored stack is capped at this many characters. */
@@ -77,6 +92,27 @@ const TAG_ALLOWLIST: ReadonlySet<string> = new Set([
 const SINK_LOCAL_FAILURE_CODE = 'NETWORK_ERROR'
 /** A background mirror waits less than the feedback package's 30 s. */
 const DEFAULT_SINK_REQUEST_TIMEOUT_MS = 15_000
+
+/**
+ * The flush/enqueue-time URL resolution (POO-343 review P3): `ready` carries
+ * a URL, `unconfigured` is a readable "no admin URL" (the sink is inert), and
+ * `unreadable` is a config that cannot be read at all — a transient first-
+ * launch state before `ensureConfigDir()`, which the sink rides out instead
+ * of treating as "off".
+ */
+type SinkAdminUrlResolution =
+  | { kind: 'ready'; url: string }
+  | { kind: 'unconfigured' }
+  | { kind: 'unreadable' }
+
+function resolveSinkAdminUrl(resolve: () => string | undefined | null): SinkAdminUrlResolution {
+  try {
+    const url = normalizeSinkAdminUrl(resolve())
+    return url !== null ? { kind: 'ready', url } : { kind: 'unconfigured' }
+  } catch {
+    return { kind: 'unreadable' }
+  }
+}
 
 /**
  * The part of a Sentry `ErrorEvent` this sink reads. Structural on purpose:
@@ -120,6 +156,16 @@ export type ResolveSinkAdminUrl = () => string | undefined | null
 export type ResolveSinkAdminUrlReadonly = () => string | undefined | null
 /** The "发送错误报告" toggle, read live at enqueue and flush time. */
 export type IsSinkReportingEnabled = () => boolean
+/**
+ * POO-343 review (P3): whether this is a packaged (production) build — the
+ * same signal `logger.ts` uses for debug mode (`POLO_AI_IS_PACKAGED` env, the
+ * Electron `process.defaultApp` heuristic). A dev build must not mirror its
+ * errors to the bundled production admin URL, so a dev build never queues,
+ * never sends and reports `unconfigured`. The default answers "packaged" so
+ * unit tests behave as the production wiring does; the real signal comes
+ * from `initErrorReporting`.
+ */
+export type IsSinkPackagedBuild = () => boolean
 /** The POST itself; the default goes through `AdminClient.submitClientErrors`. */
 export type SubmitSinkClientErrors = (adminUrl: string, events: readonly ClientErrorEventPayload[]) => Promise<ClientErrorsReceipt>
 
@@ -127,6 +173,7 @@ export interface ErrorEventSinkPorts {
   resolveAdminUrl: ResolveSinkAdminUrl
   resolveAdminUrlReadonly: ResolveSinkAdminUrlReadonly
   isReportingEnabled: IsSinkReportingEnabled
+  isPackagedBuild: IsSinkPackagedBuild
   submitClientErrors: SubmitSinkClientErrors
 }
 
@@ -139,6 +186,9 @@ const defaultPorts: ErrorEventSinkPorts = {
   // (tests) the sink behaves as enabled — enqueue-time gating is redundant
   // there anyway, because only `beforeSend` feeds this sink.
   isReportingEnabled: () => true,
+  // The real packaged-build signal is injected by `initErrorReporting`; the
+  // default keeps unit tests on the production path.
+  isPackagedBuild: () => true,
   async submitClientErrors(adminUrl, events) {
     const client = new AdminClient(adminUrl, { requestTimeoutMs: DEFAULT_SINK_REQUEST_TIMEOUT_MS })
     return await client.submitClientErrors(events)
@@ -166,14 +216,17 @@ export function initErrorEventSink(overrides: Partial<ErrorEventSinkPorts> = {})
 }
 
 /**
- * Whether the sink can actually send right now: initialized, and the admin
- * URL resolves — the value the `error_reporting_status` record reports as
- * `sink` (configured / unconfigured), so the diagnostics page can answer
- * "why does the server see no client errors". Read through the read-only
- * loader: this runs at startup, before config migrations are due.
+ * Whether the sink can actually send right now: initialized, a packaged
+ * build, and the admin URL resolves — the value the `error_reporting_status`
+ * record reports as `sink` (configured / unconfigured / pending), so the
+ * diagnostics page can answer "why does the server see no client errors".
+ * Read through the read-only loader: this runs at startup, before config
+ * migrations are due. A config that cannot be READ throws through — the
+ * status record reports `pending` for that (POO-343 review P3), since the
+ * sink queues for a lazy re-resolution instead of staying inert.
  */
 export function isErrorEventSinkConfigured(): boolean {
-  return sinkInitialized && normalizeSinkAdminUrl(ports.resolveAdminUrlReadonly()) !== null
+  return sinkInitialized && ports.isPackagedBuild() && normalizeSinkAdminUrl(ports.resolveAdminUrlReadonly()) !== null
 }
 
 /**
@@ -198,15 +251,25 @@ export function resetErrorEventSinkForTests(initialized = false, overrides: Part
   ports = { ...defaultPorts, ...overrides }
 }
 
+/** Test seam: how many signature windows are live right now (post-sweep). */
+export function getSinkSignatureWindowCountForTests(): number {
+  return signatureWindows.size
+}
+
 function normalizeSinkAdminUrl(value: string | undefined | null): string | null {
   const normalized = typeof value === 'string' ? value.trim().replace(/\/+$/, '') : ''
   return normalized || null
 }
 
-/** `redactDiagText` once more, then cap — the order keeps the ellipsis honest. */
+/**
+ * `redactDiagText` once more, then cap — the order keeps the ellipsis honest,
+ * and the ellipsis is PART of the cap: the result is at most `maxLength`
+ * characters exactly (POO-343 review P3: the old off-by-one produced 301/601).
+ */
 function sinkText(value: string, maxLength: number): string {
   const redacted = redactDiagText(value)
-  return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}…` : redacted
+  if (redacted.length <= maxLength) return redacted
+  return `${redacted.slice(0, maxLength - 1)}…`
 }
 
 /**
@@ -229,6 +292,20 @@ function hasSignatureAllowance(signature: string, now: number): boolean {
   const window = signatureWindows.get(signature)
   if (!window || now - window.windowStart >= SIGNATURE_WINDOW_MS) return true
   return window.count < ERROR_EVENT_SINK_MAX_PER_SIGNATURE_PER_HOUR
+}
+
+/**
+ * POO-343 review (P3): delete every expired signature window once too many
+ * are live. A dropped window only reopens a fresh allowance — the hourly
+ * ceilings still hold for every window that has not expired — and there is
+ * nothing to close out (dropped events carry no record, unlike the
+ * diagnostic log's coalescer).
+ */
+function sweepExpiredSignatureWindows(now: number): void {
+  if (signatureWindows.size <= SIGNATURE_WINDOW_SWEEP_THRESHOLD) return
+  for (const [signature, window] of signatureWindows) {
+    if (now - window.windowStart >= SIGNATURE_WINDOW_MS) signatureWindows.delete(signature)
+  }
 }
 
 function countSignature(signature: string, now: number): void {
@@ -351,22 +428,27 @@ export function compactSinkErrorEvent(event: SinkErrorEvent): ClientErrorEventPa
  * Queue one event that `beforeSend` has already scrubbed and approved.
  * Synchronous and silent: nothing here may delay or break the capture
  * pipeline. Without an admin URL the whole sink is inert (CERR-03/06), and
- * while the reporting toggle is off nothing is queued either.
+ * while the reporting toggle is off nothing is queued either — with the
+ * POO-343 review exception: a config that cannot be READ yet (the loader
+ * throws before `ensureConfigDir()`) is "not known yet", so the event is
+ * queued anyway (the cap bounds it) and the flush resolves the URL lazily.
  */
 export function enqueueErrorEvent(event: SinkErrorEvent): void {
-  if (!sinkInitialized) return
+  if (!sinkInitialized || !ports.isPackagedBuild()) return
   try {
     // The mirror is error-level by definition; anything else stays RUM-only.
     const level = levelOf(event)
     if (level !== 'error' && level !== 'fatal') return
     if (!ports.isReportingEnabled()) return
     // The same resolution the feedback flow uses — through the read-only
-    // loader (an early capture must not repair config state); unavailable ⇒
-    // inert.
-    if (normalizeSinkAdminUrl(ports.resolveAdminUrlReadonly()) === null) return
+    // loader (an early capture must not repair config state). A readable
+    // "no admin URL" ⇒ inert; an unreadable config ⇒ queue for the flush's
+    // lazy re-resolution.
+    if (resolveSinkAdminUrl(ports.resolveAdminUrlReadonly).kind === 'unconfigured') return
 
     const payload = compactSinkErrorEvent(event)
     const now = Date.now()
+    sweepExpiredSignatureWindows(now)
     const signature = signatureOf(payload)
     if (!hasSignatureAllowance(signature, now)) return
     countSignature(signature, now)
@@ -391,13 +473,23 @@ function armFlushTimer(): void {
 }
 
 /**
- * Send the queued events. Never throws, never retries: a failure drops the
- * batch (CERR-06) and writes ONE coalescable `error_event_sink_failed`
- * record — errorCode and status from the AdminError when there was one.
- * While the toggle is off the queue is dropped instead of sent (CERR-03).
+ * Send the queued events. Never throws, never retries a refused batch: a
+ * failure drops the batch (CERR-06) and writes ONE coalescable
+ * `error_event_sink_failed` record — errorCode and status from the AdminError
+ * when there was one, `droppedEvents` for the batch that was lost, `rejected`
+ * for events the server refused per its 202 receipt. While the toggle is off
+ * the queue is dropped instead of sent (CERR-03).
+ *
+ * POO-343 review (P2-1): the admin-URL resolver itself is guarded — it throws
+ * while the config is unreadable (`config-defaults.json` missing before
+ * `ensureConfigDir()`), and an unguarded throw used to reject this promise
+ * into the unhandledRejection handler, which captures (and mirrors) it again.
+ * A thrown resolver rides the batch out instead: the batch goes back to the
+ * front of the queue and the next timer pass retries — the first-launch
+ * events are mirrored once the config exists (POO-343 review P3).
  */
 export async function flushErrorEventQueue(): Promise<void> {
-  if (flushing || !sinkInitialized) return
+  if (flushing || !sinkInitialized || !ports.isPackagedBuild()) return
   flushing = true
   try {
     if (!ports.isReportingEnabled()) {
@@ -406,20 +498,31 @@ export async function flushErrorEventQueue(): Promise<void> {
     }
     while (queue.length > 0) {
       const batch = queue.splice(0, Math.min(MAX_EVENTS_PER_REQUEST, ERROR_EVENT_SINK_FLUSH_AT))
-      const adminUrl = normalizeSinkAdminUrl(ports.resolveAdminUrl())
-      if (adminUrl === null) {
+      const resolution = resolveSinkAdminUrl(ports.resolveAdminUrl)
+      if (resolution.kind === 'unreadable') {
+        // Config not readable yet (or broken): the batch goes back to the
+        // front and this flush stops — the next timer pass retries lazily.
+        // No failure record: nothing was attempted, and the config may
+        // simply not exist yet on a first launch.
+        queue.unshift(...batch)
+        return
+      }
+      if (resolution.kind === 'unconfigured') {
         // Went inert between enqueue and flush: the batch is dropped, the
         // diagnostic record explains why nothing reached the server.
-        recordSinkFailure(batch, 'VALIDATION_ERROR', undefined)
+        recordSinkFailure({ errorCode: 'VALIDATION_ERROR', droppedEvents: batch.length })
         continue
       }
       try {
-        await ports.submitClientErrors(adminUrl, batch)
+        const receipt = await ports.submitClientErrors(resolution.url, batch)
+        // The 202 receipt counts events the server refused; they are lost
+        // too (never retried) and get their own record with their own field.
+        if (receipt.rejected > 0) recordSinkFailure({ rejected: receipt.rejected })
       } catch (error) {
         const adminError = error as { errorCode?: unknown; status?: unknown }
         const errorCode = typeof adminError?.errorCode === 'string' ? adminError.errorCode : SINK_LOCAL_FAILURE_CODE
         const status = typeof adminError?.status === 'number' ? adminError.status : undefined
-        recordSinkFailure(batch, errorCode, status)
+        recordSinkFailure({ errorCode, status, droppedEvents: batch.length })
       }
     }
   } finally {
@@ -428,14 +531,22 @@ export async function flushErrorEventQueue(): Promise<void> {
   }
 }
 
-/** One record per dropped batch, through the coalescing gate. */
-function recordSinkFailure(batch: readonly ClientErrorEventPayload[], errorCode: string, status: number | undefined): void {
+/**
+ * One record per dropped or refused batch, through the coalescing gate. The
+ * field names are the sink's own (POO-343 review P3): `droppedEvents` is the
+ * batch that was lost with a failed flush, `rejected` the events the server
+ * refused per its 202 receipt. `suppressedCount` stays reserved for the
+ * diagnostic log's coalescer closure records (the count of folded identical
+ * records) — the sink never writes it.
+ */
+function recordSinkFailure(fields: { errorCode?: string; status?: number; rejected?: number; droppedEvents?: number }): void {
   try {
     writeDiagEvent({
       event: 'error_event_sink_failed',
-      errorCode,
-      ...(typeof status === 'number' ? { status } : {}),
-      suppressedCount: batch.length,
+      ...(fields.errorCode !== undefined ? { errorCode: fields.errorCode } : {}),
+      ...(typeof fields.status === 'number' ? { status: fields.status } : {}),
+      ...(typeof fields.rejected === 'number' && fields.rejected > 0 ? { rejected: fields.rejected } : {}),
+      ...(typeof fields.droppedEvents === 'number' && fields.droppedEvents > 0 ? { droppedEvents: fields.droppedEvents } : {}),
     })
   } catch {
     // The diagnostic log is best-effort too.

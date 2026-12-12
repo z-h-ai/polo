@@ -25,6 +25,7 @@ import {
   compactSinkErrorEvent,
   enqueueErrorEvent,
   flushErrorEventQueue,
+  getSinkSignatureWindowCountForTests,
   initErrorEventSink,
   isErrorEventSinkConfigured,
   resetErrorEventSinkForTests,
@@ -82,6 +83,9 @@ function sinkPorts(control: SubmitControl, overrides: Partial<ErrorEventSinkPort
     // `resolveAdminUrl` with the readonly knob when none is given.
     resolveAdminUrlReadonly: resolveAdminUrl,
     isReportingEnabled: () => true,
+    // Tests exercise the production (packaged) path; the dev-gate test
+    // overrides this knob.
+    isPackagedBuild: () => true,
     submitClientErrors: (adminUrl: string, events: readonly ClientErrorEventPayload[]) => {
       const port = control as SubmitControl & {
         submit: (adminUrl: string, events: readonly ClientErrorEventPayload[]) => Promise<{ accepted: number; rejected: number }>
@@ -190,6 +194,25 @@ describe('error event sink compaction (POO-343, CERR-05)', () => {
     expect(JSON.stringify(payload)).not.toContain('e2e-build')
   })
 
+  it('lets only the minted account_hash tag through the scrub, nothing else (POO-343 review P3)', () => {
+    // A 32-hex run under ANY other tag is an opaque identifier, not a minted
+    // account hash: the text rules rewrite it.
+    const mistaken = compactSinkErrorEvent(sinkEvent({
+      tags: { error_code: 'f'.repeat(32), request_id: '550e8400-e29b-41d4-a716-446655440000' },
+    }))
+    expect(mistaken.tags!.error_code).toBe('[REDACTED]')
+    // A non-32-hex `account_hash` is NOT exempt: the full 64-hex digest and
+    // arbitrary text both go through the scrub.
+    const fullDigest = compactSinkErrorEvent(sinkEvent({
+      tags: { account_hash: 'b'.repeat(64) },
+    }))
+    expect(fullDigest.tags!.account_hash).toBe('[REDACTED]')
+    const arbitrary = compactSinkErrorEvent(sinkEvent({
+      tags: { account_hash: 'not-a-minted-hash password=hunter2' },
+    }))
+    expect(arbitrary.tags!.account_hash).toBe('not-a-minted-hash password=[REDACTED]')
+  })
+
   it('derives the kind from the capture mechanism, console arguments and message-only captures', () => {
     expect(compactSinkErrorEvent(sinkEvent()).kind).toBe('uncaught_exception')
     expect(compactSinkErrorEvent(sinkEvent({
@@ -208,19 +231,21 @@ describe('error event sink compaction (POO-343, CERR-05)', () => {
     })).kind).toBe('business_failure')
   })
 
-  it('caps the message at 300 characters after redaction (CERR-04)', () => {
+  it('caps the message at exactly 300 characters after redaction (CERR-04, POO-343 review P3)', () => {
     const secretValue = 'abc123def456ghi789'
     const payload = compactSinkErrorEvent(sinkEvent({
       exception: { values: [{ type: 'Error', value: `${'boom '.repeat(60)}token=${secretValue}` }] },
     }))
-    expect(payload.message.length).toBeLessThanOrEqual(ERROR_EVENT_SINK_MAX_MESSAGE_LENGTH + 1)
+    // The cap is exact — 300 including the truncation ellipsis, no off-by-one.
+    expect(payload.message.length).toBeLessThanOrEqual(ERROR_EVENT_SINK_MAX_MESSAGE_LENGTH)
+    expect(payload.message.length).toBe(ERROR_EVENT_SINK_MAX_MESSAGE_LENGTH)
     // The message is redacted BEFORE it is capped: the labeled token's value
     // is already gone when the truncation lands.
     expect(payload.message).not.toContain(secretValue)
     expect(payload.message.startsWith('boom boom boom')).toBe(true)
   })
 
-  it('keeps at most the head 5 stack frames and caps the stack at 600 characters', () => {
+  it('keeps at most the head 5 stack frames and caps the stack at exactly 600 characters', () => {
     const frames = Array.from({ length: 12 }, (_, index) => ({
       filename: `/app/frame-${index}.cjs`,
       lineno: index + 1,
@@ -232,8 +257,19 @@ describe('error event sink compaction (POO-343, CERR-05)', () => {
     const lines = payload.stack!.split('\n')
     expect(lines.length).toBeLessThanOrEqual(ERROR_EVENT_SINK_MAX_STACK_FRAMES)
     expect(lines[0]).toBe('/app/frame-0.cjs:1:2 (fn0)')
-    expect(payload.stack!.length).toBeLessThanOrEqual(ERROR_EVENT_SINK_MAX_STACK_LENGTH + 1)
+    expect(payload.stack!.length).toBeLessThanOrEqual(ERROR_EVENT_SINK_MAX_STACK_LENGTH)
     expect(payload.stack).not.toContain('frame-11')
+    // A stack whose head 5 frames exceed the cap is cut to exactly 600.
+    // Word-based overlong filenames: a single long character run would be
+    // rewritten to [REDACTED] by the opaque-run rule before the cap applies.
+    const longFrames = Array.from({ length: 5 }, (_, index) => ({
+      filename: `/app/${'frame '.repeat(50)}${index}.cjs`,
+      lineno: index + 1,
+      colno: 2,
+      function: `fn${index}`,
+    }))
+    const longPayload = compactSinkErrorEvent(sinkEvent({ exception: { values: [{ type: 'Error', value: 'boom', stacktrace: { frames: longFrames } }] } }))
+    expect(longPayload.stack!.length).toBe(ERROR_EVENT_SINK_MAX_STACK_LENGTH)
   })
 
   it('runs the stack through redactDiagText again (CERR-05)', () => {
@@ -248,6 +284,20 @@ describe('error event sink compaction (POO-343, CERR-05)', () => {
     }))
     expect(payload.stack).not.toContain('token=')
     expect(payload.stack).toContain('at ~/x.cjs')
+  })
+
+  it('caps the name and every tag value at exactly 200 characters', () => {
+    // Word-based overlong values: single long character runs would be
+    // rewritten to [REDACTED] by the opaque-run rule before the cap applies.
+    const longName = 'a very long exception type name '.repeat(12)
+    const longTag = 'plain tag value words '.repeat(15)
+    const payload = compactSinkErrorEvent(sinkEvent({
+      exception: { values: [{ type: longName, value: 'boom', mechanism: { type: 'onuncaughtexception' } }] },
+      tags: { error_code: longTag },
+    }))
+    expect(payload.name!.length).toBe(200)
+    expect(payload.name!.endsWith('…')).toBe(true)
+    expect(payload.tags!.error_code.length).toBe(200)
   })
 
   it('reports the sink as configured only when initialized AND the admin URL resolves', () => {
@@ -380,6 +430,47 @@ describe('error event sink gating and failures (POO-343, CERR-03/06)', () => {
     expect(control.recorded[1]!.events.map(event => event.message)).toEqual([distinctSinkMessage(3)])
   })
 
+  it('never sends queued events after the toggle is turned off, even via a stale timer (CERR-03, POO-343 review P2-4)', async () => {
+    let toggledOn = true
+    const control = makeSubmitControl()
+    initErrorEventSink(sinkPorts(control, { isReportingEnabled: () => toggledOn }))
+    // Capture the flush timer instead of waiting the real interval.
+    const originalSetTimeout = globalThis.setTimeout
+    let timerCallback: (() => void) | null = null
+    ;(globalThis as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number) => {
+      timerCallback = fn
+      return { unref: () => undefined } as unknown as ReturnType<typeof setTimeout>
+    }) as typeof setTimeout
+    try {
+      // While ON: two events queue (below the batch size), their flush timer
+      // is armed — nothing has left yet.
+      enqueueErrorEvent(distinctSinkEvent(1))
+      enqueueErrorEvent(distinctSinkEvent(2))
+      expect(control.recorded).toHaveLength(0)
+      expect(timerCallback).not.toBeNull()
+      ;(globalThis as { setTimeout: typeof setTimeout }).setTimeout = originalSetTimeout
+      // Toggle OFF: the flush drops the queue.
+      toggledOn = false
+      await flushErrorEventQueue()
+      await drain(control)
+      // Toggle back ON, then the timer the enqueue armed fires — a stale
+      // timer that had already been scheduled before the toggle must send
+      // nothing: what was queued never leaves the machine.
+      toggledOn = true
+      timerCallback!()
+      await drain(control)
+      expect(control.recorded).toHaveLength(0)
+      // Fresh events flow again after re-enabling.
+      enqueueErrorEvent(distinctSinkEvent(3))
+      await flushErrorEventQueue()
+      await drain(control)
+      expect(control.recorded).toHaveLength(1)
+      expect(control.recorded[0]!.events.map(event => event.message)).toEqual([distinctSinkMessage(3)])
+    } finally {
+      ;(globalThis as { setTimeout: typeof setTimeout }).setTimeout = originalSetTimeout
+    }
+  })
+
   it('is inert without an admin URL: nothing queued, nothing sent, nothing recorded', async () => {
     const control = makeSubmitControl()
     const logPath = join(mkdtempSync(join(tmpdir(), 'poo343-sink-inert-')), 'logs', 'diag.log')
@@ -410,18 +501,95 @@ describe('error event sink gating and failures (POO-343, CERR-03/06)', () => {
       control.failNextWith(Object.assign(new Error('refused'), { errorCode: 'rate_limited', status: 429 }))
       for (let index = 0; index < ERROR_EVENT_SINK_FLUSH_AT; index += 1) enqueueErrorEvent(distinctSinkEvent(index))
       await drain(control)
-      // The batch was dropped, not retried: one attempt, one record.
+      // The batch was dropped, not retried: one attempt, one record. The
+      // lost batch rides `droppedEvents` — `suppressedCount` stays reserved
+      // for the coalescer's closure records (POO-343 review P3).
       const lines = readFileSync(logPath, 'utf8').split('\n').filter(line => line.includes('error_event_sink_failed'))
       expect(lines).toHaveLength(1)
       const record = JSON.parse(lines[0]!) as Record<string, unknown>
       expect(record.errorCode).toBe('rate_limited')
       expect(record.status).toBe(429)
-      expect(record.suppressedCount).toBe(ERROR_EVENT_SINK_FLUSH_AT)
+      expect(record.droppedEvents).toBe(ERROR_EVENT_SINK_FLUSH_AT)
+      expect(record).not.toHaveProperty('suppressedCount')
       // A later flush after recovery sends fresh events normally.
       enqueueErrorEvent(distinctSinkEvent(100))
       await flushErrorEventQueue()
       await drain(control)
       expect(control.recorded).toHaveLength(1)
+    } finally {
+      disableDiagLog()
+      rmSync(join(logPath, '..'), { recursive: true, force: true })
+    }
+  })
+
+  it('records the 202 receipt\'s refused events as rejected, not dropped (POO-343 review P3)', async () => {
+    const control = makeSubmitControl()
+    const logPath = join(mkdtempSync(join(tmpdir(), 'poo343-sink-rejected-')), 'logs', 'diag.log')
+    enableDiagLog({ filePath: logPath })
+    try {
+      let receipt = { accepted: 8, rejected: 2 }
+      initErrorEventSink(sinkPorts(control, {
+        submitClientErrors: async () => receipt,
+      }))
+      for (let index = 0; index < ERROR_EVENT_SINK_FLUSH_AT; index += 1) enqueueErrorEvent(distinctSinkEvent(index))
+      await drain(control)
+      const lines = readFileSync(logPath, 'utf8').split('\n').filter(line => line.includes('error_event_sink_failed'))
+      expect(lines).toHaveLength(1)
+      expect(JSON.parse(lines[0]!)).toEqual({
+        ts: expect.any(String),
+        event: 'error_event_sink_failed',
+        rejected: 2,
+      })
+      // An all-accepted receipt writes nothing.
+      receipt = { accepted: 10, rejected: 0 }
+      enqueueErrorEvent(distinctSinkEvent(50))
+      await flushErrorEventQueue()
+      await drain(control)
+      const linesAfter = readFileSync(logPath, 'utf8').split('\n').filter(line => line.includes('error_event_sink_failed'))
+      expect(linesAfter).toHaveLength(1)
+    } finally {
+      disableDiagLog()
+      rmSync(join(logPath, '..'), { recursive: true, force: true })
+    }
+  })
+
+  it('rides out a throwing admin-URL resolver: never rejects, retries lazily (POO-343 review P2-1)', async () => {
+    const control = makeSubmitControl()
+    const logPath = join(mkdtempSync(join(tmpdir(), 'poo343-sink-resolver-')), 'logs', 'diag.log')
+    enableDiagLog({ filePath: logPath })
+    try {
+      let resolverThrows = true
+      initErrorEventSink(sinkPorts(control, {
+        resolveAdminUrl: () => {
+          if (resolverThrows) throw new Error('config-defaults.json not found')
+          return 'https://admin.example.test'
+        },
+        resolveAdminUrlReadonly: () => {
+          if (resolverThrows) throw new Error('config-defaults.json not found')
+          return 'https://admin.example.test'
+        },
+      }))
+      // Enqueue while the config is unreadable: the events are queued, not
+      // dropped (the unreadable state is "not known yet", POO-343 review P3).
+      enqueueErrorEvent(distinctSinkEvent(1))
+      enqueueErrorEvent(distinctSinkEvent(2))
+      await settleOnly()
+      expect(control.recorded).toHaveLength(0)
+      // The flush resolves lazily and never rejects — an unguarded throw used
+      // to surface as an unhandled rejection that Sentry captured (and the
+      // mirror mirrored) again.
+      await expect(flushErrorEventQueue()).resolves.toBeUndefined()
+      await settleOnly()
+      expect(control.recorded).toHaveLength(0)
+      // Nothing was attempted, so no failure record either.
+      expect(existsSync(logPath) && readFileSync(logPath, 'utf8').includes('error_event_sink_failed')).toBe(false)
+      // The config appears (ensureConfigDir ran): the next flush sends both
+      // queued events.
+      resolverThrows = false
+      await flushErrorEventQueue()
+      await drain(control)
+      expect(control.recorded).toHaveLength(1)
+      expect(control.recorded[0]!.events.map(event => event.message)).toEqual([distinctSinkMessage(1), distinctSinkMessage(2)])
     } finally {
       disableDiagLog()
       rmSync(join(logPath, '..'), { recursive: true, force: true })
@@ -452,8 +620,62 @@ describe('error event sink gating and failures (POO-343, CERR-03/06)', () => {
     enqueueErrorEvent(sinkEvent({ level: 'fatal', exception: { values: [{ type: 'Error', value: 'fatal probe' }] } }))
     await flushErrorEventQueue()
     await drain(control)
-    expect(control.recorded).toHaveLength(1)
     expect(control.recorded[0]!.events[0]!.level).toBe('fatal')
+  })
+
+  it('refuses to queue or send in a dev (non-packaged) build (POO-343 review P3)', async () => {
+    const control = makeSubmitControl()
+    const logPath = join(mkdtempSync(join(tmpdir(), 'poo343-sink-dev-')), 'logs', 'diag.log')
+    enableDiagLog({ filePath: logPath })
+    try {
+      initErrorEventSink(sinkPorts(control, { isPackagedBuild: () => false }))
+      for (let index = 0; index < ERROR_EVENT_SINK_FLUSH_AT + 2; index += 1) enqueueErrorEvent(distinctSinkEvent(index))
+      await drain(control)
+      // Nothing queued, nothing sent, no failure record: a dev build must
+      // never mirror to the bundled production admin URL.
+      expect(control.recorded).toHaveLength(0)
+      await flushErrorEventQueue()
+      await drain(control)
+      expect(control.recorded).toHaveLength(0)
+      expect(existsSync(logPath) && readFileSync(logPath, 'utf8').includes('error_event_sink_failed')).toBe(false)
+    } finally {
+      disableDiagLog()
+      rmSync(join(logPath, '..'), { recursive: true, force: true })
+    }
+  })
+})
+
+describe('signature window sweep (POO-343 review P3)', () => {
+  it('sweeps expired signature windows once too many are live', () => {
+    const control = makeSubmitControl()
+    initErrorEventSink(sinkPorts(control))
+    const clock = spyOn(Date, 'now').mockImplementation(() => 1_700_000_000_000)
+    try {
+      // More distinct signatures than the sweep threshold: each enqueue
+      // opens its own hourly window.
+      for (let index = 0; index < 520; index += 1) enqueueErrorEvent(distinctSinkEvent(index))
+      expect(getSinkSignatureWindowCountForTests()).toBe(520)
+      // An hour later every window has expired; the next enqueue sweeps them
+      // all instead of accumulating forever.
+      clock.mockImplementation(() => 1_700_000_000_000 + 3_601_000)
+      enqueueErrorEvent(distinctSinkEvent(600))
+      expect(getSinkSignatureWindowCountForTests()).toBe(1)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('keeps unexpired windows below the sweep threshold untouched', () => {
+    const control = makeSubmitControl()
+    initErrorEventSink(sinkPorts(control))
+    const clock = spyOn(Date, 'now').mockImplementation(() => 1_700_000_000_000)
+    try {
+      for (let index = 0; index < 12; index += 1) enqueueErrorEvent(distinctSinkEvent(index))
+      // All twelve windows are live; no sweep runs below the threshold.
+      expect(getSinkSignatureWindowCountForTests()).toBe(12)
+    } finally {
+      clock.mockRestore()
+    }
   })
 })
 

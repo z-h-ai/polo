@@ -23,7 +23,7 @@ const LOG_LEVELS = ['error', 'warn', 'info', 'verbose', 'debug', 'silly'] as con
 function makeScopeFake(label: string): Record<string, (...data: unknown[]) => void> {
   const scopeFake: Record<string, (...data: unknown[]) => void> = {}
   for (const level of LOG_LEVELS) {
-    scopeFake[level] = (...data: unknown[]) => { electronLogFake.processMessage({ data, level, scope: label }) }
+    scopeFake[level] = (...data: unknown[]) => { electronLogFake.logData!(data, { level, scope: label }) }
   }
   return scopeFake
 }
@@ -35,6 +35,9 @@ const electronLogFake = {
   },
   hooks: [] as unknown[],
   scope: makeScopeFake,
+  logData(data: unknown[], options?: { level?: string; scope?: string }): void {
+    this.processMessage({ data, level: options?.level ?? 'info', scope: options?.scope })
+  },
   processMessage: (message: { data: unknown[]; level: string; scope?: string }) => {
     logCalls.push({ level: message.level, scope: message.scope, data: [...message.data] })
   },
@@ -42,7 +45,7 @@ const electronLogFake = {
 
 mock.module('electron-log/main', () => ({ default: electronLogFake }))
 
-const { mainLog, isDebugMode } = await import('../logger')
+const { mainLog, installLoggedErrorMirror, isDebugMode } = await import('../logger')
 const { enableDiagLog, disableDiagLog, readDiagTail, resetDiagCoalesceStateForTests } = await import('@polo-ai/shared/diagnostics')
 
 const DIAG_LOG_PATH = join(configDirectory, 'logs', 'diag.log')
@@ -78,5 +81,25 @@ describe('debug mode installs no mirror (POO-343, CERR-07)', () => {
     expect(logCalls.at(-2)?.level).toBe('warn')
     expect(logCalls.at(-1)?.level).toBe('info')
     expect(readDiagTail(200).some(line => line.includes('logged_error'))).toBe(false)
+  })
+
+  it('a target without the logData seam is refused, not crashed (POO-343 review P3)', () => {
+    // electron-log changing shape must disable the mirror at startup, never
+    // throw from the import. (Debug mode never installs at import, so the
+    // install guard is reachable here — the mirror file's install already
+    // happened in its own process.)
+    expect(() => installLoggedErrorMirror({})).not.toThrow()
+    expect(installLoggedErrorMirror({})).toBe(false)
+    // A stub with the seam still installs (and mirrors through it).
+    const stubCalls: unknown[][] = []
+    const stub: { logData: (data: unknown[], options?: { level?: string; scope?: string }) => void } = {
+      logData(data, options) {
+        stubCalls.push(data)
+        void options
+      },
+    }
+    expect(installLoggedErrorMirror(stub)).toBe(true)
+    stub.logData(['stub probe'], { level: 'error' })
+    expect(stubCalls).toHaveLength(1)
   })
 })

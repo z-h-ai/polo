@@ -376,8 +376,10 @@ async function waitForCondition(description: string, predicate: () => boolean | 
 
 interface RunResult { exitCode: number; passEvent: boolean }
 
-/** One host launch may not take longer than this; a hung one is killed and named. */
-const HOST_TIMEOUT_MS = 90_000
+/** One host launch may not take longer than this; a hung one is killed and named.
+ * (POO-343 review P2-4: the reporting mode's toggle-off hold is 11.5 s, so the
+ * watchdog stays above the host's own 120 s timeout.) */
+const HOST_TIMEOUT_MS = 150_000
 /** Grace after the watchdog's SIGTERM before it escalates to SIGKILL. */
 const WATCHDOG_GRACE_MS = 2_000
 
@@ -403,6 +405,12 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
       ...inheritedEnv,
       NODE_ENV: 'development',
       POLO_AI_CONFIG_DIR: configDirectory,
+      // POO-343 review (P3): the mirror sink only runs in a packaged build
+      // (the same signal logger.ts uses for debug mode). The host mirrors the
+      // production wiring, so the runner launches it as "packaged" — without
+      // this the sink would be dev-gated off and every mirror assertion below
+      // would fail.
+      POLO_AI_IS_PACKAGED: 'true',
       ELECTRON_DISABLE_SECURITY_WARNINGS: 'true',
     },
     stderr: 'pipe',
@@ -533,6 +541,12 @@ function assertClientErrorsMirror(posts: RecordedClientErrorsPost[]): void {
   const flattened = JSON.stringify(posts)
   for (const secret of [...Object.values(e2eUserSecrets), ...consoleLineSecrets, TOGGLE_OFF_SECRET, 'e2e-access-', 'e2e-refresh-']) {
     if (flattened.includes(secret)) throw new Error(`A secret leaked into the client-errors mirror: ${secret}`)
+  }
+
+  // POO-343 review (P2-4, CERR-03): the batch queued while the toggle was on
+  // and every capture made while it was off must never reach the recorder.
+  for (const marker of ['mirror queued just before toggle off', 'captured while toggle off', 'renderer console while toggle off']) {
+    if (flattened.includes(marker)) throw new Error(`An off-window capture reached the client-errors recorder: ${marker}`)
   }
 
   for (const post of posts) {

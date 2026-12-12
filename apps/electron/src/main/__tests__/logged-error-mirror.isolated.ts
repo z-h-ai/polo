@@ -8,11 +8,15 @@ import { join } from 'node:path'
  *
  * Production mode is forced with POLO_AI_IS_PACKAGED=true BEFORE the logger
  * module loads (its `isDebugMode` is decided at import), and electron-log is
- * mocked with a fake whose `processMessage` records what it was given — the
- * mirror wraps exactly that seam (see logger.ts for why the hook table is
- * not the seam in production: every transport is disabled there, and hooks
- * only run per active transport). The diagnostic log is pointed at a
- * throwaway directory; nothing touches the real ~/.polo-ai.
+ * mocked with a fake shaped like the real logger: the scope factory calls
+ * `logData(data, { level, scope })` — exactly what the real
+ * `electron-log/src/core/scope.js` does — and `logData` delegates to
+ * `processMessage`, which records what it was given. The mirror wraps
+ * `logData`, the seam the IPC handler never calls (see logger.ts: the hook
+ * table never fires in production where every transport is disabled, and
+ * `processMessage` is fed by the IPC handler with renderer-chosen input).
+ * The diagnostic log is pointed at a throwaway directory; nothing touches
+ * the real ~/.polo-ai.
  *
  * The debug-mode branch (no hook installed) is a different process and lives
  * in logged-error-mirror-debug.isolated.ts.
@@ -31,7 +35,7 @@ const LOG_LEVELS = ['error', 'warn', 'info', 'verbose', 'debug', 'silly'] as con
 function makeScopeFake(label: string): Record<string, (...data: unknown[]) => void> {
   const scopeFake: Record<string, (...data: unknown[]) => void> = {}
   for (const level of LOG_LEVELS) {
-    scopeFake[level] = (...data: unknown[]) => { electronLogFake.processMessage({ data, level, scope: label }) }
+    scopeFake[level] = (...data: unknown[]) => { electronLogFake.logData!(data, { level, scope: label }) }
   }
   return scopeFake
 }
@@ -52,7 +56,12 @@ const electronLogFake = {
   },
   hooks: [] as unknown[],
   scope: makeScopeFake,
-  processMessage: (message: { data: unknown[]; level: string; scope?: string }) => {
+  // The real Logger.logData: normalize the options into the message and hand
+  // it to processMessage. The mirror replaces this own property once.
+  logData(data: unknown[], options?: { level?: string; scope?: string }): void {
+    this.processMessage({ data, level: options?.level ?? 'info', scope: options?.scope })
+  },
+  processMessage: (message: { data: unknown[]; level: string; scope?: string; variables?: unknown }) => {
     logCalls.push(message)
   },
 }
@@ -148,7 +157,7 @@ describe('the production error-log mirror (POO-343, CERR-07)', () => {
     mainLog.error('identical summary text')
     // A second scope through the same fake pipeline: this file only imports
     // mainLog, and the coalescing key is scope + summary.
-    electronLogFake.processMessage({ data: ['identical summary text'], level: 'error', scope: 'handler' })
+    electronLogFake.logData!(['identical summary text'], { level: 'error', scope: 'handler' })
     const records = loggedErrorRecords()
     expect(records).toHaveLength(2)
     expect(records[0]!.scope).toBe('main')
@@ -156,8 +165,10 @@ describe('the production error-log mirror (POO-343, CERR-07)', () => {
   })
 
   it('never breaks the original log call when the mirror cannot read the message', () => {
-    const poisoned = { level: 'error', scope: 'main', get data(): unknown[] { throw new Error('unreadable entry') } }
-    expect(() => electronLogFake.processMessage(poisoned as { data: unknown[]; level: string; scope?: string })).not.toThrow()
+    // An argument the summary builder cannot even enumerate (a throwing
+    // getter on the object) must not surface, let alone break the call.
+    const poisonedElement = Object.defineProperty({}, 'x', { get() { throw new Error('unreadable entry') } })
+    expect(() => electronLogFake.logData!(['entry with', poisonedElement], { level: 'error', scope: 'main' })).not.toThrow()
     // The pipeline still saw the entry (the wrapper delegates afterwards).
     expect(logCalls.at(-1)?.level).toBe('error')
     expect(() => mainLog.error('still logging normally')).not.toThrow()
@@ -166,7 +177,7 @@ describe('the production error-log mirror (POO-343, CERR-07)', () => {
 
   it('is a single wrap: installing twice does not double-mirror', () => {
     const before = logCalls.length
-    installLoggedErrorMirror(electronLogFake as unknown as { processMessage: (message: unknown, options?: unknown) => void })
+    installLoggedErrorMirror(electronLogFake)
     mainLog.error('exactly one mirror probe')
     // One record for the call, and the pipeline saw it exactly once.
     expect(logCalls.slice(before).filter(call => call.level === 'error')).toHaveLength(1)
@@ -178,6 +189,96 @@ describe('the production error-log mirror (POO-343, CERR-07)', () => {
     const tail = readDiagTail(50).filter(line => line.includes('logged_error'))
     expect(tail.some(line => JSON.parse(line).errorSummary === 'tail visibility probe delta')).toBe(true)
     expect(existsSync(DIAG_LOG_PATH)).toBe(true)
+  })
+})
+
+describe('the mirrored summary stays inside the POO-222 boundary (POO-343 review P1-2)', () => {
+  it('never persists a file-path argument (server-core readFile call-site shape)', () => {
+    mainLog.error('readFile error:', '/Users/alice/Documents/roadmap/secret-notes/automations.json', 'ENOENT-ish boom')
+    const record = loggedErrorRecords().at(-1)!
+    expect(record).toBeDefined()
+    const summary = record.errorSummary as string
+    // The plain text survives; the path (and the user's login name in it) does not.
+    expect(summary).toContain('readFile error:')
+    expect(summary).not.toContain('/Users/alice')
+    expect(summary).not.toContain('automations.json')
+    expect(JSON.stringify(record)).not.toContain('/Users/alice')
+  })
+
+  it('masks UUID-shaped identifiers (workspace/session/pane id call-site shapes)', () => {
+    const sessionId = '550e8400-e29b-41d4-a716-446655440000'
+    mainLog.error(`[browser-pane] navigate failed for ${sessionId}:`, new Error('proxy refused'))
+    const record = loggedErrorRecords().at(-1)!
+    const summary = record.errorSummary as string
+    expect(summary).toContain('[browser-pane] navigate failed for [UUID]:')
+    expect(summary).toContain('Error: proxy refused')
+    expect(JSON.stringify(record)).not.toContain(sessionId)
+    // The first Error's code still becomes errorCode.
+    const coded = new Error('store write refused')
+    ;(coded as { code?: string }).code = 'EACCES'
+    mainLog.error('session store', sessionId, coded)
+    const codedRecord = loggedErrorRecords().at(-1)!
+    expect(codedRecord.errorCode).toBe('EACCES')
+    expect(JSON.stringify(codedRecord)).not.toContain(sessionId)
+  })
+
+  it('never persists a browsed URL (browser-pane navigate call-site shape)', () => {
+    mainLog.error('navigate failed for 9b1deb4d-3d7d-4bad-9bdd-2b0d7b3dcb6d:', 'https://dashboard.example.test/settings?token=abc123def456ghi789')
+    const record = loggedErrorRecords().at(-1)!
+    const text = JSON.stringify(record)
+    expect(text).not.toContain('https://dashboard.example.test')
+    expect(text).not.toContain('abc123def456ghi789')
+  })
+
+  it('redacts a credential-named object argument whole ({"userPassword":…,"botToken":…})', () => {
+    mainLog.error('login failed with', { userPassword: 'CorrectHorseBattery!', botToken: 'bot-token-zq8w7y6x5v4u3t2s1r0q', attempts: 2 })
+    const record = loggedErrorRecords().at(-1)!
+    const text = JSON.stringify(record)
+    expect(text).not.toContain('CorrectHorseBattery!')
+    expect(text).not.toContain('bot-token-zq8w7y6x5v4u3t2s1r0q')
+    // The redacted key names stay (they carry no secret) — the summary keeps
+    // its troubleshooting value around them.
+    expect(record.errorSummary).toContain('[REDACTED]')
+    expect(record.errorSummary).toContain('attempts')
+  })
+
+  it('bounds an arbitrary rejection-reason object argument (unhandledRejection call-site shape)', () => {
+    const unserializable = { get reason(): unknown { throw new Error('nope') } }
+    const oversized = { blob: 'x'.repeat(5000), password: 'CorrectHorseBattery!' }
+    mainLog.error('Unhandled rejection at:', Promise.resolve('x'), 'reason:', unserializable)
+    mainLog.error('Unhandled rejection at:', Promise.resolve('x'), 'reason:', oversized)
+    const records = loggedErrorRecords().slice(-2)
+    for (const record of records) {
+      expect((record.errorSummary as string).length).toBeLessThanOrEqual(201)
+      expect(JSON.stringify(record)).not.toContain('CorrectHorseBattery!')
+      expect(JSON.stringify(record)).not.toContain('x'.repeat(500))
+    }
+    // A promise argument serializes to an empty stub, never its resolved value.
+    expect(records[0]!.errorSummary).toContain('Unhandled rejection at:')
+  })
+})
+
+describe('renderer-originated entries never mirror (POO-343 review P2-2)', () => {
+  it('a page-crafted processMessage call (electron-log IPC shape) leaves no logged_error', () => {
+    const before = logCalls.length
+    // Exactly what electron-log's IPC handler feeds processMessage
+    // (`node_modules/electron-log/src/main/index.js`): renderer-chosen level,
+    // scope, data — with the processType variable and without one.
+    electronLogFake.processMessage({
+      data: ['forged renderer error password=hunter2'],
+      level: 'error',
+      scope: 'forged-scope',
+      variables: { processType: 'renderer' },
+    })
+    electronLogFake.processMessage({
+      data: ['forged renderer error without variables'],
+      level: 'error',
+      scope: 'forged-scope',
+    })
+    expect(logCalls.length).toBe(before + 2)
+    // Neither variant produced a record: the mirror sits at `logData`, which
+    // the IPC handler never calls, so the page cannot mint logged_error.
+    expect(loggedErrorRecords().some(record => (record.errorSummary as string).includes('forged renderer error'))).toBe(false)
   })
 })
 

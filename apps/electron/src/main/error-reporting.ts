@@ -49,6 +49,10 @@ import { join } from 'node:path'
 import { app } from 'electron'
 import * as Sentry from '@sentry/electron/main'
 import { loadConfigDefaults, loadStoredConfigReadonly } from '@polo-ai/shared/config/storage'
+// POO-343 review (P3): the sink only runs in a packaged build — the same
+// signal the logger module resolves for debug mode (`./logger` imports no
+// module of this file, so there is no cycle).
+import { isDebugMode } from './logger'
 import {
   onDiagEvent,
   writeDiagEvent,
@@ -215,10 +219,14 @@ export function initErrorReporting(init: ErrorReportingInit): void {
   // flush time, so turning the toggle off stops both channels at once. The
   // enqueue-time/status admin URL goes through the read-only loader (the
   // init read discipline above); the actual send resolves through the same
-  // `getAdminUrl` the one-click feedback flow uses.
+  // `getAdminUrl` the one-click feedback flow uses. POO-343 review (P3): a
+  // dev (non-packaged) build must not mirror its errors to the bundled
+  // production admin URL — the sink only runs when this is a packaged build,
+  // the same signal `logger.ts` uses for debug mode.
   initErrorEventSink({
     isReportingEnabled: () => reportingToggledOn,
     resolveAdminUrlReadonly: getAdminUrlReadonly,
+    isPackagedBuild: () => !isDebugMode,
   })
 
   Sentry.init({
@@ -289,21 +297,25 @@ export function initErrorReporting(init: ErrorReportingInit): void {
  * after the diagnostic log starts (before then, `writeDiagEvent` is inert).
  * POO-343: `sink` says whether the polo-admin client-error mirror has
  * somewhere to send to — answers "why does the server see no client errors"
- * without opening a debugger.
+ * without opening a debugger. POO-343 review (P3): a config that cannot be
+ * READ at startup (`config-defaults.json` missing before `ensureConfigDir()`)
+ * is reported as `pending`, not `unconfigured` — the sink queues for a lazy
+ * re-resolution and mirrors once the config exists, so claiming a permanent
+ * "unconfigured" would mislead the diagnostics page.
  */
 export function startErrorReportingForwarding(): void {
-  const sinkConfigured = (() => {
+  const sinkState = (() => {
     try {
-      return isErrorEventSinkConfigured()
+      return isErrorEventSinkConfigured() ? 'configured' as const : 'unconfigured' as const
     } catch {
-      return false
+      return 'pending' as const
     }
   })()
   writeDiagEvent({
     event: 'error_reporting_status',
     configured: reportingConfigured,
     enabled: reportingToggledOn,
-    sink: sinkConfigured ? 'configured' : 'unconfigured',
+    sink: sinkState,
   })
 }
 

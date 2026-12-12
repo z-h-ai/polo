@@ -9,7 +9,11 @@ import type {
 } from '@polo-ai/messaging-gateway'
 // POO-343: the production error-log mirror writes into the diagnostic log.
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
-import { scrubDiagString } from '@polo-ai/shared/diagnostics/sanitize'
+import {
+  pathlessDiagSummary,
+  redactDeep,
+  scrubDiagString,
+} from '@polo-ai/shared/diagnostics/sanitize'
 
 /**
  * Resolve debug mode deterministically across runtimes.
@@ -86,15 +90,25 @@ export const searchLog = log.scope('search')
  * info are never mirrored, and in debug mode the debug log already holds
  * everything — there the behavior is unchanged.
  *
- * The mirror is installed at `processMessage`, not through `log.hooks.push`:
- * hooks run inside electron-log's per-transport loop
- * (`node_modules/electron-log/src/core/logger.js`, the `hooks.reduce` sits in
- * the `for (const [transName, transFn] of this.transportEntries(...))` loop),
- * and in production every transport of the main logger is disabled above
- * (`file.level = false`, `console.level = false`, the ipc transport resolves
- * to `false` when packaged, remote ships disabled) — a hook would never
- * fire. `processMessage` is the single entry every scoped and unscoped call
- * funnels through (`logData`), regardless of transports. One wrapper, once.
+ * The mirror is installed at `logData`, not through `log.hooks.push` and not
+ * at `processMessage`:
+ * - hooks run inside electron-log's per-transport loop
+ *   (`node_modules/electron-log/src/core/logger.js`, the `hooks.reduce` sits
+ *   in the `for (const [transName, transFn] of this.transportEntries(...))`
+ *   loop), and in production every transport of the main logger is disabled
+ *   above (`file.level = false`, `console.level = false`, the ipc transport
+ *   resolves to `false` when packaged, remote ships disabled) — a hook would
+ *   never fire.
+ * - `processMessage` is fed by electron-log's IPC handler
+ *   (`node_modules/electron-log/src/main/index.js`) with whatever a renderer
+ *   page chose to send — level, scope and all — so a page could mint
+ *   `logged_error` records with a forged scope (POO-343 review P2-2). Every
+ *   MAIN-origin call funnels through `logData` (the scope factory calls
+ *   `logger.logData(d, { level, scope })`, the error handler calls
+ *   `this.error` → `logData`); the IPC handler calls `processMessage`
+ *   directly and never reaches `logData`. Wrapping `logData` mirrors exactly
+ *   the main process's own calls and makes forged IPC traffic invisible to
+ *   the mirror by construction.
  *
  * The mirror never throws and never recurses: the diagnostic writer does not
  * call electron-log, and a guard flag breaks any accidental re-entry. Every
@@ -103,11 +117,81 @@ export const searchLog = log.scope('search')
 let loggedErrorMirrorInstalled = false
 let mirroringLoggedError = false
 
-/** The shape electron-log hands a hook (a subset of `LogMessage`). */
+/** A subset of the electron-log `LogMessage` the mirror reads. */
 interface ElectronLogMessageLike {
   data?: unknown[]
   level?: string
   scope?: string
+}
+
+/**
+ * POO-343 review (P1-2): a UUID-shaped run — session ids, workspace ids, pane
+ * ids ride main-process error lines (`[browser-pane] navigate failed for
+ * <id>: …`). Masked before the scrub; the opaque-run rules cannot see them
+ * (the hyphens break every run).
+ */
+const LOGGED_ERROR_UUID_PATTERN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g
+
+/**
+ * The most a non-Error object argument may contribute to the summary before
+ * the final scrub, and the most own enumerable entries of it that are read —
+ * the stringify input is bounded before stringifying (POO-343 review P1-2),
+ * so a huge payload argument costs neither the stringify nor the log.
+ */
+const MAX_OBJECT_SUMMARY_CHARS = 300
+const MAX_OBJECT_SUMMARY_KEYS = 8
+
+function maskUuids(value: string): string {
+  return value.replace(LOGGED_ERROR_UUID_PATTERN, '[UUID]')
+}
+
+/**
+ * A shallow, bounded projection of a non-Error object argument. Plain objects
+ * and arrays keep their first entries; anything else (a promise, a class
+ * instance) is handed to `JSON.stringify` as-is — a promise serializes to
+ * `{}`, so the arbitrary rejection-reason argument stays a bounded stub.
+ */
+function boundedSummaryObject(item: object): unknown {
+  if (Array.isArray(item)) return item.slice(0, MAX_OBJECT_SUMMARY_KEYS)
+  const out: Record<string, unknown> = {}
+  let kept = 0
+  for (const [key, value] of Object.entries(item)) {
+    if (kept >= MAX_OBJECT_SUMMARY_KEYS) break
+    out[key] = value
+    kept += 1
+  }
+  return out
+}
+
+/**
+ * One summary part for one log argument, built only from shapes the
+ * diagnostic log may hold (POO-222):
+ * - an `Error` contributes `name: message` through the path rule — an fs
+ *   failure's message keeps the errno/syscall vocabulary and loses the file
+ *   path (`packages/server-core`'s readFile failures);
+ * - a string argument goes through the path rule, UUID masking and the
+ *   scrub — a browsed URL or a path argument cannot survive (`[omitted]`);
+ * - any other non-null argument is stringified through `redactDeep` —
+ *   a key that names a credential (`userPassword`, `botToken`) is replaced
+ *   whole, whatever its value — from a bounded input into a bounded output.
+ * Returns `undefined` when the argument contributes nothing.
+ */
+function summaryPartOf(item: unknown): string | undefined {
+  if (item instanceof Error) {
+    return pathlessDiagSummary(`${item.name}: ${item.message}`, item)
+  }
+  if (typeof item === 'string') {
+    const pathless = pathlessDiagSummary(item, undefined)
+    return pathless.length > 0 ? maskUuids(pathless) : undefined
+  }
+  if (item === null || item === undefined) return undefined
+  try {
+    const json = JSON.stringify(redactDeep(boundedSummaryObject(item as object)))
+    if (typeof json !== 'string' || json.length === 0) return undefined
+    return maskUuids(json.length > MAX_OBJECT_SUMMARY_CHARS ? `${json.slice(0, MAX_OBJECT_SUMMARY_CHARS)}…` : json)
+  } catch {
+    return '[unserializable]'
+  }
 }
 
 /**
@@ -128,16 +212,9 @@ function mirrorLoggedError(message: ElectronLogMessageLike): void {
       if (item instanceof Error) {
         const code = (item as { code?: unknown }).code
         if (!errorCode && typeof code === 'string' && code.length > 0) errorCode = code
-        parts.push(`${item.name}: ${item.message}`)
-        continue
       }
-      if (typeof item === 'string') {
-        parts.push(item)
-        continue
-      }
-      if (item !== undefined && item !== null) {
-        try { parts.push(JSON.stringify(item)) } catch { parts.push('[unserializable]') }
-      }
+      const part = summaryPartOf(item)
+      if (part !== undefined) parts.push(part)
     }
     // `scrubDiagString` is the ≤ 200-character bound (it redacts first, then
     // truncates with an ellipsis); an empty entry mirrors nothing.
@@ -157,22 +234,37 @@ function mirrorLoggedError(message: ElectronLogMessageLike): void {
 }
 
 /**
- * Install the mirror exactly once, wrapping `processMessage`. Exported so
- * the test can install it against a mocked logger; the module scope installs
- * it at import time in non-debug mode only.
+ * The shape the mirror wraps: electron-log's Logger exposes `logData` (bound
+ * in its constructor), and the scope factory plus every level method call it.
  */
-export function installLoggedErrorMirror(target: { processMessage: (message: ElectronLogMessageLike, options?: unknown) => void }): void {
-  if (loggedErrorMirrorInstalled) return
+export interface LoggedErrorMirrorTarget {
+  logData?: (data: unknown[], options?: { level?: string; scope?: string }) => void
+}
+
+/**
+ * Install the mirror exactly once, wrapping `logData` — the seam the IPC
+ * handler never calls (see the module comment). Exported so the test can
+ * install it against a mocked logger; the module scope installs it at import
+ * time in non-debug mode only.
+ *
+ * POO-343 review (P3): a missing seam — electron-log's shape changed — must
+ * disable the mirror, never crash the import that runs at startup. Returns
+ * whether the mirror was installed.
+ */
+export function installLoggedErrorMirror(target: LoggedErrorMirrorTarget): boolean {
+  if (loggedErrorMirrorInstalled) return true
+  const previousLogData = target.logData
+  if (typeof previousLogData !== 'function') return false
   loggedErrorMirrorInstalled = true
-  const previousProcessMessage = target.processMessage.bind(target)
-  target.processMessage = (message: ElectronLogMessageLike, options?: unknown) => {
-    mirrorLoggedError(message)
-    previousProcessMessage(message, options)
+  target.logData = (data, options) => {
+    mirrorLoggedError({ data, level: options?.level, scope: options?.scope })
+    previousLogData.call(target, data, options)
   }
+  return true
 }
 
 if (!isDebugMode) {
-  installLoggedErrorMirror(log as unknown as { processMessage: (message: ElectronLogMessageLike, options?: unknown) => void })
+  installLoggedErrorMirror(log as unknown as LoggedErrorMirrorTarget)
 }
 
 /**

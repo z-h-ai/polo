@@ -25,7 +25,10 @@
  *   is still signed in (POO-227, third round: the failure event must carry
  *   no account hash, the event after it the signed-in account's again), and
  *   the settings toggle through its production RPC channel — off stops the
- *   envelopes, on resumes them.
+ *   envelopes AND the mirror (one batch is queued while on, the toggle stays
+ *   off past the mirror's 10 s flush interval, and neither the queued batch
+ *   nor the off-window captures reach the recorder: CERR-03 with the
+ *   POO-343 review P2-4 hold), on resumes them.
  * - `unconfigured`: no ingest URL. The app works as usual — the login page,
  *   a refused and an accepted sign-in — while the receiver sees nothing.
  * - `queue-stage`: the ingest URL is a closed port; one capture lands in the
@@ -558,21 +561,30 @@ async function runReporting(): Promise<void> {
   if (!refusedNonBoolean || !isErrorReportingEnabled()) {
     throw new Error(`setErrorReportingEnabled accepted a non-boolean (refused: ${refusedNonBoolean}, enabled: ${isErrorReportingEnabled()})`)
   }
-  const beforeOff = await waitForQuietReceiver()
-  // POO-343: the polo-admin mirror shares the same gate — while the toggle
-  // is off, no client-errors batch leaves either (CERR-03).
   const mirrorBeforeOff = await waitForMirrorQuiet()
+  // POO-343 review (P2-4): give CERR-03 real coverage — one capture while
+  // still ON queues a mirror batch (below the batch size, so its 10 s flush
+  // timer is armed and nothing has left yet), then the toggle goes off and
+  // STAYS off past the mirror's flush interval. A queued batch whose timer
+  // fires while off must find the queue dropped; the off-window captures
+  // must never be enqueued. The recorder's counts after the hold prove both.
+  Sentry.captureException(new Error('mirror queued just before toggle off'))
+  await waitForQuietReceiver()
+  const envelopesBeforeOff = (await readFixtureEnvelopes()).requestCount
+  const mirrorPostsBeforeOff = await readClientErrorsCount()
   await setReportingThroughProductionChannel(false)
   Sentry.captureException(new Error(`captured while toggle off password=${TOGGLE_OFF_SECRET}`))
   await evaluate(`console.error('renderer console while toggle off token=${TOGGLE_OFF_SECRET}')`)
-  await new Promise(resolve => setTimeout(resolve, 1_500))
+  // The hold: longer than ERROR_EVENT_SINK_FLUSH_INTERVAL_MS (10 s), so a
+  // queued batch's timer fires inside the off window.
+  await new Promise(resolve => setTimeout(resolve, 11_500))
   const afterOff = (await readFixtureEnvelopes()).requestCount
-  if (afterOff !== beforeOff) {
-    throw new Error(`Envelopes left while the toggle was off: ${beforeOff} -> ${afterOff}`)
+  if (afterOff !== envelopesBeforeOff) {
+    throw new Error(`Envelopes left while the toggle was off: ${envelopesBeforeOff} -> ${afterOff}`)
   }
   const mirrorAfterOff = await readClientErrorsCount()
-  if (mirrorAfterOff !== mirrorBeforeOff) {
-    throw new Error(`Client-error batches left while the toggle was off: ${mirrorBeforeOff} -> ${mirrorAfterOff}`)
+  if (mirrorAfterOff !== mirrorPostsBeforeOff) {
+    throw new Error(`Client-error batches left while the toggle was off: ${mirrorPostsBeforeOff} -> ${mirrorAfterOff}`)
   }
   // On again: reporting resumes.
   await setReportingThroughProductionChannel(true)
