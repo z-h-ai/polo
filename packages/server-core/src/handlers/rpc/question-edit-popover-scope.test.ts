@@ -3,6 +3,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'os'
 import { dirname, join, resolve as resolvePath } from 'path'
+// Environment closure (POO-333 组E) — MUST stay above every product import:
+// this module injects a sandboxed POLO_AI_CONFIG_DIR before config/paths.ts
+// captures CONFIG_DIR at module load.
+import './__tests__/rpc-question-scope-env-closure'
 import * as serverCoreDomain from '@polo-ai/server-core/domain'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { RpcServer } from '@polo-ai/server-core/transport'

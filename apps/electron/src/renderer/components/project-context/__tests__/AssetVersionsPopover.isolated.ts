@@ -29,6 +29,16 @@ mock.module('sonner', () => {
   return { toast, Toaster: () => null }
 })
 
+// The overlay chain (Markdown/PDF preview blocks in @polo-ai/ui) uses Vite-style
+// `?url` asset imports bun cannot load — stub them before the component import
+// (POO-333 组B).
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+mock.module('@extend-ai/react-xlsx/duke_sheets_wasm_bg.wasm?url', () => ({
+  default: 'data:application/wasm,',
+}))
+
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { I18nextProvider } = await import('react-i18next')

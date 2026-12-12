@@ -5,17 +5,38 @@
  * Tests model/thinking configuration, permission mode, source management,
  * and lifecycle management.
  */
-import { describe, it, expect, beforeEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterAll } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AbortReason } from '../backend/types.ts';
 import { RootedSessionStorage } from '../../sessions/session-storage.ts';
+import { setBundledAssetsRoot, clearBundledAssetsRoot } from '../../utils/paths.ts';
+import { BUNDLED_SKILLS_ASSET_DIRNAME } from '../../skills/bundled.ts';
 import {
   TestAgent,
   createMockBackendConfig,
   createMockSource,
   collectEvents,
 } from './test-utils.ts';
+
+// Environment closure (POO-333 组E): chat() prepends a `<native_skill_discovery>`
+// section built from the bundled skill tier, which getBundledSkillsRoot()
+// resolves from process.cwd() candidates — in a dev checkout that is the real
+// `apps/electron/resources/builtin-skills` tree, so `chat('test message')`
+// reached the backend with machine-specific skill discovery prepended. Point
+// the bundled assets root at an EMPTY sandbox directory so every test in this
+// file runs against the "no installed skills" baseline (the discovery section
+// then collapses to '' and messages pass through verbatim).
+const bundledSandboxRoot = mkdtempSync(join(tmpdir(), 'polo-base-agent-bundled-'));
+mkdirSync(join(bundledSandboxRoot, 'resources', BUNDLED_SKILLS_ASSET_DIRNAME), { recursive: true });
+setBundledAssetsRoot(bundledSandboxRoot);
+
+afterAll(() => {
+  clearBundledAssetsRoot();
+  rmSync(bundledSandboxRoot, { recursive: true, force: true });
+});
 
 describe('BaseAgent', () => {
   let agent: TestAgent;
@@ -173,15 +194,24 @@ describe('BaseAgent', () => {
     });
 
     it('should inject the runtime session storage into prompt paths', () => {
-      const sessionsRoot = join(tmpdir(), 'polo-cli-prompt-storage', 'sessions');
+      // mkdtemp on purpose: the root must physically exist. A purely virtual
+      // `join(tmpdir(), …)` path makes assertControlledPath walk the missing
+      // ancestors, and under a clean env (TMPDIR unset → '/tmp', itself a
+      // symlink on macOS) that walk fail-closes with "Refusing unsafe CLI
+      // sessions ancestor".
+      const sessionsRoot = mkdtempSync(join(tmpdir(), 'polo-cli-prompt-storage-'));
       const config = createMockBackendConfig();
       config.sessionStorage = new RootedSessionStorage(sessionsRoot);
       const rootedAgent = new TestAgent(config);
 
-      const context = rootedAgent.getPromptBuilder().buildContextParts({}).join('\n');
-      expect(context).toContain(join(sessionsRoot, config.session!.id, 'plans'));
-      expect(context).toContain(join(sessionsRoot, config.session!.id, 'data'));
-      expect(context).toContain(join(sessionsRoot, config.session!.id));
+      try {
+        const context = rootedAgent.getPromptBuilder().buildContextParts({}).join('\n');
+        expect(context).toContain(join(sessionsRoot, config.session!.id, 'plans'));
+        expect(context).toContain(join(sessionsRoot, config.session!.id, 'data'));
+        expect(context).toContain(join(sessionsRoot, config.session!.id));
+      } finally {
+        rmSync(sessionsRoot, { recursive: true, force: true });
+      }
     });
   });
 

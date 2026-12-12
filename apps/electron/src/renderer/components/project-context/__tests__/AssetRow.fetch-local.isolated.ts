@@ -46,11 +46,32 @@ mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
   useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
+// POO-333 组B: ProjectFileLibrary now reads the AppShell context
+// (isCompactMode for the layout); this suite renders the library standalone,
+// so a neutral non-compact value keeps the read closed.
+mock.module('@/context/AppShellContext', () => ({
+  AppShellProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useAppShellContext: () => ({ isCompactMode: false }),
+  useOptionalAppShellContext: () => ({ isCompactMode: false }),
+}))
+// POO-333 组B: ProjectFileLibrary registers itself as a dismissible layer; the
+// standalone render has no provider, so the registration becomes a no-op.
+mock.module('@/context/DismissibleLayerContext', () => ({
+  DismissibleLayerProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useDismissibleLayerRegistry: () => ({ registerLayer: () => () => {} }),
+  useRegisterDismissibleLayer: () => {},
+}))
 // POO-304 (D10): AssetRow now imports `isPreviewableFileName` from the same
 // barrel — the mock carries the REAL classification module (pure extension
 // sets, no react-pdf in its import graph).
 mock.module('@polo-ai/ui', async () => {
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
+  // SourceNoticeIcon needs the Tooltip family and the overlay chain pulls the
+  // Office renderers; neither surface is exercised by this suite, so passthrough
+  // / null stubs keep the barrel imports closed (POO-333 组B).
+  const Tooltip = ({ children }: { children?: unknown }) => children ?? null
+  const TooltipTrigger = ({ children }: { children?: unknown }) => children ?? null
+  const TooltipContent = ({ children }: { children?: unknown }) => children ?? null
   return {
     CodeBlock: () => null,
     FullscreenOverlayBaseHeader: () => null,
@@ -62,6 +83,11 @@ mock.module('@polo-ai/ui', async () => {
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
+    Tooltip,
+    TooltipTrigger,
+    TooltipContent,
+    OfficePreview: () => null,
+    OfficeTextVersion: () => null,
   }
 })
 mock.module('@/components/ui/dropdown-menu', () => ({

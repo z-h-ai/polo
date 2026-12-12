@@ -201,18 +201,19 @@ describe('SkillInfoPage Creator Skill interactions', () => {
       archiveChecksum: installation.archiveChecksum,
       status: 'active',
     })
-    let confirmation = ''
-    window.confirm = mock(message => {
-      confirmation = String(message)
-      return true
-    })
     renderPage()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Delete Skill' }))
 
+    // The destructive confirmation is the shared async ConfirmDialog, not the
+    // retired native window.confirm: the copy still promises a permanent,
+    // irreversible delete before the force-delete uninstall runs.
+    const dialog = await screen.findByTestId('skill-force-delete-confirm')
+    expect(dialog.textContent).toContain('Permanently delete')
+    expect(dialog.textContent).toContain('cannot be undone')
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+
     await waitFor(() => {
-      expect(confirmation).toContain('Permanently delete')
-      expect(confirmation).toContain('cannot be undone')
       expect(uninstallInputs).toHaveLength(1)
       expect(uninstallInputs[0]).toMatchObject({
         workspaceId: 'workspace-one',
