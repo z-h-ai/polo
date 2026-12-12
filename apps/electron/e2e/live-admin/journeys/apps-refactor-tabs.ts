@@ -645,17 +645,43 @@ async function cmdTabs(argv: string[]): Promise<void> {
 
     // ---- APPTAB-04：菜单「保存到本机」存 B、「保存到空间」存 A；失败提示尝试；首页记录
     await stepGuard('APPTAB-04', async () => {
-      // 保存到本机（B 的页签还开着，先确保 B 当前）。
+      // 保存到本机（B 的页签还开着，先确保 B 当前）。B 可能已在上次运行保存过——
+      // 菜单条目文字会变成「取消保存到本机」且对已存应用再点没有可见变化：
+      // 状态感知——已存先取消一次，回到未存态再做干净的保存取证。
       await clickTab(main, tabB)
+      let alreadySaved = false
+      {
+        const items = await openCanvasMenuAndRead(main)
+        const devItem = items.find((i) => i.testid === 'browser-area-canvas-menu-save-device')
+        if (!devItem) throw new Error('菜单里没有「保存到本机」条目')
+        alreadySaved = (devItem.text || '').includes('取消')
+        if (alreadySaved) {
+          const { clickAt } = await import('../cdp.ts')
+          await clickAt(main, devItem.x, devItem.y)
+          await sleep(300)
+          await pressEscapeSafe(main)
+          await sleep(2000)
+          log('B 已是保存到本机态：先取消，再做干净的保存取证')
+        }
+      }
       const dev = await clickCanvasMenuItem(main, 'saveDevice')
       if (!dev.clicked) throw new Error(`菜单里没有「保存到本机」条目（读到的条目见 openCanvasMenuAndRead）`)
       const devToasts = await waitToasts(main)
       await sleep(1500)
       const devButton = await findCardButtonText(main, appB, 'saveDevice')
       await screenshotTo(main, outDir, 'APPTAB-04-save-device')
-      // 保存到空间：先把 A 重新打开成页签。
-      const reopen = await clickCardOpenInPane(main, appA)
-      if (!reopen.clicked) throw new Error('A 卡片重新打开失败')
+      // 保存到空间：先把 A 重新打开成页签（失败就恢复会话视图再试，最多 3 次——
+      // 内嵌卡片可能被顶层浏览器页签视图盖住或处于零矩形瞬态）。
+      let reopen: { clicked: boolean; text: string | null } = { clicked: false, text: null }
+      for (let attempt = 1; attempt <= 3 && !reopen.clicked; attempt++) {
+        reopen = await clickCardOpenInPane(main, appA)
+        if (reopen.clicked) break
+        log(`第 ${attempt} 次重开 A 失败，恢复会话视图后重试`)
+        await enterProject(main, projectId)
+        await openSessionFromList(main, sessionId, 45_000)
+        await sleep(1500)
+      }
+      if (!reopen.clicked) throw new Error('A 卡片重新打开失败（重试 3 次，含会话视图恢复）')
       await waitAreaStable(main, { predicate: (x) => x.tabs.some((t) => t.tabId === tabA), label: 'A 页签重新出现', timeoutMs: 15_000 })
       const space = await clickCanvasMenuItem(main, 'saveSpace')
       if (!space.clicked) throw new Error('菜单里没有「保存到空间」条目')
@@ -695,10 +721,12 @@ async function cmdTabs(argv: string[]): Promise<void> {
         homeNote = { status: 'not_recorded', reason: redactSecrets(homeError instanceof Error ? homeError.message : String(homeError)).slice(0, 160) }
       }
       await ensureSessionOpen(main, pointer, projectId, sessionId)
-      const devPassed = devToasts.length > 0 || Boolean(devButton)
-      const spacePassed = spaceToasts.length > 0 || Boolean(spaceButton)
+      // 提示可能闪过没读到：卡片按钮状态变化（取消保存到本机 / 已保存到空间）同样是成功证据。
+      const devPassed = devToasts.length > 0 || Boolean(devButton && devButton.includes('取消'))
+      const spacePassed = spaceToasts.length > 0 || Boolean(spaceButton && spaceButton.includes('已保存'))
       return {
         passed: devPassed && spacePassed,
+        already_saved_before: alreadySaved,
         save_device: { passed: devPassed, toasts: devToasts, button_text_after: devButton },
         save_space: { passed: spacePassed, toasts: spaceToasts, button_text_after: spaceButton },
         failure_hint: failure,
@@ -771,9 +799,35 @@ async function cmdTabs(argv: string[]): Promise<void> {
       }
     })
 
-    // ---- APPTAB-08：新会话 2 无会话 1 页签；切回会话 1 页签在
+    // ---- APPTAB-08：另一条会话里无会话 1 页签；切回会话 1 页签在
+    // 会话 2 必须是真实会话：草稿会话（未发首条消息）沿用仍选中的会话 1 的右栏，
+    // 不能作为跨会话隔离的判据。优先复用会话列表里已有的另一条真实会话；
+    // 没有才新建并发一条短消息。
     await stepGuard('APPTAB-08', async () => {
-      await startNewSession(main)
+      const otherRow = await evaluate<string | null>(main, `(() => {
+        const rows = Array.from(document.querySelectorAll('[data-testid="session-row"]'))
+        for (const r of rows) {
+          const m = (r.getAttribute('id') || '').match(/^item-(.+)$/)
+          if (m && m[1] !== ${JSON.stringify(sessionId)}) return m[1]
+        }
+        return null
+      })()`)
+      let session2Kind: 'existing' | 'created'
+      let session2Id: string | null = otherRow
+      if (session2Id) {
+        session2Kind = 'existing'
+        log(`切到已有的另一条真实会话 ${session2Id}`)
+        await ensureSessionOpen(main, pointer, projectId, session2Id)
+      } else {
+        session2Kind = 'created'
+        await startNewSession(main)
+        await typeComposer(main, '用一句话回答：你好')
+        await sendMessage(main)
+        const turn2 = await waitTurnEnd(main, { timeoutMs: 120_000 })
+        session2Id = await currentSessionId(main)
+        if (!session2Id) throw new Error('会话 2 建立失败（发出短消息后路线里没有会话 id）')
+        void turn2
+      }
       await sleep(1500)
       const s2 = await readAreaState(main)
       const carriers = await listAppCarrierTargets(cdp)
@@ -788,6 +842,8 @@ async function cmdTabs(argv: string[]): Promise<void> {
       await screenshotTo(main, outDir, 'APPTAB-08-back-on-session1')
       return {
         passed: canvasTabsInS2.length === 0 && s1.tabs.some((t) => t.tabId === tabA) && s1.tabs.some((t) => t.tabId === tabB),
+        session2_id: session2Id,
+        session2_kind: session2Kind,
         session2_no_canvas_tabs: canvasTabsInS2.length === 0,
         session2_canvas_tabs: canvasTabsInS2.map((t) => t.tabId),
         session2_carrier_targets: carriers.map((t) => t.appId),
@@ -932,9 +988,11 @@ async function cmdPopout(argv: string[]): Promise<void> {
       timeoutMs: 20_000,
     })
     await clickTab(main, tabB)
-    const currentB = (await readAreaState(main)).tabs.find((t) => t.selected)?.tabId === tabB
+    const sSelB = await waitAreaStable(main, { predicate: (s) => s.tabs.find((t) => t.selected)?.tabId === tabB, label: '收回后当前页签切到 B', timeoutMs: 8_000 })
     await clickTab(main, tabA)
-    const currentA = (await readAreaState(main)).tabs.find((t) => t.selected)?.tabId === tabA
+    const sSelA = await waitAreaStable(main, { predicate: (s) => s.tabs.find((t) => t.selected)?.tabId === tabA, label: '收回后当前页签切回 A', timeoutMs: 8_000 })
+    const currentB = sSelB.tabs.find((t) => t.selected)?.tabId === tabB
+    const currentA = sSelA.tabs.find((t) => t.selected)?.tabId === tabA
     await screenshotTo(main, outDir, 'after-return')
     result.return_to_sidebar = {
       carrier_gone: carrierGone,

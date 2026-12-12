@@ -102,7 +102,7 @@ export const SEL = {
   sash: '[role="separator"][aria-label]',
   dropdownItem: '[data-simple-dropdown-item="true"]',
   placeholder: (appId: string) => `[data-genui-canvas-placeholder="${appId}"]`,
-  sessionRow: (sessionId: string) => `[data-testid="session-row"][data-session-id="${sessionId}"]`,
+  sessionRow: (sessionId: string) => `[data-testid="session-row"][id="item-${sessionId}"]`,
   accountMenu: '[data-testid="topbar-account"]',
   logoutConfirm: '[data-testid="topbar-logout-confirm"]',
   confirmAction: '[data-testid="confirm-dialog-action"]',
@@ -765,12 +765,19 @@ export async function clickTabClose(main: CdpSession, tabId: string, timeoutMs =
 
 /** 对触发按钮派发 keydown（Enter）开启 ⋯ 菜单（真实用户路径），随后读条目。 */
 export async function openCanvasMenuAndRead(main: CdpSession): Promise<Array<MenuItemReading & { x: number; y: number }>> {
-  const focused = await evaluate<boolean>(main, `(() => {
-    const el = document.querySelector('[data-testid="browser-area-canvas-menu"]')
-    if (!el) return false
-    el.focus()
-    return document.activeElement === el
-  })()`)
+  // 切页签后 nav 行重渲有延迟：触发按钮出现并聚焦成功才算就绪（5 秒窗）。
+  const deadline = Date.now() + 5_000
+  let focused = false
+  for (;;) {
+    focused = await evaluate<boolean>(main, `(() => {
+      const el = document.querySelector('[data-testid="browser-area-canvas-menu"]')
+      if (!el) return false
+      el.focus()
+      return document.activeElement === el
+    })()`).catch(() => false)
+    if (focused || Date.now() >= deadline) break
+    await sleep(300)
+  }
   if (!focused) throw new CdpError('⋯ 菜单触发按钮不存在或无法聚焦（当前活动页签不是应用页签？）')
   const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }
   await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...enter }, main.sessionId)
@@ -920,18 +927,17 @@ export async function findCardButton(main: CdpSession, appId: string, kind: 'ope
   for (;;) {
     const found = await evaluate<CardButtonHit & { covered?: boolean } | 'NO_BUTTON' | 'COVERED' | 'NO_CARD' | 'NO_CONTAINER' | null>(main, findExpression)
     if (found && typeof found === 'object' && found.covered !== true) return found as CardButtonHit
-    if (found === 'NO_BUTTON' || found === 'NO_CONTAINER') return null
     if (Date.now() >= deadline) return null
+    // NO_BUTTON 可能是零矩形瞬态（卡片头部渲染中/隐藏壳恢复中）——同样重试到截止。
     // 卡片不在 DOM：滚聊天视口把它带回来（上限 ~14 步），滚完等虚拟列表渲染。
-    if (scrolls < 14) {
+    if (found === 'NO_CARD' && scrolls < 14) {
       const dir = await evaluate<string>(main, scrollStep).catch(() => 'NO_VIEWPORT')
       scrolls++
       if (dir === 'NO_VIEWPORT') return null
-      if (dir === 'down' && scrolls > 14) return null
       await sleep(450)
       continue
     }
-    return null
+    await sleep(500)
   }
 }
 
@@ -1053,13 +1059,23 @@ export async function readCarrierWindow(carrier: CdpSession): Promise<CarrierRea
   })()`)
 }
 
-/** 等独立窗口 page 目标出现并附着（URL 含 browser-area.html）。 */
+/** 等独立窗口 page 目标出现并附着（URL 含 browser-area.html），并等页签 mirror 填充。 */
 export async function attachCarrierWindow(cdp: CdpClient, timeoutMs = 20_000): Promise<{ session: CdpSession; target: CdpTargetInfo } | null> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     const targets = await listTargets(cdp)
     const carrier = targets.find((t) => t.type === 'page' && /browser-area\.html/.test(t.url || ''))
-    if (carrier) return { session: await attachTarget(cdp, carrier), target: carrier }
+    if (carrier) {
+      const session = await attachTarget(cdp, carrier)
+      // 独立窗口的 mirror 从主窗口广播填充，附着后立刻读会是空的——等页签出现。
+      const mirrorDeadline = Date.now() + 10_000
+      for (;;) {
+        const state = await readCarrierWindow(session)
+        if (state.tabs.length > 0 || state.returnButton) return { session, target: carrier }
+        if (Date.now() >= mirrorDeadline) return { session, target: carrier }
+        await sleep(400)
+      }
+    }
     if (Date.now() >= deadline) return null
     await sleep(500)
   }
@@ -1427,7 +1443,7 @@ export async function openSessionFromList(main: CdpSession, sessionId: string, t
   let found = false
   for (;;) {
     found = await evaluate<boolean>(main, `(() => {
-      const row = document.querySelector('[data-testid="session-row"][data-session-id="${sessionId}"]')
+      const row = document.querySelector('[data-testid="session-row"][id="item-${sessionId}"]')
       if (!row) return false
       row.scrollIntoView({ block: 'center' })
       return true
