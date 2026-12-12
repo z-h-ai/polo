@@ -539,6 +539,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // handoff); the handoff ticket must never cross a workspace server.
   RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES,
   RPC_CHANNELS.admin.CONSOLE_HANDOFF,
+  // POO-338: the browser-login flow rides this device's own admin origin —
+  // its two secrets and the minted tokens must never cross a workspace server.
+  RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT,
+  RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL,
   // POO-225: backs up and rebuilds the device's own unreadable credential
   // file under the local write lock; never proxied to a workspace server
   // (unlike credentials.HEALTH_CHECK, which is remote-eligible).

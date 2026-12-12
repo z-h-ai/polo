@@ -1352,6 +1352,19 @@ interface LoadedLocalSkillPackage {
   inferredSlug: string | undefined
 }
 
+/**
+ * Chat attachments are stored on disk as `<uuid>_<originalName>` (see the
+ * `files` RPC store path) inside the session's attachments dir. That prefix is
+ * per-send random: a skill slug derived from it can never match across
+ * installs, so the same-name conflict question (POO-331) would never fire and
+ * every re-install of the SAME package would silently create a duplicate
+ * skill. Strip it before the stored basename becomes a slug candidate; plain
+ * package names and real `<slug>/SKILL.md` archive roots are untouched.
+ */
+function stripStoredAttachmentPrefix(rawName: string): string {
+  return rawName.replace(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_/i, "")
+}
+
 async function loadAndValidateLocalSkillPackage(sourcePath: string): Promise<LoadedLocalSkillPackage> {
   let sourceStat: Awaited<ReturnType<typeof lstat>>
   try {
@@ -1396,7 +1409,7 @@ async function loadAndValidateLocalSkillPackage(sourcePath: string): Promise<Loa
       const extracted = await extractAndValidateProjectSkillArchive({ archiveBytes, policy })
       validatedFiles = extracted.files
       skillMdContent = extracted.skillMdContent
-      inferredSlug = extracted.inferredSlug ?? path.basename(sourcePath, path.extname(sourcePath))
+      inferredSlug = extracted.inferredSlug ?? stripStoredAttachmentPrefix(path.basename(sourcePath, path.extname(sourcePath)))
     } catch (error) {
       throw mapArchiveValidationFailure(error, policy)
     }
@@ -1406,7 +1419,7 @@ async function loadAndValidateLocalSkillPackage(sourcePath: string): Promise<Loa
       const validated = validateProjectSkillFiles(rawFiles, policy)
       validatedFiles = validated.files
       skillMdContent = validated.skillMdContent
-      inferredSlug = path.basename(sourcePath)
+      inferredSlug = stripStoredAttachmentPrefix(path.basename(sourcePath))
     } catch (error) {
       throw mapArchiveValidationFailure(error, policy)
     }

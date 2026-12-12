@@ -1045,6 +1045,24 @@
       ]
     },
     {
+      "path": "/api/auth/desktop-login/consent",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/desktop-login/init",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/desktop-login/poll",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/auth/email/request",
       "methods": [
         "POST"

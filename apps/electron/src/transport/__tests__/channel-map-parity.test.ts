@@ -137,6 +137,8 @@ describe('CHANNEL_MAP runtime contract', () => {
     await api.adminSendPhoneAuthCode('13800138000', 'issuer-signed-token')
     await api.adminVerifyPhoneAuthCode('13800138000', '123456')
     await api.adminSetPassword('password-123')
+    await api.adminDesktopLoginInit()
+    await api.adminDesktopLoginPoll('flow-id', 'poll-token')
 
     expect(calls).toEqual([
       [RPC_CHANNELS.admin.GET_AUTH_CONFIG],
@@ -144,6 +146,8 @@ describe('CHANNEL_MAP runtime contract', () => {
       [RPC_CHANNELS.admin.SEND_PHONE_AUTH_CODE, '13800138000', 'issuer-signed-token'],
       [RPC_CHANNELS.admin.VERIFY_PHONE_AUTH_CODE, '13800138000', '123456'],
       [RPC_CHANNELS.admin.SET_PASSWORD, 'password-123'],
+      [RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT],
+      [RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL, 'flow-id', 'poll-token'],
     ])
   })
 

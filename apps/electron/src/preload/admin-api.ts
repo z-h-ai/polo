@@ -9,6 +9,8 @@ type AdminPreloadApi = Pick<
   ElectronAPI,
   | 'adminLogin'
   | 'adminGetAuthConfig'
+  | 'adminDesktopLoginInit'
+  | 'adminDesktopLoginPoll'
   | 'adminGetPhoneAuthChallengeConfig'
   | 'adminAcquirePhoneAuthChallenge'
   | 'adminSendPhoneAuthCode'
@@ -73,6 +75,14 @@ export function buildAdminPreloadApi(
       client.invoke(RPC_CHANNELS.admin.LOGIN, identifier, password),
     adminGetAuthConfig: () =>
       client.invoke(RPC_CHANNELS.admin.GET_AUTH_CONFIG),
+    // POO-338: the browser-login flow's two secrets travel renderer↔local
+    // server verbatim (LOCAL_ONLY channel); the authorize URL is opened by
+    // the renderer through the existing shell.OPEN_URL channel, never by a
+    // workspace server.
+    adminDesktopLoginInit: () =>
+      client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT),
+    adminDesktopLoginPoll: (flowId, pollToken) =>
+      client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL, flowId, pollToken),
     adminGetPhoneAuthChallengeConfig: () =>
       client.invoke(RPC_CHANNELS.admin.GET_PHONE_AUTH_CHALLENGE_CONFIG),
     adminAcquirePhoneAuthChallenge: () => challengeDependencies

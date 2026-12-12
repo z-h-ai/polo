@@ -314,6 +314,42 @@ describe('POO-331 S1: installProjectSkillFromLocal orchestration', () => {
     expect(admin.createdInputs).toHaveLength(0)
   })
 
+  it('a chat attachment stored as <uuid>_<name>.zip derives the plain slug: same-name conflict fires across sessions', async () => {
+    // POO-330 stores chat attachments as `<uuid>_<originalName>` in the
+    // session attachments dir; the store prefix is per-send random. The slug
+    // derivation must strip it — otherwise every install of the SAME package
+    // derives a different slug and the conflict question never fires
+    // (duplicates). Regression: real-device duplicate accept-smoke-skill.
+    const uuid = '992264c8-6d08-4f18-8457-89e1e1405d3a'
+    const zipPath = join(importRoot, `${uuid}_release-notes.zip`)
+    writeFileSync(zipPath, makeSkillZip({ 'SKILL.md': makeSkillMd('Release Notes', 'Drafts release notes') }))
+    const admin = makeRecordingAdmin([makeContractSkill({ canDirectEdit: false })])
+    setProjectSkillsAdminForTests(admin)
+
+    const result = await installProjectSkillFromLocal(makeDeps(workspaceRoot), CTX, {
+      ...SCOPE,
+      sourcePath: zipPath,
+    })
+
+    expect(result.status).toBe('conflict')
+    if (result.status !== 'conflict') throw new Error('expected conflict result')
+    expect(result.slug).toBe('release-notes')
+    expect(admin.createdInputs).toHaveLength(0)
+
+    // Fresh project: the created slug is the plain package name, never the
+    // store prefix.
+    const freshAdmin = makeRecordingAdmin([])
+    setProjectSkillsAdminForTests(freshAdmin)
+    const fresh = await installProjectSkillFromLocal(makeDeps(workspaceRoot), CTX, {
+      ...SCOPE,
+      sourcePath: zipPath,
+    })
+    expect(fresh.status).toBe('installed')
+    if (fresh.status !== 'installed' || fresh.mode !== 'created') throw new Error('expected created install')
+    expect(fresh.skill.slug).toBe('release-notes')
+    expect(freshAdmin.createdInputs[0]!.slug).toBe('release-notes')
+  })
+
   it('installs under the renamed slug when the caller provides a new name', async () => {
     const zipPath = join(importRoot, 'release-notes.zip')
     writeFileSync(zipPath, makeSkillZip({ 'SKILL.md': makeSkillMd('Release Notes', 'Drafts release notes') }))
