@@ -196,11 +196,26 @@ const answeredShowOpenDialog = async function (...args) {
 };
 let dialog_hooked = false;
 try { electron.dialog.showOpenDialog = answeredShowOpenDialog; dialog_hooked = electron.dialog.showOpenDialog === answeredShowOpenDialog; } catch { dialog_hooked = false; }
+// 原生确认框同类的脚本应答：<run>/message-box-answer.json 写 { response: <按钮下标>, checkboxChecked? }
+// 即脚本应答，并把本次调用的标题/正文/按钮记入 message-box-calls.jsonl；没写答案走真实对话框。
+// 主进程的「AI 处理中关页签」确认走 dialog.showMessageBox，原生弹窗 CDP 读不到也点不了。
+const realShowMessageBox = electron.dialog.showMessageBox;
+const answeredShowMessageBox = async function (...args) {
+  let answer = null;
+  try { answer = JSON.parse(fs.readFileSync(config.message_box_answer_file, 'utf8')); } catch { answer = null; }
+  const scripted = Boolean(answer && Number.isInteger(answer.response));
+  const options = args.length > 1 ? args[1] : args[0];
+  try { fs.appendFileSync(config.message_box_calls_file, JSON.stringify({ at: new Date().toISOString(), scripted, type: (options && options.type) || null, title: (options && options.title) || null, message: (options && options.message) || null, detail: (options && options.detail) || null, buttons: (options && options.buttons) || null, defaultId: (options && options.defaultId) ?? null, cancelId: (options && options.cancelId) ?? null }) + '\n', { mode: 0o600 }); } catch {}
+  if (scripted) return { response: answer.response, checkboxChecked: Boolean(answer.checkboxChecked) };
+  return realShowMessageBox.apply(this, args);
+};
+let message_box_hooked = false;
+try { electron.dialog.showMessageBox = answeredShowMessageBox; message_box_hooked = electron.dialog.showMessageBox === answeredShowMessageBox; } catch { message_box_hooked = false; }
 for (const dir of [config.user_data_dir, path.join(config.user_data_dir, 'session'), config.logs_dir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 electron.app.setPath('userData', config.user_data_dir);
 electron.app.setPath('sessionData', path.join(config.user_data_dir, 'session'));
 electron.app.setPath('logs', config.logs_dir);
-fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked }, null, 2), { mode: 0o600 });
+fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked, message_box_hooked }, null, 2), { mode: 0o600 });
 if (crypto.createHash('sha256').update(fs.readFileSync(config.main_bundle)).digest('hex') !== config.main_sha256) { electron.app.exit(1); throw new Error('main bundle drift'); }
 require(config.main_bundle);
 `
@@ -1044,6 +1059,8 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       diag_file: join(runDir, 'wrapper-diag.json'),
       dialog_answer_file: join(runDir, 'open-dialog-answer.json'),
       dialog_calls_file: join(runDir, 'open-dialog-calls.jsonl'),
+      message_box_answer_file: join(runDir, 'message-box-answer.json'),
+      message_box_calls_file: join(runDir, 'message-box-calls.jsonl'),
     }, null, 2))
     writePrivate(wrapperPath, WRAPPER_SOURCE)
 
