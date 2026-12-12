@@ -276,4 +276,42 @@ describe("Electron release workflow boundaries", () => {
     expect(release).toContain("Create immutable Draft GitHub Release");
     expect(release).toContain("Publish approved GitHub Release");
   });
+
+  it("reports a production job that never ran to the monitoring group (POO-343 review P3)", () => {
+    const notifyJob = release.slice(release.indexOf("\n  notify:"));
+    expect(notifyJob).toContain("needs: [preflight, build, draft-release, recover-draft, production]");
+    // The workflow-level job runs regardless of upstream results and fires
+    // exactly when the production job did not complete (skipped upstream,
+    // declined approval, cancellation) or its own notification was refused —
+    // the cases the production job's in-job step can never reach.
+    expect(notifyJob).toContain(
+      "if: always() && needs.production.result != 'success' && needs.production.outputs.feishu_notified != 'true'",
+    );
+    // It must NOT wait on the production approval gate it reports about, and
+    // it adds no second contents-write grant.
+    expect(notifyJob).not.toContain("environment: production");
+    expect(notifyJob).toContain("contents: read");
+    // The production job hands its own step's outcome up to this job.
+    expect(release).toContain("feishu_notified: ${{ steps.feishu-notify.outputs.notified }}");
+  });
+
+  it("checks the Feishu webhook answer instead of assuming delivery (POO-343 review P2-3)", () => {
+    const notifyStep = release.slice(
+      release.indexOf("Notify the polo monitoring Feishu group of the release result"),
+    );
+    // The HTTP status and the Feishu envelope's own code/msg are read from
+    // the response; a refusal becomes a warning that carries those facts.
+    expect(notifyStep).toContain("-w '%{http_code}'");
+    expect(notifyStep).toContain(".code // .statusCode");
+    expect(notifyStep).toContain("::warning::The polo release notification was not delivered by the Feishu webhook (curl_exit=");
+    // The warning (and every log line) carries the status and code only —
+    // never the webhook URL.
+    const warningLines = notifyStep.split("\n").filter((line) => line.includes("::warning::"));
+    expect(warningLines.length).toBeGreaterThan(0);
+    for (const line of warningLines) {
+      expect(line).not.toContain("FEISHU_WEBHOOK_URL");
+    }
+    // A notification outcome can never change the release's conclusion.
+    expect(notifyStep).toContain("exit 0");
+  });
 });

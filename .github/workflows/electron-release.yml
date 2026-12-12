@@ -279,6 +279,13 @@ jobs:
     environment: production
     permissions:
       contents: write
+    outputs:
+      # POO-343 review (P3 notify coverage): whether the production job's own
+      # Feishu step actually delivered. The workflow-level notify job reports
+      # every case this step cannot reach — a production job that never ran
+      # (skipped upstream, declined approval) has no outputs at all, which the
+      # notify job treats as "not notified".
+      feishu_notified: ${{ steps.feishu-notify.outputs.notified }}
     env:
       VERSION: ${{ github.event_name == 'workflow_dispatch' && needs.recover-draft.outputs.version || needs.preflight.outputs.version }}
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_tag || github.ref_name }}
@@ -552,10 +559,14 @@ jobs:
       # release ended. The message text carries the keyword `polo` (the group
       # bot's keyword security setting), the tag/version, the short commit, the
       # job conclusion and the run URL. The webhook secret is optional: unset,
-      # the step skips silently. A notification failure is deliberately
-      # swallowed — this step always exits 0 so it can never change the
-      # release's conclusion. The production approval gate above is untouched.
+      # the step skips silently. POO-343 review (P2-3): the HTTP result is
+      # checked — a refusal (non-200 status, or Feishu's own non-zero `code`
+      # in a 200 envelope, e.g. a keyword violation) is a `::warning::` that
+      # carries the status and the Feishu `code`/`msg` ONLY, never the webhook
+      # URL — and the step still exits 0 so it can never change the release's
+      # conclusion. The production approval gate above is untouched.
       - name: Notify the polo monitoring Feishu group of the release result
+        id: feishu-notify
         if: always()
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -563,12 +574,82 @@ jobs:
         run: |
           if [ -z "${FEISHU_WEBHOOK_URL:-}" ]; then
             echo "FEISHU_WEBHOOK_URL is not configured; skipping the polo release notification"
+            echo "notified=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           conclusion="${{ job.status }}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           text="polo desktop release ${RELEASE_TAG} (version ${VERSION}, commit ${RELEASE_COMMIT:0:12}) finished: ${conclusion}. Run: ${run_url}"
           payload="$(jq -nc --arg text "$text" '{msg_type:"text",content:{text:$text}}' || true)"
-          curl -sS --max-time 15 -X POST -H 'Content-Type: application/json' -d "$payload" "$FEISHU_WEBHOOK_URL" >/dev/null \
-            || echo "::warning::The polo release notification could not be delivered; the release conclusion is unaffected"
+          response_file="$(mktemp)"
+          curl_exit=0
+          http_status="$(curl -s --max-time 15 -o "$response_file" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$payload" "$FEISHU_WEBHOOK_URL" 2>/dev/null)" || curl_exit=$?
+          feishu_code=""
+          feishu_msg=""
+          if [ -s "$response_file" ]; then
+            feishu_code="$(jq -r '.code // .statusCode // empty' "$response_file" 2>/dev/null || true)"
+            feishu_msg="$(jq -r '.msg // .statusMsg // empty' "$response_file" 2>/dev/null || true)"
+          fi
+          rm -f "$response_file"
+          delivered=true
+          if [ "$curl_exit" -ne 0 ]; then delivered=false; fi
+          if [ "${http_status:-}" != "200" ]; then delivered=false; fi
+          if [ -n "$feishu_code" ] && [ "$feishu_code" != "0" ]; then delivered=false; fi
+          if [ "$delivered" != "true" ]; then
+            echo "::warning::The polo release notification was not delivered by the Feishu webhook (curl_exit=${curl_exit}, http_status=${http_status:-none}, code=${feishu_code:-none}, msg=${feishu_msg:-none}); the release conclusion is unaffected"
+          fi
+          if [ "$delivered" == "true" ]; then echo "notified=true" >> "$GITHUB_OUTPUT"; else echo "notified=false" >> "$GITHUB_OUTPUT"; fi
+          exit 0
+
+  # POO-343 review (P3 notify coverage): the production job's own notify step
+  # only runs when the production job runs. Upstream build/draft failures, a
+  # declined production approval or a cancelled run mean the production job
+  # never executes its steps — the group would hear nothing. This
+  # workflow-level job reports exactly those cases: it depends on the
+  # production job, runs regardless of its result, and fires when the
+  # production job did not complete or its own notification was not
+  # delivered. The production approval gate and every existing step above are
+  # untouched; a delivered production notification (`feishu_notified=true`)
+  # does not double-fire here. No production environment on this job — it
+  # must never wait on the gate it reports about.
+  notify:
+    needs: [preflight, build, draft-release, recover-draft, production]
+    if: always() && needs.production.result != 'success' && needs.production.outputs.feishu_notified != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+      PRODUCTION_RESULT: ${{ needs.production.result }}
+      VERSION: ${{ github.event_name == 'workflow_dispatch' && needs.recover-draft.outputs.version || needs.preflight.outputs.version }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_tag || github.ref_name }}
+      RELEASE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_commit || github.sha }}
+    steps:
+      - name: Notify the polo monitoring Feishu group that the production job did not complete
+        shell: bash
+        run: |
+          if [ -z "${FEISHU_WEBHOOK_URL:-}" ]; then
+            echo "FEISHU_WEBHOOK_URL is not configured; skipping the polo release notification"
+            exit 0
+          fi
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          text="polo desktop release ${RELEASE_TAG} (version ${VERSION}, commit ${RELEASE_COMMIT:0:12}) production job did not complete: ${PRODUCTION_RESULT}. Run: ${run_url}"
+          payload="$(jq -nc --arg text "$text" '{msg_type:"text",content:{text:$text}}' || true)"
+          response_file="$(mktemp)"
+          curl_exit=0
+          http_status="$(curl -s --max-time 15 -o "$response_file" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$payload" "$FEISHU_WEBHOOK_URL" 2>/dev/null)" || curl_exit=$?
+          feishu_code=""
+          feishu_msg=""
+          if [ -s "$response_file" ]; then
+            feishu_code="$(jq -r '.code // .statusCode // empty' "$response_file" 2>/dev/null || true)"
+            feishu_msg="$(jq -r '.msg // .statusMsg // empty' "$response_file" 2>/dev/null || true)"
+          fi
+          rm -f "$response_file"
+          delivered=true
+          if [ "$curl_exit" -ne 0 ]; then delivered=false; fi
+          if [ "${http_status:-}" != "200" ]; then delivered=false; fi
+          if [ -n "$feishu_code" ] && [ "$feishu_code" != "0" ]; then delivered=false; fi
+          if [ "$delivered" != "true" ]; then
+            echo "::warning::The polo release notification was not delivered by the Feishu webhook (curl_exit=${curl_exit}, http_status=${http_status:-none}, code=${feishu_code:-none}, msg=${feishu_msg:-none}); the workflow conclusion is unaffected"
+          fi
           exit 0
