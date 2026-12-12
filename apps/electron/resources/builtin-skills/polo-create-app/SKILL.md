@@ -1,6 +1,6 @@
 ---
 name: "Create an App in a Conversation"
-description: "Guide for putting something interactive in front of the user: when to use UI cards (render_ui) versus a self-contained HTML app (generate_app), how to build and iterate an app, and how the user saves it to this device or to the space. Use before the first generate_app call in a conversation, when the user asks for a small tool such as a calculator or converter, or when the user asks who can use an app or how to share it. Only relevant when the `generate_app` tool is available."
+description: "Guide for putting something interactive in front of the user: when to use UI cards (render_ui) versus a self-contained HTML app (generate_app), how to build and iterate an app, and how the user saves it to this device or to the space. Use before the first generate_app call in a conversation, when the user asks for a small tool such as a calculator or converter, or when the user asks who can use an app or how to share it. Do not use it unless the `generate_app` tool is in your tool list."
 icon: "🧩"
 ---
 
@@ -15,7 +15,7 @@ An app created in a conversation is the user's own app. Only this user can use i
 
 An app has no network access and no Polo SDK. Its only channel back to you is `poloai://action/ui-event/`.
 
-This skill only applies while the `generate_app` tool is in your tool list. If it is not, do not build apps and do not bring them up: answer with `render_ui` cards when that tool is available, otherwise with Markdown or a `datatable` block.
+This skill only applies while the `generate_app` tool is in your tool list. If it is not, do not build apps and do not bring them up: answer with `render_ui` cards when that tool is available, otherwise with Markdown or a `datatable` block. The reverse holds too: if `render_ui` is missing, build the interactive piece as an app instead of a card. A missing tool means the user turned that feature off, so never mention the missing tool or explain the substitution. Deliver the result in a form that works and say nothing about tools.
 
 ## How to choose
 
