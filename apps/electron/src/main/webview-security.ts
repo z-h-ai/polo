@@ -8,10 +8,14 @@ import { describeUrlForLog } from './deep-link-log'
 import { windowLog } from './logger'
 import { extractPoloBridgeCapabilities, getUiCardRegistry } from './ui-card-registry'
 import {
+  adminConsolePartitionForAccount,
+  adminConsoleSideFromPartition,
+  isAdminConsolePartition,
   isPaymentCenterPartition,
   legacyTabAppPartitionForScope,
   paymentCenterPartitionForScope,
   tabAppPartitionForScope,
+  type AdminConsoleSide,
 } from '../shared/tab-browser-partition'
 import {
   getRuntimeActiveProductSpace,
@@ -314,6 +318,49 @@ const paymentCenterHandledPartitions = new Set<string>()
 // payment page never needs geolocation, media, notifications, etc.
 const paymentCenterAllow = new Set(['clipboard-sanitized-write', 'fullscreen'])
 
+// ── POO-326 U5: embedded admin console guests ───────────────────────────────
+// Same injection discipline as the payment block above: admin-console.ts (the
+// owner of the revoke/download logic) injects everything the gate needs —
+// never a static import of it. While no policy is injected, the gate fails
+// CLOSED for admin-console partitions.
+
+export interface AdminConsoleGatePolicy {
+  /** The configured admin origin (`scheme://host[:port]`) guests may load. */
+  adminOrigin: string
+}
+
+let adminConsolePolicy: AdminConsoleGatePolicy | null = null
+
+/** Injects the admin origin policy (installed by admin-console.ts). */
+export function setAdminConsolePolicy(policy: AdminConsoleGatePolicy | null): void {
+  adminConsolePolicy = policy
+}
+
+/**
+ * The partition download installer (owned by admin-console.ts — save-dialog
+ * policy per rule 13). Injected so the gate does not import the module; the
+ * gate calls it once per allowed admin-console attach.
+ */
+type AdminConsoleDownloadInstaller = (partition: string) => void
+let adminConsoleDownloadInstaller: AdminConsoleDownloadInstaller | null = null
+
+export function setAdminConsoleDownloadInstaller(installer: AdminConsoleDownloadInstaller | null): void {
+  adminConsoleDownloadInstaller = installer
+}
+
+// Admin console guest sessions, tracked by identity — same pattern as the
+// payment block: the navigation/popup policy below recognizes them without
+// re-deriving partition names from WebContents.
+let adminConsoleGuestSessions = new WeakSet<Electron.Session>()
+
+// Admin partitions whose narrowed permission policy is installed.
+const adminConsoleHandledPartitions = new Set<string>()
+
+// POO-326 U5: the admin permission set starts IDENTICAL to the payment one
+// (plan: 权限集先与支付相同，re-pin 时按预发走查结果再定). Deliberately a
+// separate set so the admin side can diverge without touching payment.
+const adminConsoleAllow = new Set(['clipboard-sanitized-write', 'fullscreen'])
+
 /**
  * The only metadata allowed in payment-guest logs: origin, path and whether
  * the URL carried a fragment (the handoff ticket). Never the search, never
@@ -329,6 +376,30 @@ function describePaymentUrlForLog(url: string): { origin: string; path: string; 
   } catch {
     return { origin: '(unparseable)', path: '', hasTicket: false }
   }
+}
+
+/**
+ * Whether an attach src has the embedded-console shape whose landing URL may
+ * carry the handoff ticket in its fragment: http(s) on the configured admin
+ * origin, path under /pay/ or the /console/handoff landing (exactly, or with
+ * a trailing segment). This is ONLY the selection input for the generic
+ * attach-block log descriptor — never an allow rule; the dedicated branches
+ * keep their own stricter full-URL validation.
+ */
+function isEmbeddedConsoleSrcForLog(src: string): boolean {
+  if (src.length === 0) return false
+  let parsed: URL
+  try {
+    parsed = new URL(src)
+  } catch {
+    return false
+  }
+  const adminOrigin = paymentCenterPolicy?.adminOrigin ?? adminConsolePolicy?.adminOrigin
+  if (!adminOrigin) return false
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (parsed.origin !== adminOrigin) return false
+  const path = parsed.pathname
+  return path.startsWith('/pay/') || path === '/console/handoff' || path.startsWith('/console/handoff/')
 }
 
 /**
@@ -348,20 +419,65 @@ function isAllowedPaymentCenterSrc(adminOrigin: string, src: string | undefined)
 }
 
 /**
- * Installs the narrowed payment permission policy on a payment partition —
- * exclusive of `attachWebviewPermissionHandlers` and its loose `allow` set.
+ * POO-326 U5: whether the initial src of an admin console guest may load:
+ * http(s) on the configured admin origin AND either
+ * - the handoff landing path `/console/handoff` (exactly, or with a trailing
+ *   segment) — the mounted landing URL by design carries its ticket in the
+ *   FRAGMENT (contract C3: `/console/handoff#ticket=…`), so a fragment is
+ *   allowed exactly on this shape, or
+ * - a path under the side's landing prefix: the enterprise side accepts
+ *   `/enterprise/…`; the creator side only `/creator-center` itself or a
+ *   `/creator-center/…` subpath — these never carry a fragment.
+ * Any query, backslash, foreign origin or traversal shape fails closed (the
+ * contract's "不含查询、反斜杠" applies to the whole URL; the landing PATH
+ * value itself is fragment-free by C6 and validated again server-side).
  */
-function attachPaymentCenterPermissionHandlers(partitionName: string): void {
-  if (paymentCenterHandledPartitions.has(partitionName)) return
-  paymentCenterHandledPartitions.add(partitionName)
+function isAllowedAdminConsoleSrc(adminOrigin: string, side: AdminConsoleSide, src: string | undefined): boolean {
+  if (typeof src !== 'string' || src.length === 0) return false
+  if (src.includes('\\')) return false
+  let parsed: URL
+  try {
+    parsed = new URL(src)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (parsed.origin !== adminOrigin) return false
+  if (parsed.search.length > 0) return false
+  const path = parsed.pathname
+  if (!path.startsWith('/') || path.startsWith('//')) return false
+  if (path === '/console/handoff' || path.startsWith('/console/handoff/')) return true
+  if (parsed.hash.length > 0) return false
+  if (side === 'enterprise') return path.startsWith('/enterprise/')
+  return path === '/creator-center' || path.startsWith('/creator-center/')
+}
+
+/**
+ * Installs the narrowed embedded-console permission policy on a partition —
+ * exclusive of `attachWebviewPermissionHandlers` and its loose `allow` set.
+ * One installer for BOTH embedded surfaces (payment + admin console): the
+ * handled-partition bookkeeping is per surface so the two never install over
+ * each other, and the log label keeps each surface's wording (the payment
+ * call sites' log text is unchanged).
+ */
+function attachEmbeddedConsolePermissionHandlers(
+  partitionName: string,
+  options: {
+    handled: Set<string>
+    allow: Set<string>
+    label: string
+  },
+): void {
+  if (options.handled.has(partitionName)) return
+  options.handled.add(partitionName)
   const ses = session.fromPartition(partitionName)
 
   if (typeof ses.setPermissionCheckHandler === 'function') {
     ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
-      const allowed = paymentCenterAllow.has(permission)
+      const allowed = options.allow.has(permission)
       if (!allowed) {
         windowLog.warn(
-          '[webview-security] payment center permission check denied:',
+          `[webview-security] ${options.label} permission check denied:`,
           permission,
           describeUrlForLog(requestingOrigin),
         )
@@ -372,13 +488,13 @@ function attachPaymentCenterPermissionHandlers(partitionName: string): void {
 
   if (typeof ses.setPermissionRequestHandler === 'function') {
     ses.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-      const allowed = paymentCenterAllow.has(permission)
+      const allowed = options.allow.has(permission)
       if (!allowed) {
         const requestingOrigin = (
           details as { requestingOrigin?: string } | undefined
         )?.requestingOrigin ?? 'unknown'
         windowLog.warn(
-          '[webview-security] payment center permission request denied:',
+          `[webview-security] ${options.label} permission request denied:`,
           permission,
           describeUrlForLog(requestingOrigin),
         )
@@ -388,20 +504,42 @@ function attachPaymentCenterPermissionHandlers(partitionName: string): void {
   }
 }
 
+function attachPaymentCenterPermissionHandlers(partitionName: string): void {
+  attachEmbeddedConsolePermissionHandlers(partitionName, {
+    handled: paymentCenterHandledPartitions,
+    allow: paymentCenterAllow,
+    label: 'payment center',
+  })
+}
+
+function attachAdminConsolePermissionHandlers(partitionName: string): void {
+  attachEmbeddedConsolePermissionHandlers(partitionName, {
+    handled: adminConsoleHandledPartitions,
+    allow: adminConsoleAllow,
+    label: 'admin console',
+  })
+}
+
 /**
- * Navigation policy for a payment guest. Same admin origin stays in the tab;
- * any other http(s) navigation is blocked and — for guest-initiated
- * navigations — handed to the system browser after `classifyExternalUrl`
- * (dangerous schemes and internal deeplinks are blocked only, never opened).
- * Cross-origin REDIRECTS never leave the app: they are blocked and logged,
- * since the page did not deliberately send the user there.
+ * Navigation policy for an embedded console guest (POO-259 payment; POO-326
+ * U5 admin console). Same admin origin stays in the tab; any other http(s)
+ * navigation is blocked and — for guest-initiated navigations — handed to the
+ * system browser after `classifyExternalUrl` (dangerous schemes and internal
+ * deeplinks are blocked only, never opened). Cross-origin REDIRECTS never
+ * leave the app: they are blocked and logged, since the page did not
+ * deliberately send the user there. The log label parameter keeps each
+ * surface's wording (payment call sites' text is unchanged).
  */
-function guardPaymentCenterGuestNavigation(
+function guardEmbeddedConsoleGuestNavigation(
   event: { preventDefault: () => void },
   url: string,
-  options: { allowExternalOpen: boolean },
+  options: {
+    allowExternalOpen: boolean
+    policy: { adminOrigin: string } | null
+    label: string
+  },
 ): void {
-  const policy = paymentCenterPolicy
+  const policy = options.policy
   let parsed: URL | null = null
   try {
     parsed = new URL(url)
@@ -411,19 +549,19 @@ function guardPaymentCenterGuestNavigation(
   if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
     event.preventDefault()
     windowLog.warn(
-      '[webview-security] blocked payment center guest navigation',
+      `[webview-security] blocked ${options.label} guest navigation`,
       describePaymentUrlForLog(url),
     )
     return
   }
   if (policy && parsed.origin === policy.adminOrigin) {
-    // Same origin as the configured admin: stays inside the payment tab.
+    // Same origin as the configured admin: stays inside the embedded tab.
     return
   }
   event.preventDefault()
   const described = describePaymentUrlForLog(url)
   if (!options.allowExternalOpen || !policy) {
-    windowLog.warn('[webview-security] blocked payment center guest redirect', described)
+    windowLog.warn(`[webview-security] blocked ${options.label} guest redirect`, described)
     return
   }
   const classification = classifyExternalUrl(url)
@@ -431,18 +569,30 @@ function guardPaymentCenterGuestNavigation(
     const reason = classification.kind === 'internal-deeplink'
       ? 'internal_deeplink'
       : formatBlockedUrlError(classification)
-    windowLog.warn(`[webview-security] blocked payment center guest external open: ${reason}`, described)
+    windowLog.warn(`[webview-security] blocked ${options.label} guest external open: ${reason}`, described)
     return
   }
   windowLog.info(
-    '[webview-security] handing payment center guest navigation to the system browser',
+    `[webview-security] handing ${options.label} guest navigation to the system browser`,
     described,
   )
   void shell.openExternal(url).catch((error) => {
     windowLog.warn(
-      `[webview-security] failed to open payment center navigation externally: ${error instanceof Error ? error.message : String(error)}`,
+      `[webview-security] failed to open ${options.label} navigation externally: ${error instanceof Error ? error.message : String(error)}`,
       described,
     )
+  })
+}
+
+function guardPaymentCenterGuestNavigation(
+  event: { preventDefault: () => void },
+  url: string,
+  options: { allowExternalOpen: boolean },
+): void {
+  guardEmbeddedConsoleGuestNavigation(event, url, {
+    allowExternalOpen: options.allowExternalOpen,
+    policy: paymentCenterPolicy,
+    label: 'payment center',
   })
 }
 
@@ -470,6 +620,10 @@ export function __resetWebviewSecurityForTests(): void {
   paymentCenterPartitionRegistrar = null
   paymentCenterGuestSessions = new WeakSet()
   paymentCenterHandledPartitions.clear()
+  adminConsolePolicy = null
+  adminConsoleDownloadInstaller = null
+  adminConsoleGuestSessions = new WeakSet()
+  adminConsoleHandledPartitions.clear()
   delete trustedWebviewScopeResolver.getWorkspaceForWebContentsId
 }
 
@@ -548,6 +702,11 @@ function decideTabAppAttach(
  * Genui canvas partitions are redirected to their own deny-all + fenced
  * policy: the loose `allow` set must never govern a generated bundle, no
  * matter which future call site passes the partition name in.
+ *
+ * POO-326 review: the embedded console partitions are redirected the same
+ * way as the payment partition — a future call site that misroutes an admin
+ * console partition here must land on the narrowed permission set, never on
+ * the loose browser `allow` list.
  */
 function attachWebviewPermissionHandlers(partitionName: string): void {
   if (isGenUiAppPartition(partitionName)) {
@@ -556,6 +715,10 @@ function attachWebviewPermissionHandlers(partitionName: string): void {
   }
   if (isPaymentCenterPartition(partitionName)) {
     attachPaymentCenterPermissionHandlers(partitionName)
+    return
+  }
+  if (isAdminConsolePartition(partitionName)) {
+    attachAdminConsolePermissionHandlers(partitionName)
     return
   }
   if (handledPartitions.has(partitionName)) return
@@ -591,6 +754,15 @@ function attachWebviewPermissionHandlers(partitionName: string): void {
     })
   }
 }
+
+/**
+ * Test seam: the embedded-console redirects inside
+ * `attachWebviewPermissionHandlers` are pure defense in depth — the real
+ * attach flow routes those partitions through their dedicated will-attach
+ * branches first, so only a future misrouting call site can reach them.
+ * Exposed so the redirect itself stays under test.
+ */
+export const __attachWebviewPermissionHandlersForTests = attachWebviewPermissionHandlers
 
 /**
  * One-shot cleanup of the superseded 32-bit tab-app partitions: after the
@@ -668,10 +840,12 @@ export function installWebviewSecurityHandlers(): void {
     contents.setWindowOpenHandler((details) => {
       // POO-259 review: payment guest popups must never log a handoff ticket.
       // The shared descriptor only redacts poloai: deeplinks, so payment
-      // sessions switch to the origin/path/hasTicket descriptor. Checked at
-      // CALL time: the session is registered at will-attach, after this
-      // handler is installed.
+      // sessions switch to the origin/path/hasTicket descriptor. POO-326 U5:
+      // admin console sessions get the same redaction (their landing URLs
+      // carry the handoff ticket too). Checked at CALL time: the session is
+      // registered at will-attach, after this handler is installed.
       const describePopupUrlForLog = paymentCenterGuestSessions.has(contents.session)
+        || adminConsoleGuestSessions.has(contents.session)
         ? describePaymentUrlForLog
         : describeUrlForLog
       if (genuiGuestSessions.has(contents.session)) {
@@ -680,6 +854,65 @@ export function installWebviewSecurityHandlers(): void {
           describeUrlForLog(details.url),
         )
         return { action: 'deny' }
+      }
+      // POO-326 U5 (rule 12): an admin console session's SAME-ORIGIN http(s)
+      // popup stays in the SAME tab — the popup window is denied and this
+      // guest navigates itself to the URL (the system browser holds no
+      // console session, so opening there would only land on a login page).
+      // POO-326 裁决2: with the webview layer now passing popup requests
+      // through (`allowpopups`), this handler is the ONE policy point — only
+      // a cross-origin http(s) address falls through to the external-open
+      // path; every other scheme (about:, blob:, file:, …) is denied here:
+      // a popup that cannot resolve in a system browser is never handed out.
+      if (adminConsoleGuestSessions.has(contents.session)) {
+        let parsedUrl: URL | null = null
+        try {
+          parsedUrl = new URL(details.url)
+        } catch {
+          parsedUrl = null
+        }
+        const isHttp = parsedUrl !== null && (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:')
+        const sameOriginHttp = isHttp
+          && adminConsolePolicy !== null
+          && parsedUrl !== null
+          && parsedUrl.origin === adminConsolePolicy.adminOrigin
+        if (sameOriginHttp) {
+          // POO-326 r2 review: a same-origin POST popup (<form method="POST"
+          // target="_blank">) cannot be replayed in-tab — loadURL carries only
+          // the URL, silently downgrading the submit to a GET and dropping
+          // the form body. Deny it; the page's own flow surfaces the failure.
+          if (details.postBody) {
+            windowLog.warn(
+              '[webview-security] blocked admin console popup (POST body cannot be replayed in-tab)',
+              describePopupUrlForLog(details.url),
+            )
+            return { action: 'deny' }
+          }
+          windowLog.info(
+            '[webview-security] admin console same-origin popup stays in its tab',
+            describePopupUrlForLog(details.url),
+          )
+          void contents.loadURL(details.url).catch((error) => {
+            windowLog.warn(
+              `[webview-security] admin console in-tab popup navigation failed: ${error instanceof Error ? error.message : String(error)}`,
+              describePopupUrlForLog(details.url),
+            )
+          })
+          return { action: 'deny' }
+        }
+        // POO-326 r2 review: without an injected policy the same-origin rule
+        // is unresolvable — the navigation guard blocks outright in the same
+        // condition (`!policy` fails closed), so an http popup must not fall
+        // through to the external-open path either.
+        if (!isHttp || adminConsolePolicy === null) {
+          windowLog.warn(
+            isHttp
+              ? '[webview-security] blocked admin console popup (console policy not injected)'
+              : '[webview-security] blocked admin console popup (non-http scheme)',
+            describePopupUrlForLog(details.url),
+          )
+          return { action: 'deny' }
+        }
       }
       const classification = classifyExternalUrl(details.url)
       if (classification.kind === 'dangerous' || classification.kind === 'internal-deeplink') {
@@ -742,6 +975,17 @@ export function installWebviewSecurityHandlers(): void {
         guardPaymentCenterGuestNavigation(event, url, { allowExternalOpen: true })
         return
       }
+      // POO-326 U5: admin console guests follow the same policy shape —
+      // same origin stays in the tab, guest-initiated cross-origin http(s)
+      // goes to the system browser, the rest is blocked.
+      if (adminConsoleGuestSessions.has(contents.session)) {
+        guardEmbeddedConsoleGuestNavigation(event, url, {
+          allowExternalOpen: true,
+          policy: adminConsolePolicy,
+          label: 'admin console',
+        })
+        return
+      }
       try {
         const parsed = new URL(url)
         if (isPageNavigationProtocolAllowed(parsed.protocol)) return
@@ -759,9 +1003,18 @@ export function installWebviewSecurityHandlers(): void {
     // POO-259: a cross-origin REDIRECT of a payment guest is blocked and
     // logged only — never handed to the system browser (the page did not
     // deliberately send the user there). Non-payment guests are unaffected.
+    // POO-326 U5: admin console guests get the same redirect treatment.
     contents.on('will-redirect', (event, url) => {
       if (paymentCenterGuestSessions.has(contents.session)) {
         guardPaymentCenterGuestNavigation(event, url, { allowExternalOpen: false })
+        return
+      }
+      if (adminConsoleGuestSessions.has(contents.session)) {
+        guardEmbeddedConsoleGuestNavigation(event, url, {
+          allowExternalOpen: false,
+          policy: adminConsolePolicy,
+          label: 'admin console',
+        })
       }
     })
 
@@ -828,6 +1081,22 @@ export function installWebviewSecurityHandlers(): void {
       webPreferences.sandbox = true
       const requestedPartition = webPreferences.partition
       const decision = decideTabAppAttach(contents.id)
+      // POO-326 review: the generic attach-block logs below record the src of
+      // a webview the renderer MISLABELED — when the wrong partition name
+      // arrives, the src can be a ticketed embedded-console landing URL. The
+      // descriptor is chosen by the SRC SHAPE, not by the requested partition:
+      // payment/admin partitions never reach these branches (the dedicated
+      // branches above return unconditionally), so only the src shape — a
+      // configured-admin-origin URL under /pay/ or /console/handoff — tells a
+      // ticketed landing URL apart and keeps it out of the log in full. The
+      // descriptor is passed to windowLog as its OWN argument (the dedicated
+      // branches' style): both descriptors return objects, and a template
+      // string would render them as a literal "[object Object]".
+      // (The guest session sets are not usable here: at will-attach the
+      // guest is not registered yet, and `contents.session` is the host's.)
+      const describeAttachSrcForLog = isEmbeddedConsoleSrcForLog(params.src ?? '')
+        ? describePaymentUrlForLog
+        : describeUrlForLog
 
       // Genui canvas guests: the ephemeral genui-app-* namespace is allowed in
       // every resolvable window mode (its storage is in-memory only), while an
@@ -903,6 +1172,46 @@ export function installWebviewSecurityHandlers(): void {
         return
       }
 
+      // POO-326 U5: embedded admin console guests (「企业管理后台」 /
+      // 「创作者中心」 / 「新建企业空间」). The branch deliberately sits
+      // AFTER the payment branch and BEFORE the generic scoped branch (same
+      // disjoint-namespace reasoning: an admin partition never equals a
+      // payment or tab-app partition). Allow only when ALL hold: the window
+      // decision is a committed scope, the policy (configured admin origin)
+      // is injected, the requested partition's SIDE re-derives the exact
+      // partition name from Main's trusted account (the renderer's tab model
+      // is never trusted for the account identity), and the initial src is
+      // http(s) on exactly that origin under the landing-path rule or the
+      // side's landing prefix. The SDK bridge stays inert, the narrowed
+      // permission set (same contents as payment for now) replaces the loose
+      // browser one, and the save-dialog download policy arms once per
+      // partition. Everything else fails closed.
+      if (isAdminConsolePartition(requestedPartition)) {
+        const policy = adminConsolePolicy
+        const side = adminConsoleSideFromPartition(requestedPartition)
+        const allowed =
+          decision.mode === 'scoped'
+          && policy !== null
+          && side !== null
+          && requestedPartition === adminConsolePartitionForAccount(decision.accountId, side)
+          && isAllowedAdminConsoleSrc(policy.adminOrigin, side, params.src)
+        if (!allowed) {
+          event.preventDefault()
+          windowLog.warn(
+            '[webview-security] blocked admin console webview',
+            describePaymentUrlForLog(params.src ?? ''),
+            `requested=${requestedPartition ?? '(none)'}`,
+          )
+          return
+        }
+        attachAdminConsolePermissionHandlers(requestedPartition)
+        adminConsoleGuestSessions.add(session.fromPartition(requestedPartition))
+        // Save-dialog download policy (rule 13) — installer injected from
+        // admin-console.ts, armed once per partition.
+        adminConsoleDownloadInstaller?.(requestedPartition)
+        return
+      }
+
 
       if (decision.mode === 'scoped') {
         // Before any navigation the scoped policy is guaranteed on the
@@ -917,7 +1226,8 @@ export function installWebviewSecurityHandlers(): void {
           event.preventDefault()
           windowLog.warn(
             '[webview-security] blocked webview with unexpected partition',
-            `${describeUrlForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'} expected=${decision.partition}`,
+            describeAttachSrcForLog(params.src ?? ''),
+            `requested=${requestedPartition ?? '(none)'} expected=${decision.partition}`,
           )
           return
         }
@@ -933,7 +1243,8 @@ export function installWebviewSecurityHandlers(): void {
           event.preventDefault()
           windowLog.warn(
             '[webview-security] blocked webview partition in local-account mode',
-            `${describeUrlForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
+            describeAttachSrcForLog(params.src ?? ''),
+            `requested=${requestedPartition ?? '(none)'}`,
           )
         }
         return
@@ -943,7 +1254,8 @@ export function installWebviewSecurityHandlers(): void {
       event.preventDefault()
       windowLog.warn(
         '[webview-security] blocked webview for an incomplete ProductSpace scope',
-        `${describeUrlForLog(params.src ?? '')} requested=${requestedPartition ?? '(none)'}`,
+        describeAttachSrcForLog(params.src ?? ''),
+        `requested=${requestedPartition ?? '(none)'}`,
       )
     })
   })

@@ -73,7 +73,6 @@ function makeContextValue(overrides: Record<string, unknown> = {}) {
     contextVersion: 1,
     pendingSwitch: null,
     onSelectProductSpace: mock(() => {}),
-    onRefreshProductSpaces: mock(() => {}),
     onConfirmStopAndSwitch: mock(() => {}),
     onRetryFailedStops: mock(() => {}),
     onRetryTargetLoad: mock(() => {}),
@@ -83,7 +82,7 @@ function makeContextValue(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function renderWithContext(value: Record<string, unknown>) {
+function renderWithContext(value: Record<string, unknown>, switcherProps: Record<string, unknown> = {}) {
   const Provider = ProductSpaceProvider as unknown as (
     props: Record<string, unknown>,
   ) => ReactElement
@@ -93,7 +92,7 @@ function renderWithContext(value: Record<string, unknown>) {
     createElement(
       Provider,
       { value },
-      createElement(ProductSpaceSwitcher),
+      createElement(ProductSpaceSwitcher, switcherProps),
       createElement(ProductSpaceSwitchDialog),
     ),
   ))
@@ -125,6 +124,35 @@ describe('ProductSpaceSwitcher', () => {
     }
   })
 
+  // POO-326 U7 (rule 05/06, Q3-A): the bottom「新建企业空间」entry renders
+  // only when the host passes the action (canCreate === true), and the
+  // separator never shows without it (AMN-03).
+  it('renders the create-enterprise entry below a separator only with the action', async () => {
+    const user = (await import('@testing-library/user-event')).default.setup()
+    const onOpen = mock(() => {})
+    renderWithContext(makeContextValue(), { createEnterpriseAction: { onOpen } })
+    await user.click(screen.getByTestId('product-space-switcher'))
+    const entry = await screen.findByTestId('product-space-create-enterprise')
+    expect(entry.getAttribute('data-testid')).toBe('product-space-create-enterprise')
+    expect(entry.textContent).toContain('新建企业空间')
+    fireEvent.click(entry)
+    expect(onOpen).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders no create-enterprise entry (and therefore no trailing separator) without the action', async () => {
+    const user = (await import('@testing-library/user-event')).default.setup()
+    renderWithContext(makeContextValue())
+    await user.click(screen.getByTestId('product-space-switcher'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // The separator and the entry render as one unit behind the action prop,
+    // so without the action neither can appear (AMN-03's plain list).
+    expect(screen.queryByTestId('product-space-create-enterprise')).toBeNull()
+    const items = screen.getAllByTestId('product-space-item')
+    expect(items).toHaveLength(2)
+    const lastItem = items[1]!
+    expect(lastItem.nextElementSibling).toBeNull()
+  })
+
   it('selects a space through the switcher row', () => {
     const onSelectProductSpace = mock(() => {})
     renderWithContext(makeContextValue({ onSelectProductSpace }))
@@ -143,13 +171,15 @@ describe('ProductSpaceSwitcher', () => {
     expect(items[2]!.textContent).toContain('受限')
   })
 
-  it('POO-196 R3 P11: the create entry is GONE from the menu and refresh stays', () => {
+  it('POO-196 R3 P11 + POO-326 U3: create AND manual refresh are GONE from the menu', () => {
     const onOpenCreateProject = mock(() => {})
     renderWithContext(makeContextValue({ onOpenCreateProject }))
     // The home「项目」区域 is the only create entry (consensus P11) — the
     // menu must not offer a second one, even when the callback exists.
     expect(screen.queryByTestId('product-space-create-project')).toBeNull()
-    expect(screen.getByTestId('product-space-refresh')).toBeTruthy()
+    // POO-326 U3 (rule 08): the manual「刷新项目」entry is gone; the list
+    // stays fresh through the automatic triggers.
+    expect(screen.queryByTestId('product-space-refresh')).toBeNull()
   })
 })
 

@@ -47,3 +47,26 @@ it('U7 built-in app definitions resolve at render time per language', () => {
   expect(localizedAppName({ id: POLO_APP_ID, name: 'Polo 助手' }, en)).toBe('Polo Assistant')
   expect(localizedAppName({ id: 'acme', name: 'Acme App' }, en)).toBe('Acme App')
 })
+
+// ── POO-326 U5: embedded admin console tab titles ───────────────────────────
+for (const language of LANGUAGES) {
+  it(`POO-326 U5 admin console titles resolve per kind and language (${language})`, () => {
+    const t = i18n.getFixedT(language)
+    const accountId = 'account-admin'
+
+    expect(localizedTabTitle({
+      appId: 'admin-console-enterprise', title: 'Console Page Title', type: 'webapp',
+      adminConsole: { accountId, kind: 'enterprise-console' },
+    }, t)).toBe(t('topbar.account.enterpriseAdmin'))
+    expect(localizedTabTitle({
+      appId: 'admin-console-creator', title: 'Whatever', type: 'webapp',
+      adminConsole: { accountId, kind: 'creator-center' },
+    }, t)).toBe(t('topbar.account.creatorCenter'))
+    expect(localizedTabTitle({
+      appId: 'admin-console-create-enterprise', title: 'Whatever', type: 'webapp',
+      adminConsole: { accountId, kind: 'create-enterprise' },
+    }, t)).toBe(t('productSpace.switcher.createEnterprise'))
+    // The resolved strings are real translations, never raw keys.
+    expect(t('productSpace.switcher.createEnterprise')).not.toContain('productSpace.')
+  })
+}

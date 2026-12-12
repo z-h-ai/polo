@@ -158,7 +158,13 @@ function matchesHotkey(e: KeyboardEvent, hotkey: string): boolean {
   const needsAlt = parts.includes('alt')
 
   const modPressed = isMac ? e.metaKey : e.ctrlKey
-  const logicalKeyMatches = e.key.toLowerCase() === key
+  // POO-326 U2: the zoom-in binding is written '=' but keyboards reach that
+  // key as '+' (Shift+= on the common layouts, numpad add). For THIS binding
+  // key only, also match the '+' logical key and treat Shift as optional —
+  // every other binding keeps the exact (non-)Shift requirement, so
+  // e.g. mod+shift+n still only matches ⇧⌘N and never steals ⌘N.
+  const zoomInKey = key === '='
+  const logicalKeyMatches = e.key.toLowerCase() === key || (zoomInKey && e.key === '+')
 
   // Handle special keys via physical code where logical values can vary by layout.
   const specialKeys: Record<string, string> = {
@@ -185,7 +191,7 @@ function matchesHotkey(e: KeyboardEvent, hotkey: string): boolean {
 
   // Check modifier requirements
   const modCorrect = needsMod ? modPressed : !modPressed
-  const shiftCorrect = needsShift ? e.shiftKey : !e.shiftKey
+  const shiftCorrect = needsShift ? e.shiftKey : (zoomInKey || !e.shiftKey)
   const altCorrect = needsAlt ? e.altKey : !e.altKey
 
   return codeMatches && modCorrect && shiftCorrect && altCorrect

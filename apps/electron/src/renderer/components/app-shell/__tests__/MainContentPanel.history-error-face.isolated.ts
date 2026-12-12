@@ -162,7 +162,6 @@ function spaceValue(kind: 'personal' | 'enterprise') {
     pendingSwitch: null,
     onSelectProductSpace: () => {},
     onRequestSwitch: async () => {},
-    onRefreshProductSpaces: async () => [],
     onOpenCreateProject: () => {},
     onConfirmStopAndSwitch: () => {},
     onRetryFailedStops: () => {},

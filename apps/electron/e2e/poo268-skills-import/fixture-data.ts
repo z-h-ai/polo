@@ -93,7 +93,6 @@ export const productSpaceContextValue = {
   contextVersion: 7,
   pendingSwitch: null,
   onSelectProductSpace: () => {},
-  onRefreshProductSpaces: () => null,
   onRecoverActiveProductSpace: async () => true,
   onConfirmStopAndSwitch: () => {},
   onRetryFailedStops: () => {},

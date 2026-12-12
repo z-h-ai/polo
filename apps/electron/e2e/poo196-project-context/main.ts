@@ -2113,7 +2113,10 @@ const T = {
   // count=0 (the sole create entry is the home「项目」header button).
   spaceMenuCreate: '[data-testid="product-space-create-project"]',
   spaceSelectCreate: '[data-testid="product-space-select-create-project"]',
-  spaceMenuRefresh: '[data-testid="product-space-refresh"]',
+  // POO-326 U3 (rule 08): the manual「刷新项目」entry is retired — the
+  // spaceMenuRefresh selector and its S17 steps are gone with it; the list
+  // stays fresh through the automatic triggers (focus / menu open / deep
+  // links).
   // POO-196 R3 home「项目」区域 + entry/empty-state pins (D11/D12).
   homeProjects: '[data-testid="home-projects"]',
   homeProjectCreate: '[data-testid="home-project-create"]',
@@ -3504,7 +3507,9 @@ async function scenarioMembersAndCreate() {
   check('[S13] 进入动作关闭对话框（创建与进入分离）', true)
 
   // ── D-B 7 失败面: 刷新列表不含新空间 → 确认页保留 + 可重试，绝不重建 ──
-  await js<boolean>(`window.__poo196.setRefreshMissingFor('${CREATED_ENTERPRISE_SPACE_ID}-2')`)
+  // POO-326 review: the `setRefreshMissingFor` injection knob is gone with
+  // the U3 refresh retirement (the fixture never consulted it since); this
+  // section now exercises the plain success face.
   check('[S13] 失败分支入口可达', await js<boolean>('window.__poo196.openCreateProject()'))
   await until(() => js<boolean>(`window.__poo196.q('${T.createDialog}')`), 8000)
   const reopenPhase = await js<string>(`document.querySelector('${T.createDialog}')?.getAttribute('data-phase') ?? 'missing'`)
@@ -3530,7 +3535,6 @@ async function scenarioMembersAndCreate() {
   await capture('s13-create-enter-failed')
   await pressEscape()
   await until(() => createDialogClosed(), 8000)
-  await js<boolean>('window.__poo196.setRefreshMissingFor(null)')
 
   // ── D-B 6: 响应丢失 → 恢复查询，同 key、零重发 ──
   await runProgramDirect({ op: 'setPmCreateScript', args: { script: 'lost' } })
@@ -4751,17 +4755,9 @@ async function scenarioSpaceMenuEntry() {
   check('[S17] 旧选择页创建入口已删除（count=0）', (await js<number>(`window.__poo196.count('${T.spaceSelectCreate}')`)) === 0)
   check('[S17] 全文档无残留创建入口（唯一入口=首页）',
     (await js<number>(`window.__poo196.count('${T.spaceMenuCreate}')`)) + (await js<number>(`window.__poo196.count('${T.spaceSelectCreate}')`)) === 0)
-  check('[S17] 菜单尾「刷新项目」入口存在', await js<boolean>(`window.__poo196.q('${T.spaceMenuRefresh}')`))
+  // POO-326 U3: the「刷新项目」entry and its online-refresh step are gone —
+  // the S17 checks stop here; freshness comes from the automatic triggers.
   await capture('s17-space-menu-open')
-  await pressEscape()
-  await delay(200)
-
-  // 刷新入口触发在线刷新（R3 保留项：刷新与邀请接受后空间可见）
-  const refreshBefore = (await js<number[]>('window.__poo196.spaceRefreshLog()')).length
-  await armSpaceMenu()
-  await js<boolean>(`window.__poo196.pressEnterOn('${T.spaceMenuRefresh}')`)
-  await until(async () => (await js<number[]>('window.__poo196.spaceRefreshLog()')).length > refreshBefore, 8000)
-  check('[S17] 菜单「刷新项目」触发在线刷新', true)
   await pressEscape()
   await delay(200)
 

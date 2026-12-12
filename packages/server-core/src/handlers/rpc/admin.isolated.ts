@@ -137,6 +137,12 @@ const adminClientBehavior = {
   issuePaymentHandoff: async (_accessToken: string, _productSpaceId: string): Promise<any> => {
     throw new Error('issuePaymentHandoff behavior not configured')
   },
+  listAdminEntries: async (_accessToken: string): Promise<any> => {
+    throw new Error('listAdminEntries behavior not configured')
+  },
+  issueConsoleHandoff: async (_accessToken: string, _target: string): Promise<any> => {
+    throw new Error('issueConsoleHandoff behavior not configured')
+  },
   issueAirdropSsoTicket: async (_accessToken: string): Promise<any> => {
     throw new Error('issueAirdropSsoTicket behavior not configured')
   },
@@ -266,6 +272,16 @@ class MockAdminClient {
   async issuePaymentHandoff(accessToken: string, productSpaceId: string) {
     adminClientCalls.push({ method: 'issuePaymentHandoff', args: [productSpaceId], accessToken })
     return adminClientBehavior.issuePaymentHandoff(accessToken, productSpaceId)
+  }
+
+  async listAdminEntries(accessToken: string) {
+    adminClientCalls.push({ method: 'listAdminEntries', args: [], accessToken })
+    return adminClientBehavior.listAdminEntries(accessToken)
+  }
+
+  async issueConsoleHandoff(accessToken: string, target: 'enterprise' | 'creator') {
+    adminClientCalls.push({ method: 'issueConsoleHandoff', args: [target], accessToken })
+    return adminClientBehavior.issueConsoleHandoff(accessToken, target)
   }
 
   async issueAirdropSsoTicket(accessToken: string, _options?: { signal?: AbortSignal }) {
@@ -701,6 +717,8 @@ function createHarness(observe?: (runtime: HarnessRuntime) => void) {
   observe?.({ server, deps, handlers })
   return {
     paymentHandoff: requiredHandler(handlers, RPC_CHANNELS.admin.PAYMENT_HANDOFF),
+    listAdminEntries: requiredHandler(handlers, RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES),
+    consoleHandoff: requiredHandler(handlers, RPC_CHANNELS.admin.CONSOLE_HANDOFF),
     refreshBilling: requiredHandler(handlers, RPC_CHANNELS.admin.REFRESH_BILLING),
     login: requiredHandler(handlers, RPC_CHANNELS.admin.LOGIN),
     getAuthConfig: requiredHandler(handlers, RPC_CHANNELS.admin.GET_AUTH_CONFIG),
@@ -2032,11 +2050,13 @@ describe('registerAdminHandlers', () => {
       'acceptOrganizationJoin',
       'authLogout',
       'cancelOrganizationInvitation',
+      'consoleHandoff',
       'createOrganization',
       'createOrganizationInvitation',
       'createOrganizationJoinLink',
       'getAuthConfig',
       'getPhoneAuthChallengeConfig',
+      'listAdminEntries',
       'listOrganizationInvitations',
       'listOrganizationMembers',
       'listOrganizations',
@@ -5905,6 +5925,166 @@ describe('Current-space payment browser handoff', () => {
       return { ...handoffTicket }
     }
     expect(await h.paymentHandoff({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ success: false })
+  })
+})
+
+describe('POO-326 admin-entries and console handoff', () => {
+  const consoleTicket = {
+    ticket: 'A'.repeat(43),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    accountId: 'user-1',
+    target: 'enterprise' as const,
+  }
+  async function setup() {
+    const h = createHarness()
+    await h.login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, 'admin', 'secret')
+    setRuntimeActiveProductSpaceAccount('user-1')
+    return h
+  }
+
+  it('lists admin-entries as a scoped read bound to the trusted session', async () => {
+    const h = await setup()
+    const entries = {
+      enterprise: { visible: true, entry: '/enterprise/org-a/members', canCreate: false },
+      creator: { visible: false, entry: '/creator-workbench/login' },
+    }
+    adminClientBehavior.listAdminEntries = async (accessToken) => {
+      expect(accessToken).toBe('access-token')
+      return entries
+    }
+    expect(await h.listAdminEntries({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toEqual({ success: true, ...entries })
+  })
+
+  it('answers console handoff with the assembled landing fragment URL after re-checking the ticket', async () => {
+    const h = await setup()
+    adminClientBehavior.issueConsoleHandoff = async (_accessToken, target) => {
+      expect(target).toBe('enterprise')
+      return { ...consoleTicket }
+    }
+    const result = await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )
+    expect(result).toMatchObject({ success: true, accountId: 'user-1', target: 'enterprise' })
+    const url = new URL((result as { url: string }).url)
+    expect(url.pathname).toBe('/console/handoff')
+    expect(url.search).toBe('')
+    expect(url.hash).toBe(`#ticket=${consoleTicket.ticket}`)
+  })
+
+  it('refuses invalid input or an invalid landing without calling the admin backend', async () => {
+    const h = await setup()
+    // After login settles, so the baseline excludes the login's own admin calls.
+    const callsBefore = adminClientCalls.length
+    // Malformed RPC input.
+    expect(await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'workspace', landing: '/console/handoff' },
+    )).toMatchObject({ success: false, errorCode: 'VALIDATION_ERROR' })
+    // Landing that fails the shared rule: query, fragment, wrong prefix.
+    for (const landing of ['/console/handoff?x=1', '/console/handoff#t=1', '/pay/handoff', '//admin.example.com/console/handoff']) {
+      expect(await h.consoleHandoff(
+        { clientId: 'client-1', workspaceId: null, webContentsId: null },
+        { target: 'enterprise', landing },
+      )).toMatchObject({ success: false, errorCode: 'VALIDATION_ERROR' })
+    }
+    // No admin call behind any refusal — the backend is never asked about a
+    // landing the desktop itself cannot open.
+    expect(adminClientCalls.slice(callsBefore)).toHaveLength(0)
+  })
+
+  it('refuses a ticket that does not bind the trusted account and the requested target', async () => {
+    adminClientBehavior.issueConsoleHandoff = async () => ({ ...consoleTicket, accountId: 'user-9' })
+    expect(await (await setup()).consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )).toMatchObject({ success: false, errorCode: 'FORBIDDEN' })
+    adminClientBehavior.issueConsoleHandoff = async () => ({ ...consoleTicket, target: 'creator' })
+    expect(await (await setup()).consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )).toMatchObject({ success: false, errorCode: 'FORBIDDEN' })
+  })
+
+  it('keeps a handoff refusal in-page: a business 403 must not end the desktop login', async () => {
+    const h = await setup()
+    // Contract: target=enterprise without a verified phone is refused 403 —
+    // the session must survive so the renderer can load the phone-verification
+    // page inside the tab.
+    adminClientBehavior.issueConsoleHandoff = async () => {
+      throw new TestAdminError('phone verification required', 'phone_verification_required', { status: 403 })
+    }
+    expect(await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )).toMatchObject({ success: false, errorCode: 'phone_verification_required' })
+    // The desktop login survives: a subsequent trusted call still succeeds.
+    adminClientBehavior.listAdminEntries = async () => ({
+      enterprise: { visible: true, entry: '/enterprise/org-a/members' },
+      creator: { visible: false, entry: '/creator-workbench/login' },
+    })
+    expect(await h.listAdminEntries({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toMatchObject({ success: true })
+  })
+
+  it('keeps a not-upgraded backend (404) in-page as well', async () => {
+    const h = await setup()
+    adminClientBehavior.issueConsoleHandoff = async () => {
+      throw new TestAdminError('not found', 'NOT_FOUND', { status: 404 })
+    }
+    expect(await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'creator', landing: '/console/handoff' },
+    )).toMatchObject({ success: false, errorCode: 'NOT_FOUND' })
+    adminClientBehavior.listAdminEntries = async () => ({
+      enterprise: { visible: true, entry: '/enterprise/org-a/members' },
+      creator: { visible: false, entry: '/creator-workbench/login' },
+    })
+    expect(await h.listAdminEntries({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .toMatchObject({ success: true })
+  })
+
+  it('passes 401 source_session_invalid through as a ticket-level refusal WITHOUT ending the desktop login (建议1)', async () => {
+    const h = await setup()
+    // The scoped-read classifier maps EVERY 401 to a session end; this one
+    // code is the contract's system-browser fallback row and must surface as
+    // the refusal envelope instead.
+    adminClientBehavior.issueConsoleHandoff = async () => {
+      throw new TestAdminError('source session invalid', 'source_session_invalid', { status: 401 })
+    }
+    const result = await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )
+    expect(result).toMatchObject({ success: false, errorCode: 'source_session_invalid', status: 401 })
+    // The desktop login survives — the very next trusted call still rides
+    // the SAME stored session, no re-login.
+    adminClientBehavior.issueConsoleHandoff = async () => ({ ...consoleTicket })
+    expect(await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )).toMatchObject({ success: true, url: expect.stringContaining('#ticket=') })
+  })
+
+  it('a TRUE 401 (unauthorized) still ends the desktop login in this handler', async () => {
+    const h = await setup()
+    adminClientBehavior.issueConsoleHandoff = async () => {
+      throw new TestAdminError('session gone', 'UNAUTHORIZED', { status: 401 })
+    }
+    // Session-ending: the envelope degrades to the stale/unauthorized shape,
+    // and a follow-up call no longer succeeds without a fresh login.
+    const result = await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )
+    expect(result.success).toBe(false)
+    adminClientBehavior.issueConsoleHandoff = async () => ({ ...consoleTicket })
+    const after = await h.consoleHandoff(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { target: 'enterprise', landing: '/console/handoff' },
+    )
+    expect(after).toMatchObject({ success: false })
   })
 })
 

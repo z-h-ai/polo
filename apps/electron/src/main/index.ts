@@ -78,6 +78,7 @@ import type { HandlerDeps } from './handlers/handler-deps'
 import { bootstrapServer, releaseServerLock } from '@polo-ai/server-core/bootstrap'
 import { endAccountProductSpaceRuntimes } from './account-lifecycle'
 import { schedulePaymentCenterRevokeAfter } from './payment-center'
+import { scheduleAdminConsoleRevokeAfter } from './admin-console'
 import { getCircleReturnCandidateStore } from './circle-return-candidate-store'
 import { whenInitialSyncTrustedProductSpaceAccountRestored } from '@polo-ai/server-core/handlers/rpc'
 import { createMessagingBootstrap, type MessagingBootstrapHandle } from '@polo-ai/messaging-gateway'
@@ -1146,6 +1147,12 @@ app.whenReady().then(async () => {
                   getScopedLocalAppRuntimeRegistry(),
                 ))
               schedulePaymentCenterRevokeAfter(accountId, runtimeTeardown)
+              // POO-326 U5 (rule 14): the embedded admin console sessions
+              // (enterprise console + creator center, one partition each)
+              // revoke on the SAME teardown chain, the same way — remote
+              // logout with the side's x-logout-client, then always clear
+              // storage; never stalls or fails the logout.
+              scheduleAdminConsoleRevokeAfter(accountId, runtimeTeardown)
               return runtimeTeardown
             },
             onAdminSessionStarted: (accountId: string) => {

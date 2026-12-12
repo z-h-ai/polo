@@ -90,6 +90,10 @@ const ACTION_LABEL_KEYS: Partial<Record<ActionId, string>> = {
   'nav.goForwardAlt': 'shortcuts.action.goForward',
   'view.toggleSessionList': 'shortcuts.action.toggleSessionList',
   'view.toggleSidebar': 'shortcuts.action.toggleSidebar',
+  // POO-326 U2: zoom shortcuts reuse the existing menu strings.
+  'view.zoomIn': 'menu.zoomIn',
+  'view.zoomOut': 'menu.zoomOut',
+  'view.zoomReset': 'menu.resetZoom',
   'view.projectContextBack': 'shortcuts.action.projectContextBack',
   'navigator.selectAll': 'shortcuts.action.selectAll',
   'navigator.clearSelection': 'shortcuts.action.clearSelection',

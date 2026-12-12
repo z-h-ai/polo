@@ -1,9 +1,23 @@
 import type { TFunction } from 'i18next'
 import {
   POLO_APP_ID,
+  type AdminConsoleTabKind,
   type AppDefinition,
   type TabInstance,
 } from '../../shared/tab-browser-types'
+
+/**
+ * POO-326 U5: the embedded admin console tab titles resolve at RENDER time
+ * from the kind — the console pages' own titles must never leak into the
+ * strip (no page-title write-back), and a restored tab displays in the
+ * CURRENT language. `create-enterprise` shares the account-menu entry's
+ * string.
+ */
+const ADMIN_CONSOLE_TITLE_KEYS: Record<AdminConsoleTabKind, string> = {
+  'enterprise-console': 'topbar.account.enterpriseAdmin',
+  'creator-center': 'topbar.account.creatorCenter',
+  'create-enterprise': 'productSpace.switcher.createEnterprise',
+}
 
 /**
  * product-closure U7 (LV-E02): the built-in app display name is an i18n key
@@ -16,9 +30,10 @@ import {
  * retired — the assistant is the only built-in left.)
  */
 export function localizedTabTitle(
-  tab: Pick<TabInstance, 'appId' | 'title' | 'type'>,
+  tab: Pick<TabInstance, 'appId' | 'title' | 'type' | 'adminConsole'>,
   t: TFunction,
 ): string {
+  if (tab.adminConsole) return t(ADMIN_CONSOLE_TITLE_KEYS[tab.adminConsole.kind])
   if (tab.appId === POLO_APP_ID || tab.type === 'polo') return t('tabName.poloAssistant')
   return tab.title
 }

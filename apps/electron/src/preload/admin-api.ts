@@ -19,6 +19,8 @@ type AdminPreloadApi = Pick<
   | 'adminGetStatus'
   | 'adminSyncConnections'
   | 'adminPaymentHandoff'
+  | 'adminListEntries'
+  | 'adminConsoleHandoff'
   | 'adminRefreshBilling'
   | 'adminSyncAppCatalog'
   | 'creatorAppPublish'
@@ -92,6 +94,8 @@ export function buildAdminPreloadApi(
     adminGetStatus: () =>
       client.invoke(RPC_CHANNELS.admin.GET_STATUS),
     adminPaymentHandoff: () => client.invoke(RPC_CHANNELS.admin.PAYMENT_HANDOFF),
+    adminListEntries: () => client.invoke(RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES),
+    adminConsoleHandoff: input => client.invoke(RPC_CHANNELS.admin.CONSOLE_HANDOFF, input),
     // Comparison input travels verbatim; the main process validates it
     // against the trusted scope (POO-177 QUOTA-01).
     adminRefreshBilling: input => client.invoke(RPC_CHANNELS.admin.REFRESH_BILLING, input),

@@ -14,6 +14,7 @@ import type { HandlerDeps } from './handler-deps'
 import { createMainWindowWithOutcome } from '../new-window-launch'
 import { mainLog } from '../logger'
 import { describeDeepLinkForLog } from '../deep-link-log'
+import { zoomContentsIn, zoomContentsOut, resetContentsZoom } from '../window-zoom'
 import { captureCircleReturnAccountView, getCircleReturnCandidateStore } from '../circle-return-candidate-store'
 import {
   requestClientOpenExternal,
@@ -363,25 +364,19 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   server.handle(RPC_CHANNELS.menu.ZOOM_IN, async (ctx) => {
     if (!windowManager) return
     const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) {
-      const currentZoom = win.webContents.getZoomFactor()
-      win.webContents.setZoomFactor(Math.min(currentZoom + 0.1, 3.0))
-    }
+    if (win) zoomContentsIn(win.webContents)
   })
 
   server.handle(RPC_CHANNELS.menu.ZOOM_OUT, async (ctx) => {
     if (!windowManager) return
     const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    if (win) {
-      const currentZoom = win.webContents.getZoomFactor()
-      win.webContents.setZoomFactor(Math.max(currentZoom - 0.1, 0.5))
-    }
+    if (win) zoomContentsOut(win.webContents)
   })
 
   server.handle(RPC_CHANNELS.menu.ZOOM_RESET, async (ctx) => {
     if (!windowManager) return
     const win = windowManager.getWindowByWebContentsId(ctx.webContentsId!)
-    win?.webContents.setZoomFactor(1.0)
+    if (win) resetContentsZoom(win.webContents)
   })
 
   server.handle(RPC_CHANNELS.menu.TOGGLE_DEV_TOOLS, async (ctx) => {

@@ -11,6 +11,7 @@ import type { SavedWindow } from './window-state'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { installWebviewSecurityHandlers, setWebviewScopeResolver } from './webview-security'
 import { installPaymentCenterPolicy } from './payment-center'
+import { installAdminConsolePolicy } from './admin-console'
 import { createMainWindowWithOutcome, type LaunchableWindow } from './new-window-launch'
 import type { WorkbenchWindowContext, NewWindowRequestSource, NewWindowResult } from '../shared/types'
 import { captureTrustedSessionScope, getAccountTransitionEpoch, getTrustedAccountGeneration, isAccountTransitionInProgress } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
@@ -298,6 +299,10 @@ export class WindowManager {
     installPaymentCenterPolicy({
       getWorkspaceForWindow: webContentsId => this.getWorkspaceForWindow(webContentsId) ?? null,
     })
+    // POO-326 U5: inject the embedded admin console gate policy (configured
+    // admin origin + save-dialog download installer) the same way — with no
+    // admin origin configured the gate fails closed for admin partitions.
+    installAdminConsolePolicy()
     installWebviewSecurityHandlers()
   }
 

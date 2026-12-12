@@ -512,4 +512,57 @@ describe('webview-security payment center gate and navigation (POO-259 U3)', () 
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(JSON.stringify(logEntries)).toContain(`https://docs.example.com/faq?foo=bar#ticket=${secretTicket}`)
   })
+
+  it('redacts a ticketed admin-origin src when the renderer MISLABELS the partition (descriptor picked by src shape)', () => {
+    const host = makeHostWindow(1)
+    webContentsCreated?.({}, host)
+
+    // A tab-app partition of ANOTHER account: neither payment nor admin (the
+    // dedicated branches never run), so the generic mismatch branch logs the
+    // src. The src IS a ticketed embedded-console landing URL on the
+    // configured admin origin — both the /console/handoff and the /pay/
+    // shape — so the log must carry the origin/path/hasTicket descriptor
+    // only, as its own windowLog argument (a template string would render
+    // "[object Object]").
+    const mislabeledPartition = tabAppPartitionForScope({ accountId: 'account-b', productSpaceId: SPACE, workspaceId: WORKSPACE })
+    const secretTicket = 'mislabeled-attach-secret-ticket-13579'
+    const mislabeledHandoff = attachWebview(
+      host,
+      mislabeledPartition,
+      `${ADMIN_ORIGIN}/console/handoff#ticket=${secretTicket}`,
+    )
+    expect(mislabeledHandoff.prevented).toBe(true)
+    const mislabeledPay = attachWebview(
+      host,
+      mislabeledPartition,
+      `${ADMIN_ORIGIN}/pay/${SPACE}/credits/consumption#ticket=${secretTicket}`,
+    )
+    expect(mislabeledPay.prevented).toBe(true)
+
+    const serialized = JSON.stringify(logEntries)
+    expect(serialized).not.toContain(secretTicket)
+    expect(serialized).not.toContain('[object Object]')
+    expect(serialized).toContain('"origin":"https://polo-admin.example.com"')
+    expect(serialized).toContain('"path":"/console/handoff"')
+    expect(serialized).toContain(`"path":"/pay/${SPACE}/credits/consumption"`)
+    expect(serialized).toContain('"hasTicket":true')
+    // The block record keeps its own context args alongside the descriptor.
+    expect(serialized).toContain('blocked webview with unexpected partition')
+    expect(serialized).toContain(`expected=${OWN_TAB_APP_PARTITION}`)
+  })
+
+  it('keeps the generic full-URL descriptor for a mislabeled attach whose src is NOT an embedded-console shape', () => {
+    const host = makeHostWindow(1)
+    webContentsCreated?.({}, host)
+
+    // A plain third-party URL on a mislabeled partition keeps the shared
+    // descriptor — the redaction is scoped to the embedded-console src
+    // shapes, not to every blocked attach.
+    const mislabeledPartition = tabAppPartitionForScope({ accountId: 'account-b', productSpaceId: SPACE, workspaceId: WORKSPACE })
+    expect(attachWebview(host, mislabeledPartition, 'https://docs.example.com/page?foo=bar').prevented).toBe(true)
+
+    const serialized = JSON.stringify(logEntries)
+    expect(serialized).toContain('https://docs.example.com/page?foo=bar')
+    expect(serialized).not.toContain('"hasTicket"')
+  })
 })

@@ -64,7 +64,7 @@ const fixtureMethods = [
   'adminAcquirePhoneAuthChallenge', 'adminGetAuthConfig', 'adminGetPhoneAuthChallengeConfig',
   'adminLogin', 'adminLogout', 'adminRefreshBilling', 'adminSendPhoneAuthCode',
   'adminSetPassword', 'adminSyncConnections', 'adminValidate', 'adminVerifyPhoneAuthCode',
-  'logout', 'openFile', 'openSessionInNewWindow', 'memberCircles',
+  'logout', 'openFile', 'openSessionInNewWindow',
   'broadcastThemePreferences', 'broadcastWorkspaceThemeChange',
   'setDraft', 'setHomeQuickAccess', 'readFile', 'readFileDataUrl', 'readFilePreviewDataUrl',
   'readUserAttachment', 'writeWorkspaceImage', 'storeAttachment',
@@ -171,6 +171,22 @@ const fixtureApi: Record<string, unknown> = {
   browserPane: paneStub('browserPane'),
   canvasPane: paneStub('canvasPane'),
 }
+
+// POO-326 review (harness 缺陷): `memberCircles` must be an OBJECT with the
+// bridge's method shape (`useMemberCircles.fetchRelations` calls
+// `api.list()` / `api.listMemberships()`), not a bare fixture function — the
+// bare function made `api.list` "not a function" and threw an unhandled
+// rejection on every host boot. Every method answers the neutral
+// session-unavailable failure; the hook keeps its last receipt (never fakes
+// success).
+const memberCirclesMethods = [
+  'list', 'listMemberships', 'previewRenewal', 'leave', 'getOrder',
+  'getCheckoutResult', 'getUpdates', 'getProfile', 'getSupport',
+] as const
+fixtureApi.memberCircles = Object.fromEntries(memberCirclesMethods.map(method => [
+  method,
+  () => invoke('poo259-fixture', `memberCircles.${method}`, []),
+]))
 for (const method of fixtureMethods) {
   fixtureApi[method] = (...args: unknown[]) => invoke('poo259-fixture', method, args)
 }

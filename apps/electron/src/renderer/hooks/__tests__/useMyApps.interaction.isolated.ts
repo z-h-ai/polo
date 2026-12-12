@@ -98,7 +98,6 @@ const SPACE_CONTEXT = {
   contextVersion: 1,
   pendingSwitch: null,
   onSelectProductSpace: () => {},
-  onRefreshProductSpaces: () => {},
   onConfirmStopAndSwitch: () => {},
   onRetryFailedStops: () => {},
   onRetryTargetLoad: () => {},

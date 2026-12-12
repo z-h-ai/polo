@@ -126,7 +126,6 @@ function providerValue(overrides: Partial<ProductSpaceContextValue> = {}): Produ
     contextVersion: 0,
     pendingSwitch: null,
     onSelectProductSpace: () => {},
-    onRefreshProductSpaces: () => {},
     onConfirmStopAndSwitch: () => {},
     onRetryFailedStops: () => {},
     onRetryTargetLoad: () => {},

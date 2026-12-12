@@ -343,7 +343,16 @@ import type {
   OrganizationSummary,
   AppCatalogSyncResult,
   UpdateOrganizationMemberInput,
+  AdminEntries,
+  ConsoleHandoffTarget,
 } from '@polo-ai/shared/admin/types'
+
+/** POO-326: input of the console handoff ticket RPC (contract C1). */
+export interface AdminConsoleHandoffRpcInput {
+  target: ConsoleHandoffTarget
+  /** Landing path served by the upgraded backend; server-core re-validates it. */
+  landing: string
+}
 
 // Member circle DTOs (POO-70 C1) — member-side contract from the F1 snapshot.
 import type {
@@ -416,6 +425,7 @@ export type {
   OrganizationType,
 } from '@polo-ai/shared/admin/types'
 import type { AppDefinition } from './tab-browser-types'
+export type { AdminConsoleTabKind } from './tab-browser-types'
 
 /**
  * Audit record for pinning a generate_app canvas app into the tab browser
@@ -1000,6 +1010,16 @@ export interface ElectronAPI {
   adminLogout(): Promise<SessionLogoutResult>
   adminGetStatus(): Promise<AdminStatusResult>
   adminPaymentHandoff(): Promise<{ success: true; url: string; accountId: string; productSpaceId: string } | { success: false; errorCode: string; message: string }>
+  /** POO-326: admin-entries display gates for the three embedded consoles. */
+  adminListEntries(): Promise<
+    | ({ success: true } & AdminEntries)
+    | { success: false; errorCode: string; message: string }
+  >
+  /** POO-326: single-use console handoff ticket bound to the trusted session. */
+  adminConsoleHandoff(input: AdminConsoleHandoffRpcInput): Promise<
+    | { success: true; url: string; accountId: string; target: ConsoleHandoffTarget }
+    | { success: false; errorCode: string; message: string }
+  >
   adminRefreshBilling(input: AdminRefreshBillingRpcInput): Promise<AdminRefreshBillingRpcResult>
   adminSyncConnections(): Promise<AdminSyncConnectionsResult>
   adminSyncAppCatalog(

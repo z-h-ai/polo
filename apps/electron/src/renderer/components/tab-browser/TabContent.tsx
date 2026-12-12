@@ -5,6 +5,7 @@ import { MemberCircleResourceProvider } from '@/context/MemberCircleResourceCont
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { WebAppView } from './WebAppView'
 import { PaymentCenterView } from './PaymentCenterView'
+import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
 import { useTabShell } from '@/context/TabShellContext'
 import type { TabInstance } from '../../../shared/tab-browser-types'
 
@@ -25,6 +26,13 @@ interface TabContentProps {
  * provide the payment partition (derived from the CURRENT scope; null when
  * the scope is incomplete). Without it the tab falls back to WebAppView, so
  * a payment tab can never mount a guest on the wrong partition.
+ *
+ * POO-326 U5: a tab carrying `adminConsole` NEVER falls back to WebAppView —
+ * an admin tab mounts the embedded console view only, which renders its own
+ * placeholder while the partition scope is unavailable (attaching an admin
+ * console page onto the generic webapp partition would put a session-bearing
+ * admin origin on the wrong cookie jar). The embedded view owns the
+ * partition-availability decision; this layer only routes.
  */
 function WebTabLayer({ tab, active }: { tab: TabInstance; active: boolean }) {
   const { paymentCenterPartition } = useTabShell()
@@ -33,7 +41,9 @@ function WebTabLayer({ tab, active }: { tab: TabInstance; active: boolean }) {
     && paymentCenterPartition.length > 0
   return (
     <div className={active ? 'block h-full min-h-0' : 'hidden'}>
-      {isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
+      {tab.adminConsole
+        ? <EmbeddedAdminTabView tab={tab} active={active} />
+        : isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
     </div>
   )
 }
