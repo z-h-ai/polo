@@ -103,6 +103,16 @@ export class CanvasPopupManager {
     return [...(this.popouts.get(sessionId)?.values() ?? [])]
   }
   /**
+   * POO-341 r1 (review clean-up): the one-app-or-all carrier lookup shared by
+   * the control entrypoints — with an `appId`, exactly that carrier (or none);
+   * without it, every carrier of the session.
+   */
+  private carrierTargets(sessionId: string, appId?: string | null): CanvasEntry[] {
+    return appId
+      ? [this.popouts.get(sessionId)?.get(appId)].filter((entry): entry is CanvasEntry => Boolean(entry))
+      : this.carriersOf(sessionId)
+  }
+  /**
    * One carrier of one session. With `appId` — exactly that app's. Without —
    * the currently MOUNTED carrier, else the popped-out one, else the first
    * (the legacy single-carrier spelling).
@@ -296,9 +306,7 @@ export class CanvasPopupManager {
     // teardown path always means it). POO-341: without an appId every
     // currently mounted carrier of the session yields (the canvas slot is
     // gone as a whole).
-    const targets = appId
-      ? [this.popouts.get(sessionId)?.get(appId)].filter((entry): entry is CanvasEntry => Boolean(entry))
-      : this.carriersOf(sessionId)
+    const targets = this.carrierTargets(sessionId, appId)
     if (!targets.length) return
     let changed = false
     for (const entry of targets) {
@@ -362,10 +370,7 @@ export class CanvasPopupManager {
   attachFromPopup(sessionId: string, appId?: string | null): void {
     // Without an appId every popped-out carrier of the session returns; with
     // one, only that app's popup.
-    const targets = (appId
-      ? [this.popouts.get(sessionId)?.get(appId)].filter((entry): entry is CanvasEntry => Boolean(entry))
-      : this.carriersOf(sessionId)
-    ).filter((entry) => entry.poppedOut)
+    const targets = this.carrierTargets(sessionId, appId).filter((entry) => entry.poppedOut)
     if (!targets.length) return
     for (const entry of targets) {
       this.unmount(entry)
@@ -381,9 +386,7 @@ export class CanvasPopupManager {
   hide(sessionId: string, appId?: string | null): void {
     // POO-341: without an appId every carrier of the session hides (the
     // members-drawer suspend covers the whole pane); with one, only that app.
-    const targets = appId
-      ? [this.popouts.get(sessionId)?.get(appId)].filter((entry): entry is CanvasEntry => Boolean(entry))
-      : this.carriersOf(sessionId)
+    const targets = this.carrierTargets(sessionId, appId)
     if (!targets.length) return
     for (const entry of targets) {
       if (entry.poppedOut) entry.popup?.hide()

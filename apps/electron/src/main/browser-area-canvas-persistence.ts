@@ -10,20 +10,29 @@
  * (see `handlers/canvas.ts` `createCanvasAppPathResolver`).
  *
  * Untrusted input discipline: everything read back from disk is validated —
- * invalid entries are dropped silently (at most one debug line per read),
- * a failed read never throws and never shows a dialog. Each key keeps at
+ * invalid entries are dropped (at most ONE warn line per read), a failed read
+ * never throws and never shows a dialog. Each key keeps at
  * most {@link CANVAS_TABS_MAX_SESSIONS} sessions, evicted by `updatedAt`.
  * Writes are debounced {@link CANVAS_TABS_WRITE_DEBOUNCE_MS} per session;
  * {@link CanvasTabsPersister.flushAll} writes every pending snapshot
- * synchronously (the app-quit hook), so a tab opened right before quitting
- * is not lost.
+ * synchronously (the before-quit hook AND the process-exit backstop — r1:
+ * `app:relaunch` goes through `app.exit(0)` and bypasses before-quit), so a
+ * tab opened right before quitting is not lost. A write that cannot land
+ * (missing / corrupt stored config — `updateStoredConfig` returns undefined
+ * silently) is logged at WARN through the main logger, never debug-only.
  */
 
 import { loadStoredConfigReadonly, updateStoredConfig, type StoredConfig } from '@polo-ai/shared/config/storage'
-import { debug } from '@polo-ai/shared/utils/debug'
+import { mainLog } from './logger'
 
-/** The appId shape the canvas embed gates enforce (handlers/canvas.ts CANVAS_APP_ID_PATTERN / handlers/browser-area.ts local copy). */
-const CANVAS_APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+/**
+ * POO-341 r1 (review clean-up): THE appId shape the canvas embed gates
+ * enforce — handlers/canvas.ts (EMBED / RELOAD gates), handlers/browser-area.ts
+ * (openCanvasTab shape gate) and this module's read-back validation share ONE
+ * copy so the gates cannot drift. This module is dependency-light (shared
+ * config storage + the main logger) so every consumer can import it directly.
+ */
+export const CANVAS_APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 /** Sessions kept per write; the oldest `updatedAt` entries are evicted (Plan item 3). */
 export const CANVAS_TABS_MAX_SESSIONS = 200
@@ -85,23 +94,27 @@ export interface CanvasTabsPersister {
 
 /**
  * Validate one app entry read back from disk. Returns null for anything the
- * embed gates would refuse — appId shape (same pattern as
- * `CANVAS_APP_ID_PATTERN`), a bounded string title, an optional positive
- * integer version.
+ * embed gates would refuse — appId shape ({@link CANVAS_APP_ID_PATTERN}), a
+ * string title (TRUNCATED to {@link CANVAS_TABS_TITLE_MAX_LENGTH} rather than
+ * dropped — a long title must not lose the user's tab, r1 review Medium-6),
+ * an optional positive integer version.
  */
 function validatePersistedApp(value: unknown): CanvasTabPersistedApp | null {
   if (!value || typeof value !== 'object') return null
   const { appId, title, version } = value as Record<string, unknown>
   if (typeof appId !== 'string' || !appId || appId.length > 128 || !CANVAS_APP_ID_PATTERN.test(appId)) return null
-  if (typeof title !== 'string' || title.length > CANVAS_TABS_TITLE_MAX_LENGTH) return null
+  if (typeof title !== 'string') return null
+  const boundedTitle = title.length > CANVAS_TABS_TITLE_MAX_LENGTH ? title.slice(0, CANVAS_TABS_TITLE_MAX_LENGTH) : title
   if (version !== undefined && (typeof version !== 'number' || !Number.isInteger(version) || version < 1)) return null
-  return version !== undefined ? { appId, title, version } : { appId, title }
+  return version !== undefined ? { appId, title: boundedTitle, version } : { appId, title: boundedTitle }
 }
 
 /**
  * Validate a whole record read back from disk. Invalid entries are dropped
- * (silently apart from ONE debug line); a record without restorable apps is
- * null. `activeAppId` must name one of the surviving apps (else null) and
+ * (apart from ONE warn line) and DUPLICATE appIds collapse onto their first
+ * occurrence — two entries with the same id used to restore two tabs with the
+ * same id (r1 review Medium-6); a record without restorable apps is null.
+ * `activeAppId` must name one of the surviving apps (else null) and
  * `collapsed` must be boolean (else false) — the record itself survives so
  * one bad field never erases the session's tabs.
  */
@@ -110,15 +123,21 @@ export function validateCanvasTabsRecord(value: unknown, context: { key: string 
   const raw = value as Record<string, unknown>
   if (!Array.isArray(raw.apps)) return null
   const dropped: string[] = []
+  const seen = new Set<string>()
   const apps: CanvasTabPersistedApp[] = []
   for (const candidate of raw.apps) {
     const app = validatePersistedApp(candidate)
-    if (app) apps.push(app)
-    else dropped.push(String((candidate as Record<string, unknown> | null)?.appId ?? '<unnamed>'))
+    if (app) {
+      if (seen.has(app.appId)) continue // duplicate id — first occurrence wins, order kept
+      seen.add(app.appId)
+      apps.push(app)
+    } else {
+      dropped.push(String((candidate as Record<string, unknown> | null)?.appId ?? '<unnamed>'))
+    }
     if (apps.length >= CANVAS_TABS_MAX_APPS_PER_SESSION) break
   }
   if (dropped.length) {
-    debug(`[canvas-persistence] dropped ${dropped.length} invalid app entr${dropped.length === 1 ? 'y' : 'ies'} for ${context.key}: ${dropped.join(', ')}`)
+    mainLog.warn(`[canvas-persistence] dropped ${dropped.length} invalid app entr${dropped.length === 1 ? 'y' : 'ies'} for ${context.key}: ${dropped.join(', ')}`)
   }
   if (!apps.length) return null
   const activeAppId = typeof raw.activeAppId === 'string' && apps.some((app) => app.appId === raw.activeAppId)
@@ -157,9 +176,33 @@ export function createCanvasTabsPersister(options: CreateCanvasTabsPersisterOpti
   const maxSessions = options.maxSessions ?? CANVAS_TABS_MAX_SESSIONS
   const now = options.now ?? (() => Date.now())
   const read = (): StoredConfig | null => options.store ? options.store.read() : loadStoredConfigReadonly()
-  const write = (mutate: (config: StoredConfig) => void): void => {
-    if (options.store) options.store.write(mutate)
-    else updateStoredConfig(mutate)
+  /**
+   * r1 review High-7: the REAL store's `updateStoredConfig` returns undefined
+   * when the stored config is missing or corrupt — the write silently did not
+   * land. The callback hands back a `true` sentinel, so `=== true` proves the
+   * transaction-locked write ran; the injected (test) store keeps its void
+   * shape and counts as landed.
+   */
+  const write = (mutate: (config: StoredConfig) => void): boolean => {
+    if (options.store) {
+      options.store.write(mutate)
+      return true
+    }
+    return updateStoredConfig((config) => {
+      mutate(config)
+      return true
+    }) === true
+  }
+  /** One write with the warn-on-failure discipline (never debug-only). */
+  const writeNow = (mutate: (config: StoredConfig) => void, label: string): boolean => {
+    try {
+      if (write(mutate)) return true
+      mainLog.warn(`[canvas-persistence] ${label} not persisted: the stored config is missing or corrupt`)
+      return false
+    } catch (error) {
+      mainLog.warn(`[canvas-persistence] ${label} write failed:`, error instanceof Error ? error.message : String(error))
+      return false
+    }
   }
 
   /** Session key → its latest pending snapshot and timer. */
@@ -169,7 +212,7 @@ export function createCanvasTabsPersister(options: CreateCanvasTabsPersisterOpti
   const writePending = (keys: string[]): void => {
     if (!keys.length) return
     try {
-      write((config) => {
+      writeNow((config) => {
         const tabBrowser = (config.tabBrowser ??= { installedApps: [] })
         const store = (tabBrowser.canvasTabsBySession ??= {})
         for (const key of keys) {
@@ -191,9 +234,7 @@ export function createCanvasTabsPersister(options: CreateCanvasTabsPersisterOpti
             .map(([key]) => key)
           for (const key of oldest) delete store[key]
         }
-      })
-    } catch (error) {
-      debug('[canvas-persistence] write failed:', error instanceof Error ? error.message : String(error))
+      }, 'canvas tab snapshot')
     } finally {
       for (const key of keys) {
         const entry = pending.get(key)
@@ -218,7 +259,7 @@ export function createCanvasTabsPersister(options: CreateCanvasTabsPersisterOpti
         pending.set(key, { snapshot, timer })
         if (!timer) writePending([key])
       } catch (error) {
-        debug('[canvas-persistence] save failed:', error instanceof Error ? error.message : String(error))
+        mainLog.warn('[canvas-persistence] save failed:', error instanceof Error ? error.message : String(error))
       }
     },
     forget(workspaceId, sessionId) {
@@ -231,13 +272,13 @@ export function createCanvasTabsPersister(options: CreateCanvasTabsPersisterOpti
         // key — deleteArea runs for every area death, canvas tabs or not.
         const store = read()?.tabBrowser?.canvasTabsBySession
         if (!store || !(key in store)) return
-        write((config) => {
+        writeNow((config) => {
           const current = config.tabBrowser?.canvasTabsBySession
           if (!current) return
           delete current[key]
-        })
+        }, 'canvas tab record forget')
       } catch (error) {
-        debug('[canvas-persistence] forget failed:', error instanceof Error ? error.message : String(error))
+        mainLog.warn('[canvas-persistence] forget failed:', error instanceof Error ? error.message : String(error))
       }
     },
     load(workspaceId, sessionId) {
@@ -247,10 +288,11 @@ export function createCanvasTabsPersister(options: CreateCanvasTabsPersisterOpti
         if (!stored) return null
         return validateCanvasTabsRecord(stored, { key })
       } catch (error) {
-        debug('[canvas-persistence] load failed:', error instanceof Error ? error.message : String(error))
+        mainLog.warn('[canvas-persistence] load failed:', error instanceof Error ? error.message : String(error))
         return null
       }
     },
+    /** Drains every pending debounced snapshot synchronously (idempotent: a second call finds nothing pending). */
     flushAll() {
       writePending([...pending.keys()])
     },

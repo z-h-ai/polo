@@ -1070,24 +1070,6 @@ export function browserAreaCanvasTabId(sessionId: string, appId: string): string
 }
 
 /**
- * POO-341: the three-segment form of {@link browserAreaCanvasTabId} —
- * `canvas:<sessionId>:<appId>`. Session ids and validated canvas app ids
- * never contain `:`, so the last segment is the appId and the middle one the
- * bare session id. Null for anything else (web / file instance ids, legacy
- * two-segment `canvas:<sessionId>` tabs).
- */
-export function parseBrowserAreaCanvasTabId(tabId: string): { sessionId: string; appId: string } | null {
-  if (!tabId.startsWith('canvas:')) return null
-  const rest = tabId.slice('canvas:'.length)
-  const appIdSeparator = rest.lastIndexOf(':')
-  if (appIdSeparator <= 0 || appIdSeparator === rest.length - 1) return null
-  const sessionId = rest.slice(0, appIdSeparator)
-  const appId = rest.slice(appIdSeparator + 1)
-  if (!sessionId || !appId) return null
-  return { sessionId, appId }
-}
-
-/**
  * One tab of a browser area. `id` is the backing BrowserPaneManager instance
  * id for web / file tabs; canvas tabs use {@link browserAreaCanvasTabId}.
  */

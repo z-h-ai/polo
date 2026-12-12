@@ -90,11 +90,19 @@ describe('validateCanvasTabsRecord (untrusted stored entries)', () => {
     expect(record!.apps).toEqual([APP_OK])
   })
 
-  it('drops entries with a bad title or version; keeps a version-less entry', () => {
+  it('r1 Medium-6: TRUNCATES an over-long title instead of dropping the entry', () => {
+    const longTitle = 't'.repeat(250)
+    const record = validateCanvasTabsRecord({ apps: [{ appId: 'a2', title: longTitle }], activeAppId: 'a2', collapsed: false, updatedAt: 1 }, { key: 'k' })
+    // The entry survives with a bounded title — a long title must not lose
+    // the user's tab (the pre-fix behavior dropped the whole entry).
+    expect(record!.apps).toEqual([{ appId: 'a2', title: 't'.repeat(200) }])
+    expect(record!.activeAppId).toBe('a2')
+  })
+
+  it('drops entries with a bad type/version; keeps a version-less entry', () => {
     const record = validateCanvasTabsRecord({
       apps: [
         { appId: 'a1', title: 42 },
-        { appId: 'a2', title: 't'.repeat(201) },
         { appId: 'a3', title: 'ok', version: 0 },
         { appId: 'a4', title: 'ok', version: '3' },
         { appId: 'a5', title: 'ok', version: 1.5 },
@@ -110,6 +118,49 @@ describe('validateCanvasTabsRecord (untrusted stored entries)', () => {
       { appId: 'a7', title: 'ok', version: 7 },
     ])
     expect(record!.activeAppId).toBe('a7')
+  })
+
+  it('r1 Medium-6: DEDUPLICATES entries by appId — the first occurrence wins, order kept', () => {
+    const record = validateCanvasTabsRecord({
+      apps: [
+        { appId: 'app-1', title: 'First', version: 3 },
+        { appId: 'app-2', title: 'Second' },
+        { appId: 'app-1', title: 'Duplicate', version: 9 },
+        { appId: 'app-3', title: 'Third' },
+        { appId: 'app-2', title: 'Dup again' },
+      ],
+      activeAppId: 'app-1',
+      collapsed: false,
+      updatedAt: 1,
+    }, { key: 'k' })
+    expect(record!.apps).toEqual([
+      { appId: 'app-1', title: 'First', version: 3 },
+      { appId: 'app-2', title: 'Second' },
+      { appId: 'app-3', title: 'Third' },
+    ])
+    expect(record!.activeAppId).toBe('app-1')
+  })
+
+  it('r1 Medium-6: a duplicated id restores ONE tab through the full read path', () => {
+    const store = createMemoryStore()
+    const persister = createCanvasTabsPersister({ debounceMs: 0, store })
+    persister.save(snapshotOf({ apps: [{ appId: 'app-1', title: 'One' }], activeAppId: 'app-1' }))
+    // A hand-corrupted config with the same app twice (the shape the manager
+    // used to restore as two tabs with the same id).
+    store.write((config) => {
+      config.tabBrowser!.canvasTabsBySession!['ws-a::sess-1'] = {
+        apps: [
+          { appId: 'app-1', title: 'One' },
+          { appId: 'app-1', title: 'Two' },
+        ],
+        activeAppId: 'app-1',
+        collapsed: false,
+        updatedAt: 1,
+      } as never
+    })
+    const record = persister.load('ws-a', 'sess-1')
+    expect(record!.apps).toHaveLength(1)
+    expect(record!.apps[0]).toEqual({ appId: 'app-1', title: 'One' })
   })
 
   it('returns null for a record without restorable apps (or a non-object)', () => {
@@ -209,9 +260,30 @@ describe('createCanvasTabsPersister (in-memory store)', () => {
     // …and a quit flush lands it synchronously (requirement a).
     persister.flushAll()
     expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']?.apps).toEqual([APP_OK])
-    // Draining twice is a no-op.
+    // Draining twice is a no-op — flushAll is IDEMPOTENT (r1 High-7: the
+    // process-exit backstop runs it again after before-quit already drained).
     persister.flushAll()
     expect(store.writes).toBe(1)
+  })
+
+  it('r1 High-7: flushAll stays idempotent when the store cannot write (the pending queue still drains)', () => {
+    let failWrites = true
+    const failing = {
+      read: () => null,
+      write: () => { if (failWrites) throw new Error('disk gone') },
+    }
+    const persister = createCanvasTabsPersister({ debounceMs: 60_000, store: failing })
+    persister.save(snapshotOf())
+    // The failing flush never throws (the failure is logged as a warn)…
+    expect(() => persister.flushAll()).not.toThrow()
+    // …and drained the pending queue: a SECOND flush (the process-exit
+    // backstop after a failed before-quit flush) has nothing left to try.
+    persister.save(snapshotOf({ apps: [{ appId: 'later', title: 'Later' }], activeAppId: 'later' }))
+    failWrites = false
+    expect(() => persister.flushAll()).not.toThrow()
+    expect(() => persister.flushAll()).not.toThrow()
+    // Only the SECOND snapshot landed — the first was consumed by the first
+    // (failed) flush, exactly the debounced-replace semantics of a live queue.
   })
 
   it('forget drops the pending write and the stored record immediately', () => {

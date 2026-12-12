@@ -431,7 +431,9 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
     const surfaceB = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
     expect((surfaceB as HTMLElement & { __poo341?: string }).__poo341).toBeUndefined()
-    expect(paneCalls.canvasUnembed).toEqual([[SESSION]])
+    // r1 Minor-12: the cleanup unembeds with the component's OWN appId — the
+    // session-wide spelling would yield a sibling app's freshly mounted carrier.
+    expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]])
     expect(paneCalls.canvasDestroy).toEqual([])
 
     // B → web tab → back to B: only unembeds, still no destroy — the guest
@@ -452,7 +454,7 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     ], { activeTabId: CANVAS_TAB_ID_B })
     await act(async () => {})
     expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
-    expect(paneCalls.canvasUnembed).toEqual([[SESSION], [SESSION]])
+    expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId], [SESSION, CANVAS_APP_B.appId]])
     expect(paneCalls.canvasDestroy).toEqual([])
   })
 
@@ -536,7 +538,9 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     const surfaceAfter = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
     expect(surfaceAfter).toBeTruthy()
     expect((surfaceAfter as HTMLElement & { __poo341?: string }).__poo341).toBeUndefined()
-    expect(paneCalls.canvasUnembed).toEqual([[SESSION]])
+    // r1 Minor-12: the cleanup unembeds with the component's OWN appId — the
+    // session-wide spelling would yield a sibling app's freshly mounted carrier.
+    expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]])
   })
 
   it('POO-341: the ⋯ menu 「回到对话中显示」 closes THIS tab through the ✕ close path', async () => {

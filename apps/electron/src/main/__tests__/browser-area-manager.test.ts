@@ -1771,7 +1771,7 @@ describe('POO-265 U5 + POO-341: canvas tabs (one tab per app)', () => {
     const persister = {
       save: mock((snapshot: (typeof saved)[number]) => { saved.push(snapshot); record = snapshot }),
       forget: mock((workspaceId: string | null, sessionId: string) => { forgotten.push(`${workspaceId ?? '-'}::${sessionId}`); record = null }),
-      load: mock((): import('../browser-area-canvas-persistence').CanvasTabsRecord | null => record as import('../browser-area-canvas-persistence').CanvasTabsRecord | null),
+      load: mock((_workspaceId: string | null, _sessionId: string): import('../browser-area-canvas-persistence').CanvasTabsRecord | null => record as import('../browser-area-canvas-persistence').CanvasTabsRecord | null),
       flushAll: mock(() => {}),
     }
     return { persister, saved, forgotten, setRecord: (value: unknown) => { record = value } }
@@ -1887,9 +1887,9 @@ describe('POO-265 U5 + POO-341: canvas tabs (one tab per app)', () => {
     const canvasTabs = info.tabs.filter((t) => t.kind === 'canvas')
     expect(canvasTabs).toHaveLength(1)
     expect(canvasTabs[0]!.app).toMatchObject({ appId: 'app-1' })
-    // The dropped app was the persisted active one → the NEW web tab (the
-    // flow that created the area) owns the active slot instead.
-    expect(info.activeTabId).toBe(info.tabs.find((t) => t.kind === 'web')!.id)
+    // r1 (review High-8): the dropped app WAS the persisted active one — the
+    // FIRST restored app tab becomes active instead of leaving no active tab.
+    expect(info.activeTabId).toBe(canvasTabId('sess-1'))
     h.carrierDestroy.mockClear()
   })
 
@@ -1909,6 +1909,237 @@ describe('POO-265 U5 + POO-341: canvas tabs (one tab per app)', () => {
     expect(tabs.filter((t) => t.id === canvasTabId('sess-1'))).toHaveLength(1)
     expect(tabs.map((t) => t.kind)).toEqual(['canvas', 'canvas', 'web'])
     h.carrierDestroy.mockClear()
+  })
+
+  // ── POO-341 r1 (review High-1): the SET_ACTIVE_SESSION restore ──────────
+
+  it('r1 High-1: hydrateAreaForSession restores the record into a NEW area and broadcasts it', () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.setCanvasAppPathResolver(({ appId }) => `/bundles/${appId}/index.html`)
+    fake.setRecord({
+      apps: [
+        { appId: 'app-1', title: 'Weather Card', version: 3 },
+        { appId: 'app-2', title: 'Chart' },
+      ],
+      activeAppId: 'app-2',
+      collapsed: true,
+      updatedAt: 7,
+    })
+    const restored = h.manager.hydrateAreaForSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(restored).not.toBeNull()
+    expect(restored!.tabs.map((t) => t.id)).toEqual([canvasTabId('sess-1'), canvasTabId('sess-1', 'app-2')])
+    expect(restored!.activeTabId).toBe(canvasTabId('sess-1', 'app-2'))
+    expect(restored!.collapsed).toBe(true)
+    // The restored tabs carry the resolver-derived bundle paths — never the
+    // stored record's (which has none).
+    expect(restored!.tabs[0]!.app).toMatchObject({ appId: 'app-1', indexPath: '/bundles/app-1/index.html', version: 3 })
+    // The broadcast went out (an area event was emitted).
+    expect(h.areaChanged.at(-1)?.sessionId).toBe('sess-1')
+    expect(h.manager.list()).toHaveLength(1)
+    h.carrierDestroy.mockClear()
+  })
+
+  it('r1 High-1: an existing area or a missing record means null — no area, no event', () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.setCanvasAppPathResolver(({ appId }) => `/bundles/${appId}/index.html`)
+
+    // No record: no area, no broadcast.
+    expect(h.manager.hydrateAreaForSession({ workspaceId: 'ws-b', sessionId: 'sess-none' })).toBeNull()
+    expect(h.manager.list()).toHaveLength(0)
+    expect(h.areaChanged).toHaveLength(0)
+
+    // An existing area is kept as-is: null, and no hydration re-run (the
+    // area's live tabs win — no duplicate app-1 injected).
+    fake.setRecord({ apps: [{ appId: 'app-1', title: 'Weather Card', version: 3 }], activeAppId: 'app-1', collapsed: false, updatedAt: 1 })
+    h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabsBefore = h.manager.list()[0]!.tabs.map((t) => t.id)
+    const eventsBefore = h.areaChanged.length
+    expect(h.manager.hydrateAreaForSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })).toBeNull()
+    expect(h.areaChanged.length).toBe(eventsBefore)
+    expect(h.manager.list()[0]!.tabs.map((t) => t.id)).toEqual(tabsBefore)
+    h.carrierDestroy.mockClear()
+  })
+
+  it('r1 High-5: a THROWING resolver (transient context failure) keeps the record and suppresses persistence', () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.setCanvasAppPathResolver(() => { throw new Error('session storage not hydrated yet') })
+    fake.setRecord({ apps: [{ appId: 'app-1', title: 'Weather Card', version: 3 }], activeAppId: 'app-1', collapsed: false, updatedAt: 1 })
+
+    // The activation restore restores NOTHING and does not create an area…
+    expect(h.manager.hydrateAreaForSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })).toBeNull()
+    expect(h.manager.list()).toHaveLength(0)
+    // …and the record was NOT forgotten (it is still loadable).
+    expect(fake.forgotten).toHaveLength(0)
+    expect(fake.persister.load('ws-b', 'sess-1')).not.toBeNull()
+
+    // An area created by another flow gets NO canvas tabs either, and the
+    // broadcast-driven persistence must not overwrite/forget the record.
+    const info = h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(info.tabs.every((t) => t.kind === 'web')).toBe(true)
+    const savesBefore = fake.saved.length
+    h.manager.setCollapsed({ workspaceId: 'ws-b', sessionId: 'sess-1', collapsed: true })
+    expect(fake.saved.length).toBe(savesBefore) // persistence suppressed
+    expect(fake.forgotten).toHaveLength(0)
+    expect(fake.persister.load('ws-b', 'sess-1')).not.toBeNull()
+
+    // Logout is the accepted semantics exception: the suppression is lifted
+    // and the live area's record is forgotten with the account context.
+    h.manager.destroyForSession('ws-b', 'sess-1')
+    expect(fake.forgotten).toContain('ws-b::sess-1')
+    h.carrierDestroy.mockClear()
+  })
+
+  it('r1 High-5: a null resolver result (bundle file gone) drops the entry and prunes the stale record', () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.setCanvasAppPathResolver(() => null) // every bundle file gone
+    fake.setRecord({ apps: [{ appId: 'app-1', title: 'Weather Card', version: 3 }], activeAppId: 'app-1', collapsed: false, updatedAt: 1 })
+
+    // The activation restore creates no area (nothing restorable)…
+    expect(h.manager.hydrateAreaForSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })).toBeNull()
+    // …and the record is kept for now (the empty shell was dismantled, not
+    // persisted over — APPTAB-06's prune happens on the next real snapshot).
+    expect(fake.forgotten).toHaveLength(0)
+
+    // An area created by another flow prunes the stale record (intended
+    // drop — the file is gone for good).
+    h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(fake.forgotten).toContain('ws-b::sess-1')
+    h.carrierDestroy.mockClear()
+  })
+
+  it('r1 High-8: a dropped ACTIVE app makes the first restored app tab active on the activation path', () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.setCanvasAppPathResolver(({ appId }) => (appId === 'gone-app' ? null : `/bundles/${appId}/index.html`))
+    fake.setRecord({
+      apps: [{ appId: 'gone-app', title: 'Ghost' }, { appId: 'app-2', title: 'Chart' }],
+      activeAppId: 'gone-app',
+      collapsed: false,
+      updatedAt: 3,
+    })
+    const restored = h.manager.hydrateAreaForSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(restored!.tabs.map((t) => t.app?.appId)).toEqual(['app-2'])
+    expect(restored!.activeTabId).toBe(canvasTabId('sess-1', 'app-2'))
+    h.carrierDestroy.mockClear()
+  })
+
+  // ── POO-341 r1 (review Medium-4): ONE persistence point, empty-area skip ──
+
+  it('r1 Medium-4: moving tabs and closing a WEB tab persist the current order / active app', async () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { ...APP, appId: 'app-2', title: 'Chart', version: 4 } })
+    const webTabId = h.manager.list()[0]!.tabs.find((t) => t.kind === 'web')!.id
+
+    // Tab order persists through moveTab (pre-fix a drag never persisted).
+    // Strip at this point: [web, canvas app-1, canvas app-2].
+    h.manager.moveTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1'), toIndex: 0 })
+    expect(fake.saved.at(-1)!.apps.map((a) => a.appId)).toEqual(['app-1', 'app-2'])
+    h.manager.moveTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1', 'app-2'), toIndex: 0 })
+    expect(fake.saved.at(-1)!.apps.map((a) => a.appId)).toEqual(['app-2', 'app-1'])
+
+    // Activating a WEB tab moves the persisted activeAppId off the canvas…
+    h.manager.activateTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: webTabId })
+    expect(fake.saved.at(-1)!.activeAppId).toBeNull()
+    // …and closing that web tab moves it BACK onto the (now active) canvas
+    // tab — the pre-fix code never persisted on the web-close path.
+    dialogResponse = 1
+    await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: webTabId })
+    expect(fake.saved.at(-1)!.activeAppId).toBe('app-1')
+    h.carrierDestroy.mockClear()
+  })
+
+  it('r1 Medium-4: an area without app tabs does NO config reads across many changes', async () => {
+    const { createCanvasTabsPersister } = await import('../browser-area-canvas-persistence')
+    const h = createCanvasHarness()
+    let reads = 0
+    let writes = 0
+    const store = {
+      read: () => { reads += 1; return null }, // no record anywhere
+      write: () => { writes += 1 },
+    }
+    h.manager.setCanvasTabsPersister(createCanvasTabsPersister({ debounceMs: 0, store: store as never }))
+    // No resolver wired → hydration is a no-op (no load) — mirror production
+    // for a session that never had canvas tabs.
+
+    h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/other', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    for (let i = 0; i < 5; i += 1) {
+      h.manager.activateTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: h.manager.list()[0]!.tabs[i % 2]!.id })
+      h.manager.setCollapsed({ workspaceId: 'ws-b', sessionId: 'sess-1', collapsed: i % 2 === 0 })
+    }
+    // Close a web tab WITHOUT emptying the area (area death is a separate,
+    // once-per-area path — the review targets the per-change reads).
+    dialogResponse = 1
+    await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: h.manager.list()[0]!.tabs[0]!.id })
+    expect(h.manager.list()).toHaveLength(1)
+    // N changes on a canvas-less area without a record: ZERO store touches
+    // (the pre-fix code ran forget → a synchronous read + parse per change).
+    expect(reads).toBe(0)
+    expect(writes).toBe(0)
+    h.carrierDestroy.mockClear()
+  })
+
+  it('r1 Medium-4: closing the last app tab prunes the known record; an empty area without one stays untouched', async () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.setCanvasAppPathResolver(({ appId }) => `/bundles/${appId}/index.html`)
+    // No record: opening and closing a canvas tab persists then prunes.
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    expect(fake.saved).toHaveLength(1)
+    dialogResponse = 1
+    await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1') })
+    expect(fake.forgotten).toContain('ws-b::sess-1')
+    h.carrierDestroy.mockClear()
+
+    // With a record, closing down to a WEB-only area forgets too (the record
+    // follows the area's canvas state, not the area's life).
+    const other = createCanvasHarness()
+    const otherFake = createFakePersister()
+    other.manager.setCanvasTabsPersister(otherFake.persister)
+    other.manager.setCanvasAppPathResolver(({ appId }) => `/bundles/${appId}/index.html`)
+    otherFake.setRecord({ apps: [{ appId: 'app-1', title: 'Weather Card', version: 3 }], activeAppId: 'app-1', collapsed: false, updatedAt: 1 })
+    other.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-9' })
+    expect(otherFake.forgotten).toHaveLength(0) // canvas tabs restored — still there
+    expect(other.manager.list()[0]!.tabs.some((t) => t.kind === 'canvas')).toBe(true)
+    other.carrierDestroy.mockClear()
+  })
+
+  // ── POO-341 r1 (review Medium-9): the quit gate on session teardown ──────
+
+  it('r1 Medium-9: destroyForSession forgets the record while NOT quitting and keeps it during an app quit', () => {
+    const h = createCanvasHarness()
+    const fake = createFakePersister()
+    h.manager.setCanvasTabsPersister(fake.persister)
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-q0', app: APP })
+    h.manager.destroyForSession('ws-b', 'sess-q0')
+    expect(fake.forgotten).toContain('ws-b::sess-q0')
+    h.carrierDestroy.mockClear()
+
+    const quitting = createCanvasHarness()
+    const quittingFake = createFakePersister()
+    quitting.manager.setCanvasTabsPersister(quittingFake.persister)
+    ;(quitting.wm.isAppQuitting as any).mockImplementation(() => true)
+    quitting.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-q1', app: APP })
+    quitting.manager.destroyForSession('ws-b', 'sess-q1')
+    expect(quitting.manager.list()).toHaveLength(0) // the area still died
+    expect(quittingFake.forgotten).toHaveLength(0) // …but the record survived
+    quitting.carrierDestroy.mockClear()
   })
 })
 

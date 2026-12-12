@@ -825,13 +825,16 @@ app.whenReady().then(async () => {
 
     // POO-341: the canvas-tab persistence — one record per session under
     // `tabBrowser.canvasTabsBySession`, debounced 500ms per session and
-    // flushed on quit (before-quit below). Injection style follows
-    // setCanvasAiActiveResolver above.
-    browserAreaManager.setCanvasTabsPersister(canvasTabsPersister)
+    // flushed on quit (before-quit below, plus the process-exit backstop for
+    // the app:relaunch path). r1 review High-5: the persister is injected at
+    // the SAME spot as the restore resolver (createSessionManager below) so
+    // no area can be created between the two — hydration needs BOTH seams,
+    // and an area created in between would skip hydration for good.
 
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.
     canvasPopupManager = new CanvasPopupManager()
+
     canvasPopupManager.setWindowManager(windowManager)
     // POO-265 U6 phase C + U7 (decision J): the canvas carrier follows its
     // area tab into the U6 standalone window (the carrier renderer drives the
@@ -1088,11 +1091,16 @@ app.whenReady().then(async () => {
           // canvas-ONLY area (the canvas tab has no BPM instance) — wire the
           // area manager's direct, idempotent session-teardown entry beside it.
           sm.setBrowserAreaTeardown(browserAreaManager)
+          // POO-341: the canvas-tab persistence AND the restore resolver,
+          // wired back-to-back (r1 review High-5: one spot, no area creation
+          // in between — see the setCanvasAiActiveResolver note above).
           // POO-341: the canvas-tab restore resolver — derives every
           // persisted app's bundle path from the TRUSTED session context
-          // (same anchor as the pin audit) and requires the file to exist;
-          // failures drop the entry silently. Requires both seams so another
+          // (same anchor as the pin audit); a missing bundle file comes back
+          // null (dropped), an unresolvable context THROWS (transient — the
+          // hydration keeps the record). Requires both seams so another
           // account's or workspace's records can never hydrate.
+          browserAreaManager?.setCanvasTabsPersister(canvasTabsPersister)
           browserAreaManager?.setCanvasAppPathResolver(createCanvasAppPathResolver({
             windowManager: windowManager ?? undefined,
             sessionManager: sm,
@@ -1966,10 +1974,23 @@ process.on('unhandledRejection', (reason, promise) => {
 
 // Last-resort synchronous cleanup for initialization failures and forced exits.
 process.on('exit', () => {
-  if (!publishedElectronRuntime) return
-  removeElectronRuntimeDiscovery({
-    path: publishedElectronRuntime.path,
-    expectedRecord: publishedElectronRuntime.record,
-  })
-  publishedElectronRuntime = null
+  if (publishedElectronRuntime) {
+    removeElectronRuntimeDiscovery({
+      path: publishedElectronRuntime.path,
+      expectedRecord: publishedElectronRuntime.record,
+    })
+    publishedElectronRuntime = null
+  }
+  // POO-341 r1 (review High-7): synchronous, IDEMPOTENT backstop for the
+  // canvas-tab persistence. `app:relaunch` goes through `app.exit(0)` and
+  // BYPASSES before-quit, so a tab opened in the last 500ms debounce window
+  // was lost on every relaunch; this drain runs on every exit path and is a
+  // no-op when the before-quit flush already emptied the pending queue.
+  // flushAll never throws by design — the try/catch keeps even a broken
+  // store from crashing the exit hook, and the failure lands in the log.
+  try {
+    canvasTabsPersister.flushAll()
+  } catch (error) {
+    mainLog.warn('[canvas-persistence] exit-time flush failed:', error instanceof Error ? error.message : String(error))
+  }
 })
