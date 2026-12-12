@@ -1577,3 +1577,152 @@ describe('pathlessDiagSummary — failure summaries never carry a path (POO-255)
     expect(pathlessDiagSummary('Session storage identity mismatch: session-1', null)).toBe('Session storage identity mismatch: session-1');
   });
 });
+
+describe('client-error mirror and logged-error families (POO-343)', () => {
+  it('persists error_event_sink_failed with its code, status and dropped count only', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'error_event_sink_failed',
+      errorCode: 'rate_limited',
+      status: 429,
+      suppressedCount: 7,
+      // Not whitelisted: the dropped batch itself, the admin URL, anything else.
+      batch: knownSecrets.conversation,
+      adminUrl: 'https://admin.example.test',
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toEqual({
+      ts: expect.any(String),
+      event: 'error_event_sink_failed',
+      errorCode: 'rate_limited',
+      status: 429,
+      suppressedCount: 7,
+    });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('scrubs the error_event_sink_failed code when it carries a secret-shaped value', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'error_event_sink_failed',
+      errorCode: `Bearer ${knownSecrets.accessToken}`,
+      status: 502,
+      suppressedCount: 10,
+    } as never);
+
+    const [line] = readAllLines(filePath);
+    expect(line).toMatchObject({ event: 'error_event_sink_failed', errorCode: 'Bearer [REDACTED]', status: 502 });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('persists logged_error with scope, code and a scrubbed summary only (CERR-07)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'logged_error',
+      scope: 'session',
+      errorCode: 'EACCES',
+      errorSummary: `GET https://x/api?token=abcdef123456 failed for ${knownSecrets.phone}`,
+      suppressedCount: 2,
+      // Not whitelisted: the stack and every other field the log entry had.
+      stack: knownSecrets.accessToken,
+      message: knownSecrets.conversation,
+    } as never);
+
+    const [line] = readAllLines(filePath);
+    expect(line).toEqual({
+      ts: expect.any(String),
+      event: 'logged_error',
+      scope: 'session',
+      errorCode: 'EACCES',
+      errorSummary: `GET https://x/api failed for [REDACTED_PHONE]`,
+      suppressedCount: 2,
+    });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('error_reporting_status carries the sink state and nothing else (POO-343)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'error_reporting_status',
+      configured: true,
+      enabled: true,
+      sink: 'configured',
+      ingestUrl: 'http://key@reporting.example.test/1',
+    } as never);
+    writeDiagEvent({ event: 'error_reporting_status', configured: false, enabled: true, sink: 'unconfigured' } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toEqual([
+      { ts: expect.any(String), event: 'error_reporting_status', configured: true, enabled: true, sink: 'configured' },
+      { ts: expect.any(String), event: 'error_reporting_status', configured: false, enabled: true, sink: 'unconfigured' },
+    ]);
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('coalesces error_event_sink_failed by (errorCode, status) and keeps refusals apart', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 0; index < 5; index += 1) {
+      writeDiagEvent({ event: 'error_event_sink_failed', errorCode: 'rate_limited', status: 429, suppressedCount: 1 } as never);
+    }
+    writeDiagEvent({ event: 'error_event_sink_failed', errorCode: 'NETWORK_ERROR', suppressedCount: 3 } as never);
+
+    const lines = readAllLines(filePath);
+    // First 3 of the identical signature pass through; the distinct
+    // (code, no status) signature is its own bucket.
+    expect(lines.filter(line => line.status === 429)).toHaveLength(3);
+    expect(lines.filter(line => line.errorCode === 'NETWORK_ERROR')).toHaveLength(1);
+    expect(getDiagCoalesceStatsForTests()).toEqual({
+      buckets: 2,
+      suppressed: 2,
+      budgetUsed: 4,
+      budgetUsedByEvent: { error_event_sink_failed: 4 },
+    });
+
+    flushCoalescedDiagEvents();
+    const flushed = readAllLines(filePath);
+    expect(flushed).toHaveLength(5);
+    // The closure carries the LATEST representative plus the suppressed count
+    // (the pass-through records each carry their own suppressedCount: 1).
+    const closure = flushed.filter(line => line.status === 429 && line.suppressedCount === 2);
+    expect(closure).toHaveLength(1);
+    expect(closure[0]).toEqual({
+      ts: expect.any(String),
+      event: 'error_event_sink_failed',
+      errorCode: 'rate_limited',
+      status: 429,
+      suppressedCount: 2,
+    });
+  });
+
+  it('coalesces logged_error by (scope, errorSummary) and keeps different errors apart', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 0; index < 5; index += 1) {
+      writeDiagEvent({ event: 'logged_error', scope: 'main', errorSummary: 'recurring scheduler failure alpha' } as never);
+    }
+    writeDiagEvent({ event: 'logged_error', scope: 'main', errorSummary: 'recurring scheduler failure beta' } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines.filter(line => line.errorSummary === 'recurring scheduler failure alpha')).toHaveLength(3);
+    expect(lines.filter(line => line.errorSummary === 'recurring scheduler failure beta')).toHaveLength(1);
+    expect(getDiagCoalesceStatsForTests()).toEqual({
+      buckets: 2,
+      suppressed: 2,
+      budgetUsed: 4,
+      budgetUsedByEvent: { logged_error: 4 },
+    });
+
+    flushCoalescedDiagEvents();
+    const flushed = readAllLines(filePath);
+    const closures = flushed.filter(line => line.errorSummary === 'recurring scheduler failure alpha' && typeof line.suppressedCount === 'number');
+    expect(closures).toHaveLength(1);
+    expect(closures[0]!.suppressedCount).toBe(2);
+  });
+});

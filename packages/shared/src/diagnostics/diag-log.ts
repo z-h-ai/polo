@@ -71,7 +71,10 @@ const EVENT_FIELDS = {
   // POO-222 K4 (OBS-RPT-05): one line at startup recording whether the
   // reporting endpoint is configured and whether the user's toggle is on —
   // answers "why is nothing being reported" without opening a debugger.
-  error_reporting_status: ['configured', 'enabled'],
+  // POO-343: `sink` says whether the polo-admin client-error mirror has
+  // somewhere to send to (configured) or stays inert (unconfigured), so the
+  // diagnostics page can answer "why does the server see no client errors".
+  error_reporting_status: ['configured', 'enabled', 'sink'],
   // POO-222 K4: "back up and reset" outcome. Counts and codes only — never
   // the backup paths or any store content.
   credential_store_reset: ['ok', 'errorCode', 'backupCount'],
@@ -98,6 +101,16 @@ const EVENT_FIELDS = {
   // (corrupt-header / target-exists-no-journal / diverged-kept-for-human / …)
   // or `pending-agent-resume` (an armed answer→resume kept the session busy).
   personal_history_migration: ['migrated', 'skipped', 'busy', 'conflicts', 'durationMs', 'reason'],
+  // POO-343: one batch of mirrored client-error events was dropped (refused
+  // or unreachable polo-admin). Counts and codes only — never the events
+  // themselves, which were already scrubbed but are not retried either.
+  // `suppressedCount` is the batch size that was dropped with this failure.
+  error_event_sink_failed: ['errorCode', 'status', 'suppressedCount'],
+  // POO-343: an error-level main-process log entry, mirrored into the
+  // diagnostic log in production builds (the debug file log does not exist
+  // there). `scope` is the electron-log scope, `errorSummary` a scrubbed,
+  // truncated summary — counts and codes only, never a stack.
+  logged_error: ['scope', 'errorCode', 'errorSummary', 'suppressedCount'],
 } as const;
 
 /**
@@ -113,6 +126,13 @@ export const COALESCE_KEY_FIELDS = {
   attachment_store_failed: ['stage', 'errorCode', 'isProjectSession'],
   project_file_upload_failed: ['stage', 'errorCode'],
   credential_proxy_rejected: ['status', 'reason'],
+  // POO-343: one signature per (code, status) — the same refusal of the same
+  // endpoint folds; a different answer does not.
+  error_event_sink_failed: ['errorCode', 'status'],
+  // POO-343: two `logged_error` records fold only when both the scope and the
+  // scrubbed summary match — different errors stay apart, a flood of the same
+  // error is bounded by the per-family budget.
+  logged_error: ['scope', 'errorSummary'],
 } as const;
 
 /** A coalescing window: 60 seconds per signature. */

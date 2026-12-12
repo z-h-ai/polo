@@ -402,10 +402,13 @@ import {
 } from './schemas.ts';
 import { toAdminPathTemplate } from '../diagnostics/sanitize.ts';
 import {
+  CLIENT_ERRORS_ERROR_CODES,
   LOCAL_ADMIN_ERROR_CODES,
   SUPPORT_REPORT_ERROR_CODES,
   SUPPORT_REPORT_RATE_LIMIT_WINDOWS,
   CONSOLE_HANDOFF_ERROR_CODES,
+  type ClientErrorEventPayload,
+  type ClientErrorsReceipt,
   type SupportReportRateLimitWindow,
 } from './types.ts';
 import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
@@ -516,6 +519,11 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // degrade to a status-derived code and the login screen could not fall back
   // to its existing forms with the right copy.
   ...Object.values(DESKTOP_LOGIN_ERROR_CODES),
+  // POO-343: client-error mirror wire codes (POL-360, `POST /api/client-errors`).
+  // Without this registration a 429 `rate_limited` or a 503
+  // `client_errors_unavailable` would degrade to a status-derived code and the
+  // diagnostic log could not tell a throttled mirror from an unreachable one.
+  ...Object.values(CLIENT_ERRORS_ERROR_CODES),
 ]);
 
 const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
@@ -617,6 +625,14 @@ const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode | ProjectSkillsLo
 
 const MAX_RETRY_AFTER_SECONDS = 86_400;
 export const DEFAULT_ADMIN_REQUEST_TIMEOUT_MS = 15_000;
+
+// POO-343: the 202 body of `POST /api/client-errors` (POL-358) — two counts,
+// nothing echoed back. Tolerant on the surface, closed on the shape: extra
+// fields pass, missing or non-numeric counts fail the parse.
+const CLIENT_ERRORS_RECEIPT_SCHEMA = z.object({
+  accepted: z.number(),
+  rejected: z.number(),
+}).passthrough();
 
 /**
  * Login consumption boundary declared to Polo Admin via the `x-client`
@@ -1043,6 +1059,31 @@ export class AdminClient {
       redirect: 'manual',
     });
     return this.readSuccessResponse(response, SUPPORT_REPORT_RECEIPT_SCHEMA);
+  }
+
+  /**
+   * POO-343 (POL-358 contract): mirror already-scrubbed error events to
+   * polo-admin's public `POST /api/client-errors`. Sent WITHOUT an access
+   * token on purpose — the events are not account-bound; the only account
+   * trace is the `account_hash` tag each event already carries, the same
+   * value the Alibaba Cloud RUM report rode with. Like the feedback endpoint
+   * it is anonymous-capable and public, so it goes out with
+   * `redirect: 'manual'`: following a redirect could carry the batch to
+   * another origin. The answer is a 202 count pair — anything else fails as
+   * an ordinary AdminError (a 404 from an admin that predates POL-360 is the
+   * caller's ordinary NOT_FOUND, and the sink drops the batch silently).
+   */
+  async submitClientErrors(events: readonly ClientErrorEventPayload[]): Promise<ClientErrorsReceipt> {
+    const response = await this.request<unknown>('/api/client-errors', {
+      method: 'POST',
+      body: { events },
+      redirect: 'manual',
+    });
+    const parsed = CLIENT_ERRORS_RECEIPT_SCHEMA.safeParse(response);
+    if (!parsed.success) {
+      throw new AdminError('Admin client-errors response is invalid', 'SERVER_ERROR');
+    }
+    return parsed.data;
   }
 
   async getBrowserPolicy(accessToken: string, productSpaceId: string, options?: { signal?: AbortSignal }): Promise<BrowserPolicyResponse> {
