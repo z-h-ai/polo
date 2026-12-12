@@ -105,8 +105,14 @@ export type StubEntriesShape =
 
 /** Enterprise landing decision (contract C4: 落点由后台按 canCreate 决定). */
 export type StubConsoleLanding = 'overview' | 'create' | 'access'
-/** How the create page jumps after submit (rule 07: pushState 与整页都算). */
-export type StubCreateJumpMode = 'pushstate' | 'full-page'
+/**
+ * How the create page behaves after submit. `pushstate`/`full-page` are the
+ * two contract jump styles (rule 07); `panel` mirrors the REAL staging
+ * backend (预发实测): the submit stays on `/enterprise/create` and renders
+ * the「企业已创建」success panel — no navigation at all — writing the same
+ * `polo.product-spaces.refresh` receipt the real `acknowledge()` writes.
+ */
+export type StubCreateJumpMode = 'pushstate' | 'full-page' | 'panel'
 
 export interface StubAdmin {
   adminOrigin: string
@@ -567,9 +573,16 @@ window.__consoleLoadedAt = Date.now()
 </body>
 </html>`
 
-  /** The enterprise create page (rule 07): 提交 pushes (or assigns) to
-   * /enterprise/org-<fresh>/overview — BOTH jump styles are contract paths. */
-  const enterpriseCreatePage = `<!doctype html>
+  /** The enterprise create page (rule 07 + 预发实测 panel mode): in the jump
+   * modes 提交 pushes (or assigns) to /enterprise/org-<fresh>/overview —
+   * BOTH jump styles are contract paths. In `panel` mode the submit NEVER
+   * navigates: after a 1.5s artificial POST latency (longer than the shipped
+   * [0,300,1000]ms probe burst, mirroring the real-device timing) it renders
+   * the「企业已创建」success panel with the real backend's DOM markers
+   * (`enterprise-create-success` / `enterprise-create-continue`) and writes
+   * the `polo.product-spaces.refresh` receipt exactly like the real
+   * `acknowledge()`. */
+  const enterpriseCreatePage = (mode: StubCreateJumpMode) => `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>新建企业</title></head>
 <body data-page="enterprise-create">
@@ -578,8 +591,9 @@ window.__consoleLoadedAt = Date.now()
   <h1>创建企业</h1>
   <div data-testid="enterprise-create">企业创建页（STUB）</div>
   <div class="console-actions">
-    <button id="ctl-create-submit" type="button" data-testid="create-submit">提交（pushState 跳转）</button>
-    <button id="ctl-create-submit-full" type="button" data-testid="create-submit-full">提交（整页跳转）</button>
+    ${mode === 'panel'
+      ? '<button id="ctl-create-submit-panel" type="button" data-testid="create-submit-panel">提交（成功面板，不跳转）</button>'
+      : '<button id="ctl-create-submit" type="button" data-testid="create-submit">提交（pushState 跳转）</button>\n    <button id="ctl-create-submit-full" type="button" data-testid="create-submit-full">提交（整页跳转）</button>'}
   </div>
 </div>
 <script>
@@ -588,7 +602,26 @@ window.__consoleLoadedAt = Date.now()
     var n = (window.__createCount = (window.__createCount || 0) + 1)
     return '/enterprise/org-stub-' + n + '/overview'
   }
-  document.getElementById('ctl-create-submit').addEventListener('click', function () {
+  ${mode === 'panel' ? `document.getElementById('ctl-create-submit-panel').addEventListener('click', function () {
+    var id = 'org-stub-' + (window.__createCount = (window.__createCount || 0) + 1)
+    // The real backend resolves the POST in ~1s on staging — AFTER the
+    // client's shipped 1s probe burst has ended and with NO navigation
+    // events at all. Only the sustained create-page poll can catch this.
+    setTimeout(function () {
+      try {
+        window.localStorage.setItem('polo.product-spaces.refresh', JSON.stringify({
+          state: 'created', enterpriseId: id, productSpaceId: 'space-' + id, createdAt: new Date().toISOString()
+        }))
+      } catch (e) { /* the panel still renders; the receipt is just unreadable */ }
+      document.body.setAttribute('data-page', 'enterprise-create-success')
+      document.querySelector('.console-main').innerHTML =
+        '<h1>企业已创建</h1>' +
+        '<div data-testid="enterprise-create-success">' +
+        '<p>' + id + ' 已准备完成。</p>' +
+        '<a data-testid="enterprise-create-continue" href="/enterprise/' + id + '/overview">继续配置企业</a>' +
+        '</div>'
+    }, 1500)
+  })` : `document.getElementById('ctl-create-submit').addEventListener('click', function () {
     history.pushState(null, '', freshPath())
     // The production SPA would re-render; the stub paints the overview DOM.
     document.body.setAttribute('data-page', 'enterprise-overview')
@@ -596,7 +629,7 @@ window.__consoleLoadedAt = Date.now()
   })
   document.getElementById('ctl-create-submit-full').addEventListener('click', function () {
     window.location.assign(freshPath() + '?via=full-page')
-  })
+  })`}
 })()
 </script>
 </body>
@@ -794,7 +827,7 @@ document.getElementById('ctl-console-logout').addEventListener('click', function
     if (path === '/__control/create-jump-mode' && req.method === 'POST') {
       const body = await readJson(req)
       const requested = body?.mode
-      if (requested === 'pushstate' || requested === 'full-page') createJumpMode.value = requested
+      if (requested === 'pushstate' || requested === 'full-page' || requested === 'panel') createJumpMode.value = requested
       sendJson(res, 200, { createJumpMode: createJumpMode.value })
       return
     }
@@ -975,8 +1008,8 @@ document.getElementById('ctl-console-logout').addEventListener('click', function
 
     // rule 06: the create page is PUBLIC (phone verification rides it too).
     if (path === '/enterprise/create' && req.method === 'GET') {
-      logRequest(req, path + search, 200, null, 'enterprise create page')
-      sendHtml(res, enterpriseCreatePage)
+      logRequest(req, path + search, 200, null, `enterprise create page (${createJumpMode.value})`)
+      sendHtml(res, enterpriseCreatePage(createJumpMode.value))
       return
     }
     if (path === '/enterprise/access' && req.method === 'GET') {

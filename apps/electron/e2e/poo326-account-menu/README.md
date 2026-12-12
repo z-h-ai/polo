@@ -35,8 +35,11 @@ bun apps/electron/e2e/poo326-account-menu/run.mjs
 - S05：规则 10——页内退出（`signedOut=1`）→ 登录页无过期标记、不续期、遮盖撤除；
   stub 侧记录 `x-logout-client: enterprise-admin`。
 - S06：规则 12——同源新窗口留在同一标签（guest 原地导航）、跨源交系统浏览器。
-- S07：AMN-08/09——创建成功（pushState 与整页两种跳转）→ 强制读 entries 与空间
-  列表 → 「已创建企业「X」」toast → 点「切换过去」关标签并切换。
+- S07：AMN-08/09——创建成功（pushState、整页两种跳转，以及预发实测的第三形态：
+  提交后不跳转、停在「企业已创建」成功面板——stub 在提交 ~1.5s 后渲染后台同款
+  面板标记与 `polo.product-spaces.refresh` 回执，客户端靠创建页驻留期的成功面板
+  轮询取回执 id）→ 强制读 entries 与空间列表 → 「已创建企业「X」」toast →
+  点「切换过去」关标签并切换（三形态各自断言）。
 - S08：AMN-19/规则 17——admin-entries 四种形状（缺失 / 畸形 / 目标不在列表 /
   无 canCreate）：企业后台与创作者中心回落系统浏览器、新建企业空间入口隐藏。
 - S09：AMN-15——退出 Polo 登录触发生产 `revokeAdminConsoleSessions`：双端吊销

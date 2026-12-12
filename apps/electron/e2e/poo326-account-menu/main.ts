@@ -34,8 +34,9 @@
  *          visible
  *   S06    规则12  same-origin window.open stays in-tab; cross-origin →
  *          system browser
- *   S07    AMN-08/09  create-enterprise: pushState AND full-page jumps,
- *          creation toast, 切换过去 closes the tab and switches
+ *   S07    AMN-08/09  create-enterprise: pushState AND full-page jumps AND
+ *          the staging success panel (no navigation at all), creation toast
+ *          per signal, 切换过去 closes the tab and switches
  *   S08    AMN-19/规则17  entries shapes: missing/malformed/target-not →
  *          system browser fallback, create entry hidden
  *   S09    AMN-15  logout revokes BOTH console partitions (x-logout-client
@@ -637,7 +638,48 @@ async function journeyMain() {
   check('S07', 'full-page jump also reports the creation (AMN-08 整页跳转)', toastText2.includes('戊企业'), { toastText2 })
   await js<boolean>(`window.__poo326.closeConsoleTab('create-enterprise')`)
   await delay(300)
-  // Restore the overview landing for the console scenarios that follow.
+
+  // Success-panel variant (第二信号, 预发实测适配): the REAL staging backend
+  // stays on the「企业已创建」success panel after submit — no navigation ever
+  // carries the fresh id, so the two jump variants above would never fire on
+  // a real device. The stub mirrors that behavior: the panel renders ~1.5s
+  // after the click (past the shipped [0,300,1000]ms probe burst, no load
+  // events) with the backend's own DOM markers and the receipt it writes for
+  // the client; the client's sustained create-page poll must catch it.
+  stub!.setConsoleLanding('create')
+  stub!.setCreateJumpMode('panel')
+  check('S07', 'third create entry click accepted (panel mode)', await openCreateEnterpriseViaSwitcher(), null)
+  const createGuest3 = await waitConsoleGuest('enterprise-create', EXPECTED_ENTERPRISE_PARTITION)
+  await markCreatedName('org-stub-1', '己企业')
+  await createGuest3.executeJavaScript(`document.querySelector('[data-testid="create-submit-panel"]')?.click()`, true).catch(() => {})
+  // The submit stays on the create page: the panel appears with NO navigation.
+  await until(async () => {
+    const state = await createGuest3.executeJavaScript(GUEST_PAGE_PROBE(createGuest3), true) as Record<string, unknown>
+    return state.page === 'enterprise-create-success' && state.path === '/enterprise/create'
+  }, 15000)
+  check('S07', 'panel-mode submit never navigated (预发真实行为)', true, null)
+  // The full-page variant's toast may still be on screen (same sonner id —
+  // the fresh enterprise id is org-stub-1 again): wait for THIS variant's
+  // name, which only the panel-fired chain can produce.
+  await until(async () => {
+    const text = await js<string>(`(document.querySelector('[data-sonner-toast]')||{textContent:''}).textContent`)
+    return text.includes('己企业')
+  }, 20000)
+  const toastText3 = await js<string>(`(document.querySelector('[data-sonner-toast]')||{textContent:''}).textContent`)
+  check('S07', 'success panel without navigation also reports the creation (AMN-08 预发成功面板)',
+    toastText3.includes('已创建企业') && toastText3.includes('己企业') && toastText3.includes('切换过去'), { toastText3 })
+  await captureHost('S07', 'poo326-s07-panel-toast')
+  // AMN-09: 切换过去 works from the panel-fired toast too.
+  await clickSelector('[data-sonner-toast] button')
+  await delay(1000)
+  const stripAfterPanelSwitch = await js<Record<string, { present: boolean }>>(TAB_STRIP_PROBE)
+  const c07Panel = await counts()
+  check('S07', 'panel toast 切换过去 closes the create-enterprise tab',
+    stripAfterPanelSwitch['admin-console-create-enterprise']?.present !== true, stripAfterPanelSwitch)
+  check('S07', 'panel toast 切换过去 records the fresh enterprise space (fixture recorded)',
+    c07Panel.switches >= 2 && c07Panel.switchTargets.includes('org-stub-1'), c07Panel)
+  // Restore the overview landing + the jump mode for the scenarios that follow.
+  stub!.setCreateJumpMode('pushstate')
   stub!.setConsoleLanding('overview')
 
   /* ── S08: AMN-19/规则17 entries shapes ──────────────────────────────── */
