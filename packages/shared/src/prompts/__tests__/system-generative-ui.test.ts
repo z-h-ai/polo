@@ -36,6 +36,7 @@ const GENUI_DOC_LINE = `Full reference: \`${DOC_REFS.genUi}\``
 const BUILTIN_EXAMPLE_WITH_CREATE_APP = '(e.g. `polo-upload-app`, `polo-upload-skill`, `polo-create-app`)'
 const BUILTIN_EXAMPLE_BASELINE = '(e.g. `polo-upload-app`, `polo-upload-skill`)'
 const CONFIG_TABLE_ROW_SENTENCE = 'Reference for `render_ui` / `generate_app`; read the `polo-create-app` skill BEFORE the first `generate_app` call'
+const DOC_TABLE_BASELINE_ROW = `| Generative UI | \`${DOC_REFS.genUi}\` | BEFORE using \`render_ui\` or \`generate_app\` |`
 
 function buildPrompt(): string {
   return getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
@@ -105,10 +106,22 @@ describe('polo-create-app availability gating (APPSKILL-09)', () => {
   it('canvas off: the rendered prompt contains zero polo-create-app occurrences regardless of the inline track', () => {
     inlineEnabled = true
     canvasEnabled = false
-    expect(countOccurrences(buildPrompt(), 'polo-create-app')).toBe(0)
+    let prompt = buildPrompt()
+    expect(countOccurrences(prompt, 'polo-create-app')).toBe(0)
+    // Zero occurrences is not enough — the canvas-off fallback branch must
+    // leave the baseline wording intact: the doc-table row without the skill
+    // pointer, the baseline built-in example, and exactly one generate_app
+    // mention (the one inside the doc-table row).
+    expect(prompt).toContain(DOC_TABLE_BASELINE_ROW)
+    expect(prompt).toContain(BUILTIN_EXAMPLE_BASELINE)
+    expect(countOccurrences(prompt, 'generate_app')).toBe(1)
 
     inlineEnabled = false
-    expect(countOccurrences(buildPrompt(), 'polo-create-app')).toBe(0)
+    prompt = buildPrompt()
+    expect(countOccurrences(prompt, 'polo-create-app')).toBe(0)
+    expect(prompt).toContain(DOC_TABLE_BASELINE_ROW)
+    expect(prompt).toContain(BUILTIN_EXAMPLE_BASELINE)
+    expect(countOccurrences(prompt, 'generate_app')).toBe(1)
   })
 
   it('canvas on: the built-in example and the configuration-table sentence each appear exactly once regardless of the inline track', () => {

@@ -11,7 +11,7 @@ created: 2026-07-07
 | 版本 | 状态 | 内容 | 关联任务 |
 | ---- | ---- | ---- | -------- |
 | v1 | 现状（本文档主体） | `poloai://` 单向请求 + `callbackId` 双向响应通道（ack / text_delta / complete / error）；仅限标签页浏览器 Web App | POO-1 |
-| v2 | 部分落地 | 新增 `ui-event` 事件族：应用经 `poloai://action/ui-event/` 向宿主发送 UI 事件（Generative UI 应用，即 `generate_app` 的产物，POO-102），复用 v1 的 `postMessage` 回传通道与 `callbackId` 关联机制；宿主向 Web App 派发 UI 事件仍为预留 | POO-102 P2 / 待立项 |
+| v2 | 部分落地 | 新增 `ui-event` 事件族：应用经 `poloai://action/ui-event/` 向宿主发送 UI 事件（Generative UI 应用，即 `generate_app` 的产物，POO-102），复用 v1 的 `postMessage` 回传通道与 `callbackId` 关联机制；宿主向 Web App 派发 UI 事件仍为预留 | POO-102（应用→宿主已落地）/ P2 待立项 |
 
 > `ui-event` 事件族已由 Generative UI 应用（`generate_app`）使用：应用里的按钮回传用的就是 `poloai://action/ui-event/`，这是会话产物里唯一允许的 `poloai://` 链接，其它 `poloai://` 链接一律被静态扫描拒绝。v2 的其余部分仍是预留，本文其余章节描述的均为 v1 现状。
 

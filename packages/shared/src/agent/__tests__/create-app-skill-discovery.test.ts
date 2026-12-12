@@ -35,7 +35,7 @@ it('the create-app Skill ships bundled, is listed in discovery, and its body is 
       const createApp = entries.find(entry => entry.alias === 'polo-create-app')
       expect(createApp).toBeDefined()
       expect(createApp!.source).toBe('bundled')
-      expect(createApp!.readPath.endsWith('polo-create-app/SKILL.md')).toBe(true)
+      expect(createApp!.readPath).toBe(skillFile)
       expect(injected).not.toContain(body)
       expect(injected).not.toContain('## How to choose')
       expect(await agent.check('Read', { file_path: skillFile })).toBeNull()

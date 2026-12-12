@@ -127,9 +127,10 @@ it('the dev checkout ships the bundled Skills with their metadata', async () => 
   }
 
   // POO-342: pin the shipped metadata of the bundled Skills — icon and display
-  // name per skill above, plus the two create-app description phrases that
+  // name per skill above, plus the three create-app description phrases that
   // discovery matching and the availability rule key on.
   const createApp = parsed.find(row => row.slug === 'polo-create-app')
   expect(createApp?.metadata.description).toContain('when to use UI cards (render_ui) versus a self-contained HTML app (generate_app)')
   expect(createApp?.metadata.description).toContain('Use before the first generate_app call in a conversation')
+  expect(createApp?.metadata.description).toContain('Only relevant when the `generate_app` tool is available.')
 })
