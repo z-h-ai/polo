@@ -84,6 +84,35 @@ const restoredTrackPDraft: FileAttachment = {
   size: 500_000_000,
 }
 
+/** POO-332: the composer gate's output for the真机 smoke zip
+ *  (accept-smoke-skill.zip, 697B, from the acceptance fixtures root). An
+ *  archive has no extension mapping, so describe stamps the unknown-extension
+ *  defaults — type 'text' (getFileType fallthrough), mimeType
+ *  'application/octet-stream' (getMimeType fallthrough) — exactly like the
+ *  .bin control; the shape is staged BY POSITION with no in-band content and
+ *  must ride the path channel. */
+const stagedZip: FileAttachment = pathFlowAttachmentFromDescribe({
+  status: 'file',
+  allowed: true,
+  path: '/var/folders/xx/T/polo-ai-e2e/fixtures/accept-smoke-skill.zip',
+  name: 'accept-smoke-skill.zip',
+  size: 697,
+  mimeType: 'application/octet-stream',
+  type: 'text',
+})
+
+/** POO-332: the same zip as a PASTE/WEB-DRAG shape — a fabricated File has no
+ *  OS path and its bytes crossed via FileReader (readFileAsAttachment's
+ *  unknown-type branch), so it must keep riding the byte channel. */
+const pastedZip: FileAttachment = {
+  type: 'unknown',
+  path: 'accept-smoke-skill.zip',
+  name: 'accept-smoke-skill.zip',
+  mimeType: 'application/zip',
+  base64: 'UEsDBAAAAA==',
+  size: 8,
+}
+
 const pastedImage: FileAttachment = {
   type: 'image',
   path: 'pasted-image-1.png',
@@ -193,6 +222,47 @@ describe('storeAttachmentsForSend (POO-330 D1-2 send fork)', () => {
     const modelAttachments = buildModelAttachments(outcome.storedAttachments, outcome.successfulAttachments)
     expect(modelAttachments[0]!.base64).toBe('aGVsbG8=')
     expect(modelAttachments[0]!.storedPath).toContain('pasted-image-1.png')
+  })
+
+  it('POO-332: the真机 zip shape rides the path channel — storeAttachmentByPath is called and the message attachment carries storedPath (never a silent drop)', async () => {
+    const io = makeIo()
+    const outcome = await storeAttachmentsForSend('s1', [stagedZip], io)
+
+    // POO-325: an archive is an unknown-type attachment — identical channel
+    // treatment to the .bin control. The fork keys on "absolute path + no
+    // in-band content", NOT on the type, so the describe 'text' fallthrough
+    // for a zip cannot divert it.
+    expect(io.byteCalls).toHaveLength(0)
+    expect(io.byPathCalls).toHaveLength(1)
+    const call = io.byPathCalls[0]!
+    expect(call.input.sourcePath).toBe('/var/folders/xx/T/polo-ai-e2e/fixtures/accept-smoke-skill.zip')
+    expect(call.input.name).toBe('accept-smoke-skill.zip')
+    expect(call.input.mimeType).toBe('application/octet-stream')
+    expect(call.input.type).toBe('text')
+    expect(typeof call.input.progressKey).toBe('string')
+
+    expect(outcome.failedAttachments).toHaveLength(0)
+    expect(outcome.successfulAttachments).toEqual([stagedZip])
+    const modelAttachments = buildModelAttachments(outcome.storedAttachments, outcome.successfulAttachments)
+    const probe = modelAttachments[0]!
+    expect(probe.storedPath).toContain('accept-smoke-skill.zip')
+    expect(probe.base64).toBeUndefined()
+    expect(probe.text).toBeUndefined()
+  })
+
+  it('POO-332: the paste-shape zip (fabricated File, no OS path) keeps riding the byte channel', async () => {
+    const io = makeIo()
+    const outcome = await storeAttachmentsForSend('s1', [pastedZip], io)
+
+    expect(io.byPathCalls).toHaveLength(0)
+    expect(io.byteCalls).toHaveLength(1)
+    expect(io.byteCalls[0]!.attachment.base64).toBe('UEsDBAAAAA==')
+    expect(io.began).toHaveLength(0)
+
+    expect(outcome.failedAttachments).toHaveLength(0)
+    const modelAttachments = buildModelAttachments(outcome.storedAttachments, outcome.successfulAttachments)
+    expect(modelAttachments[0]!.base64).toBe('UEsDBAAAAA==')
+    expect(modelAttachments[0]!.storedPath).toContain('accept-smoke-skill.zip')
   })
 
   it('partitions a mixed batch: one path-flow + one paste attachment each take their own channel', async () => {

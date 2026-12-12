@@ -275,8 +275,15 @@ export function resolvePreviewableFilePath(
  * the same symlink-resolved spelling as the file: a macOS /tmp or /var style
  * symlinked ancestor would otherwise compare `/private/var/…` (the file's
  * realpath) against `/var/…` (the raw dir) and wrongly reject in-scope files.
+ *
+ * POO-332: exported for the POO-330 attachment channels (describeAttachment /
+ * storeAttachmentByPath in handlers/rpc/files.ts) — both entries must judge
+ * containment with the SAME dir spellings or a staged-by-position attachment
+ * can be allowed at attach time and rejected at send time (the describe/store
+ * verdict drift the真机 E2E zip drop rode on). Same normalization the preview
+ * boundary (resolvePreviewableFilePath) already applies.
  */
-function realpathDirs(dirs: readonly string[]): string[] {
+export function realpathDirs(dirs: readonly string[]): string[] {
   return dirs.map(dir => {
     try {
       // `.native` (POO-265 U8 r2, review A-M1) — same resolver as the

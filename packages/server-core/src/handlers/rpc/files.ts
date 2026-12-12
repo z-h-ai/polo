@@ -21,7 +21,7 @@ import {
   sep,
   basename,
 } from 'path'
-import { homedir } from 'os'
+import { homedir, tmpdir } from 'os'
 import { validatePathFormat } from '../../utils/path-validation'
 import { createHash, randomUUID } from 'crypto'
 import {
@@ -39,7 +39,7 @@ import { validateSessionId } from '@polo-ai/shared/sessions'
 import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
 import type { PlatformServices } from '../../runtime/platform'
-import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
+import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs, realpathDirs } from '@polo-ai/server-core/handlers'
 import { MarkItDown } from 'markitdown-js'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
@@ -272,6 +272,31 @@ function classifyAttachmentStoreError(stage: AttachmentStoreStage, error: unknow
  * bundle so unit tests can shrink the cap; production always runs 10,000. */
 export const DESCRIBE_FOLDER_STATS_LIMITS = {
   maxFiles: 10_000,
+}
+
+/**
+ * POO-332: the containment dirs the two POO-330 attachment channels
+ * (DESCRIBE_ATTACHMENT + STORE_ATTACHMENT_BY_PATH) hand to validateFilePath —
+ * realpathed so BOTH entries judge a source path against the SAME
+ * symlink-resolved spellings and the attach-time `allowed` verdict can never
+ * drift from the send-time store verdict. validateFilePath already realpaths
+ * the FILE (`realpathSync.native`) but compares it against the RAW dirs
+ * (POO-304 U2 keeps that wording for its other consumers); on macOS the raw
+ * base spellings hide symlink ancestors (/var → /private/var, /tmp likewise),
+ * so a source under the raw `$TMPDIR` — where the acceptance fixtures root
+ * (`tmpdir()/polo-ai-e2e`, journeys/skill-import.ts fixturesBaseDir) lives —
+ * realpaths to `/private/var/…` and was judged outside-scope: describe
+ * answered `allowed:false` and the by-path store rejected with "Access
+ * denied: file path is outside allowed directories", silently dropping the
+ * staged-by-position attachment from the send. The home/temp/workspace dirs
+ * are passed in their REAL spellings as extra dirs (validateFilePath adds the
+ * raw home/tmp itself — unchanged): its documented base set
+ * 「home ∪ tmp ∪ caller dirs」 stays exactly as documented, the sensitive list
+ * still runs inside validateFilePath after containment, and the function
+ * itself is untouched.
+ */
+function attachmentFlowAllowedDirs(workspaceId: string | null | undefined): string[] {
+  return realpathDirs([homedir(), tmpdir(), ...getWorkspaceAllowedDirs(workspaceId)])
 }
 
 /** POO-330 (D1): path-flow copy chunk — the source is streamed in blocks of
@@ -1127,6 +1152,11 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
   // images get a small in-memory thumbnail. `allowed` mirrors
   // validateFilePath (allowed dirs ∪ not on the sensitive list); the renderer
   // falls back to the base64 flow whenever it is false.
+  // POO-332: containment runs through attachmentFlowAllowedDirs — REALPATHED
+  // dirs, the exact same wording as storeAttachmentByPath below — so the
+  // attach-time `allowed` verdict and the send-time store verdict are
+  // incapable of drifting apart on symlink-ancestor spellings (see the
+  // helper's comment for the真机 E2E zip drop this closed).
   server.handle(RPC_CHANNELS.file.DESCRIBE_ATTACHMENT, async (ctx, input: DescribeAttachmentRequest): Promise<DescribeAttachmentResult> => {
     try {
       if (!input || typeof input.path !== 'string' || !isAbsolute(input.path)) {
@@ -1137,7 +1167,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       if (!info) return { status: 'missing' }
       const name = basename(requestedPath)
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-      const allowed = await validateFilePath(requestedPath, getWorkspaceAllowedDirs(workspaceId))
+      const allowed = await validateFilePath(requestedPath, attachmentFlowAllowedDirs(workspaceId))
         .then(() => true)
         .catch(() => false)
 
@@ -1222,8 +1252,14 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
       // Path validation FIRST (allowed dirs + sensitive list), then the
       // regular-file check — a directory or special file is never a source.
+      // POO-332: attachmentFlowAllowedDirs, the same realpathed wording as
+      // DESCRIBE_ATTACHMENT above — the attach-time `allowed` verdict and the
+      // send-time store verdict must be incapable of disagreeing (a
+      // staged-by-position attachment the store rejects is unrecoverable for
+      // the renderer: it never received the bytes). Untouched:
+      // validateFilePath itself, its check order and the sensitive list.
       stage = 'validate'
-      const sourcePath = await validateFilePath(input.sourcePath, getWorkspaceAllowedDirs(workspaceId))
+      const sourcePath = await validateFilePath(input.sourcePath, attachmentFlowAllowedDirs(workspaceId))
       const sourceInfo = await stat(sourcePath)
       if (!sourceInfo.isFile()) {
         throw new Error('Refusing non-file attachment source')

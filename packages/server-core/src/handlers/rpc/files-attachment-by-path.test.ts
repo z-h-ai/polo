@@ -175,6 +175,52 @@ describe('file:describeAttachment (POO-330 A1)', () => {
     expect(result.thumbnailBase64).toBeUndefined()
   })
 
+  it('POO-332: a zip under the RAW tmpdir (macOS /var symlink ancestor) is allowed AND stores — describe and storeByPath verdicts agree', async () => {
+    const { workspaceRoot } = setupWorkspaceFixture()
+    const storage = new WorkspaceSessionStorage()
+    const sessionId = 'session-desc-tmpdir-zip'
+    storage.ensureSession(workspaceRoot, sessionId)
+    const { describe, storeByPath } = registerPathHandlers({ storage, workspaceRoot, sessionId })
+
+    // The acceptance/E2E fixtures root is the RAW `tmpdir()/polo-ai-e2e/…`
+    // (journeys/skill-import.ts fixturesBaseDir) — on macOS /var → /private/var
+    // makes every file there realpath to /private/var/… while the pre-POO-332
+    // handlers compared against the RAW tmpdir spelling: describe answered
+    // allowed:false AND storeAttachmentByPath rejected with "Access denied:
+    // file path is outside allowed directories". A composer gate allowed:true
+    // verdict paired with that store rejection is the shape that silently
+    // dropped the staged-by-position zip from the send (message persisted
+    // without attachments, session attachments dir empty). The真机 smoke zip
+    // rode exactly this drift.
+    const fixtureDir = mkdtempSync(join(tmpdir(), 'polo-poo332-zip-'))
+    tempDirs.push(fixtureDir)
+    const zipBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00])
+    const zipPath = join(fixtureDir, 'accept-smoke-skill.zip')
+    await Bun.write(zipPath, zipBytes)
+
+    const described = await describe({ path: zipPath })
+    expect(described.status).toBe('file')
+    if (described.status !== 'file') return
+    // POO-325: an archive is an unknown-type attachment — it rides the
+    // position flow exactly like the .bin control, so the gate verdict must
+    // be allowed and the type stays the unknown-extension 'text' default.
+    expect(described.allowed).toBe(true)
+    expect(described.type).toBe('text')
+
+    // The verdict AGREEMENT is the invariant: what the gate was told is
+    // allowed must store, or the renderer (which never received the bytes)
+    // cannot recover the attachment at send time.
+    const stored = await storeByPath(sessionId, {
+      sourcePath: zipPath,
+      name: 'accept-smoke-skill.zip',
+      mimeType: described.mimeType,
+      type: described.type,
+    })
+    expect(stored.storedPath).toBeDefined()
+    expect(existsSync(stored.storedPath)).toBe(true)
+    expect(stored.contentSha256).toBe(createHash('sha256').update(zipBytes).digest('hex'))
+  })
+
   it('marks sensitive-list paths as NOT allowed (renderer falls back to the base64 flow)', async () => {
     const { sourceDir, workspaceRoot } = setupWorkspaceFixture()
     const storage = new WorkspaceSessionStorage()
