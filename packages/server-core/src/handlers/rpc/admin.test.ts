@@ -118,6 +118,12 @@ const adminClientBehavior = {
   verifyPhoneAuthCode: async (_input: { phone: string; code: string }): Promise<any> => {
     throw new Error('verifyPhoneAuthCode behavior not configured')
   },
+  initDesktopLogin: async (_input: Record<string, never>): Promise<any> => {
+    throw new Error('initDesktopLogin behavior not configured')
+  },
+  pollDesktopLogin: async (_input: { flowId: string; pollToken: string }): Promise<any> => {
+    throw new Error('pollDesktopLogin behavior not configured')
+  },
   setPassword: async (_accessToken: string, _input: { password: string }): Promise<any> => ({
     success: true,
   }),
@@ -239,6 +245,16 @@ class MockAdminClient {
   async verifyPhoneAuthCode(input: { phone: string; code: string }) {
     adminClientCalls.push({ method: 'verifyPhoneAuthCode', args: [input] })
     return adminClientBehavior.verifyPhoneAuthCode(input)
+  }
+
+  async initDesktopLogin(input: Record<string, never>) {
+    adminClientCalls.push({ method: 'initDesktopLogin', args: [input] })
+    return adminClientBehavior.initDesktopLogin(input)
+  }
+
+  async pollDesktopLogin(input: { flowId: string; pollToken: string }) {
+    adminClientCalls.push({ method: 'pollDesktopLogin', args: [input] })
+    return adminClientBehavior.pollDesktopLogin(input)
   }
 
   async setPassword(accessToken: string, input: { password: string }) {
@@ -674,6 +690,8 @@ function createHarness() {
     ),
     sendPhoneAuthCode: requiredHandler(handlers, RPC_CHANNELS.admin.SEND_PHONE_AUTH_CODE),
     verifyPhoneAuthCode: requiredHandler(handlers, RPC_CHANNELS.admin.VERIFY_PHONE_AUTH_CODE),
+    desktopLoginInit: requiredHandler(handlers, RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT),
+    desktopLoginPoll: requiredHandler(handlers, RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL),
     setPassword: requiredHandler(handlers, RPC_CHANNELS.admin.SET_PASSWORD),
     validate: requiredHandler(handlers, RPC_CHANNELS.admin.VALIDATE),
     logout: requiredHandler(handlers, RPC_CHANNELS.admin.LOGOUT),
@@ -822,6 +840,14 @@ beforeEach(() => {
   })
   adminClientBehavior.setPassword = async () => ({ success: true })
   adminClientBehavior.logout = async () => {}
+  adminClientBehavior.initDesktopLogin = async () => ({
+    flowId: 'f'.repeat(43),
+    pollToken: 'p'.repeat(43),
+    authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+    pollIntervalMs: 1000,
+    expiresAt: '2030-01-01T00:00:00.000Z',
+  })
+  adminClientBehavior.pollDesktopLogin = async () => ({ status: 'pending', pollIntervalMs: 1000 })
   adminClientBehavior.getLlmConnections = async () => ({
     configVersion: 'config-v1',
     connections: [adminConnection()],
@@ -899,6 +925,8 @@ describe('registerAdminHandlers', () => {
       'createOrganization',
       'createOrganizationInvitation',
       'createOrganizationJoinLink',
+      'desktopLoginInit',
+      'desktopLoginPoll',
       'getAuthConfig',
       'getCreatorArtifact',
       'getPhoneAuthChallengeConfig',
@@ -1714,6 +1742,158 @@ describe('registerAdminHandlers', () => {
       accessToken: 'returning-access-token',
       userId: 'returning-user-1',
     })
+  })
+
+  // ============================================================
+  // POO-338: the desktop browser-login flow. INIT is a sessionless mint;
+  // POLL presents both secrets and, on `ready`, must land in the SAME
+  // persistence chain as the password/phone logins.
+  // ============================================================
+
+  const DESKTOP_FLOW = {
+    flowId: 'f'.repeat(43),
+    pollToken: 'p'.repeat(43),
+    authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+    pollIntervalMs: 1000,
+    expiresAt: '2030-01-01T00:00:00.000Z',
+  }
+  const BROWSER_USER = {
+    id: 'browser-user-1',
+    username: 'browser_user',
+    displayName: 'Browser User',
+    role: 'user',
+    groupIds: [],
+  }
+
+  it('mints the browser-login flow verbatim without touching any local session', async () => {
+    const { desktopLoginInit } = createHarness()
+
+    const result = await desktopLoginInit(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+    )
+
+    expect(result).toEqual({ success: true, ...DESKTOP_FLOW })
+    expect(adminClientCalls).toEqual([{ method: 'initDesktopLogin', args: [{}] }])
+    // Minting a flow is not a sign-in: nothing is stored locally.
+    expect(managerState.tokens).toBeNull()
+    expect(configState.connections).toHaveLength(0)
+  })
+
+  it('keeps the admin origin out of the browser-login error copy', async () => {
+    adminClientBehavior.initDesktopLogin = async () => {
+      throw new TestAdminError('Deployment refused the flow', 'browser_login_disabled', { status: 403 })
+    }
+    const { desktopLoginInit } = createHarness()
+
+    const result = await desktopLoginInit(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+    )
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: 'browser_login_disabled',
+      status: 403,
+    })
+    expect((result as { message?: string }).message).not.toContain('Deployment refused the flow')
+  })
+
+  it('answers keep-waiting poll statuses without storing anything', async () => {
+    const { desktopLoginPoll } = createHarness()
+
+    await expect(desktopLoginPoll(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      DESKTOP_FLOW.flowId,
+      DESKTOP_FLOW.pollToken,
+    )).resolves.toEqual({ success: true, status: 'pending' })
+    expect(managerState.tokens).toBeNull()
+
+    adminClientBehavior.pollDesktopLogin = async () => ({ status: 'denied' })
+    await expect(desktopLoginPoll(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      DESKTOP_FLOW.flowId,
+      DESKTOP_FLOW.pollToken,
+    )).resolves.toEqual({ success: true, status: 'denied' })
+
+    adminClientBehavior.pollDesktopLogin = async () => ({ status: 'expired' })
+    await expect(desktopLoginPoll(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      DESKTOP_FLOW.flowId,
+      DESKTOP_FLOW.pollToken,
+    )).resolves.toEqual({ success: true, status: 'expired' })
+    expect(managerState.tokens).toBeNull()
+    expect(configState.connections).toHaveLength(0)
+  })
+
+  it('rejects malformed poll inputs locally without calling AdminClient', async () => {
+    const { desktopLoginPoll } = createHarness()
+
+    for (const [flowId, pollToken] of [
+      ['', DESKTOP_FLOW.pollToken],
+      [DESKTOP_FLOW.flowId, ''],
+      ['f'.repeat(200), DESKTOP_FLOW.pollToken],
+    ]) {
+      await expect(desktopLoginPoll(
+        { clientId: 'client-1', workspaceId: null, webContentsId: null },
+        flowId,
+        pollToken,
+      )).resolves.toMatchObject({ success: false, errorCode: 'VALIDATION_ERROR' })
+    }
+    expect(adminClientCalls).toEqual([])
+  })
+
+  it('lands a ready poll in the same token and connection persistence path', async () => {
+    adminClientBehavior.pollDesktopLogin = async () => ({
+      status: 'ready',
+      accessToken: 'browser-access-token',
+      refreshToken: 'browser-refresh-token',
+      expiresIn: 3600,
+      user: BROWSER_USER,
+    })
+    const { desktopLoginPoll } = createHarness()
+
+    const result = await desktopLoginPoll(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      DESKTOP_FLOW.flowId,
+      DESKTOP_FLOW.pollToken,
+    )
+
+    expect(result).toEqual({
+      status: 'ready',
+      success: true,
+      user: BROWSER_USER,
+    })
+    expect(managerState.tokens).toMatchObject({
+      accessToken: 'browser-access-token',
+      refreshToken: 'browser-refresh-token',
+      userId: 'browser-user-1',
+      username: 'browser_user',
+    })
+    expect(configState.connections).toHaveLength(1)
+    expect(adminClientCalls.map(call => call.method)).toEqual([
+      'pollDesktopLogin',
+      'getLlmConnections',
+    ])
+  })
+
+  it('maps a refused flow poll to the admin error payload', async () => {
+    adminClientBehavior.pollDesktopLogin = async () => {
+      throw new TestAdminError('Flow no longer exists', 'flow_invalid', { status: 403 })
+    }
+    const { desktopLoginPoll } = createHarness()
+
+    const result = await desktopLoginPoll(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      DESKTOP_FLOW.flowId,
+      DESKTOP_FLOW.pollToken,
+    )
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: 'flow_invalid',
+      status: 403,
+    })
+    expect((result as { message?: string }).message).not.toContain('Flow no longer exists')
+    expect(managerState.tokens).toBeNull()
   })
 
   it('sets a password with the current encrypted admin session token only', async () => {

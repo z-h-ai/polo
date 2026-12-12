@@ -57,12 +57,56 @@ export interface AdminLoginResponse {
 
 export interface AdminAuthConfig {
   phoneAuthEnabled: boolean;
+  /**
+   * POO-338: whether the deployment offers the desktop browser-login flow at
+   * all. Off (the default) means the desktop never shows 通过浏览器登录 and
+   * keeps its existing verification-code/password forms. Read from the same
+   * public config endpoint as `phoneAuthEnabled`.
+   */
+  browserLoginEnabled: boolean;
 }
 
 export interface AdminPhoneAuthChallengeConfig {
   type: 'browser_redirect';
   issuerUrl: string;
 }
+
+/**
+ * POO-338: the desktop browser-login flow (polo-admin POL-357). The desktop
+ * holds TWO independent random secrets — `flowId` (which names the flow
+ * publicly, in the browser URL) and `pollToken` (which never leaves this
+ * response). Only their SHA-256 digests are stored server-side; presenting
+ * BOTH at poll time is what consumes the flow and mints the session, so the
+ * authorize URL alone can never log anyone in.
+ */
+export interface AdminDesktopLoginInitInput {}
+
+export interface AdminDesktopLoginInitResponse {
+  flowId: string;
+  pollToken: string;
+  /** Absolute URL of the browser consent page for THIS flow. */
+  authorizeUrl: string;
+  /** Server-advised poll cadence (ms). */
+  pollIntervalMs: number;
+  /** ISO instant when the flow stops being consentable. */
+  expiresAt: string;
+}
+
+export interface AdminDesktopLoginPollInput {
+  flowId: string;
+  pollToken: string;
+}
+
+/**
+ * The closed poll vocabulary. `pending` keeps polling; `denied` and `expired`
+ * are terminal (the renderer surfaces retry copy); `ready` carries the EXACT
+ * login body of the password login (`AdminLoginResponse`) — the minted
+ * session is indistinguishable from a password-login session downstream, so
+ * the consumer chain (token storage, connection sync) is reused verbatim.
+ */
+export type AdminDesktopLoginPollResponse =
+  | { status: 'pending' | 'denied' | 'expired'; pollIntervalMs?: number }
+  | ({ status: 'ready' } & AdminLoginResponse);
 
 export interface SendPhoneAuthCodeInput {
   phone: string;
@@ -555,6 +599,35 @@ export const CONSOLE_HANDOFF_ERROR_CODES = {
 
 export type ConsoleHandoffErrorCode = (typeof CONSOLE_HANDOFF_ERROR_CODES)[keyof typeof CONSOLE_HANDOFF_ERROR_CODES];
 
+/**
+ * POO-338: wire codes of the desktop browser-login endpoints (polo-admin
+ * POL-357, `POST /api/auth/desktop-login/init` + `/poll`). Registered so the
+ * renderer can tell "the deployment has not switched browser login on" (403
+ * `browser_login_disabled`) and "too many requests" (429 `rate_limited`) apart
+ * from a status-derived fallback; `desktop_login_unavailable` is the consent
+ * crypto configuration failure. `flow_*` codes never reach the desktop (the
+ * poll answers are a closed 200 `status` vocabulary); they are listed here so
+ * the error surface stays in one place — the Set dedupes.
+ */
+export const DESKTOP_LOGIN_ERROR_CODES = {
+  /** The deployment flag is off; the desktop must fall back to its forms (403). */
+  browserLoginDisabled: 'browser_login_disabled',
+  /** Per-IP issuance/poll ceiling hit (429). */
+  rateLimited: 'rate_limited',
+  /** Unknown/expired flow, or the consent page's decision missed the window. */
+  flowInvalid: 'flow_invalid',
+  /** The flow was already decided (authorized/denied/consumed). */
+  flowNotReady: 'flow_not_ready',
+  /** The flow's TTL elapsed. */
+  flowExpired: 'flow_expired',
+  /** The consenting account is disabled/suspended (403). */
+  accountDisabled: 'account_disabled',
+  /** The server's consent-signing secret is not configured (500). */
+  desktopLoginUnavailable: 'desktop_login_unavailable',
+} as const;
+
+export type DesktopLoginErrorCode = (typeof DESKTOP_LOGIN_ERROR_CODES)[keyof typeof DESKTOP_LOGIN_ERROR_CODES];
+
 /** POO-326: which embedded console a handoff ticket/capability refers to. */
 export type ConsoleHandoffTarget = 'enterprise' | 'creator';
 
@@ -670,7 +743,10 @@ export type AdminErrorCode =
   | SupportReportErrorCode
   // POO-326 console-handoff wire codes (POL-353); the safe-message map has no
   // entries for these — callers branch on the code itself.
-  | ConsoleHandoffErrorCode;
+  | ConsoleHandoffErrorCode
+  // POO-338 desktop browser-login wire codes (POL-357); same discipline —
+  // callers branch on the code itself.
+  | DesktopLoginErrorCode;
 
 export interface AdminErrorDetails {
   retryAfter?: number;

@@ -193,6 +193,11 @@ export const CHANNEL_MAP = {
   // Admin auth
   adminLogin: invoke(RPC_CHANNELS.admin.LOGIN),
   adminGetAuthConfig: invoke(RPC_CHANNELS.admin.GET_AUTH_CONFIG),
+  // POO-338: the browser-login flow's two secrets travel renderer↔local
+  // server verbatim on these LOCAL_ONLY channels; the authorize URL is opened
+  // by the renderer through the existing shell.OPEN_URL channel.
+  adminDesktopLoginInit: invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT),
+  adminDesktopLoginPoll: invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL),
   adminGetPhoneAuthChallengeConfig: invoke(RPC_CHANNELS.admin.GET_PHONE_AUTH_CHALLENGE_CONFIG),
   adminSendPhoneAuthCode: invoke(RPC_CHANNELS.admin.SEND_PHONE_AUTH_CODE),
   adminVerifyPhoneAuthCode: invoke(RPC_CHANNELS.admin.VERIFY_PHONE_AUTH_CODE),

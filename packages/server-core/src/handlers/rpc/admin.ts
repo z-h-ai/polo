@@ -46,6 +46,8 @@ import {
 import { createOrganizationContextKey } from '@polo-ai/shared/admin/context-key'
 import {
   AdminLoginRpcInputSchema,
+  AdminDesktopLoginInitRpcInputSchema,
+  AdminDesktopLoginPollRpcInputSchema,
   CatalogOrganizationIdRpcInputSchema,
   CreateOrganizationInvitationRpcInputSchema,
   CreateOrganizationJoinLinkRpcInputSchema,
@@ -297,6 +299,9 @@ export const HANDLED_CHANNELS = [
   // POO-326: admin-entries gates + console handoff ticket — both resolve on
   // the local trusted Admin session with scoped-read error semantics.
   RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES,
+  // POO-338: desktop browser-login flow (registered inline below).
+  RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT,
+  RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL,
   RPC_CHANNELS.admin.CONSOLE_HANDOFF,
   RPC_CHANNELS.productSpace.LIST_SKILLS,
 ] as const
@@ -1609,6 +1614,77 @@ export function registerAdminHandlers(
         diag.stageFailure(adminError)
         diag.finished(false, adminError)
         log?.warn('[Admin] verifyPhoneAuthCode failed:', adminError.message)
+        return { success: false, ...adminError }
+      }
+    },
+  )
+
+  // POO-338: the desktop browser-login flow. INIT mints a flow — no session
+  // participates, the browser session is the consent authority — and POLL
+  // presents BOTH init secrets. The two channels are deliberately separate:
+  // POLL fires once per second for up to the flow's TTL, and a failed poll is
+  // a transient the renderer retries, while a successful ready consumes the
+  // flow exactly once and must run the same completeAdminLogin chain (login
+  // attempt fencing, token storage, connection sync) as the password login.
+  server.handle(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT, async () => {
+    const input = AdminDesktopLoginInitRpcInputSchema.safeParse({})
+    if (!input.success) {
+      return adminInputError('VALIDATION_ERROR')
+    }
+    try {
+      const flow = await createPublicAdminClient(requireAdminUrl())
+        .initDesktopLogin(input.data)
+      return { success: true, ...flow }
+    } catch (error) {
+      const adminError = toAdminRpcError(error)
+      log?.warn('[Admin] desktopLoginInit failed:', adminError.message)
+      return { success: false, ...adminError }
+    }
+  })
+
+  server.handle(
+    RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL,
+    async (_ctx, flowId: unknown, pollToken: unknown) => {
+      const input = AdminDesktopLoginPollRpcInputSchema.safeParse({ flowId, pollToken })
+      if (!input.success) {
+        return adminInputError('VALIDATION_ERROR')
+      }
+
+      const loginAttempt = await sessions.beginLoginAttempt()
+      const diag = startLoginDiag('browser')
+      try {
+        const outcome = await createPublicAdminClient(requireAdminUrl())
+          .pollDesktopLogin(input.data)
+        diag.serverResult()
+        if (outcome.status !== 'ready') {
+          // Keep-waiting and terminal refusals are answers, not failures: the
+          // renderer decides whether to keep polling (pending / transient
+          // transport) or to stop (denied / expired).
+          return { success: true, status: outcome.status }
+        }
+        const session = await completeAdminLogin({
+          adminUrl: requireAdminUrl(),
+          manager: getCredentialManager(),
+          login: outcome,
+          loginAttempt,
+          sessions,
+          deps,
+          onSyncFailure: error => logPostLoginSyncFailure(log, error),
+        })
+        if (!session || !await sessions.isCurrent(getCredentialManager(), session)) {
+          diag.localSave(false, LOCAL_ADMIN_ERROR_CODES.sessionChanged)
+          diag.finished(false, staleAdminSessionResult())
+          return staleAdminSessionResult()
+        }
+        diag.localSave(true)
+        diag.finished(true)
+        invalidateAllCreatorArtifactCaches()
+        return { status: 'ready', success: true, user: outcome.user }
+      } catch (error) {
+        const adminError = toAdminRpcError(error)
+        diag.stageFailure(adminError)
+        diag.finished(false, adminError)
+        log?.warn('[Admin] desktopLoginPoll failed:', adminError.message)
         return { success: false, ...adminError }
       }
     },
@@ -4356,7 +4432,7 @@ function pickDiagFailure(failure: DiagFailure): {
  * or change the login outcome: the writer is inert outside the desktop main
  * process and drops on failure.
  */
-function startLoginDiag(method: 'password' | 'phone_code') {
+function startLoginDiag(method: 'password' | 'phone_code' | 'browser') {
   const startedAt = Date.now()
   let serverAnswered = false
   writeDiagEvent({ event: 'admin_login_started', method })

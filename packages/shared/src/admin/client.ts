@@ -282,6 +282,11 @@ import {
   type AdminFinishAppRunResponse,
   type AdminEntries,
   type ConsoleHandoffTarget,
+  type AdminDesktopLoginInitInput,
+  type AdminDesktopLoginInitResponse,
+  type AdminDesktopLoginPollInput,
+  type AdminDesktopLoginPollResponse,
+  DESKTOP_LOGIN_ERROR_CODES,
 } from './types.ts';
 import { z, type ZodType } from 'zod';
 import {
@@ -308,6 +313,8 @@ import {
   type AirdropSsoTicket,
   SendPhoneAuthCodeResponseSchema,
   SetAdminPasswordResponseSchema,
+  DesktopLoginInitResponseSchema,
+  DesktopLoginPollResponseSchema,
   AcceptOrganizationJoinResponseSchema,
   CreateOrganizationInvitationResponseSchema,
   CreateOrganizationJoinLinkResponseSchema,
@@ -504,6 +511,11 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // a 401 `source_session_invalid` would degrade to a status-derived code and
   // the renderer could no longer tell the three handoff outcomes apart.
   ...Object.values(CONSOLE_HANDOFF_ERROR_CODES),
+  // POO-338: desktop browser-login wire codes (POL-357). Without this
+  // registration a 403 `browser_login_disabled` or a 429 `rate_limited` would
+  // degrade to a status-derived code and the login screen could not fall back
+  // to its existing forms with the right copy.
+  ...Object.values(DESKTOP_LOGIN_ERROR_CODES),
 ]);
 
 const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
@@ -851,7 +863,45 @@ export class AdminClient {
     const response = await this.request<AdminAuthConfig>('/api/auth/config', {
       method: 'GET',
     });
-    return { phoneAuthEnabled: response.phoneAuthEnabled === true };
+    return {
+      phoneAuthEnabled: response.phoneAuthEnabled === true,
+      // POO-338: strict-by-default — a backend that predates the flag reads as
+      // "off", so the login screen keeps its existing forms untouched.
+      browserLoginEnabled: (response as { browserLoginEnabled?: unknown }).browserLoginEnabled === true,
+    };
+  }
+
+  /**
+   * POO-338: mint one browser-login flow. NO session participates — this is
+   * the one boundary where an unauthenticated client may call in. Device
+   * identity rides the reviewed POL-333 headers (same as the password login)
+   * so the minted session can be attributed to one installation; the raw
+   * flowId/pollToken exist ONLY in this return value.
+   */
+  async initDesktopLogin(_input?: AdminDesktopLoginInitInput): Promise<AdminDesktopLoginInitResponse> {
+    const response = await this.request<unknown>('/api/auth/desktop-login/init', {
+      method: 'POST',
+      headers: buildAdminDeviceIdentityHeaders(),
+      body: {},
+    });
+    return this.readSuccessResponse(response, DesktopLoginInitResponseSchema);
+  }
+
+  /**
+   * POO-338: present BOTH secrets and learn the flow's fate. Always a 200 with
+   * the closed `status` vocabulary — every non-ready answer keeps polling
+   * decisions entirely in the caller. The `ready` body is the exact login
+   * payload of the password login.
+   */
+  async pollDesktopLogin(input: AdminDesktopLoginPollInput): Promise<AdminDesktopLoginPollResponse> {
+    const response = await this.request<unknown>('/api/auth/desktop-login/poll', {
+      method: 'POST',
+      body: {
+        flowId: input.flowId,
+        pollToken: input.pollToken,
+      },
+    });
+    return this.readSuccessResponse(response, DesktopLoginPollResponseSchema);
   }
 
   async getPhoneAuthChallengeConfig(): Promise<AdminPhoneAuthChallengeConfig> {

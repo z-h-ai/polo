@@ -18,9 +18,19 @@ export function maskMainlandPhone(phone: string): string {
     : `+86 ${phone}`
 }
 
+/**
+ * POO-338: the login card's three views. `browser` is the PREFERRED one when
+ * the deployment offers it — the invited user usually already has a live web
+ * session, so the browser confirms in one click and the app finishes on its
+ * own. The verification-code and password views stay reachable as switches.
+ */
+export type AdminLoginMode = 'browser' | 'phone' | 'password'
+
 export function resolvePreferredAdminLoginMode(
   phoneAuthEnabled: boolean | undefined,
-): 'phone' | 'password' {
+  browserLoginEnabled?: boolean,
+): AdminLoginMode {
+  if (browserLoginEnabled === true) return 'browser'
   return phoneAuthEnabled === true ? 'phone' : 'password'
 }
 

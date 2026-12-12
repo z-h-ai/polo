@@ -535,7 +535,32 @@ export type AdminLoginResult =
 
 export interface AdminAuthConfigResult extends AdminRpcErrorPayload {
   phoneAuthEnabled: boolean
+  /** POO-338: whether the deployment offers the desktop browser-login flow. */
+  browserLoginEnabled: boolean
 }
+
+/**
+ * POO-338: the desktop browser-login flow. The renderer holds BOTH secrets for
+ * the flow's TTL; the authorize URL goes to the OS browser via the existing
+ * shell.openExternal channel, and only POLL consumes the flow — presenting
+ * both secrets mints the session exactly once.
+ */
+export interface AdminDesktopLoginFlow {
+  flowId: string
+  pollToken: string
+  authorizeUrl: string
+  pollIntervalMs: number
+  expiresAt: string
+}
+
+export type AdminDesktopLoginInitResult =
+  | ({ success: true } & AdminDesktopLoginFlow)
+  | ({ success: false } & AdminRpcErrorPayload)
+
+export type AdminDesktopLoginPollResult =
+  | { success: true; status: 'pending' | 'denied' | 'expired' }
+  | { success: true; status: 'ready'; user: AdminUser }
+  | ({ success: false } & AdminRpcErrorPayload)
 
 export type AdminPhoneAuthChallengeConfigResult =
   | {
@@ -1001,6 +1026,10 @@ export interface ElectronAPI {
   // Admin auth
   adminLogin(identifier: string, password: string): Promise<AdminLoginResult>
   adminGetAuthConfig(): Promise<AdminAuthConfigResult>
+  /** POO-338: mint one browser-login flow (no session involved). */
+  adminDesktopLoginInit(): Promise<AdminDesktopLoginInitResult>
+  /** POO-338: present both secrets; `ready` completes the login exactly once. */
+  adminDesktopLoginPoll(flowId: string, pollToken: string): Promise<AdminDesktopLoginPollResult>
   adminGetPhoneAuthChallengeConfig(): Promise<AdminPhoneAuthChallengeConfigResult>
   adminAcquirePhoneAuthChallenge(): Promise<AdminPhoneAuthChallengeResult>
   adminSendPhoneAuthCode(phone: string, challengeToken: string): Promise<AdminSendPhoneAuthCodeResult>

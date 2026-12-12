@@ -11,6 +11,8 @@ import {
   resolveAdminLoginFailureState,
   mapAdminLoginError,
   mapAdminPhoneAuthError,
+  mapAdminBrowserLoginError,
+  MAX_BROWSER_LOGIN_POLL_FAILURES,
   resolvePhoneAuthAvailability,
   sendPhoneAuthCodeWithChallenge,
   resolveAdminReloginState,
@@ -638,6 +640,7 @@ function installElectronApi(overrides: Record<string, unknown> = {}): void {
 function renderAdminLoginHooks(
   handlers: {
     onComplete?: () => void
+    onAdminAuthenticated?: (intent: { accountId: string; isCurrent: () => boolean }) => void
     onDismiss?: () => void
     onConfigSaved?: () => void
     phoneAuthChallengeProvider?: () => Promise<AdminPhoneAuthChallengeResult>
@@ -646,6 +649,7 @@ function renderAdminLoginHooks(
 ) {
   return renderHook(() => useOnboarding({
     onComplete: handlers.onComplete ?? (() => {}),
+    onAdminAuthenticated: handlers.onAdminAuthenticated,
     initialSetupNeeds: ADMIN_SETUP_NEEDS,
     initialStep: handlers.initialStep,
     onDismiss: handlers.onDismiss,
@@ -1275,5 +1279,218 @@ describe('POO-225 credential store recovery (OBS-REC-01/02)', () => {
       await act(async () => { outcome = await result.current.handleResetCredentialStore() })
       expect(outcome).toEqual({ ok: false, message: i18n.t('onboarding.adminLogin.genericError') })
     })
+  })
+})
+
+// ============================================================
+// POO-338: the browser-login flow — error copy mapping and the
+// poll loop's terminal outcomes, transient tolerance and fencing.
+// ============================================================
+
+describe('POO-338 browser login error copy', () => {
+  it('maps the deployment switch and rate limit to their own copy', () => {
+    expect(mapAdminBrowserLoginError({ errorCode: 'browser_login_disabled' })).toBe(
+      i18n.t('onboarding.adminLogin.browserLogin.disabled'))
+    expect(mapAdminBrowserLoginError({ errorCode: 'rate_limited', status: 429 })).toBe(
+      i18n.t('onboarding.adminLogin.browserLogin.rateLimited'))
+  })
+
+  it('maps the terminal poll outcomes and transport failures', () => {
+    expect(mapAdminBrowserLoginError({ errorCode: 'flow_denied' })).toBe(
+      i18n.t('onboarding.adminLogin.browserLogin.denied'))
+    expect(mapAdminBrowserLoginError({ errorCode: 'flow_expired' })).toBe(
+      i18n.t('onboarding.adminLogin.browserLogin.expired'))
+    expect(mapAdminBrowserLoginError({ errorCode: 'flow_invalid', status: 403 })).toBe(
+      i18n.t('onboarding.adminLogin.browserLogin.expired'))
+    expect(mapAdminBrowserLoginError({ errorCode: 'account_disabled' })).toBe(
+      i18n.t('onboarding.adminLogin.accountDisabled'))
+    for (const errorCode of ['NETWORK_ERROR', 'TIMEOUT']) {
+      expect(mapAdminBrowserLoginError({ errorCode })).toBe(i18n.t('onboarding.adminLogin.networkError'))
+    }
+    expect(mapAdminBrowserLoginError({ errorCode: 'SERVER_ERROR', message: 'upstream stack', status: 503 })).toBe(
+      i18n.t('onboarding.adminLogin.browserLogin.unavailable'))
+  })
+
+  it('keeps the raw server message out of every copy', () => {
+    for (const errorCode of ['browser_login_disabled', 'rate_limited', 'flow_denied', 'flow_expired']) {
+      const copy = mapAdminBrowserLoginError({ errorCode, message: 'raw server detail' })
+      expect(copy).not.toContain('raw server detail')
+    }
+    expect(mapAdminBrowserLoginError({ errorCode: 'SOME_NEW_CODE', message: 'raw server detail' })).toBe(
+      i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }))
+    // No code at all: the plain generic copy, never the server message.
+    expect(mapAdminBrowserLoginError({ message: 'raw server detail' })).toBe(
+      i18n.t('onboarding.adminLogin.genericError'))
+  })
+})
+
+describe('POO-338 browser login poll loop (hook)', () => {
+  afterEach(() => {
+    cleanup()
+    delete (window as unknown as { electronAPI?: unknown }).electronAPI
+  })
+
+  const FLOW = {
+    flowId: 'flow_'.padEnd(43, 'a'),
+    pollToken: 'poll_'.padEnd(43, 'b'),
+    authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+    pollIntervalMs: 1000,
+    expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+  }
+
+  function desktopFlowApi(poll: () => Promise<unknown>, overrides: Record<string, unknown> = {}): void {
+    installElectronApi({
+      openUrl: mock(async () => {}),
+      adminDesktopLoginInit: async () => ({ success: true as const, ...FLOW }),
+      adminDesktopLoginPoll: poll,
+      ...overrides,
+    })
+  }
+
+  it('completes once through the shared chain when the browser side approves', async () => {
+    let pollCount = 0
+    const openUrl = mock(async () => {})
+    desktopFlowApi(async () => {
+      pollCount += 1
+      return pollCount === 1 ? { success: true as const, status: 'pending' } : {
+        success: true as const, status: 'ready', user: adminUser('user-browser'),
+      }
+    }, { openUrl })
+    const onAdminAuthenticated = mock((_intent: { accountId: string }) => {})
+    const { result } = renderAdminLoginHooks({ onAdminAuthenticated })
+
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+
+    expect(openUrl).toHaveBeenCalledWith(FLOW.authorizeUrl)
+    expect(result.current.state.browserLoginUrl).toBe(FLOW.authorizeUrl)
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+    expect(onAdminAuthenticated.mock.calls[0]![0].accountId).toBe('user-browser')
+    expect(result.current.state.loginStatus).toBe('success')
+    expect(result.current.state.errorMessage).toBeUndefined()
+    // A second start never fires a second flow: single-flight + completed fence.
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+  })
+
+  it('ends the wait with the denied copy when the browser side refuses', async () => {
+    let pollCount = 0
+    desktopFlowApi(async () => {
+      pollCount += 1
+      return pollCount === 1 ? { success: true as const, status: 'pending' } : { success: true as const, status: 'denied' }
+    })
+    const { result } = renderAdminLoginHooks()
+
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+
+    expect(result.current.state.loginStatus).toBe('error')
+    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.browserLogin.denied'))
+  })
+
+  it('ends the wait with the expired copy when the flow times out', async () => {
+    desktopFlowApi(async () => ({ success: true as const, status: 'expired' }))
+    const { result } = renderAdminLoginHooks()
+
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+
+    expect(result.current.state.loginStatus).toBe('error')
+    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.browserLogin.expired'))
+  })
+
+  it('stops before polling when the deployment disabled the flow server-side', async () => {
+    const poll = mock(async () => ({ success: true as const, status: 'pending' }))
+    const openUrl = mock(async () => {})
+    desktopFlowApi(poll, {
+      openUrl,
+      adminDesktopLoginInit: async () => ({ success: false as const, errorCode: 'browser_login_disabled' as const }),
+    })
+    const { result } = renderAdminLoginHooks()
+
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+
+    expect(openUrl).not.toHaveBeenCalled()
+    expect(poll).not.toHaveBeenCalled()
+    expect(result.current.state.loginStatus).toBe('error')
+    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.browserLogin.disabled'))
+  })
+
+  it('tolerates transient poll failures and still lands the ready receipt', async () => {
+    let pollCount = 0
+    desktopFlowApi(async () => {
+      pollCount += 1
+      if (pollCount <= 2) throw new Error('network blip')
+      return { success: true as const, status: 'ready', user: adminUser('user-browser') }
+    })
+    const onAdminAuthenticated = mock(() => {})
+    const { result } = renderAdminLoginHooks({ onAdminAuthenticated })
+
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+
+    expect(pollCount).toBe(3)
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+    expect(result.current.state.errorMessage).toBeUndefined()
+  })
+
+  // Real 1s poll cadence × the failure budget — needs more than bun's 5s
+  // default. A timeout here would poison the shared Happy-DOM process for the
+  // tests after it, so the generous limit is load-bearing.
+  it('gives up after the transient budget is spent instead of spinning forever', async () => {
+    let pollCount = 0
+    desktopFlowApi(async () => {
+      pollCount += 1
+      throw new Error('network blip')
+    })
+    const onAdminAuthenticated = mock(() => {})
+    const { result } = renderAdminLoginHooks({ onAdminAuthenticated })
+
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+
+    expect(pollCount).toBe(MAX_BROWSER_LOGIN_POLL_FAILURES + 1)
+    expect(onAdminAuthenticated).not.toHaveBeenCalled()
+    expect(result.current.state.loginStatus).toBe('error')
+    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.networkError'))
+  }, 20_000)
+
+  it('drops the ready receipt once the intent is cancelled mid-wait', async () => {
+    let pollCount = 0
+    let releasePoll: (() => void) | undefined
+    const firstPollArrived = makeDeferred<void>()
+    desktopFlowApi(async () => {
+      pollCount += 1
+      if (pollCount === 1) {
+        firstPollArrived.resolve()
+        await new Promise<void>(resolvePromise => { releasePoll = resolvePromise })
+        return { success: true as const, status: 'pending' }
+      }
+      return { success: true as const, status: 'ready', user: adminUser('user-browser') }
+    })
+    const onAdminAuthenticated = mock(() => {})
+    const { result } = renderAdminLoginHooks({ onAdminAuthenticated })
+
+    let running!: Promise<void>
+    await act(async () => {
+      running = result.current.handleAdminBrowserLogin()
+    })
+    await act(async () => { await firstPollArrived.promise })
+    act(() => { result.current.handleAdminRelogin() })
+    expect(result.current.state.browserLoginUrl).toBeUndefined()
+    await act(async () => { releasePoll?.(); await running })
+
+    expect(onAdminAuthenticated).not.toHaveBeenCalled()
+    expect(result.current.state.loginStatus).toBe('idle')
+    expect(result.current.state.step).toBe('admin-login')
+    // The loop stopped at its next tick: exactly one poll fired before cancel.
+    expect(pollCount).toBe(1)
+  })
+
+  it('clears the flow state on relogin so the next start re-reads the config', () => {
+    const next = resolveAdminReloginState(adminState({
+      step: 'admin-kicked',
+      phoneAuthEnabled: true,
+      browserLoginEnabled: true,
+      browserLoginUrl: FLOW.authorizeUrl,
+    }))
+    expect(next.browserLoginEnabled).toBeUndefined()
+    expect(next.browserLoginUrl).toBeUndefined()
+    expect(next.phoneAuthEnabled).toBeUndefined()
   })
 })

@@ -35,6 +35,18 @@ describe('PhoneAuthStep interaction state', () => {
     expect(resolvePreferredAdminLoginMode(undefined)).toBe('password')
   })
 
+  // POO-338: the browser view is the PREFERRED one wherever the deployment
+  // offers it — even when phone auth is on. An explicitly false/absent flag
+  // keeps the pre-browser defaults, so deployments without the server side
+  // see exactly the card they saw before.
+  it('prefers the browser view whenever the deployment offers browser login', () => {
+    expect(resolvePreferredAdminLoginMode(true, true)).toBe('browser')
+    expect(resolvePreferredAdminLoginMode(false, true)).toBe('browser')
+    expect(resolvePreferredAdminLoginMode(true, false)).toBe('phone')
+    expect(resolvePreferredAdminLoginMode(false, false)).toBe('password')
+    expect(resolvePreferredAdminLoginMode(true, undefined)).toBe('phone')
+  })
+
   it('keeps the send action ready on a valid phone alone — consent is settled by the modal ask, not a disabled button', () => {
     const withPhone = reducePhoneAuthForm(INITIAL_PHONE_AUTH_FORM_STATE, {
       type: 'phoneChanged',
