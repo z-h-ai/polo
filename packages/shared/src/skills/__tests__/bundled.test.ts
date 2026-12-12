@@ -106,6 +106,7 @@ describe('getBundledSkillsRoot', () => {
     }
     expect(bundled.map(s => s.slug)).toContain('polo-upload-app');
     expect(bundled.map(s => s.slug)).toContain('polo-upload-skill');
+    expect(bundled.map(s => s.slug)).toContain('polo-create-app');
     expect(bundled.map(s => s.slug)).toContain('polo-project-skill-install');
   });
 

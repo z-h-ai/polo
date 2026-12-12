@@ -82,9 +82,9 @@ export const browser09: Scenario = {
         return true
       })()`)
       // POO-341: the app tab's ⋯ menu has EXACTLY FOUR items — 刷新 / 保存到本机 /
-      // 保存到空间 / 回到对话中显示 — asserted BY TEST ID (the two save items'
-      // label text is owned by the rename card; never assert it here), and NO
-      // fifth item beyond them.
+      // 保存到空间 / 回到对话中显示 — asserted BY TEST ID, and NO fifth item beyond
+      // them. The host page runs REAL i18n (zh-Hans), so the save-to-device label
+      // (「保存到本机」, POO-340) is asserted on the very item that gets clicked.
       await until(async () => {
         const dom = await canvasDom()
         const items = dom.menuItems as boolean[]
@@ -96,20 +96,22 @@ export const browser09: Scenario = {
       // integ fix: click + capture in ONE DOM pass — the old post-click query
       // raced the dropdown's close and read null once the menu had unmounted.
       // Click the SAVE-DEVICE item (its click bubbles from the testid span to
-      // the SimpleDropdownItem button).
-      await untilValue(async () => {
-        const clicked = await hostJs(`(() => {
-          const item = document.querySelector('[data-testid="browser-area-canvas-menu-save-device"]')
-          if (!item) return null
+      // the SimpleDropdownItem button) and capture its label text.
+      const itemText = await untilValue(async () => {
+        const captured = await hostJs(`(() => {
+          const span = document.querySelector('[data-testid="browser-area-canvas-menu-save-device"]')
+          if (!span) return null
+          const item = span.closest('[data-simple-dropdown-item="true"]') || span
+          const label = String(item.textContent || '').trim()
           item.click()
-          return true
-        })()`) as boolean | null
-        return clicked === true ? 'clicked' : null
+          return label || null
+        })()`) as string | null
+        return typeof captured === 'string' && captured.length > 0 ? captured : null
       }, 10000)
       await until(() => ctx.canvasPinCalls().length > 0, 10000)
       const pins = await ctx.canvasPinCalls()
       const pinApp = pins[0]!.app as Record<string, unknown>
-      ctx.check('save-device menu item reached the AUDIT leg (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas', { pins })
+      ctx.check('save-device menu item is 「保存到本机」 and reached the AUDIT leg (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas' && itemText.includes('保存到本机'), { pins, itemText })
       await until(async () => {
         const calls = await hostJs('window.__harness.pinCalls()') as Array<Record<string, unknown>>
         return calls.some(c => c.leg === 'installApp' && c.appId === 'poo265-canvas')

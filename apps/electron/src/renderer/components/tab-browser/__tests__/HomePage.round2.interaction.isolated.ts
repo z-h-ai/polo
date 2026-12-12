@@ -1198,17 +1198,17 @@ describe('HomePage copy and formatting', () => {
       i18n.t.bind(i18n),
       { code: 'START_FAILED', message: secret },
       'open',
-    )).toBe('无法打开 App。')
+    )).toBe('无法打开应用。')
     expect(homeAppOperationErrorText(
       i18n.t.bind(i18n),
       { code: 'UNINSTALL_FAILED', message: secret },
       'uninstall',
-    )).toBe('无法卸载 App。')
+    )).toBe('无法卸载应用。')
     expect(homeAppOperationErrorText(
       i18n.t.bind(i18n),
       { code: 'RELEASE_CHANGED', message: secret },
       'install',
-    )).toBe('App 发布版本已变更，请确认更新后的版本再安装。')
+    )).toBe('应用发布版本已变更，请确认更新后的版本再安装。')
     expect(catalogStateMessage(
       i18n.t.bind(i18n),
       'NETWORK_ERROR',
@@ -1225,31 +1225,31 @@ describe('HomePage copy and formatting', () => {
       { code: 'NOT_AUTHORIZED', message: secret },
       'open',
       'personal',
-    )).toBe('此 App 的授权已结束')
+    )).toBe('此应用的授权已结束')
     expect(homeAppOperationErrorText(
       i18n.t.bind(i18n),
       { code: 'NOT_AUTHORIZED', message: secret },
       'open',
       'enterprise',
-    )).toBe('此 App 的授权已结束或已停止分发。')
+    )).toBe('此应用的授权已结束或已停止分发。')
     expect(catalogStateMessage(
       i18n.t.bind(i18n),
       'NETWORK_ERROR',
       'error',
       'personal',
-    )).toBe('Polo 无法连接服务器，暂时无法加载当前空间的 App。')
+    )).toBe('Polo 无法连接服务器，暂时无法加载当前空间的应用。')
     expect(catalogStateMessage(
       i18n.t.bind(i18n),
       'NETWORK_ERROR',
       'error',
       'enterprise',
-    )).toBe('Polo 无法连接服务器，暂时无法加载组织 App。')
+    )).toBe('Polo 无法连接服务器，暂时无法加载组织应用。')
     expect(catalogStateMessage(
       i18n.t.bind(i18n),
       'MEMBERSHIP_REMOVED',
       'error',
       'personal',
-    )).toBe('你已无法访问此空间的 App')
+    )).toBe('你已无法访问此空间的应用')
   })
 
   it('formats install sizes through locale unit keys', async () => {
