@@ -1008,6 +1008,10 @@ export function HomePage({ onEnterProject }: {
   // shell exactly like the former standalone section did.
   const { installedApps, openApp, removeApp } = useTabShell()
   const localApps = useMemo(() => selectPinnedCanvasApps(installedApps), [installedApps])
+  // POO-340 review: non-empty ⇒ the merged grid renders REGARDLESS of the
+  // space list's phase — the loading / failure faces below describe the
+  // space-saved rows only and must never hide device-local tiles.
+  const hasLocalApps = localApps.length > 0
 
   const usage = useMemo(
     () => new Map(loadHomeAppUsage(usageContextKey)),
@@ -2145,7 +2149,10 @@ export function HomePage({ onEnterProject }: {
               >
                 {t('poo205.myApps.title')}
               </h2>
-              <span className="inline-flex min-h-[20px] items-center rounded-full bg-foreground-5 px-[8px] text-[12px] font-medium text-muted-foreground">
+              <span
+                className="inline-flex min-h-[20px] items-center rounded-full bg-foreground-5 px-[8px] text-[12px] font-medium text-muted-foreground"
+                data-testid="home-my-apps-count"
+              >
                 {localApps.length + myApps.state.apps.length}
               </span>
             </div>
@@ -2158,14 +2165,18 @@ export function HomePage({ onEnterProject }: {
               {spaceKind === 'enterprise' ? t('poo205.myApps.subtitle') : t('poo205.myApps.subtitlePersonal')}
             </p>
           </div>
-          {myApps.state.loading ? (
+          {/* POO-340 review: the loading / failure faces belong to the SPACE
+          rows only, so they gate on `!hasLocalApps` — with device-local tiles
+          present the merged grid below always renders and these faces show
+          after it instead (in the space rows' place). */}
+          {!hasLocalApps && myApps.state.loading ? (
             <div
               className="flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
               data-testid="home-my-apps-loading"
             >
               <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
             </div>
-          ) : myApps.state.errorCode ? (
+          ) : !hasLocalApps && myApps.state.errorCode ? (
             <div
               className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center"
               data-testid="home-my-apps-error"
@@ -2196,7 +2207,10 @@ export function HomePage({ onEnterProject }: {
               {t('poo205.myApps.empty')}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
+            <div
+              className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3"
+              data-testid="home-myapp-grid"
+            >
               {/* POO-340: the device-local apps FIRST (the POO-154 tile
               treatment — name, 「仅本机」 badge, open, remove — now inside the
               merged grid). Open/remove go through the same TabShell paths the
@@ -2226,7 +2240,7 @@ export function HomePage({ onEnterProject }: {
                         <button
                           type="button"
                           data-testid={`home-myapp-local-remove-${app.id}`}
-                          className={clientWorkbenchButtonClassName}
+                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5"
                           onClick={(event) => {
                             event.stopPropagation()
                             void removeApp(app.id)
@@ -2367,6 +2381,38 @@ export function HomePage({ onEnterProject }: {
                   </div>
                 )
               })}
+            </div>
+          )}
+          {/* POO-340 review: with device-local tiles present the space list's
+          phase faces render AFTER the merged grid, in the space rows' place —
+          the tiles above stay visible while the space list loads or fails
+          (retry re-issues myapps:list only). The `!hasLocalApps` branches of
+          the chain above keep the same faces for the no-local case. */}
+          {hasLocalApps && myApps.state.loading && (
+            <div
+              className="mt-[16px] flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
+              data-testid="home-my-apps-loading"
+            >
+              <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+            </div>
+          )}
+          {hasLocalApps && myApps.state.errorCode && (
+            <div
+              className="mt-[16px] grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center"
+              data-testid="home-my-apps-error"
+            >
+              <Icons.CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
+              <p className="m-0 text-[13px] text-muted-foreground">
+                {t('poo205.myApps.loadFailed')}
+              </p>
+              <button
+                type="button"
+                data-testid="home-my-apps-retry"
+                className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[10px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                onClick={() => { void myApps.refresh() }}
+              >
+                {t('homeApps.actions.tryAgain')}
+              </button>
             </div>
           )}
         </section>

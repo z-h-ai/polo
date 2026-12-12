@@ -1307,7 +1307,7 @@
   "hints.transcribeVoiceMemo": "Transkrybuj {file:voice memo} i zamień w zadania {source:Notion}",
   "home.apps.title": "Aplikacje przestrzeni",
   "home.appsSection.emptyMergedEnterprise": "Twoja organizacja nie udostępniła jeszcze aplikacji, a Ty nie zapisałeś(aś) własnych. Aplikacje pojawią się tutaj po ich udostępnieniu przez administratora lub po zapisaniu aplikacji z czatu.",
-  "home.appsSection.emptyMergedPersonal": "Aplikacje pojawią się tutaj po dołączeniu do kół i uzyskaniu autoryzacji; aplikacje wygenerowane na czacie możesz też zapisać jako „Moje aplikacje\". Możesz zacząć od asystenta Polo.",
+  "home.appsSection.emptyMergedPersonal": "Aplikacje z kół, do których dołączysz, pojawią się tutaj po uzyskaniu autoryzacji. Aby dodać własne: poproś AI o utworzenie aplikacji w rozmowie, a następnie kliknij „Zapisz na tym urządzeniu” lub „Zapisz w przestrzeni” na jej karcie.",
   "home.appsSection.manageSkills": "Zarządzaj umiejętnościami",
   "home.projects.clientUpdateAction": "Sprawdź aktualizacje klienta",
   "home.projects.clientUpdateNote": "Aktualizacja klienta nie oznacza, że usługa została zaktualizowana.",

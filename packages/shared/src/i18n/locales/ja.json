@@ -1301,7 +1301,7 @@
   "hints.transcribeVoiceMemo": "{file:voice memo}を書き起こし、{source:Notion}のタスクに変換する",
   "home.apps.title": "スペースのアプリ",
   "home.appsSection.emptyMergedEnterprise": "組織からアプリがまだ配布されておらず、自分で保存したアプリもありません。管理者が配布した後、またはチャットでアプリを保存すると、ここに表示されます。",
-  "home.appsSection.emptyMergedPersonal": "サークルに参加して認可を受けるとアプリがここに表示されます。チャットで生成したアプリは「マイアプリ」にも保存できます。まずは Polo アシスタントから始められます。",
+  "home.appsSection.emptyMergedPersonal": "参加したサークルのアプリは、認可を受けるとここに表示されます。自分のアプリを作るには、会話の中で AI に作ってもらい、カードの「この端末に保存」か「スペースに保存」を押してください。",
   "home.appsSection.manageSkills": "スキルを管理",
   "home.projects.clientUpdateAction": "クライアントの更新を確認",
   "home.projects.clientUpdateNote": "クライアントを更新しても、サービスが更新されたわけではありません。",

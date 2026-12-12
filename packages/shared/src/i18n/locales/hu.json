@@ -1301,7 +1301,7 @@
   "hints.transcribeVoiceMemo": "Írd át a {file:hangfeljegyzést}, és alakítsd {source:Notion} feladatokká",
   "home.apps.title": "A tér alkalmazásai",
   "home.appsSection.emptyMergedEnterprise": "A szervezet még nem osztott meg alkalmazásokat, és Ön sem mentett még saját alkalmazásokat. Az alkalmazások akkor jelennek meg itt, amikor egy adminisztrátor megosztja őket, vagy amikor chatből ment egy alkalmazást.",
-  "home.appsSection.emptyMergedPersonal": "Az alkalmazások akkor jelennek meg itt, miután körökbe lépett és felhatalmazást kapott; a chatben készített alkalmazások is menthetők „Saját alkalmazások\"-ként. Kezdheti a Polo asszisztenssel.",
+  "home.appsSection.emptyMergedPersonal": "Azoknak a köröknek az alkalmazásai, amelyekhez csatlakoztál, engedély után jelennek meg itt. Saját alkalmazáshoz: kérj az MI-től egyet egy beszélgetésben, majd használd a kártyán a „Mentés erre az eszközre” vagy a „Mentés a térbe” gombot.",
   "home.appsSection.manageSkills": "Skillek kezelése",
   "home.projects.clientUpdateAction": "Kliensfrissítések keresése",
   "home.projects.clientUpdateNote": "A kliens frissítése nem jelenti azt, hogy a szolgáltatás is frissült.",

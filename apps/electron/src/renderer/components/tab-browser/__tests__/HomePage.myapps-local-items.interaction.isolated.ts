@@ -261,6 +261,44 @@ function homeTree(activeSpace: Record<string, unknown>): ReactElement {
   }) as ReactElement
 }
 
+/** A signed-out home: the provider value carries NO committed space at all
+ * (null-space — activeProductSpace and the space kind are null), mirroring
+ * the shape a device can have before any space is joined, while a
+ * device-local app still exists on it. */
+function nullSpaceHomeTree(): ReactElement {
+  const value = {
+    accountId: ACCOUNT_ID,
+    activeProductSpaceId: null,
+    activeProductSpace: null,
+    productSpaces: [],
+    allProductSpaces: [],
+    personalProductSpaceId: null,
+    productSpaceContextKey: null,
+    contextVersion: 1,
+    pendingSwitch: null,
+    onSelectProductSpace: () => {},
+    onRequestSwitch: async () => {},
+    onOpenCreateProject: () => {},
+    onConfirmStopAndSwitch: () => {},
+    onRetryFailedStops: () => {},
+    onRetryTargetLoad: () => {},
+    onCancelSwitch: () => {},
+    onDismissTargetAccessLost: () => {},
+    onStopSwitchExecution: () => {},
+  }
+  // HomePage reads the committed space through BOTH the provider and the
+  // mocked MemberCatalog hook — mirror the provider value there too.
+  appCatalogHook.productSpace = value
+  return createElement(ProductSpaceProvider, {
+    value: value as never,
+    children: createElement(
+      I18nextProvider,
+      { i18n },
+      createElement(MemberCatalogProvider, null, createElement(HomePage)),
+    ),
+  }) as ReactElement
+}
+
 /** Document-order indexes of the FIRST node carrying each testid. */
 function testidOrder(testids: string[]): number[] {
   const nodes = Array.from(document.querySelectorAll('[data-testid]'))
@@ -341,9 +379,18 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     ])
     expect(localTile).toBeLessThan(spaceRow)
 
+    // ONE list (review 2a): the local tile and the space row share the SAME
+    // home-myapp-grid ancestor — the merged grid is one container.
+    const gridAncestorOf = (testid: string): Element | null =>
+      screen.getByTestId(testid).closest('[data-testid="home-myapp-grid"]')
+    const localGrid = gridAncestorOf('home-myapp-local-gen-ui-app-local-1')
+    expect(localGrid).toBeTruthy()
+    expect(localGrid).toBe(gridAncestorOf('home-myapp-card'))
+
     // Count badge = device-local items + space rows (sideloaded webapps stay
-    // out — the gen-ui-app- prefix is the only local shape).
-    expect(screen.getByTestId('home-my-apps').textContent).toContain('2')
+    // out — the gen-ui-app- prefix is the only local shape). The badge's
+    // exact text is pinned through its own test id (review item 3).
+    expect(screen.getByTestId('home-my-apps-count').textContent).toBe('2')
 
     // Markers: the local tile reads 仅本机 (On this device), the space row
     // carries BOTH the saved-to-space marker and the publish state.
@@ -367,19 +414,24 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     expect(removeApp).toHaveBeenCalledWith('gen-ui-app-local-1')
   })
 
-  it('signed-out home with a device-local app: the partition renders with ONLY the local tile and no RPC', async () => {
-    // No workspace leg ⇒ myapps scope null (signed out); the device-local app
-    // alone keeps the partition alive.
+  it('signed-out home with a device-local app: the partition renders with ONLY the local tile, the personal subtitle, and no RPC', async () => {
+    // No workspace leg AND a null-space provider value ⇒ myapps scope null
+    // (signed out); the device-local app alone keeps the partition alive.
     appShellAvailable = false
     installedApps = [{ ...LOCAL_APP }]
-    render(homeTree(enterpriseSpace()))
+    render(nullSpaceHomeTree())
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
 
     expect(screen.getByTestId('home-my-apps')).toBeTruthy()
-    expect(screen.getByTestId('home-my-apps').textContent).toContain('1')
+    expect(screen.getByTestId('home-my-apps-count').textContent).toBe('1')
     expect(screen.queryByTestId('home-myapp-card')).toBeNull()
     // A local tile is real content — the partition's own vacuum is suppressed.
     expect(screen.queryByTestId('home-my-apps-empty')).toBeNull()
+    // No space kind ⇒ the subtitle reads the PERSONAL key (there is no space
+    // to publish into).
+    expect(screen.getByTestId('home-my-apps').textContent).toContain(
+      i18n.t('poo205.myApps.subtitlePersonal'),
+    )
     // Scope discipline: a signed-out home never issues myapps:list.
     expect(myAppsList).not.toHaveBeenCalled()
   })
@@ -391,5 +443,37 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     // Give the page a tick to settle its phases.
     await waitFor(() => expect(screen.getByTestId('home-app-hub')).toBeTruthy())
     expect(screen.queryByTestId('home-my-apps')).toBeNull()
+  })
+
+  it('space list FAILS with a device-local app: the tile still renders and opens, the failure face + retry show', async () => {
+    installedApps = [{ ...LOCAL_APP }]
+    myAppsList.mockImplementation(async () => {
+      throw new Error('myapps_service_unavailable')
+    })
+    render(homeTree(enterpriseSpace()))
+    // The device-local tile SURVIVES the space list's failure (review 2b)…
+    await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('home-my-apps-error')).toBeTruthy())
+    expect(screen.getByTestId('home-my-apps-retry')).toBeTruthy()
+
+    // …and stays openable while the space part shows its failure face.
+    fireEvent.click(screen.getByTestId('home-myapp-local-open-gen-ui-app-local-1'))
+    expect(openApp).toHaveBeenCalledTimes(1)
+    expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'gen-ui-app-local-1' }))
+
+    // Retry still works in the merged layout: it re-issues myapps:list.
+    const callsAfterFailure = myAppsList.mock.calls.length
+    fireEvent.click(screen.getByTestId('home-my-apps-retry'))
+    await waitFor(() => expect(myAppsList.mock.calls.length).toBeGreaterThan(callsAfterFailure))
+  })
+
+  it('space list PENDING with a device-local app: the tile still renders beside the loading face', async () => {
+    installedApps = [{ ...LOCAL_APP }]
+    myAppsList.mockImplementation(() => new Promise(() => {}))
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
+    // The loading face belongs to the space rows; the tile renders WITH it,
+    // never hidden behind it (review 2c).
+    expect(screen.getByTestId('home-my-apps-loading')).toBeTruthy()
   })
 })

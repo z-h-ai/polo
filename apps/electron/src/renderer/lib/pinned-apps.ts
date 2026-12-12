@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next'
+import { GENUI_PINNED_APP_ID_PREFIX } from '../../shared/types'
 import type { AppDefinition } from '../../shared/tab-browser-types'
 
 /**
@@ -15,9 +16,9 @@ import type { AppDefinition } from '../../shared/tab-browser-types'
  * surfaces and the cards' saved-state mirror stay one truth.
  */
 
-/** The launcher ids the local items own (mirror of the pin bridge's prefix). */
+/** The launcher ids the local items own (the pin bridge's shared prefix). */
 export function isPinnedCanvasApp(app: AppDefinition): boolean {
-  return app.id.startsWith('gen-ui-app-')
+  return app.id.startsWith(GENUI_PINNED_APP_ID_PREFIX)
 }
 
 /** Pure row model so the grid keeps the selection testable without Jotai. */

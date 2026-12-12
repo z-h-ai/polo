@@ -1301,7 +1301,7 @@
   "hints.transcribeVoiceMemo": "Transcribe un {file:voice memo} y conviértelo en tareas de {source:Notion}",
   "home.apps.title": "Apps del espacio",
   "home.appsSection.emptyMergedEnterprise": "Tu organización aún no ha distribuido apps y tú tampoco has guardado apps propias. Las apps aparecerán aquí cuando un administrador las distribuya o cuando guardes una app desde un chat.",
-  "home.appsSection.emptyMergedPersonal": "Las apps aparecerán aquí después de unirte a círculos y recibir autorización; las apps que generes en un chat también se pueden guardar en «Mis apps». Puedes empezar con el asistente Polo.",
+  "home.appsSection.emptyMergedPersonal": "Las apps de los círculos a los que te unas aparecerán aquí cuando recibas autorización. Para añadir las tuyas: pide a la IA que cree una en una conversación y usa «Guardar en este dispositivo» o «Guardar en el espacio» en su tarjeta.",
   "home.appsSection.manageSkills": "Gestionar skills",
   "home.projects.clientUpdateAction": "Buscar actualizaciones del cliente",
   "home.projects.clientUpdateNote": "Actualizar el cliente no significa que el servicio esté ya actualizado.",
