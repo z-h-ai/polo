@@ -357,3 +357,136 @@ bun test apps/electron/e2e/live-admin/journeys/project-files.test.ts
 用例文件三条元数据与场景编号、run 只挑 via=run、conclude 汇总四键规则、fault-observe
 判据在状态文件与页面读数上的四种组合、夹具内容与记号、run 循环前早退（含 fake-admin
 实例放行地址核对）、夹具删除。
+
+---
+
+# journeys/apps-refactor-tabs.ts — 右栏应用页签阶段（POO-339）
+
+右栏应用页签的集成面取证：内嵌卡片 →「在右侧打开」→ 独立页签、⋯ 菜单四项、保存、
+关闭确认、重启恢复、独立窗口弹出/收回、退出登录销毁。在本工作树（旧界面基线）上
+只新增文件跑这套旅程：客户端实例必须是**包含页签集成的候选构建**（本阶段实测实例
+974 的构建源是 `.task/scratch/cand-341`，head `38195a1fa…`）。共享助手照旧从
+`apps-refactor-lib.ts` 只读 import；本阶段专用助手在 `apps-refactor-tabs-lib.ts`
+（它没导出的 restart-with-hook、requireStagingSession、CLI 参数解析在本阶段文件里
+重写，不改旧文件）。取证场景：APPTAB-01/02/03/04/05/06/07/08/09/10/11 与 APPNAME-10。
+
+## 子命令
+
+| 子命令 | 参数 | 做什么 | 退出码 |
+|---|---|---|---|
+| `setup` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`；`--project-id <编号>`（都必填）；`--reuse <会话id>`（可选，复用已有会话免重复计费，此时 apps 由 `--app-a/--app-b` 或上次 result.json 提供） | 进项目 → 新建会话 → 两条真实消息（加法计算器两输入框 + 摄氏转华氏换算器），等轮次、记 app id/标题/卡片按钮、载体目标（type+URL 尾段）；断言默认内嵌态（webview 在、无占位条、右栏无页签条）——APPTAB-10 前半段证据。写 `<E>/tabs/setup/result.json` + 截图 | 0 全过；1 未过/阻塞；2 用法 |
+| `tabs` | 同上（读 `<E>/tabs/setup/result.json` 取会话与应用 id，可用 `--session/--app-a/--app-b` 覆盖） | 在 setup 的会话上依次取证：APPTAB-10（点「在右侧打开」→ 占位条+页签+右栏展开）→ APPTAB-01（页签标题=应用标题；再开 B 两页签并存；再点 A 卡片数量不变、当前切回 A）→ APPTAB-02（经载体目标给 A 打值、B 打值，开网页页签再切回，值都在）→ APPTAB-03（键盘开启 ⋯ 菜单断言恰四项按序；刷新清值；「回到对话中显示」页签关、卡片内嵌）→ APPTAB-04（菜单存 B 到本机、重开 A 存空间；把 B 的 index.html 挪走再点「保存到空间」试失败提示并还原；首页对应项只记录）→ APPTAB-07（发一条让 AI 处理一会儿的消息，处理中点页签 × → 原生确认框（System Events 读按钮并点「取消」）→ 页签保留 → 等本轮跑完）→ APPTAB-08（新会话右栏无会话 1 页签，切回页签在）。每场景写 `<E>/tabs/tabs/APPTAB-XX.json` + 截图，汇总写 `<E>/tabs/tabs/result.json`；单场景异常不阻塞后续场景 | 0 全过；1 有未过；2 用法 |
+| `popout` | 同上 | 前置两个应用页签、A 当前；经载体目标给 A/B 打标记值；点「弹出为独立窗口」→ 附着 `browser-area.html` page 目标：断言窗口内页签 A/B、当前 A、`native-canvas-surface`；应用 A 目标截图；独立窗口内切 B 读值、切回 A 读值；⋯ 菜单表现照实记录（独立窗口缺遮挡上报、原生视图可能盖住下拉项——**已知，修复中**）；点「收回右栏」→ 断言目标消失、主窗口两页签可来回切换。写 `<E>/tabs/popout/result.json` + 截图 | 0 全过；1 未过；2 用法 |
+| `restore` | 同上；`--new-port <P>`（必填）；`--new-port-2 <P2>`（可选，APPTAB-06 第二次重启端口，默认 P+1）；`--collapsed`（可选：先收起右栏再重启） | APPTAB-05：两页签、当前 B，键盘把拖拽条调到明显不同值（记 `aria-valuenow`）→ 保留登录态重启（menuQuit → 原地拉起 → 更新 session.json）→ 重开同条会话：断言页签 A/B 恢复、当前 B、宽度差 ≤2 点、展开/收起状态一致（收起分支改为断言仍收起，展开后核对页签）。APPNAME-10：拖拽条无障碍名=「调整面板宽度」、右键增大左键减小。APPTAB-06：再干净退出 → **退出与拉起之间**删掉应用 B 的 `data/genui-apps/<id>/index.html`（改名留档）→ 重启重开会话：只恢复 A、无错误对话框/提示、A 能显示。重启后若回登录界面，自动调用现成 login.ts 重登录（凭据脚本自管，`relogin_required` 如实入档）。写 `<E>/tabs/restore/result.json` + 截图 | 0 全过；1 未过；2 用法 |
+| `teardown-check` | 同上（**放在所有其它子命令之后跑，会改登录态**） | APPTAB-09：前置两页签（APPTAB-06 之后会自动把 B 的文件放回并重开 B 页签）→ 记载体目标清单 → 真实退出登录（账号菜单 `[data-testid="topbar-account"]` → 菜单项「退出登录」→ DOM 确认框 `topbar-logout-confirm` → `confirm-dialog-action`）→ 断言 `/genui-apps/` 载体目标清零、回到登录界面 → 用现成 login.ts 重登录 → 重开会话断言**没有**恢复应用页签、两张卡片内嵌 → 空间切换：读账号菜单找入口，找到也只留档不自动切（空间选择面的自动化路径未实现），没找到记 `not_run` 带菜单项清单。写 `<E>/tabs/teardown-check/result.json` + 截图 | 0 全过；1 未过；2 用法 |
+| `conclude-tabs` | `--evidence-dir <E>`（必填） | 读五个阶段的 result.json，对 APPTAB-01/02/03/04/05/06/07/08/09/10/11 与 APPNAME-10 逐个给 `passed / failed / not_run / not_applicable_on_this_build`（判定规则在 tabs-lib 的 `judgeTabsScenario`：关键事实重算、各自否决；轮次环境失败传导为 not_run），写 `<E>/tabs/conclusions.json` | 0 写出；2 用法 |
+
+## 用法示例
+
+```sh
+C=/Users/wow/project/z-h-ai/polo-dir/POO-339/feature/apps-refactor-tabs-phase
+E=/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-339/20261212-integration
+R=/Users/wow/polo-acceptance-poo339-c                    # 实例根目录（仓库之外）
+PID=prj_8004c9d9-bcf4-4c01-ba19-dfa85a7116ee             # 企业验收项目「验收项目」
+
+cd "$C"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts setup   --instance 974 --instance-root "$R" --evidence-dir "$E/tabs" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts tabs    --instance 974 --instance-root "$R" --evidence-dir "$E/tabs" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts popout  --instance 974 --instance-root "$R" --evidence-dir "$E/tabs" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts restore --instance 974 --instance-root "$R" --evidence-dir "$E/tabs" --project-id "$PID" --new-port 50611
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts teardown-check --instance 974 --instance-root "$R" --evidence-dir "$E/tabs" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts conclude-tabs --evidence-dir "$E/tabs"
+```
+
+## 证据布局
+
+```
+<E>/tabs/setup/result.json                 会话 id、应用 A/B 的 id/标题/载体目标、默认内嵌态读数
+<E>/tabs/setup/*.png                       project-entered / turn-*-end / inline-default / app-*-webview
+<E>/tabs/tabs/result.json                  tabs 阶段各场景汇总
+<E>/tabs/tabs/APPTAB-XX.json               单场景读数（含失败码与截图引用）
+<E>/tabs/tabs/*.png                        各场景前后截图
+<E>/tabs/popout/result.json                独立窗口读数、应用值切换、⋯ 菜单记录、收回断言
+<E>/tabs/restore/result.json               APPTAB-05 / APPNAME-10 / APPTAB-06 读数与两次重启记录、重登录记录
+<E>/tabs/teardown-check/result.json        退出登录前后载体目标、登录界面、重登录后内嵌态、空间切换留档
+<E>/tabs/conclusions.json                  12 个场景逐一结论
+```
+
+## 实测的 DOM 与系统事实（本构建 cand-341，后续任务直接引用）
+
+- **网页页签怎么开**：草稿会话没有会话 id，开不了；选中会话后生产入口是
+  `window.electronAPI.browserArea.openUrl({ sessionId, url })`（与聊天里点链接同路，
+  `chat-link-routing` 的 desktop 分支），开出的页签 id 形如 `browser-1`，地址栏是
+  可编辑 input，内容区 `[data-testid="browser-area-content-web"]`。
+- 页签条：`[data-testid="browser-area-tab-strip"]` / `browser-area-tab-row`；页签
+  `[role="tab"][data-tab-id]`，testid `browser-area-tab-<tabId>`；应用页签 tabId 是
+  `canvas:<sessionId>:<appId>`；页签内 × 的 aria-label 是 `关闭 <标题>`（激活页签的
+  × 常显，非激活页签 hover 才显）；行尾三个按钮 aria-label 依次
+  「新建标签页」「弹出为独立窗口」「收起浏览器」。
+- ⋯ 菜单：触发按钮 `[data-testid="browser-area-canvas-menu"]`（aria-label「更多操作」），
+  **键盘开启**：`el.focus()` 后对触发按钮派发 keydown（Enter）；条目 testid 在内层
+  span 上（`browser-area-canvas-menu-refresh / -save-device / -save-space /
+  -back-to-chat`），顺序即刷新/保存到本机/保存到空间/回到对话中显示，点击内层 span
+  会冒泡到条目按钮；条目本身带 `[data-simple-dropdown-item="true"]`，Escape 收菜单。
+- 提示（sonner）：`[data-sonner-toast]`，几秒自动消失，动作后 6–8 秒内轮询读。
+- 拖拽条：`[role="separator"][aria-label="调整面板宽度"]`，`aria-valuenow` 是面板宽度
+  百分点（min 25 / max 70），`tabindex=0` 可聚焦；左右方向键每步 ±2.5（四舍五入后
+  读数 ±2~3）。右栏收起后 sash 不在 DOM（读数为 null），`browser-area-entry-toggle`
+  的 `aria-pressed=false`。
+- **独立窗口**：点「弹出为独立窗口」后出现新的 page 目标
+  `file://…/dist/renderer/browser-area.html?sessionId=<id>&workspaceId=<id>`；
+  窗口根 `[data-testid="browser-area-window"]`，收回按钮
+  `[data-testid="browser-area-return-to-sidebar"]`（aria-label「收回右栏」，在地址行
+  行尾）。独立窗口是自己的 React 根，页签/地址行与主窗口同一份 mirror。
+- **主窗口可能被 macOS 藏到后台**：`document.visibilityState === 'hidden'` 时 rAF
+  暂停，右栏宽度动画停在 0%（页签条只剩 ~11px，页签的 × 落在窗口外，点击全部失效）。
+  框架的处理：几何交互前 `ensureMainWindowVisible`——不可见就用
+  `osascript` System Events 按 pid 把进程调到前台（`set frontmost of (first
+  application process whose unix id is <pid>) to true`），再等 `visibilityState`
+  回到 visible 且 pane 宽度连续两次读数一致。
+- **关闭应用页签的确认框是原生对话框**（主进程 `dialog.showMessageBox`，标题
+  「关闭此应用？」、按钮 [取消, 关闭]），CDP 输入事件点不到。框架用 System Events
+  按 pid 读 `sheet 1 of window` 的按钮与静态文字、再 `click button "取消"`——
+  退出登录的确认框反而是 DOM（`topbar-logout-confirm`），两条路径不同。
+- 会话列表行：`[data-testid="session-row"][data-session-id="<id>"]`（先
+  `scrollIntoView` 再点）；项目卡片与「新建会话」入口沿用共享助手的
+  `enterProject` / `startNewSession`。
+- 退出登录：顶栏账号 `[data-testid="topbar-account"]` → 菜单项文字「退出登录」→
+  DOM 确认框 → 确认后回登录界面（`topbar-account` 消失、正文出现「登录与注册 /
+  浏览器登录」）。退出后 `/genui-apps/` 载体目标全部消失。
+- 应用本体是原生视图：主窗口截图里右栏内容区是空白；要看/操作应用必须按
+  `Target.getTargets` 附着 type=webview、URL 含
+  `/genui-apps/<appId>/index.html`（右栏载体 URL 带 `poloCard=<appId>-canvas-`，
+  内嵌卡片不带）的目标，之后 `Runtime.evaluate` / `Input.*` /
+  `Page.captureScreenshot` 都走这个附着会话。**附着的会话与主连接共享同一个
+  CdpClient，中途不要 `.cdp.close()`**，统一由子命令 finally 关主客户端。
+- 载体目标的生死由 Main 按会话持有：切到别的会话，会话 1 的应用载体目标仍在
+  （APPTAB-08 只断言右栏 DOM，不断言目标清零）；退出登录才清零（APPTAB-09）。
+
+## 副作用与红线
+
+- 证据目录必须在仓库之外（`assertOutsideRepo`）；落盘统一过 `redactSecrets`、
+  文件 0600、截图 0600；CDP 求值表达式里不出现密码；本旅程不接触凭据——重新登录
+  只调用现成 `login.ts`（调用失败最多重试 2 次，`RELOGIN_FAILED` 如实入档）。
+- 真实模型调用计费：setup 2 轮、tabs 的 APPTAB-07 1 轮；每轮只发一次，失败记
+  `TURN_FAILED`/`TURN_TIMEOUT` 不重试；预发「Service Error」记 not_run 不算产品失败。
+- APPTAB-04 会把应用 B 的 `index.html` 改名挪走再**放回**；APPTAB-06 删除动作也是
+  改名留档（`.poo339-moved`），teardown-check 会把它放回并重开 B 页签。
+- restore 与 teardown-check 会重启实例 / 改登录态：restore 用保留实例目录的重启
+  （menuQuit → 原地拉起，session.json 更新）；teardown-check 之后实例应仍处于
+  登录态。重启后若回登录界面，先 login.ts 再继续断言（`relogin_required` 入档）。
+- osascript System Events 用于：主窗口前置、原生确认框读数与取消。都按
+  session.json 里的 pid 定位本实例进程，不碰其它实例。
+
+## 测试
+
+```sh
+bun test apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.test.ts
+```
+
+不起客户端：tabId 解析/构造、应用载体目标挑选（优先 canvas 形态）、⋯ 菜单四项判定
+（数量/顺序/独立窗口单项）、面板宽度容差与键盘方向、conclude-tabs 12 个场景的
+passed / failed / not_run 分路径（含生成轮 Service Error 传导、退出登录未完成、
+独立窗口缺失）。eslint 说明：仓库 eslint 配置只覆盖 `apps/electron/src/**`，
+`e2e/live-admin`（含既有 journey 文件）都不在配置范围内，本阶段新文件与既有文件
+一致地不被 eslint 覆盖，静态检查以 `tsc --noEmit` 为准。
