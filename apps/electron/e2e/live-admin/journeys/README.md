@@ -357,3 +357,152 @@ bun test apps/electron/e2e/live-admin/journeys/project-files.test.ts
 用例文件三条元数据与场景编号、run 只挑 via=run、conclude 汇总四键规则、fault-observe
 判据在状态文件与页面读数上的四种组合、夹具内容与记号、run 循环前早退（含 fake-admin
 实例放行地址核对）、夹具删除。
+
+---
+
+# journeys/apps-refactor-space.ts — 首页我的应用与空间阶段（POO-339）
+
+POO-339 六个首页/空间场景（APPNAME-02/03/05/06/08/09）在真实客户端上的执行脚本与
+判定。只引用上游卡的 `../cdp.ts`、`../launch.ts`、本目录 `apps-refactor-lib.ts`
+（全部只读使用）与本阶段自己的 `apps-refactor-space-lib.ts`；不改任何产品代码。
+红线：证据目录必须在仓库之外（`assertOutsideRepo`）；落盘统一过 `redactSecrets`、
+文件 0600；CDP 求值表达式里不出现密码；真实模型轮次只在 setup 里发生（每实例 2 轮、
+失败不重试，记 TURN_FAILED/TURN_TIMEOUT 如实入档）。
+
+## 子命令
+
+| 子命令 | 参数 | 做什么 | 退出码 |
+|---|---|---|---|
+| `setup` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`（都必填）；`--project-id <编号>`（必填）；`--space-kind enterprise\|personal`（默认 enterprise，决定状态文件落 `<E>/space/setup/` 还是 `<E>/space/personal/`）；`--reuse`（可选，状态文件有效就跳过生成） | 进项目 → 新建会话 → 两轮真实对话生成应用 A（加法计算器）与 B（BMI 计算器）→ 按 appId 圈定在 A 卡点「保存到本机」、B 卡点「保存到空间」（不发布）。写 `<E>/space/<setup|personal-setup>/{result.json,state.json}` + 截图，state.json 供后续子命令复用 | 0 全过/reuse；1 有步骤未过（TURN_FAILED 视为环境，如实带码退出 1）；2 用法 |
+| `home` | `--instance`；`--instance-root`；`--evidence-dir`（必填）；`--state <路径>`（可选，默认 `<E>/space/setup/state.json`） | 回首页读「我的应用/空间应用」分区（标题/副标题/计数/行与标记/旧说法扫描）→ 全部空间应用入口与页面标题 → A 的本机项「打开」（附着 webview 目标截图）→「移除」（计数前后对照）→ B 行「发布到本空间」（确认对话框 + 提示 + 徽标 + 目录对照）→「撤回发布」→ APPNAME-08：挪走 B 的 `index.html` → 强制 transcript 重挂 → 按 B 卡标题点「保存到空间」→ 读内联失败文案 → 还原文件。写 `<E>/space/home/result.json` + 截图 | 0 全过（发布被服务端拒不算硬失败，带 service_error 落盘）；1 有步骤未过；2 用法 |
+| `personal` | 同 home 的三个必填；`--project-id <编号>`（个人空间里它自己的项目）；`--personal-space-name`（默认 `我的空间`）；`--reuse` | 切到个人空间（合成指针序列，键盘兜底）→ 首页读数（APPNAME-06 个人半边）→ 有项目就进项目探输入框网关：模型 402（POLO_INSUFFICIENT_CREDIT，输入框被「余额不足」横幅取代）→ setup 记 not_run 带环境原因；网关干净才跑两轮生成与保存。写 `<E>/space/personal/{result.json,state.json}` | 0（读数完成；setup 因环境 not_run 也算 0，result 里注明）；1 真失败；2 用法 |
+| `member` | `--a-instance`；`--a-instance-root`（所有者）；`--b-instance`；`--b-instance-root`（成员）；`--evidence-dir`（必填）；`--state <路径>`（可选，默认所有者 setup 状态）；`--enterprise-space-name`（默认 `验收企业（POL-324）`） | 所有者侧确保 B 未发布、A 在本机（缺就回会话免费重存）→ 成员侧切回企业空间 → 发布前目录快照（基线差值对照）→ 所有者发布 B → 成员再读目录 → 收尾（B 已发布才撤回）。写 `<E>/space/member/result.json` + member-before/after 截图 | 0 保密半边过（发布被服务端拒时发布生效面带 service_error，由 conclude-space 记 not_run）；1 泄漏或读数矛盾；2 用法 |
+| `conclude-space` | `--evidence-dir <E>`（必填） | 读 `<E>/space/{setup,home,personal,member}/result.json`，对 APPNAME-02/03/05/06/08/09 逐个给结论（判定在 lib 的 `judgeSpaceScenario`，纯函数），写 `<E>/space/conclusions.json` | 0 写出；1/2 同上 |
+
+## 用法示例
+
+```sh
+E=/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-339/20261212-integration
+PID=prj_8004c9d9-bcf4-4c01-ba19-dfa85a7116ee   # 企业「验收项目」
+PIDS=prj_ba49bc08-91ab-4197-8ef5-6b6929c0e15a  # 个人空间里的项目（如无则 personal 只出读数）
+
+cd <客户端工作树>
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts setup  --instance 976 --instance-root /Users/wow/polo-acceptance-poo339-d --evidence-dir "$E" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts home   --instance 976 --instance-root /Users/wow/polo-acceptance-poo339-d --evidence-dir "$E"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts personal --instance 975 --instance-root /Users/wow/polo-acceptance-poo339-p --evidence-dir "$E" --project-id "$PIDS"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts member --a-instance 976 --a-instance-root /Users/wow/polo-acceptance-poo339-d --b-instance 975 --b-instance-root /Users/wow/polo-acceptance-poo339-p --evidence-dir "$E"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts conclude-space --evidence-dir "$E"
+```
+
+## 证据布局
+
+```
+<E>/space/setup/result.json            setup 逐步结果（含 state.json 摘要）
+<E>/space/setup/state.json             会话 id、A/B 的 appId/标题/保存后按钮、B 的 myapps 行 id
+<E>/space/setup/*.png                  project-entered / app-*-card / saved-* 等
+<E>/space/home/result.json             分区读数、计数不变式、目录行、旧说法扫描、
+                                       local_open/local_remove（含 confirm_shown）、
+                                       publish/withdraw（含提示原文与 service_error）、
+                                       save_failure（内联文案归类）、reading_end
+<E>/space/home/*.png                   home / all-apps / local-open(-webview) /
+                                       remove-confirm / removed / publish-confirm /
+                                       published / save-failure
+<E>/space/personal/result.json         空间切换、个人读数、composer_gate（横幅原文）、
+                                       personal_projects 清单；setup not_run 带环境原因
+<E>/space/member/result.json           所有者准备、成员基线与发布前后目录（差值对照）、
+                                       owner_publish（含 service_error）、收尾撤回
+<E>/space/conclusions.json             六个场景逐一的 passed/failed/not_run/
+                                       not_applicable_on_this_build + 观察与证据路径
+```
+
+## 副作用与红线
+
+- **真实模型轮次只在 setup**（每实例 2 轮，`--reuse` 可整段跳过）；home/personal/member
+  的所有动作（打开/移除/发布/撤回/重存到本机）都不消耗模型轮次。
+- `member` 与 `home` 会改动所有者空间的行状态（发布/撤回/移除/重存），收尾尽量恢复
+  「B 未发布」的起点；个人空间在 402 环境下只读。
+- APPNAME-08 会把 B 的 `index.html` 临时改名并在 `finally` 里还原（还原失败如实落盘）。
+- CDP 求值表达式里不出现密码；本旅程不接触凭据；不读 `~/.polo-acceptance/accounts.json`。
+
+## 错误码
+
+| 码 | 含义 | 阻塞类 |
+|---|---|---|
+| `SETUP_STATE_MISSING` | home/member 找不到或读不懂 setup 状态文件 | 是（环境） |
+| `TURN_FAILED` / `TURN_TIMEOUT` | setup 的真实模型轮次没有正常产出 / 5 分钟未空闲 | 否（环境类，如实带码） |
+| `APP_CARD_NOT_FOUND` / `APP_B_NOT_DISTINCT` / `APP_A_NOT_FOUND` | 应用卡片没等到 / B 不独立 / A 没生成 | 否 |
+| `SAVE_DEVICE_BUTTON_NOT_FOUND` / `SAVE_SPACE_BUTTON_NOT_FOUND` | 卡片保存按钮没点到 | 否 |
+| `LOCAL_ITEM_NOT_FOUND` | 「我的应用」里没有 A 的本机项（可能上一轮已移除） | 否 |
+| `SPACE_ROW_NOT_FOUND` | 「我的应用」里没有 B 的空间保存行 | 否 |
+| `PUBLISH_FAILED_WITHDRAW_SKIPPED` | 发布失败，撤回入口不存在，撤回步跳过（提示原文在 publish.toast） | 否 |
+| `SESSION_ROW_NOT_FOUND` / `SPACE_ITEM_NOT_FOUND` | 侧栏会话行 / 切换空间条目没找到 | 是（环境） |
+| `ENV_CREDIT_402` | 个人空间模型 402（POLO_INSUFFICIENT_CREDIT），输入框被「余额不足」横幅取代——setup 记 not_run | 是（环境） |
+| `PROJECT_NOT_IN_PERSONAL_SPACE` | 个人空间没有指定项目（personal 只出读数） | 否 |
+
+## 实测的 DOM 与行为事实（cand-341 构建 dev@38195a1fa，2026-12-12，后续任务直接引用）
+
+- **首页分区**：目录分区标题 `[data-testid="home-directory-title"]` 的文字是「首页」
+  （不是「空间应用」——「空间应用」在 `[data-testid="home-apps-title"]`，两者别混）。
+  「我的应用」分区 `home-my-apps` / `home-my-apps-title` / 计数徽标 `home-my-apps-count`
+  （= 本机行 + 空间行，实测 3=1+2）。副标题：企业「你在对话里做出来的应用，发布后空间成员
+  可见。」；个人（我的空间）「你在对话里做出来的应用。」——两者都实测核对。
+- **本机项**：`home-myapp-local-<id>`（id 形如 `gen-ui-app-<genuiAppId>`），行内文字含
+  「仅本机」；操作 `home-myapp-local-open-<id>`（打开）、`home-myapp-local-remove-<id>`
+  （移除）。**点「移除」没有确认对话框**（`confirm_shown=false` 实测；源码
+  TabShellContext.removeApp 直接删，通用 confirm-dialog 只服务别的入口）。「打开」会开
+  webapp 页签，webview 目标 URL 是 `file://…/genui-apps/<appId>/index.html?poloCard=…`。
+- **空间保存行**：`home-myapp-card` 带 `data-identity-key="<myApps行id>"`——**行操作
+  testid 用的是 myapps 行 id，不是会话里的 genui appId**（两者不同，实测教训）。
+  徽标 `home-myapp-badge-saved-<id>`（已保存到空间）与 `home-myapp-badge-<id>`
+  （已发布/未发布）；按钮 `home-myapp-publish-<id>`（发布到本空间，仅企业且未发布）、
+  `home-myapp-withdraw-<id>`（撤回发布，仅已发布行有）、`home-myapp-delete-<id>`（删除）、
+  `home-myapp-open-<id>`（打开）。发布/删除有专用确认对话框
+  （`home-myapp-publish-confirm-title/action`、`home-myapp-delete-confirm-title/action`）。
+  成功提示走 sonner toast（`[data-sonner-toast]`）：「「<名>」已发布到本空间的应用目录。」/
+  「「<名>」已撤回发布，回到「我的应用」。」。
+- **空间目录**：分区标题 `home-apps-title`=「空间应用」，行是 `home-directory-app`
+  （应用名在 h3）。**首页没有「全部空间应用」入口**（两个实例一致；源码 AllAppsView
+  无渲染方）——APPNAME-03 的入口/页面标题半边按 `not_applicable_on_this_build` 记。
+- **APPNAME-08 失败文案**：挪走 `index.html` 后在 B 卡点「保存到空间」，约 1 秒后卡片
+  头部下方出现内联错误条（`div.text-destructive…`）=「无法将此应用打包保存。」——新文案，
+  无旧文案（「固定失败」「保存到我的应用失败」已不在文案表）。无 toast。
+- **空间切换**：账号菜单 `[data-testid="topbar-account"]` → 「切换空间」
+  `[data-testid="product-space-switcher"]` → 条目 `[data-testid="product-space-item"]`
+  （`data-space-kind`/`data-space-name`/`data-active`）。**CDP 真实鼠标点条目只会收起
+  子菜单、不触发 select**；要用页内合成指针序列（pointermove → pointerdown(buttons:1) →
+  mousedown → pointerup(buttons:0) → mouseup → click()，账号按钮是开关语义——先查条目
+  在不在再按）。键盘兜底也可行：菜单内 ArrowDown 走到「切换空间」→ ArrowRight 开子菜单 →
+  ArrowDown 按 data-space-* 找条目 → Enter。当前空间标签是
+  `[data-testid="product-space-current-label"]`；账号在多个企业空间时按全名选条目。
+- **顶栏页签**：应用卡片「保存到本机」会把应用作为 webapp 页签打开并**切过去**（对话盘面
+  留在隐藏 DOM：按钮读得到但矩形为零、点不了）——保存动作后要点回项目页签
+  （`app-topbar` 里的 `group/tab` 容器，无 testid，按文字找）。
+- **会话卡片按钮**：无 testid，按文字找；**同一会话两张卡都有「保存到本机/保存到空间」
+  文字，全文找第一个命中会点错卡**——按 appId（webview src）圈定；文件挪走后卡片 webview
+  加载失败不渲染，改为按卡片头部标题元素（span/h3 精确等于应用名）向上锚定容器。
+  **卡片按钮状态是粘性组件态**（transcript 不重挂就不复位；保存到空间无桥镜像、保存到
+  本机有）——点之前先开一条空会话再回原会话强制重挂，一切以首页列表为服务端事实。
+- **首页滚动位置会保留**：进项目前先把目标项目卡 scrollIntoView（卡片可能在视口上方，
+  elementFromPoint 会判不可点）；首页行按钮同理（先滚动再点）。
+- **隐藏窗口**：实例窗口可能被最小化/隐藏（visibilityState=hidden，启动 splash 盖住全部，
+  点击与截图都做不了）；对进程做 macOS 前置（osascript System Events frontmost by pid）
+  后 splash 自动解开。lib 只在读到 hidden 时才前置。
+- **个人空间 402**：个人账号在「我的空间」模型调用返回 `402 POLO_INSUFFICIENT_CREDIT`；
+  一期表现是输入框被「计费错误/余额不足，请充值后重试。/余额不足，充值后可继续发送」
+  横幅取代（enterProject 等 composer 会超时——先读横幅定性），二期表现为消息发出后
+  无任何产出（客户端日志有 402 原文）。setup 据此记 not_run（环境）。
+- **本机项移除后偶发「复活」**：有一轮 reading_end 显示移除后的本机项重新出现（疑似
+  移除持久化与卡片状态广播的竞态）；最终轮未复现，出现时以 `reading_end` 如实留档。
+
+## 测试
+
+```sh
+bun test apps/electron/e2e/live-admin/journeys/apps-refactor-space.test.ts
+```
+
+不起客户端：计数徽标不变式、旧说法扫描（画布/Apps 带上下文）、副标题与发布入口判定
+（含个人 0 行的 vacuous 情形）、保存失败文案归类（新文案/旧文案/空文本）、成员可见性
+两步判定（含基线差值对照与同名历史行）、conclude-space 六场景映射（全过/计数错/标题错/
+入口缺失 not_applicable/服务端拒 failed/402 与无项目的 not_run）、空间条目选择器在
+Node 侧构造（全角括号、引号转义——回归 Node 侧误用 CSS.escape 的 ReferenceError）、
+genui 路径拼接与 index.html 挪走/还原（临时目录）。
