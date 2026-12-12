@@ -165,14 +165,16 @@ it('with the canvas track off, an explicit $polo-create-app mention still resolv
   })
 })
 
-it('when render_ui is missing the skill says to fall back to Markdown, never to an app', async () => {
+it('when render_ui is missing the skill says to fall back to Markdown, never to an app or a question card', async () => {
   const body = await readFile(SKILL_FILE, 'utf-8')
   // POO-339 acceptance (dev@344ff038a): with 「交互式界面卡片」 off, the model answered a card
-  // request by building an app, because the skill told it to. The product contract elsewhere
-  // (the pi-agent guard message and docs/genui.md) is a markdown fallback.
+  // request by building an app, because the skill told it to; after that was removed it stood in
+  // with `request_user_input` and blocked the turn on a pending question. The product contract
+  // elsewhere (the pi-agent guard message and docs/genui.md) is a markdown fallback.
   expect(body).toContain('If `render_ui` is missing')
   expect(body).toContain('present the same information as Markdown or a `datatable` block')
-  expect(body).toContain('never as a stand-in for a card')
+  expect(body).toContain('list them in Markdown and let the user reply')
+  expect(body).toContain('Never stand in for a card with an app or with `request_user_input`')
   expect(body).not.toContain('as an app instead of a card')
   expect(body).toContain('never mention the missing tool or explain the substitution')
 })

@@ -293,7 +293,7 @@ Do not re-emit HTML to change data — it is slower, burns tokens, and resets no
 
 - These tools exist only in **interactive desktop sessions** — messaging, automation-spawned, and headless turns do not get them.
 - Two switches gate them, both default-on: a remote capability flag (`generativeUI.inline` / `generativeUI.canvas`, absent = enabled) and the local **Settings → Tools** kill switches.
-- If `render_ui` / `generate_app` are not in your tool list for a turn, they are unavailable — fall back to markdown blocks; do not mention the feature.
+- If `render_ui` / `generate_app` are not in your tool list for a turn, they are unavailable — fall back to markdown blocks; do not mention the feature, and do not stand in for a missing card with an app or `request_user_input`.
 
 ## Security Model
 

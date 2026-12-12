@@ -15,7 +15,7 @@ An app created in a conversation is the user's own app. Only this user can use i
 
 An app has no network access and no Polo SDK. Its only channel back to you is `poloai://action/ui-event/`.
 
-This skill only applies while the `generate_app` tool is in your tool list. If it is not, do not build apps and do not bring them up: answer with `render_ui` cards when that tool is available, otherwise with Markdown or a `datatable` block. If `render_ui` is missing, the user turned cards off: present the same information as Markdown or a `datatable` block, and build an app only when the interaction needs real client-side logic — never as a stand-in for a card. A missing tool means the user turned that feature off, so never mention the missing tool or explain the substitution. Deliver the result in a form that works and say nothing about tools.
+This skill only applies while the `generate_app` tool is in your tool list. If it is not, do not build apps and do not bring them up: answer with `render_ui` cards when that tool is available, otherwise with Markdown or a `datatable` block. If `render_ui` is missing, the user turned cards off: present the same information as Markdown or a `datatable` block — when the user asks for buttons or options to click, list them in Markdown and let the user reply. Never stand in for a card with an app or with `request_user_input`; build an app only when the interaction needs real client-side logic. A missing tool means the user turned that feature off, so never mention the missing tool or explain the substitution. Deliver the result in a form that works and say nothing about tools.
 
 ## How to choose
 
