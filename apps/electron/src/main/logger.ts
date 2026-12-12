@@ -7,6 +7,9 @@ import type {
   MessagingLogMeta,
   MessagingLogger,
 } from '@polo-ai/messaging-gateway'
+// POO-343: the production error-log mirror writes into the diagnostic log.
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { scrubDiagString } from '@polo-ai/shared/diagnostics/sanitize'
 
 /**
  * Resolve debug mode deterministically across runtimes.
@@ -74,6 +77,103 @@ export const handlerLog = log.scope('handler')
 export const windowLog = log.scope('window')
 export const agentLog = log.scope('agent')
 export const searchLog = log.scope('search')
+
+/**
+ * POO-343: mirror error-level main-process log entries into the diagnostic
+ * log, production builds only (CERR-07). POO-222 keeps production from
+ * writing the debug file log, so an `error` line would otherwise vanish with
+ * the process; the diagnostic log is the one log production keeps. warn and
+ * info are never mirrored, and in debug mode the debug log already holds
+ * everything — there the behavior is unchanged.
+ *
+ * The mirror is installed at `processMessage`, not through `log.hooks.push`:
+ * hooks run inside electron-log's per-transport loop
+ * (`node_modules/electron-log/src/core/logger.js`, the `hooks.reduce` sits in
+ * the `for (const [transName, transFn] of this.transportEntries(...))` loop),
+ * and in production every transport of the main logger is disabled above
+ * (`file.level = false`, `console.level = false`, the ipc transport resolves
+ * to `false` when packaged, remote ships disabled) — a hook would never
+ * fire. `processMessage` is the single entry every scoped and unscoped call
+ * funnels through (`logData`), regardless of transports. One wrapper, once.
+ *
+ * The mirror never throws and never recurses: the diagnostic writer does not
+ * call electron-log, and a guard flag breaks any accidental re-entry. Every
+ * failure inside the mirror is silent — it must not change the log call.
+ */
+let loggedErrorMirrorInstalled = false
+let mirroringLoggedError = false
+
+/** The shape electron-log hands a hook (a subset of `LogMessage`). */
+interface ElectronLogMessageLike {
+  data?: unknown[]
+  level?: string
+  scope?: string
+}
+
+/**
+ * One `logged_error` diagnostic record for an error-level entry: the scope,
+ * the first `Error`'s `code` when it carries one, and a scrubbed, truncated
+ * summary (`scrubDiagString` redacts and caps at 200 characters — the same
+ * bound the diagnostic log applies to every string field). Never throws.
+ */
+function mirrorLoggedError(message: ElectronLogMessageLike): void {
+  if (mirroringLoggedError) return
+  mirroringLoggedError = true
+  try {
+    if (message.level !== 'error') return
+    const data = Array.isArray(message.data) ? message.data : []
+    let errorCode: string | undefined
+    const parts: string[] = []
+    for (const item of data) {
+      if (item instanceof Error) {
+        const code = (item as { code?: unknown }).code
+        if (!errorCode && typeof code === 'string' && code.length > 0) errorCode = code
+        parts.push(`${item.name}: ${item.message}`)
+        continue
+      }
+      if (typeof item === 'string') {
+        parts.push(item)
+        continue
+      }
+      if (item !== undefined && item !== null) {
+        try { parts.push(JSON.stringify(item)) } catch { parts.push('[unserializable]') }
+      }
+    }
+    // `scrubDiagString` is the ≤ 200-character bound (it redacts first, then
+    // truncates with an ellipsis); an empty entry mirrors nothing.
+    const errorSummary = scrubDiagString(parts.join(' ').slice(0, 2000))
+    if (errorSummary.length === 0) return
+    writeDiagEvent({
+      event: 'logged_error',
+      ...(typeof message.scope === 'string' && message.scope.length > 0 ? { scope: message.scope } : {}),
+      ...(errorCode !== undefined ? { errorCode: scrubDiagString(errorCode) } : {}),
+      errorSummary,
+    })
+  } catch {
+    // A mirror failure must never surface, let alone break the log call.
+  } finally {
+    mirroringLoggedError = false
+  }
+}
+
+/**
+ * Install the mirror exactly once, wrapping `processMessage`. Exported so
+ * the test can install it against a mocked logger; the module scope installs
+ * it at import time in non-debug mode only.
+ */
+export function installLoggedErrorMirror(target: { processMessage: (message: ElectronLogMessageLike, options?: unknown) => void }): void {
+  if (loggedErrorMirrorInstalled) return
+  loggedErrorMirrorInstalled = true
+  const previousProcessMessage = target.processMessage.bind(target)
+  target.processMessage = (message: ElectronLogMessageLike, options?: unknown) => {
+    mirrorLoggedError(message)
+    previousProcessMessage(message, options)
+  }
+}
+
+if (!isDebugMode) {
+  installLoggedErrorMirror(log as unknown as { processMessage: (message: ElectronLogMessageLike, options?: unknown) => void })
+}
 
 /**
  * Dedicated messaging gateway log.
