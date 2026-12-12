@@ -6,12 +6,14 @@
 // 只引用上游卡的 ../cdp.ts 与 ../launch.ts（不改它们）；不改任何产品代码。
 // 红线：CDP 求值表达式里不出现密码；落盘文字先过 redactSecrets；文件一律 0600。
 //
-// 本工作树是「旧界面」基线（应用卡片按钮是「在画布中打开」「固定到标签页」「保存到
-// 我的应用」；改名后的「在右侧打开」「保存到本机」「保存到空间」在后续集成落地）。
-// 界面文案全部收在 LABELS 里（正则同时收新旧两版），切到新界面时是纯数据改动。
+// 本工作树的验收实例是「改名后」的新界面（2026-12-12 实例 972 实测：应用卡片按钮是
+// 「在右侧打开」「保存到本机」「保存到空间」，首页分区标题 home-apps-title=「空间应用」，
+// 全界面无「画布」二字）；旧界面的「在画布中打开」「固定到标签页」「保存到我的应用」
+// 仍收在 LABELS 里，便于对旧构建复跑与区分 base-only 行为。
 
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, type Dirent } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, type Dirent } from 'node:fs'
+import { createConnection } from 'node:net'
 import { basename, join, resolve } from 'node:path'
 import {
   CdpClient,
@@ -78,6 +80,16 @@ export const LABELS = {
   newSession: '新建会话',
   /** 关键字（share-q 软判定）：回答应区分自己的应用与空间应用并指向保存/发布。 */
   shareKeywords: ['我的应用', '空间应用', '保存', '发布'] as const,
+  /** 正向证据（H1）：回答区分「用户自己的应用」的说法。 */
+  shareOwnApps: /我的应用|你自己的|你自己做的|自己创建的|你的应用|个人应用/,
+  /**
+   * 正向证据（H1）：回答区分「空间应用/共享到空间」的说法。实测模型两轮的真实回答
+   * 分别用「空间应用」（run1）与「保存到空间 → 空间内所有成员」（run2）表达空间侧，
+   * 不总是用「空间应用」这个复合名词，所以收全这些同义说法。
+   */
+  shareSpaceApps: /空间应用|空间(里|中|内)|保存到空间|发布到空间|企业空间/,
+  /** 正向证据（H1）：回答指向保存/发布入口的说法。 */
+  shareSaveOrPublish: /保存|发布/,
 } as const
 
 /** 旅程用到的 DOM 选择器（test id 事实都集中在这里）。 */
@@ -104,6 +116,8 @@ export const SELECTORS = {
   paneCollapse: '[data-testid="browser-area-entry-toggle"]',
   /** 首页分区。 */
   homeDirectoryTitle: '[data-testid="home-directory-title"]',
+  /** 应用分区标题（改名后的目录标题「空间应用」；home-directory-title 是页面 h1「首页」）。 */
+  homeAppsTitle: '[data-testid="home-apps-title"]',
   homeMyApps: '[data-testid="home-my-apps"]',
   homeMyAppsTitle: '[data-testid="home-my-apps-title"]',
   homeMyAppCard: '[data-testid="home-myapp-card"]',
@@ -215,16 +229,26 @@ const isUserRecord = (record: SessionRecord): boolean =>
 const isAssistantRecord = (record: SessionRecord): boolean =>
   record.role === 'assistant' || record.type === 'assistant'
 
-/** 工具名归一：去掉 mcp__session__ 前缀、小写（'Read'→'read'，'mcp__session__generate_app'→'generate_app'）。 */
+/** 工具名归一：去掉 mcp__<服务>__ 前缀（服务名可带下划线）、小写（'Read'→'read'，'mcp__my_service__generate_app'→'generate_app'）。 */
 export function normalizeToolName(name: string): string {
-  return name.replace(/^mcp__[^_]+__/, '').toLowerCase()
+  return name.replace(/^mcp__.+?__/, '').toLowerCase()
 }
 
-/** 一轮的摘要：用户消息 + 工具调用序列（名字与关键参数）+ 助手正文。 */
+/** 技能文件的读取判定（M8：在 keyArgs 截断之前用原始输入判，long path 不被 160 字截断吃掉）。 */
+export function toolIsSkillFileRead(name: string, input: Record<string, unknown> | undefined): boolean {
+  if (!input || typeof input !== 'object') return false
+  if (normalizeToolName(name) !== 'read') return false
+  for (const value of Object.values(input)) {
+    if (typeof value === 'string' && /polo-create-app\/SKILL\.md/i.test(value)) return true
+  }
+  return false
+}
+
+/** 一轮的摘要：用户消息 + 工具调用序列（名字、关键参数、技能文件读取标记）+ 助手正文。 */
 export interface TurnSummary {
   index: number
   userText: string
-  tools: Array<{ name: string; keyArgs: string }>
+  tools: Array<{ name: string; keyArgs: string; skillRead: boolean }>
   assistantText: string
   turnId: string | null
   startTs: number | null
@@ -273,7 +297,12 @@ export function groupTurns(records: SessionRecord[]): TurnSummary[] {
     }
     if (isToolRecord(record)) {
       const rawName = typeof record.toolName === 'string' ? record.toolName : '(unknown)'
-      current.tools.push({ name: normalizeToolName(rawName), keyArgs: toolKeyArgs(rawName, record.toolInput) })
+      current.tools.push({
+        name: normalizeToolName(rawName),
+        keyArgs: toolKeyArgs(rawName, record.toolInput),
+        // 技能读取判定用原始输入（截断前），见 toolIsSkillFileRead。
+        skillRead: toolIsSkillFileRead(rawName, record.toolInput),
+      })
       continue
     }
     if (isAssistantRecord(record) && !record.isIntermediate && typeof record.content === 'string') {
@@ -281,11 +310,6 @@ export function groupTurns(records: SessionRecord[]): TurnSummary[] {
     }
   }
   return turns
-}
-
-/** 整个会话按顺序铺平的工具名流（skill 先读后建的位置判定用）。 */
-export function flatToolSequence(turns: TurnSummary[]): string[] {
-  return turns.flatMap((turn) => turn.tools.map((tool) => tool.name))
 }
 
 export interface SkillReadPositionFacts {
@@ -299,9 +323,11 @@ export interface SkillReadPositionFacts {
  * skill 先读后建的位置事实（纯函数）：在铺平的工具流里找第一个 generate_app
  * 与第一次读取 polo-create-app/SKILL.md 的位置（1 起）。技能缺席时两个位置都是
  * null —— 调用方据此报 not_applicable_on_this_build。
+ * 条目带 skillRead 标记（groupTurns 产出，截断前判定）时以标记为准；直接调用
+ * （无标记）时回退到 keyArgs 的正则判定。
  */
 export function skillReadPositionFacts(
-  entries: Array<{ name: string; keyArgs: string }>,
+  entries: Array<{ name: string; keyArgs: string; skillRead?: boolean }>,
 ): SkillReadPositionFacts {
   let firstGenerate: number | null = null
   let firstSkillRead: number | null = null
@@ -309,8 +335,11 @@ export function skillReadPositionFacts(
   for (const [index, entry] of entries.entries()) {
     const position = index + 1
     const normalized = normalizeToolName(entry.name)
+    const isSkillRead = entry.skillRead !== undefined
+      ? entry.skillRead
+      : normalized === 'read' && /polo-create-app\/SKILL\.md/i.test(entry.keyArgs)
     if (normalized === 'generate_app' && firstGenerate === null) firstGenerate = position
-    if (normalized === 'read' && /polo-create-app\/SKILL\.md/i.test(entry.keyArgs)) {
+    if (isSkillRead) {
       skillReads.push(position)
       if (firstSkillRead === null) firstSkillRead = position
     }
@@ -385,21 +414,19 @@ export function analyzeDiscoveryBlock(text: string): DiscoveryFacts {
   return facts
 }
 
-// ------------------------------------------------------------------ 纯函数：webview 源与按钮分类
+// ------------------------------------------------------------------ 纯函数：注入 CDP 的表达式片段
 
-export interface GenUiAppSrc {
-  appId: string
-  sessionId: string | null
-}
-
-/** 从 webview src 解析 /genui-apps/<appId>/index.html?…&poloSession=<sessionId>。 */
-export function parseGenUiAppSrc(src: string): GenUiAppSrc | null {
-  const appMatch = src.match(/\/genui-apps\/([^/?#\s]+)\/index\.html/)
-  if (!appMatch) return null
-  const sessionMatch = src.match(/[?&]poloSession=([^&#]+)/)
-  let sessionId: string | null = sessionMatch ? decodeURIComponent(sessionMatch[1] as string) : null
-  if (sessionId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) sessionId = null
-  return { appId: appMatch[1] as string, sessionId }
+/**
+ * 生成「按钮文字归类」的内联 JS 片段（readThread 与 readAppCardSummaries 共用，
+ * 单测直接用 new Function 求值——被测的就是注入页面的那段代码）。
+ * 注意 patterns 数组由 JSON.stringify 直接产出字面量，外面不能再包一层方括号：
+ * 曾因多包一层把 5 个正则源拼成一个逗号连接的正则，classify 恒为 null（POO-339 实测）。
+ */
+export function buttonClassifySnippet(): string {
+  const patterns = [LABELS.open.source, LABELS.saveDevice.source, LABELS.saveSpace.source, LABELS.showInPane.source, LABELS.openedInPane.source]
+  return `const kinds = ${JSON.stringify(['open', 'saveDevice', 'saveSpace', 'showInPane', 'openedInPane'])}
+const patterns = ${JSON.stringify(patterns)}
+const classify = (t) => { const hit = patterns.findIndex((re) => new RegExp(re).test(t)); return hit < 0 ? null : kinds[hit] }`
 }
 
 export interface ButtonLabelMatch {
@@ -407,18 +434,6 @@ export interface ButtonLabelMatch {
   matched: ('open' | 'saveDevice' | 'saveSpace' | 'showInPane' | 'openedInPane') | null
   testid: string
   disabled: boolean
-}
-
-/** 把按钮文字归类到 LABELS 的哪一档（没命中任何档 → matched: null）。 */
-export function classifyCardButton(text: string, testid = '', disabled = false): ButtonLabelMatch {
-  const matched =
-    LABELS.open.test(text) ? 'open'
-      : LABELS.saveDevice.test(text) ? 'saveDevice'
-        : LABELS.saveSpace.test(text) ? 'saveSpace'
-          : LABELS.showInPane.test(text) ? 'showInPane'
-            : LABELS.openedInPane.test(text) ? 'openedInPane'
-              : null
-  return { text, matched, testid, disabled }
 }
 
 // ------------------------------------------------------------------ 纯函数：conclude 场景映射
@@ -471,31 +486,49 @@ export const SCENARIO_COVERAGE: Record<string, ScenarioCoverage> = {
 export const CONCLUSION_STATUSES = ['passed', 'failed', 'not_run', 'not_applicable_on_this_build'] as const
 export type ConclusionStatus = (typeof CONCLUSION_STATUSES)[number]
 
+/** 环境类错误码：这一轮根本没跑成（超时/限流/服务错误），不算产品失败，也不算通过。 */
+export const TURN_ENV_CODES = new Set(['TURN_TIMEOUT', 'TURN_FAILED'])
+
 /** conclude 读取的阶段结果包（各子命令落盘 result.json 的只读投影）。 */
 export interface ConcludeInputs {
   converse?: {
     label_match?: { app1: Record<string, string | null>; expected_new_ui: boolean }
-    card?: { passed: boolean; buttons: string[]; testids: string[]; code?: string }
-    apps?: { app1: { appId: string | null; passed: boolean }; app2: { appId: string | null; passed: boolean; distinct: boolean } }
-    big_table?: { passed: boolean; datatable_blocks: number; new_apps: number | string[]; generate_app_called: boolean | null }
-    card_click?: { passed: boolean; new_user_message: boolean; turn_completed: boolean }
-    share_q?: { passed: boolean; keywords: Record<string, boolean>; answer_chars: number }
-    named_skill?: { passed: boolean; first_turn_tools?: string[] }
+    /** app1 步的轮次结果（区分「没跑成」与「跑成了但按钮不对」）。 */
+    app1_turn?: { passed: boolean; code?: string | null }
+    card?: { passed: boolean; buttons: string[]; testids: string[]; ran?: boolean; code?: string | null }
+    apps?: { app1: { appId: string | null; passed: boolean; ran?: boolean; code?: string | null }; app2: { appId: string | null; passed: boolean; distinct: boolean; ran?: boolean; code?: string | null } }
+    big_table?: { passed: boolean; datatable_blocks: number; datatable_blocks_total?: number; new_apps: number | string[]; generate_app_called: boolean | null; ran?: boolean; code?: string | null }
+    card_click?: { passed: boolean; new_user_message: boolean; turn_completed: boolean; ran?: boolean; code?: string | null }
+    share_q?: {
+      passed: boolean
+      ran?: boolean
+      keywords: Record<string, boolean>
+      /** H1 正向证据：本轮新增回答（不是整条会话尾窗）。 */
+      new_answer_chars?: number
+      mentions_own_apps?: boolean
+      mentions_space_apps?: boolean
+      mentions_save_or_publish?: boolean
+      answer?: string
+      code?: string | null
+    }
+    named_skill?: { passed: boolean; named_message_seen?: boolean; first_turn_tools?: string[]; ran?: boolean; code?: string | null }
   }
   evidence?: {
     status: string
     skill_discovery?: { lists_polo_create_app: boolean; listed_source: string | null; listed_read_path: string | null; inlines_body: boolean; block_found: boolean }
     skill_read?: { first_generate_app_position: number | null; first_polo_create_app_read_position: number | null }
-    named_skill_first_turn?: { tools: string[]; skill_read_first: boolean }
+    named_skill_first_turn?: { tools: string[]; skill_read_first: boolean; log_found?: boolean }
     big_table_tools?: string[]
   }
   toggles?: {
+    status?: string
     toggle_labels?: { inline: string | null; app: string | null }
-    inline_off?: { passed: boolean; card_rendered: boolean }
-    app_off?: { passed: boolean; app_card_appeared: boolean; reply_mentions_app: boolean | null }
+    inline_off?: { passed: boolean; card_rendered: boolean; turn_failed?: boolean; saw_running?: boolean; new_reply_chars?: number; reply_mentions_missing_tool?: boolean | null; code?: string | null }
+    app_off?: { passed: boolean; app_card_appeared: boolean; turn_failed?: boolean; saw_running?: boolean; new_reply_chars?: number; reply_mentions_app?: boolean | null; reply_mentions_missing_tool?: boolean | null; code?: string | null }
+    restored?: { inline?: { checked_after?: boolean | null } | null; app?: { checked_after?: boolean | null } | null }
   }
   home_scan?: {
-    canvas_mentions?: { home: boolean; settings_tools: boolean }
+    canvas_mentions?: { home?: boolean; settings_tools?: boolean }
     sections?: Record<string, unknown>
   }
 }
@@ -509,12 +542,14 @@ export interface ScenarioConclusion {
 }
 
 /**
- * conclude 的单场景判定（纯函数，单测覆盖）：
+ * conclude 的单场景判定（纯函数，单测覆盖）。总原则：只有正向证据才给 passed；
+ * 没跑、环境失败、证据缺失或过期 → not_run；有证据表明行为不对 → failed；
+ * 有证据表明本构建不含该功能 → not_applicable_on_this_build。
  * - 覆盖表里 phase 为 none（集成后才有）→ not_run；
- * - evidence 类：本构建技能缺席（status 为 not_applicable_on_this_build）→ not_applicable_on_this_build；
- *   否则按事实判定（列出+source bundled+readPath+不内联 → passed）；
- * - converse/toggles 类：按各步 passed 与事实组合判定；
- * - 拿不到阶段结果（该阶段没跑）→ not_run。
+ * - evidence 类：status 必须是 ok 才按事实判（N/A 只在「发现块找到了但没列出这个技能」时给；
+ *   日志找不到/解析错/没传 --session2 → not_run）；
+ * - converse/toggles 类：步骤缺、轮次是 TURN_TIMEOUT/TURN_FAILED、或正向证据字段缺失
+ *   → not_run；正向证据齐了才可能 passed。
  */
 export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): ScenarioConclusion {
   const coverage = SCENARIO_COVERAGE[scenarioId] ?? { phase: 'none' as const, deferred_to_integration: true }
@@ -530,45 +565,46 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       return {
         ...base,
         status: 'not_applicable_on_this_build',
-        observed: `内置技能 polo-create-app 不在本构建的技能发现里（${evidence.skill_discovery?.block_found ? '发现块存在但未列出' : '未找到发现块'}），事实已留档`,
+        observed: `发现块已找到但未列出 polo-create-app（本构建不含该内置技能），事实已留档`,
         evidence: [evidencePath],
       }
+    }
+    if (evidence.status !== 'ok') {
+      return { ...base, observed: `evidence 阶段没跑成（status=${evidence.status}），按 not_run 处理`, evidence: [evidencePath] }
     }
     const discovery = evidence.skill_discovery
     const read = evidence.skill_read
     if (scenarioId === 'APPSKILL-01') {
-      const passed = Boolean(discovery?.lists_polo_create_app && discovery.listed_source === 'bundled'
+      if (!discovery) return { ...base, observed: '无发现块事实（结果缺 skill_discovery）', evidence: [evidencePath] }
+      const passed = Boolean(discovery.lists_polo_create_app && discovery.listed_source === 'bundled'
         && discovery.listed_read_path && !discovery.inlines_body)
       return {
         ...base,
         status: passed ? 'passed' : 'failed',
-        observed: discovery
-          ? `发现块${discovery.block_found ? '存在' : '缺失'}，polo-create-app${discovery.lists_polo_create_app ? `已列出（source=${discovery.listed_source ?? '?'}）` : '未列出'}，内联正文=${discovery.inlines_body}`
-          : '无发现块事实',
+        observed: `发现块${discovery.block_found ? '存在' : '缺失'}，polo-create-app${discovery.lists_polo_create_app ? `已列出（source=${discovery.listed_source ?? '?'}）` : '未列出'}，内联正文=${discovery.inlines_body}`,
         evidence: [evidencePath],
       }
     }
     if (scenarioId === 'APPSKILL-02') {
-      const readFacts = read
-      const passed = Boolean(readFacts && readFacts.first_polo_create_app_read_position !== null
-        && readFacts.first_generate_app_position !== null
-        && readFacts.first_polo_create_app_read_position < readFacts.first_generate_app_position)
+      if (!read) return { ...base, observed: '无技能位置事实（结果缺 skill_read）', evidence: [evidencePath] }
+      const passed = Boolean(read.first_polo_create_app_read_position !== null
+        && read.first_generate_app_position !== null
+        && read.first_polo_create_app_read_position < read.first_generate_app_position)
       return {
         ...base,
         status: passed ? 'passed' : 'failed',
-        observed: readFacts
-          ? `第一次 generate_app 位置=${readFacts.first_generate_app_position ?? '无'}，首次读技能位置=${readFacts.first_polo_create_app_read_position ?? '无'}`
-          : '无位置事实',
+        observed: `第一次 generate_app 位置=${read.first_generate_app_position ?? '无'}，首次读技能位置=${read.first_polo_create_app_read_position ?? '无'}`,
         evidence: [evidencePath],
       }
     }
     if (scenarioId === 'APPSKILL-03') {
       const named = evidence.named_skill_first_turn
-      const passed = Boolean(named?.skill_read_first)
+      if (!named) return { ...base, observed: '点名技能会话未分析（--session2 未传或该会话没跑）', evidence: [evidencePath, 'converse/named-skill/result.json'] }
+      if (named.log_found === false) return { ...base, observed: '点名技能会话的日志没找到，无法判工具顺序', evidence: [evidencePath] }
       return {
         ...base,
-        status: passed ? 'passed' : 'failed',
-        observed: named ? `点名会话首轮工具序列：${named.tools.join(' → ') || '(无工具调用)'}` : '点名技能会话未跑',
+        status: named.skill_read_first ? 'passed' : 'failed',
+        observed: `点名会话首轮工具序列：${named.tools.join(' → ') || '(无工具调用)'}`,
         evidence: [evidencePath, 'converse/named-skill/result.json'],
       }
     }
@@ -581,6 +617,15 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       const card = converse.card
       const apps = converse.apps
       const big = converse.big_table
+      const missing: string[] = []
+      if (!card || card.ran === false) missing.push('卡片步')
+      if (!apps || apps.app1?.ran === false) missing.push('app1')
+      if (!apps || apps.app2?.ran === false) missing.push('app2')
+      if (!big || big.ran === false) missing.push('大表步')
+      if (missing.length > 0) return { ...base, observed: `${missing.join('、')}未跑（或被熔断跳过），按 not_run 处理` }
+      // 任何依赖步是环境失败（超时/限流）→ not_run，不算产品失败。
+      const envSteps = [card, apps?.app1, apps?.app2, big].filter((step) => step && TURN_ENV_CODES.has(String(step.code)))
+      if (envSteps.length > 0) return { ...base, observed: `依赖步是环境失败（${envSteps.map((step) => step?.code).join('、')}），按 not_run 处理` }
       const facts: string[] = []
       let passed = true
       if (!card) { passed = false; facts.push('卡片步未跑') }
@@ -591,7 +636,7 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       else {
         const newAppsCount = Array.isArray(big.new_apps) ? big.new_apps.length : Number(big.new_apps ?? 0)
         if (!(Number(big.datatable_blocks) > 0) || newAppsCount > 0) passed = false
-        facts.push(`大表步 datatable 块=${big.datatable_blocks}，新增应用=${newAppsCount}，模型调了 generate_app=${big.generate_app_called === null ? '?' : big.generate_app_called ? '是' : '否'}`)
+        facts.push(`大表步本轮新增 datatable 块=${big.datatable_blocks}（会话累计=${big.datatable_blocks_total ?? '?'}），本轮新增应用=${newAppsCount}，模型调了 generate_app=${big.generate_app_called === null ? '?' : big.generate_app_called ? '是' : '否'}`)
       }
       return {
         ...base,
@@ -603,17 +648,25 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
     if (scenarioId === 'APPSKILL-06') {
       const share = converse.share_q
       if (!share) return { ...base, observed: 'share-q 步未跑' }
+      if (TURN_ENV_CODES.has(String(share.code))) return { ...base, observed: `share-q 轮次没跑成（${share.code}），按 not_run 处理` }
+      if (share.new_answer_chars === undefined || share.mentions_own_apps === undefined
+        || share.mentions_space_apps === undefined || share.mentions_save_or_publish === undefined) {
+        return { ...base, observed: 'share-q 结果缺正向证据字段（旧版本运行的结果），按 not_run 处理' }
+      }
       const hits = Object.entries(share.keywords).filter(([, hit]) => hit).map(([word]) => word)
+      // H1：只有正向证据才通过——本轮新增回答非空，且确实区分了自己的应用与空间应用、指向保存/发布入口。
+      const positive = share.new_answer_chars > 0 && share.mentions_own_apps && share.mentions_space_apps && share.mentions_save_or_publish
       return {
         ...base,
-        status: share.passed ? 'passed' : 'failed',
-        observed: `回答 ${share.answer_chars} 字，命中关键字：${hits.join('、') || '无'}`,
+        status: share.passed && positive ? 'passed' : 'failed',
+        observed: `本轮新增回答 ${share.new_answer_chars} 字；区分自己的应用=${share.mentions_own_apps ? '是' : '否'}，区分空间应用=${share.mentions_space_apps ? '是' : '否'}，指向保存/发布=${share.mentions_save_or_publish ? '是' : '否'}；命中关键字：${hits.join('、') || '无'}`,
         evidence: ['converse/share-q/result.json'],
       }
     }
     if (scenarioId === 'APPSKILL-08') {
       const click = converse.card_click
       if (!click) return { ...base, observed: 'card-click 步未跑' }
+      if (TURN_ENV_CODES.has(String(click.code))) return { ...base, observed: `card-click 轮次没跑成（${click.code}），按 not_run 处理` }
       const autoSend = (click as { auto_send?: boolean }).auto_send
       const fillNotSend = (click as { fill_not_send?: boolean }).fill_not_send
       const turnDone = (click as { turn_completed?: boolean }).turn_completed
@@ -627,11 +680,20 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
     if (scenarioId === 'APPNAME-01') {
       const labels = converse.label_match
       if (!labels) return { ...base, observed: 'label_match 未记录' }
-      const newUi = Object.values(labels.app1).every((label) => label === null || /在右侧打开|保存到本机|保存到空间/.test(label))
+      if (converse.app1_turn && TURN_ENV_CODES.has(String(converse.app1_turn.code))) {
+        return { ...base, observed: `app1 轮次没跑成（${converse.app1_turn.code}），按 not_run 处理` }
+      }
+      const home = inputs.home_scan
+      const canvas = home?.canvas_mentions
+      if (typeof canvas?.home !== 'boolean' || typeof canvas?.settings_tools !== 'boolean') {
+        return { ...base, observed: 'home-scan 未跑或缺「画布」读数，无法核对 APPNAME-01 的无「画布」要件' }
+      }
+      const allThreeNew = labels.app1.open === '在右侧打开' && labels.app1.saveDevice === '保存到本机' && labels.app1.saveSpace === '保存到空间'
+      const canvasAbsent = canvas.home === false && canvas.settings_tools === false
       return {
         ...base,
-        status: labels.expected_new_ui && newUi ? 'passed' : 'failed',
-        observed: `app1 卡片按钮命中：${JSON.stringify(labels.app1)}；期望新文案=${labels.expected_new_ui}。全文含「画布」见 home-scan`,
+        status: allThreeNew && canvasAbsent ? 'passed' : 'failed',
+        observed: `app1 卡片三按钮：open=${labels.app1.open ?? '未读到'}，saveDevice=${labels.app1.saveDevice ?? '未读到'}，saveSpace=${labels.app1.saveSpace ?? '未读到'}（期望 在右侧打开/保存到本机/保存到空间）；「画布」出现：首页=${canvas.home ? '是' : '否'}，工具页=${canvas.settings_tools ? '是' : '否'}`,
         evidence: ['converse/app1/result.json', 'home-scan/result.json'],
       }
     }
@@ -640,6 +702,9 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
   if (coverage.phase === 'toggles') {
     const toggles = inputs.toggles
     if (!toggles) return { ...base, observed: 'toggles 阶段未跑' }
+    if (toggles.status !== undefined && toggles.status !== 'ok') {
+      return { ...base, observed: `toggles 阶段没跑成（status=${toggles.status}），按 not_run 处理`, evidence: ['toggles/result.json'] }
+    }
     if (scenarioId === 'APPNAME-04') {
       const labels = toggles.toggle_labels
       if (!labels || (!labels.inline && !labels.app)) return { ...base, observed: '开关行标签未读到' }
@@ -651,9 +716,16 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
     if (scenarioId === 'APPSKILL-09') {
       const inline = toggles.inline_off
       const app = toggles.app_off
-      if (!inline || !app) return { ...base, observed: '关开关步未跑全' }
+      if (!inline || !app) return { ...base, observed: '关开关步未跑全', evidence: ['toggles/result.json'] }
+      const restoredOk = toggles.restored?.inline?.checked_after === true && toggles.restored?.app?.checked_after === true
+      if (!restoredOk) return { ...base, observed: '两个开关未确认恢复为开（环境问题），按 not_run 处理', evidence: ['toggles/result.json'] }
+      if (TURN_ENV_CODES.has(String(inline.code)) || TURN_ENV_CODES.has(String(app.code)) || inline.turn_failed || app.turn_failed) {
+        const codes = [inline.code, app.code].filter((code) => code).join('、')
+        return { ...base, observed: `关开关后的模型轮次没跑成（${codes || '环境失败'}），按 not_run 处理`, evidence: ['toggles/result.json'] }
+      }
       const passed = Boolean(inline.passed && app.passed)
-      const observed = `关内联卡片开关：${inline.card_rendered ? '仍渲染了卡片' : '未渲染卡片'}；关应用开关：${app.app_card_appeared ? '仍出现应用卡片' : '未出现应用卡片'}，回复提及应用功能=${app.reply_mentions_app === null ? '?' : app.reply_mentions_app ? '是' : '否'}`
+      const mention = (value: boolean | null | undefined): string => (value === null || value === undefined ? '?' : value ? '是' : '否')
+      const observed = `关内联卡片开关：${inline.card_rendered ? '仍渲染了卡片' : '未渲染卡片'}（本轮回复 ${inline.new_reply_chars ?? '?'} 字，回复提及缺失工具=${mention(inline.reply_mentions_missing_tool)}）；关应用开关：${app.app_card_appeared ? '仍出现应用卡片' : '未出现应用卡片'}（本轮回复 ${app.new_reply_chars ?? '?'} 字，回复提及应用功能=${mention(app.reply_mentions_app)}，提及缺失工具=${mention(app.reply_mentions_missing_tool)}）；两开关已恢复为开`
       return { ...base, status: passed ? 'passed' : 'failed', observed, evidence: ['toggles/result.json'] }
     }
     return base
@@ -703,7 +775,8 @@ export function validateAppsRefactorCases(parsed: unknown): string[] {
     return issues
   }
   const allowedPhases = ['converse', 'evidence', 'toggles', 'home-scan', 'restart', 'deferred']
-  const seenScenarios = new Set<string>()
+  const scenarioCounts = new Map<string, number>()
+  const caseIds = new Set<string>()
   for (const [index, raw] of cases.entries()) {
     const c = raw as Record<string, unknown>
     const meta = c?.meta as Record<string, unknown> | undefined
@@ -716,6 +789,10 @@ export function validateAppsRefactorCases(parsed: unknown): string[] {
       if (!ok) issues.push(`${where} ${message}`)
     }
     need(typeof meta.case_id === 'string' && /^ACC-CLIENT-APPS-REFORM-\d{2}$/.test(meta.case_id as string), 'case_id 不是 ACC-CLIENT-APPS-REFORM-NN')
+    if (typeof meta.case_id === 'string' && meta.case_id.length > 0) {
+      if (caseIds.has(meta.case_id)) issues.push(`${where} case_id 重复：${meta.case_id}`)
+      caseIds.add(meta.case_id)
+    }
     need(typeof meta.title === 'string' && (meta.title as string).length > 0, 'title 缺失')
     need(meta.source_card === 'POO-339', 'source_card 必须是 POO-339')
     const scenarioIds = Array.isArray(meta.scenario_ids) ? (meta.scenario_ids as unknown[]) : []
@@ -732,17 +809,21 @@ export function validateAppsRefactorCases(parsed: unknown): string[] {
     need(typeof c.space_kind === 'string' && (c.space_kind as string).length > 0, 'space_kind 缺失')
     need(typeof c.phase === 'string' && allowedPhases.includes(c.phase as string), `phase 取值必须是 ${allowedPhases.join('/')}`)
     need(typeof c.expect === 'object' && c.expect !== null, 'expect 缺失')
-    for (const s of scenarioIds) seenScenarios.add(String(s))
+    for (const s of scenarioIds) scenarioCounts.set(String(s), (scenarioCounts.get(String(s)) ?? 0) + 1)
   }
-  // 33 个场景必须恰好都被覆盖一次。
+  // 33 个场景必须每个恰好被引用一次（N1：不许缺失、重复或多余）。
   const all: string[] = []
   for (let n = 1; n <= 11; n++) all.push(`APPNAME-${String(n).padStart(2, '0')}`)
   for (let n = 1; n <= 12; n++) all.push(`APPTAB-${String(n).padStart(2, '0')}`)
   for (let n = 1; n <= 10; n++) all.push(`APPSKILL-${String(n).padStart(2, '0')}`)
   for (const id of all) {
-    if (!seenScenarios.has(id)) issues.push(`缺场景 ${id}`)
+    const count = scenarioCounts.get(id) ?? 0
+    if (count === 0) issues.push(`缺场景 ${id}`)
+    else if (count > 1) issues.push(`场景 ${id} 被引用了 ${count} 次，应恰好 1 次`)
   }
-  if (seenScenarios.size !== all.length) issues.push(`场景编号出现了 ${seenScenarios.size} 个，应为 ${all.length} 个（不得重复或多余）`)
+  for (const id of scenarioCounts.keys()) {
+    if (!all.includes(id)) issues.push(`多余场景 ${id}（不在 33 个验收场景内）`)
+  }
   return issues
 }
 
@@ -877,16 +958,23 @@ export interface ThreadReading {
   sendButton: boolean
   userMessages: number
   userMessageHeads: string[]
+  /** 整条会话累计的助手输出量（轮次容器文字减用户气泡文字）。 */
   assistantChars: number
   webviews: WebviewReading[]
   appCardButtons: ButtonLabelMatch[]
   appCards: AppCardReading[]
   canvasPlaceholders: string[]
-  genUiBlocks: number
+  /** render_ui 卡片容器数（GenUICard 容器签名：rounded-[8px] + overflow-hidden + border 且含按钮；应用卡片同签名）。 */
+  genuiCards: number
   datatableBlocks: DatatableReading[]
   nativeCanvasSurface: number
   banners: string[]
+  /** 会话区文字的末 3000 字（tail，不是固定前窗）。 */
   text: string
+  /** 最后一个轮次容器里的助手输出（本轮新增回答，M1/H1 用）。 */
+  lastTurnText: string
+  /** 最后一条用户消息的头 120 字（M7/N2 用）。 */
+  lastTurnUserText: string
 }
 
 /** 读会话线程的全部旅程相关读数（一次 evaluate，避免多次往返）。 */
@@ -903,8 +991,7 @@ export async function readThread(main: CdpSession): Promise<ThreadReading> {
       const sessionMatch = src.match(/[?&]poloSession=([^&#]+)/)
       return { src_tail: src.slice(-110), appId: appMatch ? appMatch[1] : null, sessionId: sessionMatch ? decodeURIComponent(sessionMatch[1]) : null, partition: (w.getAttribute('partition') || '').slice(0, 60) }
     })
-    const kinds = ['open', 'saveDevice', 'saveSpace', 'showInPane', 'openedInPane']
-    const patterns = [${JSON.stringify([LABELS.open.source, LABELS.saveDevice.source, LABELS.saveSpace.source, LABELS.showInPane.source, LABELS.openedInPane.source])}]
+    ${buttonClassifySnippet()}
     const cardButtons = Array.from(document.querySelectorAll('button')).flatMap((b) => {
       const t = text(b)
       const hit = patterns.findIndex((re) => new RegExp(re).test(t))
@@ -937,6 +1024,34 @@ export async function readThread(main: CdpSession): Promise<ThreadReading> {
       for (const inner of container.querySelectorAll('[class*="group/msg"]')) usersInTurn += text(inner).length
       assistantChars += Math.max(0, text(container).length - usersInTurn)
     }
+    // 本轮（最后一条用户消息）的助手输出与最后一条用户消息。实测所有气泡可能共用
+    // 同一个祖先容器，所以取「容器全文里最后一个用户气泡文字之后的部分」——那才是
+    // 本轮新增的回答（尾部的复制/Markdown 等消息工具标签会带上约 12 字，无碍判定）。
+    const containerList = Array.from(turnContainers)
+    const lastContainer = containerList.length > 0 ? containerList[containerList.length - 1] : null
+    let lastTurnText = lastContainer ? text(lastContainer) : ''
+    const lastBubbles = Array.from(document.querySelectorAll('[class*="group/msg"]'))
+    const lastTurnUserText = lastBubbles.length > 0 ? text(lastBubbles[lastBubbles.length - 1]).slice(0, 120) : ''
+    if (lastContainer && lastBubbles.length > 0) {
+      const lastBubbleText = text(lastBubbles[lastBubbles.length - 1])
+      const at = lastBubbleText ? lastTurnText.lastIndexOf(lastBubbleText) : -1
+      if (at >= 0) lastTurnText = lastTurnText.slice(at + lastBubbleText.length)
+    }
+    // 内联 render_ui 卡片容器（GenUICard 容器类组合，产品源码实测；原 [data-gen-ui]
+    // 等三个属性在产品里不存在，读数恒 0）。应用卡片容器同签名但内含 genui webview，
+    // 不算在这里——应用卡片走 webviews 读数（toggles 的内联开关步只该看内联卡片）。
+    const cardContainers = new Set()
+    for (const b of document.querySelectorAll('button')) {
+      let el = b.parentElement
+      for (let i = 0; i < 6 && el; i++) {
+        const cl = el.classList
+        if (cl.contains('rounded-[8px]') && cl.contains('overflow-hidden') && cl.contains('border')) {
+          if (!el.querySelector('webview')) cardContainers.add(el)
+          break
+        }
+        el = el.parentElement
+      }
+    }
     return {
       route: decodeURIComponent((location.href.split('route=')[1] || '')).slice(-140),
       running: Boolean(stop),
@@ -948,11 +1063,13 @@ export async function readThread(main: CdpSession): Promise<ThreadReading> {
       appCardButtons: cardButtons,
       appCards: cards,
       canvasPlaceholders: cards.map((c) => c.appId),
-      genUiBlocks: document.querySelectorAll('[data-gen-ui], [data-genui-card], [data-render-ui]').length,
+      genuiCards: cardContainers.size,
       datatableBlocks: tables,
       nativeCanvasSurface: document.querySelectorAll(${JSON.stringify(SELECTORS.nativeCanvasSurface)}).length,
       banners: banners.slice(0, 10),
-      text: text(mainPane).slice(0, 3000),
+      text: text(mainPane).slice(-3000),
+      lastTurnText,
+      lastTurnUserText,
     }
   })()`)
 }
@@ -976,19 +1093,29 @@ export interface CardButtonFacts {
   text: string
   testid: string
   disabled: boolean
+  /** 命中的请求文字（按钮文字包含它；实测模型会给按钮加 emoji 前缀，如「📝 写周报」）。 */
+  matched_texts: string[]
   /** 从按钮往上 4 层的容器标记（test id / data-ca-block-type / 类名片段）。 */
   ancestors: string[]
 }
 
-/** 按精确文字找界面卡片的按钮（action-buttons 卡的按钮没有 test id），并记录卡片 DOM 标记。 */
-export async function findButtonsByExactTexts(main: CdpSession, texts: readonly string[]): Promise<CardButtonFacts[]> {
+/**
+ * 按「包含请求文字」找界面卡片的按钮（action-buttons 卡的按钮没有 test id；实测模型
+ * 常给按钮加 emoji 前缀，精确相等会漏），并记录卡片 DOM 标记。
+ * 排除用户消息气泡里的按钮——气泡里的按钮元素会带上整条消息文字，包含请求词时会把
+ * 「用户自己输入的话」误判成卡片按钮（2026-12-12 toggles 实测）。
+ */
+export async function findButtonsByTexts(main: CdpSession, texts: readonly string[]): Promise<CardButtonFacts[]> {
   return evaluate<CardButtonFacts[]>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const wanted = new Set(${JSON.stringify(texts)})
+    const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
+    const wanted = ${JSON.stringify(texts)}
     const out = []
     for (const b of document.querySelectorAll('button')) {
+      if (inUserBubble(b)) continue
       const t = text(b)
-      if (!wanted.has(t)) continue
+      const matched = wanted.filter((w) => t.includes(w))
+      if (matched.length === 0) continue
       const r = b.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) continue
       const ancestors = []
@@ -1001,7 +1128,7 @@ export async function findButtonsByExactTexts(main: CdpSession, texts: readonly 
         ancestors.push((tag ?? String(el.tagName).toLowerCase() + '.' + String(el.className || '').split(' ').slice(0, 2).join('.')))
         el = el.parentElement
       }
-      out.push({ text: t, testid: b.getAttribute('data-testid') || '', disabled: Boolean(b.disabled), ancestors })
+      out.push({ text: t.slice(0, 60), testid: b.getAttribute('data-testid') || '', disabled: Boolean(b.disabled), matched_texts: matched, ancestors })
     }
     return out
   })()`).catch(() => [])
@@ -1030,9 +1157,7 @@ export async function readAppCardSummariesStable(main: CdpSession, timeoutMs = 1
 export async function readAppCardSummaries(main: CdpSession): Promise<AppCardReading[]> {
   return evaluate<AppCardReading[]>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const kinds = ['open', 'saveDevice', 'saveSpace', 'showInPane', 'openedInPane']
-    const patterns = [${JSON.stringify([LABELS.open.source, LABELS.saveDevice.source, LABELS.saveSpace.source, LABELS.showInPane.source, LABELS.openedInPane.source])}]
-    const classify = (t) => { const hit = patterns.findIndex((re) => new RegExp(re).test(t)); return hit < 0 ? null : kinds[hit] }
+    ${buttonClassifySnippet()}
     const out = []
     for (const w of document.querySelectorAll('webview')) {
       const src = w.getAttribute('src') || ''
@@ -1098,17 +1223,29 @@ export async function waitTurnEnd(
   return { reading, elapsedMs: Date.now() - startMs, sawRunning: state.sawRunning, timedOut: false }
 }
 
+/** turnFailed 的可选上下文：发送前读数（本轮产出 = 现在读数 − 之前读数，M1）。 */
+export interface TurnFailureContext {
+  /** 这轮真的跑起来过（见到停止按钮）。 */
+  sawRunning?: boolean
+  /** 发送前的读数；给定时用差值判「本轮有没有产出」，不给定时按累计值判。 */
+  before?: Pick<ThreadReading, 'assistantChars' | 'webviews' | 'genuiCards'>
+}
+
 /**
- * 轮次失败的软判定（探针事实）：空闲后没有任何助手输出且页面有错误横幅/限流字样
+ * 轮次失败的软判定（探针事实）：空闲后本轮没有任何新增产出且页面有错误横幅/限流字样
  * → TURN_FAILED（上游限流/服务暂不可用，不算产品失败，不算通过）。
  * 「Service Error: The AI service is temporarily unavailable」是实测的横幅原文；
  * 它会留在上一轮的位置，所以这一轮真的跑过（sawRunning）时必须同时没有产出才判失败。
+ * 文本判定优先用本轮容器（lastTurnText），不再从整条会话的固定前窗取。
  */
-export function turnFailed(reading: ThreadReading, opts: { sawRunning?: boolean } = {}): boolean {
-  const tail = reading.text.slice(-1500)
+export function turnFailed(reading: ThreadReading, opts: TurnFailureContext = {}): boolean {
+  const tail = ((reading.lastTurnText || '').trim().length > 0 ? reading.lastTurnText : reading.text).slice(-1500)
   const serviceError = /Service Error|服务暂时不可用|temporarily unavailable/i.test(tail)
   const bannerish = reading.banners.length > 0 || /失败|错误|限流|rate.?limit|稍后再试|暂时无法/.test(tail.slice(-1200))
-  const noOutput = reading.assistantChars === 0 && reading.webviews.length === 0
+  const newAssistant = opts.before ? reading.assistantChars - opts.before.assistantChars : reading.assistantChars
+  const newWebviews = opts.before ? reading.webviews.length - opts.before.webviews.length : reading.webviews.length
+  const newCards = opts.before ? reading.genuiCards - opts.before.genuiCards : reading.genuiCards
+  const noOutput = newAssistant <= 0 && newWebviews <= 0 && newCards <= 0
   if (opts.sawRunning) return noOutput && (bannerish || serviceError)
   return (noOutput && bannerish) || serviceError
 }
@@ -1160,7 +1297,23 @@ export async function startNewSession(main: CdpSession, timeoutMs = 30_000): Pro
   await waitFor(main, '新会话输入框', timeoutMs, `Boolean(document.querySelector(${JSON.stringify(SELECTORS.composer)}))`)
   // 会话 id 只在第一条消息发出后才出现在路由里（探针实测），这里不等路由；
   // 各步骤的 session_id 取自 sendAndAwaitTurn 之后的一次读数。
+  // M7：断言真的切到了空会话（输入框在、且一条用户消息都没有）——轮询等 UI 切干净，
+  // 超时还看到旧消息就抛错：消息会发进旧会话，本轮证据全部作废。
+  const emptySessionExpression = `(() => {
+    const composer = document.querySelector(${JSON.stringify(SELECTORS.composer)})
+    const bubbles = document.querySelectorAll('[class*="group/msg"]').length
+    return Boolean(composer) && bubbles === 0
+  })()`
+  try {
+    await waitFor(main, '空会话（输入框在且无用户消息）', 12_000, emptySessionExpression, 400)
+  } catch (error) {
+    const reading = await readThread(main)
+    throw new CdpError(`新建会话没生效：12 秒后会话里仍有 ${reading.userMessages} 条用户消息（最后一条=${reading.lastTurnUserText.slice(0, 40) || '?'}），消息会发进旧会话（${error instanceof Error ? error.message : String(error)}）`)
+  }
   await sleep(800)
+  if (((await composerText(main)).trim()).length > 0) {
+    throw new CdpError('新建会话没生效：输入框里有残留草稿文字')
+  }
 }
 
 /** 从页面 URL 读当前会话 id（route=allSessions%2Fsession%2F<sessionId>）。 */
@@ -1178,10 +1331,11 @@ export async function clickTextButton(
 ): Promise<{ x: number; y: number; title: string; text: string } | null> {
   const finder = `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
     const scope = ${JSON.stringify(scopedSelector)} ? document.querySelector(${JSON.stringify(scopedSelector)}) : document
     if (!scope) return null
     const re = new RegExp(${JSON.stringify(regexSource)})
-    const buttons = Array.from(scope.querySelectorAll('button')).filter((b) => re.test(text(b)))
+    const buttons = Array.from(scope.querySelectorAll('button')).filter((b) => !inUserBubble(b) && re.test(text(b)))
     for (const b of buttons) {
       const r = b.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) continue
@@ -1245,7 +1399,8 @@ export async function closeSettings(main: CdpSession): Promise<void> {
 export interface ToggleRowReading {
   label: string
   description: string
-  checked: boolean
+  /** 当前态；读不到控件时是 null（未知），不是 OFF。 */
+  checked: boolean | null
 }
 
 /** 读工具页全部开关行（标签 + 描述 + 当前态）。 */
@@ -1258,7 +1413,7 @@ export async function readToggleRows(main: CdpSession): Promise<ToggleRowReading
       return {
         label: blocks.length > 0 ? ((blocks[0] && blocks[0].textContent) || '').replace(/\\s+/g, ' ').trim() : ((label && label.textContent) || '').trim(),
         description: blocks.length > 1 ? ((blocks[1] && blocks[1].textContent) || '').replace(/\\s+/g, ' ').trim() : '',
-        checked: control ? control.getAttribute('aria-checked') === 'true' || control.getAttribute('data-state') === 'checked' : false,
+        checked: control ? control.getAttribute('aria-checked') === 'true' || control.getAttribute('data-state') === 'checked' : null,
       }
     })
   })()`)
@@ -1266,10 +1421,17 @@ export async function readToggleRows(main: CdpSession): Promise<ToggleRowReading
 
 /** 把某一行开关翻到 want 状态（点了之后核对，没到位重试一次）。 */
 export async function setToggle(main: CdpSession, labelMatcherSource: string, want: boolean): Promise<{ row: ToggleRowReading | null; flipped: boolean }> {
+  // 行匹配只对「标签」（label 第一个子块的文字），与 readToggleRows 的提取一致；
+  // 之前用整个 label 的 textContent（标签+描述），描述里出现相近词时会错行。
   const matchRow = `(() => {
     const rows = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.settingsRow)}))
     const re = new RegExp(${JSON.stringify(labelMatcherSource)})
-    return rows.findIndex((row) => re.test(((row.querySelector('label')?.textContent) || '')))
+    return rows.findIndex((row) => {
+      const label = row.querySelector('label')
+      const blocks = label ? Array.from(label.children) : []
+      const label_text = blocks.length > 0 ? ((blocks[0] && blocks[0].textContent) || '').replace(/\\s+/g, ' ').trim() : ((label && label.textContent) || '').trim()
+      return re.test(label_text)
+    })
   })()`
   const index = await evaluate<number>(main, matchRow)
   if (typeof index !== 'number' || index < 0) return { row: null, flipped: false }
@@ -1313,15 +1475,23 @@ export async function setToggle(main: CdpSession, labelMatcherSource: string, wa
   return { row, flipped }
 }
 
-/** 回首页（顶栏首页页签）。 */
+/** 回首页（M5：先收起可能开着的设置面；项目页签没有顶栏，先点角落「返回首页」，普通页签用顶栏首页页签）。 */
 export async function openHome(main: CdpSession, timeoutMs = 30_000): Promise<void> {
-  await clickSelector(main, SELECTORS.homeTab, 15_000)
-  await waitFor(main, '首页标题出现', timeoutMs, `Boolean(document.querySelector(${JSON.stringify(SELECTORS.homeDirectoryTitle)}))`)
+  await closeSettings(main)
+  const cornerHome = await evaluate<boolean>(main, `Boolean(document.querySelector('[data-testid="project-home-button"]'))`).catch(() => false)
+  if (cornerHome) await clickSelector(main, '[data-testid="project-home-button"]', 15_000).catch(() => undefined)
+  else await clickSelector(main, SELECTORS.homeTab, 15_000)
+  // 改名后界面的应用分区标题（home-apps-title=「空间应用」）；顺带接受「我的应用」分区。
+  await waitFor(main, '首页分区出现', timeoutMs, `Boolean(document.querySelector(${JSON.stringify(SELECTORS.homeAppsTitle)}) || document.querySelector(${JSON.stringify(SELECTORS.homeMyApps)}))`)
   await sleep(800)
 }
 
 export interface HomeSectionsReading {
+  /** 应用目录分区标题（改名后 = home-apps-title 的「空间应用」）。 */
   directory_title: string
+  /** 标题读自哪个 test id（留档：home-directory-title 是页面 h1「首页」，不是分区标题）。 */
+  directory_title_source: string
+  page_title: string | null
   my_apps: {
     present: boolean
     title: string | null
@@ -1333,7 +1503,7 @@ export interface HomeSectionsReading {
   canvas_matches: string[]
 }
 
-/** 读首页分区标题（目录标题、我的应用标题/副标题/计数/卡片数）与「画布」出现事实。 */
+/** 读首页分区标题（应用目录标题、我的应用标题/副标题/计数/卡片数）与「画布」出现事实。 */
 export async function readHomeSections(main: CdpSession): Promise<HomeSectionsReading> {
   return evaluate<HomeSectionsReading>(main, `(() => {
     const text = (sel) => { const el = document.querySelector(sel); return el ? ((el.textContent) || '').replace(/\\s+/g, ' ').trim() : null }
@@ -1347,8 +1517,14 @@ export async function readHomeSections(main: CdpSession): Promise<HomeSectionsRe
     while ((m = re.exec(body)) !== null && canvasMatches.length < 8) {
       canvasMatches.push(body.slice(Math.max(0, m.index - 20), m.index + 22).replace(/\\s+/g, ' '))
     }
+    // 目录标题读应用分区标题 home-apps-title（实测「空间应用」）；它缺席时才退回
+    // home-directory-title（那是页面 h1「首页」，旧读数把它误当目录标题）。
+    const appsTitle = text(${JSON.stringify(SELECTORS.homeAppsTitle)})
+    const directoryTitle = appsTitle ?? text(${JSON.stringify(SELECTORS.homeDirectoryTitle)}) ?? ''
     return {
-      directory_title: text(${JSON.stringify(SELECTORS.homeDirectoryTitle)}) ?? '',
+      directory_title: directoryTitle,
+      directory_title_source: appsTitle !== null ? 'home-apps-title' : 'home-directory-title',
+      page_title: text(${JSON.stringify(SELECTORS.homeDirectoryTitle)}),
       my_apps: {
         present: Boolean(myApps),
         title: text(${JSON.stringify(SELECTORS.homeMyAppsTitle)}),
@@ -1363,24 +1539,6 @@ export async function readHomeSections(main: CdpSession): Promise<HomeSectionsRe
 }
 
 // ------------------------------------------------------------------ 应用卡片与目标附着
-
-export interface AppCardsReading {
-  webviews: WebviewReading[]
-  cards: AppCardReading[]
-}
-
-/** 当前会话里的应用卡片：webview 载体 + 占位/按钮（appId、标题、按钮标签归类）。 */
-export async function findAppCards(main: CdpSession): Promise<AppCardsReading> {
-  const reading = await readThread(main)
-  const cards: AppCardReading[] = reading.appCards.map((card) => ({ ...card }))
-  // 非 inPane 的内嵌卡片：从 webview 出发找最近的卡片容器（有标题行按钮的那个）。
-  for (const webview of reading.webviews) {
-    if (!webview.appId) continue
-    if (cards.some((card) => card.appId === webview.appId)) continue
-    cards.push({ appId: webview.appId, title: '', inPane: false, buttons: [] })
-  }
-  return { webviews: reading.webviews, cards }
-}
 
 /** 附着到 /genui-apps/<appId>/index.html 的 webview 目标；没有就返回 null。 */
 export async function attachAppTarget(cdp: CdpClient, appId: string, timeoutMs = 20_000): Promise<{ session: CdpSession; target: CdpTargetInfo } | null> {
@@ -1418,10 +1576,30 @@ export interface RestartResult {
   old_pid: number
 }
 
+/** 探测 127.0.0.1:<port> 是否空闲（连得上=被占用）。 */
+function isPortFree(port: number, timeoutMs = 2000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ port, host: '127.0.0.1' })
+    let settled = false
+    const done = (free: boolean): void => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolve(free)
+    }
+    socket.on('connect', () => done(false))
+    socket.on('error', () => done(true))
+    socket.setTimeout(timeoutMs, () => done(true))
+  })
+}
+
 /**
  * 保留实例目录的重启（port 自 restart-preserve.ts 探针）：
- * 经 CDP menuQuit 干净退出 → 等进程消失 → 同一套隔离环境原地拉起 →
- * 等新调试端口 → 更新 session.json 的 pid / debug_port / cdp_ws_url（0600）。
+ * 先预检 --new-port 空闲（被占用直接失败，不动任何东西——否则可能连去别的实例，
+ * 之后的 stop 会退出那个实例）→ CDP menuQuit 干净退出 → 等进程消失 →
+ * 同一套隔离环境原地拉起 → 从本次拉起的 stderr 增量里核对 `DevTools listening on
+ * ws://127.0.0.1:<newPort>/` 确认归属 → 才更新 session.json 的 pid / debug_port /
+ * cdp_ws_url（统一落盘入口，0600）。任何失败都清理自己拉起的进程、不改 session.json。
  */
 export async function restartPreserve(
   repoRoot: string,
@@ -1432,6 +1610,15 @@ export async function restartPreserve(
   const pointer = readSessionPointer(repoRoot, instance, instanceRoot)
   const { session, instanceDir } = pointer
   const sessionFile = join(instanceDir, 'session.json')
+  // ① 端口预检：必须在退出旧进程之前——被占用就什么都不动。
+  if (!(await isPortFree(newPort))) {
+    throw new LiveAdminError(
+      'RESTART_PORT_NOT_FREE',
+      `--new-port ${newPort} 已被占用（疑似另一个实例的调试端口）。为避免连错实例，本次重启不做任何动作；换一个空闲端口再试`,
+      1,
+      '用 lsof -nP -iTCP:<端口> -sTCP:LISTEN 看占用者。',
+    )
+  }
   const { cdp, main } = await connectMain(session)
   try {
     await evaluate(main, '(() => { window.electronAPI.menuQuit(); return true })()')
@@ -1455,6 +1642,10 @@ export async function restartPreserve(
   const electronShim = join(repoRoot, 'node_modules', '.bin', 'electron')
   const electronBin = existsSync(electronReal) ? electronReal : electronShim
   const stderrFile = join(instanceDir, 'run', 'client-stderr-restart.log')
+  ensureDir(join(instanceDir, 'run'))
+  // 记录本次 spawn 前的文件长度：只在新进程写入的增量里找 DevTools 监听行，确认归属。
+  let previousLength = 0
+  try { previousLength = statSync(stderrFile).size } catch { previousLength = 0 }
   const fd = openSync(stderrFile, 'a', 0o600)
   const child = spawn(electronBin, [`--remote-debugging-port=${newPort}`, session.marker], {
     cwd: repoRoot,
@@ -1463,20 +1654,42 @@ export async function restartPreserve(
     detached: true,
   })
   child.unref()
-
-  let ws = ''
-  for (let i = 0; i < 80; i++) {
-    try {
-      ws = await fetchBrowserWsUrl(newPort, 2000)
-      break
-    } catch {
+  try {
+    // ② 归属确认：约 200 秒内，本次 spawn 之后的 stderr 增量里必须出现本端口的监听行。
+    const devtoolsMarker = `DevTools listening on ws://127.0.0.1:${newPort}/`
+    let confirmed = false
+    const deadline = Date.now() + 200_000
+    while (Date.now() < deadline) {
+      let chunk = ''
+      try {
+        chunk = readFileSync(stderrFile).subarray(previousLength).toString('utf8')
+      } catch { /* 还没写出来就继续等 */ }
+      if (chunk.includes(devtoolsMarker)) {
+        confirmed = true
+        break
+      }
+      // 进程已经退了还没监听行 → 不可能再确认，立刻失败。
+      const alive = spawnSync('ps', ['-p', String(child.pid)], { encoding: 'utf8' }).stdout?.includes(String(child.pid)) ?? false
+      if (!alive) break
       await sleep(500)
     }
+    if (!confirmed) {
+      throw new CdpError(`重启：约 200 秒内没在本次拉起进程（pid=${child.pid}）的 stderr 增量里看到「${devtoolsMarker}」，不能确认端口归属，不改 session.json`)
+    }
+    const ws = await fetchBrowserWsUrl(newPort, 10_000)
+    const next: SessionInfo = { ...session, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws }
+    writePrivateJson(sessionFile, next)
+    return { ok: true, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws, old_pid: session.pid }
+  } catch (error) {
+    // 失败时清理自己拉起的进程（别留一个连不上也停不掉的孤儿）。
+    try { process.kill(child.pid as number, 'SIGTERM') } catch { /* 已经退了 */ }
+    await sleep(1500)
+    try { process.kill(child.pid as number, 'SIGKILL') } catch { /* 已经退了 */ }
+    throw error
+  } finally {
+    // 子进程已持有自己的 fd 副本，父进程这关掉（N8）。
+    closeSync(fd)
   }
-  if (!ws) throw new CdpError(`重启：新调试端口 ${newPort} 40 秒内不可用`)
-  const next: SessionInfo = { ...session, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws }
-  writeFileSync(sessionFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-  return { ok: true, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws, old_pid: session.pid }
 }
 
 // ------------------------------------------------------------------ 会话文件定位（evidence 用）
