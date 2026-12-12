@@ -163,7 +163,7 @@ export function registerGenUiHandlers(server: RpcServer, deps: GenUiDeps = {}): 
   }
 
   // POO-265 U5: the audit body is shared with browserArea.pinCanvasTab —
-  // the ⋯ menu's 「固定到标签页」 runs the SAME gate and writes the SAME
+  // the ⋯ menu's 「保存到本机」 runs the SAME gate and writes the SAME
   // audit line (the flow is forwarded, not changed).
   server.handle(RPC_CHANNELS.genui.AUDIT_APP_PIN, (ctx, request: GenUiAppPinAuditRequest): Promise<GenUiAppPinAuditResult> => {
     return auditGenUiAppPin(ctx, deps, request)

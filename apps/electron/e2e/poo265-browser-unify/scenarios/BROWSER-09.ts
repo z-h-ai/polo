@@ -1,12 +1,12 @@
 /**
- * BROWSER-09 (U5, C1-A) 助手生成界面：出现画布标签页；不再出现「画布 | 浏览器」切换条；「固定到标签页」仍可用。
+ * BROWSER-09 (U5, C1-A) 助手生成界面：出现画布标签页；不再出现「画布 | 浏览器」切换条；「保存到本机」仍可用。
  *
  * 通过 GenUiAppCard 的同一条 CustomEvent 路径（`craft:open-genui-canvas` →
  * GenUiCanvasBridge → `browserArea.openCanvasTab`）打开画布标签页，断言：
  * - 画布标签页出现并激活，右栏展开（Spec D10「新建 / 切换 + 展开右栏」）；
  * - 「画布 | 浏览器」切换条不再出现（DOM 查询为空）；
  * - 载体挂载（native-canvas-surface 槽 + 真实 BrowserView 载体）；
- * - 「固定到标签页」可用：⋯ 菜单项走到安装流程的 IPC（audit 腿
+ * - 「保存到本机」可用：⋯ 菜单项走到安装流程的 IPC（audit 腿
  *   `browserArea.pinCanvasTab` + 渲染端 install/open 腿），不真的安装；
  * - 切到别的标签页再切回，guest 内状态保留（在 guest 里写一个变量再读）。
  * 状态只读自宿主页 `window.__harness`（镜像 + DOM 查询），无语言假设。
@@ -16,7 +16,7 @@ import { delay, until, untilValue } from './helpers'
 
 export const browser09: Scenario = {
   id: 'BROWSER-09',
-  title: "助手生成界面：出现画布标签页；不再出现「画布 | 浏览器」切换条；「固定到标签页」仍可用",
+  title: "助手生成界面：出现画布标签页；不再出现「画布 | 浏览器」切换条；「保存到本机」仍可用",
   unit: "U5",
   status: 'implemented',
   async run(ctx) {
@@ -73,7 +73,7 @@ export const browser09: Scenario = {
       await until(async () => (await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)) === 'poo265-guest-state', 10000)
       ctx.check('guest accepted state before the switch', true)
 
-      // ── 4. 「固定到标签页」：⋯ 菜单 → 安装流程的 IPC 被调用（不真安装）──
+      // ── 4. 「保存到本机」：⋯ 菜单 → 安装流程的 IPC 被调用（不真安装）──
       await hostJs(`(() => {
         const menu = document.querySelector('[data-testid="browser-area-canvas-menu"]')
         if (!menu) return false
@@ -81,7 +81,8 @@ export const browser09: Scenario = {
         return true
       })()`)
       // The host page runs REAL i18n (zh-Hans) — match the ITEM, not a key:
-      // the canvas ⋯ menu has exactly one entry (「固定到标签页」).
+      // the canvas ⋯ menu has exactly one entry (「保存到本机」, POO-340
+      // renamed from 固定到标签页).
       // integ fix: click + capture the item's label in ONE DOM pass — the old
       // post-click query raced the dropdown's close and read null once the
       // menu had unmounted.
@@ -98,7 +99,7 @@ export const browser09: Scenario = {
       await until(() => ctx.canvasPinCalls().length > 0, 10000)
       const pins = await ctx.canvasPinCalls()
       const pinApp = pins[0]!.app as Record<string, unknown>
-      ctx.check('pin menu item is 「固定到标签页」 and AUDIT leg reached (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas' && typeof itemText === 'string' && itemText.includes('固定到标签页'), { pins, itemText })
+      ctx.check('pin menu item is 「保存到本机」 and AUDIT leg reached (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas' && typeof itemText === 'string' && itemText.includes('保存到本机'), { pins, itemText })
       await until(async () => {
         const calls = await hostJs('window.__harness.pinCalls()') as Array<Record<string, unknown>>
         return calls.some(c => c.leg === 'installApp' && c.appId === 'poo265-canvas')

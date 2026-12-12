@@ -43,9 +43,9 @@ mock.module('sonner', () => ({
 }))
 
 // The frozen TabShell surface double: the home branch is active, no web app
-// tabs, no pinned canvas apps (POO-154's installedApps feeds the home pinned
-// section — an absent list crashes PinnedCanvasApps and unmounts the tree),
-// the Polo assistant never opens.
+// tabs, no device-local apps (POO-340: installedApps feeds the home「我的应
+// 用」local tiles — an absent list crashes the merged grid and unmounts the
+// tree), the Polo assistant never opens.
 const openAppSpy = jest.fn()
 mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
