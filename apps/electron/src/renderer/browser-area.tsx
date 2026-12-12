@@ -42,6 +42,7 @@ import { CanvasPaneCard } from './components/app-shell/CanvasPane'
 import { useBrowserAreaSync } from './hooks/use-browser-area-sync'
 import { useBrowserPaneEvents } from './hooks/use-browser-pane-events'
 import { useBrowserAreaFocusReporting } from './hooks/use-browser-area-focus'
+import { useNativePaneOcclusion } from './hooks/use-native-pane-occlusion'
 import {
   activeTabOf,
   agentControlOperating,
@@ -199,6 +200,19 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
 
   // U7: the whole carrier is the area root.
   useBrowserAreaFocusReporting({ sessionId: mirror?.info.sessionId ?? payload.sessionId, rootRef, sync })
+
+  // r2 (review Medium-1): this window hosts the SAME native views the right
+  // pane does — the active app tab's persistent carrier (canvasPane.embed
+  // mounts it INTO this window) and, before POO-341, embedded web tabs. A
+  // native view always composites above window DOM (see the hook's header),
+  // and body-portaled surfaces — the ⋯ menu (SimpleDropdown), toasts,
+  // tooltips — land exactly over the content area. Without an occlusion
+  // report the view never yields, so the ⋯ menu's 「回到对话中显示」painted
+  // UNDER it and the menu looked dead. Main resolves both occlusion channels
+  // by the SENDING window (handlers/canvas.ts `findHost(ctx.webContentsId)` /
+  // handlers/browser.ts `resolveHostWindow`), so the carrier reports for
+  // itself — the same wiring RightSidebarPane mounts in the pane.
+  useNativePaneOcclusion(rootRef, true, activeTab?.id ?? null)
 
   if (!mirror) {
     return (
