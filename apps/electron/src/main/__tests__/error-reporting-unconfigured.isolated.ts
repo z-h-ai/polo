@@ -91,6 +91,9 @@ describe('error reporting without a build-time ingest URL (OBS-RPT-05)', () => {
 
   it('records the reporting status as configured=false in the diagnostic stream', () => {
     expect(statusRecords.some((record) => record.configured === false && record.enabled === true)).toBe(true)
+    // POO-343: without a build-time ingest URL the mirror sink never starts
+    // either — "not configured ⇒ everything off".
+    expect(statusRecords.some((record) => record.configured === false && record.sink === 'unconfigured')).toBe(true)
     expect(readDiagTail(50).some((line) => line.includes('error_reporting_status') && line.includes('"configured":false'))).toBe(true)
   })
 

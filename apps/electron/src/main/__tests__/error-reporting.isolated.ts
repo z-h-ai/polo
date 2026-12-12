@@ -215,8 +215,23 @@ describe('error reporting with a configured ingest URL', () => {
     expect(client).toBeDefined()
     expect(client?.getOptions().dsn).toBe(CONFIGURED_DSN)
     expect(statusRecords.some((record) => record.configured === true && record.enabled === true)).toBe(true)
+    // POO-343: the polo-admin mirror is initialized (the ingest URL is
+    // configured) but this config has no admin URL — the status record says
+    // the sink is unconfigured, the diagnostics page's answer to "why does
+    // the server see no client errors".
+    expect(statusRecords.some((record) => record.sink === 'unconfigured')).toBe(true)
     // The status line is in the diagnostic log too.
     expect(readDiagTail(50).some((line) => line.includes('error_reporting_status') && line.includes('"configured":true'))).toBe(true)
+    expect(readDiagTail(50).some((line) => line.includes('"sink":"unconfigured"'))).toBe(true)
+  })
+
+  it('mirrors captures into the sink without an admin URL and leaves no failure record or rejection (POO-343, CERR-06)', async () => {
+    // The captures above all went through `beforeSend` → the sink's enqueue;
+    // without an admin URL the sink is inert: nothing queued, nothing sent,
+    // and no `error_event_sink_failed` record. This await is the proof there
+    // was no unhandled rejection on the way (bun fails the test on one).
+    await afterCapture()
+    expect(readDiagTail(100).some((line) => line.includes('error_event_sink_failed'))).toBe(false)
   })
 
   it('scrubs credentials, codes, phone numbers and query strings out of captured errors (OBS-RPT-03)', () => {

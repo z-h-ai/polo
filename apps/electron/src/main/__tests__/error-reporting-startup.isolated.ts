@@ -101,6 +101,9 @@ describe('error reporting startup state (POO-227)', () => {
     // One source for the gate and the record: whatever a failed or missing
     // read falls back to is what `error_reporting_status` says.
     expect(readDiagTail(50).some(line => line.includes('"event":"error_reporting_status"') && line.includes('"configured":true') && line.includes('"enabled":false'))).toBe(true)
+    // POO-343: this config declares no admin URL, so the mirror sink is
+    // recorded as unconfigured even though the RUM ingest itself is set up.
+    expect(readDiagTail(50).some(line => line.includes('"event":"error_reporting_status"') && line.includes('"sink":"unconfigured"'))).toBe(true)
   })
 
   it('reads the toggle without repairing anything on the way', () => {
