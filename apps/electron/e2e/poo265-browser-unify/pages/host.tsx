@@ -287,6 +287,18 @@ function Harness() {
         menuItems: ['refresh', 'save-device', 'save-space', 'back-to-chat'].map((suffix) =>
           Boolean(document.querySelector(`[data-testid="browser-area-canvas-menu-${suffix}"]`)),
         ),
+        // POO-341 r2: any canvas ⋯ menu item OUTSIDE the four known entries —
+        // the menu must have NO fifth item. (The trigger carries
+        // `browser-area-canvas-menu` without the trailing dash, so the prefix
+        // match below sees items only.)
+        menuExtras: Array.from(document.querySelectorAll('[data-testid^="browser-area-canvas-menu-"]'))
+          .map((el) => el.getAttribute('data-testid') ?? '')
+          .filter((id) => ![
+            'browser-area-canvas-menu-refresh',
+            'browser-area-canvas-menu-save-device',
+            'browser-area-canvas-menu-save-space',
+            'browser-area-canvas-menu-back-to-chat',
+          ].includes(id)),
       }),
       pinCalls: () => pinCalls.map(c => ({ ...c })),
       // Spec D5: collapse / expand through the PRODUCTION entry button.

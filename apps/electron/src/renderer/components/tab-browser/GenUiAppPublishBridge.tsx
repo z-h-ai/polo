@@ -1,6 +1,6 @@
 /**
  * GenUiAppPublishBridge - Electron-side consumer of the canvas app SAVE
- * request (POO-205: 保存到我的应用, superseding the POO-104 organization
+ * request (POO-205: 保存到空间, superseding the POO-104 organization
  * publish — the shared-directory leg is now an explicit action on the home
  * 我的应用 partition, never a card-triggered remote publish).
  *

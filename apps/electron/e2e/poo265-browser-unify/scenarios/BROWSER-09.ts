@@ -7,7 +7,7 @@
  * - 「画布 | 浏览器」切换条不再出现（DOM 查询为空）；
  * - 载体挂载（native-canvas-surface 槽 + 真实 BrowserView 载体）；
  * - ⋯ 菜单恰有 刷新 / 保存到本机 / 保存到空间 / 回到对话中显示 四项
- *   （按 testid 断言）；「保存到本机」走到安装流程的 IPC（audit 腿
+ *   （按 testid 断言，无第五项）；「保存到本机」走到安装流程的 IPC（audit 腿
  *   `browserArea.pinCanvasTab` + 渲染端 install/open 腿），不真的安装；
  * - 切到别的标签页再切回，guest 内状态保留（在 guest 里写一个变量再读）。
  * 状态只读自宿主页 `window.__harness`（镜像 + DOM 查询），无语言假设。
@@ -83,7 +83,8 @@ export const browser09: Scenario = {
       })()`)
       // POO-341: the app tab's ⋯ menu has EXACTLY FOUR items — 刷新 / 保存到本机 /
       // 保存到空间 / 回到对话中显示 — asserted BY TEST ID (the two save items'
-      // label text is owned by the rename card; never assert it here).
+      // label text is owned by the rename card; never assert it here), and NO
+      // fifth item beyond them.
       await until(async () => {
         const dom = await canvasDom()
         const items = dom.menuItems as boolean[]
@@ -91,6 +92,7 @@ export const browser09: Scenario = {
       }, 10000)
       const menuDom = await canvasDom()
       ctx.check('⋯ menu has exactly the four POO-341 items (by test id)', (menuDom.menuItems as boolean[]).length === 4 && (menuDom.menuItems as boolean[]).every(Boolean), menuDom)
+      ctx.check('⋯ menu has NO fifth item beyond the four POO-341 entries', (menuDom.menuExtras as string[]).length === 0, menuDom)
       // integ fix: click + capture in ONE DOM pass — the old post-click query
       // raced the dropdown's close and read null once the menu had unmounted.
       // Click the SAVE-DEVICE item (its click bubbles from the testid span to

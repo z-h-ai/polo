@@ -458,6 +458,64 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     expect(paneCalls.canvasDestroy).toEqual([])
   })
 
+  it('POO-341: the A→B→web→B embed sequence re-embeds B (never A) when the web tab hands back', async () => {
+    // happy-dom rects are zero-sized, which the carrier's bounds report
+    // legitimately skips (< 1px guard) — give the surface a REAL rect so the
+    // canvasPane.embed calls actually fire and the sequence is observable.
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.getAttribute?.('data-testid') === 'native-canvas-surface') {
+        return { x: 10, y: 20, width: 640, height: 480, top: 20, left: 10, right: 650, bottom: 500 } as DOMRect
+      }
+      return originalGetBoundingClientRect.call(this)
+    }
+    try {
+      const store = createStore()
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: CANVAS_TAB_ID })
+      const view = mountPane(store)
+      await act(async () => {})
+      // A active: embed carries the app identity (second arg), not just the session.
+      expect(paneCalls.canvasEmbed.map((args) => (args[1] as { appId: string }).appId)).toEqual([CANVAS_APP.appId])
+
+      // A → B: B's carrier embeds; A only unembeds.
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: CANVAS_TAB_ID_B })
+      await act(async () => {})
+      expect(paneCalls.canvasEmbed.map((args) => (args[1] as { appId: string }).appId)).toEqual([CANVAS_APP.appId, CANVAS_APP_B.appId])
+
+      // B → web tab: unembed, no embed.
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: 't-web' })
+      await act(async () => {})
+      expect(paneCalls.canvasEmbed).toHaveLength(2)
+      expect(paneCalls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId], [SESSION, CANVAS_APP_B.appId]])
+
+      // web → B: the re-embed is B — NOT a stale A carrier.
+      seedArea(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+        { id: CANVAS_TAB_ID_B, kind: 'canvas', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+        { id: 't-web', title: 'Docs', url: 'https://example.com/docs' },
+      ], { activeTabId: CANVAS_TAB_ID_B })
+      await act(async () => {})
+      expect(paneCalls.canvasEmbed.map((args) => (args[1] as { appId: string }).appId)).toEqual([
+        CANVAS_APP.appId, CANVAS_APP_B.appId, CANVAS_APP_B.appId,
+      ])
+      expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalGetBoundingClientRect
+    }
+  })
+
   it('U5: closing the canvas tab asks Main (the AI-in-use confirm lives there) via closeTab on the derived id', async () => {
     const store = createStore()
     seedArea(store, [
@@ -668,6 +726,35 @@ describe('RightSidebarPane width memory and sash (Spec D1)', () => {
     // Debounce window (300ms) + slack.
     await new Promise((resolve) => setTimeout(resolve, 420))
     expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.58')
+    view.unmount()
+  })
+
+  it('POO-341 r2: an unmount inside the debounce window FLUSHES the pending width (it is not dropped)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store)
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.62)
+    await act(async () => {})
+    // Unmount BEFORE the 300ms debounce lands — the cleanup must flush the
+    // pending write, not cancel it away.
+    view.unmount()
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.62')
+  })
+
+  it('POO-341 r2: a conversation switch inside the debounce window flushes under the OLD key', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedArea(store, [{ id: 't9', title: 'Other', url: 'https://example.com/9' }], {}, 'sess-2')
+    const view = mountPane(store)
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.66)
+    await act(async () => {})
+    // Switch conversations before the debounce lands: the pending write must
+    // land under the key it was scheduled for (sess-1), not the new one.
+    view.rerender(createElement(Provider, { store }, createElement(RightSidebarPane, {
+      layoutKey: 'ws-a:sess-2', getLayoutRect: () => null,
+      currentSessionId: 'sess-2', activeWorkspaceId: WS, remoteWorkspaceId: null, visible: true,
+    } as never)))
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.66')
     view.unmount()
   })
 

@@ -75,6 +75,15 @@ import { useBrowserAreaFocusReporting } from '@/hooks/use-browser-area-focus'
 export const SIDEBAR_ONLY_WIDTH_KEY = 'sidebar-browser-only'
 /** Keyboard nudge per ArrowLeft/ArrowRight on the sash — same as CanvasPane. */
 const KEYBOARD_RATIO_STEP = 0.025
+/**
+ * One request id per save dispatch (the ⋯ menu's 「保存到本机」/「保存到空间」).
+ * `crypto.randomUUID` where it exists; the timestamped fallback keeps the
+ * prefix so a bridge log still names the dispatching flow.
+ */
+function createBridgeRequestId(prefix: 'pin' | 'publish'): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
 /** POO-341 (behavior 4): drag/keyboard width changes land in localStorage after this quiet period. */
 const WIDTH_PERSIST_DEBOUNCE_MS = 300
 const CANVAS_PANE_SPRING = { type: 'spring' as const, stiffness: 600, damping: 49 }
@@ -133,11 +142,25 @@ export function RightSidebarPane({
   // restarts — the width atom's initial value is restored from localStorage
   // (canvas-pane.ts), and every change (sash drag, keyboard nudge — both end
   // in setWidthRatio) debounce-writes the ratio back under the same key.
+  // The cleanup FLUSHES instead of dropping: a fast conversation switch (or
+  // unmount) must not discard the last width the user dragged — the pending
+  // write lands under the key it was scheduled for, synchronously.
+  const pendingWidthWriteRef = useRef<{ key: string; ratio: number } | null>(null)
   useEffect(() => {
+    const key = layoutKey || SIDEBAR_ONLY_WIDTH_KEY
+    pendingWidthWriteRef.current = { key, ratio: widthRatio }
     const timer = window.setTimeout(() => {
-      setStored(KEYS.rightPaneLayout, widthRatio, layoutKey || SIDEBAR_ONLY_WIDTH_KEY)
+      pendingWidthWriteRef.current = null
+      setStored(KEYS.rightPaneLayout, widthRatio, key)
     }, WIDTH_PERSIST_DEBOUNCE_MS)
-    return () => window.clearTimeout(timer)
+    return () => {
+      window.clearTimeout(timer)
+      const pending = pendingWidthWriteRef.current
+      if (pending) {
+        pendingWidthWriteRef.current = null
+        setStored(KEYS.rightPaneLayout, pending.ratio, pending.key)
+      }
+    }
   }, [widthRatio, layoutKey])
 
   // The conversation's browser area — Main's truth mirrored by the
@@ -319,9 +342,7 @@ export function RightSidebarPane({
   // install + open.
   const handlePinCanvas = useCallback((tab: BrowserAreaTabInfo) => {
     if (!tab.app) return
-    const requestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID()
-      : `pin-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const requestId = createBridgeRequestId('pin')
     dispatchGenUiAppPin({
       requestId,
       sessionId: mirror?.info.sessionId ?? currentSessionId ?? '',
@@ -337,9 +358,7 @@ export function RightSidebarPane({
   // saves and toasts the outcome (a menu dispatch claims no result listener).
   const handleSaveCanvasToSpace = useCallback((tab: BrowserAreaTabInfo) => {
     if (!tab.app) return
-    const requestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID()
-      : `publish-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const requestId = createBridgeRequestId('publish')
     dispatchGenUiAppPublish({
       requestId,
       sessionId: mirror?.info.sessionId ?? currentSessionId ?? '',
