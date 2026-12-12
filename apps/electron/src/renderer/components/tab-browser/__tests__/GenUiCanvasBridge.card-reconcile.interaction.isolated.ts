@@ -74,7 +74,7 @@ function makeInfo(tabs: unknown[]): Record<string, unknown> {
   }
 }
 
-const canvasTab = { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP }
+const canvasTab = { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP }
 
 let sharedStore: ReturnType<typeof createStore>
 

@@ -2050,18 +2050,23 @@ export interface ElectronAPI {
    * Detaching moves the session's canvas out of the right sidebar (which shows
    * a placeholder + return entry); closing that window by any route emits a
    * popped-out=false broadcast so the canvas returns to the sidebar.
+   * POO-341: carriers are PER APP — the controls take an optional trailing
+   * `appId`; without it the legacy session-wide spelling applies (Main acts on
+   * the session's currently mounted carrier or on all of them).
    */
   canvasPane: {
     embed(sessionId: string, app: CanvasPaneApp, bounds: BrowserEmbedBounds): Promise<void>
-    unembed(sessionId: string): Promise<void>
+    unembed(sessionId: string, appId?: string): Promise<void>
     /** POO-198: window DOM covers (or has cleared from) this window's sidebar. */
     setEmbedOcclusion(occluded: boolean): Promise<void>
-    hide(sessionId: string): Promise<void>
-    destroy(sessionId: string): Promise<void>
+    hide(sessionId: string, appId?: string): Promise<void>
+    destroy(sessionId: string, appId?: string): Promise<void>
     release(): Promise<void>
-    detachToPopup(sessionId: string, app: CanvasPaneApp): Promise<void>
-    attachFromPopup(sessionId: string): Promise<void>
-    focus(sessionId: string): Promise<void>
+    detachToPopup(sessionId: string, app: CanvasPaneApp, appId?: string): Promise<void>
+    attachFromPopup(sessionId: string, appId?: string): Promise<void>
+    focus(sessionId: string, appId?: string): Promise<void>
+    /** POO-341: reload one app's carrier page (guest back to its initial state). */
+    reload(sessionId: string, app: CanvasPaneApp): Promise<void>
     onStateChanged(callback: (state: CanvasPanePopoutState) => void): () => void
   }
 

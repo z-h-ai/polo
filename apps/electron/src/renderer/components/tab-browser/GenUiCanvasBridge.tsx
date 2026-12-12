@@ -79,7 +79,7 @@ export function GenUiCanvasBridge({ onPresented }: { onPresented?: () => void } 
     if (resolveSessionArea(store.get(browserAreaMirrorsAtom), request.sessionId, null, null)?.info.collapsed) {
       void window.electronAPI?.browserArea?.setCollapsed({ sessionId: request.sessionId, collapsed: false }).catch(() => {})
     }
-    void window.electronAPI?.browserArea?.activateTab({ sessionId: request.sessionId, tabId: browserAreaCanvasTabId(request.sessionId) }).catch(() => {})
+    void window.electronAPI?.browserArea?.activateTab({ sessionId: request.sessionId, tabId: browserAreaCanvasTabId(request.sessionId, request.appId) }).catch(() => {})
     onPresented?.()
   }, [store, onPresented])
 

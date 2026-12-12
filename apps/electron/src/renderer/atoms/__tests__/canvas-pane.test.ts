@@ -60,15 +60,15 @@ describe('canvas atoms as area-mirror derivations (POO-265 U5)', () => {
 
     seedArea(store, makeInfo([
       { id: 't-web', kind: 'web', role: 'user', title: 'Tab', url: 'https://example.com' },
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
-    ], { activeTabId: browserAreaCanvasTabId('sess-1') }))
+      { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+    ], { activeTabId: browserAreaCanvasTabId('sess-1', APP.appId) }))
     expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toEqual(APP)
 
     // Opening a NEWER app replaces the older bundle on the same tab (one
     // canvas app per conversation — the mirror is Main's truth).
     const newer = { ...APP, appId: 'app-2', version: 4 }
     seedArea(store, makeInfo([
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: newer.title, url: '', app: newer },
+      { id: browserAreaCanvasTabId('sess-1', newer.appId), kind: 'canvas', role: 'user', title: newer.title, url: '', app: newer },
     ]))
     expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toEqual(newer)
 
@@ -82,12 +82,12 @@ describe('canvas atoms as area-mirror derivations (POO-265 U5)', () => {
     expect(store.get(canvasPanePopoutAtomFamily('sess-1'))).toBeNull()
 
     seedArea(store, makeInfo([
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+      { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
     ]))
     expect(store.get(canvasPanePopoutAtomFamily('sess-1'))).toBeNull()
 
     seedArea(store, makeInfo([
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+      { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
     ], { popout: { windowId: 'w-1' } as never }))
     expect(store.get(canvasPanePopoutAtomFamily('sess-1'))).toEqual({ sessionId: 'sess-1', poppedOut: true })
   })
@@ -101,10 +101,10 @@ describe('canvas atoms as area-mirror derivations (POO-265 U5)', () => {
     expect(canvasTabOfArea(mirror)).toBeNull()
 
     seedArea(store, makeInfo([
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+      { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
     ]))
     const withCanvas = store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1')) ?? null
-    expect(canvasTabOfArea(withCanvas)).toEqual({ id: browserAreaCanvasTabId('sess-1'), app: APP, title: APP.title })
+    expect(canvasTabOfArea(withCanvas)).toEqual({ id: browserAreaCanvasTabId('sess-1', APP.appId), app: APP, title: APP.title })
   })
 
   it('width memory stays writable and isolated per key', () => {

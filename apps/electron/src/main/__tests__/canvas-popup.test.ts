@@ -179,16 +179,101 @@ describe('CanvasPopupManager', () => {
     manager.destroyAll()
   })
 
-  it('mounting a DIFFERENT app destroys the old carrier and loads the new bundle', async () => {
+  it('POO-341: mounting a SECOND app adds its own carrier — the first app\'s carrier survives (switching never destroys)', async () => {
     await manager.mountToHost('sess-1', APP, host, 'ws-main', BOUNDS)
     const first = createdViews[0]!
     const newer = { ...APP, appId: 'app-2', indexPath: '/bundles/app-2/index.html', version: 4 }
     await manager.mountToHost('sess-1', newer, host, 'ws-main', BOUNDS)
     expect(createdViews).toHaveLength(2)
-    expect(first.webContents.close).toHaveBeenCalled()
-    expect(genUiRegistrations.has(first.webContents.id)).toBe(false)
+    // app-1's carrier was NOT destroyed by app-2's embed — each app keeps its
+    // own carrier and its page state (behavior 2).
+    expect(first.webContents.close).not.toHaveBeenCalled()
+    expect(genUiRegistrations.has(first.webContents.id)).toBe(true)
     const [path] = (createdViews[1]!.webContents.loadFile.mock.calls[0]) as [string]
     expect(path).toContain('canvas-popout.html')
+    manager.destroyAll()
+  })
+
+  it('POO-341: mounting one app yields the session\'s OTHER carriers off the host but keeps them alive', async () => {
+    await manager.mountToHost('sess-1', APP, host, 'ws-main', BOUNDS)
+    const first = createdViews[0]!
+    await manager.mountToHost('sess-1', { ...APP, appId: 'app-2', indexPath: '/bundles/app-2/index.html', version: 4 }, host, 'ws-main', BOUNDS)
+    // app-1 was unmounted from the host (only the active tab's carrier sits in
+    // the window) but its view and registration are alive.
+    expect(host.views).not.toContain(first)
+    expect(first.webContents.close).not.toHaveBeenCalled()
+    // Re-embedding app-1 brings the SAME view back — the guest never remounts.
+    await manager.mountToHost('sess-1', APP, host, 'ws-main', BOUNDS)
+    expect(createdViews).toHaveLength(2)
+    expect(host.views).toContain(first)
+    manager.destroyAll()
+  })
+
+  it('POO-341: the SAME app with a changed bundle path replaces its own carrier only', async () => {
+    await manager.mountToHost('sess-1', APP, host, 'ws-main', BOUNDS)
+    const first = createdViews[0]!
+    const other = { ...APP, appId: 'app-2', indexPath: '/bundles/app-2/index.html', version: 4 }
+    await manager.mountToHost('sess-1', other, host, 'ws-main', BOUNDS)
+    const otherView = createdViews[1]!
+    const regenerated = { ...APP, indexPath: '/bundles/app-1/index-v2.html', version: 4 }
+    await manager.mountToHost('sess-1', regenerated, host, 'ws-main', BOUNDS)
+    // app-1's carrier re-created; app-2's carrier untouched.
+    expect(createdViews).toHaveLength(3)
+    expect(first.webContents.close).toHaveBeenCalled()
+    expect(otherView.webContents.close).not.toHaveBeenCalled()
+    manager.destroyAll()
+  })
+
+  it('POO-341: destroy(sessionId) without an appId destroys EVERY carrier of the session (session end)', async () => {
+    await manager.mountToHost('s1', APP, host, 'ws-main', BOUNDS)
+    await manager.mountToHost('s1', { ...APP, appId: 'app-2', indexPath: '/bundles/app-2/index.html' }, host, 'ws-main', BOUNDS)
+    expect(createdViews).toHaveLength(2)
+    manager.destroy('s1')
+    for (const view of createdViews) expect(view.webContents.close).toHaveBeenCalled()
+    expect([...genUiRegistrations.keys()]).toEqual([])
+    manager.destroyAll()
+  })
+
+  it('POO-341: destroy(sessionId, notify, appId) destroys only THAT app\'s carrier', async () => {
+    await manager.mountToHost('sess-1', APP, host, 'ws-main', BOUNDS)
+    await manager.mountToHost('sess-1', { ...APP, appId: 'app-2', indexPath: '/bundles/app-2/index.html' }, host, 'ws-main', BOUNDS)
+    const first = createdViews[0]!
+    const second = createdViews[1]!
+    states.length = 0
+    manager.destroy('sess-1', true, 'app-1')
+    expect(first.webContents.close).toHaveBeenCalled()
+    expect(second.webContents.close).not.toHaveBeenCalled()
+    expect(genUiRegistrations.has(first.webContents.id)).toBe(false)
+    expect(genUiRegistrations.has(second.webContents.id)).toBe(true)
+    // ONE state emission per call — closed stays ABSENT while another
+    // carrier (app-2, still visible) lives on.
+    expect(states).toEqual([{ sessionId: 'sess-1', poppedOut: false, isVisible: true }])
+    manager.destroyAll()
+  })
+
+  it('POO-341: reload reloads the carrier page of the requested app only', async () => {
+    await manager.mountToHost('sess-1', APP, host, 'ws-main', BOUNDS)
+    await manager.mountToHost('sess-1', { ...APP, appId: 'app-2', indexPath: '/bundles/app-2/index.html' }, host, 'ws-main', BOUNDS)
+    const first = createdViews[0]!
+    const second = createdViews[1]!
+    first.webContents.reloadIgnoringCache = mock(() => {})
+    second.webContents.reloadIgnoringCache = mock(() => {})
+    manager.reload('sess-1', APP)
+    expect(first.webContents.reloadIgnoringCache).toHaveBeenCalledTimes(1)
+    expect(second.webContents.reloadIgnoringCache).not.toHaveBeenCalled()
+    // An app without a live carrier refuses instead of silently no-oping.
+    expect(() => manager.reload('sess-1', { ...APP, appId: 'app-x', indexPath: '/bundles/app-x/index.html' })).toThrow('Open the canvas before reloading it')
+    manager.destroyAll()
+  })
+
+  it('POO-341: isPoppedOut is true when ANY carrier of the session is in a standalone window', async () => {
+    await manager.mountToHost('sess-1', APP, host, 'ws-main', BOUNDS)
+    await manager.mountToHost('sess-1', { ...APP, appId: 'app-2', indexPath: '/bundles/app-2/index.html' }, host, 'ws-main', BOUNDS)
+    expect(manager.isPoppedOut('sess-1')).toBe(false)
+    manager.detachToPopup('sess-1', undefined, undefined, 'app-2')
+    expect(manager.isPoppedOut('sess-1')).toBe(true)
+    manager.attachFromPopup('sess-1', 'app-2')
+    expect(manager.isPoppedOut('sess-1')).toBe(false)
     manager.destroyAll()
   })
 

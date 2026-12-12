@@ -109,6 +109,7 @@ import { findDeepLinkArgument } from './deep-link-argv'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { BrowserPaneManager } from './browser-pane-manager'
 import { BrowserAreaManager } from './browser-area-manager'
+import { createCanvasTabsPersister } from './browser-area-canvas-persistence'
 import { createBrowserControlInvoker, setLocalServerEndpoint } from './browser-overlay-control'
 import { CanvasPopupManager } from './canvas-popup-manager'
 import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
@@ -117,6 +118,7 @@ import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
 import { registerPoloFileScheme } from './browser-file-protocol'
 import { registerBrowserFileTabClickIpc } from './handlers/browser-area'
+import { createCanvasAppPathResolver } from './handlers/canvas'
 import { createOpenFileScopeResolver, createOpenFileSessionDirResolver } from './open-file-scope'
 import log, { isDebugMode, mainLog, getLogFilePath, getMessagingGatewayLogFilePath, messagingGatewayLog } from './logger'
 import { setPerfEnabled, enableDebug } from '@polo-ai/shared/utils'
@@ -304,6 +306,10 @@ let sessionManager: SessionManager | null = null
 let browserPaneManager: BrowserPaneManager | null = null
 let browserAreaManager: BrowserAreaManager | null = null
 let canvasPopupManager: CanvasPopupManager | null = null
+// POO-341: the canvas-tab persistence (debounced per session; flushed on
+// quit) — created once, injected into the area manager and drained in
+// before-quit. No electron/session deps at construction time.
+const canvasTabsPersister = createCanvasTabsPersister()
 // POO-151: hosts the SMS-login challenge issuer page in-app (never the
 // system browser). Created always; opens a real window only when the
 // renderer's phone-auth flow asks.
@@ -817,6 +823,12 @@ app.whenReady().then(async () => {
       return Boolean(session?.isProcessing)
     })
 
+    // POO-341: the canvas-tab persistence — one record per session under
+    // `tabBrowser.canvasTabsBySession`, debounced 500ms per session and
+    // flushed on quit (before-quit below). Injection style follows
+    // setCanvasAiActiveResolver above.
+    browserAreaManager.setCanvasTabsPersister(canvasTabsPersister)
+
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.
     canvasPopupManager = new CanvasPopupManager()
@@ -1076,6 +1088,16 @@ app.whenReady().then(async () => {
           // canvas-ONLY area (the canvas tab has no BPM instance) — wire the
           // area manager's direct, idempotent session-teardown entry beside it.
           sm.setBrowserAreaTeardown(browserAreaManager)
+          // POO-341: the canvas-tab restore resolver — derives every
+          // persisted app's bundle path from the TRUSTED session context
+          // (same anchor as the pin audit) and requires the file to exist;
+          // failures drop the entry silently. Requires both seams so another
+          // account's or workspace's records can never hydrate.
+          browserAreaManager?.setCanvasAppPathResolver(createCanvasAppPathResolver({
+            windowManager: windowManager ?? undefined,
+            sessionManager: sm,
+            sessionStorage: sm.sessionStorage,
+          }))
           return sm
         },
         bindRpcServer: (sm, server) => sm.setRpcServer(server),
@@ -1840,6 +1862,16 @@ app.on('before-quit', (event) => {
         error: (message, error) => mainLog.error(message, error),
       })
       return false
+    }
+
+    // POO-341: drain the canvas-tab persistence BEFORE any teardown — a
+    // 500ms debounce would otherwise lose a tab opened right before quitting.
+    // Synchronous config write, never throws.
+    try {
+      canvasTabsPersister.flushAll()
+      mainLog.info('Flushed pending canvas tab writes')
+    } catch (error) {
+      mainLog.error('Failed to flush canvas tab writes:', error)
     }
 
     // Flush all pending session writes before quitting

@@ -33,9 +33,13 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import { RPC_CHANNELS, type BrowserAreaInfo } from '@polo-ai/shared/protocol'
 
+// POO-341: the canvasPane RELOAD gate resolves the EMBED-style owner window
+// through BrowserWindow.getAllWindows — mutable so tests can stage a host.
+const mockAllWindows: Array<{ webContents: { id: number }; isDestroyed: () => boolean }> = []
+
 mock.module('electron', () => ({
   ipcMain: { handle: () => {}, on: () => {} },
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => mockAllWindows },
   // The real BrowserAreaManager (r1 real-manager tests) imports `dialog`;
   // user-tab closes never reach it.
   dialog: { showMessageBox: async () => ({ response: 0 }) },
@@ -783,5 +787,94 @@ describe('POO-265 U5: canvas tab handlers (Spec D10)', () => {
     const handlers = await setupCanvas()
     await expect(handlers.get(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB)!({}, { sessionId: 'sess-1', app: {} })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
     await expect(handlers.get(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB)!({}, { sessionId: '', app: APP })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+  })
+})
+
+describe('POO-341: canvasPane.RELOAD gate (handlers/canvas.ts)', () => {
+  // Same fixture discipline as the U5 block above: the dataPath points at a
+  // REAL temp dir and the bundle file must exist (the EMBED-style gate).
+  let dataRoot: string
+  const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '', version: 3 }
+
+  beforeEach(() => {
+    dataRoot = mkdtempSync(join(tmpdir(), 'canvas-reload-gate-'))
+    mockDataPath = dataRoot
+    const appDir = join(dataRoot, 'genui-apps', 'app-1')
+    mkdirSync(appDir, { recursive: true })
+    APP.indexPath = join(appDir, 'index.html')
+    writeFileSync(APP.indexPath, '<html><body>app</body></html>', 'utf-8')
+    // A SECOND, real bundle — the "foreign app" fixture for the identity gate.
+    const otherDir = join(dataRoot, 'genui-apps', 'app-2')
+    mkdirSync(otherDir, { recursive: true })
+    writeFileSync(join(otherDir, 'index.html'), '<html><body>other</body></html>', 'utf-8')
+    // The RELOAD gate resolves the owner window exactly like EMBED: the
+    // caller's window must map to ctx.workspaceId.
+    mockAllWindows.length = 0
+    mockAllWindows.push({ webContents: { id: CTX.webContentsId }, isDestroyed: () => false })
+  })
+
+  afterEach(() => {
+    mockDataPath = '/tmp/mock-data'
+    rmSync(dataRoot, { recursive: true, force: true })
+    mockAllWindows.length = 0
+  })
+
+  async function setupReload(managerOverrides: Record<string, any> = {}) {
+    const { server, handlers } = makeServer()
+    const manager = {
+      embed: mock(async () => {}),
+      reload: mock(() => {}),
+      assertOwner: mock(() => undefined),
+      onStateChanged: mock((_cb: unknown) => {}),
+      ...managerOverrides,
+    }
+    const { registerCanvasPaneHandlers } = await import('../canvas')
+    const deps = makeDeps(manager as unknown as Record<string, any>)
+    ;(deps.windowManager as any).getWorkspaceForWindow = mock((_wcId: number) => 'ws-a')
+    // canvasPane handlers consume deps.canvasPopupManager, not browserAreaManager.
+    ;(deps as any).canvasPopupManager = manager
+    registerCanvasPaneHandlers(server, deps as unknown as HandlerDeps)
+    return { manager, handlers }
+  }
+
+  it('a matching bundle identity forwards reload(sessionId, app) to the manager', async () => {
+    const { manager, handlers } = await setupReload()
+    await handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', APP)
+    expect(manager.reload).toHaveBeenCalledWith('sess-1', APP)
+  })
+
+  it('a bundle path OUTSIDE the session data dir is refused before the manager sees it', async () => {
+    const { manager, handlers } = await setupReload()
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { ...APP, indexPath: '/somewhere/else/index.html' })).rejects.toThrow('Canvas bundle identity mismatch')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a traversal appId is refused by the SHAPE gate before any path comparison', async () => {
+    const { manager, handlers } = await setupReload()
+    const appId = '../../../../../../tmp/evil'
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { ...APP, appId, indexPath: join(dataRoot, 'genui-apps', appId, 'index.html') })).rejects.toThrow('Canvas bundle identity mismatch')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a FOREIGN app\'s bundle path is refused — the appId and the path must name the same app', async () => {
+    const { manager, handlers } = await setupReload()
+    const foreignPath = join(dataRoot, 'genui-apps', 'app-2', 'index.html')
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { ...APP, indexPath: foreignPath })).rejects.toThrow('Canvas bundle identity mismatch')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a caller whose window does not map to ctx.workspaceId is refused (EMBED ownership check)', async () => {
+    const { manager, handlers } = await setupReload()
+    mockAllWindows.length = 0 // no host window at all
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', APP)).rejects.toThrow('Canvas owner window is unavailable')
+    expect(manager.reload).not.toHaveBeenCalled()
+  })
+
+  it('a malformed payload (missing appId / indexPath / sessionId) is refused', async () => {
+    const { manager, handlers } = await setupReload()
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { title: 'x' })).rejects.toThrow('Invalid canvas reload request')
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, 'sess-1', { appId: 'app-1', title: 'x' })).rejects.toThrow('Invalid canvas reload request')
+    await expect(handlers.get(RPC_CHANNELS.canvasPane.RELOAD)!(CTX, '', APP)).rejects.toThrow('Invalid canvas reload request')
+    expect(manager.reload).not.toHaveBeenCalled()
   })
 })

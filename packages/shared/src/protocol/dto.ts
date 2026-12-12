@@ -1057,14 +1057,34 @@ export interface BrowserInstanceInfo {
 export type BrowserAreaTabKind = 'web' | 'file-html' | 'canvas'
 
 /**
- * Deterministic tab id of a conversation's canvas tab (U5 — one canvas app
- * per conversation, Spec D10). Web / file tabs carry their BPM instance id;
- * a canvas tab has NO backing instance — its carrier is keyed by the session
- * id (CanvasPopupManager) — so the id is derived. Main and renderer must
- * agree on it (close-by-id, the ⋯ pin entry, close confirmations).
+ * Deterministic tab id of a conversation's canvas tab for ONE app
+ * (POO-341 — one tab per app, Spec Q3-A; was `canvas:<sessionId>` with one
+ * canvas app per conversation). Web / file tabs carry their BPM instance id;
+ * a canvas tab has NO backing instance — its carrier is keyed by the
+ * (session id, app id) pair (CanvasPopupManager) — so the id is derived.
+ * Main and renderer must agree on it (close-by-id, the ⋯ menu entries, close
+ * confirmations).
  */
-export function browserAreaCanvasTabId(sessionId: string): string {
-  return `canvas:${sessionId}`
+export function browserAreaCanvasTabId(sessionId: string, appId: string): string {
+  return `canvas:${sessionId}:${appId}`
+}
+
+/**
+ * POO-341: the three-segment form of {@link browserAreaCanvasTabId} —
+ * `canvas:<sessionId>:<appId>`. Session ids and validated canvas app ids
+ * never contain `:`, so the last segment is the appId and the middle one the
+ * bare session id. Null for anything else (web / file instance ids, legacy
+ * two-segment `canvas:<sessionId>` tabs).
+ */
+export function parseBrowserAreaCanvasTabId(tabId: string): { sessionId: string; appId: string } | null {
+  if (!tabId.startsWith('canvas:')) return null
+  const rest = tabId.slice('canvas:'.length)
+  const appIdSeparator = rest.lastIndexOf(':')
+  if (appIdSeparator <= 0 || appIdSeparator === rest.length - 1) return null
+  const sessionId = rest.slice(0, appIdSeparator)
+  const appId = rest.slice(appIdSeparator + 1)
+  if (!sessionId || !appId) return null
+  return { sessionId, appId }
 }
 
 /**

@@ -847,6 +847,9 @@ export const RPC_CHANNELS = {
     DETACH_TO_POPUP: 'canvas-pane:detach-to-popup',
     ATTACH_FROM_POPUP: 'canvas-pane:attach-from-popup',
     FOCUS: 'canvas-pane:focus',
+    // POO-341 (behavior 3 刷新): reload ONE app's carrier page ignoring
+    // cache — same EMBED-style gate Main-side. Payload: (sessionId, app).
+    RELOAD: 'canvas-pane:reload',
     STATE_CHANGED: 'canvas-pane:state-changed',
   },
   automations: {

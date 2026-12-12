@@ -80,7 +80,7 @@ function makeInfo(sessionId: string, tabs: unknown[], overrides: Record<string, 
   }
 }
 
-const canvasTab = { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP }
+const canvasTab = { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP }
 
 /** The bridge + derived atoms resolve against ONE provider store (POO-135 r3 discipline). */
 let sharedStore: ReturnType<typeof createStore>
@@ -155,12 +155,12 @@ describe('GenUiCanvasBridge on the browser area (POO-265 U5)', () => {
 
   it('a focus event switches to the canvas tab; the popped-out surface keeps canvasPane.focus', async () => {
     seedArea(makeInfo('sess-1', [
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+      { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
     ]))
     const view = mountBridge()
     dispatch(GENUI_APP_CANVAS_FOCUS_EVENT, { sessionId: 'sess-1', appId: APP.appId })
     await act(async () => {})
-    expect(areaCalls.activateTab).toEqual([[{ sessionId: 'sess-1', tabId: browserAreaCanvasTabId('sess-1') }]])
+    expect(areaCalls.activateTab).toEqual([[{ sessionId: 'sess-1', tabId: browserAreaCanvasTabId('sess-1', APP.appId) }]])
     expect(areaCalls.setCollapsed).toEqual([])
     expect(canvasCalls.focus).toEqual([])
     view.unmount()
@@ -169,7 +169,7 @@ describe('GenUiCanvasBridge on the browser area (POO-265 U5)', () => {
     // derived popout atom — reseed the same provider store with a popout.
     areaCalls.activateTab.length = 0
     sharedStore.set(browserAreaMirrorsAtom, upsertAreaInfo(new Map(), makeInfo('sess-1', [
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+      { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
     ], { popout: { windowId: 'w-1' } as never }) as never))
     const view2 = mountBridge()
     dispatch(GENUI_APP_CANVAS_FOCUS_EVENT, { sessionId: 'sess-1', appId: APP.appId })
@@ -185,7 +185,7 @@ describe('GenUiCanvasBridge on the browser area (POO-265 U5)', () => {
     dispatch(GENUI_APP_CANVAS_FOCUS_EVENT, { sessionId: 'sess-1', appId: APP.appId })
     await act(async () => {})
     expect(areaCalls.setCollapsed).toEqual([[{ sessionId: 'sess-1', collapsed: false }]])
-    expect(areaCalls.activateTab).toEqual([[{ sessionId: 'sess-1', tabId: browserAreaCanvasTabId('sess-1') }]])
+    expect(areaCalls.activateTab).toEqual([[{ sessionId: 'sess-1', tabId: browserAreaCanvasTabId('sess-1', APP.appId) }]])
     view.unmount()
   })
 

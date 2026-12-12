@@ -63,6 +63,7 @@ import {
   type PreviewableFilePathResolution,
 } from '@polo-ai/server-core/handlers'
 import { basename, dirname } from 'node:path'
+import type { CanvasTabsPersister } from './browser-area-canvas-persistence'
 import { mainLog } from './logger'
 import { matchBrowserAreaShortcut, matchWebviewMenuShortcut, type BrowserAreaShortcutAction } from './menu'
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
@@ -159,8 +160,10 @@ export interface BrowserAreaManagerDeps {
    * real flow). r1 (review M4-b): `carrierWentAway` detaches the canvas view
    * from a dying carrier window ALIVE (a view attached at destroy dies with
    * it) and re-points the owner binding at the workspace's main window.
+   * POO-341: carriers are PER APP — `destroy` without an appId destroys every
+   * carrier of the session; with one, only that app's carrier.
    */
-  canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void; carrierWentAway?(sessionId: string): void } | null
+  canvasPopupManager?: { destroy(sessionId: string, notify?: boolean, appId?: string | null): void; carrierWentAway?(sessionId: string): void } | null
   /**
    * U6: the window manager — the carrier registers as an AUX window owned by
    * its workspace's main window, and the parking-window host rules read the
@@ -1272,25 +1275,27 @@ export class BrowserAreaManager {
   }
 
   /**
-   * Spec D10 (U5): 「助手生成界面」/「在画布中打开」 — create-or-switch the
-   * conversation's canvas tab and run the same open orchestration as
-   * `openUrl` (current session → expand + activate; otherwise mirror only).
-   * One canvas app per conversation (Spec D10, 沿用现状): a NEWER app
-   * replaces the older bundle on the SAME tab — the carrier itself is
-   * replaced by the renderer's next `canvasPane.embed` with the new app
-   * (CanvasPopupManager destroys a mismatched carrier), so the manager only
-   * moves the mirror. The tab id is derived (`browserAreaCanvasTabId`), the
-   * mirror `app` field is what the renderer's canvas slot renders from.
+   * Spec D10 (U5) / POO-341 (Q3-A): 「助手生成界面」/「在画布中打开」 —
+   * create-or-switch the conversation's canvas tab for ONE app and run the
+   * same open orchestration as `openUrl` (current session → expand + activate;
+   * otherwise mirror only). ONE TAB PER APP: the tab id is derived from
+   * (sessionId, appId) (`browserAreaCanvasTabId`) — opening a second app adds
+   * a second tab instead of replacing the first, and re-opening an app that
+   * already has a tab only switches to it. A version or bundle-path change on
+   * the SAME app refreshes the mirror's `app` and `title` in place (the
+   * carrier itself is replaced by the renderer's next `canvasPane.embed`,
+   * CanvasPopupManager re-creates a mismatched carrier). The mirror `app`
+   * field is what the renderer's canvas slot renders from.
    */
   openCanvasTab(input: { workspaceId: string | null; sessionId: string; app: CanvasPaneApp }): BrowserAreaInfo {
     const sessionId = this.requireSessionId(input.sessionId)
     this.requireCanvasApp(input.app)
     const area = this.getOrCreateArea(input.workspaceId ?? null, sessionId)
-    const tabId = browserAreaCanvasTabId(sessionId)
+    const tabId = browserAreaCanvasTabId(sessionId, input.app.appId)
     let tab = area.tabs.find((t) => t.id === tabId)
     if (tab) {
       const app = input.app
-      if (tab.app?.appId !== app.appId || tab.app.indexPath !== app.indexPath) {
+      if (tab.app?.indexPath !== app.indexPath || tab.app?.version !== app.version || tab.app?.title !== app.title) {
         tab.app = { ...app }
         tab.title = app.title
       }
@@ -1308,6 +1313,7 @@ export class BrowserAreaManager {
     if (!area.activeTabId) area.activeTabId = tabId
     this.expandAndActivateForCurrentSession(area, tabId)
     this.broadcastArea(area)
+    this.persistCanvasTabs(area)
     return this.toInfo(area)
   }
 
@@ -1329,6 +1335,7 @@ export class BrowserAreaManager {
     this.markAutoPresented(tab.id)
     this.activateTabInArea(area, tab.id)
     this.broadcastArea(area)
+    this.persistCanvasTabs(area)
     return this.toInfo(area)
   }
 
@@ -1393,9 +1400,11 @@ export class BrowserAreaManager {
         closedAt: Date.now(),
       })
       try {
-        // The carrier view dies with the tab; CanvasPopupManager.destroy is
-        // a no-op when the carrier was never created (never embedded).
-        this.canvasPopupManager?.destroy(area.sessionId)
+        // The carrier view dies with the tab; CanvasPopupManager.destroy is a
+        // no-op when the carrier was never created (never embedded). POO-341:
+        // only THIS app's carrier dies — the session's other canvas tabs keep
+        // theirs.
+        this.canvasPopupManager?.destroy(area.sessionId, true, tab.app?.appId)
       } catch (error) {
         mainLog.warn(`[browser-area] canvas carrier destroy failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -1413,6 +1422,7 @@ export class BrowserAreaManager {
         this.activateTabInArea(remaining, remaining.activeTabId)
       }
       this.broadcastArea(remaining)
+      this.persistCanvasTabs(remaining)
       return this.toInfo(remaining)
     }
 
@@ -1487,6 +1497,9 @@ export class BrowserAreaManager {
       this.activateTabInArea(remaining, remaining.activeTabId)
     }
     this.broadcastArea(remaining)
+    // POO-341: the active tab may have moved onto (or off) a canvas tab —
+    // the persisted activeAppId follows.
+    this.persistCanvasTabs(remaining)
     return this.toInfo(remaining)
   }
 
@@ -1549,10 +1562,14 @@ export class BrowserAreaManager {
         // missing face — instead of the plain sandbox-viewer fallback.
         if (resolution.reason === 'missing') {
           const recovered = this.openMissingPath(area, sessionId, path, path, { activation: 'active' })
-          if (recovered) return recovered.area
+          if (recovered) {
+            this.persistCanvasTabs(area)
+            return recovered.area
+          }
         }
         this.emitFileFallback(area, path, resolution.reason)
         this.broadcastArea(area)
+        this.persistCanvasTabs(area)
         return this.toInfo(area)
       }
       // POO-304 U2 (review P1-1): the restore RESOLVED — a stale 「找不到文件」
@@ -1566,11 +1583,13 @@ export class BrowserAreaManager {
       if (existing) {
         this.expandAndActivateForCurrentSession(area, existing.id)
         this.broadcastArea(area)
+        this.persistCanvasTabs(area)
         return this.toInfo(area)
       }
       const tabId = this.createFileTabInArea(area, sessionId, resolution.realPath, { renderScope: resolution.renderScope })
       this.expandAndActivateForCurrentSession(area, tabId)
       this.broadcastArea(area)
+      this.persistCanvasTabs(area)
       return this.toInfo(area)
     }
 
@@ -1578,6 +1597,7 @@ export class BrowserAreaManager {
     this.startNavigation(tab, entry.url ?? 'about:blank')
     this.expandAndActivateForCurrentSession(area, tab.id)
     this.broadcastArea(area)
+    this.persistCanvasTabs(area)
     return this.toInfo(area)
   }
 
@@ -1600,6 +1620,7 @@ export class BrowserAreaManager {
     const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
     area.collapsed = input.collapsed
     this.broadcastArea(area)
+    this.persistCanvasTabs(area)
     return this.toInfo(area)
   }
 
@@ -1752,6 +1773,119 @@ export class BrowserAreaManager {
   setCanvasAiActiveResolver(resolver: (sessionId: string) => Promise<boolean>): void {
     this.canvasAiActiveResolver = resolver
   }
+
+  /**
+   * POO-341: the canvas-tab persistence seam (Plan item 2). Injected from
+   * main index.ts next to {@link setCanvasAiActiveResolver}; unwired = no
+   * persistence and no hydration (tests, headless hosts).
+   */
+  private canvasTabsPersister: CanvasTabsPersister | null = null
+
+  setCanvasTabsPersister(persister: CanvasTabsPersister): void {
+    this.canvasTabsPersister = persister
+  }
+
+  /**
+   * POO-341: derives one canvas app's bundle path from the TRUSTED session
+   * context and proves the file exists (wired in main index.ts from
+   * `resolveTrustedSessionContext`); null = unresolvable / missing bundle —
+   * the persisted entry is dropped on restore, never surfaced as an error.
+   */
+  private canvasAppPathResolver: ((input: { sessionId: string; workspaceId: string | null; appId: string }) => string | null) | null = null
+
+  setCanvasAppPathResolver(resolver: (input: { sessionId: string; workspaceId: string | null; appId: string }) => string | null): void {
+    this.canvasAppPathResolver = resolver
+  }
+
+  /**
+   * POO-341: snapshot the area's canvas tabs into the persister after every
+   * canvas-relevant mutation (open / close / restore / activate / collapse)
+   * and on session teardown. Only appId/title/version are handed over — the
+   * mirror's absolute `indexPath` NEVER persists. An area without canvas
+   * tabs forgets its record.
+   */
+  private persistCanvasTabs(area: BrowserArea): void {
+    const persister = this.canvasTabsPersister
+    if (!persister) return
+    try {
+      const apps = area.tabs
+        .filter((t) => t.kind === 'canvas' && t.app)
+        .map((t) => {
+          const app = t.app!
+          return app.version !== undefined
+            ? { appId: app.appId, title: app.title, version: app.version }
+            : { appId: app.appId, title: app.title }
+        })
+      if (!apps.length) {
+        persister.forget(area.workspaceId, area.sessionId)
+        return
+      }
+      const activeTab = area.tabs.find((t) => t.id === area.activeTabId)
+      const activeAppId = activeTab?.kind === 'canvas' && activeTab.app ? activeTab.app.appId : null
+      persister.save({ workspaceId: area.workspaceId, sessionId: area.sessionId, apps, activeAppId, collapsed: area.collapsed })
+    } catch (error) {
+      mainLog.warn(`[browser-area] canvas tabs persist failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * POO-341: restore this session's persisted canvas tabs when its area is
+   * FIRST created (Plan item 2). Runs only when both seams are wired and the
+   * area is brand new; every app whose bundle path the trusted resolver
+   * cannot re-derive (deleted bundle, other account's session, stale
+   * identity) is dropped — one warn line total, never a dialog, never a
+   * throw (untrusted input discipline). The active tab and collapsed flag
+   * come back with the tabs.
+   */
+  private hydrateCanvasTabs(area: BrowserArea): void {
+    const persister = this.canvasTabsPersister
+    const resolver = this.canvasAppPathResolver
+    if (!persister || !resolver) return
+    let record: ReturnType<CanvasTabsPersister['load']> = null
+    try {
+      record = persister.load(area.workspaceId, area.sessionId)
+    } catch (error) {
+      mainLog.warn(`[browser-area] canvas tabs hydration read failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    if (!record || !record.apps.length) return
+    const dropped: string[] = []
+    const restored: BrowserAreaTab[] = []
+    for (const app of record.apps) {
+      let indexPath: string | null = null
+      try {
+        indexPath = resolver({ sessionId: area.sessionId, workspaceId: area.workspaceId, appId: app.appId })
+      } catch {
+        indexPath = null
+      }
+      if (!indexPath) {
+        dropped.push(app.appId)
+        continue
+      }
+      restored.push({
+        id: browserAreaCanvasTabId(area.sessionId, app.appId),
+        kind: 'canvas',
+        role: 'user',
+        title: app.title,
+        url: '',
+        app: app.version !== undefined
+          ? { appId: app.appId, title: app.title, indexPath, version: app.version }
+          : { appId: app.appId, title: app.title, indexPath },
+      })
+    }
+    if (dropped.length) {
+      mainLog.warn(`[browser-area] canvas restore dropped ${dropped.length} unresolvable app(s) session=${area.sessionId}: ${dropped.join(', ')}`)
+    }
+    if (!restored.length) return
+    area.tabs.push(...restored)
+    const active = record.activeAppId
+      ? restored.find((t) => t.app?.appId === record!.activeAppId)
+      : undefined
+    if (active) area.activeTabId = active.id
+    area.collapsed = record.collapsed === true
+    mainLog.info(`[browser-area] restored canvas tabs session=${area.sessionId} apps=${restored.length}${active ? ` active=${active.app?.appId}` : ''}`)
+  }
+
 
   /**
    * The window whose renderer hosts an area's UI: the carrier while popped
@@ -2286,6 +2420,16 @@ export class BrowserAreaManager {
     const { local } = this.resolveAreaIds(workspaceId)
     const area = this.areas.get(this.areaKey(local, bare))
     if (!area) return
+    // POO-341: the session is gone — its persisted canvas tabs are stale.
+    // Skipped during an app quit (the restart restore wants them; the quit
+    // teardown may tear sessions down as a side effect).
+    if (this.windowManager?.isAppQuitting?.() !== true) {
+      try {
+        this.canvasTabsPersister?.forget(area.workspaceId, area.sessionId)
+      } catch (error) {
+        mainLog.warn(`[browser-area] canvas tabs forget failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     // Canvas tabs first: no BPM instance sits behind them, so
     // `removeTabFromArea` is the only retirement they get (their carrier dies
     // with the `canvasPopupManager.destroy` below). Web tabs are destroyed
@@ -2386,6 +2530,10 @@ export class BrowserAreaManager {
         popout: null,
       }
       this.areas.set(key, area)
+      // POO-341: the FIRST creation of this session's area restores its
+      // persisted canvas tabs (active tab + collapsed state ride along).
+      // Later creations never happen — an existing area keeps its live tabs.
+      this.hydrateCanvasTabs(area)
     }
     return area
   }
@@ -2419,6 +2567,17 @@ export class BrowserAreaManager {
     // tab closing). Its tabs are already (being) destroyed — the teardown's
     // per-tab park is a guarded no-op for them.
     this.teardownCarrier(area)
+    // POO-341: the area's persisted canvas tabs die with it — EXCEPT during
+    // an app quit: BPM's destroyAll fires the REMOVED forwards through here,
+    // and wiping the records then would defeat the whole restart restore
+    // (APPTAB-05). The quit flag is set before any teardown in before-quit.
+    if (this.windowManager?.isAppQuitting?.() !== true) {
+      try {
+        this.canvasTabsPersister?.forget(area.workspaceId, area.sessionId)
+      } catch (error) {
+        mainLog.warn(`[browser-area] canvas tabs forget failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     const existed = this.areas.delete(key)
     this.controlSupportedByArea.delete(key)
     this.lastBroadcast.delete(key)

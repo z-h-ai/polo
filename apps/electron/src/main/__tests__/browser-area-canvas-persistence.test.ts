@@ -1,0 +1,257 @@
+/**
+ * POO-341 — the canvas-tab persistence (browser-area-canvas-persistence.ts).
+ *
+ * Covered (Plan item 9 + requirement a):
+ *  - read/write round-trip under `tabBrowser.canvasTabsBySession`, keyed
+ *    `<workspaceId or '-'>::<sessionId>`;
+ *  - validation of the UNTRUSTED stored entries (appId shape, title, version,
+ *    activeAppId, collapsed) — invalid entries are dropped, never thrown;
+ *  - the per-key session cap with `updatedAt` eviction;
+ *  - the 500ms per-session write debounce and the quit-time `flushAll` that
+ *    must not lose the last write;
+ *  - `forget` (area deleted) clearing both the pending write and the record.
+ *
+ * Every test isolates from the real `~/.polo-ai` config through the injected
+ * in-memory store.
+ */
+
+import { describe, it, expect } from 'bun:test'
+import {
+  CANVAS_TABS_MAX_SESSIONS,
+  canvasTabsStorageKey,
+  createCanvasTabsPersister,
+  validateCanvasTabsRecord,
+  type CanvasTabsSnapshot,
+} from '../browser-area-canvas-persistence'
+import type { StoredConfig } from '@polo-ai/shared/config/storage'
+
+const APP_OK = { appId: 'app-1', title: 'Weather Card', version: 3 }
+
+/** An in-memory StoredConfig store standing in for the real config file. */
+function createMemoryStore() {
+  let config: StoredConfig | null = {
+    workspaces: [],
+    activeWorkspaceId: null,
+    activeSessionId: null,
+    tabBrowser: { installedApps: [] },
+  } as StoredConfig
+  let writes = 0
+  return {
+    read: () => config,
+    write(mutate: (config: StoredConfig) => void) {
+      if (!config) throw new Error('config gone')
+      mutate(config)
+      writes += 1
+    },
+    get writes() { return writes },
+    resetWrites() { writes = 0 },
+    get tabBrowser() { return config?.tabBrowser },
+    setConfigNull() { config = null },
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function snapshotOf(overrides: Partial<CanvasTabsSnapshot> = {}): CanvasTabsSnapshot {
+  return {
+    workspaceId: 'ws-a',
+    sessionId: 'sess-1',
+    apps: [{ ...APP_OK }],
+    activeAppId: 'app-1',
+    collapsed: false,
+    ...overrides,
+  }
+}
+
+describe('canvasTabsStorageKey', () => {
+  it('keys `<workspaceId or "-">::<sessionId>` (Plan item 3)', () => {
+    expect(canvasTabsStorageKey('ws-a', 'sess-1')).toBe('ws-a::sess-1')
+    expect(canvasTabsStorageKey(null, 'sess-1')).toBe('-::sess-1')
+  })
+})
+
+describe('validateCanvasTabsRecord (untrusted stored entries)', () => {
+  it('accepts a well-formed record', () => {
+    const record = validateCanvasTabsRecord({ apps: [APP_OK], activeAppId: 'app-1', collapsed: true, updatedAt: 42 }, { key: 'k' })
+    expect(record).toEqual({ apps: [APP_OK], activeAppId: 'app-1', collapsed: true, updatedAt: 42 })
+  })
+
+  it('drops entries with a malformed appId (same shape as CANVAS_APP_ID_PATTERN)', () => {
+    const bad = [
+      { appId: '../evil', title: 'x' },
+      { appId: '', title: 'x' },
+      { appId: 'a'.repeat(129), title: 'x' },
+      { appId: 'has space', title: 'x' },
+      { appId: 42, title: 'x' },
+      null,
+      'string',
+    ]
+    const record = validateCanvasTabsRecord({ apps: [APP_OK, ...bad], activeAppId: 'app-1', collapsed: false, updatedAt: 1 }, { key: 'k' })
+    expect(record!.apps).toEqual([APP_OK])
+  })
+
+  it('drops entries with a bad title or version; keeps a version-less entry', () => {
+    const record = validateCanvasTabsRecord({
+      apps: [
+        { appId: 'a1', title: 42 },
+        { appId: 'a2', title: 't'.repeat(201) },
+        { appId: 'a3', title: 'ok', version: 0 },
+        { appId: 'a4', title: 'ok', version: '3' },
+        { appId: 'a5', title: 'ok', version: 1.5 },
+        { appId: 'a6', title: 'no version' },
+        { appId: 'a7', title: 'ok', version: 7 },
+      ],
+      activeAppId: 'a7',
+      collapsed: false,
+      updatedAt: 1,
+    }, { key: 'k' })
+    expect(record!.apps).toEqual([
+      { appId: 'a6', title: 'no version' },
+      { appId: 'a7', title: 'ok', version: 7 },
+    ])
+    expect(record!.activeAppId).toBe('a7')
+  })
+
+  it('returns null for a record without restorable apps (or a non-object)', () => {
+    expect(validateCanvasTabsRecord({ apps: [{ appId: 'bad id', title: 'x' }], activeAppId: null, collapsed: false, updatedAt: 1 }, { key: 'k' })).toBeNull()
+    expect(validateCanvasTabsRecord({ apps: 'nope' }, { key: 'k' })).toBeNull()
+    expect(validateCanvasTabsRecord(null, { key: 'k' })).toBeNull()
+    expect(validateCanvasTabsRecord('garbage', { key: 'k' })).toBeNull()
+    expect(validateCanvasTabsRecord(undefined, { key: 'k' })).toBeNull()
+  })
+
+  it('degrades bad activeAppId / collapsed / updatedAt fields instead of dropping the tabs', () => {
+    const record = validateCanvasTabsRecord({ apps: [APP_OK], activeAppId: 'unknown-app', collapsed: 'yes', updatedAt: 'NaN' }, { key: 'k' })
+    expect(record!.apps).toEqual([APP_OK])
+    expect(record!.activeAppId).toBeNull()
+    expect(record!.collapsed).toBe(false)
+    expect(record!.updatedAt).toBe(0)
+  })
+})
+
+describe('createCanvasTabsPersister (in-memory store)', () => {
+  it('writes the snapshot under the storage key and reads it back', async () => {
+    const store = createMemoryStore()
+    const persister = createCanvasTabsPersister({ debounceMs: 0, store })
+    persister.save(snapshotOf())
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']).toMatchObject({ apps: [APP_OK], activeAppId: 'app-1', collapsed: false })
+    expect(persister.load('ws-a', 'sess-1')).toMatchObject({ apps: [APP_OK], activeAppId: 'app-1', collapsed: false })
+    expect(persister.load('ws-a', 'sess-unknown')).toBeNull()
+  })
+
+  it('keys a null workspace under "-"', () => {
+    const store = createMemoryStore()
+    const persister = createCanvasTabsPersister({ debounceMs: 0, store })
+    persister.save(snapshotOf({ workspaceId: null }))
+    expect(store.tabBrowser?.canvasTabsBySession?.['-::sess-1']).toBeDefined()
+    expect(persister.load(null, 'sess-1')).not.toBeNull()
+  })
+
+  it('stamps updatedAt (eviction ordering input)', () => {
+    const store = createMemoryStore()
+    let clock = 1000
+    const persister = createCanvasTabsPersister({ debounceMs: 0, store, now: () => clock })
+    persister.save(snapshotOf())
+    clock = 2000
+    persister.save(snapshotOf({ sessionId: 'sess-2' }))
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']?.updatedAt).toBe(1000)
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-2']?.updatedAt).toBe(2000)
+  })
+
+  it('evicts sessions beyond the cap by updatedAt (oldest first)', () => {
+    const store = createMemoryStore()
+    let clock = 0
+    const persister = createCanvasTabsPersister({ debounceMs: 0, maxSessions: 3, store, now: () => clock })
+    for (const sessionId of ['s1', 's2', 's3']) {
+      clock += 10
+      persister.save(snapshotOf({ sessionId }))
+    }
+    expect(Object.keys(store.tabBrowser?.canvasTabsBySession ?? {})).toHaveLength(3)
+    // A fourth session evicts the OLDEST (s1), never the freshest.
+    clock += 10
+    persister.save(snapshotOf({ sessionId: 's4' }))
+    const keys = Object.keys(store.tabBrowser?.canvasTabsBySession ?? {})
+    expect(keys).toHaveLength(3)
+    expect(keys).not.toContain('ws-a::s1')
+    expect(keys).toEqual(['ws-a::s2', 'ws-a::s3', 'ws-a::s4'])
+    // The default cap is the Plan's 200.
+    expect(CANVAS_TABS_MAX_SESSIONS).toBe(200)
+  })
+
+  it('debounces writes per session — the LAST snapshot wins with ONE write', async () => {
+    const store = createMemoryStore()
+    const persister = createCanvasTabsPersister({ debounceMs: 30, store })
+    persister.save(snapshotOf({ apps: [{ appId: 'first', title: 'First' }], activeAppId: 'first' }))
+    persister.save(snapshotOf({ apps: [{ appId: 'second', title: 'Second' }], activeAppId: 'second' }))
+    // Nothing written while the debounce window is open.
+    expect(store.tabBrowser?.canvasTabsBySession).toBeUndefined()
+    await sleep(60)
+    const record = store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']
+    expect(record?.apps).toEqual([{ appId: 'second', title: 'Second' }])
+    expect(record?.activeAppId).toBe('second')
+    // Both saves coalesced into a single transaction-locked write.
+    expect(store.writes).toBe(1)
+    // A different session writes independently (per-session debounce).
+    store.resetWrites()
+    persister.save(snapshotOf({ sessionId: 'sess-2' }))
+    persister.save(snapshotOf({ sessionId: 'sess-1', collapsed: true }))
+    await sleep(60)
+    expect(store.writes).toBe(2)
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']?.collapsed).toBe(true)
+  })
+
+  it('flushAll drains pending debounced writes immediately (quit must not lose the last write)', () => {
+    const store = createMemoryStore()
+    const persister = createCanvasTabsPersister({ debounceMs: 60_000, store })
+    persister.save(snapshotOf())
+    // The debounce has not fired — the record is still pending…
+    expect(store.tabBrowser?.canvasTabsBySession).toBeUndefined()
+    // …and a quit flush lands it synchronously (requirement a).
+    persister.flushAll()
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']?.apps).toEqual([APP_OK])
+    // Draining twice is a no-op.
+    persister.flushAll()
+    expect(store.writes).toBe(1)
+  })
+
+  it('forget drops the pending write and the stored record immediately', () => {
+    const store = createMemoryStore()
+    const persister = createCanvasTabsPersister({ debounceMs: 60_000, store })
+    persister.save(snapshotOf())
+    persister.save(snapshotOf({ sessionId: 'sess-2' }))
+    persister.flushAll()
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']).toBeDefined()
+    persister.forget('ws-a', 'sess-1')
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-1']).toBeUndefined()
+    expect(persister.load('ws-a', 'sess-1')).toBeNull()
+    // The other session is untouched.
+    expect(store.tabBrowser?.canvasTabsBySession?.['ws-a::sess-2']).toBeDefined()
+    // Forgetting an unknown key is a no-op (no write without the key).
+    const before = store.writes
+    persister.forget('ws-a', 'sess-ghost')
+    expect(store.writes).toBe(before)
+  })
+
+  it('load returns null for invalid or foreign records and never throws', () => {
+    const store = createMemoryStore()
+    const persister = createCanvasTabsPersister({ debounceMs: 0, store })
+    // Garbage under the key (a hand-edited or corrupted config).
+    store.write((config) => { config.tabBrowser!.canvasTabsBySession = { 'ws-a::sess-1': { apps: 'nope' } as never } })
+    expect(persister.load('ws-a', 'sess-1')).toBeNull()
+    // Missing config / missing tabBrowser / missing map.
+    store.setConfigNull()
+    expect(persister.load('ws-a', 'sess-1')).toBeNull()
+  })
+
+  it('a failing store never throws out of save / forget / flushAll', () => {
+    const failing = {
+      read: () => { throw new Error('disk gone') },
+      write: () => { throw new Error('disk gone') },
+    }
+    const persister = createCanvasTabsPersister({ debounceMs: 0, store: failing })
+    expect(() => persister.save(snapshotOf())).not.toThrow()
+    expect(() => persister.forget('ws-a', 'sess-1')).not.toThrow()
+    expect(() => persister.flushAll()).not.toThrow()
+    expect(persister.load('ws-a', 'sess-1')).toBeNull()
+  })
+})

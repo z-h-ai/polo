@@ -734,6 +734,8 @@ export const CHANNEL_MAP = {
   'canvasPane.detachToPopup': invoke(RPC_CHANNELS.canvasPane.DETACH_TO_POPUP),
   'canvasPane.attachFromPopup': invoke(RPC_CHANNELS.canvasPane.ATTACH_FROM_POPUP),
   'canvasPane.focus': invoke(RPC_CHANNELS.canvasPane.FOCUS),
+  // POO-341: reload one app's carrier page (canvas tab ⋯ menu 刷新).
+  'canvasPane.reload': invoke(RPC_CHANNELS.canvasPane.RELOAD),
   'canvasPane.onStateChanged': listener(RPC_CHANNELS.canvasPane.STATE_CHANGED),
 
   // LLM Connections
