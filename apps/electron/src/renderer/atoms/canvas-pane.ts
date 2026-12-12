@@ -1,16 +1,23 @@
 /**
- * Canvas state (POO-115 pane origin) — POO-265 U5: the canvas is an AREA TAB
- * (Spec D10), so the app / popout atoms are now READ-ONLY DERIVATIONS of the
- * browser-area mirror (atoms/browser-area.ts):
+ * Canvas state (POO-115 pane origin) — POO-265 U5 made the app an AREA TAB,
+ * POO-341 made it ONE TAB PER APP: the app / popout atoms are READ-ONLY
+ * DERIVATIONS of the browser-area mirror (atoms/browser-area.ts):
  *
- * - `canvasPaneAppAtomFamily(sessionId)` → the `kind:'canvas'` tab's `app`
+ * - `canvasTabOfArea(mirror)` → the area's ACTIVE tab when that tab is an
+ *   app tab (`kind:'canvas'`), else `null`.
+ * - `canvasTabsOfArea(mirror)` → EVERY app tab of the area (a conversation
+ *   may host several apps side by side).
+ * - `canvasPaneAppAtomFamily(sessionId)` → the ACTIVE app tab's `app`
  *   (Main-validated bundle identity, mirrored as `BrowserAreaTabInfo.app`);
- *   `null` when the conversation has no canvas tab.
+ *   `null` when the conversation's active tab is not an app tab.
  * - `canvasPanePopoutAtomFamily(sessionId)` → the area's `popout` field (U6
  *   fills it; always `null` until then — no popped-out surface exists while
- *   the canvas only exists as a tab).
- * - `canvasPaneWidthAtomFamily` stays a writable WIDTH MEMORY — per-conversation
- *   pane width, keyed by the U4b `${workspaceId}:${sessionId}` layout key.
+ *   the area only exists as tabs).
+ * - `canvasPaneWidthAtomFamily` stays a writable WIDTH MEMORY —
+ *   per-conversation pane width, keyed by the U4b
+ *   `${workspaceId}:${sessionId}` layout key. POO-341 (behavior 4): the
+ *   INITIAL value is restored from localStorage under the same key, so the
+ *   width survives restarts; writers persist it (RightSidebarPane sash).
  *
  * Store note: the derived atoms read `browserAreaMirrorsAtom`, which is fed
  * by the AppShell-resident `useBrowserAreaSync` subscription into the
@@ -23,10 +30,8 @@
  * workspaces (dual-id filtered at every browserArea broadcast, U2), so any
  * area matching the session id in the map is the caller's own.
  *
- * Process-local by design: nothing here persists across restarts — the width
- * only needs to survive session switches within a running app. The old
- * writable app / popout atoms and the `canvas-pane:state-changed` sync hook
- * were removed with U5 (`use-canvas-pane-sync.ts` is gone); the
+ * The old writable app / popout atoms and the `canvas-pane:state-changed`
+ * sync hook were removed with U5 (`use-canvas-pane-sync.ts` is gone); the
  * `canvasPane.DETACH_TO_POPUP` / `ATTACH_FROM_POPUP` channels stay registered
  * but no product renderer calls them (Plan decision I, 负载不缩).
  */
@@ -34,6 +39,7 @@
 import { atom } from 'jotai'
 import { atomFamily } from 'jotai/utils'
 import { browserAreaMirrorsAtom, resolveSessionArea, type BrowserAreaMirror } from '@/atoms/browser-area'
+import { KEYS, get as getStoredNumber } from '@/lib/local-storage'
 import type { CanvasPaneApp } from '../../shared/types'
 
 // The interface lives in shared/types (it is the canvasPane wire payload);
@@ -74,15 +80,28 @@ function sessionArea(mirrors: Map<string, BrowserAreaMirror>, sessionId: string)
   return sessionId ? resolveSessionArea(mirrors, sessionId, null, null) : null
 }
 
-/** The `kind:'canvas'` tab of a session's area, if one exists. */
+/**
+ * The area's ACTIVE tab when it is an app tab (POO-341: one tab PER app — a
+ * conversation may host several; this reports the one on screen), else null.
+ */
 export function canvasTabOfArea(mirror: BrowserAreaMirror | null): { id: string; app: CanvasPaneApp; title: string } | null {
-  const tab = mirror?.info.tabs.find((t) => t.kind === 'canvas' && t.app)
-  return tab && tab.app ? { id: tab.id, app: tab.app, title: tab.title } : null
+  const activeId = mirror?.info.activeTabId
+  if (!mirror || !activeId) return null
+  const tab = mirror.info.tabs.find((t) => t.id === activeId)
+  return tab && tab.kind === 'canvas' && tab.app ? { id: tab.id, app: tab.app, title: tab.title } : null
+}
+
+/** EVERY app tab of the area (POO-341), in mirror order. */
+export function canvasTabsOfArea(mirror: BrowserAreaMirror | null): Array<{ id: string; app: CanvasPaneApp; title: string }> {
+  if (!mirror) return []
+  return mirror.info.tabs
+    .filter((t) => t.kind === 'canvas' && t.app)
+    .map((tab) => ({ id: tab.id, app: tab.app!, title: tab.title }))
 }
 
 /**
- * Per-session canvas app, derived from the area mirror; null = the
- * conversation has no canvas tab.
+ * Per-session ACTIVE canvas app, derived from the area mirror; null = the
+ * conversation's active tab is not an app tab.
  */
 export const canvasPaneAppAtomFamily = atomFamily((sessionId: string) =>
   atom((get) => {
@@ -105,9 +124,22 @@ export const canvasPanePopoutAtomFamily = atomFamily((sessionId: string) =>
   }),
 )
 
-/** Per-session pane width ratio, remembered across open/close within the run. */
-export const canvasPaneWidthAtomFamily = atomFamily((_sessionId: string) =>
-  atom(CANVAS_PANE_DEFAULT_RATIO),
+/**
+ * POO-341 (behavior 4): the per-conversation width survives restarts. The
+ * atom's INITIAL value is the ratio persisted under THIS conversation's
+ * layout key (the family param — `rightPaneLayoutKey`'s
+ * `${workspaceId}:${sessionId}`); RightSidebarPane's sash / keyboard resize
+ * debounce-writes it back. An absent or unusable stored ratio falls back to
+ * the default (clamped on read — the band contract wins over stale data).
+ */
+export function canvasPaneStoredWidthRatio(layoutKey: string): number {
+  const stored = getStoredNumber(KEYS.rightPaneLayout, CANVAS_PANE_DEFAULT_RATIO, layoutKey)
+  return clampCanvasPaneRatio(stored)
+}
+
+/** Per-session pane width ratio, remembered across open/close AND restarts. */
+export const canvasPaneWidthAtomFamily = atomFamily((layoutKey: string) =>
+  atom(canvasPaneStoredWidthRatio(layoutKey)),
 )
 
 /**

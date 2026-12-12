@@ -1989,15 +1989,19 @@ export interface ElectronAPI {
     /** The 「＋」: a fresh empty web tab. */
     openNewTab(input: { sessionId: string }): Promise<BrowserAreaInfo>
     /**
-     * POO-265 U5: create-or-switch the conversation's `kind:'canvas'` tab
-     * (Spec D10). One canvas app per conversation — a newer app replaces the
-     * older bundle on the SAME tab.
+     * POO-265 U5 / POO-341 (Q3-A): create-or-switch THAT APP's
+     * `kind:'canvas'` tab (Spec D10). ONE TAB PER APP — a conversation can
+     * host several apps side by side; opening a second app adds a second
+     * tab, and opening an app that already has a tab only switches to it. A
+     * version / bundle-path / title change on the SAME app refreshes the tab
+     * in place.
      */
     openCanvasTab(input: BrowserAreaOpenCanvasTabRequest): Promise<BrowserAreaInfo>
     /**
-     * POO-265 U5: 「固定到标签页」 — forwards into the existing pin AUDIT
-     * (same gate as `appendGenUiAudit`); install + open stay with
-     * GenUiAppPinBridge. Resolves `{ ok: false, error }` on a failed audit.
+     * POO-265 U5: the app tab's ⋯ menu 「保存到本机」 — forwards into the
+     * existing save AUDIT (same gate as `appendGenUiAudit`); install + open
+     * stay with GenUiAppPinBridge. Resolves `{ ok: false, error }` on a
+     * failed audit.
      */
     pinCanvasTab(input: BrowserAreaPinCanvasTabRequest): Promise<GenUiAppPinAuditResult>
     activateTab(input: { sessionId: string; tabId: string }): Promise<BrowserAreaInfo>

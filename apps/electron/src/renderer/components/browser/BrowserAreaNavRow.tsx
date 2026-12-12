@@ -18,9 +18,9 @@
  * documents; exactly ONE ⋯ per file tab, U4a review m12) parked at the ROW
  * END after the address box (POO-323: same `HeaderIconButton` h-7 w-6
  * geometry, gap and px-1.5 right inset as the tab strip's row-end icons, so
- * the two rows' last icons share one right edge); canvas (U5) = 「app · vN」
- * read-only plus a ⋯ menu whose 「固定到标签页」 runs the existing pin flow
- * (Spec D10).
+ * the two rows' last icons share one right edge); an app tab (U5) = 「app ·
+ * vN」 read-only plus a ⋯ menu with the POO-341 four items — refresh, save
+ * to the device, save to the space, back to the conversation (Spec Q4).
  *
  * POO-304 (D4) sub-states, aligned with the final 定案图 (U2 review P2-UI):
  * project files show 「项目文件 · vN」 (never the cache path; copy appears
@@ -52,7 +52,7 @@ import { useTranslation } from 'react-i18next'
 import { useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
 import { BrowserControls, SimpleDropdown, SimpleDropdownItem, usePlatform } from '@polo-ai/ui'
-import { Bookmark, Code, Copy, ExternalLink, Files, FolderOpen, MoreHorizontal, MousePointerClick, Pin } from 'lucide-react'
+import { Bookmark, Code, Copy, ExternalLink, Files, FolderOpen, Globe, MessageSquare, MoreHorizontal, MousePointerClick, Pin, RotateCw } from 'lucide-react'
 import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
@@ -156,8 +156,14 @@ export interface BrowserAreaNavRowProps {
    * button here; the sidebar passes nothing.
    */
   trailingSlot?: React.ReactNode
-  /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
+  /** POO-341 menu 「保存到本机」: the save-to-device audit+install flow. */
   onPinCanvas?: (tab: BrowserAreaTabInfo) => void
+  /** POO-341 menu 「刷新」: reload this app's carrier page (guest to initial state). */
+  onRefreshCanvas?: (tab: BrowserAreaTabInfo) => void
+  /** POO-341 menu 「保存到空间」: the save-into-my-apps flow (`craft:publish-genui-app`). */
+  onSaveCanvasToSpace?: (tab: BrowserAreaTabInfo) => void
+  /** POO-341 menu 「回到对话中显示」: close THIS app tab (same path as the ✕ button). */
+  onBackToChat?: (tab: BrowserAreaTabInfo) => void
 }
 
 /** U7's ⌘L focuses the address bar through this handle. */
@@ -183,6 +189,9 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     onPickElement,
     trailingSlot,
     onPinCanvas,
+    onRefreshCanvas,
+    onSaveCanvasToSpace,
+    onBackToChat,
   }, ref) {
     const { t } = useTranslation()
     // The ambient jotai store (the <JotaiProvider> context store) — the
@@ -325,6 +334,21 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
       onPinCanvas(tab)
     }, [tab, onPinCanvas])
 
+    const refreshCanvas = useCallback(() => {
+      if (!tab || !onRefreshCanvas) return
+      onRefreshCanvas(tab)
+    }, [tab, onRefreshCanvas])
+
+    const saveCanvasToSpace = useCallback(() => {
+      if (!tab || !onSaveCanvasToSpace) return
+      onSaveCanvasToSpace(tab)
+    }, [tab, onSaveCanvasToSpace])
+
+    const backToChat = useCallback(() => {
+      if (!tab || !onBackToChat) return
+      onBackToChat(tab)
+    }, [tab, onBackToChat])
+
     return (
       <div
         ref={wrapperRef}
@@ -418,8 +442,14 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
             {tab.kind === 'file-html' && (
               <FileTabMenu tab={tab} sessionId={sessionId} disabled={agentControlActive} />
             )}
-            {tab.kind === 'canvas' && onPinCanvas && tab.app && (
-              <CanvasPinMenu tab={tab} disabled={agentControlActive} onPin={pinCanvas} />
+            {tab.kind === 'canvas' && tab.app && (onPinCanvas || onRefreshCanvas || onSaveCanvasToSpace || onBackToChat) && (
+              <CanvasMenu
+                disabled={agentControlActive}
+                onRefresh={refreshCanvas}
+                onPin={pinCanvas}
+                onSaveToSpace={saveCanvasToSpace}
+                onBackToChat={backToChat}
+              />
             )}
           </>
         ) : (
@@ -432,15 +462,26 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
 )
 
 /**
- * U5 — the canvas tab's ⋯ menu (Spec D10): 「固定到标签页」 keeps the existing
- * pin audit+install flow; the caller (RightSidebarPane / U6 host) dispatches
- * the same `craft:pin-genui-app` event the inline card uses, so menu item and
- * card button share one flow.
+ * POO-341 — the app tab's ⋯ menu (Spec Q4: FOUR items, no permanent
+ * toolbar): 刷新 reloads the carrier page; 保存到本机 keeps the existing
+ * save-to-device audit+install flow; 保存到空间 keeps the save-into-my-apps
+ * flow; 回到对话中显示 closes THIS tab through the tab strip's close path
+ * (the 「AI 正在使用」 confirmation still applies) and the inline card
+ * becomes the host again. The callers (RightSidebarPane / U6 host) dispatch
+ * the same CustomEvents the inline card uses, so menu items and card buttons
+ * share one flow.
+ *
+ * The test ids sit on the items' inner label row (SimpleDropdownItem renders
+ * the button itself): queries click the span and the activation bubbles to
+ * the button — labels are intentionally NOT asserted (POO-340 renames the
+ * two save labels after this card).
  */
-function CanvasPinMenu({ tab, disabled, onPin }: {
-  tab: BrowserAreaTabInfo
+function CanvasMenu({ disabled, onRefresh, onPin, onSaveToSpace, onBackToChat }: {
   disabled?: boolean
+  onRefresh: () => void
   onPin: () => void
+  onSaveToSpace: () => void
+  onBackToChat: () => void
 }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
@@ -461,10 +502,28 @@ function CanvasPinMenu({ tab, disabled, onPin }: {
         />
       }
     >
+      <SimpleDropdownItem onClick={onRefresh}>
+        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-refresh">
+          <RotateCw className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t('browserArea.canvas.menu.refresh')}</span>
+        </span>
+      </SimpleDropdownItem>
       <SimpleDropdownItem onClick={onPin}>
-        <span className="flex items-center gap-2 min-w-0">
+        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-save-device">
           <Pin className="size-3.5 shrink-0" aria-hidden="true" />
           <span className="truncate">{t('genui.app.pin')}</span>
+        </span>
+      </SimpleDropdownItem>
+      <SimpleDropdownItem onClick={onSaveToSpace}>
+        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-save-space">
+          <Globe className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t('genui.app.saveToMyApps')}</span>
+        </span>
+      </SimpleDropdownItem>
+      <SimpleDropdownItem onClick={onBackToChat}>
+        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-back-to-chat">
+          <MessageSquare className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t('browserArea.canvas.menu.backToChat')}</span>
         </span>
       </SimpleDropdownItem>
     </SimpleDropdown>

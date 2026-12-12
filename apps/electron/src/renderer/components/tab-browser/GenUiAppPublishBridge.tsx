@@ -20,16 +20,30 @@
  *
  * A failed step answers with a stable `errorCode` (POO-154) so the card can
  * localize; the raw message stays diagnostics-only in the error tooltip.
+ *
+ * POO-341: the app tab's ⋯ menu 「保存到空间」 dispatches this same
+ * `craft:publish-genui-app` event WITHOUT a result listener (the inline cards
+ * register theirs before dispatching) — its result used to vanish. The
+ * bridge claims only UNCLAIMED requestIds (`watchUnclaimedPublishResult`,
+ * the GenUiAppPinBridge pattern) and toasts their outcome — success
+ * (已保存 / 已保存为新版本) and failure alike, reusing the existing
+ * `genui.app.*` copy. Claimed (card-initiated) requests keep the card's own
+ * inline result state and never toast.
  */
 
 import { useCallback, useEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
 import {
   GENUI_APP_PUBLISH_EVENT,
   dispatchGenUiAppPublishResult,
+  hasGenUiAppPublishResultListener,
+  onGenUiAppPublishResult,
   type GenUiAppPublishErrorCode,
   type GenUiAppPublishRequest,
+  type GenUiAppPublishResult,
 } from '@polo-ai/ui/chat/GenUiAppCard'
 
 /** A failed save step carrying its stable, localizable failure class. */
@@ -57,7 +71,26 @@ function buildMyAppsSourceKey(sessionId: string, appId: string): string {
   return key.length > MYAPPS_SOURCE_KEY_MAX_CHARS ? key.slice(0, MYAPPS_SOURCE_KEY_MAX_CHARS) : key
 }
 
+/**
+ * POO-341: claim one save requestId for result reporting when NO card
+ * registered a listener first (the ⋯ menu dispatch). The one-shot
+ * subscription hands the outcome to `onResult` — success AND failure —
+ * exactly once; a card's claimed request is left to the card. Exported for
+ * tests.
+ */
+export function watchUnclaimedPublishResult(
+  request: { requestId: string },
+  onResult: (result: GenUiAppPublishResult) => void,
+): void {
+  if (hasGenUiAppPublishResultListener(request.requestId)) return
+  const unsubscribe = onGenUiAppPublishResult(request.requestId, (result) => {
+    unsubscribe()
+    onResult(result)
+  })
+}
+
 export function GenUiAppPublishBridge() {
+  const { t } = useTranslation()
   // The committed scope triple (account + window workspace + active space),
   // read the same way every other renderer caller assembles it. Refs keep
   // the window listener stable across scope transitions; the save reads the
@@ -133,11 +166,29 @@ export function GenUiAppPublishBridge() {
     const listener = (event: Event) => {
       const detail = (event as CustomEvent<GenUiAppPublishRequest>).detail
       if (!detail || typeof detail.requestId !== 'string') return
+      // POO-341: an unclaimed save (the app tab's ⋯ menu 「保存到空间」)
+      // reports its outcome as a toast — same claim pattern as the pin
+      // bridge's watchUnclaimedPinFailure, but successes speak too (the menu
+      // has no inline result state). Runs BEFORE handlePublish so the
+      // one-shot result subscription cannot miss the answer.
+      watchUnclaimedPublishResult(detail, (result) => {
+        if (result.ok) {
+          toast.success(t(result.savedAsNewVersion ? 'genui.app.savedAsNewVersion' : 'genui.app.savedToMyApps'))
+          return
+        }
+        toast.error(
+          result.errorCode === 'no-active-space'
+            ? t('genui.app.saveErrorNoSpace')
+            : result.errorCode === 'packaging-failed'
+              ? t('genui.app.saveErrorPackage')
+              : t('genui.app.saveFailed'),
+        )
+      })
       void handlePublish(detail)
     }
     window.addEventListener(GENUI_APP_PUBLISH_EVENT, listener)
     return () => window.removeEventListener(GENUI_APP_PUBLISH_EVENT, listener)
-  }, [handlePublish])
+  }, [handlePublish, t])
 
   return null
 }

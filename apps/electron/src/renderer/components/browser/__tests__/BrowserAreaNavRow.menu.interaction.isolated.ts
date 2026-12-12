@@ -274,24 +274,82 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.viewFactEntry')]))
   })
 
-  it('the canvas ⋯ menu opens with a real pointer click too (same FP-22 fix)', async () => {
-    const view = renderRow({
-      id: 'canvas:1',
+  it('the app tab ⋯ menu (POO-341): FOUR items, identified BY TEST ID, opening with a real pointer click', async () => {
+    const calls: string[] = []
+    const tab = {
+      id: 'canvas:sess-menu:app-1',
       kind: 'canvas',
       role: 'user',
       title: 'Weather Card',
       url: '',
       app: { appId: 'app-1', title: 'Weather Card', indexPath: '/x/index.html', version: 2 },
-    }, { onPinCanvas: () => {} })
+    }
+    const view = renderRow(tab, {
+      onRefreshCanvas: () => { calls.push('refresh') },
+      onPinCanvas: () => { calls.push('pin') },
+      onSaveCanvasToSpace: () => { calls.push('save-space') },
+      onBackToChat: () => { calls.push('back-to-chat') },
+    })
     const trigger = view.getByTestId('browser-area-canvas-menu')
-    // The canvas ⋯ is the nav row's third trailing icon — same geometry.
+    // The app tab ⋯ is the nav row's trailing icon — same geometry.
     expect(trigger.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
     await act(async () => {
       fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
       fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
       fireEvent.click(trigger)
     })
-    await waitFor(() => expect(screen.getByText('genui.app.pin')).toBeTruthy())
+
+    // Exactly FOUR items, identified by their test ids — the save items'
+    // LABEL TEXT is deliberately not asserted (a sibling card renames the
+    // two save labels; the ids are the contract).
+    const ids = [
+      'browser-area-canvas-menu-refresh',
+      'browser-area-canvas-menu-save-device',
+      'browser-area-canvas-menu-save-space',
+      'browser-area-canvas-menu-back-to-chat',
+    ]
+    await waitFor(() => {
+      for (const id of ids) expect(document.querySelector(`[data-testid="${id}"]`)).toBeTruthy()
+    })
+    // DOM order matches Spec Q4: refresh, save-device, save-space, back-to-chat.
+    const order = Array.from(document.querySelectorAll('[data-simple-dropdown-item="true"]'))
+      .map((item) => item.querySelector('[data-testid^="browser-area-canvas-menu-"]')?.getAttribute('data-testid'))
+    expect(order).toEqual(ids)
+
+    // Each item fires its own handler (the label span's click bubbles to the
+    // SimpleDropdownItem button).
+    await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-refresh"]')!) })
+    await act(async () => {
+      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+      fireEvent.click(trigger)
+    })
+    await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-save-device"]')!) })
+    await act(async () => {
+      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+      fireEvent.click(trigger)
+    })
+    await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-save-space"]')!) })
+    await act(async () => {
+      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+      fireEvent.click(trigger)
+    })
+    await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]')!) })
+    expect(calls).toEqual(['refresh', 'pin', 'save-space', 'back-to-chat'])
+  })
+
+  it('the app tab ⋯ menu STAYS HIDDEN when the host passes no app handlers (the U6 carrier host)', () => {
+    const view = renderRow({
+      id: 'canvas:sess-menu:app-1',
+      kind: 'canvas',
+      role: 'user',
+      title: 'Weather Card',
+      url: '',
+      app: { appId: 'app-1', title: 'Weather Card', indexPath: '/x/index.html', version: 2 },
+    })
+    expect(view.queryByTestId('browser-area-canvas-menu')).toBeNull()
   })
 })
 

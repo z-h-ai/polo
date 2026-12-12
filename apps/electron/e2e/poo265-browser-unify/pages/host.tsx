@@ -270,8 +270,9 @@ function Harness() {
       // U9: the bridge's `craft:close-genui-canvas` listener is gone (no
       // product dispatcher after U7 — U5 review Minor 4). Cleanup drives the
       // production RPC the listener used to call, same closeTab path.
+      // POO-341: the tab id is per app now (`canvas:<sessionId>:<appId>`).
       closeCanvas: () => {
-        void window.electronAPI?.browserArea?.closeTab({ sessionId: SESSION_ID, tabId: browserAreaCanvasTabId(SESSION_ID) }).catch(() => {})
+        void window.electronAPI?.browserArea?.closeTab({ sessionId: SESSION_ID, tabId: browserAreaCanvasTabId(SESSION_ID, CANVAS_APP().appId) }).catch(() => {})
         return true
       },
       canvasDom: () => ({
@@ -282,6 +283,10 @@ function Harness() {
         address: document.querySelector('[data-testid="browser-area-address-readonly"]')?.textContent ?? null,
         version: document.querySelector('[data-testid="browser-area-canvas-version"]')?.textContent ?? null,
         menu: Boolean(document.querySelector('[data-testid="browser-area-canvas-menu"]')),
+        // POO-341: the four ⋯ menu items, by test id.
+        menuItems: ['refresh', 'save-device', 'save-space', 'back-to-chat'].map((suffix) =>
+          Boolean(document.querySelector(`[data-testid="browser-area-canvas-menu-${suffix}"]`)),
+        ),
       }),
       pinCalls: () => pinCalls.map(c => ({ ...c })),
       // Spec D5: collapse / expand through the PRODUCTION entry button.

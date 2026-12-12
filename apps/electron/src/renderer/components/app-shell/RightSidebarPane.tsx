@@ -3,7 +3,8 @@
  * AREA: U4a's `BrowserAreaChrome` (tab strip + nav row) over U4a's
  * `BrowserAreaContent` (the embed slot), fed from the U2 mirror in
  * `atoms/browser-area.ts`. The pane keeps POO-135's shell — motion width,
- * drag sash, window-wide drag mask, per-conversation width memory — and the
+ * drag sash, window-wide drag mask, per-conversation width memory (POO-341:
+ * persisted to localStorage per conversation, restored on restart) — and the
  * legacy file-preview slot stays mounted until U8 converges it into file
  * tabs (Spec D14 webui fallback keeps it as the only preview surface).
  *
@@ -35,7 +36,7 @@ import { useAtom, useAtomValue, useStore } from 'jotai'
 import { useTranslation } from 'react-i18next'
 import { motion, useReducedMotion } from 'motion/react'
 import { toast } from 'sonner'
-import { dispatchGenUiAppPin } from '@polo-ai/ui/chat/GenUiAppCard'
+import { dispatchGenUiAppPin, dispatchGenUiAppPublish } from '@polo-ai/ui/chat/GenUiAppCard'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { cn } from '@/lib/utils'
 import {
@@ -52,6 +53,7 @@ import {
   canvasPaneWidthAtomFamily,
 } from '@/atoms/canvas-pane'
 import { CanvasPaneCard } from './CanvasPane'
+import { KEYS, set as setStored } from '@/lib/local-storage'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
 import { rightPaneNativeSuspendAtom } from '@/atoms/right-pane-suspension'
 import {
@@ -73,6 +75,8 @@ import { useBrowserAreaFocusReporting } from '@/hooks/use-browser-area-focus'
 export const SIDEBAR_ONLY_WIDTH_KEY = 'sidebar-browser-only'
 /** Keyboard nudge per ArrowLeft/ArrowRight on the sash — same as CanvasPane. */
 const KEYBOARD_RATIO_STEP = 0.025
+/** POO-341 (behavior 4): drag/keyboard width changes land in localStorage after this quiet period. */
+const WIDTH_PERSIST_DEBOUNCE_MS = 300
 const CANVAS_PANE_SPRING = { type: 'spring' as const, stiffness: 600, damping: 49 }
 const CANVAS_PANE_REDUCED_TWEEN = { type: 'tween' as const, duration: 0.12 }
 
@@ -124,6 +128,17 @@ export function RightSidebarPane({
   )
   const [isDragging, setIsDragging] = useState(false)
   const reduceMotion = useReducedMotion()
+
+  // POO-341 (behavior 4): the width is PER CONVERSATION and survives
+  // restarts — the width atom's initial value is restored from localStorage
+  // (canvas-pane.ts), and every change (sash drag, keyboard nudge — both end
+  // in setWidthRatio) debounce-writes the ratio back under the same key.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setStored(KEYS.rightPaneLayout, widthRatio, layoutKey || SIDEBAR_ONLY_WIDTH_KEY)
+    }, WIDTH_PERSIST_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [widthRatio, layoutKey])
 
   // The conversation's browser area — Main's truth mirrored by the
   // AppShell-resident sync; these selectors are pure functions over it (U4a).
@@ -298,9 +313,10 @@ export function RightSidebarPane({
     setWidthRatio(clampCanvasPaneRatio(widthRatio + step))
   }, [setWidthRatio, widthRatio])
 
-  // U5: the canvas tab's ⋯ menu 「固定到标签页」 reuses the pin flow verbatim —
-  // dispatch the SAME `craft:pin-genui-app` event the inline card dispatches;
-  // GenUiAppPinBridge runs audit (browserArea.pinCanvasTab) + install + open.
+  // U5 / POO-341: the app tab's ⋯ menu 「保存到本机」 reuses the card's flow
+  // verbatim — dispatch the SAME `craft:pin-genui-app` event the inline card
+  // dispatches; GenUiAppPinBridge runs audit (browserArea.pinCanvasTab) +
+  // install + open.
   const handlePinCanvas = useCallback((tab: BrowserAreaTabInfo) => {
     if (!tab.app) return
     const requestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -315,6 +331,35 @@ export function RightSidebarPane({
       version: tab.app.version,
     })
   }, [mirror, currentSessionId])
+
+  // POO-341: the ⋯ menu 「保存到空间」 reuses the card button's flow — the
+  // SAME `craft:publish-genui-app` event; GenUiAppPublishBridge packages +
+  // saves and toasts the outcome (a menu dispatch claims no result listener).
+  const handleSaveCanvasToSpace = useCallback((tab: BrowserAreaTabInfo) => {
+    if (!tab.app) return
+    const requestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `publish-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    dispatchGenUiAppPublish({
+      requestId,
+      sessionId: mirror?.info.sessionId ?? currentSessionId ?? '',
+      appId: tab.app.appId,
+      title: tab.app.title,
+    })
+  }, [mirror, currentSessionId])
+
+  // POO-341: the ⋯ menu 「刷新」 reloads THIS app's carrier page ignoring
+  // cache (guest back to its initial state). Main rejects when that app has
+  // no live carrier (destroyed / never embedded) — the fallback re-embeds:
+  // bumping the content key remounts the surface whose bounds report
+  // re-creates the carrier fresh. Never a raw error.
+  const [canvasEmbedNonce, setCanvasEmbedNonce] = useState(0)
+  const handleRefreshCanvas = useCallback((tab: BrowserAreaTabInfo) => {
+    if (!tab.app || !mirror) return
+    window.electronAPI?.canvasPane?.reload(mirror.info.sessionId, tab.app).catch(() => {
+      setCanvasEmbedNonce((nonce) => nonce + 1)
+    })
+  }, [mirror])
 
   // The pane's guest surfaces are native views above this window's DOM, so a
   // fullscreen overlay or a scrim painted over the pane would lose to them.
@@ -437,9 +482,12 @@ export function RightSidebarPane({
               onHandBack={(sessionId) => void area.handBack(sessionId)}
               onStopAgent={(sessionId) => void area.stop(sessionId)}
               onPickElement={handlePickElement}
-              // U5: the canvas tab's ⋯ menu 「固定到标签页」 (Spec D10 keeps
-              // the existing pin audit+install flow).
+              // U5 / POO-341: the app tab's ⋯ menu — 保存到本机 (Spec D10's
+              // audit+install flow), 刷新 and 保存到空间; 「回到对话中显示」
+              // rides onCloseTab (Main owns the AI-in-use confirmation).
               onPinCanvas={handlePinCanvas}
+              onRefreshCanvas={handleRefreshCanvas}
+              onSaveCanvasToSpace={handleSaveCanvasToSpace}
               navRowHandleRef={navRowHandleRef}
             />
             {!suspended && (
@@ -452,11 +500,21 @@ export function RightSidebarPane({
                 // for `activeTab.role === 'agent'` and only while operating.
                 agentControl={mirror.agentControl}
                 host="sidebar"
-                // U5: the canvas tab's carrier slot — the same persistent
-                // BrowserView carrier as the pane era (canvasPane.embed),
-                // keyed by the session; the guest survives tab switches.
+                // U5 / POO-341: the app tab's carrier slot — the same
+                // persistent BrowserView carrier as the pane era
+                // (canvasPane.embed). Keyed by TAB id (one per app): each app
+                // mounts its OWN host element, so switching between two app
+                // tabs cannot hit a same-bounds memo skip, and a switch (or a
+                // web tab in between) only UNEMBEDS the carrier — the guest
+                // keeps its page state for the next activation. The nonce
+                // remounts the surface when 「刷新」 has to fall back to a
+                // re-embed.
                 canvasContent={activeTab?.kind === 'canvas' && activeTab.app ? (
-                  <CanvasPaneCard sessionId={mirror.info.sessionId} app={activeTab.app} />
+                  <CanvasPaneCard
+                    key={`${activeTab.id}#${canvasEmbedNonce}`}
+                    sessionId={mirror.info.sessionId}
+                    app={activeTab.app}
+                  />
                 ) : null}
               />
             )}

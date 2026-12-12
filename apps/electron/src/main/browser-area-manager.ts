@@ -1275,7 +1275,7 @@ export class BrowserAreaManager {
   }
 
   /**
-   * Spec D10 (U5) / POO-341 (Q3-A): 「助手生成界面」/「在画布中打开」 —
+   * Spec D10 (U5) / POO-341 (Q3-A): 「助手生成界面」/「在右侧打开」 —
    * create-or-switch the conversation's canvas tab for ONE app and run the
    * same open orchestration as `openUrl` (current session → expand + activate;
    * otherwise mirror only). ONE TAB PER APP: the tab id is derived from

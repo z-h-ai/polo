@@ -1238,10 +1238,10 @@ export interface BrowserAreaMoveTabRequest {
 }
 
 /**
- * browserArea.openCanvasTab (POO-265 U5) — create-or-switch the session's
- * canvas tab. The renderer passes the app bundle it got from the GenUI
- * event; Main validates the bundle identity against the session directory
- * (same gate as the legacy `canvasPane.embed`).
+ * browserArea.openCanvasTab (POO-265 U5; POO-341: one tab PER app) —
+ * create-or-switch THAT APP's canvas tab. The renderer passes the app bundle
+ * it got from the GenUI event; Main validates the bundle identity against
+ * the session directory (same gate as the legacy `canvasPane.embed`).
  */
 export interface BrowserAreaOpenCanvasTabRequest {
   sessionId: string
@@ -1249,8 +1249,8 @@ export interface BrowserAreaOpenCanvasTabRequest {
 }
 
 /**
- * browserArea.pinCanvasTab (POO-265 U5) — 「固定到标签页」 for the canvas
- * tab's ⋯ menu. MAIN only performs the AUDIT leg of the existing pin flow
+ * browserArea.pinCanvasTab (POO-265 U5) — 「保存到本机」 for the app tab's
+ * ⋯ menu. MAIN only performs the AUDIT leg of the existing save flow
  * (the same validation + `audit.jsonl` record as `genui.auditAppPin`);
  * install + tab open stay renderer-side (GenUiAppPinBridge) — the flow is
  * forwarded, not changed.
