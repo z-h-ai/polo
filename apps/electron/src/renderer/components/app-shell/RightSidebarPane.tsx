@@ -142,9 +142,10 @@ export function RightSidebarPane({
   // restarts — the width atom's initial value is restored from localStorage
   // (canvas-pane.ts), and every change (sash drag, keyboard nudge — both end
   // in setWidthRatio) debounce-writes the ratio back under the same key.
-  // The cleanup FLUSHES instead of dropping: a fast conversation switch (or
-  // unmount) must not discard the last width the user dragged — the pending
-  // write lands under the key it was scheduled for, synchronously.
+  // r2 (review Nit-3): this effect's cleanup must NOT flush — it re-runs on
+  // EVERY ratio change, and during a sash drag that means one synchronous
+  // localStorage write per mousemove (the debounce defeated). It only
+  // (re)schedules; the pending snapshot waits out the quiet period.
   const pendingWidthWriteRef = useRef<{ key: string; ratio: number } | null>(null)
   useEffect(() => {
     const key = layoutKey || SIDEBAR_ONLY_WIDTH_KEY
@@ -155,13 +156,22 @@ export function RightSidebarPane({
     }, WIDTH_PERSIST_DEBOUNCE_MS)
     return () => {
       window.clearTimeout(timer)
+    }
+  }, [widthRatio, layoutKey])
+  // The flush points are exactly two: the conversation (layout-key) switch
+  // and the unmount. Their cleanup FLUSHES instead of dropping: a fast
+  // conversation switch (or unmount) must not discard the last width the
+  // user dragged — the pending write lands under the key it was scheduled
+  // for, synchronously.
+  useEffect(() => {
+    return () => {
       const pending = pendingWidthWriteRef.current
       if (pending) {
         pendingWidthWriteRef.current = null
         setStored(KEYS.rightPaneLayout, pending.ratio, pending.key)
       }
     }
-  }, [widthRatio, layoutKey])
+  }, [layoutKey])
 
   // The conversation's browser area — Main's truth mirrored by the
   // AppShell-resident sync; these selectors are pure functions over it (U4a).

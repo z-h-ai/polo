@@ -758,6 +758,28 @@ describe('RightSidebarPane width memory and sash (Spec D1)', () => {
     view.unmount()
   })
 
+  it('POO-341 r2: consecutive ratio changes land exactly ONE write (a drag cannot flush per mousemove)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store)
+    // Three ratio changes inside one debounce window — the drag shape. The
+    // pre-fix (r2 Nit-3) cleanup flushed on EVERY ratio change, so the FIRST
+    // change was already synchronously on disk here.
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.5)
+    await act(async () => {})
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBeNull()
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.55)
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.6)
+    await act(async () => {})
+    // Still nothing: the changes only (re)schedule the one debounced write.
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBeNull()
+    // Debounce window (300ms) + slack: the single debounced write, carrying
+    // the LAST ratio.
+    await new Promise((resolve) => setTimeout(resolve, 420))
+    expect(window.localStorage.getItem('craft-right-pane-layout:ws-a:sess-1')).toBe('0.6')
+    view.unmount()
+  })
+
   it('dragging the sash converts pointer x into a clamped ratio of the shell row', async () => {
     const store = createStore()
     seedArea(store, [{ id: 't1' }])
