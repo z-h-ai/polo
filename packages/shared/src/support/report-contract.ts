@@ -14,6 +14,7 @@
  */
 import { z } from 'zod';
 import { redactDiagText, redactUserText } from '../diagnostics/sanitize.ts';
+import { CLIENT_ERRORS_PATH } from '../admin/types.ts';
 import type { AdminErrorCode, SupportReportRateLimitWindow } from '../admin/types.ts';
 import type { DiagAppInfo } from '../diagnostics/diag-log.ts';
 import type { RecentAdminFailure } from '../diagnostics/recent-failures.ts';
@@ -282,15 +283,18 @@ export function buildRecentFailuresAttachment(
 }
 
 /**
- * Requests the feedback flow itself makes: submitting a report, and the
- * public probe behind the diagnostics page's connectivity row. Their failures
+ * Requests the feedback flow itself makes: submitting a report, the public
+ * probe behind the diagnostics page's connectivity row, and — POO-343 review
+ * (P1-1) — the client-error mirror's background POSTs. Their failures
  * land in the ring like any other request, but they are not "the request that
- * went wrong for the user" — after a rate-limited report the next preview must
- * not offer the feedback endpoint's own request id as the last failure.
+ * went wrong for the user" — after a rate-limited report (or a refused mirror
+ * batch during an incident) the next preview must not offer that request's
+ * id as the last failure.
  */
 const FEEDBACK_FLOW_REQUESTS: ReadonlyArray<readonly [method: string, pathTemplate: string]> = [
   ['POST', SUPPORT_REPORT_PATH],
   ['GET', '/api/auth/config'],
+  ['POST', CLIENT_ERRORS_PATH],
 ];
 
 function isFeedbackFlowRequest(entry: RecentAdminFailure): boolean {

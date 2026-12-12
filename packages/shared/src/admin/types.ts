@@ -652,6 +652,14 @@ export const CLIENT_ERRORS_ERROR_CODES = {
 export type ClientErrorsErrorCode = (typeof CLIENT_ERRORS_ERROR_CODES)[keyof typeof CLIENT_ERRORS_ERROR_CODES];
 
 /**
+ * POO-343 review (P1-1): the mirror route in one place. The admin client posts
+ * here, and both the feedback-flow exclusion (`latestFailedRequestId`) and the
+ * diag-log filter that keeps mirror failures out of the recent-failure ring
+ * match against it — one literal, three consumers, no drift.
+ */
+export const CLIENT_ERRORS_PATH = '/api/client-errors';
+
+/**
  * POO-343: one mirrored error event, exactly what polo-admin's public
  * `POST /api/client-errors` accepts per POL-358. The text fields are already
  * scrubbed by the sender (the same rules the Alibaba Cloud RUM report went

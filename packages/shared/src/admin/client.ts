@@ -403,6 +403,7 @@ import {
 import { toAdminPathTemplate } from '../diagnostics/sanitize.ts';
 import {
   CLIENT_ERRORS_ERROR_CODES,
+  CLIENT_ERRORS_PATH,
   LOCAL_ADMIN_ERROR_CODES,
   SUPPORT_REPORT_ERROR_CODES,
   SUPPORT_REPORT_RATE_LIMIT_WINDOWS,
@@ -1074,7 +1075,7 @@ export class AdminClient {
    * caller's ordinary NOT_FOUND, and the sink drops the batch silently).
    */
   async submitClientErrors(events: readonly ClientErrorEventPayload[]): Promise<ClientErrorsReceipt> {
-    const response = await this.request<unknown>('/api/client-errors', {
+    const response = await this.request<unknown>(CLIENT_ERRORS_PATH, {
       method: 'POST',
       body: { events },
       redirect: 'manual',
