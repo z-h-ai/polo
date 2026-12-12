@@ -225,6 +225,18 @@ export function startFakeAdminServer(options: FakeAdminOptions): Promise<FakeAdm
       return
     }
 
+    // 测试观察端点：journey 靠它拿到等待中的 flowId 去调 decide（请求日志不记
+    // 请求体，pollToken 不进这里——公开标识 flowId 才允许出这个门）。
+    if (path === '/api/auth/desktop-login/flows' && method === 'GET') {
+      finish(200, JSON.stringify({
+        flows: [...desktopFlows.values()]
+          .filter((flow) => flow.decision === 'pending')
+          .map((flow) => ({ flowId: flow.flowId, createdAt: flow.createdAt }))
+          .sort((a, b) => a.createdAt - b.createdAt),
+      }))
+      return
+    }
+
     // authorize 页：真实打开浏览器时可见的确认页；approve/deny 调上面的裁决端点。
     if (path === '/desktop-login/authorize' && method === 'GET') {
       const flowId = url.searchParams.get('flow') ?? ''
