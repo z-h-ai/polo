@@ -5391,9 +5391,14 @@ export class SessionManager implements ISessionManager {
    * - Companion WITH a session.jsonl: a stale pre-bf5344d3 COPY of the
    *   session (its authoritative record lives in the project store) — also
    *   removed, with a louder log since real transcript bytes are going away.
+   *
+   * Returns the PRIMARY store delete's honest outcome: `false` means the
+   * removal FAILED (storage still holds the session — `delete` only lies
+   * low on a thrown error, never on an absent directory). Callers that
+   * report rollback completeness or settlement retryability MUST check it.
    */
-  private deleteSessionStores(managed: ManagedSession): void {
-    this.sessionStorage.delete(this.storeRootForManaged(managed), managed.id)
+  private deleteSessionStores(managed: ManagedSession): boolean {
+    const deleted = this.sessionStorage.delete(this.storeRootForManaged(managed), managed.id)
     if (!managed.projectId) {
       // POO-240 (U2 review minor 8): a personal session deleted while a
       // personal-history migration window is open (or while the cleanup held
@@ -5415,10 +5420,10 @@ export class SessionManager implements ISessionManager {
           sessionLog.warn(`Failed to remove the personal-history migration target copy of deleted session ${managed.id}:`, error)
         }
       }
-      return
+      return deleted
     }
     const legacyDir = this.sessionStorage.getSessionPath(managed.workspace.rootPath, managed.id)
-    if (!existsSync(legacyDir)) return
+    if (!existsSync(legacyDir)) return deleted
     const hasStaleTranscript = existsSync(join(legacyDir, 'session.jsonl'))
     try {
       this.sessionStorage.delete(managed.workspace.rootPath, managed.id)
@@ -5428,6 +5433,7 @@ export class SessionManager implements ISessionManager {
     } catch (error) {
       sessionLog.warn(`Failed to remove legacy-root companion directory for project session ${managed.id}:`, error)
     }
+    return deleted
   }
 
   getSessionsRoot(workspaceId: string): string | null {
@@ -6302,8 +6308,14 @@ export class SessionManager implements ISessionManager {
         if (storageOwnershipProbe === undefined || storageOwnershipProbe === owner.managed) {
           try {
             // POO-205 C5: the ACTUAL store + legacy companion (project sessions).
-            this.deleteSessionStores(managed)
-            push('storage', 'cleaned')
+            // Honest rollback accounting: a `false` from the store delete means
+            // the storage face did NOT clean — reported, never swallowed.
+            const deleted = this.deleteSessionStores(managed)
+            if (deleted === false) {
+              push('storage', 'failed', 'storage delete returned false')
+            } else {
+              push('storage', 'cleaned')
+            }
           } catch (storageError) {
             push('storage', 'failed', storageError instanceof Error ? storageError.message : String(storageError))
           }
@@ -6880,7 +6892,11 @@ export class SessionManager implements ISessionManager {
     } else {
       try {
         // POO-205 C5: the ACTUAL store + legacy companion (project sessions).
-        this.deleteSessionStores(entry.managed)
+        // R57: a `false` from the store delete keeps the settlement RETRYABLE
+        // (see the settlement contract above) — recorded as a cleanup failure,
+        // never silently drained.
+        const deleted = this.deleteSessionStores(entry.managed)
+        if (deleted === false) cleanupFailure = 'storage delete returned false'
       } catch (storageError) {
         cleanupFailure = storageError instanceof Error ? storageError.message : String(storageError)
       }

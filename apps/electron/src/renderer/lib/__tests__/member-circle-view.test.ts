@@ -17,6 +17,15 @@ import {
   selectRenewalHandoff,
 } from '../member-circle-view'
 
+// POO-333: fixture dates are generated RELATIVE to the current clock so the
+// suite stays closed against the real clock — a "current" period is always
+// ~30 days ahead, wherever the tests run. Cases that need an EXPIRED period
+// or a fixed judgment instant still pin explicit past dates (see
+// `pastPeriodEnd` / `NOW` below), so 该过期的仍过期 keeps its semantics.
+function isoDaysFromNow(days: number): string {
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
+}
+
 let orderSequence = 0
 
 function paymentOrder(
@@ -46,7 +55,7 @@ function circleSnapshot(
     status: 'active',
     billingKind: 'paid',
     modeTransitionEndsAt: null,
-    currentPeriodEnd: '2026-11-01T00:00:00.000Z',
+    currentPeriodEnd: isoDaysFromNow(30),
     joinSource: 'share_link',
     joinedAt: '2026-01-01T00:00:00.000Z',
     circle: {
@@ -73,7 +82,7 @@ function membership(
     status: 'active',
     billingKind: 'paid',
     modeTransitionEndsAt: null,
-    currentPeriodEnd: '2026-11-01T00:00:00.000Z',
+    currentPeriodEnd: isoDaysFromNow(30),
     suspendedReason: null,
     joinedAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-06-01T00:00:00.000Z',
@@ -330,7 +339,11 @@ describe('selectLostCircleAuthorizationIds (POO-70 visual review R1 F2)', () => 
 
 describe('isMembershipCurrentlyPaidEntitled (POO77 F1)', () => {
   const now = Date.parse('2026-10-17T00:00:00.000Z')
-  const futurePeriodEnd = '2026-11-01T00:00:00.000Z'
+  // "Still running" must hold against the REAL clock too: the last test in
+  // this block calls selectLostCircleAuthorizationIds WITHOUT a `now`
+  // argument, so it reads Date.now() — a hardcoded future date would go stale
+  // (the POO-333 time bomb). Explicit-past dates below stay hardcoded.
+  const futurePeriodEnd = isoDaysFromNow(30)
   const pastPeriodEnd = '2026-10-01T00:00:00.000Z'
 
   it('keeps the current paid period when only a newer renewal order is pending', () => {

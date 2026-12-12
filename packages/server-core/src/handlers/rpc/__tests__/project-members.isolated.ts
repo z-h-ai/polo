@@ -854,8 +854,24 @@ describe('pm:ensureDefaultProject (POO-240 U1 — enterprise branch)', () => {
   })
 
   it('answers aborted/unsupported for a personal scope through the handler (U1 boundary)', async () => {
+    // Updated by POO-333 组E: this test pinned the U1-era STUB where a
+    // personal scope was answered `aborted/unsupported` at the service entry
+    // without any fence gate. U4a (d8206dd43) replaced that stub with
+    // `requirePersonalScope` + the A2 personal methods, so the personal
+    // scope now requires the committed PERSONAL fence and only reaches the
+    // `unsupported` outcome when the connected backend does not serve
+    // personal projects (the D8 shapes — pinned identically at the service
+    // level in service.test.ts). The boundary this test keeps proving is
+    // that a personal-shaped input through the RPC channel never touches the
+    // ENTERPRISE list/create calls.
     const calls = emptyCalls()
-    setProjectMembersAdminForTests(recordingAdmin(calls))
+    commitPersonalFence()
+    setProjectMembersAdminForTests(recordingAdmin(calls, {
+      listPersonalProjects: async () => {
+        // D8 unsupported shape: SERVER_ERROR with no HTTP status.
+        throw new AdminError('personal projects are not served by this deployment', 'SERVER_ERROR')
+      },
+    }))
     const { invoke } = createHarness()
 
     const response = await invoke(RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT, {
@@ -863,7 +879,7 @@ describe('pm:ensureDefaultProject (POO-240 U1 — enterprise branch)', () => {
       name: '默认项目',
     })
     expect(response).toEqual({ outcome: 'aborted', reason: 'unsupported' })
-    // No admin call of any kind for the personal scope stub.
+    // No enterprise admin call of any kind for the personal scope.
     expect(calls.listProjects).toEqual([])
     expect(calls.createProject).toEqual([])
   })

@@ -56,6 +56,17 @@ const pendingListResolvers: Array<() => void> = []
 const pendingMembershipsResolvers: Array<() => void> = []
 let listCalls = 0
 
+/**
+ * Relative fixture instants: an IN-PERIOD paid relation's period end is
+ * generated ahead of the real clock — a hardcoded calendar date ages into the
+ * past and flips the row from 有效 to 已到期. UTC ISO strings keep the row's
+ * formatPeriodDate calendar display deterministic. Explicit past dates stay
+ * hardcoded where a fixture MEANS a past instant.
+ */
+function isoDaysFromNow(days: number): string {
+  return new Date(Date.now() + days * 86_400_000).toISOString()
+}
+
 // The C2 relations hook reads the ProductSpace binding through this context;
 // the mutable double above is the harness's only binding authority.
 mock.module('@/context/ProductSpaceContext', () => ({
@@ -248,7 +259,7 @@ function accountACircles(): Array<MemberCircleSnapshot> {
       name: 'Design Circle',
       purpose: 'Brand voice analysis',
       billingKind: 'paid',
-      currentPeriodEnd: '2026-11-02T00:00:00.000Z',
+      currentPeriodEnd: isoDaysFromNow(20),
       entitlements: [
         entitlementFixture('circle-design', 'ent-d1', 'web_app', 'Brand App'),
         entitlementFixture('circle-design', 'ent-d2', 'skill', 'Voice Skill'),
@@ -260,7 +271,7 @@ function accountACircles(): Array<MemberCircleSnapshot> {
       name: 'Annual Circle',
       purpose: '',
       billingKind: 'paid',
-      currentPeriodEnd: '2028-10-01T00:00:00.000Z',
+      currentPeriodEnd: isoDaysFromNow(400),
       entitlements: [entitlementFixture('circle-annual', 'ent-a1', 'web_app', 'Annual App')],
     }),
     // Restricted rows (P70-CIRCLE-LIST-02): lifecycle-suspended AND
@@ -298,7 +309,7 @@ function accountAMemberships(): Array<MemberMembership> {
       membershipId: 'ms-design',
       name: 'Design Circle',
       billingKind: 'paid',
-      currentPeriodEnd: '2026-11-02T00:00:00.000Z',
+      currentPeriodEnd: isoDaysFromNow(20),
       orders: [
         { orderId: 'order-design-renewal', storedStatus: 'pending', effectivePaymentStatus: 'pending' },
         { orderId: 'order-design-1', storedStatus: 'paid', effectivePaymentStatus: 'paid' },
@@ -309,7 +320,7 @@ function accountAMemberships(): Array<MemberMembership> {
       membershipId: 'ms-annual',
       name: 'Annual Circle',
       billingKind: 'paid',
-      currentPeriodEnd: '2028-10-01T00:00:00.000Z',
+      currentPeriodEnd: isoDaysFromNow(400),
       orders: [{ orderId: 'order-annual-1', storedStatus: 'paid', effectivePaymentStatus: 'paid' }],
     }),
     membershipFixture({
@@ -363,7 +374,7 @@ function membershipB(): MemberMembership {
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { MemberCircleResourceProvider } = await import('@/context/MemberCircleResourceContext')
 const { ClientPageProvider, clientPageScopeKey, useOptionalClientPage } = await import('@/context/ClientPageContext')
-const { MyCirclesPage, __resetMyCirclesViewPreferencesForTests } = await import('../MyCirclesPage')
+const { MyCirclesPage, __resetMyCirclesViewPreferencesForTests, formatPeriodDate } = await import('../MyCirclesPage')
 
 afterEach(() => {
   cleanup()
@@ -508,10 +519,15 @@ describe('MyCirclesPage unified list (P70-CIRCLE-LIST-01)', () => {
     // Entitlement term wording comes from CONFIRMED fields only: free has no
     // expiry; paid rows show the confirmed period end. The C1 list receipt
     // carries no month/year cycle, so no 月度/年度 wording is fabricated.
+    // The in-period dates are read back from the SEEDED receipts, so the
+    // assertion derives the SAME calendar string the row renders.
+    const seededCircles = circlesByAccount['account-a-fixture']!
+    const designEnd = seededCircles.find(c => c.circle.circleId === 'circle-design')!.currentPeriodEnd!
+    const annualEnd = seededCircles.find(c => c.circle.circleId === 'circle-annual')!.currentPeriodEnd!
     const terms = rows.map(row => row.querySelector('[data-testid="circle-row-term"]')!.textContent)
     expect(terms[0]).toBe('Free · No expiry')
-    expect(terms[1]).toBe('Subscription · ends 2026-11-02')
-    expect(terms[2]).toBe('Subscription · ends 2028-10-01')
+    expect(terms[1]).toBe(`Subscription · ends ${formatPeriodDate(designEnd)}`)
+    expect(terms[2]).toBe(`Subscription · ends ${formatPeriodDate(annualEnd)}`)
     // Restricted rows (suspended / refunded) render the restore term in the
     // SAME slot — restricted feedback, not a different card layout.
     expect(terms[3]).toBe('Needs restoration')

@@ -181,6 +181,12 @@ const {
   waitFor,
 } = await import('@testing-library/react')
 const { HomePage } = await import('../HomePage')
+// POO-205 C12: the 我的应用 partition gates on the hook's committed scope,
+// whose workspace leg comes from the REAL AppShellContext — mount the REAL
+// provider with a minimal shell value (same fixture pattern as
+// HomePage.projects.interaction.isolated.ts). The electronAPI stub below has
+// no `myAppsList` member, so the real hook idles honestly (empty, no error).
+const { AppShellProvider } = await import('@/context/AppShellContext')
 
 describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47)', () => {
   it('mounts Home on the REAL useAppCatalog hook and never issues localApps.getRuntimeStatuses', async () => {
@@ -213,7 +219,19 @@ describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47
         children: createElement(
           I18nextProvider,
           { i18n },
-          createElement(MemberCatalogProvider, null, createElement(HomePage)),
+          createElement(MemberCatalogProvider, null, createElement(
+            AppShellProvider,
+            {
+              value: {
+                activeWorkspaceId: 'workspace-real-hook',
+                workspaces: [{ id: 'workspace-real-hook' }],
+              } as never,
+              // AppShellProvider's props type requires `children`; passing it
+              // inside props (same shape as the ProductSpaceProvider leg above)
+              // keeps createElement's overload happy.
+              children: createElement(HomePage),
+            },
+          )),
         ),
       },
     )

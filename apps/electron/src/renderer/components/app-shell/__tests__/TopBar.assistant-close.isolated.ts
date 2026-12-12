@@ -92,6 +92,14 @@ function tabContainerFor(title: string): HTMLElement {
   return label.parentElement!
 }
 
+// The assistant tab renders its LOCALIZED name (localizedTabTitle →
+// t('tabName.poloAssistant')), not the persisted 'Polo 助手' literal — look it
+// up the way production renders it so the test is locale-independent.
+function poloTabContainer(): HTMLElement {
+  const label = screen.getByText(i18n.t('tabName.poloAssistant'))
+  return label.parentElement!
+}
+
 afterEach(() => {
   cleanup()
   closeTabSpy.mockClear()
@@ -109,7 +117,7 @@ describe('TopBar permanent assistant tab (POO-104)', () => {
       shellActiveTabId = active
       const { unmount } = render(tree())
 
-      const assistantTab = tabContainerFor(POLO_TAB.title)
+      const assistantTab = poloTabContainer()
       expect(assistantTab.tagName).toBe('DIV')
       // No operable close entry at all — no visible X, no focusable button
       // carrying a "close assistant" accessible name, nothing to mis-click.
@@ -136,9 +144,9 @@ describe('TopBar permanent assistant tab (POO-104)', () => {
   it('P104-01: the assistant tab still shows icon, title and activation styling', () => {
     render(tree())
 
-    const assistantTab = tabContainerFor(POLO_TAB.title)
+    const assistantTab = poloTabContainer()
     expect(assistantTab.querySelector('img')).toBeTruthy()
-    expect(screen.getByText(POLO_TAB.title)).toBeTruthy()
+    expect(screen.getByText(i18n.t('tabName.poloAssistant'))).toBeTruthy()
     // Activation marker lives on the container's own click surface.
     fireEvent.click(assistantTab)
     expect(activateTabSpy).toHaveBeenCalledWith(POLO_TAB.id)

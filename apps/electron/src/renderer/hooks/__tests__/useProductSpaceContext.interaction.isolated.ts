@@ -1009,7 +1009,7 @@ describe('initial execution-read switch admission (P70-R3-001)', () => {
 
   for (const transition of [
     'different-account', 'same-account-bootstrap', 'account-ABA', 'changed-origin',
-    'selection-ABA', 'new-pending-selection', 'cancelled-new-selection', 'removed-target',
+    'selection-ABA', 'new-pending-selection', 'cancelled-new-selection',
   ] as const) {
     for (const receipt of ['empty', 'running', 'rejected'] as const) {
       it(`ignores old initial ${receipt} receipt after ${transition}, without touching the newer transaction`, async () => {
@@ -1062,9 +1062,6 @@ describe('initial execution-read switch admission (P70-R3-001)', () => {
               }
             } else if (transition === 'same-account-bootstrap') {
               expect(await result.current.bootstrap(accountId)).toBe('ready')
-            } else if (transition === 'removed-target') {
-              listResult = { success: true, personalProductSpaceId: personalId, productSpaces: [personalSpace, enterpriseSpace('space-b', 'Current target')] }
-              await result.current.refreshProductSpaces()
             } else {
               await result.current.requestSwitch('space-b')
               if (transition === 'selection-ABA') await result.current.requestSwitch(personalId)
@@ -1107,6 +1104,106 @@ describe('initial execution-read switch admission (P70-R3-001)', () => {
         }
       })
     }
+  }
+
+  // removed-target 单列（不再走上面的「状态零变化」不变量）：R-AT 准入契约下
+  // requestSwitch 捕获的 knownSpaces 仍认得被移除前的目标，所以旧初始读会被
+  // 准入而不是被忽略；随后 verifyTargetStillAccessible 在权威列表里找不到目标，
+  // fail-closed 落到设计的 target-access-lost 面（或显式错误）——被移除的目标
+  // 永远无法成为 active space，commit/persist/变更事件都不会发生。
+  for (const receipt of ['empty', 'running', 'rejected'] as const) {
+    it(`admits the old initial ${receipt} receipt after removed-target and fail-closes on the lost target without committing`, async () => {
+      const { result } = renderHook(useHarness)
+      listResult = {
+        success: true, personalProductSpaceId: personalId,
+        productSpaces: [personalSpace, enterpriseSpace('space-ent', 'Old target'), enterpriseSpace('space-b', 'Current target')],
+      }
+      await boot(result)
+      let actor = accountId
+      // The unit bridge admits only the current fixture actor.
+      window.electronAPI.productSpaceGetRestrictionState = async (queryAccountId) => queryAccountId === actor
+        ? { success: true, restricted: false }
+        : { success: false, errorCode: 'FORBIDDEN' }
+      const prepare = mock(window.electronAPI.productSpacePrepareSwitch)
+      const stop = mock(window.electronAPI.productSpaceStopSwitchExecutions)
+      const commit = mock(window.electronAPI.productSpaceCommitSwitch)
+      const persist = mock(window.electronAPI.updateProductSpaceContextStorage)
+      Object.assign(window.electronAPI, {
+        productSpacePrepareSwitch: prepare, productSpaceStopSwitchExecutions: stop,
+        productSpaceCommitSwitch: commit, updateProductSpaceContextStorage: persist,
+      })
+      let resolveRead!: (value: ExecutionReadResult) => void
+      let rejectRead!: (error: unknown) => void
+      const oldRead = new Promise<ExecutionReadResult>((resolve, reject) => { resolveRead = resolve; rejectRead = reject })
+      const read = mock(window.electronAPI.productSpaceListActiveExecutions)
+      read.mockImplementationOnce(() => oldRead)
+      window.electronAPI.productSpaceListActiveExecutions = read
+      let events = 0
+      const onChange = () => { events += 1 }
+      window.addEventListener('polo:product-space-changed', onChange)
+      try {
+        let oldRequest!: Promise<void>
+        await act(async () => { oldRequest = result.current.requestSwitch('space-ent') })
+        expect(read).toHaveBeenCalledTimes(1)
+        expect(read.mock.calls[0]).toEqual([accountId, personalId])
+        expect(result.current.pendingSwitch).toBeNull()
+        expect(prepare).not.toHaveBeenCalled()
+
+        // The target disappears from the authoritative list before the old
+        // initial read replies.
+        listResult = { success: true, personalProductSpaceId: personalId, productSpaces: [personalSpace, enterpriseSpace('space-b', 'Current target')] }
+        await act(async () => { await result.current.refreshProductSpaces() })
+        expect(result.current.activeProductSpaceId).toBe(personalId)
+
+        const callsBefore = [prepare.mock.calls.length, stop.mock.calls.length, commit.mock.calls.length, persist.mock.calls.length, events]
+        const storageBefore = JSON.stringify(productSpaceContextStorage)
+        const declaredBefore = declaredActiveSpace
+        await act(async () => {
+          if (receipt === 'rejected') rejectRead({ code: 'old_execution_read_failed' })
+          else resolveRead({ success: true, executions: receipt === 'running' ? [runningExecution] : [] })
+          await oldRequest
+        })
+
+        // The origin space is retained under every receipt; the removed
+        // target can never become active.
+        expect(result.current.activeProductSpaceId).toBe(personalId)
+        expect(declaredActiveSpace).toBe(declaredBefore)
+        expect(JSON.stringify(productSpaceContextStorage)).toBe(storageBefore)
+        if (receipt === 'empty') {
+          // Empty executions auto-advance through prepare+stop, then the
+          // re-validated list reports the target gone — the pending switch
+          // lands in the designed target-access-lost face. No commit, no
+          // persist, no change event.
+          expect(result.current.pendingSwitch).toEqual({
+            targetId: 'space-ent', phase: 'target-access-lost', errorCode: 'product_space_not_found',
+            executions: [], statuses: {},
+          })
+          expect(result.current.error).toBeNull()
+          expect([prepare.mock.calls.length, stop.mock.calls.length, commit.mock.calls.length, persist.mock.calls.length, events])
+            .toEqual([callsBefore[0] + 1, callsBefore[1] + 1, callsBefore[2], callsBefore[3], callsBefore[4]])
+        } else if (receipt === 'running') {
+          // A running receipt stages the confirm dialog; the transaction
+          // stays parked on the origin until the user decides, so no
+          // transaction RPC may fire.
+          expect(result.current.pendingSwitch).toEqual({
+            targetId: 'space-ent', phase: 'confirm',
+            executions: [runningExecution],
+            statuses: { 'current-execution': 'running' },
+            errorCode: null,
+          })
+          expect(result.current.error).toBeNull()
+          expect([prepare.mock.calls.length, stop.mock.calls.length, commit.mock.calls.length, persist.mock.calls.length, events])
+            .toEqual(callsBefore)
+        } else {
+          expect(result.current.pendingSwitch).toBeNull()
+          expect(result.current.error).toEqual({ code: 'old_execution_read_failed' })
+          expect([prepare.mock.calls.length, stop.mock.calls.length, commit.mock.calls.length, persist.mock.calls.length, events])
+            .toEqual(callsBefore)
+        }
+      } finally {
+        window.removeEventListener('polo:product-space-changed', onChange)
+      }
+    })
   }
 
   for (const failure of ['typed-result', 'rejected-promise'] as const) {

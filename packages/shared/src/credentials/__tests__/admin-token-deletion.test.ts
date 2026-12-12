@@ -1,15 +1,46 @@
-import { describe, expect, it } from 'bun:test'
-import { chmodSync, readFileSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { afterAll, describe, expect, it } from 'bun:test'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CredentialManager } from '../manager'
+
+/**
+ * Environment closure (POO-333 组E): the credential backend resolves its store
+ * from `process.env.POLO_AI_CONFIG_DIR` at module load (config/paths.ts), with
+ * a constructor-time `POLO_AI_SHARED_CREDENTIALS_DIR` override. This test used
+ * to rely on an external harness pre-setting HOME/POLO_AI_CONFIG_DIR, so a
+ * plain `bun test ./…` ran against the real `~/.polo-ai` store. The test now
+ * builds its own throwaway config directory before the product module is
+ * imported, so the store only ever lives in this sandbox. (bun caches
+ * `os.homedir()` from the process HOME, so the closure is asserted on the
+ * sandbox directory itself rather than on a rewritten HOME.)
+ */
+const sandboxConfigDir = mkdtempSync(join(tmpdir(), 'polo-admin-token-deletion-store-'))
+const previousEnv = {
+  POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR,
+  POLO_AI_SHARED_CREDENTIALS_DIR: process.env.POLO_AI_SHARED_CREDENTIALS_DIR,
+}
+process.env.POLO_AI_CONFIG_DIR = sandboxConfigDir
+delete process.env.POLO_AI_SHARED_CREDENTIALS_DIR
+
+// Dynamic import on purpose: `../manager` → secure-storage → config/paths
+// captures POLO_AI_CONFIG_DIR at module load, so the env above must already
+// be in place when it evaluates.
+const { CredentialManager } = await import('../manager')
+
+afterAll(() => {
+  if (previousEnv.POLO_AI_CONFIG_DIR === undefined) delete process.env.POLO_AI_CONFIG_DIR
+  else process.env.POLO_AI_CONFIG_DIR = previousEnv.POLO_AI_CONFIG_DIR
+  if (previousEnv.POLO_AI_SHARED_CREDENTIALS_DIR === undefined) delete process.env.POLO_AI_SHARED_CREDENTIALS_DIR
+  else process.env.POLO_AI_SHARED_CREDENTIALS_DIR = previousEnv.POLO_AI_SHARED_CREDENTIALS_DIR
+  chmodSync(sandboxConfigDir, 0o700)
+  rmSync(sandboxConfigDir, { recursive: true, force: true })
+})
 
 describe('R5FIX-01 durable Admin token deletion', () => {
   it('propagates a real owned-directory write failure, then deletes after explicit recovery', async () => {
     const dir = process.env.POLO_AI_CONFIG_DIR!
-    expect(homedir()).toBe(process.env.HOME!)
-    expect(homedir()).not.toBe('/Users/wow')
-    expect(dir.startsWith(homedir() + '/')).toBe(true)
+    expect(dir).toBe(sandboxConfigDir)
+    expect(dir.startsWith(tmpdir())).toBe(true)
     const manager = new CredentialManager()
     await manager.setAdminTokens({ accessToken: 'fixture-access', refreshToken: 'fixture-refresh',
       expiresAt: Date.now() + 60000, userId: 'fixture-user', username: 'fixture-user' })
@@ -28,16 +59,16 @@ describe('R5FIX-01 durable Admin token deletion', () => {
 })
 
 it('R5FIX-01 never treats an unreadable store as confirmed deletion', async () => {
-  const { writeFileSync } = await import('node:fs')
+  const { writeFileSync: writeFileSyncFromImport } = await import('node:fs')
   const dir = process.env.POLO_AI_CONFIG_DIR!
-  expect(dir.startsWith(homedir() + '/')).toBe(true)
+  expect(dir).toBe(sandboxConfigDir)
   const manager = new CredentialManager()
   await manager.setAdminTokens({ accessToken: 'fixture-access', refreshToken: 'fixture-refresh',
     expiresAt: Date.now() + 60000, userId: 'fixture-user', username: 'fixture-user' })
   const file = join(dir, readdirSync(dir).find(name => name.endsWith('.enc'))!)
   const original = readFileSync(file)
   try {
-    writeFileSync(file, 'invalid-encrypted-store')
+    writeFileSyncFromImport(file, 'invalid-encrypted-store')
     await expect(manager.deleteAdminTokens()).rejects.toThrow()
-  } finally { writeFileSync(file, original) }
+  } finally { writeFileSyncFromImport(file, original) }
 })

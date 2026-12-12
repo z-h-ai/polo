@@ -111,9 +111,11 @@ describe('release preflight', () => {
         version: bootstrapVersion,
       })
     }
-    // v0.19.3 bootstraps the legacy(schema 2) -> schema-3 transition: the
-    // online source still serves only v0.19.2 legacy metadata when it ships.
-    expect(BOOTSTRAP_VERSIONS).toEqual(['0.19.2', '0.19.3'])
+    // Release re-anchoring: a release commit advances the pinned bootstrap
+    // version to the new current version. The pin has not moved since the
+    // 0.29.0 release commit — the next release must bump it in that same
+    // commit (POO-333 review comment fix).
+    expect(BOOTSTRAP_VERSIONS).toEqual(['0.29.0'])
     const afterBootstrap = nextPatch(BOOTSTRAP_VERSIONS[BOOTSTRAP_VERSIONS.length - 1]!)
     expect(() => evaluateReleasePreflight(input({
       tag: `v${afterBootstrap}`, rootVersion: afterBootstrap, electronVersion: afterBootstrap,

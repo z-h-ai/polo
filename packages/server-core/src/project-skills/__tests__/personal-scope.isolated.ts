@@ -403,6 +403,7 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     // channels = 23 manifest entries minus the push-only DRAFT_PROPOSED.)
     const payloads: Record<string, Record<string, unknown>> = {
       [RPC_CHANNELS.projectSkills.LIST]: {},
+      // POO-306 D2 composer directory — input IS the scope, no extra fields.
       [RPC_CHANNELS.projectSkills.LIST_CALLABLE]: {},
       [RPC_CHANNELS.projectSkills.GET_SOURCE]: { slug: 'my-skill' },
       [RPC_CHANNELS.projectSkills.GET_FILES]: { slug: 'my-skill' },
@@ -434,6 +435,7 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
 
     const requestChannels = Object.values(RPC_CHANNELS.projectSkills)
       .filter(channel => channel !== RPC_CHANNELS.projectSkills.DRAFT_PROPOSED)
+    // POO-306 D2 added pskill:listCallable (22 request channels).
     expect(requestChannels).toHaveLength(22)
     for (const channel of requestChannels) {
       expect(`missing payload for ${channel}: ${payloads[channel] === undefined}`).toBe(`missing payload for ${channel}: false`)
@@ -461,7 +463,7 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
       RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL,
     ]
     const passing = requestChannels.filter(channel => !proposalChannels.includes(channel))
-    // The 18 non-proposal channels: the personal refusal never appears, and no
+    // The 19 non-proposal channels: the personal refusal never appears, and no
     // payload broke at parse time (a validation_error would mask a broken row).
     for (const channel of passing) {
       expect(outcomes.get(channel)!).not.toBe(refusal)
@@ -479,7 +481,7 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     expect(harness.state.proposalListReads).toBe(0)
   })
 
-  it('registers the same 21 channels in the personal space — the manifest is space-neutral', () => {
+  it('registers the same 22 channels in the personal space — the manifest is space-neutral', () => {
     const { server, handlers } = createMockRpcServer()
     registerProjectSkillsHandlers(server, deps())
     for (const channel of PROJECT_SKILLS_HANDLED_CHANNELS) {

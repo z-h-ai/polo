@@ -96,6 +96,15 @@ const UUID_TOP5 = '55555555-5555-4555-8555-555555555555'
 
 let candidateSeq = 0
 
+// POO-333: fixture dates are generated RELATIVE to the current clock so the
+// suite stays closed against the real clock — the "current" paid period is
+// always ~30 days ahead wherever the tests run. This suite has NO case that
+// needs an elapsed period (invalid verdicts come from lifecycle/refund/
+// checkout-failure facts, not dates), so nothing stays hardcoded-past.
+function isoDaysFromNow(days: number): string {
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
+}
+
 function bridgeCandidate(overrides: Partial<CircleReturnCandidate> = {}): CircleReturnCandidate {
   candidateSeq += 1
   return {
@@ -176,7 +185,7 @@ function membershipWithRecent5(circleId: string, overrides: Partial<MemberMember
     status: 'active',
     billingKind: 'paid',
     modeTransitionEndsAt: null,
-    currentPeriodEnd: '2026-11-01T00:00:00.000Z',
+    currentPeriodEnd: isoDaysFromNow(30),
     suspendedReason: null,
     joinedAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-06-01T00:00:00.000Z',

@@ -43,6 +43,41 @@ const stubT = (key: string, opts?: Record<string, unknown>) => {
   return key
 }
 
+// RightSidebarPane also imports '@polo-ai/ui/chat/GenUiAppCard' (a subpath the
+// barrel mock above does not cover). The real module's chain loads the ui
+// barrel from node_modules, whose Markdown/PDF blocks use Vite-style ?url
+// asset imports bun cannot load — which is exactly the "usePlatform not found
+// in @polo-ai/ui" load failure. This suite never exercises the canvas-tab pin
+// dispatch, so a minimal stub keeps the load closed (POO-333 组B).
+mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
+  dispatchGenUiAppPin: () => {},
+  dispatchGenUiAppPinResult: () => {},
+  dispatchGenUiAppPinState: () => {},
+}))
+// ChatDisplay imports this sibling subpath; same rationale — its real module
+// lives in the ui package whose barrel chain cannot load under bun.
+mock.module('@polo-ai/ui/chat/genuiToolInputDeltas', () => ({
+  clearGenUiToolInputDeltasForSession: () => {},
+}))
+
+// The pane graph (FilePreviewPane/OfficeDocumentView) reads the theme context,
+// whose real module uses Vite's import.meta.glob for bundled themes —
+// unavailable under bun test. Same neutral stub as App.space-select (POO-333 组B).
+const themeContextStub = {
+  mode: 'light', colorTheme: 'default', font: 'system',
+  setMode: () => {}, setColorTheme: () => {}, setFont: () => {},
+  activeWorkspaceId: null, workspaceColorTheme: null, setWorkspaceColorTheme: () => {},
+  resolvedMode: 'light', systemPreference: 'light', effectiveColorTheme: 'default',
+  previewColorTheme: null, setPreviewColorTheme: () => {}, effectiveColorThemeSource: 'app',
+  themeLoadError: null, presetTheme: null, resolvedTheme: {}, isDark: false,
+  isScenic: false, shikiTheme: 'github-light', shikiConfig: {}, loaded: true,
+}
+mock.module('@/context/ThemeContext', () => ({
+  ThemeProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useTheme: () => themeContextStub,
+  useOptionalTheme: () => themeContextStub,
+}))
+
 mock.module('react-i18next', () => ({
   useTranslation: () => ({ t: stubT }),
   Trans: ({ children }: any) => children ?? null,
@@ -78,7 +113,52 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+  // The pane graph also names other barrel exports; this suite exercises only
+  // pane layout, so overlays/cards/office renderers stay null stubs while
+  // usePlatform yields no-op actions (POO-333 组B).
+  const usePlatform = () => new Proxy({}, {
+    get: (_target, prop) => {
+      if (prop === 'isWebUI' || prop === 'isDebugMode') return false
+      return () => {}
+    },
+  }) as any
+  const NullComponent = () => null
+  return {
+    BrowserControls,
+    SimpleDropdown,
+    SimpleDropdownItem,
+    Tooltip,
+    TooltipTrigger,
+    TooltipContent,
+    usePlatform,
+    Spinner: NullComponent,
+    FileTypeIcon: NullComponent,
+    getFileTypeLabel: () => 'File',
+    CodeBlock: NullComponent,
+    Markdown: NullComponent,
+    FullscreenOverlayBaseHeader: NullComponent,
+    CodePreviewOverlay: NullComponent,
+    ImagePreviewOverlay: NullComponent,
+    JSONPreviewOverlay: NullComponent,
+    PDFPreviewOverlay: NullComponent,
+    MultiDiffPreviewOverlay: NullComponent,
+    TerminalPreviewOverlay: NullComponent,
+    GenericOverlay: NullComponent,
+    DataTableOverlay: NullComponent,
+    DocumentFormattedMarkdownOverlay: NullComponent,
+    ActivityCardsOverlay: NullComponent,
+    OfficePreview: NullComponent,
+    OfficeTextVersion: NullComponent,
+    classifyFile: () => ({ previewable: false }),
+    detectLanguage: () => 'text',
+    detectLanguageFromPath: () => 'text',
+    parseReadResult: () => null,
+    parseBashResult: () => null,
+    parseGrepResult: () => null,
+    parseGlobResult: () => null,
+    extractOverlayData: () => null,
+    extractOverlayCards: () => [],
+  }
 })
 
 mock.module('../CanvasPane', () => ({
