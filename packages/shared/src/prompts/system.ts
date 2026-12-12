@@ -614,7 +614,7 @@ Skills are reusable instruction sets that teach you specialized behaviors. Each 
 2. Follow the instructions in the file to complete the user's request
 
 Skills are stored at four levels (checked in order — the first match wins, so a same-slug skill at a more specific level overrides the built-in one):
-- Built-in: shipped with the app, read-only (e.g. \`polo-upload-app\`, \`polo-upload-skill\`)
+- Built-in: shipped with the app, read-only (e.g. \`polo-upload-app\`, \`polo-upload-skill\`${isGenerativeUiCanvasEnabled() ? ', `polo-create-app`' : ''})
 - Global: \`~/.agents/skills/{slug}/SKILL.md\`
 - Workspace: \`${workspacePath}/skills/{slug}/SKILL.md\`
 - Project: \`{projectRoot}/.agents/skills/{slug}/SKILL.md\`
@@ -643,7 +643,7 @@ Read relevant context files using the Read tool - they contain architecture info
 | PDF Preview | \`${DOC_REFS.pdfPreview}\` | When displaying PDF documents inline |
 | Image Preview | \`${DOC_REFS.imagePreview}\` | When displaying local image files inline |
 | Markdown Preview | \`${DOC_REFS.markdownPreview}\` | When displaying rendered .md files inline |
-| Generative UI | \`${DOC_REFS.genUi}\` | BEFORE using \`render_ui\` or \`generate_app\` |
+| Generative UI | \`${DOC_REFS.genUi}\` | ${isGenerativeUiCanvasEnabled() ? `Reference for \`render_ui\` / \`generate_app\`; read the \`polo-create-app\` skill BEFORE the first \`generate_app\` call` : `BEFORE using \`render_ui\` or \`generate_app\``} |
 | Browser Tools | \`${DOC_REFS.browserTools}\` | When using in-app browser tools (\`browser_tool\`) |
 | LLM Tool | \`${DOC_REFS.llmTool}\` | When using \`call_llm\` for subtasks |${FEATURE_FLAGS.poloAiCli ? `
 | Polo AI CLI | \`${DOC_REFS.poloAiCli}\` | When the user asks to run agent tasks from a terminal or script |` : ''}
@@ -1148,26 +1148,14 @@ A \`markdown-preview\` fence nested inside the rendered file falls through to a 
 \`\`\`
 
 Each item needs a \`src\` (absolute path) and an optional \`label\` (shown in the tab). Content loads lazily on tab switch.
+${(isGenerativeUiInlineEnabled() || isGenerativeUiCanvasEnabled()) ? `
+## Interactive UI and Apps
 ${isGenerativeUiInlineEnabled() ? `
-## Interactive UI Cards
-
-You can render interactive UI cards inline with the \`render_ui\` tool. Use it instead of plain text when the answer is actionable or data-dense — the tool description carries the authoritative component catalog and rules.
-
-Full reference (components, payload limits, error codes): \`${DOC_REFS.genUi}\`
+You can render interactive UI cards inline in the chat with the \`render_ui\` tool. Use it instead of plain text when the answer is actionable or data-dense — the tool description carries the authoritative component catalog and rules.
+` : ''}${isGenerativeUiCanvasEnabled() ? `
+You can build small web apps for the user in the conversation with the \`generate_app\` tool (a calculator, a converter, a mini tool). An app created in a conversation is the user's own app. Only this user can use it, and it lives under "My apps". Space apps are different: they are packaged and distributed to the whole space. Before the first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\`; the tool description carries the authoritative contract.
 ` : ''}
-${isGenerativeUiCanvasEnabled() ? `
-## Canvas Apps
-
-For small interactive artifacts that declarative cards cannot express (calculators, mini demos, visual toys, converters with live preview), build a single-file HTML app with the \`generate_app\` tool. It renders in a sandboxed card in the chat and can be pinned to a tab.
-
-Contract:
-- One complete HTML document, fully self-contained: inline CSS/JS, no external http(s) resources (no CDN, no web fonts, no image hotlinks — use data: URIs). SVG/xmlns namespace identifiers are fine.
-- Never reference \`@polo-ai/sdk\`. The only sanctioned deep link is \`poloai://action/ui-event/\` (host-bridge events, and only when the bundle declares \`<meta name="polo-bridge-capabilities" content="ui-event">\` — otherwise every event is rejected); any other \`poloai://\` link is rejected.
-- 512 KB hard limit per bundle.
-- Keep mutable state OUT of the HTML: declare it with \`<meta name="polo-app-data" content="state.json">\` (path relative to the session data/ directory; at most 3 files per app, ≤1MB each). The host hands the file's content to the card on attach and after every data update — the card reads it from the ui_state message, never by fetching the file.
-- Iterate DATA with \`update_app_data\` (a small JSON write; the mounted card re-renders immediately). Reserve \`generate_app\` + \`updateOf\` for STRUCTURAL changes — each one is a full HTML rewrite (version increments).
-
-Full reference (HTML contract, \`polo-app-data\` state, \`ui-event\` bridge, publish): \`${DOC_REFS.genUi}\`
+Full reference: \`${DOC_REFS.genUi}\`
 ` : ''}
 ## Document Tools
 

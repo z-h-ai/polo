@@ -557,7 +557,7 @@ export const RenderUiSchema = z.object({
 });
 
 // ============================================================
-// generate_app — Generative UI canvas apps (Track 2, sandboxed webview)
+// generate_app — Generative UI apps (Track 2, sandboxed webview)
 // ============================================================
 
 /**
@@ -587,7 +587,7 @@ export const GenerateAppSchema = z.object({
     .string()
     .min(1)
     .describe(
-      'Complete single-file HTML document. Self-contained: no external http(s) resources, no @polo-ai/sdk, no poloai:// links. Hard limit 512KB.'
+      'Complete single-file HTML document. Self-contained: no external http(s) resources, no @polo-ai/sdk, no poloai:// links except ui-event. Hard limit 512KB.'
     ),
   updateOf: z
     .string()
@@ -953,9 +953,9 @@ Use this instead of plain text when the answer is actionable or data-dense. The 
 - Prefer datatable/spreadsheet blocks for static display; prefer render_ui when the user should act.
 - View-state operations (filter/sort/group, chart legend/range) are handled client-side by the cards; reserve action-buttons for semantic follow-ups that need the model.`,
 
-  generate_app: `Create a self-contained single-file HTML app that renders in a sandboxed webview card in the chat.
+  generate_app: `Create an app for the user: one self-contained HTML file shown in the conversation. The user can save it to this device or the space.
 
-Use this when the user needs a small interactive artifact — a calculator, a visual dashboard mock, a converter, a playable demo — that declarative render_ui cards cannot express.
+For small interactive tools \`render_ui\` cards cannot express. Read the \`polo-create-app\` skill first.
 
 **Contract (violations are rejected):**
 - \`html\` MUST be one complete HTML document, fully self-contained: inline CSS/JS only.
@@ -970,7 +970,7 @@ Use this when the user needs a small interactive artifact — a calculator, a vi
 
 If this tool returns a validation error, fix the html and retry once.`,
 
-  update_app_data: `Update the data file of an existing generate_app canvas app WITHOUT rewriting its HTML — the fast path for data iterations.
+  update_app_data: `Update the data file of an existing generate_app app WITHOUT rewriting its HTML — the fast path for data iterations.
 
 Use this whenever the change is only DATA (values, rows, series, options, labels) and the app's HTML already stays valid. Reserve generate_app + updateOf for STRUCTURAL changes (layout, new UI elements, changed logic).
 
@@ -1304,14 +1304,14 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // feature toggle folded into the flag by the session layer. Declared JSON
   // only: no code execution, no network — safe in all permission modes.
   { name: 'render_ui', description: TOOL_DESCRIPTIONS.render_ui, inputSchema: RenderUiSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleRenderUi },
-  // Generative UI canvas apps — same desktop-only gating as render_ui (see
+  // Generative UI apps — same desktop-only gating as render_ui (see
   // SessionToolFilterOptions.allowGenerateApp), plus the generativeUI.canvas
   // feature toggle folded into the flag by the session layer. The handler is
-  // fail-closed: it validates the bundle (size, no external refs, no SDK, no
-  // poloai:// bridge) before anything touches disk, then writes into the
-  // session data dir only.
+  // fail-closed: it validates the bundle (size, no external refs, no SDK, the
+  // only allowed link being poloai://action/ui-event/) before anything
+  // touches disk, then writes into the session data dir only.
   { name: 'generate_app', description: TOOL_DESCRIPTIONS.generate_app, inputSchema: GenerateAppSchema, executionMode: 'registry', safeMode: 'allow', handler: handleGenerateApp },
-  // P1-3 canvas app data iteration — same gating as generate_app (the
+  // P1-3 app data iteration — same gating as generate_app (the
   // allowGenerateApp flag below covers both): desktop interactive turns with
   // the generativeUI.canvas toggle on. Writes are confined to the session
   // data/ directory and re-validated Main-side at push time.
@@ -1414,10 +1414,10 @@ export interface SessionToolFilterOptions {
   allowRenderUi?: boolean;
   /**
    * Only desktop interactive main-session turns enable generate_app (Generative
-   * UI canvas apps), and only while the generativeUI.canvas feature toggle is
+   * UI apps), and only while the generativeUI.canvas feature toggle is
    * on — same shape as allowRenderUi. Every non-desktop source and any
    * disabled toggle state fails closed. Defaults to false so backends must opt
-   * in explicitly. update_app_data (P1-3 canvas app data iteration) shares
+   * in explicitly. update_app_data (P1-3 app data iteration) shares
    * this gate — it is meaningless without generate_app.
    */
   allowGenerateApp?: boolean;
