@@ -163,8 +163,13 @@ export const browser06: Scenario = {
         // persistent view INTO this window (assertOwner accepts the registered
         // area popout window). The defect this pins: the slot rendered empty,
         // the view kept no mount point, the content area stayed blank. The
-        // failure-alert absence proves the embed was ACCEPTED, not just that
-        // the div rendered.
+        // renderer-side poll alone is weak (r2 review Nit-1) — a placeholder
+        // without a failure alert can pass before the async embed lands — so
+        // the DECISIVE check is Main-side, like the web tab's
+        // `embeddedHostWindow` above: the view's mount window IS the carrier.
+        const carrierWcId = areaManager.getPopoutWindows()[0]!.webContents.id
+        await until(() => ctx.canvasMountedIn() === carrierWcId, 15000)
+        ctx.check('Main-side: the canvas view is mounted IN the carrier window (mountedIn)', ctx.canvasMountedIn() === carrierWcId, { mountedIn: ctx.canvasMountedIn(), carrierWcId })
         await until(async () => {
           const carried = areaManager.getPopoutWindows()[0]
           if (!carried) return false
@@ -174,12 +179,23 @@ export const browser06: Scenario = {
           }))()`).catch(() => null) as { surface: boolean; failed: boolean } | null
           return probe !== null && probe.surface && !probe.failed
         }, 15000)
-        ctx.check('the carrier window hosts the app carrier placeholder (native-canvas-surface, embed accepted)', true)
+        ctx.check('the carrier page renders the app carrier placeholder with no load failure alert', true)
         // The guest is reachable while carried — the view lives in the
         // CARRIER window now, and its state rode along (same webContents).
         const carriedDraft = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)
         ctx.check('canvas view alive and stateful inside the standalone window', carriedDraft === 'm4-survives', { carriedDraft })
         await ctx.capture('browser-06-carrier-canvas', areaManager.getPopoutWindows()[0]!.webContents)
+
+        // r2 (review Nit-2): the production UNEMBED gate — the MAIN window
+        // (a stale host once the view moved) must be REJECTED by assertOwner
+        // before the mounted-in guard is even reached, and the view stays in
+        // the carrier. The host sends the same canvasPane.unembed call a late
+        // sidebar cleanup would.
+        const lateUnembed = await hostJs(`window.electronAPI.canvasPane.unembed(${JSON.stringify(ctx.session)}, ${JSON.stringify(ctx.canvasApp().appId)}).then(() => 'accepted', (e) => 'rejected: ' + String((e && e.message) || e))`) as string
+        ctx.check('late unembed from the main window is REJECTED by the assertOwner gate', typeof lateUnembed === 'string' && lateUnembed.startsWith('rejected'), { lateUnembed })
+        ctx.check('the rejected unembed left the view mounted in the carrier (mountedIn unchanged)', ctx.canvasMountedIn() === carrierWcId, { mountedIn: ctx.canvasMountedIn(), carrierWcId })
+        const afterLateUnembed = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)
+        ctx.check('the canvas guest is still alive and stateful after the rejected unembed', afterLateUnembed === 'm4-survives', { afterLateUnembed })
 
         // Widen: the AUTO carrier returns; the canvas view re-embeds into the
         // pane (carrierWentAway detached it alive and re-pointed the owner).

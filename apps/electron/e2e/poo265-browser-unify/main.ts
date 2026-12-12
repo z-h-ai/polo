@@ -829,7 +829,15 @@ async function main(): Promise<number> {
       // POO-341: the production spelling rides the sender + the per-app id —
       // a late cleanup unembed from an OLD host must not pull the view off its
       // CURRENT window (canvas-popup-manager.unembed's mounted-in guard).
-      case 'unembed': return manager.unembed(String(args[0]), event.sender.id, args[1] as string | undefined)
+      // r2 (review Nit-2): the production handler ALSO gates the call through
+      // `assertOwner` BEFORE unembedding (handlers/canvas.ts) — mirror that
+      // gate here so e2e exercises the owner window check, not just the
+      // mounted-in guard: only the CURRENT host, the guest, or a registered
+      // area popout window may unembed.
+      case 'unembed': {
+        manager.assertOwner(String(args[0]), event.sender.id, senderWorkspaceId(), args[1] as string | undefined)
+        return manager.unembed(String(args[0]), event.sender.id, args[1] as string | undefined)
+      }
       case 'setEmbedOcclusion': {
         const hostWindow = resolveHostWindow()
         if (!hostWindow) return
@@ -1032,6 +1040,24 @@ async function main(): Promise<number> {
       return webContents.getAllWebContents().some(wc => {
         try { return !wc.isDestroyed() && wc.getURL().includes(`${CANVAS_APP_ID}/index.html`) } catch { return false }
       })
+    },
+    // r2 (review Nit-1): the Main-side MOUNT truth for the session's canvas
+    // carrier — the webContents id of the window the embedded view currently
+    // lives in (null when unmounted). BROWSER-06 uses it the way the web tab
+    // uses `embeddedHostWindow`: the view moved with the popout, not merely
+    // that a placeholder rendered. Reads the manager's private carrier map —
+    // the same read-through-a-cast the web-tab check does on BPM.
+    canvasMountedIn: () => {
+      const carriers = (cpm as unknown as {
+        popouts?: Map<string, Map<string, { poppedOut: boolean; mountedIn: BrowserWindow | null }>>
+      }).popouts?.get(SESSION)
+      if (!carriers) return null
+      for (const entry of carriers.values()) {
+        if (entry.poppedOut) continue
+        const host = entry.mountedIn
+        return host && !host.isDestroyed() ? host.webContents.id : null
+      }
+      return null
     },
     canvasApp: () => canvasApp(),
   }
