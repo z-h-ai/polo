@@ -702,9 +702,32 @@ async function cmdPersonal(argv: string[]): Promise<void> {
       info('--reuse：跳过个人空间的生成与保存')
     } else {
       info('个人空间 setup：进项目 → 新建会话 → 先探输入框网关（余额横幅会 402 掉全部模型轮次）')
-      // 先探网关再烧轮次：个人空间 402 余额不足时输入框被横幅取代，发了也发不出。
-      await enterProject(main, projectId)
-      await startNewSession(main)
+      // 先探网关再烧轮次：个人空间 402 余额不足时输入框可能直接被横幅取代
+      // （enterProject 的 composer 等待会超时），超时后先读横幅再定性。
+      try {
+        await enterProject(main, projectId)
+        await startNewSession(main)
+      } catch (gateError) {
+        const gateOnFailure = await readComposerGate(main)
+        result.composer_gate = gateOnFailure
+        result.composer_gate_note = `enterProject/startNewSession 失败（${redactSecrets(gateError instanceof Error ? gateError.message : String(gateError)).slice(0, 160)}）`
+        if (gateOnFailure.credit_banner) {
+          result.status = 'setup_not_run_credit_402'
+          result.setup = 'not_run'
+          result.note = '个人空间输入框被「余额不足」横幅取代（模型 402 POLO_INSUFFICIENT_CREDIT，环境），setup/本机项操作记 not_run'
+          result.local_open = { passed: false, code: 'NOT_RUN_SETUP_BLOCKED' }
+          result.local_remove = { passed: false, code: 'NOT_RUN_SETUP_BLOCKED' }
+          await screenshotTo(main, outDir, 'composer-gate')
+          await goHome(main)
+          result.reading = await readHomeSpaceFacts(main)
+          await screenshotTo(main, outDir, 'personal-reading')
+          writePrivateJson(join(outDir, 'result.json'), result)
+          console.log(JSON.stringify({ ok: true, phase: 'personal', setup: 'not_run', code: 'ENV_CREDIT_402', evidence_dir: outDir }))
+          process.exitCode = 0
+          return
+        }
+        throw gateError
+      }
       const gate = await readComposerGate(main)
       result.composer_gate = gate
       if (gate.credit_banner || !gate.composer_present) {
@@ -866,7 +889,7 @@ async function cmdMember(argv: string[]): Promise<void> {
   const bInstanceRoot = requireFlag(flags, 'b-instance-root')
   const evidenceRoot = resolve(requireFlag(flags, 'evidence-dir'))
   const statePath = optionalFlag(flags, 'state') ?? stateFileFor(evidenceRoot, 'enterprise')
-  const enterpriseSpaceName = optionalFlag(flags, 'enterprise-space-name') ?? '验收企业'
+  const enterpriseSpaceName = optionalFlag(flags, 'enterprise-space-name') ?? '验收企业（POL-324）'
   const outDir = join(evidenceRoot, 'space', 'member')
   const state = readSetupState(statePath)
   if (!state) {
@@ -896,7 +919,9 @@ async function cmdMember(argv: string[]): Promise<void> {
     await goHome(aConn.main)
     const ownerReading = await readHomeSpaceFacts(aConn.main)
     result.owner_reading = { space_rows: ownerReading.space_rows, local_items: ownerReading.local_items, directory: ownerReading.directory }
-    const rowB = ownerReading.space_rows.find((row) => row.identity_key === state.app_b.app_id)
+    const rowB = (state.app_b.myapps_row_id ? ownerReading.space_rows.find((row) => row.identity_key === state.app_b.myapps_row_id) : null)
+      ?? ownerReading.space_rows.find((row) => row.identity_key === state.app_b.app_id)
+      ?? (state.app_b.myapps_row_name ? ownerReading.space_rows.find((row) => row.name === state.app_b.myapps_row_name && row.identity_key !== '62659c18-9cb5-45e8-aaf2-ad35fa70c0db') : null)
     if (!rowB) {
       result.owner_prepare = { passed: false, code: 'SPACE_ROW_NOT_FOUND', note: `所有者首页没有 B 的空间保存行（${state.app_b.title}/${state.app_b.app_id}）` }
       hardFail = true
@@ -943,8 +968,8 @@ async function cmdMember(argv: string[]): Promise<void> {
     result.member_space_label = memberBefore.current_space_label
     if (memberBefore.current_space_label && !memberBefore.current_space_label.includes(enterpriseSpaceName)) {
       info(`成员实例当前不在企业空间（${memberBefore.current_space_label}），切回「${enterpriseSpaceName}」`)
-      // 不按名字精确匹配（企业空间名带后缀「验收企业（POL-324）」），按 kind 选条目。
-      const backToEnterprise = await switchProductSpace(bConn.main, 'enterprise')
+      // 账号在多个企业空间里，必须按全名选条目（否则会切到第一个企业）。
+      const backToEnterprise = await switchProductSpace(bConn.main, 'enterprise', enterpriseSpaceName)
       result.member_space_switch_back = backToEnterprise
       await goHome(bConn.main)
     }
@@ -1004,9 +1029,16 @@ async function cmdMember(argv: string[]): Promise<void> {
   const aConn3 = await connectInstance(repoRoot, aInstance, aInstanceRoot)
   try {
     await goHome(aConn3.main)
-    info('收尾：撤回 B（恢复所有者空间的未发布起点）')
+    const endRows = (await readHomeSpaceFacts(aConn3.main)).space_rows
     const cleanupRowId = (result.owner_row_id as string | undefined) ?? state.app_b.myapps_row_id ?? state.app_b.app_id ?? ''
-    result.owner_cleanup_withdraw = await withdrawSpaceApp(aConn3.main, cleanupRowId, outDir)
+    const rowBEnd = endRows.find((row) => row.identity_key === cleanupRowId)
+    if (rowBEnd?.publish_state === SPACE_LABELS.badgePublished) {
+      info('收尾：撤回 B（恢复所有者空间的未发布起点）')
+      result.owner_cleanup_withdraw = await withdrawSpaceApp(aConn3.main, cleanupRowId, outDir)
+    } else {
+      // 发布失败时行仍是未发布态，没有撤回入口可点——如实记录，不硬点。
+      result.owner_cleanup_withdraw = { skipped: true, note: `B 仍是 ${rowBEnd?.publish_state ?? '?'}，无需撤回` }
+    }
   } finally {
     aConn3.cdp.close()
   }
@@ -1079,6 +1111,7 @@ async function cmdConcludeSpace(argv: string[]): Promise<void> {
     member: member
       ? {
           status: member.status as string | undefined,
+          publish: (member.owner_publish ?? member.publish) as SpaceConcludeInputs['member'] extends { publish?: infer R } ? R : never,
           before_publish: member.before_publish as SpaceConcludeInputs['member'] extends { before_publish?: infer R } ? R : never,
           after_publish: member.after_publish as SpaceConcludeInputs['member'] extends { after_publish?: infer R } ? R : never,
         }

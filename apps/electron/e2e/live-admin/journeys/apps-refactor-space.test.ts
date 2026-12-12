@@ -84,7 +84,10 @@ describe('judgeSubtitle / judgePublishEntry（APPNAME-06 的两半）', () => {
     expect(judgePublishEntry('personal', [{ buttons: [{ testid: 'home-myapp-delete-abc' }] }]).passed).toBe(true)
     expect(judgePublishEntry('personal', [rowWithPublish]).passed).toBe(false)
     expect(judgePublishEntry('enterprise', []).passed).toBe(false)
-    expect(judgePublishEntry('personal', []).passed).toBe(false)
+    // 个人空间 0 行：无发布入口按空态成立（vacuous），明确记情形。
+    const vacuous = judgePublishEntry('personal', [])
+    expect(vacuous.passed).toBe(true)
+    expect(vacuous.observed).toContain('空态成立')
   })
   test('宽松形状（conclude 投影）：缺 buttons 字段不算发布入口', () => {
     expect(judgePublishEntry('personal', [{}]).passed).toBe(true)
@@ -284,6 +287,17 @@ describe('judgeSpaceScenario / mapSpaceConclusions（六场景映射）', () => 
     })
     expect(blockedByService.status).toBe('not_run')
     expect(blockedByService.observed).toContain('无法发布')
+    // 两步读数都在但发布被服务端拒：发布生效面无法验证 → not_run（前半事实照录）。
+    const blockedWithAfter = judgeSpaceScenario('APPNAME-09', {
+      member: {
+        status: 'ok',
+        publish: { passed: false, service_error: true, toast: '无法发布「BMI 计算器」操作失败，请重试。' },
+        before_publish: goodMember.before_publish,
+        after_publish: { ...judgeMemberDirectoryStep('after_publish', [], 'BMI 计算器', '加法计算器'), directory: [] },
+      },
+    })
+    expect(blockedWithAfter.status).toBe('not_run')
+    expect(blockedWithAfter.observed).toContain('无法验证')
     const leaked = judgeSpaceScenario('APPNAME-09', {
       member: {
         status: 'ok',

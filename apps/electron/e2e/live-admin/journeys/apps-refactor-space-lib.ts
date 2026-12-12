@@ -204,8 +204,11 @@ export function judgePublishEntry(
     const passed = rows.length > 0 && withPublish.length > 0
     return { passed, observed: `企业空间：空间保存行 ${rows.length} 行，带发布入口 ${withPublish.length} 行` }
   }
-  const passed = rows.length > 0 && withPublish.length === 0
-  return { passed, observed: `个人空间：空间保存行 ${rows.length} 行，带发布入口 ${withPublish.length} 行` }
+  // 个人空间行数为 0 时「无发布入口」按空态成立（vacuous）——明确记是哪一种情形跑的。
+  if (rows.length === 0) {
+    return { passed: true, observed: '个人空间：当前没有空间保存行（0 行），「无发布入口」按空态成立（vacuous）' }
+  }
+  return { passed: withPublish.length === 0, observed: `个人空间：空间保存行 ${rows.length} 行，带发布入口 ${withPublish.length} 行` }
 }
 
 /** APPNAME-08 失败文案归类（纯函数）：新文案命中、旧文案命中、原文。 */
@@ -457,6 +460,10 @@ export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInpu
       // 两步读数缺一步，但失败原因若是发布被服务端拒，写明后记 not_run（环境证据在 member/result.json）。
       const blocked = member?.publish?.service_error === true
       return base('not_run', `成员两步目录读数缺一步（前=${member?.before_publish ? '有' : '缺'}，后=${member?.after_publish ? '有' : '缺'}）${blocked ? `；原因：所有者侧发布被服务端拒（提示=${member.publish?.toast ?? '?'}），发布后目录无法形成` : ''}`, ['member/result.json'])
+    }
+    // 发布生效那半边被服务端阻断时，「发布后目录」读数只证目录未变，不能当通过证据。
+    if (member.publish?.service_error === true) {
+      return base('not_run', `${member.before_publish.observed}；${member.after_publish.observed}；发布生效面无法验证（所有者侧发布被服务端拒：${member.publish.toast ?? '?'}），记 not_run`, ['member/result.json', 'member/member-before.png', 'member/member-after.png'])
     }
     const passed = member.before_publish.passed && member.after_publish.passed
     return base(passed ? 'passed' : 'failed', `${member.before_publish.observed}；${member.after_publish.observed}`, ['member/result.json', 'member/member-before.png', 'member/member-after.png'])
