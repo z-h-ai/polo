@@ -6,12 +6,21 @@
 //   quit             经 CDP menuQuit 干净退出并等进程消失（不删除任何东西）
 //   conclude-upgrade 读各步 result.json，对 APPNAME-07 / APPSKILL-10 写结论（passed/failed/not_run/…）
 //
+// 证据纪律：每个子命令开始就写 <step>/result.json（status:'running' + run_id），
+// 任何结局（端口占用、实例在跑、拉起失败、步骤超时）都覆盖落盘；verify 每步做完就持久化。
+// conclude-upgrade 用 run_id 与构建 sha256 拒绝混批证据（不一致 = 报错，不是 passed）。
+// 机器相关素材（实例根 / 备份 / 新构建 / 包装模板 / 期望 sha256）不再写死在源码缺省里：
+// 一律 --参数 或 UPGRADE_ENV 列出的环境变量，缺了就是用法错误（退出码 2）。
+//
 // 与现有 apps-refactor.ts 的约定一致：一个 JSON 到 stdout、进度到 stderr，
 // 退出码 0 成功 / 1 失败 / 2 用法错误。只引用 ../cdp.ts、../launch.ts、
 // apps-refactor-lib.ts（只读使用已导出助手）与本目录 apps-refactor-upgrade-lib.ts；
 // 不改任何产品代码，不动别的实例。
 // 红线：CDP 求值表达式里不出现密码；落盘文字先过 redactSecrets、文件 0600；
-// 证据目录必须在仓库之外；不用 launch.ts 启动/stop 本实例；不按进程名杀进程。
+// 证据目录必须在仓库之外；不用 launch.ts 启动/stop 本实例；不按进程名杀进程；
+// 连调试端口之前先核对所有权（pid 活着且命令行带本实例标记）；
+// 实例目录与证据目录都要先过备份保护（真实路径互不包含）；
+// 共享的 CDP 客户端只 Target.detachFromTarget，绝不 close（那是调用方自己的连接）。
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -24,51 +33,66 @@ import {
   screenshot,
   sleep,
 } from '../cdp.ts'
-import { assertOutsideRepo, LiveAdminError } from '../launch.ts'
+import { assertOutsideRepo, LiveAdminError, resolveInstanceDir, stderrTail } from '../launch.ts'
 import {
-  attachAppTarget,
   connectMain,
   defaultRepoRoot,
   ensureDir,
   readSessionPointer,
-  readThread,
   screenshotTo,
   writePrivateJson,
 } from './apps-refactor-lib.ts'
 import {
   UPGRADE_DEFAULTS,
+  UPGRADE_ENV,
   assertNoLiveClient,
+  assertNotProtected,
   assertPortFree,
+  assertSessionOwnership,
   buildConclusionsOutput,
   buildWrapperConfig,
   clickPaneOpenOnCard,
   clickReloginButtonIfPresent,
   compareDocsDirs,
+  detachTarget,
   detectLandingScreen,
-  openHomeRobust,
   fingerprintFile,
   findCanvasTarget,
+  gitHeadOf,
   installWrapper,
+  judgeAppOpen,
   judgeDocOverride,
+  judgeGuestHealth,
   judgeHomeMyApps,
   judgePaneOpen,
   judgePromptReadings,
+  judgeRunIdentity,
   judgeSessionCards,
+  listTargetFacts,
+  newRunId,
+  openHomeRobust,
   openProjectSession,
   quitViaCdp,
+  readAppOpenDomFacts,
+  readGuestHealth,
   readHomeMyAppsDetail,
   readPromptSnapshot,
+  readScopedInlineCards,
+  readValidatedSessionFile,
+  readToastFacts,
   restoreWorkingCopy,
   sha256File,
   spawnUpgradedClient,
   updateSessionPointer,
-  upgradeInstanceDir,
+  type AppOpenTargetFact,
+  type AppOpenToastFact,
   type DocsFingerprint,
+  type GuestHealthJudgment,
   type PromptReading,
   type UpgradeConcludeInputs,
 } from './apps-refactor-upgrade-lib.ts'
 
-// ------------------------------------------------------------------ CLI 小助手（与 apps-refactor.ts 同款约定；那边未导出，这里自写一份）
+// ------------------------------------------------------------------ CLI 小助手（与 apps-refactor.ts 同款约定）
 
 const LOG_PREFIX = '[apps-refactor-upgrade]'
 
@@ -110,11 +134,6 @@ function requireFlag(flags: Map<string, string | null>, name: string): string {
   return value.trim()
 }
 
-function optionalFlag(flags: Map<string, string | null>, name: string, fallback: string): string {
-  const value = flags.get(name)
-  return value === undefined || value === null || value.trim() === '' ? fallback : value.trim()
-}
-
 function parseCount(raw: string, label: string, max: number): number {
   if (!/^\d+$/.test(raw)) {
     throw new LiveAdminError('USAGE_ERROR', `${label} 必须是正整数，收到：${raw}`, 2)
@@ -126,112 +145,235 @@ function parseCount(raw: string, label: string, max: number): number {
   return value
 }
 
+/**
+ * 机器相关素材（实例根 / 备份 / 新构建 / 包装模板 / 期望 sha256）：CLI 参数优先，
+ * 其次环境变量；都没有就是用法错误（退出码 2）——源码缺省里不再写死本机路径与一次性 sha。
+ */
+function resolveMaterial(flags: Map<string, string | null>, flagName: string, envName: string, label: string): string {
+  const flag = flags.get(flagName)
+  if (flag !== undefined && flag !== null && flag.trim() !== '') return flag.trim()
+  const env = (process.env[envName] ?? '').trim()
+  if (env !== '') return env
+  throw new LiveAdminError('USAGE_ERROR', `缺少 --${flagName}（或环境变量 ${envName}）：${label}不再写死在源码缺省里，请用参数或环境变量提供`, 2)
+}
+
+/** 升级子命令都要实例目录；实例根没给（参数与环境变量都没有）→ 用法错误。 */
+function requireInstanceDir(repoRoot: string, instance: number, instanceRoot: string): string {
+  if (!instanceRoot) {
+    throw new LiveAdminError('USAGE_ERROR', `缺少 --instance-root（或环境变量 ${UPGRADE_ENV.instanceRoot}）：升级素材不再写死在源码缺省里`, 2)
+  }
+  return resolveInstanceDir(repoRoot, instance, instanceRoot)
+}
+
 /** 各子命令公共的参数解析（instance / instance-root / evidence-dir）。 */
 function commonFlags(argv: string[]): {
   repoRoot: string
   instance: number
   instanceRoot: string
-  instanceDir: string
   evidenceDir: string | null
   flags: Map<string, string | null>
 } {
   const { flags } = parseArgs(argv)
   const repoRoot = defaultRepoRoot()
   const instance = flags.has('instance') ? parseCount(requireFlag(flags, 'instance'), '--instance', 99_999) : UPGRADE_DEFAULTS.instance
-  const instanceRoot = optionalFlag(flags, 'instance-root', UPGRADE_DEFAULTS.instanceRoot)
-  const instanceDir = upgradeInstanceDir(instance, instanceRoot)
+  const flagRoot = flags.get('instance-root')
+  const instanceRoot = flagRoot !== undefined && flagRoot !== null && flagRoot.trim() !== '' ? flagRoot.trim() : (process.env[UPGRADE_ENV.instanceRoot] ?? '').trim()
   const evidenceRaw = flags.get('evidence-dir')
   const evidenceDir = evidenceRaw !== undefined && evidenceRaw !== null && evidenceRaw.trim() !== '' ? resolve(evidenceRaw.trim()) : null
-  return { repoRoot, instance, instanceRoot, instanceDir, evidenceDir, flags }
+  return { repoRoot, instance, instanceRoot, evidenceDir, flags }
+}
+
+/** 元素中心点 + 遮挡判定的通用表达式（「打开」按钮定位用）。 */
+const rectOfSelectorExpr = (selector: string): string => `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return null; const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); const covered = !(hit === el || el.contains(hit) || (hit && hit.contains(el))); return { x: r.x + r.width / 2, y: r.y + r.height / 2, covered } })()`
+
+/** 把按钮滚进视口再取中心点（按钮常在折叠线以下，elementFromPoint 拿不到）。 */
+async function clickRectWithScroll(mainSession: Parameters<typeof clickAt>[0], selector: string): Promise<{ x: number; y: number }> {
+  const scrollExpr = `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' }); return true })()`
+  let rect = await evaluate<{ x: number; y: number; covered: boolean } | null>(mainSession, rectOfSelectorExpr(selector))
+  if (!rect || rect.covered) {
+    await evaluate(mainSession, scrollExpr)
+    await sleep(600)
+    rect = await evaluate<{ x: number; y: number; covered: boolean } | null>(mainSession, rectOfSelectorExpr(selector))
+    if (!rect || rect.covered) {
+      await sleep(800)
+      rect = await evaluate<{ x: number; y: number; covered: boolean } | null>(mainSession, rectOfSelectorExpr(selector))
+    }
+  }
+  if (!rect || rect.covered) {
+    throw new Error(`按钮不在或不可点：${selector}${rect ? '（滚动后仍被遮挡）' : ''}`)
+  }
+  return { x: rect.x, y: rect.y }
 }
 
 // ------------------------------------------------------------------ restore
 
 async function cmdRestore(argv: string[]): Promise<void> {
-  const { repoRoot, instance, instanceRoot, instanceDir, evidenceDir, flags } = commonFlags(argv)
+  const { repoRoot, instance, instanceRoot, evidenceDir, flags } = commonFlags(argv)
   if (!evidenceDir) throw new LiveAdminError('USAGE_ERROR', 'restore 需要 --evidence-dir', 2)
-  const backupDir = optionalFlag(flags, 'backup-instance-dir', UPGRADE_DEFAULTS.backupInstanceDir)
+  const backupDir = resolveMaterial(flags, 'backup-instance-dir', UPGRADE_ENV.backupDir, '备份目录')
+  const instanceDir = requireInstanceDir(repoRoot, instance, instanceRoot)
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
-  ensureDir(join(evidenceDir, 'restore'))
-  const workingDir = instanceDir
-  info(`restore：确认工作副本上没有活着的客户端（${workingDir}）`)
-  assertNoLiveClient(workingDir)
-  info(`restore：从备份还原（${backupDir} → ${workingDir}；备份只读）`)
-  const result = restoreWorkingCopy(backupDir, workingDir)
-  info(`restore：还原完成（工作副本 ${result.working_files} 个文件，备份 ${result.backup_files} 个；指纹一致=${result.fingerprints_match ? '是' : '否'}）`)
-  writePrivateJson(join(evidenceDir, 'restore', 'result.json'), {
-    schema_version: 1,
-    phase: 'restore',
-    instance,
-    instance_root: instanceRoot,
-    generated_at: new Date().toISOString(),
-    ...result,
-    baseline_doc: 'config/docs/genui.md（升级前基线）',
-  })
-  console.log(JSON.stringify({
-    ok: true,
-    phase: 'restore',
-    working_files: result.working_files,
-    baseline_sha256: result.baseline_fingerprint.sha256,
-    baseline_canvas_app_occurrences: result.baseline_fingerprint.canvas_app_occurrences,
-    fingerprints_match: result.fingerprints_match,
-    evidence_dir: evidenceDir,
-  }))
-  process.exitCode = 0
+  // 备份保护（真实路径比对）：实例目录与证据目录都不得与备份重叠，建任何目录之前先拒绝。
+  assertNotProtected(instanceDir, backupDir, '工作副本实例目录')
+  assertNotProtected(evidenceDir, backupDir, '证据目录')
+  const restoreDir = join(evidenceDir, 'restore')
+  ensureDir(restoreDir)
+  const run_id = newRunId()
+  const write = (fields: Record<string, unknown>): void => {
+    writePrivateJson(join(restoreDir, 'result.json'), {
+      schema_version: 1,
+      phase: 'restore',
+      run_id,
+      instance,
+      instance_root: instanceRoot,
+      working_dir: instanceDir,
+      backup_dir: backupDir,
+      generated_at: new Date().toISOString(),
+      ...fields,
+    })
+  }
+  write({ status: 'running' })
+  const fail = (code: string, message: string, extra: Record<string, unknown> = {}): never => {
+    write({ status: 'error', ok: false, code, message: redactSecrets(message), ...extra })
+    throw new LiveAdminError(code, message, 1)
+  }
+  try {
+    info(`restore：确认工作副本上没有活着的客户端（${instanceDir}）`)
+    assertNoLiveClient(instanceDir, instanceRoot)
+    info(`restore：从备份还原（${backupDir} → ${instanceDir}；备份只读）`)
+    const restore = restoreWorkingCopy(backupDir, instanceDir)
+    info(`restore：还原完成（工作副本 ${restore.working_files} 个文件，备份 ${restore.backup_files} 个；指纹一致=${restore.fingerprints_match ? '是' : '否'}）`)
+    write({ status: 'ok', ok: true, ...restore, baseline_doc: 'config/docs/genui.md（升级前基线）' })
+    console.log(JSON.stringify({
+      ok: true,
+      phase: 'restore',
+      run_id,
+      working_files: restore.working_files,
+      baseline_sha256: restore.baseline_fingerprint.sha256,
+      baseline_canvas_app_occurrences: restore.baseline_fingerprint.canvas_app_occurrences,
+      fingerprints_match: restore.fingerprints_match,
+      evidence_dir: evidenceDir,
+    }))
+    process.exitCode = 0
+  } catch (error) {
+    fail(
+      error instanceof LiveAdminError ? error.code : 'RESTORE_FAILED',
+      error instanceof Error ? error.message : String(error),
+    )
+  }
 }
 
 // ------------------------------------------------------------------ switch
 
 async function cmdSwitch(argv: string[]): Promise<void> {
-  const { repoRoot, instance, instanceRoot, instanceDir, evidenceDir, flags } = commonFlags(argv)
+  const { repoRoot, instance, instanceRoot, evidenceDir, flags } = commonFlags(argv)
   if (!evidenceDir) throw new LiveAdminError('USAGE_ERROR', 'switch 需要 --evidence-dir', 2)
   const newPort = parseCount(requireFlag(flags, 'new-port'), '--new-port', 65_535)
-  const newBuildRoot = optionalFlag(flags, 'new-build-root', UPGRADE_DEFAULTS.newBuildRoot)
-  const wrapperTemplate = optionalFlag(flags, 'wrapper-template', UPGRADE_DEFAULTS.wrapperTemplate)
-  const expectedSha = optionalFlag(flags, 'expected-main-sha256', UPGRADE_DEFAULTS.newMainSha256)
+  const newBuildRoot = resolveMaterial(flags, 'new-build-root', UPGRADE_ENV.buildRoot, '新构建工作树')
+  const wrapperTemplate = resolveMaterial(flags, 'wrapper-template', UPGRADE_ENV.wrapperTemplate, '新版启动包装模板')
+  const expectedSha = resolveMaterial(flags, 'expected-main-sha256', UPGRADE_ENV.mainSha256, '新构建 main.cjs 期望 sha256')
+  const backupDir = resolveMaterial(flags, 'backup-instance-dir', UPGRADE_ENV.backupDir, '备份目录')
+  const instanceDir = requireInstanceDir(repoRoot, instance, instanceRoot)
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
-  ensureDir(evidenceDir)
+  assertNotProtected(instanceDir, backupDir, '工作副本实例目录')
+  assertNotProtected(evidenceDir, backupDir, '证据目录')
   const switchDir = join(evidenceDir, 'switch')
   ensureDir(switchDir)
-
-  const fail = (code: string, message: string, extra: Record<string, unknown> = {}): never => {
+  const run_id = newRunId()
+  const upgradeLogPath = join(instanceDir, 'run', 'client-stderr-upgrade.log')
+  const fail: (code: string, message: string, extra?: Record<string, unknown>) => never = (code, message, extra = {}) => {
     writePrivateJson(join(switchDir, 'result.json'), {
       schema_version: 1,
       phase: 'switch',
+      status: 'error',
       ok: false,
       code,
       message: redactSecrets(message),
+      run_id,
       generated_at: new Date().toISOString(),
+      instance,
+      instance_root: instanceRoot,
+      instance_dir: instanceDir,
+      new_build_root: newBuildRoot,
       ...extra,
     })
     throw new LiveAdminError(code, message, 1)
   }
+  writePrivateJson(join(switchDir, 'result.json'), {
+    schema_version: 1,
+    phase: 'switch',
+    status: 'running',
+    ok: null,
+    run_id,
+    generated_at: new Date().toISOString(),
+    instance,
+    instance_root: instanceRoot,
+    instance_dir: instanceDir,
+    new_build_root: newBuildRoot,
+  })
+
+  // ---- 会话文件校验（装新包装 / 拉起之前）：坏掉的 session.json 不能等到 spawn 之后才发现
+  const previousSession = ((): ReturnType<typeof readValidatedSessionFile> => {
+    try {
+      return readValidatedSessionFile(instanceDir)
+    } catch (error) {
+      fail('SESSION_CORRUPT', `session.json 校验失败（什么都不动）：${error instanceof Error ? error.message : String(error)}`)
+    }
+  })()
 
   // ---- 预检（动任何东西之前）：活进程、端口、新构建文件、sha256
-  assertNoLiveClient(instanceDir)
-  assertPortFree(newPort)
   const mainBundle = join(newBuildRoot, 'apps', 'electron', 'dist', 'main.cjs')
   const newDocsDir = join(newBuildRoot, 'apps', 'electron', 'dist', 'resources', 'docs')
   const electronBin = join(newBuildRoot, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
-  for (const file of [mainBundle, electronBin, wrapperTemplate, newDocsDir]) {
-    if (!existsSync(file)) fail('NEW_BUILD_MISSING', `新构建素材不存在：${file}`, { new_build_root: newBuildRoot })
-  }
-  const observedSha = sha256File(mainBundle)
-  if (observedSha !== expectedSha) {
-    fail('MAIN_SHA_MISMATCH', `新构建 main.cjs 的 sha256 与期望不一致：观测 ${observedSha}，期望 ${expectedSha}（什么都不动）`, { observed_main_sha256: observedSha })
+  let observedSha = ''
+  try {
+    assertNoLiveClient(instanceDir, instanceRoot)
+    assertPortFree(newPort)
+    for (const file of [mainBundle, electronBin, wrapperTemplate, newDocsDir]) {
+      if (!existsSync(file)) throw new LiveAdminError('NEW_BUILD_MISSING', `新构建素材不存在：${file}`, 1)
+    }
+    observedSha = sha256File(mainBundle)
+    if (observedSha !== expectedSha) {
+      throw new LiveAdminError('MAIN_SHA_MISMATCH', `新构建 main.cjs 的 sha256 与期望不一致：观测 ${observedSha}，期望 ${expectedSha}（什么都不动）`, 1)
+    }
+  } catch (error) {
+    fail(
+      error instanceof LiveAdminError ? error.code : 'PRECHECK_FAILED',
+      error instanceof Error ? error.message : String(error),
+      error instanceof LiveAdminError && error.code === 'MAIN_SHA_MISMATCH' ? { observed_main_sha256: observedSha } : {},
+    )
   }
   info(`预检通过：端口 ${newPort} 空闲，新构建 main.cjs sha256 与期望一致`)
 
-  // ---- 换包装入口与配置（不碰 config / credentials / home / user-data）
+  // ---- 换包装入口与配置 → 原地拉起（不碰 config / credentials / home / user-data）
   const config = buildWrapperConfig(instanceDir, mainBundle, observedSha)
-  installWrapper(instanceDir, wrapperTemplate, config)
-  info('已换上新版包装入口与 wrapper-config.json（config/credentials/home/user-data 未动）')
-
-  // ---- 原地拉起并等端口
-  const spawned = await spawnUpgradedClient({ instanceDir, instance, newBuildRoot, port: newPort })
-  info(`客户端已起：pid=${spawned.main_pid}，端口=${spawned.debug_port}`)
-  updateSessionPointer(instanceDir, { pid: spawned.main_pid, debug_port: spawned.debug_port, cdp_ws_url: spawned.cdp_ws_url })
-  info('session.json 已更新 pid / debug_port / cdp_ws_url（其余字段保留，0600）')
+  let head = ''
+  const spawned = await (async (): Promise<Awaited<ReturnType<typeof spawnUpgradedClient>>> => {
+    try {
+      installWrapper(instanceDir, wrapperTemplate, config)
+      info('已换上新版包装入口与 wrapper-config.json（config/credentials/home/user-data 未动）')
+      const result = await spawnUpgradedClient({ instanceDir, instance, newBuildRoot, port: newPort })
+      info(`客户端已起：pid=${result.main_pid}，端口=${result.debug_port}`)
+      head = gitHeadOf(newBuildRoot)
+      // 会话文件换成新构建的事实（sha / head / repo_root），verify 的构建 sha 门槛读它。
+      updateSessionPointer(instanceDir, {
+        pid: result.main_pid,
+        debug_port: result.debug_port,
+        cdp_ws_url: result.cdp_ws_url,
+        main_bundle_sha256: observedSha,
+        head,
+        repo_root: resolve(newBuildRoot),
+      })
+      info('session.json 已更新 pid / debug_port / cdp_ws_url 与新构建的 main_bundle_sha256 / head / repo_root（其余保留，0600）')
+      return result
+    } catch (error) {
+      // 失败走同一条 fail()：result.json 记下现场（含升级客户端日志尾巴），下一次 restore 可以接手。
+      fail('SWITCH_LAUNCH_FAILED', `换包装或拉起新构建失败：${error instanceof Error ? error.message : String(error)}`, {
+        observed_main_sha256: observedSha,
+        stderr_tail: stderrTail(upgradeLogPath) ?? '',
+      })
+    }
+  })()
 
   // ---- 落点观测：登录页还是首页
   let landed: Awaited<ReturnType<typeof detectLandingScreen>> | null = null
@@ -251,8 +393,17 @@ async function cmdSwitch(argv: string[]): Promise<void> {
       info(`升级后落点：${landed.landed_on}（登录卡片=${landed.login_step}，首页标题=${landed.home_title}）`)
       if (landed.landed_on === 'login') {
         // 升级后登录态丢了：先如实记录这个事实，再用仓库现成登录脚本重登（脚本自己管凭据）。
+        // 账号档案用 session.json 里记录的那个，不写死。
         reloginRequired = true
-        info('登录态没有熬过升级（登录卡片或「登录状态已失效」对话框），用仓库 login.ts 重新登录（enterprise）以便继续取证')
+        const accountProfile = (previousSession.account_profile ?? '').trim()
+        if (!accountProfile) {
+          fail('SESSION_PROFILE_MISSING', 'session.json 没有记账号档案（account_profile），升级后的重新登录无法继续', {
+            observed_main_sha256: observedSha,
+            pid: spawned.main_pid,
+            debug_port: spawned.debug_port,
+          })
+        }
+        info(`登录态没有熬过升级（登录卡片或「登录状态已失效」对话框），用仓库 login.ts 以会话记录的账号档案 ${accountProfile} 重新登录以便继续取证`)
         if (landed.relogin_dialog) {
           // 失效对话框要先点它自己的「重新登录」按钮才会出登录卡片。
           const reloginClicked = await clickReloginButtonIfPresent(main)
@@ -263,7 +414,7 @@ async function cmdSwitch(argv: string[]): Promise<void> {
         mkdirSync(loginEvidenceDir, { recursive: true, mode: 0o700 })
         const run = spawnSync('bun', [
           'apps/electron/e2e/live-admin/login.ts',
-          '--account', 'enterprise',
+          '--account', accountProfile,
           '--instance', String(instance),
           '--instance-root', instanceRoot,
           '--evidence-dir', loginEvidenceDir,
@@ -283,6 +434,20 @@ async function cmdSwitch(argv: string[]): Promise<void> {
           loginCode = `LOGIN_SCRIPT_EXIT_${run.status ?? 'signal'}`
         }
         info(`重新登录：${loginOk === true ? '成功' : `失败（${loginCode ?? '未知'}）`}`)
+        if (loginOk !== true) {
+          // 重登失败 = switch 失败（非零退出）：不能带着未登录的客户端宣布升级成功。
+          // 日志尾巴取升级客户端真正写的那份（client-stderr-upgrade.log），不是旧版残留的 client-stderr.log。
+          fail('RELOGIN_FAILED', `升级后的重新登录没有成功（${loginCode ?? '未知'}），无法在未登录状态下继续取证`, {
+            observed_main_sha256: observedSha,
+            pid: spawned.main_pid,
+            debug_port: spawned.debug_port,
+            relogin_required: true,
+            login_ok: loginOk,
+            login_code: loginCode,
+            login_account_profile: accountProfile,
+            stderr_tail: stderrTail(upgradeLogPath) ?? '',
+          })
+        }
         // 重登后重连一次读落点与提示（会话文件没变，pid/端口没变）。
         const again = await connectMain(readSessionPointer(repoRoot, instance, instanceRoot).session, 60_000)
         try {
@@ -311,10 +476,13 @@ async function cmdSwitch(argv: string[]): Promise<void> {
   writePrivateJson(join(switchDir, 'result.json'), {
     schema_version: 1,
     phase: 'switch',
+    status: 'ok',
     ok: true,
+    run_id,
     generated_at: new Date().toISOString(),
     instance,
     instance_dir: instanceDir,
+    instance_root: instanceRoot,
     new_build_root: newBuildRoot,
     new_main_bundle: mainBundle,
     observed_main_sha256: observedSha,
@@ -326,6 +494,12 @@ async function cmdSwitch(argv: string[]): Promise<void> {
     debug_port: spawned.debug_port,
     cdp_ws_url: spawned.cdp_ws_url,
     client_log: spawned.log_path,
+    session_updated: {
+      main_bundle_sha256: observedSha,
+      head,
+      repo_root: resolve(newBuildRoot),
+    },
+    login_account_profile: previousSession.account_profile,
     landed_on: landing.landed_on,
     landing_screen: landing,
     relogin_required: reloginRequired,
@@ -338,6 +512,7 @@ async function cmdSwitch(argv: string[]): Promise<void> {
   console.log(JSON.stringify({
     ok: true,
     phase: 'switch',
+    run_id,
     pid: spawned.main_pid,
     debug_port: spawned.debug_port,
     landed_on: landing.landed_on,
@@ -351,252 +526,496 @@ async function cmdSwitch(argv: string[]): Promise<void> {
 // ------------------------------------------------------------------ verify
 
 async function cmdVerify(argv: string[]): Promise<void> {
-  const { repoRoot, instance, instanceRoot, instanceDir, evidenceDir, flags } = commonFlags(argv)
+  const { repoRoot, instance, instanceRoot, evidenceDir, flags } = commonFlags(argv)
   if (!evidenceDir) throw new LiveAdminError('USAGE_ERROR', 'verify 需要 --evidence-dir', 2)
-  const newBuildRoot = optionalFlag(flags, 'new-build-root', UPGRADE_DEFAULTS.newBuildRoot)
+  const newBuildRoot = resolveMaterial(flags, 'new-build-root', UPGRADE_ENV.buildRoot, '新构建工作树')
+  const backupDir = resolveMaterial(flags, 'backup-instance-dir', UPGRADE_ENV.backupDir, '备份目录')
   const newDocsDir = join(newBuildRoot, 'apps', 'electron', 'dist', 'resources', 'docs')
+  const instanceDir = requireInstanceDir(repoRoot, instance, instanceRoot)
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
+  assertNotProtected(instanceDir, backupDir, '工作副本实例目录')
+  assertNotProtected(evidenceDir, backupDir, '证据目录')
   const verifyDir = join(evidenceDir, 'verify')
   ensureDir(verifyDir)
+  const run_id = newRunId()
   const result: Record<string, unknown> = {
     schema_version: 1,
     phase: 'verify',
+    status: 'running',
+    run_id,
     generated_at: new Date().toISOString(),
     instance,
+    instance_root: instanceRoot,
     instance_dir: instanceDir,
     scenarios: {} as Record<string, unknown>,
   }
+  const persist = (): void => {
+    writePrivateJson(join(verifyDir, 'result.json'), result)
+  }
+  persist()
   const verifyCode = (code: string, error?: unknown): never => {
     result.status = 'error'
     result.error_code = code
     result.error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 400)
-    writePrivateJson(join(verifyDir, 'result.json'), result)
+    persist()
     throw new LiveAdminError(code, result.error as string, 1)
   }
 
-  // ================= APPSKILL-10：用户目录 genui.md 被新版本覆盖 =================
-  let baselineRaw: { baseline_fingerprint?: DocsFingerprint } | null = null
   try {
-    baselineRaw = JSON.parse(readFileSync(join(evidenceDir, 'restore', 'result.json'), 'utf8')) as { baseline_fingerprint?: DocsFingerprint }
-  } catch { baselineRaw = null }
-  const baselineFingerprint = baselineRaw?.baseline_fingerprint ?? null
-  const userDoc = join(instanceDir, 'config', 'docs', 'genui.md')
-  const newDoc = join(newBuildRoot, 'apps', 'electron', 'dist', 'resources', 'docs', 'genui.md')
-  if (!existsSync(userDoc)) verifyCode('USER_DOC_MISSING', new Error(`用户目录文档不存在：${userDoc}`))
-  if (!existsSync(newDoc)) verifyCode('NEW_DOC_MISSING', new Error(`新构建文档不存在：${newDoc}`))
-  if (!baselineFingerprint) verifyCode('BASELINE_MISSING', new Error('restore/result.json 里没有基线指纹（先跑 restore）'))
-  const currentFp = fingerprintFile(userDoc)
-  const newFp = fingerprintFile(newDoc)
-  const docOverride = judgeDocOverride(currentFp, newFp, baselineFingerprint!)
-  const docsSync = compareDocsDirs(join(instanceDir, 'config', 'docs'), newDocsDir)
-  ;(result.scenarios as Record<string, unknown>).APPSKILL_10 = {
-    doc_override: docOverride,
-    docs_sync: docsSync,
-    user_doc: userDoc,
-    new_doc: newDoc,
-  }
-  info(`APPSKILL-10：${docOverride.observed}；用户目录 ${docsSync.user_docs_total} 个文档里 ${docsSync.matched_new_build} 个与新构建一致`)
+    // ---- 所有权核对（决策 7）：连调试端口之前确认会话里的 pid 活着、命令行带本实例标记。
+    const pointer = readSessionPointer(repoRoot, instance, instanceRoot)
+    assertSessionOwnership(pointer.session)
+    // verify 记下「这次取证是在哪个构建上做的」——conclude 用它与 switch 的观测值对账（决策 6）。
+    const buildMainSha256 = typeof pointer.session.main_bundle_sha256 === 'string' ? pointer.session.main_bundle_sha256 : null
+    result.build_main_sha256 = buildMainSha256
+    persist()
 
-  // ================= APPNAME-07：升级前的应用照常打开 =================
-  let conn = await connectMain(readSessionPointer(repoRoot, instance, instanceRoot).session, 60_000)
-  // 步骤边界上的连接韧性：打开本机应用等动作可能让 DevTools 的浏览器级 ws 掉一次
-  // （2026-12-12 实测），客户端进程本身没事——死了就重连一次再继续。
-  const ensureConnection = async (): Promise<void> => {
-    const alive = await evaluate(conn.main, 'true').then(() => true).catch(() => false)
-    if (alive) return
-    try { conn.cdp.close() } catch { /* 已关闭 */ }
-    info('CDP 连接已断开，重连（客户端进程本身仍在）…')
-    conn = await connectMain(readSessionPointer(repoRoot, instance, instanceRoot).session, 30_000)
-  }
-  const promptReadings: PromptReading[] = []
-  try {
-    // ---- ① 首页「我的应用」
-    await ensureConnection()
-    const homeVia = await openHomeRobust(conn.main)
-    info(`回首页（${homeVia.via}）`)
-    const homeReading = await readHomeMyAppsDetail(conn.main)
-    const homeJudgment = judgeHomeMyApps(homeReading, {
-      local: UPGRADE_DEFAULTS.appIdLocal,
-      space: UPGRADE_DEFAULTS.appIdSpace,
-      localTitle: UPGRADE_DEFAULTS.appLocalTitle,
-      spaceTitle: UPGRADE_DEFAULTS.appSpaceTitle,
-    })
-    const homeShot = await screenshotTo(conn.main, verifyDir, 'home-my-apps')
-    promptReadings.push(await readPromptSnapshot(conn.main, 'home'))
-    info(`APPNAME-07 ①首页我的应用：${homeJudgment.observed}`)
-    result.home_my_apps = { reading: homeReading, judgment: homeJudgment, screenshot: homeShot }
-
-    // ---- ② 点本机项「打开」，断言应用真的打开（按钮可能在折叠线以下：先滚动到可视再点）
-    const localOpenTestid = homeReading.local_open_testids.find((t) => t.includes(UPGRADE_DEFAULTS.appIdLocal))
-      ?? `home-myapp-local-open-${UPGRADE_DEFAULTS.appIdLocal}`
-    const localOpenSelector = `[data-testid="${localOpenTestid}"]`
-    const openButtonRectExpr = `(() => { const el = document.querySelector(${JSON.stringify(localOpenSelector)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return null; const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); const covered = !(hit === el || el.contains(hit) || (hit && hit.contains(el))); return { x: r.x + r.width / 2, y: r.y + r.height / 2, covered } })()`
-    let localAppOpen: { passed: boolean; target_seen: boolean; code?: string | null; open_testid: string; app_screenshot?: string | null; main_screenshot?: string | null; error?: string }
+    // ================= APPSKILL-10：用户目录 genui.md 被新版本覆盖 =================
+    let baselineRaw: { baseline_fingerprint?: DocsFingerprint } | null = null
     try {
-      let rect = await evaluate<{ x: number; y: number; covered: boolean } | null>(conn.main, openButtonRectExpr)
-      // 按钮在视口外（elementFromPoint 返回 null）也算「不可点」，同样先滚进视口。
-      if (!rect || rect.covered) {
-        await evaluate(conn.main, `(() => { const el = document.querySelector(${JSON.stringify(localOpenSelector)}); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' }); return true })()`)
-        await sleep(600)
-        rect = await evaluate<{ x: number; y: number; covered: boolean } | null>(conn.main, openButtonRectExpr)
-        if (!rect || rect.covered) {
-          await sleep(800)
-          rect = await evaluate<{ x: number; y: number; covered: boolean } | null>(conn.main, openButtonRectExpr)
-        }
-      }
-      if (!rect || rect.covered) throw new Error(`打开按钮不在或不可点：${localOpenTestid}${rect ? '（滚动后仍被遮挡）' : ''}`)
-      await clickAt(conn.main, rect.x, rect.y)
-      const attached = await attachAppTarget(conn.cdp, UPGRADE_DEFAULTS.appIdLocal, 30_000).catch(() => null)
-      let appShot: string | null = null
-      if (attached) {
+      baselineRaw = JSON.parse(readFileSync(join(evidenceDir, 'restore', 'result.json'), 'utf8')) as { baseline_fingerprint?: DocsFingerprint }
+    } catch { baselineRaw = null }
+    const baselineFingerprint = baselineRaw?.baseline_fingerprint ?? null
+    const userDoc = join(instanceDir, 'config', 'docs', 'genui.md')
+    const newDoc = join(newBuildRoot, 'apps', 'electron', 'dist', 'resources', 'docs', 'genui.md')
+    if (!existsSync(userDoc)) verifyCode('USER_DOC_MISSING', new Error(`用户目录文档不存在：${userDoc}`))
+    if (!existsSync(newDoc)) verifyCode('NEW_DOC_MISSING', new Error(`新构建文档不存在：${newDoc}`))
+    if (!baselineFingerprint) verifyCode('BASELINE_MISSING', new Error('restore/result.json 里没有基线指纹（先跑 restore）'))
+    const currentFp = fingerprintFile(userDoc)
+    const newFp = fingerprintFile(newDoc)
+    const docOverride = judgeDocOverride(currentFp, newFp, baselineFingerprint!)
+    const docsSync = compareDocsDirs(join(instanceDir, 'config', 'docs'), newDocsDir)
+    ;(result.scenarios as Record<string, unknown>).APPSKILL_10 = {
+      doc_override: docOverride,
+      docs_sync: docsSync,
+      user_doc: userDoc,
+      new_doc: newDoc,
+    }
+    info(`APPSKILL-10：${docOverride.observed}；用户目录 ${docsSync.user_docs_total} 个文档里 ${docsSync.matched_new_build} 个与新构建一致`)
+    persist()
+
+    // ================= APPNAME-07：升级前的应用照常打开 =================
+    let conn = await connectMain(pointer.session, 60_000)
+    // 步骤边界上的连接韧性：打开本机应用等动作可能让 DevTools 的浏览器级 ws 掉一次
+    // （2026-12-12 实测），客户端进程本身没事——死了就重连一次再继续。
+    const ensureConnection = async (): Promise<void> => {
+      const alive = await evaluate(conn.main, 'true').then(() => true).catch(() => false)
+      if (alive) return
+      try { conn.cdp.close() } catch { /* 已关闭 */ }
+      info('CDP 连接已断开，重连（客户端进程本身仍在）…')
+      conn = await connectMain(readSessionPointer(repoRoot, instance, instanceRoot).session, 30_000)
+    }
+    const promptReadings: PromptReading[] = []
+    const guestHealths: Array<{ step: string; app_id: string | null; judgment: GuestHealthJudgment; screenshot: string | null }> = []
+    // 「打开」点击后的轮询判定：连接断了就重连再读（共享客户端，只读不关）。
+    const pollAppOpen = async (appId: string, appTitle: string, before: AppOpenTargetFact[], timeoutMs = 30_000): Promise<{ judged: ReturnType<typeof judgeAppOpen>; after: AppOpenTargetFact[] }> => {
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        let after: AppOpenTargetFact[]
+        let judged: ReturnType<typeof judgeAppOpen>
         try {
-          await screenshot(attached.session, join(verifyDir, 'local-app-open.png'))
-          appShot = join(verifyDir, 'local-app-open.png')
-        } finally {
-          attached.session.cdp.close()
+          after = await listTargetFacts(conn.cdp)
+          const dom = await readAppOpenDomFacts(conn.main, appId, appTitle)
+          const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
+          judged = judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts)
+        } catch {
+          await ensureConnection()
+          after = await listTargetFacts(conn.cdp)
+          const dom = await readAppOpenDomFacts(conn.main, appId, appTitle)
+          const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
+          judged = judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts)
         }
-      }
-      await ensureConnection()
-      const mainShot = await screenshotTo(conn.main, verifyDir, 'local-app-open-main')
-      const targetSeen = Boolean(attached)
-      localAppOpen = { passed: targetSeen, target_seen: targetSeen, code: targetSeen ? null : 'LOCAL_APP_TARGET_NOT_FOUND', open_testid: localOpenTestid, app_screenshot: appShot, main_screenshot: mainShot }
-    } catch (error) {
-      localAppOpen = { passed: false, target_seen: false, code: 'LOCAL_APP_OPEN_FAILED', open_testid: localOpenTestid, error: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200) }
-      await ensureConnection()
-      await screenshotTo(conn.main, verifyDir, 'local-app-open-failed')
-    }
-    info(`APPNAME-07 ②本机应用打开：目标=${localAppOpen.target_seen ? '在' : '缺'}（按钮 ${localOpenTestid}）`)
-    result.local_app_open = localAppOpen
-
-    // ---- ③ 进项目开会话，两张旧版卡片照常内嵌渲染
-    let sessionCards: ReturnType<typeof judgeSessionCards> | null = null
-    let navigation: Awaited<ReturnType<typeof openProjectSession>> | null = null
-    let sessionShot: string | null = null
-    try {
-      await ensureConnection()
-      await openHomeRobust(conn.main)
-      navigation = await openProjectSession(conn.main, UPGRADE_DEFAULTS.projectId, UPGRADE_DEFAULTS.sessionId, UPGRADE_DEFAULTS.sessionTitle)
-      info(`APPNAME-07 ③进入会话：route 命中=${navigation.route_hit}，点了标题=${navigation.clicked_title}（${navigation.href_tail}）`)
-      if (!navigation.route_hit) throw new Error(`没能进入目标会话 ${UPGRADE_DEFAULTS.sessionId}`)
-      await sleep(2500)
-      const reading = await readThread(conn.main)
-      sessionCards = judgeSessionCards(
-        reading.webviews.map((w) => ({ appId: w.appId, src_tail: w.src_tail })),
-        reading.canvasPlaceholders,
-        reading.text,
-        { local: UPGRADE_DEFAULTS.appIdLocal, space: UPGRADE_DEFAULTS.appIdSpace },
-      )
-      sessionShot = await screenshotTo(conn.main, verifyDir, 'session-cards')
-      promptReadings.push(await readPromptSnapshot(conn.main, 'session'))
-    } catch (error) {
-      result.session_step_error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300)
-      await ensureConnection().catch(() => undefined)
-      await screenshotTo(conn.main, verifyDir, 'session-step-failed').catch(() => undefined)
-    }
-    info(`APPNAME-07 ③会话卡片：${sessionCards?.observed ?? '本步失败（见 session_step_error）'}`)
-    result.session_navigation = navigation
-    result.session_cards = sessionCards
-    result.session_screenshot = sessionShot
-
-    // ---- ④ 点「在右侧打开」：右栏页签 + 原生载体 + 画布目标
-    let paneOpen: ReturnType<typeof judgePaneOpen> | null = null
-    let paneShotMain: string | null = null
-    let paneShotApp: string | null = null
-    try {
-      if (!sessionCards) throw new Error('会话卡片步没跑成，右栏步跳过')
-      await ensureConnection()
-      const clicked = await clickPaneOpenOnCard(conn.main, UPGRADE_DEFAULTS.appIdSpace)
-      if (!clicked.clicked) throw new Error(`没找到「在右侧打开」按钮（appId=${UPGRADE_DEFAULTS.appIdSpace}）`)
-      info(`已点「${clicked.label}」（appId=${UPGRADE_DEFAULTS.appIdSpace}），等右栏页签与原生载体…`)
-      const tabSelector = `[data-testid^="browser-area-tab-canvas:${UPGRADE_DEFAULTS.sessionId}:${UPGRADE_DEFAULTS.appIdSpace}"]`
-      let tabPresent = false
-      let nativeSurface = false
-      const deadline = Date.now() + 30_000
-      while (Date.now() < deadline) {
-        const facts = await evaluate<{ tab: boolean; surface: boolean }>(conn.main, `(() => ({
-          tab: Boolean(document.querySelector(${JSON.stringify(tabSelector)})),
-          surface: Boolean(document.querySelector('[data-testid="native-canvas-surface"]')),
-        }))()`).catch(() => ({ tab: false, surface: false }))
-        tabPresent = facts.tab
-        nativeSurface = facts.surface
-        if (tabPresent && nativeSurface) break
+        if (judged.new_target_seen || judged.active_app_tab || Date.now() >= deadline) return { judged, after }
         await sleep(600)
       }
-      // 画布目标轮询（右栏原生视图的主进程目标）。
-      let canvasTargetInfo = await findCanvasTarget(conn.cdp, UPGRADE_DEFAULTS.appIdSpace)
-      const targetDeadline = Date.now() + 20_000
-      while (!canvasTargetInfo && Date.now() < targetDeadline) {
-        await sleep(600)
-        canvasTargetInfo = await findCanvasTarget(conn.cdp, UPGRADE_DEFAULTS.appIdSpace)
-      }
-      const targetsNow = canvasTargetInfo ? [{ type: canvasTargetInfo.type, url: canvasTargetInfo.url }] : []
-      paneOpen = judgePaneOpen({ tab_present: tabPresent, native_surface: nativeSurface }, targetsNow, UPGRADE_DEFAULTS.appIdSpace, UPGRADE_DEFAULTS.sessionId)
-      paneShotMain = await screenshotTo(conn.main, verifyDir, 'pane-open-main')
-      if (canvasTargetInfo) {
-        const attached = await attachTarget(conn.cdp, canvasTargetInfo)
+    }
+    // guest（应用本体）健康检查：附着 → 截图 → 读数 → detach（绝不 close 共享客户端）。
+    const checkGuest = async (step: string, fact: AppOpenTargetFact, appId: string, expectedTitle: string | null, shotName: string): Promise<GuestHealthJudgment> => {
+      const attached = await attachTarget(conn.cdp, { targetId: fact.target_id, type: fact.type, url: fact.url })
+      let shot: string | null = null
+      let judgment: GuestHealthJudgment
+      try {
+        const shotFile = join(verifyDir, shotName)
         try {
-          await screenshot(attached, join(verifyDir, 'pane-open-app.png'))
-          paneShotApp = join(verifyDir, 'pane-open-app.png')
-        } finally {
-          attached.cdp.close()
-        }
+          await screenshot(attached, shotFile)
+          shot = shotFile
+        } catch { shot = null }
+        judgment = judgeGuestHealth(await readGuestHealth(attached, appId), expectedTitle)
+      } finally {
+        await detachTarget(attached)
       }
-      promptReadings.push(await readPromptSnapshot(conn.main, 'pane-open'))
-    } catch (error) {
-      result.pane_step_error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300)
-      await ensureConnection().catch(() => undefined)
-      await screenshotTo(conn.main, verifyDir, 'pane-step-failed').catch(() => undefined)
+      guestHealths.push({ step, app_id: appId, judgment, screenshot: shot })
+      info(`${step} guest 健康检查（appId=${appId}）：${judgment.observed}`)
+      return judgment
     }
-    info(`APPNAME-07 ④右栏打开：${paneOpen?.observed ?? '本步失败（见 pane_step_error）'}`)
-    result.pane_open = paneOpen
-    result.pane_screenshots = { main: paneShotMain, app: paneShotApp }
 
-    // ---- ⑤ 提示汇总
-    const prompts = judgePromptReadings(promptReadings)
-    result.prompts = { judgment: prompts, readings: promptReadings }
-    info(`APPNAME-07 ⑤提示与「画布」：${prompts.observed}`)
-    ;(result.scenarios as Record<string, unknown>).APPNAME_07 = {
-      home_my_apps: homeJudgment,
-      local_app_open: localAppOpen,
-      session_cards: sessionCards,
-      pane_open: paneOpen,
-      prompts,
+    try {
+      // ---- ① 首页「我的应用」（空间保存行按 data-identity-key 钉住）
+      await ensureConnection()
+      const homeVia = await openHomeRobust(conn.main)
+      info(`回首页（${homeVia.via}）`)
+      const homeReading = await readHomeMyAppsDetail(conn.main)
+      const homeJudgment = judgeHomeMyApps(homeReading, {
+        local: UPGRADE_DEFAULTS.appIdLocal,
+        space: UPGRADE_DEFAULTS.appIdSpace,
+        localTitle: UPGRADE_DEFAULTS.appLocalTitle,
+        spaceTitle: UPGRADE_DEFAULTS.appSpaceTitle,
+      })
+      const spaceIdentity = homeJudgment.space_identity
+      const homeShot = await screenshotTo(conn.main, verifyDir, 'home-my-apps')
+      promptReadings.push(await readPromptSnapshot(conn.main, 'home'))
+      info(`APPNAME-07 ①首页我的应用：${homeJudgment.observed}`)
+      result.home_my_apps = { reading: homeReading, judgment: homeJudgment, screenshot: homeShot }
+      persist()
+
+      // ---- ② 点本机项「打开」，断言该应用的新目标真的出现（基线在点击前取；按钮可能要滚动）
+      const localOpenTestid = homeReading.local_open_testids.find((t) => t.includes(UPGRADE_DEFAULTS.appIdLocal))
+        ?? `home-myapp-local-open-${UPGRADE_DEFAULTS.appIdLocal}`
+      const localOpenSelector = `[data-testid="${localOpenTestid}"]`
+      let localAppOpen: {
+        passed: boolean; target_seen: boolean; new_target_seen: boolean; active_app_tab: boolean; error_toast: boolean
+        code: string | null; open_testid: string; observed?: string
+        guest_health?: GuestHealthJudgment; app_screenshot?: string | null; main_screenshot?: string | null; error?: string
+      }
+      try {
+        // 基线（决策 4）：点击之前的目标清单——passed 不能躺在点击前就在的 guest 上。
+        const beforeTargets = await listTargetFacts(conn.cdp)
+        const rect = await clickRectWithScroll(conn.main, localOpenSelector)
+        await clickAt(conn.main, rect.x, rect.y)
+        const { judged, after } = await pollAppOpen(UPGRADE_DEFAULTS.appIdLocal, UPGRADE_DEFAULTS.appLocalTitle, beforeTargets)
+        // guest 健康检查（决策 5）：优先用新出现的目标本体。
+        const needle = `/genui-apps/${UPGRADE_DEFAULTS.appIdLocal}/index.html`
+        const newId = new Set(after.map((t) => t.target_id).filter((id) => !beforeTargets.some((b) => b.target_id === id)))
+        const healthFact = after.find((t) => newId.has(t.target_id) && t.url.includes(needle))
+          ?? after.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe') && t.url.includes(needle))
+        let health: GuestHealthJudgment | null = null
+        if (healthFact) {
+          health = await checkGuest('②本机应用', healthFact, UPGRADE_DEFAULTS.appIdLocal, UPGRADE_DEFAULTS.appLocalTitle, 'local-app-open.png')
+        }
+        await ensureConnection()
+        const mainShot = await screenshotTo(conn.main, verifyDir, 'local-app-open-main')
+        // 提示快照（决策 10：本步之后多采一份）；读失败 = 本步失败，不吞掉。
+        promptReadings.push(await readPromptSnapshot(conn.main, 'local-app-open'))
+        const passed = Boolean(judged.passed && health?.passed)
+        localAppOpen = {
+          passed,
+          target_seen: judged.passed,
+          new_target_seen: judged.new_target_seen,
+          active_app_tab: judged.active_app_tab,
+          error_toast: judged.error_toast,
+          code: passed ? null : judged.passed ? 'LOCAL_APP_GUEST_UNHEALTHY' : 'LOCAL_APP_TARGET_NOT_FOUND',
+          open_testid: localOpenTestid,
+          observed: judged.observed,
+          ...(health ? { guest_health: health } : {}),
+          app_screenshot: health ? join(verifyDir, 'local-app-open.png') : null,
+          main_screenshot: mainShot,
+        }
+      } catch (error) {
+        localAppOpen = {
+          passed: false, target_seen: false, new_target_seen: false, active_app_tab: false, error_toast: false,
+          code: 'LOCAL_APP_OPEN_FAILED', open_testid: localOpenTestid,
+          error: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200),
+        }
+        await ensureConnection()
+        await screenshotTo(conn.main, verifyDir, 'local-app-open-failed')
+      }
+      info(`APPNAME-07 ②本机应用打开：passed=${localAppOpen.passed}（按钮 ${localOpenTestid}）`)
+      result.local_app_open = localAppOpen
+      persist()
+
+      // ---- ②b 点空间保存行「打开」（home-myapp-open-<identity>，按 identity 定位，不按标题）
+      let spaceAppOpen: {
+        passed: boolean; target_seen: boolean; new_target_seen: boolean; active_app_tab: boolean; error_toast: boolean
+        code: string | null; open_testid: string; observed?: string
+        guest_health?: GuestHealthJudgment; app_screenshot?: string | null; main_screenshot?: string | null; error?: string
+      }
+      try {
+        if (!spaceIdentity) throw new Error('首页判定没有钉住空间保存行的 identity（data-identity-key），无法按 identity 点「打开」')
+        await ensureConnection()
+        await openHomeRobust(conn.main)
+        const spaceOpenSelector = `[data-testid="home-myapp-open-${spaceIdentity}"]`
+        const beforeTargets = await listTargetFacts(conn.cdp)
+        const rect = await clickRectWithScroll(conn.main, spaceOpenSelector)
+        await clickAt(conn.main, rect.x, rect.y)
+        const { judged, after } = await pollAppOpen(UPGRADE_DEFAULTS.appIdSpace, UPGRADE_DEFAULTS.appSpaceTitle, beforeTargets)
+        const needle = `/genui-apps/${UPGRADE_DEFAULTS.appIdSpace}/index.html`
+        const newId = new Set(after.map((t) => t.target_id).filter((id) => !beforeTargets.some((b) => b.target_id === id)))
+        const healthFact = after.find((t) => newId.has(t.target_id) && t.url.includes(needle))
+          ?? after.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe') && t.url.includes(needle))
+        let health: GuestHealthJudgment | null = null
+        if (healthFact) {
+          health = await checkGuest('②b空间应用', healthFact, UPGRADE_DEFAULTS.appIdSpace, UPGRADE_DEFAULTS.appSpaceTitle, 'space-app-open.png')
+        }
+        await ensureConnection()
+        const mainShot = await screenshotTo(conn.main, verifyDir, 'space-app-open-main')
+        promptReadings.push(await readPromptSnapshot(conn.main, 'space-app-open'))
+        const passed = Boolean(judged.passed && health?.passed)
+        spaceAppOpen = {
+          passed,
+          target_seen: judged.passed,
+          new_target_seen: judged.new_target_seen,
+          active_app_tab: judged.active_app_tab,
+          error_toast: judged.error_toast,
+          code: passed ? null : judged.passed ? 'SPACE_APP_GUEST_UNHEALTHY' : 'SPACE_APP_TARGET_NOT_FOUND',
+          open_testid: spaceIdentity ? `home-myapp-open-${spaceIdentity}` : '',
+          observed: judged.observed,
+          ...(health ? { guest_health: health } : {}),
+          app_screenshot: health ? join(verifyDir, 'space-app-open.png') : null,
+          main_screenshot: mainShot,
+        }
+      } catch (error) {
+        spaceAppOpen = {
+          passed: false, target_seen: false, new_target_seen: false, active_app_tab: false, error_toast: false,
+          code: 'SPACE_APP_OPEN_FAILED',
+          open_testid: spaceIdentity ? `home-myapp-open-${spaceIdentity}` : '',
+          error: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200),
+        }
+        await ensureConnection().catch(() => undefined)
+        await screenshotTo(conn.main, verifyDir, 'space-app-open-failed').catch(() => undefined)
+      }
+      info(`APPNAME-07 ②b空间应用打开：passed=${spaceAppOpen.passed}（identity=${spaceIdentity ?? '未钉住'}）`)
+      result.space_app_open = spaceAppOpen
+      persist()
+
+      // ---- ③ 进项目开会话，两张旧版卡片照常内嵌渲染（只读本会话且可见的 webview；错误文字只看卡片自身）
+      let sessionCards: ReturnType<typeof judgeSessionCards> | null = null
+      let navigation: Awaited<ReturnType<typeof openProjectSession>> | null = null
+      let sessionShot: string | null = null
+      try {
+        await ensureConnection()
+        await openHomeRobust(conn.main)
+        navigation = await openProjectSession(conn.main, UPGRADE_DEFAULTS.projectId, UPGRADE_DEFAULTS.sessionId, UPGRADE_DEFAULTS.sessionTitle)
+        info(`APPNAME-07 ③进入会话：route 命中=${navigation.route_hit}，点了标题=${navigation.clicked_title}（${navigation.href_tail}）`)
+        if (!navigation.route_hit) throw new Error(`没能进入目标会话 ${UPGRADE_DEFAULTS.sessionId}`)
+        // 等读数稳定（短轮询，连续两次一致），不再固定睡 2.5 秒。
+        const scoped = await readScopedInlineCards(conn.main, UPGRADE_DEFAULTS.sessionId)
+        sessionCards = judgeSessionCards(scoped.webviews, scoped.placeholders, scoped.text, {
+          local: UPGRADE_DEFAULTS.appIdLocal,
+          space: UPGRADE_DEFAULTS.appIdSpace,
+        })
+        sessionShot = await screenshotTo(conn.main, verifyDir, 'session-cards')
+        promptReadings.push(await readPromptSnapshot(conn.main, 'session'))
+        // 每个内嵌 guest（决策 5）：找到对应目标，附着 → 截图 → 健康判定 → detach。
+        const allTargets = await listTargetFacts(conn.cdp)
+        for (const fact of scoped.webviews) {
+          if (!fact.appId) continue
+          const expectedTitle = fact.appId === UPGRADE_DEFAULTS.appIdLocal ? UPGRADE_DEFAULTS.appLocalTitle
+            : fact.appId === UPGRADE_DEFAULTS.appIdSpace ? UPGRADE_DEFAULTS.appSpaceTitle : null
+          const guestFact = allTargets.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe')
+            && t.url.includes(`/genui-apps/${fact.appId}/index.html`)
+            && t.url.includes(`poloSession=${UPGRADE_DEFAULTS.sessionId}`))
+          if (!guestFact) {
+            guestHealths.push({
+              step: '③会话卡片', app_id: fact.appId, screenshot: null,
+              judgment: { passed: false, complete: false, not_error_page: false, has_body: false, title_seen: null, observed: 'webview 在 DOM 里但 CDP 目标清单里找不到对应 guest' },
+            })
+            continue
+          }
+          const judgment = await checkGuest('③会话卡片', guestFact, fact.appId, expectedTitle, `session-card-${fact.appId}.png`)
+          if (!judgment.passed) {
+            sessionCards = { ...sessionCards, passed: false, observed: `${sessionCards.observed}；guest 健康检查不过 → ${judgment.observed}` }
+          }
+        }
+        result.session_guest_healths = guestHealths.filter((h) => h.step === '③会话卡片')
+      } catch (error) {
+        result.session_step_error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300)
+        // guest 检查失败（判定已出但收尾读数挂了）→ 本步按失败计，不吞掉。
+        if (sessionCards && !guestHealths.some((h) => h.step === '③会话卡片' && !h.judgment.passed)) {
+          sessionCards = { ...sessionCards, passed: false, observed: `${sessionCards.observed}；本步收尾读数失败：${result.session_step_error as string}` }
+        }
+        await ensureConnection().catch(() => undefined)
+        await screenshotTo(conn.main, verifyDir, 'session-step-failed').catch(() => undefined)
+      }
+      info(`APPNAME-07 ③会话卡片：${sessionCards?.observed ?? '本步失败（见 session_step_error）'}`)
+      result.session_navigation = navigation
+      result.session_cards = sessionCards
+      result.session_screenshot = sessionShot
+      persist()
+
+      // ---- ④ 点「在右侧打开」：右栏页签 + 原生载体 + 画布目标 + guest 健康 + 提示快照
+      let paneOpen: ReturnType<typeof judgePaneOpen> | null = null
+      let paneShotMain: string | null = null
+      let paneShotApp: string | null = null
+      try {
+        if (!sessionCards) throw new Error('会话卡片步没跑成，右栏步跳过')
+        await ensureConnection()
+        const clicked = await clickPaneOpenOnCard(conn.main, UPGRADE_DEFAULTS.appIdSpace)
+        if (!clicked.clicked) throw new Error(`没找到「在右侧打开」按钮（appId=${UPGRADE_DEFAULTS.appIdSpace}）`)
+        info(`已点「${clicked.label}」（appId=${UPGRADE_DEFAULTS.appIdSpace}），等右栏页签与原生载体…`)
+        const tabSelector = `[data-testid^="browser-area-tab-canvas:${UPGRADE_DEFAULTS.sessionId}:${UPGRADE_DEFAULTS.appIdSpace}"]`
+        let tabPresent = false
+        let nativeSurface = false
+        const deadline = Date.now() + 30_000
+        while (Date.now() < deadline) {
+          const facts = await evaluate<{ tab: boolean; surface: boolean }>(conn.main, `(() => ({
+            tab: Boolean(document.querySelector(${JSON.stringify(tabSelector)})),
+            surface: Boolean(document.querySelector('[data-testid="native-canvas-surface"]')),
+          }))()`).catch(() => ({ tab: false, surface: false }))
+          tabPresent = facts.tab
+          nativeSurface = facts.surface
+          if (tabPresent && nativeSurface) break
+          await sleep(600)
+        }
+        // 画布目标轮询（右栏原生视图的主进程目标）。
+        let canvasTargetInfo = await findCanvasTarget(conn.cdp, UPGRADE_DEFAULTS.appIdSpace)
+        const targetDeadline = Date.now() + 20_000
+        while (!canvasTargetInfo && Date.now() < targetDeadline) {
+          await sleep(600)
+          canvasTargetInfo = await findCanvasTarget(conn.cdp, UPGRADE_DEFAULTS.appIdSpace)
+        }
+        const targetsNow = canvasTargetInfo ? [{ type: canvasTargetInfo.type, url: canvasTargetInfo.url }] : []
+        paneOpen = judgePaneOpen({ tab_present: tabPresent, native_surface: nativeSurface }, targetsNow, UPGRADE_DEFAULTS.appIdSpace, UPGRADE_DEFAULTS.sessionId)
+        paneShotMain = await screenshotTo(conn.main, verifyDir, 'pane-open-main')
+        if (canvasTargetInfo) {
+          const attached = await attachTarget(conn.cdp, canvasTargetInfo)
+          let paneHealth: GuestHealthJudgment | null = null
+          let healthError: string | null = null
+          try {
+            const shotFile = join(verifyDir, 'pane-open-app.png')
+            try {
+              await screenshot(attached, shotFile)
+              paneShotApp = shotFile
+            } catch { paneShotApp = null }
+            paneHealth = judgeGuestHealth(await readGuestHealth(attached, UPGRADE_DEFAULTS.appIdSpace), UPGRADE_DEFAULTS.appSpaceTitle)
+            guestHealths.push({ step: '④右栏', app_id: UPGRADE_DEFAULTS.appIdSpace, judgment: paneHealth, screenshot: paneShotApp })
+          } catch (error) {
+            healthError = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200)
+          } finally {
+            // 只 detach，不 close——close 会把调用方共享的浏览器级连接一起关掉（决策 3）。
+            await detachTarget(attached)
+          }
+          if (paneHealth ? !paneHealth.passed : true) {
+            const reason = paneHealth ? paneHealth.observed : `右栏 guest 健康读数失败：${healthError ?? '未知'}`
+            paneOpen = { ...paneOpen, passed: false, observed: `${paneOpen.observed}；右栏 guest 健康检查不过 → ${reason}` }
+          }
+        }
+        // 提示快照：读失败 = 右栏步失败，不吞掉（决策 3/10）。
+        promptReadings.push(await readPromptSnapshot(conn.main, 'pane-open'))
+      } catch (error) {
+        result.pane_step_error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300)
+        // 右栏判定已出但提示快照/健康读数失败 → 本步按失败计，不吞掉。
+        if (paneOpen && paneOpen.passed) {
+          paneOpen = { ...paneOpen, passed: false, observed: `${paneOpen.observed}；本步收尾读数失败：${result.pane_step_error as string}` }
+        }
+        await ensureConnection().catch(() => undefined)
+        await screenshotTo(conn.main, verifyDir, 'pane-step-failed').catch(() => undefined)
+      }
+      info(`APPNAME-07 ④右栏打开：${paneOpen?.observed ?? '本步失败（见 pane_step_error）'}`)
+      result.pane_open = paneOpen
+      result.pane_screenshots = { main: paneShotMain, app: paneShotApp }
+      persist()
+
+      // ---- ⑤ 提示汇总
+      const prompts = judgePromptReadings(promptReadings)
+      result.prompts = { judgment: prompts, readings: promptReadings }
+      result.guest_healths = guestHealths
+      info(`APPNAME-07 ⑤提示与「画布」：${prompts.observed}`)
+      ;(result.scenarios as Record<string, unknown>).APPNAME_07 = {
+        home_my_apps: homeJudgment,
+        local_app_open: localAppOpen,
+        space_app_open: spaceAppOpen,
+        session_cards: sessionCards,
+        pane_open: paneOpen,
+        prompts,
+      }
+      result.status = 'ok'
+      persist()
+      const appname07Passed = Boolean(homeJudgment.passed && localAppOpen.passed && spaceAppOpen.passed && sessionCards?.passed && paneOpen?.passed && prompts.passed)
+      console.log(JSON.stringify({
+        ok: true,
+        phase: 'verify',
+        run_id,
+        appname_07_passed: appname07Passed,
+        appskill_10_passed: docOverride.passed,
+        evidence_dir: verifyDir,
+      }))
+      process.exitCode = 0
+    } finally {
+      conn.cdp.close()
     }
-    result.status = 'ok'
-    writePrivateJson(join(verifyDir, 'result.json'), result)
-    const appname07Passed = Boolean(homeJudgment.passed && localAppOpen.passed && sessionCards?.passed && paneOpen?.passed && prompts.passed)
-    console.log(JSON.stringify({
-      ok: true,
-      phase: 'verify',
-      appname_07_passed: appname07Passed,
-      appskill_10_passed: docOverride.passed,
-      evidence_dir: verifyDir,
-    }))
-    process.exitCode = 0
-  } finally {
-    conn.cdp.close()
+  } catch (error) {
+    // verifyCode 已落过错误现场（status='error'）→ 原样抛；其余失败在这里补落盘，不留 running。
+    if (result.status === 'error') throw error
+    const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 400)
+    result.status = 'error'
+    result.error_code = 'VERIFY_STEP_FAILED'
+    result.error = message
+    persist()
+    throw new LiveAdminError('VERIFY_STEP_FAILED', message, 1)
   }
 }
 
 // ------------------------------------------------------------------ quit
 
 async function cmdQuit(argv: string[]): Promise<void> {
-  const { repoRoot, instance, instanceRoot, evidenceDir } = commonFlags(argv)
-  const result = await quitViaCdp(repoRoot, instance, instanceRoot)
+  const { repoRoot, instance, instanceRoot, evidenceDir, flags } = commonFlags(argv)
+  const instanceDir = requireInstanceDir(repoRoot, instance, instanceRoot)
+  const backupDir = resolveMaterial(flags, 'backup-instance-dir', UPGRADE_ENV.backupDir, '备份目录')
+  assertNotProtected(instanceDir, backupDir, '工作副本实例目录')
+  let quitDir: string | null = null
+  let run_id: string | null = null
   if (evidenceDir) {
-    ensureDir(join(evidenceDir, 'quit'))
-    writePrivateJson(join(evidenceDir, 'quit', 'result.json'), {
+    // 与其余四个子命令一致：证据目录不得落在工作树内（决策 12）。
+    assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
+    assertNotProtected(evidenceDir, backupDir, '证据目录')
+    quitDir = join(evidenceDir, 'quit')
+    ensureDir(quitDir)
+    run_id = newRunId()
+    writePrivateJson(join(quitDir, 'result.json'), {
       schema_version: 1,
       phase: 'quit',
+      status: 'running',
+      ok: null,
+      run_id,
       generated_at: new Date().toISOString(),
       instance,
       instance_root: instanceRoot,
-      ...result,
-      note: '只退出，不删除任何东西',
+      instance_dir: instanceDir,
     })
   }
-  console.log(JSON.stringify({ ok: true, phase: 'quit', pid: result.pid, elapsed_seconds: result.elapsed_seconds, marker_rows_after: result.marker_rows_after }))
-  process.exitCode = 0
+  const failQuit = (code: string, message: string): never => {
+    if (quitDir && run_id) {
+      writePrivateJson(join(quitDir, 'result.json'), {
+        schema_version: 1,
+        phase: 'quit',
+        status: 'error',
+        ok: false,
+        code,
+        message: redactSecrets(message),
+        run_id,
+        generated_at: new Date().toISOString(),
+        instance,
+        instance_root: instanceRoot,
+      })
+    }
+    throw new LiveAdminError(code, message, 1)
+  }
+  try {
+    const pointer = readSessionPointer(repoRoot, instance, instanceRoot)
+    // 所有权核对（决策 7）：pid 活着且命令行带本实例标记，才连它的调试端口。
+    assertSessionOwnership(pointer.session)
+    const quit = await quitViaCdp(repoRoot, instance, instanceRoot)
+    if (quitDir && run_id) {
+      writePrivateJson(join(quitDir, 'result.json'), {
+        schema_version: 1,
+        phase: 'quit',
+        status: 'ok',
+        run_id,
+        generated_at: new Date().toISOString(),
+        instance,
+        instance_root: instanceRoot,
+        ...quit,
+        note: '只退出，不删除任何东西',
+      })
+    }
+    console.log(JSON.stringify({ ok: true, phase: 'quit', run_id, pid: quit.pid, elapsed_seconds: quit.elapsed_seconds, marker_rows_after: quit.marker_rows_after }))
+    process.exitCode = 0
+  } catch (error) {
+    failQuit(
+      error instanceof LiveAdminError ? error.code : 'QUIT_FAILED',
+      error instanceof Error ? error.message : String(error),
+    )
+  }
 }
 
 // ------------------------------------------------------------------ conclude-upgrade
@@ -605,6 +1024,22 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
   const { repoRoot, evidenceDir } = commonFlags(argv)
   if (!evidenceDir) throw new LiveAdminError('USAGE_ERROR', 'conclude-upgrade 需要 --evidence-dir', 2)
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
+  const backupEnv = (process.env[UPGRADE_ENV.backupDir] ?? '').trim()
+  if (backupEnv) assertNotProtected(evidenceDir, backupEnv, '证据目录')
+
+  const upgradeDir = join(evidenceDir, 'upgrade')
+  ensureDir(upgradeDir)
+  const run_id = newRunId()
+  const writeResult = (fields: Record<string, unknown>): void => {
+    writePrivateJson(join(upgradeDir, 'result.json'), {
+      schema_version: 1,
+      phase: 'conclude-upgrade',
+      run_id,
+      generated_at: new Date().toISOString(),
+      ...fields,
+    })
+  }
+  writeResult({ status: 'running' })
 
   const readJson = (path: string): Record<string, unknown> | null => {
     try {
@@ -612,18 +1047,36 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
       return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
     } catch { return null }
   }
+  const asString = (value: unknown): string | null => typeof value === 'string' && value.trim() !== '' ? value : null
 
   const restoreRaw = readJson(join(evidenceDir, 'restore', 'result.json'))
   const switchRaw = readJson(join(evidenceDir, 'switch', 'result.json'))
   const verifyRaw = readJson(join(evidenceDir, 'verify', 'result.json'))
   const quitRaw = readJson(join(evidenceDir, 'quit', 'result.json'))
 
+  // ---- 混批证据拒绝（决策 6）：restore / switch / verify（quit 在场时也算）必须同一个 run_id，
+  // verify 记录的构建 sha256 必须等于 switch 的观测值；不一致是错误，不是 passed。
+  const identity = judgeRunIdentity({
+    restore_run_id: restoreRaw ? asString(restoreRaw.run_id) : null,
+    switch_run_id: switchRaw ? asString(switchRaw.run_id) : null,
+    verify_run_id: verifyRaw ? asString(verifyRaw.run_id) : null,
+    quit_run_id: quitRaw ? asString(quitRaw.run_id) : undefined,
+    switch_main_sha256: switchRaw ? asString(switchRaw.observed_main_sha256) : null,
+    verify_main_sha256: verifyRaw ? asString(verifyRaw.build_main_sha256) : null,
+  })
+  if (!identity.consistent) {
+    const message = `证据不属于同一次升级运行：${identity.problems.join('；')}`
+    writeResult({ status: 'error', ok: false, code: 'RUN_IDENTITY_MISMATCH', message: redactSecrets(message), problems: identity.problems })
+    throw new LiveAdminError('RUN_IDENTITY_MISMATCH', message, 1)
+  }
+
   const verifyScenarios = (verifyRaw?.scenarios ?? {}) as Record<string, Record<string, unknown>>
   const appskill = (verifyScenarios.APPSKILL_10 ?? {}) as Record<string, unknown>
   const appname = (verifyScenarios.APPNAME_07 ?? {}) as Record<string, unknown>
+  const restoreOk = restoreRaw ? (restoreRaw.ok === true || restoreRaw.restored === true) : false
   const inputs: UpgradeConcludeInputs = {
     restore: restoreRaw
-      ? { ran: true, ok: restoreRaw.restored === true, code: restoreRaw.restored === true ? null : 'RESTORE_FAILED' }
+      ? { ran: true, ok: restoreOk, code: restoreOk ? null : 'RESTORE_FAILED' }
       : { ran: false, code: 'RESTORE_NOT_RUN' },
     switch: switchRaw
       ? {
@@ -643,6 +1096,7 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
           docs_sync: appskill.docs_sync as UpgradeConcludeInputs['verify'] extends { docs_sync?: infer T } ? T : never,
           home_my_apps: appname.home_my_apps as UpgradeConcludeInputs['verify'] extends { home_my_apps?: infer T } ? T : never,
           local_app_open: appname.local_app_open as UpgradeConcludeInputs['verify'] extends { local_app_open?: infer T } ? T : never,
+          space_app_open: appname.space_app_open as UpgradeConcludeInputs['verify'] extends { space_app_open?: infer T } ? T : never,
           session_cards: appname.session_cards as UpgradeConcludeInputs['verify'] extends { session_cards?: infer T } ? T : never,
           pane_open: appname.pane_open as UpgradeConcludeInputs['verify'] extends { pane_open?: infer T } ? T : never,
           prompts: appname.prompts as UpgradeConcludeInputs['verify'] extends { prompts?: infer T } ? T : never,
@@ -654,12 +1108,18 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
   }
 
   const output = buildConclusionsOutput(inputs, new Date().toISOString())
-  const outFile = join(evidenceDir, 'upgrade', 'conclusions.json')
-  ensureDir(join(evidenceDir, 'upgrade'))
+  const outFile = join(upgradeDir, 'conclusions.json')
   writePrivateJson(outFile, output)
+  writeResult({
+    status: 'ok',
+    ok: true,
+    problems: [],
+    conclusions: Object.fromEntries(Object.entries(output.conclusions).map(([id, c]) => [id, c.status])),
+  })
   console.log(JSON.stringify({
     ok: true,
     phase: 'conclude-upgrade',
+    run_id,
     out: outFile,
     conclusions: Object.fromEntries(Object.entries(output.conclusions).map(([id, c]) => [id, c.status])),
     upgrade_side_facts: output.upgrade_side_facts,
@@ -669,7 +1129,7 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
 
 // ------------------------------------------------------------------ CLI 入口
 
-const USAGE = '用法：bun apps-refactor-upgrade.ts <restore|switch|verify|quit|conclude-upgrade> [参数]（见 README.md）'
+const USAGE = '用法：bun apps-refactor-upgrade.ts <restore|switch|verify|quit|conclude-upgrade> [参数]（素材可用 --instance-root / --backup-instance-dir / --new-build-root / --wrapper-template / --expected-main-sha256 或对应环境变量提供；见 README.md）'
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2)

@@ -359,7 +359,6 @@ bun test apps/electron/e2e/live-admin/journeys/project-files.test.ts
 实例放行地址核对）、夹具删除。
 
 ---
-
 # journeys/apps-refactor-upgrade.ts — 升级兼容阶段（POO-339）
 
 升级兼容的取证脚本：把一份用旧版客户端（v0.59.0 基线）造好数据的隔离实例，
@@ -368,23 +367,52 @@ bun test apps/electron/e2e/live-admin/journeys/project-files.test.ts
 应用，升级后照常打开，不需要迁移）与 **APPSKILL-10**（升级后用户目录 `genui.md` 被
 新版本覆盖）。共享助手在 `apps-refactor-upgrade-lib.ts`（指纹/判定是纯函数，单测覆盖；
 页面读数与进程操作在 IO 段）。只 import `../cdp.ts`、`../launch.ts` 与
-`apps-refactor-lib.ts` 已导出的助手（只读使用）；不改任何产品代码。
+`apps-refactor-lib.ts` 已导出的助手（只读使用；`resolveInstanceDir` / `stderrTail` /
+`extractDevToolsPort` 等 launch.ts 导出直接复用）；不改任何产品代码。
 
 **与 launch.ts 的边界（红线）**：本阶段绝不对实例跑 `launch.ts` 的启动或 `stop`——
 那会把整个实例目录删掉重建（`stop --purge` 同样）；换构建用本脚本自己的
 「保留目录、换包装入口与配置、原地拉起」路径。备份目录（旧版数据）只读；
 `config` / `credentials` / `home` / `user-data` 四个目录是「升级前的用户数据」，
 switch 一个都不碰；绝不按进程名杀进程，失败时只收拾自己记下 pid 的那个进程。
+动实例之前先核对所有权：会话里的 pid 必须活着、命令行带本实例标记
+（`assertSessionOwnership`，login.ts 同款事实），否则 `verify` / `quit` 拒绝连调试端口。
+实例目录与证据目录在动任何东西之前都要过备份保护（`assertNotProtected`：两边先解析
+真实路径，软链也算，互相包含或相等一律拒绝）——`switch` / `verify` / `quit` 因此
+绝不作用于备份目录本身。
+
+## 素材参数与环境变量
+
+机器相关的素材不再写死在源码缺省里（`UPGRADE_DEFAULTS` 只留与本机无关的场景素材）：
+CLI 参数优先，其次环境变量，都没有就是用法错误（退出码 2）。
+
+| CLI 参数 | 环境变量 | 含义 |
+|---|---|---|
+| `--instance-root` | `POO339_UPGRADE_INSTANCE_ROOT` | 工作副本实例根（工作副本 = `<root>/instance-973`） |
+| `--backup-instance-dir` | `POO339_UPGRADE_BACKUP_DIR` | 旧版数据备份（只读；restore/switch/verify/quit 都要给，保护与还原都靠它） |
+| `--new-build-root` | `POO339_UPGRADE_BUILD_ROOT` | 新版本候选构建的工作树（只读） |
+| `--wrapper-template` | `POO339_UPGRADE_WRAPPER_TEMPLATE` | 新版启动包装脚本模板 |
+| `--expected-main-sha256` | `POO339_UPGRADE_MAIN_SHA256` | 新构建产物 `main.cjs` 的期望 sha256（switch 前重新计算核对，不一致就不动任何东西） |
+
+## run_id 与构建 sha 门槛（拒绝混批证据）
+
+每个子命令一开始就写 `<step>/result.json`（`status: 'running'` + `run_id`），任何结局
+（端口占用、实例在跑、拉起失败、步骤超时）都**覆盖**落盘；verify 每步做完就持久化。
+`conclude-upgrade` 读各步 `result.json` 并对账：restore / switch / verify（quit 在场时
+也算）的 `run_id` 必须一致，verify 记录的 `build_main_sha256`（读自 session.json，
+即真正在跑的构建）必须等于 switch 的 `observed_main_sha256`——不一致直接报错
+（`RUN_IDENTITY_MISMATCH`，退出码 1），绝不给 passed。restore 没跑成（`ok !== true`）
+同样是结论的硬门槛。
 
 ## 子命令
 
 | 子命令 | 参数 | 做什么 | 退出码 |
 |---|---|---|---|
-| `restore` | `--evidence-dir <E>`（必填）；`--instance-root <目录>`（缺省升级实例根）；`--backup-instance-dir <目录>`（缺省备份）；`--instance <N>`（缺省 973） | 先用 `processesWithMarker` 确认工作副本上没有活着的客户端（有就报错停下，不杀），删工作副本再 `cp -a` 备份过去，记录旧版 `config/docs/genui.md` 的指纹（sha256 / 字节 / "canvas app" 次数）作升级前基线。写 `<E>/restore/result.json` | 0 还原成功；1 失败；2 用法/守卫 |
-| `switch` | `--new-port <P>`（必填）与 `--evidence-dir <E>`（必填）；其余同上；`--new-build-root`、`--wrapper-template`、`--expected-main-sha256` 有缺省 | 端口预检（占用即败、什么都不动）→ 核对新构建 `main.cjs` sha256 → 换 `run/launch-wrapper.cjs` 为新版模板、写新 `run/wrapper-config.json` → 用新构建 Electron 原地拉起（cwd=新构建树，日志追加 `run/client-stderr-upgrade.log`）→ 从本次日志偏移取 DevTools 行并确认端口是刚拉起进程占的 → 更新 `session.json` 的 pid/debug_port/cdp_ws_url（其余保留，0600）→ 观测落点是登录页还是首页：**登录态丢了先如实记录**，再调仓库 `login.ts` 重新登录以继续。写 `<E>/switch/result.json` + 截图 | 0 成功；1 失败（失败现场已落盘）；2 用法 |
-| `verify` | `--evidence-dir <E>`（必填）；`--instance-root`；`--instance`；`--new-build-root` | APPSKILL-10：用户目录 `config/docs/genui.md` 指纹 ≠ 旧基线、= 新构建 `resources/docs/genui.md`、不再含 "canvas app"，并统计其他文档的同步数。APPNAME-07：首页「我的应用」本机项+「已保存到空间」徽标+计数徽标之和 → 点本机项「打开」断言应用目标出现 → 进项目开会话断言两张旧版卡片照常内嵌 → 点「在右侧打开」断言右栏页签 + `native-canvas-surface` + `?poloCard=<appId>-canvas-` 画布目标 → 全程收集迁移提示/错误框/错误 toast/「画布」。写 `<E>/verify/result.json` + 截图（右栏应用按 CDP 目标附着截） | 0 取证完成（各场景判定在 JSON 里）；1 取证中断（带错误码）；2 用法 |
-| `quit` | `--instance-root`；`--instance`；`--evidence-dir <E>`（可选） | 经 CDP `window.electronAPI.menuQuit()` 干净退出，等进程消失。不删除任何东西。写 `<E>/quit/result.json`（给了 `--evidence-dir` 时） | 0 进程消失；1 超时未退；2 用法 |
-| `conclude-upgrade` | `--evidence-dir <E>`（必填） | 读各步 `result.json`，对 APPNAME-07 / APPSKILL-10 给 `passed / failed / not_run / not_applicable_on_this_build`（只有正向证据才 passed；前置没跑成或证据缺项 → not_run 附原因；「升级后需要重新登录」单列为 side fact 不混进通过判定）。写 `<E>/upgrade/conclusions.json` | 0 写出；1/2 同上 |
+| `restore` | `--evidence-dir <E>`（必填）；`--instance-root`；`--backup-instance-dir`；`--instance <N>`（缺省 973） | 备份保护 → 确认工作副本上没有活着的客户端（有就报错停下，不杀）→ 删工作副本再 `cp -a` 备份过去 → 还原后与备份核对：文件数与 `genui.md` 指纹必须一致（不一致 = `RESTORE_MISMATCH` 失败，半截还原不能当基线）→ 记录旧版指纹（sha256 / 字节 / "canvas app" 次数）作升级前基线。写 `<E>/restore/result.json` | 0 还原成功；1 失败（含指纹/文件数不符）；2 用法/守卫 |
+| `switch` | `--new-port <P>`（必填）与 `--evidence-dir <E>`（必填）；素材四件见上表 | 先校验 `session.json`（坏文件在装包装/拉起之前就拒）→ 备份保护与端口预检 → 核对新构建 `main.cjs` sha256 → 换 `run/launch-wrapper.cjs` 为新版模板、写新 `run/wrapper-config.json` → 用新构建 Electron 原地拉起（cwd=新构建树，日志追加 `run/client-stderr-upgrade.log`；拉起失败只按记下的 pid 收拾并等它消失）→ 更新 `session.json` 的 pid/debug_port/cdp_ws_url，并把 `main_bundle_sha256` / `head` / `repo_root` 换成新构建的值 → 观测落点：**登录态丢了先如实记录**，再用会话里记录的账号档案调仓库 `login.ts` 重新登录；**重登失败 = switch 失败（退出码 1）**，失败现场带的是升级客户端真正写的 `client-stderr-upgrade.log` 尾巴。写 `<E>/switch/result.json` + 截图 | 0 成功；1 失败（失败现场已落盘，下一次 restore 可以接手）；2 用法 |
+| `verify` | `--evidence-dir <E>`（必填）；`--instance-root`；`--instance`；`--new-build-root`；`--backup-instance-dir` | 先所有权核对 + 记录 `build_main_sha256`（读自 session.json）。APPSKILL-10：用户目录 `config/docs/genui.md` 指纹 ≠ 旧基线、= 新构建 `resources/docs/genui.md`、不再含 "canvas app"，并统计其他文档的同步数。APPNAME-07 六个强制项，每步做完即持久化：① 首页「我的应用」判定（空间保存行按 `data-identity-key` 钉住：徽标尾段必须等于 identity，恰好一条，`localTitleSeen` 参与判定）；② 点本机项「打开」——点击前先取 CDP 目标基线，点击后必须出现**新的**应用目标（或应用页签激活），并附着 guest 断言 readyState=complete、协议非 `chrome-error:`、正文非空、见到期望标题，各截一图；②b 回首页点空间保存行 `home-myapp-open-<identity>`（按 identity 定位，不按标题）同样断言新目标/页签激活 + 无错误 toast + guest 健康；③ 进项目开会话——**只读本会话且可见**的 webview（`poloSession=<sessionId>` + `checkVisibility()`；早先步骤打开、仍挂载的隐藏页签不算），等读数稳定（短轮询，不固定睡 2.5 秒），错误文字只看各卡片自身、不看历史会话原文，每个内嵌 guest 同样做健康检查与截图；④ 点「在右侧打开」断言右栏页签 + `native-canvas-surface` + `?poloCard=<appId>-canvas-` 画布目标 + guest 健康；⑤ 汇总全程提示快照（迁移提示/alert/toast/「画布」按界面与会话原文分账；「画布」还扫 aria-label/title/placeholder 属性；一份读数都没有不判过）。共享 CDP 客户端只 `Target.detachFromTarget`，绝不 `close()`；提示快照/健康读数失败 = 该步失败，不吞掉。写 `<E>/verify/result.json` + 截图 | 0 取证完成（各场景判定在 JSON 里）；1 取证中断（带错误码，现场已落盘）；2 用法 |
+| `quit` | `--instance-root`；`--instance`；`--backup-instance-dir`；`--evidence-dir <E>`（可选） | 备份保护 → 所有权核对 → 经 CDP `window.electronAPI.menuQuit()` 干净退出，等进程消失。不删除任何东西；证据目录同样过 `assertOutsideRepo` 与备份保护；给了 `--evidence-dir` 时写 `<E>/quit/result.json`（running → ok/error） | 0 进程消失；1 超时未退；2 用法/守卫 |
+| `conclude-upgrade` | `--evidence-dir <E>`（必填） | run_id / sha 对账（见上）→ 读各步 `result.json`，对 APPNAME-07 / APPSKILL-10 给 `passed / failed / not_run / not_applicable_on_this_build`（只有正向证据才 passed；restore/switch 没跑成或证据缺项 → not_run 附原因；**一部分明确不过、另一部分缺证据 → failed**；「升级后需要重新登录」单列为 side fact 不混进通过判定）。写 `<E>/upgrade/conclusions.json` 与 `<E>/upgrade/result.json` | 0 写出；1 对账失败/写不出；2 用法 |
 
 ## 用法示例
 
@@ -393,6 +421,12 @@ E=/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-339/20261212-integrati
 C=<本旅程所在工作树>
 
 cd "$C"
+export POO339_UPGRADE_INSTANCE_ROOT=/Users/wow/polo-acceptance-poo339-upg
+export POO339_UPGRADE_BACKUP_DIR=/Users/wow/polo-acceptance-poo339-upgold/instance-973
+export POO339_UPGRADE_BUILD_ROOT=/Users/wow/project/z-h-ai/polo-dir/.task/scratch/cand-341
+export POO339_UPGRADE_WRAPPER_TEMPLATE=/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-339/20261212-integration/upgrade/launch-wrapper.new-template.cjs
+export POO339_UPGRADE_MAIN_SHA256=<候选构建 main.cjs 的 sha256>
+
 bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts restore          --evidence-dir "$E"
 bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts switch           --evidence-dir "$E" --new-port 9293
 bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts verify           --evidence-dir "$E"
@@ -400,42 +434,63 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts quit         
 bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts conclude-upgrade --evidence-dir "$E"
 ```
 
-实例根 / 备份 / 新构建 / 包装模板 / 期望 sha256 都有缺省（见
-`apps-refactor-upgrade-lib.ts` 的 `UPGRADE_DEFAULTS`），对应本轮升级验收的固定素材；
-换素材时用对应参数覆盖。
+（也可不用环境变量，逐条命令带对应 `--参数`；两条路等价，CLI 参数优先。）
 
 ## 证据布局
 
 ```
-<E>/restore/result.json                还原读数（文件数、新旧指纹一致性）与升级前基线指纹
-<E>/switch/result.json                 新构建 sha256、包装配置、pid/端口、落点、是否重新登录及结果
+<E>/restore/result.json                run_id + 还原读数（文件数、新旧指纹一致性）与升级前基线指纹
+<E>/switch/result.json                 run_id + 新构建 sha256（观测与期望）、包装配置、pid/端口、
+                                       session.json 更新项（main_bundle_sha256/head/repo_root）、
+                                       落点、是否重新登录及结果（含所用账号档案）
 <E>/switch/after-launch.png            升级后首屏截图
 <E>/switch/login/…                     重新登录时 login.ts 自己的证据（login-result.json + 截图）
-<E>/verify/result.json                 两个场景的全部读数与判定（文档覆盖/首页/卡片/右栏/提示）
+<E>/verify/result.json                 run_id + build_main_sha256 + 两个场景的全部读数与判定
+                                       （文档覆盖/首页/两个打开步/卡片/右栏/提示 + 各 guest 健康读数）
 <E>/verify/home-my-apps.png            首页「我的应用」分区截图
-<E>/verify/local-app-open*.png         本机应用打开后的目标截图与主窗口截图
-<E>/verify/session-cards.png           会话内两张旧版卡片的截图
+<E>/verify/local-app-open*.png         本机应用打开后的 guest 截图与主窗口截图
+<E>/verify/space-app-open*.png         空间保存行打开后的 guest 截图与主窗口截图
+<E>/verify/session-card-<appId>.png    会话内每个内嵌卡片 guest 的截图
 <E>/verify/pane-open-main.png          「在右侧打开」后的主窗口（右栏区在原生视图下是空白）
 <E>/verify/pane-open-app.png           右栏应用本体（按 CDP 目标附着截）
-<E>/quit/result.json                   退出方式、耗时、进程消失确认
+<E>/quit/result.json                   run_id + 退出方式、耗时、进程消失确认
+<E>/upgrade/result.json                conclude 自身的运行状态（running/ok/error + run_id）
 <E>/upgrade/conclusions.json           APPNAME-07 / APPSKILL-10 的结论与升级侧事实（重登单列）
 ```
 
+`result.json` 的新增字段（均为只增不改名）：各步的 `status`（running/ok/error）、
+`run_id`；switch 的 `session_updated`、`login_account_profile`、重登失败时的
+`stderr_tail`；verify 的 `build_main_sha256`、`space_app_open`、`guest_healths`、
+`session_guest_healths`、各打开步的 `new_target_seen` / `active_app_tab` /
+`error_toast` / `guest_health` / `observed`；conclude 的 `problems`、`status`。
+
 ## 判定规矩
 
-- 只有**正向证据**才给 `passed`，每条结论引用具体读数与截图路径；
-- `not_run`：前置没跑成、证据缺项、预发偶发不可用导致页面加载失败（附错误码）；
+- 只有**正向证据**才给 `passed`，每条结论引用具体读数与截图路径；一份读数都没有
+  （如提示快照为空）不判过；
+- `not_run`：前置没跑成（含 restore.ok ≠ true）、证据缺项、预发偶发不可用导致页面
+  加载失败（附错误码）；
+- 一部分明确不过、另一部分缺证据 → **failed**（缺项写进 observed）；
+- run_id / 构建 sha 对不上 → conclude 直接报错退出，不写任何 passed；
 - 「升级后需要重新登录」是升级侧事实，单列在 `upgrade_side_facts`，不混进通过判定；
-- 某一步做不下去：现场落盘（result.json 带 ok:false + code），结论记 `not_run`，不吞异常。
+- 某一步做不下去：现场落盘（result.json 带 status:'error' + code），不吞异常。
 
 ## 副作用与红线
 
-- 证据目录必须在仓库之外（`assertOutsideRepo`）；落盘统一过 `redactSecrets`、文件 0600。
+- 证据目录必须在仓库之外（`assertOutsideRepo`）；实例目录与证据目录动任何东西之前
+  过备份保护（`assertNotProtected`，真实路径比对）；落盘统一过 `redactSecrets`、文件 0600。
+- `verify` / `quit` 连调试端口之前核对所有权（pid 活着 + 命令行带本实例标记），
+  不是本旅程拉起的实例一律拒绝操作。
 - `switch` 会替换工作副本的 `run/launch-wrapper.cjs` 与 `run/wrapper-config.json` 并
-  写 `run/client-stderr-upgrade.log`；其余目录（config/credentials/home/user-data）不动。
-- `restore` 会删除并重建工作副本目录（先确认无活进程）；备份目录只读。
-- 登录态丢失时 switch 会调用仓库现成的 `login.ts`（账号 `enterprise`；脚本自己管凭据，
-  本旅程不读账号文件、CDP 求值表达式里不出现密码）。
+  写 `run/client-stderr-upgrade.log`，成功后更新 `session.json` 的
+  main_bundle_sha256/head/repo_root；其余目录（config/credentials/home/user-data）不动；
+  拉起失败只按记下的 pid 收拾（SIGTERM → 等消失 → 必要时 SIGKILL），并经同一条
+  fail() 落盘。
+- `restore` 会删除并重建工作副本目录（先确认无活进程；还原后与备份核对文件数与指纹）；
+  备份目录只读。
+- 登录态丢失时 switch 会调用仓库现成的 `login.ts`，账号档案取自 `session.json` 的
+  `account_profile`（不写死）；脚本自己管凭据，本旅程不读账号文件、CDP 求值表达式里
+  不出现密码。
 - 不连接或操作其它任何实例；不按进程名杀进程。
 
 ## 测试
@@ -444,7 +499,12 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts conclude-upgr
 bun test apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.test.ts
 ```
 
-不起客户端：文档指纹与 "canvas app" 计数、覆盖判定、文档同步比对、首页「我的应用」
-判定、会话卡片判定、右栏页签与画布目标判定、提示快照判定、conclude-upgrade 四档结论
-与重登事实单列、包装配置与安装（0600）、DevTools 端口按偏移提取、路径推导。
-
+不起客户端：文档指纹与 "canvas app" 计数、覆盖判定（含「新旧指纹全同」的退化情形）、
+文档同步比对、首页「我的应用」判定（identity 钉住/自洽/唯一性/标题参与）、会话内嵌
+卡片的作用域过滤与判定（别的会话/隐藏页签不算；错误文字只看卡片自身）、「打开」点击
+判定（基线/新目标/页签激活/错误 toast）、guest 健康判定（错误页/空白正文必败）、右栏
+页签与画布目标判定、提示快照判定（空读数不判过）、run_id / sha 混批拒绝、conclude
+四档结论（restore 门槛、强制项缺一不可、失败优先于缺项）、重登事实单列、备份保护
+（真实路径/软链/不存在的子路径）、所有权核对决策表（注入探针）、session.json 校验、
+稳定轮询、包装配置与安装（0600）、DevTools 端口按偏移提取、实例目录推导与
+launch.ts 同源。

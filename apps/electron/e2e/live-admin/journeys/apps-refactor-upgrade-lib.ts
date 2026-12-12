@@ -6,14 +6,19 @@
 // conclude 判定（纯函数）。CLI 在 apps-refactor-upgrade.ts。
 //
 // 与 apps-refactor.ts 那套旅程的关系：只 import 已导出的助手（只读使用，不改那个文件）；
-// 没导出的助手（sha256 文件指纹、包装入口安装、按标题开会话等）在本文件自写一份。
+// 那边没导出的助手（按标题开会话等）在本文件自写一份。launch.ts 导出的
+// resolveInstanceDir / stderrTail / extractDevToolsPort / commandLineOf / processesWithMarker
+// 直接复用，不再本地重写。每次运行的各子命令都写 <step>/result.json（开始时 status:'running'
+// + run_id，任何结局都覆盖落盘），conclude-upgrade 用 run_id 与构建 sha256 拒绝混批证据。
 // 红线：CDP 求值表达式里不出现密码；落盘文字先过 redactSecrets；文件一律 0600；
-// 证据目录必须在仓库之外；绝不按进程名杀进程，只按自己记下的 pid 收拾自己拉起的进程。
+// 证据目录必须在仓库之外；绝不按进程名杀进程，只按自己记下的 pid 收拾自己拉起的进程；
+// 动实例之前先核对所有权（pid 活着且命令行带本实例标记）；实例/证据目录与备份目录
+// 互不包含（真实路径比对）。
 // 红线（升级特有）：不用 launch.ts 启动/stop 本实例（那会整目录删了重建）；
 // 备份目录只读；config / credentials / home / user-data 四个目录是「升级前的用户数据」，
 // 换构建时一个都不碰。
 
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   closeSync,
@@ -21,6 +26,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -43,8 +49,11 @@ import {
 import {
   buildChildEnv,
   commandLineOf,
+  extractDevToolsPort,
   LiveAdminError,
   processesWithMarker,
+  resolveInstanceDir,
+  stderrTail,
   type SessionInfo,
 } from '../launch.ts'
 import {
@@ -58,19 +67,24 @@ import {
 
 export const LOG_PREFIX = '[apps-refactor-upgrade]'
 
-/** 本轮升级验收的固定素材（都可用 CLI 参数覆盖；证据目录必须在工作树之外）。 */
+/**
+ * 本轮升级验收的固定素材。机器相关的路径与一次性构建 sha256 不再写死在源码默认值里：
+ * 一律通过 CLI 参数（--instance-root、--backup-instance-dir、--new-build-root、
+ * --wrapper-template、--expected-main-sha256）或下面 UPGRADE_ENV 列出的环境变量提供，
+ * 缺了就是用法错误（退出码 2）。这里只保留与本机无关的场景素材。
+ */
 export const UPGRADE_DEFAULTS = {
   instance: 973,
-  /** 工作副本实例根（工作副本 = <instanceRoot>/instance-973）。 */
-  instanceRoot: '/Users/wow/polo-acceptance-poo339-upg',
-  /** 旧版本数据的备份（只读来源，绝不改动）。 */
-  backupInstanceDir: '/Users/wow/polo-acceptance-poo339-upgold/instance-973',
-  /** 新版本候选构建的工作树（只读）。 */
-  newBuildRoot: '/Users/wow/project/z-h-ai/polo-dir/.task/scratch/cand-341',
-  /** 新版启动包装脚本模板（由新版启动脚本生成的同一份）。 */
-  wrapperTemplate: '/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-339/20261212-integration/upgrade/launch-wrapper.new-template.cjs',
-  /** 新构建产物 main.cjs 的期望 sha256（switch 前重新计算核对，不一致就不动任何东西）。 */
-  newMainSha256: 'b225d3d88b11aabe469145af561657b3b3d817d44058263de3cf43271664aefd',
+  /** 工作副本实例根：CLI --instance-root 或环境变量 POO339_UPGRADE_INSTANCE_ROOT。 */
+  instanceRoot: '',
+  /** 旧版本数据的备份（只读来源）：CLI --backup-instance-dir 或 POO339_UPGRADE_BACKUP_DIR。 */
+  backupInstanceDir: '',
+  /** 新版本候选构建的工作树（只读）：CLI --new-build-root 或 POO339_UPGRADE_BUILD_ROOT。 */
+  newBuildRoot: '',
+  /** 新版启动包装脚本模板：CLI --wrapper-template 或 POO339_UPGRADE_WRAPPER_TEMPLATE。 */
+  wrapperTemplate: '',
+  /** 新构建 main.cjs 的期望 sha256：CLI --expected-main-sha256 或 POO339_UPGRADE_MAIN_SHA256。 */
+  newMainSha256: '',
   projectId: 'prj_8004c9d9-bcf4-4c01-ba19-dfa85a7116ee',
   workspaceDir: 'my-workspace',
   sessionId: '261212-apt-leaf',
@@ -84,6 +98,15 @@ export const UPGRADE_DEFAULTS = {
   appSpaceTitle: 'BMI 计算器',
 } as const
 
+/** 机器相关素材的环境变量名（CLI 参数优先；README 的用法示例里有完整取值）。 */
+export const UPGRADE_ENV = {
+  instanceRoot: 'POO339_UPGRADE_INSTANCE_ROOT',
+  backupDir: 'POO339_UPGRADE_BACKUP_DIR',
+  buildRoot: 'POO339_UPGRADE_BUILD_ROOT',
+  wrapperTemplate: 'POO339_UPGRADE_WRAPPER_TEMPLATE',
+  mainSha256: 'POO339_UPGRADE_MAIN_SHA256',
+} as const
+
 /** 升级阶段用到的选择器（只收本阶段新用到的；其余复用 apps-refactor-lib 的 SELECTORS）。 */
 export const UPGRADE_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
@@ -91,6 +114,8 @@ export const UPGRADE_SELECTORS = {
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
   homeMyAppsCount: '[data-testid="home-my-apps-count"]',
   homeMyAppCard: '[data-testid="home-myapp-card"]',
+  /** 空间保存行的「打开」按钮（testid 内嵌 member-app id，即卡片 data-identity-key）。 */
+  homeMyAppOpen: (identity: string) => `[data-testid="home-myapp-open-${identity}"]`,
   projectCard: (projectId: string) => `[data-testid="home-project-card"][data-product-space-id="${projectId}"]`,
   /** 右栏页签（页签 id 是 canvas:<sessionId>:<appId>，只能前缀匹配）。 */
   paneTabFor: (sessionId: string, appId: string) => `[data-testid^="browser-area-tab-canvas:${sessionId}:${appId}"]`,
@@ -216,6 +241,8 @@ export interface HomeMyAppsReading {
   cards: Array<{ identity: string; title: string; badge_testids: string[]; has_local_marker: boolean }>
   /** 「已保存到空间」徽标的完整 testid（home-myapp-badge-saved-<条目id>）。 */
   saved_badge_testids: string[]
+  /** 空间保存行的「打开」按钮 testid（home-myapp-open-<identity>）。 */
+  space_open_testids?: string[]
   /** 分区正文摘录（写观察用）。 */
   section_text: string
 }
@@ -237,16 +264,30 @@ export interface HomeMyAppsJudgment {
   local_present: boolean
   local_open_present: boolean
   saved_present: boolean
+  /** 被钉住的空间保存行 identity（= 卡片 data-identity-key = 徽标/打开按钮尾段）。 */
+  space_identity: string | null
+  /** home-myapp-open-<spaceIdentity> 打开按钮在。 */
+  space_open_present: boolean
+  /** 每条 identity 恰好出现一次（无重复、无空 identity）。 */
+  identity_unique: boolean
+  local_title_seen: boolean
   count_matches: boolean
   observed: string
 }
 
+const SAVED_BADGE_PREFIX = 'home-myapp-badge-saved-'
+
 /**
  * 首页「我的应用」分区判定（纯函数，单测覆盖）。
- * 实测 DOM 事实（2026-12-12 候选构建）：本机项 testid 内嵌本地条目键 gen-ui-app-<appId>，
- * 空间徽标 testid 内嵌空间条目 uuid（不是 appId）；所以：
+ * 实测 DOM 事实（2026-12-12 候选构建，HomePage.tsx）：空间保存行的卡片 data-identity-key、
+ * saved 徽标尾段与打开按钮尾段都键在同一个 member-app id 上；本机项 testid 内嵌
+ * gen-ui-app-<appId>。所以：
  * - 本机项按 testid 是否包含 appId 对号，「打开」按钮同理；
- * - 空间保存卡按「卡内带 saved 徽标且卡片标题是已知的应用标题」对号；
+ * - 空间保存行按 identity 对号：徽标尾段必须等于卡片 data-identity-key（自洽），在自洽的
+ *   保存行里按已知标题确认是期望的应用，并断言该 identity 恰好出现一次、
+ *   `home-myapp-open-<identity>` 打开按钮在——标题只用于「是哪个应用」，钉住与后续
+ *   点击全部走 identity，不按标题定位元素；
+ * - 本机项标题必须出现在分区正文（localTitleSeen）；
  * - 计数徽标 = 本机卡数 + 空间保存卡数。
  */
 export function judgeHomeMyApps(
@@ -256,20 +297,29 @@ export function judgeHomeMyApps(
   const localCardsNow = localCardTestids(reading)
   const localPresent = localCardsNow.some((t) => t.includes(expected.local))
   const localOpenPresent = reading.local_open_testids.some((t) => t.includes(expected.local))
-  const saved = savedCards(reading)
-  const savedPresent = saved.some((card) => card.title.includes(expected.spaceTitle))
+  const identities = reading.cards.map((card) => card.identity)
+  const identityUnique = identities.length > 0 && identities.every((id) => id.length > 0) && new Set(identities).size === identities.length
+  // 自洽的空间保存行：徽标尾段 === data-identity-key。
+  const savedConsistent = reading.cards.filter((card) =>
+    card.badge_testids.some((b) => b.startsWith(SAVED_BADGE_PREFIX) && b.slice(SAVED_BADGE_PREFIX.length) === card.identity))
+  const savedAll = savedCards(reading)
+  const pinned = savedConsistent.filter((card) => card.title.includes(expected.spaceTitle))
+  const spaceIdentity = pinned.length === 1 ? pinned[0]!.identity : null
+  const savedPresent = spaceIdentity !== null && identities.filter((id) => id === spaceIdentity).length === 1
+  const spaceOpenPresent = spaceIdentity !== null && (reading.space_open_testids ?? []).includes(`home-myapp-open-${spaceIdentity}`)
   const localTitleSeen = reading.section_text.includes(expected.localTitle)
-  const expectedCount = localCardsNow.length + saved.length
+  const expectedCount = localCardsNow.length + savedAll.length
   const countBadge = reading.count_badge === null ? null : Number.parseInt(reading.count_badge, 10)
   const countMatches = countBadge !== null && !Number.isNaN(countBadge) && countBadge === expectedCount
-  const passed = reading.section_present && localPresent && localOpenPresent && savedPresent && countMatches
+  const passed = reading.section_present && localPresent && localOpenPresent && savedPresent && spaceOpenPresent && identityUnique && localTitleSeen && countMatches
   const observed = [
     `分区${reading.section_present ? '在' : '缺失'}`,
     `本机项（${expected.local}）=${localPresent ? '在' : '缺'}，「打开」按钮=${localOpenPresent ? '在' : '缺'}，标题「${expected.localTitle}」${localTitleSeen ? '见' : '未见'}于分区正文`,
-    `空间保存卡（标题含「${expected.spaceTitle}」）=${savedPresent ? '在' : '缺'}（${saved.length} 张，badge=${reading.saved_badge_testids.join('、') || '无'}）`,
-    `计数徽标=${reading.count_badge ?? '无'}，本机 ${localCardsNow.length} 张 + 空间 ${saved.length} 张 = 期望 ${expectedCount}`,
+    `空间保存行=${savedPresent ? '在' : '缺'}（identity=${spaceIdentity ?? '未钉住'}，自洽保存行 ${savedConsistent.length} 张，badge=${reading.saved_badge_testids.join('、') || '无'}），「打开」按钮=${spaceOpenPresent ? '在' : '缺'}`,
+    `identity 恰好一条=${identityUnique ? '是' : '否'}（卡片 ${identities.length} 张）`,
+    `计数徽标=${reading.count_badge ?? '无'}，本机 ${localCardsNow.length} 张 + 空间 ${savedAll.length} 张 = 期望 ${expectedCount}`,
   ].join('；')
-  return { passed, local_present: localPresent, local_open_present: localOpenPresent, saved_present: savedPresent, count_matches: countMatches, observed }
+  return { passed, local_present: localPresent, local_open_present: localOpenPresent, saved_present: savedPresent, space_identity: spaceIdentity, space_open_present: spaceOpenPresent, identity_unique: identityUnique, local_title_seen: localTitleSeen, count_matches: countMatches, observed }
 }
 
 // ------------------------------------------------------------------ 纯函数：会话内应用卡片判定（APPNAME-07 之二）
@@ -277,6 +327,72 @@ export function judgeHomeMyApps(
 export interface SessionWebviewFact {
   appId: string | null
   src_tail: string
+  /** scoped reader 附带：src 的 poloSession 是否就是目标会话。缺省（旧调用方）按真处理。 */
+  session_match?: boolean
+  /** scoped reader 附带：webview 在 DOM 里 checkVisibility() 为真。缺省按真处理。 */
+  visible?: boolean
+  /** scoped reader 附带：该卡片容器自身的文字。有值时错误文字只按卡片找，不看历史会话原文。 */
+  card_text?: string
+}
+
+/** 页面原始 webview 读数（scoped 过滤之前）。 */
+export interface RawWebviewFact {
+  app_id: string | null
+  src_tail: string
+  session_id: string | null
+  visible: boolean
+  card_text: string
+}
+
+export interface RawPlaceholderFact {
+  app_id: string
+  visible: boolean
+}
+
+export interface InlineCardsReading {
+  webviews: SessionWebviewFact[]
+  placeholders: string[]
+  text: string
+}
+
+/**
+ * 把全量 webview 读数过滤成「本会话且可见」的内嵌卡片事实（纯函数，单测覆盖）。
+ * 只留 src 带 poloSession=<sessionId> 且 checkVisibility() 为真的 webview——
+ * 之前直接用全量清单，早先步骤打开的应用页签一直挂在 DOM 里（隐藏），
+ * 让「内嵌」变成空洞的真。占位条同样只收可见的。
+ */
+export function scopeInlineCards(
+  raw: { webviews: RawWebviewFact[]; placeholders?: RawPlaceholderFact[]; text?: string },
+  sessionId: string,
+): InlineCardsReading {
+  const webviews: SessionWebviewFact[] = raw.webviews
+    .map((w) => ({
+      appId: w.app_id,
+      src_tail: w.src_tail,
+      session_match: w.session_id === sessionId,
+      visible: w.visible,
+      card_text: w.card_text,
+    }))
+    .filter((w) => w.session_match === true && w.visible === true)
+  const placeholders = (raw.placeholders ?? []).filter((p) => p.visible).map((p) => p.app_id)
+  return { webviews, placeholders, text: raw.text ?? '' }
+}
+
+/** 等读数稳定：连续两次一致就返回（短轮询），超时返回最后一份（决策交给判定函数）。 */
+export async function waitForStableRead<T>(read: () => Promise<T>, timeoutMs = 8000, intervalMs = 600): Promise<T> {
+  const signature = (value: T): string => JSON.stringify(value)
+  const deadline = Date.now() + timeoutMs
+  let last = await read()
+  let lastSignature = signature(last)
+  while (Date.now() < deadline) {
+    await sleep(intervalMs)
+    const next = await read()
+    const nextSignature = signature(next)
+    if (nextSignature === lastSignature) return next
+    last = next
+    lastSignature = nextSignature
+  }
+  return last
 }
 
 export interface SessionCardsJudgment {
@@ -291,9 +407,10 @@ export interface SessionCardsJudgment {
 
 /**
  * 会话线程里两张旧版应用卡片都照常内嵌渲染（纯函数，单测覆盖）：
- * 每个指定 appId 都有 webview（readThread 的 webviews 只在 src 匹配
- * /genui-apps/<appId>/index.html 时才带 appId，src_tail 仅作证据摘录）、
- * 没有占位条（data-genui-canvas-placeholder）、正文没有「此应用无法加载」类错误。
+ * 每个指定 appId 都有本会话且可见的 webview、没有（可见的）占位条、
+ * 卡片自身文字没有「此应用无法加载」类错误。
+ * 错误文字的作用域：任一 webview 带了 card_text（scoped reader 恒带）就只看卡片文字，
+ * 历史会话原文（threadText）不参与匹配；没有 card_text 的旧调用方才退回全文匹配。
  */
 export function judgeSessionCards(
   webviews: SessionWebviewFact[],
@@ -302,18 +419,24 @@ export function judgeSessionCards(
   expected: { local: string; space: string },
 ): SessionCardsJudgment {
   const inline = (appId: string): boolean =>
-    webviews.some((w) => w.appId === appId) && !placeholders.includes(appId)
+    webviews.some((w) =>
+      w.appId === appId
+      && (w.session_match === undefined || w.session_match)
+      && (w.visible === undefined || w.visible))
+    && !placeholders.includes(appId)
   const localInline = inline(expected.local)
   const spaceInline = inline(expected.space)
-  const errorMatches = [...new Set((threadText.match(APP_LOAD_ERROR_PATTERN) ?? []).slice(0, 5))]
+  const cardTexts = webviews.map((w) => w.card_text).filter((t): t is string => typeof t === 'string')
+  const errorScope = cardTexts.length > 0 ? cardTexts.join('\n') : threadText
+  const errorMatches = [...new Set((errorScope.match(APP_LOAD_ERROR_PATTERN) ?? []).slice(0, 5))]
   const errorFound = errorMatches.length > 0
   const passed = localInline && spaceInline && !errorFound
   const seenIds = webviews.map((w) => w.appId).filter(Boolean)
   const observed = [
-    `webview ${webviews.length} 个（${seenIds.join('、') || '无'}）`,
+    `作用域内 webview ${webviews.length} 个（${seenIds.join('、') || '无'}；只按本会话且可见计）`,
     `本机应用内嵌=${localInline ? '是' : '否'}，空间应用内嵌=${spaceInline ? '是' : '否'}`,
     `占位条=${placeholders.length > 0 ? placeholders.join('、') : '无'}`,
-    `加载错误文字=${errorFound ? errorMatches.join('、') : '无'}`,
+    `加载错误文字=${errorFound ? errorMatches.join('、') : '无'}（匹配范围=${cardTexts.length > 0 ? '各卡片自身' : '线程全文（旧口径）'}）`,
   ].join('；')
   return { passed, local_inline: localInline, space_inline: spaceInline, placeholders, error_text_found: errorFound, error_matches: errorMatches, observed }
 }
@@ -357,6 +480,112 @@ export function judgePaneOpen(
   return { passed, tab_present: domFacts.tab_present, native_surface: domFacts.native_surface, canvas_target: canvasTarget, canvas_url_tail: hit ? hit.url.slice(-120) : null, observed }
 }
 
+// ------------------------------------------------------------------ 纯函数：「打开」点击后的证据判定（首页本机项 / 空间行共用）
+
+/** Target.getTargets 的只读投影（比较用，target_id 是锚）。 */
+export interface AppOpenTargetFact {
+  type: string
+  target_id: string
+  url: string
+}
+
+/** 「打开」点击后的 DOM 事实。 */
+export interface AppOpenDomFact {
+  /** 激活页签（aria-selected=true 的 browser-area-tab）的可及文字里见到了应用标题。 */
+  active_tab_title_hit: boolean
+  /** 内容区当前可见（checkVisibility）且 src 命中应用标识的 webview。 */
+  visible_webview_hit: boolean
+}
+
+export interface AppOpenToastFact {
+  /** sonner toast 的 data-type（error/success/...；读不到为 null）。 */
+  type: string | null
+  text: string
+}
+
+export interface AppOpenJudgment {
+  passed: boolean
+  new_target_seen: boolean
+  active_app_tab: boolean
+  error_toast: boolean
+  matched_url_tail: string | null
+  observed: string
+}
+
+const APP_OPEN_TARGET_TYPES = new Set(['webview', 'page', 'iframe'])
+
+const matchesAppNeedle = (fact: AppOpenTargetFact, appId: string): boolean =>
+  APP_OPEN_TARGET_TYPES.has(fact.type) && fact.url.includes(`/genui-apps/${appId}/index.html`)
+
+/**
+ * 「打开」点击前后的判定（纯函数，单测覆盖）。
+ * passed = （点击后出现了该应用的新目标（targetId 不在点击前清单里）或该应用页签已激活
+ * 且可见 webview 命中）且没有错误 toast。只有点击前就存在的 guest 不算数——
+ * passed 不能躺在旧 guest 上。
+ */
+export function judgeAppOpen(
+  before: AppOpenTargetFact[],
+  after: AppOpenTargetFact[],
+  app: { appId: string; title: string },
+  dom: AppOpenDomFact,
+  toasts: AppOpenToastFact[],
+): AppOpenJudgment {
+  const beforeIds = new Set(before.map((t) => t.target_id))
+  const newTarget = after.find((t) => matchesAppNeedle(t, app.appId) && !beforeIds.has(t.target_id)) ?? null
+  const newTargetSeen = newTarget !== null
+  const activeAppTab = dom.active_tab_title_hit && dom.visible_webview_hit
+  const errorToast = toasts.some((t) => t.type === 'error' || APP_LOAD_ERROR_PATTERN.test(t.text))
+  const passed = (newTargetSeen || activeAppTab) && !errorToast
+  const observed = [
+    `新应用目标=${newTargetSeen ? '在' : '缺'}${newTarget ? `（${newTarget.url.slice(-100)}）` : ''}`,
+    `应用页签激活且可见 webview 命中「${app.title}」=${activeAppTab ? '是' : '否'}（页签=${dom.active_tab_title_hit ? '见' : '未见'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）`,
+    `错误 toast=${errorToast ? toasts.filter((t) => t.type === 'error' || APP_LOAD_ERROR_PATTERN.test(t.text)).map((t) => t.text.slice(0, 40)).join('、') : '无'}`,
+  ].join('；')
+  return { passed, new_target_seen: newTargetSeen, active_app_tab: activeAppTab, error_toast: errorToast, matched_url_tail: newTarget ? newTarget.url.slice(-120) : null, observed }
+}
+
+// ------------------------------------------------------------------ 纯函数：guest（应用本体）健康判定
+
+/** 附着到 guest 目标后读到的一次健康事实。 */
+export interface GuestHealthFact {
+  app_id: string | null
+  ready_state: string
+  protocol: string
+  body_chars: number
+  title: string
+  body_head: string
+}
+
+export interface GuestHealthJudgment {
+  passed: boolean
+  complete: boolean
+  not_error_page: boolean
+  has_body: boolean
+  /** 期望标题是否在 guest 里见到（不知道期望标题时为 null，不影响 passed）。 */
+  title_seen: boolean | null
+  observed: string
+}
+
+/**
+ * guest（webview 目标）内部健康判定（纯函数，单测覆盖）：
+ * document.readyState === 'complete'、location.protocol !== 'chrome-error:'、
+ * 正文非空；期望标题已知时还要求标题或正文开头见到它。错误页或空白正文必须判失败。
+ */
+export function judgeGuestHealth(fact: GuestHealthFact, expectedTitle?: string | null): GuestHealthJudgment {
+  const complete = fact.ready_state === 'complete'
+  const notErrorPage = fact.protocol !== 'chrome-error:'
+  const hasBody = fact.body_chars > 0
+  const titleSeen = expectedTitle ? fact.title.includes(expectedTitle) || fact.body_head.includes(expectedTitle) : null
+  const passed = complete && notErrorPage && hasBody && (titleSeen === null || titleSeen)
+  const observed = [
+    `readyState=${fact.ready_state || '(空)'}`,
+    `protocol=${fact.protocol || '(空)'}`,
+    `正文 ${fact.body_chars} 字`,
+    expectedTitle ? `期望标题「${expectedTitle}」${titleSeen ? '见' : '未见'}于 guest` : '期望标题未知，不参与判定',
+  ].join('；')
+  return { passed, complete, not_error_page: notErrorPage, has_body: hasBody, title_seen: titleSeen, observed }
+}
+
 // ------------------------------------------------------------------ 纯函数：提示 / 错误 / 「画布」快照判定（APPNAME-07 之四）
 
 export interface PromptWordHit {
@@ -373,6 +602,8 @@ export interface PromptReading {
   alert_texts: string[]
   /** toast 的文字。 */
   toast_texts: string[]
+  /** toast 明细（data-type + 文字），供「打开」步判定错误 toast。 */
+  toast_details?: Array<{ type: string | null; text: string }>
   /** 「画布」出现事实（按界面/历史会话文本分类）。 */
   canvas_matches: PromptWordHit[]
 }
@@ -388,7 +619,7 @@ export interface PromptJudgment {
 const describeHits = (hits: PromptWordHit[], limit = 4): string =>
   hits.slice(0, limit).map((hit) => `${hit.where === 'ui' ? '界面' : '会话原文'}:${hit.context}`).join(' | ')
 
-/** 汇总各阶段的提示读数（纯函数，单测覆盖）。 */
+/** 汇总各阶段的提示读数（纯函数，单测覆盖）。一份读数都没有 → 不判过（没有证据 ≠ 通过）。 */
 export function judgePromptReadings(readings: PromptReading[]): PromptJudgment {
   const migrationHits = readings.flatMap((r) => r.migration_matches)
   const alerts = readings.flatMap((r) => r.alert_texts)
@@ -399,6 +630,7 @@ export function judgePromptReadings(readings: PromptReading[]): PromptJudgment {
   const canvasThreadHits = canvasHits.filter((hit) => hit.where === 'thread')
   const canvasHiddenHits = canvasHits.filter((hit) => hit.where === 'hidden')
   const canvasFound = canvasUiHits.length > 0
+  const hasReadings = readings.length > 0
   const parts: string[] = []
   for (const reading of readings) {
     const bits: string[] = []
@@ -413,9 +645,10 @@ export function judgePromptReadings(readings: PromptReading[]): PromptJudgment {
     if (hiddenCanvas.length > 0) bits.push(`「画布」（隐藏页签，不计入）：${hiddenCanvas.length} 处`)
     parts.push(`[${reading.stage}] ${bits.length > 0 ? bits.join('；') : '无提示'}`)
   }
+  if (!hasReadings) parts.push('[无读数] 一份提示快照都没有，不能判过')
   const observed = `${parts.join('  ；  ')}（汇总：迁移=${migrationFound ? '有' : '无'}，alert ${alerts.length} 条，toast ${toasts.length} 条，「画布」界面 ${canvasUiHits.length} 处 / 会话内容 ${canvasThreadHits.length} 处 / 隐藏页签 ${canvasHiddenHits.length} 处）`
   return {
-    passed: !migrationFound && alerts.length === 0 && toasts.length === 0 && !canvasFound,
+    passed: hasReadings && !migrationFound && alerts.length === 0 && toasts.length === 0 && !canvasFound,
     migration_found: migrationFound,
     canvas_found: canvasFound,
     observed,
@@ -431,11 +664,22 @@ export interface UpgradeStepOutcome {
   code?: string | null
 }
 
+/** 「打开应用」步（本机项 / 空间行共用）在结论输入里的投影。 */
+export interface AppOpenOutcome {
+  passed: boolean
+  target_seen: boolean
+  new_target_seen?: boolean
+  active_app_tab?: boolean
+  error_toast?: boolean
+  code?: string | null
+}
+
 export interface UpgradeVerifyOutcome extends UpgradeStepOutcome {
   doc_override?: DocOverrideJudgment
   docs_sync?: DocsSyncReading
   home_my_apps?: HomeMyAppsJudgment
-  local_app_open?: { passed: boolean; target_seen: boolean; code?: string | null }
+  local_app_open?: AppOpenOutcome
+  space_app_open?: AppOpenOutcome
   session_cards?: SessionCardsJudgment
   pane_open?: PaneOpenJudgment
   prompts?: PromptJudgment
@@ -461,15 +705,67 @@ export interface UpgradeConclusion {
   evidence: string[]
 }
 
+/** conclude-upgrade 的 run 身份输入（quit 缺席用 undefined，present 但没写 run_id 用 null）。 */
+export interface RunIdentityInputs {
+  restore_run_id?: string | null
+  switch_run_id?: string | null
+  verify_run_id?: string | null
+  quit_run_id?: string | null
+  switch_main_sha256?: string | null
+  verify_main_sha256?: string | null
+}
+
+export interface RunIdentityJudgment {
+  consistent: boolean
+  problems: string[]
+}
+
+/**
+ * 混批证据拒绝（纯函数，单测覆盖）：restore / switch / verify（quit 在场时也算）
+ * 的 result.json 必须带同一个 run_id；verify 记录的构建 sha256 必须等于 switch 观测的
+ * observed_main_sha256。任一不满足 → consistent=false（conclude 直接报错，不给 passed）。
+ */
+export function judgeRunIdentity(inputs: RunIdentityInputs): RunIdentityJudgment {
+  const problems: string[] = []
+  const required: Array<[string, string | null | undefined]> = [
+    ['restore', inputs.restore_run_id],
+    ['switch', inputs.switch_run_id],
+    ['verify', inputs.verify_run_id],
+  ]
+  const present: string[] = []
+  for (const [name, id] of required) {
+    if (!id) problems.push(`${name}/result.json 缺 run_id`)
+    else present.push(id as string)
+  }
+  if (new Set(present).size > 1) {
+    problems.push(`run_id 不一致：${[...new Set(present)].join('、')}`)
+  }
+  if (inputs.quit_run_id === null) {
+    problems.push('quit/result.json 在场但没有 run_id')
+  } else if (typeof inputs.quit_run_id === 'string' && present.length > 0 && !present.includes(inputs.quit_run_id)) {
+    problems.push(`quit/result.json 的 run_id 与 restore/switch/verify 不一致（${inputs.quit_run_id.slice(0, 8)}…）`)
+  }
+  const switchSha = inputs.switch_main_sha256
+  const verifySha = inputs.verify_main_sha256
+  if (!switchSha) problems.push('switch/result.json 缺 observed_main_sha256')
+  if (!verifySha) problems.push('verify/result.json 缺 build_main_sha256')
+  if (switchSha && verifySha && switchSha !== verifySha) {
+    problems.push(`verify 的构建 sha256 与 switch 观测值不一致（${verifySha.slice(0, 12)} vs ${switchSha.slice(0, 12)}）`)
+  }
+  return { consistent: problems.length === 0, problems }
+}
+
 /**
  * conclude-upgrade 的判定（纯函数，单测覆盖）。
- * 规矩：只有正向证据才 passed；前置步骤没跑成或证据缺项 → not_run（附原因）；
- * 有正向证据但事实不符 → failed。「升级后需要重新登录」不混进通过判定，
+ * 规矩：只有正向证据才 passed；restore / switch 没跑成或证据缺项 → not_run（附原因）；
+ * 有正向证据但事实不符 → failed——一部分明确不过、另一部分缺证据时，结论是 failed
+ * 不是 not_run（clear failure 优先）。「升级后需要重新登录」不混进通过判定，
  * 作为 side fact 单列（见 buildConclusionsOutput）。
  */
 export function judgeUpgradeConclusions(inputs: UpgradeConcludeInputs): Record<'APPNAME-07' | 'APPSKILL-10', UpgradeConclusion> {
   const gate = (label: string): string | null => {
     if (!inputs.restore?.ran) return 'restore 未跑'
+    if (inputs.restore.ok !== true) return `restore 没跑成（${inputs.restore.code ?? '结果不一致'}）`
     if (!inputs.switch?.ran || inputs.switch.ok !== true) return `switch 未跑成（${inputs.switch?.code ?? '未跑'}）`
     if (!inputs.verify || !inputs.verify.ran) return `verify 未跑（${inputs.verify?.code ?? '未跑'}）`
     if (inputs.verify.code) return `verify 带错误码 ${inputs.verify.code}（${label}）`
@@ -493,16 +789,20 @@ export function judgeUpgradeConclusions(inputs: UpgradeConcludeInputs): Record<'
     }
   }
 
-  // ---- APPNAME-07：升级前的应用（本机固定 / 空间保存 / 会话卡片）升级后照常打开
+  // ---- APPNAME-07：升级前的应用（本机固定 / 空间保存 / 会话卡片 / 右栏）升级后照常打开
   let appname07: UpgradeConclusion
   const gate07 = gate('APPNAME-07')
   if (gate07) {
     appname07 = { scenario_id: 'APPNAME-07', status: 'not_run', observed: gate07, evidence: [] }
   } else {
     const verify = inputs.verify!
+    const describeOpen = (open: AppOpenOutcome | undefined): string => open
+      ? `新目标=${open.new_target_seen === undefined ? '?' : open.new_target_seen ? '在' : '缺'}，页签激活=${open.active_app_tab === undefined ? '?' : open.active_app_tab ? '是' : '否'}，错误toast=${open.error_toast === undefined ? '?' : open.error_toast ? '有' : '无'}${open.code ? `（${open.code}）` : ''}`
+      : '（缺）'
     const parts: Array<{ name: string; passed: boolean | undefined; observed: string }> = [
       { name: 'home_my_apps', passed: verify.home_my_apps?.passed, observed: verify.home_my_apps?.observed ?? '（缺）' },
-      { name: 'local_app_open', passed: verify.local_app_open?.passed, observed: verify.local_app_open ? `应用目标${verify.local_app_open.target_seen ? '在' : '缺'}${verify.local_app_open.code ? `（${verify.local_app_open.code}）` : ''}` : '（缺）' },
+      { name: 'local_app_open', passed: verify.local_app_open?.passed, observed: describeOpen(verify.local_app_open) },
+      { name: 'space_app_open', passed: verify.space_app_open?.passed, observed: describeOpen(verify.space_app_open) },
       { name: 'session_cards', passed: verify.session_cards?.passed, observed: verify.session_cards?.observed ?? '（缺）' },
       { name: 'pane_open', passed: verify.pane_open?.passed, observed: verify.pane_open?.observed ?? '（缺）' },
       { name: 'prompts', passed: verify.prompts?.passed, observed: verify.prompts?.observed ?? '（缺）' },
@@ -510,11 +810,13 @@ export function judgeUpgradeConclusions(inputs: UpgradeConcludeInputs): Record<'
     const missing = parts.filter((p) => p.passed === undefined).map((p) => p.name)
     const failed = parts.filter((p) => p.passed === false)
     const evidence = ['verify/result.json', 'switch/result.json']
-    if (missing.length > 0) {
+    if (failed.length > 0) {
+      // 明确的失败优先于证据缺项：一部分不过、另一部分没取证 → failed（缺项写进 observed）。
+      const missingNote = missing.length > 0 ? `（另有证据缺项：${missing.join('、')}）` : ''
+      appname07 = { scenario_id: 'APPNAME-07', status: 'failed', observed: failed.map((p) => `${p.name}：${p.observed}`).join('；') + missingNote, evidence }
+    } else if (missing.length > 0) {
       const judgedSoFar = parts.filter((p) => p.passed !== undefined).map((p) => `${p.name}=${p.passed ? '过' : '不过'}`).join('、') || '无'
       appname07 = { scenario_id: 'APPNAME-07', status: 'not_run', observed: `证据缺项：${missing.join('、')}；已取证部分：${judgedSoFar}`, evidence }
-    } else if (failed.length > 0) {
-      appname07 = { scenario_id: 'APPNAME-07', status: 'failed', observed: failed.map((p) => `${p.name}：${p.observed}`).join('；'), evidence }
     } else {
       appname07 = { scenario_id: 'APPNAME-07', status: 'passed', observed: parts.map((p) => `${p.name}：${p.observed}`).join('；'), evidence }
     }
@@ -572,9 +874,92 @@ export function upgradeInfo(message: string): void {
   console.error(`${LOG_PREFIX} ${message}`)
 }
 
-/** 实例目录（与 launch.ts 同一条推导：--instance-root 指定时为 <root>/instance-<N>）。 */
+/** 一次运行的标识（各子命令写进自己的 result.json，conclude-upgrade 用它拒绝混批证据）。 */
+export function newRunId(): string {
+  return randomUUID()
+}
+
+/** 真实路径解析：路径还不存在时，往上找第一个存在的祖先，解析后把整段剩余尾段拼回。 */
+export function realpathLoose(path: string): string {
+  const target = resolve(path)
+  try { return resolve(realpathSync(target)) } catch { /* 路径还不存在：往上找锚点 */ }
+  let rest = basename(target)
+  let dir = resolve(target, '..')
+  for (;;) {
+    try { return join(resolve(realpathSync(dir)), rest) } catch { /* 祖先也不存在，继续往上 */ }
+    const parent = resolve(dir, '..')
+    if (parent === dir) return target // 到根也没有存在的祖先：按原样返回
+    rest = join(basename(dir), rest)
+    dir = parent
+  }
+}
+
+/**
+ * 备份保护（纯逻辑部分单测覆盖）：path 与备份根互不包含也不相等（两边都先解析真实路径，
+ * /var ↔ /private/var 这类软链写法算同一处；不存在的路径按最近存在祖先解析）。
+ * 应用在每个子命令动任何东西之前，对象是实例目录与证据目录。
+ */
+export function assertNotProtected(path: string, protectedRoot: string, label = '目录'): void {
+  const a = realpathLoose(protectedRoot)
+  const c = realpathLoose(path)
+  const inside = (child: string, ancestor: string): boolean =>
+    child === ancestor || child.startsWith(ancestor.endsWith('/') ? ancestor : `${ancestor}/`)
+  if (inside(c, a) || inside(a, c)) {
+    throw new LiveAdminError('PROTECTED_PATH', `${label}与备份目录重叠（相同或互相包含），拒绝：${path} ↔ ${protectedRoot}`, 2)
+  }
+}
+
+/** 所有权探针（可注入，决策表单测覆盖）；缺省用 process.kill(pid,0) 与 ps。 */
+export interface OwnershipProbes {
+  alive?: (pid: number) => boolean
+  commandLine?: (pid: number) => string
+}
+
+const defaultAlive = (pid: number): boolean => {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
+/**
+ * 所有权核对（login.ts 同款事实，decision 表单测覆盖）：会话里的 pid 必须活着，
+ * 且命令行带本实例的标记路径。不满足就不是（或不还是）本旅程拉起的实例，
+ * 连调试端口之前必须拒绝——否则 quit/verify 会动到别人的客户端。
+ */
+export function assertSessionOwnership(session: { pid: number; marker: string }, probes: OwnershipProbes = {}): void {
+  const alive = probes.alive ?? defaultAlive
+  const lineOf = probes.commandLine ?? commandLineOf
+  if (!alive(session.pid)) {
+    throw new LiveAdminError('SESSION_NOT_RUNNING', `会话里的客户端进程不在了（pid ${session.pid}），拒绝连调试端口`, 1)
+  }
+  const command = lineOf(session.pid)
+  if (!command.includes(session.marker)) {
+    throw new LiveAdminError('SESSION_NOT_OURS', `进程 ${session.pid} 的命令行不带本实例标记（${session.marker}），不是本旅程的实例，拒绝操作`, 1)
+  }
+}
+
+/**
+ * 读并校验 session.json（装新包装 / 拉起之前就要做，坏文件不能等到 spawn 之后才发现）：
+ * 必须是合法 JSON、marker 严格等于本实例的包装入口路径、pid / debug_port / cdp_ws_url 齐全。
+ */
+export function readValidatedSessionFile(instanceDir: string): SessionInfo {
+  const sessionFile = join(instanceDir, 'session.json')
+  let parsed: SessionInfo
+  try {
+    parsed = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
+  } catch (error) {
+    throw new LiveAdminError('SESSION_CORRUPT', `session.json 不是合法 JSON：${sessionFile}（${error instanceof Error ? error.message : String(error)}）`, 1)
+  }
+  if (!parsed || typeof parsed !== 'object' || !parsed.marker || parsed.marker !== upgradeMarker(instanceDir)) {
+    throw new LiveAdminError('SESSION_CORRUPT', `会话文件损坏：marker 不是本实例的包装入口路径：${sessionFile}`, 1)
+  }
+  if (typeof parsed.pid !== 'number' || typeof parsed.debug_port !== 'number' || !parsed.cdp_ws_url) {
+    throw new LiveAdminError('SESSION_CORRUPT', `会话文件缺 pid / debug_port / cdp_ws_url：${sessionFile}`, 1)
+  }
+  return parsed
+}
+
+/** 实例目录推导：直接复用 launch.ts 导出的 resolveInstanceDir（--instance-root 指定时同一条 <root>/instance-<N>）。 */
 export function upgradeInstanceDir(instance: number, instanceRoot: string): string {
-  return resolve(instanceRoot.trim(), `instance-${instance}`)
+  return resolveInstanceDir('(unused-root)', instance, instanceRoot)
 }
 
 /** 工作副本里 run/launch-wrapper.cjs 的标记路径。 */
@@ -595,7 +980,7 @@ export function assertPortFree(port: number): void {
  * 用 launch.ts 的 processesWithMarker 查本实例标记；搜索工具进程（命令行恰好含标记
  * 路径的 grep 类）会误命中，这里只排除 ZCode 自身的进程，其余照报错停下。
  */
-export function assertNoLiveClient(instanceDir: string): { pid: number; command: string }[] {
+export function assertNoLiveClient(instanceDir: string, instanceRoot?: string): { pid: number; command: string }[] {
   const marker = upgradeMarker(instanceDir)
   const rows = processesWithMarker(marker).filter((row) => !row.command.includes('/Applications/ZCode.app'))
   if (rows.length > 0) {
@@ -603,7 +988,7 @@ export function assertNoLiveClient(instanceDir: string): { pid: number; command:
       'INSTANCE_RUNNING',
       `工作副本上还有活着的客户端形态进程（${rows.map((row) => `pid ${row.pid}`).join('、')}）；本框架不杀进程，请先走 quit 子命令`,
       1,
-      `bun apps-refactor-upgrade.ts quit --instance-root ${instanceDir}`,
+      `bun apps-refactor-upgrade.ts quit --instance-root ${instanceRoot ?? '(实例根目录)'}`,
     )
   }
   return rows
@@ -643,20 +1028,17 @@ export interface RestoreResult {
 
 /**
  * 把工作副本还原成备份的内容（先确认没有活着的客户端；备份只读）。
- * 返回还原后的文件数与旧版文档指纹（升级前基线证据）。
+ * 还原后与备份核对：文件数与 genui.md 指纹必须一致，不一致按失败处理
+ * （半截还原不能当成功的基线）。返回还原后的文件数与旧版文档指纹。
  */
 export function restoreWorkingCopy(backupDir: string, workingDir: string): RestoreResult {
   const backup = resolve(backupDir)
   const working = resolve(workingDir)
-  if (backup === working) {
-    throw new LiveAdminError('RESTORE_GUARD', `备份与工作副本是同一个目录：${backup}`, 2)
-  }
   if (!existsSync(backup) || !statSync(backup).isDirectory()) {
     throw new LiveAdminError('BACKUP_MISSING', `备份目录不存在或不是目录：${backup}`, 1)
   }
-  if (backup === working || backup.startsWith(working.endsWith('/') ? working : `${working}/`)) {
-    throw new LiveAdminError('RESTORE_GUARD', `备份目录落在工作副本之内，拒绝删除式还原：${working} ⊃ ${backup}`, 2)
-  }
+  // 真实路径比对（软链也算）：任何一边落在另一边里面或相等，删除式还原都不能做。
+  assertNotProtected(working, backup, '工作副本实例目录')
   assertNoLiveClient(working)
   rmSync(working, { recursive: true, force: true })
   const copy = spawnSync('cp', ['-a', backup, working], { encoding: 'utf8', timeout: 120_000 })
@@ -665,15 +1047,25 @@ export function restoreWorkingCopy(backupDir: string, workingDir: string): Resto
   }
   const backupFingerprint = fingerprintFile(join(backup, 'config', 'docs', 'genui.md'))
   const baselineFingerprint = fingerprintFile(join(working, 'config', 'docs', 'genui.md'))
+  const backupFiles = countFilesRecursively(backup)
+  const workingFiles = countFilesRecursively(working)
+  const fingerprintsMatch = baselineFingerprint.sha256 === backupFingerprint.sha256
+  if (workingFiles !== backupFiles || !fingerprintsMatch) {
+    throw new LiveAdminError(
+      'RESTORE_MISMATCH',
+      `还原后与备份不一致：文件数 ${workingFiles}（备份 ${backupFiles}），genui.md 指纹一致=${fingerprintsMatch ? '是' : '否'}；请重跑 restore`,
+      1,
+    )
+  }
   return {
     working_dir: working,
     backup_dir: backup,
     restored: true,
-    working_files: countFilesRecursively(working),
-    backup_files: countFilesRecursively(backup),
+    working_files: workingFiles,
+    backup_files: backupFiles,
     baseline_fingerprint: baselineFingerprint,
     backup_fingerprint: backupFingerprint,
-    fingerprints_match: baselineFingerprint.sha256 === backupFingerprint.sha256,
+    fingerprints_match: fingerprintsMatch,
   }
 }
 
@@ -795,37 +1187,54 @@ export async function spawnUpgradedClient(options: SpawnUpgradedOptions): Promis
     }
     return { spawned_pid: spawnedPid, main_pid: spawnedPid, debug_port: port, cdp_ws_url: wsUrl, log_path: logPath, stderr_tail: stderrTailOf(logPath) ?? '' }
   } catch (error) {
-    // 清理自己拉起的进程（只按记下的 pid）。
+    // 清理自己拉起的进程（只按记下的 pid），并等它真正消失再返回——
+    // 半死的客户端不能留给下一步（quit/restore 都会拒绝在活进程上动手）。
     try { process.kill(spawnedPid, 'SIGTERM') } catch { /* 已退出 */ }
-    await sleep(1500)
+    const termDeadline = Date.now() + 10_000
+    while (Date.now() < termDeadline && defaultAlive(spawnedPid)) await sleep(300)
+    if (defaultAlive(spawnedPid)) {
+      try { process.kill(spawnedPid, 'SIGKILL') } catch { /* 已退出 */ }
+      const killDeadline = Date.now() + 5_000
+      while (Date.now() < killDeadline && defaultAlive(spawnedPid)) await sleep(200)
+    }
     throw error
   }
 }
 
-/** 从这次拉起之后的日志偏移里取 DevTools 端口（launch.ts extractDevToolsPort 的同款正则）。 */
+/**
+ * 从这次拉起之后的日志偏移里取 DevTools 端口。
+ * launch.ts 导出了同一条实现的 extractDevToolsPort，这里直接复用（保留旧导出名兼容）。
+ */
 export function extractDevToolsPortFromLog(log: Buffer, startOffset: number): number | null {
-  const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(log.subarray(startOffset).toString('utf8'))
-  return match ? Number.parseInt(match[1] ?? '', 10) || null : null
+  return extractDevToolsPort(log, startOffset)
 }
 
-/** 客户端标准错误末若干行（已脱敏；读不到返回 undefined）。 */
-export function stderrTailOf(logPath: string, lines = 20): string | undefined {
-  try {
-    const text = readFileSync(logPath, 'utf8')
-    return redactSecrets(text.split('\n').slice(-lines).join('\n'))
-  } catch { return undefined }
-}
+/** 客户端标准错误末若干行（已脱敏；读不到返回 undefined）。launch.ts 导出的 stderrTail 的别名。 */
+export const stderrTailOf = stderrTail
 
-/** 更新 session.json 的 pid / debug_port / cdp_ws_url（其余字段保留，0600）。 */
-export function updateSessionPointer(instanceDir: string, patch: { pid: number; debug_port: number; cdp_ws_url: string }): SessionInfo {
+/**
+ * 更新 session.json（0600）：pid / debug_port / cdp_ws_url 恒更新；
+ * main_bundle_sha256 / head / repo_root 可选——switch 成功后把这三项也换成新构建的值，
+ * 让会话文件如实记录「现在跑的是哪个构建」（verify 的构建 sha 门槛读的就是它）。
+ */
+export function updateSessionPointer(
+  instanceDir: string,
+  patch: { pid: number; debug_port: number; cdp_ws_url: string; main_bundle_sha256?: string; head?: string; repo_root?: string },
+): SessionInfo {
   const sessionFile = join(instanceDir, 'session.json')
-  const previous = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
-  if (!previous.marker || previous.marker !== upgradeMarker(instanceDir)) {
-    throw new LiveAdminError('SESSION_CORRUPT', `会话文件损坏：marker 不是本实例的包装入口路径：${sessionFile}`, 1)
-  }
+  const previous = readValidatedSessionFile(instanceDir)
   const next: SessionInfo = { ...previous, pid: patch.pid, debug_port: patch.debug_port, cdp_ws_url: patch.cdp_ws_url }
+  if (patch.main_bundle_sha256 !== undefined) next.main_bundle_sha256 = patch.main_bundle_sha256
+  if (patch.head !== undefined) next.head = patch.head
+  if (patch.repo_root !== undefined) next.repo_root = patch.repo_root
   writeFileSync(sessionFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
   return next
+}
+
+/** 新构建工作树的 HEAD 提交（git rev-parse HEAD；读不到为空串）。 */
+export function gitHeadOf(repoRoot: string): string {
+  const result = spawnSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+  return (result.stdout ?? '').trim()
 }
 
 export interface LandingScreen {
@@ -923,7 +1332,7 @@ export async function openHomeRobust(main: CdpSession, timeoutMs = 45_000): Prom
   throw new CdpError(`回首页超时（${timeoutMs}ms；顶栏首页与角落返回首页都不可点）`)
 }
 
-/** 首页「我的应用」分区的明细读数（本机项 testid、空间徽标、卡片标题、计数徽标）。 */
+/** 首页「我的应用」分区的明细读数（本机项 testid、空间徽标、卡片标题、计数徽标、空间行打开按钮）。 */
 export async function readHomeMyAppsDetail(main: CdpSession): Promise<HomeMyAppsReading> {
   return evaluate<HomeMyAppsReading>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
@@ -931,6 +1340,7 @@ export async function readHomeMyAppsDetail(main: CdpSession): Promise<HomeMyApps
     const countBadge = document.querySelector('[data-testid="home-my-apps-count"]')
     const localEntries = Array.from(document.querySelectorAll('[data-testid^="home-myapp-local-"]'))
     const openButtons = Array.from(document.querySelectorAll('[data-testid^="home-myapp-local-open-"]'))
+    const spaceOpenButtons = Array.from(document.querySelectorAll('[data-testid^="home-myapp-open-"]'))
     const savedBadges = Array.from(document.querySelectorAll('[data-testid^="home-myapp-badge-saved-"]'))
     const cards = Array.from(document.querySelectorAll('[data-testid="home-myapp-card"]')).map((card) => ({
       identity: String(card.getAttribute('data-identity-key') || ''),
@@ -943,6 +1353,7 @@ export async function readHomeMyAppsDetail(main: CdpSession): Promise<HomeMyApps
       count_badge: countBadge ? text(countBadge) : null,
       local_entry_testids: localEntries.map((el) => el.getAttribute('data-testid') || ''),
       local_open_testids: openButtons.map((el) => el.getAttribute('data-testid') || ''),
+      space_open_testids: spaceOpenButtons.map((el) => el.getAttribute('data-testid') || ''),
       cards,
       saved_badge_testids: savedBadges.map((el) => el.getAttribute('data-testid') || ''),
       section_text: section ? text(section).slice(0, 800) : '',
@@ -950,41 +1361,68 @@ export async function readHomeMyAppsDetail(main: CdpSession): Promise<HomeMyApps
   })()`)
 }
 
-/** 提示快照：迁移提示、alert/alertdialog、toast、「画布」（按界面文字/历史会话原文分类）。 */
+/**
+ * 提示快照：迁移提示、alert/alertdialog、toast（带 data-type 明细）、「画布」
+ * （按界面文字/历史会话原文/隐藏页签分类）。关键词扫描按 ui/thread/hidden 分档计数，
+ * 各档有各自的名额——会话原文命满不再占走界面名额（此前先扫到的历史文本会提前吃满
+ * 总名额，把真正在界面上的「画布」漏掉）；另外还扫 aria-label / title / placeholder
+ * 属性里的「画布」（按钮的可及名经常只写在属性上）。
+ */
 export async function readPromptSnapshot(main: CdpSession, stage: string): Promise<PromptReading> {
   return evaluate<PromptReading>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const visible = (el) => typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent || el.getClientRects().length)
     const classifyWord = (word, limit) => {
       const out = []
-      if (!document.body) return out
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-      let node
-      while ((node = walker.nextNode())) {
-        const value = node.textContent || ''
-        let index = value.indexOf(word)
-        while (index >= 0) {
-          const el = node.parentElement
-          let where = 'ui'
-          if (el) {
-            // 会话内容：用户气泡容器（group/msg）、助手的富文本块（data-ca-block-type）
-            // 与助手 markdown 正文容器（markdown-content）（2026-12-12 实测的祖先链）。
-            // 隐藏页签（如切走的会话）里的一切都不构成当前可见界面。
-            const visible = typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent || el.getClientRects().length)
-            const inThread = Boolean(el.closest('[class*="group/msg"], [data-ca-block-type], .markdown-content'))
-            where = !visible ? 'hidden' : inThread ? 'thread' : 'ui'
+      const counts = { ui: 0, thread: 0, hidden: 0 }
+      const room = (where) => counts[where] < limit && out.length < limit * 3
+      const take = (where, value, index) => {
+        if (!room(where)) return
+        counts[where] += 1
+        out.push({ where, context: value.slice(Math.max(0, index - 20), index + word.length + 22).replace(/\\s+/g, ' ') })
+      }
+      if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+        let node
+        while ((node = walker.nextNode())) {
+          const value = node.textContent || ''
+          let index = value.indexOf(word)
+          while (index >= 0) {
+            const el = node.parentElement
+            let where = 'ui'
+            if (el) {
+              // 会话内容：用户气泡容器（group/msg）、助手的富文本块（data-ca-block-type）
+              // 与助手 markdown 正文容器（markdown-content）（2026-12-12 实测的祖先链）。
+              // 隐藏页签（如切走的会话）里的一切都不构成当前可见界面。
+              where = !visible(el) ? 'hidden' : el.closest('[class*="group/msg"], [data-ca-block-type], .markdown-content') ? 'thread' : 'ui'
+            }
+            take(where, value, index)
+            index = value.indexOf(word, index + word.length)
           }
-          out.push({ where, context: value.slice(Math.max(0, index - 20), index + word.length + 22).replace(/\\s+/g, ' ') })
-          if (out.length >= limit) return out
-          index = value.indexOf(word, index + word.length)
+        }
+      }
+      // 属性扫描：aria-label / title / placeholder（可见的算 ui，隐藏的算 hidden）。
+      for (const el of document.querySelectorAll('[aria-label], [title], [placeholder]')) {
+        for (const attr of ['aria-label', 'title', 'placeholder']) {
+          const value = el.getAttribute(attr) || ''
+          let index = value.indexOf(word)
+          while (index >= 0) {
+            take(visible(el) ? 'ui' : 'hidden', attr + '=' + value, index)
+            index = value.indexOf(word, index + word.length)
+          }
         }
       }
       return out
     }
+    const toasts = Array.from(document.querySelectorAll('[data-sonner-toast]'))
+      .map((el) => ({ type: el.getAttribute('data-type'), text: text(el).slice(0, 120) }))
+      .filter((t) => t.text.length > 0).slice(0, 5)
     return {
       stage: ${JSON.stringify(stage)},
       migration_matches: classifyWord('迁移', 5),
       alert_texts: Array.from(document.querySelectorAll('[role="alert"], [role="alertdialog"]')).map((el) => text(el).slice(0, 120)).filter((t) => t.length > 0).slice(0, 5),
-      toast_texts: Array.from(document.querySelectorAll('[data-sonner-toast]')).map((el) => text(el).slice(0, 120)).filter((t) => t.length > 0).slice(0, 5),
+      toast_texts: toasts.map((t) => t.text),
+      toast_details: toasts,
       canvas_matches: classifyWord('画布', 8),
     }
   })()`)
@@ -995,6 +1433,125 @@ export async function findCanvasTarget(cdp: CdpClient, appId: string): Promise<C
   const needle = `/genui-apps/${appId}/index.html?poloCard=${appId}-canvas-`
   const targets = await listTargets(cdp)
   return targets.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe') && t.url.includes(needle)) ?? null
+}
+
+/**
+ * 与调用方共享的 CDP 客户端断开一个已附着目标：只 Target.detachFromTarget，
+ * 绝不 cdp.close()——那会把调用方自己的浏览器级连接一起关掉，
+ * 后面同连接上的读数（提示快照等）会全部失败。
+ */
+export async function detachTarget(session: CdpSession): Promise<void> {
+  try {
+    await session.cdp.send('Target.detachFromTarget', { sessionId: session.sessionId })
+  } catch { /* 会话已经断开 */ }
+}
+
+/** Target.getTargets 的只读投影（「打开」步的基线/对照清单）。 */
+export async function listTargetFacts(cdp: CdpClient): Promise<AppOpenTargetFact[]> {
+  const targets = await listTargets(cdp)
+  return targets.map((t) => ({ type: t.type, target_id: t.targetId, url: t.url }))
+}
+
+/** 附着到 guest 目标读一次健康事实（readyState / 协议 / 正文字数 / 标题）。 */
+export async function readGuestHealth(session: CdpSession, appId: string | null): Promise<GuestHealthFact> {
+  return evaluate<GuestHealthFact>(session, `(() => ({
+    app_id: ${JSON.stringify(appId)},
+    ready_state: document.readyState,
+    protocol: location.protocol,
+    body_chars: document.body ? (document.body.innerText || '').length : 0,
+    title: (document.title || '').slice(0, 120),
+    body_head: document.body ? (document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200) : '',
+  }))()`)
+}
+
+/** toast 清单（data-type + 文字），「打开」步的错误 toast 判定用。 */
+export async function readToastFacts(main: CdpSession): Promise<AppOpenToastFact[]> {
+  return evaluate<AppOpenToastFact[]>(main, `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    return Array.from(document.querySelectorAll('[data-sonner-toast]'))
+      .map((el) => ({ type: el.getAttribute('data-type'), text: text(el).slice(0, 120) }))
+      .filter((t) => t.text.length > 0).slice(0, 5)
+  })()`)
+}
+
+/**
+ * 「打开」点击后的 DOM 事实：激活页签（aria-selected=true）文字是否含应用标题、
+ * 内容区是否可见的 webview 命中该应用的 index.html。
+ */
+export async function readAppOpenDomFacts(main: CdpSession, appId: string, appTitle: string): Promise<AppOpenDomFact> {
+  return evaluate<AppOpenDomFact>(main, `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const visible = (el) => typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent || el.getClientRects().length)
+    const needle = ${JSON.stringify(`/genui-apps/${appId}/index.html`)}
+    const wanted = ${JSON.stringify(appTitle)}
+    let tabHit = false
+    for (const tab of document.querySelectorAll('[role="tab"][data-testid^="browser-area-tab-"]')) {
+      if (tab.getAttribute('aria-selected') !== 'true') continue
+      if (text(tab).includes(wanted)) { tabHit = true; break }
+    }
+    let webviewHit = false
+    for (const w of document.querySelectorAll('webview')) {
+      if ((w.getAttribute('src') || '').includes(needle) && visible(w)) { webviewHit = true; break }
+    }
+    return { active_tab_title_hit: tabHit, visible_webview_hit: webviewHit }
+  })()`)
+}
+
+/** 页面里 webview / 占位条的全量原始读数（scoped 过滤之前，含每张卡片容器文字）。 */
+export interface RawInlineFacts {
+  webviews: RawWebviewFact[]
+  placeholders: RawPlaceholderFact[]
+  text: string
+}
+
+/**
+ * 读「本会话且可见」的内嵌卡片事实（等读数稳定：连续两次一致才算采完，
+ * 不再固定睡 2.5 秒）。此前用全量 webview 清单：早先步骤打开的应用页签一直挂在
+ * DOM 里（隐藏），把「内嵌」变成空洞的真；这里先采全量，再按
+ * poloSession=<sessionId> + checkVisibility() 过滤（scopeInlineCards，纯函数）。
+ */
+export async function readScopedInlineCards(main: CdpSession, sessionId: string, timeoutMs = 8000): Promise<InlineCardsReading> {
+  const read = async (): Promise<InlineCardsReading> => {
+    const raw = await evaluate<RawInlineFacts>(main, `(() => {
+      const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+      const visible = (el) => typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent || el.getClientRects().length)
+      const cardText = (w) => {
+        // 卡片容器：从 webview 往上走，容器一旦包含别的应用的卡片就停；取有按钮的最小容器文字。
+        let el = w.parentElement
+        for (let i = 0; i < 8 && el; i++) {
+          const ids = new Set()
+          for (const inner of el.querySelectorAll('webview')) {
+            const m = (inner.getAttribute('src') || '').match(/\\/genui-apps\\/([^/?#]+)\\/index\\.html/)
+            if (m) ids.add(m[1])
+          }
+          if (ids.size > 1) break
+          if (el.querySelectorAll('button').length > 0) return text(el).slice(0, 500)
+          el = el.parentElement
+        }
+        return ''
+      }
+      const webviews = Array.from(document.querySelectorAll('webview')).map((w) => {
+        const src = w.getAttribute('src') || ''
+        const appMatch = src.match(/\\/genui-apps\\/([^/?#]+)\\/index\\.html/)
+        const sessionMatch = src.match(/[?&]poloSession=([^&#]+)/)
+        return {
+          app_id: appMatch ? appMatch[1] : null,
+          src_tail: src.slice(-110),
+          session_id: sessionMatch ? decodeURIComponent(sessionMatch[1]) : null,
+          visible: visible(w),
+          card_text: cardText(w),
+        }
+      })
+      const placeholders = Array.from(document.querySelectorAll('[data-genui-canvas-placeholder]')).map((el) => ({
+        app_id: String(el.getAttribute('data-genui-canvas-placeholder') || ''),
+        visible: visible(el),
+      }))
+      const mainPane = document.querySelector('[data-radix-scroll-area-viewport]') || document.body
+      return { webviews, placeholders, text: text(mainPane).slice(0, 3000) }
+    })()`)
+    return scopeInlineCards(raw, sessionId)
+  }
+  return waitForStableRead(read, timeoutMs, 600)
 }
 
 /**
