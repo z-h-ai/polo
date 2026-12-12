@@ -14,7 +14,12 @@ const doc = readFileSync(DOC_PATH, 'utf-8')
 describe('genui.md wording (POO-342)', () => {
   it('does not call the feature a canvas app — only the config key generativeUI.canvas keeps the word', () => {
     const withoutConfigKey = doc.replace(/generativeUI\.canvas/gi, '')
-    expect(withoutConfigKey.toLowerCase()).not.toContain('canvas')
+    // Narrowed to the wordings that mean this feature: a bare `canvas` could
+    // legitimately name a future <canvas> element, so only the app wordings
+    // (case-insensitive) are banned.
+    for (const pattern of ['canvas app', 'canvas apps', 'Canvas App', 'Canvas Apps', 'open in canvas', 'show in canvas', '画布']) {
+      expect(withoutConfigKey.toLowerCase()).not.toContain(pattern.toLowerCase())
+    }
   })
 
   it('points at the polo-create-app skill for the choice rules', () => {

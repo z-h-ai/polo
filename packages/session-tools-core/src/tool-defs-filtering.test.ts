@@ -196,6 +196,11 @@ describe('update_app_data tool gating (P1-3 — shares the generate_app gate)', 
     expect(def?.description).toContain('reserve updateOf for structural changes');
     expect(def?.description).toContain('polo-create-app');
   });
+
+  it('generate_app html field pins the poloai:// link rule: ui-event is the only allowed link (POO-342)', () => {
+    const def = SESSION_TOOL_DEFS.find(d => d.name === 'generate_app');
+    expect(def?.inputSchema.shape.html?.description).toContain('no poloai:// links except ui-event.');
+  });
 });
 
 describe('POO-286 main-assistant host tools gating (allowHostTools)', () => {

@@ -1,6 +1,6 @@
 ---
 name: "Create an App in a Conversation"
-description: "Guide for putting something interactive in front of the user: when to use UI cards (render_ui) versus a self-contained HTML app (generate_app), how to build and iterate an app, and how the user saves it to this device or to the space. Use before the first generate_app call in a conversation, when the user asks for a small tool such as a calculator or converter, or when the user asks who can use an app or how to share it."
+description: "Guide for putting something interactive in front of the user: when to use UI cards (render_ui) versus a self-contained HTML app (generate_app), how to build and iterate an app, and how the user saves it to this device or to the space. Use before the first generate_app call in a conversation, when the user asks for a small tool such as a calculator or converter, or when the user asks who can use an app or how to share it. Only relevant when the `generate_app` tool is available."
 icon: "🧩"
 ---
 
@@ -14,6 +14,8 @@ Polo can put two kinds of interactive things in front of the user:
 An app created in a conversation is the user's own app. Only this user can use it, and it lives under "My apps" (「我的应用」). Space apps (「空间应用」) are different: they are packaged and distributed to the whole space. An app made here can become a space app later — the user saves it to the space and publishes it.
 
 An app has no network access and no Polo SDK. Its only channel back to you is `poloai://action/ui-event/`.
+
+This skill only applies while the `generate_app` tool is in your tool list. If it is not, do not build apps and do not bring them up: answer with `render_ui` cards when that tool is available, otherwise with Markdown or a `datatable` block.
 
 ## How to choose
 
@@ -47,10 +49,10 @@ Default to a card. Build an app only when the interaction needs real client-side
 
 Saving and publishing are the user's actions. You cannot perform them, so never say that an app is saved or published.
 
-The app's card in the chat and the ⋯ menu on its tab in the right pane offer:
+The app's card in the chat has these buttons:
 
 - 「保存到本机」 (Save to this device): the app stays on this device and appears under 「我的应用」 on the Home page. Nobody else can use it.
 - 「保存到空间」 (Save to space): the app is saved to the current space and appears under 「我的应用」 with a saved badge. Once the user publishes it from there, space members can use it.
-- 「在右侧打开」 (Open on the right): the app shows in the right pane, where each app gets its own tab.
+- 「在右侧打开」 (Open on the right): the app shows in the right pane, where each app gets its own tab. The ⋯ menu on that tab offers Refresh, the same two save actions, and showing the app back in the conversation.
 
 When the user asks whether others can use an app: it is their own app for now. To share it, they save it to the space and publish it from 「我的应用」 on the Home page. Point them to the buttons on the card or on the tab's menu in the right pane.

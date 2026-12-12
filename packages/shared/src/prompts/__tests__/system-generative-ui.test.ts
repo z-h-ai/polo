@@ -17,15 +17,32 @@ mock.module('../../config/generative-ui.ts', () => ({
   isGenerativeUiCanvasEnabled: () => canvasEnabled,
 }))
 
+// Stub the preferences module exactly like system.test.ts does, so the prompt
+// never depends on the developer's real on-disk preferences.
+let mockIncludeCoAuthoredBy = false
+mock.module('../../config/preferences.ts', () => ({
+  getCoAuthorPreference: () => mockIncludeCoAuthoredBy,
+  formatPreferencesForPrompt: () => '',
+}))
+
 import { getSystemPrompt } from '../system'
+import { DOC_REFS } from '../../docs/index.ts'
 
 const SECTION_HEADING = '## Interactive UI and Apps'
 const INLINE_PARAGRAPH = 'You can render interactive UI cards inline in the chat with the `render_ui` tool.'
 const CANVAS_PARAGRAPH_START = 'You can build small web apps for the user in the conversation with the `generate_app` tool'
 const OWN_APP_SENTENCE = 'An app created in a conversation is the user\'s own app'
+const GENUI_DOC_LINE = `Full reference: \`${DOC_REFS.genUi}\``
+const BUILTIN_EXAMPLE_WITH_CREATE_APP = '(e.g. `polo-upload-app`, `polo-upload-skill`, `polo-create-app`)'
+const BUILTIN_EXAMPLE_BASELINE = '(e.g. `polo-upload-app`, `polo-upload-skill`)'
+const CONFIG_TABLE_ROW_SENTENCE = 'Reference for `render_ui` / `generate_app`; read the `polo-create-app` skill BEFORE the first `generate_app` call'
 
 function buildPrompt(): string {
   return getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1
 }
 
 beforeEach(() => {
@@ -42,7 +59,7 @@ describe('Interactive UI and Apps section of the system prompt', () => {
     expect(prompt).toContain(CANVAS_PARAGRAPH_START)
     expect(prompt).toContain(OWN_APP_SENTENCE)
     expect(prompt).toContain('read the built-in skill `polo-create-app`')
-    expect(prompt).toContain('Full reference:')
+    expect(prompt).toContain(GENUI_DOC_LINE)
     expect(prompt).not.toContain('## Canvas Apps')
     expect(prompt).not.toContain('## Interactive UI Cards')
     // The duplicated contract bullet list was removed from the prompt — the
@@ -58,6 +75,7 @@ describe('Interactive UI and Apps section of the system prompt', () => {
     expect(prompt).toContain(SECTION_HEADING)
     expect(prompt).not.toContain(INLINE_PARAGRAPH)
     expect(prompt).toContain(CANVAS_PARAGRAPH_START)
+    expect(prompt).toContain(GENUI_DOC_LINE)
   })
 
   it('with the canvas track off, the apps paragraph disappears but the section stays for cards', () => {
@@ -66,6 +84,7 @@ describe('Interactive UI and Apps section of the system prompt', () => {
 
     expect(prompt).toContain(SECTION_HEADING)
     expect(prompt).toContain(INLINE_PARAGRAPH)
+    expect(prompt).toContain(GENUI_DOC_LINE)
     expect(prompt).not.toContain(OWN_APP_SENTENCE)
     expect(prompt).not.toContain('read the built-in skill `polo-create-app`')
   })
@@ -78,5 +97,30 @@ describe('Interactive UI and Apps section of the system prompt', () => {
     expect(prompt).not.toContain(SECTION_HEADING)
     expect(prompt).not.toContain(INLINE_PARAGRAPH)
     expect(prompt).not.toContain(CANVAS_PARAGRAPH_START)
+    expect(prompt).not.toContain(GENUI_DOC_LINE)
+  })
+})
+
+describe('polo-create-app availability gating (APPSKILL-09)', () => {
+  it('canvas off: the rendered prompt contains zero polo-create-app occurrences regardless of the inline track', () => {
+    inlineEnabled = true
+    canvasEnabled = false
+    expect(countOccurrences(buildPrompt(), 'polo-create-app')).toBe(0)
+
+    inlineEnabled = false
+    expect(countOccurrences(buildPrompt(), 'polo-create-app')).toBe(0)
+  })
+
+  it('canvas on: the built-in example and the configuration-table sentence each appear exactly once regardless of the inline track', () => {
+    inlineEnabled = true
+    const prompt = buildPrompt()
+    expect(countOccurrences(prompt, BUILTIN_EXAMPLE_WITH_CREATE_APP)).toBe(1)
+    expect(countOccurrences(prompt, CONFIG_TABLE_ROW_SENTENCE)).toBe(1)
+    expect(prompt).not.toContain(BUILTIN_EXAMPLE_BASELINE)
+
+    inlineEnabled = false
+    const promptWithoutCards = buildPrompt()
+    expect(countOccurrences(promptWithoutCards, BUILTIN_EXAMPLE_WITH_CREATE_APP)).toBe(1)
+    expect(countOccurrences(promptWithoutCards, CONFIG_TABLE_ROW_SENTENCE)).toBe(1)
   })
 })

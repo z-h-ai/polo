@@ -10,7 +10,7 @@ class Consumer extends TestAgent {
   check(tool: string, input: Record<string, unknown>) { return this.checkCanonicalSkillUse(tool, input) }
 }
 
-it('discovers the shipped create-app Skill from natural language without injecting its instructions into every turn', async () => {
+it('the create-app Skill ships bundled, is listed in discovery, and its body is not injected into every turn', async () => {
   const root = await mkdtemp(join(tmpdir(), 'polo-create-app-discovery-'))
   const saved = getBundledAssetsRoot()
   const assets = fileURLToPath(new URL('../../../../../apps/electron', import.meta.url))
@@ -27,8 +27,15 @@ it('discovers the shipped create-app Skill from natural language without injecti
     try {
       await turn.next()
       const injected = agent.chatCalls[0]!.message
-      expect(injected).toContain('polo-create-app')
-      expect(injected).toContain(skillFile)
+      const block = injected.match(/<native_skill_discovery>([\s\S]*?)<\/native_skill_discovery>/)?.[1]
+      expect(block).toBeDefined()
+      const jsonLine = block!.split('\n').find(line => line.startsWith('['))
+      expect(jsonLine).toBeDefined()
+      const entries = JSON.parse(jsonLine!) as Array<{ alias: string; readPath: string; source: string }>
+      const createApp = entries.find(entry => entry.alias === 'polo-create-app')
+      expect(createApp).toBeDefined()
+      expect(createApp!.source).toBe('bundled')
+      expect(createApp!.readPath.endsWith('polo-create-app/SKILL.md')).toBe(true)
       expect(injected).not.toContain(body)
       expect(injected).not.toContain('## How to choose')
       expect(await agent.check('Read', { file_path: skillFile })).toBeNull()

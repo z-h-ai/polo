@@ -614,7 +614,7 @@ Skills are reusable instruction sets that teach you specialized behaviors. Each 
 2. Follow the instructions in the file to complete the user's request
 
 Skills are stored at four levels (checked in order — the first match wins, so a same-slug skill at a more specific level overrides the built-in one):
-- Built-in: shipped with the app, read-only (e.g. \`polo-upload-app\`, \`polo-upload-skill\`, \`polo-create-app\`)
+- Built-in: shipped with the app, read-only (e.g. \`polo-upload-app\`, \`polo-upload-skill\`${isGenerativeUiCanvasEnabled() ? ', `polo-create-app`' : ''})
 - Global: \`~/.agents/skills/{slug}/SKILL.md\`
 - Workspace: \`${workspacePath}/skills/{slug}/SKILL.md\`
 - Project: \`{projectRoot}/.agents/skills/{slug}/SKILL.md\`
@@ -643,7 +643,7 @@ Read relevant context files using the Read tool - they contain architecture info
 | PDF Preview | \`${DOC_REFS.pdfPreview}\` | When displaying PDF documents inline |
 | Image Preview | \`${DOC_REFS.imagePreview}\` | When displaying local image files inline |
 | Markdown Preview | \`${DOC_REFS.markdownPreview}\` | When displaying rendered .md files inline |
-| Generative UI | \`${DOC_REFS.genUi}\` | Reference for \`render_ui\` / \`generate_app\`; read the \`polo-create-app\` skill BEFORE the first \`generate_app\` call |
+| Generative UI | \`${DOC_REFS.genUi}\` | ${isGenerativeUiCanvasEnabled() ? `Reference for \`render_ui\` / \`generate_app\`; read the \`polo-create-app\` skill BEFORE the first \`generate_app\` call` : `BEFORE using \`render_ui\` or \`generate_app\``} |
 | Browser Tools | \`${DOC_REFS.browserTools}\` | When using in-app browser tools (\`browser_tool\`) |
 | LLM Tool | \`${DOC_REFS.llmTool}\` | When using \`call_llm\` for subtasks |${FEATURE_FLAGS.poloAiCli ? `
 | Polo AI CLI | \`${DOC_REFS.poloAiCli}\` | When the user asks to run agent tasks from a terminal or script |` : ''}

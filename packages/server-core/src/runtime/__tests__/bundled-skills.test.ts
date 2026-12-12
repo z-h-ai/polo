@@ -95,7 +95,7 @@ it('a read_only space and a mid-discovery policy change expose no bundled or loc
   }
 })
 
-it('the dev checkout ships both upload guide Skills and they state that upload is not connected yet', async () => {
+it('the dev checkout ships the bundled Skills with their metadata', async () => {
   // Outside a packaged app the bundled root falls back to the monorepo's
   // apps/electron/resources/builtin-skills — the same directory copy-assets
   // stages into dist/resources for packaging.
@@ -126,8 +126,9 @@ it('the dev checkout ships both upload guide Skills and they state that upload i
     expect(skill?.metadata.icon).toBe(icon)
   }
 
-  // POO-342: the create-app guide ships with the create-app/iterate/save rules
-  // in its description so discovery can match converter/calculator requests.
+  // POO-342: pin the shipped metadata of the bundled Skills — icon and display
+  // name per skill above, plus the two create-app description phrases that
+  // discovery matching and the availability rule key on.
   const createApp = parsed.find(row => row.slug === 'polo-create-app')
   expect(createApp?.metadata.description).toContain('when to use UI cards (render_ui) versus a self-contained HTML app (generate_app)')
   expect(createApp?.metadata.description).toContain('Use before the first generate_app call in a conversation')
