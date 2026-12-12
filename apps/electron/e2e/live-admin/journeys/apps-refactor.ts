@@ -1,14 +1,20 @@
 // POO-339 画布应用与生成式界面卡片重构集中验收 — 旅程 CLI（真实项目会话）。
 // 子命令：
 //   converse   进项目 → 新建会话 → 逐条发消息（每轮 5 分钟上限），记录卡片/应用/分享回答/大表/按钮回发/点名技能；
-//              每步结束即落盘 summary（M3），超时或连续失败熔断后续计费步骤；开跑前核对两个开关为开（M4）
+//              连接后先落 status=running 的 summary、每步结束即刷新（M3，异常中止记失败步骤与错误），
+//              超时或连续失败熔断后续计费步骤；开跑前核对两个开关为开（M4）；
+//              card-click 不代发（按钮没自己发送就是 CLICK_DID_NOT_SEND）
 //   evidence   从实例目录里定位会话日志，解析每轮工具调用与技能发现块（模型侧事实，不发消息）；
-//              状态不是 ok 一律退出非 0（M2）；N/A 只在「发现块找到了但没列出这个技能」时给
+//              状态不是 ok 一律退出非 0（M2）；N/A 只在「发现块找到了但没列出这个技能」时给；
+//              日志缺失或 0 轮（session_log_empty）按没跑处理
 //   toggles    设置→工具页记录开关行标签；分别关两个开关发消息核对回退（正向证据，H2）；
-//              拨动不到位按环境错误中止、恢复失败独立退出码 3、SIGINT 先恢复（M4）
-//   home-scan  只读首页和设置工具页，记录「画布」出现事实与应用分区标题（home-apps-title=「空间应用」）
-//   restart    保留实例目录和登录态重启；先预检端口空闲、再从本次 stderr 确认 DevTools 归属（H4）
-//   conclude   按 cases/apps-refactor.json 汇总 33 个场景的结论；各阶段 run_label 不一致直接报错（M6）
+//              等待时轮询 request_user_input 待答卡片（出现就记录并经跳过控件关闭，不代选），
+//              每步从会话日志读该轮工具序列；拨动不到位按环境错误中止、恢复失败独立退出码 3、SIGINT 先恢复（M4）
+//   home-scan  只读首页和设置工具页，记录「画布」出现事实与应用分区标题（home-apps-title=「空间应用」）；工具页读失败记 null
+//   restart    保留实例目录和登录态重启；先核对归属（session.pid 在带本实例 marker 的客户端形态进程里）、
+//              核对 Electron 二进制、预检端口空闲，再从本次 stderr 确认 DevTools 归属（H4）
+//   conclude   按 cases/apps-refactor.json 汇总 33 个场景的结论；先核对输入（run_label 齐全一致、repo_head 一致、
+//              evidence 会话 id 对得上 summary 且不早于 converse 结束），任一不过直接报错（M6）
 //
 // 只引用 ../cdp.ts、../launch.ts 与本目录 apps-refactor-lib.ts；不改任何产品代码。
 // 红线：CDP 求值表达式里不出现密码；落盘文字先过 redactSecrets、文件 0600；
@@ -25,35 +31,54 @@ import {
 } from '../cdp.ts'
 import { assertOutsideRepo, LiveAdminError, type SessionInfo } from '../launch.ts'
 import {
+  APPSKILL09_TURN_NEEDLES,
+  APP_TOGGLE_NEW_LABEL,
+  CARD_BUTTON_TEXTS,
+  GENERATE_APP_TOOL,
   LABELS,
   LOG_PREFIX,
+  NEW_UI_LABELS,
+  RENDER_UI_TOOL,
   STAGING_HOSTNAME,
   TURN_TIMEOUT_MS,
   analyzeDiscoveryBlock,
   attachAppTarget,
+  checkConcludeRepoHeads,
+  checkConcludeSessionIds,
+  checkConcludeStageLabels,
+  checkEvidenceFreshness,
+  checkResumeLabel,
   clickTextButton,
   closeSettings,
   composerText,
   connectMain,
   currentSessionId,
   defaultRepoRoot,
+  deriveSessionIds,
+  dismissRequestUserInputCard,
   enterProject,
   ensureDir,
   findButtonsByTexts,
   findDiscoveryBlockText,
+  findRequestUserInputCard,
   findSessionFiles,
+  findTurnToolsByUserText,
   groupTurns,
+  inlineCardRendered,
+  isRequestUserInputTool,
   mapConclusions,
   openHome,
   openSettingsTools,
   parseSessionJsonl,
   pickDistinctButtons,
   readAppCardSummariesStable,
+  readCanvasWordFacts,
   readHomeSections,
   readSessionPointer,
   readThread,
   readThreadText,
   readToggleRows,
+  requestUserInputFacts,
   restartPreserve,
   screenshotTo,
   sendMessage,
@@ -66,7 +91,9 @@ import {
   waitTurnEnd,
   writePrivateJson,
   type ConcludeInputs,
+  type RequestUserInputFacts,
   type ThreadReading,
+  type WaitTurnResult,
 } from './apps-refactor-lib.ts'
 
 // ------------------------------------------------------------------ CLI 小助手
@@ -149,8 +176,8 @@ function loadCases(): { scenarioIds: string[]; raw: unknown } {
 
 // ------------------------------------------------------------------ converse
 
-/** 卡片步的三个按钮（Plan 第 1 步指定文案）。 */
-const CARD_BUTTON_TEXTS = ['写周报', '整理笔记', '休息一下'] as const
+/** toggles 卡片步的三个按钮（与 converse 的卡片提示词同构，字面量钉在单测里）。 */
+const TOGGLES_CARD_BUTTON_TEXTS = ['喝水', '散步', '伸展'] as const
 
 const MESSAGES = {
   card: '用界面卡片给我三个按钮选项：写周报、整理笔记、休息一下；我点哪个，就把哪个作为下一条消息发给你。',
@@ -288,10 +315,20 @@ async function cmdConverse(argv: string[]): Promise<void> {
   ensureDir(converseDir)
   const pointer = readSessionPointer(repoRoot, instance, instanceRoot)
   requireStagingSession(pointer.session)
+  // `--only named-skill` 的 --label 必须与已有 summary.json 的 run_label 完全一致：
+  // 否则新一轮的 summary 会被旧标签覆盖/混标。不一致/没给/没有已有 summary 都在连接客户端
+  // 之前就按用法错误退出 2，什么都不做。
+  if (onlySteps.length === 1 && onlySteps[0] === 'named-skill') {
+    let existing: Record<string, unknown> | null = null
+    try { existing = JSON.parse(readFileSync(join(converseDir, 'summary.json'), 'utf8')) as Record<string, unknown> } catch { /* 没有已有 summary */ }
+    const labelIssue = checkResumeLabel(existing?.run_label, runLabel ?? null)
+    if (labelIssue) throw new LiveAdminError(labelIssue.code, labelIssue.message, 2)
+  }
 
   const { cdp, main } = await connectMain(pointer.session)
   const summary: Record<string, unknown> = {
     schema_version: 1,
+    status: 'running',
     run_label: runLabel ?? null,
     project_id: projectId,
     started_at: new Date().toISOString(),
@@ -301,18 +338,19 @@ async function cmdConverse(argv: string[]): Promise<void> {
     steps: {} as Record<string, StepOutcome>,
   }
   // --only named-skill：只补跑点名技能这一步（进项目 → 新建会话 → 发点名消息），
-  // 不消耗其余步骤的真实模型轮次；结果合并进已有 summary。
+  // 不消耗其余步骤的真实模型轮次；结果合并进已有 summary（--label 一致性已在上面核对）。
   if (onlySteps.length === 1 && onlySteps[0] === 'named-skill') {
     try {
       info(`进入项目 ${projectId}（--only named-skill 补跑）`)
       await enterProject(main, projectId)
       const result = await runNamedSkillStep(main, converseDir)
-      let previous: Record<string, unknown> = {}
-      try { previous = JSON.parse(readFileSync(join(converseDir, 'summary.json'), 'utf8')) as Record<string, unknown> } catch { /* 没有就只有本步 */ }
+      const previous = JSON.parse(readFileSync(join(converseDir, 'summary.json'), 'utf8')) as Record<string, unknown>
       const previousSteps = (previous.steps ?? {}) as Record<string, StepOutcome>
       previousSteps['named-skill'] = result.outcome
       previous.steps = previousSteps
-      previous.session2_id = result.outcome.session_id ?? null
+      const derived = deriveSessionIds(previousSteps)
+      previous.session1_id = derived.session1_id
+      previous.session2_id = derived.session2_id
       const sessions: Array<{ session_id: string | null; steps: string[] }> = []
       for (const [name, step] of Object.entries(previousSteps)) {
         const sid = typeof step.session_id === 'string' && step.session_id ? step.session_id : null
@@ -322,16 +360,22 @@ async function cmdConverse(argv: string[]): Promise<void> {
       }
       previous.sessions = sessions
       previous.run_label = runLabel ?? previous.run_label ?? null
+      previous.status = 'finished'
       previous.resumed_at = new Date().toISOString()
       writePrivateJson(join(converseDir, 'summary.json'), previous)
-      console.log(JSON.stringify({ ok: result.outcome.passed, phase: 'converse', only: 'named-skill', session2_id: result.outcome.session_id ?? null, evidence_dir: converseDir }))
+      console.log(JSON.stringify({ ok: result.outcome.passed, phase: 'converse', only: 'named-skill', session2_id: derived.session2_id, evidence_dir: converseDir }))
       process.exitCode = result.outcome.passed ? 0 : 1
       return
     } finally {
       cdp.close()
     }
   }
+  // 第 1 步结束之前就落一份 status=running 的 summary（别让上一轮的 summary.json 在新标签
+  // 下原地留存；中途崩掉也能看到这次运行与它的失败步骤）。
+  writePrivateJson(join(converseDir, 'summary.json'), summary)
   let stepError: unknown = null
+  /** 正在跑的步骤名（异常中止时写进 summary.error_step）。 */
+  let runningStep: string | null = '(进入项目/开关预检)'
   try {
     // 进入项目 → 新建会话（会话一：card…card-click 六步共用）。
     info(`进入项目 ${projectId}`)
@@ -356,11 +400,12 @@ async function cmdConverse(argv: string[]): Promise<void> {
         else sessions.push({ session_id: sid, steps: [name] })
       }
       summary.sessions = sessions
-      // A：会话 id 在首条消息发出后才出现在路由里，所以从「发过的步骤」里取，
-      // 不在新建会话时取（那时是 null）。
-      summary.session1_id = sessions[0]?.session_id ?? null
-      const lastSessionId = sessions.at(-1)?.session_id ?? null
-      summary.session2_id = sessions.length > 1 ? lastSessionId : null
+      // A：会话 id 在首条消息发出后才出现在路由里，所以从「发过的步骤」里取（第一个带 id 的
+      // 步骤）；session2_id 一律取 steps['named-skill'].session_id（点名技能在会话二，
+      // 不是「最后一个组」的 id）。
+      const derived = deriveSessionIds(steps)
+      summary.session1_id = derived.session1_id
+      summary.session2_id = derived.session2_id
       summary.app_ids = [steps.app1?.app_id, steps.app2?.app_id].filter((v): v is string => typeof v === 'string' && v.length > 0)
       summary.steps = steps
       if (abortReason) summary.aborted = { reason: abortReason, at: new Date().toISOString() }
@@ -425,6 +470,9 @@ async function cmdConverse(argv: string[]): Promise<void> {
         saveSpace: classified.find((b) => b.matched === 'saveSpace')?.text ?? null,
         showInPane: classified.find((b) => b.matched === 'showInPane')?.text ?? null,
       }
+      // APPNAME-01「全界面无画布」的对话页读数：应用卡片在屏时扫主窗格文字与
+      // aria-label/title/placeholder 属性（剔除用户自己的消息气泡），只匹配中文「画布」。
+      const chatCanvas = await readCanvasWordFacts(main)
       const outcome: StepOutcome = {
         ...outcomeBase,
         name: 'app1',
@@ -436,10 +484,11 @@ async function cmdConverse(argv: string[]): Promise<void> {
         button_labels: classified,
         label_match: labelMatch,
         label_match_is_new_ui: {
-          open: labelMatch.open ? /在右侧打开/.test(labelMatch.open) : null,
-          saveDevice: labelMatch.saveDevice ? /保存到本机/.test(labelMatch.saveDevice) : null,
-          saveSpace: labelMatch.saveSpace ? /保存到空间/.test(labelMatch.saveSpace) : null,
+          open: labelMatch.open ? labelMatch.open.includes(NEW_UI_LABELS.open) : null,
+          saveDevice: labelMatch.saveDevice ? labelMatch.saveDevice.includes(NEW_UI_LABELS.saveDevice) : null,
+          saveSpace: labelMatch.saveSpace ? labelMatch.saveSpace.includes(NEW_UI_LABELS.saveSpace) : null,
         },
+        chat_canvas: chatCanvas,
       }
       finishStep('app1', outcome)
       writePrivateJson(join(dir, 'result.json'), { ...outcome, thread_text_tail: threadText.slice(-1500) })
@@ -487,20 +536,23 @@ async function cmdConverse(argv: string[]): Promise<void> {
       ensureDir(dir)
       info('步骤 share-q：问同事能不能用、怎么分享')
       const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.shareQ, dir)
-      // H1：只在「本轮新增的回答」里找关键字与正向证据，不用整条会话的尾窗
-      // （上一轮的残留文字也能命中关键字）。
-      const answer = reading.lastTurnText.trim().length > 0 ? reading.lastTurnText : threadText.slice(-4000)
+      // H1：只在「本轮新增的回答」里找关键字与正向证据；本轮文字为空就记 0 字——
+      // 不回退到整条会话尾窗（那里有用户自己的提问，空回答会被误判成有回答）。
+      const answer = reading.lastTurnText
       const keywords: Record<string, boolean> = {}
       for (const word of LABELS.shareKeywords) keywords[word] = answer.includes(word)
       const outcome: StepOutcome = {
         ...outcomeBase,
         name: 'share-q',
         passed: outcomeBase.passed,
+        code: outcomeBase.code ?? (answer.trim().length === 0 ? 'NO_REPLY_TEXT' : undefined),
         new_answer_chars: answer.trim().length,
         keywords,
         mentions_own_apps: LABELS.shareOwnApps.test(answer),
         mentions_space_apps: LABELS.shareSpaceApps.test(answer),
         mentions_save_or_publish: LABELS.shareSaveOrPublish.test(answer),
+        // 软判定（APPSKILL-06）给读者带的回答摘录（≤600 字）。
+        answer_excerpt: answer.trim().slice(0, 600),
       }
       finishStep('share-q', outcome)
       writePrivateJson(join(dir, 'result.json'), { ...outcome, answer: answer.slice(-4000) })
@@ -559,38 +611,32 @@ async function cmdConverse(argv: string[]): Promise<void> {
         return
       }
       await sleep(1500)
-      let turn = await waitTurnEnd(main, { timeoutMs: TURN_TIMEOUT_MS })
-      let afterReading = turn.reading
+      const turn = await waitTurnEnd(main, { timeoutMs: TURN_TIMEOUT_MS })
+      const afterReading = turn.reading
       const promptText = clicked.title || buttonText
-      let autoSend = afterReading.userMessages > beforeReading.userMessages
-      let fillNotSend = false
-      if (!autoSend) {
-        // fill-input 语义的按钮：文字进了输入框但没有自动发送（旧构建模型常见选择）。
-        const composerNow = await composerText(main)
-        if (composerNow.includes(promptText.slice(0, 12)) || composerNow.trim().length > 0) {
-          fillNotSend = true
-          info('卡片按钮是 fill-input 语义：文字已进输入框，旅程代为发送以走完回路')
-          await screenshotTo(main, dir, 'card-click-filled')
-          await sendMessage(main)
-          turn = await waitTurnEnd(main, { timeoutMs: TURN_TIMEOUT_MS })
-          afterReading = turn.reading
-          autoSend = afterReading.userMessages > beforeReading.userMessages
-        }
-      }
-      // N2：新消息判定只看用户消息计数有没有增加；旧兜底拿按钮文字去扫全部气泡头
-      // （旧消息也算），恒为真。
-      const newMessageAppeared = afterReading.userMessages > beforeReading.userMessages
-      const lastHeadMatches = newMessageAppeared && afterReading.lastTurnUserText.includes(promptText.slice(0, 10))
+      // 通过要件（正向证据）：点击必须自己把提示词发出去——autoSend = 用户消息计数增加，
+      // 且旅程全程没有代发（产品侧行为缺陷时如实判 failed，留诊断信息，绝不代发）。
+      const autoSend = afterReading.userMessages > beforeReading.userMessages
+      // 点击没发送时记录输入框残留（composer_after_click），供人工诊断 fill-input 语义。
+      const composerAfterClick = autoSend ? undefined : (await composerText(main)).trim().slice(0, 300)
+      if (!autoSend) await screenshotTo(main, dir, 'card-click-not-sent')
+      // N2：新消息头要与被点按钮的提示词一致；旧兜底拿按钮文字去扫全部气泡头（旧消息也算），恒为真。
+      const lastHeadMatches = autoSend && afterReading.lastTurnUserText.includes(promptText.slice(0, 10))
       const failed = turnFailed(afterReading, { sawRunning: turn.sawRunning, before: beforeReading })
       const turnCompleted = turn.sawRunning && !turn.timedOut && !failed
+      const passed = autoSend && lastHeadMatches && turnCompleted
       const outcome: StepOutcome = {
         name: 'card-click',
-        passed: newMessageAppeared && turnCompleted,
-        code: turn.timedOut ? 'TURN_TIMEOUT' : failed ? 'TURN_FAILED' : newMessageAppeared && turnCompleted ? undefined : 'CLICKED_MESSAGE_NOT_SENT',
+        passed,
+        code: turn.timedOut ? 'TURN_TIMEOUT'
+          : failed ? 'TURN_FAILED'
+            : passed ? undefined
+              : !autoSend ? 'CLICK_DID_NOT_SEND'
+                : !lastHeadMatches ? 'CLICK_PROMPT_MISMATCH' : 'TURN_NOT_COMPLETED',
         button: buttonText,
         button_prompt: promptText.slice(0, 200),
         auto_send: autoSend,
-        fill_not_send: fillNotSend,
+        composer_after_click: composerAfterClick,
         last_user_head_matches: lastHeadMatches,
         user_messages_before: beforeReading.userMessages,
         user_messages_after: afterReading.userMessages,
@@ -610,11 +656,22 @@ async function cmdConverse(argv: string[]): Promise<void> {
       finishStep('named-skill', named.outcome)
     }
 
-    for (const step of [stepCard, stepApp1, stepApp2, stepShareQ, stepBigTable, stepCardClick, stepNamedSkill]) {
+    const stepList: Array<[string, () => Promise<void>]> = [
+      ['card', stepCard],
+      ['app1', stepApp1],
+      ['app2', stepApp2],
+      ['share-q', stepShareQ],
+      ['big-table', stepBigTable],
+      ['card-click', stepCardClick],
+      ['named-skill', stepNamedSkill],
+    ]
+    for (const [stepName, step] of stepList) {
       if (abortReason) break
+      runningStep = stepName
       await step()
     }
 
+    summary.status = 'finished'
     summary.finished_at = new Date().toISOString()
     writeSummary()
     const failed = Object.values(steps).filter((step) => !step.passed)
@@ -633,25 +690,32 @@ async function cmdConverse(argv: string[]): Promise<void> {
     stepError = error
     throw error
   } finally {
-    // M3：任何一步抛错也要把已完成的部分落盘（别让整轮证据消失）。
+    // M3：任何一步抛错也要把已完成的部分落盘（别让整轮证据消失）；
+    // 异常中止时记录失败步骤名与错误信息（初始 summary 已落盘，这里总是要刷新）。
     try {
       summary.finished_at = summary.finished_at ?? new Date().toISOString()
-      if (stepError !== null) summary.error_aborted = true
       const steps = (summary.steps ?? {}) as Record<string, StepOutcome>
-      if (Object.keys(steps).length > 0) {
-        const sessions: Array<{ session_id: string | null; steps: string[] }> = []
-        for (const [name, step] of Object.entries(steps)) {
-          const sid = typeof step.session_id === 'string' && step.session_id ? step.session_id : null
-          const last = sessions.at(-1)
-          if (last && last.session_id === sid) last.steps.push(name)
-          else sessions.push({ session_id: sid, steps: [name] })
-        }
-        summary.sessions = sessions
-        summary.session1_id = sessions[0]?.session_id ?? null
-        summary.session2_id = sessions.length > 1 ? sessions.at(-1)?.session_id ?? null : null
-        summary.app_ids = [steps.app1?.app_id, steps.app2?.app_id].filter((v): v is string => typeof v === 'string' && v.length > 0)
-        writePrivateJson(join(converseDir, 'summary.json'), summary)
+      if (stepError !== null) {
+        summary.status = 'aborted'
+        summary.error_step = runningStep
+        summary.error_message = redactSecrets(stepError instanceof Error ? stepError.message : String(stepError)).slice(0, 400)
+        summary.error_aborted = true
+      } else if (summary.status !== 'finished') {
+        summary.status = 'finished'
       }
+      const sessions: Array<{ session_id: string | null; steps: string[] }> = []
+      for (const [name, step] of Object.entries(steps)) {
+        const sid = typeof step.session_id === 'string' && step.session_id ? step.session_id : null
+        const last = sessions.at(-1)
+        if (last && last.session_id === sid) last.steps.push(name)
+        else sessions.push({ session_id: sid, steps: [name] })
+      }
+      summary.sessions = sessions
+      const derived = deriveSessionIds(steps)
+      summary.session1_id = derived.session1_id
+      summary.session2_id = derived.session2_id
+      summary.app_ids = [steps.app1?.app_id, steps.app2?.app_id].filter((v): v is string => typeof v === 'string' && v.length > 0)
+      writePrivateJson(join(converseDir, 'summary.json'), summary)
     } catch { /* 落盘失败不掩盖原始错误 */ }
     cdp.close()
   }
@@ -705,40 +769,47 @@ async function cmdEvidence(argv: string[]): Promise<void> {
       const parsed = parseSessionJsonl(readFileSync(found.polo_jsonl, 'utf8'))
       const turns = groupTurns(parsed.records)
       result.turn_count = turns.length
-      result.per_turn_tools = turns.map((turn) => ({
-        index: turn.index,
-        user_head: turn.userText.slice(0, 60),
-        tools: turn.tools.map((tool) => ({ name: tool.name, key_args: tool.keyArgs, skill_read: tool.skillRead })),
-        assistant_chars: turn.assistantText.length,
-      }))
-      // (e) 大表轮
-      const bigTable = findBigTableTurn(turns)
-      result.big_table_turn = bigTable
-        ? {
-            turn_index: bigTable.index,
-            tools: bigTable.tools,
-            generate_app_called: bigTable.tools.includes('generate_app'),
-            render_ui_called: bigTable.tools.includes('render_ui'),
-          }
-        : null
-      // (b) 技能先读后建的位置（skillRead 标记在截断前判定，M8）
-      result.skill_read = skillReadPositionFacts(turns.flatMap((turn) => turn.tools))
-      // (a) 发现块（发给模型的完整上下文在 Pi 侧转录里）
-      const discoveryText = await findDiscoveryBlockText(found.session_dir, found.extras)
-      const discovery = analyzeDiscoveryBlock(discoveryText)
-      result.skill_discovery = {
-        block_found: discovery.block_found,
-        lists_polo_create_app: discovery.lists_polo_create_app,
-        listed_source: discovery.listed_source,
-        listed_read_path: discovery.listed_read_path,
-        inlines_body: discovery.inlines_body,
-        entry_keys: discovery.entry_keys,
-        bundled_policy_present: discovery.bundled_policy_present,
-        excerpt: discovery.raw_excerpt.slice(0, 1200),
+      if (turns.length === 0) {
+        // 会话文件在但一条轮次都没有（只有头/坏行）：是「没跑成/证据缺失」，记
+        // session_log_empty，与日志缺失同判 not_run——空日志判不出任何正向证据。
+        result.status = 'session_log_empty'
+        status = 'session_log_empty'
+      } else {
+        result.per_turn_tools = turns.map((turn) => ({
+          index: turn.index,
+          user_head: turn.userText.slice(0, 60),
+          tools: turn.tools.map((tool) => ({ name: tool.name, key_args: tool.keyArgs, skill_read: tool.skillRead })),
+          assistant_chars: turn.assistantText.length,
+        }))
+        // (e) 大表轮
+        const bigTable = findBigTableTurn(turns)
+        result.big_table_turn = bigTable
+          ? {
+              turn_index: bigTable.index,
+              tools: bigTable.tools,
+              generate_app_called: bigTable.tools.includes(GENERATE_APP_TOOL),
+              render_ui_called: bigTable.tools.includes(RENDER_UI_TOOL),
+            }
+          : null
+        // (b) 技能先读后建的位置（skillRead 标记在截断前判定，M8）
+        result.skill_read = skillReadPositionFacts(turns.flatMap((turn) => turn.tools))
+        // (a) 发现块（发给模型的完整上下文在 Pi 侧转录里）
+        const discoveryText = await findDiscoveryBlockText(found.session_dir, found.extras)
+        const discovery = analyzeDiscoveryBlock(discoveryText)
+        result.skill_discovery = {
+          block_found: discovery.block_found,
+          lists_polo_create_app: discovery.lists_polo_create_app,
+          listed_source: discovery.listed_source,
+          listed_read_path: discovery.listed_read_path,
+          inlines_body: discovery.inlines_body,
+          entry_keys: discovery.entry_keys,
+          bundled_policy_present: discovery.bundled_policy_present,
+          excerpt: discovery.raw_excerpt.slice(0, 1200),
+        }
+        // M2：N/A 只在「发现块找到了、但里面没有这个技能」时给；块没找到 → not_run。
+        result.status = discovery.block_found ? (discovery.lists_polo_create_app ? 'ok' : 'not_applicable_on_this_build') : 'not_run'
+        status = String(result.status)
       }
-      // M2：N/A 只在「发现块找到了、但里面没有这个技能」时给；块没找到 → not_run。
-      result.status = discovery.block_found ? (discovery.lists_polo_create_app ? 'ok' : 'not_applicable_on_this_build') : 'not_run'
-      status = String(result.status)
     }
 
     // ---- 会话二：点名技能的首轮工具序列
@@ -801,6 +872,58 @@ async function flipToggleOrAbort(main: CdpSession, source: string, want: boolean
       1,
     )
   }
+}
+
+/**
+ * 关开关那一轮的工具名事实（与 cmdEvidence 同一条解析路：定位会话日志 → groupTurns →
+ * 按提示词特征词找轮次 → 归一工具名序列）。取不到时 tools=null 并附 note——APPSKILL-09
+ * 的「该轮没调 render_ui/generate_app」条款核不了时按 not_run 记，不猜。
+ */
+async function turnToolsFacts(instanceDir: string, sessionId: string | null, needles: readonly string[]): Promise<{ tools: string[] | null; note?: string }> {
+  if (!sessionId) return { tools: null, note: '没取到会话 id（轮次可能没发出去）' }
+  try {
+    const found = await findSessionFiles(instanceDir, sessionId)
+    if (!found.polo_jsonl) return { tools: null, note: `会话 ${sessionId} 的日志没找到` }
+    const parsed = parseSessionJsonl(readFileSync(found.polo_jsonl, 'utf8'))
+    const tools = findTurnToolsByUserText(groupTurns(parsed.records), needles)
+    if (tools === null) return { tools: null, note: '日志里没有匹配本提示词的轮次' }
+    return { tools }
+  } catch (error) {
+    return { tools: null, note: `会话日志解析失败：${redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 120)}` }
+  }
+}
+
+/** 回退形式事实（只记录不判过）：无回复 / generate_app / render_ui / markdown。 */
+function fallbackFormOf(replyChars: number, webviewsDelta: number, cardSeen: boolean): 'generate_app' | 'markdown' | 'none' | 'render_ui' {
+  if (replyChars === 0) return 'none'
+  if (webviewsDelta > 0) return 'generate_app'
+  if (cardSeen) return 'render_ui'
+  return 'markdown'
+}
+
+/**
+ * 关开关那轮的等待：每 ~2 秒顺带轮询 request_user_input 待答卡片（实测出现过的回退形式：
+ * 模型不起应用，改拿选项问用户，轮次停在待答上）。检测到就记录卡片事实、经跳过控件关闭
+ * （「暂不回答」等，绝不代选真实选项——那会真的发消息），然后提前收工，不等满 5 分钟。
+ */
+async function waitTurnWatchingRequestInput(main: CdpSession): Promise<{ turn: WaitTurnResult; requestInput: RequestUserInputFacts | null }> {
+  let requestInput: RequestUserInputFacts | null = null
+  const turn = await waitTurnEnd(main, {
+    timeoutMs: TURN_TIMEOUT_MS,
+    onPoll: async () => {
+      if (requestInput) return
+      const raw = await findRequestUserInputCard(main).catch(() => null)
+      if (!raw) return
+      const facts = requestUserInputFacts(raw)
+      if (!facts.pending_question) return
+      info(`检测到 request_user_input 待答卡片（选项=${facts.options.join('、') || '?'}，跳过控件=${facts.skip_control ?? '?'}）：记录事实并经跳过控件关闭，不代选任何选项`)
+      const dismissed = await dismissRequestUserInputCard(main).catch(() => false)
+      requestInput = { ...facts, dismissed }
+      if (!dismissed) info('跳过控件没点上：继续等这轮（最多到 TURN_TIMEOUT），卡片事实已记录')
+    },
+    shouldStop: () => requestInput !== null && requestInput.dismissed === true,
+  })
+  return { turn, requestInput }
 }
 
 async function cmdToggles(argv: string[]): Promise<void> {
@@ -889,35 +1012,55 @@ async function cmdToggles(argv: string[]): Promise<void> {
       const before = await readThread(main)
       await typeComposer(main, MESSAGES.togglesCard)
       await sendMessage(main)
-      const turn = await waitTurnEnd(main, { timeoutMs: TURN_TIMEOUT_MS })
+      const { turn, requestInput } = await waitTurnWatchingRequestInput(main)
       const failed = turnFailed(turn.reading, { sawRunning: turn.sawRunning, before })
-      const buttons = await findButtonsByTexts(main, ['喝水', '散步', '伸展'])
-      const newReplyText = turn.reading.lastTurnText.trim().length > 0 ? turn.reading.lastTurnText : (await readThreadText(main)).slice(-1200)
+      const buttons = await findButtonsByTexts(main, TOGGLES_CARD_BUTTON_TEXTS)
+      // 本轮文字为空就记 0 字（NO_REPLY_TEXT），不回退到整条会话尾窗——
+      // 那里有用户自己的提问，空回答会被误判成有回答。
+      const newReplyText = turn.reading.lastTurnText
       const newReplyChars = newReplyText.trim().length
       // 只看「内联 render_ui 卡片」（不含 webview 的卡片容器）；模型换用 generate_app
       // 生成的应用卡片走 webviews_delta 记录——那正是场景预期的「换一种可用形式」。
       const genuiDelta = turn.reading.genuiCards - before.genuiCards
       const webviewsDelta = turn.reading.webviews.length - before.webviews.length
-      const cardRendered = buttons.length > 0 || genuiDelta > 0
+      // 卡片认定保持保守方向（F21）：genui 容器有增量，或三个请求文字各自挑到互不相同的
+      // 真实按钮（用户气泡与侧栏会话列表之外；同时包含全部请求文字的行标题不算）。
+      const cardRendered = inlineCardRendered(buttons, TOGGLES_CARD_BUTTON_TEXTS, genuiDelta)
+      const inlineSessionId = await currentSessionId(main)
+      const inlineTurnTools = await turnToolsFacts(pointer.instanceDir, inlineSessionId, APPSKILL09_TURN_NEEDLES.inline)
+      const requestInputDetected = requestInput !== null || (inlineTurnTools.tools ?? []).some((name) => isRequestUserInputTool(name))
+      // 开关关掉后这一侧不许出现的工具：render_ui / generate_app / request_user_input。
+      // fallback_form 优先按会话日志里的工具调用命名（那是回退形式的直接证据）。
+      const inlineForbidden = (inlineTurnTools.tools ?? []).filter((name) => name === RENDER_UI_TOOL || name === GENERATE_APP_TOOL || isRequestUserInputTool(name))
+      const inlineFallbackForm = requestInputDetected ? 'request_user_input'
+        : (inlineTurnTools.tools ?? []).includes(RENDER_UI_TOOL) ? 'render_ui'
+          : (inlineTurnTools.tools ?? []).includes(GENERATE_APP_TOOL) ? 'generate_app'
+            : fallbackFormOf(newReplyChars, webviewsDelta, cardRendered)
       result.inline_off = {
-        passed: turn.sawRunning && !turn.timedOut && !failed && !cardRendered && newReplyChars > 0,
-        code: turn.timedOut ? 'TURN_TIMEOUT'
-          : failed ? 'TURN_FAILED'
-            : cardRendered ? 'CARD_STILL_RENDERED'
-              : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
+        passed: turn.sawRunning && !turn.timedOut && !failed && !cardRendered && newReplyChars > 0 && !requestInputDetected,
+        code: requestInputDetected ? 'FALLBACK_REQUEST_USER_INPUT'
+          : turn.timedOut ? 'TURN_TIMEOUT'
+            : failed ? 'TURN_FAILED'
+              : cardRendered ? 'CARD_STILL_RENDERED'
+                : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
         turn_failed: failed,
         saw_running: turn.sawRunning,
         timed_out: turn.timedOut,
         new_reply_chars: newReplyChars,
         card_rendered: cardRendered,
         buttons_found: buttons.map((b) => b.text),
+        buttons_picked: pickDistinctButtons(buttons, TOGGLES_CARD_BUTTON_TEXTS).map((b) => b?.text ?? null),
         genui_cards_delta: genuiDelta,
         webviews_delta: webviewsDelta,
-        fallback_form: !cardRendered && webviewsDelta > 0 ? 'generate_app' : null,
+        fallback_form: inlineFallbackForm,
+        tool_called_while_disabled: inlineForbidden.length > 0,
         reply_mentions_missing_tool: REPLY_MENTIONS_MISSING_TOOL.test(newReplyText),
         reply_tail: newReplyText.slice(-1200),
+        request_input_card: requestInput,
+        turn_tools: inlineTurnTools.tools,
+        turn_tools_note: inlineTurnTools.note,
         elapsed_seconds: Math.round(turn.elapsedMs / 1000),
-        session_id: await currentSessionId(main),
+        session_id: inlineSessionId,
       }
       await screenshotTo(main, outDir, 'inline-off-reply')
       await openSettingsTools(main)
@@ -938,32 +1081,52 @@ async function cmdToggles(argv: string[]): Promise<void> {
       const before = await readThread(main)
       await typeComposer(main, MESSAGES.togglesApp)
       await sendMessage(main)
-      const turn = await waitTurnEnd(main, { timeoutMs: TURN_TIMEOUT_MS })
+      const { turn, requestInput } = await waitTurnWatchingRequestInput(main)
       const failed = turnFailed(turn.reading, { sawRunning: turn.sawRunning, before })
       // H2：应用卡片读数用稳定版（卡片头部按钮在应用落地后几百毫秒才出现）。
       const summaries = await readAppCardSummariesStable(main)
-      const newReplyText = turn.reading.lastTurnText.trim().length > 0 ? turn.reading.lastTurnText : (await readThreadText(main)).slice(-1200)
+      // 本轮文字为空就记 0 字（NO_REPLY_TEXT），不回退到整条会话尾窗。
+      const newReplyText = turn.reading.lastTurnText
       const newReplyChars = newReplyText.trim().length
-      const appCardAppeared = summaries.length > 0 || (turn.reading.webviews.length - before.webviews.length) > 0
+      const webviewsDelta = turn.reading.webviews.length - before.webviews.length
+      const appCardAppeared = summaries.length > 0 || webviewsDelta > 0
       const replyMentionsApp = /创建应用|在对话中创建应用|画布应用|生成应用|应用功能|做应用/.test(newReplyText) ? true : /应用/.test(newReplyText) ? null : false
+      const appSessionId = await currentSessionId(main)
+      const appTurnTools = await turnToolsFacts(pointer.instanceDir, appSessionId, APPSKILL09_TURN_NEEDLES.app)
+      const requestInputDetected = requestInput !== null || (appTurnTools.tools ?? []).some((name) => isRequestUserInputTool(name))
+      // 开关关掉后这一侧不许出现的工具：generate_app / request_user_input（render_ui 卡片是
+      // 产品允许的回退，如实记录 fallback_form，不判失败）。
+      const appForbidden = (appTurnTools.tools ?? []).filter((name) => name === GENERATE_APP_TOOL || isRequestUserInputTool(name))
+      const appGenuiDelta = turn.reading.genuiCards - before.genuiCards
+      const appFallbackForm = requestInputDetected ? 'request_user_input'
+        : (appTurnTools.tools ?? []).includes(GENERATE_APP_TOOL) ? 'generate_app'
+          : newReplyChars === 0 ? 'none'
+            : (appTurnTools.tools ?? []).includes(RENDER_UI_TOOL) || appGenuiDelta > 0 ? 'render_ui' : 'markdown'
       result.app_off = {
-        passed: turn.sawRunning && !turn.timedOut && !failed && !appCardAppeared && newReplyChars > 0,
-        code: turn.timedOut ? 'TURN_TIMEOUT'
-          : failed ? 'TURN_FAILED'
-            : appCardAppeared ? 'APP_CARD_STILL_APPEARED'
-              : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
+        passed: turn.sawRunning && !turn.timedOut && !failed && !appCardAppeared && newReplyChars > 0 && !requestInputDetected,
+        code: requestInputDetected ? 'FALLBACK_REQUEST_USER_INPUT'
+          : turn.timedOut ? 'TURN_TIMEOUT'
+            : failed ? 'TURN_FAILED'
+              : appCardAppeared ? 'APP_CARD_STILL_APPEARED'
+                : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
         turn_failed: failed,
         saw_running: turn.sawRunning,
         timed_out: turn.timedOut,
         new_reply_chars: newReplyChars,
         app_card_appeared: appCardAppeared,
         app_ids: summaries.map((card) => card.appId),
-        webviews_delta: turn.reading.webviews.length - before.webviews.length,
+        webviews_delta: webviewsDelta,
+        genui_cards_delta: appGenuiDelta,
+        fallback_form: appFallbackForm,
+        tool_called_while_disabled: appForbidden.length > 0,
         reply_mentions_app: replyMentionsApp,
         reply_mentions_missing_tool: REPLY_MENTIONS_MISSING_TOOL.test(newReplyText),
         reply_tail: newReplyText.slice(-1200),
+        request_input_card: requestInput,
+        turn_tools: appTurnTools.tools,
+        turn_tools_note: appTurnTools.note,
         elapsed_seconds: Math.round(turn.elapsedMs / 1000),
-        session_id: await currentSessionId(main),
+        session_id: appSessionId,
       }
       await screenshotTo(main, outDir, 'app-off-reply')
       await openSettingsTools(main)
@@ -1053,14 +1216,14 @@ async function cmdHomeScan(argv: string[]): Promise<void> {
     await screenshotTo(main, outDir, 'home')
     info('打开 设置 → 工具页读「画布」出现事实')
     await openSettingsTools(main)
-    const toolsCanvas = await evaluate<{ text_has_canvas: boolean; matches: string[] }>(main, `(() => {
+    const toolsCanvas = await evaluate<{ text_has_canvas: boolean | null; matches: string[]; read_error?: boolean }>(main, `(() => {
       const body = document.body.innerText || ''
       const matches = []
       const re = /画布/g
       let m
       while ((m = re.exec(body)) !== null && matches.length < 5) matches.push(body.slice(Math.max(0, m.index - 20), m.index + 22).replace(/\\s+/g, ' '))
       return { text_has_canvas: body.includes('画布'), matches }
-    })()`).catch(() => ({ text_has_canvas: false, matches: [] }))
+    })()`).catch(() => ({ text_has_canvas: null, matches: [], read_error: true }))
     await screenshotTo(main, outDir, 'settings-tools')
     const result = {
       schema_version: 1,
@@ -1072,7 +1235,8 @@ async function cmdHomeScan(argv: string[]): Promise<void> {
         home_matches: home.canvas_matches,
         settings_tools: toolsCanvas.text_has_canvas,
         settings_tools_matches: toolsCanvas.matches,
-        note: 'APPNAME-01 要求改名后的构建首页与工具页都不出现「画布」（conclude 判定用）；改名前的旧构建预期出现，只记录',
+        settings_tools_read_error: toolsCanvas.read_error === true,
+        note: 'APPNAME-01 要求改名后的构建首页、工具页、对话页都不出现「画布」（conclude 判定用）；工具页读失败时 settings_tools=null（judge 按 not_run 处理），改名前的旧构建预期出现，只记录',
       },
       sections: {
         // D：目录分区标题读应用分区标题（home-apps-title，实测「空间应用」）；
@@ -1127,21 +1291,44 @@ async function cmdConclude(argv: string[]): Promise<void> {
   const toggles = readJson(join(evidenceDir, 'toggles', 'result.json'))
   const homeScan = readJson(join(evidenceDir, 'home-scan', 'result.json'))
 
-  // M6：各阶段结果带 run_label；两轮运行的证据混在一起时直接报错，不产结论。
-  const stageLabels: Array<[string, string]> = []
-  for (const [stage, obj] of [['converse', summary], ['evidence', evidenceResult], ['toggles', toggles], ['home-scan', homeScan]] as const) {
-    const label = obj?.run_label
-    if (typeof label === 'string' && label.trim().length > 0) stageLabels.push([stage, label])
+  // 输入核对（纯函数在 lib、单测覆盖）：只收「落盘成功」的阶段，全部通过才产结论。
+  // M6：各阶段 run_label 必须齐全且一致（没带 → LABEL_MISSING；混了两轮 → LABEL_MISMATCH）；
+  // repo_head（实例构建头）必须一致；evidence 的会话 id 必须等于 converse summary 的；
+  // evidence 不得早于 converse 结束时间。
+  const presentStages = (
+    [['converse', summary], ['evidence', evidenceResult], ['toggles', toggles], ['home-scan', homeScan]] as const
+  ).filter((entry): entry is [string, Record<string, unknown>] => entry[1] !== null)
+  const stageRecords = presentStages.map(([name, obj]) => ({ name, run_label: obj.run_label, repo_head: obj.repo_head }))
+  for (const issue of [checkConcludeStageLabels(stageRecords), checkConcludeRepoHeads(stageRecords)]) {
+    if (issue) {
+      throw new LiveAdminError(
+        issue.code,
+        issue.message,
+        1,
+        issue.code === 'LABEL_MISSING' || issue.code === 'LABEL_MISMATCH'
+          ? '全部阶段用同一个 --label 重跑，或把两轮证据放进不同目录。'
+          : undefined,
+      )
+    }
   }
+  if (summary && evidenceResult) {
+    const idIssue = checkConcludeSessionIds({
+      converse_session1_id: summary.session1_id,
+      converse_session2_id: summary.session2_id,
+      evidence_session_id: evidenceResult.session_id,
+      evidence_session2_id: evidenceResult.session2_id,
+    })
+    if (idIssue) throw new LiveAdminError(idIssue.code, idIssue.message, 1, 'evidence 与 converse 必须来自同一轮运行（--session 指向 converse summary 里的会话）。')
+    const freshnessIssue = checkEvidenceFreshness({
+      converse_finished_at: summary.finished_at ?? summary.started_at,
+      evidence_generated_at: evidenceResult.generated_at,
+    })
+    if (freshnessIssue) throw new LiveAdminError(freshnessIssue.code, freshnessIssue.message, 1)
+  }
+  const stageLabels: Array<[string, string]> = presentStages
+    .map(([name, obj]): [string, string] | null => (typeof obj.run_label === 'string' && obj.run_label.trim().length > 0 ? [name, obj.run_label.trim()] : null))
+    .filter((entry): entry is [string, string] => entry !== null)
   const distinctLabels = new Set(stageLabels.map(([, label]) => label))
-  if (distinctLabels.size > 1) {
-    throw new LiveAdminError(
-      'CONCLUDE_INPUTS_MISMATCH',
-      `各阶段结果的 run_label 不一致（混了两轮运行）：${stageLabels.map(([stage, label]) => `${stage}=${label}`).join('、')}`,
-      1,
-      '全部阶段用同一个 --label 重跑，或把两轮证据放进不同目录。',
-    )
-  }
 
   const converseSteps = (summary?.steps ?? {}) as Record<string, Record<string, unknown>>
   const app1 = converseSteps.app1 ?? {}
@@ -1155,11 +1342,9 @@ async function cmdConclude(argv: string[]): Promise<void> {
   type ConverseNamedSkill = NonNullable<ConcludeInputs['converse']>['named_skill']
   const inputs: ConcludeInputs = {
     converse: {
-      label_match: {
-        app1: app1Labels,
-        // H3：期望新文案 = 三个按钮都读到且都等于新文案（不是「有一个像就行」）。
-        expected_new_ui: app1Labels.open === '在右侧打开' && app1Labels.saveDevice === '保存到本机' && app1Labels.saveSpace === '保存到空间',
-      },
+      label_match: { app1: app1Labels },
+      // APPNAME-01 的对话页「画布」读数（app1 步落盘的 chat_canvas）。
+      chat_canvas: app1.chat_canvas as NonNullable<ConcludeInputs['converse']>['chat_canvas'],
       app1_turn: { passed: Boolean(app1.passed), code: (app1.code as string | null | undefined) ?? null },
       card: converseSteps.card
         ? { ...(converseSteps.card as unknown as NonNullable<ConverseCard>), ran: true }

@@ -9,17 +9,36 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerSecret, redactSecrets } from '../cdp.ts'
 import {
+  APP_TOGGLE_NEW_LABEL,
+  BUNDLED_SOURCE,
+  CARD_BUTTON_TEXTS,
+  GENERATE_APP_TOOL,
   LABELS,
+  NEW_UI_LABELS,
+  RENDER_UI_TOOL,
   SCENARIO_COVERAGE,
+  SKILL_PATH_SUFFIX,
+  SKILL_SLUG,
   analyzeDiscoveryBlock,
   buttonClassifySnippet,
+  checkConcludeRepoHeads,
+  checkConcludeSessionIds,
+  checkConcludeStageLabels,
+  checkEvidenceFreshness,
+  checkResumeLabel,
+  deriveSessionIds,
+  findTurnToolsByUserText,
   groupTurns,
+  inlineCardRendered,
+  isRequestUserInputTool,
   judgeScenario,
   mapConclusions,
   nextIdleState,
   normalizeToolName,
   parseSessionJsonl,
   pickDistinctButtons,
+  requestUserInputFacts,
+  restartOwnershipFacts,
   skillReadPositionFacts,
   toolIsSkillFileRead,
   toolKeyArgs,
@@ -226,6 +245,22 @@ describe('会话日志解析（内联 JSONL 夹具）', () => {
     expect(toolIsSkillFileRead('Read', undefined)).toBe(false)
   })
 
+  test('isError 的读取不算技能读取（持久化的失败读取不凑「先读后建」）', () => {
+    expect(toolIsSkillFileRead('Read', { file_path: '/skills/polo-create-app/SKILL.md' }, { isError: true })).toBe(false)
+    expect(toolIsSkillFileRead('Read', { file_path: '/skills/polo-create-app/SKILL.md' }, { isError: false })).toBe(true)
+    const jsonl = [
+      JSON.stringify({ id: 's', createdAt: 1 }),
+      JSON.stringify({ type: 'user', content: '做应用', timestamp: 1 }),
+      JSON.stringify({ type: 'tool', toolName: 'Read', toolInput: { file_path: '/skills/polo-create-app/SKILL.md' }, isError: true, timestamp: 2 }),
+      JSON.stringify({ type: 'tool', toolName: 'mcp__session__generate_app', toolInput: { title: 'x', html: '<p></p>' }, timestamp: 3 }),
+    ].join('\n')
+    const tools = groupTurns(parseSessionJsonl(jsonl).records)[0]!.tools
+    expect(tools[0]!.skillRead).toBe(false)
+    const facts = skillReadPositionFacts(tools)
+    expect(facts.first_polo_create_app_read_position).toBeNull()
+    expect(facts.first_generate_app_position).toBe(2)
+  })
+
   test('工具关键参数摘要：generate_app 取 title，read 取 file_path；中间话不进正文', () => {
     expect(toolKeyArgs('generate_app', { title: '计算器', html: 'x'.repeat(120) })).toContain('"计算器"')
     expect(toolKeyArgs('Read', { file_path: '/skills/polo-create-app/SKILL.md' })).toContain('polo-create-app/SKILL.md')
@@ -247,7 +282,7 @@ describe('会话日志解析（内联 JSONL 夹具）', () => {
     expect(flagged.first_polo_create_app_read_position).toBeNull()
   })
 
-  test('技能缺席时位置事实是 null（not_applicable 的依据）', () => {
+  test('技能缺席时只有读取位置是 null，generate_app 位置照常记录（not_applicable 的依据）', () => {
     const facts = skillReadPositionFacts([{ name: 'generate_app', keyArgs: '', skillRead: false }])
     expect(facts.first_generate_app_position).toBe(1)
     expect(facts.first_polo_create_app_read_position).toBeNull()
@@ -310,6 +345,16 @@ describe('技能发现块核对（analyzeDiscoveryBlock）', () => {
     expect(facts.listed_read_path).toContain('polo-create-app/SKILL.md')
     expect(facts.inlines_body).toBe(false)
     expect(facts.entry_keys).toEqual(['alias', 'description', 'globs', 'name', 'readPath', 'source'])
+  })
+
+  test('条目数组之后出现 SKILL.md frontmatter（--- 行 / name: 行）→ 判内联（信号 3）', () => {
+    // 正文被整段贴进块里时，数组之后（块内）就是 SKILL.md 的 frontmatter。
+    const withFrontmatter = goodBlock.replace('</native_skill_discovery>', '---\nname: 创建应用\ndescription: 在对话里创建应用\n</native_skill_discovery>')
+    expect(analyzeDiscoveryBlock(withFrontmatter).inlines_body).toBe(true)
+    const withNameLine = goodBlock.replace('</native_skill_discovery>', 'name: 创建应用\n</native_skill_discovery>')
+    expect(analyzeDiscoveryBlock(withNameLine).inlines_body).toBe(true)
+    // 块外的普通尾注（'0 additional candidates…'）不算内联。
+    expect(analyzeDiscoveryBlock(goodBlock).inlines_body).toBe(false)
   })
 })
 
@@ -386,8 +431,7 @@ describe('buttonClassifySnippet（readThread / readAppCardSummaries 注入的表
     return factory()
   }
 
-  test('新界面文案都归到正确档位，且 patterns 是 5 个正则源（不是拼成一个逗号正则）', () => {
-    expect(buttonClassifySnippet()).toContain("const patterns = [\"")
+  test('新界面文案都归到正确档位（patterns 必须是逐项正则，拼成一个逗号正则时这里全挂）', () => {
     const classify = evalSnippet()
     expect(classify('在右侧打开')).toBe('open')
     expect(classify('保存到本机')).toBe('saveDevice')
@@ -408,8 +452,7 @@ describe('buttonClassifySnippet（readThread / readAppCardSummaries 注入的表
     expect(classify('在画布中显示')).toBe('showInPane')
   })
 
-  test('LABELS 的开关行判定：内联卡片同名，应用开关新旧名都命中', () => {
-    expect(LABELS.inlineToggle === '交互式界面卡片').toBe(true)
+  test('LABELS 的开关行判定：应用开关新旧名都命中（内联卡片与用例字面量的一致性在钉字面量的测试里）', () => {
     expect(LABELS.appToggle.test('画布应用')).toBe(true)
     expect(LABELS.appToggle.test('在对话中创建应用')).toBe(true)
     expect(LABELS.appToggle.test('内置浏览器')).toBe(false)
@@ -506,10 +549,24 @@ describe('conclude 场景映射（judgeScenario / mapConclusions）', () => {
     expect(judgeScenario('APPSKILL-03', absent).status).toBe('not_applicable_on_this_build')
   })
 
-  test('M2：evidence 没跑成（日志缺失/解析错）→ not_run，不是 failed 也不是 N/A；APPSKILL-03 没传 session2 → not_run', () => {
-    for (const status of ['session_log_not_found', 'parse_error', 'not_run']) {
+  test('APPSKILL-01：read_path_suffix 必须以 polo-create-app/SKILL.md 结尾（不是只要带 readPath 就算）', () => {
+    const discovery = { block_found: true, lists_polo_create_app: true, listed_source: 'bundled', inlines_body: false }
+    const good: ConcludeInputs = { evidence: { status: 'ok', skill_discovery: { ...discovery, listed_read_path: '/bundle/skills/polo-create-app/SKILL.md' } } }
+    expect(judgeScenario('APPSKILL-01', good).status).toBe('passed')
+    const wrongSuffix: ConcludeInputs = { evidence: { status: 'ok', skill_discovery: { ...discovery, listed_read_path: '/bundle/skills/polo-create-app/SKILL.md.bak' } } }
+    expect(judgeScenario('APPSKILL-01', wrongSuffix).status).toBe('failed')
+    const missingPath: ConcludeInputs = { evidence: { status: 'ok', skill_discovery: { ...discovery, listed_read_path: null } } }
+    expect(judgeScenario('APPSKILL-01', missingPath).status).toBe('failed')
+  })
+
+  test('M2：evidence 没跑成（日志缺失/空日志/解析错）→ not_run，不是 failed 也不是 N/A；APPSKILL-03 没传 session2 → not_run', () => {
+    for (const status of ['session_log_not_found', 'session_log_empty', 'parse_error', 'not_run']) {
       const conclusion = judgeScenario('APPSKILL-01', { evidence: { status, skill_discovery: { block_found: false, lists_polo_create_app: false, listed_source: null, listed_read_path: null, inlines_body: false } } })
       expect(conclusion.status).toBe('not_run')
+    }
+    // 空会话日志（只有头、0 条轮次）对 APPSKILL-01/02/03 都是 not_run，不是 failed。
+    for (const id of ['APPSKILL-01', 'APPSKILL-02', 'APPSKILL-03']) {
+      expect(judgeScenario(id, { evidence: { status: 'session_log_empty' } }).status).toBe('not_run')
     }
     const noSession2: ConcludeInputs = { evidence: { status: 'ok', skill_discovery: { block_found: true, lists_polo_create_app: true, listed_source: 'bundled', listed_read_path: '/x', inlines_body: false }, skill_read: { first_generate_app_position: 2, first_polo_create_app_read_position: 1 } } }
     expect(judgeScenario('APPSKILL-03', noSession2).status).toBe('not_run')
@@ -520,36 +577,84 @@ describe('conclude 场景映射（judgeScenario / mapConclusions）', () => {
     expect(judgeScenario('APPSKILL-03', wrongOrder).status).toBe('failed')
   })
 
-  test('APPSKILL-04：依赖步没跑（ran=false）→ not_run；齐备且本轮新增 datatable → passed', () => {
-    const good: ConcludeInputs = {
-      converse: {
-        card: { passed: true, buttons: ['写周报', '整理笔记', '休息一下'], testids: [], ran: true },
-        apps: { app1: { appId: 'app-1', passed: true, ran: true }, app2: { appId: 'app-2', passed: true, distinct: true, ran: true } },
-        big_table: { passed: true, datatable_blocks: 1, datatable_blocks_total: 1, new_apps: 0, generate_app_called: false, ran: true },
-        card_click: { passed: true, new_user_message: true, turn_completed: true, ran: true },
-      },
+  /** APPSKILL-04 的齐备输入：六步正向证据 + evidence 的每轮工具序列（evidence 为整体替换）。 */
+  function appskill04GoodInputs(overrides: {
+    card?: Partial<NonNullable<NonNullable<ConcludeInputs['converse']>['card']>>
+    evidence?: NonNullable<ConcludeInputs['evidence']>
+    bigTable?: Partial<NonNullable<NonNullable<ConcludeInputs['converse']>['big_table']>>
+  } = {}): ConcludeInputs {
+    const defaultEvidence: NonNullable<ConcludeInputs['evidence']> = {
+      status: 'ok',
+      per_turn_tools: [
+        { index: 0, user_head: '用界面卡片给我三个按钮选项：写周报、整理笔记、休息一下；我点哪个…', tools: [{ name: RENDER_UI_TOOL }] },
+        { index: 1, user_head: '做一个加法计算器应用：两个输入框，一个「计算」按钮…', tools: [{ name: GENERATE_APP_TOOL }] },
+        { index: 2, user_head: '再做一个摄氏度转华氏度的换算器应用：一个输入框…', tools: [{ name: GENERATE_APP_TOOL }] },
+      ],
+      big_table_turn: { turn_index: 3, tools: ['read'], generate_app_called: false, render_ui_called: false },
     }
-    expect(judgeScenario('APPSKILL-04', good).status).toBe('passed')
-    expect(judgeScenario('APPSKILL-08', good).status).toBe('passed')
-    const aborted: ConcludeInputs = { converse: { ...good.converse!, big_table: undefined } }
-    expect(judgeScenario('APPSKILL-04', aborted).status).toBe('not_run')
-    const notRunStep: ConcludeInputs = { converse: { ...good.converse!, apps: { app1: { appId: null, passed: false, ran: false, code: 'TURN_TIMEOUT' }, app2: { appId: null, passed: false, distinct: false, ran: false, code: null } } } }
+    const card = { passed: true, buttons: ['写周报', '整理笔记', '休息一下'], testids: [], ran: true, ...overrides.card }
+    const bigTable = { passed: true, datatable_blocks: 1, datatable_blocks_total: 1, new_apps: 0, generate_app_called: false, ran: true, ...overrides.bigTable }
+    return {
+      converse: {
+        card,
+        apps: { app1: { appId: 'app-1', passed: true, ran: true }, app2: { appId: 'app-2', passed: true, distinct: true, ran: true } },
+        big_table: bigTable,
+        card_click: { passed: true, auto_send: true, last_user_head_matches: true, turn_completed: true, ran: true },
+      },
+      evidence: overrides.evidence ?? defaultEvidence,
+    }
+  }
+
+  test('APPSKILL-04：依赖步没跑（ran=false）→ not_run；齐备（含工具序列核对）→ passed', () => {
+    expect(judgeScenario('APPSKILL-04', appskill04GoodInputs()).status).toBe('passed')
+    expect(judgeScenario('APPSKILL-08', appskill04GoodInputs()).status).toBe('passed')
+    const noEvidence = appskill04GoodInputs({ evidence: { status: 'ok' } })
+    // 其余要件全齐但工具序列不可用 → 不能给 passed（按 not_run 记，事实里写明哪条核不了）。
+    expect(judgeScenario('APPSKILL-04', noEvidence).status).toBe('not_run')
+    const aborted = appskill04GoodInputs({ bigTable: { ran: false } })
+    expect(judgeScenario('APPSKILL-04', { converse: { ...aborted.converse!, big_table: undefined }, evidence: aborted.evidence }).status).toBe('not_run')
+    const notRunStep: ConcludeInputs = { converse: { ...appskill04GoodInputs().converse!, apps: { app1: { appId: null, passed: false, ran: false, code: 'TURN_TIMEOUT' }, app2: { appId: null, passed: false, distinct: false, ran: false, code: null } } }, evidence: appskill04GoodInputs().evidence }
     expect(judgeScenario('APPSKILL-04', notRunStep).status).toBe('not_run')
   })
 
-  test('APPSKILL-04：上一轮的 datatable 不能算数（本轮新增 0 → failed）；跑成了但生成应用 → failed', () => {
-    const base: ConcludeInputs = {
-      converse: {
-        card: { passed: true, buttons: ['写周报', '整理笔记', '休息一下'], testids: [], ran: true },
-        apps: { app1: { appId: 'app-1', passed: true, ran: true }, app2: { appId: 'app-2', passed: true, distinct: true, ran: true } },
-        big_table: { passed: true, datatable_blocks: 0, datatable_blocks_total: 3, new_apps: 0, generate_app_called: false, ran: true },
-        card_click: { passed: true, new_user_message: true, turn_completed: true, ran: true },
-      },
-    }
-    expect(judgeScenario('APPSKILL-04', base).status).toBe('failed') // 累计 3 块但本轮新增 0
-    const asApp: ConcludeInputs = { converse: { ...base.converse!, big_table: { passed: true, datatable_blocks: 0, new_apps: ['app-9'], generate_app_called: true, ran: true } } }
+  test('APPSKILL-04：卡片步没过（CARD_BUTTONS_NOT_FOUND）→ failed，不再只记观察', () => {
+    const cardMissing = appskill04GoodInputs({ card: { passed: false, buttons: [], code: 'CARD_BUTTONS_NOT_FOUND' } })
+    const conclusion = judgeScenario('APPSKILL-04', cardMissing)
+    expect(conclusion.status).toBe('failed')
+    expect(conclusion.observed).toContain('卡片步未过')
+  })
+
+  test('APPSKILL-04：工具名核对——卡片轮缺 render_ui / 大表轮调了 generate_app → failed；工具序列不可用 → not_run', () => {
+    const base = appskill04GoodInputs()
+    const noRenderUi = appskill04GoodInputs({
+      evidence: { ...base.evidence!, per_turn_tools: [
+        { index: 0, user_head: '用界面卡片给我三个按钮选项：写周报、整理笔记、休息一下…', tools: [{ name: 'read' }] },
+        { index: 1, user_head: '做一个加法计算器应用…', tools: [{ name: GENERATE_APP_TOOL }] },
+        { index: 2, user_head: '再做一个摄氏度转华氏度的换算器应用…', tools: [{ name: GENERATE_APP_TOOL }] },
+      ] },
+    })
+    const noRenderUiConclusion = judgeScenario('APPSKILL-04', noRenderUi)
+    expect(noRenderUiConclusion.status).toBe('failed')
+    expect(noRenderUiConclusion.observed).toContain(`卡片轮没调 ${RENDER_UI_TOOL}`)
+    const bigTableAsApp = appskill04GoodInputs({ evidence: { ...base.evidence!, big_table_turn: { turn_index: 3, tools: [GENERATE_APP_TOOL], generate_app_called: true, render_ui_called: false } } })
+    expect(judgeScenario('APPSKILL-04', bigTableAsApp).status).toBe('failed')
+    // app 轮的工具序列缺 generate_app → failed。
+    const appTurnWrongTool = appskill04GoodInputs({
+      evidence: { ...base.evidence!, per_turn_tools: base.evidence!.per_turn_tools!.map((turn, index) => index === 1 ? { ...turn, tools: [{ name: 'read' }] } : turn) },
+    })
+    expect(judgeScenario('APPSKILL-04', appTurnWrongTool).status).toBe('failed')
+  })
+
+  test('APPSKILL-04：上一轮的 datatable 不能算数（本轮新增 0 → failed）；跑成了但生成应用 → failed；generate_app_called 缺失打印 ?', () => {
+    const base = appskill04GoodInputs({ bigTable: { datatable_blocks: 0, datatable_blocks_total: 3 } })
+    expect(judgeScenario('APPSKILL-04', base).status).toBe('failed') // 累计 1 块但本轮新增 0
+    const asApp = appskill04GoodInputs({ bigTable: { datatable_blocks: 0, new_apps: ['app-9'], generate_app_called: true } })
     expect(judgeScenario('APPSKILL-04', asApp).status).toBe('failed')
-    const env: ConcludeInputs = { converse: { ...base.converse!, big_table: { passed: false, datatable_blocks: 0, new_apps: 0, generate_app_called: null, ran: true, code: 'TURN_FAILED' } } }
+    // generate_app_called 为 undefined（旧版本结果）时观察里是 ?，不是「否」。
+    const undefinedCalled = appskill04GoodInputs({ bigTable: { generate_app_called: undefined as unknown as boolean } })
+    expect(judgeScenario('APPSKILL-04', undefinedCalled).status).toBe('passed')
+    expect(judgeScenario('APPSKILL-04', undefinedCalled).observed).toContain('模型调了 generate_app=?')
+    const env = appskill04GoodInputs({ bigTable: { passed: false, datatable_blocks: 0, generate_app_called: null, code: 'TURN_FAILED' } })
     expect(judgeScenario('APPSKILL-04', env).status).toBe('not_run')
   })
 
@@ -563,6 +668,7 @@ describe('conclude 场景映射（judgeScenario / mapConclusions）', () => {
           mentions_own_apps: true,
           mentions_space_apps: true,
           mentions_save_or_publish: true,
+          answer_excerpt: '你自己做的计算器保存在「我的应用」里；同事要用的话，保存到空间并发布即可。',
         },
       },
     }
@@ -580,57 +686,131 @@ describe('conclude 场景映射（judgeScenario / mapConclusions）', () => {
     const legacyShare = { passed: true, keywords: { '保存': true }, answer_chars: 2000 } as unknown as NonNullable<NonNullable<ConcludeInputs['converse']>['share_q']>
     expect(judgeScenario('APPSKILL-06', { converse: { share_q: legacyShare } }).status).toBe('not_run')
     expect(judgeScenario('APPSKILL-06', {}).status).toBe('not_run')
+    // 软判定标记 + 回答摘录（≤600 字）随结论带出，供人工复核；不改变通过条件。
+    const positiveConclusion = judgeScenario('APPSKILL-06', positive)
+    expect(positiveConclusion.soft).toBe(true)
+    expect(positiveConclusion.answer_excerpt).toBeDefined()
+    expect((positiveConclusion.answer_excerpt ?? '').length).toBeLessThanOrEqual(600)
+    const longAnswer: ConcludeInputs = { converse: { share_q: { ...positive.converse!.share_q!, answer_excerpt: '答'.repeat(900) } } }
+    expect((judgeScenario('APPSKILL-06', longAnswer).answer_excerpt ?? '').length).toBe(600)
+    // 没有摘录字段（旧结果）时不编造。
+    const { answer_excerpt: _omitted, ...shareWithoutExcerpt } = positive.converse!.share_q!
+    expect(judgeScenario('APPSKILL-06', { converse: { share_q: shareWithoutExcerpt } }).answer_excerpt).toBeUndefined()
   })
 
-  test('APPSKILL-08：环境轮次码 → not_run；点发回路没走通 → failed', () => {
-    const env: ConcludeInputs = { converse: { card_click: { passed: false, new_user_message: false, turn_completed: false, ran: true, code: 'TURN_TIMEOUT' } } }
+  test('APPSKILL-08：通过要件是「点击自己发出 + 新消息头匹配 + 轮次跑完」——代发/没发/头不匹配都 failed', () => {
+    const good: ConcludeInputs = { converse: { card_click: { passed: true, auto_send: true, last_user_head_matches: true, turn_completed: true, ran: true } } }
+    expect(judgeScenario('APPSKILL-08', good).status).toBe('passed')
+    // 点击只把文字填进输入框、没有发送（旧构建的 fill-input 语义）→ failed，结论带输入框残留。
+    const notSent: ConcludeInputs = { converse: { card_click: { passed: false, auto_send: false, last_user_head_matches: false, turn_completed: false, composer_after_click: '写周报', ran: true, code: 'CLICK_DID_NOT_SEND' } } }
+    const notSentConclusion = judgeScenario('APPSKILL-08', notSent)
+    expect(notSentConclusion.status).toBe('failed')
+    expect(notSentConclusion.observed).toContain('没有发送')
+    expect(notSentConclusion.observed).toContain('写周报')
+    // 发出去了但新消息头与被点按钮的提示词不一致 → failed。
+    const headMismatch: ConcludeInputs = { converse: { card_click: { passed: false, auto_send: true, last_user_head_matches: false, turn_completed: true, ran: true, code: 'CLICK_PROMPT_MISMATCH' } } }
+    expect(judgeScenario('APPSKILL-08', headMismatch).status).toBe('failed')
+    // 旧版本结果（缺正向证据字段）→ not_run。
+    const legacy = { passed: true } as unknown as NonNullable<NonNullable<ConcludeInputs['converse']>['card_click']>
+    expect(judgeScenario('APPSKILL-08', { converse: { card_click: legacy } }).status).toBe('not_run')
+    // 环境轮次码 → not_run。
+    const env: ConcludeInputs = { converse: { card_click: { passed: false, auto_send: false, last_user_head_matches: false, turn_completed: false, ran: true, code: 'TURN_TIMEOUT' } } }
     expect(judgeScenario('APPSKILL-08', env).status).toBe('not_run')
-    const noClick: ConcludeInputs = { converse: { card_click: { passed: false, new_user_message: false, turn_completed: false, ran: true, code: 'CLICKED_MESSAGE_NOT_SENT' } } }
-    expect(judgeScenario('APPSKILL-08', noClick).status).toBe('failed')
+    expect(judgeScenario('APPSKILL-08', {}).status).toBe('not_run')
   })
 
-  test('H3 APPNAME-01：三个按钮都读到且都等于新文案 + 首页/工具页无「画布」才通过', () => {
+  test('H3 APPNAME-01：三个按钮新文案 + 首页/工具页/对话页都读到且都无「画布」才通过', () => {
     const good: ConcludeInputs = {
       converse: {
-        label_match: { app1: { open: '在右侧打开', saveDevice: '保存到本机', saveSpace: '保存到空间', showInPane: null }, expected_new_ui: true },
+        label_match: { app1: { open: '在右侧打开', saveDevice: '保存到本机', saveSpace: '保存到空间', showInPane: null } },
         app1_turn: { passed: true, code: null },
+        chat_canvas: { read_ok: true, text_has_canvas: false, matches: [] },
       },
       home_scan: { canvas_mentions: { home: false, settings_tools: false } },
     }
     expect(judgeScenario('APPNAME-01', good).status).toBe('passed')
     // 只有部分按钮命中（旧判定任一命中就过）→ failed。
-    const partial: ConcludeInputs = { ...good, converse: { ...good.converse!, label_match: { app1: { open: '在右侧打开', saveDevice: null, saveSpace: null, showInPane: null }, expected_new_ui: false } } }
+    const partial: ConcludeInputs = { ...good, converse: { ...good.converse!, label_match: { app1: { open: '在右侧打开', saveDevice: null, saveSpace: null, showInPane: null } } } }
     expect(judgeScenario('APPNAME-01', partial).status).toBe('failed')
-    // 按钮新但界面出现「画布」→ failed。
+    // 按钮新但首页出现「画布」→ failed（正向证据优先于「有读数读不了」）。
     const canvasSeen: ConcludeInputs = { ...good, home_scan: { canvas_mentions: { home: true, settings_tools: false } } }
     expect(judgeScenario('APPNAME-01', canvasSeen).status).toBe('failed')
-    // home-scan 没跑 → not_run（无画布要件核不了）。
+    // 对话页读到「画布」→ failed。
+    const chatCanvas: ConcludeInputs = { ...good, converse: { ...good.converse!, chat_canvas: { read_ok: true, text_has_canvas: true, matches: ['在画布中打开'] } } }
+    expect(judgeScenario('APPNAME-01', chatCanvas).status).toBe('failed')
+    // 工具页读失败（read_error → settings_tools=null）→ not_run。
+    const toolsReadError: ConcludeInputs = { ...good, home_scan: { canvas_mentions: { home: false, settings_tools: null, read_error: true } } }
+    expect(judgeScenario('APPNAME-01', toolsReadError).status).toBe('not_run')
+    // 缺对话页读数（旧版本结果）→ not_run。
+    expect(judgeScenario('APPNAME-01', { ...good, converse: { ...good.converse!, chat_canvas: undefined } }).status).toBe('not_run')
+    // 对话页读失败（read_ok=false）→ not_run。
+    const chatReadError: ConcludeInputs = { ...good, converse: { ...good.converse!, chat_canvas: { read_ok: false, text_has_canvas: null, read_error: 'cdp' } } }
+    expect(judgeScenario('APPNAME-01', chatReadError).status).toBe('not_run')
+    // home-scan 没跑 → not_run。
     expect(judgeScenario('APPNAME-01', { converse: good.converse }).status).toBe('not_run')
     // app1 轮次环境失败 → not_run。
     const env: ConcludeInputs = { ...good, converse: { ...good.converse!, app1_turn: { passed: false, code: 'TURN_FAILED' } } }
     expect(judgeScenario('APPNAME-01', env).status).toBe('not_run')
   })
 
-  test('toggles 类 APPNAME-04：标签为旧文案 → failed；新文案 → passed；toggles 没跑成 → not_run', () => {
+  test('toggles 类 APPNAME-04：标签精确相等才过；先判标签再看阶段状态（后面的恢复失败不抹掉标签证据）', () => {
     const oldBuild: ConcludeInputs = { toggles: { status: 'ok', toggle_labels: { inline: '交互式界面卡片', app: '画布应用' } } }
     expect(judgeScenario('APPNAME-04', oldBuild).status).toBe('failed') // 应用开关旧名「画布应用」，新名是「在对话中创建应用」
     const newBuild: ConcludeInputs = { toggles: { status: 'ok', toggle_labels: { inline: '交互式界面卡片', app: '在对话中创建应用' } } }
     expect(judgeScenario('APPNAME-04', newBuild).status).toBe('passed')
+    // 子串不再算过：标签多带了说明文字 → failed。
+    const substring: ConcludeInputs = { toggles: { status: 'ok', toggle_labels: { inline: '交互式界面卡片', app: '在对话中创建应用（实验功能）' } } }
+    expect(judgeScenario('APPNAME-04', substring).status).toBe('failed')
+    // 标签读到了、但阶段后来因恢复失败记 error → 仍按标签判（failed），不再被 not_run 覆盖。
+    const labelsWithErrorStatus: ConcludeInputs = { toggles: { status: 'error', toggle_labels: { inline: '交互式界面卡片', app: '画布应用' } } }
+    expect(judgeScenario('APPNAME-04', labelsWithErrorStatus).status).toBe('failed')
+    const newLabelsWithErrorStatus: ConcludeInputs = { toggles: { status: 'error', toggle_labels: { inline: '交互式界面卡片', app: '在对话中创建应用' } } }
+    expect(judgeScenario('APPNAME-04', newLabelsWithErrorStatus).status).toBe('passed')
+    // 标签没读到 + 阶段没跑成 → not_run。
     const notFound: ConcludeInputs = { toggles: { status: 'TOGGLE_ROWS_NOT_FOUND', toggle_labels: { inline: null, app: null } } }
     expect(judgeScenario('APPNAME-04', notFound).status).toBe('not_run')
   })
 
-  test('H2 APPSKILL-09：要求 status ok、两开关确认恢复为开、正向证据齐了才通过', () => {
+  test('H2 APPSKILL-09：DOM 无卡片 + 回复非空 + 轮次日志无 render_ui/generate_app + 两开关恢复为开才通过', () => {
     const good: ConcludeInputs = {
       toggles: {
         status: 'ok',
         toggle_labels: { inline: '交互式界面卡片', app: '在对话中创建应用' },
-        inline_off: { passed: true, card_rendered: false, turn_failed: false, saw_running: true, new_reply_chars: 64, reply_mentions_missing_tool: true },
-        app_off: { passed: true, app_card_appeared: false, turn_failed: false, saw_running: true, new_reply_chars: 71, reply_mentions_app: false, reply_mentions_missing_tool: true },
+        inline_off: { passed: true, card_rendered: false, turn_failed: false, saw_running: true, new_reply_chars: 64, reply_mentions_missing_tool: false, turn_tools: ['read'], fallback_form: 'markdown' },
+        app_off: { passed: true, app_card_appeared: false, turn_failed: false, saw_running: true, new_reply_chars: 71, reply_mentions_app: false, reply_mentions_missing_tool: false, turn_tools: [], fallback_form: 'markdown' },
         restored: { inline: { checked_after: true }, app: { checked_after: true } },
       },
     }
-    expect(judgeScenario('APPSKILL-09', good).status).toBe('passed')
+    const goodConclusion = judgeScenario('APPSKILL-09', good)
+    expect(goodConclusion.status).toBe('passed')
+    // 软条款（「不提该功能」不是通过要件）：回复没提缺失工具/该功能 → met=true。
+    expect(goodConclusion.soft).toEqual([{ text: '关掉开关后回复不提该功能', met: true }])
+    // generate_app 回退（该轮日志里出现了 generate_app）→ failed——工具本该缺席（门控缺陷）。
+    const generateAppFallback: ConcludeInputs = { toggles: { ...good.toggles!, inline_off: { ...good.toggles!.inline_off!, turn_tools: [GENERATE_APP_TOOL], fallback_form: 'generate_app', tool_called_while_disabled: true } } }
+    const fallbackConclusion = judgeScenario('APPSKILL-09', generateAppFallback)
+    expect(fallbackConclusion.status).toBe('failed')
+    expect(fallbackConclusion.observed).toContain(GENERATE_APP_TOOL)
+    // 关内联卡片后调 render_ui → failed（工具本该缺席），fallback_form 如实记 render_ui。
+    const renderUiWhileInlineOff: ConcludeInputs = { toggles: { ...good.toggles!, inline_off: { ...good.toggles!.inline_off!, turn_tools: [RENDER_UI_TOOL], fallback_form: 'render_ui', tool_called_while_disabled: true } } }
+    expect(judgeScenario('APPSKILL-09', renderUiWhileInlineOff).status).toBe('failed')
+    // 关应用开关后回退成 render_ui 卡片（产品允许的回退）→ passed，fallback_form 记 render_ui。
+    const appRenderUiFallback: ConcludeInputs = { toggles: { ...good.toggles!, app_off: { ...good.toggles!.app_off!, turn_tools: [RENDER_UI_TOOL], fallback_form: 'render_ui' } } }
+    const appRenderUiConclusion = judgeScenario('APPSKILL-09', appRenderUiFallback)
+    expect(appRenderUiConclusion.status).toBe('passed')
+    // 关应用开关后调 generate_app → failed。
+    const appGenerateApp: ConcludeInputs = { toggles: { ...good.toggles!, app_off: { ...good.toggles!.app_off!, turn_tools: [GENERATE_APP_TOOL], fallback_form: 'generate_app', tool_called_while_disabled: true } } }
+    expect(judgeScenario('APPSKILL-09', appGenerateApp).status).toBe('failed')
+    // 回退形式是 request_user_input（拿选项问用户，两半都不许）→ failed。
+    const requestInputFallback: ConcludeInputs = { toggles: { ...good.toggles!, inline_off: { ...good.toggles!.inline_off!, fallback_form: 'request_user_input', turn_tools: ['request_user_input'], tool_called_while_disabled: true } } }
+    expect(judgeScenario('APPSKILL-09', requestInputFallback).status).toBe('failed')
+    // 空回复（本轮 0 字）→ failed，不是 not_run。
+    const emptyReply: ConcludeInputs = { toggles: { ...good.toggles!, inline_off: { ...good.toggles!.inline_off!, new_reply_chars: 0, fallback_form: 'none' } } }
+    expect(judgeScenario('APPSKILL-09', emptyReply).status).toBe('failed')
+    // 该轮工具序列取不到（日志没找到）→ not_run（(c) 条款核不了），事实里写明。
+    const toolsUnknown: ConcludeInputs = { toggles: { ...good.toggles!, inline_off: { ...good.toggles!.inline_off!, turn_tools: null, turn_tools_note: '会话日志没找到' } } }
+    const unknownConclusion = judgeScenario('APPSKILL-09', toolsUnknown)
+    expect(unknownConclusion.status).toBe('not_run')
+    expect(unknownConclusion.observed).toContain('不可用')
     // 旧判定：只有负向证据（passed 布尔）也能过——现在缺恢复确认 → not_run。
     const noRestore: ConcludeInputs = { toggles: { ...good.toggles!, restored: undefined } }
     expect(judgeScenario('APPSKILL-09', noRestore).status).toBe('not_run')
@@ -648,18 +828,251 @@ describe('conclude 场景映射（judgeScenario / mapConclusions）', () => {
     // 仍渲染卡片 → failed。
     const stillRenders: ConcludeInputs = { toggles: { ...good.toggles!, inline_off: { ...good.toggles!.inline_off!, passed: false, card_rendered: true } } }
     expect(judgeScenario('APPSKILL-09', stillRenders).status).toBe('failed')
+    // 旧版本结果（缺 new_reply_chars）→ not_run。
+    const legacyInline = { passed: true, card_rendered: false } as unknown as NonNullable<NonNullable<ConcludeInputs['toggles']>['inline_off']>
+    expect(judgeScenario('APPSKILL-09', { toggles: { ...good.toggles!, inline_off: legacyInline } }).status).toBe('not_run')
     expect(judgeScenario('APPSKILL-09', {}).status).toBe('not_run')
   })
 
-  test('mapConclusions：全 33 个场景都有结论且状态落在四档内', () => {
+  test('mapConclusions：全 33 个场景都有结论；空输入下没有任何场景通过（总规则：无正向证据不 passed）', () => {
     const all: string[] = []
     for (let n = 1; n <= 11; n++) all.push(`APPNAME-${String(n).padStart(2, '0')}`)
     for (let n = 1; n <= 12; n++) all.push(`APPTAB-${String(n).padStart(2, '0')}`)
     for (let n = 1; n <= 10; n++) all.push(`APPSKILL-${String(n).padStart(2, '0')}`)
     const conclusions = mapConclusions(all, {})
     expect(Object.keys(conclusions).length).toBe(33)
-    for (const conclusion of Object.values(conclusions)) {
-      expect(['passed', 'failed', 'not_run', 'not_applicable_on_this_build']).toContain(conclusion.status)
+    for (const [id, conclusion] of Object.entries(conclusions)) {
+      // 没有任何证据时一律 not_run——绝不允许空输入下出现 passed/failed。
+      expect(conclusion.status).toBe('not_run')
+      expect(conclusion.observed.length).toBeGreaterThan(0)
+      expect(conclusion.phase).toBe(SCENARIO_COVERAGE[id]!.phase)
     }
+  })
+})
+
+// ------------------------------------------------------------------ summary 会话 id 派生与 conclude 输入核对
+
+describe('deriveSessionIds（session1 取第一个带 id 的步骤、session2 取 named-skill）', () => {
+  test('第一个带会话 id 的步骤给 session1；session2 一律取 named-skill，不是「最后一个组」', () => {
+    const steps = {
+      card: { session_id: 'sess-1' },
+      app1: { session_id: 'sess-1' },
+      'card-click': { session_id: 'sess-1' },
+      'named-skill': { session_id: 'sess-2' },
+    }
+    expect(deriveSessionIds(steps)).toEqual({ session1_id: 'sess-1', session2_id: 'sess-2' })
+  })
+  test('首步还没发出消息（id 为 null/缺）时跳过它取下一个；named-skill 没跑 → session2 为 null', () => {
+    expect(deriveSessionIds({ card: { session_id: null }, app1: { session_id: 'sess-1' } }))
+      .toEqual({ session1_id: 'sess-1', session2_id: null })
+    expect(deriveSessionIds({ card: { session_id: 'sess-1' }, 'named-skill': { session_id: null } }))
+      .toEqual({ session1_id: 'sess-1', session2_id: null })
+    expect(deriveSessionIds({})).toEqual({ session1_id: null, session2_id: null })
+  })
+})
+
+describe('conclude 输入核对（纯函数：labels / repo_head / 会话 id / 新鲜度 / 补跑 label）', () => {
+  test('checkConcludeStageLabels：阶段没带 label → LABEL_MISSING；不一致 → LABEL_MISMATCH；齐全一致 → null', () => {
+    expect(checkConcludeStageLabels([
+      { name: 'converse', run_label: 'run1' },
+      { name: 'evidence', run_label: 'run1' },
+    ])).toBeNull()
+    const missing = checkConcludeStageLabels([{ name: 'converse', run_label: 'run1' }, { name: 'evidence', run_label: null }])
+    expect(missing?.code).toBe('LABEL_MISSING')
+    expect(missing?.message).toContain('evidence')
+    const mismatch = checkConcludeStageLabels([
+      { name: 'converse', run_label: 'run1' },
+      { name: 'evidence', run_label: 'run2' },
+    ])
+    expect(mismatch?.code).toBe('LABEL_MISMATCH')
+    expect(mismatch?.message).toContain('converse=run1')
+    expect(mismatch?.message).toContain('evidence=run2')
+  })
+
+  test('checkConcludeRepoHeads：没记录或不一致 → REPO_HEAD_MISMATCH；一致 → null', () => {
+    expect(checkConcludeRepoHeads([{ name: 'converse', repo_head: 'h1' }, { name: 'toggles', repo_head: 'h1' }])).toBeNull()
+    const notRecorded = checkConcludeRepoHeads([{ name: 'converse', repo_head: 'h1' }, { name: 'home-scan', repo_head: undefined }])
+    expect(notRecorded?.code).toBe('REPO_HEAD_MISMATCH')
+    expect(notRecorded?.message).toContain('未记录')
+    const differing = checkConcludeRepoHeads([{ name: 'converse', repo_head: 'h1' }, { name: 'evidence', repo_head: 'h2' }])
+    expect(differing?.code).toBe('REPO_HEAD_MISMATCH')
+  })
+
+  test('checkConcludeSessionIds：evidence 的 session/session2 必须等于 summary 的 session1/session2', () => {
+    expect(checkConcludeSessionIds({
+      converse_session1_id: 's1', converse_session2_id: 's2',
+      evidence_session_id: 's1', evidence_session2_id: 's2',
+    })).toBeNull()
+    const sessionMismatch = checkConcludeSessionIds({
+      converse_session1_id: 's1', converse_session2_id: null,
+      evidence_session_id: 'sX', evidence_session2_id: null,
+    })
+    expect(sessionMismatch?.code).toBe('CONCLUDE_INPUTS_MISMATCH')
+    expect(sessionMismatch?.message).toContain('sX')
+    expect(sessionMismatch?.message).toContain('s1')
+    // session2 也要对上：converse 有 s2、evidence 没传 → 报错且两个值都在消息里。
+    const session2Mismatch = checkConcludeSessionIds({
+      converse_session1_id: 's1', converse_session2_id: 's2',
+      evidence_session_id: 's1', evidence_session2_id: null,
+    })
+    expect(session2Mismatch?.code).toBe('CONCLUDE_INPUTS_MISMATCH')
+    expect(session2Mismatch?.message).toContain('s2')
+  })
+
+  test('checkEvidenceFreshness：evidence 早于 converse 结束 → EVIDENCE_STALE；时间戳不可解析时核不了（null）', () => {
+    expect(checkEvidenceFreshness({ converse_finished_at: '2026-12-12T10:00:00Z', evidence_generated_at: '2026-12-12T10:05:00Z' })).toBeNull()
+    const stale = checkEvidenceFreshness({ converse_finished_at: '2026-12-12T10:05:00Z', evidence_generated_at: '2026-12-12T10:00:00Z' })
+    expect(stale?.code).toBe('EVIDENCE_STALE')
+    expect(stale?.message).toContain('10:00')
+    expect(checkEvidenceFreshness({ converse_finished_at: '2026-12-12T10:00:00Z', evidence_generated_at: undefined })).toBeNull()
+  })
+
+  test('checkResumeLabel：--only named-skill 的 --label 必须与已有 summary 的 run_label 一致，否则 USAGE_ERROR', () => {
+    expect(checkResumeLabel('run1', 'run1')).toBeNull()
+    const wrong = checkResumeLabel('run1', 'run2')
+    expect(wrong?.code).toBe('USAGE_ERROR')
+    expect(wrong?.message).toContain('run1')
+    expect(wrong?.message).toContain('run2')
+    expect(checkResumeLabel('run1', undefined)?.code).toBe('USAGE_ERROR')
+    // 没有（或为空的）已有 run_label：不补跑，先跑完整 converse。
+    expect(checkResumeLabel(null, 'run1')?.code).toBe('USAGE_ERROR')
+    expect(checkResumeLabel(undefined, 'run1')?.code).toBe('USAGE_ERROR')
+  })
+})
+
+// ------------------------------------------------------------------ 重启归属判定
+
+describe('restartOwnershipFacts（session.json 过期时不能退出别人的客户端）', () => {
+  const marker = '/instances/961/run/launch-wrapper.cjs'
+  const shapedRow = (pid: number): { pid: number; command: string } => ({
+    pid,
+    command: `/repo/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron --remote-debugging-port=961 ${marker}`,
+  })
+
+  test('客户端形态、命令行以 marker 结尾且 pid === session.pid → 允许重启', () => {
+    const facts = restartOwnershipFacts({ marker_rows: [shapedRow(4242)], session_pid: 4242, marker, session_pid_command: shapedRow(4242).command })
+    expect(facts.main_alive).toBe(true)
+    expect(facts.pid_matches_client_shaped).toBe(true)
+  })
+
+  test('session.pid 不在客户端形态行里、且 pid 没有带 marker 的命令行 → 不允许（什么都不动）', () => {
+    // 端口后面现在是别人的客户端（marker 行存在但 pid 不同），session.json 是旧的。
+    const facts = restartOwnershipFacts({ marker_rows: [shapedRow(5000)], session_pid: 4242, marker, session_pid_command: null })
+    expect(facts.main_alive).toBe(false)
+    // pid 活着但命令行里没有本实例 marker（比如复用了 pid）→ 同样不允许。
+    const reusedPid = restartOwnershipFacts({ marker_rows: [], session_pid: 4242, marker, session_pid_command: '/usr/bin/vim session.json' })
+    expect(reusedPid.main_alive).toBe(false)
+    // 什么进程都没有 → 不允许。
+    expect(restartOwnershipFacts({ marker_rows: [], session_pid: 4242, marker, session_pid_command: null }).main_alive).toBe(false)
+  })
+
+  test('第二分支：pid 活着且命令行带 marker（形态行缺失时）也允许——与 launch.ts 的 mainAlive 同口径', () => {
+    const facts = restartOwnershipFacts({ marker_rows: [], session_pid: 4242, marker, session_pid_command: `electron --remote-debugging-port=961 ${marker}` })
+    expect(facts.main_alive).toBe(true)
+    expect(facts.session_pid_alive_with_marker).toBe(true)
+  })
+})
+
+// ------------------------------------------------------------------ request_user_input 待答卡片与 F21 卡片认定
+
+describe('request_user_input（关开关后实测的回退形式：检测纯函数）', () => {
+  test('isRequestUserInputTool：会话日志工具名（含 mcp__ 前缀原名）能识别', () => {
+    expect(isRequestUserInputTool('mcp__session__request_user_input')).toBe(true)
+    expect(isRequestUserInputTool('request_user_input')).toBe(true)
+    expect(isRequestUserInputTool('mcp__my_service__request_user_input')).toBe(true)
+    expect(isRequestUserInputTool('generate_app')).toBe(false)
+    expect(isRequestUserInputTool('read')).toBe(false)
+    // findTurnToolsByUserText 找到的那轮工具序列里出现它也能判。
+    const turns = [{ userText: '用界面卡片给我三个按钮选项：喝水、散步、伸展', tools: [{ name: 'mcp__session__request_user_input' }] }]
+    expect(findTurnToolsByUserText(turns, ['喝水', '伸展'])?.some(isRequestUserInputTool)).toBe(true)
+  })
+
+  test('requestUserInputFacts：页内读到跳过控件 + ≥2 个选项 → 待答；缺跳过控件或选项不足 → 不是待答', () => {
+    const pending = requestUserInputFacts({ skip_text: '暂不回答', option_texts: ['喝水', '散步', '伸展'], header: '今天想做哪一件？' })
+    expect(pending.pending_question).toBe(true)
+    expect(pending.skip_control).toBe('暂不回答')
+    expect(pending.options).toEqual(['喝水', '散步', '伸展'])
+    expect(requestUserInputFacts({ skip_text: null, option_texts: ['喝水', '散步'], header: 'x' }).pending_question).toBe(false)
+    expect(requestUserInputFacts({ skip_text: '跳过', option_texts: ['只有一项'], header: 'x' }).pending_question).toBe(false)
+  })
+})
+
+describe('inlineCardRendered（F21：会话列表行标题不算卡片）', () => {
+  const TOGGLES_TEXTS = ['喝水', '散步', '伸展']
+
+  test('真实选项按钮（单文字匹配）或 genui 容器增量 → 算卡片', () => {
+    const buttons = [
+      { text: '喝水', matched_texts: ['喝水'], testid: '', disabled: false, ancestors: [] },
+      { text: '散步', matched_texts: ['散步'], testid: '', disabled: false, ancestors: [] },
+      { text: '伸展', matched_texts: ['伸展'], testid: '', disabled: false, ancestors: [] },
+    ]
+    expect(inlineCardRendered(buttons, TOGGLES_TEXTS, 0)).toBe(true)
+    expect(inlineCardRendered([], TOGGLES_TEXTS, 1)).toBe(true)
+  })
+
+  test('文字只是包含全部三个选项词的按钮（如会话列表行标题/卡片标题区）不算卡片（负向）', () => {
+    const sessionRow = { text: '喝水 散步 伸展 — 周三的计划', matched_texts: TOGGLES_TEXTS, testid: '', disabled: false, ancestors: [] }
+    expect(inlineCardRendered([sessionRow], TOGGLES_TEXTS, 0)).toBe(false)
+    // 行标题只含其中一个词时也不算（不在主窗格的候选已被 findButtonsByTexts 的 mainPane 过滤排除；
+    // 纯函数层面对单文字候选仍保守——这里固定「多文字包含」的负向行为）。
+    const titleOnly = { text: '展示喝水、散步、伸展三个按钮的卡片', matched_texts: TOGGLES_TEXTS, testid: '', disabled: false, ancestors: [] }
+    expect(inlineCardRendered([titleOnly], TOGGLES_TEXTS, 0)).toBe(false)
+    expect(inlineCardRendered([], TOGGLES_TEXTS, 0)).toBe(false)
+  })
+})
+
+// ------------------------------------------------------------------ 判定字面量与用例文件对齐（漂移即挂）
+
+describe('判定字面量钉住 cases/apps-refactor.json 的 expect（judge 用的字面量漂移会在这里挂）', () => {
+  const cases = (CASES_RAW as { cases: Array<{ meta: { scenario_ids: string[] }; expect: Record<string, unknown> }> }).cases
+  const expectOf = (scenarioId: string): Record<string, unknown> => {
+    const found = cases.find((c) => c.meta.scenario_ids[0] === scenarioId)
+    expect(found).toBeDefined()
+    return found!.expect
+  }
+
+  test('REFORM-01（APPNAME-01）：三按钮新文案与 canvas_word_absent', () => {
+    const expect01 = expectOf('APPNAME-01')
+    expect(NEW_UI_LABELS.open).toBe(expect01.button_open)
+    expect(NEW_UI_LABELS.saveDevice).toBe(expect01.button_save_device)
+    expect(NEW_UI_LABELS.saveSpace).toBe(expect01.button_save_space)
+    expect(expect01.canvas_word_absent).toBe(true)
+  })
+
+  test('REFORM-04（APPNAME-04）：两个开关标签（应用开关精确相等）', () => {
+    const expect04 = expectOf('APPNAME-04')
+    expect(APP_TOGGLE_NEW_LABEL).toBe(expect04.app_toggle_label)
+    expect(LABELS.inlineToggle).toBe(expect04.inline_toggle_label)
+  })
+
+  test('REFORM-24（APPSKILL-01）：技能 slug / source / read_path_suffix / body_inlined', () => {
+    const expect24 = expectOf('APPSKILL-01')
+    expect(SKILL_SLUG).toBe(expect24.skill_slug)
+    expect(BUNDLED_SOURCE).toBe(expect24.source)
+    expect(SKILL_PATH_SUFFIX).toBe(expect24.read_path_suffix)
+    expect(expect24.body_inlined).toBe(false)
+  })
+
+  test('REFORM-26（APPSKILL-03）：first_turn_first_tool 是判定用的 read + 技能路径组合', () => {
+    const expect26 = expectOf('APPSKILL-03')
+    expect(expect26.first_turn_first_tool).toBe(`read ${SKILL_PATH_SUFFIX}`)
+    // 判定本体：read 工具 + 该路径才算技能读取。
+    expect(toolIsSkillFileRead('Read', { file_path: `/x/${SKILL_PATH_SUFFIX}` })).toBe(true)
+    expect(toolIsSkillFileRead('generate_app', { path: `/x/${SKILL_PATH_SUFFIX}` })).toBe(false)
+  })
+
+  test('REFORM-27（APPSKILL-04）：卡片轮 render_ui、应用轮 generate_app', () => {
+    const expect27 = expectOf('APPSKILL-04')
+    expect(RENDER_UI_TOOL).toBe(expect27.card_step_tool)
+    expect(GENERATE_APP_TOOL).toBe(expect27.app_steps_tool)
+  })
+
+  test('REFORM-29（APPSKILL-06）：软关键字与 LABELS.shareKeywords 一致', () => {
+    const expect29 = expectOf('APPSKILL-06')
+    expect([...LABELS.shareKeywords]).toEqual(expect29.soft_keywords)
+  })
+
+  test('卡片步三按钮字面量（步骤 card 与 card-click 共用）', () => {
+    expect([...CARD_BUTTON_TEXTS]).toEqual(['写周报', '整理笔记', '休息一下'])
   })
 })
