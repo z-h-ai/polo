@@ -273,6 +273,20 @@ export function dispatchGenUiSubmitInput(sessionId: string): void {
   window.dispatchEvent(new CustomEvent('craft:submit-input', { detail: { sessionId } }))
 }
 
+/**
+ * Insert + send in one click (send-message buttons, row actions, form
+ * submits). The insert lands in the composer's React state on the NEXT
+ * render, so a submit dispatched in the same tick reads the pre-insert
+ * (empty) value and is dropped as "no content" — the click only filled the
+ * composer and nothing was sent (observed on v0.59.0). Defer the submit by
+ * one macrotask — the same idiom ChatDisplay uses for save-then-send — so
+ * the composer's submit closure sees the inserted text.
+ */
+export function dispatchGenUiInsertAndSubmit(text: string, sessionId: string): void {
+  dispatchGenUiInsertText(text, sessionId)
+  window.setTimeout(() => dispatchGenUiSubmitInput(sessionId), 0)
+}
+
 // ── Row-level template fill and source links (iter/row-actions) ──────────────
 
 const GENUI_HTML_ESCAPES: Record<string, string> = {
@@ -662,8 +676,7 @@ function DataTableView({ component, sessionId }: { component: GenUiDataTable; se
               title={!sessionId ? undefined : rowButtonTitle(fill)}
               onClick={() => {
                 if (!sessionId) return
-                dispatchGenUiInsertText(fill.text, sessionId)
-                dispatchGenUiSubmitInput(sessionId)
+                dispatchGenUiInsertAndSubmit(fill.text, sessionId)
               }}
               className={GENUI_ROW_ACTION_STYLES}
             >
@@ -761,9 +774,10 @@ function ActionButtonsView({ component, sessionId }: { component: GenUiActionBut
 
   const execute = React.useCallback((button: GenUiActionButton, text: string) => {
     if (!sessionId) return
-    dispatchGenUiInsertText(text, sessionId)
     if (button.action.kind === 'send-message') {
-      dispatchGenUiSubmitInput(sessionId)
+      dispatchGenUiInsertAndSubmit(text, sessionId)
+    } else {
+      dispatchGenUiInsertText(text, sessionId)
     }
     setExecutedTexts(previous => new Map(previous).set(button.id, text))
     setPanel(null)
@@ -991,8 +1005,7 @@ function FormView({ component, sessionId }: { component: GenUiForm; sessionId?: 
       if (raw === '') continue
       payload[field.key] = field.type === 'number' && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : raw
     }
-    dispatchGenUiInsertText(JSON.stringify(payload), sessionId)
-    dispatchGenUiSubmitInput(sessionId)
+    dispatchGenUiInsertAndSubmit(JSON.stringify(payload), sessionId)
   }, [component.fields, sessionId, values])
 
   return (
