@@ -158,6 +158,23 @@ export const browser06: Scenario = {
         await until(() => areaManager.getPopoutWindows().length === 1, 20000)
         const carriedState = await state()
         ctx.check('narrow: the canvas area auto-popped out (AUTO carrier)', carriedState.popout !== null && (carriedState.popout as { manual: boolean }).manual === false, carriedState)
+        // POO-341: the carrier PAGE hosts the app tab's carrier placeholder —
+        // the bounds-reporting surface whose canvasPane.embed moves the
+        // persistent view INTO this window (assertOwner accepts the registered
+        // area popout window). The defect this pins: the slot rendered empty,
+        // the view kept no mount point, the content area stayed blank. The
+        // failure-alert absence proves the embed was ACCEPTED, not just that
+        // the div rendered.
+        await until(async () => {
+          const carried = areaManager.getPopoutWindows()[0]
+          if (!carried) return false
+          const probe = await carried.webContents.executeJavaScript(`(() => ({
+            surface: Boolean(document.querySelector('[data-testid="native-canvas-surface"]')),
+            failed: Boolean(document.querySelector('[data-testid="native-canvas-surface"] [role="alert"]')),
+          }))()`).catch(() => null) as { surface: boolean; failed: boolean } | null
+          return probe !== null && probe.surface && !probe.failed
+        }, 15000)
+        ctx.check('the carrier window hosts the app carrier placeholder (native-canvas-surface, embed accepted)', true)
         // The guest is reachable while carried — the view lives in the
         // CARRIER window now, and its state rode along (same webContents).
         const carriedDraft = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)

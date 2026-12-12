@@ -641,6 +641,12 @@ async function main(): Promise<number> {
   // canvas `closeTab` skips the carrier destroy and E2E cannot observe the
   // carrier dying with the tab.
   browserArea.setCanvasPopupManager(cpm)
+  // POO-341: the AREA popout carrier hosting a session's canvas is a legitimate
+  // embed/unembed owner — production wires the same lookup in main/index.ts
+  // (setAreaPopoutWindowLookup); without it the carrier renderer's
+  // canvasPane.embed is refused by assertOwner and the standalone window
+  // cannot host the app view at all.
+  cpm.setAreaPopoutWindowLookup((workspaceId, sessionId) => browserArea?.getPopoutWindowForSession(workspaceId, sessionId) ?? null)
   // U5: the webview attach gate resolves the window→Workspace mapping through
   // this resolver (production wires it in window-manager) — without it the
   // decision is 'closed' and the canvas guest never attaches.
@@ -820,7 +826,10 @@ async function main(): Promise<number> {
     }
     switch (method) {
       case 'embed': return manager.embed(String(args[0]), args[1] as never, resolveHostWindow()!, senderWorkspaceId(), args[2] as never)
-      case 'unembed': return manager.unembed(String(args[0]))
+      // POO-341: the production spelling rides the sender + the per-app id —
+      // a late cleanup unembed from an OLD host must not pull the view off its
+      // CURRENT window (canvas-popup-manager.unembed's mounted-in guard).
+      case 'unembed': return manager.unembed(String(args[0]), event.sender.id, args[1] as string | undefined)
       case 'setEmbedOcclusion': {
         const hostWindow = resolveHostWindow()
         if (!hostWindow) return

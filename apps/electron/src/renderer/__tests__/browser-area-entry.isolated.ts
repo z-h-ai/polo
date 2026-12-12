@@ -138,6 +138,19 @@ Object.defineProperty(window, 'electronAPI', {
       onDownloadEvent: () => () => {},
       onOpenRequested: () => () => {},
     },
+    // POO-341: the carrier's canvas slot mounts the REAL NativeCanvasSurface,
+    // whose bounds reporting drives canvasPane.embed — capture it here like
+    // the RightSidebarPane interaction file does.
+    canvasPane: {
+      embed: capture('canvasEmbed'),
+      unembed: capture('canvasUnembed'),
+      hide: capture('canvasHide'),
+      destroy: capture('canvasDestroy'),
+      reload: capture('canvasReload'),
+      setEmbedOcclusion: async () => {},
+      release: async () => {},
+      onStateChanged: () => () => {},
+    },
     browserArea: {
       list: async () => [],
       openUrl: capture('openUrl'),
@@ -160,7 +173,7 @@ Object.defineProperty(window, 'electronAPI', {
   },
 })
 
-const { render, cleanup, fireEvent, act } = await import('@testing-library/react')
+const { render, cleanup, fireEvent, act, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
@@ -249,6 +262,124 @@ describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
     )
     expect(view.getByTestId('browser-area-window-empty')).toBeTruthy()
     expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})
+
+describe('POO-341: the carrier renders the active app tab native carrier', () => {
+  const CANVAS_APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 }
+  const CANVAS_APP_B = { appId: 'app-2', title: 'Notes Card', indexPath: '/bundles/app-2/index.html', version: 1 }
+  // POO-341: one tab PER app — three-segment canvas tab ids (Main ↔ renderer contract).
+  const CANVAS_TAB_ID = `canvas:${SESSION}:${CANVAS_APP.appId}`
+  const CANVAS_TAB_ID_B = `canvas:${SESSION}:${CANVAS_APP_B.appId}`
+  const WEB_TAB = { id: 't-web', kind: 'web' as const, role: 'user' as const, title: 'Docs', url: 'https://example.com/docs' }
+
+  function seedCarrierTabs(
+    store: ReturnType<typeof createStore>,
+    tabs: unknown[],
+    activeTabId: string,
+  ): void {
+    const info = {
+      workspaceId: WS,
+      remoteWorkspaceId: null,
+      sessionId: SESSION,
+      tabs,
+      activeTabId,
+      collapsed: false,
+      recentlyClosed: [],
+      popout: { windowId: 4242, manual: true, bounds: null },
+    }
+    store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never))
+  }
+
+  it('the active app tab renders the canvas slot WITH the carrier surface; a web tab does not', async () => {
+    const store = createStore()
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      WEB_TAB,
+    ], CANVAS_TAB_ID)
+    const view = mountAreaWindow(store)
+    // The canvas slot carries the bounds-reporting surface (the empty slot
+    // would leave the native view nowhere to mount — the defect this fixes).
+    expect(view.getByTestId('browser-area-content-canvas').getAttribute('data-native-surface')).toBe('true')
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+
+    // Switch to the web tab: the canvas slot goes away entirely (and with it
+    // the carrier surface — Main parks the view until an app tab activates).
+    // The carrier entry's async mount effects make the jotai update land
+    // outside act, so the DOM catch-up is waited for, not assumed.
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      WEB_TAB,
+    ], 't-web')
+    await waitFor(() => expect(view.queryByTestId('browser-area-content-canvas')).toBeNull())
+    expect(view.queryByTestId('native-canvas-surface')).toBeNull()
+    expect(view.getByTestId('browser-area-content-web')).toBeTruthy()
+  })
+
+  it('A→B→A: the carrier host remounts PER APP TAB and each cleanup unembed names its OWN appId', async () => {
+    const store = createStore()
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', role: 'user', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+    ], CANVAS_TAB_ID)
+    const view = mountAreaWindow(store)
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    // The capture record only materializes keys on first call — pre-seed the
+    // two asserted ones so the never-destroyed assertion reads an array.
+    calls.canvasUnembed = []
+    calls.canvasDestroy = []
+    // Tag app-1's host node; a keyed remount must hand back a NEW node.
+    const surfaceA = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    ;(surfaceA as HTMLElement & { __poo341?: string }).__poo341 = 'app-1'
+
+    // A → B: app-1's host unmounts — its cleanup unembeds with ITS appId (the
+    // session-wide spelling would pull a sibling app's freshly mounted view).
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', role: 'user', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+    ], CANVAS_TAB_ID_B)
+    await waitFor(() => expect(calls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId]]))
+    const surfaceB = document.querySelector('[data-testid="native-canvas-surface"]') as HTMLElement
+    expect((surfaceB as HTMLElement & { __poo341?: string }).__poo341).toBeUndefined()
+
+    // B → A: app-2's cleanup names app-2 — still no destroy (the guest state
+    // survives in Main for the next activation).
+    seedCarrierTabs(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+      { id: CANVAS_TAB_ID_B, kind: 'canvas', role: 'user', title: 'Notes Card', url: '', app: CANVAS_APP_B },
+    ], CANVAS_TAB_ID)
+    await waitFor(() => expect(calls.canvasUnembed).toEqual([[SESSION, CANVAS_APP.appId], [SESSION, CANVAS_APP_B.appId]]))
+    expect(calls.canvasDestroy).toEqual([])
+  })
+
+  it('the carrier surface reports bounds through canvasPane.embed carrying the app identity', async () => {
+    // happy-dom rects are zero-sized and the surface's <1px guard skips the
+    // report — give the surface a REAL rect so the embed fires (same
+    // discipline as the RightSidebarPane interaction file).
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.getAttribute?.('data-testid') === 'native-canvas-surface') {
+        return { x: 5, y: 60, width: 800, height: 600, top: 60, left: 5, right: 805, bottom: 660 } as DOMRect
+      }
+      return originalGetBoundingClientRect.call(this)
+    }
+    try {
+      const store = createStore()
+      seedCarrierTabs(store, [
+        { id: CANVAS_TAB_ID, kind: 'canvas', role: 'user', title: 'Weather Card', url: '', app: CANVAS_APP },
+        WEB_TAB,
+      ], CANVAS_TAB_ID)
+      mountAreaWindow(store)
+      await act(async () => {})
+      // embed(sessionId, app, bounds): the app identity rides along so Main's
+      // mountToHost moves THAT app's persistent view into this window.
+      expect(calls.canvasEmbed).toHaveLength(1)
+      expect(calls.canvasEmbed![0]![0]).toBe(SESSION)
+      expect((calls.canvasEmbed![0]![1] as { appId: string }).appId).toBe(CANVAS_APP.appId)
+      expect(calls.canvasEmbed![0]![2]).toMatchObject({ width: 800, height: 600 })
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalGetBoundingClientRect
+    }
   })
 })
 
