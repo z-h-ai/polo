@@ -1300,6 +1300,45 @@ export function HomePage({ onEnterProject }: {
   const bothPartitionsEmpty = directoryEmpty && !directoryRejected
     && myAppsReady && myApps.state.apps.length === 0 && localApps.length === 0
 
+  // POO-340 re-review: the space list's loading / failure faces render in TWO
+  // spots — before the grid for the no-local case and after it (in the space
+  // rows' place) when device-local tiles are present — differing only in a
+  // top margin, so both spots render through THIS helper. On failure the copy
+  // follows the spot: with tiles visible only the SPACE part failed, so the
+  // after-grid face names the space rows (spaceRowsLoadFailed) while the
+  // no-local face keeps the whole-partition copy (loadFailed).
+  const renderSpaceRowsPhaseFace = (phase: 'loading' | 'error', afterGrid: boolean) => {
+    if (phase === 'loading') {
+      return (
+        <div
+          className={`${afterGrid ? 'mt-[16px] ' : ''}flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card`}
+          data-testid="home-my-apps-loading"
+        >
+          <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
+        </div>
+      )
+    }
+    return (
+      <div
+        className={`${afterGrid ? 'mt-[16px] ' : ''}grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center`}
+        data-testid="home-my-apps-error"
+      >
+        <Icons.CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
+        <p className="m-0 text-[13px] text-muted-foreground">
+          {afterGrid ? t('poo205.myApps.spaceRowsLoadFailed') : t('poo205.myApps.loadFailed')}
+        </p>
+        <button
+          type="button"
+          data-testid="home-my-apps-retry"
+          className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[10px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+          onClick={() => { void myApps.refresh() }}
+        >
+          {t('homeApps.actions.tryAgain')}
+        </button>
+      </div>
+    )
+  }
+
   return (
     // Frozen POO-41 `.main` mirror: the centered 1260px column with the
     // breakpoint paddings INSIDE it, content-sized exactly like the frozen
@@ -2169,32 +2208,11 @@ export function HomePage({ onEnterProject }: {
           rows only, so they gate on `!hasLocalApps` — with device-local tiles
           present the merged grid below always renders and these faces show
           after it instead (in the space rows' place). */}
-          {!hasLocalApps && myApps.state.loading ? (
-            <div
-              className="flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
-              data-testid="home-my-apps-loading"
-            >
-              <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
-            </div>
-          ) : !hasLocalApps && myApps.state.errorCode ? (
-            <div
-              className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center"
-              data-testid="home-my-apps-error"
-            >
-              <Icons.CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
-              <p className="m-0 text-[13px] text-muted-foreground">
-                {t('poo205.myApps.loadFailed')}
-              </p>
-              <button
-                type="button"
-                data-testid="home-my-apps-retry"
-                className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[10px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
-                onClick={() => { void myApps.refresh() }}
-              >
-                {t('homeApps.actions.tryAgain')}
-              </button>
-            </div>
-          ) : myApps.state.apps.length === 0 && localApps.length === 0 && !bothPartitionsEmpty ? (
+          {!hasLocalApps && myApps.state.loading
+            ? renderSpaceRowsPhaseFace('loading', false)
+            : !hasLocalApps && myApps.state.errorCode
+              ? renderSpaceRowsPhaseFace('error', false)
+              : myApps.state.apps.length === 0 && localApps.length === 0 && !bothPartitionsEmpty ? (
             /* C11 (R15): this own vacuum only renders when the shared
             directory still has rows — with BOTH partitions empty the page's
             single merged empty state (in the shared-grid section above)
@@ -2295,8 +2313,12 @@ export function HomePage({ onEnterProject }: {
                         row from the device-local items rendered first; the
                         published state reads the ROW (C12, R14): a non-null
                         publishedEntryId IS published — no pairing with the
-                        catalog projection. */}
-                        <div className="flex shrink-0 items-center gap-[6px]">
+                        catalog projection. POO-340 re-review: the pair needs
+                        more width than the card leaves next to the tile in
+                        de/pl around the 1081–1100px window, so the pair may
+                        shrink and the badges wrap onto a second line (small
+                        row gap); each badge itself stays one line. */}
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-[6px] gap-y-[4px]">
                           <span
                             data-testid={`home-myapp-badge-saved-${app.appId}`}
                             className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground"
@@ -2388,33 +2410,8 @@ export function HomePage({ onEnterProject }: {
           the tiles above stay visible while the space list loads or fails
           (retry re-issues myapps:list only). The `!hasLocalApps` branches of
           the chain above keep the same faces for the no-local case. */}
-          {hasLocalApps && myApps.state.loading && (
-            <div
-              className="mt-[16px] flex min-h-[120px] items-center justify-center rounded-[20px] border border-foreground/10 bg-surface client-material-card"
-              data-testid="home-my-apps-loading"
-            >
-              <Icons.LoaderCircle className="size-5 animate-spin text-muted-foreground" />
-            </div>
-          )}
-          {hasLocalApps && myApps.state.errorCode && (
-            <div
-              className="mt-[16px] grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[24px] text-center"
-              data-testid="home-my-apps-error"
-            >
-              <Icons.CloudOff className="size-[18px] text-muted-foreground" aria-hidden="true" />
-              <p className="m-0 text-[13px] text-muted-foreground">
-                {t('poo205.myApps.loadFailed')}
-              </p>
-              <button
-                type="button"
-                data-testid="home-my-apps-retry"
-                className="inline-flex min-h-[28px] items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[10px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
-                onClick={() => { void myApps.refresh() }}
-              >
-                {t('homeApps.actions.tryAgain')}
-              </button>
-            </div>
-          )}
+          {hasLocalApps && myApps.state.loading && renderSpaceRowsPhaseFace('loading', true)}
+          {hasLocalApps && myApps.state.errorCode && renderSpaceRowsPhaseFace('error', true)}
         </section>
       )}
 

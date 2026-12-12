@@ -1954,6 +1954,7 @@
   "poo205.myApps.publishConfirmTitle": "„{{name}}“ veröffentlichen?",
   "poo205.myApps.publishingAction": "Wird veröffentlicht…",
   "poo205.myApps.removeLocalAction": "Entfernen",
+  "poo205.myApps.spaceRowsLoadFailed": "Die in diesem Space gespeicherten Apps konnten nicht geladen werden.",
   "poo205.myApps.subtitle": "Apps, die du in einem Chat erstellt hast. Nach der Veröffentlichung sind sie für Space-Mitglieder sichtbar.",
   "poo205.myApps.subtitlePersonal": "Apps, die du in einem Chat erstellt hast.",
   "poo205.myApps.title": "Meine Apps",

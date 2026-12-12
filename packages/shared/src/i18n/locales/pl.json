@@ -1960,6 +1960,7 @@
   "poo205.myApps.publishConfirmTitle": "Opublikować aplikację „{{name}}”?",
   "poo205.myApps.publishingAction": "Publikowanie…",
   "poo205.myApps.removeLocalAction": "Usuń",
+  "poo205.myApps.spaceRowsLoadFailed": "Nie udało się wczytać aplikacji zapisanych w tej przestrzeni.",
   "poo205.myApps.subtitle": "Aplikacje utworzone w rozmowie. Po opublikowaniu będą widoczne dla członków przestrzeni.",
   "poo205.myApps.subtitlePersonal": "Aplikacje utworzone w rozmowie.",
   "poo205.myApps.title": "Moje aplikacje",

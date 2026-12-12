@@ -404,8 +404,12 @@ describe('C11 IA 顺序 (R15)', () => {
     expect(gridRow).toBeLessThan(myApps)
     expect(toolbar).toBeLessThan(gridRow)
     // POO-340: the device-local item renders INSIDE the 我的应用 grid, after
-    // the shared row (POO-154's standalone section is gone).
-    expect(screen.getByTestId('home-myapp-local-gen-ui-app-c11')).toBeTruthy()
+    // the shared row (POO-154's standalone section is gone). POO-340
+    // re-review: mirror the personal case — the tile must be a DESCENDANT of
+    // the grid, not merely present somewhere on the page.
+    const localTile = screen.getByTestId('home-myapp-local-gen-ui-app-c11')
+    expect(localTile).toBeTruthy()
+    expect(localTile.closest('[data-testid="home-myapp-grid"]')).toBeTruthy()
   })
 
   it('personal (POO-269 D12): 项目区在 hero 之后；hero < 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {

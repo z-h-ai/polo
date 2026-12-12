@@ -1954,6 +1954,7 @@
   "poo205.myApps.publishConfirmTitle": "Publish “{{name}}”?",
   "poo205.myApps.publishingAction": "Publishing…",
   "poo205.myApps.removeLocalAction": "Remove",
+  "poo205.myApps.spaceRowsLoadFailed": "Couldn't load the apps saved in this space.",
   "poo205.myApps.subtitle": "Apps you made in a conversation. Once published, space members can see them.",
   "poo205.myApps.subtitlePersonal": "Apps you made in a conversation.",
   "poo205.myApps.title": "My apps",

@@ -428,10 +428,14 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     // A local tile is real content — the partition's own vacuum is suppressed.
     expect(screen.queryByTestId('home-my-apps-empty')).toBeNull()
     // No space kind ⇒ the subtitle reads the PERSONAL key (there is no space
-    // to publish into).
-    expect(screen.getByTestId('home-my-apps').textContent).toContain(
+    // to publish into). POO-340 re-review: the EN enterprise subtitle BEGINS
+    // with the same sentence, so a section-level `toContain` cannot fail —
+    // the subtitle element's text must EQUAL the personal key exactly, and
+    // the publish clause carried only by the enterprise copy stays absent.
+    expect(screen.getByText(i18n.t('poo205.myApps.subtitlePersonal')).textContent).toBe(
       i18n.t('poo205.myApps.subtitlePersonal'),
     )
+    expect(screen.getByTestId('home-my-apps').textContent).not.toContain('Once published')
     // Scope discipline: a signed-out home never issues myapps:list.
     expect(myAppsList).not.toHaveBeenCalled()
   })
@@ -456,6 +460,23 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     await waitFor(() => expect(screen.getByTestId('home-my-apps-error')).toBeTruthy())
     expect(screen.getByTestId('home-my-apps-retry')).toBeTruthy()
 
+    // POO-340 re-review: with tiles visible only the SPACE part failed — the
+    // after-grid face reads the space-rows key, never the whole-partition
+    // copy, and the badge still counts the ONE device-local tile.
+    expect(screen.getByTestId('home-my-apps-error').textContent).not.toContain(
+      i18n.t('poo205.myApps.loadFailed'),
+    )
+    expect(screen.getByText(i18n.t('poo205.myApps.spaceRowsLoadFailed')).textContent).toBe(
+      i18n.t('poo205.myApps.spaceRowsLoadFailed'),
+    )
+    expect(screen.getByTestId('home-my-apps-count').textContent).toBe('1')
+
+    // …and the failure face sits AFTER the merged grid in DOM order (the
+    // tiles above stay visible while the space part fails; re-review item 4).
+    const grid = screen.getByTestId('home-myapp-grid')
+    const errorPanel = screen.getByTestId('home-my-apps-error')
+    expect(grid.compareDocumentPosition(errorPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
     // …and stays openable while the space part shows its failure face.
     fireEvent.click(screen.getByTestId('home-myapp-local-open-gen-ui-app-local-1'))
     expect(openApp).toHaveBeenCalledTimes(1)
@@ -475,5 +496,13 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     // The loading face belongs to the space rows; the tile renders WITH it,
     // never hidden behind it (review 2c).
     expect(screen.getByTestId('home-my-apps-loading')).toBeTruthy()
+
+    // POO-340 re-review (item 4): the badge counts the device-local tile only
+    // while the space list is pending, and the loading face renders AFTER the
+    // merged grid in DOM order — the tile stays visible, not behind the face.
+    expect(screen.getByTestId('home-my-apps-count').textContent).toBe('1')
+    const grid = screen.getByTestId('home-myapp-grid')
+    const loadingPanel = screen.getByTestId('home-my-apps-loading')
+    expect(grid.compareDocumentPosition(loadingPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 })

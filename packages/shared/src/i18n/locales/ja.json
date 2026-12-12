@@ -1954,6 +1954,7 @@
   "poo205.myApps.publishConfirmTitle": "「{{name}}」を公開しますか？",
   "poo205.myApps.publishingAction": "公開中…",
   "poo205.myApps.removeLocalAction": "削除",
+  "poo205.myApps.spaceRowsLoadFailed": "このスペースに保存したアプリを読み込めませんでした。",
   "poo205.myApps.subtitle": "あなたが会話の中で作ったアプリ。公開するとスペースのメンバーに表示されます。",
   "poo205.myApps.subtitlePersonal": "会話の中で作ったアプリ。",
   "poo205.myApps.title": "マイアプリ",

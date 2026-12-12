@@ -1954,6 +1954,7 @@
   "poo205.myApps.publishConfirmTitle": "¿Publicar «{{name}}»?",
   "poo205.myApps.publishingAction": "Publicando…",
   "poo205.myApps.removeLocalAction": "Quitar",
+  "poo205.myApps.spaceRowsLoadFailed": "No se pudieron cargar las apps guardadas en este espacio.",
   "poo205.myApps.subtitle": "Apps que creaste en una conversación. Al publicarlas, las ven los miembros del espacio.",
   "poo205.myApps.subtitlePersonal": "Apps que creaste en una conversación.",
   "poo205.myApps.title": "Mis apps",

@@ -1954,6 +1954,7 @@
   "poo205.myApps.publishConfirmTitle": "Közzétesszük „{{name}}” alkalmazást?",
   "poo205.myApps.publishingAction": "Közzététel folyamatban…",
   "poo205.myApps.removeLocalAction": "Eltávolítás",
+  "poo205.myApps.spaceRowsLoadFailed": "Az ebben a térben mentett alkalmazások nem tölthetők be.",
   "poo205.myApps.subtitle": "Azok az alkalmazások, amelyeket beszélgetésben készítettél. Közzététel után a tér tagjai is látják őket.",
   "poo205.myApps.subtitlePersonal": "Beszélgetésben készített alkalmazások.",
   "poo205.myApps.title": "Saját alkalmazások",
