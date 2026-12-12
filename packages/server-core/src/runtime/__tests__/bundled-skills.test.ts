@@ -132,5 +132,5 @@ it('the dev checkout ships the bundled Skills with their metadata', async () => 
   const createApp = parsed.find(row => row.slug === 'polo-create-app')
   expect(createApp?.metadata.description).toContain('when to use UI cards (render_ui) versus a self-contained HTML app (generate_app)')
   expect(createApp?.metadata.description).toContain('Use before the first generate_app call in a conversation')
-  expect(createApp?.metadata.description).toContain('Only relevant when the `generate_app` tool is available.')
+  expect(createApp?.metadata.description).toContain('Do not use it unless the `generate_app` tool is in your tool list.')
 })
