@@ -1,0 +1,493 @@
+// POO-332 T3 — the upload facade end-to-end against a FAKE admin (the exact
+// ProjectContextAdmin seam the real admin-client satisfies) plus an in-process
+// fetch override for the streaming PUT. Proven here: the direct-execution
+// chain (serial uploads, terminal marker payload, source note), original-image
+// preference, the scanner include/skip reasons with the tool-layer sensitive
+// filter, the structured pending decisions (mixed confirm / same-name single
+// and multi, with the frozen id+revision binding), the per-session transfer
+// mutex, the progress event sequence and the popover refusal.
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import type { HandlerDeps } from '../../handlers/handler-deps'
+import type { ISessionManager } from '../../handlers/session-manager-interface'
+import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount, setRuntimeOfflineReadOnly } from '../../runtime/product-space-executions'
+import { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } from '../../handlers/rpc/trusted-product-space-account'
+import {
+  resetProjectContextActiveProductSpaceReaderForTests,
+  setProjectContextActiveProductSpaceReaderForTests,
+  setProjectContextAdminForTests,
+} from '../service'
+import { createProjectContextToolFacade } from '../tool-facade'
+import { resetChatTransferRegistryForTests, consumeUploadDecisionToken } from '../chat-transfer-registry'
+import { APP_DECISION_UPLOAD_CONFIRM_OPTIONS } from '@polo-ai/session-tools-core'
+import type { ChatTransferProgressEvent } from '@polo-ai/session-tools-core'
+
+const ACCOUNT_ID = '22222222-2222-4222-8222-222222222222'
+const SPACE_ID = 'space-enterprise-ct'
+const PROJECT_ID = 'prj_22222222-2222-4222-8222-222222222222'
+const WORKSPACE_ID = 'ws-ct-facade-1'
+const SESSION_ID = 'sess-ct-facade-1'
+const SESSION_TITLE = '接口核对'
+
+const ENTERPRISE_SPACE = {
+  id: SPACE_ID,
+  kind: 'enterprise',
+  enterpriseId: 'ent-ct',
+  name: 'Enterprise Space',
+  role: 'manager',
+  accessMode: 'active',
+  payer: { kind: 'enterprise', enterpriseId: 'ent-ct' },
+} as unknown as TrustedProductSpaceSummary
+
+/** The seeded asset rows the fake list answers with (paged, cursor). */
+let seededAssets: Array<{ id: string; name: string; revision: number }> = []
+/** The fake create-asset / create-upload calls, in order. */
+let createdGrants: Array<{ mode: 'create' | 'replace'; name?: string; checksumSha256: string; sizeBytes: number; source?: { kind: string; note?: string } }> = []
+
+function makeFakeAdmin(overrides: { createAssetFailureFor?: string } = {}): unknown {
+  return {
+    async capabilities() {
+      return { limits: { maxUploadBytes: 5 * 1024 * 1024, downloadUrlTtlSeconds: 3600 } }
+    },
+    async listAssets(_space: string, _project: string, query: { limit?: number; cursor?: string }) {
+      const start = query.cursor ? Number(query.cursor) : 0
+      const limit = query.limit ?? 100
+      const page = seededAssets.slice(start, start + limit)
+      const next = start + page.length < seededAssets.length ? String(start + page.length) : undefined
+      return { assets: page, ...(next !== undefined ? { nextCursor: next } : {}), canManage: true }
+    },
+    async createAsset(_space: string, _project: string, input: { name: string; sizeBytes: number; checksumSha256: string; source?: { kind: string; note?: string } }) {
+      if (overrides.createAssetFailureFor === input.name) {
+        throw Object.assign(new Error('Admin rejected the create'), { errorCode: 'pc_service_unavailable' })
+      }
+      createdGrants.push({ mode: 'create', name: input.name, checksumSha256: input.checksumSha256, sizeBytes: input.sizeBytes, source: input.source })
+      return {
+        assetId: `as-${input.name}`,
+        uploadId: 'up-1',
+        version: 1,
+        uploadUrl: 'https://put.invalid/upload',
+        method: 'PUT',
+        requiredHeaders: { 'content-length': String(input.sizeBytes) },
+        expiresAt: new Date().toISOString(),
+        asset: {},
+      }
+    },
+    async createUpload(_space: string, _project: string, _assetId: string, input: { sizeBytes: number; checksumSha256: string }) {
+      createdGrants.push({ mode: 'replace', checksumSha256: input.checksumSha256, sizeBytes: input.sizeBytes })
+      return {
+        assetId: 'as-replace',
+        uploadId: 'up-2',
+        version: 2,
+        uploadUrl: 'https://put.invalid/upload',
+        method: 'PUT',
+        requiredHeaders: { 'content-length': String(input.sizeBytes) },
+        expiresAt: new Date().toISOString(),
+        asset: {},
+      }
+    },
+    async completeUpload(_space: string, _project: string, assetId: string) {
+      return { published: true, asset: { id: assetId, name: assetId.replace(/^as-/, ''), currentVersion: 1 } }
+    },
+  }
+}
+
+interface RecordedPut {
+  url: string
+  method: string
+  bytes: Buffer
+}
+
+let recordedPuts: RecordedPut[] = []
+let putFailureStatusFor: string | null = null
+let realFetch: typeof globalThis.fetch | null = null
+
+function installFakeFetch(): void {
+  realFetch = globalThis.fetch
+  globalThis.fetch = (async (input: unknown, init?: { method?: string; body?: unknown }) => {
+    const url = String(input)
+    let bytes = Buffer.alloc(0)
+    if (init?.body && typeof (init.body as ReadableStream).getReader === 'function') {
+      const reader = (init.body as ReadableStream<Uint8Array>).getReader()
+      const chunks: Uint8Array[] = []
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        chunks.push(value)
+      }
+      bytes = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)))
+    }
+    const fail = putFailureStatusFor !== null && url.endsWith('upload') && recordedPuts.length === 1
+    recordedPuts.push({ url, method: init?.method ?? 'GET', bytes })
+    if (fail) {
+      return { ok: false, status: 503, body: { cancel: async () => {} } }
+    }
+    return { ok: true, status: 200, body: { cancel: async () => {} } }
+  }) as typeof globalThis.fetch
+}
+
+function restoreFetch(): void {
+  if (realFetch) globalThis.fetch = realFetch
+  realFetch = null
+}
+
+describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)', () => {
+  let workspaceRoot: string
+  let fixtureRoot: string
+  let sessionDir: string
+  let progressEvents: ChatTransferProgressEvent[]
+
+  beforeEach(() => {
+    workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-ct-facade-ws-'))
+    // Fixture + session dir under HOME — the real path boundary accepts home ∪
+    // tmp, but macOS tmp spellings reject their own realpaths (POO-331 lesson).
+    fixtureRoot = mkdtempSync(join(homedir(), '.polo-poo332-files-'))
+    sessionDir = mkdtempSync(join(homedir(), '.polo-poo332-ct-sess-'))
+    seededAssets = []
+    createdGrants = []
+    recordedPuts = []
+    putFailureStatusFor = null
+    progressEvents = []
+    setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+    setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+    setProjectContextActiveProductSpaceReaderForTests((acc, sp) =>
+      acc === ACCOUNT_ID && sp === SPACE_ID ? ENTERPRISE_SPACE : null,
+    )
+    setProjectContextAdminForTests(makeFakeAdmin() as never)
+    installFakeFetch()
+  })
+
+  afterEach(() => {
+    restoreFetch()
+    setProjectContextAdminForTests(null)
+    resetProjectContextActiveProductSpaceReaderForTests()
+    resetChatTransferRegistryForTests()
+    setRuntimeOfflineReadOnly(false)
+    setRuntimeActiveProductSpace(null)
+    setRuntimeActiveProductSpaceAccount(null)
+    setSyncTrustedProductSpaceAccountId(null)
+    setTrustedProductSpaceAccountProvider(async () => null)
+    rmSync(workspaceRoot, { recursive: true, force: true })
+    rmSync(fixtureRoot, { recursive: true, force: true })
+    rmSync(sessionDir, { recursive: true, force: true })
+  })
+
+  function makeDeps(sessions: Array<Record<string, unknown>> = [
+    { id: SESSION_ID, name: SESSION_TITLE, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID },
+  ]): HandlerDeps<ISessionManager> {
+    return {
+      sessionManager: {
+        getSessions: () => sessions,
+        getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
+        getSessionPath: (candidate: string) => (candidate === SESSION_ID ? sessionDir : null),
+      },
+      platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+    } as unknown as HandlerDeps<ISessionManager>
+  }
+
+  function makeFacade(deps = makeDeps()) {
+    const facade = createProjectContextToolFacade({
+      deps,
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+      emitChatTransferProgress: event => progressEvents.push(event),
+    })
+    expect(facade).not.toBeNull()
+    return facade!
+  }
+
+  function seedAttachment(attachment: Record<string, unknown>): void {
+    writeFileSync(join(sessionDir, 'session.jsonl'), [
+      JSON.stringify({ id: 'header', type: 'header' }),
+      JSON.stringify({ id: 'm1', type: 'user', content: '附件', timestamp: Date.now(), attachments: [attachment] }),
+    ].join('\n') + '\n')
+  }
+
+  it('direct chain: a user-attached file uploads in-turn (checksum = content, source note, done rows)', async () => {
+    const filePath = join(fixtureRoot, 'notes.md')
+    writeFileSync(filePath, 'meeting notes')
+    const sha = createHash('sha256').update('meeting notes').digest('hex')
+    seedAttachment({ id: 'a1', type: 'document', name: 'notes.md', mimeType: 'text/markdown', size: 13, storedPath: filePath, contentSha256: sha })
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [filePath] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected uploaded')
+    expect(result.payload.status).toBe('done')
+    expect(result.payload).toMatchObject({ total: 1, done: 1, failed: 0, skipped: 0 })
+
+    // The create grant bound the FRESH content hash and the session source note.
+    expect(createdGrants).toHaveLength(1)
+    expect(createdGrants[0]).toMatchObject({ mode: 'create', name: 'notes.md', checksumSha256: sha })
+    expect(createdGrants[0]?.source).toEqual({ kind: 'session', note: `来自对话：${SESSION_TITLE}` })
+
+    // The bytes streamed to the granted URL are the file's bytes.
+    expect(recordedPuts).toHaveLength(1)
+    expect(recordedPuts[0]?.bytes.toString('utf8')).toBe('meeting notes')
+
+    // Rows: name/state/asset reference + version (the jump target, T5).
+    expect(result.payload.rows).toEqual([{ n: 'notes.md', s: 13, t: 'done', a: 'as-notes.md', av: 1 }])
+    // The first line is model-facing, honest, never Error-led (D8).
+    expect(result.firstLine.startsWith('Error:')).toBe(false)
+    expect(result.firstLine.startsWith('error:')).toBe(false)
+    expect(result.firstLine.startsWith('[ERROR]')).toBe(false)
+
+    // The progress sequence: forced transitions then ONE terminal event.
+    expect(progressEvents.length).toBeGreaterThanOrEqual(2)
+    expect(progressEvents[0]).toMatchObject({ type: 'chat_transfer_progress', status: 'executing', isTerminal: false, total: 1, done: 0 })
+    expect(progressEvents[progressEvents.length - 1]).toMatchObject({ status: 'done', isTerminal: true, done: 1, sessionId: SESSION_ID })
+  })
+
+  it('compressed images upload the ORIGINAL (originalPath first) with the original hash', async () => {
+    const storedPath = join(fixtureRoot, 'photo_small.png')
+    const originalPath = join(fixtureRoot, 'photo_original.png')
+    writeFileSync(storedPath, 'resized')
+    writeFileSync(originalPath, 'original-png-bytes')
+    const originalSha = createHash('sha256').update('original-png-bytes').digest('hex')
+    seedAttachment({ id: 'a1', type: 'image', name: 'photo.png', mimeType: 'image/png', size: 8, storedPath, originalPath, contentSha256: originalSha, wasResized: true })
+
+    // The model points at the STORED path; the upload still takes the original.
+    const result = await makeFacade().uploadProjectFiles!({ paths: [storedPath] })
+    expect(result.ok).toBe(true)
+    expect(createdGrants[0]).toMatchObject({ name: 'photo.png', checksumSha256: originalSha })
+    expect(recordedPuts[0]?.bytes.toString('utf8')).toBe('original-png-bytes')
+  })
+
+  it('partial: one PUT failure keeps the rest; rows carry the fixed reason and retryable', async () => {
+    const a = join(fixtureRoot, 'a.md')
+    const b = join(fixtureRoot, 'b.md')
+    writeFileSync(a, 'aaa')
+    writeFileSync(b, 'bbb')
+    seedAttachment({ id: 'a1', type: 'document', name: 'a.md', mimeType: 'text/markdown', size: 3, storedPath: a, contentSha256: createHash('sha256').update('aaa').digest('hex') })
+    // b.md rides the folder position of the same attachment message — simplest:
+    // a second attachment row.
+    const lines = [
+      JSON.stringify({ id: 'header', type: 'header' }),
+      JSON.stringify({ id: 'm1', type: 'user', content: '附件', timestamp: Date.now(), attachments: [
+        { id: 'a1', type: 'document', name: 'a.md', mimeType: 'text/markdown', size: 3, storedPath: a, contentSha256: createHash('sha256').update('aaa').digest('hex') },
+        { id: 'a2', type: 'document', name: 'b.md', mimeType: 'text/markdown', size: 3, storedPath: b, contentSha256: createHash('sha256').update('bbb').digest('hex') },
+      ] }),
+    ]
+    writeFileSync(join(sessionDir, 'session.jsonl'), lines.join('\n') + '\n')
+
+    // The FIRST PUT succeeds, the SECOND fails — one network failure, one done.
+    realFetch = globalThis.fetch
+    let putCount = 0
+    globalThis.fetch = (async (): Promise<{ ok: boolean; status: number; body: { cancel: () => Promise<void> } }> => {
+      putCount += 1
+      if (putCount === 2) return { ok: false, status: 503, body: { cancel: async () => {} } }
+      return { ok: true, status: 200, body: { cancel: async () => {} } }
+    }) as unknown as typeof globalThis.fetch
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [a, b] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected uploaded')
+    expect(result.payload.status).toBe('partial')
+    expect(result.payload).toMatchObject({ done: 1, failed: 1, retryable: true })
+    const failedRow = result.payload.rows?.find(row => row.t === 'failed')
+    expect(failedRow?.r).toBe('service_unavailable')
+    expect(result.firstLine.startsWith('Error:')).toBe(false)
+  })
+
+  it('scanner folder: included entries upload, skip reasons ride verbatim, sensitive hits get not_authorized', async () => {
+    const folderPath = join(fixtureRoot, '设计稿')
+    mkdirSync(join(folderPath, 'node_modules'), { recursive: true })
+    writeFileSync(join(folderPath, 'a.md'), 'ok')
+    writeFileSync(join(folderPath, 'node_modules', 'dep.js'), 'dep')
+    writeFileSync(join(folderPath, '.hidden.md'), 'h')
+    writeFileSync(join(folderPath, 'empty.md'), '')
+    writeFileSync(join(folderPath, 'binary.bin'), 'raw')
+    writeFileSync(join(folderPath, 'credentials.json'), '{"k":"v"}')
+    seedAttachment({ id: 'a1', type: 'folder', name: '设计稿', mimeType: 'inode/directory', size: 20, fileCount: 6, storedPath: folderPath, sourcePath: folderPath })
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [folderPath] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected uploaded')
+    // Exactly ONE upload — a.md (the folder position免确认 covers the entries).
+    expect(createdGrants.map(grant => grant.name)).toEqual(['a.md'])
+    expect(result.payload).toMatchObject({ total: 6, done: 1, skipped: 5 })
+    const reasonBySuffix = (suffix: string) => result.payload.rows?.find(row => row.n.endsWith(suffix))?.t
+    expect(result.payload.rows?.find(row => row.n === 'node_modules')).toMatchObject({ t: 'skipped', r: 'dependency_dir' })
+    expect(result.payload.rows?.find(row => row.n === '.hidden.md')).toMatchObject({ t: 'skipped', r: 'hidden' })
+    expect(result.payload.rows?.find(row => row.n === 'empty.md')).toMatchObject({ t: 'skipped', r: 'empty' })
+    expect(result.payload.rows?.find(row => row.n === 'binary.bin')).toMatchObject({ t: 'skipped', r: 'binary_format' })
+    // The tool-layer sensitive filter wins over the scanner (P10) — fixed vocabulary.
+    expect(result.payload.rows?.find(row => row.n === 'credentials.json')).toMatchObject({ t: 'skipped', r: 'not_authorized' })
+    void reasonBySuffix
+    expect(result.payload.rows?.find(row => row.n === 'a.md')).toMatchObject({ t: 'done' })
+  })
+
+  it('mixed batch (P5): the user attachment uploads in-turn, the non-attachment waits at upload_confirm', async () => {
+    const attached = join(fixtureRoot, 'attached.md')
+    const foreign = join(fixtureRoot, 'generated.md')
+    writeFileSync(attached, 'user attachment')
+    writeFileSync(foreign, 'model generated')
+    const sha = createHash('sha256').update('user attachment').digest('hex')
+    seedAttachment({ id: 'a1', type: 'document', name: 'attached.md', mimeType: 'text/markdown', size: 16, storedPath: attached, contentSha256: sha })
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [attached, foreign] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user')
+    expect(result.payload.status).toBe('awaiting_user')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(result.payload.allowedOptionIds).toEqual([...APP_DECISION_UPLOAD_CONFIRM_OPTIONS])
+    // P5: 免确认 items upload IMMEDIATELY — the question landing must not
+    // interrupt them; only the decided item waits.
+    expect(createdGrants).toHaveLength(1)
+    expect(createdGrants[0]).toMatchObject({ mode: 'create', name: 'attached.md', checksumSha256: sha })
+    expect(recordedPuts).toHaveLength(1)
+    expect(recordedPuts[0]?.bytes.toString('utf8')).toBe('user attachment')
+    // The awaiting snapshot keeps the done row AND the pending one.
+    expect(result.payload.rows?.find(row => row.n === 'attached.md')).toMatchObject({ t: 'done', a: 'as-attached.md', av: 1 })
+    expect(result.payload.rows?.find(row => row.n === 'generated.md')).toMatchObject({ t: 'pending' })
+    expect(result.payload).toMatchObject({ total: 2, done: 1, failed: 0, skipped: 0 })
+    // The token binds EXACTLY the decided items — the direct item never rides it.
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.kind).toBe('upload_confirm')
+    expect(token?.manifest.map(item => item.name)).toEqual(['generated.md'])
+    expect(token?.manifest[0]?.isUserAttachment).toBe(false)
+    expect(consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })).toBeNull()
+  })
+
+  it('tampered attachment: hash mismatch turns the user attachment into a confirm case', async () => {
+    const attached = join(fixtureRoot, 'victim.md')
+    writeFileSync(attached, 'rewritten after store')
+    const sha = createHash('sha256').update('original stored bytes').digest('hex')
+    seedAttachment({ id: 'a1', type: 'document', name: 'victim.md', mimeType: 'text/markdown', size: 24, storedPath: attached, contentSha256: sha })
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [attached] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user — hash mismatch must NOT免确认')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('same-name single: file_conflict pending with the FROZEN assetId+revision (three-choice shape)', async () => {
+    const attached = join(fixtureRoot, '报告.md')
+    writeFileSync(attached, 'report')
+    seedAttachment({ id: 'a1', type: 'document', name: '报告.md', mimeType: 'text/markdown', size: 6, storedPath: attached, contentSha256: createHash('sha256').update('report').digest('hex') })
+    seededAssets = [{ id: 'as-existing', name: '报告.md', revision: 4 }]
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [attached] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user')
+    expect(result.payload.decisionKind).toBe('file_conflict')
+    expect(result.payload.allowedOptionIds).toEqual(['replace', 'create', 'cancel'])
+    expect(result.payload.fileConflicts).toEqual([{ name: '报告.md', assetId: 'as-existing', revision: 4 }])
+    expect(result.payload.rows?.find(row => row.n === '报告.md')).toMatchObject({ t: 'conflict' })
+    expect(createdGrants).toHaveLength(0)
+    // The binding rides the token manifest for the resolve step.
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.kind).toBe('file_conflict')
+    expect(token?.manifest[0]).toMatchObject({ name: '报告.md', replaceAssetId: 'as-existing', replaceExpectedRevision: 4 })
+  })
+
+  it('AFH-C-15 chain shape: direct + confirm + conflict in ONE call — the direct item uploads now, the token binds confirm+conflict (bindings kept)', async () => {
+    const attached = join(fixtureRoot, '附带.md')
+    const foreign = join(fixtureRoot, 'generated.md')
+    const clashing = join(fixtureRoot, '已有.md')
+    writeFileSync(attached, 'attached-bytes')
+    writeFileSync(foreign, 'generated-bytes')
+    writeFileSync(clashing, 'clashing-bytes')
+    seedAttachment({ id: 'a1', type: 'document', name: '附带.md', mimeType: 'text/markdown', size: 14, storedPath: attached, contentSha256: createHash('sha256').update('attached-bytes').digest('hex') })
+    seededAssets = [{ id: 'as-clash', name: '已有.md', revision: 6 }]
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [attached, foreign, clashing] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user')
+    // P5: the unconflicted attachment uploads IMMEDIATELY.
+    expect(createdGrants.map(grant => grant.name)).toEqual(['附带.md'])
+    // The FIRST question is the confirm kind (D13 #5: 先确认、后同名).
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(result.payload.allowedOptionIds).toEqual([...APP_DECISION_UPLOAD_CONFIRM_OPTIONS])
+    expect(result.payload.fileConflicts).toEqual([{ name: '已有.md', assetId: 'as-clash', revision: 6 }])
+    expect(result.payload.rows?.find(row => row.n === '附带.md')).toMatchObject({ t: 'done' })
+    expect(result.payload.rows?.find(row => row.n === 'generated.md')).toMatchObject({ t: 'pending' })
+    expect(result.payload.rows?.find(row => row.n === '已有.md')).toMatchObject({ t: 'conflict' })
+    // The token binds EXACTLY the decided items — both kinds of them.
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.kind).toBe('upload_confirm')
+    expect(token?.manifest.map(item => item.name).sort()).toEqual(['generated.md', '已有.md'])
+    expect(token?.manifest.find(item => item.name === '已有.md')).toMatchObject({ replaceAssetId: 'as-clash', replaceExpectedRevision: 6 })
+  })
+
+  it('same-name multi: two conflicts land the batch shape (replace_all/create_all/ignore)', async () => {
+    const one = join(fixtureRoot, 'one.md')
+    const two = join(fixtureRoot, 'two.md')
+    writeFileSync(one, 'one')
+    writeFileSync(two, 'two')
+    writeFileSync(join(sessionDir, 'session.jsonl'), [
+      JSON.stringify({ id: 'header', type: 'header' }),
+      JSON.stringify({ id: 'm1', type: 'user', content: '附件', timestamp: Date.now(), attachments: [
+        { id: 'a1', type: 'document', name: 'one.md', mimeType: 'text/markdown', size: 3, storedPath: one, contentSha256: createHash('sha256').update('one').digest('hex') },
+        { id: 'a2', type: 'document', name: 'two.md', mimeType: 'text/markdown', size: 3, storedPath: two, contentSha256: createHash('sha256').update('two').digest('hex') },
+      ] }),
+    ].join('\n') + '\n')
+    seededAssets = [
+      { id: 'as-one', name: 'one.md', revision: 1 },
+      { id: 'as-two', name: 'two.md', revision: 7 },
+    ]
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [one, two] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user')
+    expect(result.payload.decisionKind).toBe('file_conflict')
+    expect(result.payload.allowedOptionIds).toEqual(['replace_all', 'create_all', 'ignore'])
+    expect(result.payload.fileConflicts).toEqual([
+      { name: 'one.md', assetId: 'as-one', revision: 1 },
+      { name: 'two.md', assetId: 'as-two', revision: 7 },
+    ])
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('per-session mutex: a running transfer makes the next call fail honestly', async () => {
+    const attached = join(fixtureRoot, 'mutex.md')
+    writeFileSync(attached, 'x')
+    seedAttachment({ id: 'a1', type: 'document', name: 'mutex.md', mimeType: 'text/markdown', size: 1, storedPath: attached, contentSha256: createHash('sha256').update('x').digest('hex') })
+    // Seed a RUNNING job for this session (as if another transfer is live).
+    const { registerChatTransferJob } = await import('../chat-transfer-registry')
+    registerChatTransferJob({
+      jobId: 'ct-live',
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      items: [],
+      controller: new AbortController(),
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      state: 'running',
+    })
+    const result = await makeFacade().uploadProjectFiles!({ paths: [attached] })
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error('expected refusal')
+    expect(result.error).toBe('transfer_already_running')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('edit-popover sessions are refused outright (D13 #12)', async () => {
+    const filePath = join(fixtureRoot, 'pop.md')
+    writeFileSync(filePath, 'x')
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([{ id: SESSION_ID, origin: 'edit-popover', productSpaceId: SPACE_ID, projectId: PROJECT_ID }]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })!
+    const result = await facade.uploadProjectFiles!({ paths: [filePath] })
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error('expected refusal')
+    expect(result.error).toBe('popover_session_unsupported')
+  })
+})

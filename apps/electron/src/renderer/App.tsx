@@ -11,7 +11,11 @@ import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredA
 import type { WebElementReference } from '@polo-ai/core/types'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
-import { openPaymentCenterTabAtom } from '@/atoms/tab-browser'
+import { openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-browser'
+import { useAdminEntries } from './hooks/useAdminEntries'
+import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
+import { clearAdminConsoleRejectionsForAccount, markAdminConsoleClickOrigin } from './lib/admin-console-session'
+import type { AdminConsoleTabKind } from '../shared/types'
 import type { SessionDraft, DraftAttachmentRef } from '@polo-ai/shared/config'
 import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOptions'
 import { defaultSessionOptions, mergeSessionOptions } from './hooks/useSessionOptions'
@@ -43,7 +47,10 @@ import { useUpdateChecker } from '@/hooks/useUpdateChecker'
 import { NavigationProvider } from '@/contexts/NavigationContext'
 import { navigate, openGlobalSettings, routes } from './lib/navigate'
 import { DEFAULT_SETTINGS_SUBPAGE } from '../shared/settings-registry'
-import { attachmentFromContentRef, toDraftRef } from './lib/drafts'
+import { attachmentFromContentRef, attachmentFromPathRef, toDraftRef } from './lib/drafts'
+import { buildModelAttachments, storeAttachmentsForSend } from './lib/attachment-send'
+import { applyAttachmentStoreProgress, beginAttachmentStoreProgress, endAttachmentStoreProgress } from './atoms/attachment-store'
+import { applyChatTransferProgress, clearChatTransferProgress } from './atoms/chat-transfer-progress'
 import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSessionRestore'
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 import { stripMarkdown } from './utils/text'
@@ -547,6 +554,7 @@ export default function App() {
     resetAccountState: resetProductSpaceAccountState,
     clearAccount: clearProductSpaceAccount,
     refreshProductSpaces,
+    refreshProductSpacesIfStale,
     retryBootstrap: retryProductSpaceBootstrap,
     requestSwitch,
     confirmStopAndSwitch,
@@ -2129,6 +2137,7 @@ export default function App() {
         // clear unconditionally so no stale card survives in any window
         // (repeated events are idempotent).
         applyPendingQuestions(prev => clearPendingQuestionForDeletedSession(prev, sessionId, pendingQuestionGuardRef.current))
+        clearChatTransferProgress(store, sessionId)
         removeSession(sessionId)
         return
       }
@@ -2140,6 +2149,26 @@ export default function App() {
       // along: the accumulator drops non-increasing deliveries.
       if (event.type === 'tool_input_delta') {
         appendGenUiToolInputDelta(sessionId, event.toolUseId, event.delta, event.seq)
+        return
+      }
+
+      // POO-330 (A4): transient path-flow store progress — drives the
+      // composer's storing chip (percent + thin bar). Renderer-internal UI
+      // state only: never persisted, never reaches the agent event processor,
+      // and the entry itself is removed when the store RPC settles
+      // (beginAttachmentStoreProgress / endAttachmentStoreProgress in
+      // handleSendMessage), so a session switch has nothing to restore.
+      if (event.type === 'attachment_store_progress') {
+        applyAttachmentStoreProgress(store, sessionId, event.progressKey, event.copiedBytes, event.totalBytes)
+        return
+      }
+
+      // POO-332 T5 (D7 #5): transient chat-transfer progress — overlays the
+      // upload result rows' per-item progress. Renderer-internal UI state
+      // only: never persisted, dropped on the job's terminal event (the
+      // landed marker row re-renders from the settled tool result).
+      if (event.type === 'chat_transfer_progress') {
+        applyChatTransferProgress(store, sessionId, event)
         return
       }
 
@@ -2627,35 +2656,30 @@ export default function App() {
       const sendingMidStream = store.get(sessionAtomFamily(sessionId))?.isProcessing === true
 
       // Step 1: Store attachments and get persistent metadata
+      // POO-330 (D1-2): the flow fork lives in lib/attachment-send — path-flow
+      // attachments (absolute OS path, no in-band content; composer describe
+      // gate or restored Track P draft) go through file:storeAttachmentByPath
+      // with a progressKey (A4 storing chip) and carry NO base64; everything
+      // else rides the unchanged base64 channel. One failure never kills the
+      // others, and failed names surface through the same warning path.
       let storedAttachments: StoredAttachment[] | undefined
       let processedAttachments: FileAttachment[] | undefined
 
       if (attachments?.length) {
-        // Store each attachment to disk (generates thumbnails, converts Office→markdown)
-        // Use allSettled so one failure doesn't kill all attachments
-        const storeResults = await Promise.allSettled(
-          attachments.map(a => window.electronAPI.storeAttachment(sessionId, a))
-        )
-
-        // Filter successful stores, warn about failures
-        storedAttachments = []
-        const successfulAttachments: FileAttachment[] = []
-        storeResults.forEach((result, i) => {
-          if (result.status === 'fulfilled') {
-            storedAttachments!.push(result.value)
-            successfulAttachments.push(attachments[i])
-          } else {
-            console.warn(`Failed to store attachment "${attachments[i].name}":`, result.reason)
-          }
+        const outcome = await storeAttachmentsForSend(sessionId, attachments, {
+          storeAttachment: (sid, a) => window.electronAPI.storeAttachment(sid, a),
+          storeAttachmentByPath: (sid, input) => window.electronAPI.storeAttachmentByPath(sid, input),
+          beginStoreProgress: entry => beginAttachmentStoreProgress(store, sessionId, entry),
+          endStoreProgress: progressKey => endAttachmentStoreProgress(store, sessionId, progressKey),
         })
+        storedAttachments = outcome.storedAttachments
 
         // Notify user about failed attachments
-        const failedCount = storeResults.filter(r => r.status === 'rejected').length
+        const failedCount = outcome.failedAttachments.length
         if (failedCount > 0) {
           console.warn(`${failedCount} attachment(s) failed to store`)
           // Add warning message to session so user knows some attachments weren't included
-          const failedNames = attachments
-            .filter((_, i) => storeResults[i].status === 'rejected')
+          const failedNames = outcome.failedAttachments
             .map(a => a.name)
             .join(', ')
           updateSessionById(sessionId, (s) => ({
@@ -2676,25 +2700,7 @@ export default function App() {
         // - Others: Use original FileAttachment
         // - All: Include storedPath so agent knows where files are stored
         // - Resized images: Use resizedBase64 instead of original large base64
-        processedAttachments = await Promise.all(
-          successfulAttachments.map(async (att, i) => {
-            const stored = storedAttachments?.[i]
-            if (!stored) {
-              console.error(`Missing stored attachment at index ${i}`)
-              return att // Fall back to original
-            }
-            // Include storedPath and markdownPath for all attachment types
-            // Agent will use Read tool to access text/office files via these paths
-            // If image was resized, use the resized base64 for Claude API
-            return {
-              ...att,
-              storedPath: stored.storedPath,
-              markdownPath: stored.markdownPath,
-              // Use resized base64 if available (for images that exceeded size limits)
-              base64: stored.resizedBase64 ?? att.base64,
-            }
-          })
-        )
+        processedAttachments = buildModelAttachments(outcome.storedAttachments, outcome.successfulAttachments)
       }
 
       // Step 3: Extract badges from mentions (sources/skills) with embedded icons
@@ -2954,6 +2960,85 @@ export default function App() {
     store.set(openPaymentCenterTabAtom, { ...scope, title: i18n.t('topbar.account.payment') })
   }, [store])
 
+  // POO-326 U7: the shared admin-entries read (one instance for the whole
+  // app) and the creation toast controller. 阻塞4: the hook is bound to the
+  // account — a change drops the previous account's cache and 60s clock and
+  // forces one read (the login-ready read included).
+  const adminUserId = currentAdminUser?.userId ?? null
+  const { entries: adminEntries, refreshIfStale: refreshAdminEntriesIfStale, refreshNow: refreshAdminEntriesNow } = useAdminEntries(adminUserId)
+  // POO-326 阻塞1 (App 级真链路用例揭出的缺陷): useEnterpriseCreatedNotice
+  // needs the TabShell context (closeTab), but the ONLY TabShellProvider
+  // mounts INSIDE this component's JSX — calling the hook here crashes the
+  // whole renderer at boot. The controller is therefore published by the
+  // bridge INSIDE TabShellProvider (the same inner-half delegation the e2e
+  // harness mirrors) and read through this ref.
+  const showEnterpriseCreatedToastRef = useRef<((enterprise: { id: string; name: string }, switchToSpace: (enterpriseId: string) => void) => void) | null>(null)
+  const onCreationToastBridgeController = useCallback((fn: ((enterprise: { id: string; name: string }, switchToSpace: (enterpriseId: string) => void) => void) | null) => {
+    showEnterpriseCreatedToastRef.current = fn
+  }, [])
+
+  // POO-326 裁决1: the ticket-rejection memory is app-level and keyed by
+  // account — an account change clears the OUTGOING account's keys (the
+  // entries hook owns the gates reset above; the two resets ride the same
+  // identity change).
+  const lastAdminUserIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    const previous = lastAdminUserIdRef.current
+    lastAdminUserIdRef.current = adminUserId
+    if (previous && previous !== adminUserId) clearAdminConsoleRejectionsForAccount(previous)
+  }, [adminUserId])
+
+  // POO-326 U7: the three console entries' tab flow — mark the click origin
+  // (the view's error face distinguishes a click-opened tab from a
+  // restart-restored one) then open-or-focus the kind's singleton tab. Only
+  // the identity enters the tab model; the handoff ticket stays in the view.
+  const openAdminConsoleTab = useCallback((scope: { accountId: string; kind: AdminConsoleTabKind }) => {
+    markAdminConsoleClickOrigin(scope.accountId, scope.kind)
+    const titleKey = scope.kind === 'creator-center'
+      ? 'topbar.account.creatorCenter'
+      : scope.kind === 'create-enterprise'
+        ? 'productSpace.switcher.createEnterprise'
+        : 'topbar.account.enterpriseAdmin'
+    store.set(openAdminConsoleTabAtom, { accountId: scope.accountId, kind: scope.kind, title: i18n.t(titleKey) })
+  }, [store])
+
+  // POO-326 U7 (rule 08): leaving an embedded admin console tab — the silent,
+  // throttled space-list read AND admin-entries read. Skipped mid-switch
+  // (the space hook fences the rest).
+  const onAdminConsoleLeft = useCallback(() => {
+    if (!productSpaceRef.current.activeProductSpaceId || productSpaceRef.current.pendingSwitch) return
+    void refreshProductSpacesIfStale()
+    refreshAdminEntriesIfStale()
+  }, [refreshProductSpacesIfStale, refreshAdminEntriesIfStale])
+
+  // POO-326 U7: the entries read — throttled by default, `{ force: true }`
+  // for the creation-success and qualification-refusal re-reads.
+  const refreshAdminEntries = useCallback((options?: { force?: boolean }) => {
+    if (options?.force) refreshAdminEntriesNow()
+    else refreshAdminEntriesIfStale()
+  }, [refreshAdminEntriesIfStale, refreshAdminEntriesNow])
+
+  // POO-326 U7 (rule 07): the create-enterprise tab reported a fresh
+  // ENTERPRISE id (the backend console URL's second segment — `Enterprise.id`,
+  // NOT `ProductSpace.id`; POO-326 review 阻塞1). Force-read the space list
+  // (interval bypassed — rule 08) and the entries once, resolve the name by
+  // `space.kind === 'enterprise' && space.enterpriseId === enterpriseId`, and
+  // show the toast; the switch then rides the matched space's OWN
+  // `space.id` (`requestSwitch` consumes ProductSpace ids). No name → no
+  // toast (failure silent, 决定 4).
+  const onEnterpriseCreated = useCallback((enterpriseId: string) => {
+    void (async () => {
+      const list = await refreshProductSpacesIfStale({ force: true })
+      refreshAdminEntriesNow()
+      const source = list ?? productSpaceRef.current.productSpaces
+      const space = source.find(item => item.kind === 'enterprise' && item.enterpriseId === enterpriseId)
+      if (!space) return
+      showEnterpriseCreatedToastRef.current?.({ id: enterpriseId, name: space.name }, () => {
+        void requestSwitch(space.id)
+      })
+    })()
+  }, [refreshProductSpacesIfStale, refreshAdminEntriesNow, requestSwitch])
+
   // POO-259 PAY-TAB-11: leaving the payment tab silently re-checks billing
   // through the same canonical read as the banner. Wrapped in an arrow
   // function on purpose — handleRecheckBilling takes an options object, and
@@ -2995,9 +3080,17 @@ export default function App() {
   //    return happens before it is raised, so none can strand it.
   const focusRefreshInFlightRef = useRef(false)
   const lastFocusBillingRecheckAtRef = useRef<number | null>(null)
+  // POO-326 U4 (rule 08): the silent space-list read on window focus /
+  // visibility. Assigned per render like productSpaceDeepLinkHandlersRef so
+  // runThrottledFocusRefresh stays a stable callback.
+  const productSpaceAutoRefreshRef = useRef<() => void>(() => {})
+  productSpaceAutoRefreshRef.current = () => { void refreshProductSpacesIfStale() }
   const runThrottledFocusRefresh = useCallback(() => {
     if (!productSpaceRef.current.activeProductSpaceId || productSpaceRef.current.pendingSwitch) return
     const now = Date.now()
+    // Part 3 — space list auto refresh (POO-326 U4 rule 08): silent, 60s
+    // throttled and switch-fenced inside the hook itself.
+    productSpaceAutoRefreshRef.current()
     // Part 1 — billing latch recheck (read-only canonical read).
     if (
       runtimeChatAccessIssueRef.current != null
@@ -3148,9 +3241,12 @@ export default function App() {
 
   // Hydrate persisted attachment refs into full FileAttachment objects.
   //  - Track C (ref.content set): reconstruct directly from the inlined bytes.
-  //  - Track P (path-only): re-read from disk via the readUserAttachment RPC.
-  // Missing/moved files on Track P are silently dropped with a console warn — same
-  // UX as any other editor draft restore when the backing file is gone.
+  //    Its 20MB inline cap is unchanged (lib/drafts.ts CONTENT_PERSIST_CAP).
+  //  - Track P (path-only): POO-330 (A3) restores through file:describeAttachment —
+  //    metadata only, no content read (the old 50MB readUserAttachment whole-file
+  //    read is gone for path-backed drafts). Missing/moved/out-of-scope files are
+  //    silently dropped with a console warn — same UX as any other editor draft
+  //    restore when the backing file is gone.
   const hydrateDraftAttachments = useCallback(async (sessionId: string): Promise<FileAttachment[]> => {
     const attachments = sessionDraftsRef.current.get(sessionId)?.attachments
     const refs = Array.isArray(attachments) ? attachments : []
@@ -3161,7 +3257,10 @@ export default function App() {
           return attachmentFromContentRef(ref)
         }
         try {
-          const attachment = await window.electronAPI.readUserAttachment(ref.path)
+          const attachment = await attachmentFromPathRef(
+            ref,
+            input => window.electronAPI.describeAttachment(input),
+          )
           if (!attachment) {
             console.warn('[drafts] Attachment missing on restore, dropping:', ref.path)
             return null
@@ -3786,6 +3885,12 @@ export default function App() {
     // POO-259: the embedded payment center entry + its leave hook.
     openPaymentCenter,
     onPaymentCenterLeft,
+    // POO-326 U7: the three embedded console entries.
+    openAdminConsoleTab,
+    onAdminConsoleLeft,
+    adminEntries,
+    refreshAdminEntries,
+    onEnterpriseCreated,
     currentAdminUser,
     onAdminLogout: handleAdminLogout,
     refreshLlmConnections,
@@ -3852,6 +3957,11 @@ export default function App() {
     billingRefresh.busy,
     openPaymentCenter,
     onPaymentCenterLeft,
+    openAdminConsoleTab,
+    onAdminConsoleLeft,
+    adminEntries,
+    refreshAdminEntries,
+    onEnterpriseCreated,
     currentAdminUser,
     handleAdminLogout,
     refreshLlmConnections,
@@ -3897,9 +4007,14 @@ export default function App() {
     void requestSwitch(productSpaceId)
   }, [requestSwitch])
 
-  // POO-142 contract: the returned list (or null on failure) is awaitable for
-  // consumers that need the refresh outcome.
-  const handleRefreshProductSpaces = useCallback(() => refreshProductSpaces(), [refreshProductSpaces])
+  // POO-326 U4: the silent automatic read for focus / account-menu-open
+  // triggers (throttled + switch-fenced + fail-silent inside the hook).
+  // POO-326 U3: the manual「刷新项目」channel is gone — the deep-link
+  // refresh below is the only remaining direct refreshProductSpaces caller.
+  const handleRefreshProductSpacesIfStale = useCallback(
+    () => refreshProductSpacesIfStale(),
+    [refreshProductSpacesIfStale],
+  )
 
   const productSpaceContextValue = useMemo<ProductSpaceContextValue | null>(() => {
     if (
@@ -3924,7 +4039,7 @@ export default function App() {
       pendingSwitch: productSpace.pendingSwitch,
       onSelectProductSpace: handleSelectProductSpace,
       onRequestSwitch: requestSwitch,
-      onRefreshProductSpaces: handleRefreshProductSpaces,
+      onRefreshProductSpacesIfStale: handleRefreshProductSpacesIfStale,
       onOpenCreateProject: handleOpenCreateProject,
       onRecoverActiveProductSpace: productSpace.recoverActiveProductSpace,
       onConfirmStopAndSwitch: () => {
@@ -3949,7 +4064,7 @@ export default function App() {
     currentAdminUser?.userId,
     dismissTargetAccessLost,
     handleOpenCreateProject,
-    handleRefreshProductSpaces,
+    handleRefreshProductSpacesIfStale,
     handleSelectProductSpace,
     requestSwitch,
     productSpace.activeProductSpace,
@@ -4466,6 +4581,7 @@ export default function App() {
                   renderer — retained previews are closed on entry (effect at
                   the useNarrowViewport declaration) so the POO-43 Home
                   surface can never be overlaid by a preview. */}
+              <CreationToastBridge onController={onCreationToastBridgeController} />
             </TabShellProvider>
             </ClientPageProvider>
             </MemberCatalogProvider>
@@ -4505,6 +4621,23 @@ function MaybeProductSpaceProvider({
   return value
     ? <ProductSpaceProvider value={value}>{children}</ProductSpaceProvider>
     : <>{children}</>
+}
+
+/**
+ * POO-326 阻塞1: publishes the creation-toast controller from INSIDE the
+ * TabShellProvider scope up to App's App-level callback (the hook needs
+ * closeTab, which only exists under the provider — see the ref wiring at the
+ * useAdminEntries call). Renders nothing.
+ */
+function CreationToastBridge({ onController }: {
+  onController: (fn: ((enterprise: { id: string; name: string }, switchToSpace: (enterpriseId: string) => void) => void) | null) => void
+}) {
+  const { showEnterpriseCreatedToast } = useEnterpriseCreatedNotice()
+  useEffect(() => {
+    onController(showEnterpriseCreatedToast)
+    return () => onController(null)
+  }, [onController, showEnterpriseCreatedToast])
+  return null
 }
 
 /**

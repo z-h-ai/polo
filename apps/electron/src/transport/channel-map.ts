@@ -99,6 +99,9 @@ export const CHANNEL_MAP = {
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),
   storeAttachment: invoke(RPC_CHANNELS.file.STORE_ATTACHMENT),
+  // POO-330 (D1): the path-based attachment flow (LOCAL_ONLY — local positions).
+  describeAttachment: invoke(RPC_CHANNELS.file.DESCRIBE_ATTACHMENT),
+  storeAttachmentByPath: invoke(RPC_CHANNELS.file.STORE_ATTACHMENT_BY_PATH),
   generateThumbnail: invoke(RPC_CHANNELS.file.GENERATE_THUMBNAIL),
 
   // Theme
@@ -199,6 +202,8 @@ export const CHANNEL_MAP = {
   adminGetStatus: invoke(RPC_CHANNELS.admin.GET_STATUS),
   adminSyncConnections: invoke(RPC_CHANNELS.admin.SYNC_CONNECTIONS),
   adminPaymentHandoff: invoke(RPC_CHANNELS.admin.PAYMENT_HANDOFF),
+  adminListEntries: invoke(RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES),
+  adminConsoleHandoff: invoke(RPC_CHANNELS.admin.CONSOLE_HANDOFF),
   adminRefreshBilling: invoke(RPC_CHANNELS.admin.REFRESH_BILLING),
   adminSyncAppCatalog: invoke(RPC_CHANNELS.admin.SYNC_APP_CATALOG),
   creatorAppPublish: invoke(RPC_CHANNELS.admin.PUBLISH_CREATOR_APP),
@@ -440,6 +445,12 @@ export const CHANNEL_MAP = {
   // POO-261 C6: fetch ONE file's current version into the on-device project
   // folder (the 「下载到本机」 action). codedErrors carries pc_local_file_failed.
   pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
+
+  // POO-332: chat-side transfer controls (upload_project_files jobs) —
+  // accept-and-return (`started`/`not_found`/`not_running`); the structured
+  // result needs no coded-error bridging.
+  chatTransferCancel: invoke(RPC_CHANNELS.chatTransfer.CANCEL),
+  chatTransferRetry: invoke(RPC_CHANNELS.chatTransfer.RETRY),
 
   // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
   // wire codes across the Electron context bridge.

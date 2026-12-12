@@ -3,7 +3,7 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type {
   ProjectSkill,
-  ProjectSkillCreateIpcInput,
+  ProjectSkillCreateIpcInputUnion,
   ProjectSkillDraftProposedEvent,
 } from '@polo-ai/shared/protocol'
 import { createElement } from 'react'
@@ -33,13 +33,10 @@ const SCOPE = {
 
 const SESSION_ID = 'sess-project-1'
 
-function encodeUtf8Base64(text: string): string {
-  return Buffer.from(text, 'utf-8').toString('base64')
-}
-
 function makeDraft(overrides: Partial<ProjectSkillDraftProposedEvent> = {}): ProjectSkillDraftProposedEvent {
   const skillMd = '---\nname: "Release Notes"\ndescription: "Generates weekly release notes"\n---\n\n# Steps\nSummarize PRs.'
-  const templateMd = '## Highlights\n- Item 1'
+  // POO-331 S6: the event carries paths + sizes and a bounded SKILL.md
+  // preview — the package bytes never reach the renderer.
   return {
     draftId: 'draft-1',
     sessionId: SESSION_ID,
@@ -49,16 +46,15 @@ function makeDraft(overrides: Partial<ProjectSkillDraftProposedEvent> = {}): Pro
     name: 'Release Notes',
     description: 'Generates weekly release notes for the team',
     icon: '🚀',
+    skillMdPreview: skillMd,
     files: [
       {
         path: 'SKILL.md',
-        content_base64: encodeUtf8Base64(skillMd),
         sizeBytes: Buffer.byteLength(skillMd, 'utf-8'),
       },
       {
         path: 'templates/weekly.md',
-        content_base64: encodeUtf8Base64(templateMd),
-        sizeBytes: Buffer.byteLength(templateMd, 'utf-8'),
+        sizeBytes: 28,
       },
     ],
     createdAt: '2026-12-02T00:00:00.000Z',
@@ -93,11 +89,11 @@ function makeSavedSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
 interface Harness {
   subscribeCount: number
   emitDraft: (draft: ProjectSkillDraftProposedEvent) => void
-  createCalls: ProjectSkillCreateIpcInput[]
+  createCalls: ProjectSkillCreateIpcInputUnion[]
 }
 
 function setupElectronApi(options?: {
-  createImpl?: (input: ProjectSkillCreateIpcInput) => Promise<{
+  createImpl?: (input: ProjectSkillCreateIpcInputUnion) => Promise<{
     contractVersion: 2
     revision: string
     skill: ProjectSkill
@@ -120,7 +116,7 @@ function setupElectronApi(options?: {
         listeners.add(cb)
         return () => { listeners.delete(cb) }
       },
-      pskillCreate: async (input: ProjectSkillCreateIpcInput) => {
+      pskillCreate: async (input: ProjectSkillCreateIpcInputUnion) => {
         harness.createCalls.push(input)
         if (options?.createImpl) return options.createImpl(input)
         return {
@@ -180,7 +176,7 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     expect(screen.getByTestId('project-skill-draft-preview-content').textContent).toContain('# Steps')
   })
 
-  it('saves via pskillCreate with source:chat and base64 files, disables while saving, then transitions to saved state with View skill action', async () => {
+  it('saves via pskillCreate draft branch (draftId + display fields only, no bytes), disables while saving, then transitions to saved state with View skill action', async () => {
     let resolveCreate!: (value: { contractVersion: 2; revision: string; skill: ProjectSkill }) => void
     const createPromise = new Promise<{ contractVersion: 2; revision: string; skill: ProjectSkill }>((resolve) => {
       resolveCreate = resolve
@@ -211,19 +207,14 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     await waitFor(() => expect(saveBtn.disabled).toBe(true))
     expect(dismissBtn.disabled).toBe(true)
     expect(harness.createCalls).toHaveLength(1)
+    // The draft branch carries ONLY the draft id and the display fields — no
+    // files, no content, no source (the service owns all of it).
     expect(harness.createCalls[0]).toEqual({
       ...SCOPE,
+      draftId: draft.draftId,
       input: {
         slug: 'release-notes',
         name: 'Release Notes',
-        description: draft.description,
-        icon: '🚀',
-        source: 'chat',
-        files: draft.files.map((f) => ({
-          path: f.path,
-          content: f.content_base64,
-          encoding: 'base64',
-        })),
       },
     })
 
@@ -284,7 +275,31 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     expect(harness.createCalls).toHaveLength(2)
     expect(harness.createCalls[1]!.input.slug).toBe('release-notes-v2')
     expect(harness.createCalls[1]!.input.name).toBe('Release Notes v2')
-    expect(harness.createCalls[1]!.input.source).toBe('chat')
+  })
+
+  it('[POO-331 S6] surfaces pskill_draft_changed with its own message instead of the generic save failure', async () => {
+    const harness = setupElectronApi({
+      createImpl: async () => {
+        throw Object.assign(new Error('changed'), { code: 'pskill_draft_changed' })
+      },
+    })
+    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
+      sessionId: SESSION_ID,
+      scope: SCOPE,
+    })))
+
+    act(() => {
+      harness.emitDraft(makeDraft())
+    })
+    fireEvent.click(screen.getByTestId('project-skill-draft-save'))
+
+    await waitFor(() => expect(toastErrorCalls.length).toBe(1))
+    expect(toastErrorCalls[0]![0]).toBe(i18n.t('projectSkills.draft.draftChanged'))
+    // Not the slug-conflict rename panel — a changed draft is not recoverable
+    // by renaming in place.
+    expect(screen.queryByTestId('project-skill-draft-conflict-panel')).toBeNull()
   })
 
   it('dismisses card on Continue editing and does not subscribe or render in non-project sessions', async () => {

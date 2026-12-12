@@ -262,11 +262,37 @@ export const HEARTBEAT_MAX_MISSED = 2
 export const REQUEST_TIMEOUT_MS = 30_000
 export const LONG_RUNNING_REQUEST_TIMEOUT_MS = LOCAL_APP_INSTALL_RPC_TIMEOUT_MS
 
-/** Runtime installation may include a large download and dependency preparation. */
+/**
+ * POO-330 (D1): `file:storeAttachmentByPath` stream-copies the user's local
+ * file into the session attachment dir — up to hundreds of MB — so it gets a
+ * dedicated RPC timeout ceiling instead of the 30 s default.
+ */
+export const ATTACHMENT_STORE_RPC_TIMEOUT_MS = 10 * 60 * 1000
+
+/**
+ * POO-329: `pc:uploadFile` streams the user's local file to the granted
+ * upload URL inside the single RPC — large files on a real network routinely
+ * run past the 30 s default, so it shares the attachment-store ceiling.
+ */
+export const PROJECT_FILE_UPLOAD_RPC_TIMEOUT_MS = 10 * 60 * 1000
+
+/**
+ * Per-channel MINIMUM RPC timeouts. Only channels whose work is unboundedly
+ * long (local installs, large local file copies) appear here; every other
+ * channel keeps the caller's default.
+ */
+const LONG_RPC_CHANNELS: Record<string, number> = {
+  // Runtime installation may include a large download and dependency preparation.
+  'local-apps:install': LONG_RUNNING_REQUEST_TIMEOUT_MS,
+  // POO-330 (D1): path-based attachment storage (stream copy of local files).
+  'file:storeAttachmentByPath': ATTACHMENT_STORE_RPC_TIMEOUT_MS,
+  // POO-329: project-file upload (create/replace/batch all ride this one RPC).
+  'pc:uploadFile': PROJECT_FILE_UPLOAD_RPC_TIMEOUT_MS,
+}
+
 export function getRpcRequestTimeoutMs(channel: string, defaultTimeoutMs: number): number {
-  return channel === 'local-apps:install'
-    ? Math.max(defaultTimeoutMs, LONG_RUNNING_REQUEST_TIMEOUT_MS)
-    : defaultTimeoutMs
+  const minimum = LONG_RPC_CHANNELS[channel]
+  return minimum ? Math.max(defaultTimeoutMs, minimum) : defaultTimeoutMs
 }
 
 // -- Reliable delivery constants --

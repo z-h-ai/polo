@@ -399,7 +399,8 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     const skillMd = makeSkillMd('imported-skill', 'Imported skill', 'BODY')
     const proposalId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
     // One minimal VALID payload per request channel; the channel list itself
-    // comes from RPC_CHANNELS (channels.ts), never hand-copied.
+    // comes from RPC_CHANNELS (channels.ts), never hand-copied. (22 request
+    // channels = 23 manifest entries minus the push-only DRAFT_PROPOSED.)
     const payloads: Record<string, Record<string, unknown>> = {
       [RPC_CHANNELS.projectSkills.LIST]: {},
       // POO-306 D2 composer directory — input IS the scope, no extra fields.

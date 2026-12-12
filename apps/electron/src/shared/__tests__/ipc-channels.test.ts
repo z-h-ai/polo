@@ -28,6 +28,7 @@ const EXPECTED_CHANNELS: string[] = [
   "admin:acceptOrganizationJoin",
   "admin:cancelOrganizationInvitation",
   "admin:completeCreatorSkillUpload",
+  "admin:consoleHandoff",
   "admin:createCreatorArtifact",
   "admin:createCreatorArtifactVersion",
   "admin:createCreatorSkillUploadGrant",
@@ -43,6 +44,7 @@ const EXPECTED_CHANNELS: string[] = [
   "admin:getCreatorSkillSafetyStatus",
   "admin:getPhoneAuthChallengeConfig",
   "admin:getStatus",
+  "admin:listAdminEntries",
   "admin:listCreatorArtifacts",
   "admin:listOrganizationInvitations",
   "admin:listOrganizationMembers",
@@ -155,6 +157,8 @@ const EXPECTED_CHANNELS: string[] = [
   "canvas-pane:set-embed-occlusion",
   "canvas-pane:state-changed",
   "canvas-pane:unembed",
+  "chatTransfer:cancel",
+  "chatTransfer:retry",
   "chatgpt:cancelOAuth",
   "chatgpt:completeOAuth",
   "chatgpt:getAuthStatus",
@@ -191,6 +195,7 @@ const EXPECTED_CHANNELS: string[] = [
   "drafts:set",
   "errorReporting:getEnabled",
   "errorReporting:setEnabled",
+  "file:describeAttachment",
   "file:extract-document-text",
   "file:generateThumbnail",
   "file:openDialog",
@@ -201,6 +206,7 @@ const EXPECTED_CHANNELS: string[] = [
   "file:readPreviewDataUrl",
   "file:readUserAttachment",
   "file:storeAttachment",
+  "file:storeAttachmentByPath",
   "fs:listDirectory",
   "fs:search",
   "genui:auditAppPin",
@@ -593,7 +599,7 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:checkSlug",
   "workspaces:create",
   "workspaces:get",
-  "workspaces:updateRemote",
+  "workspaces:updateRemote"
 ]
 
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length

@@ -40,6 +40,8 @@ export interface LaunchOptions {
   fakeAdmin?: boolean
   accountProfile?: string
   instance?: number
+  /** --instance-root：实例根目录；指定后实例目录是 `<root>/instance-<N>`（缺省仍在 tmpdir 下）。 */
+  instanceRoot?: string
   repoRoot?: string
   evidenceDir?: string
   debugPort?: number
@@ -47,6 +49,8 @@ export interface LaunchOptions {
 
 export interface StopOptions {
   instance?: number
+  /** 与 launch 同一个 --instance-root：stop 靠它推回同一实例目录（含 --purge 删除）。 */
+  instanceRoot?: string
   repoRoot?: string
   evidenceDir?: string
   purge: boolean
@@ -364,8 +368,39 @@ function gitHeadCommitTime(repoRoot: string): Date | null {
 
 // ------------------------------------------------------------------ 纯函数（launch.test.ts 覆盖）
 
-/** 实例目录：<POLO_LIVE_ADMIN_BASE 或 tmpdir()/polo-ai-e2e>/live-admin/<仓库根 sha256 前 8>/instance-<N>。 */
-export function resolveInstanceDir(repoRoot: string, instance: number): string {
+/**
+ * --instance-root 校验（参数错，退出码 2）：绝对路径不得是 /var、/tmp、/private 开头——
+ * 原始拼写与真实路径（safeRealpath，软链祖先也算）两边都查。macOS 上 /var → /private/var
+ * 是软链，而产品侧 validateFilePath 的允许根用原始拼写比对真实路径（POO-304 口径），
+ * 软链祖先下的实例 HOME 会被一律判「允许范围外」，POO-330 的按位置附件流程无法激活；
+ * 实例根必须指到真实目录（如 /Users/<你>/polo-acceptance-907）。目录不存在不在这里拒：
+ * 启动时才创建（mode 0700）。
+ */
+export function validateInstanceRoot(root: string | undefined): string | undefined {
+  const raw = root?.trim()
+  if (!raw) return undefined
+  const resolved = resolve(raw)
+  const real = safeRealpath(resolved)
+  for (const candidate of [resolved, real ?? '']) {
+    if (/^\/(var|tmp|private)(\/|$)/.test(candidate)) {
+      throw new LiveAdminError(
+        'INSTANCE_ROOT_UNSAFE',
+        `--instance-root 不能指向 /var、/tmp、/private 开头的路径：${resolved}${real && real !== resolved ? `（真实路径 ${real}）` : ''}`,
+        2,
+        'macOS 上这些目录带软链祖先（/var → /private/var），产品侧 validateFilePath 按真实路径比对允许根，会把实例目录下的文件一律判为允许范围外；请指到真实目录，例如 /Users/<你>/polo-acceptance-907。',
+      )
+    }
+  }
+  return resolved
+}
+
+/**
+ * 实例目录：--instance-root 指定时为 <root>/instance-<N>；否则
+ * <POLO_LIVE_ADMIN_BASE 或 tmpdir()/polo-ai-e2e>/live-admin/<仓库根 sha256 前 8>/instance-<N>。
+ */
+export function resolveInstanceDir(repoRoot: string, instance: number, instanceRoot?: string): string {
+  const root = instanceRoot?.trim()
+  if (root) return join(resolve(root), `instance-${instance}`)
   const base = process.env.POLO_LIVE_ADMIN_BASE?.trim() || join(tmpdir(), 'polo-ai-e2e')
   const realRoot = safeRealpath(repoRoot) ?? repoRoot
   const tag = createHash('sha256').update(realRoot).digest('hex').slice(0, 8)
@@ -450,6 +485,9 @@ export function parseCliArgs(argv: string[]): { command: 'launch' | 'stop'; opti
     ? parsePositiveInt(process.env.POLO_LIVE_ADMIN_INSTANCE, '--instance（含环境变量 POLO_LIVE_ADMIN_INSTANCE）')
     : instanceRaw !== undefined ? parsePositiveInt(instanceRaw, '--instance') : undefined
 
+  // launch 与 stop 都收 --instance-root（stop 靠它推回同一实例目录）；解析期就做 UNSAFE 校验。
+  const instanceRoot = validateInstanceRoot(flags.get('instance-root') ?? undefined)
+
   if (command === 'stop') {
     for (const flag of ['admin-url', 'fake-admin', 'account', 'debug-port']) {
       if (flags.has(flag)) {
@@ -458,6 +496,7 @@ export function parseCliArgs(argv: string[]): { command: 'launch' | 'stop'; opti
     }
     const options: StopOptions = {
       instance,
+      instanceRoot,
       repoRoot: flags.get('repo-root') ?? undefined,
       evidenceDir: flags.get('evidence-dir') ?? undefined,
       purge: flags.has('purge'),
@@ -495,6 +534,7 @@ export function parseCliArgs(argv: string[]): { command: 'launch' | 'stop'; opti
     fakeAdmin,
     accountProfile: flags.get('account') ?? undefined,
     instance,
+    instanceRoot,
     repoRoot: flags.get('repo-root') ?? undefined,
     evidenceDir: flags.get('evidence-dir') ?? undefined,
     debugPort,
@@ -894,10 +934,13 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
   const profileName = options.fakeAdmin ? 'fake' : options.accountProfile ?? ''
   await loadAccountProfile(profileName)
 
-  // 3) 实例号与目录。
+  // 3) 实例号与目录（--instance-root 指定时实例目录是 <root>/instance-<N>；程序化调用
+  // 不经 parseCliArgs，这里再校验一次 UNSAFE）。
   const instance = options.instance ?? INSTANCE_DEFAULT
-  const instanceDir = resolveInstanceDir(repoRoot, instance)
+  const instanceRoot = validateInstanceRoot(options.instanceRoot)
+  const instanceDir = resolveInstanceDir(repoRoot, instance, instanceRoot)
   assertOutsideRepo(instanceDir, repoRoot, '实例目录')
+  if (instanceRoot) mkdirSync(instanceRoot, { recursive: true, mode: 0o700 })
   const baseDir = resolve(instanceDir, '..', '..', '..')
   mkdirSync(baseDir, { recursive: true, mode: 0o700 })
 
@@ -1202,7 +1245,10 @@ function gitHead(repoRoot: string): string {
 export async function stopIsolatedClient(options: StopOptions): Promise<StopResult> {
   const repoRoot = resolveRepoRoot(options.repoRoot, false)
   const instance = options.instance ?? INSTANCE_DEFAULT
-  const instanceDir = resolveInstanceDir(repoRoot, instance)
+  // 与 launch 同一条推导（含 --instance-root）：推回同一实例目录，--purge 才只删它不误删别的；
+  // UNSAFE 的根在删任何东西之前就拒绝。
+  const instanceRoot = validateInstanceRoot(options.instanceRoot)
+  const instanceDir = resolveInstanceDir(repoRoot, instance, instanceRoot)
   const sessionFile = join(instanceDir, 'session.json')
   const wrapperMarker = join(instanceDir, 'run', 'launch-wrapper.cjs')
 

@@ -56,7 +56,6 @@ import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { useProjectReferenceReveal } from '@/hooks/use-project-reference-reveal'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
-import { createEnterpriseWorkflowUrl } from '@/lib/enterprise-workflow-url'
 import { dispatchFocusInputEvent } from '@/components/app-shell/input/focus-input-events'
 import { getSessionTitle } from '@/utils/session'
 import { useShareSessionConfirm } from '@/hooks/useSessionConfirmDialogs'
@@ -1429,6 +1428,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
                   // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
                   onOpenProjectAsset={handlePreviewProjectAsset}
+                  onOpenProjectFile={handleOpenProjectAsset}
                   onOpenProjectEntry={handlePreviewProjectEntry}
                   projectSkillDraftCard={projectSkillDraftCard}
                   projectPromptDraftCard={projectPromptDraftCard}
@@ -1564,6 +1564,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
               // POO-304 (U3/D12): the PREVIEW callbacks (sidebar tabs); the jump handlers stay reveal-only.
               onOpenProjectAsset={handlePreviewProjectAsset}
+              onOpenProjectFile={handleOpenProjectAsset}
               onOpenProjectEntry={handlePreviewProjectEntry}
               projectSkillDraftCard={projectSkillDraftCard}
               projectPromptDraftCard={projectPromptDraftCard}

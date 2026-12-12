@@ -38,6 +38,8 @@ export {
   isDistillSuggestToolName,
   FileTypeIcon,
   getFileTypeLabel,
+  FolderAttachmentIcon,
+  folderCountLabel,
   asRecord,
   getAnnotationNoteText,
   getAnnotationFollowUpState,

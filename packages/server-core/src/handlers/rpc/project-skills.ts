@@ -1,7 +1,7 @@
 import {
   RPC_CHANNELS,
   ProjectSkillCopySpaceSkillIpcInputSchema,
-  ProjectSkillCreateIpcInputSchema,
+  ProjectSkillCreateIpcInputUnionSchema,
   ProjectSkillDecideProposalIpcInputSchema,
   ProjectSkillDeleteIpcInputSchema,
   ProjectSkillExportAllIpcInputSchema,
@@ -109,7 +109,10 @@ export function registerProjectSkillsHandlers(
   })
 
   server.handle(RPC_CHANNELS.projectSkills.CREATE, async (ctx: RequestContext, rawInput: unknown) => {
-    const input = parsePskillInput(ProjectSkillCreateIpcInputSchema, rawInput)
+    // POO-331 S6: the payload is a UNION — the page's inline/archive create
+    // (`{ scope, input: CreateProjectSkillInput }`) or the chat draft branch
+    // (`{ scope, draftId, input: { slug, name? } }`). Same channel, no new one.
+    const input = parsePskillInput(ProjectSkillCreateIpcInputUnionSchema, rawInput)
     return pskillCreate(deps, ctx, input)
   })
 

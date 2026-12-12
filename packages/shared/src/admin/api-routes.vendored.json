@@ -1032,6 +1032,19 @@
       ]
     },
     {
+      "path": "/api/auth/console-handoff/issue",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/console-handoff/redeem",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
       "path": "/api/auth/email/request",
       "methods": [
         "POST"

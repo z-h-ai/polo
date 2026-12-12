@@ -257,6 +257,9 @@ describe('PaymentCenterView', () => {
     expect(guest.getAttribute('partition')).toBe(PARTITION)
     expect(guest.getAttribute('src')).toBe(DIRECT_URL)
     expect(guest.getAttribute('webpreferences')).toBe('contextIsolation=yes,nodeIntegration=no,sandbox=yes')
+    // POO-326 裁决2: the PAYMENT webview stays WITHOUT allowpopups — its
+    // popups keep the shipped layer-disabled behavior.
+    expect(guest.hasAttribute('allowpopups')).toBe(false)
     // Overlay is up until the first ok.
     expect(screen.getByTestId('payment-center-overlay')).not.toBeNull()
     // Activation alone must not mint a ticket for a direct entry.
@@ -290,6 +293,33 @@ describe('PaymentCenterView', () => {
     await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull(), PATIENT)
     expect(tabInfoWrites.some((write) => write.id === PAYMENT_CENTER_TAB_ID && write.title === '积分与用量')).toBe(true)
     expect(tabInfoWrites.some((write) => write.id === PAYMENT_CENTER_TAB_ID && write.favicon === 'https://admin.example.com/icon.svg')).toBe(true)
+  })
+
+  it('re-activation never re-arms the overlay (r2 review 必修: payment keeps the POO-259 behavior)', async () => {
+    // The overlay segment re-arm POO-326 added is the ADMIN kinds' renewal
+    // need only. The reviewer measured the payment kind against the old
+    // component: on a second activation segment the shipped behavior leaves
+    // the overlay lifted — both while the probe has not answered yet and
+    // after an expired probe whose renewal fails (the toast owns the
+    // failure; the login card stays visible). This test locks that old
+    // behavior against the re-cover regression.
+    const view = render(tree(true))
+    const guest = await awaitWiredGuest(view.container)
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull(), PATIENT)
+    // Second activation segment: an expired guest whose renewal fails must
+    // stay UNCOVERED (probe unanswered / renewal failed ⇒ old false).
+    view.rerender(tree(false))
+    probeAnswer = expiredGuest
+    resolveEntryImpl = async () => {
+      resolveCalls += 1
+      throw new Error('renewal failed')
+    }
+    view.rerender(tree(true))
+    await settle(1250) // 0/300/1000ms samples all answer expired+failed
+    expect(resolveCalls).toBe(2) // the renewal attempt actually ran
+    expect(toastErrors).toBe(1)
+    expect(screen.queryByTestId('payment-center-overlay')).toBeNull()
   })
 
   it('expired probe renews exactly once and persistent expiry never loops', async () => {

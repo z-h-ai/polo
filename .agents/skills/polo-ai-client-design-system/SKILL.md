@@ -33,7 +33,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 
 ## Sources
 
-- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `aae68ed455721bcbdc3a531b105bde39e4de81407ab2224212aafa9d609776d3`
+- `docs/client-journey-review/spec.md` — authority; 当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列; SHA-256 `37acaa3a9a088ac7857c4dd3a2f8615f0b5b88834caa79c5eecf4e1b95ba1c64`
 - `.agents/skills/polo-ai-client-design-system/references/foundations.md` — authority; 本次原型提取与消费边界；明确确认/实现事实/待复看范围; SHA-256 `64c5dddd0bef2af4f5a2a648f8b5af3a7d5a26d06f7a8d5fade051909c25e90d`
 - `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css` — authority; b82fa1e5 基础样式，按最新原型逐字节提取；当前外层工作台样式维护源; SHA-256 `fe5bfc320c7345ee5f22c400c51dd9f69049b6a9090b286ee31de5f7b244a20a`
 - `.agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css` — authority; 导航/Header、首页、统一圈子列表及 POO-105 微透材质增量；按最终CSS cascade消费; SHA-256 `be4d7f7d4ae96ee18e06ce3976fc737fdaeefbdd29a479a31c1a4ff15f130a70`
@@ -57,7 +57,7 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx` — implementation; 基线场景注册表（组件画廊/登录/工作台整页/首页/圈子/助手/设置注册表子页+未登录独立态）；清单由真实模块求值机制化提取，与运行时集合强一致; SHA-256 `4f3d1a4c1400b9c6ddebe67f7647e3fab12fb74851dc1bc19413994296c38429`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx` — implementation; 第二层组件画廊：三组生产组件卡复用 playground 注册渲染协议，真实变体切换+生产落点索引；布局 guard 只抑制自动聚焦滚动，用户滚动立即接管; SHA-256 `3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scene-ids.ts` — implementation; 场景清单提取入口：求值真实场景注册表模块并输出 ID/region/fullBleed JSON; SHA-256 `95ce8fbb7474bdb0fc408c7cc23ab6dd710f24374d794f896dea824e2b477b9f`
-- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx` — implementation; 受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）; SHA-256 `e57f5c8e9d877e0466c4f3cc4981c15d443b6fbd060d5204b485035b3799b3ae`
+- `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx` — implementation; 受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）; SHA-256 `8fbe4da35164ba8599a99d3319675641079dcd532672a07aa9e9066a7252972c`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css` — implementation; 基线浏览壳样式：@import renderer index.css + 本目录入口/场景/画廊的 Tailwind @source 扫描声明 + 仅基线文档的滚动覆盖; SHA-256 `3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6`
 - `.agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.html` — implementation; 基线 HTML 入口; SHA-256 `262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc`
 - `.agents/skills/polo-ai-client-design-system/references/native-reuse.md` — implementation; 当前实现复用范围与已确认设计范围分离；原生源码→任务内候选→预览/导出与环境入口; SHA-256 `69e13b588538b8b7238fb304f828d4b71b4667dfdee246812c0623d51c9bdc09`

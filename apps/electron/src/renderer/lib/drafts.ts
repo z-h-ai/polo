@@ -3,7 +3,8 @@
  *
  * Two tracks, chosen per attachment at save time:
  *   - Track P (path-backed): absolute OS path captured via webUtils.getPathForFile.
- *     Persist just `{path, name}`. Re-read on hydrate via the readUserAttachment RPC.
+ *     Persist just `{path, name}`. Hydrate restores METADATA ONLY via the
+ *     describeAttachment RPC (POO-330 A3) — no content is read into the renderer.
  *   - Track C (content-backed): no real path exists (paste, web-drag). Persist the
  *     bytes inline in `ref.content`. Hydrate reconstructs the FileAttachment from
  *     the stored bytes, no disk read.
@@ -13,7 +14,7 @@
  * returns the absolute path. Paste/web-drag keep the filename-only synthetic path.
  */
 
-import type { FileAttachment } from '@polo-ai/shared/protocol'
+import { FOLDER_ATTACHMENT_MIME_TYPE, type DescribeAttachmentRequest, type DescribeAttachmentResult, type FileAttachment } from '@polo-ai/shared/protocol'
 import type { DraftAttachmentContent, DraftAttachmentRef } from '@polo-ai/shared/config'
 
 /** Per-attachment cap on inlined draft content. Huge pastes are dropped from the draft
@@ -39,8 +40,12 @@ function estimateContentBytes(a: FileAttachment): number {
 }
 
 function buildContent(a: FileAttachment): DraftAttachmentContent {
+  // POO-330 (D2): folders are position-only — they always ride Track P (an
+  // absolute path), so an inline folder content is unreachable; map it to
+  // 'unknown' defensively instead of widening the persisted content shape.
+  const type = a.type === 'folder' ? 'unknown' : a.type
   return {
-    type: a.type,
+    type,
     mimeType: a.mimeType,
     size: a.size,
     ...(a.base64 !== undefined ? { base64: a.base64 } : {}),
@@ -81,5 +86,54 @@ export function attachmentFromContentRef(ref: DraftAttachmentRef): FileAttachmen
     base64: ref.content.base64,
     text: ref.content.text,
     thumbnailBase64: ref.content.thumbnailBase64,
+  }
+}
+
+/**
+ * POO-330 (A3): restore a PATH-BACKED (Track P) draft ref through
+ * `file:describeAttachment` — METADATA ONLY, no file content is read into the
+ * renderer. The 50MB `readUserAttachment` cap does not apply to these drafts:
+ * the bytes stay on disk at `ref.path` until send time hands the position to
+ * the local server (path-based flow). POO-330 (D2): a DIRECTORY ref restores
+ * as a folder attachment (describe's stats walk for an allowed dir supplies
+ * the chip's file count and byte total). Returns null when the file is gone
+ * or is outside the allowed scope (sensitive list) — the attachment is
+ * dropped from the restored draft, the same UX as any other missing backing
+ * file.
+ */
+export async function attachmentFromPathRef(
+  ref: DraftAttachmentRef,
+  describe: (input: DescribeAttachmentRequest) => Promise<DescribeAttachmentResult>,
+): Promise<FileAttachment | null> {
+  let result: DescribeAttachmentResult
+  try {
+    result = await describe({ path: ref.path })
+  } catch {
+    return null
+  }
+  if (result.status === 'directory') {
+    if (!result.allowed) return null
+    return {
+      type: 'folder',
+      path: result.path,
+      name: ref.name || result.name,
+      mimeType: FOLDER_ATTACHMENT_MIME_TYPE,
+      size: result.totalBytes,
+      folderStats: {
+        fileCount: result.fileCount,
+        totalBytes: result.totalBytes,
+        truncated: result.truncated,
+        statsIncluded: result.statsIncluded,
+      },
+    }
+  }
+  if (result.status !== 'file' || !result.allowed) return null
+  return {
+    type: result.type,
+    path: ref.path,
+    name: ref.name || result.name,
+    mimeType: result.mimeType,
+    size: result.size,
+    thumbnailBase64: result.thumbnailBase64,
   }
 }

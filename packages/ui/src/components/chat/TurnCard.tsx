@@ -42,6 +42,8 @@ import { GenUICard, mergeGenUiComponents, parseGenUiComponents } from './GenUICa
 import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
+import { ChatTransferRows, type ChatTransferRowActions } from './ChatTransferRow'
+import { chatTransferMemoSignature, chatTransferToolUseIdsOf, type ChatTransferProgressSnapshot } from './chat-transfer-result'
 import { extractGenUiSkeletons, isRenderUiActivityToolName, type GenUiSkeleton } from './genuiSkeleton'
 import { useGenUiToolInputPartials, getGenUiToolInputPartials, clearGenUiToolInputDelta } from './genuiToolInputDeltas'
 import {
@@ -419,6 +421,13 @@ export interface TurnCardProps {
   usedSkills?: UsedSkill[]
   /** POO-293: host jump for a used skill's detail. Absent → names are plain text. */
   onOpenSkill?: (skill: UsedSkill) => void
+  /** POO-332 T5 (D7 #5): live chat-transfer progress snapshots by the invoking
+   *  tool call's id — overlays the upload rows' per-item progress. Transient
+   *  (never persisted); absent → rows render from their markers only. */
+  chatTransferProgressByToolUseId?: ReadonlyMap<string, ChatTransferProgressSnapshot>
+  /** POO-332 T5: host actions for the transfer rows (retry/cancel IPC +
+   *  file-page jump). Absent → the rows render inert (no buttons). */
+  chatTransferActions?: ChatTransferRowActions
 }
 
 // ============================================================================
@@ -2839,6 +2848,8 @@ export const TurnCard = React.memo(function TurnCard({
   annotationInteractionMode = 'interactive',
   usedSkills,
   onOpenSkill,
+  chatTransferProgressByToolUseId,
+  chatTransferActions,
 }: TurnCardProps) {
   const { t } = useTranslation()
   // Derive the turn phase from props using the state machine.
@@ -3458,6 +3469,19 @@ export const TurnCard = React.memo(function TurnCard({
           onOpenEntry={(entryId, item) => onOpenProjectEntry?.(entryId, item)}
         />
       )}
+
+      {/* POO-331 S5 (D7) + POO-332 T5: the chat-side transfer result rows —
+          the app-decision lifecycle rides the install/upload tool messages'
+          CHAT_TRANSFER_RESULT_V1 marker lines, re-derived from the message
+          result on every「落定」rewrite. Same slot as the 「参考了 N 项」
+          row; a turn with no response body keeps the row under the activity
+          bar. Skill installs' done renders nothing (定案题1-B); uploads render
+          their「已传 N 项」line. Live progress overlays executing rows. */}
+      <ChatTransferRows
+        activities={sortedActivities}
+        progressByToolUseId={chatTransferProgressByToolUseId}
+        actions={chatTransferActions}
+      />
     </div>
   )
 }, (prev, next) => {
@@ -3506,6 +3530,29 @@ export const TurnCard = React.memo(function TurnCard({
   // binds late — same stale-callback hazard as onOpenSourceUrl.
   if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
   if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
+
+  // POO-331 S5 (D7 #3/#5): the transfer result row re-derives from the
+  // transfer tool messages' RESULT — the「落定」rewrite re-delivers
+  // `tool_result` for the SAME message id, and awaiting_user→executing is
+  // the pending→executing flip of that message. Compare the transfer tools'
+  // result content and status explicitly so a rewritten marker re-renders
+  // the row even when the activities array identity is preserved.
+  if (chatTransferMemoSignature(prev.activities) !== chatTransferMemoSignature(next.activities)) return false
+
+  // POO-332 T5 (D7 #5): the live progress snapshots overlay the executing
+  // upload rows. Compare ONLY this turn's transfer toolUseIds' entries — a
+  // progress tick elsewhere in the transcript never re-renders this card,
+  // while the ticking row still re-renders (same-session jobs are unique,
+  // so the join is unambiguous).
+  if (prev.chatTransferProgressByToolUseId !== next.chatTransferProgressByToolUseId) {
+    const prevProgress = prev.chatTransferProgressByToolUseId
+    const nextProgress = next.chatTransferProgressByToolUseId
+    const toolUseIds = chatTransferToolUseIdsOf(next.activities)
+    for (const toolUseId of toolUseIds) {
+      if (prevProgress?.get(toolUseId) !== nextProgress?.get(toolUseId)) return false
+    }
+  }
+  if (prev.chatTransferActions !== next.chatTransferActions) return false
 
   // For complete, non-streaming turns: skip re-render only when both
   // session and turn identities match. Prevents stale local UI state from

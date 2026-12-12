@@ -26,6 +26,10 @@ import type {
 } from '../agent/index'
 import type { GoalProjection } from './goal'
 import type { ProjectAssetReference } from './project-context'
+// POO-331 S3: the appDecision payload shape is canonicalized in the
+// dependency-free session-tools-core (this import direction is the ONLY
+// allowed one — session-tools-core never imports @polo-ai/shared).
+import type { AppDecisionRequest } from '@polo-ai/session-tools-core'
 
 // Re-export generateMessageId for handler convenience
 export { generateMessageId } from '@polo-ai/core/types'
@@ -290,6 +294,17 @@ export interface QuestionRequest {
   createdAt: number
   questions: QuestionRequestQuestion[]
   invocationSource?: InvocationSource
+  /**
+   * POO-331 S3: app-issued decision request (a chat-side write tool asking the
+   * user to decide in the input box). ONLY the main process writes this field
+   * — a model-side `request_user_input` question NEVER carries it, and the
+   * renderer cannot choose which branch a later answer takes: the durable
+   * branch decision reads ONLY the persisted question. The payload is kind +
+   * data (an opaque transferId, project name, manifest summary, allowed
+   * option ids, follow-up specs) — execution resolves the main-process token,
+   * never anything the caller sent.
+   */
+  appDecision?: AppDecisionRequest
 }
 
 /** The answer to a single question. */
@@ -298,6 +313,12 @@ export interface QuestionAnswer {
   selectedOptionIds: string[]
   /** Free-text "Other" answer (UI-reserved `__other__` option). */
   otherText?: string
+  /**
+   * POO-331 S3: follow-up text for an app decision (rename's new name /
+   * overwrite's change note). Only read on the persisted-appDecision branch;
+   * length and requiredness are validated main-process side per the token.
+   */
+  text?: string
 }
 
 /** Structured answer payload delivered through respondToQuestion. */
@@ -414,6 +435,54 @@ export type SessionEvent =
   //      and capped (GENUI_TOOL_INPUT_DELTA_MAX_TOTAL_CHARS); the completed
   //      tool_start/tool_result pair remains the authoritative payload path.
   | { type: 'tool_input_delta'; sessionId: string; toolUseId: string; toolName: string; delta: string; seq: number; timestamp?: number }
+  // POO-330 (A4/D1-5): live copy progress for ONE path-flow attachment being
+  // stream-copied into the session attachment dir by `file:storeAttachmentByPath`.
+  //
+  // TRANSIENT UI CHANNEL — same discipline as tool_input_delta:
+  //   1. NEVER added to the tab protocol page whitelist (PoloaiProtocolEvent
+  //      union / toProtocolEvent fan-out) — it is purely the composer's
+  //      attachment-chip affordance.
+  //   2. NEVER persisted — no message is created; a session switch does not
+  //      restore it (in-flight progress is ephemeral).
+  //   3. Emitted client-targeted by the store handler (first block immediate,
+  //      then ≥200 ms apart, completion once), keyed by the caller-chosen
+  //      `progressKey`; the store RPC's own return/rejection is the terminal
+  //      signal the UI clears on.
+  | { type: 'attachment_store_progress'; sessionId: string; progressKey: string; copiedBytes: number; totalBytes: number }
+  // POO-332 T3 (D5): live progress for ONE chat-side upload job
+  // (`upload_project_files`). TRANSIENT UI CHANNEL — the same discipline as
+  // attachment_store_progress above:
+  //   1. NEVER persisted — the renderer keys the latest snapshot by toolUseId.
+  //   2. Emitted by the chat-transfer executor through the facade seam
+  //      (status transitions forced, byte ticks ≥300 ms apart, one terminal
+  //      event), at most 200 non-terminal or failed rows per event.
+  //   3. `toolUseId` rides the event once the app-question landing wires it
+  //      (D7 #5) — absent in the direct-execution-only batch.
+  | { type: 'chat_transfer_progress'; sessionId: string; jobId: string; transferId?: string; toolUseId: string; status: string; total: number; done: number; failed: number; skipped: number; rows?: Array<{ n: string; s?: number; t: string; r?: string; b?: number }>; isTerminal: boolean }
+
+// ---------------------------------------------------------------------------
+// POO-332 T3: chatTransfer:cancel / chatTransfer:retry (LOCAL_ONLY,
+// accept-and-return — the job table lives in the local server's memory).
+// ---------------------------------------------------------------------------
+
+/** Input of `chatTransfer:cancel` / `chatTransfer:retry`. */
+export interface ChatTransferControlInput {
+  sessionId: string
+  /** The opaque transfer/job id (the marker payload's transferId). */
+  transferId: string
+}
+
+/**
+ * Result of `chatTransfer:cancel` / `chatTransfer:retry` — accept-and-return:
+ * `started` means the control was ACCEPTED (the abort fired / the retry pass
+ * began); it never waits for the transfer to actually stop or finish.
+ * `not_found` = unknown/expired id (or out of this session's scope);
+ * `not_running` = the job is not in a state that can take the control
+ * (already terminal without failed rows for retry, not running for cancel).
+ */
+export interface ChatTransferControlResult {
+  status: 'started' | 'not_found' | 'not_running'
+}
 
 export interface SendMessageOptions {
   skillSlugs?: string[]
@@ -562,8 +631,30 @@ export interface DirectoryListingResult {
 // File types
 // ---------------------------------------------------------------------------
 
+/**
+ * POO-330 (D2): mimeType recorded on folder attachments — folders carry a
+ * position, never a byte payload.
+ */
+export const FOLDER_ATTACHMENT_MIME_TYPE = 'inode/directory'
+
+/** POO-330 (D2): the bounded folder-stats walk — at most this many files are
+ * counted (server-side cap, `truncated` marks the stop). */
+export const FOLDER_ATTACHMENT_MAX_FILES = 10_000
+
+/** POO-330 (D2): folder stats snapshot carried on a staged folder attachment. */
+export interface FolderStats {
+  /** Regular files counted by the bounded walk (symlinks never followed). */
+  fileCount: number
+  /** Summed bytes of the counted files. */
+  totalBytes: number
+  /** True when the walk stopped at {@link FOLDER_ATTACHMENT_MAX_FILES}. */
+  truncated: boolean
+  /** False when the stats walk was skipped (zeros, no display data yet). */
+  statsIncluded: boolean
+}
+
 export interface FileAttachment {
-  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown'
+  type: 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown' | 'folder'
   path: string
   name: string
   mimeType: string
@@ -571,6 +662,85 @@ export interface FileAttachment {
   text?: string
   size: number
   thumbnailBase64?: string
+  /**
+   * POO-330 (D1-4): session-attachment-dir copy of a path-flow attachment.
+   * Set INSTEAD of `base64` when the bytes never crossed to the renderer; the
+   * server hydrates the model input from this path inside the session
+   * attachment dir (see SessionManager.sendMessage). Never set by the old
+   * base64 flow. FOLDER attachments (D2): `storedPath` IS the folder's
+   * location — folders are never copied into the session dir.
+   */
+  storedPath?: string
+  /** POO-330 (D2): folder attachments only — the bounded-walk stats snapshot. */
+  folderStats?: FolderStats
+}
+
+// ---------------------------------------------------------------------------
+// POO-330 (D1): path-based attachment channels (LOCAL_ONLY)
+// ---------------------------------------------------------------------------
+
+/** Input of `file:describeAttachment`. */
+export interface DescribeAttachmentRequest {
+  /** Absolute local path (OS drag-drop / file picker). */
+  path: string
+  /** Skip the bounded directory walk when the caller does not need stats yet. */
+  includeFolderStats?: boolean
+}
+
+/**
+ * Result of `file:describeAttachment` — a closed set so the renderer can gate
+ * the path-based flow on `status` + `allowed` and fall back to the base64
+ * flow otherwise. `allowed` mirrors `validateFilePath` (allowed dirs ∪ not on
+ * the sensitive list); a thumbnail is generated for IMAGES ONLY.
+ */
+export type DescribeAttachmentResult =
+  | { status: 'missing' }
+  | {
+      status: 'file'
+      /** True when the path may take the path-based flow. */
+      allowed: boolean
+      /** Absolute local path of the file (as requested, normalized). */
+      path: string
+      name: string
+      size: number
+      mimeType: string
+      type: FileAttachment['type']
+      /** Small PNG preview — images only, undefined otherwise. */
+      thumbnailBase64?: string
+    }
+  | {
+      status: 'directory'
+      /** True when the path may take the path-based flow. */
+      allowed: boolean
+      /** Absolute local path of the directory (as requested, normalized). */
+      path: string
+      name: string
+      /**
+       * Bounded walk: symlinks are never followed and at most 10,000 files
+       * are counted (server-side cap). `fileCount`/`totalBytes` are 0 when
+       * `statsIncluded` is false.
+       */
+      fileCount: number
+      totalBytes: number
+      /** True when the walk stopped at the file cap. */
+      truncated: boolean
+      statsIncluded: boolean
+    }
+
+/** Input of `file:storeAttachmentByPath` (second argument, after sessionId). */
+export interface StoreAttachmentByPathInput {
+  /** Absolute local path of a REGULAR file to copy into the session dir. */
+  sourcePath: string
+  name: string
+  mimeType: string
+  type: FileAttachment['type']
+  /**
+   * Caller-chosen key for `attachment_store_progress` events (POO-330 A4).
+   * When set, the stream-copy phase of the store emits throttled progress
+   * events under this key (first block immediate, then ≥200 ms apart, one
+   * completion event). Omit for stores the caller does not visualize.
+   */
+  progressKey?: string
 }
 
 export interface SessionFile {

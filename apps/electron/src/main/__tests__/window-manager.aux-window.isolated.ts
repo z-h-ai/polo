@@ -54,6 +54,10 @@ mock.module('../webview-security', () => ({
   setWebviewScopeResolver() {},
   setPaymentCenterPolicy() {},
   setPaymentCenterPartitionRegistrar() {},
+  // POO-326 U5: window-manager also injects the admin console gate policy at
+  // install time — inert in this test (the real gate is never installed).
+  setAdminConsolePolicy() {},
+  setAdminConsoleDownloadInstaller() {},
 }))
 mock.module('@polo-ai/shared/config', () => ({ getWorkspaceByNameOrId: () => ({ name: 'runtime' }) }))
 const scope = { accountId: 'account-a', productSpaceId: 'enterprise-a' }

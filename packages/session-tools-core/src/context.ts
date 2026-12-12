@@ -18,6 +18,8 @@ import type {
 } from './types.ts';
 import type { RequestUserInputQuestionArgs } from './question-types.ts';
 import type { GoalUpdateReport } from './goal-types.ts';
+// POO-331 S3: the app-decision payload — data-only, host-stamped identity.
+import type { AppDecisionRequest } from './chat-transfer-types.ts';
 // POO-196 project context facade — interface canonicalized in its own module
 // so handlers and tool-defs share one cycle-free source of truth.
 import type { ProjectContextFacade } from './project-context-types.ts';
@@ -83,6 +85,26 @@ export interface SessionToolCallbacks {
    * handler degrades to a plain-text error.
    */
   onQuestionRequested?(questions: RequestUserInputQuestionArgs[], generationAtRequest: number): void | Promise<void>;
+
+  /**
+   * POO-331 S3: called when a chat-side write tool (install_project_skill
+   * conflict, and later confirmation scenarios) needs the USER to decide in
+   * the input box. The host registers a decision token around the opaque
+   * `transferId`, builds the persisted QuestionRequest (identity is stamped
+   * HERE — never by the tool layer), lands the durable handoff in a single
+   * commit, and hands the turn over exactly like onQuestionRequested does.
+   *
+   * `generationAtRequest` follows the same discipline as onQuestionRequested:
+   * snapshotted by the tool handler AT TOOL-CALL INITIATION and carried
+   * immutably, so a late callback whose turn was stopped/superseded is
+   * rejected by the host.
+   *
+   * MAY return a Promise: the handler awaits it — a rejection (mutex held,
+   * persist failure) surfaces as a tool error and NO question is shown.
+   * Optional — hosts without the app-decision chain leave it undefined and
+   * the install tool degrades to an honest stop.
+   */
+  onAppDecisionRequested?(decision: AppDecisionRequest, generationAtRequest: number): void | Promise<void>;
 
   /**
    * POO-134: called when the agent files a structured goal_update report on a

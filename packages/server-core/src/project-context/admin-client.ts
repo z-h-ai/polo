@@ -2,7 +2,7 @@ import { createReadStream } from 'node:fs'
 import { lstat, mkdir, realpath, stat, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import path from 'node:path'
 
 import { AdminClient, AdminError } from '@polo-ai/shared/admin'
@@ -316,11 +316,18 @@ export function getProjectContextAdmin(): ProjectContextAdmin {
  * requiredHeaders travel verbatim; no admin credential is ever attached to
  * this request. Completion (admin verification + publish) is a separate
  * call the service composes after this resolves.
+ *
+ * POO-332 T1: optional `onProgress` (called once per streamed block with the
+ * running byte total) and `signal` (an external abort — the chat-transfer
+ * cancel path). The external abort is merged with the internal timeout: both
+ * abort the same request.
  */
 export async function putProjectContextFile(input: {
   grant: PcUploadGrantResponse
   filePath: string
   timeoutMs?: number
+  onProgress?: (sentBytes: number) => void
+  signal?: AbortSignal
 }): Promise<void> {
   const fileStat = await stat(input.filePath)
   if (!fileStat.isFile()) {
@@ -334,11 +341,31 @@ export async function putProjectContextFile(input: {
     // uploaded (the storage-side size check would reject it anyway).
     throw Object.assign(new Error('Local file size no longer matches the announced upload'), { code: 'size_drift' })
   }
+  if (input.signal?.aborted) {
+    throw Object.assign(new Error('Upload aborted before it started'), { code: 'aborted' })
+  }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? 30 * 60_000)
+  // POO-332 T1: merge the caller's signal with the timeout — either aborts
+  // the fetch, and the listener is always removed so a long-lived caller
+  // signal never leaks into this module.
+  const onExternalAbort = () => controller.abort()
+  input.signal?.addEventListener('abort', onExternalAbort, { once: true })
   let response: Response
   try {
-    const stream = Readable.toWeb(createReadStream(input.filePath)) as unknown as ReadableStream
+    let sent = 0
+    const counting = new Transform({
+      transform(chunk: Buffer, _enc, callback) {
+        sent += chunk.length
+        try {
+          input.onProgress?.(sent)
+        } catch {
+          // A progress observer must never break the byte channel.
+        }
+        callback(null, chunk)
+      },
+    })
+    const stream = Readable.toWeb(createReadStream(input.filePath).pipe(counting)) as unknown as ReadableStream
     response = await fetch(input.grant.uploadUrl, {
       method: input.grant.method,
       headers: input.grant.requiredHeaders,
@@ -348,6 +375,7 @@ export async function putProjectContextFile(input: {
     } as RequestInit)
   } finally {
     clearTimeout(timer)
+    input.signal?.removeEventListener('abort', onExternalAbort)
   }
   if (!response.ok) {
     void response.body?.cancel().catch(() => {})

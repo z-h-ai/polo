@@ -49,6 +49,25 @@ interface AccountScope {
 }
 
 /**
+ * POO-326 U4 (rule 08): minimum interval between two SUCCESSFUL online space
+ * list reads started by the automatic triggers. The timestamp is bound to the
+ * account id and reset by bootstrap / resetAccountState.
+ */
+export const AUTO_REFRESH_MIN_INTERVAL_MS = 60_000
+
+/**
+ * Read fence captured by the automatic trigger BEFORE it starts a verified
+ * refresh: `refreshProductSpaces` re-validates both epochs after every await
+ * and discards its result (publishes nothing, starts no fallback
+ * transaction) once either moved. Callers that omit the fence keep today's
+ * behavior untouched.
+ */
+export interface ProductSpaceRefreshFence {
+  switchIntent: number
+  switchGeneration: number
+}
+
+/**
  * One in-flight switch operation. Every switch request creates its own
  * record; the one-time Main transaction token and the late-cancel verdict
  * live ON the record instead of shared singleton refs, so a delayed
@@ -197,6 +216,31 @@ export function useProductSpaceContextState() {
     generation: number
     outcome: Promise<SwitchCancelOutcome | null>
   } | null>(null)
+
+  // ── POO-326 U4: automatic space-list refresh bookkeeping (rule 08) ──
+  /**
+   * Switch-intent epoch: bumped at requestSwitch entry BEFORE any await, so
+   * a verified refresh that started earlier can detect "a switch was
+   * requested while I was reading" and discard its result (publish nothing,
+   * start no personal-fallback transaction). The switch generation above
+   * moves on every new switch operation, cancellation and bootstrap — the
+   * read fence requires BOTH epochs to hold.
+   */
+  const switchIntentRef = useRef(0)
+  /** Single-flight marker of the verified refresh; the auto trigger skips
+   * while any refresh (manual, deep-link, retry) is still in flight. */
+  const refreshInFlightRef = useRef(false)
+  /**
+   * Last SUCCESSFUL online list read, bound to the account id so a fresh
+   * account never inherits the previous account's 60-second window. Cleared
+   * in bootstrap and resetAccountState; written where fetchProductSpaces or
+   * verifyTargetStillAccessible succeeded against the server.
+   */
+  const lastSuccessfulOnlineReadRef = useRef<{ accountId: string | null; at: number }>({ accountId: null, at: 0 })
+  /** Mirror of flowState for callback guards — auto refresh fires only when
+   * the surface is in its ready state (never over loading/error screens). */
+  const flowStateRef = useRef<ProductSpaceFlowState>('idle')
+  flowStateRef.current = flowState
 
   /**
    * Starts a new switch operation: advances the switch generation (every new
@@ -575,6 +619,8 @@ export function useProductSpaceContextState() {
     if (options?.publishList !== false) {
       applyListResponse(parsed)
     }
+    // POO-326 U4: a validated online read moves the auto-refresh window.
+    lastSuccessfulOnlineReadRef.current = { accountId: scope.accountId, at: Date.now() }
     return {
       list: parsed.productSpaces,
       personalId: parsed.personalProductSpaceId,
@@ -602,6 +648,9 @@ export function useProductSpaceContextState() {
     setFlowState('loading')
     setError(null)
     restrictionFenceRef.current.clear()
+    // POO-326 U4: a new bootstrap's own online read restarts the auto-refresh
+    // window from zero — never inherit the previous session's timestamp.
+    lastSuccessfulOnlineReadRef.current = { accountId: null, at: 0 }
 
     let hadPersistedContext = false
     // Whether THIS bootstrap already fetched the authoritative membership
@@ -757,19 +806,33 @@ export function useProductSpaceContextState() {
     }
   }, [applyListResponse, applySpaceSelection, fetchProductSpaces, isCurrentAccountScope, markMembershipListVerified])
 
-  const refreshProductSpaces = useCallback(async (): Promise<ProductSpaceSummary[] | null> => {
+  const refreshProductSpaces = useCallback(async (fence?: ProductSpaceRefreshFence): Promise<ProductSpaceSummary[] | null> => {
     const accountId = accountIdRef.current
     if (!accountId) return null
     const scope = {
       accountId,
       generation: accountScopeGenerationRef.current,
     }
+    // POO-326 U4: single-flight — the automatic trigger skips while another
+    // refresh is reading; the other callers simply serialize as before.
+    refreshInFlightRef.current = true
+    // POO-326 U4 read fence: re-read the live epochs after EVERY await. A
+    // switch requested (intent epoch) or a switch/bootstrap generation bump
+    // while this refresh was in flight voids the rest of the read — the
+    // result is discarded: nothing published, no personal-fallback
+    // transaction started. Callers without a fence keep today's behavior.
+    const fenceIntact = () => (
+      !fence
+      || (switchIntentRef.current === fence.switchIntent
+        && switchGenerationRef.current === fence.switchGeneration)
+    )
     try {
       // The fetched list is staged locally: it is only published together
       // with a consistent active selection, never before the membership
       // evaluation completes.
       const fetched = await fetchProductSpaces(scope, { publishList: false })
       if (!fetched) return null
+      if (!fenceIntact()) return null
 
       // R32-3/R33-2: verified restriction transitions of the ACTIVE space.
       // The trusted Main restriction fence is published and every active
@@ -804,6 +867,7 @@ export function useProductSpaceContextState() {
         if (!isCurrentAccountScope(scope) || activeProductSpaceIdRef.current !== activeIdNow) {
           return null
         }
+        if (!fenceIntact()) return null
         if (authoritative.success) {
           mainRestricted = authoritative.restricted === true
           if (mainRestricted) {
@@ -831,6 +895,7 @@ export function useProductSpaceContextState() {
             if (!isCurrentAccountScope(scope) || activeProductSpaceIdRef.current !== activeIdNow) {
               return null
             }
+            if (!fenceIntact()) return null
             // Main fences before stopping: the fence is authoritative set
             // state even when the stop phase failed.
             restrictionFenceRef.current.add(activeIdNow)
@@ -854,6 +919,7 @@ export function useProductSpaceContextState() {
           if (!isCurrentAccountScope(scope) || activeProductSpaceIdRef.current !== activeIdNow) {
             return null
           }
+          if (!fenceIntact()) return null
           if (!cleared.success || cleared.restricted === true) {
             restrictionFenceRef.current.add(activeIdNow)
             setFlowState('error')
@@ -898,6 +964,10 @@ export function useProductSpaceContextState() {
       // a half-published refresh can never render. A read-only space stays
       // entered so its restriction reason remains visible.
       if (!active && activeId !== fetched.personalId) {
+        // POO-326 U4: a switch requested mid-read voids the refresh BEFORE
+        // the personal-fallback transaction starts — never race a switch
+        // commit with a membership-loss fallback.
+        if (!fenceIntact()) return null
         try {
           await applySpaceSelection(accountId, fetched.list, fetched.personalId, fetched.personalId)
         } catch {
@@ -909,6 +979,20 @@ export function useProductSpaceContextState() {
           setFlowState('error')
           return null
         }
+        // POO-326 review fix: the fallback transaction legitimately advances
+        // the switch generation (the beginSwitchOperation inside
+        // executeAtomicSwitch), so re-comparing the pre-transaction
+        // generation here can never hold for a fenced read and the verified
+        // membership-loss result was silently discarded — the stale list
+        // with the removed enterprise stayed published until the next
+        // 60-second window. The transaction's own advance is not a conflict;
+        // the hazards left between the committed transaction and this
+        // publish are exactly: a switch REQUEST that appeared mid-read (the
+        // intent epoch, bumped before any await) and an account-scope
+        // teardown/replacement — the same post-await CAS every other
+        // publication in this refresh applies.
+        if (fence && switchIntentRef.current !== fence.switchIntent) return null
+        if (!isCurrentAccountScope(scope)) return null
         if (restrictionRecovery) setFlowState('ready')
         applyListResponse({ productSpaces: fetched.list, personalProductSpaceId: fetched.personalId })
         persistVerifiedContext(accountId, fetched.list, fetched.personalId, fetched.personalId)
@@ -929,8 +1013,36 @@ export function useProductSpaceContextState() {
       }
       // Refresh failures keep the current space and its member relationships.
       return null
+    } finally {
+      refreshInFlightRef.current = false
     }
-  }, [applyListResponse, applySpaceSelection, enterContractBlocked, fetchProductSpaces, markMembershipListVerified, persistVerifiedContext])
+  }, [applyListResponse, applySpaceSelection, enterContractBlocked, fetchProductSpaces, isCurrentAccountScope, markMembershipListVerified, persistVerifiedContext])
+
+  /**
+   * POO-326 U4 (rule 08): the silent automatic read behind the window-focus,
+   * account-menu-open and (later) embedded-console triggers. Skips while a
+   * refresh is in flight, a switch request/transaction is active, or the
+   * flow is not in its ready state; skips within 60 seconds of the last
+   * SUCCESSFUL online read (bound to the account) unless `{ force: true }` —
+   * the U7 creation-success read bypasses only the interval, never the
+   * fence. Runs the SAME verified refresh as every other caller under a read
+   * fence — a switch requested mid-read discards the result — and returns
+   * `null` on skip or failure with no user-facing error anywhere (rule 08:
+   * fail silent).
+   */
+  const refreshProductSpacesIfStale = useCallback(async (options?: { force?: boolean }): Promise<ProductSpaceSummary[] | null> => {
+    const accountId = accountIdRef.current
+    if (!accountId) return null
+    if (refreshInFlightRef.current) return null
+    if (pendingTargetRef.current || pendingSwitchRef.current) return null
+    if (flowStateRef.current !== 'ready') return null
+    const last = lastSuccessfulOnlineReadRef.current
+    if (!options?.force && last.accountId === accountId && Date.now() - last.at < AUTO_REFRESH_MIN_INTERVAL_MS) return null
+    return refreshProductSpaces({
+      switchIntent: switchIntentRef.current,
+      switchGeneration: switchGenerationRef.current,
+    })
+  }, [refreshProductSpaces])
 
   // A Catalog403 revokes Main's committed scope while the denied renderer
   // keeps its explanatory snapshot. A later Catalog200 alone cannot restore
@@ -1037,6 +1149,9 @@ export function useProductSpaceContextState() {
       // The re-validated list was published by applyListResponse above: the
       // scope again holds an online-verified membership fact (POO-142).
       markMembershipListVerified()
+      // POO-326 U4: this authoritative read also restarts the auto-refresh
+      // window for the switching account.
+      lastSuccessfulOnlineReadRef.current = { accountId: scope.accountId, at: Date.now() }
       return 'ok'
     } catch (caught) {
       if (!isCurrentAccountScope(scope) || !isCurrentSwitchOperation(operation, generation)) return null
@@ -1204,6 +1319,9 @@ export function useProductSpaceContextState() {
     targetId: string,
     options?: { knownSpaces?: ReadonlyArray<{ id: string }> },
   ): Promise<void> => {
+    // POO-326 U4: a switch intent voids any in-flight fenced auto read —
+    // bump BEFORE any await so the fence sees the new epoch everywhere.
+    switchIntentRef.current += 1
     const accountId = accountIdRef.current
     const activeId = activeProductSpaceIdRef.current
     if (!accountId || !activeId) {
@@ -1532,6 +1650,9 @@ export function useProductSpaceContextState() {
     setContextVersion(version => version + 1)
     setFlowState('idle')
     restrictionFenceRef.current.clear()
+    // POO-326 U4: a fresh account must not inherit the previous account's
+    // 60-second auto-refresh window.
+    lastSuccessfulOnlineReadRef.current = { accountId: null, at: 0 }
   }, [])
 
   /**
@@ -1591,6 +1712,7 @@ export function useProductSpaceContextState() {
     error,
     bootstrap,
     refreshProductSpaces,
+    refreshProductSpacesIfStale,
     recoverActiveProductSpace,
     retryBootstrap,
     requestSwitch,

@@ -1,5 +1,5 @@
 import { WorkbenchMenuSubContent } from '@/components/ui/workbench-controls'
-import { Check, Building2, RefreshCw } from 'lucide-react'
+import { Check, Building2, Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import {
   DropdownMenuSub,
@@ -10,7 +10,6 @@ import {
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { cn } from '@/lib/utils'
 import { productSpaceAvatarGlyph } from '@/lib/space-initial'
-import { useProductSpacesRefresh } from './useProductSpacesRefresh'
 
 function spaceRoleKey(kind: 'personal' | 'enterprise', role: string): string {
   return kind === 'personal'
@@ -18,11 +17,20 @@ function spaceRoleKey(kind: 'personal' | 'enterprise', role: string): string {
     : `productSpace.role.${role}`
 }
 
-export function ProductSpaceSwitcher() {
+export interface ProductSpaceSwitcherProps {
+  /**
+   * POO-326 U7 (rule 05/06): the bottom「新建企业空间」entry. The host (the
+   * account menu) passes it ONLY when `enterprise.canCreate === true` — the
+   * gate lives with the entries read; without the action neither the
+   * separator nor the entry renders. The click goes through the host's
+   * click-time lease check before any tab or browser handoff.
+   */
+  createEnterpriseAction?: { onOpen: () => void } | null
+}
+
+export function ProductSpaceSwitcher({ createEnterpriseAction }: ProductSpaceSwitcherProps = {}) {
   const { t } = useTranslation()
   const space = useOptionalProductSpaceContext()
-  // X2-11: called before the early returns — hooks never sit behind them.
-  const { refreshProductSpaces } = useProductSpacesRefresh()
   if (!space) return null
 
   const active = space.activeProductSpace
@@ -90,16 +98,25 @@ export function ProductSpaceSwitcher() {
             menu — the home「项目」区域 is now the only create entry (its
             create button + hosted dialog are reachable from every space's
             home, so personal-only accounts no longer depend on this menu).
-            Refresh stays: it is the visible re-read after accepting an invite
-            elsewhere. */}
-        <StyledDropdownMenuSeparator />
-        <StyledDropdownMenuItem
-          data-testid="product-space-refresh"
-          onClick={() => { void refreshProductSpaces(() => space.onRefreshProductSpaces()) }}
-        >
-          <RefreshCw className="size-3.5" />
-          {t('createProject.refreshAction')}
-        </StyledDropdownMenuItem>
+            POO-326 U3 (rule 08): the manual「刷新项目」entry is gone too —
+            the list keeps itself fresh (focus, menu open, embedded console
+            exits, invite deep links). */}
+        {/* POO-326 U7 (rule 05/06, Q3-A): list, separator, then「新建企业空间」
+            with the plus icon — only while the account may create (the host
+            passes the action only for `canCreate === true`); AMN-03's
+            separator-without-entry state can never render. */}
+        {createEnterpriseAction && (
+          <>
+            <StyledDropdownMenuSeparator />
+            <StyledDropdownMenuItem
+              data-testid="product-space-create-enterprise"
+              onClick={createEnterpriseAction.onOpen}
+            >
+              <Plus className="size-3.5" />
+              {t('productSpace.switcher.createEnterprise')}
+            </StyledDropdownMenuItem>
+          </>
+        )}
       </WorkbenchMenuSubContent>
     </DropdownMenuSub>
   )

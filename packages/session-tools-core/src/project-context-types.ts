@@ -12,6 +12,7 @@
  */
 
 import { z } from 'zod';
+import type { AppDecisionRequest, ChatTransferResultPayload } from './chat-transfer-types.ts';
 
 // ============================================================
 // Facade Interface
@@ -112,10 +113,35 @@ export interface ProjectContextFacade {
   }): Promise<ProjectContextReadResult>;
   suggest(): Promise<{ ok: true } | { ok: false; error: string }>;
   /**
-   * POO-253: emit a structured project skill draft event to the renderer for
-   * user review/confirmation. Performs NO database write and NO disk write.
+   * POO-253 / POO-331 S6: stage a project skill draft from a LOCAL package at
+   * `sourcePath` — validates the path, loads and validates the package with
+   * the exact page-import gates, registers the draft in the main process
+   * (24h), and emits the draft event to the renderer. The event and the
+   * return value carry NO file content (file list = paths + sizes; one
+   * bounded SKILL.md preview). NO database write and NO disk write.
    */
-  proposeSkill?(draft: ProposeProjectSkillDraftInput): Promise<ProposeProjectSkillResult>;
+  stageSkillDraft?(draft: ProposeProjectSkillDraftInput): Promise<ProposeProjectSkillResult>;
+  /**
+   * POO-331 S2: read-only inspection of a local skill package (.zip or skill
+   * folder) — loads and validates it with the exact page-import gates and
+   * reports name/description/file list/total size. Performs NO write of any
+   * kind and never returns file contents.
+   */
+  inspectProjectSkillPackage?(input: { sourcePath: string }): Promise<ProjectSkillInspectResult>;
+  /**
+   * POO-331 S2: install a local skill package into the session's project —
+   * fresh installs mirror the page import; a same-slug skill is a STRUCTURED
+   * pending decision (status 'conflict'), never an error and never an install.
+   */
+  installProjectSkill?(input: { sourcePath: string }): Promise<ProjectSkillInstallResult>;
+  /**
+   * POO-332 T3: upload local files/folders into the session's project file
+   * library. Takes LOCATIONS only — bytes never ride the arguments. Direct
+   * execution happens for all-user-attachment batches with no same-name
+   * conflicts; anything needing the user's decision returns the STRUCTURED
+   * pending result (status 'awaiting_user' + decision data), never an error.
+   */
+  uploadProjectFiles?(input: { paths: string[] }): Promise<UploadProjectFilesResult>;
   /**
    * POO-305: emit a structured project prompt draft event to the renderer for
    * user confirmation (CMD-06). Performs NO database write; the contract's
@@ -242,45 +268,149 @@ export interface ProjectContextSuggestion {
 }
 
 // ============================================================
-// Project Skill Draft Tool (POO-253) — propose_project_skill
+// Project Skill Draft Tool (POO-253 / POO-331 S6) — propose_project_skill
 // ============================================================
 
 export const PROPOSE_PROJECT_SKILL_TOOL_NAME = 'propose_project_skill' as const;
-export const PROPOSE_PROJECT_SKILL_MAX_FILES = 200;
-export const PROPOSE_PROJECT_SKILL_HARD_MAX_FILES = 2_000;
-export const PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES = 20 * 1024 * 1024;
-export const PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
-export const ProposeProjectSkillFileSchema = z.object({
-  path: z.string().trim().min(1).max(256).describe('Relative path inside the skill package (e.g. SKILL.md, scripts/helper.ts). Must not start with / or contain ..'),
-  content_base64: z.string().min(1).describe('Base64-encoded file bytes'),
-}).strict();
-
+/**
+ * POO-331 S6: the tool takes a LOCATION, not bytes. The package files are
+ * loaded and validated app-side with the exact page-import gates and staged
+ * in the main process; the schema has no `files`/`content_base64` at all, so
+ * file content can never cross the model boundary through this tool.
+ */
 export const ProposeProjectSkillArgsSchema = z.object({
   name: z.string().trim().min(1).max(256).describe('Display name for the proposed project skill'),
   description: z.string().trim().min(1).max(8_192).describe('What the skill does and when it should be used'),
   icon: z.string().trim().min(1).max(64).optional().describe('Optional emoji icon for the skill'),
-  files: z.array(ProposeProjectSkillFileSchema).min(1).max(PROPOSE_PROJECT_SKILL_HARD_MAX_FILES).describe('Skill files (must include SKILL.md)'),
+  sourcePath: z.string().trim().min(1).max(4096).describe('Absolute path to the local skill package: a .zip archive or a folder containing SKILL.md. Pass the LOCATION only — never read, unzip or encode the files yourself.'),
 }).strict();
 
 export type ProposeProjectSkillArgs = z.output<typeof ProposeProjectSkillArgsSchema>;
-
-export interface ProposeProjectSkillDraftFile {
-  path: string;
-  content_base64: string;
-  sizeBytes: number;
-}
 
 export interface ProposeProjectSkillDraftInput {
   name: string;
   description: string;
   icon?: string;
-  files: ProposeProjectSkillDraftFile[];
+  sourcePath: string;
 }
 
 export type ProposeProjectSkillResult =
   | { ok: true; draftId: string }
   | { ok: false; error: string };
+
+// ============================================================
+// POO-331 S2 — inspect_project_skill / install_project_skill
+// ============================================================
+
+export const INSPECT_PROJECT_SKILL_TOOL_NAME = 'inspect_project_skill' as const;
+export const INSTALL_PROJECT_SKILL_TOOL_NAME = 'install_project_skill' as const;
+
+/** Both tools take exactly one argument: WHERE the package lives. No content
+ * ever rides the arguments — no base64, no inline file contents. */
+const ProjectSkillSourcePathSchema = z.string().trim().min(1).max(4096).describe(
+  'Absolute path to the local skill package: a .zip archive or a folder containing SKILL.md. Pass the LOCATION only — never read, unzip or encode the files yourself.',
+);
+
+export const InspectProjectSkillArgsSchema = z.object({
+  sourcePath: ProjectSkillSourcePathSchema,
+}).strict();
+
+export const InstallProjectSkillArgsSchema = z.object({
+  sourcePath: ProjectSkillSourcePathSchema,
+}).strict();
+
+export type InspectProjectSkillArgs = z.output<typeof InspectProjectSkillArgsSchema>;
+export type InstallProjectSkillArgs = z.output<typeof InstallProjectSkillArgsSchema>;
+
+// ============================================================
+// POO-332 T3 — upload_project_files
+// ============================================================
+
+export const UPLOAD_PROJECT_FILES_TOOL_NAME = 'upload_project_files' as const;
+
+/**
+ * POO-332 T3: the tool takes ONLY locations — 1 to 50 absolute paths (files
+ * or folders). Strict: no boolean confirmation flags, no content fields, so
+ * file content can never cross the model boundary through this tool.
+ */
+export const UploadProjectFilesArgsSchema = z.object({
+  paths: z.array(
+    z.string().trim().min(2).max(4096).startsWith('/').describe(
+      'Absolute local path to ONE file or folder. Pass the LOCATION only — never read or encode the files yourself.',
+    ),
+  ).min(1).max(50).describe(
+    '1 to 50 absolute local paths (files or folders) to upload into the project file library.',
+  ),
+}).strict();
+
+export type UploadProjectFilesArgs = z.output<typeof UploadProjectFilesArgsSchema>;
+
+/**
+ * Result of the upload tool (facade → tool handler).
+ *
+ * - `status: 'uploaded'` — the direct-execution chain ran in-turn; `payload`
+ *   carries the terminal CHAT_TRANSFER_RESULT_V1 snapshot (done/partial/
+ *   failed/cancelled).
+ * - `status: 'awaiting_user'` — the batch needs the user (non-attachment
+ *   confirmation, or same-name conflicts). `decision` carries kind/manifest/
+ *   conflicts/allowed options DATA-ONLY; the token is already registered
+ *   main-process side. Nothing was uploaded.
+ * - `status: 'failed'` — the call could not even start (scope, popover,
+ *   per-session transfer mutex, resolution). Nothing was uploaded.
+ */
+export type UploadProjectFilesResult =
+  | { ok: true; status: 'uploaded'; jobId: string; payload: ChatTransferResultPayload; firstLine: string }
+  | { ok: true; status: 'awaiting_user'; transferId: string; decision: AppDecisionRequest; payload: ChatTransferResultPayload; firstLine: string }
+  | { ok: false; error: string; message?: string };
+
+/** One package file reported by the inspect tool — path + size, NEVER content. */
+export interface ProjectSkillPackageFileInfo {
+  path: string;
+  sizeBytes: number;
+}
+
+/** Result of the read-only package inspection (facade → tool handler). */
+export type ProjectSkillInspectResult =
+  | {
+    ok: true;
+    name: string;
+    description: string;
+    icon?: string;
+    files: ProjectSkillPackageFileInfo[];
+    totalBytes: number;
+  }
+  | { ok: false; error: string; message?: string };
+
+/**
+ * Result of the install tool (facade → tool handler). A same-slug skill is a
+ * PENDING DECISION (`status: 'conflict'`) — the facade registers a decision
+ * token around an opaque `transferId` and returns the DATA-ONLY
+ * {@link AppDecisionRequest}; the handler hands it to
+ * `ctx.callbacks.onAppDecisionRequested` and the app asks the user in the
+ * input box. Not an error, and must not be retried.
+ */
+export type ProjectSkillInstallResult =
+  | { ok: true; status: 'installed'; skillName: string; fileCount: number }
+  | {
+    ok: true;
+    status: 'conflict';
+    /** Name derived from the package (what the new skill would be called). */
+    skillName: string;
+    fileCount: number;
+    existingSkillName: string;
+    existingSkillVersion: number;
+    /** Whether the viewer may publish a new version directly (creator or project owner/manager). */
+    canDirectEdit: boolean;
+    /** A conflict-free slug suggestion for the rename resolution. */
+    suggestedSlug: string;
+    /**
+     * POO-331 S3: the app-decision payload (kind + data). The token is
+     * already registered main-process side; identity never rides here.
+     */
+    decision: AppDecisionRequest;
+  }
+  | { ok: false; error: string; message?: string };
 
 // ============================================================
 // Project Prompt Draft Tool (POO-305) — propose_project_prompt
@@ -325,3 +455,28 @@ export interface ProposeProjectPromptDraftInput {
 export type ProposeProjectPromptResult =
   | { ok: true; draftId: string }
   | { ok: false; error: string };
+
+// ============================================================
+// POO-331 S2 — the ONE project-session tool name list
+// ============================================================
+
+/**
+ * The tool names gated by SessionToolFilterOptions.allowProjectContext.
+ * This constant is THE single source: tool-defs.ts filters with it and the
+ * Pi adapter (shared/agent/pi-agent.ts) re-checks with it — previously two
+ * hardcoded copies that had to be edited in lockstep. session-tools-core
+ * stays dependency-free; shared imports FROM here (never the reverse).
+ */
+export const PROJECT_CONTEXT_TOOL_NAMES = [
+  'project_context_search',
+  'project_context_read',
+  'project_context_suggest',
+  PROPOSE_PROJECT_SKILL_TOOL_NAME,
+  PROPOSE_PROJECT_PROMPT_TOOL_NAME,
+  INSPECT_PROJECT_SKILL_TOOL_NAME,
+  INSTALL_PROJECT_SKILL_TOOL_NAME,
+  UPLOAD_PROJECT_FILES_TOOL_NAME,
+] as const;
+
+/** Set form for membership checks (tool filtering and per-call re-checks). */
+export const PROJECT_CONTEXT_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(PROJECT_CONTEXT_TOOL_NAMES);

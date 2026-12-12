@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
+  adminConsolePartitionForAccount,
+  adminConsoleSideFromPartition,
+  isAdminConsolePartition,
   isPaymentCenterPartition,
   legacyTabAppPartitionForScope,
   paymentCenterPartitionForScope,
@@ -179,5 +182,57 @@ describe('payment-center partition identity (POO-259)', () => {
     expect(isPaymentCenterPartition(undefined)).toBe(false)
     expect(isPaymentCenterPartition(null)).toBe(false)
     expect(isPaymentCenterPartition(42 as unknown as string)).toBe(false)
+  })
+})
+
+// ── POO-326 U5: embedded admin console partitions ───────────────────────────
+describe('admin console partition identity (POO-326 U5)', () => {
+  const ACCOUNT = 'account-admin'
+
+  it('derives a stable per-account, per-side name with the disjoint prefixes', () => {
+    const enterprise = adminConsolePartitionForAccount(ACCOUNT, 'enterprise')
+    const creator = adminConsolePartitionForAccount(ACCOUNT, 'creator')
+    expect(enterprise).toMatch(/^persist:admin-console-enterprise-[0-9a-f]{32}$/)
+    expect(creator).toMatch(/^persist:admin-console-creator-[0-9a-f]{32}$/)
+    // The two sides must never share a cookie jar.
+    expect(enterprise).not.toBe(creator)
+    // Account-scoped: a different account never collides.
+    expect(adminConsolePartitionForAccount('account-other', 'enterprise')).not.toBe(enterprise)
+  })
+
+  it('reproduces the shared SHA-256 encoding against Node crypto', () => {
+    const accountId = '账号/企业 ✓ multi-byte'
+    const expected = `persist:admin-console-creator-${referenceSha256(
+      [accountId.length, accountId, 'creator'.length, 'creator'].join('\u0000'),
+    ).slice(0, 32)}`
+    expect(adminConsolePartitionForAccount(accountId, 'creator')).toBe(expected)
+  })
+
+  it('is disjoint from the tab-app and payment namespaces', () => {
+    const enterprise = adminConsolePartitionForAccount(ACCOUNT, 'enterprise')
+    expect(enterprise.startsWith(PAYMENT_CENTER_PARTITION_PREFIX)).toBe(false)
+    expect(enterprise.startsWith('persist:tab-app-')).toBe(false)
+    expect(adminConsolePartitionForAccount(ACCOUNT, 'creator')).not.toBe(paymentCenterPartitionForScope({
+      accountId: ACCOUNT, productSpaceId: 'space-a', workspaceId: 'ws-1',
+    }))
+  })
+
+  it('isAdminConsolePartition / adminConsoleSideFromPartition parse both sides and reject everything else', () => {
+    expect(isAdminConsolePartition(adminConsolePartitionForAccount(ACCOUNT, 'enterprise'))).toBe(true)
+    expect(isAdminConsolePartition(adminConsolePartitionForAccount(ACCOUNT, 'creator'))).toBe(true)
+    expect(adminConsoleSideFromPartition(adminConsolePartitionForAccount(ACCOUNT, 'enterprise'))).toBe('enterprise')
+    expect(adminConsoleSideFromPartition(adminConsolePartitionForAccount(ACCOUNT, 'creator'))).toBe('creator')
+    // Foreign namespaces and malformed shapes are rejected.
+    expect(adminConsoleSideFromPartition('persist:admin-console-enterprise')).toBeNull()
+    expect(adminConsoleSideFromPartition('persist:admin-console-forged')).toBeNull()
+    expect(adminConsoleSideFromPartition(paymentCenterPartitionForScope({
+      accountId: ACCOUNT, productSpaceId: 's', workspaceId: 'w',
+    }))).toBeNull()
+    expect(adminConsoleSideFromPartition(tabAppPartitionForScope({
+      accountId: ACCOUNT, productSpaceId: 's', workspaceId: 'w',
+    }))).toBeNull()
+    expect(adminConsoleSideFromPartition(undefined)).toBeNull()
+    expect(adminConsoleSideFromPartition(null)).toBeNull()
+    expect(isAdminConsolePartition('persist:admin-console-')).toBe(false)
   })
 })

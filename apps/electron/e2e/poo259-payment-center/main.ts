@@ -299,50 +299,162 @@ async function clickSelector(selector: string): Promise<boolean> {
  * no synthetic close events (a stray mousedown can race Radix's async item
  * onClick and swallow the selection; see openPaymentTabViaEntry for retries). */
 async function clickPaymentEntry(): Promise<boolean> {
+  if (!(await openAccountMenu())) return false
+  return clickSelector('[data-testid="topbar-payment"]')
+}
+
+/** Opens the account menu and waits for the「积分与用量」item to render
+ * (bounded trigger-click retries; the topbar trigger sits OUTSIDE the guest
+ * widget's bounds, so this half survives the attached guest). */
+async function openAccountMenu(): Promise<boolean> {
   host!.show()
   host!.focus()
   await delay(150)
-  // The trigger click occasionally fails to open the dropdown under load —
-  // retry the OPEN until the item is in the DOM (bounded).
-  let opened = false
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (!(await clickSelector('[data-testid="topbar-account"]'))) return false
     try {
       await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-payment"]'))`), 3500)
-      opened = true
-      break
+      return true
     } catch { await delay(500) }
   }
-  if (!opened) return false
-  return clickSelector('[data-testid="topbar-payment"]')
+  return false
 }
 
-/** Entry click with a bounded retry: real-input races on the Radix item are
- * rare but real (final run A lost the S06 seed reopen to one; S04 lost a
- * focus click the same way from Home). */
-async function openPaymentTabViaEntry(retries = 2): Promise<void> {
-  for (let attempt = 0; attempt <= retries; attempt += 1) {
-    await clickPaymentEntry()
-    try {
-      await until(async () => (await tabState()).present === true, 6000)
+/** Real key events into the host webContents (menu keyboard navigation). */
+async function pressKey(keyCode: string) {
+  const wc = host!.webContents
+  wc.sendInputEvent({ type: 'keyDown', keyCode } as unknown as Electron.KeyboardInputEvent)
+  wc.sendInputEvent({ type: 'keyUp', keyCode } as unknown as Electron.KeyboardInputEvent)
+}
+
+/**
+ * r2 review 建议5 (菜单聚焦断言恢复 — why the mouse item click fails): once
+ * the payment guest widget is attached (open tab, hidden or active), a
+ * synthetic click whose coordinates land inside the dropdown is routed INTO
+ * the guest's embedded widget — elementFromPoint still reports the menu item
+ * and the menu is open, but the click never reaches it (r1 note). Keyboard
+ * events ride the HOST webContents' focus, which the open Radix menu owns,
+ * so the item is highlighted with ArrowDown and selected with Enter — the
+ * production keyboard path, dispatching the very same item onClick.
+ */
+async function activatePaymentItemViaKeyboard(maxSteps = 24): Promise<void> {
+  for (let step = 0; step < maxSteps; step += 1) {
+    const highlighted = await js<boolean>(`(() => {
+      const el = document.querySelector('[data-testid="topbar-payment"]')
+      // Radix react-menu serializes the highlight as a PRESENT-but-empty
+      // attribute ("data-highlighted": isFocused ? "" : undefined) — an
+      // equality check against the string 'true' never matches (the first
+      // run proved it).
+      return el != null && el.hasAttribute('data-highlighted')
+    })()`)
+    if (highlighted) {
+      await pressKey('Return')
       return
-    } catch { /* next attempt */ }
+    }
+    await pressKey('Down')
+    await delay(60)
+  }
+  const diag = await js<Record<string, unknown>>(`(() => {
+    const item = document.querySelector('[data-testid="topbar-payment"]')
+    const menus = Array.from(document.querySelectorAll('[role="menu"]'))
+    const active = document.activeElement
+    return {
+      itemInDom: item != null,
+      menuCount: menus.length,
+      menuStates: menus.map(m => m.getAttribute('data-state')),
+      anyHighlighted: document.querySelectorAll('[data-highlighted]').length,
+      activeTag: active ? active.tagName : null,
+      activeRole: active ? active.getAttribute('role') : null,
+      activeTestid: active ? active.getAttribute('data-testid') : null,
+    }
+  })()`)
+  throw new Error('「积分与用量」menu item never highlighted via ArrowDown: ' + JSON.stringify(diag))
+}
+
+/**
+ * The menu-MANDATORY focus path (r2 review 建议5): opens the account menu,
+ * activates「积分与用量」via the keyboard path, and requires the open tab to
+ * end up ACTIVE. NO strip fallback — a failure is returned for the caller's
+ * check to record, never bypassed.
+ */
+async function focusPaymentTabViaMenu(retries = 2): Promise<{ ok: boolean, error: string | null }> {
+  let lastError: string | null = null
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (!(await openAccountMenu())) {
+      lastError = 'account menu never opened'
+      continue
+    }
+    try {
+      await activatePaymentItemViaKeyboard()
+      await until(async () => {
+        const st = await tabState()
+        return st.present === true && st.active === true
+      }, 5000)
+      return { ok: true, error: null }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error)
+      await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+      await delay(250)
+    }
+  }
+  return { ok: false, error: lastError }
+}
+
+/** Entry flow with a bounded retry (r2 review 建议5): the item is activated
+ * through the account menu's KEYBOARD path — the same production Radix
+ * interaction focusPaymentTabViaMenu asserts at S02. The mouse item click
+ * historically races the attached guest widget's input routing (run A lost
+ * the S06 seed reopen to one; the r2 run lost all five), so the keyboard
+ * path owns the open flow too; the Escape reset between attempts makes the
+ * next trigger click OPEN the menu again. */
+async function openPaymentTabViaEntry(retries = 4): Promise<void> {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (await openAccountMenu()) {
+      try {
+        await activatePaymentItemViaKeyboard()
+        await until(async () => (await tabState()).present === true, 6000)
+        return
+      } catch { /* fall through to the reset below */ }
+    }
+    await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+    await delay(250)
   }
   throw new Error('payment tab did not open via the production entry after retries')
 }
 
 /** Entry click that must leave the payment tab OPEN AND ACTIVE (bounded
- * retry — a swallowed item click leaves the previously active tab in place). */
-async function ensurePaymentTabFocused(retries = 2): Promise<void> {
+ * retry — a swallowed item click leaves the previously active tab in place).
+ * The item is activated through the account menu's KEYBOARD path (the mouse
+ * item click is routed into the attached guest widget — see
+ * activatePaymentItemViaKeyboard); the strip item click below is the
+ * precondition fallback only. The menu path itself is ASSERTED at S02
+ * (focusPaymentTabViaMenu, no fallback) — r2 review 建议5. */
+async function ensurePaymentTabFocused(retries = 4): Promise<void> {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    await clickPaymentEntry()
+    if (await openAccountMenu()) {
+      try {
+        await activatePaymentItemViaKeyboard()
+        await until(async () => {
+          const st = await tabState()
+          return st.present === true && st.active === true
+        }, 5000)
+        return
+      } catch { /* fall through to the menu reset + strip fallback */ }
+    }
+    // Menu path failed: reset the menu, then activate via the STRIP item —
+    // the topbar region is outside the guest's view bounds, so the same real
+    // input lands on the host page (the strip click is the shipped tab-focus
+    // path; the entry click's own recheck is asserted at S01).
+    await js<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`).catch(() => {})
+    await delay(250)
+    await clickSelector('[data-testid="topbar-tab-payment-center"]')
     try {
       await until(async () => {
         const st = await tabState()
         return st.present === true && st.active === true
       }, 5000)
       return
-    } catch { /* next attempt */ }
+    } catch { await delay(400) }
   }
   throw new Error('payment tab did not focus via the production entry after retries')
 }
@@ -351,6 +463,44 @@ async function pressMetaDigit(digit: string) {
   const wc = host!.webContents
   wc.sendInputEvent({ type: 'keyDown', keyCode: digit, modifiers: ['meta'] } as unknown as Electron.KeyboardInputEvent)
   wc.sendInputEvent({ type: 'keyUp', keyCode: digit, modifiers: ['meta'] } as unknown as Electron.KeyboardInputEvent)
+}
+
+/**
+ * POO-326 review (harness 缺陷): the shell's ⌘-digit mapping is ⌘1=Home,
+ * ⌘(n+2)=the n-th VISIBLE strip tab (resolveTabShortcutTarget) — digits past
+ * the strip answer 'none' and SILENTLY no-op. This harness's strip is
+ * Home + payment (no Polo tab: count 1), so the hardcoded ⌘3 resolved to no
+ * target and the step timed out aborting the whole run. Resolve the digit
+ * FROM the live strip instead of hardcoding it.
+ */
+async function paymentTabDigit(): Promise<string> {
+  const tabs = await js<Array<{ id: string }>>('window.__poo259.openTabs()')
+  const idx = tabs.findIndex(t => t.id === PAYMENT_TAB_ID)
+  if (idx < 0) throw new Error('payment tab not present in the visible strip')
+  return String(idx + 2)
+}
+
+/** POO-326 review (harness reliability): the ⌘-digit focus step is a real
+ * keystroke into whatever holds focus — a surface that just mounted an
+ * editable target (the home surface's input) makes TabShell's digit handler
+ * bail on `isEditableTarget`. Blur the focused element first and retry the
+ * keystroke — the ASSERTION is unchanged (the tab must end up active VIA the
+ * strip-mapped digit key). */
+async function focusPaymentTabViaDigit(attempts = 3): Promise<void> {
+  const digit = await paymentTabDigit()
+  for (let attempt = 0; attempt <= attempts; attempt += 1) {
+    await js<void>(`(() => {
+      const el = document.activeElement
+      if (el instanceof HTMLElement && el !== document.body) el.blur()
+    })()`).catch(() => {})
+    await delay(120)
+    await pressMetaDigit(digit)
+    try {
+      await until(async () => (await tabState()).active === true, 6000)
+      return
+    } catch { /* retry the keystroke */ }
+  }
+  throw new Error(`payment tab did not focus via ⌘${digit} after retries`)
 }
 
 /** Production probe + classification, run against a guest webContents. */
@@ -595,7 +745,10 @@ async function main() {
     isDebugMode: false,
     debugLog: {},
     productSpaceList: [],
-    memberCircles: null,
+    // Neutral member-circle answers: the fixture-side failure shape the hook
+    // understands (keeps its previous receipt; never fakes rows).
+    'memberCircles.list': { success: false, errorCode: 'session_unavailable', message: 'Member circles unavailable in the fixture' },
+    'memberCircles.listMemberships': { success: false, errorCode: 'session_unavailable', message: 'Member memberships unavailable in the fixture' },
     organizationListMembers: [],
     organizationListInvitations: [],
     getHomeQuickAccess: [],
@@ -840,6 +993,14 @@ async function journeyMain() {
   /* ── S02: singleton — second entry focuses, ⌘-digit focuses ─────────── */
   const ticketsBeforeS02 = (await stubState()).ticketsIssued
   const redeemsBeforeS02 = (await stubState()).redeems
+  // r2 review 建议5: the「从账户菜单聚焦已打开的支付标签」guarantee is asserted
+  // again — this helper goes through the account menu's keyboard path with NO
+  // strip fallback, so a broken menu path records a FAIL here instead of
+  // being bypassed. (The mouse item click cannot reach the dropdown while
+  // the guest widget is attached; the keyboard path is the production fix.)
+  const menuFocus = await focusPaymentTabViaMenu()
+  check('S02', 'S02 focusing the open tab goes through the account menu entry (r2 建议5: menu-mandatory, no strip fallback)',
+    menuFocus.ok, menuFocus)
   await ensurePaymentTabFocused()
   check('S02', 'S02 second entry click accepted (focus verified)', (await tabState()).active === true, null)
   const state2 = await tabState()
@@ -856,10 +1017,10 @@ async function journeyMain() {
   const homeState = await tabState()
   check('S02', 'S02 ⌘1 activates Home (payment tab stays open in the strip)',
     homeState.homeActive === true && homeState.present === true && homeState.count === 1, homeState)
-  await pressMetaDigit('3')
-  await until(async () => (await tabState()).active === true, 6000)
+  const paymentDigit = await paymentTabDigit()
+  await focusPaymentTabViaDigit()
   const backState = await tabState()
-  check('S02', 'S02 ⌘-digit focuses the payment tab (⌘3 in the visible strip)',
+  check('S02', `S02 ⌘-digit focuses the payment tab (⌘${paymentDigit} in the visible strip)`,
     backState.active === true && backState.count === 1, backState)
 
   /* ── S04: re-activate with a valid cookie → direct entry, no handoff ── */
@@ -878,8 +1039,7 @@ async function journeyMain() {
   await pressMetaDigit('1')
   await until(async () => (await tabState()).homeActive === true, 6000)
   await delay(200)
-  await pressMetaDigit('3')
-  await until(async () => (await tabState()).active === true, 6000)
+  await focusPaymentTabViaDigit()
   await delay(1200)
   const state4b = await tabState()
   const ticketsAfterS04 = (await stubState()).ticketsIssued
@@ -910,8 +1070,7 @@ async function journeyMain() {
   await pressMetaDigit('1')
   await until(async () => (await tabState()).homeActive === true, 6000)
   await delay(3200) // ≥3s renew gap between segments
-  await pressMetaDigit('3')
-  await until(async () => (await tabState()).active === true, 6000)
+  await focusPaymentTabViaDigit()
   await delay(400)
   const redeemsBefore5a = (await stubState()).redeems
   const guest5a = hostGuests()[hostGuests().length - 1]!
@@ -940,8 +1099,7 @@ async function journeyMain() {
   await pressMetaDigit('1')
   await until(async () => (await tabState()).homeActive === true, 6000)
   await delay(3200)
-  await pressMetaDigit('3')
-  await until(async () => (await tabState()).active === true, 6000)
+  await focusPaymentTabViaDigit()
   await delay(400)
   const redeemsBefore5b = (await stubState()).redeems
   const guest5bDrive = hostGuests()[hostGuests().length - 1]!
@@ -974,7 +1132,7 @@ async function journeyMain() {
   await pressMetaDigit('1')
   await until(async () => (await tabState()).homeActive === true, 6000)
   await delay(3200)
-  await pressMetaDigit('3')
+  await focusPaymentTabViaDigit()
   await until(async () => (await stubState()).redeems > redeemsBefore5c, 20000)
   await until(async () => {
     const g = hostGuests()[hostGuests().length - 1]
@@ -1094,8 +1252,7 @@ async function journeyMain() {
   await until(async () => (await tabState()).homeActive === true, 6000)
   await delay(3200)
   const redeemsBefore9Renew = (await stubState()).redeems
-  await pressMetaDigit('3')
-  await until(async () => (await tabState()).active === true, 6000)
+  await focusPaymentTabViaDigit()
   await delay(600)
   // The live guest still shows the stale ok DOM; drive the production reload
   // control (registered nav control) to force a real load. The FIRST
@@ -1198,8 +1355,7 @@ async function journeyRestore() {
   const ticketsAtBoot = bootState.ticketsIssued
   const redeemsAtBoot = bootState.redeems
   const handoffCallsAtBoot = result.handoffRpcCalls as number
-  await pressMetaDigit('3')
-  await until(async () => (await tabState()).active === true, 6000)
+  await focusPaymentTabViaDigit()
   await until(() => hostGuests().length >= 1, 20000)
   const guest6 = hostGuests()[hostGuests().length - 1]!
   await until(() => guest6.getURL().includes(LANDING_PATH), 30000)

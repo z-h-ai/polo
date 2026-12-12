@@ -190,11 +190,6 @@ let firstSendSeq = 0
  * scope fence must refuse the send (project.entry.scopeChanged). */
 let createSessionScript: 'ok' | 'wrongScope' = 'ok'
 
-/** D-B 7 failure face: when set to a space id, the refreshed list
- * deliberately OMITS that space, so the auto-enter finds no target and the
- * dialog must KEEP the「项目已创建」page (retry only — never a re-create). */
-let refreshMissingId: string | null = null
-
 /** UB2 (U3): the next onRequestSwitch rejects once — the production cancel /
  * failure face (explicit cancel along the original transaction reason). */
 let switchRejectOnce = false
@@ -223,7 +218,6 @@ const spaceOverride = {
   accountId: 'acct-lin-01',
 }
 const spaceMenuLog: string[] = []
-const spaceRefreshLog: number[] = []
 
 /** R3: ONE shared control-surface object. SpaceContextHost owns the space
  * keys, AppShellHost owns the admin-identity keys — components assign their
@@ -394,14 +388,6 @@ function SpaceContextHost({ children, onOpenCreateProject }: { children: React.R
       spaceOverride.contextVersion += 1
       bumpOverride()
       spaceSwitchLog.push(`committed:${productSpaceId}`)
-    },
-    onRefreshProductSpaces: async () => {
-      spaceRefreshLog.push(Date.now())
-      const list = await (window as unknown as { electronAPI: { productSpaceList: () => Promise<Array<Record<string, unknown>>> } }).electronAPI.productSpaceList()
-      if (!Array.isArray(list) || list.length === 0) return null
-      for (const item of list) registerSpaceName(item)
-      const spaces = list as unknown as ProductSpaceContextValue['productSpaces']
-      return refreshMissingId ? spaces.filter(item => item.id !== refreshMissingId) : spaces
     },
   }), [overrideTick])
   return (
@@ -839,11 +825,9 @@ function HarnessBridge() {
         spaceContext.onOpenCreateProject()
         return true
       },
-      setRefreshMissingFor: (id: string | null) => { refreshMissingId = id; return true },
       setCreateSessionScript: (next: 'ok' | 'wrongScope') => { createSessionScript = next; return true },
       spaceSwitchLog: () => spaceSwitchLog.slice(),
       spaceMenuLog: () => spaceMenuLog.slice(),
-      spaceRefreshLog: () => spaceRefreshLog.slice(),
       setSession: (id: string) => setSessionRef.current(id),
       lang: () => i18n.resolvedLanguage ?? i18n.language,
       // changeLanguage resolves with the t function (not structured-cloneable

@@ -116,8 +116,11 @@ export interface SkillMentionResolution {
 
 /**
  * Attachment type categories
+ * POO-330 (D2): `folder` — a folder attachment records the folder's POSITION
+ * only; the folder is never copied into the session dir (`storedPath` IS the
+ * location) and no bytes ever ride with the message.
  */
-export type AttachmentType = 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown';
+export type AttachmentType = 'image' | 'text' | 'pdf' | 'office' | 'audio' | 'unknown' | 'folder';
 
 /**
  * Attachment preview for display in user messages (runtime, before storage)
@@ -296,6 +299,29 @@ export interface StoredAttachment {
   markdownPath?: string;         // For Office files: converted markdown for Claude
   wasResized?: boolean;          // True if image was auto-resized for Claude API limits
   resizedBase64?: string;        // Base64 of resized image (only when wasResized=true, for Claude API)
+  /**
+   * POO-330 (D1): path-flow only — the ORIGINAL (pre-resize) image copy in the
+   * session attachment dir. Undefined when no resize happened.
+   */
+  originalPath?: string;
+  /**
+   * POO-330 (D1): sha256 of the ORIGINAL source file bytes, computed while the
+   * path-flow stream copy ran. Ground truth for later content comparisons.
+   */
+  contentSha256?: string;
+  /**
+   * POO-330 (D2): folder attachments ONLY — the folder's original location on
+   * disk. Folders are never copied, so `storedPath` equals the location too;
+   * `sourcePath` keeps the original-position semantics explicit for consumers
+   * (upload tooling) that distinguish a session-dir copy from a position.
+   */
+  sourcePath?: string;
+  /**
+   * POO-330 (D2): folder attachments ONLY — number of regular files inside the
+   * folder, from the bounded server-side walk (symlinks never followed, cap
+   * 10,000; `size` carries the summed bytes of those files).
+   */
+  fileCount?: number;
 }
 
 /**

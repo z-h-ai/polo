@@ -734,6 +734,14 @@ export interface AgentBackend {
   onQuestionRequested: QuestionRequestedCallback | null;
 
   /**
+   * POO-331 S3: app-decision asking channel (chat-side write tools). Same
+   * generation-binding discipline as onQuestionRequested.
+   */
+  onAppDecisionRequested:
+    | ((decision: import('@polo-ai/session-tools-core').AppDecisionRequest, generationAtRequest: number) => void | Promise<void>)
+    | null;
+
+  /**
    * POO-134: called when the agent files a structured goal_update report on a
    * Goal turn. Stages the report for the server's GoalController — never
    * applied directly; the matching successful goal_update tool_result of the

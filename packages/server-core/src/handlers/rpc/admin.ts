@@ -2,6 +2,11 @@ import { requireMemberCircleAppAdmission, MemberCircleAdmissionError } from '@po
 import {setBrowserPolicyReader} from '../../runtime/browser-policy'
 import { paymentHandoffUrl } from './payment-handoff'
 import {
+  AdminConsoleHandoffRpcInputSchema,
+  consoleHandoffUrl,
+  isValidConsoleHandoffLanding,
+} from './console-handoff'
+import {
   AdminClient,
   AdminError,
   type AdminErrorDetails,
@@ -289,6 +294,10 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.admin.PAYMENT_HANDOFF,
   // POO-177 QUOTA-01: manual billing refresh — a scoped preflight read.
   RPC_CHANNELS.admin.REFRESH_BILLING,
+  // POO-326: admin-entries gates + console handoff ticket — both resolve on
+  // the local trusted Admin session with scoped-read error semantics.
+  RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES,
+  RPC_CHANNELS.admin.CONSOLE_HANDOFF,
   RPC_CHANNELS.productSpace.LIST_SKILLS,
 ] as const
 
@@ -2571,6 +2580,95 @@ export function registerAdminHandlers(
       }
       return { url: paymentHandoffUrl(requireAdminUrl(), ticket), accountId, productSpaceId: space.id }
     })
+  })
+
+  // POO-326: admin-entries display gates (contract C6) for the three embedded
+  // console entries. A scoped read: a denied/failed read proves nothing about
+  // the session, so 403/404 stay in-page (the renderer falls back to cached
+  // gates or hides the entries) and only a true 401/account_disabled ends the
+  // desktop login.
+  server.handle(RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES, async () => {
+    return callOrganization('listAdminEntries', async (client, accessToken) => {
+      const entries = await client.listAdminEntries(accessToken)
+      return { ...entries }
+    }, { scopedRead: true })
+  })
+
+  // POO-326: single-use console handoff ticket (polo-admin POL-353, contract
+  // C1). Account-level, no ProductSpace fence — the renderer re-checks the
+  // account before and after. Scoped-read semantics: a handoff refusal (403
+  // phone/qualification, 404 not-upgraded, 429 rate limit) is an entry-level
+  // outcome the renderer acts on; it must NOT end the desktop login. The
+  // landing path is validated here against the shared rule before any admin
+  // call, and the returned ticket is re-checked against the trusted account
+  // and the requested target before the fragment URL leaves the process.
+  server.handle(RPC_CHANNELS.admin.CONSOLE_HANDOFF, async (_ctx, rawInput: unknown) => {
+    const parsedInput = AdminConsoleHandoffRpcInputSchema.safeParse(rawInput)
+    if (!parsedInput.success) {
+      return {
+        success: false as const,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Console handoff request is invalid',
+      }
+    }
+    const { target, landing } = parsedInput.data
+    if (!isValidConsoleHandoffLanding(landing)) {
+      return {
+        success: false as const,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Console handoff landing path is invalid',
+      }
+    }
+    // POO-326 review 建议1: 401 `source_session_invalid` is a TICKET-level
+    // refusal (contract §2: the renderer falls back to the system browser on
+    // a click) — it must NOT end the desktop login the way a bare 401 does.
+    // The scoped-read classifier maps EVERY 401 to a session end, so this
+    // handler intercepts that one code inside the callback: the refusal is
+    // carried as a result and re-wrapped below, before any session teardown
+    // can run. The other rows keep the scoped-read behavior exactly (403×3,
+    // 404, 429 → error envelope; a true 401 unauthorized/token_revoked still
+    // ends the desktop login).
+    const outcome = await callOrganization('consoleHandoff', async (client, accessToken, accountId) => {
+      let ticket
+      try {
+        ticket = await client.issueConsoleHandoff(accessToken, target)
+      } catch (error) {
+        if (error instanceof AdminError && error.errorCode === 'source_session_invalid') {
+          // POO-326 r2 review 建议4: this ticket-level refusal leaves the
+          // handler as a RESULT (a bare 401 would end the desktop login
+          // through the scoped-read classifier), so the shared failure-path
+          // warn below never sees it — one diagnostic line keeps the refusal
+          // observable. The sanitized message only; never a ticket or token.
+          log?.warn(
+            '[Admin] consoleHandoff failed: source session refused the ticket (source_session_invalid)',
+            getSafeAdminErrorMessage(error.errorCode, error.status),
+          )
+          return {
+            sourceSessionInvalid: {
+              message: getSafeAdminErrorMessage(error.errorCode, error.status),
+              ...(typeof error.status === 'number' ? { status: error.status } : {}),
+            },
+          }
+        }
+        throw error
+      }
+      if (ticket.accountId !== accountId || ticket.target !== target) {
+        throw new AdminError('Console handoff ticket does not match the current account', 'FORBIDDEN')
+      }
+      return { url: consoleHandoffUrl(requireAdminUrl(), landing, ticket), accountId, target }
+    }, { scopedRead: true })
+    const refusal = outcome.success && 'sourceSessionInvalid' in outcome
+      ? outcome.sourceSessionInvalid
+      : undefined
+    if (refusal) {
+      return {
+        success: false as const,
+        errorCode: 'source_session_invalid',
+        message: refusal.message,
+        ...(typeof refusal.status === 'number' ? { status: refusal.status } : {}),
+      }
+    }
+    return outcome
   })
 
 

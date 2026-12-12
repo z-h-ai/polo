@@ -343,7 +343,16 @@ import type {
   OrganizationSummary,
   AppCatalogSyncResult,
   UpdateOrganizationMemberInput,
+  AdminEntries,
+  ConsoleHandoffTarget,
 } from '@polo-ai/shared/admin/types'
+
+/** POO-326: input of the console handoff ticket RPC (contract C1). */
+export interface AdminConsoleHandoffRpcInput {
+  target: ConsoleHandoffTarget
+  /** Landing path served by the upgraded backend; server-core re-validates it. */
+  landing: string
+}
 
 // Member circle DTOs (POO-70 C1) — member-side contract from the F1 snapshot.
 import type {
@@ -416,6 +425,7 @@ export type {
   OrganizationType,
 } from '@polo-ai/shared/admin/types'
 import type { AppDefinition } from './tab-browser-types'
+export type { AdminConsoleTabKind } from './tab-browser-types'
 
 /**
  * Audit record for pinning a generate_app canvas app into the tab browser
@@ -834,9 +844,22 @@ export interface ElectronAPI {
    *  Used only by draft hydration for paths the user explicitly picked via OS dialog / drag. */
   readUserAttachment(path: string): Promise<FileAttachment | null>
   storeAttachment(sessionId: string, attachment: FileAttachment): Promise<import('../../../../packages/core/src/types/index.ts').StoredAttachment>
+  /** POO-330 (D1): describe a local file/folder POSITION for the path-flow gate —
+   *  metadata only, thumbnails for images only; content never crosses. */
+  describeAttachment(input: import('@polo-ai/shared/protocol').DescribeAttachmentRequest): Promise<import('@polo-ai/shared/protocol').DescribeAttachmentResult>
+  /** POO-330 (D1): stream-copy a LOCAL regular file into the session attachment dir
+   *  on the server side (renderer never reads the bytes). Returns the stored
+   *  metadata plus `originalPath` (pre-resize image copy) and `contentSha256`. */
+  storeAttachmentByPath(sessionId: string, input: import('@polo-ai/shared/protocol').StoreAttachmentByPathInput): Promise<import('../../../../packages/core/src/types/index.ts').StoredAttachment>
   generateThumbnail(base64: string, mimeType: string): Promise<string | null>
   /** Returns the absolute filesystem path for a File (only works for file-picker / OS-drag Files). */
   getFilePath(file: File): string | null
+
+  // POO-332: chat-side transfer controls (upload_project_files jobs) —
+  // accept-and-return (`started`/`not_found`/`not_running`); the job table
+  // lives in the local server process.
+  chatTransferCancel(input: import('@polo-ai/shared/protocol').ChatTransferControlInput): Promise<import('@polo-ai/shared/protocol').ChatTransferControlResult>
+  chatTransferRetry(input: import('@polo-ai/shared/protocol').ChatTransferControlInput): Promise<import('@polo-ai/shared/protocol').ChatTransferControlResult>
 
   // Filesystem search (for @ mention file selection)
   searchFiles(basePath: string, query: string): Promise<FileSearchResult[]>
@@ -987,6 +1010,16 @@ export interface ElectronAPI {
   adminLogout(): Promise<SessionLogoutResult>
   adminGetStatus(): Promise<AdminStatusResult>
   adminPaymentHandoff(): Promise<{ success: true; url: string; accountId: string; productSpaceId: string } | { success: false; errorCode: string; message: string }>
+  /** POO-326: admin-entries display gates for the three embedded consoles. */
+  adminListEntries(): Promise<
+    | ({ success: true } & AdminEntries)
+    | { success: false; errorCode: string; message: string }
+  >
+  /** POO-326: single-use console handoff ticket bound to the trusted session. */
+  adminConsoleHandoff(input: AdminConsoleHandoffRpcInput): Promise<
+    | { success: true; url: string; accountId: string; target: ConsoleHandoffTarget }
+    | { success: false; errorCode: string; message: string }
+  >
   adminRefreshBilling(input: AdminRefreshBillingRpcInput): Promise<AdminRefreshBillingRpcResult>
   adminSyncConnections(): Promise<AdminSyncConnectionsResult>
   adminSyncAppCatalog(
@@ -1661,7 +1694,8 @@ export interface ElectronAPI {
   pskillListCallable(input: import('@polo-ai/shared/protocol').ProjectSkillListCallableIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillListCallableResult>
   pskillGetSource(input: import('@polo-ai/shared/protocol').ProjectSkillGetSourceIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetSourceResult>
   pskillGetFiles(input: import('@polo-ai/shared/protocol').ProjectSkillGetFilesIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetFilesResult>
-  pskillCreate(input: import('@polo-ai/shared/protocol').ProjectSkillCreateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  // POO-331 S6: a UNION — the page's inline/archive create or the chat draft branch (draftId + display fields).
+  pskillCreate(input: import('@polo-ai/shared/protocol').ProjectSkillCreateIpcInputUnion): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   pskillUpdate(input: import('@polo-ai/shared/protocol').ProjectSkillUpdateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   pskillDelete(input: import('@polo-ai/shared/protocol').ProjectSkillDeleteIpcInput): Promise<import('@polo-ai/shared/protocol').DeleteProjectSkillResponse>
   pskillSetEnablement(input: import('@polo-ai/shared/protocol').ProjectSkillSetEnablementIpcInput): Promise<import('@polo-ai/shared/protocol').SetProjectSkillEnablementResponse>

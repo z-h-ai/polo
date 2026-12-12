@@ -20,6 +20,7 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import { chmodSync, mkdirSync } from 'node:fs';
 import type { AgentEvent } from '@polo-ai/core/types';
 import type { FileAttachment } from '../utils/files.ts';
+import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import { getProxyEnvVars } from '../config/proxy-env.ts';
 import { createSafeRuntimeEnvironment } from '../utils/runtime-env.ts';
 
@@ -139,6 +140,7 @@ import {
   SESSION_BACKEND_TOOL_NAMES,
   SESSION_TOOL_REGISTRY,
   GOAL_UPDATE_TOOL_NAME,
+  PROJECT_CONTEXT_TOOL_NAME_SET,
   type ToolResult as SessionToolResult,
 } from '@polo-ai/session-tools-core';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
@@ -1850,6 +1852,12 @@ export class PiAgent extends BaseAgent {
         // FORWARD the immutable handler snapshot — never re-read the field.
         return this.onQuestionRequested?.(questions, generationAtRequest);
       },
+      // POO-331 S3: forward the app-decision handoff with the same immutable
+      // snapshot discipline as onQuestionRequested.
+      onAppDecisionRequested: (decision, generationAtRequest) => {
+        this.onDebug?.(`[PiAgent] onAppDecisionRequested received: ${decision.kind}`);
+        return this.onAppDecisionRequested?.(decision, generationAtRequest);
+      },
       onGoalUpdateReport: (report, generationAtRequest) => {
         this.onDebug?.(`[PiAgent] onGoalUpdateReport received: ${report.kind}`);
         // FORWARD the immutable handler snapshot — never re-read the field.
@@ -1916,7 +1924,11 @@ export class PiAgent extends BaseAgent {
       // POO-215: the distillation suggestion rides the same gate.
       // POO-253: propose_project_skill rides the same project-session gate.
       // POO-305: propose_project_prompt rides it too (CMD-06).
-      if ((toolName === 'project_context_search' || toolName === 'project_context_read' || toolName === 'project_context_suggest' || toolName === 'propose_project_skill' || toolName === 'propose_project_prompt') && !this.allowProjectContext) {
+      // POO-331 S2: the name list collapsed into the ONE
+      // PROJECT_CONTEXT_TOOL_NAMES constant exported by session-tools-core
+      // (this file used to hardcode a second copy that had to be edited in
+      // lockstep with tool-defs.ts).
+      if (PROJECT_CONTEXT_TOOL_NAME_SET.has(toolName) && !this.allowProjectContext) {
         return {
           content: '当前会话不在项目共享范围内',
           isError: true,
@@ -2448,6 +2460,10 @@ export class PiAgent extends BaseAgent {
           onPlanSubmitted: (planPath) => this.onPlanSubmitted?.(planPath),
           onAuthRequest: (request) => this.onAuthRequest?.(request),
           onQuestionRequested: (questions) => this.onQuestionRequested?.(questions, generationAtRegistration),
+          // POO-331 S3: the per-turn merge carries the SAME generation capture
+          // — a proxy-forwarded app decision of this turn always carries THIS
+          // turn's immutable value, even if a newer turn re-stamped the field.
+          onAppDecisionRequested: (decision) => this.onAppDecisionRequested?.(decision, generationAtRegistration),
           getTurnGeneration: () => this.sessionTurnGeneration,
           // POO-196: same live factory forward the Claude registration uses —
           // the facade resolves at tool-call time, never cached in the record.
@@ -2552,7 +2568,12 @@ export class PiAgent extends BaseAgent {
       const attachmentParts: string[] = [];
       const images: Array<{ type: string; data: string; mimeType: string }> = [];
       for (const att of attachments || []) {
-        if (att.mimeType?.startsWith('image/') && att.base64) {
+        if (att.type === 'folder') {
+          // POO-330 (D2): folders ride by POSITION only — a distinct two-line
+          // block, no copy, no bytes (attachment-prompt-lines.ts).
+          const folderLines = attachmentPromptLines(att);
+          if (folderLines) attachmentParts.push(folderLines);
+        } else if (att.mimeType?.startsWith('image/') && att.base64) {
           images.push({
             type: 'image',
             data: att.base64,
@@ -2563,11 +2584,8 @@ export class PiAgent extends BaseAgent {
         } else if (att.mimeType === 'application/pdf' && att.storedPath) {
           attachmentParts.push(`[Attached PDF: ${att.name}]\n[Stored at: ${att.storedPath}]`);
         } else if (att.storedPath) {
-          let pathInfo = `[Attached file: ${att.name}]\n[Stored at: ${att.storedPath}]`;
-          if (att.markdownPath) {
-            pathInfo += `\n[Markdown version: ${att.markdownPath}]`;
-          }
-          attachmentParts.push(pathInfo);
+          const pathInfo = attachmentPromptLines(att);
+          if (pathInfo) attachmentParts.push(pathInfo);
         }
       }
 

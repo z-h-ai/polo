@@ -43,6 +43,7 @@ bun apps/electron/e2e/live-admin/fake-admin.ts --state <状态文件>
 | `--admin-url <地址> \\| --fake-admin` | 二选一；地址只收 http/https；生产主机名会被硬检查拒绝（退出 2，`ADMIN_URL_IS_PRODUCTION`） |
 | `--account <档案>` | 账号档案名（`enterprise` / `personal`；假服务固定 `fake`）。launch 连真实地址时必填（缺了起不来）；login 缺省用会话里记的档案，假服务模式的实例两者都没有时用 `fake` |
 | `--instance <N>` | 实例号 1..99999，缺省环境变量 `POLO_LIVE_ADMIN_INSTANCE`，再缺省 907 |
+| `--instance-root <目录>` | 实例根目录（launch/stop/login 都接受）：指定后实例目录是 `<目录>/instance-<N>`（`--instance` 的缺省逻辑不变；目录不存在则创建，mode 0700），不指定时仍在 tmpdir 下。不得指向 `/var`、`/tmp`、`/private` 开头的路径——macOS 上它们带软链祖先（`/var` → `/private/var`），产品侧 `validateFilePath` 按真实路径比对允许根，会把实例内文件一律判「允许范围外」（POO-330 按位置附件流程无法激活），报 `INSTANCE_ROOT_UNSAFE`（退出 2）；请指到真实目录，如 `/Users/<你>/polo-acceptance-907` |
 | `--repo-root <根>` | 缺省脚本目录往上四级；launch 必须是有 `apps/electron/dist/main.cjs` 的工作树（stop 不要求，产物清掉后也能收尾） |
 | `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（只对 launch 与 login 生效，stop 不读环境变量）；`login.ts` 必须给 |
 | `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |

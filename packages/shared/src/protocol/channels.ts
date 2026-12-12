@@ -110,6 +110,13 @@ export const RPC_CHANNELS = {
     READ_USER_ATTACHMENT: 'file:readUserAttachment',
     STORE_ATTACHMENT: 'file:storeAttachment',
     GENERATE_THUMBNAIL: 'file:generateThumbnail',
+    // POO-330 (D1): the path-based attachment flow. The renderer hands over the
+    // LOCAL POSITION of a file (OS drag-drop / file-picker path); the server
+    // streams it into the session attachment dir. The base64 channels above are
+    // untouched — positions never enter them. Both are LOCAL_ONLY: the paths
+    // are the user's local-machine paths, meaningless on a remote filesystem.
+    DESCRIBE_ATTACHMENT: 'file:describeAttachment',
+    STORE_ATTACHMENT_BY_PATH: 'file:storeAttachmentByPath',
   },
   fs: {
     SEARCH: 'fs:search',
@@ -308,6 +315,14 @@ export const RPC_CHANNELS = {
     // POO-177 QUOTA-01: manual billing refresh, preflight read on the local
     // trusted Admin session.
     REFRESH_BILLING: 'admin:refreshBilling',
+    // POO-326: display gates for the three embedded console entries; a
+    // preflight read bound to the local trusted Admin session.
+    LIST_ADMIN_ENTRIES: 'admin:listAdminEntries',
+    // POO-326: console handoff ticket (polo-admin POL-353) — minted on the
+    // local trusted Admin session only; the ticket travels back as a URL
+    // fragment for the embedded console partition, never through a workspace
+    // server.
+    CONSOLE_HANDOFF: 'admin:consoleHandoff',
   },
   memberCircles: {
     // Member-side circle reads/writes (POO-70 C1). Trusted-session only:
@@ -558,6 +573,16 @@ export const RPC_CHANNELS = {
     // Ephemeral draft event from the propose_project_prompt tool — renderer
     // consumption only, no DB write.
     DRAFT_PROPOSED: 'pprompt:draftProposed',
+  },
+  // Chat-side transfers into the project file library (POO-332): the cancel
+  // and retry controls for the upload_project_files tool's jobs. Both are
+  // LOCAL_ONLY accept-and-return — the job table lives in the local server's
+  // memory (chat-transfer-registry.ts); the renderer only ever sends opaque
+  // ids. The progress itself is the chat_transfer_progress SESSION EVENT, not
+  // a channel.
+  chatTransfer: {
+    CANCEL: 'chatTransfer:cancel',
+    RETRY: 'chatTransfer:retry',
   },
   // Enterprise project members (POO-196 追加轮): the account-scoped create and
   // create-receipt commands plus the committed-space roster/invitation reads.

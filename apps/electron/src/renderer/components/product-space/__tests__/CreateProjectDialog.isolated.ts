@@ -158,7 +158,6 @@ function renderCreate(options: {
           pendingSwitch: null,
           onSelectProductSpace,
           onRequestSwitch: mock(() => Promise.resolve()),
-          onRefreshProductSpaces: async () => productSpaces as unknown as ProductSpaceSummary[],
           onOpenCreateProject: mock(() => {}),
           onConfirmStopAndSwitch: mock(() => {}),
           onRetryFailedStops: mock(() => {}),

@@ -52,6 +52,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // — even when the workspace itself lives on a remote server. Routing this REMOTE_ELIGIBLE
   // would send the local path to a remote filesystem that can't resolve it.
   RPC_CHANNELS.file.READ_USER_ATTACHMENT,
+  // POO-330 (D1): the path-based attachment flow — describe a local file/folder
+  // position and stream-copy it into the session attachment dir on the LOCAL
+  // server. The source paths are the user's local-machine paths (OS drag-drop /
+  // file picker), exactly like READ_USER_ATTACHMENT above: a remote workspace
+  // server can't resolve them, so these never proxy.
+  RPC_CHANNELS.file.DESCRIBE_ATTACHMENT,
+  RPC_CHANNELS.file.STORE_ATTACHMENT_BY_PATH,
 
   // dialog — native folder dialog
   RPC_CHANNELS.dialog.OPEN_FOLDER,
@@ -131,6 +138,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // under ~/Polo/项目文件/ through the trusted Admin session; the renderer
   // never supplies a path component, so it can never be workspace-routable.
   RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
+
+  // POO-332 — chat-side transfer controls (upload_project_files jobs). The
+  // job table lives in THIS process's memory (chat-transfer-registry.ts) and
+  // the abort controller fires here; a remote server cannot reach either, so
+  // both channels are accept-and-return LOCAL_ONLY.
+  RPC_CHANNELS.chatTransfer.CANCEL,
+  RPC_CHANNELS.chatTransfer.RETRY,
 
   // pskill — Enterprise Project Skills (POO-253). Every channel runs on the
   // local Electron main/server side through the device's trusted Admin session;
@@ -520,6 +534,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // The billing refresh is a preflight read bound to the device's own trusted
   // Admin session; it must never be proxied to a workspace server.
   RPC_CHANNELS.admin.REFRESH_BILLING,
+  // POO-326: admin-entries gates and the console handoff ticket resolve on
+  // the device's own trusted Admin session (same boundary as the payment
+  // handoff); the handoff ticket must never cross a workspace server.
+  RPC_CHANNELS.admin.LIST_ADMIN_ENTRIES,
+  RPC_CHANNELS.admin.CONSOLE_HANDOFF,
   // POO-225: backs up and rebuilds the device's own unreadable credential
   // file under the local write lock; never proxied to a workspace server
   // (unlike credentials.HEALTH_CHECK, which is remote-eligible).

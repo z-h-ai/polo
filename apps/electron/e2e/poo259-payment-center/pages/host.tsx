@@ -109,7 +109,6 @@ const fixtureSpaceContext = {
   contextVersion: 7,
   pendingSwitch: null,
   onSelectProductSpace: noop,
-  onRefreshProductSpaces: () => null,
   onRecoverActiveProductSpace: noopAsyncTrue,
   onConfirmStopAndSwitch: noop,
   onRetryFailedStops: noop,

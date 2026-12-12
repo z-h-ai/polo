@@ -266,6 +266,17 @@ type FilterMode = 'include' | 'exclude'
 
 const altClickTooltipLabel = isMac ? '⌥ click to exclude' : 'Alt click to exclude'
 
+/**
+ * POO-326 U2: zoom shortcuts are owned by the renderer action registry, but
+ * not on every surface — macOS keeps its native menu-bar roles as the only
+ * responder (plan probe fallback: the renderer handlers stand down on macOS),
+ * and WebUI leaves zoom to the browser itself. Focus inside embedded webview
+ * pages (app tabs, payment, admin consoles, canvas) never reaches the
+ * window-level registry either, and the main-process webview key forwarding
+ * deliberately carries no zoom combos — those pages keep today's behavior.
+ */
+const canHandleZoomShortcuts = !isWebUI && !isMac
+
 /** Wraps children in a Tooltip that shows instantly on hover — only rendered when `show` is true. */
 function AltExcludeTooltip({ show, children }: { show: boolean; children: React.ReactNode }) {
   if (!show) return children
@@ -1647,6 +1658,20 @@ function AppShellContent({
 
   // Theme toggle (CMD+SHIFT+A)
   useAction('app.toggleTheme', () => setMode(resolvedMode === 'dark' ? 'light' : 'dark'))
+
+  // POO-326 U2: global zoom shortcuts (⌘/Ctrl + =, -, 0). The handlers reuse
+  // the same main-process RPC as the menu entries, so the step size is the
+  // shared one in main/window-zoom.ts. Gated off on macOS (native menu-bar
+  // roles stay the single responder) and WebUI (browser owns its zoom).
+  useAction('view.zoomIn', () => { void window.electronAPI.menuZoomIn() }, {
+    enabled: () => canHandleZoomShortcuts
+  })
+  useAction('view.zoomOut', () => { void window.electronAPI.menuZoomOut() }, {
+    enabled: () => canHandleZoomShortcuts
+  })
+  useAction('view.zoomReset', () => { void window.electronAPI.menuZoomReset() }, {
+    enabled: () => canHandleZoomShortcuts
+  })
 
   // Global paste listener for file attachments
   // Fires when Cmd+V is pressed anywhere in the app (not just textarea)

@@ -219,7 +219,6 @@ const contextValueForScope = (scope: ProviderScope, overrides: Record<string, un
   contextVersion: scope.productSpaceId === SCOPE_A.productSpaceId ? 3 : 4,
   pendingSwitch: null,
   onSelectProductSpace: () => {},
-  onRefreshProductSpaces: () => {},
   onConfirmStopAndSwitch: () => {},
   onRetryFailedStops: () => {},
   onRetryTargetLoad: () => {},

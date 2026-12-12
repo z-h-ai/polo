@@ -112,9 +112,10 @@ function sessionInsideActiveSpace(
  * The ONE shared Main-owned authorization predicate for every session
  * boundary (list/read/write/send/watch/command/branch/import). Everything
  * ID-addressed funnels through here — there is no second path that could
- * forget a dimension.
+ * forget a dimension. POO-332: exported for the chatTransfer control
+ * channels, which must answer the SAME session-scope question.
  */
-function sessionOutsideActiveScope(
+export function sessionOutsideActiveScope(
   sessionManager: HandlerDeps['sessionManager'],
   sessionId: string,
   callerWorkspaceId?: string | null,

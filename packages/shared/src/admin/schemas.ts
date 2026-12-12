@@ -473,6 +473,47 @@ export const PaymentHandoffTicketSchema = z.object({
 }).strict()
 export type PaymentHandoffTicket = z.infer<typeof PaymentHandoffTicketSchema>
 
+// POO-326 console handoff (polo-admin POL-353, contract C1): strictly the four
+// fields the desktop may know — the same ticket properties as the payment
+// handoff (single use, 60s, source-session bound), with `target` instead of a
+// ProductSpace. The ticket is the ONLY credential allowed to travel through
+// the renderer, and only inside a URL fragment built by the server-core layer.
+// Additive server fields fail closed, like the payment ticket.
+export const ConsoleHandoffTicketSchema = z.object({
+  ticket: nonBlankString(64).refine(
+    value => /^[A-Za-z0-9_-]{43}$/.test(value),
+    'Console handoff ticket must be base64url of 32 bytes',
+  ),
+  expiresAt: z.string().datetime({ offset: true }),
+  accountId: AdminEntityIdSchema,
+  target: z.enum(['enterprise', 'creator']),
+}).strict()
+export type ConsoleHandoffTicket = z.infer<typeof ConsoleHandoffTicketSchema>
+
+// POO-326 admin-entries (contract C6): display gates for the three embedded
+// console entries. Deliberately tolerant — the desktop consumes only the
+// fields below; unknown server fields pass through unvalidated. The two
+// additive capability fields are individually fallible: a malformed
+// `canCreate` normalizes to undefined and a malformed `consoleHandoff`
+// (whole value) reaches the consumer as undefined, so neither ever fails the
+// whole response or takes the other entry's gate down. Core gate fields stay
+// strict.
+export const AdminEntriesResponseSchema = z.object({
+  enterprise: z.object({
+    visible: z.boolean(),
+    entry: z.string(),
+    enterprises: z.array(z.unknown()).optional(),
+    canCreate: z.boolean().optional().catch(undefined),
+  }).passthrough(),
+  creator: z.object({
+    visible: z.boolean(),
+    qualification: z.unknown().optional(),
+    entry: z.string(),
+  }).passthrough(),
+  consoleHandoff: z.unknown().optional(),
+}).passthrough()
+export type AdminEntriesResponse = z.infer<typeof AdminEntriesResponseSchema>
+
 // POO-229 AirDrop single sign-on (polo-admin POL-296): a single-use ticket the
 // desktop forwards to AirDrop in exchange for that account's API token. The
 // ticket format is owned by polo-admin, so only its shape is bounded here and

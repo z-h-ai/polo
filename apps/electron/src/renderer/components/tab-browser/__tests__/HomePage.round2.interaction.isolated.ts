@@ -196,7 +196,6 @@ function homeTree(hookOverride?: any) {
     contextVersion: 7,
     pendingSwitch: null,
     onSelectProductSpace: () => {},
-    onRefreshProductSpaces: () => {},
     onConfirmStopAndSwitch: () => {},
     onRetryFailedStops: () => {},
     onRetryTargetLoad: () => {},

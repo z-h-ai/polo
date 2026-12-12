@@ -3,7 +3,7 @@ import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import * as Icons from "lucide-react"
 import { isMac } from "@/lib/platform"
-import { useActionLabel, useOptionalActionRegistry } from "@/actions"
+import { useActionLabel } from "@/actions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
 import { useOptionalTheme } from "@/context/ThemeContext"
 import { openGlobalSettings } from "@/lib/navigate"
@@ -15,17 +15,11 @@ import {
   StyledDropdownMenuSubTrigger,
 } from "@/components/ui/styled-dropdown"
 import { ProductSpaceSwitcher } from "@/components/product-space/ProductSpaceSwitcher"
-import { SquarePenRounded } from "../icons/SquarePenRounded"
 import {
-  EDIT_MENU,
-  VIEW_MENU,
-  WINDOW_MENU,
   ROOT_MENU,
   HELP_LINKS,
   DEBUG_MENU,
-  getShortcutDisplay,
 } from "../../../shared/menu-schema"
-import type { MenuItem } from "../../../shared/menu-schema"
 
 /**
  * POO-117 P117-02/P117-03 — the single workbench menu, rendered inside the
@@ -35,17 +29,14 @@ import type { MenuItem } from "../../../shared/menu-schema"
  * "App operations" framing and the in-app "Quit Polo AI" item — OS-level quit
  * and the window close button stay the exit paths.
  *
- * Menu leaves stay wired to `shared/menu-schema.ts` so the desktop renderer
- * and the macOS native menu keep one definition source.
+ * POO-326 U1 (rule 01): the "Polo AI" submenu group is gone. New Window
+ * becomes a top-level leaf; Edit/View/Window leaves have no renderer surface —
+ * zoom lives on the U2 global shortcuts, minimize/maximize on the system
+ * window buttons, clipboard roles on their platform shortcuts. The macOS
+ * native menu keeps its own surface and still reads `shared/menu-schema.ts`.
  */
 
-type MenuActionHandlers = {
-  toggleSessionList?: () => void
-  toggleSidebar?: () => void
-}
-
 export interface WorkbenchAccountMenuProps {
-  onNewChat: () => void
   onNewWindow: () => void
   /**
    * Payment stays TopBar-owned (POO-117): the handoff in-flight guard and the
@@ -60,9 +51,18 @@ export interface WorkbenchAccountMenuProps {
    * same TopBar-owned lifetime — the visibility gate AND the fail-closed
    * click-time lease check (admin session + unchanged space context) live in
    * the TopBar, which survives menu close/reopen.
+   * POO-326 U7: the two entries have INDEPENDENT gates — the enterprise
+   * console stays on the enterprise owner/manager condition, the creator
+   * center follows the account's creator qualification (space-independent).
+   * 「新建企业空间」is its own third gate (`enterprise.canCreate`), rendered
+   * inside the space switcher.
    */
-  canOpenEnterpriseWorkflows?: boolean
-  onOpenEnterpriseWorkflow?: (workflow: 'members' | 'publishing') => void
+  canOpenEnterpriseAdmin?: boolean
+  onOpenEnterpriseAdmin?: () => void
+  canOpenCreatorCenter?: boolean
+  onOpenCreatorCenter?: () => void
+  canCreateEnterprise?: boolean
+  onOpenCreateEnterprise?: () => void
   /**
    * Danger guard: intercepts the logout leaf so the host can confirm first.
    * The dialog must live OUTSIDE the dropdown content — Radix unmounts this
@@ -70,20 +70,6 @@ export interface WorkbenchAccountMenuProps {
    * When absent the menu falls back to the direct logout (old behavior).
    */
   onLogoutRequest?: () => void
-}
-
-const roleHandlers: Record<string, () => void> = {
-  undo: () => window.electronAPI.menuUndo(),
-  redo: () => window.electronAPI.menuRedo(),
-  cut: () => window.electronAPI.menuCut(),
-  copy: () => window.electronAPI.menuCopy(),
-  paste: () => window.electronAPI.menuPaste(),
-  selectAll: () => window.electronAPI.menuSelectAll(),
-  zoomIn: () => window.electronAPI.menuZoomIn(),
-  zoomOut: () => window.electronAPI.menuZoomOut(),
-  resetZoom: () => window.electronAPI.menuZoomReset(),
-  minimize: () => window.electronAPI.menuMinimize(),
-  zoom: () => window.electronAPI.menuMaximize(),
 }
 
 const debugHandlers: Record<string, () => void> = {
@@ -95,81 +81,6 @@ const debugHandlers: Record<string, () => void> = {
 function getIcon(name: string): React.ComponentType<{ className?: string }> | null {
   const IconComponent = Icons[name as keyof typeof Icons] as React.ComponentType<{ className?: string }> | undefined
   return IconComponent ?? null
-}
-
-function renderSubmenuItem(
-  item: MenuItem,
-  index: number,
-  actionHandlers: MenuActionHandlers,
-  t: (key: string) => string,
-): React.ReactNode {
-  if (item.type === 'separator') {
-    return <StyledDropdownMenuSeparator key={`sep-${index}`} />
-  }
-
-  if (item.type === 'url') {
-    const Icon = getIcon(item.icon)
-    return (
-      <StyledDropdownMenuItem key={item.id} onClick={() => window.electronAPI.openUrl(item.url)}>
-        {Icon && <Icon className="h-3.5 w-3.5" />}
-        {t(item.labelKey)}
-        <Icons.ExternalLink className="h-3 w-3 ml-auto text-muted-foreground" />
-      </StyledDropdownMenuItem>
-    )
-  }
-
-  const Icon = getIcon(item.icon)
-  const shortcut = getShortcutDisplay(item, isMac)
-
-  if (item.type === 'role') {
-    const handler = roleHandlers[item.role]
-    const safeHandler = handler ?? (() => {
-      console.warn(`[WorkbenchAccountMenu] No handler registered for role: ${item.role}`)
-    })
-    return (
-      <StyledDropdownMenuItem key={item.role} onClick={safeHandler}>
-        {Icon && <Icon className="h-3.5 w-3.5" />}
-        {t(item.labelKey)}
-        {shortcut && <DropdownMenuShortcut className="pl-6">{shortcut}</DropdownMenuShortcut>}
-      </StyledDropdownMenuItem>
-    )
-  }
-
-  if (item.type === 'action') {
-    const handler = item.id === 'toggleSessionList'
-      ? actionHandlers.toggleSessionList
-      : item.id === 'toggleSidebar'
-        ? actionHandlers.toggleSidebar
-        : undefined
-    return (
-      <StyledDropdownMenuItem key={item.id} onClick={handler}>
-        {Icon && <Icon className="h-3.5 w-3.5" />}
-        {t(item.labelKey)}
-        {shortcut && <DropdownMenuShortcut className="pl-6">{shortcut}</DropdownMenuShortcut>}
-      </StyledDropdownMenuItem>
-    )
-  }
-
-  return null
-}
-
-function renderMenuSection(
-  section: typeof EDIT_MENU,
-  actionHandlers: MenuActionHandlers,
-  t: (key: string) => string,
-): React.ReactNode {
-  const Icon = getIcon(section.icon)
-  return (
-    <DropdownMenuSub>
-      <StyledDropdownMenuSubTrigger>
-        {Icon && <Icon className="h-3.5 w-3.5" />}
-        {t(section.labelKey)}
-      </StyledDropdownMenuSubTrigger>
-      <WorkbenchMenuSubContent>
-        {section.items.map((item, index) => renderSubmenuItem(item, index, actionHandlers, t))}
-      </WorkbenchMenuSubContent>
-    </DropdownMenuSub>
-  )
 }
 
 /**
@@ -211,11 +122,10 @@ function renderDebugSubmenu(t: (key: string) => string): React.ReactNode {
   )
 }
 
-export function WorkbenchAccountMenu({ onNewChat, onNewWindow, canOpenPayment, onOpenPayment, canOpenEnterpriseWorkflows, onOpenEnterpriseWorkflow, onLogoutRequest }: WorkbenchAccountMenuProps) {
+export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPayment, canOpenEnterpriseAdmin, onOpenEnterpriseAdmin, canOpenCreatorCenter, onOpenCreatorCenter, canCreateEnterprise, onOpenCreateEnterprise, onLogoutRequest }: WorkbenchAccountMenuProps) {
   const { t } = useTranslation()
   const appShell = useOptionalAppShellContext()
   const theme = useOptionalTheme()
-  const actionRegistry = useOptionalActionRegistry()
   const [isDebugMode, setIsDebugMode] = useState(false)
 
   useEffect(() => {
@@ -225,14 +135,8 @@ export function WorkbenchAccountMenu({ onNewChat, onNewWindow, canOpenPayment, o
   const user = appShell?.currentAdminUser ?? null
   const userLabel = user?.displayName || user?.username || ""
 
-  const newChatHotkey = useActionLabel('app.newChat').hotkey
   const newWindowHotkey = useActionLabel('app.newWindow').hotkey
   const keyboardShortcutsHotkey = useActionLabel('app.keyboardShortcuts').hotkey
-
-  const actionHandlers: MenuActionHandlers = {
-    toggleSessionList: actionRegistry ? () => actionRegistry.execute('view.toggleSessionList') : undefined,
-    toggleSidebar: actionRegistry ? () => actionRegistry.execute('view.toggleSidebar') : undefined,
-  }
 
   return (
     <>
@@ -256,29 +160,32 @@ export function WorkbenchAccountMenu({ onNewChat, onNewWindow, canOpenPayment, o
           {t("topbar.account.payment")}
         </StyledDropdownMenuItem>
       )}
-      {/* POO-119 ENTMENU-01/02: enterprise-scope console entries. Visibility is
-          TopBar-gated (enterprise space + owner/manager only — ENTMENU-03
-          members and ENTMENU-04 personal spaces see neither); the click goes
-          through the TopBar lease check before any browser handoff. */}
-      {canOpenEnterpriseWorkflows && (
-        <>
-          <StyledDropdownMenuItem
-            data-testid="topbar-enterprise-admin"
-            onClick={() => onOpenEnterpriseWorkflow?.('members')}
-          >
-            <Icons.Building2 className="h-4 w-4" />
-            {t("topbar.account.enterpriseAdmin")}
-          </StyledDropdownMenuItem>
-          <StyledDropdownMenuItem
-            data-testid="topbar-creator-center"
-            onClick={() => onOpenEnterpriseWorkflow?.('publishing')}
-          >
-            <Icons.Palette className="h-4 w-4" />
-            {t("topbar.account.creatorCenter")}
-          </StyledDropdownMenuItem>
-        </>
+      {/* POO-119 ENTMENU-01/02, POO-326 U7: the two console entries now have
+          INDEPENDENT gates — the enterprise admin stays on the enterprise
+          owner/manager condition (AMN-04), the creator center follows the
+          account qualification (AMN-06). Both clicks go through the TopBar
+          lease check before any tab or browser handoff. */}
+      {canOpenEnterpriseAdmin && (
+        <StyledDropdownMenuItem
+          data-testid="topbar-enterprise-admin"
+          onClick={() => onOpenEnterpriseAdmin?.()}
+        >
+          <Icons.Building2 className="h-4 w-4" />
+          {t("topbar.account.enterpriseAdmin")}
+        </StyledDropdownMenuItem>
       )}
-      <ProductSpaceSwitcher />
+      {canOpenCreatorCenter && (
+        <StyledDropdownMenuItem
+          data-testid="topbar-creator-center"
+          onClick={() => onOpenCreatorCenter?.()}
+        >
+          <Icons.Palette className="h-4 w-4" />
+          {t("topbar.account.creatorCenter")}
+        </StyledDropdownMenuItem>
+      )}
+      {/* POO-326 U7 (rule 05/06): the switcher's bottom「新建企业空间」entry
+          only renders for `canCreate === true` — no separator without it. */}
+      <ProductSpaceSwitcher createEnterpriseAction={canCreateEnterprise && onOpenCreateEnterprise ? { onOpen: onOpenCreateEnterprise } : null} />
       {theme && (
         <StyledDropdownMenuItem
           onClick={() => theme.setMode(theme.resolvedMode === "dark" ? "light" : "dark")}
@@ -290,32 +197,15 @@ export function WorkbenchAccountMenu({ onNewChat, onNewWindow, canOpenPayment, o
 
       <StyledDropdownMenuSeparator />
 
-      {/* POO-117 P117-02: the migrated app menu, grouped under "Polo AI".
-          No in-app quit entry — OS quit / window close remain the exit paths. */}
-      <DropdownMenuSub>
-        <StyledDropdownMenuSubTrigger>
-          <Icons.Sparkles className="h-3.5 w-3.5" />
-          {t("menu.poloAiGroup")}
-        </StyledDropdownMenuSubTrigger>
-        <WorkbenchMenuSubContent>
-          <StyledDropdownMenuItem onClick={onNewChat} data-testid="menu-new-chat">
-            <SquarePenRounded className="h-3.5 w-3.5" />
-            {t(ROOT_MENU.newChat.labelKey)}
-            {newChatHotkey && <DropdownMenuShortcut className="pl-6">{newChatHotkey}</DropdownMenuShortcut>}
-          </StyledDropdownMenuItem>
-          <StyledDropdownMenuItem onClick={onNewWindow} data-testid="menu-new-window">
-            <Icons.AppWindow className="h-3.5 w-3.5" />
-            {t(ROOT_MENU.newWindow.labelKey)}
-            {newWindowHotkey && <DropdownMenuShortcut className="pl-6">{newWindowHotkey}</DropdownMenuShortcut>}
-          </StyledDropdownMenuItem>
-
-          <StyledDropdownMenuSeparator />
-
-          {renderMenuSection(EDIT_MENU, actionHandlers, t)}
-          {renderMenuSection(VIEW_MENU, actionHandlers, t)}
-          {renderMenuSection(WINDOW_MENU, actionHandlers, t)}
-        </WorkbenchMenuSubContent>
-      </DropdownMenuSub>
+      {/* POO-326 U1 (rule 01): New Window is a top-level leaf between the
+          separator and Help — the "Polo AI" submenu and its Edit/View/Window
+          sections are gone. No in-app quit entry — OS quit / window close
+          remain the exit paths. */}
+      <StyledDropdownMenuItem onClick={onNewWindow} data-testid="menu-new-window">
+        <Icons.AppWindow className="h-3.5 w-3.5" />
+        {t(ROOT_MENU.newWindow.labelKey)}
+        {newWindowHotkey && <DropdownMenuShortcut className="pl-6">{newWindowHotkey}</DropdownMenuShortcut>}
+      </StyledDropdownMenuItem>
 
       <DropdownMenuSub>
         <StyledDropdownMenuSubTrigger>

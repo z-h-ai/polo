@@ -25,6 +25,9 @@ describe('session tool safe-mode classification', () => {
       // search/read rejected as a session configuration change (POO-214).
       'mcp__session__project_context_search',
       'mcp__session__project_context_read',
+      // POO-331 S2: the read-only local skill-package inspection stays
+      // AVAILABLE in safe mode — zero writes, like the other project lookups.
+      'mcp__session__inspect_project_skill',
     ] as const;
 
     for (const toolName of allowedTools) {
@@ -39,6 +42,9 @@ describe('session tool safe-mode classification', () => {
       'mcp__session__source_credential_prompt',
       'mcp__session__spawn_session',
       'mcp__session__update_user_preferences',
+      // POO-331 S2: local skill installation is a WRITE into the project —
+      // blocked in safe mode exactly like the other user-disposition tools.
+      'mcp__session__install_project_skill',
     ] as const;
 
     for (const toolName of blockedTools) {

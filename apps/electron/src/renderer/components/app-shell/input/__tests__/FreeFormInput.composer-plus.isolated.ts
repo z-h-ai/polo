@@ -731,6 +731,42 @@ const PROMPTS = [
   { name: '发布检查清单', description: '上线前的检查项核对' },
 ]
 
+describe('POO-330 A6 — 「+」菜单保持四行守卫（文件夹不加入口，定案题6选C）', () => {
+  it('the menu renders EXACTLY the four known rows (upload / mention-file / skills / prompts) and nothing else', () => {
+    // Full-menu shape (prompts row present): any fifth row — e.g. a folder
+    // upload entry — would break this guard by making the count (or the id
+    // set) drift.
+    harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    expect(screen.getByTestId('composer-plus-menu')).toBeTruthy()
+    const rowTestIds = Array.from(
+      screen.getByTestId('composer-plus-menu').querySelectorAll('button'),
+    ).map((button) => button.getAttribute('data-testid'))
+    expect(rowTestIds).toEqual([
+      'composer-plus-upload',
+      'composer-plus-mention-file',
+      'composer-plus-skills',
+      'composer-plus-prompts',
+    ])
+    // And explicitly: no folder entry of any shape.
+    expect(rowTestIds.some(id => id?.includes('folder'))).toBe(false)
+  })
+
+  it('without prompts the menu is the three baseline rows — still no folder entry', () => {
+    harness()
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    const rowTestIds = Array.from(
+      screen.getByTestId('composer-plus-menu').querySelectorAll('button'),
+    ).map((button) => button.getAttribute('data-testid'))
+    expect(rowTestIds).toEqual([
+      'composer-plus-upload',
+      'composer-plus-mention-file',
+      'composer-plus-skills',
+    ])
+    expect(rowTestIds.some(id => id?.includes('folder'))).toBe(false)
+  })
+})
+
 describe('POO-305 「+」 fourth row — 常用提示词', () => {
   it('without promptTemplates there is no fourth row; with them the row renders', () => {
     harness()

@@ -56,6 +56,18 @@ export interface SessionScopedToolCallbacks {
   onQuestionRequested?: (questions: RequestUserInputQuestionArgs[], generationAtRequest: number) => void | Promise<void>;
 
   /**
+   * POO-331 S3: app-decision asking channel (chat-side write tools —
+   * install_project_skill conflict). The payload is DATA-ONLY (opaque
+   * transferId, kind, manifest summary, allowed options); the host stamps the
+   * persisted QuestionRequest identity and lands the durable handoff.
+   * `generationAtRequest` follows the onQuestionRequested discipline.
+   */
+  onAppDecisionRequested?: (
+    decision: import('@polo-ai/session-tools-core').AppDecisionRequest,
+    generationAtRequest: number,
+  ) => void | Promise<void>;
+
+  /**
    * POO-134: called when the agent files a structured goal_update report on a
    * Goal turn. The report is NOT authority — the host's GoalController applies
    * it only after matching a successful goal_update tool_result of the SAME

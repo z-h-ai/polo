@@ -11,7 +11,6 @@
  * workspace binding, per-call scope CAS) lives server-side behind the facade.
  */
 
-import matter from 'gray-matter';
 import type { SessionToolContext } from '../context.ts';
 import type { ToolResult } from '../types.ts';
 import { errorResponse, successResponse } from '../response.ts';
@@ -26,15 +25,18 @@ import {
   ProjectContextSuggestArgsSchema,
   ProposeProjectSkillArgsSchema,
   ProposeProjectPromptArgsSchema,
-  PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES,
-  PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES,
+  InspectProjectSkillArgsSchema,
+  InstallProjectSkillArgsSchema,
+  UploadProjectFilesArgsSchema,
   PC_DISTILL_RESULT_MARKER,
   buildProjectRefsLine,
   type ProjectContextRefItem,
   type ProjectContextSearchHit,
   type ProjectContextSuggestion,
-  type ProposeProjectSkillDraftFile,
 } from '../project-context-types.ts';
+// POO-331 S3: the awaiting_user marker line builder (chat-transfer-types.ts is
+// a leaf — no cycle).
+import { buildChatTransferToolResult } from '../chat-transfer-types.ts';
 
 const PROJECT_CONTEXT_TOOLS_UNAVAILABLE = '当前会话不在项目文件库范围内';
 
@@ -129,6 +131,13 @@ function parseArgs<T>(schema: { safeParse(input: unknown): { success: boolean; d
     return { ok: false, error: 'invalid arguments' };
   }
   return { ok: true, data: parsed.data };
+}
+
+/** Compact byte size for the inspect listing (B/KB/MB granularity). */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export async function handleProjectContextSearch(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
@@ -338,123 +347,17 @@ export async function handleProjectContextSuggest(ctx: SessionToolContext, args:
   return successResponse(JSON.stringify(envelope));
 }
 
-const DRAFT_WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-const DRAFT_NESTED_ARCHIVE_EXTS = ['.zip', '.tar', '.tgz', '.tar.gz', '.7z', '.rar'];
-const DRAFT_EXECUTABLE_MAGICS: readonly Uint8Array[] = [
-  new Uint8Array([0x7f, 0x45, 0x4c, 0x46]), // ELF
-  new Uint8Array([0x4d, 0x5a]), // PE / DOS
-  new Uint8Array([0xfe, 0xed, 0xfa, 0xce]),
-  new Uint8Array([0xce, 0xfa, 0xed, 0xfe]),
-  new Uint8Array([0xfe, 0xed, 0xfa, 0xcf]),
-  new Uint8Array([0xcf, 0xfa, 0xed, 0xfe]),
-  new Uint8Array([0xca, 0xfe, 0xba, 0xbe]),
-  new Uint8Array([0xbe, 0xba, 0xfe, 0xca]),
-];
-
-function validateDraftRelativePath(rawPath: string): { ok: true; path: string } | { ok: false; error: string } {
-  if (!rawPath || rawPath.includes('\0') || rawPath.includes('\\')) {
-    return { ok: false, error: `Invalid file path: '${rawPath}'` };
-  }
-  if (rawPath.startsWith('/') || rawPath.endsWith('/') || /^[a-zA-Z]:/.test(rawPath)) {
-    return { ok: false, error: `File path must be a relative path inside the skill: '${rawPath}'` };
-  }
-  const parts = rawPath.split('/');
-  for (const part of parts) {
-    if (!part || part === '.' || part === '..') {
-      return { ok: false, error: `Unsafe path segment in '${rawPath}'` };
-    }
-    if (part.endsWith(' ') || part.endsWith('.')) {
-      return { ok: false, error: `Ambiguous path segment in '${rawPath}'` };
-    }
-    if (/[<>:"|?*\u0001-\u001F]/u.test(part) || DRAFT_WINDOWS_RESERVED_NAME.test(part)) {
-      return { ok: false, error: `Unsupported characters or reserved name in '${rawPath}'` };
-    }
-  }
-  return { ok: true, path: parts.map(part => part.normalize('NFC')).join('/') };
-}
-
-function decodeStrictBase64(raw: string): Uint8Array | null {
-  const cleaned = raw.replace(/\s+/g, '');
-  if (cleaned.length === 0 || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
-    return null;
-  }
-  return Uint8Array.from(Buffer.from(cleaned, 'base64'));
-}
-
-function hasExecutableMagic(bytes: Uint8Array): boolean {
-  return DRAFT_EXECUTABLE_MAGICS.some(magic =>
-    bytes.length >= magic.length && magic.every((byte, idx) => bytes[idx] === byte),
-  );
-}
-
-const DISABLED_FRONTMATTER_ENGINE = () => {
-  throw new Error('Non-YAML frontmatter engine is disabled');
-};
-
 /**
- * Validates optional YAML frontmatter in a draft SKILL.md (POO-268 relaxed).
- * Plain Markdown without frontmatter is allowed; when frontmatter is present,
- * non-YAML engines (`---js`, `---javascript`, `---json`, `---coffee`) and
- * malformed YAML are rejected.
- */
-function validateDraftSkillMdFrontmatter(text: string): { ok: true } | { ok: false; error: string } {
-  const source = text.replace(/^\uFEFF/, '');
-  const opening = /^---[ \t]*(?:#.*)?(?:\r?\n|$)/.exec(source);
-  if (!opening) {
-    if (/^---[^\r\n]*/.test(source)) {
-      return {
-        ok: false,
-        error: 'SKILL.md must use plain YAML frontmatter delimiter "---"; non-YAML engines (such as ---js) are not allowed. Fix SKILL.md and retry.',
-      };
-    }
-    return { ok: true };
-  }
-  const closingPattern = /^(?:---|\.\.\.)[ \t]*(?:#.*)?\r?$/gm;
-  closingPattern.lastIndex = opening[0].length;
-  const closing = closingPattern.exec(source);
-  if (!closing) {
-    // Treat a standalone `---` horizontal rule without a closing fence as plain Markdown.
-    return { ok: true };
-  }
-
-  const yamlBlock = source.slice(opening[0].length, closing.index);
-  let data: unknown;
-  try {
-    const parsed = matter(`---\n${yamlBlock}\n---\n`, {
-      language: 'yaml',
-      engines: {
-        js: DISABLED_FRONTMATTER_ENGINE,
-        javascript: DISABLED_FRONTMATTER_ENGINE,
-        json: DISABLED_FRONTMATTER_ENGINE,
-        coffee: DISABLED_FRONTMATTER_ENGINE,
-      },
-    });
-    data = parsed.data;
-  } catch {
-    return {
-      ok: false,
-      error: 'SKILL.md frontmatter contains invalid YAML. Fix the YAML syntax between "---" delimiters and retry.',
-    };
-  }
-
-  if (data !== undefined && (typeof data !== 'object' || data === null || Array.isArray(data))) {
-    return {
-      ok: false,
-      error: 'SKILL.md frontmatter must be a YAML mapping when present. Fix SKILL.md and retry.',
-    };
-  }
-
-  return { ok: true };
-}
-
-/**
- * POO-253: propose a project skill draft to the user.
- * Performs strict structural validation ONLY and emits a structured draft event
- * via the host facade — NEVER writes to disk or DB.
+ * POO-253 / POO-331 S6: propose a project skill draft from a LOCAL package.
+ * The tool takes ONLY the display fields plus the package's location — the
+ * structural validation moved to the service side (the exact page-import
+ * gates, run by the facade's stageSkillDraft). The handler performs no
+ * content handling at all: no bytes are decoded, read, or echoed; the result
+ * never names paths beyond confirming the draft was staged.
  */
 export async function handleProposeProjectSkill(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
   const facade = ctx.getProjectContext?.();
-  if (!facade || typeof facade.proposeSkill !== 'function') {
+  if (!facade || typeof facade.stageSkillDraft !== 'function') {
     return errorResponse('当前会话不在项目技能范围内，无法发起项目技能草稿');
   }
 
@@ -463,92 +366,13 @@ export async function handleProposeProjectSkill(ctx: SessionToolContext, args: u
     return errorResponse(`Invalid propose_project_skill arguments: ${parsed.error}`);
   }
 
-  const seenExact = new Set<string>();
-  const seenPortable = new Set<string>();
-  const filePaths = new Set<string>();
-  const validatedFiles: ProposeProjectSkillDraftFile[] = [];
-  let totalBytes = 0;
-  let skillMdBytes: Uint8Array | null = null;
-
-  for (const file of parsed.data.files) {
-    const pathCheck = validateDraftRelativePath(file.path);
-    if (!pathCheck.ok) {
-      return errorResponse(`Invalid propose_project_skill file: ${pathCheck.error}`);
-    }
-    const normalizedPath = pathCheck.path;
-    const portable = normalizedPath.toLocaleLowerCase('en-US');
-    if (seenExact.has(normalizedPath) || seenPortable.has(portable)) {
-      return errorResponse(`Invalid propose_project_skill file: duplicate or conflicting path '${normalizedPath}'`);
-    }
-    const canonicalPath = portable === 'skill.md' ? 'SKILL.md' : normalizedPath;
-    seenExact.add(canonicalPath);
-    seenPortable.add(portable);
-    filePaths.add(canonicalPath);
-
-    const lower = canonicalPath.toLowerCase();
-    if (DRAFT_NESTED_ARCHIVE_EXTS.some(ext => lower.endsWith(ext))) {
-      return errorResponse(`Invalid propose_project_skill file: nested archive '${canonicalPath}' is not allowed`);
-    }
-
-    const decoded = decodeStrictBase64(file.content_base64);
-    if (!decoded) {
-      return errorResponse(`Invalid propose_project_skill file: '${canonicalPath}' has invalid base64 content`);
-    }
-    if (decoded.byteLength > PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES) {
-      return errorResponse(`Invalid propose_project_skill file: '${canonicalPath}' exceeds ${PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES} bytes`);
-    }
-    totalBytes += decoded.byteLength;
-    if (totalBytes > PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES) {
-      return errorResponse(`Invalid propose_project_skill package: total size exceeds ${PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES} bytes`);
-    }
-    if (hasExecutableMagic(decoded)) {
-      return errorResponse(`Invalid propose_project_skill file: executable binary '${canonicalPath}' is not allowed`);
-    }
-    if (canonicalPath === 'SKILL.md') {
-      skillMdBytes = decoded;
-    }
-
-    validatedFiles.push({
-      path: canonicalPath,
-      content_base64: Buffer.from(decoded).toString('base64'),
-      sizeBytes: decoded.byteLength,
-    });
-  }
-
-  for (const filePath of filePaths) {
-    const parts = filePath.split('/');
-    for (let i = 1; i < parts.length; i += 1) {
-      const parent = parts.slice(0, i).join('/');
-      if (filePaths.has(parent)) {
-        return errorResponse(`Invalid propose_project_skill file: '${parent}' cannot be both a file and a directory`);
-      }
-    }
-  }
-
-  if (!skillMdBytes || skillMdBytes.byteLength === 0) {
-    return errorResponse('Invalid propose_project_skill package: SKILL.md is required at the package root');
-  }
-  let skillMdText: string;
+  let emitResult: Awaited<ReturnType<NonNullable<typeof facade.stageSkillDraft>>>;
   try {
-    skillMdText = new TextDecoder('utf-8', { fatal: true }).decode(skillMdBytes);
-    if (skillMdText.trim().length === 0) {
-      return errorResponse('Invalid propose_project_skill package: SKILL.md cannot be blank');
-    }
-  } catch {
-    return errorResponse('Invalid propose_project_skill package: SKILL.md must be valid UTF-8 text');
-  }
-  const frontmatterCheck = validateDraftSkillMdFrontmatter(skillMdText);
-  if (!frontmatterCheck.ok) {
-    return errorResponse(`Invalid propose_project_skill package: ${frontmatterCheck.error}`);
-  }
-
-  let emitResult: Awaited<ReturnType<NonNullable<typeof facade.proposeSkill>>>;
-  try {
-    emitResult = await facade.proposeSkill({
+    emitResult = await facade.stageSkillDraft({
       name: parsed.data.name,
       description: parsed.data.description,
       ...(parsed.data.icon ? { icon: parsed.data.icon } : {}),
-      files: validatedFiles,
+      sourcePath: parsed.data.sourcePath,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -562,10 +386,229 @@ export async function handleProposeProjectSkill(ctx: SessionToolContext, args: u
   return successResponse(JSON.stringify({
     draftId: emitResult.draftId,
     name: parsed.data.name,
-    fileCount: validatedFiles.length,
     saved: false,
-    message: `已向用户发出项目技能草稿「${parsed.data.name}」（包含 ${validatedFiles.length} 个文件）。草稿尚未保存，等待用户确认后才会写入项目技能库。`,
+    message: `已把技能包的位置交给应用完成校验，并向用户发出了技能草稿「${parsed.data.name}」。草稿尚未保存，等待用户确认后才会写入项目技能库。`,
   }));
+}
+
+/**
+ * POO-331 S2 — inspect_project_skill: READ-ONLY look at a local skill package
+ * (.zip or folder). The facade (server-core) loads and validates the package
+ * with the exact page-import gates; the handler never sees file CONTENTS —
+ * only name/description/file paths/sizes. Safe-mode allowed.
+ */
+export async function handleInspectProjectSkill(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.inspectProjectSkillPackage !== 'function') {
+    return errorResponse('当前会话不在项目技能范围内，无法检查本地技能包');
+  }
+
+  const parsed = parseArgs(InspectProjectSkillArgsSchema, args);
+  if (!parsed.ok) {
+    return errorResponse(`Invalid inspect_project_skill arguments: ${parsed.error}`);
+  }
+
+  let result: Awaited<ReturnType<NonNullable<typeof facade.inspectProjectSkillPackage>>>;
+  try {
+    result = await facade.inspectProjectSkillPackage({ sourcePath: parsed.data.sourcePath });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`inspect_project_skill failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    // Business failure (validation/limits/missing): carried as a NORMAL
+    // result with an honest first line — never "Error:"-led (D8), never a
+    // retry suggestion.
+    const payload = JSON.stringify({ status: 'failed', error: result.error });
+    return successResponse(`这个技能包没有通过检查：${result.message ?? result.error}。未安装、未修改任何内容；请如实告诉用户原因，不要自动重试。\n${payload}`);
+  }
+
+  const totalKiB = Math.max(1, Math.round(result.totalBytes / 1024));
+  const lines = [
+    `已检查本地技能包「${result.name}」：共 ${result.files.length} 个文件，约 ${totalKiB} KB。这是只读检查，没有安装任何内容。`,
+  ];
+  const previewLimit = 50;
+  for (const file of result.files.slice(0, previewLimit)) {
+    lines.push(`- ${file.path}（${formatBytes(file.sizeBytes)}）`);
+  }
+  if (result.files.length > previewLimit) {
+    lines.push(`（另有 ${result.files.length - previewLimit} 个文件未列出）`);
+  }
+  const payload = JSON.stringify({
+    status: 'inspected',
+    name: result.name,
+    fileCount: result.files.length,
+    totalBytes: result.totalBytes,
+    files: result.files,
+  });
+  lines.push(payload);
+  return successResponse(lines.join('\n'));
+}
+
+/**
+ * POO-331 S2/S3 — install_project_skill: install a local skill package into
+ * the session's project. A direct install returns ONE sentence the model
+ * relays (no marker line — the model saw the result in-turn). A same-slug
+ * conflict hands the DATA-ONLY AppDecisionRequest to the host callback
+ * (`onAppDecisionRequested`): the SessionManager registers around the opaque
+ * transferId, lands the durable handoff in a single commit, and this tool
+ * returns an `awaiting_user` CHAT_TRANSFER_RESULT_V1 snapshot — the turn is
+ * interrupted and the app asks the user in the input box. Safe-mode blocked.
+ */
+export async function handleInstallProjectSkill(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.installProjectSkill !== 'function') {
+    return errorResponse('当前会话不在项目技能范围内，无法安装技能');
+  }
+
+  const parsed = parseArgs(InstallProjectSkillArgsSchema, args);
+  if (!parsed.ok) {
+    return errorResponse(`Invalid install_project_skill arguments: ${parsed.error}`);
+  }
+
+  let result: Awaited<ReturnType<NonNullable<typeof facade.installProjectSkill>>>;
+  try {
+    result = await facade.installProjectSkill({ sourcePath: parsed.data.sourcePath });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`install_project_skill failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    // Business failure (validation/limits/missing/read-only session/popover):
+    // honest first line, normal result — never "Error:"-led, never auto-retried.
+    const payload = JSON.stringify({ status: 'failed', error: result.error });
+    return successResponse(`技能没有装上：${result.message ?? result.error}。请把原因如实告诉用户；不要自动重试。\n${payload}`);
+  }
+
+  if (result.status === 'conflict') {
+    const decision = result.decision;
+    const generationAtRequest = ctx.getTurnGeneration ? ctx.getTurnGeneration() : 0;
+    if (!decision || typeof ctx.callbacks.onAppDecisionRequested !== 'function') {
+      // No asking channel in this host: degrade to an honest stop — nothing
+      // was installed, nothing will be, and the model must not retry.
+      return successResponse(
+        `项目里已有同名技能「${result.existingSkillName}」（当前版本 ${result.existingSkillVersion}）。无法在本会话中发起选择，未安装、未修改任何内容；请把情况如实告诉用户，不要重复调用本工具。`
+        + `\n${JSON.stringify({ status: 'failed', error: 'decision_channel_unavailable' })}`,
+      );
+    }
+    try {
+      // The durable handoff (token + pending question + single commit) must
+      // complete before this tool reports the awaiting snapshot — a rejection
+      // (mutex held, persist failure) surfaces as a tool error with NO
+      // question shown and NO awaiting marker left behind.
+      await ctx.callbacks.onAppDecisionRequested(decision, generationAtRequest);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return errorResponse(
+        `install_project_skill failed: ${message}. Nothing was installed and the user was NOT asked. `
+        + 'Do not retry the tool now; wait for the user.',
+      );
+    }
+    // Awaiting snapshot: head line for the model + CHAT_TRANSFER_RESULT_V1
+    // marker line for the app (the user's choice lands here later via the
+    // same tool message being rewritten).
+    const payload = {
+      v: 1 as const,
+      transferId: decision.transferId,
+      kind: 'install' as const,
+      status: 'awaiting_user' as const,
+      conflict: {
+        existingName: result.existingSkillName,
+        existingVersion: result.existingSkillVersion,
+        canDirectEdit: result.canDirectEdit,
+        suggestedSlug: result.suggestedSlug,
+      },
+    };
+    const firstLine = `项目里已有同名技能「${result.existingSkillName}」（当前版本 ${result.existingSkillVersion}）。应用已在输入区向用户发起选择——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`;
+    return successResponse(buildChatTransferToolResult(firstLine, payload));
+  }
+
+  // Success: ONE sentence the model can relay — skill name + file count, no
+  // internal words (no paths, no channels). No marker line: the model saw the
+  // result in-turn.
+  const payload = JSON.stringify({ status: 'installed', skillName: result.skillName, fileCount: result.fileCount });
+  return successResponse(`已安装技能「${result.skillName}」（共 ${result.fileCount} 个文件），项目成员现在可以直接使用。\n${payload}`);
+}
+
+/**
+ * POO-332 T3/T4 — upload_project_files: upload local files/folders into the
+ * session's project file library. The facade (server-core) resolves every
+ * path, judges user attachments, checks same names and — for the direct
+ * case — runs the whole serial upload in-turn. Three honest outcomes:
+ *
+ * - terminal snapshot (`uploaded`): first line + CHAT_TRANSFER_RESULT_V1
+ *   marker line (done/partial/failed/cancelled) — the model saw the result
+ *   in-turn;
+ * - structured pending decision (`awaiting_user`, POO-332 T4): the DATA-ONLY
+ *   AppDecisionRequest (upload_confirm / file_conflict) hands to the host
+ *   callback `onAppDecisionRequested` exactly like install_project_skill —
+ *   the SessionManager lands the durable question and interrupts the turn;
+ *   this handler then returns the awaiting marker snapshot. A rejection
+ *   (mutex held, persist failure) surfaces as a tool error with NO question
+ *   shown and NO awaiting marker left behind. P5 mixed batches: the 免确认
+ *   items already uploaded in-turn before the handoff (the awaiting marker
+ *   keeps their done rows);
+ * - business failure: honest first line, normal result — never "Error:"-led,
+ *   never a retry suggestion (D8).
+ */
+export async function handleUploadProjectFiles(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.uploadProjectFiles !== 'function') {
+    return errorResponse('当前会话不在项目文件库范围内，无法上传文件');
+  }
+
+  const parsed = parseArgs(UploadProjectFilesArgsSchema, args);
+  if (!parsed.ok) {
+    return errorResponse(`Invalid upload_project_files arguments: ${parsed.error}`);
+  }
+
+  let result: Awaited<ReturnType<NonNullable<typeof facade.uploadProjectFiles>>>;
+  try {
+    result = await facade.uploadProjectFiles({ paths: parsed.data.paths });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`upload_project_files failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    // Business failure (scope/popover/session mutex/limits): honest first
+    // line, normal result — never "Error:"-led (D8), never auto-retried.
+    const payload = JSON.stringify({ status: 'failed', error: result.error });
+    return successResponse(`这次没有上传任何文件：${result.message ?? result.error}。请把原因如实告诉用户；不要自动重试。\n${payload}`);
+  }
+
+  if (result.status === 'awaiting_user') {
+    const decision = result.decision;
+    const generationAtRequest = ctx.getTurnGeneration ? ctx.getTurnGeneration() : 0;
+    if (!decision || typeof ctx.callbacks.onAppDecisionRequested !== 'function') {
+      // No asking channel in this host: degrade to an honest stop — nothing
+      // of the decided items uploaded, and the model must not retry.
+      return successResponse(
+        '无法在本会话中发起上传确认，这次需要确认的文件没有上传；请把情况如实告诉用户，不要重复调用本工具。'
+        + `\n${JSON.stringify({ status: 'failed', error: 'decision_channel_unavailable' })}`,
+      );
+    }
+    try {
+      // The durable handoff (token + pending question + single commit) must
+      // complete before this tool reports the awaiting snapshot — a rejection
+      // (mutex held, persist failure) surfaces as a tool error with NO
+      // question shown and NO awaiting marker left behind.
+      await ctx.callbacks.onAppDecisionRequested(decision, generationAtRequest);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return errorResponse(
+        `upload_project_files failed: ${message}. The files needing confirmation were NOT uploaded. `
+        + 'Do not retry the tool now; wait for the user.',
+      );
+    }
+    return successResponse(buildChatTransferToolResult(result.firstLine, result.payload));
+  }
+
+  // Both state-snapshot outcomes carry the marker line (the app owns the
+  // state; direct terminal uploads re-render the row from it).
+  return successResponse(buildChatTransferToolResult(result.firstLine, result.payload));
 }
 
 /**
