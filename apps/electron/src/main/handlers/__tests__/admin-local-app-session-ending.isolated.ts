@@ -342,13 +342,6 @@ const adminBarrelMock = () => ({
   ...actualProjectSkillsContract,
   ...actualAdminTypes,
   AdminError: TestAdminError,
-  // Value exports product modules now import from the barrel (POO-333 组B):
-  // contract schemas/types and the local error-code table are the real
-  // module namespaces so behavior stays closed.
-  ...actualNativeInstallationsContract,
-  ...actualSkillTurnContract,
-  ...actualProjectSkillsContract,
-  ...actualAdminTypes,
   analyzeCreatorAppPayload: () => ({ status: 'invalid', message: 'not configured' }),
   createCanonicalCreatorAppBundle: () => { throw new Error('not configured') },
   decodeCreatorAppPayloadZip: () => { throw new Error('not configured') },
