@@ -406,11 +406,11 @@ export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInpu
       `发布=${publishOk ? `通过（提示=${home.publish?.toast ?? '?'}，徽标=${home.publish?.badge_after ?? '?'}，入目录=${home.publish?.directory_contains === true ? '是' : '否'}）` : `未过（提示=${home.publish?.toast ?? '?'}）`}`,
       `撤回=${withdrawOk ? `通过（提示=${home.withdraw?.toast ?? '?'}，徽标=${home.withdraw?.badge_after ?? '?'}，出目录=${home.withdraw?.directory_contains === false ? '是' : '否'}）` : `未过（${home.withdraw?.code ?? home.withdraw?.toast ?? '无读数'}）`}`,
     ]
-    // 发布被服务端拒（预发 myapps:publish 持续失败，对照实验两行都失败）→ 发布/撤回半边
-    // 无法分辨产品回归与环境故障，整条按 not_run 留档；本机打开/移除的事实照录。
+    // 验收口径：发布失败 → failed（提示原文入档）；只有客户端暴露出明确环境错误
+    // （HTTP 5xx/网络）才 not_run——本构建提示不暴露状态码，按 failed 记。
     if (home.publish?.service_error === true || home.withdraw?.code === 'PUBLISH_FAILED_WITHDRAW_SKIPPED') {
-      facts.push('myapps:publish 在预发持续失败（无法发布提示），发布/撤回半边记 not_run')
-      return base('not_run', facts.join('；'), ['home/result.json', 'home/publish-confirm.png', 'home/local-open.png'])
+      facts.push('myapps:publish 被服务端拒绝（无法发布提示，客户端未暴露 HTTP 状态码；同会话列表/保存正常）')
+      return base('failed', facts.join('；'), ['home/result.json', 'home/publish-confirm.png', 'home/local-open.png'])
     }
     return base(openOk && removeOk && publishOk && withdrawOk ? 'passed' : 'failed', facts.join('；'), ['home/result.json', 'home/local-open.png', 'home/published.png', 'home/withdrawn.png'])
   }
@@ -940,12 +940,48 @@ export async function switchProductSpace(
   main: CdpSession,
   kind: 'personal' | 'enterprise',
   name?: string,
-  timeoutMs = 30_000,
+  timeoutMs = 45_000,
 ): Promise<{ passed: boolean; current_label: string | null; item_seen: Array<{ kind: string | null; name: string | null; active: string | null }> }> {
-  await clickSelector(main, SPACE_SELECTORS.accountMenu, 15_000)
-  await sleep(600)
-  await clickSelector(main, SPACE_SELECTORS.spaceSwitcher, 15_000)
-  await sleep(600)
+  // 页内合成指针序列（协调者在终版构建验证过两遍；CDP 真实鼠标点条目只会收起菜单）：
+  // pointermove → pointerdown(buttons:1) → mousedown → pointerup(buttons:0) → mouseup → click()。
+  // 账号菜单是开关语义：条目已在就不按账号按钮，否则会把菜单关掉。
+  const pressed = await evaluate<boolean>(main, `(() => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+    const text = (el) => ((el && el.textContent) || '').replace(/\s+/g, ' ').trim()
+    const press = (el) => {
+      if (!el) return false
+      const o = { bubbles: true, cancelable: true, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true, view: window }
+      el.dispatchEvent(new PointerEvent('pointermove', o))
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...o, buttons: 1 }))
+      el.dispatchEvent(new MouseEvent('mousedown', { ...o, buttons: 1 }))
+      el.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 }))
+      el.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }))
+      el.click()
+      return true
+    }
+    const wantKind = ${JSON.stringify(kind)}
+    const wantName = ${JSON.stringify(name ?? null)}
+    const steps = []
+    if (!document.querySelector('[data-testid="product-space-item"]')) {
+      if (!press(document.querySelector('[data-testid="topbar-account"]'))) return false
+      steps.push('account')
+      return sleep(800).then(() => {
+        if (!press(document.querySelector('[data-testid="product-space-switcher"]'))) return false
+        steps.push('switcher')
+        return sleep(800).then(() => {
+          const target = Array.from(document.querySelectorAll('[data-testid="product-space-item"]')).find((el) =>
+            el.getAttribute('data-space-kind') === wantKind && (!wantName || el.getAttribute('data-space-name') === wantName))
+          if (!target) return false
+          steps.push('item')
+          press(target)
+          return sleep(400).then(() => true)
+        })
+      })
+    }
+    return Promise.resolve(true)
+  })()`).catch(() => false)
+  void pressed
+
   const seen = await evaluate<Array<{ kind: string | null; name: string | null; active: string | null }>>(main, `(() => {
     return Array.from(document.querySelectorAll(${JSON.stringify(SPACE_SELECTORS.spaceItem)})).map((el) => ({
       kind: el.getAttribute('data-space-kind'),
@@ -953,25 +989,55 @@ export async function switchProductSpace(
       active: el.getAttribute('data-active'),
     }))
   })()`).catch(() => [])
-  const wanted = seen.filter((item) => item.kind === kind && (!name || item.name === name))
-  if (wanted.length === 0) {
-    // 收起菜单再报错（Esc 两次）。
-    for (let i = 0; i < 2; i++) {
-      await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, main.sessionId)
-      await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, main.sessionId)
-      await sleep(300)
-    }
-    throw new LiveAdminError('SPACE_ITEM_NOT_FOUND', `切换空间子菜单里没有目标条目（kind=${kind}${name ? ` name=${name}` : ''}），看到：${JSON.stringify(seen)}`, 1)
-  }
-  await clickSelector(main, spaceItemSelector(kind, name), 15_000)
-  // 等切换生效：当前空间标签出现且内容含目标名（或只是等分区渲染稳定）。
+
+  // 等切换生效：当前空间标签变成目标（企业空间名带后缀，用 includes）。
+  const want = name ?? null
   const label = await waitFor<string | null>(main, '空间切换后的当前空间标签', timeoutMs, `(() => {
-    const label = document.querySelector(${JSON.stringify(SPACE_SELECTORS.spaceCurrentLabel)})
-    if (!label) return null
-    const t = ((label.textContent) || '').replace(/\\s+/g, ' ').trim()
-    return ${name ? `t.includes(${JSON.stringify(name)}) ? t : null` : 't || null'}
+    const el = document.querySelector(${JSON.stringify(SPACE_SELECTORS.spaceCurrentLabel)})
+    if (!el) return null
+    const t = ((el.textContent) || '').replace(/\s+/g, ' ').trim()
+    if (!t) return null
+    ${want ? `return t.includes(${JSON.stringify(want)}) ? t : null` : 'return t'}
   })()`, 800).catch(() => null)
-  return { passed: Boolean(label) || !name, current_label: label, item_seen: seen }
+  if (label) return { passed: true, current_label: label, item_seen: seen }
+
+  // 兜底：键盘导航（在 975 实测成功过一次：Down 走到「切换空间」→ Right 开子菜单 →
+  // Down 按 data-space-* 找条目 → Enter）。先收掉可能残留的菜单再走。
+  for (let i = 0; i < 3; i++) {
+    await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, main.sessionId)
+    await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, main.sessionId)
+    await sleep(250)
+  }
+  const key = async (key: string, code: string, vk: number): Promise<void> => {
+    await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk }, main.sessionId)
+    await main.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk }, main.sessionId)
+    await sleep(350)
+  }
+  await clickSelector(main, SPACE_SELECTORS.accountMenu, 15_000)
+  await sleep(600)
+  for (let i = 0; i < 10; i++) {
+    const focusedText = await evaluate<string>(main, `((document.activeElement && document.activeElement.textContent) || '').trim()`).catch(() => '')
+    if (focusedText.includes('切换空间')) break
+    await key('ArrowDown', 'ArrowDown', 40)
+  }
+  const itemsOpen = await evaluate<number>(main, `document.querySelectorAll(${JSON.stringify(SPACE_SELECTORS.spaceItem)}).length`).catch(() => 0)
+  if (itemsOpen === 0) await key('ArrowRight', 'ArrowRight', 39)
+  await sleep(600)
+  for (let i = 0; i < 10; i++) {
+    const focusedKind = await evaluate<string | null>(main, `((document.activeElement && document.activeElement.getAttribute('data-space-kind')) || null)`).catch(() => null)
+    const focusedName = await evaluate<string | null>(main, `((document.activeElement && document.activeElement.getAttribute('data-space-name')) || null)`).catch(() => null)
+    if (focusedKind === kind && (!name || focusedName === name)) break
+    await key('ArrowDown', 'ArrowDown', 40)
+  }
+  await key('Enter', 'Enter', 13)
+  const labelByKeyboard = await waitFor<string | null>(main, '空间切换后的当前空间标签（键盘兜底）', timeoutMs, `(() => {
+    const el = document.querySelector(${JSON.stringify(SPACE_SELECTORS.spaceCurrentLabel)})
+    if (!el) return null
+    const t = ((el.textContent) || '').replace(/\s+/g, ' ').trim()
+    if (!t) return null
+    ${want ? `return t.includes(${JSON.stringify(want)}) ? t : null` : 'return t'}
+  })()`, 800).catch(() => null)
+  return { passed: Boolean(labelByKeyboard), current_label: labelByKeyboard, item_seen: seen }
 }
 
 // ------------------------------------------------------------------ 会话输入框网关（余额等横幅）
@@ -987,7 +1053,7 @@ export interface ComposerGateReading {
 /** 读会话输入框区有没有被「余额不足」类横幅取代（有横幅就发不了消息，模型轮次记 not_run）。 */
 export async function readComposerGate(main: CdpSession): Promise<ComposerGateReading> {
   return evaluate<ComposerGateReading>(main, `(() => {
-    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const text = (el) => ((el && el.textContent) || '').replace(/\s+/g, ' ').trim()
     const composer = document.querySelector(${JSON.stringify(SPACE_SELECTORS.composer)})
     const body = document.body.innerText || ''
     const credit = body.includes('余额不足')
@@ -995,7 +1061,7 @@ export async function readComposerGate(main: CdpSession): Promise<ComposerGateRe
     const actions = []
     if (credit) {
       const idx = body.indexOf('余额不足')
-      bannerText = body.slice(Math.max(0, idx - 20), idx + 40).replace(/\\s+/g, ' ')
+      bannerText = body.slice(Math.max(0, idx - 20), idx + 40).replace(/\s+/g, ' ')
       for (const b of document.querySelectorAll('button')) {
         const t = text(b)
         if ((t === '去充值' || t === '刷新') && b.getBoundingClientRect().width > 0) actions.push(t)

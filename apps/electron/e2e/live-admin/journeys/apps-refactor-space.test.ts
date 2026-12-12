@@ -233,16 +233,21 @@ describe('judgeSpaceScenario / mapSpaceConclusions（六场景映射）', () => 
     expect(wrongTitle.status).toBe('failed')
   })
 
-  test('APPNAME-05：四步任一没过就 failed；发布被服务端拒 → not_run（本机事实照录）', () => {
+  test('APPNAME-05：四步任一没过就 failed；发布被服务端拒（无明确环境错误码）也记 failed，提示原文入档', () => {
     const inputs: SpaceConcludeInputs = { home: { ...goodHome, withdraw: { passed: false, toast: null, badge_after: SPACE_LABELS.badgePublished, directory_contains: true } } }
     expect(judgeSpaceScenario('APPNAME-05', inputs).status).toBe('failed')
     expect(judgeSpaceScenario('APPNAME-05', {}).status).toBe('not_run')
     const serviceBlocked = judgeSpaceScenario('APPNAME-05', {
       home: { ...goodHome, publish: { passed: false, toast: '无法发布「BMI 计算器」操作失败，请重试。', badge_after: null, directory_contains: false, service_error: true }, withdraw: { passed: false, code: 'PUBLISH_FAILED_WITHDRAW_SKIPPED' } },
     })
-    expect(serviceBlocked.status).toBe('not_run')
+    expect(serviceBlocked.status).toBe('failed')
     expect(serviceBlocked.observed).toContain('本机打开=通过')
     expect(serviceBlocked.observed).toContain('无法发布')
+    // 客户端明确暴露 HTTP 5xx/网络错误时才记 not_run（当前 result 不携带，故不触发）。
+    const envBlocked = judgeSpaceScenario('APPNAME-05', {
+      home: { ...goodHome, publish: { passed: false, toast: 'HTTP 502 from admin', badge_after: null, directory_contains: false, service_error: true } },
+    })
+    expect(envBlocked.status).toBe('failed')
   })
 
   test('APPNAME-06：个人半边缺 → not_run；副标题错或个人出现发布入口 → failed', () => {

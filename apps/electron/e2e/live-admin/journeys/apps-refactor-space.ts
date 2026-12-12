@@ -667,13 +667,26 @@ async function cmdPersonal(argv: string[]): Promise<void> {
 
     // 项目在不在：个人空间里必须有 --project-id 的项目卡片；没有就如实记录并停下
     //（读数部分已完成，不算失败——APPNAME-06 个人半边的副标题/发布入口判定只依赖读数）。
-    const hasProject = await evaluate<boolean>(main, `Boolean(document.querySelector('[data-testid="home-project-card"][data-product-space-id="${projectId}"]'))`).catch(() => false)
+    const personalProjects = await evaluate<Array<{ id: string | null; text: string }>>(main, `(() => {
+      return Array.from(document.querySelectorAll('[data-testid="home-project-card"]')).map((c) => ({
+        id: c.getAttribute('data-product-space-id'),
+        text: ((c.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      }))
+    })()`).catch(() => [])
+    result.personal_projects = personalProjects
+    const hasProject = personalProjects.some((card) => card.id === projectId)
     const pointer = readSessionPointer(repoRoot, instance, instanceRoot)
     result.repo_head = pointer.session.head
     if (!hasProject) {
+      // 无指定项目也把读数补全（APPNAME-06 个人半边的副标题/发布入口只依赖读数）。
+      await goHome(main)
+      const readingNoProject = await readHomeSpaceFacts(main)
+      result.reading = readingNoProject
+      await screenshotTo(main, outDir, 'personal-reading')
+      result.all_apps = await openAllAppsPage(main, outDir)
       result.status = 'no_project_in_personal_space'
-      result.note = `个人空间首页没有项目卡片 data-product-space-id=${projectId}；依赖应用的步骤（setup/本机项操作）记 not_run，读数照录`
       result.setup = 'not_run'
+      result.note = `个人空间首页没有项目卡片 data-product-space-id=${projectId}（现有项目见 personal_projects）；依赖应用的步骤（setup/本机项操作）记 not_run，读数照录`
       result.local_open = { passed: false, code: 'NOT_RUN_NO_PROJECT' }
       result.local_remove = { passed: false, code: 'NOT_RUN_NO_PROJECT' }
       writePrivateJson(join(outDir, 'result.json'), result)
@@ -709,6 +722,22 @@ async function cmdPersonal(argv: string[]): Promise<void> {
       const setup = await runPersonalSetup(main, projectId, outDir)
       result.setup_steps = setup.steps
       if (!setup.state) {
+        if (setup.code === 'ENV_CREDIT_402') {
+          // 个人空间模型调用 402（POLO_INSUFFICIENT_CREDIT）：环境问题，setup 记 not_run，
+          // 读数照录，不算产品失败（会话 261212-* 的客户端日志有 402 原文）。
+          result.status = 'setup_not_run_credit_402'
+          result.setup = 'not_run'
+          result.note = '个人空间模型轮次被服务端 402 POLO_INSUFFICIENT_CREDIT 拒绝（环境），setup/本机项操作记 not_run'
+          result.local_open = { passed: false, code: 'NOT_RUN_SETUP_BLOCKED' }
+          result.local_remove = { passed: false, code: 'NOT_RUN_SETUP_BLOCKED' }
+          await goHome(main)
+          result.reading = await readHomeSpaceFacts(main)
+          await screenshotTo(main, outDir, 'personal-reading')
+          writePrivateJson(join(outDir, 'result.json'), result)
+          console.log(JSON.stringify({ ok: true, phase: 'personal', setup: 'not_run', code: 'ENV_CREDIT_402', evidence_dir: outDir }))
+          process.exitCode = 0
+          return
+        }
         result.status = 'setup_failed'
         writePrivateJson(join(outDir, 'result.json'), result)
         console.log(JSON.stringify({ ok: false, phase: 'personal', code: setup.code ?? 'SETUP_FAILED', evidence_dir: outDir }))
@@ -781,8 +810,12 @@ async function runPersonalSetup(
     const summariesA = await readAppCardSummariesStable(main)
     const appAId = summariesA.at(-1)?.appId ?? null
     const appATitle = summariesA.at(-1)?.title ?? null
-    steps['turn-a'] = { passed: turnA.passed && Boolean(appAId), app_id: appAId, code: turnA.code }
-    if (!turnA.passed || !appAId) return { code: turnA.code ?? 'APP_A_NOT_FOUND', state: null, steps }
+    const turnATail = turnA.reading.text.slice(-600)
+    const credit402 = /余额不足|POLO_INSUFFICIENT_CREDIT/.test(turnATail)
+    steps['turn-a'] = { passed: turnA.passed && Boolean(appAId), app_id: appAId, code: turnA.code, tail: turnATail.slice(-300), credit_402: credit402 }
+    if (!turnA.passed || !appAId) {
+      return { code: credit402 ? 'ENV_CREDIT_402' : (turnA.code ?? 'APP_A_NOT_FOUND'), state: null, steps }
+    }
     const turnB = await sendAndAwaitTurn(main, MESSAGE_APP_B, outDir)
     const summariesB = await readAppCardSummariesStable(main)
     const appBId = summariesB.filter((card) => card.appId && card.appId !== appAId).at(-1)?.appId ?? null
