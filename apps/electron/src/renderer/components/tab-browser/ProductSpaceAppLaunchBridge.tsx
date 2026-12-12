@@ -170,7 +170,7 @@ export function ProductSpaceAppLaunchBridge() {
           throw error
         }
       })().catch(error => {
-        if (current()) toast.error(t('homeApps.errors.openTitle', { name: 'App' }), { description: error instanceof Error ? error.message : undefined })
+        if (current()) toast.error(t('homeApps.errors.openTitle', { name: t('homeApps.appFallback') }), { description: error instanceof Error ? error.message : undefined })
       })
     })
   }, [catalog, handoff, isReady, space, store, t])

@@ -382,14 +382,13 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('C11 IA 顺序 (R15)', () => {
-  it('enterprise: 项目区 < 已固定画布 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
+  it('enterprise: 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用（本机项在 myapps 网格首位）', async () => {
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
     expectOrdered(testidOrder([
       'home-projects',
-      'home-canvas-apps-section',
       'home-apps-title',
       'home-directory-toolbar',
       'home-directory-app',
@@ -404,9 +403,16 @@ describe('C11 IA 顺序 (R15)', () => {
     ])
     expect(gridRow).toBeLessThan(myApps)
     expect(toolbar).toBeLessThan(gridRow)
+    // POO-340: the device-local item renders INSIDE the 我的应用 grid, after
+    // the shared row (POO-154's standalone section is gone). POO-340
+    // re-review: mirror the personal case — the tile must be a DESCENDANT of
+    // the grid, not merely present somewhere on the page.
+    const localTile = screen.getByTestId('home-myapp-local-gen-ui-app-c11')
+    expect(localTile).toBeTruthy()
+    expect(localTile.closest('[data-testid="home-myapp-grid"]')).toBeTruthy()
   })
 
-  it('personal (POO-269 D12): 项目区在 hero 之后；hero < 项目区 < 已固定画布 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
+  it('personal (POO-269 D12): 项目区在 hero 之后；hero < 项目区 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
       // The row must carry the PERSONAL space id — a row addressed to another
@@ -424,12 +430,16 @@ describe('C11 IA 顺序 (R15)', () => {
     expectOrdered(testidOrder([
       'home-quick-access-section',
       'home-projects',
-      'home-canvas-apps-section',
       'home-apps-title',
       'home-directory-toolbar',
       'home-directory-app',
       'home-my-apps',
     ]))
+    // POO-340 (review 2f, mirror of the enterprise case): the device-local
+    // tile renders INSIDE the 我的应用 grid — first, before any space row.
+    const localTile = screen.getByTestId('home-myapp-local-gen-ui-app-c11')
+    expect(localTile).toBeTruthy()
+    expect(localTile.closest('[data-testid="home-myapp-grid"]')).toBeTruthy()
   })
 
   it('我的应用分区行渲染在共享网格之后（工具栏 → 网格行 → myapp 行）', async () => {
@@ -466,11 +476,31 @@ describe('C11 空态合并 (R15)', () => {
     expect(screen.queryByTestId('home-directory-shared-empty')).toBeNull()
   })
 
+  it('POO-340 (review 2d): 本机应用在场时合并空态绝不渲染 — 共享目录空、零空间行、一个本机应用', async () => {
+    // bothPartitionsEmpty must be FALSE while a device-local tile exists: the
+    // partition has real rows, so the merged vacuum text stays ABSENT (the
+    // directory face degrades to its pre-merge copy) and the tile renders in
+    // the 我的应用 grid.
+    installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+    render(homeTree(enterpriseSpace()))
+    const face = await screen.findByTestId('home-directory-empty-enterprise')
+    expect(face.textContent).not.toContain('and you have not saved any apps of your own')
+    expect(face.textContent).toContain('They will appear here once an admin distributes them.')
+    expect(screen.getByTestId('home-myapp-local-gen-ui-app-c11')).toBeTruthy()
+    expect(screen.queryByTestId('home-my-apps-empty')).toBeNull()
+  })
+
   it('个人空间合并空态保留个人 face 与合并后的个人文案', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([], { organizationId: PERSONAL_ID }))
     render(homeTree(personalSpace()))
     const face = await screen.findByTestId('home-directory-empty-personal')
-    expect(face.textContent).toContain('apps you generate in a chat can also be saved to My apps')
+    // POO-340 review item 5: the merged personal copy no longer references
+    // the retired "save to My apps" phrasing — it names the two card actions
+    // (Save to this device / Save to space).
+    expect(face.textContent).toContain(
+      'To add your own: ask AI to make one in a conversation, then click “Save to this device” or “Save to space” on its card.',
+    )
     expect(screen.queryByTestId('home-my-apps-empty')).toBeNull()
     expect(screen.queryByTestId('home-directory-empty-enterprise')).toBeNull()
   })

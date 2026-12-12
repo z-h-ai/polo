@@ -25,7 +25,7 @@
  * (POO-154): every install/uninstall change is broadcast as the list of bare
  * canvas app ids, and a card's `craft:query-genui-pin-state` request is
  * answered with the current list — that is how a remounted card knows to
- * offer 取消固定 instead of a second pin.
+ * offer 取消保存到本机 instead of a second 保存到本机.
  *
  * POO-265 U5: the audit leg now goes through `browserArea.pinCanvasTab`
  * (Main forwards into the same `auditGenUiAppPin` gate the old
@@ -65,7 +65,7 @@ function pinnedAppIdsOf(apps: AppDefinition[]): string[] {
 /**
  * POO-265 U5 r1 (review Minor6): result listeners are claimed per requestId
  * — a CARD registers its listener BEFORE dispatching, so a pin request that
- * arrives UNCLAIMED is the canvas tab's ⋯ menu 「固定到标签页」 dispatch
+ * arrives UNCLAIMED is the canvas tab's ⋯ menu 「保存到本机」 dispatch
  * (RightSidebarPane fires it without a listener). Surface exactly those
  * failures as a toast (the existing pin-failure copy); a card's failure keeps
  * the card's own inline error and must not double-toast. Exported for tests.
@@ -179,8 +179,8 @@ export function GenUiAppPinBridge() {
   }, [handlePin, handleUnpin, t])
 
   // The mirror follows the launcher: every install/uninstall (from THIS card
-  // or the Home 画布应用 section) reaches every mounted card through this
-  // broadcast.
+  // or from the app's re-open tile under 「我的应用」 on Home) reaches every
+  // mounted card through this broadcast.
   useEffect(() => {
     broadcastPinState(pinnedAppIdsOf(installedApps))
   }, [installedApps])
