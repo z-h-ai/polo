@@ -332,6 +332,15 @@ mock.module('../../../../../../packages/shared/src/config/index', configMock)
 
 const adminBarrelMock = () => ({
   AdminClient: TestAdminClient,
+  // Value exports product modules now import from the barrel (POO-333 组B):
+  // contract schemas/types and the local error-code table are the real
+  // module namespaces so behavior stays closed. Real namespaces spread first;
+  // the deliberate TestAdminError binding below must not be overwritten by
+  // `...actualAdminTypes`'s real AdminError (cross-module `instanceof` above).
+  ...actualNativeInstallationsContract,
+  ...actualSkillTurnContract,
+  ...actualProjectSkillsContract,
+  ...actualAdminTypes,
   AdminError: TestAdminError,
   // Value exports product modules now import from the barrel (POO-333 组B):
   // contract schemas/types and the local error-code table are the real

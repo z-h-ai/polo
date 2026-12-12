@@ -226,8 +226,11 @@ describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47
                 activeWorkspaceId: 'workspace-real-hook',
                 workspaces: [{ id: 'workspace-real-hook' }],
               } as never,
+              // AppShellProvider's props type requires `children`; passing it
+              // inside props (same shape as the ProductSpaceProvider leg above)
+              // keeps createElement's overload happy.
+              children: createElement(HomePage),
             },
-            createElement(HomePage),
           )),
         ),
       },
