@@ -4,7 +4,7 @@
 // inspect, the structured conflict shape, and the read-only-session refusal
 // that still leaves the inspect tool usable.
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, existsSync, rmSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs'
+import { mkdtempSync, existsSync, rmSync, writeFileSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -77,6 +77,9 @@ function makeHomeFixtureRoot(prefix: string): string {
 describe('POO-331 S2: skill install facade methods', () => {
   let workspaceRoot: string
   let fixtureRoot: string
+  // POO-332: session store roots created by the store-root tests; the
+  // afterEach sweep removes them with the other fixtures.
+  const sessionStoreRoots: string[] = []
 
   beforeEach(() => {
     // Workspace roots in tests live under tmpdir; the install path boundary
@@ -110,14 +113,39 @@ describe('POO-331 S2: skill install facade methods', () => {
     setTrustedProductSpaceAccountProvider(async () => null)
     rmSync(workspaceRoot, { recursive: true, force: true })
     rmSync(fixtureRoot, { recursive: true, force: true })
+    for (const root of sessionStoreRoots.splice(0)) rmSync(root, { recursive: true, force: true })
   })
 
-  function makeDeps(sessions: Array<Record<string, unknown>> = [{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]): HandlerDeps<ISessionManager> {
+  /**
+   * POO-332: a session store root shaped like production — attachments live
+   * under `<storeRoot>/sessions/<id>/attachments/`. Handed to the deps seam by
+   * its CANONICAL spelling (realpath): on macOS the raw tmpdir spelling
+   * (`/var/folders/…`) realpaths to `/private/var/folders/…`, and the boundary
+   * compares the file's realpath against the RAW dir strings — so a store root
+   * under tmp is outside the base home ∪ tmp verdicts exactly like a real
+   * separated-config store root is.
+   */
+  function makeSessionStoreRoot(): { storeRoot: string; storeRootReal: string; attachmentsDir: string } {
+    const storeRoot = mkdtempSync(join(tmpdir(), 'polo-poo332-store-'))
+    sessionStoreRoots.push(storeRoot)
+    const attachmentsDir = join(storeRoot, 'sessions', SESSION_ID, 'attachments')
+    mkdirSync(attachmentsDir, { recursive: true })
+    return { storeRoot, storeRootReal: realpathSync(storeRoot), attachmentsDir }
+  }
+
+  function makeDeps(sessions: Array<Record<string, unknown>> = [{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }], sessionStoreRoot?: string): HandlerDeps<ISessionManager> {
+    const sessionManager: Record<string, unknown> = {
+      getSessions: () => sessions,
+      getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
+    }
+    // The seam rides along ONLY when the test provides a store root — every
+    // pre-existing mock keeps the seam absent (the `?.` guard path in the
+    // facade).
+    if (sessionStoreRoot) {
+      sessionManager.getSessionStoreRoot = (candidate: string) => (candidate === SESSION_ID ? sessionStoreRoot : null)
+    }
     return {
-      sessionManager: {
-        getSessions: () => sessions,
-        getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
-      },
+      sessionManager,
       platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
     } as unknown as HandlerDeps<ISessionManager>
   }
@@ -340,5 +368,128 @@ describe('POO-331 S2: skill install facade methods', () => {
     expect(result.files.map(f => f.path).sort()).toEqual(['SKILL.md', 'notes.txt'])
     // Fixture hygiene: exactly the two files were read, nothing else created.
     expect(readdirSync(dir).sort()).toEqual(['SKILL.md', 'notes.txt'])
+  })
+
+  // ---------------------------------------------------------------------------
+  // POO-332 fix: chat attachments live under the session store root
+  // (`<storeRoot>/sessions/<id>/attachments/<uuid>_<name>.zip`) — a legal
+  // per-session source that is neither home nor tmpdir on separated-config
+  // installs. The facade must hand the store root to `validateFilePath` as an
+  // extra allowed dir; the sensitive verdict stays AFTER that containment.
+  // ---------------------------------------------------------------------------
+
+  it('POO-332 fix: a zip dropped under the session store root attachments passes inspect', async () => {
+    const { storeRootReal, attachmentsDir } = makeSessionStoreRoot()
+    const zipPath = join(attachmentsDir, '3f1b0c9e-0000-4000-8000-000000000001_accept-smoke-skill.zip')
+    writeFileSync(zipPath, makeSkillZip({ 'SKILL.md': makeSkillMd('Accept Smoke Skill', 'Dropped into a project chat') }))
+
+    setProjectSkillsAdminForTests(makeListOnlyAdmin())
+    const facade = createProjectContextToolFacade({ deps: makeDeps(undefined, storeRootReal), sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })
+    expect(facade).not.toBeNull()
+
+    const result = await facade!.inspectProjectSkillPackage!({ sourcePath: zipPath })
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error('expected inspect success')
+    expect(result.name).toBe('Accept Smoke Skill')
+  })
+
+  it('POO-332 fix: the same attachments zip installs through the chat path', async () => {
+    const { storeRootReal, attachmentsDir } = makeSessionStoreRoot()
+    const zipPath = join(attachmentsDir, '3f1b0c9e-0000-4000-8000-000000000002_fresh-drop.zip')
+    writeFileSync(zipPath, makeSkillZip({ 'SKILL.md': makeSkillMd('Fresh Drop', 'Installed from the session attachments dir') }))
+
+    const admin = makeListOnlyAdmin() as ProjectSkillsAdmin & { created: unknown[] }
+    admin.created = []
+    admin.createProjectSkill = async (_projectId, input) => {
+      admin.created.push(input)
+      return {
+        contractVersion: 2 as const,
+        revision: 'rev-created',
+        skill: {
+          id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+          projectId: PROJECT_ID,
+          slug: input.slug,
+          name: input.name ?? input.slug,
+          description: input.description ?? '',
+          icon: null,
+          source: 'import',
+          files: [],
+          checksum: `sha256:${'2'.repeat(64)}`,
+          createdByAccountId: ACCOUNT_ID,
+          createdAt: '2026-12-02T00:00:00.000Z',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+          version: 1,
+          versionCount: 1,
+          canDirectEdit: true,
+          pendingProposalCount: 0,
+        },
+      }
+    }
+    setProjectSkillsAdminForTests(admin)
+
+    const facade = createProjectContextToolFacade({ deps: makeDeps(undefined, storeRootReal), sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })
+    const result = await facade!.installProjectSkill!({ sourcePath: zipPath })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'installed') throw new Error('expected install success')
+    expect(result.skillName).toBe('Fresh Drop')
+    expect(admin.created).toHaveLength(1)
+    expect(JSON.stringify(result)).not.toContain(zipPath)
+  })
+
+  it('POO-332 control: with the store root seam absent the same attachments zip stays rejected (pre-fix boundary)', async () => {
+    const { attachmentsDir } = makeSessionStoreRoot()
+    const zipPath = join(attachmentsDir, '3f1b0c9e-0000-4000-8000-000000000003_accept-smoke-skill.zip')
+    writeFileSync(zipPath, makeSkillZip({ 'SKILL.md': makeSkillMd('Accept Smoke Skill', 'Dropped into a project chat') }))
+
+    setProjectSkillsAdminForTests(makeListOnlyAdmin())
+    // No getSessionStoreRoot on the mock at all — the seam-absent guard. The
+    // fixture's canonical spelling (/private/var/folders/… on macOS) is
+    // outside BOTH raw base spellings (home ∪ tmpdir), so this pins that ONLY
+    // the extra dir lets the zip through in the fix tests above.
+    const facade = createProjectContextToolFacade({ deps: makeDeps(), sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })
+
+    const result = await facade!.inspectProjectSkillPackage!({ sourcePath: zipPath })
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error('expected rejection')
+    expect(result.error).toBe('source_path_rejected')
+    expect(result.message).toContain('outside allowed directories')
+  })
+
+  it('POO-332: a path OUTSIDE the allowed store root is still rejected', async () => {
+    const { storeRootReal } = makeSessionStoreRoot()
+    const otherRoot = mkdtempSync(join(tmpdir(), 'polo-poo332-other-'))
+    sessionStoreRoots.push(otherRoot)
+    const outsideZipPath = join(otherRoot, 'outside.zip')
+    writeFileSync(outsideZipPath, makeSkillZip({ 'SKILL.md': makeSkillMd('Outside', 'Must stay rejected') }))
+
+    setProjectSkillsAdminForTests(makeListOnlyAdmin())
+    const facade = createProjectContextToolFacade({ deps: makeDeps(undefined, storeRootReal), sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })
+
+    const result = await facade!.inspectProjectSkillPackage!({ sourcePath: outsideZipPath })
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error('expected rejection')
+    expect(result.error).toBe('source_path_rejected')
+    expect(result.message).toContain('outside allowed directories')
+
+    const installResult = await facade!.installProjectSkill!({ sourcePath: outsideZipPath })
+    expect(installResult.ok).toBe(false)
+    if (installResult.ok) throw new Error('expected install rejection')
+    expect(installResult.error).toBe('source_path_rejected')
+    expect(installResult.message).toContain('outside allowed directories')
+  })
+
+  it('POO-332: a sensitive-list file INSIDE the allowed store root is still rejected (verdict after containment)', async () => {
+    const { storeRootReal, attachmentsDir } = makeSessionStoreRoot()
+    const sensitivePath = join(attachmentsDir, 'credentials.json')
+    writeFileSync(sensitivePath, '{"token":"never"}')
+
+    setProjectSkillsAdminForTests(makeListOnlyAdmin())
+    const facade = createProjectContextToolFacade({ deps: makeDeps(undefined, storeRootReal), sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })
+
+    const result = await facade!.inspectProjectSkillPackage!({ sourcePath: sensitivePath })
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error('expected rejection')
+    expect(result.error).toBe('source_path_rejected')
+    expect(result.message).toContain('sensitive')
   })
 })

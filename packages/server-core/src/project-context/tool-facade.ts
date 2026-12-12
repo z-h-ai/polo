@@ -36,7 +36,7 @@ import {
 import { randomUUID as randomDecisionId } from 'node:crypto'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
-import { isSensitiveFilePath, validateFilePath } from '../handlers/utils'
+import { getWorkspaceAllowedDirs, isSensitiveFilePath, validateFilePath } from '../handlers/utils'
 import {
   chatTransferUploadOneFile,
   isProjectSessionAuthorizedNow,
@@ -227,6 +227,24 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
     sessionProjectId: session?.projectId ?? null,
   })) {
     return null
+  }
+
+  // POO-332 fix: the extra allowed dirs the tool path boundary judges with —
+  // the workspace's own dirs (the files-channel parity of `rpc/files.ts`)
+  // PLUS this session's store root. Chat attachments — a dropped skill zip,
+  // a file the user attached — live under
+  // `<storeRoot>/sessions/<id>/attachments/`, a legal per-session source the
+  // boundary must allow EXPLICITLY, not by the coincidence of the store root
+  // happening to fall under the home directory (separated-config installs
+  // keep it anywhere). The sensitive-list verdict stays AFTER containment —
+  // `validateFilePath`'s own order, unchanged. A missing seam (test mocks) or
+  // a null root simply omits the store root: the fix never widens the
+  // boundary by inventing a directory.
+  const toolPathAllowedDirs = (): string[] => {
+    const storeRoot = deps.sessionManager.getSessionStoreRoot?.(sessionId) ?? null
+    return storeRoot
+      ? [...getWorkspaceAllowedDirs(workspaceId), storeRoot]
+      : getWorkspaceAllowedDirs(workspaceId)
   }
 
   return {
@@ -420,7 +438,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'not_authorized' }
       }
       try {
-        await validateFilePath(input.sourcePath)
+        await validateFilePath(input.sourcePath, toolPathAllowedDirs())
         const summary = await inspectLocalSkillPackageSummary(input.sourcePath)
         return {
           ok: true,
@@ -462,7 +480,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'not_authorized' }
       }
       try {
-        await validateFilePath(input.sourcePath)
+        await validateFilePath(input.sourcePath, toolPathAllowedDirs())
       } catch (error) {
         return skillToolFailure(error)
       }
@@ -635,7 +653,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           // a folder OUTSIDE the allowed dirs (or sensitive) is refused even
           // when it matched a position (fail closed).
           try {
-            await validateFilePath(requestedPath)
+            await validateFilePath(requestedPath, toolPathAllowedDirs())
           } catch (error) {
             makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'skipped', reason: skipReasonOfValidationError(error), isUserAttachment: folderIsUserAttachment })
             continue
@@ -665,7 +683,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         } else if (info.isFile()) {
           let realPath: string
           try {
-            realPath = await validateFilePath(requestedPath)
+            realPath = await validateFilePath(requestedPath, toolPathAllowedDirs())
           } catch (error) {
             makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'skipped', reason: skipReasonOfValidationError(error), isUserAttachment: false })
             continue
@@ -905,7 +923,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'draft_channel_unavailable' }
       }
       try {
-        await validateFilePath(draft.sourcePath)
+        await validateFilePath(draft.sourcePath, toolPathAllowedDirs())
       } catch (error) {
         return skillToolFailure(error)
       }
