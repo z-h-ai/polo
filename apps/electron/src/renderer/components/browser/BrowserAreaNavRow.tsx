@@ -329,22 +329,27 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
       }).catch(() => {})
     }, [tab, t])
 
-    const pinCanvas = useCallback(() => {
+    // The ⋯ menu adapters: SimpleDropdownItem invokes onClick with the MOUSE
+    // EVENT, while the app handlers take the TAB. Each wrapper exists (and is
+    // passed to CanvasMenu) only when its caller wired the prop — undefined
+    // props leave that menu item out of the DOM (CanvasMenu), so a host that
+    // cannot serve an action never offers a dead entry.
+    const pinCanvas = useCallback((_e?: unknown) => {
       if (!tab || !onPinCanvas) return
       onPinCanvas(tab)
     }, [tab, onPinCanvas])
 
-    const refreshCanvas = useCallback(() => {
+    const refreshCanvas = useCallback((_e?: unknown) => {
       if (!tab || !onRefreshCanvas) return
       onRefreshCanvas(tab)
     }, [tab, onRefreshCanvas])
 
-    const saveCanvasToSpace = useCallback(() => {
+    const saveCanvasToSpace = useCallback((_e?: unknown) => {
       if (!tab || !onSaveCanvasToSpace) return
       onSaveCanvasToSpace(tab)
     }, [tab, onSaveCanvasToSpace])
 
-    const backToChat = useCallback(() => {
+    const backToChat = useCallback((_e?: unknown) => {
       if (!tab || !onBackToChat) return
       onBackToChat(tab)
     }, [tab, onBackToChat])
@@ -445,10 +450,10 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
             {tab.kind === 'canvas' && tab.app && (onPinCanvas || onRefreshCanvas || onSaveCanvasToSpace || onBackToChat) && (
               <CanvasMenu
                 disabled={agentControlActive}
-                onRefresh={refreshCanvas}
-                onPin={pinCanvas}
-                onSaveToSpace={saveCanvasToSpace}
-                onBackToChat={backToChat}
+                onRefresh={onRefreshCanvas ? refreshCanvas : undefined}
+                onPin={onPinCanvas ? pinCanvas : undefined}
+                onSaveToSpace={onSaveCanvasToSpace ? saveCanvasToSpace : undefined}
+                onBackToChat={onBackToChat ? backToChat : undefined}
               />
             )}
           </>
@@ -462,29 +467,35 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
 )
 
 /**
- * POO-341 — the app tab's ⋯ menu (Spec Q4: FOUR items, no permanent
- * toolbar): 刷新 reloads the carrier page; 保存到本机 keeps the existing
- * save-to-device audit+install flow; 保存到空间 keeps the save-into-my-apps
- * flow; 回到对话中显示 closes THIS tab through the tab strip's close path
- * (the 「AI 正在使用」 confirmation still applies) and the inline card
- * becomes the host again. The callers (RightSidebarPane / U6 host) dispatch
- * the same CustomEvents the inline card uses, so menu items and card buttons
- * share one flow.
+ * POO-341 — the app tab's ⋯ menu (Spec Q4: FOUR items on the sidebar, no
+ * permanent toolbar): 刷新 reloads the carrier page; 保存到本机 keeps the
+ * existing save-to-device audit+install flow; 保存到空间 keeps the
+ * save-into-my-apps flow; 回到对话中显示 closes THIS tab through the tab
+ * strip's close path (the 「AI 正在使用」 confirmation still applies) and the
+ * inline card becomes the host again. The sidebar (RightSidebarPane) wires
+ * all four and dispatches the same CustomEvents the inline card uses, so
+ * menu items and card buttons share one flow.
+ *
+ * Each item renders ONLY when its caller wired the handler — a host that
+ * cannot serve an action (the U6 standalone window wires only 回到对话中显示)
+ * must not offer dead entries. With no handler at all the whole ⋯ trigger
+ * stays out of the DOM.
  *
  * The test ids sit on the items' inner label row (SimpleDropdownItem renders
  * the button itself): queries click the span and the activation bubbles to
- * the button — labels are intentionally NOT asserted (POO-340 renames the
- * two save labels after this card).
+ * the button — labels are intentionally NOT asserted (the two save items'
+ * label copy is owned by POO-340's rename).
  */
 function CanvasMenu({ disabled, onRefresh, onPin, onSaveToSpace, onBackToChat }: {
   disabled?: boolean
-  onRefresh: () => void
-  onPin: () => void
-  onSaveToSpace: () => void
-  onBackToChat: () => void
+  onRefresh?: () => void
+  onPin?: () => void
+  onSaveToSpace?: () => void
+  onBackToChat?: () => void
 }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  if (!onRefresh && !onPin && !onSaveToSpace && !onBackToChat) return null
   return (
     <SimpleDropdown
       align="end"
@@ -502,30 +513,38 @@ function CanvasMenu({ disabled, onRefresh, onPin, onSaveToSpace, onBackToChat }:
         />
       }
     >
-      <SimpleDropdownItem onClick={onRefresh}>
-        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-refresh">
-          <RotateCw className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{t('browserArea.canvas.menu.refresh')}</span>
-        </span>
-      </SimpleDropdownItem>
-      <SimpleDropdownItem onClick={onPin}>
-        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-save-device">
-          <Pin className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{t('genui.app.pin')}</span>
-        </span>
-      </SimpleDropdownItem>
-      <SimpleDropdownItem onClick={onSaveToSpace}>
-        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-save-space">
-          <Globe className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{t('genui.app.saveToMyApps')}</span>
-        </span>
-      </SimpleDropdownItem>
-      <SimpleDropdownItem onClick={onBackToChat}>
-        <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-back-to-chat">
-          <MessageSquare className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{t('browserArea.canvas.menu.backToChat')}</span>
-        </span>
-      </SimpleDropdownItem>
+      {onRefresh && (
+        <SimpleDropdownItem onClick={onRefresh}>
+          <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-refresh">
+            <RotateCw className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{t('browserArea.canvas.menu.refresh')}</span>
+          </span>
+        </SimpleDropdownItem>
+      )}
+      {onPin && (
+        <SimpleDropdownItem onClick={onPin}>
+          <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-save-device">
+            <Pin className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{t('genui.app.pin')}</span>
+          </span>
+        </SimpleDropdownItem>
+      )}
+      {onSaveToSpace && (
+        <SimpleDropdownItem onClick={onSaveToSpace}>
+          <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-save-space">
+            <Globe className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{t('genui.app.saveToMyApps')}</span>
+          </span>
+        </SimpleDropdownItem>
+      )}
+      {onBackToChat && (
+        <SimpleDropdownItem onClick={onBackToChat}>
+          <span className="flex items-center gap-2 min-w-0" data-testid="browser-area-canvas-menu-back-to-chat">
+            <MessageSquare className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{t('browserArea.canvas.menu.backToChat')}</span>
+          </span>
+        </SimpleDropdownItem>
+      )}
     </SimpleDropdown>
   )
 }

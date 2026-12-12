@@ -254,7 +254,7 @@ function createPinRequestId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`
 }
 
-// ── Save bridge (POO-205: 保存到我的应用, ex-POO-104 publish) ─────────────────
+// ── Save bridge (POO-205: 保存到空间, ex-POO-104 publish) ────────────────────
 //
 // Same CustomEvent decoupling as pinning: the card asks to SAVE the app into
 // the current space's 我的应用 list, the Electron-side bridge packages the
@@ -626,11 +626,16 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
     const listener = (event: Event) => {
       const detail = (event as CustomEvent<GenUiAppCanvasState>).detail
       if (!detail || detail.sessionId !== sessionId) return
-      // POO-341: `open` follows the payload — a session can host several
-      // apps at once, so the broadcast names ONE app. Absent `open` (old
-      // senders) means open: those broadcasts only ever announced a hosted
-      // app; `open: false` closes THIS app's placeholder back to the inline
-      // webview.
+      // POO-341: a session hosts SEVERAL apps at once, so the broadcast names
+      // ONE app. A payload naming a DIFFERENT app must not touch this card —
+      // clobbering the state here would flip a still-hosted app's placeholder
+      // back to the inline webview the moment a sibling app opens. A null
+      // `detail.appId` is the session-level payload (pane closed): fall
+      // through to the original reconcile below.
+      if (detail.appId && detail.appId !== appId) return
+      // `open` follows the payload: absent `open` (old senders) means open —
+      // those broadcasts only ever announced a hosted app; `open: false`
+      // closes THIS app's placeholder back to the inline webview.
       setCanvasOpen(detail.appId === appId && detail.open !== false)
     }
     window.addEventListener(GENUI_APP_CANVAS_STATE_EVENT, listener)

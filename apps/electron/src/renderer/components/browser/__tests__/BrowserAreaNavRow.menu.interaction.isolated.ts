@@ -107,6 +107,7 @@ const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@test
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
+const { BrowserAreaChrome } = await import('../BrowserAreaChrome')
 const { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } = await import('../browser-area-row-geometry')
 
 const SESSION = 'sess-menu'
@@ -134,6 +135,61 @@ function renderRow(tab: Record<string, unknown> | null, extraProps: Record<strin
       ...extraProps,
     }),
   ))
+}
+
+/** Canvas tab fixture shared by the ⋯ menu tests. */
+function canvasTabFixture(): Record<string, unknown> {
+  return {
+    id: `canvas:${SESSION}:app-1`,
+    kind: 'canvas',
+    role: 'user',
+    title: 'Weather Card',
+    url: '',
+    app: { appId: 'app-1', title: 'Weather Card', indexPath: '/x/index.html', version: 2 },
+  }
+}
+
+/**
+ * The REAL chrome composition (BrowserAreaTabStrip + BrowserAreaNavRow) both
+ * hosts render — the sidebar passes every app handler, the U6 standalone
+ * window (browser-area.tsx) passes NONE of the three and Chrome always
+ * derives `onBackToChat` from the required `onCloseTab`.
+ */
+function renderChrome(extraProps: Record<string, unknown> = {}) {
+  const store = createStore()
+  const tab = canvasTabFixture()
+  return render(createElement(
+    Provider as unknown as (props: Record<string, unknown>) => React.ReactElement,
+    { store },
+    createElement(BrowserAreaChrome as unknown as (props: Record<string, unknown>) => React.ReactElement, {
+      host: 'sidebar',
+      sessionId: SESSION,
+      areaKey: `ws:${SESSION}`,
+      tabs: [tab as never],
+      activeTabId: tab.id,
+      activeTab: tab as never,
+      onActivateTab: () => {},
+      onCloseTab: () => {},
+      onOpenNewTab: () => {},
+      onPopOut: () => {},
+      onCollapse: () => {},
+      onMoveTab: () => {},
+      onTakeOver: () => {},
+      onHandBack: () => {},
+      onStopAgent: () => {},
+      ...extraProps,
+    }),
+  ))
+}
+
+/** Open the canvas ⋯ menu with a real pointer click on its trigger. */
+async function openCanvasMenuWithPointerClick(view: ReturnType<typeof render>) {
+  const trigger = view.getByTestId('browser-area-canvas-menu')
+  await act(async () => {
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
+    fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
+    fireEvent.click(trigger)
+  })
 }
 
 /** A REAL pointer open: pointer down → pointer up → click (the mouse path). */
@@ -274,30 +330,20 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     await waitFor(() => expect(openMenuLabels()).toEqual([label('browserArea.file.viewFactEntry')]))
   })
 
-  it('the app tab ⋯ menu (POO-341): FOUR items, identified BY TEST ID, opening with a real pointer click', async () => {
+  it('the app tab ⋯ menu (POO-341): FOUR items on the REAL sidebar chrome, identified BY TEST ID, opening with a real pointer click', async () => {
     const calls: string[] = []
-    const tab = {
-      id: 'canvas:sess-menu:app-1',
-      kind: 'canvas',
-      role: 'user',
-      title: 'Weather Card',
-      url: '',
-      app: { appId: 'app-1', title: 'Weather Card', indexPath: '/x/index.html', version: 2 },
-    }
-    const view = renderRow(tab, {
+    // The sidebar composition: RightSidebarPane wires all four handlers into
+    // BrowserAreaChrome.
+    const view = renderChrome({
       onRefreshCanvas: () => { calls.push('refresh') },
       onPinCanvas: () => { calls.push('pin') },
       onSaveCanvasToSpace: () => { calls.push('save-space') },
-      onBackToChat: () => { calls.push('back-to-chat') },
+      onCloseTab: () => { calls.push('back-to-chat') },
     })
     const trigger = view.getByTestId('browser-area-canvas-menu')
     // The app tab ⋯ is the nav row's trailing icon — same geometry.
     expect(trigger.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
-    await act(async () => {
-      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
-      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
-      fireEvent.click(trigger)
-    })
+    await openCanvasMenuWithPointerClick(view)
 
     // Exactly FOUR items, identified by their test ids — the save items'
     // LABEL TEXT is deliberately not asserted (a sibling card renames the
@@ -317,27 +363,35 @@ describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and kee
     expect(order).toEqual(ids)
 
     // Each item fires its own handler (the label span's click bubbles to the
-    // SimpleDropdownItem button).
+    // SimpleDropdownItem button). 「回到对话中显示」 closes the tab through
+    // Chrome's onCloseTab-derived handler.
     await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-refresh"]')!) })
-    await act(async () => {
-      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
-      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
-      fireEvent.click(trigger)
-    })
+    await openCanvasMenuWithPointerClick(view)
     await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-save-device"]')!) })
-    await act(async () => {
-      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
-      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
-      fireEvent.click(trigger)
-    })
+    await openCanvasMenuWithPointerClick(view)
     await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-save-space"]')!) })
-    await act(async () => {
-      fireEvent.pointerDown(trigger, { button: 0, pointerId: 1 })
-      fireEvent.pointerUp(trigger, { button: 0, pointerId: 1 })
-      fireEvent.click(trigger)
-    })
+    await openCanvasMenuWithPointerClick(view)
     await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]')!) })
     expect(calls).toEqual(['refresh', 'pin', 'save-space', 'back-to-chat'])
+  })
+
+  it('the U6 standalone-window chrome (no app handlers wired) offers ONLY 回到对话中显示', async () => {
+    const closeCalls: unknown[] = []
+    // browser-area.tsx passes no onPinCanvas / onRefreshCanvas /
+    // onSaveCanvasToSpace; Chrome always derives onBackToChat from the
+    // required onCloseTab, so the menu cannot die entirely — the three dead
+    // entries must simply stay out of the DOM.
+    const view = renderChrome({
+      onCloseTab: () => { closeCalls.push('closed') },
+    })
+    await openCanvasMenuWithPointerClick(view)
+    await waitFor(() => expect(document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]')).toBeTruthy())
+    expect(document.querySelector('[data-testid="browser-area-canvas-menu-refresh"]')).toBeNull()
+    expect(document.querySelector('[data-testid="browser-area-canvas-menu-save-device"]')).toBeNull()
+    expect(document.querySelector('[data-testid="browser-area-canvas-menu-save-space"]')).toBeNull()
+    // The surviving item still reaches Chrome's onCloseTab (the ✕ close path).
+    await act(async () => { fireEvent.click(document.querySelector('[data-testid="browser-area-canvas-menu-back-to-chat"]')!) })
+    expect(closeCalls).toEqual(['closed'])
   })
 
   it('the app tab ⋯ menu STAYS HIDDEN when the host passes no app handlers (the U6 carrier host)', () => {
