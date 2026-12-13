@@ -1099,10 +1099,18 @@ async function cmdRestore(argv: string[]): Promise<void> {
           await sleep(1500)
           widthAfter = await readSashNow(main2)
         }
-        const domA = await withAppCarrier(re1.cdp, appA, async (session) => {
-          await screenshot(session, join(outDir, 'apptab05-app-A.png'))
-          return readAppDom(session)
-        })
+        const domA = await (async (): Promise<Awaited<ReturnType<typeof readAppDom>> | null> => {
+          // 重启后载体是懒重嵌的：第一次附着常扑空，等 8 秒再试一次。
+          let dom = await withAppCarrier(re1.cdp, appA, async (session) => {
+            await screenshot(session, join(outDir, 'apptab05-app-A.png'))
+            return readAppDom(session)
+          })
+          if (!dom) {
+            await sleep(8_000)
+            dom = await withAppCarrier(re1.cdp, appA, (session) => readAppDom(session))
+          }
+          return dom
+        })()
         await screenshotTo(main2, outDir, 'apptab05-after-restart')
         const widthOk = expandedBefore ? widthWithinTolerance(widthBefore, widthAfter) : true
         const appDisplayed = Boolean(domA) && ((domA?.inputs.length ?? 0) > 0 || (domA?.textHead.length ?? 0) > 0)
@@ -1291,7 +1299,27 @@ async function cmdTeardownCheck(argv: string[]): Promise<void> {
       const pointer = await readPointer(repoRoot, instance, instanceRoot)
       const { cdp, main } = await connectVisible(pointer)
       try {
-        await clickSelector(main, SEL.accountMenu, 15_000)
+        // shell 可能被顶层页签视图藏住（topbar-account 无矩形）：先恢复会话视图。
+        const shellOk = await evaluate<boolean>(main, `(() => {
+          const acct = document.querySelector('[data-testid="topbar-account"]')
+          return Boolean(acct && acct.getBoundingClientRect().width > 5)
+        })()`).catch(() => false)
+        if (!shellOk) {
+          log('退出登录前 shell 不可见（topbar-account 无矩形）：恢复会话视图')
+          await enterProject(main, projectId)
+          await openSessionFromList(main, sessionId, 45_000)
+          await sleep(1500)
+        }
+        let accountClicked = false
+        for (let attempt = 1; attempt <= 2 && !accountClicked; attempt++) {
+          accountClicked = await clickSelector(main, SEL.accountMenu, 15_000).then(() => true).catch(() => false)
+          if (!accountClicked && attempt < 2) {
+            await enterProject(main, projectId)
+            await openSessionFromList(main, sessionId, 45_000)
+            await sleep(1500)
+          }
+        }
+        if (!accountClicked) throw new Error('账号菜单按钮两次都无法点击（topbar-account 不在可见 DOM）')
         await sleep(900)
         const logoutItem = await evaluate<{ x: number; y: number; text: string } | null>(main, `(() => {
           const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
