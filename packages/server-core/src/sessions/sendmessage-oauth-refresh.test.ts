@@ -224,11 +224,21 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
 
   /** Mirror the real getOrCreateAgent contract: returns managed.agent when it
    *  exists, otherwise constructs a fresh one AND publishes it on the managed
-   *  session. Every construction is recorded so tests can observe rebuilds. */
-  function installAgentFactory(managed: { agent?: unknown } & Record<string, unknown>, freshOpts: { yields?: Array<Record<string, unknown>> } = {}) {
+   *  session. Every construction is recorded so tests can observe rebuilds.
+   *  `sdkSessionIdCapture` records the session's persisted sdkSessionId AS SEEN
+   *  AT CONSTRUCTION TIME — the input to constructAgentUnlocked's
+   *  `sessionConfig.sdkSessionId` passthrough (SessionManager.ts builds the
+   *  backend config from it), i.e. the contract "a rebuilt agent continues the
+   *  SAME persisted SDK session". */
+  function installAgentFactory(
+    managed: { agent?: unknown } & Record<string, unknown>,
+    freshOpts: { yields?: Array<Record<string, unknown>> } = {},
+    sdkSessionIdCapture?: string[],
+  ) {
     const builds: FakeAgent[] = []
     ;(sm as unknown as { getOrCreateAgent: (m: { agent?: unknown }) => Promise<unknown> }).getOrCreateAgent = async (m) => {
       if (m.agent) return m.agent
+      sdkSessionIdCapture?.push((m as { sdkSessionId?: string }).sdkSessionId ?? '')
       const fresh = makeFakeAgent(freshOpts)
       builds.push(fresh)
       m.agent = fresh
@@ -249,8 +259,10 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
     managed.agent = agentA
     const builds = installAgentFactory(managed)
 
-    // Turn 1: the error event is surfaced honestly, the turn cleans up
-    // (processing stops — REC-02 lifecycle), and the failure is marked.
+    // Turn 1: the error event is surfaced honestly and the turn cleans up
+    // (processing stops — REC-02 lifecycle). The failure IS marked — asserted
+    // here once to pin WHICH code the flag records; every other test below
+    // relies on its observable proxy (the rebuild itself).
     await sm.sendMessage(sessionId, 'hello')
     expect(agentA.chatCalls).toBe(1)
     expect(managed.lastTurnFailure?.code).toBe('billing_error')
@@ -258,16 +270,23 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
     expect(managed.messages.some(m => m.role === 'error')).toBe(true)
 
     // Turn 2: the cached instance is disposed, a FRESH one is built from the
-    // session's connection, the flag clears, and the turn runs again (the
-    // billing path is re-entered instead of failing pre-billing).
+    // session's connection, and the turn runs again (the billing path is
+    // re-entered instead of failing pre-billing).
     await sm.sendMessage(sessionId, 'hello again')
     expect(agentA.disposed).toBe(true)
     expect(builds).toHaveLength(1)
     expect(managed.agent).toBe(builds[0])
     expect(managed.agent).not.toBe(agentA)
     expect((managed.agent as FakeAgent).chatCalls).toBe(1)
-    expect(managed.lastTurnFailure).toBeUndefined()
     expect(managed.isProcessing).toBe(false)
+
+    // Turn 3 (healthy): the same instance is reused — the observable proof
+    // that turn 2's success cleared the failure mark.
+    await sm.sendMessage(sessionId, 'third')
+    expect(builds).toHaveLength(1)
+    expect((managed.agent as FakeAgent).chatCalls).toBe(2)
+    expect(agentA.disposed).toBe(true)
+    expect((managed.agent as FakeAgent).disposed).toBe(false)
   }, 20_000)
 
   it('session_worker_exited-terminated turn: same class-agnostic rebuild', async () => {
@@ -283,13 +302,13 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
     const builds = installAgentFactory(managed)
 
     await sm.sendMessage(sessionId, 'hello')
-    expect(managed.lastTurnFailure?.code).toBe('session_worker_exited')
 
+    // Observable proxy for "the failure was marked": the NEXT prompt disposes
+    // the failed instance and rebuilds — the flag itself is not asserted here.
     await sm.sendMessage(sessionId, 'hello again')
     expect(agentA.disposed).toBe(true)
     expect(builds).toHaveLength(1)
     expect((managed.agent as FakeAgent).chatCalls).toBe(1)
-    expect(managed.lastTurnFailure).toBeUndefined()
   }, 20_000)
 
   it('successful turns REUSE the agent instance — no rebuild, no disposal (REC-04)', async () => {
@@ -316,22 +335,21 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
     managed.agent = agentA
     const builds = installAgentFactory(managed)
 
-    // The chat-loop catch owns the failure: cleanup runs ('error' reason),
-    // processing stops, and the failure is marked.
+    // The chat-loop catch owns the failure: cleanup runs ('error' reason) and
+    // processing stops. The failure IS marked — asserted through its
+    // observable proxy: the next prompt rebuilds instead of reusing.
     await sm.sendMessage(sessionId, 'hello')
     expect(agentA.chatCalls).toBe(1)
-    expect(managed.lastTurnFailure).toBeDefined()
     expect(managed.isProcessing).toBe(false)
 
     await sm.sendMessage(sessionId, 'hello again')
     expect(agentA.disposed).toBe(true)
     expect(builds).toHaveLength(1)
-    expect(managed.lastTurnFailure).toBeUndefined()
   }, 20_000)
 
   it('a dead runtime is rebuilt even without a failure flag', async () => {
     const sessionId = 'recovery-dead-runtime'
-    const managed = buildSession(sessionId) as unknown as { agent?: FakeAgent; lastTurnFailure?: { code?: string; at: number } }
+    const managed = buildSession(sessionId) as unknown as { agent?: FakeAgent }
     const agentA = makeFakeAgent({ runtimeHealthy: false, yields: [{ type: 'complete' }] })
     managed.agent = agentA
     const builds = installAgentFactory(managed)
@@ -342,6 +360,69 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
     expect(agentA.disposed).toBe(true)
     expect(builds).toHaveLength(1)
     expect((managed.agent as FakeAgent).chatCalls).toBe(1)
-    expect(managed.lastTurnFailure).toBeUndefined()
+
+    // The health-recovery path itself must not have marked a failure: the
+    // FOLLOW-UP send reuses the rebuilt instance (no second disposal/build).
+    await sm.sendMessage(sessionId, 'second')
+    expect(builds).toHaveLength(1)
+    expect((managed.agent as FakeAgent).chatCalls).toBe(2)
+    expect((managed.agent as FakeAgent).disposed).toBe(false)
+  }, 20_000)
+
+  it('rebuild preserves the persisted sdkSessionId — the new backend is constructed for the SAME SDK session', async () => {
+    const sessionId = 'recovery-sdk-session-id'
+    const managed = buildSession(sessionId) as unknown as { agent?: FakeAgent; sdkSessionId?: string }
+    const agentA = makeFakeAgent({
+      yields: [
+        { type: 'typed_error', error: { code: 'billing_error', title: 'Payment Required', message: 'Your account has a billing issue.', actions: [], canRetry: false } },
+        { type: 'complete' },
+      ],
+    })
+    managed.agent = agentA
+    // Turn 0 left a persisted SDK session id (the conversation the rebuilt
+    // backend must resume).
+    managed.sdkSessionId = 'sdk-persisted-abc123'
+    const sdkSessionIdAtBuild: string[] = []
+    const builds = installAgentFactory(managed, {}, sdkSessionIdAtBuild)
+
+    await sm.sendMessage(sessionId, 'hello')
+    await sm.sendMessage(sessionId, 'hello again')
+
+    expect(agentA.disposed).toBe(true)
+    expect(builds).toHaveLength(1)
+    // The rebuilt agent is constructed while the session STILL carries the
+    // persisted sdkSessionId — the teardown+rebuild cycle must not wipe it.
+    // (constructAgentUnlocked passes managed.sdkSessionId through to the
+    // backend config — SessionManager.ts sessionConfig.sdkSessionId — so the
+    // recovered agent resumes the same conversation instead of forking a new
+    // empty one.)
+    expect(sdkSessionIdAtBuild).toEqual(['sdk-persisted-abc123'])
+    expect(managed.sdkSessionId).toBe('sdk-persisted-abc123')
+  }, 20_000)
+
+  it('disposal failure keeps the failure flag, retains the cached agent, and resets processing (prepError path)', async () => {
+    const sessionId = 'recovery-disposal-failure'
+    const managed = buildSession(sessionId) as unknown as { agent?: FakeAgent; lastTurnFailure?: { code?: string; at: number }; isProcessing: boolean; sdkSessionId?: string }
+    const agentA = makeFakeAgent({ yields: [{ type: 'complete' }] })
+    managed.agent = agentA
+    // ARRANGE the failed-turn state the recovery consumes (the flag is the
+    // recovery's input, not the behavior under test here).
+    managed.lastTurnFailure = { code: 'billing_error', at: Date.now() }
+    // Strict disposal fails — the error must propagate, never be swallowed.
+    ;(agentA as Record<string, unknown>).disposeForRestart = async () => {
+      throw new Error('dispose wedged')
+    }
+    const builds = installAgentFactory(managed)
+
+    // The pre-chat bootstrap catch stops processing with 'error' and rethrows.
+    await expect(sm.sendMessage(sessionId, 'hello')).rejects.toThrow('dispose wedged')
+
+    // Processing is released for the user (isProcessing false), a successor is
+    // NEVER built over retained faces, and the failure mark survives for the
+    // next retry (including its failure class).
+    expect(managed.isProcessing).toBe(false)
+    expect(managed.lastTurnFailure?.code).toBe('billing_error')
+    expect(builds).toHaveLength(0)
+    expect(managed.agent).toBe(agentA)
   }, 20_000)
 })

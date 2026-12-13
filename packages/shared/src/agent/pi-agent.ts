@@ -240,6 +240,12 @@ export class PiAgent extends BaseAgent {
 
   // Subprocess process handle
   private subprocess: ChildProcess | null = null;
+  // POO-247 review: children that killSubprocess / killSubprocessGracefully
+  // are killing ON PURPOSE. Registered BEFORE the SIGTERM is sent so the
+  // child's (possibly delayed) exit event can distinguish an intentional
+  // teardown from a genuine self-death — even after a stale child was
+  // replaced by a fresh spawn and `this.subprocess` no longer refers to it.
+  private intentionallyKilledChildren = new WeakSet<ChildProcess>();
   private readline: ReadlineInterface | null = null;
   private subprocessReady: Promise<void> | null = null;
   private subprocessReadyResolve: (() => void) | null = null;
@@ -615,7 +621,7 @@ export class PiAgent extends BaseAgent {
 
     // Handle subprocess exit
     child.on('exit', (code, signal) => {
-      this.handleSubprocessExit(code, signal);
+      this.handleSubprocessExit(child, code, signal);
     });
 
     child.on('error', (error) => {
@@ -2180,14 +2186,30 @@ export class PiAgent extends BaseAgent {
 
   /**
    * Handle subprocess exit.
+   *
+   * POO-247 review: the exiting child is passed in explicitly. Two guards:
+   * 1. If `this.subprocess` points at a DIFFERENT (newer) child, this is a
+   *    STALE child's delayed exit (killSubprocess → spawnSubprocess race) —
+   *    ignore it entirely so it cannot clobber the new subprocess handle or
+   *    interrupt the active turn.
+   * 2. An intentional teardown (killSubprocess / killSubprocessGracefully)
+   *    registers the child in `intentionallyKilledChildren` BEFORE sending
+   *    SIGTERM — the handle may still be non-null at exit time (graceful
+   *    teardown nulls it only after awaiting exit), so the WeakSet, not the
+   *    handle, decides whether this death was self-inflicted.
    */
-  private handleSubprocessExit(code: number | null, signal: string | null): void {
+  private handleSubprocessExit(child: ChildProcess, code: number | null, signal: string | null): void {
     this.debug(`Pi subprocess exited: code=${code}, signal=${signal}`);
 
-    // POO-247: an intentional teardown (killSubprocess / killSubprocessGracefully)
-    // nulls the handle BEFORE the child's exit event arrives — a non-null handle
-    // at exit entry means the subprocess died ON ITS OWN.
-    const intentionalTeardown = this.subprocess === null;
+    // Guard 1: a stale child's exit must not touch the CURRENT subprocess.
+    if (this.subprocess !== null && this.subprocess !== child) {
+      this.debug('Ignoring stale subprocess exit — a newer subprocess is already active');
+      return;
+    }
+
+    // Guard 2: intentional teardown (destroy/reconnect/dispose-for-restart) is
+    // a planned death — never mark the runtime unhealthy or fail the turn.
+    const intentionalTeardown = this.intentionallyKilledChildren.has(child);
 
     this.subprocess = null;
     this.readline = null;
@@ -2196,17 +2218,23 @@ export class PiAgent extends BaseAgent {
     this.subprocessReadyResolve = null;
     this.unexpectedSubprocessExit = !intentionalTeardown;
 
-    // If we were processing, emit error + complete
+    // If we were processing: a genuine mid-turn death ends the turn with a
+    // typed session_worker_exited. An INTENTIONAL teardown (dispose/clearHistory/
+    // reconnect/setWorkspace while a turn is active) must not surface a spurious
+    // error — but the queue still completes so a parked drain() consumer ends
+    // cleanly instead of hanging (the pre-POO-247 termination guarantee).
     if (this._isProcessing) {
-      const exitReason = signal ? `signal ${signal}` : `code ${code}`;
-      // POO-247: the session's OWN worker died mid-turn — a local lifecycle
-      // failure, not an upstream outage. Classify it honestly
-      // (session_worker_exited) so the user's retry rebuilds the worker
-      // instead of waiting out a "Service Error" that never resolves.
-      this.eventQueue.enqueue({
-        type: 'typed_error',
-        error: sessionWorkerExitedError(`Pi subprocess exited unexpectedly (${exitReason})`),
-      });
+      if (!intentionalTeardown) {
+        const exitReason = signal ? `signal ${signal}` : `code ${code}`;
+        // POO-247: the session's OWN worker died mid-turn — a local lifecycle
+        // failure, not an upstream outage. Classify it honestly
+        // (session_worker_exited) so the user's retry rebuilds the worker
+        // instead of waiting out a "Service Error" that never resolves.
+        this.eventQueue.enqueue({
+          type: 'typed_error',
+          error: sessionWorkerExitedError(`Pi subprocess exited unexpectedly (${exitReason})`),
+        });
+      }
       this.eventQueue.complete();
     }
 
@@ -2985,6 +3013,9 @@ export class PiAgent extends BaseAgent {
       // stdin may already be closed
     }
 
+    // POO-247 review: mark the child as intentionally killed BEFORE the signal
+    // so its exit event is classified as a planned teardown, not a self-death.
+    this.intentionallyKilledChildren.add(child);
     child.kill('SIGTERM');
     let result = await Promise.race([
       waitForExit,
@@ -3035,6 +3066,10 @@ export class PiAgent extends BaseAgent {
       } catch {
         // stdin may already be closed
       }
+      // POO-247 review: register BEFORE the SIGTERM so the child's exit event
+      // (which may arrive while a NEW subprocess is already spawned) is
+      // classified as an intentional teardown.
+      this.intentionallyKilledChildren.add(this.subprocess);
       this.subprocess.kill('SIGTERM');
       this.subprocess = null;
     }

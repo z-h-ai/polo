@@ -11842,6 +11842,14 @@ export class SessionManager implements ISessionManager {
                   details: errorMessage.errorDetails,
                 },
               }, managed.workspace.id)
+              // POO-247 review: this typed_error is constructed HERE and never
+              // passes through processEvent's typed_error case, so without an
+              // explicit mark the turn ends in error with no lastTurnFailure
+              // and the next prompt would reuse the same agent instance.
+              managed.lastTurnFailure = {
+                code: isImageError ? 'image_too_large' : 'invalid_request',
+                at: Date.now(),
+              }
             }
           }
 
@@ -12109,6 +12117,12 @@ export class SessionManager implements ISessionManager {
     setTimeout(() => {
       if (managed.stopRequested && managed.isProcessing) {
         sessionLog.warn('Generator did not complete after stop request, forcing cleanup')
+        // POO-247 review: a force-cleared generator is an ABNORMAL turn end —
+        // the cached runtime may be wedged. Mark the failure so the next
+        // prompt rebuilds the agent instead of reusing the stuck instance.
+        // (The user-initiated 'interrupted' path intentionally does NOT mark:
+        // a soft interrupt leaves a healthy runtime worth reusing.)
+        managed.lastTurnFailure = { code: 'timeout', at: Date.now() }
         this.onProcessingStopped(sessionId, 'timeout')
       }
     }, 5000)

@@ -85,9 +85,11 @@ describe('parseError local session-worker-exit classification (POO-247)', () => 
   it('maps Pi subprocess exit texts to session_worker_exited', () => {
     const parsed = parseError(new Error('Pi subprocess exited unexpectedly (code 1, signal null)'))
     expect(parsed.code).toBe('session_worker_exited')
-    // The raw exit text stays in the technical details (显示技术详情).
+    // The raw exit text rides originalError (renderer 显示技术详情 falls back
+    // to it when no details entry carries it — duplicating it into `details`
+    // made ChatDisplay print the same line twice).
     expect(parsed.originalError).toBe('Pi subprocess exited unexpectedly (code 1, signal null)')
-    expect(parsed.details?.some(d => d.includes('exited unexpectedly'))).toBe(true)
+    expect(parsed.details).toBeUndefined()
   })
 
   it('catches exit texts BEFORE the 5xx fallback (exit code digits are not HTTP statuses)', () => {
@@ -111,5 +113,51 @@ describe('parseError local session-worker-exit classification (POO-247)', () => 
     // process. Exit texts now honestly report the local lifecycle failure.
     const parsed = parseError(new Error('process exited with code 1 (bad api key file)'))
     expect(parsed.code).toBe('session_worker_exited')
+  })
+})
+
+describe('parseError classification priority over exit texts (POO-247 review)', () => {
+  // extractErrorMessages concatenates message+cause+stdout+stderr, so wrapped
+  // errors routinely mix an exit text with the UPSTREAM failure they carried.
+  // The session-worker branch sits AFTER the specific upstream classifications
+  // (proxy / 402 / 401 / 429) and BEFORE the generic 5xx fallback — an exit
+  // code is not an HTTP status, but a real billing/auth/rate-limit/proxy
+  // failure must never be swallowed by the local-exit branch (which skips
+  // attemptAuthRetry for 401 and the POO-177 billing latch for 402).
+  it('exit text mixed with 402 Payment Required classifies as billing_error', () => {
+    const parsed = parseError(new Error('process exited with code 1: 402 Payment Required'))
+    expect(parsed.code).toBe('billing_error')
+  })
+
+  it('exit text mixed with stdout carrying 402 classifies as billing_error', () => {
+    const error = Object.assign(new Error('subprocess exited unexpectedly'), {
+      stdout: 'API Error: 402 {"error":{"message":"Payment required"}}',
+    })
+    const parsed = parseError(error)
+    expect(parsed.code).toBe('billing_error')
+  })
+
+  it('exit text mixed with 401 classifies as the invalid_api_key path', () => {
+    const parsed = parseError(new Error('process exited with code 1: 401 Unauthorized (invalid api key)'))
+    expect(parsed.code).toBe('invalid_api_key')
+  })
+
+  it('exit text mixed with 429 classifies as rate_limited', () => {
+    const parsed = parseError(new Error('worker exited with code 1: 429 Too Many Requests'))
+    expect(parsed.code).toBe('rate_limited')
+  })
+
+  it('an HTML proxy page that mentions a subprocess still classifies as proxy_error', () => {
+    const parsed = parseError(new Error(
+      '<html><head><title>502 Bad Gateway</title></head><body><h1>proxy subprocess exited unexpectedly</h1><center>cloudflare</center></body></html>',
+    ))
+    expect(parsed.code).toBe('proxy_error')
+  })
+
+  it('"Unknown subprocess error" (a LIVE backend erroring without a message) is NOT session_worker_exited', () => {
+    // pi-agent.ts defaults a message-less {type:'error'} event to this text.
+    // A running worker emitting an error must not be classified as a dead one.
+    const parsed = parseError(new Error('Unknown subprocess error'))
+    expect(parsed.code).not.toBe('session_worker_exited')
   })
 })
