@@ -55,6 +55,7 @@ import {
   checkResumeLabel,
   checkStageFreshness,
   chatTextEnvSignals,
+  chatTextLooksLikeError,
   clickTextButton,
   closeSettings,
   composerText,
@@ -89,6 +90,7 @@ import {
   readThread,
   readThreadText,
   readToggleRows,
+  recordsWithinWindow,
   requestUserInputFacts,
   restartPreserve,
   screenshotTo,
@@ -232,6 +234,8 @@ async function collectEnvSignals(input: {
   userNeedle: string
   startedAtMs: number
   chatText: string
+  /** R3：只归属 timestamp ≥ afterMs 的记录（特征词会串回合时用，如 card-click）。 */
+  afterMs?: number
 }): Promise<{ signals: EnvSignalFinding[]; realReply: boolean | null }> {
   const signals: EnvSignalFinding[] = [...chatTextEnvSignals(input.chatText)]
   let realReply: boolean | null = null
@@ -243,7 +247,9 @@ async function collectEnvSignals(input: {
       for (const extra of found.extras) {
         try { texts.push(readFileSync(extra.path, 'utf8')) } catch { /* 读不了就跳过 */ }
       }
-      const records = texts.flatMap((text) => parseSessionJsonl(text).records)
+      const records = input.afterMs !== undefined
+        ? recordsWithinWindow(texts.flatMap((text) => parseSessionJsonl(text).records), input.afterMs)
+        : texts.flatMap((text) => parseSessionJsonl(text).records)
       signals.push(...envSignalsFromSessionRecords(records, { userNeedle: input.userNeedle }))
       realReply = turnHasRealAssistantReply(records, input.userNeedle)
     }
@@ -274,7 +280,9 @@ function turnEnvBlocked(input: {
     signals: input.signals,
     realReply: input.realReply,
     chatReplyChars: input.lastTurnText.trim().length,
-    chatTextHasErrorSignal: chatTextEnvSignals(input.lastTurnText).length > 0,
+    // R1：报错样文案的判定面是白名单 + 服务错误 + 横幅字样（chatTextLooksLikeError）——
+    // 长篇非白名单报错（如 76 字 Service Error）不得豁免一个没有真实回答的回合。
+    chatTextHasErrorSignal: chatTextLooksLikeError(input.lastTurnText),
   })
 }
 
@@ -443,6 +451,15 @@ async function cmdConverse(argv: string[]): Promise<void> {
     try { existing = JSON.parse(readFileSync(join(converseDir, 'summary.json'), 'utf8')) as Record<string, unknown> } catch { /* 没有已有 summary */ }
     const labelIssue = checkResumeLabel(existing?.run_label, runLabel ?? null)
     if (labelIssue) throw new LiveAdminError(labelIssue.code, labelIssue.message, 2)
+    // R8：旧版 summary（schema_version !== 2）没有环境信号/真实回答/窗格收口字段，补跑
+    // 合并会产出「半新半旧」的混版证据（conclude 对旧版阶段整体拒绝）——连接前拒绝。
+    if (existing && existing.schema_version !== STEP_SCHEMA_VERSION) {
+      throw new LiveAdminError(
+        'USAGE_ERROR',
+        `已有 converse/summary.json 的 schema_version=${String(existing.schema_version)} 不是 ${STEP_SCHEMA_VERSION}（旧版旅程产生），--only named-skill 补跑会合并出混版证据；用当前旅程完整重跑 converse（同一 --label 换新目录）`,
+        2,
+      )
+    }
   }
 
   const { cdp, main } = await connectMain(pointer.session)
@@ -771,27 +788,35 @@ async function cmdConverse(argv: string[]): Promise<void> {
       const failed = turnFailed(afterReading, { sawRunning: turn.sawRunning, before: beforeReading })
       // N15：card-click 轮同样做环境信号汇总，并按统一口径判定（命中信号且本回合没有
       // 真实助手回答才算环境受阻；被容错的接口 500 出现在健康回合里不拦）。
+      // R3：按钮提示词是卡片请求原文的子串（特征词会命中所有回合），归属改按时间窗：
+      // 只认本次点击（clickStartedAt）之后落盘的记录，不让早前回合的错误/回答串到本轮。
       const { signals: clickEnvSignals, realReply: clickRealReply } = await collectEnvSignals({
         instanceDir: pointer.instanceDir,
         sessionId: clickSessionId,
         userNeedle: promptText.slice(0, 20),
         startedAtMs: clickStartedAt,
         chatText: afterReading.lastTurnText || afterReading.text.slice(-1500),
+        afterMs: clickStartedAt,
       })
       const envBlocked = turnEnvBlocked({ signals: clickEnvSignals, realReply: clickRealReply, lastTurnText: afterReading.lastTurnText })
+      // R4：聊天主窗格读数失败 → CHAT_PANE_READ_FAILED（环境码，not_run 类）。userMessages
+      // 计数是全文档读数，窗格解析失败时 auto_send / last_user_head_matches 不可信，
+      // 不得拿它们判产品失败码。
+      const paneReadFailed = afterReading.chat_pane_ok === false
       const turnCompleted = turn.sawRunning && !turn.timedOut && !failed
-      const passed = autoSend && lastHeadMatches && turnCompleted && !envBlocked
+      const passed = autoSend && lastHeadMatches && turnCompleted && !envBlocked && !paneReadFailed
       const outcome: StepOutcome = {
         name: 'card-click',
         passed,
-        // N11：环境受阻的码先于产品失败码（报错回合里「点击没发出去」多半是环境后果，
-        // judge 据此记 not_run 而不是 failed）。
+        // N11：环境受阻/读数失败的码先于产品失败码（报错回合里「点击没发出去」多半是
+        // 环境后果，judge 据此记 not_run 而不是 failed）。
         code: turn.timedOut ? 'TURN_TIMEOUT'
           : failed ? 'TURN_FAILED'
             : envBlocked ? ENV_BLOCKED_CODE
-              : passed ? undefined
-                : !autoSend ? 'CLICK_DID_NOT_SEND'
-                  : !lastHeadMatches ? 'CLICK_PROMPT_MISMATCH' : 'TURN_NOT_COMPLETED',
+              : paneReadFailed ? CHAT_PANE_READ_FAILED
+                : passed ? undefined
+                  : !autoSend ? 'CLICK_DID_NOT_SEND'
+                    : !lastHeadMatches ? 'CLICK_PROMPT_MISMATCH' : 'TURN_NOT_COMPLETED',
         button: buttonText,
         button_prompt: promptText.slice(0, 200),
         auto_send: autoSend,
@@ -1069,9 +1094,10 @@ function fallbackFormOf(replyChars: number, webviewsDelta: number, cardSeen: boo
 }
 
 /**
- * E：该回合是否有真实的助手回答（与 turnToolsFacts 同一条解析路）。取不到时是 null
- * （未知）——探测回合必须有真实的（非 synthetic、非 API 错误、非空）助手消息才算数，
- * 报错文字不算回答；未知也不得判 passed。
+ * E/R9：该回合是否有真实的助手回答（与 turnToolsFacts 同一条解析路）。取不到时是 null
+ * （未知）——通过闸只认会话日志口径的真实助手回答（非 synthetic、非中间态、非空、
+ * stopReason 不是 error/toolUse/aborted 的助手记录），报错文字不算回答；未知也不得判
+ * passed（日志读不到时 conclude 才退回聊天区口径）。
  */
 async function turnRealReplyFacts(instanceDir: string, sessionId: string | null, userNeedle: string): Promise<boolean | null> {
   if (!sessionId) return null

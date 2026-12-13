@@ -493,6 +493,13 @@ export const ENV_ERROR_TEXT_PATTERN = new RegExp([
   '显示技术详情',
 ].join('|'))
 
+/**
+ * R5：type:'error' 记录的环境错误码族（鉴权、令牌、限流、服务、网络、计费、provider、
+ * proxy/gateway）。命中才算环境信号；invalid_request、sdk_binary_missing、
+ * data_policy_error、unknown_error 等不命中——那些按产品证据走，不进环境信号。
+ */
+export const ENV_ERROR_CODE_FAMILY_PATTERN = /auth|token|credential|api[_-]?key|forbidden|unauthorized|permission|rate|limit|quota|throttl|timeout|network|server|service|billing|credit|payment|provider|upstream|proxy|gateway|unavailable|overloaded|capacity|signin_required|50[023]/i
+
 /** 一条环境故障信号（source 标来源；evidence 已脱敏、截断，可入档）。 */
 export interface EnvSignalFinding {
   /** 信号来源：chat_text=聊天区报错文字；session_log=synthetic/API 错误助手记录；diag_log=诊断日志 admin_request_failed。 */
@@ -541,8 +548,12 @@ export function envSignalsFromSessionRecords(
     for (const record of bucket.records) {
       const type = recordTypeOf(record)
       // N13：Polo 的类型化错误记录（type:'error' 带 errorCode；紧跟在本回合用户消息之后）。
+      // R5：只有环境错误码族（鉴权/令牌/限流/服务/网络/计费/provider/proxy）才算环境信号；
+      // invalid_request、sdk_binary_missing、data_policy_error、unknown_error 等按产品证据走。
+      // 缺 errorCode 的类型化错误记录保守收（宁滥勿漏）。
       if (type === 'error') {
         const errorCode = typeof record.errorCode === 'string' ? record.errorCode : ''
+        if (errorCode.length > 0 && !ENV_ERROR_CODE_FAMILY_PATTERN.test(errorCode)) continue
         const errorTitle = typeof record.errorTitle === 'string' ? record.errorTitle
           : typeof record.content === 'string' ? record.content : ''
         findings.push({
@@ -570,7 +581,7 @@ export function envSignalsFromSessionRecords(
       })
     }
   }
-  return findings.slice(0, 6)
+  return findings.slice(0, 12)
 }
 
 /**
@@ -594,11 +605,14 @@ export function turnHasRealAssistantReply(records: ReadonlyArray<SessionRecord>,
 }
 
 /**
- * 统一口径（复审）：「环境受阻」= 本回合没有真实的助手回答，且命中任一环境信号。
- * 真实回答 = 会话日志口径（turnHasRealAssistantReply === true）或聊天区口径（本回合新增
- * 助手正文 ≥ 20 字且不含报错文案）。命中信号但本回合有真实回答 → 不算环境受阻，照常判定：
- * 「Token expired, refreshing session…」可能出现在刷新成功后的健康回合里；被客户端容错的
- * 接口 500（artifact-policies 等）也会出现在健康回合里——都不许把健康回合拦成受阻。
+ * 统一口径（复审 R1 收口）：「环境受阻」= 本回合没有真实的助手回答，且命中任一环境信号。
+ * 会话日志口径（turnHasRealAssistantReply）优先：明确 false（本回合只有错误记录）→ 直接受阻，
+ * 聊天区文字不得翻案——「不含报错文案」只排除白名单 6 条，Service Error / 限流等长篇报错
+ * 不在其中，拿它豁免会把服务错误回合判成健康（旧缺陷：76 字 Service Error 豁免了日志 false）。
+ * 聊天区口径（本回合新增正文 ≥ 20 字且不含报错样文案）只在日志读不到/归属不到（null）时兜底。
+ * 命中信号但日志确认有真实回答 → 不算环境受阻，照常判定：「Token expired, refreshing
+ * session…」可能出现在刷新成功后的健康回合里；被客户端容错的接口 500（artifact-policies
+ * 等）也会出现在健康回合里——都不许把健康回合拦成受阻。
  */
 export interface EnvBlockedDecisionInput {
   /** 汇总到的环境信号（①聊天区报错文案 ②会话日志错误记录 ③diag.log）。 */
@@ -607,15 +621,17 @@ export interface EnvBlockedDecisionInput {
   realReply: boolean | null
   /** 聊天区口径：本回合新增助手正文字数（lastTurnText，窗格解析失败时为 0）。 */
   chatReplyChars: number
-  /** 聊天区文字本身是否命中报错文案（命中时聊天区口径不算真实回答）。 */
+  /** 聊天区文字是否带报错样文案（chatTextLooksLikeError：白名单 + 服务错误 + 横幅字样）。 */
   chatTextHasErrorSignal: boolean
 }
 
 export function envBlockedDecision(input: EnvBlockedDecisionInput): boolean {
   if (input.signals.length === 0) return false
-  const chatReplyOk = input.chatReplyChars >= 20 && !input.chatTextHasErrorSignal
-  const hasRealReply = input.realReply === true || chatReplyOk
-  return !hasRealReply
+  // 日志口径明确 false（本回合只有错误记录）→ 直接受阻，聊天区文字不翻案（R1）。
+  if (input.realReply === false) return true
+  if (input.realReply === true) return false
+  // realReply === null（日志不可用/归属不到）：聊天区口径兜底。
+  return !(input.chatReplyChars >= 20 && !input.chatTextHasErrorSignal)
 }
 
 /** 按用户消息边界把记录分桶（与 groupTurns 同边界），收集每桶内的记录（助手话/错误记录）。 */
@@ -632,6 +648,15 @@ function bucketTurnRecords(records: ReadonlyArray<SessionRecord>): Array<{ userT
     current.records.push(record)
   }
   return buckets
+}
+
+/**
+ * R3：按时间窗（毫秒 timestamp ≥ afterMs）过滤会话记录——特征词会串回合时（card-click
+ * 的按钮提示词是卡片请求原文的子串），用「本回合开始之后落盘的记录」归属；没有 timestamp
+ * 的记录保留（宁滥勿漏：这些记录多数来自不落 timestamp 的旧转录形态）。
+ */
+export function recordsWithinWindow(records: ReadonlyArray<SessionRecord>, afterMs: number): SessionRecord[] {
+  return records.filter((record) => typeof record.timestamp !== 'number' || record.timestamp >= afterMs)
 }
 
 /** 记录类型（Polo 用 type，兼容 role）。 */
@@ -676,19 +701,26 @@ const assistantContentOf = (record: SessionRecord): string | unknown[] | undefin
 }
 
 /**
- * N14：真实助手回答记录——非 synthetic、非 API 错误、非中间态（isIntermediate !== true）、
- * content 非空、stopReason !== 'error'。占位记录（中间话、空 content、错误停止）都不算。
+ * N14/R2：真实助手回答记录——非 synthetic、非 API 错误、非中间态（isIntermediate !== true）、
+ * content 非空、stopReason 不是 error/toolUse/aborted。占位记录（中间话、空 content、错误
+ * 停止、纯工具/思考轮）都不算：Pi 转录的块数组必须有至少一个非空 type:'text' 块——只有
+ * toolCall/thinking 块的记录是工具轮或思考轮，不是对用户的回答。
  */
 const recordIsRealAssistantReply = (record: SessionRecord): boolean => {
   if (!recordIsAssistantish(record)) return false
   if (assistantModelOf(record) === '<synthetic>') return false
   if (record.isApiErrorMessage === true) return false
-  if (assistantStopReasonOf(record) === 'error') return false
+  const stopReason = assistantStopReasonOf(record)
+  if (stopReason === 'error' || stopReason === 'toolUse' || stopReason === 'aborted') return false
   if (record.isIntermediate === true) return false
   const content = assistantContentOf(record)
   if (content === undefined) return false
   if (typeof content === 'string') return content.trim().length > 0
-  return content.length > 0
+  return content.some((block) => {
+    if (!block || typeof block !== 'object') return false
+    const typed = block as Record<string, unknown>
+    return typed.type === 'text' && typeof typed.text === 'string' && typed.text.trim().length > 0
+  })
 }
 
 /** E-3 的一行诊断日志解析结果。 */
@@ -757,7 +789,7 @@ export function envSignalsFromDiagLog(text: string, opts?: { afterMs?: number })
       evidence: envEvidenceClip(`admin_request_failed path=${pathTemplate} status=${status ?? '?'} errorCode=${errorCode || '?'} ts=${ts ?? '?'}`),
     })
   }
-  return findings.slice(0, 6)
+  return findings.slice(0, 12)
 }
 
 // ------------------------------------------------------------------ 纯函数：注入 CDP 的表达式片段
@@ -851,6 +883,20 @@ export const ENVIRONMENT_BLOCKED_REASON = 'ENVIRONMENT_BLOCKED'
 export const STEP_SCHEMA_VERSION = 2
 /** 轮次失败的「服务错误」文案表（turnFailed 与 CLI 的 service_error 字段共用一份，N20 对齐）。 */
 export const SERVICE_ERROR_PATTERN = /Service Error|服务暂时不可用|temporarily unavailable/i
+/** 轮次失败判定的横幅字样（turnFailed 用；R1 让聊天区报错判定共享同一张表）。 */
+export const TURN_BANNER_PATTERN = /失败|错误|限流|rate.?limit|稍后再试|暂时无法/i
+
+/**
+ * R1：聊天区文字是否带「报错样」文案——ENV_ERROR_TEXT_PATTERN 白名单之外，再收服务错误
+ * 文案（SERVICE_ERROR_PATTERN）与横幅字样（TURN_BANNER_PATTERN）。envBlockedDecision 的
+ * chatTextHasErrorSignal 一律从这里算：长篇非白名单报错（如 76 字 Service Error）不得把
+ * 没有真实回答的回合豁免成健康。
+ */
+export function chatTextLooksLikeError(text: string): boolean {
+  const trimmed = (text || '').replace(/\s+/g, ' ')
+  if (trimmed.length === 0) return false
+  return ENV_ERROR_TEXT_PATTERN.test(trimmed) || SERVICE_ERROR_PATTERN.test(trimmed) || TURN_BANNER_PATTERN.test(trimmed)
+}
 
 /**
  * 环境类错误码全集（判定用）：TURN_ENV_CODES 之外再收 CHAT_PANE_READ_FAILED（N1 读数失败）
@@ -1010,7 +1056,7 @@ function envBlockedConclusion(
     reason: ENVIRONMENT_BLOCKED_REASON,
     observed: `${why}——环境受阻（${ENVIRONMENT_BLOCKED_REASON}），不是产品失败，也不是通过${tokenRevokedNote}`,
     evidence,
-    ...(envEvidence && envEvidence.length > 0 ? { env_evidence: envEvidence.slice(0, 6) } : {}),
+    ...(envEvidence && envEvidence.length > 0 ? { env_evidence: envEvidence.slice(0, 12) } : {}),
   }
 }
 
@@ -1021,23 +1067,27 @@ const envEvidenceOf = (step: { env_evidence?: string[] } | null | undefined): st
 /**
  * N16 兜底：未通过的步骤（没有环境受阻标记、也没有真实回答确认）里扫类型化报错文案——
  * 旧版结果没跑过环境信号扫描时，报错文字至少把「产品失败」拦回 not_run（绝不判 failed）。
- * real_assistant_reply === true 的新版结果不兜底（健康回合里可能有刷新提示等残留文案）。
+ * real_assistant_reply === true 的结果不兜底（健康回合里可能有刷新提示等残留文案）。
+ * R6：schema_version === 2 的新版结果不兜底——它们已经跑过环境信号扫描（报错回合 CLI 会
+ * 直接落 ENV_BLOCKED），而且 thread_text_tail 是整条会话尾窗，会拿早前回合的报错文字把
+ * 真产品失败拦成 not_run。兜底只服务旧版（无 schema_version 或非 2）的步骤结果。
  */
 function envTextFallbackFindings(
-  step: { passed?: boolean; code?: string | null; env_blocked?: boolean; real_assistant_reply?: boolean | null } | null | undefined,
+  step: { passed?: boolean; code?: string | null; env_blocked?: boolean; real_assistant_reply?: boolean | null; schema_version?: unknown } | null | undefined,
   texts: ReadonlyArray<unknown>,
 ): EnvSignalFinding[] {
   if (!step || step.passed !== false || isEnvBlockedStep(step) || step.real_assistant_reply === true) return []
+  if (step.schema_version === STEP_SCHEMA_VERSION) return []
   for (const text of texts) {
     if (typeof text === 'string' && ENV_ERROR_TEXT_PATTERN.test(text)) return chatTextEnvSignals(text)
   }
   return []
 }
 
-/** N17：converse 是否因环境受阻熔断（summary.aborted.reason 的口径）。 */
+/** N17：converse 是否因环境受阻熔断（summary.aborted.reason 的口径；R7 把 TURN_TIMEOUT 也算环境类）。 */
 function abortedEnvironmentally(converse: { aborted?: { reason?: unknown } | null } | null | undefined): string | null {
   const reason = typeof converse?.aborted?.reason === 'string' ? converse.aborted.reason : ''
-  return /ENV_BLOCKED|环境受阻|CHAT_PANE_READ_FAILED/.test(reason) ? reason : null
+  return /ENV_BLOCKED|环境受阻|CHAT_PANE_READ_FAILED|TURN_TIMEOUT/.test(reason) ? reason : null
 }
 
 /**
@@ -1302,6 +1352,12 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       if (isEnvBlockedStep(click)) {
         return envBlockedConclusion(base, `card-click 轮次环境受阻（code=${click.code ?? 'ENV_BLOCKED'}）`, ['converse/card-click/result.json'], envEvidenceOf(click))
       }
+      // R4：card-click 轮聊天主窗格读数失败 → 环境受阻（not_run）。userMessages 计数与
+      // 消息头是全文档读数，窗格解析失败时 auto_send / last_user_head_matches 不可信，
+      // 不得据此判 CLICK_DID_NOT_SEND / CLICK_PROMPT_MISMATCH（产品失败）。
+      if (click.chat_pane_ok === false) {
+        return envBlockedConclusion(base, 'card-click 轮聊天主窗格读数失败（N1：chat_pane_ok=false，本轮消息计数与窗格文字不可信）', ['converse/card-click/result.json'], envEvidenceOf(click))
+      }
       // N3：卡片在但按钮点不到（BUTTON_NOT_CLICKABLE）——点击失败本身可能是产品缺陷，
       // 记 failed（观测带错误码）；只有「卡片不存在」（CARD_NOT_FOUND/没点过按钮）才记 not_run。
       if (click.ran !== false && click.code === 'BUTTON_NOT_CLICKABLE'
@@ -1387,7 +1443,9 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
           !toolsRead ? '工具页读数缺或读失败（read_error）' : null,
           !chatRead ? '对话页读数缺或读失败（app1 步缺 chat_canvas / read_error）' : null,
         ].filter((piece) => piece !== null).join('，')
-        return { ...base, observed: `${detail}，无法核对 APPNAME-01 的「全界面无画布」要件，按 not_run 处理`, evidence: ['converse/app1/result.json', 'home-scan/result.json'] }
+        // R9：home-scan 证据由旧版旅程产生时写明需重跑（它被排除出「画布」核对，读数才缺）。
+        const legacyNote = legacyStages.includes('home-scan') ? '（home-scan 证据由旧版旅程产生，需用当前旅程重跑 home-scan）' : ''
+        return { ...base, observed: `${detail}${legacyNote}，无法核对 APPNAME-01 的「全界面无画布」要件，按 not_run 处理`, evidence: ['converse/app1/result.json', 'home-scan/result.json'] }
       }
       const allThreeNew = labels.app1.open === NEW_UI_LABELS.open && labels.app1.saveDevice === NEW_UI_LABELS.saveDevice && labels.app1.saveSpace === NEW_UI_LABELS.saveSpace
       const canvasAbsent = canvas.home === false && canvas.settings_tools === false && chatCanvas!.text_has_canvas === false
@@ -1492,7 +1550,7 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       if (inline.real_assistant_reply !== true || app.real_assistant_reply !== true) {
         return {
           ...base,
-          observed: `探测回合没有确认到真实的助手回答（关内联卡片侧=${String(inline.real_assistant_reply)}，关应用开关侧=${String(app.real_assistant_reply)}；统一口径：每个探测回合必须有真实的助手回答——非 synthetic、非中间态、非空、stopReason 不为 error 的助手记录，或聊天区本回合 ≥20 字且不含报错文案的正文——才算数），按 not_run 处理`,
+          observed: `探测回合没有确认到真实的助手回答（关内联卡片侧=${String(inline.real_assistant_reply)}，关应用开关侧=${String(app.real_assistant_reply)}；通过闸只认会话日志口径的真实助手回答（非 synthetic、非中间态、非空、stopReason 不是 error/toolUse/aborted 的助手记录）；日志读不到或归属不到本回合时，才退回聊天区口径（本回合 ≥20 字且不含报错样文案的新增正文）），按 not_run 处理`,
           evidence: ['toggles/result.json'],
         }
       }
