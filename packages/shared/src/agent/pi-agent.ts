@@ -325,9 +325,24 @@ export function formatActiveToolsHint(activeOnDemandNames: readonly string[]): s
   return [
     '<active_tools>',
     `Already loaded in this turn — their full definitions are in your tool list, so call these directly by name and do NOT call ${LOAD_TOOLS_TOOL_NAME} for them: ${activeOnDemandNames.join(', ')}`,
-    'Any <tool_catalog> tool not named here is not loaded yet.',
+    'At the start of this turn no other <tool_catalog> tool was loaded; load any other tool you need with load_tools first.',
     '</active_tools>',
   ].join('\n');
+}
+
+/**
+ * The model-facing user message of ONE turn (POO-349 CTX-04 follow-up,
+ * extracted for unit tests): attachments, then the message, then the
+ * <active_tools> hint LAST. An empty hint contributes no bytes at all — no
+ * separator, no trailing newline — so a turn without loaded on-demand tools
+ * (and every turn while the flow is off) is byte-identical to before.
+ */
+export function buildTurnUserMessage(
+  attachmentParts: readonly string[],
+  message: string,
+  activeToolsHint: string,
+): string {
+  return [...attachmentParts, message, activeToolsHint].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -374,8 +389,12 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
  * Pi proxy copies, and ONLY while the on-demand flow is active. The
  * `<tool_catalog>` summaries are unaffected (they read the description's first
  * sentence, which these trailing supplements never change).
+ *
+ * Exported for the POO-345 acceptance replay harness only: it assembles the
+ * ON-state proxy defs itself and must patch the same descriptions the host
+ * does, or Gate #3 exercises a prompt the product never sends.
  */
-const ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS: Record<string, string> = {
+export const ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS: Record<string, string> = {
   browser_tool: `Key operating points (the compact prompt carries no full Browser Tools section):
 - Core loop: \`open\` → \`navigate <url>\` → \`snapshot\` → \`click\`/\`fill\`/\`select\` on the returned @e refs.
 - Batch commands with semicolons in string mode (\`fill @e1 x; fill @e2 y; click @e3\`); a batch stops after navigation commands. Array mode preserves raw arguments exactly (recommended for semicolons, tabs, newlines).
@@ -3255,12 +3274,7 @@ export class PiAgent extends BaseAgent {
       // POO-349 CTX-04 follow-up: the <active_tools> hint rides LAST — it is
       // this turn's new bytes only, so the stable prefix and every earlier
       // message keep their cache.
-      const userParts = [
-        ...attachmentParts,
-        message,
-        onDemandActiveToolsHint,
-      ].filter(Boolean);
-      const userMessage = userParts.join('\n\n');
+      const userMessage = buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint);
 
       // Send prompt to subprocess
       const turnId = `turn-${++this.rpcIdCounter}`;

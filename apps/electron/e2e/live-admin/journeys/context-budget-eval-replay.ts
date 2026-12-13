@@ -20,13 +20,30 @@ import { randomUUID } from 'node:crypto';
 const REPO_ROOT = resolve(process.argv[2] ?? process.cwd());
 const OUT_FILE = process.argv[3] ?? '/Users/wow/.polo-acceptance/evidence/POO-345/gate3-eval-replay.json';
 // argv[4] 'all' | 'behavior-only' | 'replay-only' | 'probe'
-//   probe = ON-only targeted re-verification (e.g. scenario B × N on one model).
+//   replay-only = OFF+ON replay matrix, no behavior eval
+//   probe       = ON-only targeted re-verification (e.g. scenario B × N on one model)
 // argv[5] comma-separated replay scenario ids (default: all of B,D,F,G,H)
-// argv[6] repeat count for replay-only / probe runs (default 1)
+// argv[6] repeat count — ONLY meaningful for `probe` (default 1)
 // argv[7] comma-separated model ids (default: every available replay model)
+//
+// This script bills real staging models, so every argument is validated
+// strictly: a typo must fail loudly instead of silently falling back to the
+// full matrix or producing an empty "ok" report.
+const MODES = ['all', 'behavior-only', 'replay-only', 'probe'] as const;
+const REPLAY_MODEL_CANDIDATES = ['glm-5.3-flash', 'deepseek-chat'] as const;
 const MODE_ARG = process.argv[4] ?? 'all';
+if (!(MODES as readonly string[]).includes(MODE_ARG)) {
+  throw new Error(`Unknown mode "${MODE_ARG}" (expected one of: ${MODES.join(', ')})`);
+}
 const SCENARIO_FILTER = (process.argv[5] ?? '').split(',').map(s => s.trim()).filter(Boolean);
-const REPEAT = Math.max(1, Number(process.argv[6] ?? '1') || 1);
+const REPEAT_RAW = process.argv[6] ?? '1';
+const REPEAT = Number(REPEAT_RAW);
+if (!Number.isInteger(REPEAT) || REPEAT < 1) {
+  throw new Error(`Repeat count must be a positive integer, got "${REPEAT_RAW}"`);
+}
+if (REPEAT > 1 && MODE_ARG !== 'probe') {
+  throw new Error(`Repeat count (${REPEAT}) is only supported in probe mode; "${MODE_ARG}" always runs each session once`);
+}
 const MODEL_FILTER = (process.argv[7] ?? '').split(',').map(s => s.trim()).filter(Boolean);
 const STAGING_ADMIN_URL = 'https://staging.admin.z-h-ai.com/';
 
@@ -67,12 +84,14 @@ for (const def of SESSION_TOOL_DEFS) {
 
 // 1. Resolve real staging managed connection & start billing proxy
 // The client identity version is the version under test (single source of
-// truth) — never a literal, so a release run reports its own version.
-setAdminClientIdentity({
-  version: (JSON.parse(readFileSync(join(REPO_ROOT, 'apps/electron/package.json'), 'utf-8')) as { version: string }).version,
-  os: process.platform,
-  arch: process.arch,
-});
+// truth) — never a literal, so a release run reports its own version. A
+// refused identity (version outside the server's segment pattern) must fail
+// the run: otherwise staging would attribute every request to an anonymous
+// client while the report claims the real version.
+const CLIENT_VERSION = (JSON.parse(readFileSync(join(REPO_ROOT, 'apps/electron/package.json'), 'utf-8')) as { version: string }).version;
+if (!setAdminClientIdentity({ version: CLIENT_VERSION, os: process.platform, arch: process.arch })) {
+  throw new Error(`Admin client identity refused for version "${CLIENT_VERSION}"`);
+}
 const profile = await loadAccountProfile('enterprise');
 const admin = new AdminClient(STAGING_ADMIN_URL);
 const loginResp = await admin.login(profile.identifier, profile.password);
@@ -269,10 +288,17 @@ async function runPackagedSession(opts: {
     allowProjectContext: true,
     includeLoadTools: isOn,
   });
-  if (isOn && ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS) {
+  // POO-345 fidelity: the real host patches the Pi proxy descriptions with the
+  // migrated usage notes while the on-demand flow is active. The map used to
+  // be module-private, so this import was silently `undefined` and Gate #3
+  // ran ON sessions without them — fail loudly instead of drifting again.
+  if (isOn) {
+    if (!ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS || Object.keys(ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS).length === 0) {
+      throw new Error('ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS is not exported by packages/shared/src/agent/pi-agent.ts — the ON replay would not match the product');
+    }
     for (const def of sessionDefs) {
       const bare = def.name.slice(PREFIX.length);
-      const supplement = (ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS as Record<string, string>)[bare];
+      const supplement = ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS[bare];
       if (supplement) def.description = `${def.description}\n\n${supplement}`;
     }
   }
@@ -620,16 +646,9 @@ const BEHAVIOR_TASKS: Array<{
   { id: 'T12', target: 'quarterly-report', kind: 'skill', prompt: '请先了解并读取“季度财报汇总”（quarterly-report）技能的 SKILL.md 说明，然后只回复里面的 Confirm token。' },
 ];
 
-// Choose 2 provider families available in staging: GLM (`glm-5.3-flash`) + DeepSeek (`deepseek-chat`)
-const REPLAY_MODELS = ['glm-5.3-flash', 'deepseek-chat']
-  .filter(m => modelList.includes(m) && (MODEL_FILTER.length === 0 || MODEL_FILTER.includes(m)));
+// Behavior eval always runs on the staging default family
 const EVAL_MODEL = modelList.includes('glm-5.3-flash') ? 'glm-5.3-flash' : modelList[0]!;
 
-const UNKNOWN_SCENARIOS = SCENARIO_FILTER.filter(id => !REPLAY_SCENARIOS.some(sc => sc.id === id));
-if (UNKNOWN_SCENARIOS.length > 0) {
-  throw new Error(`Unknown replay scenario(s): ${UNKNOWN_SCENARIOS.join(', ')} (known: ${REPLAY_SCENARIOS.map(sc => sc.id).join(', ')})`);
-}
-const ACTIVE_SCENARIOS = REPLAY_SCENARIOS.filter(sc => SCENARIO_FILTER.length === 0 || SCENARIO_FILTER.includes(sc.id));
 const RUN_REPLAY = MODE_ARG !== 'behavior-only';
 const RUN_BEHAVIOR = MODE_ARG === 'all' || MODE_ARG === 'behavior-only';
 // probe = ON-only, REPEAT times, no OFF baseline: targeted re-verification of
@@ -637,7 +656,28 @@ const RUN_BEHAVIOR = MODE_ARG === 'all' || MODE_ARG === 'behavior-only';
 // mention-preloaded tool?") without paying for the whole matrix.
 const PROBE_ONLY = MODE_ARG === 'probe';
 
+
 try {
+  // Choose 2 provider families available in staging: GLM (`glm-5.3-flash`) + DeepSeek (`deepseek-chat`)
+  const UNKNOWN_MODELS = MODEL_FILTER.filter(m => !(REPLAY_MODEL_CANDIDATES as readonly string[]).includes(m));
+  if (UNKNOWN_MODELS.length > 0) {
+    throw new Error(`Unknown replay model(s): ${UNKNOWN_MODELS.join(', ')} (candidates: ${REPLAY_MODEL_CANDIDATES.join(', ')})`);
+  }
+  const REPLAY_MODELS = (REPLAY_MODEL_CANDIDATES as readonly string[])
+    .filter(m => modelList.includes(m) && (MODEL_FILTER.length === 0 || MODEL_FILTER.includes(m)));
+  if (RUN_REPLAY && REPLAY_MODELS.length === 0) {
+    throw new Error(`No replay model selected (filter: [${MODEL_FILTER.join(', ')}]; available in staging: [${modelList.join(', ')}])`);
+  }
+
+  const UNKNOWN_SCENARIOS = SCENARIO_FILTER.filter(id => !REPLAY_SCENARIOS.some(sc => sc.id === id));
+  if (UNKNOWN_SCENARIOS.length > 0) {
+    throw new Error(`Unknown replay scenario(s): ${UNKNOWN_SCENARIOS.join(', ')} (known: ${REPLAY_SCENARIOS.map(sc => sc.id).join(', ')})`);
+  }
+  const ACTIVE_SCENARIOS = REPLAY_SCENARIOS.filter(sc => SCENARIO_FILTER.length === 0 || SCENARIO_FILTER.includes(sc.id));
+  if (RUN_REPLAY && ACTIVE_SCENARIOS.length === 0) {
+    throw new Error('No replay scenario selected');
+  }
+
   console.error(`[gate3] mode=${MODE_ARG} replay=${RUN_REPLAY ? `${ACTIVE_SCENARIOS.map(sc => sc.id).join(',') || 'none'}×${PROBE_ONLY ? REPEAT : 1}` : 'skipped'} on models=[${(RUN_REPLAY ? REPLAY_MODELS : []).join(', ')}], behavior eval=${RUN_BEHAVIOR ? EVAL_MODEL : 'skipped'}`);
 
   // 1. Strengthened Cache Replay across BOTH provider families (skipped in behavior-only mode)
@@ -692,9 +732,9 @@ try {
       };
       console.error(
         `[gate3]   ${model} ${sc.id}: ` + (offRun
-          ? `OFF(miss=${offRun.usage?.totals.miss}, hit=${((offRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((offRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${offRun.wireMetrics[0]?.toolCount}) `
+          ? `OFF(miss=${offRun.usage?.totals.miss}, hit=${((offRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((offRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${offRun.wireMetrics[0]?.toolCount}) vs `
           : '')
-        + `vs ON(miss=${onRun.usage?.totals.miss}, hit=${((onRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((onRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${onRun.wireMetrics[0]?.toolCount}, called=[${onRun.toolCalls.map(t => t.bareName).join(',')}])`
+        + `ON(miss=${onRun.usage?.totals.miss}, hit=${((onRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((onRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${onRun.wireMetrics[0]?.toolCount}, called=[${onRun.toolCalls.map(t => t.bareName).join(',')}])`
         + (onRuns.length > 1 ? ` | runs called=[${onRuns.map(r => r.toolCalls.map(t => t.bareName).join('+') || '-').join(' ; ')}]` : ''),
       );
     }
@@ -772,8 +812,8 @@ try {
       offSuccessRate: behaviorTotal > 0 ? offPassCount / behaviorTotal : null,
       onSuccessRate: behaviorTotal > 0 ? onPassCount / behaviorTotal : null,
       deltaSuccessRate: behaviorTotal > 0 ? (onPassCount - offPassCount) / behaviorTotal : null,
-      toolSchemaValidOff: `${offToolValid}/10`,
-      toolSchemaValidOn: `${onToolValid}/10`,
+      toolSchemaValidOff: behaviorTotal > 0 ? `${offToolValid}/10` : null,
+      toolSchemaValidOn: behaviorTotal > 0 ? `${onToolValid}/10` : null,
       meetsBehaviorGate: behaviorTotal > 0 ? (onPassCount / behaviorTotal) >= (offPassCount / behaviorTotal) - 0.02 : null,
       tasks: behaviorTasks,
     },
@@ -789,8 +829,8 @@ try {
     behaviorSummary: {
       off: `${offPassCount}/${behaviorTotal}${behaviorTotal > 0 ? ` (${((offPassCount / behaviorTotal) * 100).toFixed(1)}%)` : ''}`,
       on: `${onPassCount}/${behaviorTotal}${behaviorTotal > 0 ? ` (${((onPassCount / behaviorTotal) * 100).toFixed(1)}%)` : ''}`,
-      toolSchemaValidOff: `${offToolValid}/10`,
-      toolSchemaValidOn: `${onToolValid}/10`,
+      toolSchemaValidOff: behaviorTotal > 0 ? `${offToolValid}/10` : null,
+      toolSchemaValidOn: behaviorTotal > 0 ? `${onToolValid}/10` : null,
       meetsBehaviorGate: report.behaviorEval.meetsBehaviorGate,
     },
   }, null, 2));
