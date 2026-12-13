@@ -200,6 +200,56 @@ export interface ValidatorInterface {
 }
 
 // ============================================================
+// On-Demand Tool Loading (POO-349 U2b)
+// ============================================================
+
+/** One eligible on-demand session tool as surfaced by the per-turn catalog. */
+export interface OnDemandEligibleTool {
+  /** Canonical bare tool name (NO `mcp__session__` prefix), e.g. `render_ui`. */
+  name: string;
+  description: string;
+}
+
+/** One loaded skill detail (U3 reserved — U2b hosts do not provide it yet). */
+export interface OnDemandSkillDetail {
+  slug: string;
+  name: string;
+  description: string;
+  globs?: string[];
+  readPath: string;
+}
+
+/**
+ * POO-349 U2b: per-turn on-demand tool context, mounted by hosts that enable
+ * context-on-demand tool loading (Pi backend with the `contextOnDemand` switch
+ * on a supported API). Absent on every other host — the `load_tools` handler
+ * fails closed with a clear error when this is missing.
+ *
+ * Names crossing this interface are canonical BARE names (`render_ui`); the
+ * `mcp__session__` prefix is a Pi-wire detail that stays inside the backend.
+ */
+export interface OnDemandToolsContext {
+  /**
+   * The eligible on-demand tools of the CURRENT turn (after capability and
+   * permission gating). Strictly the per-turn catalog: handlers must never
+   * learn about tools outside this list.
+   */
+  getEligibleTools(): readonly OnDemandEligibleTool[];
+  /**
+   * Activate the named tools for the rest of this session. Unknown/never
+   * eligible names are ignored by the host. Returns the canonical bare names
+   * that were newly activated vs. ones that were already active. Activation
+   * is order-preserving: existing entries never move.
+   */
+  activateTools(names: readonly string[]): { newlyActivated: string[]; alreadyActive: string[] };
+  /**
+   * U3 reserved: load skill details by slug. U2b hosts do not provide it —
+   * the load_tools handler degrades to a friendly "not available yet".
+   */
+  loadSkills?(slugs: readonly string[]): { found: OnDemandSkillDetail[]; missing: string[] };
+}
+
+// ============================================================
 // Session Tool Context
 // ============================================================
 
@@ -538,6 +588,13 @@ export interface SessionToolContext {
    * the session data/ fence; this callback never persists anything.
    */
   notifyCanvasAppDataUpdated?: (appId: string, dataPath: string) => number | void;
+
+  /**
+   * POO-349 U2b: on-demand tool loading context (the load_tools backing).
+   * Mounted per host that enables context-on-demand loading; absent on every
+   * other host and the load_tools handler fails closed accordingly.
+   */
+  onDemandTools?: OnDemandToolsContext;
 
   /** Restrict tool subprocess environments for a CLI one-shot Thread. */
   credentialIsolation?: boolean;

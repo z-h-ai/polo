@@ -365,6 +365,18 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
+   * POO-349 U2b/U3: whether this backend supports the context-on-demand flow
+   * (on-demand session-tool loading via `load_tools`, the `<tool_catalog>`
+   * system-prompt block, and `prompt.activeSessionTools` header filtering).
+   * Only the Pi backend overrides this — gated on the contextOnDemand switch
+   * and a Pi API the interceptor supports — so every other backend keeps the
+   * default false and its turns are byte-for-byte unchanged.
+   */
+  protected supportsOnDemandContext(): boolean {
+    return false;
+  }
+
+  /**
    * LIVE-TURN SIGNAL (chat-start reservation): the SessionManager arms this
    * right before the query is entered; the backend fires it at the exact
    * point its per-turn abort state is installed (Claude: the query's

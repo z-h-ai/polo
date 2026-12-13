@@ -89,7 +89,7 @@ import { sanitizeShellToolInput } from '../../shared/src/agent/tool-env-sanitize
 // (module top level installs a global fetch proxy) nor interceptor-common.ts
 // (module top level creates/rotates the interceptor log) in this subprocess.
 import { clearActiveSessionTools } from '../../shared/src/pi-context-registry.ts';
-import { applyPromptActiveSessionTools } from './active-session-tools.ts';
+import { applyPromptActiveSessionTools, applyToolResponseActiveSessionTools } from './active-session-tools.ts';
 
 // ============================================================
 // Types — JSONL Protocol
@@ -152,7 +152,7 @@ type InboundMessage =
   | InitMessage
   | { type: 'prompt'; id: string; canonicalTurnId: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }>; activeSessionTools?: string[] }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
-  | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean } }
+  | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
   | { type: 'abort'; canonicalTurnId?: string }
   | { type: 'mini_completion'; id: string; prompt: string }
@@ -1612,6 +1612,14 @@ function handleToolExecuteResponse(msg: Extract<InboundMessage, { type: 'tool_ex
   const pending = pendingToolExecutions.get(msg.requestId);
   if (pending) {
     pendingToolExecutions.delete(msg.requestId);
+    // POO-349 U2b: the host atomically reports which session tools this
+    // tool_result newly activated (load_tools / direct use of an unloaded
+    // session tool). Merge it into the interceptor's request-header registry
+    // BEFORE resolving, inside the pending guard — a response arriving after
+    // an abort (its entry already cleared) must never touch the registry and
+    // pollute the next turn's filtering. No field (or empty array) is a no-op:
+    // filtering is never cleared and never opened from the unset state here.
+    applyToolResponseActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
     pending.resolve(msg.result);
   } else {
     debugLog(`No pending tool execution for requestId: ${msg.requestId}`);

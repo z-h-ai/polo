@@ -433,6 +433,7 @@ export {
   setActiveSessionTools,
   getActiveSessionToolFilterState,
   clearActiveSessionTools,
+  mergeActiveSessionTools,
   isPiApiSupportedByInterceptor,
   resolveAdapterNameFromPiApiHint,
   filterSessionToolsInBody,

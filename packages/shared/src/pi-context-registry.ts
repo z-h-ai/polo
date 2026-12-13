@@ -77,6 +77,48 @@ export function getActiveSessionToolFilterState(): Readonly<ActiveSessionToolFil
   return readState();
 }
 
+/**
+ * POO-349 U2b: atomically append newly activated session tools to the
+ * registry's active set (tail-append, order-preserving).
+ *
+ * - Registry unset: NO-OP and returns false — a tool-result notification must
+ *   never flip the "unset" (filtering disabled) state into "set".
+ * - Otherwise: names from `additionalActive` that are not already active are
+ *   appended STRICTLY at the end of `previous.active` (existing indices never
+ *   move — this is what keeps the filtered request-header tail stable across
+ *   turns). `registered` becomes `registeredSessionTools` when provided
+ *   (deduplicated), else the previously stored list.
+ *
+ * Returns true when something changed (new activations or a registered-list
+ * change), false when the call was a no-op.
+ */
+export function mergeActiveSessionTools(
+  additionalActive: readonly string[],
+  registeredSessionTools?: readonly string[],
+): boolean {
+  const previous = readState();
+  if (!previous) return false;
+
+  const existingActive = new Set(previous.active);
+  const appended: string[] = [];
+  for (const name of additionalActive) {
+    if (!existingActive.has(name)) {
+      appended.push(name);
+      existingActive.add(name);
+    }
+  }
+
+  const nextRegistered = dedupe(registeredSessionTools ?? previous.registered);
+  const previousRegisteredSet = new Set(previous.registered);
+  const registeredChanged = nextRegistered.length !== previous.registered.length
+    || nextRegistered.some(name => !previousRegisteredSet.has(name));
+
+  if (appended.length === 0 && !registeredChanged) return false;
+
+  setActiveSessionTools([...previous.active, ...appended], nextRegistered);
+  return true;
+}
+
 /** Equivalent to setActiveSessionTools(null). */
 export function clearActiveSessionTools(): void {
   setActiveSessionTools(null);
@@ -104,27 +146,42 @@ export function isPiApiSupportedByInterceptor(api?: string): boolean {
 }
 
 /**
- * Filter `body.tools` in place per the registry.
+ * Filter `body.tools` in place per the registry (POO-348 U2a, reordered by
+ * POO-349 U2b).
  *
  * - Registry unset: no-op (the body is returned untouched, same references).
  * - `body.tools` missing, not an array, or already empty: no-op.
- * - Drop rule: a tool whose name is in the registered session-scope list AND
- *   not in the active set is dropped. Everything else is kept — file, web,
- *   document tools and ALL pool tools (even names starting with
- *   `mcp__session__`), because only the explicit registered list counts.
- * - Nothing dropped: no-op (the original array object is kept).
- * - All tools dropped (only possible when the array was non-empty): delete
- *   `body.tools` entirely instead of leaving `tools: []`, and delete
+ * - Partition rule (state set):
+ *   1. `nonSessionKept` — tools NOT in the registered session-scope list
+ *      (file, web, document tools and ALL pool tools, even names starting
+ *      with `mcp__session__`), in their original relative order.
+ *   2. `activeSessionKept` — registered session tools that are in the active
+ *      set, taken STRICTLY in `state.active` order. `mergeActiveSessionTools`
+ *      appends new activations at the tail of `state.active`, so a tool
+ *      loaded mid-session is appended AFTER the previously active session
+ *      tools and the pre-existing header tail never changes index.
+ *   The kept array is `[...nonSessionKept, ...activeSessionKept]`. There is
+ *   deliberately NO "nothing dropped" early return: even when every
+ *   registered session tool is already active, the array is rebuilt in this
+ *   order so activating the last session tool does not let the order snap
+ *   back to the original interleaved layout mid-session.
+ * - All tools filtered away (only possible when the array was non-empty):
+ *   delete `body.tools` entirely instead of leaving `tools: []`, and delete
  *   `body.tool_choice` with it. An array that was already `[]` before
  *   filtering is left untouched.
- * - Cache-breakpoint migration: pi-ai puts the prompt-cache breakpoint
- *   (`cache_control`) on the LAST tool object. If that tool was dropped, the
- *   breakpoint would vanish and every subsequent request would re-send the
- *   whole header as an uncached prefix. So when the dropped last tool carried
- *   `cache_control`, the kept array is non-empty, and the new last tool has no
- *   `cache_control` of its own, the new last tool is shallow-copied with the
- *   dropped breakpoint attached (original tool objects outside the new array
- *   are never mutated; other array elements keep their original references).
+ * - Cache-breakpoint migration (STRICT single-breakpoint invariant): pi-ai
+ *   puts the prompt-cache breakpoint (`cache_control`) on the LAST tool
+ *   object, and Anthropic OAuth endpoints reject bodies with more than 4 of
+ *   them — so the filtered body must carry exactly one tool-level breakpoint.
+ *   When the original last tool carried `cache_control` but does NOT end up
+ *   last in the kept array (it was either filtered away or a newly appended
+ *   session tool now sits after it):
+ *   1. if the original carrier is still in the kept array, that slot is
+ *      shallow-copied and its `cache_control` removed (the original object is
+ *      never mutated);
+ *   2. the NEW last tool is then given the breakpoint (shallow copy with a
+ *      CLONE of the original `cache_control`, so a later in-place TTL upgrade
+ *      cannot bleed into the original object) — unless it already carries one.
  */
 export function filterSessionToolsInBody(
   body: Record<string, unknown>,
@@ -137,26 +194,30 @@ export function filterSessionToolsInBody(
   if (!Array.isArray(tools) || tools.length === 0) return;
 
   const registered = new Set(state.registered);
-  const active = new Set(state.active);
 
-  const kept: unknown[] = [];
-  let droppedCount = 0;
-  let droppedLastToolCacheControl: unknown;
-
-  for (let index = 0; index < tools.length; index++) {
-    const tool = tools[index];
+  // Partition: non-session tools keep their original relative order;
+  // registered session tools are indexed by name so they can be re-emitted
+  // strictly in the registry's active order below.
+  const nonSessionKept: unknown[] = [];
+  const sessionToolsByName = new Map<string, unknown>();
+  for (const tool of tools) {
     const name = getToolName(tool);
-    if (name === undefined || !registered.has(name) || active.has(name)) {
-      kept.push(tool);
-      continue;
-    }
-    droppedCount++;
-    if (index === tools.length - 1 && tool !== null && typeof tool === 'object') {
-      droppedLastToolCacheControl = (tool as Record<string, unknown>).cache_control;
+    if (name !== undefined && registered.has(name)) {
+      sessionToolsByName.set(name, tool);
+    } else {
+      nonSessionKept.push(tool);
     }
   }
 
-  if (droppedCount === 0) return;
+  const activeSessionKept: unknown[] = [];
+  for (const name of state.active) {
+    const tool = sessionToolsByName.get(name);
+    if (tool !== undefined) {
+      activeSessionKept.push(tool);
+    }
+  }
+
+  const kept = [...nonSessionKept, ...activeSessionKept];
 
   if (kept.length === 0) {
     delete body.tools;
@@ -164,19 +225,39 @@ export function filterSessionToolsInBody(
     return;
   }
 
-  if (droppedLastToolCacheControl !== undefined) {
-    const lastKeptIndex = kept.length - 1;
-    const lastKept = kept[lastKeptIndex];
-    if (lastKept !== null && typeof lastKept === 'object'
-      && (lastKept as Record<string, unknown>).cache_control === undefined) {
-      const clonedCacheControl =
-        droppedLastToolCacheControl !== null && typeof droppedLastToolCacheControl === 'object'
-          ? { ...(droppedLastToolCacheControl as Record<string, unknown>) }
-          : droppedLastToolCacheControl;
-      kept[lastKeptIndex] = {
-        ...(lastKept as Record<string, unknown>),
-        cache_control: clonedCacheControl,
-      };
+  const originalLast = tools[tools.length - 1];
+  const originalCacheControl =
+    originalLast !== null && typeof originalLast === 'object'
+      ? (originalLast as Record<string, unknown>).cache_control
+      : undefined;
+
+  if (originalCacheControl !== undefined) {
+    const lastKept = kept[kept.length - 1];
+    if (lastKept !== originalLast) {
+      // The breakpoint carrier no longer ends the array. Step 1: strip its
+      // breakpoint where it now sits (a pool tool that used to be last and is
+      // now ahead of appended session tools) — shallow copy, original intact.
+      const carrierIndex = kept.indexOf(originalLast);
+      if (carrierIndex >= 0) {
+        const stripped = { ...(kept[carrierIndex] as Record<string, unknown>) };
+        delete stripped.cache_control;
+        kept[carrierIndex] = stripped;
+      }
+      // Step 2: the new last tool carries the (cloned) breakpoint — unless it
+      // already has one of its own.
+      const newLastIndex = kept.length - 1;
+      const newLast = kept[newLastIndex];
+      if (newLast !== null && typeof newLast === 'object'
+        && (newLast as Record<string, unknown>).cache_control === undefined) {
+        const clonedCacheControl =
+          originalCacheControl !== null && typeof originalCacheControl === 'object'
+            ? { ...(originalCacheControl as Record<string, unknown>) }
+            : originalCacheControl;
+        kept[newLastIndex] = {
+          ...(newLast as Record<string, unknown>),
+          cache_control: clonedCacheControl,
+        };
+      }
     }
   }
 

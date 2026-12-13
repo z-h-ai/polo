@@ -10,7 +10,7 @@
  * main() at module load).
  */
 
-import { clearActiveSessionTools, setActiveSessionTools } from '../../shared/src/pi-context-registry.ts';
+import { clearActiveSessionTools, mergeActiveSessionTools, setActiveSessionTools } from '../../shared/src/pi-context-registry.ts';
 
 /**
  * Synchronously apply a `prompt` message's `activeSessionTools` field to the
@@ -33,4 +33,28 @@ export function applyPromptActiveSessionTools(
   } else {
     clearActiveSessionTools();
   }
+}
+
+/**
+ * POO-349 U2b: synchronously merge a `tool_execute_response` message's
+ * `activeSessionTools` field into the registry. MUST run inside the pending
+ * guard and BEFORE `pending.resolve(...)` so the newly loaded tools are
+ * already in the resident set when the model's next request of this turn is
+ * assembled (the load_tools result and the registry write land atomically).
+ *
+ * - Field present and non-empty (an array): tail-append the names into the
+ *   active set via mergeActiveSessionTools (never reorders existing entries).
+ * - Field absent, empty, or not an array: no-op. A late/garbage response must
+ *   never clear the registry and never open filtering from the unset state.
+ *
+ * Returns whether the registry changed.
+ */
+export function applyToolResponseActiveSessionTools(
+  activeSessionTools: unknown,
+  registeredSessionToolNames: readonly string[],
+): boolean {
+  if (!Array.isArray(activeSessionTools) || activeSessionTools.length === 0) {
+    return false;
+  }
+  return mergeActiveSessionTools(activeSessionTools, registeredSessionToolNames);
 }
