@@ -664,16 +664,30 @@ describe('judgeLocalOpenEvidence（R1：「打开」证据 = 页签激活翻转 
   })
 })
 
-describe('carrierProbe（R1：本机应用 webview 载体读数）', () => {
+describe('carrierProbe（R1：本机应用 webview 载体读数；同一应用可能内嵌卡 + 页签两个 webview，取非零者）', () => {
   const makeWv = (src: string, w: number, h: number) => fakeEl('webview', { attrs: { src }, rect: { width: w, height: h, top: 0, bottom: h, x: 0, y: 0 } })
-  test('src 匹配 → 读出矩形与可见性；不匹配/缺席 → null', () => {
+  const docOf = (wvs: ReturnType<typeof asProbeEl>[]) => ({ querySelectorAll: () => wvs })
+  test('单个匹配 → 读出矩形与可见性；不匹配/缺席 → null', () => {
     const hit = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html?poloCard=c', 1200, 800))
-    expect(carrierProbe({ querySelector: () => hit }, '/genui-apps/b1/index.html')).toEqual({ width: 1200, height: 800, visible: true })
+    expect(carrierProbe(docOf([hit]), '/genui-apps/b1/index.html')).toEqual({ width: 1200, height: 800, visible: true })
     const hidden = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html', 0, 0))
-    expect(carrierProbe({ querySelector: () => hidden }, '/genui-apps/b1/index.html')).toEqual({ width: 0, height: 0, visible: false })
+    expect(carrierProbe(docOf([hidden]), '/genui-apps/b1/index.html')).toEqual({ width: 0, height: 0, visible: false })
     const other = asProbeEl(makeWv('file:///x/data/genui-apps/zz/index.html', 100, 100))
-    expect(carrierProbe({ querySelector: () => other }, '/genui-apps/b1/index.html')).toBeNull()
-    expect(carrierProbe({ querySelector: () => null }, '/genui-apps/b1/index.html')).toBeNull()
+    expect(carrierProbe(docOf([other]), '/genui-apps/b1/index.html')).toBeNull()
+    expect(carrierProbe(docOf([]), '/genui-apps/b1/index.html')).toBeNull()
+  })
+  test('发版构建实跑形态：内嵌卡（0x0，前面非会话面时常驻隐藏）在前、页签载体（非零）在后 → 取非零的页签载体', () => {
+    const inlineHidden = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html?poloCard=b1-canvas-0', 0, 0))
+    const tabCarrier = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html', 1200, 800))
+    expect(carrierProbe(docOf([inlineHidden, tabCarrier]), '/genui-apps/b1/index.html')).toEqual({ width: 1200, height: 800, visible: true })
+    // 顺序反过来也一样
+    expect(carrierProbe(docOf([tabCarrier, inlineHidden]), '/genui-apps/b1/index.html')).toEqual({ width: 1200, height: 800, visible: true })
+  })
+  test('两个都零矩形（页签载体还没布好）→ 如实报 0/不可见，不抓别的应用', () => {
+    const inlineHidden = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html', 0, 0))
+    const tabZero = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html?poloCard=b1-canvas-0', 0, 0))
+    const otherApp = asProbeEl(makeWv('file:///x/data/genui-apps/zz/index.html', 500, 400))
+    expect(carrierProbe(docOf([otherApp, inlineHidden, tabZero]), '/genui-apps/b1/index.html')).toEqual({ width: 0, height: 0, visible: false })
   })
 })
 
