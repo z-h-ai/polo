@@ -37,6 +37,10 @@ import {
 import { handleCredentialPrompt } from './handlers/credential-prompt.ts';
 import { handleRequestUserInput } from './handlers/request-user-input.ts';
 import { RequestUserInputArgsSchema, REQUEST_USER_INPUT_OTHER_OPTION_ID } from './question-types.ts';
+// POO-349 U2b on-demand loading entry — schema + handler live beside the other
+// handlers; the registry entry below is filtered out by default (see
+// SessionToolFilterOptions.includeLoadTools).
+import { handleLoadTools, LoadToolsArgsSchema, LOAD_TOOLS_TOOL_NAME, summarizeDescription } from './handlers/load-tools.ts';
 import { handleGoalUpdate } from './handlers/goal-update.ts';
 import { GOAL_UPDATE_TOOL_NAME, GoalUpdateArgsSchema } from './goal-types.ts';
 import { handleUpdatePreferences } from './handlers/update-preferences.ts';
@@ -114,6 +118,10 @@ export const CredentialPromptSchema = z.object({
 // Re-export the canonical request_user_input schema so consumers can import
 // everything tool-related from this module.
 export { RequestUserInputArgsSchema } from './question-types.ts';
+
+// POO-349 U2b: re-export the load_tools schema + canonical name so consumers
+// can import everything tool-related from this module too.
+export { LoadToolsArgsSchema, LOAD_TOOLS_TOOL_NAME } from './handlers/load-tools.ts';
 
 export const CallLlmSchema = z.object({
   prompt: z.string().describe('Instructions for the LLM'),
@@ -904,6 +912,15 @@ Use this ONLY for product-level decisions that affect the user's results or perm
 
 **IMPORTANT:** After calling this tool, execution pauses until the user answers or skips. Do not output further content — the conversation resumes with their answers.`,
 
+  load_tools: `Load on-demand session tools from the <tool_catalog> block by exact name or keyword search, so they become directly callable for the rest of this session.
+
+Call this when the tool you need is listed in <tool_catalog> but missing from your current toolset — its full definition is delivered to you automatically once loaded (no need to ask for schemas).
+
+**Rules:**
+- \`tools\`: exact names from <tool_catalog> (bare like \`render_ui\` or prefixed like \`mcp__session__render_ui\`). Load at least the tools you will need soon.
+- \`query\`: keyword search over this turn's catalog; at most 5 matching tools are activated automatically, extra matches are listed for a precise \`tools\` follow-up.
+- If you expect to need several catalog tools this turn, batch them into ONE load_tools call BEFORE reading large files.`,
+
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.
 
 **When to call it:**
@@ -1293,6 +1310,13 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // (see SessionToolFilterOptions.allowRequestUserInput). Safe in all permission
   // modes: asking a question must not trigger another permission confirmation.
   { name: 'request_user_input', description: TOOL_DESCRIPTIONS.request_user_input, inputSchema: RequestUserInputArgsSchema, executionMode: 'registry', safeMode: 'allow', handler: handleRequestUserInput },
+  // POO-349 U2b on-demand loading entry — registered ONLY when the caller
+  // passes includeLoadTools: true (context-on-demand sessions on the Pi
+  // backend). Defaults to false so every existing consumer (Claude adapter,
+  // Pi proxy defs, permission mode lookups) sees the exact same tool set as
+  // before. Safe in all permission modes: loading a tool never executes
+  // anything beyond the host-side activation bookkeeping.
+  { name: LOAD_TOOLS_TOOL_NAME, description: TOOL_DESCRIPTIONS.load_tools, inputSchema: LoadToolsArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleLoadTools },
   // POO-134 structured goal reporting — registered ONLY for turns that belong
   // to an active Goal (see SessionToolFilterOptions.allowGoalUpdate). Safe in
   // all permission modes: reporting never executes anything and never writes
@@ -1458,6 +1482,15 @@ export interface SessionToolFilterOptions {
    * per-turn flag: it must not participate in per-turn drift detection.
    */
   allowHostTools?: boolean;
+  /**
+   * POO-349 U2b: register the load_tools on-demand loading entry. ONLY
+   * context-on-demand sessions (Pi backend, contextOnDemand switch on, a
+   * supported interceptor API) set this; every other consumer — the Claude
+   * adapter first among them — keeps the default false so its tool set is
+   * byte-for-byte unchanged. Participates in per-turn drift detection on the
+   * Pi side (switching the toggle or the model re-registers the toolset).
+   */
+  includeLoadTools?: boolean;
 }
 
 /**
@@ -1474,9 +1507,15 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
   const allowHostTools = options?.allowHostTools ?? false;
+  const includeLoadTools = options?.includeLoadTools ?? false;
 
   return SESSION_TOOL_DEFS.filter(def => {
     if (!includeDeveloperFeedback && def.name === 'send_developer_feedback') {
+      return false;
+    }
+    // POO-349 U2b: the load_tools entry stays hidden unless the caller
+    // explicitly opted into context-on-demand loading.
+    if (!includeLoadTools && def.name === LOAD_TOOLS_TOOL_NAME) {
       return false;
     }
     if (!allowRequestUserInput && def.name === 'request_user_input') {
@@ -1634,6 +1673,7 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowGoalUpdate?: boolean;
   allowProjectContext?: boolean;
   allowHostTools?: boolean;
+  includeLoadTools?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -1645,6 +1685,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowGoalUpdate: opts?.allowGoalUpdate,
     allowProjectContext: opts?.allowProjectContext,
     allowHostTools: opts?.allowHostTools,
+    includeLoadTools: opts?.includeLoadTools,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 
@@ -1663,4 +1704,51 @@ export function getToolDefsAsJsonSchema(opts?: {
       inputSchema: jsonSchema,
     };
   });
+}
+
+// ============================================================
+// On-Demand Tool Catalog (POO-349 U2b)
+// ============================================================
+
+/** Resident tools that never appear in the on-demand catalog (always active). */
+export const ON_DEMAND_RESIDENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  LOAD_TOOLS_TOOL_NAME,
+  'request_user_input',
+]);
+
+/**
+ * Build the `<tool_catalog>` index block appended to the system prompt of a
+ * context-on-demand turn (POO-349 U2b).
+ *
+ * - One stable line per tool: `- <name>: <first-sentence description>` (the
+ *   description is truncated to a one-liner; the full schema only reaches the
+ *   model after an explicit load_tools call).
+ * - Resident tools (`load_tools`, `request_user_input`) and `excludeNames`
+ *   are filtered out — they are always active, never loadable.
+ * - Sorted by tool name in locale-independent code-point order so the block
+ *   stays byte-stable across turns regardless of input order.
+ * - Returns '' when nothing remains after filtering (no on-demand tools this
+ *   turn — callers must not emit an empty catalog block).
+ */
+export function buildToolCatalog(
+  defs: ReadonlyArray<{ name: string; description: string }>,
+  options?: { excludeNames?: readonly string[] },
+): string {
+  const exclude = new Set([...ON_DEMAND_RESIDENT_TOOL_NAMES, ...(options?.excludeNames ?? [])]);
+  const entries = defs
+    .filter(def => !exclude.has(def.name))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  if (entries.length === 0) return '';
+
+  const lines = entries.map(def => {
+    const summary = summarizeDescription(def.description);
+    return `- ${def.name}: ${summary}`;
+  });
+
+  return [
+    '<tool_catalog>',
+    'The session tools below are NOT loaded yet — only their names and a one-line purpose are listed here. To use one, call the load_tools tool first (load several at once in a single call before reading large files); after loading, call the tool directly by its name (`mcp__session__<name>`).',
+    ...lines,
+    '</tool_catalog>',
+  ].join('\n');
 }

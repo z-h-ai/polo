@@ -156,6 +156,8 @@ describe('unified-network-interceptor session-tool request-header filter (POO-34
 
   // -------------------------------------------------------------------------
   // 1. Per-protocol filtering + metadata injection on the survivors
+  // POO-349 U2b: kept tools are re-emitted as [...nonSession, ...activeSession]
+  // — active session tools trail the non-session tools in state.active order.
   // -------------------------------------------------------------------------
 
   describe('per-protocol filtering', () => {
@@ -166,7 +168,7 @@ describe('unified-network-interceptor session-tool request-header filter (POO-34
       const returned = anthropicAdapter.addMetadataToTools(body);
 
       expect(returned).toBe(body);
-      expect(toolNames(body)).toEqual(['read', TOOL_A, 'mcp__other__search']);
+      expect(toolNames(body)).toEqual(['read', 'mcp__other__search', TOOL_A]);
       const resident = (body.tools as Array<AnthropicTool>).find(t => t.name === TOOL_A)!;
       expect(resident.input_schema.properties._intent).toBeDefined();
       expect(resident.input_schema.properties._displayName).toBeDefined();
@@ -181,7 +183,7 @@ describe('unified-network-interceptor session-tool request-header filter (POO-34
       const returned = openAiAdapter.addMetadataToTools(body);
 
       expect(returned).toBe(body);
-      expect(toolNames(body)).toEqual(['read', TOOL_A, 'mcp__other__search']);
+      expect(toolNames(body)).toEqual(['read', 'mcp__other__search', TOOL_A]);
       const resident = (body.tools as Array<OpenAiTool>).find(t => t.function.name === TOOL_A)!;
       expect(resident.function.parameters.properties._intent).toBeDefined();
       expect(resident.function.parameters.required).toContain('_displayName');
@@ -194,7 +196,7 @@ describe('unified-network-interceptor session-tool request-header filter (POO-34
       const returned = openAiResponsesAdapter.addMetadataToTools(body);
 
       expect(returned).toBe(body);
-      expect(toolNames(body)).toEqual(['read', TOOL_A, 'mcp__other__search']);
+      expect(toolNames(body)).toEqual(['read', 'mcp__other__search', TOOL_A]);
       const resident = (body.tools as Array<ResponsesTool>).find(t => t.name === TOOL_A)!;
       expect(resident.parameters.properties._intent).toBeDefined();
       expect(resident.parameters.required).toContain('_displayName');
@@ -276,13 +278,13 @@ describe('unified-network-interceptor session-tool request-header filter (POO-34
       expect(toolNames(body)).toEqual(['read', 'mcp__other__search']);
     });
 
-    it('non-empty active set keeps only the specified session tools', () => {
+    it('non-empty active set keeps only the specified session tools (active tools trail non-session tools in active order)', () => {
       registry.setActiveSessionTools([TOOL_A, TOOL_C], REGISTERED);
       const body = anthropicBody([TOOL_A, TOOL_B, TOOL_C, 'read']);
 
       anthropicAdapter.addMetadataToTools(body);
 
-      expect(toolNames(body)).toEqual([TOOL_A, TOOL_C, 'read']);
+      expect(toolNames(body)).toEqual(['read', TOOL_A, TOOL_C]);
     });
 
     it('clearing back to unset immediately restores no-filtering', () => {
@@ -556,5 +558,161 @@ describe('unified-network-interceptor session-tool request-header filter (POO-34
     // ran first (otherwise the dropped tool would have been enriched too).
     expect(tools[0]!.input_schema.properties._intent).toBeDefined();
     expect((droppedLast.input_schema.properties as Record<string, unknown>)._intent).toBeUndefined();
+  });
+
+  // -------------------------------------------------------------------------
+  // POO-349 U2b: tail-append ordering + strict single cache breakpoint
+  // -------------------------------------------------------------------------
+
+  describe('tail-append ordering (U2b)', () => {
+    it('a newly activated session tool is appended after the existing tail; earlier tools keep their positions', () => {
+      // Turn 1: only TOOL_A resident. Header tail: [...nonSession, TOOL_A].
+      registry.setActiveSessionTools([TOOL_A], REGISTERED);
+      const read = anthropicTool('read');
+      const body1: Record<string, unknown> = { tools: [read, anthropicTool(TOOL_A), anthropicTool(TOOL_B), anthropicTool(TOOL_C)] };
+      anthropicAdapter.addMetadataToTools(body1);
+      expect(toolNames(body1)).toEqual(['read', TOOL_A]);
+
+      // Turn 2: TOOL_B loaded mid-session — appended AFTER TOOL_A; the
+      // 'read' and TOOL_A entries keep their relative order (and 'read' even
+      // keeps its object reference).
+      registry.mergeActiveSessionTools([TOOL_B], REGISTERED);
+      expect(registry.getActiveSessionToolFilterState()).toEqual({
+        active: [TOOL_A, TOOL_B],
+        registered: REGISTERED,
+      });
+      const read2 = anthropicTool('read');
+      const body2: Record<string, unknown> = { tools: [read2, anthropicTool(TOOL_A), anthropicTool(TOOL_B), anthropicTool(TOOL_C)] };
+      anthropicAdapter.addMetadataToTools(body2);
+      expect(toolNames(body2)).toEqual(['read', TOOL_A, TOOL_B]);
+      expect((body2.tools as unknown[])[0]).toBe(read2);
+    });
+
+    it('activating 100% of the session tools does not snap the order back to the original interleaved layout', () => {
+      registry.setActiveSessionTools([TOOL_A, TOOL_B, TOOL_C], REGISTERED);
+      const body = anthropicBody(['read', TOOL_A, 'web_fetch', TOOL_B, TOOL_C]);
+
+      anthropicAdapter.addMetadataToTools(body);
+
+      // NOT ['read', TOOL_A, 'web_fetch', TOOL_B, TOOL_C] — every registered
+      // session tool is active, yet the kept array stays
+      // [...nonSession, ...activeSession] so the header layout is stable
+      // across the 0% → 100% activation range.
+      expect(toolNames(body)).toEqual(['read', 'web_fetch', TOOL_A, TOOL_B, TOOL_C]);
+    });
+  });
+
+  describe('single cache-breakpoint migration when the carrier pool tool stays (U2b)', () => {
+    const EPHEMERAL = { type: 'ephemeral' };
+
+    it('a last-position pool tool with cache_control keeps exactly one breakpoint: stripped where it sits, re-attached to the appended session tool', () => {
+      // Registered session TOOL_B was just loaded; the header's original last
+      // tool is a (non-session) pool tool carrying the prompt-cache breakpoint
+      // (host registration order is session tools first, pool tools last).
+      registry.setActiveSessionTools([TOOL_B], REGISTERED);
+      const read = anthropicTool('read');
+      const poolTool = anthropicTool('mcp__other__search', EPHEMERAL);
+      const sessionTool = anthropicTool(TOOL_B);
+      const body: Record<string, unknown> = { tools: [read, sessionTool, poolTool] };
+
+      anthropicAdapter.addMetadataToTools(body);
+
+      const tools = body.tools as Array<AnthropicTool>;
+      // Order: session tool appended after the pool tool.
+      expect(tools.map(t => t.name)).toEqual(['read', 'mcp__other__search', TOOL_B]);
+      // Exactly ONE tool-level breakpoint remains, on the new last tool.
+      const carriers = tools.filter(t => t.cache_control !== undefined);
+      expect(carriers).toHaveLength(1);
+      expect(carriers[0]!.name).toBe(TOOL_B);
+      expect(carriers[0]!.cache_control).toEqual(EPHEMERAL);
+      // The stripped slot is a shallow copy — the original pool tool object
+      // was never mutated, and 'read' keeps its reference.
+      expect(poolTool.cache_control).toEqual(EPHEMERAL);
+      expect(tools[0]).toBe(read);
+      expect(tools[1]).not.toBe(poolTool);
+      // The re-attached breakpoint is a CLONE: mutating it later (e.g. an
+      // in-place TTL upgrade) must not touch the original carrier's object.
+      expect(carriers[0]!.cache_control).not.toBe(poolTool.cache_control);
+    });
+
+    it('post-filter upgradePromptCacheTtl upgrades only the migrated breakpoint (single tool-level carrier)', () => {
+      withConfig({ extendedPromptCache: true }, () => {
+        registry.setActiveSessionTools([TOOL_B], REGISTERED);
+        const poolTool = anthropicTool('mcp__other__search', EPHEMERAL);
+        const body: Record<string, unknown> = {
+          tools: [anthropicTool('read'), anthropicTool(TOOL_B), poolTool],
+        };
+
+        anthropicAdapter.addMetadataToTools(body);
+        upgradePromptCacheTtl(body);
+
+        const tools = body.tools as Array<AnthropicTool>;
+        expect(tools.filter(t => t.cache_control !== undefined)).toHaveLength(1);
+        expect(tools[2]!.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+        // The clone isolation held: the original pool tool's own object still
+        // carries the untouched 5m value.
+        expect(poolTool.cache_control).toEqual(EPHEMERAL);
+      });
+    });
+  });
+
+  describe('mergeActiveSessionTools (U2b)', () => {
+    it('is a strict no-op in the unset state — never opens filtering from a tool response', () => {
+      expect(registry.getActiveSessionToolFilterState()).toBeNull();
+
+      expect(registry.mergeActiveSessionTools([TOOL_A], REGISTERED)).toBe(false);
+      expect(registry.getActiveSessionToolFilterState()).toBeNull();
+
+      // Also with an empty list and no registered argument.
+      expect(registry.mergeActiveSessionTools([], ['ctx_x'])).toBe(false);
+      expect(registry.getActiveSessionToolFilterState()).toBeNull();
+    });
+
+    it('appends only the not-yet-active names, strictly at the tail, and reports whether anything changed', () => {
+      registry.setActiveSessionTools([TOOL_A], REGISTERED);
+
+      expect(registry.mergeActiveSessionTools([TOOL_B, TOOL_A, TOOL_C], REGISTERED)).toBe(true);
+      expect(registry.getActiveSessionToolFilterState()).toEqual({
+        active: [TOOL_A, TOOL_B, TOOL_C], // existing indices unchanged, new names in arrival order
+        registered: REGISTERED,
+      });
+
+      // Second merge with the same names: no-op → false, state identical.
+      expect(registry.mergeActiveSessionTools([TOOL_C, TOOL_B], REGISTERED)).toBe(false);
+      expect(registry.getActiveSessionToolFilterState()).toEqual({
+        active: [TOOL_A, TOOL_B, TOOL_C],
+        registered: REGISTERED,
+      });
+    });
+
+    it('concurrent/interleaved loads from parallel tool responses union deterministically (first activation wins position)', () => {
+      registry.setActiveSessionTools([TOOL_A], REGISTERED);
+      registry.mergeActiveSessionTools([TOOL_B], REGISTERED);
+      registry.mergeActiveSessionTools([TOOL_C], REGISTERED);
+      expect(registry.getActiveSessionToolFilterState()!.active).toEqual([TOOL_A, TOOL_B, TOOL_C]);
+
+      // A fresh registry: parallel completions arriving in either order
+      // still produce the union with arrival order, never a clobber.
+      registry.setActiveSessionTools([], REGISTERED);
+      registry.mergeActiveSessionTools([TOOL_B, TOOL_C], REGISTERED);
+      registry.mergeActiveSessionTools([TOOL_A, TOOL_B], REGISTERED);
+      expect(registry.getActiveSessionToolFilterState()!.active).toEqual([TOOL_B, TOOL_C, TOOL_A]);
+    });
+
+    it('updates the registered list when a new one is supplied, and keeps the previous one when omitted', () => {
+      registry.setActiveSessionTools([TOOL_A], [TOOL_A, TOOL_B]);
+      registry.mergeActiveSessionTools([TOOL_B], [TOOL_A, TOOL_B, TOOL_C]);
+      expect(registry.getActiveSessionToolFilterState()).toEqual({
+        active: [TOOL_A, TOOL_B],
+        registered: [TOOL_A, TOOL_B, TOOL_C],
+      });
+
+      // Omitted registered argument keeps the stored list.
+      registry.mergeActiveSessionTools([TOOL_C]);
+      expect(registry.getActiveSessionToolFilterState()).toEqual({
+        active: [TOOL_A, TOOL_B, TOOL_C],
+        registered: [TOOL_A, TOOL_B, TOOL_C],
+      });
+    });
   });
 });

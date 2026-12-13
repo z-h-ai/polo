@@ -30,6 +30,10 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // polo_image_batch / polo_publish_airdrop) — pass-through of the
     // process-level visibility flag (default false, fail closed).
     allowHostTools: options?.allowHostTools,
+    // POO-349 U2b: the load_tools on-demand loading entry — pass-through of
+    // the per-turn context-on-demand flag (default false, fail closed; the
+    // Claude adapter never passes it, so its toolset is unchanged).
+    includeLoadTools: options?.includeLoadTools,
     // POO-104 model-side component index: default to the host runtime
     // registry (builtin catalog until third-party installs exist); an explicit
     // renderUiCatalog option wins.
