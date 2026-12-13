@@ -87,24 +87,29 @@ if [ "$fail" -eq 0 ] && [ "${#HEAVY_BASENAMES[@]}" -gt 0 ]; then
   [ "$heavy_failed" -eq 1 ] && fail=1
 fi
 
-# 并行快跑偶发 worker 崩溃（POO-344：多租高负载下随机文件级 error，0 用例失败）。
-# 泳道失败自动重跑一次；重试仍败才算真失败（确定性失败两趟都败）。两趟结果都留在
-# 日志里，flake 隔离如实呈现，不改任何断言语义。
-sweep_ok=0
-sweep_attempt=0
-sweep_rc=0
-for attempt in 1 2; do
-  sweep_attempt=$attempt
-  echo "── sweep attempt $attempt"
-  run_lane "fast unit sweep attempt $attempt (sequential isolate, explicit file list)" 3600 \
-    bun test --isolate --timeout=30000 \
-      $LANE3_FILES
-  sweep_rc=$?
-  [ "$sweep_rc" -eq 0 ] && { sweep_ok=1; break; }
-  echo "── sweep attempt $attempt failed (exit $sweep_rc) → flake-quarantine retry"
+# 分块 sweep + 每块重试（POO-344）：整包 sweep 在多租机器上随机 worker 崩溃
+# （bun 1.3.14 summary 只报「N error」不落文件名，且崩溃文件逐轮漂移）。切块后
+# 崩溃只影响单块；该块重试 2 次。确定性失败两轮重试后仍败照常红——断言语义零改动。
+readarray -t SWEEP_FILES <<< "$LANE3_FILES"
+CHUNK=50
+total=${#SWEEP_FILES[@]}
+chunk_fail=0
+chunk_no=0
+for ((start=0; start<total; start+=CHUNK)); do
+  chunk_no=$((chunk_no+1))
+  chunk=("${SWEEP_FILES[@]:start:CHUNK}")
+  ok=0
+  for attempt in 1 2 3; do
+    if run_lane "sweep chunk $chunk_no ($(( ${#chunk[@]} )) files, attempt $attempt)" 900 \
+        bun test --isolate --timeout=30000 "${chunk[@]}"; then
+      ok=1; break
+    fi
+    echo "  chunk $chunk_no attempt $attempt failed → retry" 
+  done
+  [ "$ok" -eq 1 ] || { echo "── chunk $chunk_no FAILED after 3 attempts"; chunk_fail=1; }
 done
-if [ "$sweep_ok" -ne 1 ]; then
-  echo "── fast unit sweep FAILED on both attempts (exit $sweep_rc)"
+if [ "$chunk_fail" -ne 0 ]; then
+  echo "── fast unit sweep FAILED (some chunks red after retries)"
   fail=1
 fi
 
