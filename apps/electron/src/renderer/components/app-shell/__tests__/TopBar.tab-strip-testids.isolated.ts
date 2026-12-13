@@ -28,25 +28,29 @@ const activateTabSpy = mock((_tabId: string) => {})
 const activateHomeSpy = mock(() => {})
 const reorderTabsSpy = mock(() => {})
 
-// A tab made by the canvas app flow: the id is the launcher entry id
-// (`gen-ui-app-<appId>`), which must survive as an attribute value verbatim.
-const appTab: TabInstance = {
-  id: 'gen-ui-app-app-mxkqim4f-225879c2',
+// Shapes are the ones the product creates (NOT the launcher entry id):
+// - a canvas app opened from Home / 「保存到本机」 goes through openAppTabAtom:
+//   id = createTabId('webapp') → `webapp-<uuid>`, appId = the launcher entry
+//   id `gen-ui-app-<appId>` (GENUI_PINNED_APP_ID_PREFIX);
+// - a space-saved app opened from Home goes through ProductSpaceAppLaunchBridge:
+//   id = createTabId('product-space-app'), appId = the artifact instance id.
+const canvasAppTab: TabInstance = {
+  id: 'webapp-1f0c4b6e-9f4f-4b3a-9c2d-7e5a1b2c3d4e',
   appId: 'gen-ui-app-app-mxkqim4f-225879c2',
   type: 'webapp',
   title: '加法计算器',
   isLoading: false,
 }
 
-const secondWebAppTab: TabInstance = {
-  id: 'webapp-docs',
-  appId: 'organization:org-1:app-2',
+const spaceAppTab: TabInstance = {
+  id: 'product-space-app-5b2f8c1a-3d4e-4f60-8a7b-9c0d1e2f3a4b',
+  appId: 'ed1951af-31e8-47f2-a638-797da3b15a70',
   type: 'webapp',
-  title: 'Docs',
+  title: 'BMI 计算器',
   isLoading: false,
 }
 
-let shellTabs: TabInstance[] = [POLO_TAB, appTab, secondWebAppTab]
+let shellTabs: TabInstance[] = [POLO_TAB, canvasAppTab, spaceAppTab]
 let shellActiveTabId = POLO_TAB.id
 
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => ({ resolvedMode: 'light', setMode: () => {} }) }))
@@ -90,9 +94,21 @@ function tree() {
   )
 }
 
+interface StripTab {
+  id: string
+  type: string
+  appId: string
+  active: boolean
+}
+
 /** Every element carrying the generic strip testid, in document order. */
-function stripTabs(): HTMLElement[] {
-  return Array.from(document.querySelectorAll<HTMLElement>('[data-testid="topbar-tab"]'))
+function stripTabs(): StripTab[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('[data-testid="topbar-tab"]')).map((el) => ({
+    id: el.getAttribute('data-tab-id') ?? '',
+    type: el.getAttribute('data-tab-type') ?? '',
+    appId: el.getAttribute('data-app-id') ?? '',
+    active: el.getAttribute('data-active') === 'true',
+  }))
 }
 
 afterEach(() => {
@@ -102,46 +118,63 @@ afterEach(() => {
   activateHomeSpy.mockClear()
   reorderTabsSpy.mockClear()
   navigateMock.mockClear()
-  shellTabs = [POLO_TAB, appTab, secondWebAppTab]
+  shellTabs = [POLO_TAB, canvasAppTab, spaceAppTab]
   shellActiveTabId = POLO_TAB.id
 })
 
 describe('TopBar strip tabs carry stable identifiers (POO-339)', () => {
-  it('POO339: every regular strip tab exposes topbar-tab plus its id, type and active flag', () => {
-    shellActiveTabId = appTab.id
+  it('POO339: every regular strip tab exposes topbar-tab plus its tab id, type, app id and active flag', () => {
+    shellActiveTabId = canvasAppTab.id
     render(tree())
 
     const tabs = stripTabs()
-    expect(tabs.map(tab => tab.getAttribute('data-tab-id'))).toEqual([POLO_TAB.id, appTab.id, secondWebAppTab.id])
-    expect(tabs.map(tab => tab.getAttribute('data-tab-type'))).toEqual([POLO_TAB.type, 'webapp', 'webapp'])
+    expect(tabs.map(tab => tab.id)).toEqual([POLO_TAB.id, canvasAppTab.id, spaceAppTab.id])
+    expect(tabs.map(tab => tab.type)).toEqual([POLO_TAB.type, 'webapp', 'webapp'])
+    expect(tabs.map(tab => tab.appId)).toEqual([POLO_TAB.appId, canvasAppTab.appId, spaceAppTab.appId])
     // Exactly one tab is active, and it is the one the shell says is active.
-    expect(tabs.map(tab => tab.getAttribute('data-active'))).toEqual(['false', 'true', 'false'])
-    // The canvas app id survives verbatim (colons and dashes included).
-    expect(tabs[1]?.getAttribute('data-tab-id')).toBe('gen-ui-app-app-mxkqim4f-225879c2')
+    expect(tabs.map(tab => tab.active)).toEqual([false, true, false])
+  })
+
+  it('POO339: the app id is exposed separately from the tab id (a canvas app tab id is NOT the app id)', () => {
+    shellActiveTabId = canvasAppTab.id
+    render(tree())
+
+    const tabs = stripTabs()
+    const canvas = tabs.find(tab => tab.appId === 'gen-ui-app-app-mxkqim4f-225879c2')
+    expect(canvas).toBeDefined()
+    expect(canvas?.active).toBe(true)
+    // openAppTabAtom mints a fresh `webapp-<uuid>` tab id; the launcher entry
+    // id only lives on appId, so it must have its own attribute.
+    expect(canvas?.id.startsWith('webapp-')).toBe(true)
+    expect(canvas?.id).not.toBe(canvas?.appId)
+
+    const space = tabs.find(tab => tab.appId === 'ed1951af-31e8-47f2-a638-797da3b15a70')
+    expect(space?.id.startsWith('product-space-app-')).toBe(true)
+    expect(space?.active).toBe(false)
   })
 
   it('POO339: the active flag follows the shell when the active tab changes', () => {
-    shellActiveTabId = appTab.id
+    shellActiveTabId = canvasAppTab.id
     const { unmount } = render(tree())
-    expect(stripTabs().find(tab => tab.getAttribute('data-active') === 'true')?.getAttribute('data-tab-id')).toBe(appTab.id)
+    expect(stripTabs().filter(tab => tab.active).map(tab => tab.appId)).toEqual(['gen-ui-app-app-mxkqim4f-225879c2'])
     unmount()
 
-    shellActiveTabId = secondWebAppTab.id
+    shellActiveTabId = spaceAppTab.id
     render(tree())
-    const active = stripTabs().filter(tab => tab.getAttribute('data-active') === 'true')
+    const active = stripTabs().filter(tab => tab.active)
     expect(active).toHaveLength(1)
-    expect(active[0]?.getAttribute('data-tab-id')).toBe(secondWebAppTab.id)
+    expect(active[0]?.appId).toBe('ed1951af-31e8-47f2-a638-797da3b15a70')
   })
 
-  it('POO339: a tab opened later appears in the strip with its own identifier', () => {
+  it('POO339: a tab opened later appears in the strip with its own identifiers', () => {
     shellTabs = [POLO_TAB]
     const { unmount } = render(tree())
-    expect(stripTabs().map(tab => tab.getAttribute('data-tab-id'))).toEqual([POLO_TAB.id])
+    expect(stripTabs().map(tab => tab.appId)).toEqual([POLO_TAB.appId])
     unmount()
 
-    shellTabs = [POLO_TAB, appTab]
-    shellActiveTabId = appTab.id
+    shellTabs = [POLO_TAB, canvasAppTab]
+    shellActiveTabId = canvasAppTab.id
     render(tree())
-    expect(stripTabs().map(tab => tab.getAttribute('data-tab-id'))).toEqual([POLO_TAB.id, appTab.id])
+    expect(stripTabs().map(tab => tab.appId)).toEqual([POLO_TAB.appId, canvasAppTab.appId])
   })
 })
