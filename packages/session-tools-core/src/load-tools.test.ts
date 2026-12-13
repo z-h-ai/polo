@@ -345,5 +345,6 @@ describe('buildToolCatalog', () => {
     expect(entryLine.length).toBeLessThan(200);
     expect(entryLine).toContain('…');
     expect(catalog).not.toContain('Second sentence');
+    expect(catalog).toContain('ALREADY present in your available function/tool list, call it directly without calling load_tools');
   });
 });
