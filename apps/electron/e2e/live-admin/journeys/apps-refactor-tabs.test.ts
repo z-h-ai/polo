@@ -16,7 +16,7 @@ import {
   parseMessageBoxCalls,
   parseTabId,
   pickAppTarget,
-  pinnedAppTabId,
+  pinnedAppId,
   sashKeyboardVerdict,
   widthWithinTolerance,
   type MenuItemReading,
@@ -143,22 +143,24 @@ describe('面板宽度容差与键盘方向（widthWithinTolerance / sashKeyboar
 
 // ------------------------------------------------------------------ 「保存到本机」成功证据
 
-describe('顶层页签条与「保存到本机」成功证据（pinnedAppTabId / judgeSaveDevice）', () => {
+describe('顶层页签条与「保存到本机」成功证据（pinnedAppId / judgeSaveDevice）', () => {
   const appId = 'app-mxkqjcf0-7e63d6b2'
-  const strip = (tabs: Array<{ id: string; type: string; active: boolean }>) => ({
+  // 产品真实形状：页签 id 随机（webapp-<uuid> / project-…），应用 id 在 data-app-id 上。
+  const strip = (tabs: Array<{ id: string; type: string; app_id?: string | null; active: boolean }>) => ({
     supported: tabs.length > 0,
-    tabs: tabs.map((tab) => ({ ...tab, title: '' })),
+    app_ids_readable: tabs.some((tab) => tab.app_id),
+    tabs: tabs.map((tab) => ({ ...tab, app_id: tab.app_id ?? null, title: '' })),
     active_id: tabs.find((tab) => tab.active)?.id ?? null,
   })
 
-  test('pinnedAppTabId：应用页签 id = gen-ui-app-<appId>', () => {
-    expect(pinnedAppTabId(appId)).toBe('gen-ui-app-app-mxkqjcf0-7e63d6b2')
+  test('pinnedAppId：应用页签的 data-app-id = gen-ui-app-<appId>', () => {
+    expect(pinnedAppId(appId)).toBe('gen-ui-app-app-mxkqjcf0-7e63d6b2')
   })
 
   test('真实现场：没有提示、卡片不在屏上，但应用页签打开且为当前页签 → 通过（证据=app_tab_active）', () => {
     const reading = strip([
       { id: 'project-prj-1', type: 'project', active: false },
-      { id: pinnedAppTabId(appId), type: 'webapp', active: true },
+      { id: 'webapp-1f0c4b6e-9f4f-4b3a-9c2d-7e5a1b2c3d4e', type: 'webapp', app_id: pinnedAppId(appId), active: true },
     ])
     const judged = judgeSaveDevice({ toasts: [], card_button_text: null, strip: reading, app_id: appId })
     expect(judged).toEqual({ passed: true, evidence: ['app_tab_active'] })
@@ -173,15 +175,23 @@ describe('顶层页签条与「保存到本机」成功证据（pinnedAppTabId /
   test('应用页签在页签条里但不是当前页签、卡片也没变 → 不通过（不能把「页签存在」当成功证据）', () => {
     const reading = strip([
       { id: 'project-prj-1', type: 'project', active: true },
-      { id: pinnedAppTabId(appId), type: 'webapp', active: false },
+      { id: 'webapp-1f0c4b6e-9f4f-4b3a-9c2d-7e5a1b2c3d4e', type: 'webapp', app_id: pinnedAppId(appId), active: false },
     ])
     const judged = judgeSaveDevice({ toasts: [], card_button_text: null, strip: reading, app_id: appId })
     expect(judged.passed).toBe(false)
     expect(judged.evidence).toEqual([])
   })
 
+  test('发版构建实跑过的形状：页签在、应用 id 却对不上（页签 id 被当成应用 id）→ 不通过', () => {
+    const reading = strip([
+      { id: 'project-prj-1', type: 'project', active: false },
+      { id: 'webapp-8b1d0c27-5e3a-4f62-9a71-c4d2e0f1a2b3', type: 'webapp', app_id: 'gen-ui-app-app-someother-0000', active: true },
+    ])
+    expect(judgeSaveDevice({ toasts: [], card_button_text: null, strip: reading, app_id: appId })).toEqual({ passed: false, evidence: [] })
+  })
+
   test('只有报错文字的提示、构建不带页签标识 → 不通过', () => {
-    const none = { supported: false, tabs: [], active_id: null }
+    const none = { supported: false, app_ids_readable: false, tabs: [], active_id: null }
     expect(judgeSaveDevice({ toasts: ['无法将此应用打包保存。'], card_button_text: null, strip: none, app_id: appId }).passed).toBe(false)
     expect(judgeSaveDevice({ toasts: [], card_button_text: null, strip: null, app_id: appId }).passed).toBe(false)
   })

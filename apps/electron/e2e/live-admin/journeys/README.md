@@ -476,9 +476,12 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts conclude-tabs --
   按钮变成「取消保存到本机」；应用以**顶层页签**打开且为当前页签。第三条是产品真实
   的成功反馈（与卡片上「保存到本机」同一条流程：安装后打开应用页签，不弹提示），
   之前只找提示与卡片按钮，把成功误判成了「无反馈」。顶层页签条按产品标识读取
-  （`[data-testid="topbar-tab"]` + `data-tab-id` / `data-tab-type` / `data-active`；
-  应用页签 id = `gen-ui-app-<appId>`），不靠类名或标题文字；构建不带标识时读数
-  `supported:false`。看到应用页签后先截图留证，再回到会话页签读卡片按钮。
+  （`[data-testid="topbar-tab"]` + `data-app-id` / `data-tab-type` / `data-active`），
+  不靠类名或标题文字；应用页签按 **`data-app-id = gen-ui-app-<appId>`** 对号——页签自身的
+  `data-tab-id` 是打开时随机生成的 `webapp-<uuid>`，不是应用 id（发版构建实跑时按页签 id
+  对号读不到应用页签，已更正）。构建不带标识时读数 `supported:false`；没有一枚页签带
+  `data-app-id` 时 `app_ids_readable:false`。看到应用页签后先截图留证，再回到会话页签
+  （`data-tab-type="project"`）读卡片按钮。
 - restore 与 teardown-check 会重启实例 / 改登录态：restore 用保留实例目录的重启
   （menuQuit → 原地拉起，session.json 更新）；teardown-check 之后实例应仍处于
   登录态。重启后若回登录界面，先 login.ts 再继续断言（`relogin_required` 入档）。

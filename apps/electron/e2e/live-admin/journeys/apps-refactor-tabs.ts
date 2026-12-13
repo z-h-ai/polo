@@ -53,7 +53,7 @@ import {
   SEL,
   SASH_KEYBOARD_STEP,
   TABS_SCENARIO_IDS,
-  activateTopTab,
+  activateTopTabByType,
   attachAppCarrier,
   attachCarrierWindow,
   clickCanvasMenuItem,
@@ -81,7 +81,7 @@ import {
   openWebTab,
   parseCount,
   parseFlags,
-  pinnedAppTabId,
+  pinnedAppId,
   pressEscape,
   readAppDom,
   readAreaState,
@@ -674,14 +674,16 @@ async function cmdTabs(argv: string[]): Promise<void> {
       await sleep(1500)
       // 成功反馈是「应用以顶层页签打开并成为当前页签」（本流程成功时不弹提示）。
       // 看到应用页签就截图留证，再回到会话页签读卡片按钮（视图已被切走时卡片不在屏上）。
+      // 页签按 data-app-id 对号（页签自身的 data-tab-id 是打开时随机生成的，不是应用 id）。
       const devStrip = await readTopStrip(main)
-      const devAppTabId = pinnedAppTabId(appB)
-      const devTabOpened = devStrip.tabs.some((tab) => tab.id === devAppTabId)
+      const devAppId = pinnedAppId(appB)
+      const devAppTab = devStrip.tabs.find((tab) => tab.app_id === devAppId)
+      const devTabOpened = Boolean(devAppTab)
       if (devTabOpened) {
         await screenshotTo(main, outDir, 'APPTAB-04-save-device')
         const sessionTab = devStrip.tabs.find((tab) => tab.type === 'project')
-        if (sessionTab && devStrip.active_id === devAppTabId) {
-          await activateTopTab(main, sessionTab.id)
+        if (sessionTab && devAppTab?.active) {
+          await activateTopTabByType(main, 'project')
           await sleep(1500)
         }
       }

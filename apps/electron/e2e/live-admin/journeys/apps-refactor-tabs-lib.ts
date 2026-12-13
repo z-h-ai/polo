@@ -848,10 +848,15 @@ export async function waitToasts(main: CdpSession, timeoutMs = 6000): Promise<st
 
 // ------------------------------------------------------------------ 顶层页签条
 
-/** 顶层页签条里的一枚页签。产品给普通页签提供了稳定标识（data-tab-id / data-tab-type / data-active）。 */
+/**
+ * 顶层页签条里的一枚页签。产品给普通页签提供了稳定标识：
+ * data-tab-id（页签自身的 id，打开应用时是随机的 `webapp-<uuid>`）、data-tab-type、
+ * data-app-id（页签所属的应用 id）与 data-active。
+ */
 export interface TopStripTab {
   id: string
   type: string
+  app_id: string | null
   active: boolean
   title: string
 }
@@ -859,12 +864,18 @@ export interface TopStripTab {
 export interface TopStripReading {
   /** 读到至少一枚带标识的页签才算支持；否则是构建不带标识，或页面不在工作区根。 */
   supported: boolean
+  /** 至少一枚页签带 data-app-id；不带则无法按应用对号（构建早于应用标识）。 */
+  app_ids_readable: boolean
   tabs: TopStripTab[]
   active_id: string | null
 }
 
-/** 「保存到本机」与首页「打开」之后应用页签的 id：`gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX）。 */
-export function pinnedAppTabId(appId: string): string {
+/**
+ * 「保存到本机」与首页「打开」之后，应用页签的 data-app-id：`gen-ui-app-<appId>`
+ * （启动器条目 id，GENUI_PINNED_APP_ID_PREFIX）。注意页签的 data-tab-id 不是它——
+ * openAppTabAtom 给页签新铸随机 id。
+ */
+export function pinnedAppId(appId: string): string {
   return `gen-ui-app-${appId}`
 }
 
@@ -875,17 +886,23 @@ export async function readTopStrip(main: CdpSession): Promise<TopStripReading> {
     const tabs = Array.from(document.querySelectorAll('[data-testid="topbar-tab"]')).map((el) => ({
       id: el.getAttribute('data-tab-id') || '',
       type: el.getAttribute('data-tab-type') || '',
+      app_id: el.getAttribute('data-app-id'),
       active: el.getAttribute('data-active') === 'true',
       title: text(el).slice(0, 120),
     }))
     const active = tabs.find((tab) => tab.active)
-    return { supported: tabs.length > 0, tabs, active_id: active ? active.id : null }
-  })()`).catch(() => ({ supported: false, tabs: [], active_id: null }))
+    return {
+      supported: tabs.length > 0,
+      app_ids_readable: tabs.some((tab) => tab.app_id),
+      tabs,
+      active_id: active ? active.id : null,
+    }
+  })()`).catch(() => ({ supported: false, app_ids_readable: false, tabs: [], active_id: null }))
 }
 
-/** 点顶层页签条里指定 id 的页签（真实点击）。 */
-export async function activateTopTab(main: CdpSession, tabId: string, timeoutMs = 10_000): Promise<void> {
-  await clickSelector(main, `[data-testid="topbar-tab"][data-tab-id=${JSON.stringify(tabId)}]`, timeoutMs)
+/** 点顶层页签条里指定类型的页签（真实点击；多于一枚时点第一枚）。 */
+export async function activateTopTabByType(main: CdpSession, tabType: string, timeoutMs = 10_000): Promise<void> {
+  await clickSelector(main, `[data-testid="topbar-tab"][data-tab-type=${JSON.stringify(tabType)}]`, timeoutMs)
 }
 
 /**
@@ -893,7 +910,7 @@ export async function activateTopTab(main: CdpSession, tabId: string, timeoutMs 
  * 1. 出现成功提示（本流程成功时不弹提示，这条只是兜底）；
  * 2. 卡片按钮变成「取消保存到本机」；
  * 3. 应用以顶层页签打开并且是当前页签（与卡片上「保存到本机」是同一条流程：安装后打开应用页签）。
- * 只有提示文字、没有成功字样的不算证据。
+ * 只有提示文字、没有成功字样的不算证据。页签按 data-app-id 对号。
  */
 export function judgeSaveDevice(input: {
   toasts: readonly string[]
@@ -904,7 +921,7 @@ export function judgeSaveDevice(input: {
   const evidence: string[] = []
   if (input.toasts.some((toast) => /已保存|保存成功/.test(toast))) evidence.push('toast')
   if ((input.card_button_text ?? '').includes('取消')) evidence.push('card_button')
-  const tab = input.strip?.tabs.find((candidate) => candidate.id === pinnedAppTabId(input.app_id))
+  const tab = input.strip?.tabs.find((candidate) => candidate.app_id === pinnedAppId(input.app_id))
   if (tab?.active) evidence.push('app_tab_active')
   return { passed: evidence.length > 0, evidence }
 }
