@@ -43,8 +43,8 @@
  * `import.meta.main`.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
-import { join, basename } from 'path';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'fs';
+import { join, basename, resolve } from 'path';
 
 // ── Session usage parsing ─────────────────────────────────────────────────
 
@@ -99,6 +99,11 @@ export function parseSessionRequests(content: string): SessionRequest[] {
     const output = typeof usage.output === 'number' ? usage.output : 0;
     const totalInput = input + cacheRead + cacheWrite;
     const miss = input + cacheWrite;
+    // Failed/aborted assistant placeholder records (e.g. stop_reason error or
+    // aborted) carry all-zero usage — nothing was billed. Skip them WITHOUT
+    // clearing the turn-start marker so the real successful retry right after
+    // keeps isTurnStart: true and firstRequest never points at a dead record.
+    if (totalInput === 0 && output === 0) continue;
     requests.push({
       input,
       output,
@@ -218,7 +223,22 @@ export interface SessionAnalysis extends SessionStats {
 
 // ── Path resolution ───────────────────────────────────────────────────────
 
-/** Recursively collect directories named `.pi-sessions` under `dir` and return their `*.jsonl` files. */
+/** Collect the sorted `*.jsonl` files directly inside a `.pi-sessions` directory. */
+function collectPiSessionDirFiles(piDir: string, out: string[]): void {
+  let files: string[];
+  try {
+    files = readdirSync(piDir).filter((f) => f.endsWith('.jsonl')).sort();
+  } catch {
+    return;
+  }
+  for (const f of files) out.push(join(piDir, f));
+}
+
+/**
+ * Recursively collect directories named `.pi-sessions` under `dir` and return
+ * their `*.jsonl` files. Symlinks are skipped (a looped directory symlink
+ * would otherwise recurse until the stack overflows).
+ */
 function collectPiSessionFiles(dir: string, out: string[]): void {
   let entries: string[];
   try {
@@ -230,21 +250,26 @@ function collectPiSessionFiles(dir: string, out: string[]): void {
     const full = join(dir, name);
     let isDir = false;
     try {
-      isDir = statSync(full).isDirectory();
+      // lstat: never follow symlinks — directory loops must not recurse.
+      const st = lstatSync(full);
+      isDir = st.isDirectory() && !st.isSymbolicLink();
     } catch {
       continue;
     }
     if (!isDir) continue;
     if (name === '.pi-sessions') {
-      const files = readdirSync(full).filter((f) => f.endsWith('.jsonl')).sort();
-      for (const f of files) out.push(join(full, f));
+      collectPiSessionDirFiles(full, out);
     } else {
       collectPiSessionFiles(full, out);
     }
   }
 }
 
-/** Resolve CLI input paths (session/workspace directories or direct .jsonl files) into session files. */
+/**
+ * Resolve CLI input paths (session/workspace directories, `.pi-sessions`
+ * directories themselves, or direct .jsonl files) into session files.
+ * Returns resolved, deduplicated, sorted absolute paths.
+ */
 export function resolveSessionFiles(paths: string[]): string[] {
   const out: string[] = [];
   for (const p of paths) {
@@ -253,10 +278,20 @@ export function resolveSessionFiles(paths: string[]): string[] {
     }
     const st = statSync(p);
     if (st.isDirectory()) {
+      if (basename(p) === '.pi-sessions') {
+        // The .pi-sessions directory itself was passed directly.
+        collectPiSessionDirFiles(p, out);
+        continue;
+      }
       const piDir = join(p, '.pi-sessions');
-      if (existsSync(piDir)) {
-        const files = readdirSync(piDir).filter((f) => f.endsWith('.jsonl')).sort();
-        for (const f of files) out.push(join(piDir, f));
+      let piDirExists = false;
+      try {
+        piDirExists = statSync(piDir).isDirectory();
+      } catch {
+        piDirExists = false;
+      }
+      if (piDirExists) {
+        collectPiSessionDirFiles(piDir, out);
       } else {
         collectPiSessionFiles(p, out);
       }
@@ -266,7 +301,7 @@ export function resolveSessionFiles(paths: string[]): string[] {
       throw new Error(`不是 .jsonl 文件也不是目录: ${p}`);
     }
   }
-  return [...new Set(out)];
+  return [...new Set(out.map((f) => resolve(f)))].sort();
 }
 
 // ── Group aggregation & formatting ────────────────────────────────────────
@@ -281,6 +316,10 @@ export function analyzeSessionFile(file: string): SessionAnalysis {
 /** Totals across a group of session analyses (used for plain totals and --compare groups). */
 export interface GroupTotals extends Omit<SessionStats, 'firstRequest'> {
   sessionCount: number;
+  /** Sessions with requests whose provider never reported cache usage. */
+  unreportedSessionCount: number;
+  /** Sessions with requests whose provider reported cache usage. */
+  reportedSessionCount: number;
   /** Representative first request: the first request of the group's first session. */
   firstRequest: { file: string } & NonNullable<SessionStats['firstRequest']> | null;
 }
@@ -299,6 +338,17 @@ export function groupTotals(sessions: SessionAnalysis[]): GroupTotals {
   const ordered = [...sessions].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
   const first = ordered.find((s) => s.firstRequest !== null) ?? null;
 
+  // Reported-sessions-only accumulators: in a mixed group (some providers
+  // report cache usage, some never do) the hit rates must be computed over
+  // the reporting subset only — unreported sessions would drag the
+  // denominator down and fake a lower hit rate.
+  let reportedSessionCount = 0;
+  let unreportedSessionCount = 0;
+  let reportedTotalInput = 0;
+  let reportedCacheRead = 0;
+  let reportedTurnStartTotalInput = 0;
+  let reportedTurnStartCacheRead = 0;
+
   for (const s of sessions) {
     requestCount += s.requestCount;
     totals.input += s.totals.input;
@@ -308,6 +358,17 @@ export function groupTotals(sessions: SessionAnalysis[]): GroupTotals {
     totals.cacheWrite += s.totals.cacheWrite;
     totals.miss += s.totals.miss;
     if (s.cacheReported) cacheReported = true;
+    if (s.requestCount > 0 && s.cacheReported) {
+      reportedSessionCount += 1;
+      reportedTotalInput += s.totals.totalInput;
+      reportedCacheRead += s.totals.cacheRead;
+      if (s.turnStart) {
+        reportedTurnStartTotalInput += s.turnStart.totalInput;
+        reportedTurnStartCacheRead += s.turnStart.cacheRead;
+      }
+    } else if (s.requestCount > 0 && !s.cacheReported) {
+      unreportedSessionCount += 1;
+    }
     if (s.turnStart) {
       turnStartCount += s.turnStart.count;
       turnStartInput += s.turnStart.input;
@@ -319,12 +380,22 @@ export function groupTotals(sessions: SessionAnalysis[]): GroupTotals {
     }
   }
 
+  const mixedReported = reportedSessionCount > 0 && unreportedSessionCount > 0;
+
   return {
     sessionCount: sessions.length,
     requestCount,
     totals,
-    aggregateHitRate: totals.totalInput > 0 ? totals.cacheRead / totals.totalInput : null,
+    aggregateHitRate: mixedReported
+      ? reportedTotalInput > 0
+        ? reportedCacheRead / reportedTotalInput
+        : null
+      : totals.totalInput > 0
+        ? totals.cacheRead / totals.totalInput
+        : null,
     cacheReported,
+    unreportedSessionCount,
+    reportedSessionCount,
     turnStart: turnStartCount > 0
       ? {
           count: turnStartCount,
@@ -332,7 +403,13 @@ export function groupTotals(sessions: SessionAnalysis[]): GroupTotals {
           totalInput: turnStartTotalInput,
           cacheRead: turnStartCacheRead,
           cacheWrite: turnStartCacheWrite,
-          hitRate: turnStartTotalInput > 0 ? turnStartCacheRead / turnStartTotalInput : null,
+          hitRate: mixedReported
+            ? reportedTurnStartTotalInput > 0
+              ? reportedTurnStartCacheRead / reportedTurnStartTotalInput
+              : null
+            : turnStartTotalInput > 0
+              ? turnStartCacheRead / turnStartTotalInput
+              : null,
           missMax: turnStartMissMax,
           missSum: turnStartMissSum,
         }
@@ -412,7 +489,11 @@ export function formatReport(result: ReportResult): string {
   lines.push(
     `  文件 ${t.sessionCount}, 请求 ${t.requestCount}, 总输入 ${t.totals.totalInput}, 命中合计 ${t.totals.cacheRead}, 未命中合计 ${t.totals.miss} tokens`
   );
-  if (t.cacheReported) {
+  if (t.requestCount === 0) {
+    // No requests at all — "unreported" would wrongly imply we measured
+    // something; there is simply nothing to measure.
+    lines.push('  聚合命中率: 无请求');
+  } else if (t.cacheReported) {
     lines.push(`  聚合命中率 ${pct(t.aggregateHitRate)}`);
   } else {
     lines.push(`  聚合命中率: ${NOT_REPORTED_NOTE}`);
@@ -430,6 +511,11 @@ export function formatReport(result: ReportResult): string {
       `  首次请求: 总输入 ${t.firstRequest.totalInput} (命中 ${t.firstRequest.cacheRead}, 未命中 ${t.firstRequest.miss}) —— ${FIRST_REQUEST_NOTE}`
     );
   }
+  if (t.reportedSessionCount > 0 && t.unreportedSessionCount > 0) {
+    lines.push(
+      `  ⚠ 组内有 ${t.unreportedSessionCount} 个会话未上报缓存用量，命中率仅按已上报的 ${t.reportedSessionCount} 个会话统计`
+    );
+  }
   lines.push(`  ${FORMULA_NOTE}`);
   return lines.join('\n');
 }
@@ -442,9 +528,13 @@ export function formatCompare(off: GroupTotals, on: GroupTotals): string {
   lines.push(`  ${cell('指标', 18)}${cell('关闭', 16)}${cell('开启', 16)}`);
   const row = (label: string, offV: string, onV: string) =>
     lines.push(`  ${cell(label, 18)}${cell(offV, 16)}${cell(onV, 16)}`);
-  const rateCell = (t: GroupTotals) => (t.cacheReported ? pct(t.aggregateHitRate) : '无法测量');
-  const turnRateCell = (t: GroupTotals) =>
-    t.turnStart ? (t.cacheReported && t.turnStart.hitRate !== null ? pct(t.turnStart.hitRate) : '无法测量') : '无';
+  const rateCell = (t: GroupTotals) =>
+    t.requestCount === 0 ? 'n/a' : t.cacheReported ? pct(t.aggregateHitRate) : '无法测量';
+  const turnRateCell = (t: GroupTotals) => {
+    if (t.requestCount === 0) return 'n/a';
+    if (!t.turnStart) return '无';
+    return t.cacheReported && t.turnStart.hitRate !== null ? pct(t.turnStart.hitRate) : '无法测量';
+  };
   row('文件数', String(off.sessionCount), String(on.sessionCount));
   row('请求数', String(off.requestCount), String(on.requestCount));
   row('总输入合计', String(off.totals.totalInput), String(on.totals.totalInput));
@@ -455,8 +545,18 @@ export function formatCompare(off: GroupTotals, on: GroupTotals): string {
   row('轮次起点未命中最大', String(off.turnStart?.missMax ?? 0), String(on.turnStart?.missMax ?? 0));
   row('轮次起点未命中合计', String(off.turnStart?.missSum ?? 0), String(on.turnStart?.missSum ?? 0));
   row('首次请求总输入', String(off.firstRequest?.totalInput ?? 'n/a'), String(on.firstRequest?.totalInput ?? 'n/a'));
-  if (!off.cacheReported || !on.cacheReported) {
+  if ((off.requestCount > 0 && !off.cacheReported) || (on.requestCount > 0 && !on.cacheReported)) {
     lines.push(`  ⚠ ${NOT_REPORTED_NOTE}的组不给命中率结论。`);
+  }
+  if (off.reportedSessionCount > 0 && off.unreportedSessionCount > 0) {
+    lines.push(
+      `  ⚠ 关闭态组内有 ${off.unreportedSessionCount} 个会话未上报缓存用量，命中率仅按已上报的 ${off.reportedSessionCount} 个会话统计`
+    );
+  }
+  if (on.reportedSessionCount > 0 && on.unreportedSessionCount > 0) {
+    lines.push(
+      `  ⚠ 开启态组内有 ${on.unreportedSessionCount} 个会话未上报缓存用量，命中率仅按已上报的 ${on.reportedSessionCount} 个会话统计`
+    );
   }
   lines.push(`  ${FORMULA_NOTE}`);
   return lines.join('\n');
@@ -474,19 +574,60 @@ export interface CaptureAnalysis {
 /** Matches both legacy `<native_skill_discovery>` and POO-350 `<skill_catalog>` blocks. */
 const SKILL_BLOCK_RE = /<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>|<skill_catalog>[\s\S]*?<\/skill_catalog>/g;
 
-/** Join the text fields of a message content (string or list of parts). */
+/**
+ * Character-equivalent text of a message content (string or list of protocol
+ * parts) across all three protocols. Covers plain text parts, Anthropic
+ * `thinking` blocks, `tool_result` content (recursively — string or array),
+ * and `tool_use` blocks (tool name + serialized input; the block's output
+ * lives in the paired tool_result). Only sizes are ever reported upstream.
+ */
 function messageText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
-    return content
-      .map((part) =>
-        part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
-          ? (part as { text: string }).text
-          : ''
-      )
-      .join('');
+    let text = '';
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue;
+      const p = part as { text?: unknown; thinking?: unknown; type?: unknown; content?: unknown; name?: unknown; input?: unknown };
+      if (typeof p.text === 'string') {
+        text += p.text;
+        continue;
+      }
+      if (typeof p.thinking === 'string') {
+        text += p.thinking; // Anthropic thinking block
+        continue;
+      }
+      if (p.type === 'tool_result' && p.content !== undefined) {
+        text += messageText(p.content);
+        continue;
+      }
+      if (p.type === 'tool_use') {
+        const name = typeof p.name === 'string' ? p.name : '';
+        const input = p.input !== undefined ? JSON.stringify(p.input) : '';
+        text += name + input;
+        continue;
+      }
+    }
+    return text;
   }
   return '';
+}
+
+/**
+ * True when a parsed JSON body looks like an LLM request rather than an
+ * unrelated JSON POST (admin/MCP/OAuth endpoints also appear in interceptor
+ * logs). A `model` string or any of the usual request-body shapes counts.
+ */
+function looksLikeLlmRequestBody(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const o = parsed as Record<string, unknown>;
+  if (typeof o.model === 'string') return true;
+  return (
+    Array.isArray(o.messages) ||
+    Array.isArray(o.tools) ||
+    typeof o.system === 'string' ||
+    Array.isArray(o.system) ||
+    typeof o.instructions === 'string'
+  );
 }
 
 /** Extract request bodies from a curl-formatted interceptor log (one `-d '{...}'` line per request). */
@@ -506,7 +647,10 @@ export function parseCaptureBodies(logText: string): { bodies: Record<string, un
     // Shell single-quote escaping: `'\''` inside the body is a literal `'`.
     body = body.split(`'\\''`).join(`'`);
     try {
-      bodies.push(JSON.parse(body) as Record<string, unknown>);
+      const parsed = JSON.parse(body) as unknown;
+      // Non-LLM JSON POSTs are silently ignored — they are neither request
+      // bodies nor parse failures, so they must not inflate either count.
+      if (looksLikeLlmRequestBody(parsed)) bodies.push(parsed as Record<string, unknown>);
     } catch {
       unparsedLines += 1;
     }
@@ -533,17 +677,37 @@ export function analyzeCaptureBodies(bodies: Record<string, unknown>[]): Capture
       texts.push({ role: 'system', text: body.instructions });
     }
     if (Array.isArray(body.messages)) {
-      for (const msg of body.messages as Array<{ role?: unknown; content?: unknown }>) {
+      for (const msg of body.messages as Array<{ role?: unknown; content?: unknown; reasoning_content?: unknown; tool_calls?: unknown }>) {
         if (!msg || typeof msg !== 'object') continue;
-        texts.push({ role: typeof msg.role === 'string' ? msg.role : 'unknown', text: messageText(msg.content) });
+        const role = typeof msg.role === 'string' ? msg.role : 'unknown';
+        let text = messageText(msg.content);
+        if (typeof msg.reasoning_content === 'string') text += msg.reasoning_content;
+        texts.push({ role, text });
+        // OpenAI Completions tool calls: counted by their serialized JSON size.
+        if (Array.isArray(msg.tool_calls)) {
+          for (const tc of msg.tool_calls) chars.history += JSON.stringify(tc).length;
+        }
       }
     }
     if (Array.isArray(body.input)) {
-      for (const item of body.input as Array<{ role?: unknown; content?: unknown; output?: unknown }>) {
+      for (const item of body.input as Array<{ role?: unknown; content?: unknown; output?: unknown; type?: unknown; name?: unknown; arguments?: unknown }>) {
         if (!item || typeof item !== 'object') continue;
         const role = typeof item.role === 'string' ? item.role : 'unknown';
         const text = item.content !== undefined ? messageText(item.content) : messageText(item.output);
         if (text) texts.push({ role, text });
+        // OpenAI Responses function_call items (and any item carrying
+        // name/arguments): counted as tool name + arguments string.
+        const itemType = typeof item.type === 'string' ? item.type : undefined;
+        if (itemType === 'function_call' || item.name !== undefined || item.arguments !== undefined) {
+          const name = typeof item.name === 'string' ? item.name : '';
+          const args =
+            typeof item.arguments === 'string'
+              ? item.arguments
+              : item.arguments !== undefined
+                ? JSON.stringify(item.arguments)
+                : '';
+          chars.history += (name + args).length;
+        }
       }
     }
     for (const { role, text } of texts) {
@@ -604,18 +768,23 @@ export interface CliArgs {
 
 export function parseArgs(argv: string[]): CliArgs {
   const args: CliArgs = { paths: [], json: false, comparePairs: [] };
+  const requireValue = (flag: string, value: string | undefined): string => {
+    // A missing value or one swallowed from the next flag (`-` prefix) is an
+    // invocation error — fail loudly instead of silently mis-pairing paths.
+    if (value === undefined || value.startsWith('-')) {
+      throw new Error(`${flag} 需要一个不以 - 开头的路径参数`);
+    }
+    return value;
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--json') {
       args.json = true;
     } else if (arg === '--capture') {
-      const value = argv[++i];
-      if (!value) throw new Error('--capture 需要一个 interceptor.log 路径');
-      args.capture = value;
+      args.capture = requireValue('--capture', argv[++i]);
     } else if (arg === '--compare') {
-      const off = argv[++i];
-      const on = argv[++i];
-      if (!off || !on) throw new Error('--compare 需要“关闭态路径 开启态路径”两个路径');
+      const off = requireValue('--compare (关闭态路径)', argv[++i]);
+      const on = requireValue('--compare (开启态路径)', argv[++i]);
       args.comparePairs.push({ off, on });
     } else if (arg === '--help' || arg === '-h') {
       args.json = false;
@@ -624,6 +793,10 @@ export function parseArgs(argv: string[]): CliArgs {
     } else {
       args.paths.push(arg);
     }
+  }
+  const positional = args.paths.filter((p) => p !== '');
+  if (args.comparePairs.length > 0 && (positional.length > 0 || args.capture)) {
+    throw new Error('--compare 不能与位置 <路径> 参数或 --capture 混用：对比模式只接受 --compare <关闭态路径> <开启态路径>（可重复多对）');
   }
   return args;
 }
@@ -655,18 +828,20 @@ async function main(): Promise<number> {
   }
 
   if (args.comparePairs.length > 0) {
-    const groups = args.comparePairs.map((pair) => {
+    const offFiles: string[] = [];
+    const onFiles: string[] = [];
+    for (const pair of args.comparePairs) {
       const files = resolveSessionFiles([pair.off]);
-      const onFiles = resolveSessionFiles([pair.on]);
+      const pairOnFiles = resolveSessionFiles([pair.on]);
       if (files.length === 0) throw new Error(`关闭态路径下没有找到 .pi-sessions/*.jsonl: ${pair.off}`);
-      if (onFiles.length === 0) throw new Error(`开启态路径下没有找到 .pi-sessions/*.jsonl: ${pair.on}`);
-      const sessions = files.map(analyzeSessionFile);
-      const onSessions = onFiles.map(analyzeSessionFile);
-      return { off: groupTotals(sessions), on: groupTotals(onSessions), sessions, onSessions };
-    });
-    // Multiple --compare pairs fold into the two groups.
-    const offSessions = groups.flatMap((g) => g.sessions);
-    const onSessions = groups.flatMap((g) => g.onSessions);
+      if (pairOnFiles.length === 0) throw new Error(`开启态路径下没有找到 .pi-sessions/*.jsonl: ${pair.on}`);
+      offFiles.push(...files);
+      onFiles.push(...pairOnFiles);
+    }
+    // Multiple --compare pairs fold into the two groups; overlapping paths
+    // (same file reachable through several pairs/dirs) count exactly once.
+    const offSessions = [...new Set(offFiles)].map(analyzeSessionFile);
+    const onSessions = [...new Set(onFiles)].map(analyzeSessionFile);
     const off = groupTotals(offSessions);
     const on = groupTotals(onSessions);
     if (args.json) {

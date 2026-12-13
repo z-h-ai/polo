@@ -169,19 +169,29 @@ export class SourceManager {
     // Use intended active slugs (what UI shows) rather than just what built successfully
     const activeSlugs = [...this.intendedSlugs].sort();
 
+    // Stable mode renders from a slug-sorted COPY (locale-independent
+    // code-point order) so the block is byte-stable regardless of the order
+    // sources were loaded in — a prompt-prefix requirement. The default path
+    // keeps this.allSources insertion order, byte-identical to pre-POO-351.
+    const orderedSources = stable
+      ? [...this.allSources].sort((a, b) =>
+          a.config.slug < b.config.slug ? -1 : a.config.slug > b.config.slug ? 1 : 0
+        )
+      : this.allSources;
+
     // Find inactive sources (in allSources but not intended-active)
-    const inactiveSources = this.allSources.filter(
+    const inactiveSources = orderedSources.filter(
       (s) => !this.intendedSlugs.has(s.config.slug)
     );
 
     // Sources the introduction list covers: every source in stable mode,
     // otherwise only the ones not yet seen this session.
     const introSources = stable
-      ? this.allSources
+      ? orderedSources
       : this.allSources.filter((s) => !this.knownSlugs.has(s.config.slug));
 
     // Find active sources that need attention (needs_auth or failed status)
-    const activeSources = this.allSources.filter(
+    const activeSources = orderedSources.filter(
       (s) => this.intendedSlugs.has(s.config.slug)
     );
     const sourcesNeedingAttention = activeSources.filter(

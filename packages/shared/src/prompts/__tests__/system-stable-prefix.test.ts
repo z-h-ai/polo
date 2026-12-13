@@ -17,7 +17,7 @@
  *     POLO_AI_CONFIG_DIR, never the real ~/.polo-ai.
  */
 import { describe, it, expect, mock, beforeEach, afterAll, setSystemTime } from 'bun:test'
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { pathToFileURL } from 'url'
@@ -58,6 +58,14 @@ afterAll(() => {
     setSystemTime()
   } catch {
     // older bun: reset unsupported — process isolation still bounds the leak
+  }
+  // Remove every temp POLO_AI_CONFIG_DIR the switch fixtures created.
+  for (const dir of switchFixtureConfigDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // best-effort cleanup; never fail the suite on a leftover tmpdir
+    }
   }
 })
 
@@ -291,13 +299,31 @@ describe('default path: formatSourceState (baseline, show-once)', () => {
   })
 })
 
+// Stable mode renders the SAME content as default-path round 1, but the
+// introduction list is sorted by slug (code-point order) so the block is
+// byte-stable regardless of the order sources were loaded in.
+const GOLDEN_STABLE = [
+  '<sources>',
+  'Active: github, slack',
+  'Inactive: disabled-source (disabled)',
+  'Read each source\'s guide.md before first tool use — calls are blocked until guide is read.',
+  '',
+  '- disabled-source: Disabled',
+  '- github: GitHub integration',
+  '  Guide: /test/sources/github/guide.md',
+  '- slack: Slack messaging',
+  '',
+  'IMPORTANT: You MUST read a source\'s guide with the Read tool BEFORE using any of its tools. Tool calls WILL BE REJECTED if the guide has not been read first.',
+  '</sources>',
+].join('\n')
+
 describe('stable mode: formatSourceState(true)', () => {
   it('round 2 keeps the full introduction list, byte-equal to round 1, without "New:"', () => {
     const manager = makeSourceManager()
     const first = manager.formatSourceState(true)
     const second = manager.formatSourceState(true)
     expect(second).toBe(first)
-    expect(first).toBe(GOLDEN_ROUND1) // identical to the default-path round 1
+    expect(first).toBe(GOLDEN_STABLE) // slug-sorted introduction list
     expect(first).toContain('- disabled-source: Disabled')
     expect(first).toContain('IMPORTANT: You MUST read a source\'s guide')
     expect(first).not.toContain('New:')
@@ -319,6 +345,44 @@ describe('stable mode: formatSourceState(true)', () => {
     expect(block).toContain('- linear: Linear issues')
     expect(block).not.toContain('New:')
   })
+
+  it('output is byte-identical regardless of setAllSources order (deterministic prefix)', () => {
+    const buildSources = () => [
+      createMockSource('github', { tagline: 'GitHub integration' }, true),
+      createMockSource('slack', { tagline: 'Slack messaging' }),
+      createMockSource('disabled-source', { enabled: false, tagline: 'Disabled' }),
+    ]
+    const forward = new SourceManager({})
+    forward.setAllSources(buildSources())
+    forward.updateActiveState(['github', 'slack'], [], ['github', 'slack'])
+
+    const reversed = new SourceManager({})
+    reversed.setAllSources([...buildSources()].reverse())
+    reversed.updateActiveState(['github', 'slack'], [], ['github', 'slack'])
+
+    expect(reversed.formatSourceState(true)).toBe(forward.formatSourceState(true))
+    expect(forward.formatSourceState(true)).toBe(GOLDEN_STABLE)
+  })
+
+  it('stable mode lists the introduction in slug (code-point) order', () => {
+    const manager = makeSourceManager()
+    const block = manager.formatSourceState(true)
+    expect(block.indexOf('- disabled-source: Disabled')).toBeLessThan(block.indexOf('- github:'))
+    expect(block.indexOf('- github:')).toBeLessThan(block.indexOf('- slack:'))
+  })
+
+  it('default mode keeps the insertion order it was given', () => {
+    const manager = new SourceManager({})
+    manager.setAllSources([
+      createMockSource('disabled-source', { enabled: false, tagline: 'Disabled' }),
+      createMockSource('slack', { tagline: 'Slack messaging' }),
+      createMockSource('github', { tagline: 'GitHub integration' }, true),
+    ])
+    manager.updateActiveState(['github', 'slack'], [], ['github', 'slack'])
+    const block = manager.formatSourceState()
+    expect(block.indexOf('- disabled-source: Disabled')).toBeLessThan(block.indexOf('- slack:'))
+    expect(block.indexOf('- slack:')).toBeLessThan(block.indexOf('- github:'))
+  })
 })
 
 // ── 3. Config switches ──────────────────────────────────────────────────────
@@ -335,8 +399,12 @@ interface SwitchFixture {
   userOverrides: Record<string, unknown>
 }
 
+/** Every temp config dir created below — removed in afterAll. */
+const switchFixtureConfigDirs: string[] = []
+
 function setupSwitchFixture(options: Partial<SwitchFixture> = {}): SwitchFixture {
   const configDir = mkdtempSync(join(tmpdir(), 'polo-ai-config-switches-'))
+  switchFixtureConfigDirs.push(configDir)
   const workspaceRoot = join(configDir, 'workspaces', 'my-workspace')
   mkdirSync(workspaceRoot, { recursive: true })
 

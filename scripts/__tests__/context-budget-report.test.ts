@@ -9,7 +9,7 @@
  * composition parsed from a synthetic curl-style interceptor log.
  */
 import { describe, it, expect, afterAll } from 'bun:test'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 
@@ -127,6 +127,59 @@ describe('parseSessionRequests', () => {
     expect(requests.length).toBe(1)
     expect(requests[0]!.isTurnStart).toBe(true)
   })
+
+  it('skips failed/aborted assistant records with all-zero usage (error and aborted stopReasons)', () => {
+    const requests = parseSessionRequests(
+      [
+        JSON.stringify(userEntry()),
+        JSON.stringify(assistantEntry({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, { stopReason: 'error' })),
+        JSON.stringify(assistantEntry({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, { stopReason: 'aborted' })),
+        JSON.stringify(assistantEntry({ input: 18774, output: 139, cacheRead: 8832, cacheWrite: 0 })),
+      ].join('\n')
+    )
+    // The two dead placeholder records are gone; only the real request remains.
+    expect(requests.length).toBe(1)
+    expect(requests[0]).toMatchObject({ input: 18774, totalInput: 27606, output: 139 })
+  })
+
+  it('the successful retry after a failed record keeps isTurnStart:true and firstRequest stays real', () => {
+    const reqs = parseSessionRequests(
+      [
+        JSON.stringify(userEntry()),
+        JSON.stringify(assistantEntry({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, { stopReason: 'error' })),
+        JSON.stringify(assistantEntry({ input: 18774, output: 139, cacheRead: 8832, cacheWrite: 0 })),
+        JSON.stringify(assistantEntry({ input: 500, output: 100, cacheRead: 27500, cacheWrite: 0 })),
+        JSON.stringify(userEntry()),
+        JSON.stringify(assistantEntry({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, { stopReason: 'aborted' })),
+        JSON.stringify(assistantEntry({ input: 2000, output: 200, cacheRead: 26000, cacheWrite: 0 })),
+      ].join('\n')
+    )
+    // Both surviving requests are turn starts: the zero-usage records never
+    // cleared the awaiting marker.
+    expect(reqs.map((r) => r.isTurnStart)).toEqual([true, false, true])
+    const stats = analyzeRequests(reqs)
+    expect(stats.requestCount).toBe(3)
+    // firstRequest points at the real first success, never a zeroed record.
+    expect(stats.firstRequest).toEqual({
+      totalInput: 27606,
+      input: 18774,
+      cacheRead: 8832,
+      cacheWrite: 0,
+      miss: 18774,
+    })
+  })
+
+  it('a mid-turn failed record does not resurrect the turn-start marker', () => {
+    const reqs = parseSessionRequests(
+      [
+        JSON.stringify(userEntry()),
+        JSON.stringify(assistantEntry({ input: 18774, output: 139, cacheRead: 8832, cacheWrite: 0 })),
+        JSON.stringify(assistantEntry({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, { stopReason: 'error' })),
+        JSON.stringify(assistantEntry({ input: 500, output: 100, cacheRead: 27500, cacheWrite: 0 })),
+      ].join('\n')
+    )
+    expect(reqs.map((r) => r.isTurnStart)).toEqual([true, false])
+  })
 })
 
 // ── Analysis: session A ────────────────────────────────────────────────────
@@ -240,6 +293,52 @@ describe('resolveSessionFiles', () => {
     expect(resolveSessionFiles([sessionAFile, sessionAFile])).toEqual([sessionAFile])
   })
 
+  it('accepts a .pi-sessions directory passed directly', () => {
+    const piDir = join(tmpRoot, 'ws/sessions/sess-a/.pi-sessions')
+    expect(resolveSessionFiles([piDir])).toEqual([sessionAFile])
+  })
+
+  it('normalizes and dedupes the same path across spellings (trailing slash, dot segments, dir+file mix)', () => {
+    const piDir = join(tmpRoot, 'ws/sessions/sess-a/.pi-sessions')
+    const files = resolveSessionFiles([
+      piDir,
+      `${piDir}/`,
+      join(tmpRoot, 'ws/sessions/sess-a/../sess-a/.pi-sessions'),
+      sessionAFile,
+      join(tmpRoot, 'ws/sessions/sess-a', '.pi-sessions', 'a.jsonl'),
+    ])
+    expect(files).toEqual([sessionAFile])
+  })
+
+  it('skips symlinked directories during recursion (no loop, no duplicates)', () => {
+    // A self-referencing loop: ws/loop → ws. Without symlink skipping the
+    // recursion would never terminate; with it, the result is unchanged.
+    const ws = join(tmpRoot, 'ws')
+    const loop = join(ws, 'loop')
+    try {
+      symlinkSync(ws, loop, 'dir')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+    }
+    const files = resolveSessionFiles([ws])
+    expect(files.length).toBe(2)
+    expect(files.some((f) => f.endsWith('sess-a/.pi-sessions/a.jsonl'))).toBe(true)
+    expect(files.some((f) => f.endsWith('sess-b/.pi-sessions/b.jsonl'))).toBe(true)
+    // Nothing was collected twice through the loop link.
+    expect(new Set(files).size).toBe(files.length)
+  })
+
+  it('ignores a non-directory .pi-sessions entry and keeps searching recursively', () => {
+    // A FILE named .pi-sessions must not shadow the real recursive search.
+    const plain = join(tmpRoot, 'plainws')
+    mkdirSync(join(plain, 'nested'), { recursive: true })
+    writeFileSync(join(plain, '.pi-sessions'), 'not a dir', 'utf-8')
+    mkdirSync(join(plain, 'nested', '.pi-sessions'), { recursive: true })
+    writeFileSync(join(plain, 'nested', '.pi-sessions', 'n.jsonl'), '', 'utf-8')
+    const files = resolveSessionFiles([plain])
+    expect(files).toEqual([join(plain, 'nested', '.pi-sessions', 'n.jsonl')])
+  })
+
   it('rejects missing paths and non-jsonl files', () => {
     expect(() => resolveSessionFiles([join(tmpRoot, 'missing')])).toThrow()
     const notJsonl = join(tmpRoot, 'ws', 'not-a-session.txt')
@@ -317,6 +416,112 @@ describe('--compare group aggregation', () => {
       { off: 'c', on: 'd' },
     ])
     expect(args.json).toBe(true)
+  })
+
+  it('arg parser rejects missing or dash-prefixed flag values', () => {
+    expect(() => parseArgs(['--capture'])).toThrow(/--capture/)
+    expect(() => parseArgs(['--capture', '-log.txt'])).toThrow(/--capture/)
+    expect(() => parseArgs(['--compare', 'only-one'])).toThrow(/--compare/)
+    expect(() => parseArgs(['--compare', '-a', 'b'])).toThrow(/--compare/)
+    expect(() => parseArgs(['--compare', 'a', '-b'])).toThrow(/--compare/)
+  })
+
+  it('arg parser rejects mixing --compare with positional paths or --capture', () => {
+    expect(() => parseArgs(['some/path', '--compare', 'a', 'b'])).toThrow(/混用/)
+    expect(() => parseArgs(['--capture', 'log.txt', '--compare', 'a', 'b'])).toThrow(/混用/)
+    // --help only sets the marker; it must stay usable in any combination.
+    expect(parseArgs(['--help', '--compare', 'a', 'b']).paths).toEqual([''])
+  })
+})
+
+// ── Group totals: reported / unreported / zero-request sessions ────────────
+
+describe('groupTotals: reported/unreported/zero-request sessions', () => {
+  // A session with user entries but zero assistant usage records.
+  const emptyFile = writeSessionFile('empty/.pi-sessions/empty.jsonl', [
+    userEntry(),
+    toolEntry('toolResult'),
+  ])
+  // Same numbers as the --compare fixtures above, written as standalone files
+  // so this describe owns its fixtures.
+  const reportedSession = analyzeSessionFile(
+    writeSessionFile('mix/reported/.pi-sessions/r.jsonl', [
+      userEntry(),
+      assistantEntry({ input: 200, output: 50, cacheRead: 4800, cacheWrite: 0 }),
+      userEntry(),
+      assistantEntry({ input: 100, output: 60, cacheRead: 5900, cacheWrite: 0 }),
+    ])
+  )
+  const unreportedSession = analyzeSessionFile(
+    writeSessionFile('mix/unreported/.pi-sessions/u.jsonl', [
+      userEntry(),
+      assistantEntry({ input: 5000, output: 50, cacheRead: 0, cacheWrite: 0 }),
+      userEntry(),
+      assistantEntry({ input: 6000, output: 60, cacheRead: 0, cacheWrite: 0 }),
+    ])
+  )
+
+  it('counts reported/unreported sessions and never counts zero-request ones', () => {
+    const zero = analyzeSessionFile(emptyFile)
+    expect(zero.requestCount).toBe(0)
+    expect(zero.cacheReported).toBe(false)
+
+    const mixed = groupTotals([reportedSession, unreportedSession, zero])
+    expect(mixed.sessionCount).toBe(3)
+    expect(mixed.requestCount).toBe(4)
+    expect(mixed.reportedSessionCount).toBe(1)
+    expect(mixed.unreportedSessionCount).toBe(1)
+
+    const onlyZero = groupTotals([zero, zero])
+    expect(onlyZero.reportedSessionCount).toBe(0)
+    expect(onlyZero.unreportedSessionCount).toBe(0)
+  })
+
+  it('mixed group: hit rates are computed over the reported subset only', () => {
+    const mixed = groupTotals([reportedSession, unreportedSession])
+    expect(mixed.cacheReported).toBe(true)
+    // Reported subset only: 10700/11000 — NOT dragged down by the unreported
+    // session's 0/11000 (which would give 10700/22000 ≈ 48.6%).
+    expect(mixed.aggregateHitRate).toBeCloseTo(10700 / 11000, 12)
+    expect(mixed.turnStart?.hitRate).toBeCloseTo(10700 / 11000, 12)
+    // Raw totals still cover every session.
+    expect(mixed.totals.totalInput).toBe(22000)
+    expect(mixed.totals.cacheRead).toBe(10700)
+  })
+
+  it('mixed group: text output warns that only reported sessions are measured', () => {
+    const mixed = groupTotals([reportedSession, unreportedSession])
+    const text = formatReport({ sessions: [reportedSession, unreportedSession], totals: mixed })
+    expect(text).toContain('组内有 1 个会话未上报缓存用量，命中率仅按已上报的 1 个会话统计')
+    // And the rate shown is the subset rate, not the all-session rate.
+    expect(text).toContain('97.3%')
+    expect(text).not.toContain('48.6%')
+  })
+
+  it('all-unreported group keeps the 无法测量 wording and reports no subset warning', () => {
+    const group = groupTotals([unreportedSession])
+    expect(group.cacheReported).toBe(false)
+    expect(group.aggregateHitRate).toBe(0) // raw number stays machine-readable
+    expect(group.reportedSessionCount).toBe(0)
+    expect(group.unreportedSessionCount).toBe(1)
+    const text = formatReport({ sessions: [unreportedSession], totals: group })
+    expect(text).toContain('聚合命中率: 服务商未上报缓存用量（无法测量）')
+    expect(text).not.toContain('命中率仅按已上报的')
+  })
+
+  it('zero-request group shows 无请求 instead of the unreported-provider note', () => {
+    const zero = analyzeSessionFile(emptyFile)
+    const group = groupTotals([zero])
+    const text = formatReport({ sessions: [zero], totals: group })
+    expect(text).toContain('聚合命中率: 无请求')
+    expect(text).not.toContain('服务商未上报缓存用量')
+
+    const compareText = formatCompare(group, groupTotals([reportedSession]))
+    expect(compareText.split('\n').some((l) => l.startsWith('  聚合命中率') && l.includes('n/a'))).toBe(true)
+    // No "cannot measure" conclusion for the zero-request side…
+    expect(compareText).not.toContain('服务商未上报缓存用量（无法测量）的组不给命中率结论')
+    // …and no mixed-subset warning (there are no unreported sessions either).
+    expect(compareText).not.toContain('命中率仅按已上报的')
   })
 })
 
@@ -426,6 +631,113 @@ describe('--capture request-body composition', () => {
     expect(result.requestCount).toBe(1)
     expect(result.unparsedLines).toBe(1)
   })
+
+  it('counts Anthropic tool_result (string and array), tool_use and thinking blocks', () => {
+    const anthropicBody = {
+      model: 'claude-synthetic',
+      system: 'sys',
+      tools: [{ name: 'synthetic_tool', description: 'd' }],
+      messages: [
+        { role: 'user', content: 'user question' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'thinking text chars' },
+            { type: 'tool_use', id: 'tu1', name: 'synthetic_tool', input: { a: 1, b: 'x' } },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu1', content: 'plain tool result' },
+            { type: 'tool_result', tool_use_id: 'tu2', content: [{ type: 'text', text: 'array tool result' }] },
+          ],
+        },
+      ],
+    }
+    const result = analyzeCaptureLog(curlLine(anthropicBody))
+    expect(result.requestCount).toBe(1)
+    expect(result.chars.tools).toBe(JSON.stringify(anthropicBody.tools[0]).length)
+    expect(result.chars.system).toBe('sys'.length)
+    expect(result.chars.history).toBe(
+      'user question'.length +
+        'thinking text chars'.length +
+        'synthetic_tool'.length +
+        JSON.stringify({ a: 1, b: 'x' }).length +
+        'plain tool result'.length +
+        'array tool result'.length
+    )
+    // No content leaks through the formatted output.
+    const text = formatCapture(result)
+    expect(text).not.toContain('plain tool result')
+    expect(text).not.toContain('array tool result')
+    expect(text).not.toContain('thinking text chars')
+  })
+
+  it('counts OpenAI tool_calls and reasoning_content', () => {
+    const toolCall = { id: 'call_1', type: 'function', function: { name: 'synthetic_fn', arguments: '{"x":1}' } }
+    const openaiBody = {
+      model: 'gpt-synthetic',
+      messages: [
+        { role: 'user', content: 'hi there' },
+        {
+          role: 'assistant',
+          content: 'assistant text',
+          reasoning_content: 'reasoning trace chars',
+          tool_calls: [toolCall],
+        },
+      ],
+    }
+    const result = analyzeCaptureLog(curlLine(openaiBody))
+    expect(result.requestCount).toBe(1)
+    expect(result.chars.tools).toBe(0)
+    expect(result.chars.system).toBe(0)
+    expect(result.chars.history).toBe(
+      'hi there'.length + 'assistant text'.length + 'reasoning trace chars'.length + JSON.stringify(toolCall).length
+    )
+    const text = formatCapture(result)
+    expect(text).not.toContain('reasoning trace')
+    expect(text).not.toContain('synthetic_fn')
+  })
+
+  it('counts OpenAI Responses function_call items (name + arguments) and function_call_output', () => {
+    const responsesBody = {
+      model: 'gpt-responses-synthetic',
+      instructions: 'responses sys',
+      input: [
+        { role: 'user', content: 'ask once' },
+        { type: 'function_call', call_id: 'call_1', name: 'synthetic_fn', arguments: '{"y":2}' },
+        { type: 'function_call_output', call_id: 'call_1', output: '{"ok":true}' },
+      ],
+    }
+    const result = analyzeCaptureLog(curlLine(responsesBody))
+    expect(result.requestCount).toBe(1)
+    // instructions land in the system bucket
+    expect(result.chars.system).toBe('responses sys'.length)
+    // function_call: name + arguments; function_call_output: serialized output text
+    expect(result.chars.history).toBe(
+      'ask once'.length + 'synthetic_fn'.length + '{"y":2}'.length + '{"ok":true}'.length
+    )
+    const text = formatCapture(result)
+    expect(text).not.toContain('synthetic_fn')
+  })
+
+  it('ignores non-LLM JSON POSTs (neither requests nor unparsed lines)', () => {
+    const adminBody = { ok: true, id: 7, user: { email: 'someone@example.com' } }
+    const oauthBody = { access_token: 'x', token_type: 'bearer' }
+    const logText = [
+      curlLine(body1),
+      curlLine(adminBody),
+      curlLine(oauthBody),
+      `-d '{{"ok": [} \\`, // torn line still counts as unparsed
+    ].join('\n')
+    const result = analyzeCaptureLog(logText)
+    expect(result.requestCount).toBe(1) // only body1
+    expect(result.unparsedLines).toBe(1) // only the torn line
+    const text = formatCapture(result)
+    expect(text).not.toContain('someone@example.com')
+    expect(text).not.toContain('access_token')
+  })
 })
 
 // ── CLI end-to-end (real process, --json) ──────────────────────────────────
@@ -492,5 +804,63 @@ describe('CLI end-to-end', () => {
     })
     expect(run.exitCode).toBe(1)
     expect(run.stderr.toString()).toContain('路径不存在')
+  })
+
+  it('--compare folds overlapping pairs into deduplicated groups', () => {
+    // The off side sees `ws` (2 files) AND the sess-a .pi-sessions dir (the
+    // same a.jsonl again) — the overlap must count once, so 2 files, not 3.
+    const run = Bun.spawnSync(
+      [
+        process.execPath,
+        scriptPath,
+        '--compare',
+        join(tmpRoot, 'ws'),
+        join(tmpRoot, 'ws'),
+        '--compare',
+        join(tmpRoot, 'ws/sessions/sess-a/.pi-sessions'),
+        join(tmpRoot, 'ws'),
+        '--json',
+      ],
+      { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe' }
+    )
+    expect(run.exitCode).toBe(0)
+    const parsed = JSON.parse(run.stdout.toString())
+    expect(parsed.compare.off.sessionCount).toBe(2)
+    expect(parsed.compare.on.sessionCount).toBe(2)
+    expect(parsed.compare.off.requestCount).toBe(5) // 4 + 1, not 5 + 1 via the overlap
+  })
+
+  it('exits non-zero when --compare is mixed with positional paths or --capture', () => {
+    const mixedPath = Bun.spawnSync(
+      [process.execPath, scriptPath, join(tmpRoot, 'ws'), '--compare', join(tmpRoot, 'ws'), join(tmpRoot, 'ws')],
+      { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe' }
+    )
+    expect(mixedPath.exitCode).toBe(1)
+    expect(mixedPath.stderr.toString()).toContain('混用')
+
+    const mixedCapture = Bun.spawnSync(
+      [process.execPath, scriptPath, '--capture', 'log.txt', '--compare', 'a', 'b'],
+      { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe' }
+    )
+    expect(mixedCapture.exitCode).toBe(1)
+    expect(mixedCapture.stderr.toString()).toContain('混用')
+  })
+
+  it('exits non-zero when a flag value is missing or dash-prefixed', () => {
+    const missingCompare = Bun.spawnSync([process.execPath, scriptPath, '--compare', join(tmpRoot, 'ws')], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(missingCompare.exitCode).toBe(1)
+    expect(missingCompare.stderr.toString()).toContain('--compare')
+
+    const dashCapture = Bun.spawnSync([process.execPath, scriptPath, '--capture', '-x'], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(dashCapture.exitCode).toBe(1)
+    expect(dashCapture.stderr.toString()).toContain('--capture')
   })
 })
