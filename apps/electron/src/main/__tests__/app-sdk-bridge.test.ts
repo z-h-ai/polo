@@ -18,7 +18,7 @@ afterEach(async () => { for (const close of closers.splice(0)) await close() })
 async function setup(capabilities: { storage?: boolean; publish?: boolean | AppSdkPublishPort; preloadPath?: string; bundleRoot?: string; sessionManager?: AppSdkSessionManager } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'polo-sdk-test-'))
   let deny = false
-  let scope = true, now = Date.now(), hold = false, finishFails = false, pending = false, partial = false, queryFails = false
+  let scope = true, now = Date.now(), hold = false, finishFails = false, pending = false, partial = false, queryFails = false, finishConfirmed = false
   let entered!: () => void, releaseStart!: () => void
   let startBarrier: Promise<void> | undefined
   const calls: { kind: string; signal?: AbortSignal; abortedAtCall?: boolean; accountId?: string; runId?: string; status?: string }[] = []
@@ -33,7 +33,7 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
       startAppRun: async (input, options) => { calls.push({ kind: 'start', runId: input.runId, ...options }); if (deny) throw new AdminError('insufficient', 'insufficient_credit'); entered?.(); if (startBarrier) await startBarrier; return {} },
       admitAppRequest: async (_id, input) => { calls.push({ kind: 'admit' }); return { request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false } },
       recordAppUsage: async (_input, options) => { calls.push({ kind: 'receipt', ...options }); return { settlement: pending ? 'pending' : 'confirmed' } },
-      finishAppRun: async (runId, input, options) => { calls.push({ kind: 'finish', runId, status: input.status, abortedAtCall: options?.signal?.aborted, ...options }); if (finishFails) throw new Error('offline'); return { settlement: pending ? 'pending' : 'confirmed' } },
+      finishAppRun: async (runId, input, options) => { calls.push({ kind: 'finish', runId, status: input.status, abortedAtCall: options?.signal?.aborted, ...options }); if (finishFails) throw new Error('offline'); return { settlement: finishConfirmed ? 'confirmed' : pending ? 'pending' : 'confirmed' } },
     }, resolveWorkspaceRoot: () => dir, loadWorkspaceConfig: () => ({ defaults: { defaultLlmConnection: 'managed' } }), getDefaultLlmConnection: () => 'managed',
     createExecutor: ({ beforeSend }) => ({ execute: async input => {
       executedInputs.push({ prompt: input.prompt, ...(input.model ? { model: input.model } : {}), ...(input.images ? { images: input.images } : {}) })
@@ -96,7 +96,7 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
   closers.push(async () => { bridge.dispose(); await coordinator.shutdown(); rmSync(dir, { recursive: true, force: true }) })
   return { bridge, coordinator, runtime, prefs, ticket, guest, frame, events, makeGuest, invoke, calls, executedInputs, providers: () => providers, imageProviders: () => imageProviders,
     storageRoots, shown, publishCalls, dir, publishPort,
-    deny: () => { deny = true }, setScope: (v: boolean) => { scope = v }, expire: () => { now += 86_400_001 }, hold: () => { hold = true }, holdImage: () => { holdImage = true }, failImagePrompt: (p: string) => { failImagePrompt = p }, pending: () => { pending = true }, partial: () => { partial = true }, failFinish: () => { finishFails = true }, failQuery: () => { queryFails = true },
+    deny: () => { deny = true }, setScope: (v: boolean) => { scope = v }, expire: () => { now += 86_400_001 }, hold: () => { hold = true }, holdImage: () => { holdImage = true }, failImagePrompt: (p: string) => { failImagePrompt = p }, pending: () => { pending = true }, partial: () => { partial = true }, failFinish: () => { finishFails = true }, failQuery: () => { queryFails = true }, finishConfirmed: () => { finishConfirmed = true },
     barrier: () => { startBarrier = new Promise<void>(r => { releaseStart = r }); return new Promise<void>(r => { entered = r }) }, releaseStart: () => { startBarrier = undefined; releaseStart() },
   }
 }
@@ -708,5 +708,15 @@ test('BRC-04-BRIDGE-IMAGE: a failed image keeps its code and annexes unknown whe
   const f = await setup(); f.failImagePrompt('boom'); f.failFinish()
   const reply = await f.invoke({ action: 'image.generate', callId: crypto.randomUUID(), input: { prompt: 'boom' } }) as any
   expect(reply).toMatchObject({ ok: false, error: { code: 'image_failed', settlement: 'unknown' } })
+  expect(reply.error.code).not.toBe('metering_unconfirmed')
+})
+
+test('BRC-04-BRIDGE-IMAGE: a failed image keeps the coordinator settlement annex when cleanup finishes normally', async () => {
+  // The receipt POST answers 200 `pending` (the failure answer rides a
+  // `pending` annex) while the cleanup finish settles `confirmed` — the
+  // coordinator annex must still reach the wire failure side.
+  const f = await setup(); f.failImagePrompt('boom'); f.pending(); f.finishConfirmed()
+  const reply = await f.invoke({ action: 'image.generate', callId: crypto.randomUUID(), input: { prompt: 'boom' } }) as any
+  expect(reply).toMatchObject({ ok: false, error: { code: 'image_failed', settlement: 'pending' } })
   expect(reply.error.code).not.toBe('metering_unconfirmed')
 })

@@ -119,10 +119,20 @@ export type BillingEntryRecovery = {
 }
 
 /** True when a pending-poll entry's ≥60s GET clock has elapsed. Entries
- * without the pending marker are always due — their entry backoff governs. */
+ * without the pending marker are always due — their entry backoff governs.
+ * Clock-rollback defense: the poll interval never grows, so a persisted
+ * `nextPollAt` more than one interval in the future can only be a wall-clock
+ * jump backwards — the poll is due anyway and convergence never stalls. */
 export function isPendingPollDue(recovery: BillingEntryRecovery | undefined, now: number): boolean {
   if (recovery?.pendingPoll !== true) return true
-  return now >= (recovery.nextPollAt ?? 0)
+  return pendingPollDue(recovery.nextPollAt ?? 0, now)
+}
+
+/** Shared gate for `isPendingPollDue` and `selectBillingRecoveryOperation`:
+ * due at/after `nextPollAt`, or immediately when `nextPollAt` lies further
+ * than one poll interval ahead (clock rollback). */
+function pendingPollDue(nextPollAt: number, now: number): boolean {
+  return nextPollAt - now > BILLING_RECOVERY_PENDING_POLL_INTERVAL_MS || now >= nextPollAt
 }
 
 export type BillingRecoveryOperation = 'report' | 'inspect'
@@ -140,7 +150,7 @@ export function selectBillingRecoveryOperation(
 ): BillingRecoverySelection {
   if (entry.recovery?.pendingPoll === true) {
     const nextPollAt = entry.recovery.nextPollAt ?? 0
-    if (now < nextPollAt) return { action: 'wait', retryAt: nextPollAt }
+    if (!pendingPollDue(nextPollAt, now)) return { action: 'wait', retryAt: nextPollAt }
     return { action: 'run', operation: 'inspect' }
   }
   return { action: 'run', operation: entry.hasReceipt ? 'report' : 'inspect' }

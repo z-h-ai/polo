@@ -164,6 +164,18 @@ describe('POO-247 BRC-02a shared decision functions (select / success)', () => {
     expect(isPendingPollDue({ pendingPoll: true }, 0)).toBe(true)
   })
 
+  test('isPendingPollDue + selectBillingRecoveryOperation: a nextPollAt more than one interval ahead (clock rollback) is due, never stalled', () => {
+    // The wall clock jumped backwards: `now` sits far before the persisted
+    // `nextPollAt`. Within one interval the entry still waits; beyond it the
+    // poll runs so a rolled-back clock can never park the GET forever.
+    expect(isPendingPollDue({ pendingPoll: true, nextPollAt: 200_000 }, 199_999)).toBe(false)
+    expect(isPendingPollDue({ pendingPoll: true, nextPollAt: 200_000 }, 139_999)).toBe(true)
+    expect(selectBillingRecoveryOperation({ hasReceipt: true, recovery: { pendingPoll: true, nextPollAt: 200_000 } }, 139_999))
+      .toEqual({ action: 'run', operation: 'inspect' })
+    expect(selectBillingRecoveryOperation({ hasReceipt: true, recovery: { pendingPoll: true, nextPollAt: 200_000 } }, 199_999))
+      .toEqual({ action: 'wait', retryAt: 200_000 })
+  })
+
   test('decideBillingRecoverySuccess: settle / pending_poll (+60s) / keep_queued', () => {
     expect(decideBillingRecoverySuccess(undefined, 1_000)).toEqual({ action: 'keep_queued' })
     expect(decideBillingRecoverySuccess({}, 1_000)).toEqual({ action: 'keep_queued' })

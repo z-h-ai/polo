@@ -482,6 +482,9 @@ export class AppSdkBridge {
             const code = result.errorCode ?? 'image_failed'
             finalStatus = code === 'request_cancelled' ? 'cancelled' : 'failed'
             errorCode = code
+            // POO-247 BRC-04: keep the product error code and its (optional)
+            // settlement annex from the coordinator answer.
+            settlementAnnex = result.settlement
             // POO-252: bounded upstream detail; the stable code stays untouched.
             if (typeof data?.upstreamMessage === 'string' && data.upstreamMessage.trim()) {
               upstreamMessage = data.upstreamMessage
@@ -505,7 +508,7 @@ export class AppSdkBridge {
           else if (startAccepted) settlementAnnex = mergeSettlementAnnex(settlementAnnex, cleanupAnnex)
         } else if (resolved && (resolved.settlement === 'pending' || cleanup.settlement === 'pending')) {
           resolved.settlement = 'pending'
-        } else if (!resolved) {
+        } else if (!resolved && startAccepted) {
           settlementAnnex = mergeSettlementAnnex(settlementAnnex, cleanupAnnex)
         }
       }

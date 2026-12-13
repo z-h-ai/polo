@@ -270,7 +270,9 @@ export class AssistantBillingCoordinator {
               this.entryBackoff.clear(entry.key)
               this.channelBackoff.recordSuccess(channelKey)
             } else if (decision.action === 'settle') {
-              await this.finishAfterSettlement(this.transport()!, entry.scope, entry.runId, 'unknown', decision.settlement)
+              // Aligned with settle(): a receipt whose outputDisposition is
+              // `usable` finishes `completed`, not `unknown`.
+              await this.finishAfterSettlement(this.transport()!, entry.scope, entry.runId, entry.receipt?.outputDisposition === 'usable' ? 'completed' : 'unknown', decision.settlement)
               this.outbox.applySettlement(entry.key, decision.settlement)
               this.entryBackoff.clear(entry.key)
               this.channelBackoff.recordSuccess(channelKey)

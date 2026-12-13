@@ -414,7 +414,9 @@ test('BRC-02-ASST: a pending receipt never re-posts after a restart and settles 
   now += 60_000
   await restarted.recover(scope.accountId, scope.adminOrigin)
   expect(inspects).toHaveLength(2)
-  expect(finishes).toEqual([{ status: 'unknown' }])
+  // The staged receipt is `outputDisposition: 'usable'`, so the inspect-settle
+  // finish keeps the settle() semantics: completed, not unknown.
+  expect(finishes).toEqual([{ status: 'completed' }])
   expect(new BillingOutbox<AssistantBillingJournalScope>(dir).entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
 })
 
