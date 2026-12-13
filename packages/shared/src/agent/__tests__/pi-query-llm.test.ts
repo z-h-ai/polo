@@ -206,7 +206,9 @@ describe('PiAgent.queryLlm — subprocess RPC round-trip', () => {
     expect((agent as any).pendingLlmQueries.size).toBe(2);
 
     // Simulate subprocess death (the exit handler clears pending queries).
-    (agent as any).handleSubprocessExit(1, null);
+    // POO-247 review: handleSubprocessExit is (child, code, signal) — pass the
+    // live handle so the stale-child guard does not ignore the event.
+    (agent as any).handleSubprocessExit((agent as any).subprocess, 1, null);
 
     const [r1, r2] = await Promise.allSettled([p1, p2]);
     expect(r1.status).toBe('rejected');

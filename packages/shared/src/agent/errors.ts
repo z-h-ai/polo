@@ -11,6 +11,7 @@
 
 import type { ErrorCode } from '@polo-ai/core/types';
 import { getProviderMetadata } from '../config/provider-metadata.ts';
+import { i18n } from '../i18n';
 
 export type { ErrorCode };
 
@@ -261,6 +262,20 @@ const ERROR_DEFINITIONS: Record<ErrorCode, Omit<AgentError, 'code' | 'originalEr
     canRetry: true,
     retryDelayMs: 1000,
   },
+  // POO-247: LOCAL lifecycle failure — the session's own backend worker died.
+  // This must never be presented as an upstream 5xx "Service Error": retrying
+  // rebuilds the worker, it does not wait for a remote recovery.
+  session_worker_exited: {
+    title: 'Session Backend Exited',
+    message:
+      'The AI worker behind this session exited unexpectedly. Your conversation is safe — ' +
+      'retrying will rebuild it. If retrying keeps failing, restart Polo AI.',
+    actions: [
+      { key: 'r', label: 'Retry', action: 'retry' },
+    ],
+    canRetry: true,
+    retryDelayMs: 1000,
+  },
   unknown_error: {
     title: 'Error',
     message: 'Something went wrong. If this persists, check the provider status page or retry.',
@@ -270,6 +285,63 @@ const ERROR_DEFINITIONS: Record<ErrorCode, Omit<AgentError, 'code' | 'originalEr
     canRetry: true,
   },
 };
+
+/**
+ * POO-247: substring fingerprints of LOCAL worker lifecycle failures — the
+ * session's own subprocess/worker died. These are matched BEFORE the generic
+ * upstream-5xx / "service" fallback so a dead local worker is never presented
+ * as a remote outage (the user's retries produced zero network traffic while
+ * every send reported "Service Error") — but AFTER the specific upstream
+ * classifications (402/401/429/proxy/model) so a wrapped upstream error is not
+ * swallowed by the exit-text branch. Deliberately NO 'subprocess error' entry:
+ * pi-agent.ts types child.on('error') failures directly via
+ * sessionWorkerExitedError, while a LIVE subprocess may legitimately emit an
+ * error event whose default text is "Unknown subprocess error" — that must not
+ * classify the running backend as exited.
+ */
+const SESSION_WORKER_EXIT_PATTERNS = [
+  'exited with code',
+  'process exited',
+  'subprocess exited',
+  'worker exited',
+] as const;
+
+export function isSessionWorkerExitText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return SESSION_WORKER_EXIT_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+/**
+ * POO-247: localized AgentError for a dead session worker. The catalog entry
+ * stays the English fallback (mode-manager.ts:localizedBlockReason pattern):
+ * resolve through the shared i18n instance when the host process initialized
+ * it, fall back to the catalog copy otherwise — never surface a bare i18n key.
+ * The raw exit text rides `originalError` only — the renderer's
+ * 「显示技术详情」 panel already falls back to rendering the original error when
+ * no details entry carries it (ChatDisplay.tsx), so duplicating the text into
+ * `details` would print the same line twice.
+ */
+export function sessionWorkerExitedError(originalError: string): AgentError {
+  const definition = ERROR_DEFINITIONS.session_worker_exited;
+  const localize = (key: string, fallback: string): string => {
+    try {
+      const translated: unknown = i18n.t(key, { defaultValue: fallback });
+      if (typeof translated === 'string' && translated.trim() && translated !== key) return translated;
+    } catch {
+      // i18n not initialized in this process — use the English catalog copy.
+    }
+    return fallback;
+  };
+  return {
+    code: 'session_worker_exited',
+    title: localize('errors.sessionWorkerExitedTitle', definition.title),
+    message: localize('errors.sessionWorkerExitedMessage', definition.message),
+    actions: [...definition.actions],
+    canRetry: definition.canRetry,
+    retryDelayMs: definition.retryDelayMs,
+    originalError: originalError,
+  };
+}
 
 /**
  * Extract all error messages from an error object, including nested causes.
@@ -431,6 +503,17 @@ export function parseError(
     }
   } else if (lowerMessage.includes('429') || lowerMessage.includes('rate limit') || lowerMessage.includes('too many requests')) {
     code = 'rate_limited';
+  // POO-247: LOCAL lifecycle failures (the session's own worker/subprocess
+  // died) sit AFTER every specific upstream classification (data policy, model,
+  // proxy, 402 billing, 401 auth, 429) but BEFORE the generic 5xx/'service'
+  // fallback. extractErrorMessages concatenates message+cause+stdout+stderr,
+  // so a wrapped error like "process exited with code 1 … 402 Payment Required"
+  // keeps its upstream billing/auth classification instead of being swallowed
+  // by the exit-text branch, while a bare exit text ("exited with code 503",
+  // "bad api key file") still stops being mislabeled as a remote "Service
+  // Error" — exit-code digits are not HTTP statuses.
+  } else if (isSessionWorkerExitText(lowerMessage)) {
+    code = 'session_worker_exited';
   } else if (lowerMessage.includes('500') || lowerMessage.includes('502') || lowerMessage.includes('503') || lowerMessage.includes('504') || lowerMessage.includes('internal server error') || lowerMessage.includes('service unavailable')) {
     code = 'service_error';
   } else if (lowerMessage.includes('network') || lowerMessage.includes('econnrefused') || lowerMessage.includes('enotfound') || lowerMessage.includes('fetch failed') || lowerMessage.includes('connection')) {
@@ -443,14 +526,6 @@ export function parseError(
     (lowerMessage.includes('exceed') || lowerMessage.includes('too large'))
   ) {
     code = 'image_too_large';
-  } else if (lowerMessage.includes('exited with code') || lowerMessage.includes('process exited')) {
-    // SDK subprocess crashed - likely auth/setup issue
-    // Check if the error contains more specific info
-    if (lowerMessage.includes('api') || lowerMessage.includes('key') || lowerMessage.includes('credential')) {
-      code = 'invalid_api_key';
-    } else {
-      code = 'service_error';
-    }
   } else if (lowerMessage.includes('invalid_request_error') || lowerMessage.includes('400 ')) {
     // Generic Anthropic-style API validation failures (cache_control ordering, malformed
     // payloads, etc.). Lands here only after all the more specific branches above have
@@ -480,6 +555,13 @@ export function parseError(
       originalError: errorMessage,
       providerInfo,
     };
+  }
+
+  // POO-247: a session-worker exit surfaces through the shared localized
+  // builder so every classification site (parseError, Pi parse/exit paths)
+  // carries identical copy and keeps the raw exit text in `originalError`.
+  if (code === 'session_worker_exited') {
+    return { ...sessionWorkerExitedError(errorMessage), providerInfo };
   }
 
   // For model_no_tool_support errors, try to extract the model name for a more helpful message

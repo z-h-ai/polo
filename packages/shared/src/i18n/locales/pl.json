@@ -1197,6 +1197,8 @@
   "errors.retryLoadingSessions": "Spróbuj ponownie załadować sesje",
   "errors.sessionMigrating": "Ta rozmowa jest właśnie porządkowana — spróbuj ponownie za chwilę",
   "errors.sessionNotFound": "Sesja nie została znaleziona",
+  "errors.sessionWorkerExitedMessage": "Proces AI tej sesji zakończył się nieoczekiwanie. Twoja rozmowa jest bezpieczna — ponowna próba ją odbuduje. Jeśli błąd się powtarza, uruchom Polo AI ponownie.",
+  "errors.sessionWorkerExitedTitle": "Backend sesji zakończył działanie",
   "errors.technicalDetails": "Szczegóły techniczne",
   "fileViewer.clickToView": "Kliknij ścieżkę pliku w czacie, aby go tutaj wyświetlić",
   "fileViewer.errorLoading": "Błąd ładowania pliku",

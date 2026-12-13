@@ -1191,6 +1191,8 @@
   "errors.retryLoadingSessions": "Retry loading sessions",
   "errors.sessionMigrating": "This conversation is being tidied up — please try again shortly",
   "errors.sessionNotFound": "Session not found",
+  "errors.sessionWorkerExitedMessage": "The AI worker behind this session exited unexpectedly. Your conversation is safe — retrying will rebuild it. If retrying keeps failing, restart Polo AI.",
+  "errors.sessionWorkerExitedTitle": "Session Backend Exited",
   "errors.technicalDetails": "Technical details",
   "fileViewer.clickToView": "Click a file path in the chat to view it here",
   "fileViewer.errorLoading": "Error loading file",

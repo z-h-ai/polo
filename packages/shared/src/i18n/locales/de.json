@@ -1191,6 +1191,8 @@
   "errors.retryLoadingSessions": "Sitzungen erneut laden",
   "errors.sessionMigrating": "Dieses Gespräch wird gerade aufgeräumt — bitte versuch es gleich noch einmal",
   "errors.sessionNotFound": "Sitzung nicht gefunden",
+  "errors.sessionWorkerExitedMessage": "Der KI-Prozess dieser Sitzung wurde unerwartet beendet. Deine Unterhaltung ist sicher — ein erneuter Versuch baut sie wieder auf. Falls das weiterhin fehlschlägt, starte Polo AI neu.",
+  "errors.sessionWorkerExitedTitle": "Sitzungs-Backend wurde beendet",
   "errors.technicalDetails": "Technische Details",
   "fileViewer.clickToView": "Klicke auf einen Dateipfad im Chat, um ihn hier anzuzeigen",
   "fileViewer.errorLoading": "Fehler beim Laden der Datei",
