@@ -13,17 +13,24 @@
 错误）、证据缺失或过期一律 `not_run`；有证据表明行为不对才是 `failed`；有证据表明
 本构建不含该功能才是 `not_applicable_on_this_build`。要点：
 
-**环境受阻的统一口径（2026-12-13 定稿）**：环境受阻 = 本回合**没有真实的助手回答**
-且命中任一环境信号（①聊天区报错文案 ②会话日志错误记录 ③diag.log 的
-admin_request_failed）。真实助手回答 = 非 synthetic、非中间态（`isIntermediate !== true`）、
-content 非空、`stopReason !== 'error'` 的助手记录（Polo session.jsonl 与 Pi 转录
-`type:'message' + message.role='assistant'` 两种形态都认）；或聊天区本回合新增助手正文
-≥20 字且不含报错文案。命中信号但有真实回答 → 照常判定：「Token expired, refreshing
-session…」可能出现在刷新成功后的健康回合里，被客户端容错的接口 500（artifact-policies、
-my-apps——预发每次读取都 500）也会出现在健康回合里，都不许把健康回合拦成受阻。
-converse 各步、card-click、toggles 两个探测回合同口径。证据里出现 `TOKEN_REVOKED` 时
-注明「登录态被吊销（同账号在别的实例登录会让本实例刷新令牌失效）」——那是验收操作
-造成的，不是环境故障也不是产品失败。
+**环境受阻的统一口径（2026-12-13 定稿，R1 收口）**：环境受阻 = 本回合**没有真实的
+助手回答**且命中任一环境信号（①聊天区报错文案 ②会话日志错误记录 ③diag.log 的
+admin_request_failed）。**会话日志口径优先**：真实助手回答 = 非 synthetic、非中间态
+（`isIntermediate !== true`）、content 非空（Pi 转录的块数组必须有至少一个非空
+`type:'text'` 块——纯 toolCall/thinking 轮不算）、`stopReason` 不是
+`error/toolUse/aborted` 的助手记录（Polo session.jsonl 与 Pi 转录
+`type:'message' + message.role='assistant'` 两种形态都认）。日志判 false（本回合只有
+错误记录）→ 直接受阻，聊天区文字不翻案；聊天区口径（本回合新增正文 ≥20 字且不含
+报错样文案——白名单 + 服务错误 + 横幅字样，见 `chatTextLooksLikeError`）只在日志
+读不到/归属不到时兜底。命中信号但日志确认有真实回答 → 照常判定：「Token expired,
+refreshing session…」可能出现在刷新成功后的健康回合里，被客户端容错的接口 500
+（artifact-policies、my-apps——预发每次读取都 500）也会出现在健康回合里，都不许把
+健康回合拦成受阻。converse 各步、card-click（按时间窗归属本回合记录，R3）、toggles
+两个探测回合同口径。会话日志的 `type:'error'` 记录按环境错误码族过滤（鉴权/令牌/
+限流/服务/网络/计费/provider/proxy；`invalid_request`、`sdk_binary_missing`、
+`data_policy_error` 等按产品证据走，R5）。证据里出现 `TOKEN_REVOKED` 时注明「登录态
+被吊销（同账号在别的实例登录会让本实例刷新令牌失效）」——那是验收操作造成的，
+不是环境故障也不是产品失败。
 
 **聊天主窗格收口（N1/N12）**：聊天区读数一律取 `[data-focus-zone="chat"]
 [data-radix-scroll-area-viewport]`（页里第 0 个滚动区是侧栏会话列表、设置页在
@@ -52,7 +59,7 @@ share-q / toggles 的本轮回答为空就记 0 字（`NO_REPLY_TEXT`），不�
 
 | 子命令 | 参数 | 做什么 | 退出码 |
 |---|---|---|---|
-| `converse` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`（都必填）；`--project-id <编号>`（必填，企业验收项目）；`--label <运行标号>`（可选，conclude 用它核对各阶段同轮）；`--only named-skill`（可选，只补跑这一步；`--label` 必须与已有 summary.json 的 run_label 完全一致，否则连接前就按用法错误退出 2；其它值直接用法错误） | 连接后先落一份 `status: "running"` 的 summary（上一轮的 summary 不会在新标签下留存；异常中止记 `error_step`/`error_message`）→ 开跑前核对两个设置开关为开（核对不了如实记录；确认关且拨不回开 → 环境错误中止）→ 进项目 → 「新建会话」→ 依次发 7 步消息（每轮 5 分钟上限、每轮只发一次、失败不重试）：① card 三按钮界面卡片 ② app1 加法计算器（顺带读对话页「画布」事实 `chat_canvas`，APPNAME-01 用）③ app2 摄氏转华氏 ④ share-q 问分享（只认本轮新增回答，空则记 `NO_REPLY_TEXT`）⑤ big-table 25 行表（datatable 块 vs 新应用，只数本轮新增）⑥ card-click 点回第一张卡片的首个按钮（**不代发**：按钮没把提示词发出去就是 `CLICK_DID_NOT_SEND` 并记录 `composer_after_click`；本轮同样做环境信号汇总，N15）⑦ named-skill 再开一条会话点名 `[skill:polo-create-app]`。每步结束即写 `<E>/converse/<步骤>/result.json`（带 `schema_version:2` 与 `thread_text_tail`）并刷新 `<E>/converse/summary.json`；熔断规则：某步轮次超时、环境受阻（统一口径：命中信号且本回合无真实回答）、聊天主窗格读数失败（`CHAT_PANE_READ_FAILED`）或连续两步未过，即熔断后续计费步骤，任何一步抛错也把已完成部分落盘 | 0 全过；1 有步骤未过或熔断；2 用法 |
+| `converse` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`（都必填）；`--project-id <编号>`（必填，企业验收项目）；`--label <运行标号>`（可选，conclude 用它核对各阶段同轮）；`--only named-skill`（可选，只补跑这一步；`--label` 必须与已有 summary.json 的 run_label 完全一致，否则连接前就按用法错误退出 2；其它值直接用法错误） | 连接后先落一份 `status: "running"` 的 summary（上一轮的 summary 不会在新标签下留存；异常中止记 `error_step`/`error_message`）→ 开跑前核对两个设置开关为开（核对不了如实记录；确认关且拨不回开 → 环境错误中止）→ 进项目 → 「新建会话」→ 依次发 7 步消息（每轮 5 分钟上限、每轮只发一次、失败不重试）：① card 三按钮界面卡片 ② app1 加法计算器（顺带读对话页「画布」事实 `chat_canvas`，APPNAME-01 用）③ app2 摄氏转华氏 ④ share-q 问分享（只认本轮新增回答，空则记 `NO_REPLY_TEXT`）⑤ big-table 25 行表（datatable 块 vs 新应用，只数本轮新增）⑥ card-click 点回第一张卡片的首个按钮（**不代发**：按钮没把提示词发出去就是 `CLICK_DID_NOT_SEND` 并记录 `composer_after_click`；本轮同样做环境信号汇总并按时间窗归属本回合记录（N15/R3），聊天主窗格读数失败记 `CHAT_PANE_READ_FAILED`——消息计数不可信，不判产品失败码（R4））⑦ named-skill 再开一条会话点名 `[skill:polo-create-app]`。每步结束即写 `<E>/converse/<步骤>/result.json`（带 `schema_version:2` 与 `thread_text_tail`）并刷新 `<E>/converse/summary.json`；熔断规则：某步轮次超时、环境受阻（统一口径：命中信号且本回合无真实回答）、聊天主窗格读数失败（`CHAT_PANE_READ_FAILED`）或连续两步未过，即熔断后续计费步骤，任何一步抛错也把已完成部分落盘 | 0 全过；1 有步骤未过或熔断；2 用法 |
 | `evidence` | `--instance`；`--instance-root`；`--evidence-dir <E>`；`--session <id>`（必填）；`--session2 <id>`（可选，点名技能的会话）；`--label`（可选） | 不发消息。在实例目录定位会话日志（`config/workspaces/<工作区>/project-sessions/<项目>/sessions/<id>/session.jsonl` 与会话目录里 `.pi-sessions/` 的 Pi 转录），解析每轮工具名序列（`per_turn_tools`，conclude 拿它核对 APPSKILL-04 的工具契约）与关键参数、技能发现块（是否列出 polo-create-app、source、readPath、是否内联正文）、技能先读后建的位置（isError 的读取不算）、大表轮是否调了 generate_app。状态：`ok` / `not_applicable_on_this_build`（仅当发现块找到但未列出该技能）/ `not_run`（发现块没找到或日志缺失或日志 0 轮 `session_log_empty`）/ `parse_error`；非 ok 一律退出非 0。写 `<E>/evidence/result.json` | 0 且仅 status=ok；1 其它状态；2 用法 |
 | `toggles` | `--instance`；`--instance-root`；`--evidence-dir <E>`；`--project-id`（必填）；`--label`（可选） | 打开 设置→工具页（TabShell 监听 `polo-ai-global-settings` 事件带 `subpage: 'tools'`，与 ⌘, 同路；账号菜单打开的只有 Polo scope），截图并记录两个开关行标签（内联卡片「交互式界面卡片」、应用开关旧「画布应用」新「在对话中创建应用」）→ 关内联卡片开关：项目新建会话要三按钮卡片，断言没有卡片且本轮确有新增回复 → 拨回 ON → 关应用开关：新会话要计算器应用（稳定版卡片读数），断言没有应用卡片 → 拨回 ON。等待轮次时每 ~2 秒轮询 request_user_input 待答卡片：出现就记录卡片事实并经跳过控件（「暂不回答」等，绝不代选选项）关闭后提前收工，不等满 5 分钟；关闭核对必须真的读到窗格，带 `read_error` 的读数不算「已关闭」（N12）。每步都从该轮会话日志读工具序列（`turn_tools`）并记 `fallback_form`（markdown / generate_app / render_ui / request_user_input / none；工具被调时 form 以工具名为准，另记 `tool_called_while_disabled`）；每轮做环境信号汇总并按统一口径记 `env_blocked`（命中信号且无真实回答），窗格/按钮读数失败记 `CHAT_PANE_READ_FAILED`。**第一回合受阻（环境/轮次失败/超时/读数失败）→ 第二回合不跑**（N21：`app_off` 按未跑记录并继承受阻码，不烧计费轮次）。拨动不到位按环境错误中止；恢复失败独立退出码 3；SIGINT 先恢复再退出。写 `<E>/toggles/result.json` + 截图 | 0 全过；1 未过或环境错误；3 恢复失败；2 用法 |
 | `home-scan` | `--instance`；`--instance-root`；`--evidence-dir <E>`（必填）；`--label`（可选） | 只读：回首页（项目页签先点 `project-home-button`）截图，记录应用分区标题（`home-apps-title`，实测「空间应用」；`home-directory-title` 是页面 h1「首页」）、「我的应用」标题/副标题/计数/卡片数与 `document.body.innerText` 里「画布」出现事实；再进 设置→工具页 截图记录同一事实（读失败记 `settings_tools: null` + `read_error`，conclude 按 not_run 处理，不再当成「没出现」）。写 `<E>/home-scan/result.json` | 0 写出；1/2 同上 |
@@ -133,8 +140,8 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts conclude   --evidence
 | `TURN_FAILED` | 这轮没有新增产出且页面有错误横幅/限流字样（上游限流，不算产品失败，验收 Agent 手工判环境；conclude 记 not_run） | 否 |
 | `TURN_TIMEOUT` | 一轮 5 分钟没等到空闲（converse 熔断后续计费步骤；conclude 记 not_run） | 否 |
 | `ENV_BLOCKED` | 统一口径判定本回合环境受阻：命中环境信号（聊天区报错文案 / 会话日志错误记录 / diag.log 的 admin_request_failed）且本回合没有真实助手回答（非 synthetic、非中间态、非空、stopReason≠error 的助手记录；或聊天区本回合 ≥20 字且不含报错文案的新增正文）。落盘带 `env_blocked:true + env_evidence`（脱敏截断）；conclude 记 not_run/ENVIRONMENT_BLOCKED。被容错的接口 500（artifact-policies / my-apps）出现在有真实回答的健康回合里不构成受阻；证据含 `TOKEN_REVOKED` 时注明是验收操作造成的登录态吊销 | 否（环境） |
-| `CHAT_PANE_READ_FAILED` | 聊天主窗格没解析出唯一可见匹配（0 个或多个），本轮窗格文字不可信（N1/N12）；属环境码全集（STEP_ENV_CODES），toggles 也用它记按钮/窗格读数失败；converse 命中即熔断后续计费步骤（N21） | 否（环境） |
-| `REAL_REPLY_UNVERIFIED` | 探测回合没有确认到真实助手回答（会话日志口径与聊天区口径都未确认；未知也不得判 passed），toggles 步骤的记录码，conclude 对应 not_run | 否 |
+| `CHAT_PANE_READ_FAILED` | 聊天主窗格没解析出唯一可见匹配（0 个或多个），本轮窗格文字不可信（N1/N12）；属环境码全集（STEP_ENV_CODES），toggles 用它记按钮/窗格读数失败、card-click 用它记轮内读数失败（R4：消息计数不可信时不判产品失败码）；converse 命中即熔断后续计费步骤（N21） | 否（环境） |
+| `REAL_REPLY_UNVERIFIED` | 探测回合没有确认到真实助手回答——通过闸只认会话日志口径（非 synthetic、非中间态、非空、stopReason 不是 error/toolUse/aborted 的助手记录）；日志读不到时 conclude 才退回聊天区口径（未知也不得判 passed），toggles 步骤的记录码，conclude 对应 not_run | 否 |
 | `CARD_BUTTONS_NOT_FOUND` / `CARD_NOT_FOUND` / `BUTTON_NOT_CLICKABLE` | 卡片步没等到三按钮 / 回点步没有第一张卡片或按钮不可点 | 否 |
 | `APP_CARD_NOT_FOUND` / `APP2_NOT_DISTINCT` | 没等到应用卡片 / 第二个应用不独立 | 否 |
 | `CLICK_DID_NOT_SEND` / `CLICK_PROMPT_MISMATCH` / `TURN_NOT_COMPLETED` | 点了卡片按钮但它没有自己发送（旅程不代发，result 里留 `composer_after_click`）/ 发出的新消息头与按钮提示词不一致 / 头一致但轮次没跑完 | 否 |

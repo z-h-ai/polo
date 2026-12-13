@@ -16,6 +16,7 @@ import {
   CHAT_PANE_READ_FAILED,
   CHAT_PANE_SELECTOR,
   ENVIRONMENT_BLOCKED_REASON,
+  ENV_ERROR_CODE_FAMILY_PATTERN,
   ENV_BLOCKED_CODE,
   ENV_DIAG_SESSION_AUTH_CODE_PATTERN,
   GENERATE_APP_TOOL,
@@ -33,6 +34,7 @@ import {
   buttonClassifySnippet,
   chatPaneSnippet,
   chatTextEnvSignals,
+  chatTextLooksLikeError,
   checkConcludeRepoHeads,
   checkConcludeSessionIds,
   checkConcludeStageLabels,
@@ -61,6 +63,7 @@ import {
   projectConcludeInputs,
   readCanvasWordFactsExpression,
   readThreadExpression,
+  recordsWithinWindow,
   recordRestartFailureArtifacts,
   requestUserInputFacts,
   restartOwnershipFacts,
@@ -2123,6 +2126,217 @@ describe('N19 recordRestartFailureArtifacts：menuQuit 往返期间的信号竞�
       expect(failure.child_pid).toBeNull()
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+// ------------------------------------------------------------------ R1–R9：第二轮复审收口
+
+describe('R1 统一口径收口：日志口径优先，聊天区文字只在日志未知时兜底', () => {
+  test('envBlockedDecision：日志 false + ≥20 字非白名单报错（Service Error 形状）→ 直接受阻，聊天区不翻案', () => {
+    const signals = [{ source: 'session_log' as const, evidence: 'assistant 记录 model=<synthetic> stopReason=error' }]
+    // 旧缺陷复现：日志判 false（本回合只有错误记录）时，76 字 Service Error 文案曾把回合豁免成健康。
+    expect(envBlockedDecision({ signals, realReply: false, chatReplyChars: 76, chatTextHasErrorSignal: false })).toBe(true)
+    // 日志确认真实回答照常豁免；日志未知（null）才允许聊天区口径兜底。
+    expect(envBlockedDecision({ signals, realReply: true, chatReplyChars: 76, chatTextHasErrorSignal: false })).toBe(false)
+    expect(envBlockedDecision({ signals, realReply: null, chatReplyChars: 76, chatTextHasErrorSignal: false })).toBe(false)
+    expect(envBlockedDecision({ signals, realReply: null, chatReplyChars: 76, chatTextHasErrorSignal: true })).toBe(true)
+    // toggles N21 的链路：日志 false + env_blocked → code=ENV_BLOCKED（isEnvBlockedStep 命中）。
+    expect(isEnvBlockedStep({ code: ENV_BLOCKED_CODE, env_blocked: true })).toBe(true)
+  })
+
+  test('chatTextLooksLikeError：白名单 + 服务错误 + 横幅字样都算报错样；正常回答与空文字不算', () => {
+    expect(chatTextLooksLikeError('Token expired, refreshing session…')).toBe(true)
+    expect(chatTextLooksLikeError('Service Error: The AI service is temporarily unavailable, please try again later.')).toBe(true)
+    expect(chatTextLooksLikeError('请求失败，请稍后再试')).toBe(true)
+    expect(chatTextLooksLikeError('上游限流（rate limit）已触发')).toBe(true)
+    expect(chatTextLooksLikeError('服务暂时不可用')).toBe(true)
+    expect(chatTextLooksLikeError('应用已经生成好了，你可以在卡片里直接计算。')).toBe(false)
+    expect(chatTextLooksLikeError('')).toBe(false)
+    expect(turnFailed({
+      route: '', running: false, sendButton: true, userMessages: 1, userMessageHeads: [], assistantChars: 0,
+      webviews: [], appCardButtons: [], appCards: [], canvasPlaceholders: [], genuiCards: 0,
+      datatableBlocks: [], nativeCanvasSurface: 0, banners: [], text: '', lastTurnText: '', lastTurnUserText: '',
+    })).toBe(false)
+  })
+})
+
+describe('R2 真实回答的块级判定：纯 toolCall/thinking 轮不算回答', () => {
+  test('Pi 转录：仅 thinking/toolCall 块或 stopReason=toolUse/aborted → false；含非空 text 块 → true', () => {
+    const needle = '做一个乘法计算器应用'
+    const record = (message: Record<string, unknown>): SessionRecord => ({ type: 'message', message: { role: 'assistant', model: 'glm-5.3-flash', ...message } })
+    const toolUseTurn: SessionRecord[] = [
+      { type: 'user', content: needle },
+      record({ content: [{ type: 'thinking', thinking: '先读技能' }, { type: 'toolCall', toolName: 'read', arguments: {} }], stopReason: 'toolUse' }),
+    ]
+    expect(turnHasRealAssistantReply(toolUseTurn, needle)).toBe(false)
+    const thinkingOnly: SessionRecord[] = [
+      { type: 'user', content: needle },
+      record({ content: [{ type: 'thinking', thinking: '想一句话' }], stopReason: 'stop' }),
+    ]
+    expect(turnHasRealAssistantReply(thinkingOnly, needle)).toBe(false)
+    const aborted: SessionRecord[] = [
+      { type: 'user', content: needle },
+      record({ content: [{ type: 'text', text: '收到' }], stopReason: 'aborted' }),
+    ]
+    expect(turnHasRealAssistantReply(aborted, needle)).toBe(false)
+    const emptyText: SessionRecord[] = [
+      { type: 'user', content: needle },
+      record({ content: [{ type: 'text', text: '   ' }], stopReason: 'stop' }),
+    ]
+    expect(turnHasRealAssistantReply(emptyText, needle)).toBe(false)
+    const withText: SessionRecord[] = [
+      { type: 'user', content: needle },
+      record({ content: [{ type: 'thinking', thinking: '…' }, { type: 'text', text: '应用做好了' }], stopReason: 'stop' }),
+    ]
+    expect(turnHasRealAssistantReply(withText, needle)).toBe(true)
+  })
+})
+
+describe('R3 card-click 特征词串回合：按时间窗归属（recordsWithinWindow）', () => {
+  test('窗起点之前的记录（早回合错误/回答）被滤掉；无 timestamp 的记录保留；串回合的子串特征词不再混入', () => {
+    // 现场形状：卡片回合原文含「写周报」，按钮发出的提示词「写周报」是它的子串——
+    // userNeedle 同时命中两个回合：卡片回合的错误记录混进本轮信号（误报环境）。
+    const cardTurnUser: SessionRecord = { type: 'user', content: '用界面卡片给我三个按钮选项：写周报、整理笔记、休息一下', timestamp: 1000 }
+    const cardTurnError: SessionRecord = { type: 'error', errorCode: 'invalid_api_key', errorTitle: 'Authentication Failed', content: 'Authentication Failed: …', timestamp: 1100 }
+    const clickUser: SessionRecord = { type: 'user', content: '写周报', timestamp: 2000 }
+    const clickReply: SessionRecord = { type: 'assistant', content: '本轮的真实回答', timestamp: 2100 }
+    const all = [cardTurnUser, cardTurnError, clickUser, clickReply]
+    expect(envSignalsFromSessionRecords(all, { userNeedle: '写周报' }).length).toBe(1)
+    // R3 修复（CLI 传 afterMs=clickStartedAt）：只看本次点击之后落盘的记录 → 本轮干净。
+    expect(recordsWithinWindow(all, 2000)).toEqual([clickUser, clickReply])
+    expect(envSignalsFromSessionRecords(recordsWithinWindow(all, 2000), { userNeedle: '写周报' })).toEqual([])
+    expect(turnHasRealAssistantReply(recordsWithinWindow(all, 2000), '写周报')).toBe(true)
+    // 无 timestamp 的旧形态记录保留（宁滥勿漏）。
+    const noTimestamp: SessionRecord = { type: 'assistant', content: '无时间戳的旧形态记录' }
+    expect(recordsWithinWindow([cardTurnUser, noTimestamp], 2000)).toEqual([noTimestamp])
+  })
+})
+
+describe('R4 card-click 轮窗格读数失败 → 环境受阻（judge 侧）', () => {
+  test('chat_pane_ok=false → not_run/ENVIRONMENT_BLOCKED，不判 CLICK_DID_NOT_SEND（消息计数不可信）', () => {
+    const paneFailed: ConcludeInputs = {
+      converse: { card_click: { passed: false, auto_send: false, last_user_head_matches: false, turn_completed: false, ran: true, chat_pane_ok: false, code: 'CLICK_DID_NOT_SEND', button: '写周报' } },
+    }
+    const conclusion = judgeScenario('APPSKILL-08', paneFailed)
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.env_blocked).toBe(true)
+    expect(conclusion.observed).toContain('读数失败')
+    // 负例：窗格读数正常时同样形状仍是产品失败（不被环境分支吞掉）。
+    const paneOk: ConcludeInputs = { converse: { card_click: { passed: false, auto_send: false, last_user_head_matches: false, turn_completed: false, ran: true, chat_pane_ok: true, code: 'CLICK_DID_NOT_SEND', button: '写周报' } } }
+    expect(judgeScenario('APPSKILL-08', paneOk).status).toBe('failed')
+  })
+})
+
+describe('R5 type:error 记录按环境错误码族过滤', () => {
+  test('环境码族命中；产品/SDK 类码不算环境信号；缺码保守收', () => {
+    const user: SessionRecord = { type: 'user', content: '做一个加法计算器应用' }
+    const recordWithCode = (errorCode: string): SessionRecord => ({ type: 'error', errorCode, errorTitle: 'x', content: 'x' })
+    for (const code of ['invalid_api_key', 'authentication_failed', 'TOKEN_REVOKED', 'server_error', 'rate_limited', 'billing_unavailable', 'provider_timeout', 'proxy_auth_failed', 'pskill_signin_required']) {
+      expect(envSignalsFromSessionRecords([user, recordWithCode(code)], { userNeedle: '做一个加法计算器' }).length).toBe(1)
+    }
+    for (const code of ['invalid_request', 'sdk_binary_missing', 'data_policy_error', 'unknown_error', 'validation_failed']) {
+      expect(envSignalsFromSessionRecords([user, recordWithCode(code)], { userNeedle: '做一个加法计算器' })).toEqual([])
+    }
+    expect(envSignalsFromSessionRecords([user, { type: 'error', content: '神秘错误（无 errorCode）' }], { userNeedle: '做一个加法计算器' }).length).toBe(1)
+    expect(ENV_ERROR_CODE_FAMILY_PATTERN.test('invalid_request')).toBe(false)
+    expect(ENV_ERROR_CODE_FAMILY_PATTERN.test('sdk_binary_missing')).toBe(false)
+    expect(ENV_ERROR_CODE_FAMILY_PATTERN.test('data_policy_error')).toBe(false)
+    expect(ENV_ERROR_CODE_FAMILY_PATTERN.test('unknown_error')).toBe(false)
+  })
+})
+
+describe('R6/R7/R9 第二轮收口', () => {
+  /** 项目覆盖表之外的公共输入：v2 summary + 现场卡片步（报错尾窗），evidence 补齐工具序列。 */
+  function appskill04WithCardTail(stepSchemaVersion?: number): ConcludeInputs {
+    const summary = JSON.parse(JSON.stringify(RELEASE_SUMMARY)) as Record<string, unknown>
+    summary.schema_version = STEP_SCHEMA_VERSION
+    const card = (summary.steps as Record<string, Record<string, unknown>>).card
+    card.thread_text_tail = RELEASE_OUTAGE_TAIL
+    card.real_assistant_reply = false
+    if (stepSchemaVersion !== undefined) card.schema_version = stepSchemaVersion
+    const inputs = projectConcludeInputs({ summary })
+    return {
+      ...inputs,
+      evidence: {
+        status: 'ok',
+        per_turn_tools: [{ index: 0, user_head: '用界面卡片给我三个按钮选项：写周报、整理笔记、休息一下…', tools: [{ name: RENDER_UI_TOOL }] }],
+        big_table_turn: { turn_index: 1, tools: ['read'], generate_app_called: false, render_ui_called: false },
+      },
+    }
+  }
+
+  test('R6：v2 结果不被会话尾窗兜底拦回（报错 tail + 产品码 → failed）；旧形状步骤（无 schema_version）仍兜底 → not_run', () => {
+    const legacyStep = judgeScenario('APPSKILL-04', appskill04WithCardTail())
+    expect(legacyStep.status).toBe('not_run')
+    expect(legacyStep.env_blocked).toBe(true)
+    const v2Step = judgeScenario('APPSKILL-04', appskill04WithCardTail(STEP_SCHEMA_VERSION))
+    expect(v2Step.status).toBe('failed')
+  })
+
+  test('R7：TURN_TIMEOUT 熔断原因也继承环境受阻口径（not_run/ENVIRONMENT_BLOCKED）', () => {
+    const conclusion = judgeScenario('APPSKILL-06', { converse: { aborted: { reason: '步骤 app2 轮次超时（TURN_TIMEOUT），熔断后续计费步骤' } } })
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.env_blocked).toBe(true)
+    expect(conclusion.reason).toBe(ENVIRONMENT_BLOCKED_REASON)
+  })
+
+  test('R9：旧版 home-scan 的读数缺失文案写明需重跑；环境证据最多 12 条不被截成 6', () => {
+    const legacyHomeScan: ConcludeInputs = {
+      legacy_stages: ['home-scan'],
+      converse: {
+        label_match: { app1: { open: '在右侧打开', saveDevice: '保存到本机', saveSpace: '保存到空间' } },
+        app1_turn: { passed: true, code: null },
+        chat_canvas: { read_ok: true, text_has_canvas: false, matches: [] },
+      },
+      home_scan: { canvas_mentions: { home: false, settings_tools: false } },
+    }
+    const conclusion = judgeScenario('APPNAME-01', legacyHomeScan)
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.observed).toContain('旧版旅程产生，需用当前旅程重跑 home-scan')
+    // 12 条环境证据不被截到 6：TOKEN_REVOKED 的说明那条要能入档并进 observed。
+    const evidence = Array.from({ length: 12 }, (_, index) => `diag_log: admin_request_failed path=/api/llm-connections #${index + 1}`)
+    evidence[11] = 'diag_log: TOKEN_REVOKED 表示登录态被吊销（同一账号在别的实例登录）'
+    const manyEvidence: ConcludeInputs = {
+      toggles: {
+        status: 'ok',
+        inline_off: { passed: false, card_rendered: false, saw_running: true, new_reply_chars: 0, turn_tools: [], fallback_form: 'none', real_assistant_reply: false, env_blocked: true, code: ENV_BLOCKED_CODE, env_evidence: evidence },
+        app_off: { passed: true, app_card_appeared: false, saw_running: true, new_reply_chars: 71, turn_tools: [], fallback_form: 'markdown', real_assistant_reply: true },
+        restored: { inline: { checked_after: true }, app: { checked_after: true } },
+      },
+    }
+    const manyConclusion = judgeScenario('APPSKILL-09', manyEvidence)
+    expect(manyConclusion.env_evidence?.length).toBe(12)
+    expect(manyConclusion.env_evidence?.[11]).toContain('TOKEN_REVOKED')
+    expect(manyConclusion.observed).toContain('TOKEN_REVOKED')
+    expect(manyConclusion.observed).toContain('登录态被吊销')
+  })
+})
+
+describe('R8 --only named-skill：旧版 summary 连接前按用法错误拒绝', () => {
+  test('schema_version !== 2 的已有 summary → USAGE_ERROR 退出 2（不出网、不连接任何实例）', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'resume-schema-test-'))
+    try {
+      const instanceDir = join(tmpRoot, 'instance-901')
+      mkdirSync(join(instanceDir, 'run'), { recursive: true })
+      mkdirSync(join(tmpRoot, 'evidence', 'converse'), { recursive: true })
+      const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+      writeFileSync(join(instanceDir, 'session.json'), JSON.stringify({
+        schema_version: 1, instance: 901, repo_root: '/repo', head: 'h', main_bundle_sha256: 'sha',
+        admin_url: 'https://staging.admin.z-h-ai.com/x', admin_url_source: 'argument', account_profile: 'p',
+        pid: 1, debug_port: 9901, cdp_ws_url: 'ws://127.0.0.1:9901', profile_dir: 'p', marker,
+        user_data_dir: 'u', fake_admin_pid: null, handler_before: {}, other_instances_at_launch: [], started_at: '2026-12-13T00:00:00Z',
+      }), { mode: 0o600 })
+      writeFileSync(join(tmpRoot, 'evidence', 'converse', 'summary.json'), JSON.stringify({ schema_version: 1, status: 'finished', run_label: 'run1' }), { mode: 0o600 })
+      const cli = join(import.meta.dir, 'apps-refactor.ts')
+      const proc = Bun.spawnSync(['bun', cli, 'converse', '--instance', '901', '--instance-root', tmpRoot, '--evidence-dir', join(tmpRoot, 'evidence'), '--project-id', 'prj_x', '--label', 'run1', '--only', 'named-skill'], { stdout: 'pipe', stderr: 'pipe' })
+      expect(proc.exitCode).toBe(2)
+      const stdout = proc.stdout.toString()
+      expect(stdout).toContain('USAGE_ERROR')
+      expect(stdout).toContain('schema_version')
+      expect(stdout).toContain('混版')
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
 })
