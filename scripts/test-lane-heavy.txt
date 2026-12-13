@@ -4,6 +4,7 @@ packages/server-core/src/sessions/__tests__/app-decision.test.ts
 apps/electron/src/main/__tests__/app-sdk-publish.test.ts
 apps/cli/src/credential-reflection.integration.test.ts
 packages/pi-agent-server/src/__tests__/host-completion.test.ts
+packages/pi-agent-server/src/__tests__/host-production-bundle.test.ts  # 打包 3701 模块/20.7MB，并行 worker 内存压力下崩溃 → 串行
 packages/server-core/src/sessions/project-model-context.acceptance.test.ts
 packages/server-core/src/sessions/request-user-input-acceptance.test.ts
 packages/server-core/src/runtime/__tests__/canonical-skill-turns.test.ts
