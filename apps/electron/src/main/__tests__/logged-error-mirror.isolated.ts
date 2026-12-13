@@ -258,27 +258,10 @@ describe('the mirrored summary stays inside the POO-222 boundary (POO-343 review
   })
 })
 
-describe('renderer-originated entries never mirror (POO-343 review P2-2)', () => {
-  it('a page-crafted processMessage call (electron-log IPC shape) leaves no logged_error', () => {
-    const before = logCalls.length
-    // Exactly what electron-log's IPC handler feeds processMessage
-    // (`node_modules/electron-log/src/main/index.js`): renderer-chosen level,
-    // scope, data — with the processType variable and without one.
-    electronLogFake.processMessage({
-      data: ['forged renderer error password=hunter2'],
-      level: 'error',
-      scope: 'forged-scope',
-      variables: { processType: 'renderer' },
-    })
-    electronLogFake.processMessage({
-      data: ['forged renderer error without variables'],
-      level: 'error',
-      scope: 'forged-scope',
-    })
-    expect(logCalls.length).toBe(before + 2)
-    // Neither variant produced a record: the mirror sits at `logData`, which
-    // the IPC handler never calls, so the page cannot mint logged_error.
-    expect(loggedErrorRecords().some(record => (record.errorSummary as string).includes('forged renderer error'))).toBe(false)
-  })
-})
+// The forged renderer-originated entries (plain IPC log message and the
+// `{ cmd: 'errorHandler', … }` command) are covered against the REAL
+// electron-log module in logged-error-mirror-real-module.isolated.ts — the
+// round-2 review (N2) showed a fake `processMessage` cannot prove them,
+// because the errorHandler path runs through `errorHandler.handle`, which a
+// fake without that branch lets straight into `logData`.
 

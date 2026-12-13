@@ -10,8 +10,8 @@ import type {
 // POO-343: the production error-log mirror writes into the diagnostic log.
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import {
+  isSensitiveKey,
   pathlessDiagSummary,
-  redactDeep,
   scrubDiagString,
 } from '@polo-ai/shared/diagnostics/sanitize'
 
@@ -106,9 +106,11 @@ export const searchLog = log.scope('search')
  *   MAIN-origin call funnels through `logData` (the scope factory calls
  *   `logger.logData(d, { level, scope })`, the error handler calls
  *   `this.error` → `logData`); the IPC handler calls `processMessage`
- *   directly and never reaches `logData`. Wrapping `logData` mirrors exactly
- *   the main process's own calls and makes forged IPC traffic invisible to
- *   the mirror by construction.
+ *   directly. Wrapping `logData` mirrors exactly the main process's own
+ *   calls — with one exception the round-2 review found (N2): the
+ *   `{ cmd: 'errorHandler', … }` IPC command reaches `logData` through
+ *   `errorHandler.handle`, so the install brackets that handler too and the
+ *   mirror skips everything it emits.
  *
  * The mirror never throws and never recurses: the diagnostic writer does not
  * call electron-log, and a guard flag breaks any accidental re-entry. Every
@@ -117,11 +119,30 @@ export const searchLog = log.scope('search')
 let loggedErrorMirrorInstalled = false
 let mirroringLoggedError = false
 
+/**
+ * POO-343 review round 2 (N2): electron-log's IPC `errorHandler` command —
+ * the `{ cmd: 'errorHandler', error, errorName }` message a page sends —
+ * runs `processMessage` → `errorHandler.handle` → `logFn` → `this.error` →
+ * `logData`, so a page-crafted error object minted a `logged_error` record
+ * through the `logData` seam. While the wrapped `handle` runs, this flag
+ * holds and the mirror skips; electron-log's own error-dialog behaviour is
+ * untouched (the original handle is kept and called).
+ */
+let mirroringRendererError = false
+
 /** A subset of the electron-log `LogMessage` the mirror reads. */
 interface ElectronLogMessageLike {
   data?: unknown[]
   level?: string
   scope?: string
+}
+
+/**
+ * The electron-log error handler the mirror must not mirror through (round 2,
+ * N2). Present on every Logger `createDefaultLogger` builds.
+ */
+interface ElectronLogErrorHandlerLike {
+  handle?: (error: unknown, details?: unknown) => void
 }
 
 /**
@@ -133,12 +154,12 @@ interface ElectronLogMessageLike {
 const LOGGED_ERROR_UUID_PATTERN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g
 
 /**
- * The most a non-Error object argument may contribute to the summary before
- * the final scrub, and the most own enumerable entries of it that are read —
- * the stringify input is bounded before stringifying (POO-343 review P1-2),
- * so a huge payload argument costs neither the stringify nor the log.
+ * The most own enumerable entries a non-Error object argument contributes —
+ * the projection stops there, and enumeration is lazy, so a huge payload is
+ * never walked (POO-343 review round 2, N3: the round-1 `redactDeep` +
+ * `JSON.stringify` pass walked and serialized whole nested values — 200,000
+ * items took ~490 ms synchronously on the main process).
  */
-const MAX_OBJECT_SUMMARY_CHARS = 300
 const MAX_OBJECT_SUMMARY_KEYS = 8
 
 function maskUuids(value: string): string {
@@ -146,21 +167,56 @@ function maskUuids(value: string): string {
 }
 
 /**
- * A shallow, bounded projection of a non-Error object argument. Plain objects
- * and arrays keep their first entries; anything else (a promise, a class
- * instance) is handed to `JSON.stringify` as-is — a promise serializes to
- * `{}`, so the arbitrary rejection-reason argument stays a bounded stub.
+ * One value of a projected object argument, rendered from shapes the
+ * diagnostic log may hold only: an `Error` keeps its pathless `name:
+ * message` (errno vocabulary, no path, no stack), a string goes through the
+ * path rule, the UUID mask and the scrub, primitives render verbatim, and
+ * every nested container renders as its kind — no walk, no serialization
+ * (round 2, N1/N3). A credential-named KEY replaces its value whole before
+ * this runs (`isSensitiveKey`, the rule `redactDeep` applies at depth).
  */
-function boundedSummaryObject(item: object): unknown {
-  if (Array.isArray(item)) return item.slice(0, MAX_OBJECT_SUMMARY_KEYS)
-  const out: Record<string, unknown> = {}
-  let kept = 0
-  for (const [key, value] of Object.entries(item)) {
-    if (kept >= MAX_OBJECT_SUMMARY_KEYS) break
-    out[key] = value
-    kept += 1
+function summaryValueOf(value: unknown): string | undefined {
+  if (value === null) return 'null'
+  if (typeof value === 'string') {
+    const pathless = pathlessDiagSummary(value, undefined)
+    return pathless.length > 0 ? scrubDiagString(maskUuids(pathless)) : undefined
   }
-  return out
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : undefined
+  if (typeof value === 'boolean' || typeof value === 'bigint') return String(value)
+  if (value instanceof Error) {
+    return pathlessDiagSummary(`${value.name}: ${value.message}`, value)
+  }
+  return Array.isArray(value) ? '[array]' : '[object]'
+}
+
+/**
+ * The shallow projection of a non-Error object argument (round 2, N1): key
+ * names plus primitive values only, enumerated lazily and stopped at the
+ * bound. `{ path, cwd }`, `{ source, error }` and a deep nested payload all
+ * render without any path, home fragment or stack, in bounded time.
+ */
+function renderObjectSummary(item: object): string {
+  const parts: string[] = []
+  const push = (key: string, value: unknown): void => {
+    try {
+      const rendered = isSensitiveKey(key) ? '[REDACTED]' : summaryValueOf(value)
+      if (rendered !== undefined) parts.push(`${key}=${rendered}`)
+    } catch {
+      // A throwing getter contributes nothing.
+    }
+  }
+  if (Array.isArray(item)) {
+    const limit = Math.min(item.length, MAX_OBJECT_SUMMARY_KEYS)
+    for (let index = 0; index < limit; index += 1) push(String(index), item[index])
+  } else {
+    for (const key in item) {
+      if (parts.length >= MAX_OBJECT_SUMMARY_KEYS) break
+      if (!Object.prototype.hasOwnProperty.call(item, key)) continue
+      push(key, (item as Record<string, unknown>)[key])
+    }
+  }
+  if (parts.length === 0) return Array.isArray(item) ? '[array]' : '[object]'
+  return Array.isArray(item) ? `[${parts.join(' ')}]` : `{${parts.join(' ')}}`
 }
 
 /**
@@ -171,9 +227,8 @@ function boundedSummaryObject(item: object): unknown {
  *   path (`packages/server-core`'s readFile failures);
  * - a string argument goes through the path rule, UUID masking and the
  *   scrub — a browsed URL or a path argument cannot survive (`[omitted]`);
- * - any other non-null argument is stringified through `redactDeep` —
- *   a key that names a credential (`userPassword`, `botToken`) is replaced
- *   whole, whatever its value — from a bounded input into a bounded output.
+ * - any other non-null argument renders through the shallow projection
+ *   (`renderObjectSummary`) — key names plus primitives, never a walk.
  * Returns `undefined` when the argument contributes nothing.
  */
 function summaryPartOf(item: unknown): string | undefined {
@@ -182,16 +237,10 @@ function summaryPartOf(item: unknown): string | undefined {
   }
   if (typeof item === 'string') {
     const pathless = pathlessDiagSummary(item, undefined)
-    return pathless.length > 0 ? maskUuids(pathless) : undefined
+    return pathless.length > 0 ? scrubDiagString(maskUuids(pathless)) : undefined
   }
   if (item === null || item === undefined) return undefined
-  try {
-    const json = JSON.stringify(redactDeep(boundedSummaryObject(item as object)))
-    if (typeof json !== 'string' || json.length === 0) return undefined
-    return maskUuids(json.length > MAX_OBJECT_SUMMARY_CHARS ? `${json.slice(0, MAX_OBJECT_SUMMARY_CHARS)}…` : json)
-  } catch {
-    return '[unserializable]'
-  }
+  return renderObjectSummary(item)
 }
 
 /**
@@ -236,16 +285,22 @@ function mirrorLoggedError(message: ElectronLogMessageLike): void {
 /**
  * The shape the mirror wraps: electron-log's Logger exposes `logData` (bound
  * in its constructor), and the scope factory plus every level method call it.
+ * `errorHandler` is the error handler every `createDefaultLogger` builds —
+ * the IPC `errorHandler` command funnels through its `handle` into `logData`
+ * (round 2, N2).
  */
 export interface LoggedErrorMirrorTarget {
   logData?: (data: unknown[], options?: { level?: string; scope?: string }) => void
+  errorHandler?: ElectronLogErrorHandlerLike
 }
 
 /**
- * Install the mirror exactly once, wrapping `logData` — the seam the IPC
- * handler never calls (see the module comment). Exported so the test can
- * install it against a mocked logger; the module scope installs it at import
- * time in non-debug mode only.
+ * Install the mirror exactly once, wrapping `logData` — the seam the plain
+ * IPC log message never calls (see the module comment) — and bracketing
+ * `errorHandler.handle`, the one IPC path that DOES reach `logData`, with the
+ * renderer-originated flag. Exported so the test can install it against a
+ * mocked or real logger; the module scope installs it at import time in
+ * non-debug mode only.
  *
  * POO-343 review (P3): a missing seam — electron-log's shape changed — must
  * disable the mirror, never crash the import that runs at startup. Returns
@@ -256,8 +311,26 @@ export function installLoggedErrorMirror(target: LoggedErrorMirrorTarget): boole
   const previousLogData = target.logData
   if (typeof previousLogData !== 'function') return false
   loggedErrorMirrorInstalled = true
+  // Round 2 (N2): the `{ cmd: 'errorHandler', … }` IPC command runs
+  // `errorHandler.handle` → `logFn` → `this.error` → `logData`. Bracket the
+  // original handle (dialog behaviour included) with the flag so nothing it
+  // emits is mirrored; a logger without the handler simply has no such path.
+  const errorHandler = target.errorHandler
+  if (errorHandler && typeof errorHandler.handle === 'function') {
+    const previousHandle = errorHandler.handle.bind(errorHandler)
+    errorHandler.handle = (error, details) => {
+      mirroringRendererError = true
+      try {
+        previousHandle(error, details)
+      } finally {
+        mirroringRendererError = false
+      }
+    }
+  }
   target.logData = (data, options) => {
-    mirrorLoggedError({ data, level: options?.level, scope: options?.scope })
+    if (!mirroringRendererError) {
+      mirrorLoggedError({ data, level: options?.level, scope: options?.scope })
+    }
     previousLogData.call(target, data, options)
   }
   return true
