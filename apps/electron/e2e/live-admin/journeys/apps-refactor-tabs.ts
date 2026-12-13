@@ -1337,10 +1337,31 @@ async function cmdTeardownCheck(argv: string[]): Promise<void> {
           return Boolean(acct && acct.getBoundingClientRect().width > 5)
         })()`).catch(() => false)
         if (!shellOk) {
-          log('退出登录前 shell 不可见（topbar-account 无矩形）：恢复会话视图')
-          await enterProject(main, projectId)
-          await openSessionFromList(main, sessionId, 45_000)
-          await sleep(1500)
+          // 活跃顶层页签是「项目」时顶栏整个不渲染（POO-249 免顶栏设计，不是缺陷）——
+          // 先点项目头部的「返回首页」离开项目，顶栏才会回来。
+          const leftProject = await evaluate<boolean>(main, `(() => {
+            if (document.querySelector('[data-testid="app-topbar"]')) return 'topbar-present'
+            const home = document.querySelector('[data-testid="project-home-button"]')
+            if (!home) return 'no-home-button'
+            home.click()
+            return 'clicked'
+          })()`).catch(() => 'eval-error')
+          log(`退出登录前顶栏不可见：${JSON.stringify(leftProject)}；等待顶栏出现`)
+          for (let i = 0; i < 20; i++) {
+            await sleep(700)
+            const ok = await evaluate<boolean>(main, `Boolean(document.querySelector('[data-testid="topbar-account"]'))`).catch(() => false)
+            if (ok) break
+          }
+          const still = await evaluate<boolean>(main, `(() => {
+            const acct = document.querySelector('[data-testid="topbar-account"]')
+            return Boolean(acct && acct.getBoundingClientRect().width > 5)
+          })()`).catch(() => false)
+          if (!still) {
+            log('返回首页后顶栏仍不可见：恢复会话视图再试')
+            await enterProject(main, projectId)
+            await openSessionFromList(main, sessionId, 45_000)
+            await sleep(1500)
+          }
         }
         let accountClicked = false
         for (let attempt = 1; attempt <= 2 && !accountClicked; attempt++) {
@@ -1549,4 +1570,9 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.main) await main()
+if (import.meta.main) {
+  await main()
+  // 结果已同步落盘；CDP 附着残留的句柄会让事件循环挂着不退（发版构建实跑踩过：
+  // restore 已写完结果却挂 40 分钟），显式退出。
+  process.exit(process.exitCode ?? 0)
+}

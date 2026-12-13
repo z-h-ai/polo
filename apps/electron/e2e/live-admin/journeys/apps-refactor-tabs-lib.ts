@@ -1025,9 +1025,38 @@ export async function findCardButton(main: CdpSession, appId: string, kind: 'ope
 /** 点应用卡片的「在右侧打开」（等真实点击完成），返回按钮文字。 */
 export async function clickCardOpenInPane(main: CdpSession, appId: string, timeoutMs = 12_000): Promise<{ clicked: boolean; text: string | null }> {
   const hit = await findCardButton(main, appId, 'open', timeoutMs)
-  if (!hit) return { clicked: false, text: null }
-  await clickAt(main, hit.x, hit.y)
-  return { clicked: true, text: hit.text }
+  if (hit) {
+    await clickAt(main, hit.x, hit.y)
+    return { clicked: true, text: hit.text }
+  }
+  // 兜底：坐标点击被浮层盖住（如「跳到最新」悬浮球）时不放弃——按同一容器规则直接
+  // 对按钮元素派发 DOM click（目标元素精确，不受遮挡影响），并回报按钮文字。
+  const direct = await evaluate<{ clicked: boolean; text: string | null }>(main, `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const patterns = ${JSON.stringify([LABELS.open.source])}
+    const cardPresent = () => document.querySelector('[data-genui-canvas-placeholder="${appId}"], webview[src*="/genui-apps/${appId}/index.html"]')
+    if (!cardPresent()) return { clicked: false, text: null }
+    let container = document.querySelector('[data-genui-canvas-placeholder="${appId}"]')
+    if (!container) {
+      for (const w of document.querySelectorAll('webview')) {
+        const src = w.getAttribute('src') || ''
+        if (!src.includes('/genui-apps/${appId}/index.html')) continue
+        let el = w.parentElement
+        for (let i = 0; i < 8 && el; i++) {
+          if (Array.from(el.querySelectorAll('button')).some((b) => patterns.some((re) => new RegExp(re).test(text(b))))) { container = el; break }
+          el = el.parentElement
+        }
+        if (container) break
+      }
+    }
+    if (!container) return { clicked: false, text: null }
+    const button = Array.from(container.querySelectorAll('button')).find((b) => patterns.some((re) => new RegExp(re).test(text(b))))
+    if (!button) return { clicked: false, text: null }
+    const label = text(button).slice(0, 40)
+    button.click()
+    return { clicked: true, text: label }
+  })()`).catch(() => ({ clicked: false, text: null }))
+  return direct
 }
 
 // ------------------------------------------------------------------ 网页页签与应用内交互
