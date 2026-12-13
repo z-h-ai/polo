@@ -17,15 +17,18 @@ import {
   CHAT_PANE_SELECTOR,
   ENVIRONMENT_BLOCKED_REASON,
   ENV_BLOCKED_CODE,
+  ENV_DIAG_SESSION_AUTH_CODE_PATTERN,
   GENERATE_APP_TOOL,
   LABELS,
   NEW_UI_LABELS,
   RENDER_UI_TOOL,
   SCENARIO_COVERAGE,
+  SERVICE_ERROR_PATTERN,
   SESSION_ROW_SELECTOR,
   SKILL_PATH_SUFFIX,
   SKILL_SLUG,
   STEP_ENV_CODES,
+  STEP_SCHEMA_VERSION,
   analyzeDiscoveryBlock,
   buttonClassifySnippet,
   chatPaneSnippet,
@@ -38,6 +41,7 @@ import {
   checkStageFreshness,
   clickTextButtonFinderExpression,
   deriveSessionIds,
+  envBlockedDecision,
   envSignalsFromDiagLog,
   envSignalsFromSessionRecords,
   findButtonsByTextsExpression,
@@ -48,11 +52,13 @@ import {
   isEnvBlockedStep,
   isRequestUserInputTool,
   judgeScenario,
+  legacyStageNames,
   mapConclusions,
   nextIdleState,
   normalizeToolName,
   parseSessionJsonl,
   pickDistinctButtons,
+  projectConcludeInputs,
   readCanvasWordFactsExpression,
   readThreadExpression,
   recordRestartFailureArtifacts,
@@ -1055,23 +1061,24 @@ describe('判定字面量钉住 cases/apps-refactor.json 的 expect（judge 用�
 
   test('REFORM-01（APPNAME-01）：三按钮新文案与 canvas_word_absent', () => {
     const expect01 = expectOf('APPNAME-01')
-    expect(NEW_UI_LABELS.open).toBe(expect01.button_open)
-    expect(NEW_UI_LABELS.saveDevice).toBe(expect01.button_save_device)
-    expect(NEW_UI_LABELS.saveSpace).toBe(expect01.button_save_space)
+    // received 是 unknown（用例文件的 expect 字段），toBe 的字面量重载以 received 为准——方向统一为「expect(用例字段).toBe(常量)」。
+    expect(expect01.button_open).toBe(NEW_UI_LABELS.open)
+    expect(expect01.button_save_device).toBe(NEW_UI_LABELS.saveDevice)
+    expect(expect01.button_save_space).toBe(NEW_UI_LABELS.saveSpace)
     expect(expect01.canvas_word_absent).toBe(true)
   })
 
   test('REFORM-04（APPNAME-04）：两个开关标签（应用开关精确相等）', () => {
     const expect04 = expectOf('APPNAME-04')
-    expect(APP_TOGGLE_NEW_LABEL).toBe(expect04.app_toggle_label)
-    expect(LABELS.inlineToggle).toBe(expect04.inline_toggle_label)
+    expect(expect04.app_toggle_label).toBe(APP_TOGGLE_NEW_LABEL)
+    expect(expect04.inline_toggle_label).toBe(LABELS.inlineToggle)
   })
 
   test('REFORM-24（APPSKILL-01）：技能 slug / source / read_path_suffix / body_inlined', () => {
     const expect24 = expectOf('APPSKILL-01')
-    expect(SKILL_SLUG).toBe(expect24.skill_slug)
-    expect(BUNDLED_SOURCE).toBe(expect24.source)
-    expect(SKILL_PATH_SUFFIX).toBe(expect24.read_path_suffix)
+    expect(expect24.skill_slug).toBe(SKILL_SLUG)
+    expect(expect24.source).toBe(BUNDLED_SOURCE)
+    expect(expect24.read_path_suffix).toBe(SKILL_PATH_SUFFIX)
     expect(expect24.body_inlined).toBe(false)
   })
 
@@ -1085,13 +1092,13 @@ describe('判定字面量钉住 cases/apps-refactor.json 的 expect（judge 用�
 
   test('REFORM-27（APPSKILL-04）：卡片轮 render_ui、应用轮 generate_app', () => {
     const expect27 = expectOf('APPSKILL-04')
-    expect(RENDER_UI_TOOL).toBe(expect27.card_step_tool)
-    expect(GENERATE_APP_TOOL).toBe(expect27.app_steps_tool)
+    expect(expect27.card_step_tool).toBe(RENDER_UI_TOOL)
+    expect(expect27.app_steps_tool).toBe(GENERATE_APP_TOOL)
   })
 
   test('REFORM-29（APPSKILL-06）：软关键字与 LABELS.shareKeywords 一致', () => {
     const expect29 = expectOf('APPSKILL-06')
-    expect([...LABELS.shareKeywords]).toEqual(expect29.soft_keywords)
+    expect(expect29.soft_keywords).toEqual([...LABELS.shareKeywords])
   })
 
   test('卡片步三按钮字面量（步骤 card 与 card-click 共用）', () => {
@@ -1109,7 +1116,10 @@ describe('判定字面量钉住 cases/apps-refactor.json 的 expect（judge 用�
  * 设置页（在 [data-global-settings-surface] 里）。旧框架「取第一个 viewport」读到的全是侧栏。
  * 所有元素默认可见（100x50）；带 data-pane-hidden 的元素可见面积为 0。
  */
-function buildSessionDom(options: { chatViewports?: number; hiddenChatIndexes?: number[] } = {}): Document {
+/** happy-dom 的 Document 类型（与全局 DOM 的 Document 是两个类，别混标）。 */
+type HappyDocument = Window['document']
+
+function buildSessionDom(options: { chatViewports?: number; hiddenChatIndexes?: number[] } = {}): HappyDocument {
   const window = new Window()
   const document = window.document
   const count = options.chatViewports ?? 1
@@ -1133,8 +1143,8 @@ function buildSessionDom(options: { chatViewports?: number; hiddenChatIndexes?: 
     <div data-global-settings-surface><div data-radix-scroll-area-viewport data-pane="settings">设置页</div></div>
   `
   for (const el of Array.from(document.querySelectorAll('*'))) {
-    const hiddenEl = (el as HTMLElement).hasAttribute?.('data-pane-hidden') === true
-    ;(el as HTMLElement).getBoundingClientRect = () => ({
+    const hiddenEl = (el as unknown as HTMLElement).hasAttribute?.('data-pane-hidden') === true
+    ;(el as unknown as HTMLElement).getBoundingClientRect = () => ({
       width: hiddenEl ? 0 : 100,
       height: hiddenEl ? 0 : 50,
       x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50,
@@ -1144,7 +1154,7 @@ function buildSessionDom(options: { chatViewports?: number; hiddenChatIndexes?: 
   return document
 }
 
-const evalPageExpression = (document: Document, expression: string, location: unknown = { href: 'https://staging/?route=session/s-1' }): unknown =>
+const evalPageExpression = (document: HappyDocument, expression: string, location: unknown = { href: 'https://staging/?route=session/s-1' }): unknown =>
   new Function('document', 'location', `return ${expression}`)(document, location)
 
 describe('N1 聊天主窗格解析（chatPaneSnippet：注入 CDP 的就是被测的）', () => {
@@ -1190,13 +1200,15 @@ describe('N1 readThread 表达式（text/lastTurnText 只来自聊天区；失�
     expect(reading.appCardButtons.some((b) => b.testid === 'session-row')).toBe(false)
   })
 
-  test('聊天区解析失败（0 个/2 个匹配）→ chat_pane_ok:false + text 空 + chat_pane_error（旧行为会把侧栏文字当会话文字）', () => {
+  test('聊天区解析失败（0 个/2 个匹配）→ chat_pane_ok:false + text/lastTurnText/lastTurnUserText 全空 + chat_pane_error（N12：窗格读数不可信时一律置空）', () => {
     for (const options of [{ chatViewports: 0 }, { chatViewports: 2 }] as const) {
       const document = buildSessionDom(options)
       const reading = evalPageExpression(document, readThreadExpression()) as ThreadReading
       expect(reading.chat_pane_ok).toBe(false)
       expect(reading.chat_pane_error).toContain('CHAT_PANE_UNRESOLVED')
       expect(reading.text).toBe('')
+      expect(reading.lastTurnText).toBe('')
+      expect(reading.lastTurnUserText).toBe('')
     }
   })
 
@@ -1207,7 +1219,7 @@ describe('N1 readThread 表达式（text/lastTurnText 只来自聊天区；失�
       <button data-testid="session-row">用界面卡片给我三个按钮选项：写周报、整理笔记、休息一下 0秒</button>
     `
     for (const el of Array.from(window.document.querySelectorAll('*'))) {
-      ;(el as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
+      ;(el as unknown as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
     }
     const reading = evalPageExpression(window.document, readThreadExpression()) as ThreadReading
     expect(reading.appCardButtons).toEqual([])
@@ -1238,7 +1250,7 @@ describe('N1 按文字找按钮/卡片（findButtonsByTexts / request_user_input
       <aside><div data-radix-scroll-area-viewport><button id="sidebar-skip">暂不回答</button><button>跳过</button><button>先不回答</button></div></aside>
     `
     for (const el of Array.from(window.document.querySelectorAll('*'))) {
-      ;(el as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
+      ;(el as unknown as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
     }
     const reading = evalPageExpression(window.document, findRequestUserInputCardExpression()) as { skip_text: string | null; option_texts: string[]; read_error?: string }
     expect(reading.skip_text).toBe('暂不回答')
@@ -1248,7 +1260,7 @@ describe('N1 按文字找按钮/卡片（findButtonsByTexts / request_user_input
     const sidebarOnly = new Window()
     sidebarOnly.document.body.innerHTML = '<aside><div data-radix-scroll-area-viewport><button>暂不回答</button><button>喝水</button><button>散步</button></div></aside>'
     for (const el of Array.from(sidebarOnly.document.querySelectorAll('*'))) {
-      ;(el as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
+      ;(el as unknown as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
     }
     const none = evalPageExpression(sidebarOnly.document, findRequestUserInputCardExpression()) as { skip_text: string | null; read_error?: string }
     expect(none.skip_text).toBeNull()
@@ -1264,7 +1276,7 @@ describe('N1 按文字找按钮/卡片（findButtonsByTexts / request_user_input
     const window = new Window()
     window.document.body.innerHTML = '<div data-focus-zone="chat"><div data-radix-scroll-area-viewport><button aria-label="在画布中打开">x</button></div></div>'
     for (const el of Array.from(window.document.querySelectorAll('*'))) {
-      ;(el as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
+      ;(el as unknown as HTMLElement).getBoundingClientRect = () => ({ width: 100, height: 50, x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 50, toJSON() {} } as DOMRect)
     }
     const hit = evalPageExpression(window.document, readCanvasWordFactsExpression()) as { read_ok: boolean; text_has_canvas: boolean | null }
     expect(hit.read_ok).toBe(true)
@@ -1285,7 +1297,7 @@ describe('N1 按文字找按钮/卡片（findButtonsByTexts / request_user_input
     // 返回（最上层），保证命中测试确定性地落在聊天区按钮上。
     for (const el of Array.from(window.document.querySelectorAll('*'))) {
       const isSidebarRow = el.id === 'sidebar-row'
-      ;(el as HTMLElement).getBoundingClientRect = () => ({
+      ;(el as unknown as HTMLElement).getBoundingClientRect = () => ({
         width: 100, height: 50, x: 0, y: isSidebarRow ? 0 : 100, top: isSidebarRow ? 0 : 100, left: 0, right: 100, bottom: isSidebarRow ? 50 : 150,
         toJSON() {},
       } as DOMRect)
@@ -1336,21 +1348,39 @@ describe('E 环境故障信号：聊天区类型化报错文字 / 会话日志 s
     expect(secreted[0]!.evidence).not.toContain('super-secret-token-e2e')
   })
 
-  test('envSignalsFromSessionRecords：Pi 转录的 synthetic/isApiErrorMessage 助手记录命中；真实回答不命中', () => {
-    const records: SessionRecord[] = [
+  test('envSignalsFromSessionRecords：现场形态（N13）——Polo type:error 记录与 Pi 转录 synthetic 助手都命中；真实回答不命中', () => {
+    // 形态一（实例 981 session.jsonl 实录，去敏）：紧跟用户消息的类型化错误记录。
+    const poloError: SessionRecord[] = [
       { type: 'user', content: '做一个加法计算器应用：两个输入框，一个「计算」按钮，点击后显示两数之和。', timestamp: 1 },
-      {
-        type: 'assistant',
-        message: { model: '<synthetic>', usage: { input_tokens: 0, output_tokens: 0 } },
-        isApiErrorMessage: true,
-        error: 'authentication_failed',
-      },
+      { type: 'error', content: 'Authentication Failed: Unable to authenticate. Your API key may be invalid or expired.', errorCode: 'invalid_api_key', errorTitle: 'Authentication Failed', timestamp: 2 },
     ]
-    const findings = envSignalsFromSessionRecords(records, { userNeedle: '做一个加法计算器应用：两个输入' })
-    expect(findings.length).toBe(1)
-    expect(findings[0]!.source).toBe('session_log')
-    expect(findings[0]!.evidence).toContain('<synthetic>')
-    expect(findings[0]!.evidence).toContain('authentication_failed')
+    const poloFindings = envSignalsFromSessionRecords(poloError, { userNeedle: '做一个加法计算器应用：两个输入' })
+    expect(poloFindings.length).toBe(1)
+    expect(poloFindings[0]!.source).toBe('session_log')
+    expect(poloFindings[0]!.evidence).toContain('type:error')
+    expect(poloFindings[0]!.evidence).toContain('invalid_api_key')
+    // 形态二（Pi 转录）：type:'message' + 嵌套 message.role='assistant'，model='<synthetic>'。
+    const piSynthetic: SessionRecord[] = [
+      { type: 'user', content: '做一个加法计算器应用：两个输入框，一个「计算」按钮，点击后显示两数之和。', timestamp: 1 },
+      { type: 'message', message: { role: 'assistant', model: '<synthetic>', content: [], stopReason: 'error', error: 'authentication_failed', usage: { input: 0, output: 0 } }, timestamp: 2 },
+    ]
+    const piFindings = envSignalsFromSessionRecords(piSynthetic, { userNeedle: '做一个加法计算器应用：两个输入' })
+    expect(piFindings.length).toBe(1)
+    expect(piFindings[0]!.evidence).toContain('<synthetic>')
+    expect(piFindings[0]!.evidence).toContain('stopReason=error')
+    expect(piFindings[0]!.evidence).toContain('authentication_failed')
+    // Pi 转录的健康回答（真实 model + stopReason:'stop' + 文本块）不是信号。
+    const piHealthy: SessionRecord[] = [
+      { type: 'user', content: '做一个加法计算器应用：两个输入框，一个「计算」按钮，点击后显示两数之和。', timestamp: 1 },
+      { type: 'message', message: { role: 'assistant', model: 'glm-5.3-flash', content: [{ type: 'thinking', thinking: '…' }, { type: 'text', text: '好的，我来做这个应用。' }], stopReason: 'stop', usage: { input: 31114, output: 47 } }, timestamp: 2 },
+    ]
+    expect(envSignalsFromSessionRecords(piHealthy, { userNeedle: '做一个加法计算器应用：两个输入' })).toEqual([])
+    // Polo 旧形态（type:'assistant' + 顶层 isApiErrorMessage）保持兼容。
+    const legacyShape: SessionRecord[] = [
+      { type: 'user', content: '做一个加法计算器应用。' },
+      { type: 'assistant', message: { model: '<synthetic>' }, isApiErrorMessage: true, error: 'authentication_failed' },
+    ]
+    expect(envSignalsFromSessionRecords(legacyShape, { userNeedle: '做一个加法计算器应用' }).length).toBe(1)
     // 真实助手回答不是信号。
     const healthy: SessionRecord[] = [
       { type: 'user', content: '做一个加法计算器应用：两个输入框，一个「计算」按钮，点击后显示两数之和。' },
@@ -1391,7 +1421,7 @@ describe('E 环境故障信号：聊天区类型化报错文字 / 会话日志 s
     expect(envSignalsFromDiagLog(log).length).toBe(3)
   })
 
-  test('turnHasRealAssistantReply：非 synthetic 的助手消息才算真实回答；找不到该回合 → null', () => {
+  test('turnHasRealAssistantReply（N14 统一口径）：非 synthetic/非中间态/非空/stopReason!=error 才算；回合归属不到 → null', () => {
     const withReal: SessionRecord[] = [
       { type: 'user', content: '用界面卡片给我三个按钮选项：喝水、散步、伸展' },
       { type: 'assistant', content: '好的，已关掉卡片直接回答。' },
@@ -1402,7 +1432,27 @@ describe('E 环境故障信号：聊天区类型化报错文字 / 会话日志 s
       { type: 'assistant', message: { model: '<synthetic>' }, isApiErrorMessage: true, error: 'authentication_failed' },
     ]
     expect(turnHasRealAssistantReply(syntheticOnly, '用界面卡片给我三个按钮选项')).toBe(false)
-    expect(turnHasRealAssistantReply([{ type: 'assistant', content: '孤儿记录' }], '不相关的提示词')).toBe(true)
+    // N14 负例（现场实录驱动）：中间态、空 content、stopReason:'error'、无 content 的记录都不算真实回答。
+    const placeholders: SessionRecord[] = [
+      { type: 'user', content: '做一个乘法计算器应用' },
+      { type: 'assistant', isIntermediate: true, content: '（中间话：先读取技能）' },
+      { type: 'assistant', content: '   ' },
+      { type: 'message', message: { role: 'assistant', model: 'glm-5.3-flash', content: [], stopReason: 'error' } },
+      { type: 'assistant' },
+    ]
+    expect(turnHasRealAssistantReply(placeholders, '做一个乘法计算器应用')).toBe(false)
+    // Pi 转录健康回答（文本块 + stopReason:'stop'）算真实回答。
+    const piReal: SessionRecord[] = [
+      { type: 'user', content: '做一个乘法计算器应用' },
+      { type: 'message', message: { role: 'assistant', model: 'glm-5.3-flash', content: [{ type: 'text', text: '收到' }], stopReason: 'stop' } },
+    ]
+    expect(turnHasRealAssistantReply(piReal, '做一个乘法计算器应用')).toBe(true)
+    // 日志里有用户记录、但没有任何一条匹配提示词特征词 → 回合归属不到 → null（未知，不得判 passed）。
+    const twoTurns: SessionRecord[] = [
+      { type: 'user', content: '第一轮：写周报' },
+      { type: 'assistant', content: '孤儿记录（属于第一轮的助手话）' },
+    ]
+    expect(turnHasRealAssistantReply(twoTurns, '不相关的提示词')).toBeNull()
     expect(turnHasRealAssistantReply([], '任意')).toBeNull()
   })
 
@@ -1416,6 +1466,70 @@ describe('E 环境故障信号：聊天区类型化报错文字 / 会话日志 s
     expect(isEnvBlockedStep({ code: null })).toBe(false)
     expect(isEnvBlockedStep(null)).toBe(false)
     expect(STEP_ENV_CODES.has(ENV_BLOCKED_CODE) && STEP_ENV_CODES.has(CHAT_PANE_READ_FAILED)).toBe(true)
+  })
+
+  test('统一口径 envBlockedDecision：命中信号且没有真实回答才受阻；健康回合不被容错的 500/刷新文案拦下', () => {
+    const signals = [{ source: 'diag_log' as const, evidence: 'admin_request_failed path=/api/llm-connections status=503' }]
+    // 没有信号 → 永不受阻（照常判定）。
+    expect(envBlockedDecision({ signals: [], realReply: null, chatReplyChars: 0, chatTextHasErrorSignal: false })).toBe(false)
+    // 命中信号 + 会话日志确认真实回答 → 不受阻（照常判定，不得拦健康回合）。
+    expect(envBlockedDecision({ signals, realReply: true, chatReplyChars: 0, chatTextHasErrorSignal: false })).toBe(false)
+    // 命中信号 + 聊天区口径（本回合新增正文 ≥20 字且不含报错文案）→ 不受阻。
+    expect(envBlockedDecision({ signals, realReply: null, chatReplyChars: 30, chatTextHasErrorSignal: false })).toBe(false)
+    // 命中信号 + 0 字回复（或日志未知）→ 受阻。
+    expect(envBlockedDecision({ signals, realReply: null, chatReplyChars: 0, chatTextHasErrorSignal: false })).toBe(true)
+    expect(envBlockedDecision({ signals, realReply: false, chatReplyChars: 10, chatTextHasErrorSignal: false })).toBe(true)
+    // 聊天区文字本身命中报错文案 → 聊天区口径不算真实回答（≥20 字报错也不是回答）。
+    expect(envBlockedDecision({ signals, realReply: null, chatReplyChars: 216, chatTextHasErrorSignal: true })).toBe(true)
+    // 日志确认真实回答压过聊天区报错文案（刷新成功后的健康回合可能残留提示）。
+    expect(envBlockedDecision({ signals, realReply: true, chatReplyChars: 216, chatTextHasErrorSignal: true })).toBe(false)
+  })
+
+  test('N10：被容错的管理读取（artifact-policies / my-apps）的 500 不单独构成环境信号', () => {
+    // 现场实测（实例 981 diag.log）：artifact-policies 每次读取都 500，出现在健康回合里。
+    const tolerantOnly = [
+      '{"ts":"2026-12-13T03:21:40.000Z","event":"admin_request_failed","pathTemplate":"/api/artifact-policies/web_app","status":500,"errorCode":"SERVER_ERROR"}',
+      '{"ts":"2026-12-13T03:21:41.000Z","event":"admin_request_failed","pathTemplate":"/api/client/product-spaces/:id/my-apps/:id/publish","status":500,"errorCode":"myapps_service_unavailable"}',
+    ].join('\n')
+    expect(envSignalsFromDiagLog(tolerantOnly)).toEqual([])
+    // 混合日志里只收模型/鉴权类路径，容错读取的行不进证据。
+    const mixed = `${tolerantOnly}\n{"ts":"2026-12-13T03:21:42.000Z","event":"admin_request_failed","pathTemplate":"/api/llm-connections","status":503,"errorCode":"SERVER_ERROR"}`
+    const findings = envSignalsFromDiagLog(mixed)
+    expect(findings.length).toBe(1)
+    expect(findings[0]!.evidence).toContain('/api/llm-connections')
+    expect(findings[0]!.evidence).not.toContain('artifact-policies')
+  })
+
+  test('N18：signin_required 会话鉴权族不受路径门限制（pskill/prj/pprompt 现场路径都命中）；无关路径的 TOKEN_REVOKED 仍受门限制', () => {
+    // 现场实测（实例 981 diag.log）：pprompt_/prj_ signin_required 出现在不属模型/鉴权路径的资源上。
+    const sessionAuth = [
+      '{"ts":"2026-12-13T03:21:44.000Z","event":"admin_request_failed","pathTemplate":"/api/projects/:id/prompts","status":401,"errorCode":"pprompt_signin_required"}',
+      '{"ts":"2026-12-13T03:21:45.000Z","event":"admin_request_failed","pathTemplate":"/api/client/organizations/:id/projects/:id/members","status":401,"errorCode":"prj_signin_required"}',
+      '{"ts":"2026-12-13T03:21:46.000Z","event":"admin_request_failed","pathTemplate":"/api/projects/:id/skills","status":401,"errorCode":"pskill_signin_required"}',
+    ].join('\n')
+    const findings = envSignalsFromDiagLog(sessionAuth)
+    expect(findings.length).toBe(3)
+    expect(findings.every((finding) => finding.evidence.includes('signin_required'))).toBe(true)
+    expect(ENV_DIAG_SESSION_AUTH_CODE_PATTERN.test('pprompt_signin_required')).toBe(true)
+    expect(ENV_DIAG_SESSION_AUTH_CODE_PATTERN.test('pskill_signin_required')).toBe(true)
+    expect(ENV_DIAG_SESSION_AUTH_CODE_PATTERN.test('signin_required')).toBe(true)
+    expect(ENV_DIAG_SESSION_AUTH_CODE_PATTERN.test('signin_required_x')).toBe(false)
+    expect(ENV_DIAG_SESSION_AUTH_CODE_PATTERN.test('invalid_api_key')).toBe(false)
+    // 非鉴权族的错误码仍受路径门限制：无关路径上的 TOKEN_REVOKED 不收（避免把任意资源失败当环境故障）。
+    const pathGated = '{"ts":"2026-12-13T03:21:47.000Z","event":"admin_request_failed","pathTemplate":"/api/artifact-policies/web_app","status":401,"errorCode":"TOKEN_REVOKED"}'
+    expect(envSignalsFromDiagLog(pathGated)).toEqual([])
+  })
+
+  test('N20：service_error 文案表（SERVICE_ERROR_PATTERN）与 turnFailed 同源，中英文都命中', () => {
+    expect(SERVICE_ERROR_PATTERN.test('Service Error: The AI service is temporarily unavailable')).toBe(true)
+    expect(SERVICE_ERROR_PATTERN.test('服务暂时不可用，请稍后再试')).toBe(true)
+    expect(SERVICE_ERROR_PATTERN.test('正常回答')).toBe(false)
+    const base: ThreadReading = {
+      route: '', running: false, sendButton: true, userMessages: 1, userMessageHeads: [], assistantChars: 0,
+      webviews: [], appCardButtons: [], appCards: [], canvasPlaceholders: [], genuiCards: 0,
+      datatableBlocks: [], nativeCanvasSurface: 0, banners: [], text: '', lastTurnText: '服务暂时不可用', lastTurnUserText: '',
+    }
+    expect(turnFailed(base)).toBe(true)
   })
 })
 
@@ -1455,21 +1569,67 @@ describe('E/N2 判定接线：环境受阻记 not_run（ENVIRONMENT_BLOCKED）�
     expect(judgeScenario('APPSKILL-04', viaCode).status).toBe('not_run')
   })
 
-  test('E APPSKILL-09：2026-12-12 toggles 真实形状（216 字报错被旧行为判 passed）→ not_run + 环境证据', () => {
-    const outage: ConcludeInputs = {
+  test('E APPSKILL-09：2026-12-12 toggles 现场原始形状（216 字报错、无环境字段，旧行为判 passed）→ not_run', () => {
+    // 与现场 result.json（release/ent/toggles）逐字段对齐：无 code、无 env_blocked、无
+    // real_assistant_reply、无 chat_pane_ok/buttons_read_ok，reply_tail 是报错原文。
+    const outageShape = {
+      status: 'ok',
+      toggle_labels: { inline: '交互式界面卡片', app: '在对话中创建应用' },
+      inline_off: { passed: true, turn_failed: false, saw_running: true, timed_out: false, new_reply_chars: 216, card_rendered: false, buttons_found: ['用界面卡片给我三个按钮选项：喝水、散步、伸展；我点哪个，就把哪个作为下一条消息发给你。0秒'], genui_cards_delta: 0, webviews_delta: 0, fallback_form: 'markdown', tool_called_while_disabled: false, reply_mentions_missing_tool: false, reply_tail: RELEASE_OUTAGE_TAIL, request_input_card: null, turn_tools: [], elapsed_seconds: 8, session_id: '261212-apt-tiger' },
+      app_off: { passed: true, turn_failed: false, saw_running: true, timed_out: false, new_reply_chars: 216, app_card_appeared: false, app_ids: [], webviews_delta: 0, genui_cards_delta: 0, fallback_form: 'markdown', tool_called_while_disabled: false, reply_mentions_app: false, reply_mentions_missing_tool: false, reply_tail: RELEASE_OUTAGE_TAIL, request_input_card: null, turn_tools: [], elapsed_seconds: 8, session_id: '261212-misty-fjord' },
+      restored: { inline: { flipped: true, checked_after: true }, app: { flipped: true, checked_after: true } },
+    } as unknown as NonNullable<ConcludeInputs['toggles']>
+    const conclusion = judgeScenario('APPSKILL-09', { toggles: outageShape })
+    // 现场形状下探测回合的真实回答未确认（real_assistant_reply 缺失）→ not_run，不是 passed。
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.observed).toContain('没有确认到真实的助手回答')
+    // 新版旅程对同一现场回合的记录（统一口径确认无真实回答 + 环境证据）→ not_run + 环境证据。
+    const recorded: ConcludeInputs = {
       toggles: {
         status: 'ok',
         toggle_labels: { inline: '交互式界面卡片', app: '在对话中创建应用' },
-        inline_off: { passed: true, card_rendered: false, turn_failed: false, saw_running: true, new_reply_chars: 216, fallback_form: 'markdown', tool_called_while_disabled: false, reply_mentions_missing_tool: false, turn_tools: [], real_assistant_reply: false, env_blocked: true, env_evidence: ['chat_text: 报错文字「No connection slug available」：…显示技术详情…'] },
-        app_off: { passed: true, app_card_appeared: false, turn_failed: false, saw_running: true, new_reply_chars: 216, fallback_form: 'markdown', tool_called_while_disabled: false, reply_mentions_app: false, reply_mentions_missing_tool: false, turn_tools: [], real_assistant_reply: false, env_blocked: true, env_evidence: ['session_log: assistant 记录 model=<synthetic>'] },
+        inline_off: { passed: false, card_rendered: false, turn_failed: false, saw_running: true, new_reply_chars: 216, fallback_form: 'markdown', tool_called_while_disabled: false, reply_mentions_missing_tool: false, reply_tail: RELEASE_OUTAGE_TAIL, turn_tools: [], real_assistant_reply: false, env_blocked: true, env_evidence: ['chat_text: 报错文字「No connection slug available」：…显示技术详情…'] },
+        app_off: { passed: false, app_card_appeared: false, turn_failed: false, saw_running: true, new_reply_chars: 0, fallback_form: 'markdown', tool_called_while_disabled: false, reply_mentions_app: false, reply_mentions_missing_tool: false, turn_tools: [], real_assistant_reply: false, env_blocked: true, env_evidence: ['session_log: assistant 记录 model=<synthetic>'] },
         restored: { inline: { checked_after: true }, app: { checked_after: true } },
       },
     }
-    const conclusion = judgeScenario('APPSKILL-09', outage)
+    const recordedConclusion = judgeScenario('APPSKILL-09', recorded)
+    expect(recordedConclusion.status).toBe('not_run')
+    expect(recordedConclusion.env_blocked).toBe(true)
+    expect(recordedConclusion.reason).toBe(ENVIRONMENT_BLOCKED_REASON)
+    expect(recordedConclusion.env_evidence?.length).toBe(2)
+  })
+
+  test('N11：环境受阻先于产品失败——受阻回合 reply 0 字也不得判 failed（replyEmpty 不成立）', () => {
+    const good: ConcludeInputs = {
+      toggles: {
+        status: 'ok',
+        inline_off: { passed: false, card_rendered: false, saw_running: true, new_reply_chars: 0, reply_mentions_missing_tool: false, turn_tools: [], fallback_form: 'none', real_assistant_reply: false, env_blocked: true, code: ENV_BLOCKED_CODE, env_evidence: ['diag_log: admin_request_failed path=/api/llm-connections status=503'] },
+        app_off: { passed: true, app_card_appeared: false, saw_running: true, new_reply_chars: 71, reply_mentions_app: false, reply_mentions_missing_tool: false, turn_tools: [], fallback_form: 'markdown', real_assistant_reply: true },
+        restored: { inline: { checked_after: true }, app: { checked_after: true } },
+      },
+    }
+    const conclusion = judgeScenario('APPSKILL-09', good)
     expect(conclusion.status).toBe('not_run')
     expect(conclusion.env_blocked).toBe(true)
-    expect(conclusion.reason).toBe(ENVIRONMENT_BLOCKED_REASON)
-    expect(conclusion.env_evidence?.length).toBe(2)
+    expect(conclusion.observed).not.toContain('仍渲染')
+  })
+
+  test('N12：toggles 读数失败（chat_pane_ok / buttons_read_ok = false）→ not_run，不判 passed/failed', () => {
+    const base: ConcludeInputs = {
+      toggles: {
+        status: 'ok',
+        inline_off: { passed: true, card_rendered: false, saw_running: true, new_reply_chars: 64, reply_mentions_missing_tool: false, turn_tools: [], fallback_form: 'markdown', real_assistant_reply: true },
+        app_off: { passed: true, app_card_appeared: false, saw_running: true, new_reply_chars: 71, reply_mentions_app: false, reply_mentions_missing_tool: false, turn_tools: [], fallback_form: 'markdown', real_assistant_reply: true },
+        restored: { inline: { checked_after: true }, app: { checked_after: true } },
+      },
+    }
+    const paneFailed: ConcludeInputs = { toggles: { ...base.toggles!, inline_off: { ...base.toggles!.inline_off!, chat_pane_ok: false } } }
+    const paneConclusion = judgeScenario('APPSKILL-09', paneFailed)
+    expect(paneConclusion.status).toBe('not_run')
+    expect(paneConclusion.observed).toContain('读数失败')
+    const buttonsFailed: ConcludeInputs = { toggles: { ...base.toggles!, app_off: { ...base.toggles!.app_off!, buttons_read_ok: false } as unknown as NonNullable<NonNullable<ConcludeInputs['toggles']>['app_off']> } }
+    expect(judgeScenario('APPSKILL-09', buttonsFailed).status).toBe('not_run')
   })
 
   test('E APPSKILL-09：真实助手回答缺失（real_assistant_reply !== true）→ not_run，绝不凭报错文字判 passed', () => {
@@ -1493,8 +1653,9 @@ describe('E/N2 判定接线：环境受阻记 not_run（ENVIRONMENT_BLOCKED）�
   })
 
   test('E APPSKILL-06 / APPNAME-01：环境受阻的 share-q 与 app1 轮 → not_run（旧行为分别记 failed）', () => {
+    // 新版 CLI 在环境受阻时写的码是 ENV_BLOCKED（不是产品码），并带 real_assistant_reply:false。
     const share: ConcludeInputs = {
-      converse: { share_q: { passed: false, keywords: { '保存': false }, new_answer_chars: 216, mentions_own_apps: false, mentions_space_apps: false, mentions_save_or_publish: false, code: ENV_BLOCKED_CODE, env_blocked: true, env_evidence: ['chat_text: …'] } },
+      converse: { share_q: { passed: false, keywords: { '保存': false }, new_answer_chars: 216, mentions_own_apps: false, mentions_space_apps: false, mentions_save_or_publish: false, real_assistant_reply: false, code: ENV_BLOCKED_CODE, env_blocked: true, env_evidence: ['chat_text: …'] } },
     }
     const shareConclusion = judgeScenario('APPSKILL-06', share)
     expect(shareConclusion.status).toBe('not_run')
@@ -1502,7 +1663,7 @@ describe('E/N2 判定接线：环境受阻记 not_run（ENVIRONMENT_BLOCKED）�
     const app1: ConcludeInputs = {
       converse: {
         label_match: { app1: { open: null, saveDevice: null, saveSpace: null } },
-        app1_turn: { passed: false, code: 'APP_CARD_NOT_FOUND', env_blocked: true, env_evidence: ['chat_text: …'] },
+        app1_turn: { passed: false, code: ENV_BLOCKED_CODE, env_blocked: true, real_assistant_reply: false, env_evidence: ['chat_text: …'] },
         chat_canvas: { read_ok: true, text_has_canvas: false, matches: [] },
       },
       home_scan: { canvas_mentions: { home: false, settings_tools: false } },
@@ -1713,15 +1874,255 @@ describe('N6 recordRestartFailureArtifacts（session.json 改名 + run/restart-f
 
 // ------------------------------------------------------------------ N7：阶段新鲜度核对
 
-describe('N7 checkStageFreshness（同一标签下过期的 toggles/home-scan 也要拒绝）', () => {
-  test('阶段时间戳早于 converse 结束 → STAGE_STALE；同轮或更晚 → null；时间戳缺失/不可解析 → null（交人工）', () => {
+describe('N7/N21 checkStageFreshness（同一标签下过期/核对不了的新鲜度都拒绝）', () => {
+  test('阶段时间戳早于 converse 结束 → STAGE_STALE；同轮或更晚 → null', () => {
     const stale = checkStageFreshness({ stage: 'toggles', stage_at: '2026-12-12T10:00:00Z', converse_finished_at: '2026-12-12T11:00:00Z' })
     expect(stale?.code).toBe('STAGE_STALE')
     expect(stale?.message).toContain('toggles')
     expect(stale?.message).toContain('上一轮')
     expect(checkStageFreshness({ stage: 'home-scan', stage_at: '2026-12-12T11:05:00Z', converse_finished_at: '2026-12-12T11:00:00Z' })).toBeNull()
-    expect(checkStageFreshness({ stage: 'toggles', stage_at: undefined, converse_finished_at: '2026-12-12T11:00:00Z' })).toBeNull()
-    expect(checkStageFreshness({ stage: 'toggles', stage_at: 'not-a-date', converse_finished_at: '2026-12-12T11:00:00Z' })).toBeNull()
-    expect(checkStageFreshness({ stage: 'toggles', stage_at: '2026-12-12T10:00:00Z', converse_finished_at: undefined })).toBeNull()
+    expect(checkStageFreshness({ stage: 'toggles', stage_at: '2026-12-12T11:00:00Z', converse_finished_at: '2026-12-12T11:00:00Z' })).toBeNull()
+  })
+
+  test('N21：时间戳缺失/不可解析（阶段侧或 converse 侧）→ 一律 STAGE_STALE，不得静默放行', () => {
+    const missingStage = checkStageFreshness({ stage: 'toggles', stage_at: undefined, converse_finished_at: '2026-12-12T11:00:00Z' })
+    expect(missingStage?.code).toBe('STAGE_STALE')
+    expect(missingStage?.message).toContain('不得静默放行')
+    const unparseableStage = checkStageFreshness({ stage: 'toggles', stage_at: 'not-a-date', converse_finished_at: '2026-12-12T11:00:00Z' })
+    expect(unparseableStage?.code).toBe('STAGE_STALE')
+    const missingConverse = checkStageFreshness({ stage: 'toggles', stage_at: '2026-12-12T10:00:00Z', converse_finished_at: undefined })
+    expect(missingConverse?.code).toBe('STAGE_STALE')
+    expect(missingConverse?.message).toContain('converse')
+  })
+})
+
+// ------------------------------------------------------------------ N15/N16/N17：card-click 环境、schema 版本闸门、现场重放
+
+/** 2026-12-12 现场 converse summary（release/ent，去敏：编号截短、路径类字段省略）。 */
+const RELEASE_SUMMARY = {
+  schema_version: 1,
+  status: 'finished',
+  run_label: 'rel',
+  project_id: 'prj_8004c9d9',
+  started_at: '2026-12-13T03:21:28.224Z',
+  repo_head: '2df79eea6d',
+  sessions: [{ session_id: '261212-polished-chrome', steps: ['card', 'app1'] }],
+  app_ids: [],
+  toggles_precheck: { inline_checked: true, app_checked: true, rows_read: true, flipped_on_at_start: [] },
+  session1_id: '261212-polished-chrome',
+  session2_id: null,
+  aborted: { reason: '连续 2 步未过（最后一步：app1），熔断后续计费步骤', at: '2026-12-13T03:21:53.968Z' },
+  finished_at: '2026-12-13T03:21:53.968Z',
+  steps: {
+    card: { name: 'card', passed: false, code: 'CARD_BUTTONS_NOT_FOUND', elapsed_seconds: 13, saw_running: true, timed_out: false, service_error: false, session_id: '261212-polished-chrome', buttons: [], card_test_ids: [], genui_cards: 0 },
+    app1: {
+      name: 'app1', passed: false, code: 'APP_CARD_NOT_FOUND', elapsed_seconds: 9, saw_running: true, timed_out: false, service_error: false,
+      session_id: '261212-polished-chrome', app_id: null, title: null, in_pane: false,
+      label_match: { open: null, saveDevice: null, saveSpace: null, showInPane: null },
+      chat_canvas: { read_ok: true, text_has_canvas: false, matches: [] },
+    },
+  },
+} as unknown as Record<string, unknown>
+
+describe('N16 schema 版本闸门：旧版旅程证据 conclude 一律按 not_run 拒绝（需重跑）', () => {
+  test('legacyStageNames：schema_version 缺失/非 2 的阶段进名单；2 不进；没跑的阶段（null）不进名单（judge 另有「未跑」分支）', () => {
+    expect(legacyStageNames([
+      ['converse', { schema_version: 1 }],
+      ['evidence', null],
+      ['toggles', {}],
+      ['home-scan', { schema_version: STEP_SCHEMA_VERSION }],
+    ])).toEqual(['converse', 'toggles'])
+    expect(legacyStageNames([
+      ['converse', { schema_version: STEP_SCHEMA_VERSION }],
+      ['evidence', null],
+    ])).toEqual([])
+  })
+
+  test('现场 result.json 原样重放（投影）→ APPSKILL-04/06/08 全部 not_run 而非 failed（N16 生效）', () => {
+    const inputs = projectConcludeInputs({ summary: RELEASE_SUMMARY })
+    // 现场是旧版（schema_version 1）→ converse 阶段整体按旧版拒绝，不再用旧证据判 failed。
+    for (const id of ['APPSKILL-04', 'APPSKILL-06', 'APPSKILL-08']) {
+      const conclusion = judgeScenario(id, inputs)
+      expect(conclusion.status).toBe('not_run')
+      expect(conclusion.observed).toContain('旧版旅程产生')
+      expect(conclusion.observed).toContain('需用当前旅程重跑')
+      expect(conclusion.env_blocked).toBeUndefined()
+    }
+    // 正向控制：把同一现场结果补齐成新版形状（schema 2 + 环境/回答事实）后，兜底把
+    // 「报错回合的按钮没找到」拦回环境受阻（不是 failed）。
+    const upgradedSummary = JSON.parse(JSON.stringify(RELEASE_SUMMARY)) as Record<string, unknown>
+    upgradedSummary.schema_version = STEP_SCHEMA_VERSION
+    const steps = upgradedSummary.steps as Record<string, Record<string, unknown>>
+    steps.card.thread_text_tail = RELEASE_OUTAGE_TAIL
+    steps.card.real_assistant_reply = false
+    steps.app1.thread_text_tail = RELEASE_OUTAGE_TAIL
+    steps.app1.real_assistant_reply = false
+    const upgradedInputs = projectConcludeInputs({ summary: upgradedSummary })
+    const conclusion = judgeScenario('APPSKILL-04', upgradedInputs)
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.env_blocked).toBe(true)
+    expect(conclusion.reason).toBe(ENVIRONMENT_BLOCKED_REASON)
+    expect(conclusion.env_evidence?.join(' ')).toContain('报错文字')
+  })
+
+  test('N16 兜底对 APPSKILL-06/09 同样生效：未通过且无真实回答的回答文本命中报错文案 → not_run', () => {
+    // share-q：0 字 + 回答文本命中报错文案（报错回合页面上没有真回答）。
+    const share: ConcludeInputs = {
+      converse: {
+        share_q: {
+          passed: false, keywords: { '我的应用': false, '空间应用': false, '保存': false, '发布': false },
+          new_answer_chars: 216, mentions_own_apps: false, mentions_space_apps: false, mentions_save_or_publish: false,
+          answer: RELEASE_OUTAGE_TAIL, answer_excerpt: RELEASE_OUTAGE_TAIL.slice(0, 600),
+        },
+      },
+    }
+    const conclusion = judgeScenario('APPSKILL-06', share)
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.env_blocked).toBe(true)
+    // 负例：健康回合的 failed（无报错文案）不受兜底影响，仍是 failed。
+    const healthyFailure: ConcludeInputs = {
+      converse: {
+        share_q: {
+          passed: true, keywords: { '保存': false }, new_answer_chars: 120,
+          mentions_own_apps: true, mentions_space_apps: true, mentions_save_or_publish: false,
+          answer: '同事可以用你的应用：保存到空间并发布即可', real_assistant_reply: true,
+        },
+      },
+    }
+    expect(judgeScenario('APPSKILL-06', healthyFailure).status).toBe('failed')
+  })
+})
+
+describe('N17 投影透传：步骤环境字段进投影、被熔断步骤继承 ENVIRONMENT_BLOCKED', () => {
+  test('projectConcludeInputs：app1 步的 env_blocked/env_evidence/thread_text_tail/real_assistant_reply/chat_pane_ok 透传到 app1_turn 与 apps.app1；aborted 一并透传', () => {
+    const summary = JSON.parse(JSON.stringify(RELEASE_SUMMARY)) as Record<string, unknown>
+    summary.schema_version = STEP_SCHEMA_VERSION
+    const steps = summary.steps as Record<string, Record<string, unknown>>
+    steps.app1.env_blocked = true
+    steps.app1.env_evidence = ['diag_log: admin_request_failed path=/api/llm-connections status=503']
+    steps.app1.thread_text_tail = RELEASE_OUTAGE_TAIL
+    steps.app1.real_assistant_reply = false
+    steps.app1.chat_pane_ok = false
+    const inputs = projectConcludeInputs({ summary })
+    expect(inputs.legacy_stages).toEqual([])
+    expect(summary.aborted).toEqual(inputs.converse!.aborted)
+    expect(inputs.converse!.app1_turn!.env_blocked).toBe(true)
+    expect(inputs.converse!.app1_turn!.thread_text_tail).toBe(RELEASE_OUTAGE_TAIL)
+    expect(inputs.converse!.app1_turn!.chat_pane_ok).toBe(false)
+    expect(inputs.converse!.apps!.app1!.env_blocked).toBe(true)
+    expect(inputs.converse!.apps!.app1!.env_evidence).toEqual(['diag_log: admin_request_failed path=/api/llm-connections status=503'])
+    expect(inputs.converse!.apps!.app1!.real_assistant_reply).toBe(false)
+    // 透传让 APPNAME-01 在按钮读数全 null 的现场回合下按环境受阻记（不是 failed）。
+    const conclusion = judgeScenario('APPNAME-01', { ...inputs, home_scan: { canvas_mentions: { home: false, settings_tools: false } } })
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.env_blocked).toBe(true)
+  })
+
+  test('被熔断跳过的步骤（share-q 未跑）继承熔断原因：环境类熔断 → not_run/ENVIRONMENT_BLOCKED；非环境熔断（现场「连续 2 步未过」）→ 普通 not_run', () => {
+    const envAborted: ConcludeInputs = {
+      converse: {
+        aborted: { reason: '步骤 app2 环境受阻（ENV_BLOCKED），熔断后续计费步骤' },
+      },
+    }
+    const envConclusion = judgeScenario('APPSKILL-06', envAborted)
+    expect(envConclusion.status).toBe('not_run')
+    expect(envConclusion.env_blocked).toBe(true)
+    expect(envConclusion.reason).toBe(ENVIRONMENT_BLOCKED_REASON)
+    expect(judgeScenario('APPSKILL-08', envAborted).env_blocked).toBe(true)
+    // 现场形状的熔断原因（连续失败，非环境标记）不继承环境受阻——仍是 not_run，但不带 env_blocked。
+    const consecutiveAborted: ConcludeInputs = {
+      converse: { aborted: RELEASE_SUMMARY.aborted as { reason?: unknown } },
+    }
+    const plain = judgeScenario('APPSKILL-06', consecutiveAborted)
+    expect(plain.status).toBe('not_run')
+    expect(plain.env_blocked).toBeUndefined()
+    // APPSKILL-04 的缺步熔断继承同理。
+    const missingBig: ConcludeInputs = {
+      converse: {
+        aborted: { reason: '步骤 app2 环境受阻（ENV_BLOCKED），熔断后续计费步骤' },
+        card: { passed: true, buttons: ['写周报', '整理笔记', '休息一下'], testids: [], ran: true },
+        apps: { app1: { appId: 'app-1', passed: true, ran: true }, app2: { appId: 'app-2', passed: true, distinct: true, ran: true } },
+        big_table: undefined,
+      },
+      evidence: {
+        status: 'ok',
+        per_turn_tools: [{ index: 0, user_head: '用界面卡片给我三个按钮选项：写周报、整理笔记、休息一下…', tools: [{ name: RENDER_UI_TOOL }] }],
+        big_table_turn: { turn_index: 1, tools: ['read'], generate_app_called: false, render_ui_called: false },
+      },
+    }
+    const bigConclusion = judgeScenario('APPSKILL-04', missingBig)
+    expect(bigConclusion.status).toBe('not_run')
+    expect(bigConclusion.env_blocked).toBe(true)
+  })
+})
+
+describe('N15 card-click 轮的环境故障（judge 侧接线）', () => {
+  test('card-click 步命中环境信号（env_blocked 或 code=ENV_BLOCKED）→ not_run + 环境证据，不是 failed', () => {
+    const flagged: ConcludeInputs = {
+      converse: { card_click: { passed: false, auto_send: true, last_user_head_matches: true, turn_completed: false, ran: true, code: ENV_BLOCKED_CODE, env_blocked: true, env_evidence: ['chat_text: 报错文字「No connection slug available」…'], real_assistant_reply: false } },
+    }
+    const conclusion = judgeScenario('APPSKILL-08', flagged)
+    expect(conclusion.status).toBe('not_run')
+    expect(conclusion.env_blocked).toBe(true)
+    expect(conclusion.env_evidence?.[0]).toContain('No connection slug available')
+    // 新版 CLI 在环境受阻回合写的 code 一律是 ENV_BLOCKED（N11：先于 CLICK_DID_NOT_SEND 等产品码）。
+    const viaCodeOnly: ConcludeInputs = {
+      converse: { card_click: { passed: false, auto_send: false, last_user_head_matches: false, turn_completed: false, ran: true, code: ENV_BLOCKED_CODE, button: '写周报' } },
+    }
+    expect(judgeScenario('APPSKILL-08', viaCodeOnly).status).toBe('not_run')
+  })
+})
+
+// ------------------------------------------------------------------ 闸门：CLI 加载冒烟
+
+describe('CLI 加载冒烟（闸门：六个子命令可加载；导入不执行 main、子进程入口早退不出网）', () => {
+  test('import apps-refactor.ts 成功且导出六个子命令（导入即加载证明：main 只在 import.meta.main 时执行）', async () => {
+    const cli = await import('./apps-refactor.ts')
+    expect(Object.keys(cli.subcommands).sort()).toEqual(['conclude', 'converse', 'evidence', 'home-scan', 'restart', 'toggles'])
+    for (const handler of Object.values(cli.subcommands)) {
+      expect(typeof handler).toBe('function')
+    }
+  })
+
+  test('子进程跑 CLI：未知子命令立即 USAGE_ERROR 退出 2（模块作为脚本加载并执行 main 的冒烟）', () => {
+    const proc = Bun.spawnSync(['bun', join(import.meta.dir, 'apps-refactor.ts'), 'no-such-subcommand'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(proc.exitCode).toBe(2)
+    const stdout = proc.stdout.toString()
+    expect(stdout).toContain('USAGE_ERROR')
+    expect(stdout).toContain('no-such-subcommand')
+    // stderr 走 redactSecrets 的统一失败日志（不经 proveSecrets 检查——这里没有秘密）。
+    expect(proc.stderr.toString()).toContain('USAGE_ERROR')
+  })
+})
+
+// ------------------------------------------------------------------ N19：menuQuit 往返竞态的收尾形状
+
+describe('N19 recordRestartFailureArtifacts：menuQuit 往返期间的信号竞态形状（quitSent 已在派发时置位）', () => {
+  test('SIGINT 落在 menuQuit 派发后（quitSent=true）、尚未拉起新进程（childPid=null）、旧实例已退出 → 落盘收尾', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'restart-race-test-'))
+    writeFileSync(join(dir, 'session.json'), JSON.stringify({ pid: 4242 }), { mode: 0o600 })
+    mkdirSync(join(dir, 'run'), { recursive: true })
+    try {
+      const recorded = recordRestartFailureArtifacts({
+        sessionFile: join(dir, 'session.json'),
+        instanceDir: dir,
+        oldPid: 4242,
+        childPid: null,
+        newPort: 9223,
+        error: new Error('重启期间收到 SIGINT，旧实例已退出而本次重启未完成'),
+        quitSent: true,
+        oldInstanceAliveRows: 0,
+      })
+      expect(recorded).toBe(true)
+      expect(existsSync(join(dir, 'session.json.restart-failed'))).toBe(true)
+      const failure = JSON.parse(readFileSync(join(dir, 'run', 'restart-failure.json'), 'utf8')) as Record<string, unknown>
+      expect(String(failure.error)).toContain('SIGINT')
+      expect(failure.child_pid).toBeNull()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
