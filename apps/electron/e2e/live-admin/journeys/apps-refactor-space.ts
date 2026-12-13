@@ -407,6 +407,31 @@ async function cmdSetup(argv: string[]): Promise<void> {
     if (state) {
       const problems = await validateReuseState(state, repoRoot, instance, instanceRoot)
       if (problems.length === 0) {
+        // R9：--reuse 时旧 state 的目录基线可能过期（本轮开始前后发布过别的应用）——
+        // 重新读一次目录基线刷新 state；读不到就把基线置 null（成员阶段将按
+        // BASELINE_UNAVAILABLE 记 not_run，不拿过期基线做泄漏断言）。
+        let baselineNote: string | undefined
+        try {
+          const { cdp: reuseConn, main: reuseMain } = await connectInstance(repoRoot, instance, instanceRoot)
+          try {
+            const refreshed = await readDirectoryBaselineBeforeSetup(reuseMain)
+            if (refreshed.read_ok && refreshed.rows !== null) {
+              state.directory_baseline = refreshed.rows
+              writeResultJson(statePath, state)
+              info(`--reuse：目录基线已刷新（${refreshed.rows.length} 行）`)
+            } else {
+              state.directory_baseline = null
+              writeResultJson(statePath, state)
+              baselineNote = `目录基线刷新失败（${refreshed.note ?? '读不到'}），置 null——成员阶段将按 BASELINE_UNAVAILABLE 记 not_run`
+              info(`--reuse：${baselineNote}`)
+            }
+          } finally {
+            reuseConn.close()
+          }
+        } catch (error) {
+          baselineNote = `目录基线刷新失败（${redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 120)}），保留原基线并在成员阶段与发布前读数对照`
+          info(`--reuse：${baselineNote}`)
+        }
         writePhaseResult(join(outDir, 'result.json'), {
           schema_version: 1,
           status: 'reused',
@@ -415,7 +440,8 @@ async function cmdSetup(argv: string[]): Promise<void> {
           session_id: state.session_id,
           app_a: state.app_a,
           app_b: state.app_b,
-          generated_at: new Date().toISOString(),
+          directory_baseline: state.directory_baseline,
+          baseline_note: baselineNote,
         })
         console.log(JSON.stringify({ ok: true, phase: 'setup', reused: true, reuse_validated: true, session_id: state.session_id, app_a: state.app_a.app_id, app_b: state.app_b.app_id, evidence_dir: outDir }))
         process.exitCode = 0
@@ -1623,9 +1649,11 @@ async function cmdConcludeSpace(argv: string[]): Promise<void> {
           session_id: (state.session_id as string | null) ?? null,
         }
       : {}
-  const bindingOf = (state: Record<string, unknown> | null, phase: Record<string, unknown> | null): { ok: boolean; problems: string[] } | undefined => {
+  // R5：绑定文案按阶段写实际依赖的状态文件名（personal 的 setup 状态落 personal/state.json），
+  // 不再对所有阶段硬编码 setup/state.json。
+  const bindingOf = (state: Record<string, unknown> | null, phase: Record<string, unknown> | null, stateFileLabel: string): { ok: boolean; problems: string[] } | undefined => {
     if (!phase) return undefined
-    if (!state) return { ok: false, problems: ['setup 状态文件缺失（setup/state.json 读不到），绑定无从校验'] }
+    if (!state) return { ok: false, problems: [`${stateFileLabel} 缺失（读不到或形状不对），绑定无从校验——对应场景按旧遗留处理记 not_run`] }
     return judgePhaseBinding(factsOf(state), {
       generated_at: phase.generated_at as string | undefined,
       repo_head: (phase.repo_head as string | null | undefined) ?? undefined,
@@ -1633,9 +1661,9 @@ async function cmdConcludeSpace(argv: string[]): Promise<void> {
     })
   }
   const bindings = {
-    home: home ? bindingOf(setupState, home) : undefined,
-    personal: personal ? bindingOf(personalState, personal) : undefined,
-    member: member ? bindingOf(setupState, member) : undefined,
+    home: home ? bindingOf(setupState, home, 'setup/state.json') : undefined,
+    personal: personal ? bindingOf(personalState, personal, 'personal/state.json') : undefined,
+    member: member ? bindingOf(setupState, member, 'setup/state.json') : undefined,
   }
 
   // result.json 是磁盘上的只读投影：形状与 SpaceConcludeInputs 对齐（缺字段按 undefined 参与判定）。

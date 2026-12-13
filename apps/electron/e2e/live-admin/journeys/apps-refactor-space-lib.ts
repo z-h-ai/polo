@@ -122,9 +122,6 @@ export const SPACE_SELECTORS = {
 export const sessionRowSelector = (sessionId: string): string =>
   `[data-session-id="${sessionId}"] [data-testid="session-row"], [data-session-id="${sessionId}"][data-testid="session-row"]`
 
-/** 本机项行 / 空间保存行与行内操作的定位器。 */
-export const homeMyAppLocalItem = (itemId: string): string => `[data-testid="home-myapp-local-${itemId}"]`
-
 /**
  * 本机项 id → 首页行 testid（N1 的统一出口）。
  * state 里记录的是「本机项 id」（`gen-ui-app-<appId>`，产品 TabShell 的 app.id），而 DOM
@@ -354,7 +351,11 @@ export function judgeMemberDirectoryStep(
     return directoryStep('not_run', `发布后对照缺基线（发布前稳定读数没拿到），「发布后可见」无法用差值判定；目录行照录=[${directoryNames.join('、') || '空'}]`, 'BASELINE_UNAVAILABLE')
   }
   const visible = countOf(unpublishedName) > baseline.unpublished_count
-  return directoryStep(visible ? 'passed' : 'failed', `发布后目录=[${directoryNames.join('、') || '空'}]；已发布「${unpublishedName}」${countOf(unpublishedName)} 行（基线 ${baseline.unpublished_count}，${visible ? '多了（发布生效）' : '没多（违规）'}）`)
+  // R8：发布后同时断言本机应用不在成员目录（发布前基线干净的前提下差值仍成立）。
+  const localLeakedAfter = countOf(localName) > baseline.local_count
+  const status = visible && !localLeakedAfter ? 'passed' : 'failed'
+  const detail = `已发布「${unpublishedName}」${countOf(unpublishedName)} 行（基线 ${baseline.unpublished_count}，${visible ? '多了（发布生效）' : '没多（违规）'}）；本机「${localName}」${countOf(localName)} 行（基线 ${baseline.local_count}，${localLeakedAfter ? '多了（发布后本机应用泄漏，违规）' : '没多'}）`
+  return directoryStep(status, `发布后目录=[${directoryNames.join('、') || '空'}]；${detail}`)
 }
 
 /**
@@ -497,12 +498,26 @@ export interface SpaceRowStepResult extends SpaceRowActionReading {
 }
 
 /**
- * 发布/撤回步的组装（N6/N7 纯函数；home 与 member 两处接线共用）。
- * - 环境证据只认带状态的：diag 命中（status ≥ 500 或白名单 errorCode）或步骤抛错为超时类
- *   （TIMEOUT；401 类走 diag 白名单）——toast「无法发布」仅作旁证（service_error 字段），
- *   不单独构成 not_run；
- * - 步骤抛错非超时类 → 产品性失败（failed），不伪装成环境；
+ * 步骤抛错的分类（R4，纯函数）：传输类（CDP WebSocket/连接类）→ 环境受阻；等待超时类 →
+ * 只有 diag 命中才算环境，否则按证据不足 not_run（不贴环境标签）；其余 → 产品性失败。
+ */
+export type StepErrorClass = 'transport' | 'timeout' | 'fatal'
+
+export function classifyStepError(stepError: string): StepErrorClass {
+  if (/CDP WebSocket|CDP 未连接|WebSocket 已关闭|连接失败|fetchBrowserWsUrl|ECONNREFUSED|socket hang up/i.test(stepError)) return 'transport'
+  if (/timeout|timed?\s*out|超时/i.test(stepError)) return 'timeout'
+  return 'fatal'
+}
+
+/**
+ * 发布/撤回步的组装（N6/N7/R4/R7 纯函数；home 与 member 两处接线共用）。
+ * - 环境证据只认带状态的：diag 命中（status ≥ 500 或白名单 errorCode）、传输类步骤抛错、
+ *   或「等待超时 + diag 命中」。toast「无法发布」仅作旁证（service_error 字段）；
+ * - 等待超时但无 diag 命中 → 按证据不足 not_run（不贴环境标签，code=STEP_TIMEOUT_EVIDENCE_INSUFFICIENT）；
+ * - 其余步骤抛错 → 产品性失败（failed，STEP_ERROR）；
  * - delta 的 not_run 传导到步级（not_run），delta.code 提到步级 code；
+ * - R7：env_blocked / env_evidence / 环境 code 只在动作未过时附加——发布已过但窗口内另有
+ *   my-apps 500 时，不得盖掉本步的产品结论；
  * - passed = 动作本身过 且 delta 过（步骤没抛错）。
  */
 export function buildSpaceRowStep(
@@ -513,27 +528,37 @@ export function buildSpaceRowStep(
   opts: { deltaWaived?: boolean } = {},
 ): SpaceRowStepResult {
   const stepError = env.step_error ?? null
-  // 步骤抛错里的超时类（CDP 等待超时/CDP 请求超时）按环境处理（N6：撤回侧 TIMEOUT 同 publish）。
-  const stepTimedOut = stepError ? /timeout|timed?\s*out|超时/i.test(stepError) : false
-  const stepErrorFatal = Boolean(stepError) && !stepTimedOut
-  const envBlocked = env.diag_hits.length > 0 || stepTimedOut
+  const errorClass = stepError ? classifyStepError(stepError) : null
+  const stepErrorFatal = errorClass === 'fatal'
+  const transportBlocked = errorClass === 'transport'
+  const timeoutWithDiag = errorClass === 'timeout' && env.diag_hits.length > 0
+  const timeoutNoDiag = errorClass === 'timeout' && env.diag_hits.length === 0
+  // diag 命中本身就是环境信号（R4 只重分类「抛错」维度：传输=环境、超时需 diag、其余 failed）。
+  const envBlocked = transportBlocked || timeoutWithDiag || env.diag_hits.length > 0
   // deltaWaived：目录对照由别处承担（所有者发布步/回到起点的撤回），delta 不参与本步判定。
   const deltaPassed = opts.deltaWaived ? true : delta.status === 'passed'
   const deltaNotRun = opts.deltaWaived ? false : delta.status === 'not_run'
-  const passed = !stepError && action.passed && deltaPassed
-  const notRun = !passed && !stepErrorFatal && (envBlocked || deltaNotRun)
+  const passed = stepError === null && action.passed && deltaPassed
+  const notRun = !passed && !stepErrorFatal && (envBlocked || deltaNotRun || timeoutNoDiag)
   // toast「无法发布」只是服务端拒绝的旁证（发布接口确定性 500 的客户端投影），不单独翻 not_run。
-  const toastSuspect = kind === 'publish' && !passed && !stepError && typeof action.toast === 'string' && action.toast.includes('无法发布')
-  const code = stepErrorFatal
-    ? 'STEP_ERROR'
-    : deltaNotRun
-      ? (delta.code ?? 'DIRECTORY_READ_FAILED')
-      : envBlocked ? `${kind.toUpperCase()}_ENV_BLOCKED` : undefined
+  const toastSuspect = kind === 'publish' && !passed && stepError === null && typeof action.toast === 'string' && action.toast.includes('无法发布')
+  // R7/nit：环境与证据类 code 只在未通过时附加，不盖掉已通过步的结论。
+  const code = !passed
+    ? stepErrorFatal
+      ? 'STEP_ERROR'
+      : deltaNotRun
+        ? (delta.code ?? 'DIRECTORY_READ_FAILED')
+        : timeoutNoDiag
+          ? 'STEP_TIMEOUT_EVIDENCE_INSUFFICIENT'
+          : envBlocked ? `${kind.toUpperCase()}_ENV_BLOCKED` : undefined
+    : undefined
   const evidence: string[] = []
   for (const hit of env.diag_hits) {
     evidence.push(`diag: admin_request_failed ${hit.method ?? '?'} ${hit.path ?? '?'} status=${hit.status ?? '?'} errorCode=${hit.error_code ?? '?'} ts=${hit.ts ?? '?'}`)
   }
-  if (stepError) evidence.push(`step_error(${stepTimedOut ? '超时类，按环境' : '非超时类，按产品失败'}): ${stepError}`)
+  if (stepError) {
+    evidence.push(`step_error(${errorClass === 'transport' ? '传输类，按环境' : errorClass === 'timeout' ? (timeoutWithDiag ? '超时+diag 命中，按环境' : '超时无 diag，按证据不足') : '非超时/传输类，按产品失败'}): ${stepError}`)
+  }
   if (toastSuspect) evidence.push(`toast 旁证(不单独构成环境证据): ${action.toast ?? ''}`)
   return {
     ...action,
@@ -542,9 +567,10 @@ export function buildSpaceRowStep(
     code,
     passed,
     not_run: notRun,
-    env_blocked: envBlocked || undefined,
+    // R7：环境标签只在动作未过时附加。
+    env_blocked: !passed && envBlocked ? true : undefined,
     service_error: toastSuspect || undefined,
-    env_evidence: evidence.length > 0 ? evidence : undefined,
+    env_evidence: !passed && evidence.length > 0 ? evidence : undefined,
     directory_contains: deltaPassed,
   }
 }
@@ -737,13 +763,14 @@ export function stepSegmentStatus(
   if (!step) return 'not_run'
   if (step.passed === true) return 'passed'
   if (step.not_run === true || step.env_blocked === true) return 'not_run'
-  if (step.code === 'SPACE_ROW_AMBIGUOUS' || step.code === 'LOCAL_ITEM_AMBIGUOUS' || step.code === 'LOCAL_OPEN_NO_NEW_TARGET' || step.code === 'TOPBAR_TAB_MARKERS_MISSING' || step.code === 'TOPBAR_TAB_APP_ID_MISSING' || step.code === 'TAB_ID_NOT_FOUND' || step.code === 'LOCAL_OPEN_BASELINE_UNAVAILABLE' || step.code === 'LOCAL_ITEM_ID_MISSED' || step.code === 'SPACE_ROW_ID_MISSED') return 'not_run'
+  if (step.code === 'SPACE_ROW_AMBIGUOUS' || step.code === 'LOCAL_ITEM_AMBIGUOUS' || step.code === 'LOCAL_OPEN_NO_NEW_TARGET' || step.code === 'TOPBAR_TAB_MARKERS_MISSING' || step.code === 'TOPBAR_TAB_APP_ID_MISSING' || step.code === 'TAB_ID_NOT_FOUND' || step.code === 'LOCAL_OPEN_BASELINE_UNAVAILABLE' || step.code === 'LOCAL_OPEN_ALREADY_ACTIVE' || step.code === 'LOCAL_OPEN_GUEST_UNHEALTHY' || step.code === 'LOCAL_ITEM_ID_MISSED' || step.code === 'SPACE_ROW_ID_MISSED' || step.code === 'STEP_TIMEOUT_EVIDENCE_INSUFFICIENT') return 'not_run'
   return 'failed'
 }
 
 const bindingBlocked = (phase: { binding?: SpaceBindingProjection } | undefined): string | null => {
   if (phase?.binding && phase.binding.ok === false) {
-    return `结果与本次 setup 绑定失败（${phase.binding.problems.join('；')}）——按旧轮次/旧构建遗留处理`
+    // 只给事实，不带结论后缀（各场景统一加「绑定失败先于一切段判定」与处置说明，nit）。
+    return `结果与本次 setup 绑定失败（${phase.binding.problems.join('；')}）`
   }
   return null
 }
@@ -921,13 +948,17 @@ export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInpu
       const myApps = home.reading.my_apps ?? {}
       facts.push(`企业段：「我的应用」分区读数不可信（present=${String(myApps.present ?? '?')}，loading=${String(myApps.loading ?? '?')}，error=${String(myApps.error ?? '?')}）`)
     } else {
+      // R6：绑定失败先于一切段判定——企业段（副标题/发布入口）也 not_run，不沿用旧例外。
       const bindingProblem = bindingBlocked(home)
-      const subtitle = judgeSubtitle('enterprise', home.reading.my_apps?.subtitle ?? null)
-      const entry = judgePublishEntry('enterprise', home.reading.space_rows ?? [])
-      const ent = combineSpaceStatuses([subtitle.passed ? 'passed' : 'failed', entry.status])
-      segments.push(bindingProblem && ent !== 'failed' ? 'not_run' : ent)
-      facts.push(`企业副标题：${subtitle.observed}（期望 ${subtitle.expected}）`, `企业发布入口：${entry.observed}`)
-      if (bindingProblem) facts.push(`企业段${bindingProblem}`)
+      if (bindingProblem) {
+        segments.push('not_run')
+        facts.push(`企业段：绑定失败先于一切段判定（${bindingProblem}）`)
+      } else {
+        const subtitle = judgeSubtitle('enterprise', home.reading.my_apps?.subtitle ?? null)
+        const entry = judgePublishEntry('enterprise', home.reading.space_rows ?? [])
+        segments.push(combineSpaceStatuses([subtitle.passed ? 'passed' : 'failed', entry.status]))
+        facts.push(`企业副标题：${subtitle.observed}（期望 ${subtitle.expected}）`, `企业发布入口：${entry.observed}`)
+      }
     }
     // 段二/段三门控（N9）：副标题段不依赖 setup、不被绑定门控压住；绑定失败只门控
     // 「个人无发布入口」段（它绑定本轮行）。
@@ -943,10 +974,19 @@ export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInpu
       return null
     }
     const subtitleGate = personalBaseGate()
+    // R5：personal 的 402/横幅路径在 CLI 里必然绑定失败（personal/state.json 没生成），
+    // 入口段会先被绑定门控——此时把该 personal.status 对应的环境原因追加进门控文字，
+    // 否则 402 原因永远到不了结论（死代码）。
+    const personalEnvReason = (status: string | undefined): string | null => {
+      if (status === 'setup_not_run_credit_402') return 'personal 阶段 status=setup_not_run_credit_402：个人空间模型 402（POLO_INSUFFICIENT_CREDIT，环境受阻），setup 没跑成、personal/state.json 未生成'
+      if (status === 'setup_blocked_by_composer_gate') return 'personal 阶段 status=setup_blocked_by_composer_gate：输入框被余额横幅取代（环境受阻），setup 没跑成、personal/state.json 未生成'
+      if (status === 'no_project_in_personal_space') return 'personal 阶段 status=no_project_in_personal_space：个人空间没有指定项目，setup 没跑、personal/state.json 未生成'
+      return null
+    }
     const entryGate = subtitleGate
       ? subtitleGate
       : personal?.binding && personal.binding.ok === false
-        ? `personal 结果与本次 setup 绑定失败（${personal.binding.problems.join('；')}）`
+        ? `personal 结果与本次 setup 绑定失败（${personal.binding.problems.join('；')}）${personalEnvReason(personal.status) ? `；原因：${personalEnvReason(personal.status)}` : ''}`
         : null
     if (subtitleGate) {
       segments.push('not_run')
@@ -1225,6 +1265,12 @@ export const ENV_DIAG_ERROR_CODES: readonly string[] = [
   'session_expired',
   'token_expired',
   'unauthorized',
+  // R10：个人空间 402/积分类（实测 personal 模型 402 = POLO_INSUFFICIENT_CREDIT）。
+  'POLO_INSUFFICIENT_CREDIT',
+  'insufficient_credit',
+  'insufficient_credits',
+  'credit_exhausted',
+  'quota_exceeded',
 ]
 
 /**
@@ -1609,51 +1655,125 @@ export async function waitForToastFragment(main: CdpSession, fragment: string, t
 
 // ------------------------------------------------------------------ 首页行操作
 
-/**
- * 「打开」证据的三态判定（M3，纯函数）：必须出现点击之前不存在的新 targetId；页签标识
- * （topbar-tab 带 data-tab-id=gen-ui-app-<appId> 且 data-active=true）在则一并核对。
- * - 没有新 target → not_run（点击前基线缺失时旧目标会被误认成本次的证据，无法归因）；
- * - 页面上一个 topbar-tab 都没有 → not_run（构建不带页签标识）；
- * - 有本应用页签但 data-active ≠ true → failed（打开了但没成为当前页签）。
+/** 本机应用 webview 载体的读数（矩形 + 可见性；WebTabLayer 常驻挂载，非激活页签 CSS 隐藏）。 */
+export interface OpenCarrierReading {
+  width: number
+  height: number
+  visible: boolean
+}
+
+/** 页内探针：读本应用 webview 载体（自包含，CDP 与单测共用）。 */
+export function carrierProbe(doc: { querySelector(selector: string): (ProbeElement & { getAttribute?(name: string): string | null }) | null }, srcNeedle: string): OpenCarrierReading | null {
+  const w = doc.querySelector('webview')
+  if (!w) return null
+  const src = w.getAttribute?.('src') ?? ''
+  if (!src.includes(srcNeedle)) return null
+  const r = w.getBoundingClientRect()
+  return { width: r.width, height: r.height, visible: r.width > 0 && r.height > 0 }
+}
+
+/** 「打开」证据的三态判定（R1，纯函数）。正向证据 = 页签激活翻转 + 载体非零 + guest 健康：
+ * - 点击前本应用页签不存在（首次打开）或 data-active=false；点击后 data-active=true；
+ * - 点击后本应用 webview 载体矩形非零（由零/隐藏变可见）；
+ * - guest 目标可附着（webview 健在）。
+ * 产品的 openAppTabAtom 对已有同 id 页签只激活不新开（且 WebTabLayer 常驻挂载 webview），
+ * 所以「新 target」不再是判据——只作为观察字段 new_target_seen 如实记录。
+ * - 页面没有 topbar-tab / 没有 data-app-id / 没有本应用页签 → not_run（构建/页签证据不足）；
+ * - 点击前页签已是激活态 → not_run（点击没有产生可观察的激活变化，证据不成立）；
+ * - 点击后页签仍未激活 / 载体不可见 → failed（产品问题）；
+ * - guest 目标附着失败 → not_run（健康证据拿不到）。
  */
-export function judgeLocalOpenEvidence(input: {
-  /** 点击前的目标基线是否拿到（N13：没拿到不得吞——新旧目标无法区分时如实 not_run）。 */
-  baseline_captured: boolean
-  new_target_id: string | null
+export interface LocalOpenEvidenceInput {
+  tabs_before: TopbarTabReading[]
+  tabs_after: TopbarTabReading[]
+  carrier_before: OpenCarrierReading | null
+  carrier_after: OpenCarrierReading | null
+  guest_ok: boolean
+  /** 观察字段：点击后是否出现了点击前不存在的该应用目标（不参与判定）。 */
+  new_target_seen: boolean
   target_url_tail: string | null
-  tabs: TopbarTabReading[]
   app_id: string
-}): { passed: boolean; not_run: boolean; code?: string; observed: string; tab_active: boolean | null } {
+}
+
+export interface LocalOpenEvidenceVerdict {
+  passed: boolean
+  not_run: boolean
+  code?: string
+  observed: string
+  tab_active: boolean | null
+  new_target_seen: boolean
+}
+
+export function judgeLocalOpenEvidence(input: LocalOpenEvidenceInput): LocalOpenEvidenceVerdict {
   // 本机应用页签的稳定标识是 data-app-id（= 启动器条目 id gen-ui-app-<appId>）；
   // data-tab-id 是随机的 webapp-<uuid>，不能拿来认应用（014c1e1a6 实测更正）。
   const expectedAppId = `gen-ui-app-${input.app_id}`
-  if (!input.baseline_captured) {
-    return { passed: false, not_run: true, code: 'LOCAL_OPEN_BASELINE_UNAVAILABLE', observed: '点击前的目标基线没拿到（Target.getTargets 失败）：无法区分新旧目标，打开证据不成立', tab_active: null }
+  const miss = (code: string, observed: string): LocalOpenEvidenceVerdict =>
+    ({ passed: false, not_run: true, code, observed, tab_active: null, new_target_seen: input.new_target_seen })
+  if (input.tabs_after.length === 0) {
+    return miss('TOPBAR_TAB_MARKERS_MISSING', '页面上没有 [data-testid="topbar-tab"]：构建不带页签标识，页签激活证据拿不到')
   }
-  if (!input.new_target_id) {
-    return { passed: false, not_run: true, code: 'LOCAL_OPEN_NO_NEW_TARGET', observed: '点击后没有出现新的 webview 目标（无点击前基线可比对，无法归因）', tab_active: null }
+  const ownAfter = input.tabs_after.filter((tab) => tab.app_id === expectedAppId)
+  if (ownAfter.length === 0) {
+    const anyAppId = input.tabs_after.some((tab) => tab.app_id !== null)
+    return miss(
+      anyAppId ? 'TAB_ID_NOT_FOUND' : 'TOPBAR_TAB_APP_ID_MISSING',
+      anyAppId
+        ? `页签标识在（${input.tabs_after.length} 个 topbar-tab），但没有 data-app-id=${expectedAppId} 的页签`
+        : '页签在但没有 data-app-id：构建不带页签应用标识，无法认应用页签',
+    )
   }
-  if (input.tabs.length === 0) {
-    return { passed: false, not_run: true, code: 'TOPBAR_TAB_MARKERS_MISSING', observed: '页面上没有 [data-testid="topbar-tab"]：构建不带页签标识，页签激活证据拿不到', tab_active: null }
+  const ownBefore = input.tabs_before.filter((tab) => tab.app_id === expectedAppId)
+  const activeAfter = ownAfter.some((tab) => tab.active)
+  const activeBefore = ownBefore.some((tab) => tab.active)
+  if (activeBefore) {
+    // 点击前已是激活态：本次点击的激活效果不可观察，证据不成立（如实 not_run，不算产品失败）。
+    return miss('LOCAL_OPEN_ALREADY_ACTIVE', '点击「打开」前本应用页签已是激活态（data-active=true）：点击没有产生可观察的激活变化，证据不成立')
   }
-  const own = input.tabs.find((tab) => tab.app_id === expectedAppId)
-  if (!own) {
-    const anyAppId = input.tabs.some((tab) => tab.app_id !== null)
-    if (!anyAppId) {
-      return { passed: false, not_run: true, code: 'TOPBAR_TAB_APP_ID_MISSING', observed: '页签在但没有 data-app-id：构建不带页签应用标识，无法认应用页签', tab_active: null }
+  if (!activeAfter) {
+    return { passed: false, not_run: false, code: 'TAB_NOT_ACTIVE', observed: '点击后本应用页签仍不是当前页签（data-active=false）', tab_active: false, new_target_seen: input.new_target_seen }
+  }
+  const after = input.carrier_after
+  const carrierOk = after !== null && after.visible
+  if (after === null || !carrierOk) {
+    return {
+      passed: false,
+      not_run: false,
+      code: 'LOCAL_OPEN_CARRIER_NOT_VISIBLE',
+      observed: after === null
+        ? '页签已激活，但页面上找不到本应用的 webview 载体（webview[src*=genui-apps] 不在）'
+        : `页签已激活，但载体矩形仍为零/隐藏（${after.width}x${after.height}）`,
+      tab_active: true,
+      new_target_seen: input.new_target_seen,
     }
-    return { passed: false, not_run: true, code: 'TAB_ID_NOT_FOUND', observed: `页签标识在（${input.tabs.length} 个 topbar-tab），但没有 data-app-id=${expectedAppId} 的页签`, tab_active: null }
   }
-  if (!own.active) {
-    return { passed: false, not_run: false, code: 'TAB_NOT_ACTIVE', observed: '应用页签在但不是当前页签（data-active=false）', tab_active: false }
+  if (!input.guest_ok) {
+    return miss('LOCAL_OPEN_GUEST_UNHEALTHY', '页签已激活且载体可见，但 guest 目标附着失败（webview 健康证据拿不到）')
   }
-  return { passed: true, not_run: false, observed: `新目标出现且页签 data-app-id=${expectedAppId} data-active=true`, tab_active: true }
+  const transition = ownBefore.length > 0 ? `页签 data-active ${activeBefore ? 'true' : 'false'}→true` : '首次打开：新页签 data-active=true'
+  const carrierText = `载体 ${input.carrier_before ? `${input.carrier_before.width}x${input.carrier_before.height}${input.carrier_before.visible ? '可见' : '隐藏'}` : '点击前不在'}→${after.width}x${after.height} 可见`
+  return {
+    passed: true,
+    not_run: false,
+    observed: `${transition}；${carrierText}；guest 附着成功${input.new_target_seen ? '；观察到新 webview 目标' : '；无新目标（已有页签被激活，openAppTabAtom 只激活不新开）'}`,
+    tab_active: true,
+    new_target_seen: input.new_target_seen,
+  }
+}
+
+/** 读本应用 webview 载体矩形（CDP 侧一次性探针）。 */
+async function readCarrier(main: CdpSession, appId: string): Promise<OpenCarrierReading | null> {
+  const expression = `(() => {
+    const doc = { querySelector: (sel) => document.querySelector(sel) }
+    return (${carrierProbe.toString()})(doc, ${JSON.stringify(`/genui-apps/${appId}/index.html`)})
+  })()`
+  return evaluate<OpenCarrierReading | null>(main, expression).catch(() => null)
 }
 
 /**
- * 在首页打开本机项：记录点击前的 webview 目标集合（基线）→ 点 home-myapp-local-open-<itemId>
- * → 等出现**新的**该应用目标（url 带 /genui-apps/<appId>/index.html）→ 读顶栏页签证据 → 截图。
- * 没有新目标或页签证据不可得时按三态判定记 not_run（见 judgeLocalOpenEvidence）。
+ * 在首页打开本机项（R1）：点击前读页签与载体（激活态/矩形）→ 点 home-myapp-local-open-<itemId>
+ * → 轮询等页签激活且载体可见 → 附着 guest 目标验证健康 → 截图。
+ * 产品对已有页签只激活不新开，所以不再要求「新 target」；是否出现新目标只作观察字段。
  */
 export async function openLocalApp(
   main: CdpSession,
@@ -1661,46 +1781,57 @@ export async function openLocalApp(
   appId: string,
   stepDir: string,
   cdp: CdpClient,
-): Promise<{ passed: boolean; not_run: boolean; code?: string; observed: string; target_url_tail: string | null; target_id: string | null; tab_active: boolean | null }> {
+): Promise<{ passed: boolean; not_run: boolean; code?: string; observed: string; target_url_tail: string | null; new_target_seen: boolean; tab_active: boolean | null }> {
+  const tabsBefore = await readTopbarTabs(main)
+  const carrierBefore = await readCarrier(main, appId)
   const beforeIds = new Set<string>()
-  let baselineCaptured = false
   try {
     for (const target of await listTargets(cdp)) beforeIds.add(target.targetId)
-    baselineCaptured = true
-  } catch (error) {
-    // N13：基线拿不到不得吞——如实进判定（无法区分新旧目标 → not_run）。
-    info(`打开前目标基线没拿到：${redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 120)}`)
-  }
+  } catch { /* 观察字段拿不到基线不影响判定 */ }
   await clickRowButton(main, homeMyAppLocalButton(itemId, 'open'), 15_000)
-  const needle = `/genui-apps/${appId}/index.html`
-  const deadline = Date.now() + 20_000
-  let newTarget: { targetId: string; url: string } | null = null
-  while (Date.now() < deadline && !newTarget) {
-    try {
-      const targets = await listTargets(cdp)
-      newTarget = targets.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe')
-        && (t.url || '').includes(needle)
-        && !beforeIds.has(t.targetId)) ?? null
-    } catch { /* 浏览器端点抖动，继续轮询 */ }
-    if (!newTarget) await sleep(500)
+  // 轮询等页签激活 + 载体可见（非激活页签的 webview 被 CSS 隐藏，激活后矩形变非零）。
+  const deadline = Date.now() + 15_000
+  let tabsAfter = await readTopbarTabs(main)
+  let carrierAfter = await readCarrier(main, appId)
+  const activated = (): boolean => {
+    const expectedAppId = `gen-ui-app-${appId}`
+    return tabsAfter.some((tab) => tab.app_id === expectedAppId && tab.active) && carrierAfter !== null && carrierAfter.visible
   }
+  while (Date.now() < deadline && !activated()) {
+    await sleep(600)
+    tabsAfter = await readTopbarTabs(main)
+    carrierAfter = await readCarrier(main, appId)
+  }
+  // guest 健康：附着本应用 webview 目标（顺带截图）。
+  const attached = await attachAppTarget(cdp, appId, 10_000).catch(() => null)
   let urlTail: string | null = null
-  if (newTarget) {
-    urlTail = (newTarget.url || '').slice(-120)
-    const attached = await attachAppTarget(cdp, appId, 5_000).catch(() => null)
-    if (attached) {
-      try {
-        await screenshot(attached.session, join(stepDir, 'local-open-webview.png'))
-      } catch { /* 应用本体截图失败不阻塞 */ }
-      // flatten 会话共享同一条浏览器级连接：只 Detach 目标会话，绝不能 close 整条连接。
-      await cdp.send('Target.detachFromTarget', {}, attached.session.sessionId).catch(() => undefined)
-    }
+  if (attached) {
+    urlTail = (attached.target.url || '').slice(-120)
+    try {
+      await screenshot(attached.session, join(stepDir, 'local-open-webview.png'))
+    } catch { /* 应用本体截图失败不阻塞 */ }
+    // flatten 会话共享同一条浏览器级连接：只 Detach 目标会话，绝不能 close 整条连接。
+    await cdp.send('Target.detachFromTarget', {}, attached.session.sessionId).catch(() => undefined)
   }
-  const tabs = await readTopbarTabs(main)
-  const verdict = judgeLocalOpenEvidence({ baseline_captured: baselineCaptured, new_target_id: newTarget?.targetId ?? null, target_url_tail: urlTail, tabs, app_id: appId })
+  // 观察字段：是否出现点击前不存在的该应用目标。
+  let newTargetSeen = false
+  try {
+    const targets = await listTargets(cdp)
+    newTargetSeen = targets.some((t) => (t.url || '').includes(`/genui-apps/${appId}/index.html`) && !beforeIds.has(t.targetId))
+  } catch { /* 观察字段拿不到就算了 */ }
+  const verdict = judgeLocalOpenEvidence({
+    tabs_before: tabsBefore,
+    tabs_after: tabsAfter,
+    carrier_before: carrierBefore,
+    carrier_after: carrierAfter,
+    guest_ok: attached !== null,
+    new_target_seen: newTargetSeen,
+    target_url_tail: urlTail,
+    app_id: appId,
+  })
   await sleep(1200)
   await screenshotTo(main, stepDir, 'local-open')
-  return { passed: verdict.passed, not_run: verdict.not_run, code: verdict.code, observed: verdict.observed, target_url_tail: urlTail, target_id: newTarget?.targetId ?? null, tab_active: verdict.tab_active }
+  return { passed: verdict.passed, not_run: verdict.not_run, code: verdict.code, observed: verdict.observed, target_url_tail: urlTail, new_target_seen: verdict.new_target_seen, tab_active: verdict.tab_active }
 }
 
 /** 把元素滚到可见再点（首页行按钮常在折叠线下；clickSelector 不滚动、被遮挡就放弃）。 */
@@ -2259,11 +2390,16 @@ export function findCardButtonByTitleAnchor(
         const hasTitle = containerText.includes(title)
         const hasExcluded = excludes.some((t) => containerText.includes(t))
         if (!hasTitle || hasExcluded) return { ambiguous: true }
-        // N5：排除标题可能为空（应用卡标题常是空串）——不依赖字符串，结构化判歧义：
-        // 容器一旦装下第二张卡（>1 个 webview、含另一张卡的标题锚点、或 ≥2 个本卡标题锚点）
-        // 即 ambiguous，不点。
+        // N5/R2：排除标题可能为空（应用卡标题常是空串），且 loadFailed 的卡渲染
+        // 「此应用无法加载。」div 而非 webview——结构化判歧义不依赖 webview 数：
+        // 容器一旦装下两张卡的标志（>1 个 webview，或 ≥2 个「保存到本机/取消保存到本机」
+        // 按钮——每张卡根各有一个，loadFailed 形态也在），或含另一张卡的标题锚点、
+        // 或 ≥2 个本卡标题锚点，即 ambiguous，不点。
         if (container.querySelectorAll) {
           if (container.querySelectorAll('webview').length > 1) return { ambiguous: true }
+          const deviceButtons = Array.from(container.querySelectorAll('button')).map(text)
+            .filter((t) => /保存到本机|取消保存到本机/.test(t)).length
+          if (deviceButtons > 1) return { ambiguous: true }
           const anchorTexts = Array.from(container.querySelectorAll('span, h3')).map(text)
           if (anchorTexts.filter((t) => t === title).length > 1) return { ambiguous: true }
           if (excludes.some((t) => anchorTexts.includes(t))) return { ambiguous: true }
