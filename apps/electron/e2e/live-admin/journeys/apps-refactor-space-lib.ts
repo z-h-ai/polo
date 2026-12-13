@@ -10,7 +10,7 @@
 // 证据目录必须在工作树之外。
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, renameSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   CdpClient,
@@ -18,6 +18,7 @@ import {
   clickAt,
   clickSelector,
   evaluate,
+  listTargets,
   redactSecrets,
   screenshot,
   sleep,
@@ -26,17 +27,16 @@ import {
 } from '../cdp.ts'
 import { LiveAdminError, type SessionInfo } from '../launch.ts'
 import {
-  LOG_PREFIX,
+  CONCLUSION_STATUSES,
   attachAppTarget,
   connectMain,
   enterProject,
   findSessionFiles,
+  info,
   readSessionPointer,
   screenshotTo,
   type SessionPointer,
 } from './apps-refactor-lib.ts'
-
-export { LOG_PREFIX }
 
 // ------------------------------------------------------------------ 常量与文案
 
@@ -131,6 +131,22 @@ export const homeMyAppRowButton = (appId: string, action: 'publish' | 'withdraw'
 export const homeMyAppBadge = (appId: string, saved = false): string =>
   saved ? `[data-testid="home-myapp-badge-saved-${appId}"]` : `[data-testid="home-myapp-badge-${appId}"]`
 
+/**
+ * 聊天区与主内容滚动区（2026-12-12 真实 DOM 实测）：
+ * - 文档里第一个 `[data-radix-scroll-area-viewport]` 是左侧栏会话列表（内含
+ *   `[data-testid="session-row"]`），把它当聊天区/主读数区是错的；
+ * - 聊天消息区满足 `[data-focus-zone="chat"] [data-radix-scroll-area-viewport]`
+ *   （祖先链 div[data-testid="main-content-panel"] > … > div[data-focus-zone="chat"] > …）；
+ * - 设置页的滚动区在 `[data-global-settings-surface]` 里，不在 chat 焦点区下。
+ * 读聊天区要求恰好 1 个可见匹配且不含 session-row 后代，否则按读数失败处理。
+ */
+export const CHAT_AREA_SELECTORS = {
+  chatViewport: '[data-focus-zone="chat"] [data-radix-scroll-area-viewport]',
+  sessionRow: '[data-testid="session-row"]',
+  /** 主面板（首页/对话主内容）的滚动区：比「文档第一个 viewport」可靠。 */
+  mainScrollViewport: '[data-testid="main-content-panel"] [data-radix-scroll-area-viewport]',
+} as const
+
 // ------------------------------------------------------------------ 纯函数：首页读数判定
 
 /** 「我的应用」分区的一次完整读数（readMyAppsSection 的返回，纯数据）。 */
@@ -194,21 +210,37 @@ export function judgeSubtitle(spaceKind: 'enterprise' | 'personal', subtitle: st
   return { passed: subtitle === expected, expected, observed: `副标题=${subtitle ?? '(未读到)'}` }
 }
 
-/** 空间保存行的发布入口判定（APPNAME-06 另一半）。收宽松形状（conclude 投影也用）。 */
+/** 发布入口判定（APPNAME-06）的三态结果：passed / failed / not_run（0 行无法验证）。 */
+export interface PublishEntryVerdict {
+  status: 'passed' | 'failed' | 'not_run'
+  passed: boolean
+  observed: string
+}
+
+/**
+ * 空间保存行的发布入口判定（APPNAME-06）。收宽松形状（conclude 投影也用）。
+ * 企业空间：行上有发布入口才算过（0 行 = 分区没读到内容，判 failed）。
+ * 个人空间：行上必须没有发布入口；0 行不能当作「无发布入口」成立（vacuous 是错的）——
+ * 个人空间常有 0 行（积分 402 等，setup 没跑成），此时记 not_run 并写明原因方向。
+ */
 export function judgePublishEntry(
   spaceKind: 'enterprise' | 'personal',
   rows: Array<{ buttons?: Array<{ testid?: string }> }>,
-): { passed: boolean; observed: string } {
+): PublishEntryVerdict {
   const withPublish = rows.filter((row) => (row.buttons ?? []).some((button) => (button.testid ?? '').startsWith('home-myapp-publish-')))
   if (spaceKind === 'enterprise') {
     const passed = rows.length > 0 && withPublish.length > 0
-    return { passed, observed: `企业空间：空间保存行 ${rows.length} 行，带发布入口 ${withPublish.length} 行` }
+    return { status: passed ? 'passed' : 'failed', passed, observed: `企业空间：空间保存行 ${rows.length} 行，带发布入口 ${withPublish.length} 行` }
   }
-  // 个人空间行数为 0 时「无发布入口」按空态成立（vacuous）——明确记是哪一种情形跑的。
   if (rows.length === 0) {
-    return { passed: true, observed: '个人空间：当前没有空间保存行（0 行），「无发布入口」按空态成立（vacuous）' }
+    return {
+      status: 'not_run',
+      passed: false,
+      observed: '个人空间：当前没有空间保存行（0 行），「无发布入口」无法验证（空态不当作成立；0 行常因个人空间 setup 被 402 等环境挡住）',
+    }
   }
-  return { passed: withPublish.length === 0, observed: `个人空间：空间保存行 ${rows.length} 行，带发布入口 ${withPublish.length} 行` }
+  const passed = withPublish.length === 0
+  return { status: passed ? 'passed' : 'failed', passed, observed: `个人空间：空间保存行 ${rows.length} 行，带发布入口 ${withPublish.length} 行` }
 }
 
 /** APPNAME-08 失败文案归类（纯函数）：新文案命中、旧文案命中、原文。 */
@@ -225,10 +257,16 @@ export function classifySaveFailureText(text: string): SaveFailureVerdict {
   return { matched_new: matchedNew, matched_old: [...matchedOld], passed: matchedNew.length > 0 && matchedOld.length === 0 }
 }
 
-/** 成员可见性一步判定（APPNAME-09，纯函数）：目录行名与期望对照。 */
+/** 目录读数三态：passed / failed / not_run（读失败、基线缺失、名字缺失都不能当通过）。 */
+export type DirectoryStepStatus = 'passed' | 'failed' | 'not_run'
+
+/** 成员可见性一步判定（APPNAME-09，纯函数）：三态，读数与名字缺失记 not_run。 */
 export interface MemberDirectoryVerdict {
+  status: DirectoryStepStatus
   passed: boolean
+  not_run: boolean
   observed: string
+  code?: string
 }
 
 export interface MemberDirectoryBaseline {
@@ -238,48 +276,181 @@ export interface MemberDirectoryBaseline {
   note?: string
 }
 
+/** 一步判定的读数上下文：目录读没读到、基线可不可用（缺失即 not_run，不再空态放过）。 */
+export interface MemberDirectoryReadContext {
+  /** 这一步的目录分区读数成功（分区标题在、evaluate 没抛）。 */
+  read_ok: boolean
+  /** 基线可用（发布前快照读到且稳定）。after_publish 也要求基线（差值对照）。 */
+  baseline_ok: boolean
+}
+
+const directoryStep = (status: DirectoryStepStatus, observed: string, code?: string): MemberDirectoryVerdict => ({
+  status,
+  passed: status === 'passed',
+  not_run: status === 'not_run',
+  observed,
+  code,
+})
+
+/**
+ * 成员可见性一步判定（APPNAME-09，纯函数）。与旧版的三处差别：
+ * - 目录读失败（read_ok=false）→ not_run（DIRECTORY_READ_FAILED），不再把空数组当「干净目录」；
+ * - 基线缺失/不可用 → not_run（BASELINE_UNAVAILABLE），不再退化成「按名字在不在」；
+ * - 应用名缺失（null/空）→ not_run（NAME_MISSING），不再空判通过——没定位到应用就不能断言泄漏与否。
+ * 泄漏（超出基线）是产品性失败，判 failed，不被环境标记掩盖（掩盖发生在 conclude 组合层）。
+ */
 export function judgeMemberDirectoryStep(
   phase: 'before_publish' | 'after_publish',
   directoryNames: string[],
   unpublishedName: string | null,
   localName: string | null,
+  ctx: MemberDirectoryReadContext,
   baseline?: MemberDirectoryBaseline,
 ): MemberDirectoryVerdict {
   const countOf = (name: string | null): number =>
-    name === null ? 0 : directoryNames.filter((row) => row === name).length
+    name === null || name === '' ? 0 : directoryNames.filter((row) => row === name).length
+  if (!ctx.read_ok) {
+    return directoryStep('not_run', `目录分区读数失败（标题没读到或 evaluate 抛错），目录行照录=[${directoryNames.join('、') || '空'}]`, 'DIRECTORY_READ_FAILED')
+  }
+  const nameMissing = (unpublishedName === null || unpublishedName === '') || (localName === null || localName === '')
+  if (nameMissing) {
+    return directoryStep('not_run', `应用名缺失（未发布「${unpublishedName ?? '?'}」，本机「${localName ?? '?'}」），泄漏断言无法成立；目录行=[${directoryNames.join('、') || '空'}]`, 'NAME_MISSING')
+  }
   if (phase === 'before_publish') {
-    if (baseline) {
-      const leaked = countOf(unpublishedName) > baseline.unpublished_count
-      const localLeaked = countOf(localName) > baseline.local_count
-      return {
-        passed: !leaked && !localLeaked,
-        observed: `发布前目录=[${directoryNames.join('、') || '空'}]；未发布「${unpublishedName ?? '?'}」${countOf(unpublishedName)} 行（基线 ${baseline.unpublished_count}，${leaked ? '多了（违规）' : '没多'}）；本机「${localName ?? '?'}」${countOf(localName)} 行（基线 ${baseline.local_count}，${localLeaked ? '多了（违规）' : '没多'}）${baseline.note ? `；${baseline.note}` : ''}`,
+    if (!ctx.baseline_ok || !baseline) {
+      return directoryStep('not_run', `发布前基线不可用（稳定读数没拿到），泄漏只能靠差值对照；目录行照录=[${directoryNames.join('、') || '空'}]`, 'BASELINE_UNAVAILABLE')
+    }
+    const leaked = countOf(unpublishedName) > baseline.unpublished_count
+    const localLeaked = countOf(localName) > baseline.local_count
+    return directoryStep(leaked || localLeaked ? 'failed' : 'passed', `发布前目录=[${directoryNames.join('、') || '空'}]；未发布「${unpublishedName}」${countOf(unpublishedName)} 行（基线 ${baseline.unpublished_count}，${leaked ? '多了（违规）' : '没多'}）；本机「${localName}」${countOf(localName)} 行（基线 ${baseline.local_count}，${localLeaked ? '多了（违规）' : '没多'}）${baseline.note ? `；${baseline.note}` : ''}`)
+  }
+  if (!ctx.baseline_ok || !baseline) {
+    return directoryStep('not_run', `发布后对照缺基线（发布前稳定读数没拿到），「发布后可见」无法用差值判定；目录行照录=[${directoryNames.join('、') || '空'}]`, 'BASELINE_UNAVAILABLE')
+  }
+  const visible = countOf(unpublishedName) > baseline.unpublished_count
+  return directoryStep(visible ? 'passed' : 'failed', `发布后目录=[${directoryNames.join('、') || '空'}]；已发布「${unpublishedName}」${countOf(unpublishedName)} 行（基线 ${baseline.unpublished_count}，${visible ? '多了（发布生效）' : '没多（违规）'}）`)
+}
+
+/**
+ * 首页发布/撤回后的目录对照（APPNAME-05，纯函数）：基线差值判定，读失败/缺基线/缺名字记 not_run。
+ * after_publish：同名行数超出基线 → 过（发布入目录）；after_withdraw：回到基线及以下 → 过（撤回出目录）。
+ */
+export interface DirectoryDeltaVerdict {
+  status: DirectoryStepStatus
+  passed: boolean
+  observed: string
+  code?: string
+}
+
+export function judgeDirectoryContainsByDelta(
+  phase: 'after_publish' | 'after_withdraw',
+  rows: string[],
+  name: string | null,
+  baselineCount: number | null,
+  readOk: boolean,
+): DirectoryDeltaVerdict {
+  const delta = (verdict: DirectoryStepStatus, observed: string, code?: string): DirectoryDeltaVerdict =>
+    ({ status: verdict, passed: verdict === 'passed', observed, code })
+  if (!readOk) return delta('not_run', `目录分区读数失败（读不到标题/行），照录=[${rows.join('、') || '空'}]`, 'DIRECTORY_READ_FAILED')
+  if (name === null || name === '') return delta('not_run', `应用名为空，目录对照无法进行；目录行=[${rows.join('、') || '空'}]`, 'NAME_MISSING')
+  if (baselineCount === null || !Number.isFinite(baselineCount)) return delta('not_run', `发布前目录基线没拿到，「${name}」的增减无法对照；目录行=[${rows.join('、') || '空'}]`, 'BASELINE_UNAVAILABLE')
+  const count = rows.filter((row) => row === name).length
+  if (phase === 'after_publish') {
+    const passed = count > baselineCount
+    return delta(passed ? 'passed' : 'failed', `发布后目录=[${rows.join('、') || '空'}]；「${name}」${count} 行（基线 ${baselineCount}，${passed ? '多了（入目录）' : '没多（未入目录，违规）'}）`)
+  }
+  const passed = count <= baselineCount
+  return delta(passed ? 'passed' : 'failed', `撤回后目录=[${rows.join('、') || '空'}]；「${name}」${count} 行（基线 ${baselineCount}，${passed ? '回到基线（出目录）' : '仍在目录（违规）'}${count < baselineCount ? '；比基线还少，如实记录' : ''}）`)
+}
+
+/** 行/条目解析结果：id 优先、同名唯一兜底；同名多行记 ambiguous（不点击）。 */
+export interface RowResolution<Row> {
+  row: Row | null
+  ambiguous: boolean
+  matched_by: 'id' | 'unique_name' | null
+  same_name_count: number
+}
+
+/**
+ * 按 id 圈定一行；id 缺失或没命中时用「名字恰好唯一」兜底（同名行数 ≠ 1 一律 ambiguous）。
+ * 判定修复（H3）：不再按标题取第一行、不再排除硬编码 UUID——同名多行就是歧义，调用方记
+ * SPACE_ROW_AMBIGUOUS → not_run，不点击。
+ */
+export function resolveByIdOrUniqueName<Row>(
+  rows: Row[],
+  id: string | null | undefined,
+  name: string | null | undefined,
+  idOf: (row: Row) => string | null | undefined,
+  nameOf: (row: Row) => string | null | undefined,
+): RowResolution<Row> {
+  const miss: RowResolution<Row> = { row: null, ambiguous: false, matched_by: null, same_name_count: 0 }
+  const wantedName = name === null || name === undefined || name === '' ? null : name
+  if (id !== null && id !== undefined && id !== '') {
+    const byId = rows.find((row) => idOf(row) === id)
+    if (byId) return { row: byId, ambiguous: false, matched_by: 'id', same_name_count: 1 }
+  }
+  if (!wantedName) return miss
+  const sameName = rows.filter((row) => nameOf(row) === wantedName)
+  if (sameName.length === 1) {
+    return { row: sameName[0] as Row, ambiguous: false, matched_by: 'unique_name', same_name_count: 1 }
+  }
+  if (sameName.length > 1) {
+    return { row: null, ambiguous: true, matched_by: null, same_name_count: sameName.length }
+  }
+  return miss
+}
+
+/**
+ * 阶段结果与本次 setup 的绑定校验（H2，纯函数）：generated_at 必须 ≥ setup.saved_at、
+ * repo_head / session_id 与 setup 一致（两侧都有值才比）。任一不满足即绑定失败——
+ * 阶段结果可能是旧轮次/旧构建的遗留文件，对应场景一律 not_run。
+ */
+export interface SpaceSetupBindingFacts {
+  saved_at?: string | null
+  repo_head?: string | null
+  session_id?: string | null
+}
+
+export interface PhaseBindingVerdict {
+  ok: boolean
+  problems: string[]
+  checked: string[]
+}
+
+export function judgePhaseBinding(
+  setup: SpaceSetupBindingFacts,
+  phase: { generated_at?: string; repo_head?: string | null; session_id?: string | null },
+): PhaseBindingVerdict {
+  const problems: string[] = []
+  const checked: string[] = []
+  if (setup.saved_at) {
+    checked.push('generated_at')
+    if (!phase.generated_at) problems.push('result.generated_at 缺失')
+    else {
+      const savedMs = new Date(setup.saved_at).getTime()
+      const genMs = new Date(phase.generated_at).getTime()
+      if (!Number.isFinite(genMs) || genMs < savedMs) {
+        problems.push(`result.generated_at（${phase.generated_at}）早于 setup.saved_at（${setup.saved_at}）：旧轮次/旧构建的遗留结果`)
       }
     }
-    const leaked = unpublishedName !== null && directoryNames.includes(unpublishedName)
-    const localLeaked = localName !== null && directoryNames.includes(localName)
-    return {
-      passed: !leaked && !localLeaked,
-      observed: `发布前目录=[${directoryNames.join('、') || '空'}]；未发布「${unpublishedName ?? '?'}」${leaked ? '出现（违规）' : '未出现'}；本机「${localName ?? '?'}」${localLeaked ? '出现（违规）' : '未出现'}`,
-    }
+  } else {
+    problems.push('setup.saved_at 缺失（setup 状态不可用，绑定无从谈起）')
   }
-  if (baseline) {
-    const visible = countOf(unpublishedName) > baseline.unpublished_count
-    return {
-      passed: visible,
-      observed: `发布后目录=[${directoryNames.join('、') || '空'}]；已发布「${unpublishedName ?? '?'}」${countOf(unpublishedName)} 行（基线 ${baseline.unpublished_count}，${visible ? '多了（发布生效）' : '没多（违规）'}）`,
-    }
+  if (setup.repo_head && phase.repo_head) {
+    checked.push('repo_head')
+    if (setup.repo_head !== phase.repo_head) problems.push(`repo_head 不一致：setup=${setup.repo_head}，本次结果=${phase.repo_head}（构建换了）`)
   }
-  const visible = unpublishedName !== null && directoryNames.includes(unpublishedName)
-  return {
-    passed: visible,
-    observed: `发布后目录=[${directoryNames.join('、') || '空'}]；已发布「${unpublishedName ?? '?'}」${visible ? '出现' : '未出现（违规）'}`,
+  if (setup.session_id && phase.session_id) {
+    checked.push('session_id')
+    if (setup.session_id !== phase.session_id) problems.push(`session_id 不一致：setup=${setup.session_id}，本次结果=${phase.session_id}`)
   }
+  return { ok: problems.length === 0, problems, checked }
 }
 
 // ------------------------------------------------------------------ 纯函数：conclude-space 判定
 
-export const SPACE_CONCLUSION_STATUSES = ['passed', 'failed', 'not_run', 'not_applicable_on_this_build'] as const
+/** 状态常量沿用 apps-refactor-lib 的同表（不重复定义）。 */
+export const SPACE_CONCLUSION_STATUSES = CONCLUSION_STATUSES
 export type SpaceConclusionStatus = (typeof SPACE_CONCLUSION_STATUSES)[number]
 
 export interface SpaceConclusion {
@@ -289,44 +460,54 @@ export interface SpaceConclusion {
   evidence: string[]
 }
 
+/** 阶段结果与本次 setup 的绑定校验投影（conclude-space 算好后塞进各阶段输入）。 */
+export interface SpaceBindingProjection {
+  ok: boolean
+  problems: string[]
+}
+
 /** conclude-space 读取的阶段结果包（各子命令 result.json 的只读投影）。 */
 export interface SpaceConcludeInputs {
   setup?: {
     status?: string
-    app_a?: { app_id?: string | null; title?: string | null; saved_local?: boolean }
-    app_b?: { app_id?: string | null; title?: string | null; saved_space?: boolean }
+    app_a?: { app_id?: string | null; title?: string | null; saved_local?: boolean; local_item_id?: string | null }
+    app_b?: { app_id?: string | null; title?: string | null; saved_space?: boolean; myapps_row_id?: string | null; myapps_row_name?: string | null }
   }
   home?: {
     status?: string
+    binding?: SpaceBindingProjection
     reading?: {
       my_apps?: { title?: string | null; count_badge?: string | null; subtitle?: string | null }
       counts?: { local: number; space: number }
-      local_items?: unknown[]
-      space_rows?: Array<{ name?: string | null; publish_state?: string | null; buttons?: Array<{ testid?: string }> }>
+      local_items?: Array<{ testid?: string; label?: string | null; badge_local?: boolean }>
+      space_rows?: Array<{ identity_key?: string | null; name?: string | null; badge_saved?: boolean; publish_state?: string | null; buttons?: Array<{ testid?: string }> }>
       directory?: { title?: string | null; rows?: string[] }
+      forbidden_scan?: { read_ok?: boolean; section_present?: boolean; matches?: Array<{ word: string; context: string }> }
       forbidden_word_matches?: Array<{ word: string; context: string }>
     }
     all_apps?: { entry_found?: boolean; page_title?: string | null }
-    local_open?: { passed?: boolean }
-    local_remove?: { passed?: boolean; count_before?: string | null; count_after?: string | null }
-    publish?: { passed?: boolean; toast?: string | null; badge_after?: string | null; directory_contains?: boolean; service_error?: boolean }
-    withdraw?: { passed?: boolean; toast?: string | null; badge_after?: string | null; directory_contains?: boolean; code?: string; note?: string }
-    save_failure?: { status?: string; text?: string | null; verdict?: SaveFailureVerdict }
+    local_open?: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; code?: string; toast?: string | null; observed?: string }
+    local_remove?: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; code?: string; count_before?: string | null; count_after?: string | null }
+    publish?: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; service_error?: boolean; toast?: string | null; badge_after?: string | null; directory_contains?: boolean; code?: string }
+    withdraw?: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; service_error?: boolean; toast?: string | null; badge_after?: string | null; directory_contains?: boolean; code?: string; note?: string }
+    save_failure?: { status?: string; text?: string | null; verdict?: SaveFailureVerdict; restore?: { ok: boolean; note?: string } }
   }
   personal?: {
     status?: string
+    binding?: SpaceBindingProjection
     switch?: { passed?: boolean; current_label?: string | null }
     reading?: {
       my_apps?: { title?: string | null; count_badge?: string | null; subtitle?: string | null }
       counts?: { local: number; space: number }
       space_rows?: Array<{ buttons?: Array<{ testid?: string }> }>
     }
-    local_open?: { passed?: boolean }
-    local_remove?: { passed?: boolean }
+    local_open?: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; code?: string }
+    local_remove?: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; code?: string }
   }
   member?: {
     status?: string
-    publish?: { passed?: boolean; service_error?: boolean; toast?: string | null }
+    binding?: SpaceBindingProjection
+    publish?: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; service_error?: boolean; toast?: string | null }
     before_publish?: MemberDirectoryVerdict & { directory?: string[] }
     after_publish?: MemberDirectoryVerdict & { directory?: string[] }
   }
@@ -339,14 +520,47 @@ const noEvidence = (scenarioId: string): SpaceConclusion => ({
   evidence: [],
 })
 
+/** 段状态组合：任一 failed → failed；否则任一 not_run → not_run；否则任一 not_applicable → not_applicable；全过才 passed。 */
+export function combineSpaceStatuses(segments: Array<SpaceConclusionStatus>): SpaceConclusionStatus {
+  if (segments.includes('failed')) return 'failed'
+  if (segments.includes('not_run')) return 'not_run'
+  if (segments.includes('not_applicable_on_this_build')) return 'not_applicable_on_this_build'
+  return 'passed'
+}
+
 /**
- * conclude-space 的单场景判定（纯函数，单测覆盖）。六个场景：
- * - APPNAME-02：标题「我的应用」+ 徽标 = 本机 + 空间 + 两类标记都在（企业读数为主，个人读数佐证）。
- * - APPNAME-03：目录标题「空间应用」+ 全部空间应用入口与页面标题 + 无旧说法。
- * - APPNAME-05：本机打开 + 本机移除（计数减一）+ 发布回目录 + 撤回出目录。
- * - APPNAME-06：企业半边（副标题带发布条款、行上有发布入口）与个人半边（副标题短句、无发布入口）都要成立。
- * - APPNAME-08：保存失败提示是新文案且无旧文案；没触发就 not_run。
- * - APPNAME-09：成员两步目录判定。
+ * 单步结果投影 → 段状态。规则：
+ * - passed=true → passed；
+ * - 显式 not_run / env_blocked（环境受阻，含服务端 5xx/确定性拒绝）/ 歧义与缺证据类 code → not_run；
+ * - 其余（产品性失败）→ failed。
+ */
+export function stepSegmentStatus(
+  step: { passed?: boolean; not_run?: boolean; env_blocked?: boolean; service_error?: boolean; code?: string } | undefined,
+): SpaceConclusionStatus {
+  if (!step) return 'not_run'
+  if (step.passed === true) return 'passed'
+  if (step.not_run === true || step.env_blocked === true || step.service_error === true) return 'not_run'
+  if (step.code === 'SPACE_ROW_AMBIGUOUS' || step.code === 'LOCAL_ITEM_AMBIGUOUS' || step.code === 'LOCAL_OPEN_NO_NEW_TARGET' || step.code === 'TOPBAR_TAB_MARKERS_MISSING' || step.code === 'TAB_ID_NOT_FOUND') return 'not_run'
+  return 'failed'
+}
+
+const bindingBlocked = (phase: { binding?: SpaceBindingProjection } | undefined): string | null => {
+  if (phase?.binding && phase.binding.ok === false) {
+    return `结果与本次 setup 绑定失败（${phase.binding.problems.join('；')}）——按旧轮次/旧构建遗留处理`
+  }
+  return null
+}
+
+/**
+ * conclude-space 的单场景判定（纯函数，单测覆盖）。六个场景，全部拆段组合
+ * （combineSpaceStatuses：failed > not_run > not_applicable > passed）：
+ * - APPNAME-02：标题「我的应用」+ 徽标 = 本机 + 空间 + 本轮 A/B 两类标记与 setup 事实一致（id 绑定）。
+ * - APPNAME-03：目录标题「空间应用」+ 全部空间应用入口与页面标题 + 「我的应用」分区旧说法扫描。
+ * - APPNAME-05：本机打开 + 本机移除（计数减一）+ 发布入目录 + 撤回出目录（每段独立三态）。
+ * - APPNAME-06：三段——企业（副标题带发布条款 + 行上有发布入口）/ 个人副标题 / 个人无发布入口；
+ *   个人段受 switch.passed、personal.status、绑定校验门控，0 行记 not_run（不再空态通过）。
+ * - APPNAME-08：保存失败提示是新文案且无旧文案；没触发或文件没还原就 not_run。
+ * - APPNAME-09：成员两步目录判定；「泄漏」是产品性失败，不被发布侧环境受阻掩盖。
  */
 export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInputs): SpaceConclusion {
   const base = (status: SpaceConclusionStatus, observed: string, evidence: string[]): SpaceConclusion =>
@@ -355,88 +569,190 @@ export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInpu
   if (scenarioId === 'APPNAME-02') {
     const home = inputs.home
     if (!home?.reading) return noEvidence(scenarioId)
+    const bindingProblem = bindingBlocked(home)
     const reading = home.reading
-    const counts = reading.counts ?? { local: 0, space: 0 }
-    const verdict = judgeCountBadge(reading.my_apps?.count_badge ?? null, counts.local, counts.space)
+    const counts = reading.counts
     const titleOk = reading.my_apps?.title === SPACE_LABELS.myAppsTitle
-    const badgesOk = (reading.local_items?.length ?? 0) > 0 && (reading.space_rows?.length ?? 0) > 0
+    const titleStatus: SpaceConclusionStatus = titleOk ? 'passed' : 'failed'
+    let countStatus: SpaceConclusionStatus
+    let countFact: string
+    if (!counts) {
+      countStatus = 'not_run'
+      countFact = '计数读数缺（reading.counts 不在），徽标不变式无法核对'
+    } else {
+      const verdict = judgeCountBadge(reading.my_apps?.count_badge ?? null, counts.local, counts.space)
+      countStatus = verdict.passed ? 'passed' : 'failed'
+      countFact = verdict.observed
+    }
+    // 标记段：两行各自的仅本机/已保存标记必须与 setup 事实一致，且按 id 绑定本轮 A/B（M1）。
+    const appA = inputs.setup?.app_a
+    const appB = inputs.setup?.app_b
+    let badgeStatus: SpaceConclusionStatus
+    let badgeFact: string
+    if (!appA?.app_id || !appB?.app_id) {
+      badgeStatus = 'not_run'
+      badgeFact = 'setup 事实缺 A/B 的 appId（setup 没跑或状态不可用），标记无法绑定本轮'
+    } else {
+      const localItems = reading.local_items ?? []
+      const spaceRows = reading.space_rows ?? []
+      const expectedLocalTestId = `home-myapp-local-${appA.local_item_id ?? `gen-ui-app-${appA.app_id}`}`
+      const localResolution = resolveByIdOrUniqueName(localItems, expectedLocalTestId, appA.title ?? null, (item) => item.testid, (item) => item.label ?? null)
+      const rowResolution = resolveByIdOrUniqueName(spaceRows, appB.myapps_row_id ?? null, appB.myapps_row_name ?? appB.title ?? null, (row) => row.identity_key ?? null, (row) => row.name ?? null)
+      if (localResolution.ambiguous || rowResolution.ambiguous) {
+        badgeStatus = 'not_run'
+        badgeFact = `同名条目歧义（本机同名 ${localResolution.same_name_count} 行，空间同名 ${rowResolution.same_name_count} 行）：标记绑定到哪一行说不清（SPACE_ROW_AMBIGUOUS）`
+      } else if (!localResolution.row || !rowResolution.row) {
+        badgeStatus = 'failed'
+        badgeFact = `本轮 A 的本机项（${expectedLocalTestId}）${localResolution.row ? '在' : '没找到'}，B 的空间行（${appB.myapps_row_id ?? appB.myapps_row_name ?? appB.app_id}）${rowResolution.row ? '在' : '没找到'}——标记核对做不了，读数与 setup 不一致算产品问题`
+      } else {
+        const localOk = localResolution.row.badge_local === true
+        const savedOk = rowResolution.row.badge_saved === true
+        badgeStatus = localOk && savedOk ? 'passed' : 'failed'
+        badgeFact = `本机项「${localResolution.row.label ?? '?'}」仅本机标记=${localOk ? '在' : '缺'}；空间行「${rowResolution.row.name ?? '?'}」已保存标记=${savedOk ? '在' : '缺'}（按 id 绑定本轮 A/B）`
+      }
+    }
+    const segments: Array<SpaceConclusionStatus> = [titleStatus, countStatus, badgeStatus]
+    if (bindingProblem) {
+      return base('not_run', `标题=${reading.my_apps?.title ?? '?'}；${countFact}；${badgeFact}；${bindingProblem}`, ['home/result.json', 'home/home.png'])
+    }
     const facts = [
       `标题=${reading.my_apps?.title ?? '?'}（${titleOk ? '对' : '不对'}）`,
-      verdict.observed,
+      countFact,
+      badgeFact,
       `本机项=${reading.local_items?.length ?? 0}，空间行=${reading.space_rows?.length ?? 0}`,
     ]
-    if (home.status !== 'ok') facts.push(`home 阶段 status=${home.status ?? '?'}`)
-    return base(
-      titleOk && verdict.passed && badgesOk && home.status === 'ok' ? 'passed' : 'failed',
-      facts.join('；'),
-      ['home/result.json', 'home/home.png'],
-    )
+    if (home.status !== undefined && home.status !== 'ok') facts.push(`home 阶段 status=${home.status}`)
+    return base(combineSpaceStatuses(segments), facts.join('；'), ['home/result.json', 'home/home.png', 'setup/state.json'])
   }
 
   if (scenarioId === 'APPNAME-03') {
     const home = inputs.home
-    if (!home?.reading?.directory) return noEvidence(scenarioId)
+    if (!home?.reading) return noEvidence(scenarioId)
+    const bindingProblem = bindingBlocked(home)
     const reading = home.reading
     const directoryTitle = reading.directory?.title ?? null
     const directoryOk = directoryTitle === SPACE_LABELS.directoryTitle
+    const directoryStatus: SpaceConclusionStatus = directoryOk ? 'passed' : 'failed'
     const allApps = home.all_apps ?? {}
-    const allAppsOk = allApps.entry_found === true && allApps.page_title === SPACE_LABELS.allAppsEntry
-    const forbidden = reading.forbidden_word_matches ?? []
-    const clean = forbidden.length === 0
+    const entryStatus: SpaceConclusionStatus = allApps.entry_found !== true
+      ? 'not_applicable_on_this_build'
+      : allApps.page_title === SPACE_LABELS.allAppsEntry ? 'passed' : 'failed'
+    // 旧说法扫描段（M5）：限定「我的应用」分区（data-testid 定位）；分区不在 → not_applicable；
+    // 扫描读数失败 → not_run；命中 → failed。
+    const scan = reading.forbidden_scan
+    let scanStatus: SpaceConclusionStatus
+    let scanFact: string
+    if (scan && scan.read_ok === false) {
+      scanStatus = 'not_run'
+      scanFact = '「我的应用」分区旧说法扫描读数失败（分区没读到/evaluate 抛错）'
+    } else if (!scan && (reading.forbidden_word_matches?.length ?? 0) > 0) {
+      // 旧投影兜底：只有命中列表、没有扫描元数据时按命中判（有命中即违规，不因字段旧而漏判）。
+      scanStatus = 'failed'
+      scanFact = `旧说法命中（旧投影）=${JSON.stringify(reading.forbidden_word_matches).slice(0, 300)}`
+    } else if (!scan || scan.section_present === false) {
+      scanStatus = 'not_applicable_on_this_build'
+      scanFact = '「我的应用」分区不在首页上，旧说法扫描没有范围'
+    } else {
+      const matches = scan.matches ?? []
+      scanStatus = matches.length > 0 ? 'failed' : 'passed'
+      scanFact = `「我的应用」分区旧说法命中=${matches.length === 0 ? '无' : JSON.stringify(matches).slice(0, 300)}`
+    }
     const facts = [
       `目录分区标题=${directoryTitle ?? '?'}（${directoryOk ? '对' : '不对'}）`,
       `全部空间应用入口=${allApps.entry_found === true ? '有' : '未找到'}，页面标题=${allApps.page_title ?? '(未读到)'}`,
-      `旧说法命中=${forbidden.length === 0 ? '无' : JSON.stringify(forbidden).slice(0, 300)}`,
+      scanFact,
     ]
-    // 入口缺失视为本构建不含该功能（源码里 AllAppsView 无渲染方佐证），其余照判。
-    if (allApps.entry_found !== true) {
-      facts.push('首页没有「全部空间应用」入口：视为本构建不含全部应用页功能')
-      return base(directoryOk && clean ? 'not_applicable_on_this_build' : 'failed', facts.join('；'), ['home/result.json', 'home/home.png'])
-    }
-    return base(directoryOk && allAppsOk && clean ? 'passed' : 'failed', facts.join('；'), ['home/result.json', 'home/all-apps.png'])
+    if (bindingProblem) facts.push(bindingProblem)
+    const segments: Array<SpaceConclusionStatus> = [directoryStatus, entryStatus, scanStatus]
+    const status = bindingProblem && combineSpaceStatuses(segments) !== 'failed' ? 'not_run' : combineSpaceStatuses(segments)
+    // 入口缺失视为本构建不含该功能（源码里 AllAppsView 无渲染方佐证），其余段照判。
+    if (allApps.entry_found !== true) facts.push('首页没有「全部空间应用」入口：视为本构建不含全部应用页功能')
+    return base(status, facts.join('；'), ['home/result.json', 'home/home.png'])
   }
 
   if (scenarioId === 'APPNAME-05') {
     const home = inputs.home
     if (!home) return noEvidence(scenarioId)
-    const openOk = home.local_open?.passed === true
-    const removeOk = home.local_remove?.passed === true
-    const publishOk = home.publish?.passed === true
-    const withdrawOk = home.withdraw?.passed === true
+    const bindingProblem = bindingBlocked(home)
+    const openStatus = stepSegmentStatus(home.local_open)
+    const removeStatus = stepSegmentStatus(home.local_remove)
+    const publishStatus = stepSegmentStatus(home.publish)
+    const withdrawStatus = stepSegmentStatus(home.withdraw)
+    const describe = (status: SpaceConclusionStatus, passText: string, failText: string): string =>
+      status === 'passed' ? passText : status === 'not_run' ? `未跑/环境受阻（${failText}）` : `未过（${failText}）`
     const facts = [
-      `本机打开=${openOk ? '通过' : '未过'}`,
-      `本机移除=${removeOk ? `通过（计数 ${home.local_remove?.count_before ?? '?'}→${home.local_remove?.count_after ?? '?'}）` : '未过'}`,
-      `发布=${publishOk ? `通过（提示=${home.publish?.toast ?? '?'}，徽标=${home.publish?.badge_after ?? '?'}，入目录=${home.publish?.directory_contains === true ? '是' : '否'}）` : `未过（提示=${home.publish?.toast ?? '?'}）`}`,
-      `撤回=${withdrawOk ? `通过（提示=${home.withdraw?.toast ?? '?'}，徽标=${home.withdraw?.badge_after ?? '?'}，出目录=${home.withdraw?.directory_contains === false ? '是' : '否'}）` : `未过（${home.withdraw?.code ?? home.withdraw?.toast ?? '无读数'}）`}`,
+      `本机打开=${describe(openStatus, '通过', home.local_open?.code ?? home.local_open?.toast ?? '无读数')}`,
+      `本机移除=${describe(removeStatus, `通过（计数 ${home.local_remove?.count_before ?? '?'}→${home.local_remove?.count_after ?? '?'}）`, home.local_remove?.code ?? '无读数')}`,
+      `发布=${describe(publishStatus, `通过（提示=${home.publish?.toast ?? '?'}，徽标=${home.publish?.badge_after ?? '?'}，入目录=${home.publish?.directory_contains === true ? '是' : '否'}）`, home.publish?.toast ?? home.publish?.code ?? '无读数')}`,
+      `撤回=${describe(withdrawStatus, `通过（提示=${home.withdraw?.toast ?? '?'}，徽标=${home.withdraw?.badge_after ?? '?'}，出目录=${home.withdraw?.directory_contains === false ? '是' : '否'}）`, home.withdraw?.code ?? home.withdraw?.toast ?? '无读数')}`,
     ]
-    // 验收口径：发布失败 → failed（提示原文入档）；只有客户端暴露出明确环境错误
-    // （HTTP 5xx/网络）才 not_run——本构建提示不暴露状态码，按 failed 记。
-    if (home.publish?.service_error === true || home.withdraw?.code === 'PUBLISH_FAILED_WITHDRAW_SKIPPED') {
-      facts.push('myapps:publish 被服务端拒绝（无法发布提示，客户端未暴露 HTTP 状态码；同会话列表/保存正常）')
-      return base('failed', facts.join('；'), ['home/result.json', 'home/publish-confirm.png', 'home/local-open.png'])
+    if (home.publish?.env_blocked === true || home.publish?.service_error === true || home.withdraw?.env_blocked === true) {
+      facts.push('发布/撤回半边被服务端 5xx/确定性拒绝挡住（环境受阻，脱敏证据在 home/result.json 的 env_evidence）：该两段记 not_run，不算产品 failed')
     }
-    return base(openOk && removeOk && publishOk && withdrawOk ? 'passed' : 'failed', facts.join('；'), ['home/result.json', 'home/local-open.png', 'home/published.png', 'home/withdrawn.png'])
+    if (bindingProblem) facts.push(bindingProblem)
+    const segments: Array<SpaceConclusionStatus> = [openStatus, removeStatus, publishStatus, withdrawStatus]
+    const combined = combineSpaceStatuses(segments)
+    return base(bindingProblem && combined !== 'failed' ? 'not_run' : combined, facts.join('；'), ['home/result.json', 'home/local-open.png', 'home/published.png', 'home/withdrawn.png'])
   }
 
   if (scenarioId === 'APPNAME-06') {
     const home = inputs.home
     const personal = inputs.personal
-    if (!home?.reading || !personal?.reading) {
-      return base('not_run', `企业半边${home?.reading ? '有' : '缺'}，个人半边${personal?.reading ? '有' : '缺'}（缺的半边对应阶段没跑）`, ['home/result.json', 'personal/result.json'])
+    const segments: Array<SpaceConclusionStatus> = []
+    const facts: string[] = []
+    // 段一：企业（副标题 + 行上发布入口）。
+    if (!home?.reading) {
+      segments.push('not_run')
+      facts.push('企业段：home 阶段读数缺（阶段没跑或读数失败）')
+    } else {
+      const bindingProblem = bindingBlocked(home)
+      const subtitle = judgeSubtitle('enterprise', home.reading.my_apps?.subtitle ?? null)
+      const entry = judgePublishEntry('enterprise', home.reading.space_rows ?? [])
+      const entryStatus: SpaceConclusionStatus = entry.status
+      const ent = combineSpaceStatuses([subtitle.passed ? 'passed' : 'failed', entryStatus])
+      segments.push(bindingProblem && ent !== 'failed' ? 'not_run' : ent)
+      facts.push(`企业副标题：${subtitle.observed}（期望 ${subtitle.expected}）`, `企业发布入口：${entry.observed}`)
+      if (bindingProblem) facts.push(`企业段${bindingProblem}`)
     }
-    const enterpriseSubtitle = judgeSubtitle('enterprise', home.reading.my_apps?.subtitle ?? null)
-    const personalSubtitle = judgeSubtitle('personal', personal.reading.my_apps?.subtitle ?? null)
-    const enterprisePublish = judgePublishEntry('enterprise', home.reading.space_rows ?? [])
-    const personalPublish = judgePublishEntry('personal', personal.reading.space_rows ?? [])
-    const passed = enterpriseSubtitle.passed && enterprisePublish.passed
-      && personalSubtitle.passed && personalPublish.passed
-    const facts = [
-      `企业副标题：${enterpriseSubtitle.observed}（期望 ${enterpriseSubtitle.expected}）`,
-      `企业发布入口：${enterprisePublish.observed}`,
-      `个人副标题：${personalSubtitle.observed}（期望 ${personalSubtitle.expected}）`,
-      `个人发布入口：${personalPublish.observed}`,
-    ]
-    return base(passed ? 'passed' : 'failed', facts.join('；'), ['home/result.json', 'personal/result.json'])
+    // 段二/段三：个人副标题、个人无发布入口（受 switch/status/绑定门控）。
+    const personalGate = (which: string): string | null => {
+      if (!personal) return 'personal 阶段没跑'
+      if (personal.binding && personal.binding.ok === false) return `personal 结果与本次 setup 绑定失败（${personal.binding.problems.join('；')}）`
+      if (personal.switch && personal.switch.passed === false) return `个人空间切换没成功（switch.passed=false，当前=${personal.switch.current_label ?? '?'}），读数不来自个人空间`
+      if (personal.status === 'error') return 'personal 阶段异常收场，读数不可信'
+      if (!personal.reading) return 'personal 阶段没留下首页读数'
+      void which
+      return null
+    }
+    const subtitleGate = personalGate('subtitle')
+    const entryGate = personalGate('entry')
+    if (subtitleGate) {
+      segments.push('not_run')
+      facts.push(`个人副标题段：${subtitleGate}`)
+    } else {
+      const subtitle = judgeSubtitle('personal', personal?.reading?.my_apps?.subtitle ?? null)
+      segments.push(subtitle.passed ? 'passed' : 'failed')
+      facts.push(`个人副标题：${subtitle.observed}（期望 ${subtitle.expected}）`)
+    }
+    if (entryGate) {
+      segments.push('not_run')
+      facts.push(`个人发布入口段：${entryGate}`)
+    } else {
+      const entry = judgePublishEntry('personal', personal?.reading?.space_rows ?? [])
+      if (entry.status === 'not_run') {
+        const reasonByPersonalStatus: Record<string, string> = {
+          setup_not_run_credit_402: '个人空间模型 402（POLO_INSUFFICIENT_CREDIT，环境受阻），本轮没有空间保存行',
+          setup_blocked_by_composer_gate: '个人空间输入框被横幅取代（环境受阻），setup 没跑成',
+          no_project_in_personal_space: '个人空间没有指定项目，setup 没跑',
+        }
+        const reason = personal?.status !== undefined ? reasonByPersonalStatus[personal.status] : undefined
+        facts.push(`个人发布入口段：${entry.observed}${reason ? `；原因：${reason}` : ''}`)
+      } else {
+        facts.push(`个人发布入口段：${entry.observed}`)
+      }
+      segments.push(entry.status)
+    }
+    return base(combineSpaceStatuses(segments), facts.join('；'), ['home/result.json', 'personal/result.json'])
   }
 
   if (scenarioId === 'APPNAME-08') {
@@ -445,11 +761,14 @@ export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInpu
     if (failure.status === 'not_run') {
       return base('not_run', `失败场景没触发：${failure.text ?? '无原因记录'}`, ['home/result.json'])
     }
+    if (failure.restore && failure.restore.ok === false) {
+      return base('not_run', `index.html 没还原成功（${failure.restore.note ?? '无说明'}）：实例里残留被挪走的应用文件，证据链不完整，先处理 pending-restore 再复跑`, ['home/result.json'])
+    }
     const verdict = failure.verdict
     if (!verdict) return base('not_run', '失败文案没读到（截图与读数见 result.json）', ['home/result.json'])
     return base(
       verdict.passed ? 'passed' : 'failed',
-      `失败提示原文=「${failure.text ?? ''}」；新文案命中=${JSON.stringify(verdict.matched_new)}；旧文案命中=${JSON.stringify(verdict.matched_old)}`,
+      `失败提示原文=「${failure.text ?? ''}」；新文案命中=${JSON.stringify(verdict.matched_new)}；旧文案命中=${JSON.stringify(verdict.matched_old)}；文件还原=${failure.restore ? (failure.restore.ok ? `成功${failure.restore.note ? `（${failure.restore.note}）` : ''}` : '失败') : '（旧结果无还原记录）'}`,
       ['home/result.json', 'home/save-failure.png'],
     )
   }
@@ -457,16 +776,28 @@ export function judgeSpaceScenario(scenarioId: string, inputs: SpaceConcludeInpu
   if (scenarioId === 'APPNAME-09') {
     const member = inputs.member
     if (!member?.before_publish || !member.after_publish) {
-      // 两步读数缺一步，但失败原因若是发布被服务端拒，写明后记 not_run（环境证据在 member/result.json）。
-      const blocked = member?.publish?.service_error === true
-      return base('not_run', `成员两步目录读数缺一步（前=${member?.before_publish ? '有' : '缺'}，后=${member?.after_publish ? '有' : '缺'}）${blocked ? `；原因：所有者侧发布被服务端拒（提示=${member.publish?.toast ?? '?'}），发布后目录无法形成` : ''}`, ['member/result.json'])
+      // 两步读数缺一步，但失败原因若是发布侧环境受阻，写明后记 not_run（证据在 member/result.json）。
+      const blocked = member?.publish?.service_error === true || member?.publish?.env_blocked === true
+      return base('not_run', `成员两步目录读数缺一步（前=${member?.before_publish ? '有' : '缺'}，后=${member?.after_publish ? '有' : '缺'}）${blocked ? `；原因：所有者侧发布被服务端挡（提示=${member.publish?.toast ?? '?'}），发布后目录无法形成` : ''}`, ['member/result.json'])
     }
-    // 发布生效那半边被服务端阻断时，「发布后目录」读数只证目录未变，不能当通过证据。
-    if (member.publish?.service_error === true) {
-      return base('not_run', `${member.before_publish.observed}；${member.after_publish.observed}；发布生效面无法验证（所有者侧发布被服务端拒：${member.publish.toast ?? '?'}），记 not_run`, ['member/result.json', 'member/member-before.png', 'member/member-after.png'])
+    const bindingProblem = bindingBlocked(member)
+    const statusOf = (v: { status?: string; passed?: boolean; not_run?: boolean }): DirectoryStepStatus => {
+      if (v.status === 'passed' || v.status === 'failed' || v.status === 'not_run') return v.status
+      if (v.not_run === true) return 'not_run'
+      return v.passed === true ? 'passed' : 'failed'
     }
-    const passed = member.before_publish.passed && member.after_publish.passed
-    return base(passed ? 'passed' : 'failed', `${member.before_publish.observed}；${member.after_publish.observed}`, ['member/result.json', 'member/member-before.png', 'member/member-after.png'])
+    const before = statusOf(member.before_publish)
+    const afterRaw = statusOf(member.after_publish)
+    const envBlocked = member.publish?.service_error === true || member.publish?.env_blocked === true
+    // 发布生效面被服务端挡住时，「发布后不可见」不能算产品违规（发布根本没发生）→ 该段降级 not_run；
+    // 但发布前的「泄漏」是产品性失败，不随环境标记降级。
+    const after: SpaceConclusionStatus = afterRaw === 'failed' && envBlocked ? 'not_run' : afterRaw
+    const segments: Array<SpaceConclusionStatus> = [before, after]
+    const combined = combineSpaceStatuses(segments)
+    const facts = [member.before_publish.observed, member.after_publish.observed]
+    if (envBlocked) facts.push(`发布生效面被服务端挡住（提示=${member.publish?.toast ?? '?'}，env_blocked）：after 段失败不记产品 failed`)
+    if (bindingProblem) facts.push(bindingProblem)
+    return base(bindingProblem && combined !== 'failed' ? 'not_run' : combined, facts.join('；'), ['member/result.json', 'member/member-before.png', 'member/member-after.png'])
   }
 
   return base('not_run', `未知场景 ${scenarioId}`, [])
@@ -510,8 +841,8 @@ export async function ensureWindowVisible(main: CdpSession, session: SessionInfo
   return { visibility, activated: true }
 }
 
-/** 通用稳定等待：读数 JSON 串连续两次一致才算稳（列表/徽标延迟落位用）。 */
-export async function readStable<T>(read: () => Promise<T>, timeoutMs = 12_000, intervalMs = 1200): Promise<T> {
+/** 通用稳定等待：读数 JSON 串连续两次一致才算稳（列表/徽标延迟落位用）。内部实现共用。 */
+async function readStableInternal<T>(read: () => Promise<T>, timeoutMs: number, intervalMs: number, requireOk: (value: T) => boolean): Promise<T> {
   const deadline = Date.now() + timeoutMs
   let last = await read()
   let signature = JSON.stringify(last)
@@ -519,11 +850,269 @@ export async function readStable<T>(read: () => Promise<T>, timeoutMs = 12_000, 
     await sleep(intervalMs)
     const next = await read()
     const nextSignature = JSON.stringify(next)
-    if (nextSignature === signature) return next
+    const changed = nextSignature !== signature
     last = next
     signature = nextSignature
+    if (!changed && requireOk(next)) return next
     if (Date.now() >= deadline) return next
   }
+}
+
+// ------------------------------------------------------------------ 聊天区读数与环境故障分类
+
+/** 最小 DOM 形状：probe 函数只用到这几个方法（真实 document 与单测假 DOM 都满足）。 */
+export interface ProbeElement {
+  querySelector(selector: string): ProbeElement | null
+  querySelectorAll?(selector: string): ArrayLike<ProbeElement>
+  getBoundingClientRect(): { width: number; height: number; top: number; bottom: number; x: number; y: number }
+  innerText?: string
+  textContent?: string | null
+  getAttribute?(name: string): string | null
+  className?: string
+}
+
+export interface ProbeDocument {
+  querySelectorAll(selector: string): ArrayLike<ProbeElement>
+}
+
+export interface ChatAreaProbeResult {
+  read_ok: boolean
+  /** 选择器命中的元素总数 / 可见数 / 干净数（不含 session-row 后代的可见聊天滚动区）。 */
+  matched: number
+  visible: number
+  clean: number
+  text: string | null
+}
+
+/**
+ * 聊天区读数探针（自包含，CDP 侧用 `(${probeChatArea})(document, cfg)` 执行，单测直接喂假 DOM）。
+ * 按 CHAT_AREA_SELECTORS.chatViewport 找聊天滚动区：要求恰好 1 个可见匹配且不含
+ * session-row 后代（左侧栏会话列表的滚动区不满足后者），否则 read_ok=false（读数失败）。
+ */
+export function probeChatArea(doc: ProbeDocument, cfg: { viewportSelector: string; sessionRowSelector: string; maxChars: number }): ChatAreaProbeResult {
+  const all = Array.from(doc.querySelectorAll(cfg.viewportSelector))
+  const visible = all.filter((el) => {
+    const r = el.getBoundingClientRect()
+    return r.width > 0 && r.height > 0
+  })
+  const clean = visible.filter((el) => !el.querySelector(cfg.sessionRowSelector))
+  if (clean.length !== 1) {
+    return { read_ok: false, matched: all.length, visible: visible.length, clean: clean.length, text: null }
+  }
+  const el = clean[0] as ProbeElement
+  const text = ((el.innerText ?? el.textContent ?? '') as string).slice(0, cfg.maxChars)
+  return { read_ok: true, matched: all.length, visible: visible.length, clean: clean.length, text }
+}
+
+/** 在主窗口读聊天区文字（失败返回 read_ok=false，不编造空读数）。 */
+export async function readChatAreaText(main: CdpSession): Promise<ChatAreaProbeResult> {
+  const cfg = { viewportSelector: CHAT_AREA_SELECTORS.chatViewport, sessionRowSelector: CHAT_AREA_SELECTORS.sessionRow, maxChars: 3000 }
+  const expression = `(${probeChatArea.toString()})(document, ${JSON.stringify(cfg)})`
+  return evaluate<ChatAreaProbeResult>(main, expression).catch(() => ({ read_ok: false, matched: 0, visible: 0, clean: 0, text: null }))
+}
+
+/**
+ * 模型/鉴权/管理服务故障时聊天区会出现的类型化报错文字（2026-12-12 实测）。
+ * 出现任一即环境受阻（env_blocked），不得记 failed，更不得判 passed。
+ */
+export const CHAT_ENV_ERROR_SNIPPETS = [
+  'No connection slug available',
+  'Token expired, refreshing session',
+  'Authentication Failed',
+  'Unable to authenticate. Your API key may be invalid or expired.',
+  'Not logged in',
+] as const
+
+/** 聊天区报错气泡的「显示技术详情」按钮文字（出现即环境受阻信号）。 */
+export const CHAT_ENV_ERROR_BUTTON_TEXT = '显示技术详情'
+
+/** 聊天区文字 → 环境受阻信号（纯函数）。命中返回信号名与脱敏片段。 */
+export function classifyChatEnvErrorText(text: string): Array<{ signal: string; snippet: string }> {
+  if (!text) return []
+  const hits: Array<{ signal: string; snippet: string }> = []
+  for (const snippet of CHAT_ENV_ERROR_SNIPPETS) {
+    if (text.includes(snippet)) hits.push({ signal: 'chat_typed_error', snippet })
+  }
+  if (text.includes(CHAT_ENV_ERROR_BUTTON_TEXT)) hits.push({ signal: 'chat_tech_details_button', snippet: CHAT_ENV_ERROR_BUTTON_TEXT })
+  return hits
+}
+
+/** 实例诊断日志（diag.log）里 admin_request_failed 一行的形状。 */
+export interface DiagFailureHit {
+  ts: string | null
+  event: string
+  method: string | null
+  path: string | null
+  status: number | null
+  error_code: string | null
+}
+
+/** 解析 diag.log 一行（纯函数）：不是 admin_request_failed 或解析不了 → null。 */
+export function parseDiagFailureLine(rawLine: string): DiagFailureHit | null {
+  if (!rawLine.includes('admin_request_failed')) return null
+  try {
+    const parsed = JSON.parse(rawLine) as Record<string, unknown>
+    if (parsed.event !== 'admin_request_failed') return null
+    return {
+      ts: typeof parsed.ts === 'string' ? parsed.ts : null,
+      event: 'admin_request_failed',
+      method: typeof parsed.method === 'string' ? parsed.method : null,
+      path: typeof parsed.pathTemplate === 'string' ? parsed.pathTemplate : null,
+      status: typeof parsed.status === 'number' ? parsed.status : null,
+      error_code: typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 会话/服务类 errorCode（鉴权、会话过期、服务不可用、限流等——401/403 一类也属环境）。 */
+const ENV_CLASS_ERROR_CODE = /(auth|signin|signout|session|service|unavailable|timeout|expired|invalid|credit|quota|rate|limit)/i
+
+/**
+ * diag 失败行是否环境受阻（纯函数）：status ≥ 500（管理服务故障）或会话/服务类 errorCode
+ * （鉴权/会话/限流）。pathPattern 可选地把范围收窄到某类接口（如 myapps 发布）。
+ */
+export function isEnvClassDiagFailure(hit: DiagFailureHit, pathPattern?: RegExp): boolean {
+  if (pathPattern && !(hit.path && pathPattern.test(hit.path))) return false
+  if (hit.status !== null && hit.status >= 500) return true
+  if (hit.error_code && ENV_CLASS_ERROR_CODE.test(hit.error_code)) return true
+  return false
+}
+
+/** 扫实例诊断日志：时间窗（[sinceIso, untilIso]）内新增的 admin_request_failed。 */
+export function scanDiagFailures(
+  diagPath: string,
+  sinceIso: string,
+  untilIso?: string,
+  pathPattern?: RegExp,
+): { read_ok: boolean; hits: DiagFailureHit[] } {
+  let text: string
+  try {
+    text = readFileSync(diagPath, 'utf8')
+  } catch {
+    return { read_ok: false, hits: [] }
+  }
+  const sinceMs = new Date(sinceIso).getTime()
+  const untilMs = untilIso ? new Date(untilIso).getTime() : Number.POSITIVE_INFINITY
+  const hits: DiagFailureHit[] = []
+  for (const line of text.split('\n')) {
+    const hit = parseDiagFailureLine(line)
+    if (!hit) continue
+    if (!isEnvClassDiagFailure(hit, pathPattern)) continue
+    const tsMs = hit.ts ? new Date(hit.ts).getTime() : Number.NaN
+    if (Number.isFinite(tsMs) && (tsMs < sinceMs || tsMs > untilMs)) continue
+    hits.push(hit)
+  }
+  return { read_ok: true, hits }
+}
+
+/** 会话日志里 API 错误信号的种类：合成助手消息 / 顶层 isApiErrorMessage。 */
+export type SessionJsonlApiErrorKind = 'synthetic_assistant' | 'api_error_message'
+
+/** 解析会话日志一行（纯函数）：命中返回信号种类，其余 null。 */
+export function parseSessionJsonlApiErrorLine(rawLine: string): SessionJsonlApiErrorKind | null {
+  if (!rawLine.trim()) return null
+  try {
+    const parsed = JSON.parse(rawLine) as Record<string, unknown>
+    const message = parsed.message as Record<string, unknown> | undefined
+    const synthetic = parsed.type === 'assistant' && message?.model === '<synthetic>'
+    const apiError = parsed.isApiErrorMessage === true
+    if (synthetic && apiError) return 'synthetic_assistant'
+    if (synthetic) return 'synthetic_assistant'
+    if (apiError) return 'api_error_message'
+    return null
+  } catch {
+    return null
+  }
+}
+
+export interface SessionJsonlApiErrorHit {
+  file_tail: string
+  kind: SessionJsonlApiErrorKind
+  ts: string | null
+}
+
+/** 扫会话 jsonl：找合成助手消息与 isApiErrorMessage（每个文件只读末尾 maxBytes 字节）。 */
+export function scanSessionJsonlForApiErrors(paths: string[], maxBytesPerFile = 4 * 1024 * 1024): { read_ok: boolean; hits: SessionJsonlApiErrorHit[] } {
+  const hits: SessionJsonlApiErrorHit[] = []
+  let readOk = false
+  for (const path of paths.slice(0, 8)) {
+    let text: string
+    try {
+      const stat = statSync(path)
+      const start = Math.max(0, stat.size - maxBytesPerFile)
+      const buf = readFileSync(path)
+      text = buf.subarray(start).toString('utf8')
+      readOk = true
+    } catch {
+      continue
+    }
+    for (const line of text.split('\n')) {
+      const kind = parseSessionJsonlApiErrorLine(line)
+      if (!kind) continue
+      let ts: string | null = null
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>
+        ts = typeof parsed.ts === 'string' ? parsed.ts : typeof parsed.timestamp === 'string' ? parsed.timestamp : null
+      } catch { /* ts 取不到就算了 */ }
+      hits.push({ file_tail: path.slice(-80), kind, ts })
+      if (hits.length >= 10) return { read_ok: readOk, hits }
+    }
+  }
+  return { read_ok: readOk, hits }
+}
+
+export interface EnvFailureEvidence {
+  env_blocked: boolean
+  signals: string[]
+  evidence: string[]
+}
+
+/**
+ * 汇集一次失败步骤的环境受阻证据（聊天区类型化报错 + 会话日志合成/错误标记 +
+ * 诊断日志新增 admin_request_failed）。命中任一 → env_blocked=true；全部证据脱敏。
+ */
+export async function collectEnvFailureEvidence(opts: {
+  instanceDir: string
+  sessionId: string | null
+  sinceIso: string
+  untilIso?: string
+  chat?: ChatAreaProbeResult | null
+}): Promise<EnvFailureEvidence> {
+  const signals: string[] = []
+  const evidence: string[] = []
+  const chat = opts.chat ?? null
+  if (chat?.read_ok && chat.text) {
+    for (const hit of classifyChatEnvErrorText(chat.text)) {
+      signals.push(hit.signal)
+      evidence.push(`chat: ${hit.signal}「${redactSecrets(hit.snippet).slice(0, 80)}」`)
+    }
+  }
+  if (opts.sessionId) {
+    try {
+      const found = await findSessionFiles(opts.instanceDir, opts.sessionId)
+      const paths = [
+        found.polo_jsonl,
+        ...found.extras.map((extra) => extra.path),
+      ].filter((path): path is string => Boolean(path))
+      const scan = scanSessionJsonlForApiErrors(paths)
+      for (const hit of scan.hits) {
+        const signal = hit.kind === 'synthetic_assistant' ? 'session_jsonl_synthetic_assistant' : 'session_jsonl_api_error'
+        if (!signals.includes(signal)) signals.push(signal)
+        evidence.push(`session_jsonl: ${hit.kind}（${redactSecrets(hit.ts ?? '?')} @ ${hit.file_tail}）`)
+      }
+    } catch { /* 会话文件找不到就跳过这一路证据 */ }
+  }
+  try {
+    const diag = scanDiagFailures(join(opts.instanceDir, 'config', 'logs', 'diag.log'), opts.sinceIso, opts.untilIso)
+    for (const hit of diag.hits.slice(0, 6)) {
+      const signal = 'diag_admin_request_failed'
+      if (!signals.includes(signal)) signals.push(signal)
+      evidence.push(`diag: admin_request_failed ${redactSecrets(`${hit.method ?? '?'} ${hit.path ?? '?'} status=${hit.status ?? '?'} errorCode=${hit.error_code ?? '?'} ts=${hit.ts ?? '?'}`).slice(0, 160)}`)
+    }
+  } catch { /* 诊断日志读不到就跳过 */ }
+  return { env_blocked: signals.length > 0, signals, evidence: evidence.map((line) => redactSecrets(line)) }
 }
 
 // ------------------------------------------------------------------ 首页导航与读数
@@ -548,8 +1137,9 @@ export async function goHome(main: CdpSession, timeoutMs = 45_000): Promise<void
     return ready && !splash
   })()`, 600)
   // 首页会保留上次的滚动位置；回到顶部，保证分区读数与行点击都在视口逻辑内。
+  // 注意不能用「文档第一个 [data-radix-scroll-area-viewport]」——那是左侧栏会话列表（实测）。
   await evaluate(main, `(() => {
-    const main0 = document.querySelector('[data-radix-scroll-area-viewport]')
+    const main0 = document.querySelector(${JSON.stringify(CHAT_AREA_SELECTORS.mainScrollViewport)})
     if (main0) main0.scrollTop = 0
     window.scrollTo(0, 0)
     return true
@@ -565,8 +1155,12 @@ export async function goHome(main: CdpSession, timeoutMs = 45_000): Promise<void
   await sleep(800)
 }
 
-/** 读「空间应用」目录行名（home-directory-app 的 h3）与分区标题。 */
-export async function readDirectory(main: CdpSession): Promise<{ title: string | null; rows: string[] }> {
+/**
+ * 读「空间应用」目录行名（home-directory-app 的 h3）与分区标题。
+ * read_ok=false 表示分区没渲染（标题不在）或 evaluate 抛错——空数组只有在 read_ok 时才是
+ * 「目录确实为空」的证据（判定修复 M4：读失败返回空数组曾让撤回后空态误判通过）。
+ */
+export async function readDirectory(main: CdpSession): Promise<{ title: string | null; rows: string[]; read_ok: boolean }> {
   return evaluate<{ title: string | null; rows: string[] }>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
     const titleEl = document.querySelector(${JSON.stringify(SPACE_SELECTORS.homeAppsTitle)})
@@ -575,10 +1169,24 @@ export async function readDirectory(main: CdpSession): Promise<{ title: string |
       return h3 ? text(h3) : text(card).slice(0, 60)
     })
     return { title: titleEl ? text(titleEl) : null, rows }
-  })()`).catch(() => ({ title: null, rows: [] }))
+  })()`).then((read) => ({ ...read, read_ok: read.title !== null }))
+    .catch(() => ({ title: null, rows: [], read_ok: false }))
 }
 
-/** 读首页全部旅程事实（一次 evaluate；正文旧说法扫描一并做）。 */
+/**
+ * 目录读数的稳定等待（目录加载有延迟，条目数量稳定后再读；M4）。
+ * 读失败（分区没渲染）时继续等加载，直到稳定且 read_ok 或超时——超时仍失败如实返回 read_ok=false。
+ */
+export async function readDirectoryStable(main: CdpSession, timeoutMs = 15_000): Promise<{ title: string | null; rows: string[]; read_ok: boolean }> {
+  return readStableInternal(
+    () => readDirectory(main),
+    timeoutMs,
+    1200,
+    (read) => read.read_ok,
+  )
+}
+
+/** 读首页全部旅程事实（一次 evaluate；「我的应用」分区内的旧说法扫描一并做）。 */
 export async function readHomeSpaceFacts(main: CdpSession): Promise<{
   directory: { title: string | null; rows: string[] }
   my_apps: {
@@ -593,6 +1201,8 @@ export async function readHomeSpaceFacts(main: CdpSession): Promise<{
   local_items: MyAppsReading['local_items']
   space_rows: MyAppsReading['space_rows']
   all_apps_entry: Array<{ tag: string; testid: string | null; text: string }>
+  /** 旧说法扫描（限定「我的应用」分区，不再扫含用户内容的全文）。 */
+  forbidden_scan: { read_ok: boolean; section_present: boolean; scope: string; matches: Array<{ word: string; context: string }> }
   forbidden_word_matches: Array<{ word: string; context: string }>
   current_space_label: string | null
 }> {
@@ -600,7 +1210,7 @@ export async function readHomeSpaceFacts(main: CdpSession): Promise<{
     directory: { title: string | null; rows: string[] }
     my_apps: MyAppsReading & { present: boolean }
     all_apps_entry: Array<{ tag: string; testid: string | null; text: string }>
-    body_text: string
+    section_text: string | null
     current_space_label: string | null
   }>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
@@ -621,13 +1231,6 @@ export async function readHomeSpaceFacts(main: CdpSession): Promise<{
       if (t.includes(${JSON.stringify(SPACE_LABELS.allAppsEntry)}) && el.getBoundingClientRect().width > 0) {
         entries.push({ tag: el.tagName, testid: el.getAttribute('data-testid'), text: t.slice(0, 40) })
       }
-    }
-    const body = document.body.innerText || ''
-    const matches = []
-    const re = /${SPACE_LABELS.forbiddenWords.join('|')}/g
-    let m
-    while ((m = re.exec(body)) !== null && matches.length < 10) {
-      matches.push({ word: m[0], context: body.slice(Math.max(0, m.index - 20), m.index + 24).replace(/\\s+/g, ' ') })
     }
     const label = document.querySelector(${JSON.stringify(SPACE_SELECTORS.spaceCurrentLabel)})
     return {
@@ -660,7 +1263,7 @@ export async function readHomeSpaceFacts(main: CdpSession): Promise<{
         })),
       },
       all_apps_entry: entries,
-      body_text: body.slice(0, 4000),
+      section_text: section ? ((section.innerText) || '') : null,
       current_space_label: label ? text(label) : null,
     }
   })()`).catch(() => null)
@@ -672,13 +1275,14 @@ export async function readHomeSpaceFacts(main: CdpSession): Promise<{
       local_items: [],
       space_rows: [],
       all_apps_entry: [],
-      forbidden_word_matches: [{ word: '(读数失败)', context: 'readHomeSpaceFacts evaluate 失败' }],
+      forbidden_scan: { read_ok: false, section_present: false, scope: SPACE_SELECTORS.homeMyApps, matches: [] },
+      forbidden_word_matches: [],
       current_space_label: null,
     }
   }
-  const { body_text: rawBody } = reading
-  void rawBody
-  const forbidden = findForbiddenWordMatches(reading.body_text)
+  // 旧说法扫描只看「我的应用」分区（M5）：全文里含用户内容，body 前 4000 字的扫法会误伤。
+  const sectionPresent = reading.section_text !== null
+  const forbidden = sectionPresent ? findForbiddenWordMatches(reading.section_text ?? '') : []
   return {
     directory: reading.directory,
     my_apps: {
@@ -693,6 +1297,12 @@ export async function readHomeSpaceFacts(main: CdpSession): Promise<{
     local_items: reading.my_apps.local_items,
     space_rows: reading.my_apps.space_rows,
     all_apps_entry: reading.all_apps_entry,
+    forbidden_scan: {
+      read_ok: reading.my_apps.present,
+      section_present: sectionPresent,
+      scope: SPACE_SELECTORS.homeMyApps,
+      matches: forbidden,
+    },
     forbidden_word_matches: forbidden,
     current_space_label: reading.current_space_label,
   }
@@ -728,8 +1338,39 @@ export async function waitForToastFragment(main: CdpSession, fragment: string, t
 // ------------------------------------------------------------------ 首页行操作
 
 /**
- * 在首页打开本机项：点 home-myapp-local-open-<itemId>，等出现该应用的 webview 目标
- * （webapp 页签的 webview src 带 /genui-apps/<appId>/index.html），截图返回事实。
+ * 「打开」证据的三态判定（M3，纯函数）：必须出现点击之前不存在的新 targetId；页签标识
+ * （topbar-tab 带 data-tab-id=gen-ui-app-<appId> 且 data-active=true）在则一并核对。
+ * - 没有新 target → not_run（点击前基线缺失时旧目标会被误认成本次的证据，无法归因）；
+ * - 页面上一个 topbar-tab 都没有 → not_run（构建不带页签标识）；
+ * - 有本应用页签但 data-active ≠ true → failed（打开了但没成为当前页签）。
+ */
+export function judgeLocalOpenEvidence(input: {
+  new_target_id: string | null
+  target_url_tail: string | null
+  tabs: TopbarTabReading[]
+  app_id: string
+}): { passed: boolean; not_run: boolean; code?: string; observed: string; tab_active: boolean | null } {
+  const expectedTabId = `gen-ui-app-${input.app_id}`
+  if (!input.new_target_id) {
+    return { passed: false, not_run: true, code: 'LOCAL_OPEN_NO_NEW_TARGET', observed: '点击后没有出现新的 webview 目标（无点击前基线可比对，无法归因）', tab_active: null }
+  }
+  if (input.tabs.length === 0) {
+    return { passed: false, not_run: true, code: 'TOPBAR_TAB_MARKERS_MISSING', observed: '页面上没有 [data-testid="topbar-tab"]：构建不带页签标识，页签激活证据拿不到', tab_active: null }
+  }
+  const own = input.tabs.find((tab) => tab.tab_id === expectedTabId)
+  if (!own) {
+    return { passed: false, not_run: true, code: 'TAB_ID_NOT_FOUND', observed: `页签标识在（${input.tabs.length} 个 topbar-tab），但没有 data-tab-id=${expectedTabId} 的页签`, tab_active: null }
+  }
+  if (!own.active) {
+    return { passed: false, not_run: false, code: 'TAB_NOT_ACTIVE', observed: '应用页签在但不是当前页签（data-active=false）', tab_active: false }
+  }
+  return { passed: true, not_run: false, observed: `新目标出现且页签 ${expectedTabId} data-active=true`, tab_active: true }
+}
+
+/**
+ * 在首页打开本机项：记录点击前的 webview 目标集合（基线）→ 点 home-myapp-local-open-<itemId>
+ * → 等出现**新的**该应用目标（url 带 /genui-apps/<appId>/index.html）→ 读顶栏页签证据 → 截图。
+ * 没有新目标或页签证据不可得时按三态判定记 not_run（见 judgeLocalOpenEvidence）。
  */
 export async function openLocalApp(
   main: CdpSession,
@@ -737,21 +1378,41 @@ export async function openLocalApp(
   appId: string,
   stepDir: string,
   cdp: CdpClient,
-): Promise<{ passed: boolean; target_url_tail: string | null }> {
+): Promise<{ passed: boolean; not_run: boolean; code?: string; observed: string; target_url_tail: string | null; target_id: string | null; tab_active: boolean | null }> {
+  const beforeIds = new Set<string>()
+  try {
+    for (const target of await listTargets(cdp)) beforeIds.add(target.targetId)
+  } catch { /* 基线拿不到时集合为空：新目标仍能按「点后出现」判定 */ }
   await clickRowButton(main, homeMyAppLocalButton(itemId, 'open'), 15_000)
-  const attached = await attachAppTarget(cdp, appId, 20_000).catch(() => null)
-  let urlTail: string | null = null
-  if (attached) {
-    urlTail = (attached.target.url || '').slice(-120)
+  const needle = `/genui-apps/${appId}/index.html`
+  const deadline = Date.now() + 20_000
+  let newTarget: { targetId: string; url: string } | null = null
+  while (Date.now() < deadline && !newTarget) {
     try {
-      await screenshot(attached.session, join(stepDir, 'local-open-webview.png'))
-    } catch { /* 应用本体截图失败不阻塞 */ }
-    // flatten 会话共享同一条浏览器级连接：只 Detach 目标会话，绝不能 close 整条连接。
-    await cdp.send('Target.detachFromTarget', {}, attached.session.sessionId).catch(() => undefined)
+      const targets = await listTargets(cdp)
+      newTarget = targets.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe')
+        && (t.url || '').includes(needle)
+        && !beforeIds.has(t.targetId)) ?? null
+    } catch { /* 浏览器端点抖动，继续轮询 */ }
+    if (!newTarget) await sleep(500)
   }
+  let urlTail: string | null = null
+  if (newTarget) {
+    urlTail = (newTarget.url || '').slice(-120)
+    const attached = await attachAppTarget(cdp, appId, 5_000).catch(() => null)
+    if (attached) {
+      try {
+        await screenshot(attached.session, join(stepDir, 'local-open-webview.png'))
+      } catch { /* 应用本体截图失败不阻塞 */ }
+      // flatten 会话共享同一条浏览器级连接：只 Detach 目标会话，绝不能 close 整条连接。
+      await cdp.send('Target.detachFromTarget', {}, attached.session.sessionId).catch(() => undefined)
+    }
+  }
+  const tabs = await readTopbarTabs(main)
+  const verdict = judgeLocalOpenEvidence({ new_target_id: newTarget?.targetId ?? null, target_url_tail: urlTail, tabs, app_id: appId })
   await sleep(1200)
   await screenshotTo(main, stepDir, 'local-open')
-  return { passed: Boolean(attached), target_url_tail: urlTail }
+  return { passed: verdict.passed, not_run: verdict.not_run, code: verdict.code, observed: verdict.observed, target_url_tail: urlTail, target_id: newTarget?.targetId ?? null, tab_active: verdict.tab_active }
 }
 
 /** 把元素滚到可见再点（首页行按钮常在折叠线下；clickSelector 不滚动、被遮挡就放弃）。 */
@@ -772,19 +1433,32 @@ async function clickDialogConfirm(main: CdpSession, selector: string, timeoutMs 
 }
 
 /**
- * 移除本机项：点行内「移除」→ 若出现通用确认对话框就点确认（源码里 TabShell 的
- * removeApp 是直接移除，确认框可能不出现——出现与否都是如实记录的事实）→ 等行消失。
- * 返回移除前后的分区读数供计数核对。
+ * 移除确认框的点击门控（L2，纯函数）：只有「标题以「移除」前缀开头且包含本项名」的
+ * 确认框才点——产品的本机移除是直接调用（HomePage removeApp，无确认框），页面上出现的
+ * confirm-dialog 可能属于别的流程（如发布确认），见到任意 confirm-dialog-action 就点会误触。
+ */
+export function shouldClickRemoveConfirm(confirmTitle: string | null, label: string | null): boolean {
+  if (!confirmTitle || confirmTitle === '(对话框在，标题没读到)') return false
+  if (!confirmTitle.startsWith(SPACE_LABELS.removeConfirmTitlePrefix)) return false
+  if (label && !confirmTitle.includes(label)) return false
+  return true
+}
+
+/**
+ * 移除本机项：点行内「移除」→ 若 3 秒内出现确认对话框，按标题核对是「移除 <本项名>」
+ * 才点确认（产品的 removeApp 是直接移除，通常不出现确认框；出现别的对话框不点，如实记录）
+ * → 等行消失。返回移除前后的分区读数供计数核对。
  */
 export async function removeLocalApp(
   main: CdpSession,
   itemId: string,
   stepDir: string,
-): Promise<{ passed: boolean; confirm_shown: boolean; before: MyAppsReading['local_items']; after: MyAppsReading['local_items']; count_before: string | null; count_after: string | null; confirm_title: string | null }> {
+  opts: { label?: string | null } = {},
+): Promise<{ passed: boolean; confirm_shown: boolean; confirm_clicked: boolean; confirm_title_mismatch: boolean; before: MyAppsReading['local_items']; after: MyAppsReading['local_items']; count_before: string | null; count_after: string | null; confirm_title: string | null }> {
   const before = (await readHomeSpaceFacts(main)).local_items
   const countBefore = (await readHomeSpaceFacts(main)).my_apps.count_badge
   await clickRowButton(main, homeMyAppLocalButton(itemId, 'remove'), 15_000)
-  // 确认对话框（confirm-dialog）3 秒内出现就点确认；不出现视为该入口无确认（记录事实）。
+  // 确认对话框（confirm-dialog）3 秒内出现就读标题；不出现视为该入口无确认（记录事实）。
   let confirmTitle: string | null = null
   let confirmShown = false
   for (let i = 0; i < 6; i++) {
@@ -803,13 +1477,15 @@ export async function removeLocalApp(
     await sleep(500)
   }
   await screenshotTo(main, stepDir, 'remove-confirm')
-  if (confirmShown) await clickDialogConfirm(main, SPACE_SELECTORS.confirmDialogAction)
+  const confirmClicked = confirmShown && shouldClickRemoveConfirm(confirmTitle, opts.label ?? null)
+  const confirmTitleMismatch = confirmShown && !confirmClicked
+  if (confirmClicked) await clickDialogConfirm(main, SPACE_SELECTORS.confirmDialogAction)
   // 等行真的消失（列表本地态更新通常立即，给 8 秒余量）。
   const gone = await waitFor(main, '本机项从列表消失', 8000, `!document.querySelector(${JSON.stringify(homeMyAppLocalButton(itemId, 'open'))})`, 400).catch(() => false)
   const after = (await readHomeSpaceFacts(main)).local_items
   const countAfter = (await readHomeSpaceFacts(main)).my_apps.count_badge
   await screenshotTo(main, stepDir, 'removed')
-  return { passed: Boolean(gone), confirm_shown: confirmShown, before, after, count_before: countBefore, count_after: countAfter, confirm_title: confirmTitle }
+  return { passed: Boolean(gone), confirm_shown: confirmShown, confirm_clicked: confirmClicked, confirm_title_mismatch: confirmTitleMismatch, before, after, count_before: countBefore, count_after: countAfter, confirm_title: confirmTitle }
 }
 
 /**
@@ -867,32 +1543,83 @@ export async function withdrawSpaceApp(
 export interface TopbarTabReading {
   text: string
   active: boolean
+  /** 应用页签 id（= gen-ui-app-<appId>）；project 等页签与旧构建为 null。 */
+  tab_id: string | null
+  tab_type: string | null
+  /** 标识来源：topbar-tab（新构建的 data-testid 标识）或 legacy-class（旧构建类名兜底）。 */
+  source: 'topbar-tab' | 'legacy-class'
+}
+
+/** 最小 DOM 形状专用探针：读顶栏页签（自包含，CDP 与单测共用）。 */
+export function topbarTabsProbe(
+  doc: ProbeDocument & { querySelector(selector: string): ProbeElement | null },
+  cfg: { tabSelector: string; topbarSelector: string; legacySelector: string },
+): Array<{ text: string; active: boolean; tab_id: string | null; tab_type: string | null; source: 'topbar-tab' | 'legacy-class' }> {
+  const text = (el: ProbeElement): string => ((el.textContent || '')).replace(/\s+/g, ' ').trim()
+  const tabs: Array<{ text: string; active: boolean; tab_id: string | null; tab_type: string | null; source: 'topbar-tab' | 'legacy-class' }> = []
+  const tabEls = Array.from(doc.querySelectorAll(cfg.tabSelector))
+  if (tabEls.length > 0) {
+    for (const el of tabEls) {
+      tabs.push({
+        text: text(el).slice(0, 40),
+        active: el.getAttribute?.('data-active') === 'true',
+        tab_id: el.getAttribute?.('data-tab-id') ?? null,
+        tab_type: el.getAttribute?.('data-tab-type') ?? null,
+        source: 'topbar-tab',
+      })
+    }
+    return tabs
+  }
+  // 旧构建兜底：group/tab 容器 + 活跃态类名双信号（client-material-card 且 shadow-minimal；
+  // 单看类名很脆，两者同时在场才判活跃）。
+  const topbar = doc.querySelector(cfg.topbarSelector)
+  if (!topbar || !topbar.querySelectorAll) return []
+  for (const el of Array.from(topbar.querySelectorAll(cfg.legacySelector))) {
+    const className = String(el.className || '')
+    tabs.push({
+      text: text(el).slice(0, 40),
+      active: className.includes('client-material-card') && className.includes('shadow-minimal'),
+      tab_id: el.getAttribute?.('data-tab-id') ?? null,
+      tab_type: el.getAttribute?.('data-tab-type') ?? null,
+      source: 'legacy-class',
+    })
+  }
+  return tabs
 }
 
 /**
- * 读顶栏页签条（app-topbar 里的 group/tab 容器；首页页签是独立 button 不在内）。
- * 实测事实：点应用卡片的「保存到本机」会把应用作为 webapp 页签打开并**切换过去**，
- * 对话盘面留在隐藏 DOM 里（按钮读得到但矩形为零、点不了）——保存动作之后要先切回项目页签。
+ * 读顶栏页签条。首选 `[data-testid="topbar-tab"]`（带 data-tab-id/data-tab-type/data-active，
+ * dev@f12b7cec4 起）；一个都没有时退回旧构建的 group/tab 类名探针；两者都读不到返回空数组
+ * （调用方对「需要页签身份」的证据记 not_run 并写明「构建不带页签标识」）。
  */
 export async function readTopbarTabs(main: CdpSession): Promise<TopbarTabReading[]> {
-  return evaluate<TopbarTabReading[]>(main, `(() => {
-    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const topbar = document.querySelector('[data-testid="app-topbar"]')
-    if (!topbar) return []
-    return Array.from(topbar.querySelectorAll('[class*="group/tab"]')).map((el) => ({
-      text: text(el).slice(0, 40),
-      active: String(el.className || '').includes('client-material-card'),
-    }))
-  })()`).catch(() => [])
+  const cfg = { tabSelector: '[data-testid="topbar-tab"]', topbarSelector: '[data-testid="app-topbar"]', legacySelector: '[class*="group/tab"]' }
+  const expression = `(() => {
+    const doc = {
+      querySelectorAll: (sel) => document.querySelectorAll(sel),
+      querySelector: (sel) => document.querySelector(sel),
+    }
+    return (${topbarTabsProbe.toString()})(doc, ${JSON.stringify(cfg)})
+  })()`
+  return evaluate<TopbarTabReading[]>(main, expression).catch(() => [])
 }
 
-/** 按标题把顶栏页签点活（真实点击可见中心）。返回是否点到。 */
+/** 页签元素访问器的最小形状（真 DOM 与假 DOM 都满足）。 */
+interface ClickableProbeElement extends ProbeElement {
+  getAttribute?(name: string): string | null
+  className?: string
+  contains?(other: unknown): boolean
+}
+
+/** 按标题把顶栏页签点活（真实点击可见中心；topbar-tab 标识优先，旧类名兜底）。返回是否点到。 */
 export async function activateTabByTitle(main: CdpSession, title: string, timeoutMs = 15_000): Promise<boolean> {
   const finder = `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const topbar = document.querySelector('[data-testid="app-topbar"]')
-    if (!topbar) return null
-    for (const el of topbar.querySelectorAll('[class*="group/tab"]')) {
+    const candidates = [
+      ...Array.from(document.querySelectorAll('[data-testid="topbar-tab"]')),
+      ...Array.from((document.querySelector('[data-testid="app-topbar"]') || document).querySelectorAll('[class*="group/tab"]')),
+    ]
+    for (const el of candidates) {
       if (!text(el).includes(${JSON.stringify(title)})) continue
       const r = el.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) continue
@@ -937,6 +1664,18 @@ export async function backToConversationTab(main: CdpSession): Promise<{ switche
 export function spaceItemSelector(kind: 'personal' | 'enterprise', name?: string): string {
   const escaped = name === undefined ? '' : `"${name.replace(/[\\"]/g, (ch) => `\\${ch}`)}"`
   return `${SPACE_SELECTORS.spaceItem}[data-space-kind="${kind}"]${name === undefined ? '' : `[data-space-name=${escaped}]`}`
+}
+
+/** 焦点条目是否就是目标空间（M7 的回车门控；纯函数）。name 未指明时只按 kind。 */
+export function focusMatchesSpaceItem(
+  focusedKind: string | null,
+  focusedName: string | null,
+  wantKind: 'personal' | 'enterprise',
+  wantName?: string,
+): boolean {
+  if (focusedKind !== wantKind) return false
+  if (wantName && focusedName !== wantName) return false
+  return true
 }
 
 /**
@@ -1030,13 +1769,20 @@ export async function switchProductSpace(
   const itemsOpen = await evaluate<number>(main, `document.querySelectorAll(${JSON.stringify(SPACE_SELECTORS.spaceItem)}).length`).catch(() => 0)
   if (itemsOpen === 0) await key('ArrowRight', 'ArrowRight', 39)
   await sleep(600)
+  // 键盘兜底的回车门控（M7）：只有焦点条目的 kind/name 与目标匹配时才 Enter——
+  // 不匹配就无条件回车会把错误的空间切上。
+  let itemMatched = false
   for (let i = 0; i < 10; i++) {
     const focusedKind = await evaluate<string | null>(main, `((document.activeElement && document.activeElement.getAttribute('data-space-kind')) || null)`).catch(() => null)
     const focusedName = await evaluate<string | null>(main, `((document.activeElement && document.activeElement.getAttribute('data-space-name')) || null)`).catch(() => null)
-    if (focusedKind === kind && (!name || focusedName === name)) break
+    if (focusMatchesSpaceItem(focusedKind, focusedName, kind, name)) {
+      itemMatched = true
+      break
+    }
     await key('ArrowDown', 'ArrowDown', 40)
   }
-  await key('Enter', 'Enter', 13)
+  if (itemMatched) await key('Enter', 'Enter', 13)
+  else info(`键盘兜底没走到目标空间条目（kind=${kind}，name=${name ?? '任意'}），不按回车`)
   const labelByKeyboard = await waitFor<string | null>(main, '空间切换后的当前空间标签（键盘兜底）', timeoutMs, `(() => {
     const el = document.querySelector(${JSON.stringify(SPACE_SELECTORS.spaceCurrentLabel)})
     if (!el) return null
@@ -1197,50 +1943,69 @@ export async function clickGenuiCardButton(
 }
 
 /**
+ * 页内探针：从卡片标题锚点向上找带目标按钮的容器（自包含，CDP 与单测共用）。
+ * 约束（M6）：容器文字必须含本卡标题、且不含任何一个排除标题（另一张卡的标题）——
+ * 走太高走到把两张卡都包进去的容器时，宁可放弃也不点（会打到别的卡）。
+ * 返回：坐标命中 / 'scrolled'（需要滚动）/ null（没找到）/ { ambiguous: true }（容器约束不满足）。
+ */
+export function findCardButtonByTitleAnchor(
+  doc: { querySelectorAll(selector: string): ArrayLike<ProbeElement & { parentElement: ProbeElement | null }> },
+  cfg: { cardTitle: string; buttonText: string; excludeTitles: string[]; viewportHeight: number },
+): { x: number; y: number; t: string } | 'scrolled' | null | { ambiguous: true } {
+  const text = (el: ProbeElement): string => ((el.textContent || '')).replace(/\s+/g, ' ').trim()
+  const title = cfg.cardTitle
+  if (!title) return null
+  const excludes = cfg.excludeTitles.filter((t) => t && t.length > 0)
+  const anchors = Array.from(doc.querySelectorAll('span, h3')).filter((el) => text(el) === title && el.getBoundingClientRect().width > 0)
+  for (const span of anchors) {
+    let el: ProbeElement | null = span.parentElement
+    for (let i = 0; i < 8 && el; i++) {
+      const container = el as ProbeElement & { querySelectorAll(selector: string): ArrayLike<ProbeElement>; parentElement: ProbeElement | null }
+      const btn = Array.from(container.querySelectorAll('button')).find((b) => text(b) === cfg.buttonText)
+      if (btn) {
+        const containerText = text(container)
+        const hasTitle = containerText.includes(title)
+        const hasExcluded = excludes.some((t) => containerText.includes(t))
+        if (!hasTitle || hasExcluded) return { ambiguous: true }
+        const r = btn.getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) return null
+        if (r.top < 0 || r.bottom > (cfg.viewportHeight || 800)) return 'scrolled'
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2, t: text(btn).slice(0, 40) }
+      }
+      el = container.parentElement
+    }
+  }
+  return null
+}
+
+/**
  * 按卡片标题点按钮（无 webview 时的可靠圈定）：应用文件被挪走后卡片的 webview 不渲染，
  * appId 圈定与「排除另一张卡的按钮」都可能失真（实测会把同名动作点到第一张卡上）。
- * 改为按卡片头部标题圈定：从目标按钮向上找同时含标题文字的最近容器。
+ * 按卡片头部标题圈定，并要求容器含本卡标题、不含排除标题（M6）——容器分不清两张卡就
+ * 不点（返回 clicked:false 并带 ambiguous 标记）。
  */
 export async function clickGenuiCardButtonByTitle(
   main: CdpSession,
   cardTitle: string,
   buttonText: string,
   timeoutMs = 20_000,
-): Promise<{ clicked: boolean; text: string | null }> {
-  const finder = `(() => {
-    const text = (el) => ((el && el.textContent) || '').replace(/\s+/g, ' ').trim()
-    const title = ${JSON.stringify(cardTitle)}
-    if (!title) return null
-    // 从标题元素（卡片头部的 span/h3，精确等于标题）出发向上找带目标按钮的容器——
-    // 不能从按钮出发向上找「含标题的祖先」：盘面容器总包含两张卡的文字，会点到另一张卡（实测教训）。
-    const anchors = Array.from(document.querySelectorAll('span, h3')).filter((el) => text(el) === title && el.getBoundingClientRect().width > 0)
-    for (const span of anchors) {
-      let el = span.parentElement
-      for (let i = 0; i < 8 && el; i++) {
-        const btn = Array.from(el.querySelectorAll('button')).find((b) => text(b) === ${JSON.stringify(buttonText)})
-        if (btn) {
-          const r = btn.getBoundingClientRect()
-          if (r.width <= 0 || r.height <= 0) return null
-          if (r.top < 0 || r.bottom > (window.innerHeight || 800)) { btn.scrollIntoView({ block: 'center' }); return 'scrolled' }
-          const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-          const covered = !(hit === btn || btn.contains(hit) || (hit && hit.contains(btn)))
-          if (covered) return null
-          return { x: r.x + r.width / 2, y: r.y + r.height / 2, t: text(btn).slice(0, 40) }
-        }
-        el = el.parentElement
-      }
-    }
-    return null
-  })()`
+  opts: { excludeTitles?: string[] } = {},
+): Promise<{ clicked: boolean; text: string | null; ambiguous: boolean }> {
+  // viewportHeight 用页面真实值：序列化时放占位 0，再把该键替换成 window.innerHeight 表达式。
+  const expression = `(() => {
+    const doc = { querySelectorAll: (sel) => document.querySelectorAll(sel) }
+    return (${findCardButtonByTitleAnchor.toString()})(doc, ${JSON.stringify({ cardTitle, buttonText, excludeTitles: opts.excludeTitles ?? [], viewportHeight: 0 })})
+  })()`.replace('"viewportHeight":0', '"viewportHeight":(window.innerHeight||800)')
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const found = await evaluate<{ x: number; y: number; t: string } | 'scrolled' | null>(main, finder).catch(() => null)
+    const found = await evaluate<{ x: number; y: number; t: string } | 'scrolled' | 'ambiguous' | null>(main, expression).catch(() => null)
+    if (found === 'ambiguous') return { clicked: false, text: null, ambiguous: true }
     if (found && found !== 'scrolled') {
       await sleep(400)
       await clickAt(main, found.x, found.y)
-      return { clicked: true, text: found.t }
+      return { clicked: true, text: found.t, ambiguous: false }
     }
-    if (Date.now() >= deadline) return { clicked: false, text: null }
+    if (Date.now() >= deadline) return { clicked: false, text: null, ambiguous: false }
     await sleep(600)
   }
 }
@@ -1362,26 +2127,125 @@ export async function waitForCardInlineError(
 
 // ------------------------------------------------------------------ 应用文件挪走与还原（APPNAME-08）
 
-/** 从会话目录拼 genui 应用 index.html 的路径（config/workspaces/<工作区>/project-sessions/…）。 */
+/**
+ * 安全 id 记号校验（L1）：与产品 genui-app-data.ts 的 GENUI_APP_PATH_PATTERN 捕获组
+ * （`[A-Za-z0-9][A-Za-z0-9_-]*`）同模式。应用 id / 本机项 id / myapps 行 id 全按这个校验，
+ * 含 `..`、`/` 等 DNA 的字符串不进任何文件路径或选择器。
+ */
+export function isSafeIdToken(value: string | null | undefined): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)
+}
+
+/** 从会话目录拼 genui 应用 index.html 的路径；appId 不合法时返回 null（拼出来的路径可能越出应用目录）。 */
 export function genuiIndexPath(sessionDir: string | null, appId: string): string | null {
-  if (!sessionDir) return null
+  if (!sessionDir || !isSafeIdToken(appId)) return null
   return join(sessionDir, 'data', 'genui-apps', appId, 'index.html')
+}
+
+/** pending-restore 记录文件（挪走前先落盘，进程被杀也能还原；放在应用目录自身）。 */
+export function pendingRestorePath(indexPath: string): string {
+  return join(indexPath, '..', 'pending-restore.json')
+}
+
+export interface PendingRestoreRecord {
+  index_path: string
+  saved_path: string
+  moved_at: string
+}
+
+function writePendingRestore(indexPath: string, record: PendingRestoreRecord): void {
+  writeFileSync(pendingRestorePath(indexPath), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+}
+
+export function clearPendingRestore(indexPath: string): void {
+  try {
+    unlinkSync(pendingRestorePath(indexPath))
+  } catch { /* 本来就不在 */ }
+}
+
+/** 读应用目录里的 pending-restore.json（没有/读不懂返回 null）。 */
+export function readPendingRestore(indexPath: string): PendingRestoreRecord | null {
+  try {
+    const parsed = JSON.parse(readFileSync(pendingRestorePath(indexPath), 'utf8')) as PendingRestoreRecord
+    if (parsed?.index_path && parsed?.saved_path) return parsed
+    return null
+  } catch {
+    return null
+  }
+}
+
+/** 还原结果：ok 之外带说明（原位被重建时备份被清掉并说明，不再静默 false）。 */
+export interface RestoreOutcome {
+  ok: boolean
+  note?: string
+}
+
+/** 还原挪走的 index.html。原位被重建（目标已在）时：备份是我们挪出去的原文件，产品已重写原位 → 删掉备份，ok=true 带 note。 */
+export function restoreIndexHtml(savedPath: string, indexPath: string): RestoreOutcome {
+  if (!existsSync(savedPath)) {
+    return existsSync(indexPath) ? { ok: true, note: 'backup_missing_target_present' } : { ok: false, note: 'backup_missing' }
+  }
+  if (existsSync(indexPath)) {
+    // 原位被重建：留着 .away-<ts> 会污染应用目录，删掉自己的备份（还原语义已完成）。
+    unlinkSync(savedPath)
+    return { ok: true, note: 'target_rebuilt_backup_removed' }
+  }
+  renameSync(savedPath, indexPath)
+  return { ok: true }
 }
 
 /** 把 index.html 挪走（改名加后缀），返回还原所需信息；文件本来就不在时返回 null。 */
 export function moveIndexHtmlAway(indexPath: string, suffix: string): { saved_path: string } | null {
   if (!existsSync(indexPath)) return null
   const savedPath = `${indexPath}.${suffix}`
-  renameSync(indexPath, savedPath)
+  // 挪之前先落 pending-restore 记录（M8）：进程被 Ctrl-C/杀掉时下一次运行能照单还原，
+  // 不再留下孤儿 .away-<ts>。
+  writePendingRestore(indexPath, { index_path: indexPath, saved_path: savedPath, moved_at: new Date().toISOString() })
+  try {
+    renameSync(indexPath, savedPath)
+  } catch (error) {
+    clearPendingRestore(indexPath)
+    throw error
+  }
   return { saved_path: savedPath }
 }
 
-/** 还原挪走的 index.html；目标已存在时不覆盖（如实报 false）。 */
-export function restoreIndexHtml(savedPath: string, indexPath: string): boolean {
-  if (!existsSync(savedPath)) return false
-  if (existsSync(indexPath)) return false
-  renameSync(savedPath, indexPath)
-  return true
+/**
+ * 按 pending-restore.json 还原上次没还完的挪移（Ctrl-C 遗留），成功后删掉记录。
+ * 返回是否做了还原与结果说明；没有记录时 note='no_pending_record'。
+ */
+export function restoreFromPending(indexPath: string): RestoreOutcome & { record: PendingRestoreRecord | null } {
+  const record = readPendingRestore(indexPath)
+  if (!record) return { ok: true, note: 'no_pending_record', record: null }
+  const outcome = restoreIndexHtml(record.saved_path, record.index_path)
+  if (outcome.ok) clearPendingRestore(record.index_path)
+  return { ...outcome, record }
+}
+
+/**
+ * 挪移进行中的信号兜底（M8）：SIGINT/SIGTERM 时同步还原并清掉 pending 记录再退出
+ * （还原是 renameSync，同步完成）。返回 dispose（移除监听；幂等）。
+ */
+export function installRestoreSignalHandlers(indexPath: string): () => void {
+  const handler = (signal: NodeJS.Signals): void => {
+    try {
+      const record = readPendingRestore(indexPath)
+      if (record) {
+        restoreIndexHtml(record.saved_path, record.index_path)
+        clearPendingRestore(record.index_path)
+      }
+    } catch { /* 退出路径上尽力而为 */ }
+    process.exit(signal === 'SIGINT' ? 130 : 143)
+  }
+  process.on('SIGINT', handler)
+  process.on('SIGTERM', handler)
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    process.off('SIGINT', handler)
+    process.off('SIGTERM', handler)
+  }
 }
 
 /** 核对还原后的 index.html 在原位。 */
@@ -1409,7 +2273,7 @@ export async function enterProjectSession(main: CdpSession, projectId: string, s
   await evaluate(main, `(() => {
     const card = document.querySelector(${JSON.stringify(SPACE_SELECTORS.projectCard(projectId))})
     if (card) card.scrollIntoView({ block: 'center' })
-    const main0 = document.querySelector('[data-radix-scroll-area-viewport]')
+    const main0 = document.querySelector(${JSON.stringify(CHAT_AREA_SELECTORS.mainScrollViewport)})
     if (main0) main0.scrollTop = 0
     window.scrollTo(0, 0)
     return true
