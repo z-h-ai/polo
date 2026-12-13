@@ -1662,14 +1662,23 @@ export interface OpenCarrierReading {
   visible: boolean
 }
 
-/** 页内探针：读本应用 webview 载体（自包含，CDP 与单测共用）。 */
-export function carrierProbe(doc: { querySelector(selector: string): (ProbeElement & { getAttribute?(name: string): string | null }) | null }, srcNeedle: string): OpenCarrierReading | null {
-  const w = doc.querySelector('webview')
-  if (!w) return null
-  const src = w.getAttribute?.('src') ?? ''
-  if (!src.includes(srcNeedle)) return null
-  const r = w.getBoundingClientRect()
-  return { width: r.width, height: r.height, visible: r.width > 0 && r.height > 0 }
+/** 页内探针：读本应用 webview 载体（自包含，CDP 与单测共用）。
+ * 同一应用可能有两个 webview：会话内嵌卡的（常驻挂载，卡片不在当前面时恒 0x0/隐藏）
+ * 和顶层应用页签的（激活后非零）。querySelectorAll 逐个量矩形，取非零的那个；
+ * 全零时如实报 0（发版构建实跑：先抓第一个会把隐藏的内嵌卡当成载体，误报
+ * LOCAL_OPEN_CARRIER_NOT_VISIBLE）。 */
+export function carrierProbe(doc: { querySelectorAll(selector: string): ArrayLike<ProbeElement & { getAttribute?(name: string): string | null }> }, srcNeedle: string): OpenCarrierReading | null {
+  const list: Array<ProbeElement & { getAttribute?(name: string): string | null }> = Array.from(doc.querySelectorAll('webview') as ArrayLike<ProbeElement & { getAttribute?(name: string): string | null }>)
+  let zero: OpenCarrierReading | null = null
+  for (const w of list) {
+    const src = w.getAttribute?.('src') ?? ''
+    if (!src.includes(srcNeedle)) continue
+    const r = w.getBoundingClientRect()
+    const reading = { width: r.width, height: r.height, visible: r.width > 0 && r.height > 0 }
+    if (reading.visible) return reading
+    if (!zero) zero = reading
+  }
+  return zero
 }
 
 /** 「打开」证据的三态判定（R1，纯函数）。正向证据 = 页签激活翻转 + 载体非零 + guest 健康：
