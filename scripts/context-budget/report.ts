@@ -2,29 +2,39 @@
 /**
  * Context budget report (POO-351 U1) — read-only usage analyzer for Pi sessions.
  *
- * Reads `.pi-sessions/*.jsonl` conversation logs (each assistant entry carries
- * `message.usage = { input, output, cacheRead, cacheWrite, totalTokens, cost }`)
- * and reports, per request and per session:
+ * Reads `.pi-sessions/*.jsonl` conversation logs. In pi-ai (`@mariozechner/pi-ai`),
+ * every provider (Anthropic, OpenAI Completions, OpenAI Responses) normalizes
+ * `message.usage = { input, output, cacheRead, cacheWrite, totalTokens, cost }` so
+ * that `input` is **non-cached, non-cache-write input tokens** (already excluding
+ * `cacheRead` and `cacheWrite`):
  *
- *   - input / cache-hit / cache-miss (`input - cacheRead`) / output tokens
+ *   - total prompt tokens (`totalInput`) = `input + cacheRead + cacheWrite`
+ *   - cache hit (`cacheRead`)            = tokens served from prompt cache
+ *   - uncached / miss (`miss`)           = `input + cacheWrite`
+ *   - hit rate                           = `ΣcacheRead / ΣtotalInput` (always in [0, 1])
+ *
+ * Reports, per request and per session:
+ *
+ *   - totalInput / cache-hit / uncached (`miss`) / output tokens
  *   - per-user-turn start hit rate (first assistant request after each `role ===
  *     'user'` message), plus the max and total miss at turn starts
- *   - session aggregate hit rate (ΣcacheRead / Σinput) and the miss token total
- *   - the first request's input (with near-zero conversation content this
- *     approximates the fixed per-request overhead) — no fabricated numbers
+ *   - session aggregate hit rate (`ΣcacheRead / ΣtotalInput`) and the miss token total
+ *   - the first request's total prompt tokens (`input + cacheRead + cacheWrite` —
+ *     with near-zero conversation content this approximates fixed per-request
+ *     overhead) — no fabricated numbers
  *   - providers that never report cache usage (every request has
  *     `cacheRead === 0 && cacheWrite === 0`) are flagged `cacheReported: false`
  *     and the text output says so instead of presenting a hit-rate conclusion
  *
  * Optional `--capture <interceptor.log>` parses curl-formatted request bodies
  * and reports the character share of tool definitions, system prompt,
- * `<native_skill_discovery>` blocks, and conversation history. Only character
- * counts are printed — never log content.
+ * `<native_skill_discovery>` / `<skill_catalog>` blocks, and conversation history.
+ * Only character counts are printed — never log content.
  *
  * Usage:
  *   bun scripts/context-budget/report.ts <path>... [--json]
  *   bun scripts/context-budget/report.ts --compare <off-path> <on-path> [--json]
- *   bun scripts/context-budget/report.ts <path> --capture <interceptor.log> [--json]
+ *   bun scripts/context-budget/report.ts [path...] --capture <interceptor.log> [--json]
  *
  * `<path>` may be a session directory, a workspace directory, or a `.jsonl`
  * file. Directories are searched recursively for `.pi-sessions/*.jsonl`.
@@ -38,13 +48,16 @@ import { join, basename } from 'path';
 
 // ── Session usage parsing ─────────────────────────────────────────────────
 
-/** Usage fields of one assistant request. */
+/** Usage fields of one assistant request (pi-ai normalized semantics). */
 export interface SessionRequest {
+  /** Raw pi-ai `usage.input` (non-cached, non-cache-write input tokens). */
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
-  /** `input - cacheRead`, clamped at 0. */
+  /** Total prompt tokens sent to the model: `input + cacheRead + cacheWrite`. */
+  totalInput: number;
+  /** Uncached prompt tokens (not served from cache): `input + cacheWrite`. */
   miss: number;
   /** True for the first assistant request after a user message (and for the file's first request). */
   isTurnStart: boolean;
@@ -84,12 +97,15 @@ export function parseSessionRequests(content: string): SessionRequest[] {
     const cacheRead = typeof usage.cacheRead === 'number' ? usage.cacheRead : 0;
     const cacheWrite = typeof usage.cacheWrite === 'number' ? usage.cacheWrite : 0;
     const output = typeof usage.output === 'number' ? usage.output : 0;
+    const totalInput = input + cacheRead + cacheWrite;
+    const miss = input + cacheWrite;
     requests.push({
       input,
       output,
       cacheRead,
       cacheWrite,
-      miss: Math.max(0, input - cacheRead),
+      totalInput,
+      miss,
       isTurnStart: awaitingTurnStart,
       provider: typeof record.message.provider === 'string' ? record.message.provider : undefined,
       model: typeof record.message.model === 'string' ? record.message.model : undefined,
@@ -102,77 +118,94 @@ export function parseSessionRequests(content: string): SessionRequest[] {
 /** Aggregate statistics for one session file (or any list of requests). */
 export interface SessionStats {
   requestCount: number;
-  totals: { input: number; output: number; cacheRead: number; cacheWrite: number; miss: number };
-  /** ΣcacheRead / Σinput; null when there are no requests. */
+  totals: {
+    /** Sum of raw pi-ai `usage.input`. */
+    input: number;
+    /** Sum of total prompt tokens (`input + cacheRead + cacheWrite`). */
+    totalInput: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    /** Sum of uncached prompt tokens (`input + cacheWrite`). */
+    miss: number;
+  };
+  /** `ΣcacheRead / ΣtotalInput`; null when there are no requests or `ΣtotalInput === 0`. */
   aggregateHitRate: number | null;
   /**
    * False when EVERY request has cacheRead === 0 && cacheWrite === 0 — the
    * provider does not report cache usage, so no hit-rate conclusion is valid.
    */
   cacheReported: boolean;
-  /**
-   * Requests where cacheRead > input. Some providers exclude cached tokens
-   * from `input` on some rows, which makes ΣcacheRead/Σinput exceed 100%;
-   * the rate then cannot be read as a hit rate (the miss totals stay valid).
-   */
-  cacheOverreadCount: number;
   /** Turn-start rollup; null when the session has no turn-start requests. */
   turnStart: {
     count: number;
     input: number;
+    totalInput: number;
     cacheRead: number;
-    hitRate: number;
+    cacheWrite: number;
+    hitRate: number | null;
     missMax: number;
     missSum: number;
   } | null;
-  firstRequest: { input: number; cacheRead: number } | null;
+  firstRequest: { totalInput: number; input: number; cacheRead: number; cacheWrite: number; miss: number } | null;
 }
 
 export function analyzeRequests(requests: SessionRequest[]): SessionStats {
-  const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, miss: 0 };
+  const totals = { input: 0, totalInput: 0, output: 0, cacheRead: 0, cacheWrite: 0, miss: 0 };
   let turnStartCount = 0;
   let turnStartInput = 0;
+  let turnStartTotalInput = 0;
   let turnStartCacheRead = 0;
+  let turnStartCacheWrite = 0;
   let turnStartMissMax = 0;
   let turnStartMissSum = 0;
   let cacheReported = false;
-  let cacheOverreadCount = 0;
 
   for (const r of requests) {
     totals.input += r.input;
+    totals.totalInput += r.totalInput;
     totals.output += r.output;
     totals.cacheRead += r.cacheRead;
     totals.cacheWrite += r.cacheWrite;
     totals.miss += r.miss;
     if (r.cacheRead !== 0 || r.cacheWrite !== 0) cacheReported = true;
-    if (r.cacheRead > r.input) cacheOverreadCount += 1;
     if (r.isTurnStart) {
       turnStartCount += 1;
       turnStartInput += r.input;
+      turnStartTotalInput += r.totalInput;
       turnStartCacheRead += r.cacheRead;
+      turnStartCacheWrite += r.cacheWrite;
       turnStartMissMax = Math.max(turnStartMissMax, r.miss);
       turnStartMissSum += r.miss;
     }
   }
 
+  const firstReq = requests[0];
   return {
     requestCount: requests.length,
     totals,
-    aggregateHitRate: requests.length > 0 ? totals.cacheRead / totals.input : null,
+    aggregateHitRate: totals.totalInput > 0 ? totals.cacheRead / totals.totalInput : null,
     cacheReported,
-    cacheOverreadCount,
     turnStart: turnStartCount > 0
       ? {
           count: turnStartCount,
           input: turnStartInput,
+          totalInput: turnStartTotalInput,
           cacheRead: turnStartCacheRead,
-          hitRate: turnStartInput > 0 ? turnStartCacheRead / turnStartInput : null,
+          cacheWrite: turnStartCacheWrite,
+          hitRate: turnStartTotalInput > 0 ? turnStartCacheRead / turnStartTotalInput : null,
           missMax: turnStartMissMax,
           missSum: turnStartMissSum,
         }
       : null,
-    firstRequest: requests.length > 0
-      ? { input: requests[0]!.input, cacheRead: requests[0]!.cacheRead }
+    firstRequest: firstReq
+      ? {
+          totalInput: firstReq.totalInput,
+          input: firstReq.input,
+          cacheRead: firstReq.cacheRead,
+          cacheWrite: firstReq.cacheWrite,
+          miss: firstReq.miss,
+        }
       : null,
   };
 }
@@ -249,17 +282,18 @@ export function analyzeSessionFile(file: string): SessionAnalysis {
 export interface GroupTotals extends Omit<SessionStats, 'firstRequest'> {
   sessionCount: number;
   /** Representative first request: the first request of the group's first session. */
-  firstRequest: { file: string; input: number; cacheRead: number } | null;
+  firstRequest: { file: string } & NonNullable<SessionStats['firstRequest']> | null;
 }
 
 export function groupTotals(sessions: SessionAnalysis[]): GroupTotals {
-  const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, miss: 0 };
+  const totals = { input: 0, totalInput: 0, output: 0, cacheRead: 0, cacheWrite: 0, miss: 0 };
   let requestCount = 0;
   let cacheReported = false;
-  let cacheOverreadCount = 0;
   let turnStartCount = 0;
   let turnStartInput = 0;
+  let turnStartTotalInput = 0;
   let turnStartCacheRead = 0;
+  let turnStartCacheWrite = 0;
   let turnStartMissMax = 0;
   let turnStartMissSum = 0;
   const ordered = [...sessions].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
@@ -268,16 +302,18 @@ export function groupTotals(sessions: SessionAnalysis[]): GroupTotals {
   for (const s of sessions) {
     requestCount += s.requestCount;
     totals.input += s.totals.input;
+    totals.totalInput += s.totals.totalInput;
     totals.output += s.totals.output;
     totals.cacheRead += s.totals.cacheRead;
     totals.cacheWrite += s.totals.cacheWrite;
     totals.miss += s.totals.miss;
     if (s.cacheReported) cacheReported = true;
-    cacheOverreadCount += s.cacheOverreadCount;
     if (s.turnStart) {
       turnStartCount += s.turnStart.count;
       turnStartInput += s.turnStart.input;
+      turnStartTotalInput += s.turnStart.totalInput;
       turnStartCacheRead += s.turnStart.cacheRead;
+      turnStartCacheWrite += s.turnStart.cacheWrite;
       turnStartMissMax = Math.max(turnStartMissMax, s.turnStart.missMax);
       turnStartMissSum += s.turnStart.missSum;
     }
@@ -287,30 +323,31 @@ export function groupTotals(sessions: SessionAnalysis[]): GroupTotals {
     sessionCount: sessions.length,
     requestCount,
     totals,
-    aggregateHitRate: requestCount > 0 ? totals.cacheRead / totals.input : null,
+    aggregateHitRate: totals.totalInput > 0 ? totals.cacheRead / totals.totalInput : null,
     cacheReported,
-    cacheOverreadCount,
     turnStart: turnStartCount > 0
       ? {
           count: turnStartCount,
           input: turnStartInput,
+          totalInput: turnStartTotalInput,
           cacheRead: turnStartCacheRead,
-          hitRate: turnStartInput > 0 ? turnStartCacheRead / turnStartInput : null,
+          cacheWrite: turnStartCacheWrite,
+          hitRate: turnStartTotalInput > 0 ? turnStartCacheRead / turnStartTotalInput : null,
           missMax: turnStartMissMax,
           missSum: turnStartMissSum,
         }
       : null,
-    firstRequest: first?.firstRequest ? { file: first.file, input: first.firstRequest.input, cacheRead: first.firstRequest.cacheRead } : null,
+    firstRequest: first?.firstRequest ? { file: first.file, ...first.firstRequest } : null,
   };
 }
 
 const pct = (rate: number | null): string =>
   rate === null ? 'n/a' : `${(rate * 100).toFixed(1)}%`;
 
-const FIRST_REQUEST_NOTE = '首次请求输入，对话内容极少时可近似视为固定开销';
+const FORMULA_NOTE =
+  '口径: 总输入 = input + cacheRead + cacheWrite（pi-ai 的 input 已不含缓存部分）; 未命中 = input + cacheWrite; 命中率 = ΣcacheRead/Σ总输入';
+const FIRST_REQUEST_NOTE = '首次请求的总输入，对话内容极少时可近似视为固定开销';
 const NOT_REPORTED_NOTE = '服务商未上报缓存用量（无法测量）';
-const OVERREAD_NOTE =
-  '部分请求 cacheRead 大于 input（服务商把缓存命中 token 未计入 input），ΣcacheRead/Σinput 会大于 100%，不能作为命中率解读；未命中绝对值仍按 input−cacheRead 统计';
 
 /** Format one session's text block (numbers only — never conversation content). */
 export function formatSessionReport(analysis: SessionAnalysis): string {
@@ -321,25 +358,22 @@ export function formatSessionReport(analysis: SessionAnalysis): string {
     return lines.join('\n');
   }
 
-  lines.push('  #    轮  输入     命中     未命中   输出');
+  lines.push('  #    轮   总输入      命中    未命中     输出');
   const requests = analysis.requests;
   requests.forEach((r, i) => {
     lines.push(
       `  ${String(i + 1).padStart(2)}   ${r.isTurnStart ? '●' : '·'}   ` +
-      `${String(r.input).padStart(7)}  ${String(r.cacheRead).padStart(7)}  ` +
-      `${String(r.miss).padStart(7)}  ${String(r.output).padStart(7)}`
+      `${String(r.totalInput).padStart(8)}  ${String(r.cacheRead).padStart(8)}  ` +
+      `${String(r.miss).padStart(8)}  ${String(r.output).padStart(8)}`
     );
   });
 
   if (analysis.cacheReported) {
     lines.push(
-      `  聚合: 输入 ${analysis.totals.input}, 命中 ${analysis.totals.cacheRead} (${pct(analysis.aggregateHitRate)}), 未命中 ${analysis.totals.miss} tokens`
+      `  聚合: 总输入 ${analysis.totals.totalInput}, 命中 ${analysis.totals.cacheRead} (${pct(analysis.aggregateHitRate)}), 未命中 ${analysis.totals.miss} tokens`
     );
-    if (analysis.cacheOverreadCount > 0) {
-      lines.push(`  ⚠ ${OVERREAD_NOTE}（${analysis.cacheOverreadCount} 个请求）。`);
-    }
   } else {
-    lines.push(`  聚合: 输入 ${analysis.totals.input}, 未命中 ${analysis.totals.miss} tokens`);
+    lines.push(`  聚合: 总输入 ${analysis.totals.totalInput}, 未命中 ${analysis.totals.miss} tokens`);
     lines.push(`  ⚠ ${NOT_REPORTED_NOTE}：该会话所有请求 cacheRead=0 且 cacheWrite=0，不给出缓存命中率结论。`);
   }
   if (analysis.turnStart) {
@@ -348,14 +382,14 @@ export function formatSessionReport(analysis: SessionAnalysis): string {
     const rateText = analysis.cacheReported ? pct(analysis.turnStart.hitRate) : '无法测量';
     lines.push(
       `  轮次起点: ${analysis.turnStart.count} 个, 命中率 ${rateText} ` +
-      `(命中 ${analysis.turnStart.cacheRead}/${analysis.turnStart.input}), 未命中最大 ${analysis.turnStart.missMax}, 未命中合计 ${analysis.turnStart.missSum}`
+      `(命中 ${analysis.turnStart.cacheRead}/${analysis.turnStart.totalInput}), 未命中最大 ${analysis.turnStart.missMax}, 未命中合计 ${analysis.turnStart.missSum}`
     );
   } else {
     lines.push('  轮次起点: 无');
   }
   if (analysis.firstRequest) {
     lines.push(
-      `  首次请求: 输入 ${analysis.firstRequest.input}, 缓存命中 ${analysis.firstRequest.cacheRead} —— ${FIRST_REQUEST_NOTE}`
+      `  首次请求: 总输入 ${analysis.firstRequest.totalInput} (命中 ${analysis.firstRequest.cacheRead}, 未命中 ${analysis.firstRequest.miss}) —— ${FIRST_REQUEST_NOTE}`
     );
   }
   return lines.join('\n');
@@ -376,13 +410,10 @@ export function formatReport(result: ReportResult): string {
   const t = result.totals;
   lines.push('── 汇总 ──');
   lines.push(
-    `  文件 ${t.sessionCount}, 请求 ${t.requestCount}, 输入合计 ${t.totals.input}, 命中合计 ${t.totals.cacheRead}, 未命中合计 ${t.totals.miss} tokens`
+    `  文件 ${t.sessionCount}, 请求 ${t.requestCount}, 总输入 ${t.totals.totalInput}, 命中合计 ${t.totals.cacheRead}, 未命中合计 ${t.totals.miss} tokens`
   );
   if (t.cacheReported) {
     lines.push(`  聚合命中率 ${pct(t.aggregateHitRate)}`);
-    if (t.cacheOverreadCount > 0) {
-      lines.push(`  ⚠ ${OVERREAD_NOTE}（${t.cacheOverreadCount} 个请求）。`);
-    }
   } else {
     lines.push(`  聚合命中率: ${NOT_REPORTED_NOTE}`);
   }
@@ -395,8 +426,11 @@ export function formatReport(result: ReportResult): string {
     lines.push('  轮次起点: 无');
   }
   if (t.firstRequest) {
-    lines.push(`  首次请求: 输入 ${t.firstRequest.input}, 缓存命中 ${t.firstRequest.cacheRead} —— ${FIRST_REQUEST_NOTE}`);
+    lines.push(
+      `  首次请求: 总输入 ${t.firstRequest.totalInput} (命中 ${t.firstRequest.cacheRead}, 未命中 ${t.firstRequest.miss}) —— ${FIRST_REQUEST_NOTE}`
+    );
   }
+  lines.push(`  ${FORMULA_NOTE}`);
   return lines.join('\n');
 }
 
@@ -413,20 +447,18 @@ export function formatCompare(off: GroupTotals, on: GroupTotals): string {
     t.turnStart ? (t.cacheReported && t.turnStart.hitRate !== null ? pct(t.turnStart.hitRate) : '无法测量') : '无';
   row('文件数', String(off.sessionCount), String(on.sessionCount));
   row('请求数', String(off.requestCount), String(on.requestCount));
-  row('输入合计', String(off.totals.input), String(on.totals.input));
+  row('总输入合计', String(off.totals.totalInput), String(on.totals.totalInput));
   row('缓存命中合计', String(off.totals.cacheRead), String(on.totals.cacheRead));
   row('未命中合计', String(off.totals.miss), String(on.totals.miss));
   row('聚合命中率', rateCell(off), rateCell(on));
   row('轮次起点命中率', turnRateCell(off), turnRateCell(on));
   row('轮次起点未命中最大', String(off.turnStart?.missMax ?? 0), String(on.turnStart?.missMax ?? 0));
   row('轮次起点未命中合计', String(off.turnStart?.missSum ?? 0), String(on.turnStart?.missSum ?? 0));
-  row('首次请求输入', String(off.firstRequest?.input ?? 'n/a'), String(on.firstRequest?.input ?? 'n/a'));
+  row('首次请求总输入', String(off.firstRequest?.totalInput ?? 'n/a'), String(on.firstRequest?.totalInput ?? 'n/a'));
   if (!off.cacheReported || !on.cacheReported) {
     lines.push(`  ⚠ ${NOT_REPORTED_NOTE}的组不给命中率结论。`);
   }
-  if (off.cacheOverreadCount + on.cacheOverreadCount > 0) {
-    lines.push(`  ⚠ ${OVERREAD_NOTE}（关闭 ${off.cacheOverreadCount} / 开启 ${on.cacheOverreadCount} 个请求）。`);
-  }
+  lines.push(`  ${FORMULA_NOTE}`);
   return lines.join('\n');
 }
 
@@ -439,7 +471,8 @@ export interface CaptureAnalysis {
   percent: { tools: number; system: number; skillDiscovery: number; history: number };
 }
 
-const SKILL_BLOCK_RE = /<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>/g;
+/** Matches both legacy `<native_skill_discovery>` and POO-350 `<skill_catalog>` blocks. */
+const SKILL_BLOCK_RE = /<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>|<skill_catalog>[\s\S]*?<\/skill_catalog>/g;
 
 /** Join the text fields of a message content (string or list of parts). */
 function messageText(content: unknown): string {
@@ -489,14 +522,28 @@ export function analyzeCaptureBodies(bodies: Record<string, unknown>[]): Capture
     if (Array.isArray(body.tools)) {
       for (const tool of body.tools) chars.tools += JSON.stringify(tool).length;
     }
-    // Anthropic-style top-level system string and OpenAI-style system messages
-    // both land in the system bucket.
+    // Anthropic top-level `system` (string or block array), OpenAI Responses
+    // `instructions`, and OpenAI Completions `role: 'system' | 'developer'`
+    // messages all land in the system bucket.
     const texts: Array<{ role: string; text: string }> = [];
-    if (typeof body.system === 'string') texts.push({ role: 'system', text: body.system });
+    if (typeof body.system === 'string' || Array.isArray(body.system)) {
+      texts.push({ role: 'system', text: messageText(body.system) });
+    }
+    if (typeof body.instructions === 'string') {
+      texts.push({ role: 'system', text: body.instructions });
+    }
     if (Array.isArray(body.messages)) {
       for (const msg of body.messages as Array<{ role?: unknown; content?: unknown }>) {
         if (!msg || typeof msg !== 'object') continue;
         texts.push({ role: typeof msg.role === 'string' ? msg.role : 'unknown', text: messageText(msg.content) });
+      }
+    }
+    if (Array.isArray(body.input)) {
+      for (const item of body.input as Array<{ role?: unknown; content?: unknown; output?: unknown }>) {
+        if (!item || typeof item !== 'object') continue;
+        const role = typeof item.role === 'string' ? item.role : 'unknown';
+        const text = item.content !== undefined ? messageText(item.content) : messageText(item.output);
+        if (text) texts.push({ role, text });
       }
     }
     for (const { role, text } of texts) {
@@ -504,7 +551,7 @@ export function analyzeCaptureBodies(bodies: Record<string, unknown>[]): Capture
         chars.skillDiscovery += match.length;
       }
       const rest = text.replace(SKILL_BLOCK_RE, '');
-      if (role === 'system') chars.system += rest.length;
+      if (role === 'system' || role === 'developer') chars.system += rest.length;
       else chars.history += rest.length;
     }
   }
@@ -539,7 +586,7 @@ export function formatCapture(analysis: CaptureAnalysis): string {
     lines.push(`  ${label.padEnd(16)}  ${String(n).padEnd(10)}${p.toFixed(1)}%`);
   row('工具定义', analysis.chars.tools, analysis.percent.tools);
   row('系统提示词', analysis.chars.system, analysis.percent.system);
-  row('技能发现块', analysis.chars.skillDiscovery, analysis.percent.skillDiscovery);
+  row('技能目录/发现块', analysis.chars.skillDiscovery, analysis.percent.skillDiscovery);
   row('历史', analysis.chars.history, analysis.percent.history);
   lines.push(`  合计 ${analysis.chars.total}`);
   return lines.join('\n');
@@ -587,7 +634,7 @@ function printUsage(): string {
     '  <路径>: 会话目录、工作区目录或 .jsonl 文件（目录递归找 .pi-sessions/*.jsonl）',
     '  --json                     输出机器可读 JSON',
     '  --compare <关闭态> <开启态> 两态对比（可重复给出多对路径，按关闭/开启两组汇总并排输出）',
-    '  --capture <interceptor.log> 解析请求体，输出工具定义/系统提示词/技能发现块/历史的字符占比',
+    '  --capture <interceptor.log> 解析请求体，输出工具定义/系统提示词/技能目录/历史的字符占比（可单独使用或与 <路径> 并用）',
   ].join('\n');
 }
 
@@ -630,7 +677,7 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  if (args.capture) {
+  if (args.capture && args.paths.length === 0) {
     const logText = readFileSync(args.capture, 'utf-8');
     const analysis = analyzeCaptureLog(logText);
     if (args.json) {
@@ -647,10 +694,15 @@ async function main(): Promise<number> {
   }
 
   const report = analyzePathsIntoReport(args.paths);
+  const capture = args.capture ? analyzeCaptureLog(readFileSync(args.capture, 'utf-8')) : undefined;
   if (args.json) {
-    console.log(JSON.stringify(report, null, 2));
+    console.log(JSON.stringify(capture ? { ...report, capture } : report, null, 2));
   } else {
     console.log(formatReport(report));
+    if (capture) {
+      console.log('');
+      console.log(formatCapture(capture));
+    }
   }
   return 0;
 }

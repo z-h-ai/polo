@@ -63,12 +63,13 @@ function writeSessionFile(relPath: string, entries: unknown[]): string {
   return full
 }
 
-// Session A: 2 user turns, 4 requests. Turn starts are requests 1 and 3.
+// Session A: 2 user turns, 4 requests (pi-ai normalized usage: `input` already
+// excludes `cacheRead` and `cacheWrite`). Turn starts are requests 1 and 3.
 const SESSION_A_REQUESTS = [
-  { input: 26316, output: 139, cacheRead: 0, cacheWrite: 0 }, // turn start
-  { input: 3000, output: 100, cacheRead: 2500, cacheWrite: 0 },
-  { input: 28000, output: 200, cacheRead: 26000, cacheWrite: 0 }, // turn start
-  { input: 3200, output: 80, cacheRead: 3100, cacheWrite: 400 },
+  { input: 18774, output: 139, cacheRead: 8832, cacheWrite: 0 }, // turn start: total=27606, miss=18774
+  { input: 500, output: 100, cacheRead: 27500, cacheWrite: 0 }, // total=28000, miss=500 (cacheRead > input is normal!)
+  { input: 2000, output: 200, cacheRead: 26000, cacheWrite: 0 }, // turn start: total=28000, miss=2000
+  { input: 100, output: 80, cacheRead: 27500, cacheWrite: 400 }, // total=28000, miss=500 (input + cacheWrite)
 ]
 const sessionAFile = writeSessionFile('ws/sessions/sess-a/.pi-sessions/a.jsonl', [
   userEntry(),
@@ -109,10 +110,10 @@ describe('parseSessionRequests', () => {
     const requests = parseSessionRequests(readFileSync(file, 'utf-8'))
     expect(requests.length).toBe(4)
     expect(requests.map((r) => r.isTurnStart)).toEqual([true, false, true, false])
-    expect(requests[0]).toMatchObject({ input: 26316, output: 139, cacheRead: 0, miss: 26316 })
-    expect(requests[1]).toMatchObject({ input: 3000, cacheRead: 2500, miss: 500 })
-    expect(requests[2]).toMatchObject({ input: 28000, cacheRead: 26000, miss: 2000 })
-    expect(requests[3]).toMatchObject({ input: 3200, cacheRead: 3100, cacheWrite: 400, miss: 100 })
+    expect(requests[0]).toMatchObject({ input: 18774, output: 139, cacheRead: 8832, totalInput: 27606, miss: 18774 })
+    expect(requests[1]).toMatchObject({ input: 500, cacheRead: 27500, totalInput: 28000, miss: 500 })
+    expect(requests[2]).toMatchObject({ input: 2000, cacheRead: 26000, totalInput: 28000, miss: 2000 })
+    expect(requests[3]).toMatchObject({ input: 100, cacheRead: 27500, cacheWrite: 400, totalInput: 28000, miss: 500 })
   })
 
   it('treats a file that opens with an assistant request as a turn start, tolerates malformed lines', () => {
@@ -133,39 +134,51 @@ describe('parseSessionRequests', () => {
 describe('analyzeRequests / analyzeSessionFile (session A)', () => {
   const analysis = analyzeSessionFile(sessionAFile)
 
-  it('computes the per-request numbers', () => {
+  it('computes the per-request numbers (pi-ai normalized semantics)', () => {
     expect(analysis.requestCount).toBe(4)
-    expect(analysis.requests.map((r) => r.miss)).toEqual([26316, 500, 2000, 100])
+    expect(analysis.requests.map((r) => r.totalInput)).toEqual([27606, 28000, 28000, 28000])
+    expect(analysis.requests.map((r) => r.miss)).toEqual([18774, 500, 2000, 500])
   })
 
-  it('aggregates the session: hit rate is ΣcacheRead/Σinput, miss total is the absolute Σ(input−cacheRead)', () => {
+  it('aggregates the session: hit rate is ΣcacheRead/ΣtotalInput (always in [0,1]), miss is Σ(input+cacheWrite)', () => {
     expect(analysis.totals).toEqual({
-      input: 60516, // 26316+3000+28000+3200
+      input: 21374, // 18774+500+2000+100
+      totalInput: 111606, // 27606+28000+28000+28000
       output: 519, // 139+100+200+80
-      cacheRead: 31600, // 0+2500+26000+3100
+      cacheRead: 89832, // 8832+27500+26000+27500
       cacheWrite: 400,
-      miss: 28916, // 26316+500+2000+100
+      miss: 21774, // 18774+500+2000+500
     })
-    expect(analysis.aggregateHitRate).toBeCloseTo(31600 / 60516, 12)
+    expect(analysis.totals.miss + analysis.totals.cacheRead).toBe(analysis.totals.totalInput)
+    expect(analysis.aggregateHitRate).toBeCloseTo(89832 / 111606, 12)
+    expect(analysis.aggregateHitRate!).toBeLessThanOrEqual(1)
     expect(analysis.cacheReported).toBe(true)
   })
 
   it('identifies turn starts and their hit rate, max and total miss', () => {
     expect(analysis.turnStart).toEqual({
       count: 2,
-      input: 54316, // 26316+28000
-      cacheRead: 26000,
-      hitRate: 26000 / 54316,
-      missMax: 26316,
-      missSum: 28316, // 26316+2000
+      input: 20774, // 18774+2000
+      totalInput: 55606, // 27606+28000
+      cacheRead: 34832, // 8832+26000
+      cacheWrite: 0,
+      hitRate: 34832 / 55606,
+      missMax: 18774,
+      missSum: 20774, // 18774+2000
     })
   })
 
-  it('reports the first request as the fixed-overhead estimate without inventing numbers', () => {
-    expect(analysis.firstRequest).toEqual({ input: 26316, cacheRead: 0 })
+  it('reports the first request totalInput as the fixed-overhead estimate without inventing numbers', () => {
+    expect(analysis.firstRequest).toEqual({
+      totalInput: 27606,
+      input: 18774,
+      cacheRead: 8832,
+      cacheWrite: 0,
+      miss: 18774,
+    })
     const text = formatReport(analyzePathsIntoReport([sessionAFile]))
-    expect(text).toContain('首次请求输入，对话内容极少时可近似视为固定开销')
-    expect(text).toContain('输入 26316, 缓存命中 0')
+    expect(text).toContain('首次请求的总输入，对话内容极少时可近似视为固定开销')
+    expect(text).toContain('总输入 27606 (命中 8832, 未命中 18774)')
   })
 })
 
@@ -185,29 +198,30 @@ describe('provider that never reports cache usage (session B)', () => {
     expect(text).toContain('聚合命中率: 服务商未上报缓存用量（无法测量）')
   })
 
-  it('a session with cacheWrite>0 but cacheRead=0 still counts as reported', () => {
+  it('a session with cacheWrite>0 but cacheRead=0 still counts as reported and counts cacheWrite as miss', () => {
     const stats = analyzeRequests([
-      { input: 100, output: 1, cacheRead: 0, cacheWrite: 50, miss: 100, isTurnStart: true },
+      { input: 100, output: 1, cacheRead: 0, cacheWrite: 50, totalInput: 150, miss: 150, isTurnStart: true },
     ])
     expect(stats.cacheReported).toBe(true)
+    expect(stats.totals.miss).toBe(150)
+    expect(stats.aggregateHitRate).toBe(0)
   })
 
-  it('requests where cacheRead > input are counted and annotated (provider accounting quirk)', () => {
-    const stats = analyzeRequests([
-      { input: 3166, output: 280, cacheRead: 27904, cacheWrite: 0, miss: 0, isTurnStart: true },
-      { input: 41860, output: 836, cacheRead: 8832, cacheWrite: 0, miss: 33028, isTurnStart: true },
-    ])
-    expect(stats.cacheOverreadCount).toBe(1)
-    // Raw aggregate stays as computed (ΣcacheRead/Σinput > 100% here).
-    expect(stats.aggregateHitRate).toBeCloseTo((27904 + 8832) / (3166 + 41860), 12)
-    const file = writeSessionFile('overread/.pi-sessions/overread.jsonl', [
-      userEntry(),
-      assistantEntry({ input: 3166, output: 280, cacheRead: 27904, cacheWrite: 0 }),
-    ])
-    const text = formatReport(analyzePathsIntoReport([file]))
-    expect(text).toContain('cacheRead 大于 input')
-    expect(text).toContain('不能作为命中率解读')
-    expect(text).toContain('（1 个请求）')
+  it('high cache-hit rows where cacheRead > input yield hitRate strictly in (0.5, 1]', () => {
+    const reqs = parseSessionRequests(
+      [
+        JSON.stringify(userEntry()),
+        JSON.stringify(assistantEntry({ input: 3166, output: 280, cacheRead: 27904, cacheWrite: 0 })),
+        JSON.stringify(userEntry()),
+        JSON.stringify(assistantEntry({ input: 1000, output: 200, cacheRead: 30000, cacheWrite: 0 })),
+      ].join('\n')
+    )
+    const stats = analyzeRequests(reqs)
+    expect(stats.totals.totalInput).toBe(3166 + 27904 + 1000 + 30000)
+    expect(stats.totals.miss).toBe(4166)
+    expect(stats.aggregateHitRate).toBeCloseTo((27904 + 30000) / (3166 + 27904 + 1000 + 30000), 12)
+    expect(stats.aggregateHitRate!).toBeGreaterThan(0.9)
+    expect(stats.aggregateHitRate!).toBeLessThanOrEqual(1)
   })
 })
 
@@ -245,9 +259,9 @@ describe('--compare group aggregation', () => {
   ])
   const onFile = writeSessionFile('cmp/on/.pi-sessions/on.jsonl', [
     userEntry(),
-    assistantEntry({ input: 5000, output: 50, cacheRead: 4800, cacheWrite: 0 }),
+    assistantEntry({ input: 200, output: 50, cacheRead: 4800, cacheWrite: 0 }),
     userEntry(),
-    assistantEntry({ input: 6000, output: 60, cacheRead: 5900, cacheWrite: 0 }),
+    assistantEntry({ input: 100, output: 60, cacheRead: 5900, cacheWrite: 0 }),
   ])
 
   it('aggregates each group and renders them side by side', () => {
@@ -255,9 +269,27 @@ describe('--compare group aggregation', () => {
     const on = groupTotals([analyzeSessionFile(onFile)])
 
     expect(off.aggregateHitRate).toBe(0)
-    expect(off.turnStart).toEqual({ count: 2, input: 11000, cacheRead: 0, hitRate: 0, missMax: 6000, missSum: 11000 })
+    expect(off.turnStart).toEqual({
+      count: 2,
+      input: 11000,
+      totalInput: 11000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      hitRate: 0,
+      missMax: 6000,
+      missSum: 11000,
+    })
     expect(on.aggregateHitRate).toBeCloseTo(10700 / 11000, 12)
-    expect(on.turnStart).toEqual({ count: 2, input: 11000, cacheRead: 10700, hitRate: 10700 / 11000, missMax: 200, missSum: 300 })
+    expect(on.turnStart).toEqual({
+      count: 2,
+      input: 300,
+      totalInput: 11000,
+      cacheRead: 10700,
+      cacheWrite: 0,
+      hitRate: 10700 / 11000,
+      missMax: 200,
+      missSum: 300,
+    })
 
     const text = formatCompare(off, on)
     expect(text).toContain('两态对比（关闭 vs 开启）')
@@ -363,13 +395,29 @@ describe('--capture request-body composition', () => {
     const text = formatCapture(analysis)
     expect(text).toContain('工具定义')
     expect(text).toContain('系统提示词')
-    expect(text).toContain('技能发现块')
+    expect(text).toContain('技能目录/发现块')
     expect(text).toContain('历史')
     expect(text).toContain(String(analysis.chars.total))
     // Content from the log bodies must never appear in the output.
     expect(text).not.toContain('TOPSECRETWORD')
     expect(text).not.toContain('DISCOVERYBODY')
     expect(text).not.toContain('Polo AI. System prompt body')
+  })
+
+  it('recognizes Anthropic array-style system blocks and <skill_catalog> blocks', () => {
+    const catalogBlock = '<skill_catalog>alpha: one-liner</skill_catalog>'
+    const anthropicBody = {
+      system: [
+        { type: 'text', text: 'System block text.' },
+        { type: 'text', text: catalogBlock },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ name: 'load_tools' }],
+    }
+    const result = analyzeCaptureLog(curlLine(anthropicBody))
+    expect(result.chars.system).toBe('System block text.'.length)
+    expect(result.chars.skillDiscovery).toBe(catalogBlock.length)
+    expect(result.chars.history).toBe('hi'.length)
   })
 
   it('tolerates torn lines and counts them as unparsed', () => {
@@ -395,7 +443,7 @@ describe('CLI end-to-end', () => {
     const parsed = JSON.parse(run.stdout.toString())
     expect(parsed.sessions.length).toBe(2)
     expect(parsed.totals.requestCount).toBe(5) // 4 + 1
-    expect(parsed.totals.totals.input).toBe(60516 + 1234)
+    expect(parsed.totals.totals.totalInput).toBe(111606 + 1234)
     expect(parsed.sessions.find((s: { file: string }) => s.file.endsWith('b.jsonl')).cacheReported).toBe(false)
   })
 
@@ -409,7 +457,31 @@ describe('CLI end-to-end', () => {
     const text = run.stdout.toString()
     expect(text).toContain('上下文用量报告')
     expect(text).toContain('轮次起点')
-    expect(text).toContain('52.2%') // 31600/60516
+    expect(text).toContain('80.5%') // 89832/111606
+  })
+
+  it('supports combining <path> with --capture <interceptor.log>', () => {
+    const logFile = join(tmpRoot, 'combined-interceptor.log')
+    const sampleBody = {
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'hi' },
+      ],
+      tools: [{ name: 't1' }],
+    }
+    writeFileSync(logFile, curlLine(sampleBody) + '\n', 'utf-8')
+    const run = Bun.spawnSync(
+      [process.execPath, scriptPath, join(tmpRoot, 'ws/sessions/sess-a'), '--capture', logFile, '--json'],
+      {
+        cwd: join(import.meta.dir, '..', '..'),
+        stdout: 'pipe',
+        stderr: 'pipe',
+      }
+    )
+    expect(run.exitCode).toBe(0)
+    const parsed = JSON.parse(run.stdout.toString())
+    expect(parsed.sessions.length).toBe(1)
+    expect(parsed.capture.requestCount).toBe(1)
   })
 
   it('exits non-zero with a message for a bad path', () => {
