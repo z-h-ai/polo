@@ -35,7 +35,8 @@
  * "not known yet", not "unconfigured": those events are queued (bounded by
  * the cap) and the flush re-resolves the URL lazily, so first-launch events
  * are mirrored once the config exists. A readable "no admin URL" stays
- * inert, exactly as the card specifies.
+ * inert, exactly as the card specifies — and a config that stays unreadable
+ * gives up after 60 failed passes with one record (round 2, N10).
  */
 import { AdminClient } from '@polo-ai/shared/admin'
 import type { ClientErrorEventPayload, ClientErrorsReceipt } from '@polo-ai/shared/admin'
@@ -54,12 +55,17 @@ export const ERROR_EVENT_SINK_MAX_PER_SIGNATURE_PER_HOUR = 5
 /** How long one signature's hourly window lasts. */
 const SIGNATURE_WINDOW_MS = 60 * 60 * 1000
 /**
- * POO-343 review (P3): above this many live signature windows, enqueue sweeps
- * the expired ones so a process that sees thousands of distinct signatures
- * cannot accumulate windows forever — the same bound the diagnostic log's
- * coalescer applies to its buckets (`COALESCE_BUCKET_SWEEP_THRESHOLD`).
+ * The hard cap on LIVE signature windows (POO-343 review round 2, N8): past
+ * it, a further NEW signature's event is dropped and counted in
+ * `droppedEvents` — 200,000 distinct signatures would otherwise grow the
+ * map to ~252 MB and make every enqueue scan it. Events whose window
+ * already exists keep flowing (up to their hourly allowance). The same
+ * number is the sweep trigger: at the cap the enqueue sweeps the expired
+ * windows first, so they make room instead of locking the cap shut.
  */
-const SIGNATURE_WINDOW_SWEEP_THRESHOLD = 512
+const SIGNATURE_WINDOW_LIVE_CAP = 512
+/** The diagnostic code for an event dropped by that cap. */
+const SIGNATURE_WINDOW_CAP_CODE = 'signature_window_cap'
 /** The mirror keeps the first N frames of the stack. */
 export const ERROR_EVENT_SINK_MAX_STACK_FRAMES = 5
 /** The mirrored stack is capped at this many characters. */
@@ -92,6 +98,17 @@ const TAG_ALLOWLIST: ReadonlySet<string> = new Set([
 const SINK_LOCAL_FAILURE_CODE = 'NETWORK_ERROR'
 /** A background mirror waits less than the feedback package's 30 s. */
 const DEFAULT_SINK_REQUEST_TIMEOUT_MS = 15_000
+
+/**
+ * POO-343 review round 2 (N10): a permanently unreadable config used to
+ * retry every 10 s for the life of the process, silently. One coalesced
+ * record the first time the resolver throws; after this many failed passes
+ * (≈ 10 minutes at the flush cadence) the queue is dropped with one record
+ * and the sink stays inert for unreadable configs until a resolver read
+ * succeeds again.
+ */
+const UNREADABLE_URL_GIVE_UP_AFTER = 60
+const UNREADABLE_URL_FAILURE_CODE = 'admin_url_unreadable'
 
 /**
  * The flush/enqueue-time URL resolution (POO-343 review P3): `ready` carries
@@ -204,6 +221,10 @@ let queue: ClientErrorEventPayload[] = []
 let signatureWindows = new Map<string, { windowStart: number; count: number }>()
 let flushTimer: ReturnType<typeof setTimeout> | undefined
 let flushing = false
+/** Consecutive flush passes whose admin-URL resolver threw (round 2, N10). */
+let unreadableUrlAttempts = 0
+/** Whether the sink gave up on an unreadable config for this run (N10). */
+let adminUrlUnreadable = false
 
 export function initErrorEventSink(overrides: Partial<ErrorEventSinkPorts> = {}): void {
   // The spread of a `Partial` leaves `| undefined` on each property; the
@@ -247,6 +268,8 @@ export function resetErrorEventSinkForTests(initialized = false, overrides: Part
   clearErrorEventSinkQueue()
   signatureWindows = new Map()
   flushing = false
+  unreadableUrlAttempts = 0
+  adminUrlUnreadable = false
   sinkInitialized = initialized
   ports = { ...defaultPorts, ...overrides }
 }
@@ -295,14 +318,17 @@ function hasSignatureAllowance(signature: string, now: number): boolean {
 }
 
 /**
- * POO-343 review (P3): delete every expired signature window once too many
- * are live. A dropped window only reopens a fresh allowance — the hourly
- * ceilings still hold for every window that has not expired — and there is
- * nothing to close out (dropped events carry no record, unlike the
- * diagnostic log's coalescer).
+ * Delete the expired signature windows once the map is at the live cap
+ * (round 2, N8). A dropped window only reopens a fresh allowance — the
+ * hourly ceilings still hold for every window that has not expired — and
+ * there is nothing to close out (dropped events carry no record, unlike the
+ * diagnostic log's coalescer). Below the cap the scan would cost more than
+ * the leak it prevents; at the cap the scan is bounded (≤ 512 entries) and
+ * the expired windows it deletes make room for fresh signatures, so a cap
+ * full of dead windows can never lock new signatures out for good.
  */
 function sweepExpiredSignatureWindows(now: number): void {
-  if (signatureWindows.size <= SIGNATURE_WINDOW_SWEEP_THRESHOLD) return
+  if (signatureWindows.size < SIGNATURE_WINDOW_LIVE_CAP) return
   for (const [signature, window] of signatureWindows) {
     if (now - window.windowStart >= SIGNATURE_WINDOW_MS) signatureWindows.delete(signature)
   }
@@ -436,20 +462,40 @@ export function compactSinkErrorEvent(event: SinkErrorEvent): ClientErrorEventPa
 export function enqueueErrorEvent(event: SinkErrorEvent): void {
   if (!sinkInitialized || !ports.isPackagedBuild()) return
   try {
-    // The mirror is error-level by definition; anything else stays RUM-only.
-    const level = levelOf(event)
-    if (level !== 'error' && level !== 'fatal') return
+    // The mirror is error-level by definition, and the RAW level decides
+    // (round 2, N9): `levelOf` maps unknown levels onto 'error' for the wire
+    // shape, which must not widen what the mirror admits — an event carrying
+    // some other level (or none) stays RUM-only.
+    const rawLevel = typeof event.level === 'string' ? event.level : undefined
+    if (rawLevel !== 'error' && rawLevel !== 'fatal') return
     if (!ports.isReportingEnabled()) return
     // The same resolution the feedback flow uses — through the read-only
     // loader (an early capture must not repair config state). A readable
     // "no admin URL" ⇒ inert; an unreadable config ⇒ queue for the flush's
-    // lazy re-resolution.
-    if (resolveSinkAdminUrl(ports.resolveAdminUrlReadonly).kind === 'unconfigured') return
+    // lazy re-resolution — unless that run already gave up on it (N10).
+    const resolution = resolveSinkAdminUrl(ports.resolveAdminUrlReadonly)
+    if (resolution.kind === 'unconfigured') return
+    if (resolution.kind === 'unreadable' && adminUrlUnreadable) return
+    if (resolution.kind === 'ready') {
+      // A resolver that reads again re-arms the lazy retry (round 2, N10).
+      unreadableUrlAttempts = 0
+      adminUrlUnreadable = false
+    }
 
     const payload = compactSinkErrorEvent(event)
+    // An event that says nothing the server could group is not queued.
+    if (payload.message.length === 0) return
     const now = Date.now()
     sweepExpiredSignatureWindows(now)
     const signature = signatureOf(payload)
+    const window = signatureWindows.get(signature)
+    const opensNewWindow = !window || now - window.windowStart >= SIGNATURE_WINDOW_MS
+    if (opensNewWindow && signatureWindows.size >= SIGNATURE_WINDOW_LIVE_CAP) {
+      // Round 2 (N8): the sweep above made room where it could; the rest is
+      // the hard cap on live windows. Dropped here, counted in the record.
+      recordSinkFailure({ errorCode: SIGNATURE_WINDOW_CAP_CODE, droppedEvents: 1 })
+      return
+    }
     if (!hasSignatureAllowance(signature, now)) return
     countSignature(signature, now)
 
@@ -486,7 +532,10 @@ function armFlushTimer(): void {
  * into the unhandledRejection handler, which captures (and mirrors) it again.
  * A thrown resolver rides the batch out instead: the batch goes back to the
  * front of the queue and the next timer pass retries — the first-launch
- * events are mirrored once the config exists (POO-343 review P3).
+ * events are mirrored once the config exists (POO-343 review P3). Round 2
+ * (N10): one `admin_url_unreadable` record when the throwing starts, and
+ * after 60 failed passes the queue is dropped and the sink goes inert for
+ * unreadable configs instead of retrying silently forever.
  */
 export async function flushErrorEventQueue(): Promise<void> {
   if (flushing || !sinkInitialized || !ports.isPackagedBuild()) return
@@ -502,11 +551,25 @@ export async function flushErrorEventQueue(): Promise<void> {
       if (resolution.kind === 'unreadable') {
         // Config not readable yet (or broken): the batch goes back to the
         // front and this flush stops — the next timer pass retries lazily.
-        // No failure record: nothing was attempted, and the config may
-        // simply not exist yet on a first launch.
+        // Round 2 (N10): ONE coalesced record the first time the resolver
+        // throws; after 60 failed passes (≈ 10 minutes at the flush cadence)
+        // the config is not coming back this run — the queue is dropped with
+        // one record and the sink goes inert for unreadable configs (enqueue
+        // re-arms it the moment a resolver read succeeds again).
         queue.unshift(...batch)
+        unreadableUrlAttempts += 1
+        if (unreadableUrlAttempts === 1) {
+          recordSinkFailure({ errorCode: UNREADABLE_URL_FAILURE_CODE })
+        }
+        if (unreadableUrlAttempts >= UNREADABLE_URL_GIVE_UP_AFTER) {
+          const dropped = queue.length
+          queue = []
+          adminUrlUnreadable = true
+          recordSinkFailure({ errorCode: UNREADABLE_URL_FAILURE_CODE, droppedEvents: dropped })
+        }
         return
       }
+      unreadableUrlAttempts = 0
       if (resolution.kind === 'unconfigured') {
         // Went inert between enqueue and flush: the batch is dropped, the
         // diagnostic record explains why nothing reached the server.
