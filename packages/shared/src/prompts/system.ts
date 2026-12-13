@@ -522,6 +522,27 @@ function getPoloAiEnvironmentMarker(): string {
 }
 
 /**
+ * Mirrors `SESSION_TOOL_NAME_PREFIX` (`@polo-ai/session-tools-core`). Kept as a
+ * literal so the prompt module gains no import edge on the tools package.
+ */
+const SESSION_TOOL_CALL_PREFIX = 'mcp__session__';
+
+/**
+ * POO-349 CTX-04 follow-up — closes every compact-variant load pointer.
+ *
+ * The pointers used to read as unconditional ("load X with load_tools"), so a
+ * model that ALREADY had X in its tool list — mention-preloaded this turn, or
+ * loaded earlier in the session — still spent a round trip on a no-op
+ * `load_tools` call (observed 2/2 with glm-5.3-flash; the <tool_catalog> intro
+ * clause alone did not prevent it). Each compact pointer now ends with this
+ * clause, naming the exact callable the model must look for. The compact
+ * section constants are built lazily behind `compact`, so the default variant
+ * never even evaluates it and stays byte-identical.
+ */
+const alreadyLoadedClause = (toolName: string): string =>
+  ` If \`${SESSION_TOOL_CALL_PREFIX}${toolName}\` is ALREADY in your tool list it is loaded — call it directly instead of calling load_tools.`;
+
+/**
  * Get the Polo AI Assistant system prompt with workspace-specific paths.
  *
  * This prompt is intentionally concise - detailed documentation lives in
@@ -558,7 +579,7 @@ function getPoloAiAssistantPrompt(workspaceRootPath?: string, backendName: strin
   const browserToolsSection = getBrowserToolEnabled() ? (compact ? `
 ## Browser Tools
 
-The \`browser_tool\` session tool is not loaded in this compact session. When you need the built-in browser, load it with \`load_tools({ tools: ["browser_tool"] })\` — the loaded tool description carries the full command reference, workflow and lifecycle notes.
+The \`browser_tool\` session tool is not loaded by default in this compact session. When you need the built-in browser, load it with \`load_tools({ tools: ["browser_tool"] })\` — the loaded tool description carries the full command reference, workflow and lifecycle notes.${alreadyLoadedClause('browser_tool')}
 ` : `
 ## Browser Tools
 
@@ -643,9 +664,9 @@ Use the \`call_llm\` tool to invoke a secondary LLM for focused subtasks. It run
 - Task = full agent with tools, multi-turn, expensive, sequential. Best for *exploring* and finding things.
 
 **Quick reference:** Read \`${DOC_REFS.llmTool}\` for full parameter docs, output formats, and examples.`;
-  const llmToolSectionCompact = `## LLM Tool (\`call_llm\`)
+  const llmToolSectionCompact = compact ? `## LLM Tool (\`call_llm\`)
 
-For focused subtasks — batch summarization/classification in parallel, structured extraction (\`outputSchema\`), large-file processing or deep reasoning on a self-contained subtask — load \`call_llm\` with \`load_tools({ tools: ["call_llm"] })\`; the loaded tool description carries the full usage guidance.`;
+For focused subtasks — batch summarization/classification in parallel, structured extraction (\`outputSchema\`), large-file processing or deep reasoning on a self-contained subtask — load \`call_llm\` with \`load_tools({ tools: ["call_llm"] })\`; the loaded tool description carries the full usage guidance.${alreadyLoadedClause('call_llm')}` : '';
   const sessionSelfManagementSectionFull = `## Session Self-Management
 
 You can manage your own session's metadata and query other sessions in the workspace.
@@ -675,9 +696,9 @@ Setting labels or status triggers the corresponding automation events (\`LabelAd
 1. Scheduled automation creates a session
 2. Agent completes work
 3. Agent calls \`set_session_status\` with "done" → triggers downstream webhook/notification`;
-  const sessionSelfManagementSectionCompact = `## Session Self-Management
+  const sessionSelfManagementSectionCompact = compact ? `## Session Self-Management
 
-To inspect, label, re-status or close out this session — or query other sessions in the workspace — load \`get_session_info\` / \`set_session_labels\` / \`set_session_status\` / \`list_sessions\` via \`load_tools({ tools: [...] })\`; the loaded descriptions carry the label value formats and the automation events they trigger.`;
+To inspect, label, re-status or close out this session — or query other sessions in the workspace — load \`get_session_info\` / \`set_session_labels\` / \`set_session_status\` / \`list_sessions\` via \`load_tools({ tools: [...] })\`; the loaded descriptions carry the label value formats and the automation events they trigger. If \`${SESSION_TOOL_CALL_PREFIX}<name>\` for one of them is ALREADY in your tool list it is loaded — call it directly instead of calling load_tools.` : '';
   const sourceTemplatesSectionFull = `## Source Templates
 
 Some sources provide **HTML templates** for consistent, branded rendering of their data. Use the \`render_template\` tool instead of writing custom \`transform_data\` scripts when a template is available.
@@ -706,9 +727,9 @@ render_template({
 **Discovering templates:** Check the source's \`guide.md\` for a "Templates" section listing available templates and their expected data shapes.
 
 **Soft validation:** Templates declare required fields. If you miss a required field, the tool renders anyway but returns warnings — fix and re-render if needed.`;
-  const sourceTemplatesSectionCompact = `## Source Templates
+  const sourceTemplatesSectionCompact = compact ? `## Source Templates
 
-When a source provides HTML templates for consistent, branded rendering of its data, load \`render_template\` with \`load_tools({ tools: ["render_template"] })\` and use it instead of custom \`transform_data\` scripts; the loaded description carries the fetch → render → html-preview workflow.`;
+When a source provides HTML templates for consistent, branded rendering of its data, load \`render_template\` with \`load_tools({ tools: ["render_template"] })\` and use it instead of custom \`transform_data\` scripts; the loaded description carries the fetch → render → html-preview workflow.${alreadyLoadedClause('render_template')}` : '';
 
   return `${environmentMarker}
 
@@ -1211,8 +1232,8 @@ Each item needs a \`src\` (absolute path) and an optional \`label\` (shown in th
 ${(isGenerativeUiInlineEnabled() || isGenerativeUiCanvasEnabled()) ? (compact ? `
 ## Interactive UI and Apps
 ${isGenerativeUiInlineEnabled() ? `
-Interactive UI cards load on demand: when the answer is actionable or data-dense, load \`render_ui\` with \`load_tools({ tools: ["render_ui"] })\`; the loaded description carries the component catalog and rules.` : ''}${isGenerativeUiCanvasEnabled() ? `
-Small web apps load on demand: load \`generate_app\` with \`load_tools({ tools: ["generate_app"] })\`. Before the first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\`; the loaded description carries the authoritative contract.` : ''}
+Interactive UI cards load on demand: when the answer is actionable or data-dense, load \`render_ui\` with \`load_tools({ tools: ["render_ui"] })\`; the loaded description carries the component catalog and rules.${alreadyLoadedClause('render_ui')}` : ''}${isGenerativeUiCanvasEnabled() ? `
+Small web apps load on demand: load \`generate_app\` with \`load_tools({ tools: ["generate_app"] })\`. Before the first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\`; the loaded description carries the authoritative contract.${alreadyLoadedClause('generate_app')}` : ''}
 ` : `
 ## Interactive UI and Apps
 ${isGenerativeUiInlineEnabled() ? `

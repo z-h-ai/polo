@@ -49,6 +49,7 @@ mock.module('../../config/preferences.ts', () => ({
 }))
 
 import { getSystemPrompt } from '../system'
+import { SESSION_TOOL_NAME_PREFIX } from '@polo-ai/session-tools-core'
 
 function buildPrompt(options?: { compact?: boolean }): string {
   return getSystemPrompt(
@@ -183,6 +184,43 @@ describe('compact variant: migrated sections', () => {
     expect(compact.length).toBeLessThan(def.length)
     // Substantial reduction, not a rounding error.
     expect(def.length - compact.length).toBeGreaterThan(3000)
+  })
+
+  it('POO-349 CTX-04 follow-up: every compact load pointer also says what to do when the tool is ALREADY in the tool list', () => {
+    const def = buildPrompt()
+    const compact = buildPrompt({ compact: true })
+    const clause = (name: string) =>
+      `\`${SESSION_TOOL_NAME_PREFIX}${name}\` is ALREADY in your tool list it is loaded — call it directly instead of calling load_tools.`
+
+    // Six pointers: browser_tool, call_llm, the four session-management tools,
+    // render_template, render_ui, generate_app. The prefix is the REAL one, so
+    // the prompt literal cannot drift from the tools package.
+    for (const name of ['browser_tool', 'call_llm', 'render_template', 'render_ui', 'generate_app']) {
+      expect(compact).toContain(clause(name))
+    }
+    expect(compact).toContain(
+      `\`${SESSION_TOOL_NAME_PREFIX}<name>\` for one of them is ALREADY in your tool list it is loaded — call it directly instead of calling load_tools.`,
+    )
+    // Exactly one clause per pointer — no duplicated boilerplate.
+    expect(compact.match(/is ALREADY in your tool list/g)).toHaveLength(6)
+
+    // Each clause sits in the SAME section as its pointer: proximity is what
+    // makes a small model apply it.
+    expect(sectionOf(compact, '## Browser Tools')).toContain(clause('browser_tool'))
+    expect(sectionOf(compact, '## LLM Tool')).toContain(clause('call_llm'))
+    expect(sectionOf(compact, '## Session Self-Management')).toContain('for one of them is ALREADY in your tool list')
+    expect(sectionOf(compact, '## Source Templates')).toContain(clause('render_template'))
+    expect(sectionOf(compact, '## Interactive UI and Apps')).toContain(clause('render_ui'))
+    expect(sectionOf(compact, '## Interactive UI and Apps')).toContain(clause('generate_app'))
+
+    // The browser pointer no longer asserts "not loaded" as a fact — a
+    // mention-preloaded browser_tool contradicts that.
+    expect(compact).toContain('is not loaded by default in this compact session')
+    expect(compact).not.toContain('is not loaded in this compact session')
+
+    // The default variant (Claude backend, switch off) carries none of it.
+    expect(def).not.toContain('is ALREADY in your tool list')
+    expect(def).not.toContain('instead of calling load_tools')
   })
 })
 

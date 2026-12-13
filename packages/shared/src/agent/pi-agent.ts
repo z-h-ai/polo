@@ -280,6 +280,9 @@ export function extractMentionedSessionTools(
  * - `<skill_hints>` (POO-350 U3) quotes skill descriptions for the same
  *   reason — BaseAgent.chat keeps it out of the scan texts; this strip is the
  *   defensive second layer.
+ * - `<active_tools>` (POO-349 CTX-04 follow-up) is appended AFTER scanning
+ *   and only ever names tools that are already active, so it can never add a
+ *   preload — stripped here so a replayed turn carrying one stays a no-op.
  * - `<branch_seed_context>` / `<session_transfer_summary>` /
  *   `<conversation_recovery>` / `<session_recovery_context>` replay past
  *   transcript that no longer reflects THIS turn's intent.
@@ -289,10 +292,57 @@ export function extractPreloadScannableText(rawMessage: string): string {
     .replace(/<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>/g, ' ')
     .replace(/<skill_catalog>[\s\S]*?<\/skill_catalog>/g, ' ')
     .replace(/<skill_hints>[\s\S]*?<\/skill_hints>/g, ' ')
+    .replace(/<active_tools>[\s\S]*?<\/active_tools>/g, ' ')
     .replace(/<branch_seed_context>[\s\S]*?<\/branch_seed_context>/g, ' ')
     .replace(/<session_transfer_summary>[\s\S]*?<\/session_transfer_summary>/g, ' ')
     .replace(/<conversation_recovery>[\s\S]*?<\/conversation_recovery>/g, ' ')
     .replace(/<session_recovery_context>[\s\S]*?<\/session_recovery_context>/g, ' ');
+}
+
+/**
+ * POO-349 CTX-04 follow-up: the per-turn, append-only hint naming the
+ * on-demand session tools that ALREADY ride this turn's request header.
+ *
+ * `<tool_catalog>` and the compact prompt's load pointers are static text, so
+ * neither can say which tools are loaded RIGHT NOW — and glm-5.3-flash read
+ * "render_ui is in the catalog" as "not loaded yet" even with
+ * `mcp__session__render_ui` sitting in its tool list (2/2 redundant
+ * `load_tools` round trips; each one is another exposure to a provider-side
+ * cache miss). This block answers that question explicitly, per turn:
+ *
+ * - names only — the full definitions stay in the request header (the
+ *   U2b-revision contract: no definition block in the message);
+ * - appended to the END of the user message, so it never touches the stable
+ *   system-prompt prefix or any earlier message (cache-neutral);
+ * - lists the non-resident tools of `prompt.activeSessionTools` in header
+ *   order, covering mention preload, earlier `load_tools` / CTX-05 loads and
+ *   post-compaction re-injection alike;
+ * - empty — and therefore absent — when nothing on demand is active or the
+ *   flow is off, so those turns assemble byte-for-byte as before.
+ */
+export function formatActiveToolsHint(activeOnDemandNames: readonly string[]): string {
+  if (activeOnDemandNames.length === 0) return '';
+  return [
+    '<active_tools>',
+    `Already loaded in this turn — their full definitions are in your tool list, so call these directly by name and do NOT call ${LOAD_TOOLS_TOOL_NAME} for them: ${activeOnDemandNames.join(', ')}`,
+    'At the start of this turn no other <tool_catalog> tool was loaded; load any other tool you need with load_tools first.',
+    '</active_tools>',
+  ].join('\n');
+}
+
+/**
+ * The model-facing user message of ONE turn (POO-349 CTX-04 follow-up,
+ * extracted for unit tests): attachments, then the message, then the
+ * <active_tools> hint LAST. An empty hint contributes no bytes at all — no
+ * separator, no trailing newline — so a turn without loaded on-demand tools
+ * (and every turn while the flow is off) is byte-identical to before.
+ */
+export function buildTurnUserMessage(
+  attachmentParts: readonly string[],
+  message: string,
+  activeToolsHint: string,
+): string {
+  return [...attachmentParts, message, activeToolsHint].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -339,8 +389,12 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
  * Pi proxy copies, and ONLY while the on-demand flow is active. The
  * `<tool_catalog>` summaries are unaffected (they read the description's first
  * sentence, which these trailing supplements never change).
+ *
+ * Exported for the POO-345 acceptance replay harness only: it assembles the
+ * ON-state proxy defs itself and must patch the same descriptions the host
+ * does, or Gate #3 exercises a prompt the product never sends.
  */
-const ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS: Record<string, string> = {
+export const ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS: Record<string, string> = {
   browser_tool: `Key operating points (the compact prompt carries no full Browser Tools section):
 - Core loop: \`open\` → \`navigate <url>\` → \`snapshot\` → \`click\`/\`fill\`/\`select\` on the returned @e refs.
 - Batch commands with semicolons in string mode (\`fill @e1 x; fill @e2 y; click @e3\`); a batch stops after navigation commands. Array mode preserves raw arguments exactly (recommended for semicolons, tabs, newlines).
@@ -2850,6 +2904,18 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
+   * POO-349 CTX-04 follow-up (extracted for unit tests): the per-turn hint
+   * for the on-demand tools ALREADY in `promptActiveSessionTools`. The
+   * resident core never appears — it is always in the header and is never
+   * something the model needs to load.
+   */
+  private computeTurnActiveToolsHint(promptActiveSessionTools: readonly string[] | undefined): string {
+    return formatActiveToolsHint((promptActiveSessionTools ?? []).filter(
+      name => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(name.slice(SESSION_TOOL_NAME_PREFIX.length)),
+    ));
+  }
+
+  /**
    * Wrap the cached SessionToolContext with a REQUEST-LOCAL onDemandTools
    * view. The activation bookkeeping mutates the session-wide
    * `_loadedSessionTools` (shared truth), but reports each activation into
@@ -3097,6 +3163,7 @@ export class PiAgent extends BaseAgent {
       let onDemandCatalogBlock = '';
       let onDemandSkillCatalogBlock = '';
       let promptActiveSessionTools: string[] | undefined;
+      let onDemandActiveToolsHint = '';
       if (onDemandActive) {
         // POO-350 U3: snapshot THIS turn's available skills (from
         // BaseAgent.chat) for the load_tools({ skills }) lookup, and build the
@@ -3136,6 +3203,9 @@ export class PiAgent extends BaseAgent {
         onDemandCatalogBlock = buildToolCatalog(
           eligibleDefs.map(def => ({ name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length), description: def.description })),
         );
+        // 5. POO-349 CTX-04 follow-up: name, per turn, the on-demand tools
+        //    that are ALREADY in this turn's header (see formatActiveToolsHint).
+        onDemandActiveToolsHint = this.computeTurnActiveToolsHint(promptActiveSessionTools);
       } else {
         // POO-350 U3: the flow turned off — no skill snapshot is kept, so a
         // stale turn's skills can never answer a later lookup.
@@ -3200,12 +3270,11 @@ export class PiAgent extends BaseAgent {
       ].filter(Boolean).join('\n\n');
 
       // User message: attachments + the actual message
-      // (skill read directive is already prepended to message by BaseAgent.chat())
-      const userParts = [
-        ...attachmentParts,
-        message,
-      ].filter(Boolean);
-      const userMessage = userParts.join('\n\n');
+      // (skill read directive is already prepended to message by BaseAgent.chat()).
+      // POO-349 CTX-04 follow-up: the <active_tools> hint rides LAST — it is
+      // this turn's new bytes only, so the stable prefix and every earlier
+      // message keep their cache.
+      const userMessage = buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint);
 
       // Send prompt to subprocess
       const turnId = `turn-${++this.rpcIdCounter}`;
