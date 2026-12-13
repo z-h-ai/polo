@@ -10,7 +10,7 @@
     "keepAwakeWhileRunning": false,
     "richToolDescriptions": true,
     "extendedPromptCache": false,
-    "contextStablePrefix": false,
+    "contextStablePrefix": true,
     "contextOnDemand": false,
     "browserToolEnabled": true,
     "generativeUiInlineEnabled": true,

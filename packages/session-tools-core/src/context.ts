@@ -210,7 +210,7 @@ export interface OnDemandEligibleTool {
   description: string;
 }
 
-/** One loaded skill detail (U3 reserved — U2b hosts do not provide it yet). */
+/** One loaded skill detail returned by `load_tools({ skills })`. */
 export interface OnDemandSkillDetail {
   slug: string;
   name: string;
@@ -243,8 +243,8 @@ export interface OnDemandToolsContext {
    */
   activateTools(names: readonly string[]): { newlyActivated: string[]; alreadyActive: string[] };
   /**
-   * U3 reserved: load skill details by slug. U2b hosts do not provide it —
-   * the load_tools handler degrades to a friendly "not available yet".
+   * POO-350 U3: load skill details by slug from the current turn's available
+   * skill snapshot. Hosts that omit this callback degrade gracefully.
    */
   loadSkills?(slugs: readonly string[]): { found: OnDemandSkillDetail[]; missing: string[] };
 }

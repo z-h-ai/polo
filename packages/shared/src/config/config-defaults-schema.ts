@@ -23,10 +23,16 @@ export interface ConfigDefaults {
     /**
      * POO-351: Pi keeps its prompt prefix byte-stable across user turns
      * (date-only line + always-present source introduction list).
-     * Development-time default false.
+     * Default true since v0.61.0; user config overrides this.
      */
     contextStablePrefix?: boolean;
-    /** POO-351: reserved switch for on-demand context loading. Development-time default false. */
+    /**
+     * POO-349 / POO-350: Pi loads session tool schemas and skill catalogs on
+     * demand (`load_tools`, stable `<skill_catalog>`). Ships opt-in (default
+     * false) in v0.61.0 per the POO-346 release gate (DeepSeek passes every
+     * per-scenario cache gate; GLM invalidates prompt cache on mid-turn tool
+     * expansion); user config overrides this.
+     */
     contextOnDemand?: boolean;
     browserToolEnabled: boolean;
     generativeUiInlineEnabled: boolean;

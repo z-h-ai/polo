@@ -57,7 +57,7 @@ import { shouldPromptInAskMode } from '../core/pre-tool-use.ts';
 import { PermissionManager } from '../core/permission-manager.ts';
 import { getModels } from '@mariozechner/pi-ai';
 
-const { PiAgent, resolvePiModelApi, extractMentionedSessionTools, extractPreloadScannableText } = await import('../pi-agent.ts');
+const { PiAgent, resolvePiModelApi, extractMentionedSessionTools, extractPreloadScannableText, formatActiveToolsHint, buildTurnUserMessage } = await import('../pi-agent.ts');
 type PiAgentType = import('../pi-agent.ts').PiAgent;
 
 const PI_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'pi-agent.ts'), 'utf-8');
@@ -161,9 +161,72 @@ describe('extractMentionedSessionTools', () => {
     expect(PI_AGENT_SOURCE).toContain('...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {})');
   });
 
+  it('CTX-04 follow-up: the host appends a NAME-ONLY <active_tools> hint for tools already in this turn\'s header', () => {
+    // The U2b-revision contract still holds: definitions ride the header only.
+    expect(PI_AGENT_SOURCE).not.toContain('<preloaded_tools>');
+
+    const hint = formatActiveToolsHint([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+    // Exactly four lines: open tag, the "already loaded" sentence, the
+    // "everything else still needs loading" sentence, close tag. Nothing else
+    // can ride along (no description text, no schema).
+    expect(hint.split('\n')).toHaveLength(4);
+    expect(hint.startsWith('<active_tools>\n')).toBe(true);
+    expect(hint.endsWith('\n</active_tools>')).toBe(true);
+    // The model is told, per turn, exactly which callables are loaded and
+    // that load_tools is a wasted round trip for them.
+    expect(hint).toContain('do NOT call load_tools for them: mcp__session__render_ui, mcp__session__generate_app');
+    // The "not loaded" half is scoped to the START of the turn, so a tool the
+    // model loads mid-turn (load_tools → tool_result) never contradicts it.
+    expect(hint).toContain('At the start of this turn no other <tool_catalog> tool was loaded; load any other tool you need with load_tools first.');
+    // Names only — never a schema/definition smuggled into the message.
+    expect(hint).not.toContain('"type"');
+    expect(hint).not.toContain('parameters');
+    // Nothing active on demand → no block at all (absent, never an empty tag).
+    expect(formatActiveToolsHint([])).toBe('');
+
+    // It is derived from the same header set the prompt sends — one source of truth.
+    expect(PI_AGENT_SOURCE).toContain('onDemandActiveToolsHint = this.computeTurnActiveToolsHint(promptActiveSessionTools);');
+    // Inactive turns never compute it: the ONLY assignment sits inside the
+    // `if (onDemandActive) { … } else {` gate (an assignment moved above the
+    // gate would make the OFF path grow a block it must never carry).
+    expect(PI_AGENT_SOURCE.match(/onDemandActiveToolsHint = this\.computeTurnActiveToolsHint\(/g)).toHaveLength(1);
+    const declarationIndex = PI_AGENT_SOURCE.indexOf("let onDemandActiveToolsHint = '';");
+    const gateStart = PI_AGENT_SOURCE.indexOf('if (onDemandActive) {');
+    expect(declarationIndex).toBeGreaterThan(0);
+    expect(gateStart).toBeGreaterThan(declarationIndex);
+    const gateEnd = PI_AGENT_SOURCE.indexOf('} else {', gateStart);
+    expect(gateEnd).toBeGreaterThan(gateStart);
+    expect(PI_AGENT_SOURCE.slice(gateStart, gateEnd)).toContain('onDemandActiveToolsHint = this.computeTurnActiveToolsHint(');
+    expect(PI_AGENT_SOURCE.slice(declarationIndex, gateStart)).not.toContain('onDemandActiveToolsHint = this.');
+    // The identifier occurs exactly three times: the declaration, the gated
+    // assignment and the hand-off into the user-message builder.
+    expect(PI_AGENT_SOURCE.match(/onDemandActiveToolsHint/g)).toHaveLength(3);
+    expect(PI_AGENT_SOURCE).toContain('const userMessage = buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint);');
+  });
+
+  it('CTX-04 follow-up: the turn user message carries the hint LAST, and an empty hint contributes no bytes', () => {
+    const hint = formatActiveToolsHint([`${PREFIX}render_ui`]);
+    // OFF / nothing loaded on demand: byte-identical to the pre-fix assembly —
+    // no separator, no trailing newline.
+    expect(buildTurnUserMessage([], '你好', '')).toBe('你好');
+    expect(buildTurnUserMessage(['[Attached image: a.png]'], '你好', '')).toBe('[Attached image: a.png]\n\n你好');
+    expect(buildTurnUserMessage([], '你好', formatActiveToolsHint([]))).toBe('你好');
+
+    // ON with a loaded tool: attachments → message → hint, one blank line
+    // between each, and the message body itself is untouched.
+    const withHint = buildTurnUserMessage(['[Attached image: a.png]'], '用 render_ui 画卡片', hint);
+    expect(withHint).toBe(`[Attached image: a.png]\n\n用 render_ui 画卡片\n\n${hint}`);
+    expect(withHint.endsWith(hint)).toBe(true);
+    expect(withHint.endsWith('\n')).toBe(false);
+    expect(withHint.split('\n\n').at(-1)).toBe(hint);
+  });
+
   it('BaseAgent.chat passes only user text + explicit skill texts as mentionScanTexts (review item 2)', () => {
     expect(BASE_AGENT_SOURCE).toContain('const mentionScanTexts = [directive, cleanMessage, invokedSkillsContext]');
-    expect(BASE_AGENT_SOURCE).toContain('{ ...options, mentionScanTexts }');
+    // POO-350 U3: the same spread now also carries the on-demand skill
+    // snapshot (onDemandSkills / onDemandLocalSkillsAllowed) — the scan texts
+    // still ride explicitly, and the skill hints never join this list.
+    expect(BASE_AGENT_SOURCE).toContain('{ ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal }');
     // The system-injected blocks stay OUT of the scan list.
     expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [branchSeedContext');
     expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [discovery');
@@ -342,6 +405,36 @@ describe('turn activeSessionTools assembly', () => {
     expect(PI_AGENT_SOURCE.match(/_loadedSessionTools\s*=\s*\[/g)).toBeNull();
     expect(PI_AGENT_SOURCE.match(/_loadedSessionTools\.length\s*=\s*0/g)).toBeNull();
     expect(PI_AGENT_SOURCE).toContain('this._loadedSessionTools.push');
+  });
+
+  it('CTX-04 follow-up: the hint names exactly the non-resident active tools, in header order, and is empty without them', () => {
+    const agent = makeAgent(true);
+    const helper = (agent as unknown as {
+      computeTurnActiveToolsHint: (active: readonly string[] | undefined) => string;
+    });
+
+    // Nothing to tell: no header set, an empty one, or the resident core alone.
+    expect(helper.computeTurnActiveToolsHint(undefined)).toBe('');
+    expect(helper.computeTurnActiveToolsHint([])).toBe('');
+    expect(helper.computeTurnActiveToolsHint([LOAD_TOOLS, REQUEST_USER_INPUT])).toBe('');
+
+    // Eligibility-revoked tools are already dropped out of the header set by
+    // computeTurnActiveSessionTools, so a tool the model may NOT call this
+    // turn is never advertised as loaded.
+    setLoaded(agent, [REQUEST_USER_INPUT, `${PREFIX}render_ui`, `${PREFIX}transform_data`]);
+    const messagingHeader = (agent as unknown as {
+      computeTurnActiveSessionTools: (e: ReadonlySet<string>, rui: boolean) => string[];
+    }).computeTurnActiveSessionTools(ELIGIBLE_MESSAGING, false);
+    const messagingHint = helper.computeTurnActiveToolsHint(messagingHeader);
+    expect(messagingHint).toContain(': mcp__session__transform_data');
+    expect(messagingHint).not.toContain('render_ui');
+    expect(messagingHint).not.toContain('request_user_input');
+
+    // Header order is preserved; the resident core never appears.
+    const hint = helper.computeTurnActiveToolsHint([LOAD_TOOLS, `${PREFIX}generate_app`, REQUEST_USER_INPUT, `${PREFIX}render_ui`]);
+    expect(hint.split('\n')[1]).toContain('do NOT call load_tools for them: mcp__session__generate_app, mcp__session__render_ui');
+    expect(hint).not.toContain('mcp__session__request_user_input');
+    expect(hint).not.toContain('mcp__session__load_tools');
   });
 });
 
@@ -646,6 +739,11 @@ describe('fullSystemPrompt assembly order (review item 3)', () => {
     expect(systemPromptIndex).toBeGreaterThanOrEqual(0);
     expect(catalogIndex).toBeGreaterThan(systemPromptIndex);
     expect(contextPartsIndex).toBeGreaterThan(catalogIndex);
+    // POO-349 CTX-04 follow-up: the per-turn <active_tools> hint is volatile
+    // (it changes whenever a tool gets loaded) — it must NEVER enter the
+    // stable-prefix assembly, or every load would invalidate the whole cache.
+    expect(assembly).not.toContain('onDemandActiveToolsHint');
+    expect(assembly).not.toContain('active_tools');
   });
 });
 
@@ -673,6 +771,7 @@ describe('mention preload scanning (review item 2)', () => {
       '<session_transfer_summary>earlier render_ui work</session_transfer_summary>',
       '<native_skill_discovery>[{"alias":"polo-create-app","description":"cards (render_ui) and apps (generate_app)"}]</native_skill_discovery>',
       '<skill_catalog>render_ui lives here</skill_catalog>',
+      formatActiveToolsHint([`${PREFIX}render_ui`, `${PREFIX}generate_app`]),
       '<conversation_recovery>[Assistant]: generate_app was built</conversation_recovery>',
       '<session_recovery_context>render_ui again</session_recovery_context>',
       '你好',

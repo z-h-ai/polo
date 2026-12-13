@@ -1,5 +1,5 @@
 /**
- * load_tools Handler (POO-349 U2b)
+ * load_tools Handler (POO-349 U2b, skills via POO-350 U3)
  *
  * The on-demand loading entry for session tools: the model names the tools it
  * needs (exact names or a keyword query over THIS turn's catalog) and the
@@ -8,9 +8,15 @@
  * request's `body.tools` — this handler deliberately does NOT dump JSON
  * schemas into the conversation; it returns a short human-readable summary.
  *
- * Strictly catalog-scoped: names outside the current turn's eligible list are
- * reported as unavailable and never leaked beyond echoing the model's own
- * input back.
+ * `skills` (POO-350 U3) returns skill details as RETURN TEXT only: the full
+ * description, matching globs and the exact SKILL.md path for each slug the
+ * host resolves against this turn's skill snapshot — never an activation, so
+ * skills never alter `activeSessionTools` or `body.tools`. Reading the
+ * returned SKILL.md stays on the existing read-first authorization path.
+ *
+ * Strictly catalog-scoped: names/slugs outside the current turn's eligible
+ * lists are reported as unavailable and never leaked beyond echoing the
+ * model's own input back.
  */
 
 import { z } from 'zod';
@@ -45,7 +51,9 @@ export const LoadToolsArgsSchema = z.object({
   skills: z
     .array(z.string())
     .optional()
-    .describe('Reserved for loading skill details. Not available yet — omit it.'),
+    .describe(
+      'Skill slugs from the <skill_catalog> block whose full description, matching globs and exact SKILL.md path you need. Can be combined with `tools` in one call. Read the returned SKILL.md with the Read tool before using a skill.'
+    ),
 });
 
 export type LoadToolsArgs = z.infer<typeof LoadToolsArgsSchema>;
@@ -144,23 +152,52 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
   const skillsRequestedOnly = requestedSkills.length > 0 && requestedTools.length === 0 && query === '';
 
   if (requestedTools.length === 0 && query === '' && requestedSkills.length === 0) {
+    const skillHint = onDemand.loadSkills ? ', `skills` (aliases from `<skill_catalog>`),' : '';
     return errorResponse(
-      'load_tools needs something to load: pass `tools` (exact names from the <tool_catalog> block) '
+      `load_tools needs something to load: pass \`tools\` (exact names from the <tool_catalog> block)${skillHint} `
       + `or \`query\` (keyword search). This turn's catalog currently lists ${eligibleTools.length} loadable tool(s).`
     );
   }
 
   const lines: string[] = [];
 
-  // Skill loading is a U3 placeholder — friendly degradation, never an error
-  // unless it was the ONLY thing requested (nothing else would happen).
+  // POO-350 U3: skill detail lookups. Strictly catalog-scoped like tools: the
+  // host resolves slugs against THIS turn's available skill snapshot; slugs
+  // outside it are reported as missing (echoing only the model's own input).
+  // Skills ride as RETURN TEXT only — they never enter the activation set or
+  // `body.tools`; reading the returned SKILL.md stays on the existing
+  // read-first authorization path. Hosts without `loadSkills` (U2b-era) get
+  // the same friendly degradation as before.
   if (requestedSkills.length > 0) {
-    if (skillsRequestedOnly) {
-      return errorResponse(
-        'Loading skills via load_tools is not available yet. Load the tools you need with `tools` or `query`, and read skill instructions from their files directly.'
-      );
+    if (!onDemand.loadSkills) {
+      if (skillsRequestedOnly) {
+        return errorResponse(
+          'Loading skills via load_tools is not available in this session. Load the tools you need with `tools` or `query`, and read skill instructions from their files directly.'
+        );
+      }
+      lines.push('Note: skill slugs were ignored — skill loading is not available in this session.');
+    } else {
+      const { found, missing } = onDemand.loadSkills(requestedSkills);
+      if (found.length > 0) {
+        lines.push(`Skill details for ${found.length} skill(s). Read each SKILL.md with the Read tool BEFORE using the skill and follow its instructions (the read is turn-authorized):`);
+        for (const skill of found) {
+          const label = skill.name && skill.name !== skill.slug ? `${skill.slug} (${skill.name})` : skill.slug;
+          lines.push(`- ${label}: ${skill.description}`);
+          if (skill.globs?.length) {
+            lines.push(`  Matching globs: ${skill.globs.join(', ')}`);
+          }
+          lines.push(`  SKILL.md: ${skill.readPath}`);
+        }
+      }
+      if (missing.length > 0) {
+        lines.push(
+          `Skill(s) not loaded — the following slug(s) do not exist or are not available this turn: ${missing.join(', ')}. Check the exact slugs in the <skill_catalog> block.`
+        );
+      }
+      if (found.length === 0 && missing.length === 0) {
+        lines.push('No resolvable skill slugs were provided.');
+      }
     }
-    lines.push('Note: loading skills via load_tools is not available yet — skill slugs were ignored.');
   }
 
   // 1. Exact-name matches (bare or mcp__session__-prefixed), catalog-scoped.
