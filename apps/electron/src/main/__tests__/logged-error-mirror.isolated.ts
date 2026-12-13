@@ -278,6 +278,25 @@ describe('the mirrored summary stays inside the POO-222 boundary (POO-343 review
     expect(JSON.stringify(record)).not.toContain('Alice')
   })
 
+  it('keeps array indices as positions in an array-argument summary (round 3 array-index follow-up)', () => {
+    // A pure string array argument: the rendered keys are the loop's own
+    // `String(index)` — generated at the projection's call site, never user
+    // data — so they keep their positions instead of collapsing to [key].
+    mainLog.error('array probe', ['alpha', 'beta'])
+    const record = loggedErrorRecords().at(-1)!
+    const summary = record.errorSummary as string
+    expect(summary).toContain('array probe [0=alpha 1=beta]')
+    expect(summary).not.toContain('[key]')
+    // The object branch is unchanged: non-identifier keys (a constructed
+    // home-path fragment, a dotted person name) still collapse to [key] and
+    // neither the path nor the name leaks.
+    mainLog.error('object keys probe', { '/Users/alice/notes/list.txt': 'entry', 'Alice B. Cooper': 1 })
+    const objectSummary = loggedErrorRecords().at(-1)!.errorSummary as string
+    expect(objectSummary).toContain('[key]')
+    expect(objectSummary).not.toContain('/Users/alice')
+    expect(objectSummary).not.toContain('Alice')
+  })
+
   it('renders top-level number and boolean arguments verbatim (round 3 R4)', () => {
     mainLog.error('exit code', 137, true)
     const record = loggedErrorRecords().at(-1)!

@@ -218,17 +218,22 @@ function summaryValueOf(value: unknown): string | undefined {
  */
 function renderObjectSummary(item: object): string {
   const parts: string[] = []
-  const push = (key: string, value: unknown): void => {
+  // `isIndex` marks the array branch: an array's key is this loop's own
+  // `String(index)` — generated at this call site, never user data, so it can
+  // carry no path or person name and the round-3 R2 identifier-shape rule
+  // (`renderObjectKey`) does not apply to it. Collapsing indices to `[key]`
+  // would lose the positional information (`[[key]=alpha]` vs `[0=alpha]`).
+  const push = (key: string, value: unknown, isIndex: boolean = false): void => {
     try {
       const rendered = isSensitiveKey(key) ? '[REDACTED]' : summaryValueOf(value)
-      if (rendered !== undefined) parts.push(`${renderObjectKey(key)}=${rendered}`)
+      if (rendered !== undefined) parts.push(`${isIndex ? key : renderObjectKey(key)}=${rendered}`)
     } catch {
       // A throwing getter contributes nothing.
     }
   }
   if (Array.isArray(item)) {
     const limit = Math.min(item.length, MAX_OBJECT_SUMMARY_KEYS)
-    for (let index = 0; index < limit; index += 1) push(String(index), item[index])
+    for (let index = 0; index < limit; index += 1) push(String(index), item[index], true)
   } else {
     for (const key in item) {
       if (parts.length >= MAX_OBJECT_SUMMARY_KEYS) break
