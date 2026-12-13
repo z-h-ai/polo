@@ -199,6 +199,7 @@ try { electron.dialog.showOpenDialog = answeredShowOpenDialog; dialog_hooked = e
 // 原生确认框同类的脚本应答：<run>/message-box-answer.json 写 { response: <按钮下标>, checkboxChecked? }
 // 即脚本应答，并把本次调用的标题/正文/按钮记入 message-box-calls.jsonl；没写答案走真实对话框。
 // 主进程的「AI 处理中关页签」确认走 dialog.showMessageBox，原生弹窗 CDP 读不到也点不了。
+// 答案一问一答：读到脚本答案后即删除答案文件，之后的对话框（如停止实例时的退出确认）不会被旧答案自动应答。
 const realShowMessageBox = electron.dialog.showMessageBox;
 const answeredShowMessageBox = async function (...args) {
   let answer = null;
@@ -206,7 +207,10 @@ const answeredShowMessageBox = async function (...args) {
   const scripted = Boolean(answer && Number.isInteger(answer.response));
   const options = args.length > 1 ? args[1] : args[0];
   try { fs.appendFileSync(config.message_box_calls_file, JSON.stringify({ at: new Date().toISOString(), scripted, type: (options && options.type) || null, title: (options && options.title) || null, message: (options && options.message) || null, detail: (options && options.detail) || null, buttons: (options && options.buttons) || null, defaultId: (options && options.defaultId) ?? null, cancelId: (options && options.cancelId) ?? null }) + '\n', { mode: 0o600 }); } catch {}
-  if (scripted) return { response: answer.response, checkboxChecked: Boolean(answer.checkboxChecked) };
+  if (scripted) {
+    try { fs.unlinkSync(config.message_box_answer_file); } catch {}
+    return { response: answer.response, checkboxChecked: Boolean(answer.checkboxChecked) };
+  }
   return realShowMessageBox.apply(this, args);
 };
 let message_box_hooked = false;
