@@ -12114,6 +12114,7 @@ __export(creator_skills_exports, {
   DeleteSkillRpcInputSchema: () => DeleteSkillRpcInputSchema,
   EMPTY_SKILL_CONTENT_MESSAGE: () => EMPTY_SKILL_CONTENT_MESSAGE,
   EMPTY_SKILL_CONTENT_SUGGESTION: () => EMPTY_SKILL_CONTENT_SUGGESTION,
+  HARD_PROJECT_SKILL_ARCHIVE_POLICY: () => HARD_PROJECT_SKILL_ARCHIVE_POLICY,
   HARD_SKILL_ARCHIVE_POLICY: () => HARD_SKILL_ARCHIVE_POLICY,
   HARD_WEBAPP_BUNDLE_POLICY: () => HARD_WEBAPP_BUNDLE_POLICY,
   INVALID_YAML_FRONTMATTER_MESSAGE: () => INVALID_YAML_FRONTMATTER_MESSAGE,
@@ -12133,6 +12134,7 @@ __export(creator_skills_exports, {
   clampWebAppArtifactPolicy: () => clampWebAppArtifactPolicy,
   copyCreatorSkillBackupForTesting: () => copyCreatorSkillBackupForTesting,
   creatorSkillBackupTimestamp: () => creatorSkillBackupTimestamp,
+  decodeZipEntryName: () => decodeZipEntryName,
   deleteCreatorSkillBackups: () => deleteCreatorSkillBackups,
   directorySize: () => directorySize,
   downloadCreatorSkillArchive: () => downloadCreatorSkillArchive,
@@ -26308,7 +26310,9 @@ var SkillValidationIssueSchema = external_exports.object({
   path: external_exports.string().max(4096),
   field: external_exports.string().max(256).optional(),
   message: external_exports.string().min(1).max(4096),
-  suggestion: external_exports.string().max(4096).optional()
+  suggestion: external_exports.string().max(4096).optional(),
+  actual: external_exports.number().int().nonnegative().optional(),
+  limit: external_exports.number().int().nonnegative().optional()
 });
 var SkillVersionMetadataSchema = external_exports.unknown().transform((value, ctx) => {
   try {
@@ -26798,6 +26802,7 @@ var EXECUTABLE_MAGICS = [
   Buffer.from([190, 186, 254, 202])
 ];
 var NESTED_ARCHIVE_EXTENSIONS = [".zip", ".tar", ".tgz", ".tar.gz"];
+var PROJECT_SKILL_NESTED_ARCHIVE_EXTENSIONS = [".zip", ".tar", ".tgz", ".tar.gz", ".7z", ".rar"];
 var HARD_MAX_ARCHIVE_ENTRIES = HARD_SKILL_ARCHIVE_POLICY.maxFileCount;
 var CreatorSkillArchiveError = class extends Error {
   code;
@@ -26809,14 +26814,15 @@ var CreatorSkillArchiveError = class extends Error {
     this.issues = issues;
   }
 };
-function issue2(code, path, message, field, suggestion, severity = "error") {
+function issue2(code, path, message, field, suggestion, severity = "error", measured) {
   return {
     code,
     severity,
     path,
     ...field ? { field } : {},
     message,
-    ...suggestion ? { suggestion } : {}
+    ...suggestion ? { suggestion } : {},
+    ...measured ? measured : {}
   };
 }
 async function prepareSafeExtractionPath(destination, outputPath, archivePath) {
@@ -27074,14 +27080,61 @@ function inspectArchiveDirectory(rawEntries, policy, slug) {
   }
   return { normalizedEntries, warnings };
 }
+var CP437 = "\0\u263A\u263B\u2665\u2666\u2663\u2660\u2022\u25D8\u25CB\u25D9\u2642\u2640\u266A\u266B\u263C\u25BA\u25C4\u2195\u203C\xB6\xA7\u25AC\u21A8\u2191\u2193\u2192\u2190\u221F\u2194\u25B2\u25BC !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u2302\xC7\xFC\xE9\xE2\xE4\xE0\xE5\xE7\xEA\xEB\xE8\xEF\xEE\xEC\xC4\xC5\xC9\xE6\xC6\xF4\xF6\xF2\xFB\xF9\xFF\xD6\xDC\xA2\xA3\xA5\u20A7\u0192\xE1\xED\xF3\xFA\xF1\xD1\xAA\xBA\xBF\u2310\xAC\xBD\xBC\xA1\xAB\xBB\u2591\u2592\u2593\u2502\u2524\u2561\u2562\u2556\u2555\u2563\u2551\u2557\u255D\u255C\u255B\u2510\u2514\u2534\u252C\u251C\u2500\u253C\u255E\u255F\u255A\u2554\u2569\u2566\u2560\u2550\u256C\u2567\u2568\u2564\u2565\u2559\u2558\u2552\u2553\u256B\u256A\u2518\u250C\u2588\u2584\u258C\u2590\u2580\u03B1\xDF\u0393\u03C0\u03A3\u03C3\xB5\u03C4\u03A6\u0398\u03A9\u03B4\u221E\u03C6\u03B5\u2229\u2261\xB1\u2265\u2264\u2320\u2321\xF7\u2248\xB0\u2219\xB7\u221A\u207F\xB2\u25A0\xA0";
+function decodeZipEntryName(raw, utf8Flag) {
+  if (utf8Flag || raw.length === 0) return raw.toString("utf8");
+  let asciiOnly = true;
+  for (const byte of raw) {
+    if (byte >= 128) {
+      asciiOnly = false;
+      break;
+    }
+  }
+  if (asciiOnly) return raw.toString("latin1");
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    let decoded = "";
+    for (const byte of raw) decoded += CP437[byte];
+    return decoded;
+  }
+}
+var ZIP_OPEN_OPTIONS = {
+  lazyEntries: true,
+  autoClose: false,
+  decodeStrings: false,
+  strictFileNames: false,
+  validateEntrySizes: false
+};
+function crc32OfBuffer(buffer) {
+  let crc = 4294967295;
+  for (const byte of buffer) crc = CRC32_TABLE[(crc ^ byte) & 255] ^ crc >>> 8;
+  return (crc ^ 4294967295) >>> 0;
+}
+var UNICODE_PATH_EXTRA_FIELD_ID = 28789;
+function unicodePathExtraFieldName(entry, rawName) {
+  for (const extraField of entry.extraFields) {
+    if (extraField.id !== UNICODE_PATH_EXTRA_FIELD_ID) continue;
+    if (extraField.data.length < 6) continue;
+    if (extraField.data.readUInt8(0) !== 1) continue;
+    if (crc32OfBuffer(rawName) !== extraField.data.readUInt32LE(1)) continue;
+    return extraField.data.subarray(5).toString("utf8");
+  }
+  return void 0;
+}
+function resolveEntryFileName(entry) {
+  const rawName = entry.fileName;
+  const utf8Flag = (entry.generalPurposeBitFlag & 2048) !== 0;
+  let fileName = decodeZipEntryName(rawName, utf8Flag);
+  const unicodeName = utf8Flag ? void 0 : unicodePathExtraFieldName(entry, rawName);
+  if (unicodeName !== void 0) fileName = unicodeName;
+  entry.fileName = fileName.replace(/\\/g, "/");
+  return entry.fileName;
+}
 function openZip(archivePath) {
   return new Promise((resolvePromise, reject) => {
     import_yauzl.default.open(archivePath, {
-      lazyEntries: true,
-      autoClose: false,
-      decodeStrings: true,
-      strictFileNames: false,
-      validateEntrySizes: true
+      ...ZIP_OPEN_OPTIONS
     }, (error48, zipFile) => {
       if (error48 || !zipFile) {
         reject(new CreatorSkillArchiveError(
@@ -27119,6 +27172,7 @@ function readEntries(zipFile, maxEntries = HARD_MAX_ARCHIVE_ENTRIES) {
     zipFile.once("error", fail);
     zipFile.on("entry", (entry) => {
       if (settled) return;
+      resolveEntryFileName(entry);
       if (entries.length >= maxEntries) {
         zipFile.removeListener("error", fail);
         rejectOnce(new CreatorSkillArchiveError(
@@ -27131,6 +27185,26 @@ function readEntries(zipFile, maxEntries = HARD_MAX_ARCHIVE_ENTRIES) {
           )]
         ));
         return;
+      }
+      if (entry.compressionMethod === 0) {
+        const expectedCompressedSize = entry.uncompressedSize + (entry.isEncrypted() ? 12 : 0);
+        if (entry.compressedSize !== expectedCompressedSize) {
+          zipFile.removeListener("error", fail);
+          rejectOnce(new CreatorSkillArchiveError(
+            "invalid_skill_archive",
+            "Archive entry declares inconsistent stored sizes",
+            [issue2(
+              "entry_read_failed",
+              entry.fileName,
+              `Stored entry declares compressed size ${entry.compressedSize} but uncompressed size ${entry.uncompressedSize}`,
+              void 0,
+              void 0,
+              "error",
+              { actual: entry.compressedSize, limit: entry.uncompressedSize }
+            )]
+          ));
+          return;
+        }
       }
       entries.push(entry);
       zipFile.readEntry();
@@ -27156,33 +27230,85 @@ function readEntries(zipFile, maxEntries = HARD_MAX_ARCHIVE_ENTRIES) {
     zipFile.readEntry();
   });
 }
+function wrapEntryReadError(error48, entry) {
+  if (error48 instanceof CreatorSkillArchiveError) return error48;
+  const message = error48 instanceof Error ? error48.message : String(error48);
+  return new CreatorSkillArchiveError(
+    "invalid_skill_archive",
+    "Unable to decompress archive entry",
+    [issue2("entry_read_failed", entry.fileName, message)]
+  );
+}
 function readEntry(zipFile, entry, maxBytes) {
   return new Promise((resolvePromise, reject) => {
-    zipFile.openReadStream(entry, (openError, stream) => {
-      if (openError || !stream) {
-        reject(new CreatorSkillArchiveError(
+    let settled = false;
+    const rejectOnce = (error48) => {
+      if (settled) return;
+      settled = true;
+      reject(error48);
+    };
+    const openOptions = entry.isCompressed() ? { decompress: false, decrypt: null, start: null, end: null } : { decompress: null, decrypt: null, start: null, end: null };
+    zipFile.openReadStream(entry, openOptions, (openError, rawStream) => {
+      if (openError || !rawStream) {
+        rejectOnce(new CreatorSkillArchiveError(
           "invalid_skill_archive",
           "Unable to decompress archive entry",
           [issue2("entry_read_failed", entry.fileName, openError?.message ?? "No entry stream")]
         ));
         return;
       }
+      let stream = rawStream;
+      if (entry.isCompressed()) {
+        const inflate = (0, import_node_zlib.createInflateRaw)();
+        rawStream.once("error", (error48) => {
+          if (!settled) inflate.destroy(error48);
+        });
+        rawStream.pipe(inflate);
+        stream = inflate;
+      }
       const chunks = [];
       let size = 0;
       stream.on("data", (chunk) => {
+        if (settled) return;
         size += chunk.length;
         if (size > maxBytes) {
-          stream.destroy(new CreatorSkillArchiveError(
+          const error48 = new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Archive entry exceeds the size policy",
-            [issue2("max_file_bytes_exceeded", entry.fileName, "File exceeds the configured size limit")]
-          ));
+            [issue2("max_file_bytes_exceeded", entry.fileName, "File exceeds the configured size limit", void 0, void 0, "error", { actual: size, limit: maxBytes })]
+          );
+          rawStream.destroy();
+          stream.destroy();
+          rejectOnce(error48);
           return;
         }
         chunks.push(chunk);
       });
-      stream.once("error", reject);
-      stream.once("end", () => resolvePromise(Buffer.concat(chunks, size)));
+      stream.once("error", (error48) => {
+        rejectOnce(wrapEntryReadError(error48, entry));
+        rawStream.destroy();
+      });
+      stream.once("end", () => {
+        if (settled) return;
+        if (size !== entry.uncompressedSize) {
+          rejectOnce(new CreatorSkillArchiveError(
+            "invalid_skill_archive",
+            "Archive entry size does not match its declared size",
+            [issue2(
+              "entry_read_failed",
+              entry.fileName,
+              `Declared ${entry.uncompressedSize} bytes but read ${size}`,
+              void 0,
+              void 0,
+              "error",
+              { actual: size, limit: entry.uncompressedSize }
+            )]
+          ));
+          return;
+        }
+        settled = true;
+        resolvePromise(Buffer.concat(chunks, size));
+      });
     });
   });
 }
@@ -27195,6 +27321,11 @@ function isNestedArchive(path, data) {
   if (startsWith(data, Buffer.from([80, 75, 3, 4])) || startsWith(data, Buffer.from([80, 75, 5, 6])) || startsWith(data, Buffer.from([80, 75, 7, 8]))) {
     return true;
   }
+  return data.length >= 262 && data.subarray(257, 262).toString("ascii") === "ustar";
+}
+function isProjectSkillNestedArchive(path, data) {
+  const lower = path.toLowerCase();
+  if (PROJECT_SKILL_NESTED_ARCHIVE_EXTENSIONS.some((extension) => lower.endsWith(extension))) return true;
   return data.length >= 262 && data.subarray(257, 262).toString("ascii") === "ustar";
 }
 function isExecutableBinary(data) {
@@ -27664,19 +27795,21 @@ function hasArchiveLikeExtension(path) {
   return NESTED_ARCHIVE_EXTENSIONS.some((extension) => lower.endsWith(extension)) || (0, import_node_path.extname)(lower) === ".gz";
 }
 var DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY = {
-  maxArchiveBytes: 5 * 1024 * 1024,
+  maxArchiveBytes: 50 * 1024 * 1024,
   maxFiles: 200,
-  maxFileBytes: 2 * 1024 * 1024,
-  maxUncompressedBytes: 10 * 1024 * 1024
+  maxFileBytes: 20 * 1024 * 1024,
+  maxUncompressedBytes: 100 * 1024 * 1024
+};
+var HARD_PROJECT_SKILL_ARCHIVE_POLICY = {
+  maxArchiveBytes: 100 * 1024 * 1024,
+  maxFiles: 2e3,
+  maxFileBytes: 50 * 1024 * 1024,
+  maxUncompressedBytes: 200 * 1024 * 1024
 };
 function openZipFromBuffer(buffer) {
   return new Promise((resolvePromise, reject) => {
     import_yauzl.default.fromBuffer(buffer, {
-      lazyEntries: true,
-      autoClose: false,
-      decodeStrings: true,
-      strictFileNames: false,
-      validateEntrySizes: true
+      ...ZIP_OPEN_OPTIONS
     }, (error48, zipFile) => {
       if (error48 || !zipFile) {
         reject(new CreatorSkillArchiveError(
@@ -27706,7 +27839,7 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
     throw new CreatorSkillArchiveError(
       "archive_policy_exceeded",
       "Project skill contains too many files",
-      [issue2("max_file_count_exceeded", "", `Skill must contain at most ${policy.maxFiles} files`)]
+      [issue2("max_file_count_exceeded", "", `Skill must contain at most ${policy.maxFiles} files`, void 0, void 0, "error", { actual: rawFiles.length, limit: policy.maxFiles })]
     );
   }
   const exactPaths = /* @__PURE__ */ new Map();
@@ -27741,7 +27874,6 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
       );
     }
     exactPaths.set(normalized, entry.path);
-    pathKinds.set(normalized, "file");
     const portable = normalized.toLocaleLowerCase("en-US");
     const previousPortable = portablePaths.get(portable);
     if (previousPortable) {
@@ -27751,13 +27883,15 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
         [issue2("portable_path_conflict", normalized, `Conflicts with '${previousPortable}'`)]
       );
     }
-    portablePaths.set(portable, normalized);
+    const canonicalPath = portable === "skill.md" ? "SKILL.md" : normalized;
+    portablePaths.set(portable, canonicalPath);
+    pathKinds.set(canonicalPath, "file");
     const bytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
     if (bytes.byteLength > policy.maxFileBytes) {
       throw new CreatorSkillArchiveError(
         "archive_policy_exceeded",
         "Project skill file exceeds the maximum file size",
-        [issue2("max_file_bytes_exceeded", normalized, `File must be at most ${policy.maxFileBytes} bytes`)]
+        [issue2("max_file_bytes_exceeded", canonicalPath, `File must be at most ${policy.maxFileBytes} bytes`, void 0, void 0, "error", { actual: bytes.byteLength, limit: policy.maxFileBytes })]
       );
     }
     expandedBytes += bytes.byteLength;
@@ -27765,33 +27899,30 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
       throw new CreatorSkillArchiveError(
         "archive_policy_exceeded",
         "Project skill exceeds the maximum uncompressed size",
-        [issue2("max_expanded_bytes_exceeded", normalized, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`)]
+        [issue2("max_expanded_bytes_exceeded", canonicalPath, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`, void 0, void 0, "error", { actual: expandedBytes, limit: policy.maxUncompressedBytes })]
       );
     }
     const dataBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (isNestedArchive(normalized, dataBuf)) {
+    if (isProjectSkillNestedArchive(canonicalPath, dataBuf)) {
       throw new CreatorSkillArchiveError(
         "invalid_skill_archive",
         "Nested archives are not allowed in project skills",
-        [issue2("nested_archive", normalized, "ZIP and TAR payloads cannot be bundled inside a project skill")]
+        [issue2("nested_archive", canonicalPath, "Archive files (.zip, .tar, .tgz, .tar.gz, .7z, .rar) cannot be bundled inside a project skill")]
       );
     }
     if (isExecutableBinary(dataBuf)) {
       throw new CreatorSkillArchiveError(
         "invalid_skill_archive",
         "Executable binaries are not allowed in project skills",
-        [issue2("executable_binary", normalized, "ELF, PE, and Mach-O binaries are rejected")]
+        [issue2("executable_binary", canonicalPath, "ELF, PE, and Mach-O binaries are rejected")]
       );
     }
-    if (normalized === "icon.png") {
-      validatePngIcon(dataBuf, normalized);
-    }
-    if (normalized === "SKILL.md") {
+    if (canonicalPath === "SKILL.md") {
       skillMdBytes = bytes;
     }
     const sha256 = (0, import_node_crypto.createHash)("sha256").update(bytes).digest("hex");
-    files.push({ path: normalized, bytes, sizeBytes: bytes.byteLength, sha256 });
-    manifest.push({ path: normalized, size: bytes.byteLength, sha256 });
+    files.push({ path: canonicalPath, bytes, sizeBytes: bytes.byteLength, sha256 });
+    manifest.push({ path: canonicalPath, size: bytes.byteLength, sha256 });
   }
   for (const [normalizedPath] of pathKinds) {
     const parts = normalizedPath.split("/");
@@ -27813,7 +27944,16 @@ function validateProjectSkillFiles(rawFiles, policyOverrides) {
       [issue2("missing_skill_md", "SKILL.md", "SKILL.md is required at the root of the skill package")]
     );
   }
-  const skillMdContent = new TextDecoder("utf-8", { fatal: true }).decode(skillMdBytes);
+  let skillMdContent;
+  try {
+    skillMdContent = new TextDecoder("utf-8", { fatal: true }).decode(skillMdBytes);
+  } catch {
+    throw new CreatorSkillArchiveError(
+      "skill_validation_failed",
+      "SKILL.md must be valid UTF-8 text",
+      [issue2("skill_md_invalid", "SKILL.md", "SKILL.md must contain valid UTF-8 text")]
+    );
+  }
   if (skillMdContent.trim().length === 0) {
     throw new CreatorSkillArchiveError(
       "skill_validation_failed",
@@ -27839,7 +27979,15 @@ async function extractAndValidateProjectSkillArchive(args) {
     throw new CreatorSkillArchiveError(
       "archive_policy_exceeded",
       "Project skill ZIP exceeds the archive size policy",
-      [issue2("max_archive_bytes_exceeded", "", `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`)]
+      [issue2(
+        "max_archive_bytes_exceeded",
+        "",
+        `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`,
+        void 0,
+        void 0,
+        "error",
+        { actual: archiveBuffer.byteLength, limit: policy.maxArchiveBytes }
+      )]
     );
   }
   const archiveChecksum = (0, import_node_crypto.createHash)("sha256").update(archiveBuffer).digest("hex");
@@ -27855,7 +28003,7 @@ async function extractAndValidateProjectSkillArchive(args) {
   }
   const zipFile = await openZipFromBuffer(archiveBuffer);
   try {
-    const rawEntries = await readEntries(zipFile);
+    const rawEntries = await readEntries(zipFile, Math.max(HARD_MAX_ARCHIVE_ENTRIES, policy.maxFiles * 4));
     const normalizedEntries = [];
     let declaredExpandedBytes = 0;
     let fileCount = 0;
@@ -27878,21 +28026,21 @@ async function extractAndValidateProjectSkillArchive(args) {
           throw new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Project skill ZIP contains too many files",
-            [issue2("max_file_count_exceeded", normalizedPath, `Archive must contain at most ${policy.maxFiles} files`)]
+            [issue2("max_file_count_exceeded", normalizedPath, `Archive must contain at most ${policy.maxFiles} files`, void 0, void 0, "error", { actual: fileCount, limit: policy.maxFiles })]
           );
         }
         if (entry.uncompressedSize > policy.maxFileBytes) {
           throw new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Project skill ZIP contains a file over the size limit",
-            [issue2("max_file_bytes_exceeded", normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`)]
+            [issue2("max_file_bytes_exceeded", normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`, void 0, void 0, "error", { actual: entry.uncompressedSize, limit: policy.maxFileBytes })]
           );
         }
         if (declaredExpandedBytes > policy.maxUncompressedBytes) {
           throw new CreatorSkillArchiveError(
             "archive_policy_exceeded",
             "Project skill ZIP expands beyond the size policy",
-            [issue2("max_expanded_bytes_exceeded", normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)]
+            [issue2("max_expanded_bytes_exceeded", normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`, void 0, void 0, "error", { actual: declaredExpandedBytes, limit: policy.maxUncompressedBytes })]
           );
         }
       }
@@ -27907,7 +28055,7 @@ async function extractAndValidateProjectSkillArchive(args) {
         [issue2("empty_archive", "", "ZIP must contain SKILL.md")]
       );
     }
-    const hasFlatSkillMd = fileEntries.some((entry) => entry.normalizedPath === "SKILL.md");
+    const hasFlatSkillMd = fileEntries.some((entry) => entry.normalizedPath.toLocaleLowerCase("en-US") === "skill.md");
     let stripPrefix = "";
     let inferredSlug;
     if (!hasFlatSkillMd) {
@@ -27926,7 +28074,8 @@ async function extractAndValidateProjectSkillArchive(args) {
       }
       if (topLevels.size === 1) {
         const onlyRoot = [...topLevels][0];
-        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some((e) => e.normalizedPath === `${onlyRoot}/SKILL.md`))) {
+        const rootSkillMdLower = `${onlyRoot.toLocaleLowerCase("en-US")}/skill.md`;
+        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some((e) => e.normalizedPath.toLocaleLowerCase("en-US") === rootSkillMdLower))) {
           stripPrefix = `${onlyRoot}/`;
           inferredSlug = onlyRoot;
         }
@@ -27942,7 +28091,7 @@ async function extractAndValidateProjectSkillArchive(args) {
         throw new CreatorSkillArchiveError(
           "archive_policy_exceeded",
           "Project skill ZIP expands beyond the size policy",
-          [issue2("max_expanded_bytes_exceeded", relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)]
+          [issue2("max_expanded_bytes_exceeded", relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`, void 0, void 0, "error", { actual: actualExpandedBytes, limit: policy.maxUncompressedBytes })]
         );
       }
       extractedRaw.push({ path: relativePath, bytes: data });
@@ -30147,6 +30296,7 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   DeleteSkillRpcInputSchema,
   EMPTY_SKILL_CONTENT_MESSAGE,
   EMPTY_SKILL_CONTENT_SUGGESTION,
+  HARD_PROJECT_SKILL_ARCHIVE_POLICY,
   HARD_SKILL_ARCHIVE_POLICY,
   HARD_WEBAPP_BUNDLE_POLICY,
   INVALID_YAML_FRONTMATTER_MESSAGE,
@@ -30166,6 +30316,7 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   clampWebAppArtifactPolicy,
   copyCreatorSkillBackupForTesting,
   creatorSkillBackupTimestamp,
+  decodeZipEntryName,
   deleteCreatorSkillBackups,
   directorySize,
   downloadCreatorSkillArchive,

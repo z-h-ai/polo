@@ -1,6 +1,6 @@
 {
   "name": "polo-ai",
-  "version": "0.60.2",
+  "version": "0.60.3",
   "license": "Apache-2.0",
   "description": "Claude Code-like agent for Polo AI documents",
   "type": "module",
@@ -84,6 +84,7 @@
     "fresh-start": "bun run scripts/fresh-start.ts",
     "fresh-start:token": "bun run scripts/fresh-start.ts --token-only",
     "print:system-prompt": "bun run packages/shared/src/prompts/print-system-prompt.ts",
+    "context:report": "bun scripts/context-budget/report.ts",
     "browser-tool": "bun run scripts/browser-tool.ts",
     "electron:dist": "bun run scripts/assert-production-electron-output.ts && bun run scripts/electron-dist.ts",
     "electron:dist:mac": "bun run scripts/electron-dist.ts --platform=darwin",
@@ -229,5 +230,7 @@
     "@img/sharp-libvips-darwin-x64": "1.2.4",
     "@img/sharp-libvips-linux-arm64": "1.2.4",
     "@img/sharp-libvips-linux-x64": "1.2.4"
-  }
+  },
+  "test": "bash scripts/run-test-lanes.sh",
+  "test:integration": "bash scripts/run-test-lane-integration.sh"
 }

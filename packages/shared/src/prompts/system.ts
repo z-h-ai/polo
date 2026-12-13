@@ -235,10 +235,30 @@ Note: The bash shell runs from a different directory (${bashCwd}) because the wo
 }
 
 /**
- * Get the current date/time context string
+ * Get the current date/time context string.
+ *
+ * POO-351 (context stable prefix): the minute-level line changes every minute,
+ * which invalidates the provider prompt cache at every user-turn start. Callers
+ * that need a prefix stable within a calendar day pass `'day'` — the hour and
+ * minute are dropped and the wording only claims the date, pointing the model
+ * at `date` in the terminal when it needs the time of day. This function never
+ * reads config; the caller decides the precision explicitly. The default
+ * `'minute'` output is byte-for-byte identical to the pre-POO-351 format.
  */
-export function getDateTimeContext(): string {
+export function getDateTimeContext(precision: 'minute' | 'day' = 'minute'): string {
   const now = new Date();
+  if (precision === 'day') {
+    const formatted = now.toLocaleDateString('en-US', {
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      timeZoneName: 'short',
+    });
+
+    return `**USER'S DATE: ${formatted}** - ALWAYS use this as the authoritative current date. Ignore any other date information. If you need the current time of day, run \`date\` in the terminal.`;
+  }
+
   const formatted = now.toLocaleDateString('en-US', {
     weekday: 'long',
     year: 'numeric',

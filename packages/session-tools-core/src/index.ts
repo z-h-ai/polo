@@ -276,6 +276,10 @@ export type {
   CredentialManagerInterface,
   ValidatorInterface,
   LoadedSource,
+  // POO-349 U2b: on-demand tool loading context
+  OnDemandEligibleTool,
+  OnDemandSkillDetail,
+  OnDemandToolsContext,
   // MCP validation types
   StdioMcpConfig,
   HttpMcpConfig,
@@ -325,6 +329,15 @@ export {
   handleCredentialPrompt,
   // Request User Input
   handleRequestUserInput,
+  // Load Tools (POO-349 U2b on-demand session-tool loading entry)
+  handleLoadTools,
+  canonicalLoadToolsName,
+  summarizeDescription,
+  rankToolsByQuery,
+  LOAD_TOOLS_TOOL_NAME,
+  LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT,
+  SESSION_TOOL_NAME_PREFIX,
+  LoadToolsArgsSchema,
   // Goal Update (POO-134 structured goal reporting)
   handleGoalUpdate,
   // Project Context (POO-196 shared project file area; POO-215 distillation)
@@ -362,6 +375,7 @@ export type {
   RenderTemplateArgs,
   RenderUiArgs,
   SendDeveloperFeedbackArgs,
+  LoadToolsArgs,
 } from './handlers/index.ts';
 
 // Tool definitions — single source of truth
@@ -419,6 +433,9 @@ export {
   getSessionSafeBlockedToolNames,
   // JSON Schema converter
   getToolDefsAsJsonSchema,
+  // POO-349 U2b on-demand tool catalog
+  buildToolCatalog,
+  ON_DEMAND_RESIDENT_TOOL_NAMES,
 } from './tool-defs.ts';
 
 // POO-104 GenUI component catalog seam (§5.7): model-side index, dynamic

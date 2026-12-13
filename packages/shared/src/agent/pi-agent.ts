@@ -141,10 +141,20 @@ import {
   SESSION_TOOL_REGISTRY,
   GOAL_UPDATE_TOOL_NAME,
   PROJECT_CONTEXT_TOOL_NAME_SET,
+  LOAD_TOOLS_TOOL_NAME,
+  SESSION_TOOL_NAME_PREFIX,
+  ON_DEMAND_RESIDENT_TOOL_NAMES,
+  buildToolCatalog,
   type ToolResult as SessionToolResult,
+  type OnDemandToolsContext,
 } from '@polo-ai/session-tools-core';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
 import { getPermissionModeDiagnostics } from './mode-manager.ts';
+
+// POO-349 U2b: context-on-demand gating. The interceptor-support predicate
+// comes STRICTLY from the side-effect-free registry module — never from
+// unified-network-interceptor.ts (see no-interceptor-import-in-host.test.ts).
+import { isPiApiSupportedByInterceptor } from '../pi-context-registry.ts';
 
 // call_llm pre-execution pipeline
 
@@ -163,7 +173,7 @@ import { isSessionWorkerExitText, parseError, sessionWorkerExitedError, type Age
 // Centralized PreToolUse pipeline
 import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool-use.ts';
 import { getRtkPath } from './core/rtk-detector.ts';
-import { getRtkEnabled, getBrowserToolEnabled } from '../config/storage.ts';
+import { getRtkEnabled, getBrowserToolEnabled, getContextStablePrefixEnabled, getContextOnDemandEnabled } from '../config/storage.ts';
 import type { RtkContext } from './core/rtk-rewrite.ts';
 
 // Workspace slug extraction for skill qualification
@@ -173,6 +183,120 @@ import { extractWorkspaceSlug } from '../utils/workspace.ts';
 import { LLM_QUERY_TIMEOUT_MS, type LLMQueryRequest, type LLMQueryOptions, type LLMQueryResult } from './llm-tool.ts';
 import { executeBrowserToolCommand, formatScreenshotSavedPreview } from './browser-tool-runtime.ts';
 import { saveBinaryResponse } from '../utils/binary-detection.ts';
+
+// POO-349 U2b: Pi SDK model catalog lookup for the on-demand gating (which
+// API does the current model speak?).
+import { getModels } from '@mariozechner/pi-ai';
+import type { KnownProvider } from '@mariozechner/pi-ai';
+
+// ============================================================
+// POO-349 U2b — pure on-demand helpers (exported for unit tests)
+// ============================================================
+
+/** Structural slice of the backend runtime payload the helpers read. */
+export interface PiRuntimeModelApiHint {
+  customEndpoint?: { api?: string } | undefined;
+  piAuthProvider?: string | undefined;
+}
+
+/**
+ * Resolve the Pi API the current model speaks (pure).
+ *
+ * - A custom endpoint's `api` wins outright (it IS the routing answer).
+ * - Otherwise, with a standard Pi auth provider, strip the `pi/` prefix Polo
+ *   adds to model ids and look the model up in the @mariozechner/pi-ai
+ *   catalog (by id or name) to read its `api`.
+ * - Anything unresolvable returns undefined → treated as "not supported".
+ */
+export function resolvePiModelApi(
+  runtime: PiRuntimeModelApiHint | null | undefined,
+  modelId: string,
+): string | undefined {
+  if (!runtime) return undefined;
+  if (runtime.customEndpoint?.api) return runtime.customEndpoint.api;
+  const provider = runtime.piAuthProvider;
+  if (!provider) return undefined;
+  const bareModelId = modelId.startsWith('pi/') ? modelId.slice('pi/'.length) : modelId;
+  if (!bareModelId) return undefined;
+  try {
+    const models = getModels(provider as KnownProvider);
+    const match = models.find(model => model.id === bareModelId || model.name === bareModelId);
+    return match?.api;
+  } catch {
+    // Provider unknown to the SDK catalog — treat as unresolved.
+    return undefined;
+  }
+}
+
+/**
+ * Scan the turn's texts (user message + inlined skill bodies/directives) for
+ * mentions of catalog tools and return their canonical `mcp__session__<name>`
+ * names in the STABLE catalog order (deduplicated).
+ *
+ * Matching is word-boundary on both sides (lookarounds exclude alphanumerics
+ * and underscore), so Chinese text glued to the name ("用render_ui画个卡片"),
+ * English spaces and backticks all match, while `render_ui_extra` or the tail
+ * of `mcp__session__render_ui_old` do not. Both bare (`render_ui`) and
+ * prefixed (`mcp__session__render_ui`) forms count as a mention. System
+ * prompts are never passed in by the caller — only turn texts are scanned.
+ * Input names are bare catalog names; output names are canonical (prefixed).
+ */
+export function extractMentionedSessionTools(
+  texts: readonly string[],
+  eligibleToolNames: readonly string[],
+): string[] {
+  if (texts.length === 0 || eligibleToolNames.length === 0) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const bareName of eligibleToolNames) {
+    if (seen.has(bareName)) continue;
+    const escaped = bareName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const mentionPattern = new RegExp(`(?<![A-Za-z0-9_])(?:mcp__session__)?${escaped}(?![A-Za-z0-9_])`);
+    if (texts.some(text => typeof text === 'string' && mentionPattern.test(text))) {
+      seen.add(bareName);
+      found.push(`${SESSION_TOOL_NAME_PREFIX}${bareName}`);
+    }
+  }
+  return found;
+}
+
+/**
+ * Strip system-injected blocks from an assembled turn message before
+ * mention-preload scanning (POO-349 U2b, defensive second layer — review
+ * item 2).
+ *
+ * BaseAgent.chat hands PiAgent the texts that MAY be scanned as an explicit
+ * chatImpl option (`mentionScanTexts`: the user's text plus the explicitly
+ * triggered skill directive / inlined skill bodies). This helper guarantees
+ * that even if an assembled `message` ever reaches the scanner, the
+ * system-injected blocks never preload tools on their own:
+ *
+ * - `<native_skill_discovery>` advertises bundled Skills whose descriptions
+ *   name session tools (polo-create-app's description mentions
+ *   `render_ui` / `generate_app`) — a plain "你好" must never preload them.
+ * - `<skill_catalog>` (provider-side catalogs) lists skill/tool names.
+ * - `<branch_seed_context>` / `<session_transfer_summary>` /
+ *   `<conversation_recovery>` / `<session_recovery_context>` replay past
+ *   transcript that no longer reflects THIS turn's intent.
+ */
+export function extractPreloadScannableText(rawMessage: string): string {
+  return rawMessage
+    .replace(/<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>/g, ' ')
+    .replace(/<skill_catalog>[\s\S]*?<\/skill_catalog>/g, ' ')
+    .replace(/<branch_seed_context>[\s\S]*?<\/branch_seed_context>/g, ' ')
+    .replace(/<session_transfer_summary>[\s\S]*?<\/session_transfer_summary>/g, ' ')
+    .replace(/<conversation_recovery>[\s\S]*?<\/conversation_recovery>/g, ' ')
+    .replace(/<session_recovery_context>[\s\S]*?<\/session_recovery_context>/g, ' ');
+}
+
+/**
+ * Request-local activation collector for one tool_execute_request (POO-349
+ * U2b): names (canonical, prefixed) that THIS request newly loaded. Lives in
+ * the request's closure — parallel requests never share it.
+ */
+interface OnDemandActivationCollector {
+  newlyActivated: string[];
+}
 
 // ============================================================
 // PiAgent Implementation
@@ -402,6 +526,20 @@ export class PiAgent extends BaseAgent {
   // detection for the project_context_* tools (POO-196 committed-project
   // turns only).
   private _lastRegisteredAllowProjectContext: boolean = false;
+
+  // POO-349 U2b: last includeLoadTools value sent to the subprocess — drift
+  // detection for the load_tools entry. Flips when the contextOnDemand switch
+  // toggles or the model moves between an interceptor-supported API and an
+  // unsupported one (Google/Bedrock ↔ supported) while the subprocess lives.
+  private _lastRegisteredIncludeLoadTools: boolean = false;
+
+  // POO-349 U2b: session tools the model has LOADED this session (canonical
+  // `mcp__session__<name>` names, order-preserving). Grows via load_tools,
+  // mention preloading and CTX-05 self-healing; deliberately NOT reset by
+  // auto-compaction or manual /compact — it survives compaction naturally,
+  // and each turn intersects it with the CURRENT eligible set so revoked
+  // capabilities drop out at send time.
+  private _loadedSessionTools: string[] = [];
 
   // RPC request counter for unique IDs
   private rpcIdCounter: number = 0;
@@ -740,6 +878,10 @@ export class PiAgent extends BaseAgent {
       // POO-286: process-level static — deliberately NOT a per-turn flag, so
       // it stays out of syncSessionToolRegistration's drift detection.
       allowHostTools: assistantHostToolsAvailable(),
+      // POO-349 U2b: the load_tools entry rides only on turns where the
+      // context-on-demand flow is active for the current model. Participates
+      // in drift detection below (switch toggle / model change re-registers).
+      includeLoadTools: this.isOnDemandContextActive(),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -781,7 +923,8 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowGenerateApp = this.allowGenerateApp;
     this._lastRegisteredAllowGoalUpdate = this.allowGoalUpdate;
     this._lastRegisteredAllowProjectContext = this.allowProjectContext;
-    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext})`);
+    this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
+    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadTools=${this._lastRegisteredIncludeLoadTools})`);
   }
 
   /**
@@ -795,10 +938,15 @@ export class PiAgent extends BaseAgent {
     const gapDrifted = this._lastRegisteredAllowGenerateApp !== this.allowGenerateApp;
     const goalDrifted = this._lastRegisteredAllowGoalUpdate !== this.allowGoalUpdate;
     const pctxDrifted = this._lastRegisteredAllowProjectContext !== this.allowProjectContext;
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted) {
+    // POO-349 U2b: the load_tools entry flips with the contextOnDemand switch
+    // or with the current model's interceptor support (Google/Bedrock ↔
+    // supported API) while the subprocess stays alive — a drift must
+    // re-register so the toolset follows without a restart.
+    const includeLoadToolsDrifted = this._lastRegisteredIncludeLoadTools !== this.isOnDemandContextActive();
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !includeLoadToolsDrifted) {
       return;
     }
-    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}) — re-registering session tools`);
+    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadToolsDrifted=${includeLoadToolsDrifted}) — re-registering session tools`);
     this.sendSessionToolRegistration();
   }
 
@@ -1768,22 +1916,34 @@ export class PiAgent extends BaseAgent {
       return;
     }
 
+    // POO-349 U2b: per-request on-demand activation collector. Two parallel
+    // tool_execute_requests each get their own collector, so each
+    // tool_execute_response atomically carries ITS OWN newly-activated tools.
+    const onDemandActive = this.isOnDemandContextActive();
+    const onDemandCollector: OnDemandActivationCollector | undefined = onDemandActive
+      ? { newlyActivated: [] }
+      : undefined;
+
+    const buildResponse = (result: { content: string; isError: boolean }) => ({
+      type: 'tool_execute_response' as const,
+      requestId: request.requestId,
+      result,
+      // Only attach when this request actually loaded something, and only
+      // while the on-demand flow is active — otherwise the field is absent
+      // entirely (the subprocess treats absent as "no registry change").
+      ...(onDemandCollector && onDemandCollector.newlyActivated.length > 0
+        ? { activeSessionTools: [...onDemandCollector.newlyActivated] }
+        : {}),
+    });
+
     try {
-      const result = await this.routeToolCall(request.toolName, request.args);
-      this.send({
-        type: 'tool_execute_response',
-        requestId: request.requestId,
-        result,
-      });
+      const result = await this.routeToolCall(request.toolName, request.args, onDemandCollector);
+      this.send(buildResponse(result));
     } catch (error) {
-      this.send({
-        type: 'tool_execute_response',
-        requestId: request.requestId,
-        result: {
-          content: error instanceof Error ? error.message : String(error),
-          isError: true,
-        },
-      });
+      this.send(buildResponse({
+        content: error instanceof Error ? error.message : String(error),
+        isError: true,
+      }));
     }
   }
 
@@ -1799,7 +1959,8 @@ export class PiAgent extends BaseAgent {
    */
   private async routeToolCall(
     toolName: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    onDemandCollector?: OnDemandActivationCollector,
   ): Promise<{ content: string; isError: boolean }> {
     if (this.managedFileOnly) return { content: MANAGED_TOOL_UNSUPPORTED, isError: true };
     // Session-scoped tools — strip mcp__session__ prefix added by the Pi SDK
@@ -1809,7 +1970,7 @@ export class PiAgent extends BaseAgent {
       : toolName;
 
     if (SESSION_TOOL_NAMES.has(strippedName)) {
-      return this.executeSessionTool(strippedName, args);
+      return this.executeSessionTool(strippedName, args, onDemandCollector);
     }
 
     // MCP source tools — route through centralized pool
@@ -1897,6 +2058,7 @@ export class PiAgent extends BaseAgent {
   private async executeSessionTool(
     toolName: string,
     args: Record<string, unknown>,
+    onDemandCollector?: OnDemandActivationCollector,
   ): Promise<{ content: string; isError: boolean }> {
     try {
       // Server-side capability re-check (defense in depth): the subprocess
@@ -1954,11 +2116,22 @@ export class PiAgent extends BaseAgent {
         };
       }
 
+      // POO-349 U2b (review item 1): the per-request on-demand state is
+      // resolved BEFORE every execution branch — backend-executed tools
+      // (call_llm / spawn_session / host tools / browser_tool) go through the
+      // SAME CTX-05 self-healing helper as registry tools, instead of
+      // early-returning around it. The capability-gate early rejects above
+      // are deliberately excluded: an ineligible tool never promotes.
+      const onDemandActive = this.isOnDemandContextActive();
+      const eligibleNames = onDemandActive ? this.currentEligibleSessionToolNames() : null;
+
       // call_llm uses the shared pre-execution pipeline from BaseAgent
       if (toolName === 'call_llm') {
         try {
           const result = await this.preExecuteCallLlm(args);
-          return { content: result.text || '(Model returned empty response)', isError: false };
+          const callLlmResult = { content: result.text || '(Model returned empty response)', isError: false };
+          this.maybePromoteSelfHealedSessionTool(toolName, callLlmResult, eligibleNames, onDemandCollector);
+          return callLlmResult;
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           return { content: `call_llm failed: ${msg}`, isError: true };
@@ -1969,7 +2142,9 @@ export class PiAgent extends BaseAgent {
       if (toolName === 'spawn_session') {
         try {
           const result = await this.preExecuteSpawnSession(args);
-          return { content: JSON.stringify(result, null, 2), isError: false };
+          const spawnResult = { content: JSON.stringify(result, null, 2), isError: false };
+          this.maybePromoteSelfHealedSessionTool(toolName, spawnResult, eligibleNames, onDemandCollector);
+          return spawnResult;
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           return { content: `spawn_session failed: ${msg}`, isError: true };
@@ -1983,7 +2158,9 @@ export class PiAgent extends BaseAgent {
       // "not available" text when the executor/callback is missing; the tools
       // are only advertised when assistantHostToolsAvailable() is true.
       if (isAssistantHostToolName(toolName)) {
-        return executeAssistantHostTool(this._sessionId, toolName, args);
+        const hostResult = await executeAssistantHostTool(this._sessionId, toolName, args);
+        this.maybePromoteSelfHealedSessionTool(toolName, hostResult, eligibleNames, onDemandCollector);
+        return hostResult;
       }
 
       // browser_tool — single CLI-like tool for all browser actions
@@ -2052,7 +2229,9 @@ export class PiAgent extends BaseAgent {
             }
           }
 
-          return { content, isError: false };
+          const browserResult = { content, isError: false };
+          this.maybePromoteSelfHealedSessionTool(toolName, browserResult, eligibleNames, onDemandCollector);
+          return browserResult;
         } catch (error) {
           // Branch on `err.code` (string), not `instanceof CodedError` — the
           // transport reconstructs a plain Error on the receiving side, so
@@ -2065,6 +2244,16 @@ export class PiAgent extends BaseAgent {
         }
       }
 
+      const cachedCtx = this.getSessionToolContext();
+
+      // POO-349 U2b: only the on-demand flow mounts `onDemandTools` — and it
+      // is mounted as a REQUEST-LOCAL wrapper (see wrapContextForOnDemand) so
+      // parallel tool_execute_requests never share activation state. The
+      // cached base context stays untouched.
+      const executionCtx = onDemandActive
+        ? this.wrapContextForOnDemand(cachedCtx, onDemandCollector)
+        : cachedCtx;
+
       const def = SESSION_TOOL_REGISTRY.get(toolName);
       if (!def) {
         return { content: `Unknown session tool: ${toolName}`, isError: true };
@@ -2076,8 +2265,12 @@ export class PiAgent extends BaseAgent {
         };
       }
 
-      const ctx = this.getSessionToolContext();
-      const result: SessionToolResult = await def.handler(ctx, args);
+      const result: SessionToolResult = await def.handler(executionCtx, args);
+
+      // POO-349 U2b CTX-05 self-healing — the shared helper, same contract
+      // for every execution branch (review item 1). Resident tools
+      // (load_tools / request_user_input) are excluded inside the helper.
+      this.maybePromoteSelfHealedSessionTool(toolName, result, eligibleNames, onDemandCollector);
 
       // Convert ToolResult to subprocess response format
       const text = result.content.map(c => c.text).join('\n');
@@ -2463,6 +2656,174 @@ export class PiAgent extends BaseAgent {
       : baseSystemPrompt;
   }
 
+  // ============================================================
+  // POO-349 U2b — on-demand context gating & host bookkeeping
+  // ============================================================
+
+  /**
+   * Resolve the Pi API of the CURRENT model (customEndpoint first, then the
+   * Pi SDK catalog via the auth provider). Undefined = unresolvable.
+   */
+  private resolveCurrentPiModelApi(): string | undefined {
+    return resolvePiModelApi(getBackendRuntime(this.config), this.getModel());
+  }
+
+  /**
+   * The context-on-demand flow is active only when BOTH the switch is on and
+   * the current model's Pi API is one the request-header filter handles
+   * (anthropic-messages / openai-completions / openai-responses family).
+   * Google/Bedrock models and custom endpoints without an API never activate
+   * it — their requests are not intercepted, so the unloaded tools would be
+   * silently uncallable.
+   */
+  protected isOnDemandContextActive(): boolean {
+    return getContextOnDemandEnabled()
+      && isPiApiSupportedByInterceptor(this.resolveCurrentPiModelApi());
+  }
+
+  protected override supportsOnDemandContext(): boolean {
+    return this.isOnDemandContextActive();
+  }
+
+  /**
+   * The eligible session-tool defs of the CURRENT turn — the same source as
+   * buildSessionToolDefs() (which also includes load_tools exactly when the
+   * on-demand flow is active). Names are canonical (`mcp__session__<name>`).
+   */
+  private currentEligibleSessionToolNames(): Set<string> {
+    return new Set(this.buildSessionToolDefs().map(def => def.name));
+  }
+
+  /**
+   * The on-demand catalog the load_tools handler serves this turn: current
+   * eligible session tools minus the RESIDENT core (`load_tools` AND
+   * `request_user_input` — both are always active, never loadable), as bare
+   * name + description pairs. Never includes anything outside the turn's
+   * eligibility. Excluding the residents here is what keeps
+   * `load_tools({ query: "user" })` from matching the already-resident
+   * `request_user_input` and burning query quota on it.
+   */
+  private getOnDemandCatalogTools(): Array<{ name: string; description: string }> {
+    return this.buildSessionToolDefs()
+      .filter(def => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
+      .map(def => ({
+        name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length),
+        description: def.description,
+      }));
+  }
+
+  /**
+   * Register a loaded session tool for the rest of the session (order
+   * preserving). Returns true when it was newly added.
+   */
+  private addLoadedSessionTool(canonicalName: string): boolean {
+    if (this._loadedSessionTools.includes(canonicalName)) return false;
+    this._loadedSessionTools.push(canonicalName);
+    return true;
+  }
+
+  /**
+   * POO-349 U2b CTX-05 self-healing promotion — the ONE helper every
+   * legitimate execution branch of {@link executeSessionTool} passes through
+   * (registry tools AND backend-executed tools alike; the review found the
+   * backend branches early-returning around the old inline block).
+   *
+   * When the on-demand flow is active and the model directly used an
+   * UNLOADED but ELIGIBLE session tool and the execution SUCCEEDED, promote
+   * it into the loaded set so it stays in the request header for the rest of
+   * the session, and report it into the request-local collector so the
+   * tool_execute_response atomically carries the new names.
+   *
+   * Never promotes:
+   * - failed or permission-blocked calls (`result.isError` — the gate
+   *   branches return before reaching here anyway);
+   * - resident tools (`load_tools`, `request_user_input` — always active,
+   *   never bookkept into the loaded set);
+   * - ineligible (capability-revoked / unknown) tools — they never match
+   *   `eligibleNames`.
+   */
+  private maybePromoteSelfHealedSessionTool(
+    toolName: string,
+    result: { isError?: boolean },
+    eligibleNames: ReadonlySet<string> | null,
+    onDemandCollector: OnDemandActivationCollector | undefined,
+  ): void {
+    if (!eligibleNames || result.isError) return;
+    if (ON_DEMAND_RESIDENT_TOOL_NAMES.has(toolName)) return;
+    if (!eligibleNames.has(`${SESSION_TOOL_NAME_PREFIX}${toolName}`)) return;
+    if (this.addLoadedSessionTool(`${SESSION_TOOL_NAME_PREFIX}${toolName}`)) {
+      onDemandCollector?.newlyActivated.push(`${SESSION_TOOL_NAME_PREFIX}${toolName}`);
+    }
+  }
+
+  /**
+   * Assemble the `activeSessionTools` set a turn sends to the subprocess
+   * (POO-349 U2b, extracted for unit tests): the resident core (load_tools,
+   * plus request_user_input when this turn's capability bit allows it)
+   * followed by the session's loaded tools INTERSECTED with the current
+   * turn's eligible names — eligibility revoked mid-session (desktop →
+   * messaging switch, capability flip) drops a tool out at send time even
+   * though it stays in `_loadedSessionTools` for later turns.
+   */
+  private computeTurnActiveSessionTools(
+    eligibleNameSet: ReadonlySet<string>,
+    allowRequestUserInput: boolean,
+  ): string[] {
+    const residentCore = [`${SESSION_TOOL_NAME_PREFIX}${LOAD_TOOLS_TOOL_NAME}`];
+    if (allowRequestUserInput) {
+      residentCore.push(`${SESSION_TOOL_NAME_PREFIX}request_user_input`);
+    }
+    return [...new Set([
+      ...residentCore,
+      ...this._loadedSessionTools.filter(name => eligibleNameSet.has(name)),
+    ])];
+  }
+
+  /**
+   * Wrap the cached SessionToolContext with a REQUEST-LOCAL onDemandTools
+   * view. The activation bookkeeping mutates the session-wide
+   * `_loadedSessionTools` (shared truth), but reports each activation into
+   * the request-local collector so two PARALLEL tool_execute_requests each
+   * attach their own newly-activated names to their own
+   * tool_execute_response — never a shared mutable "pending" field.
+   */
+  private wrapContextForOnDemand(
+    baseCtx: SessionToolContext,
+    collector: OnDemandActivationCollector | undefined,
+  ): SessionToolContext {
+    const requestOnDemand: OnDemandToolsContext = {
+      getEligibleTools: () => this.getOnDemandCatalogTools(),
+      activateTools: (names: readonly string[]) => {
+        const eligible = this.currentEligibleSessionToolNames();
+        const newlyActivated: string[] = [];
+        const alreadyActive: string[] = [];
+        for (const bareName of names) {
+          const canonical = `${SESSION_TOOL_NAME_PREFIX}${bareName}`;
+          // Fail closed: a name outside this turn's eligibility is never
+          // activated (and never echoed back as activated).
+          if (!eligible.has(canonical)) continue;
+          // POO-349 review item 5: a RESIDENT tool that is eligible this turn
+          // (request_user_input when the capability bit allows it, load_tools)
+          // is always active — acknowledge it as already active (friendly
+          // "no change" reply) but never write it into _loadedSessionTools and
+          // never report it as newly activated / collector / activeSessionTools.
+          if (ON_DEMAND_RESIDENT_TOOL_NAMES.has(bareName)) {
+            alreadyActive.push(bareName);
+            continue;
+          }
+          if (!this.addLoadedSessionTool(canonical)) {
+            alreadyActive.push(bareName);
+          } else {
+            newlyActivated.push(bareName);
+            collector?.newlyActivated.push(canonical);
+          }
+        }
+        return { newlyActivated, alreadyActive };
+      },
+    };
+    return { ...baseCtx, onDemandTools: requestOnDemand };
+  }
+
   protected async *chatImpl(
     messageParam: string,
     attachments?: FileAttachment[],
@@ -2596,14 +2957,68 @@ export class PiAgent extends BaseAgent {
       // instruction edits take effect on THIS turn.
       const systemPrompt = this.buildTurnSystemPrompt(baseSystemPrompt);
 
-      // Build context from sources
-      const sourceContext = this.sourceManager.formatSourceState();
+      // Build context from sources.
+      // POO-351: when the contextStablePrefix switch is on, the Pi backend
+      // keeps its prompt prefix byte-stable across user turns — the source
+      // introduction list never disappears (no `New:` grouping) and the date
+      // line is date-only — so the provider prompt cache keeps hitting at
+      // every turn start. The shared functions never read config; the flags
+      // are passed here as explicit arguments.
+      const stablePrefix = getContextStablePrefixEnabled();
+      const sourceContext = this.sourceManager.formatSourceState(stablePrefix);
 
       const promptModeDiagnostics = getPermissionModeDiagnostics(this._sessionId)
       this.debug(
         `[ModeSnapshot] sessionId=${this._sessionId} chatPrompt mode=${promptModeDiagnostics.permissionMode} ` +
         `modeVersion=${promptModeDiagnostics.modeVersion} changedBy=${promptModeDiagnostics.lastChangedBy} changedAt=${promptModeDiagnostics.lastChangedAt}`
       )
+
+      // POO-349 U2b: the per-turn on-demand gating. Mention preloading scans
+      // ONLY the current turn's user text plus the explicitly triggered skill
+      // directive / inlined skill bodies — BaseAgent.chat passes exactly those
+      // texts as `options.mentionScanTexts`; the assembled `message` also
+      // carries system-injected blocks (<native_skill_discovery> advertises
+      // bundled Skills whose descriptions name render_ui / generate_app, and
+      // branch seed / transfer / recovery blocks replay past transcript) that
+      // must NEVER preload tools on their own. Each text is additionally
+      // stripped defensively (extractPreloadScannableText). When the flow is
+      // inactive, `activeSessionTools` stays undefined (absent key on the
+      // prompt message → subprocess clears the registry to unset) and no
+      // catalog is injected — the request path stays byte-for-byte as before.
+      const onDemandActive = this.isOnDemandContextActive();
+      let onDemandCatalogBlock = '';
+      let promptActiveSessionTools: string[] | undefined;
+      if (onDemandActive) {
+        const eligibleDefs = this.buildSessionToolDefs();
+        const eligibleNameSet = new Set(eligibleDefs.map(def => def.name));
+        // 2. Mention preload: scan the scannable turn texts for catalog tool
+        //    names and append new hits to the session's loaded set (order
+        //    preserving). catalogBareNames is sorted in the same stable
+        //    code-point order as buildToolCatalog (review item 8) so hits
+        //    return in catalog order regardless of the defs' registration
+        //    order.
+        const rawScanTexts: readonly string[] = options?.mentionScanTexts?.length
+          ? [...options.mentionScanTexts]
+          : [message];
+        const scanTexts = rawScanTexts
+          .map(text => extractPreloadScannableText(text))
+          .filter(text => text.length > 0);
+        const catalogBareNames = eligibleDefs
+          .filter(def => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
+          .map(def => def.name.slice(SESSION_TOOL_NAME_PREFIX.length))
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const canonical of extractMentionedSessionTools(scanTexts, catalogBareNames)) {
+          this.addLoadedSessionTool(canonical);
+        }
+        // 3. This turn's header set: resident core + everything loaded that
+        //    is STILL eligible this turn (revoked capabilities drop out at
+        //    send time; the loaded set itself is kept for later turns).
+        promptActiveSessionTools = this.computeTurnActiveSessionTools(eligibleNameSet, this.allowRequestUserInput);
+        // 4. The <tool_catalog> index block rides the system prompt.
+        onDemandCatalogBlock = buildToolCatalog(
+          eligibleDefs.map(def => ({ name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length), description: def.description })),
+        );
+      }
 
       // Build context parts using centralized PromptBuilder
       const contextParts = this.promptBuilder.buildContextParts(
@@ -2612,7 +3027,8 @@ export class PiAgent extends BaseAgent {
             ? join(this.resolveSessionDir()!, 'plans')
             : this.sessionStorage.getPlansPath(this.config.workspace.rootPath, this._sessionId),
         },
-        sourceContext
+        sourceContext,
+        stablePrefix ? { datePrecision: 'day' } : undefined
       );
 
       // Process attachments
@@ -2643,8 +3059,16 @@ export class PiAgent extends BaseAgent {
       // For Pi, context parts go into the system prompt (not the user message).
       // Unlike Claude, other LLMs behind Pi don't know to ignore inline context
       // blocks and will echo <session_state>, <sources>, etc. back in their response.
+      // POO-349 U2b (review item 3): the <tool_catalog> on-demand index rides
+      // the STABLE PREFIX region — directly after the base systemPrompt and
+      // BEFORE the volatile contextParts (date line / <session_state> /
+      // <sources>), so ANY context change between turns keeps the catalog
+      // inside the stable prefix instead of pushing it into the
+      // invalidation zone behind the shifting parts. Empty string filtered
+      // out — inactive turns assemble byte-for-byte as before.
       const fullSystemPrompt = [
         systemPrompt,
+        onDemandCatalogBlock,
         ...contextParts,
       ].filter(Boolean).join('\n\n');
 
@@ -2665,6 +3089,9 @@ export class PiAgent extends BaseAgent {
         message: userMessage,
         systemPrompt: fullSystemPrompt,
         images: images.length > 0 ? images : undefined,
+        // POO-349 U2b: present only when the on-demand flow is active — the
+        // absent key is what clears the subprocess registry back to unset.
+        ...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {}),
       });
       // The subprocess turn handle is live (state reset done, prompt sent) —
       // the turn is genuinely abortable from here (chat-start reservation
@@ -2790,6 +3217,10 @@ export class PiAgent extends BaseAgent {
       runtime: getBackendRuntime(this.config),
     });
     this.debug(`Runtime config refreshed in subprocess: ${previousModel} → ${update.model}`);
+    // POO-349 U2b: a runtime update can flip the current model's interceptor
+    // support (custom endpoint api / provider change) — re-register the
+    // session toolset when includeLoadTools drifted.
+    this.syncSessionToolRegistration();
     return updated;
   }
 
@@ -2800,6 +3231,12 @@ export class PiAgent extends BaseAgent {
     if (this.subprocess) {
       this.debug(`Forwarding model change to subprocess: ${previousModel} → ${model}`);
       this.send({ type: 'set_model', model });
+      // POO-349 U2b: switching models can move between an interceptor-
+      // supported API and an unsupported one (Google/Bedrock ↔ supported) —
+      // re-register the session toolset when includeLoadTools drifted.
+      // Guarded by the subprocess check above: while the subprocess is down
+      // the cold-start registration picks up the new state anyway.
+      this.syncSessionToolRegistration();
     } else {
       this.debug(`Model updated but no subprocess to forward to: ${previousModel} → ${model}`);
     }

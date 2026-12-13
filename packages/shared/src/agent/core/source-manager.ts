@@ -154,24 +154,44 @@ export class SourceManager {
    * Format source state as XML block for injection into user messages.
    * Shows active sources, inactive sources, and introduces new sources with taglines.
    *
+   * POO-351 (context stable prefix): with `stable === true` the introduction
+   * list (`- slug: tagline` plus guide paths and the IMPORTANT read-first
+   * notice) is part of the prompt prefix and is emitted on EVERY call, so the
+   * block stays byte-stable across user turns and the provider prompt cache
+   * keeps hitting. The `New:` grouping header is never shown in stable mode.
+   * `knownSlugs` still updates exactly as before. The default (`stable ===
+   * false`) preserves the historical show-once behavior byte for byte.
+   *
+   * @param stable - Keep the introduction list stable across calls (default false)
    * @returns Formatted XML string for context injection
    */
-  formatSourceState(): string {
+  formatSourceState(stable = false): string {
     // Use intended active slugs (what UI shows) rather than just what built successfully
     const activeSlugs = [...this.intendedSlugs].sort();
 
+    // Stable mode renders from a slug-sorted COPY (locale-independent
+    // code-point order) so the block is byte-stable regardless of the order
+    // sources were loaded in — a prompt-prefix requirement. The default path
+    // keeps this.allSources insertion order, byte-identical to pre-POO-351.
+    const orderedSources = stable
+      ? [...this.allSources].sort((a, b) =>
+          a.config.slug < b.config.slug ? -1 : a.config.slug > b.config.slug ? 1 : 0
+        )
+      : this.allSources;
+
     // Find inactive sources (in allSources but not intended-active)
-    const inactiveSources = this.allSources.filter(
+    const inactiveSources = orderedSources.filter(
       (s) => !this.intendedSlugs.has(s.config.slug)
     );
 
-    // Find sources not yet seen this session
-    const unseenSources = this.allSources.filter(
-      (s) => !this.knownSlugs.has(s.config.slug)
-    );
+    // Sources the introduction list covers: every source in stable mode,
+    // otherwise only the ones not yet seen this session.
+    const introSources = stable
+      ? orderedSources
+      : this.allSources.filter((s) => !this.knownSlugs.has(s.config.slug));
 
     // Find active sources that need attention (needs_auth or failed status)
-    const activeSources = this.allSources.filter(
+    const activeSources = orderedSources.filter(
       (s) => this.intendedSlugs.has(s.config.slug)
     );
     const sourcesNeedingAttention = activeSources.filter(
@@ -219,15 +239,16 @@ export class SourceManager {
       parts.push('Read each source\'s guide.md before first tool use — calls are blocked until guide is read.');
     }
 
-    // Source descriptions (shown once per session when first introduced)
-    if (unseenSources.length > 0) {
+    // Source descriptions (shown once per session when first introduced;
+    // always shown in stable mode so the prompt prefix stays byte-stable)
+    if (introSources.length > 0) {
       parts.push('');
       // Only show "New:" header for mid-conversation additions, not first message
-      if (!isFirstMessage) {
+      if (!isFirstMessage && !stable) {
         parts.push('New:');
       }
       let hasGuides = false;
-      for (const s of unseenSources) {
+      for (const s of introSources) {
         const tagline = s.config.tagline || s.config.provider;
         parts.push(`- ${s.config.slug}: ${tagline}`);
         // Add guide path for sources that have guides (excluding internal sources)

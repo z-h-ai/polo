@@ -365,6 +365,18 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
+   * POO-349 U2b/U3: whether this backend supports the context-on-demand flow
+   * (on-demand session-tool loading via `load_tools`, the `<tool_catalog>`
+   * system-prompt block, and `prompt.activeSessionTools` header filtering).
+   * Only the Pi backend overrides this — gated on the contextOnDemand switch
+   * and a Pi API the interceptor supports — so every other backend keeps the
+   * default false and its turns are byte-for-byte unchanged.
+   */
+  protected supportsOnDemandContext(): boolean {
+    return false;
+  }
+
+  /**
    * LIVE-TURN SIGNAL (chat-start reservation): the SessionManager arms this
    * right before the query is entered; the backend fires it at the exact
    * point its per-turn abort state is installed (Claude: the query's
@@ -1308,12 +1320,24 @@ ${formattedMessages}
     const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
+    // POO-349 U2b (review item 2): on-demand tool mention preloading may scan
+    // ONLY the user's text and the explicitly triggered skill directive /
+    // inlined skill bodies. effectiveMessage additionally carries
+    // system-injected blocks — <native_skill_discovery> advertises bundled
+    // Skills whose descriptions name session tools (polo-create-app's
+    // description mentions render_ui / generate_app), and the branch seed /
+    // transfer / recovery blocks replay past transcript — so those are NOT in
+    // the scan list; the texts ride as an explicit chatImpl option (Claude
+    // ignores it) and backends additionally strip defensively.
+    const mentionScanTexts = [directive, cleanMessage, invokedSkillsContext]
+      .filter((text): text is string => Boolean(text));
+
     // Capture the raw user message for source-activation auto-retry. `cleanMessage`
     // has skill paths stripped but otherwise matches what the user typed — exactly
     // what we want to resend when an activation forces a turn restart.
     this.setCurrentTurnUserMessage(cleanMessage);
     try {
-      yield* this.chatImpl(effectiveMessage, attachments, options);
+      yield* this.chatImpl(effectiveMessage, attachments, { ...options, mentionScanTexts });
     } finally {
       this.setCurrentTurnUserMessage(null);
     }

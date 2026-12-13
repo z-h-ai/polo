@@ -85,6 +85,11 @@ import { createSearchTool } from './tools/search/create-search-tool.ts';
 import { allowPoloAiMetadataProperties, stripPoloAiMetadata } from './polo-ai-metadata-schema.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 import { sanitizeShellToolInput } from '../../shared/src/agent/tool-env-sanitizer.ts';
+// Side-effect-free registry module ONLY — never unified-network-interceptor.ts
+// (module top level installs a global fetch proxy) nor interceptor-common.ts
+// (module top level creates/rotates the interceptor log) in this subprocess.
+import { clearActiveSessionTools } from '../../shared/src/pi-context-registry.ts';
+import { applyPromptActiveSessionTools, applyToolResponseActiveSessionTools } from './active-session-tools.ts';
 
 // ============================================================
 // Types — JSONL Protocol
@@ -145,9 +150,9 @@ interface RuntimeConfigUpdateMessage {
 /** Messages from main process (stdin) */
 type InboundMessage =
   | InitMessage
-  | { type: 'prompt'; id: string; canonicalTurnId: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }> }
+  | { type: 'prompt'; id: string; canonicalTurnId: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }>; activeSessionTools?: string[] }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
-  | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean } }
+  | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
   | { type: 'abort'; canonicalTurnId?: string }
   | { type: 'mini_completion'; id: string; prompt: string }
@@ -1444,6 +1449,10 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
 
   initConfig = msg;
 
+  // POO-348 U2a: defense in depth — a fresh init always starts from the
+  // registry's "unset" (no filtering) state, whatever a previous session left.
+  clearActiveSessionTools();
+
   // Azure OpenAI requires a tenant-specific endpoint URL.
   // The Pi SDK (via Vercel AI SDK) reads AZURE_OPENAI_BASE_URL from env.
   if (msg.piAuth?.provider === 'azure-openai-responses' && (msg.credentialProxy?.baseUrl || msg.baseUrl)) {
@@ -1500,6 +1509,11 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
 }
 
 async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt' }>, bindProducer: (session: AgentSession) => void): Promise<void> {
+  // POO-348 U2a: settle the interceptor's session-tool registry BEFORE any
+  // await (the first one below is ensureSession()) so this turn's request
+  // headers are filtered with this turn's resident set. Absent field →
+  // "unset" (no filtering), the same state pre-U2a turns ran in.
+  applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
   currentUserMessage = msg.message;
 
   try {
@@ -1598,6 +1612,14 @@ function handleToolExecuteResponse(msg: Extract<InboundMessage, { type: 'tool_ex
   const pending = pendingToolExecutions.get(msg.requestId);
   if (pending) {
     pendingToolExecutions.delete(msg.requestId);
+    // POO-349 U2b: the host atomically reports which session tools this
+    // tool_result newly activated (load_tools / direct use of an unloaded
+    // session tool). Merge it into the interceptor's request-header registry
+    // BEFORE resolving, inside the pending guard — a response arriving after
+    // an abort (its entry already cleared) must never touch the registry and
+    // pollute the next turn's filtering. No field (or empty array) is a no-op:
+    // filtering is never cleared and never opened from the unset state here.
+    applyToolResponseActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
     pending.resolve(msg.result);
   } else {
     debugLog(`No pending tool execution for requestId: ${msg.requestId}`);
@@ -1837,6 +1859,17 @@ async function handleUpdateRuntimeConfig(msg: RuntimeConfigUpdateMessage): Promi
 
 async function handleSetModel(msg: Extract<InboundMessage, { type: 'set_model' }>): Promise<void> {
   debugLog(`[set_model] Received: ${msg.model}`);
+  // POO-349 review item 4: persist the model switch into initConfig BEFORE
+  // the no-session early return — handleUpdateRuntimeConfig already keeps
+  // initConfig.model in sync, and ensureSession()'s (re)build path resolves
+  // the session model FROM initConfig.model, so a set_model followed by a
+  // register_tools-triggered session rebuild must use the NEW model instead
+  // of silently falling back to the stale one. The interceptor model hints
+  // (POLO_AI_PI_MODEL_API et al.) stay in sync via setInterceptorApiHints in
+  // the resolved / failed branches below and in ensureSession.
+  if (initConfig && msg.model) {
+    initConfig.model = msg.model;
+  }
   if (!piSession || !piModelRegistry) {
     debugLog(`[set_model] No active session or model registry, ignoring`);
     return;

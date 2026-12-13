@@ -72,6 +72,17 @@ export class ProxyToolRegistry {
     return this.defs;
   }
 
+  /**
+   * Read-only snapshot of the session-scope tool names (pool tools excluded).
+   * Returns a fresh array; mutating it does not affect the registry. Consumed
+   * by the active-session-tools registry write (POO-348 U2a): the interceptor's
+   * request-header filter only drops tools that appear in this explicit list,
+   * never by name prefix.
+   */
+  get sessionToolNames(): string[] {
+    return this.sessionTools.map(t => t.name);
+  }
+
   /** Whether the effective set changed since the last consume. */
   get toolsChanged(): boolean {
     return this.changed;

@@ -2032,6 +2032,14 @@ export function shouldAllowToolInMode(
         allowRenderUi: true,
         allowGenerateApp: true,
         allowProjectContext: true,
+        // POO-349 U2b: classify the CANONICAL allow set (includeLoadTools:
+        // true) — safe-mode classification is permission, not visibility.
+        // Whether load_tools is advertised on a turn is the toolset-assembly
+        // gate; a session that invoked it must be classified by its real
+        // safeMode metadata ('allow'), or Explore mode would block the very
+        // tool the on-demand flow requires. This also means Explore mode
+        // never pops the Ask-mode authorization dialog for load_tools.
+        includeLoadTools: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {

@@ -1,0 +1,21 @@
+# POO-344 — gating heavy lane (lane 2): sequential, 60s per-test timeout.
+# 这些文件在并行 sweep 下会资源型 flake，但串行 60s 稳定通过（2026-12-14 runA2 实测 12/12 ok）。
+apps/electron/src/main/__tests__/app-sdk-publish.test.ts
+apps/cli/src/credential-reflection.integration.test.ts
+packages/pi-agent-server/src/__tests__/host-completion.test.ts
+packages/pi-agent-server/src/__tests__/host-production-bundle.test.ts
+packages/pi-agent-server/src/__tests__/host-bootstrap.test.ts
+packages/server-core/src/sessions/project-model-context.acceptance.test.ts
+packages/server-core/src/sessions/request-user-input-acceptance.test.ts
+packages/server-core/src/runtime/__tests__/canonical-skill-turns.test.ts
+packages/server-core/src/sessions/__tests__/app-decision-upload.test.ts
+packages/shared/src/admin/__tests__/support-configuration.test.ts
+apps/electron/src/main/local-app-runtime/__tests__/manager.test.ts
+apps/electron/src/main/local-app-runtime/__tests__/scoped-registry.test.ts
+apps/electron/src/renderer/components/app-shell/input/structured/QuestionRequest.test.tsx
+# packages/shared/src/admin/__tests__/client.test.ts —— admin observer wiring 并行下端口/单例冲突（单跑 122/122 过），故进门禁顺序泳道
+packages/shared/src/admin/__tests__/client.test.ts
+# app-decision.test.ts —— dev 上 1/3 概率不稳定（token 过期时钟竞态，静默机器亦复现）；已向 POO-331 报 flake，修复后移回门禁
+apps/electron/src/renderer/components/messaging/__tests__/classify-messaging-error.test.ts
+packages/server-core/src/sessions/request-user-input-faults.test.ts
+apps/electron/src/renderer/components/app-shell/input/__tests__/working-directory-history.test.ts
