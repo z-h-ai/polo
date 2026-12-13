@@ -418,3 +418,23 @@ export const intentSchema = {
   type: 'string',
   description: 'REQUIRED: Describe what you are trying to accomplish with this tool call (1-2 sentences)',
 };
+
+// ============================================================================
+// PI CONTEXT REGISTRY (re-exports)
+// ============================================================================
+
+// Re-exported from the side-effect-free pi-context-registry.ts so external
+// entry points can reach the whole interceptor-facing surface from here.
+// That pure module is the ONLY allowed import path for host/subprocess code,
+// which must never load this file (it creates the log directory and rotates
+// the interceptor log at module load) nor unified-network-interceptor.ts
+// (it installs a global fetch proxy at module load).
+export {
+  setActiveSessionTools,
+  getActiveSessionToolFilterState,
+  clearActiveSessionTools,
+  isPiApiSupportedByInterceptor,
+  resolveAdapterNameFromPiApiHint,
+  filterSessionToolsInBody,
+} from './pi-context-registry.ts';
+export type { InterceptorAdapterName, ActiveSessionToolFilterState } from './pi-context-registry.ts';
