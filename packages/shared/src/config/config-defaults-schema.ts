@@ -20,6 +20,14 @@ export interface ConfigDefaults {
     keepAwakeWhileRunning: boolean;
     richToolDescriptions: boolean;
     extendedPromptCache: boolean;
+    /**
+     * POO-351: Pi keeps its prompt prefix byte-stable across user turns
+     * (date-only line + always-present source introduction list).
+     * Development-time default false.
+     */
+    contextStablePrefix?: boolean;
+    /** POO-351: reserved switch for on-demand context loading. Development-time default false. */
+    contextOnDemand?: boolean;
     browserToolEnabled: boolean;
     generativeUiInlineEnabled: boolean;
     generativeUiCanvasEnabled: boolean;
