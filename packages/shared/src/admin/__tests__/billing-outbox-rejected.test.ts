@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AppBillingOutbox } from '../billing-outbox'
@@ -48,5 +48,87 @@ describe('POO-256 rejected quarantine phase', () => {
     const d = folder(), outbox = new AppBillingOutbox(d)
     expect(() => outbox.markRejected('0'.repeat(64))).not.toThrow()
     expect(readdirSync(d)).toHaveLength(0)
+  })
+})
+
+describe('POO-247 BRC-02b durable recovery: pendingPoll survives restart and stageReceipt', () => {
+  it('markPendingPoll persists pendingPoll+nextPollAt and a fresh outbox instance (restart) reads it back', () => {
+    const d = folder(), outbox = new AppBillingOutbox(d)
+    const key = outbox.stageAdmission(scope, runId, admission)
+    outbox.stageReceipt(scope, receipt)
+    outbox.markPendingPoll(key, 1_000_123)
+    expect(readdirSync(d)).toHaveLength(1)
+    const reopened = new AppBillingOutbox(d)
+    const restored = reopened.entries('account-a', scope.adminOrigin)
+    expect(restored).toHaveLength(1)
+    expect(restored[0]!.recovery).toEqual({ pendingPoll: true, nextPollAt: 1_000_123 })
+    expect(readFileSync(join(d, readdirSync(d)[0]!), 'utf8')).toContain('"pendingPoll":true')
+  })
+
+  it('stageReceipt keeps an already-marked recovery (re-staging never downgrades pending to a re-postable receipt)', () => {
+    const d = folder(), outbox = new AppBillingOutbox(d)
+    const key = outbox.stageAdmission(scope, runId, admission)
+    outbox.stageReceipt(scope, receipt)
+    outbox.markPendingPoll(key, 42)
+    outbox.stageReceipt(scope, receipt)
+    const restored = new AppBillingOutbox(d).entries('account-a', scope.adminOrigin)
+    expect(restored[0]!.recovery).toEqual({ pendingPoll: true, nextPollAt: 42 })
+  })
+
+  it('applySettlement of a terminal settlement still deletes a pendingPoll entry (poll converges to deletion)', () => {
+    const d = folder(), outbox = new AppBillingOutbox(d)
+    const key = outbox.stageAdmission(scope, runId, admission)
+    outbox.stageReceipt(scope, receipt)
+    outbox.markPendingPoll(key, 42)
+    outbox.applySettlement(key, 'confirmed')
+    expect(new AppBillingOutbox(d).entries('account-a', scope.adminOrigin)).toHaveLength(0)
+    expect(readdirSync(d)).toHaveLength(0)
+  })
+
+  it('markPendingPoll on a missing key is a no-op', () => {
+    const d = folder(), outbox = new AppBillingOutbox(d)
+    expect(() => outbox.markPendingPoll('0'.repeat(64), 1)).not.toThrow()
+    expect(readdirSync(d)).toHaveLength(0)
+  })
+})
+
+describe('POO-247 BRC-03b durable recovery: notFoundAttempts accumulate, malformed shapes are dropped, old v1 stays loadable', () => {
+  it('recordNotFoundAttempt accumulates across restarts (fresh instance reads the persisted counter)', () => {
+    const d = folder(), outbox = new AppBillingOutbox(d)
+    const key = outbox.stageAdmission(scope, runId, admission)
+    expect(outbox.recordNotFoundAttempt(key)).toBe(1)
+    const reopened = new AppBillingOutbox(d)
+    expect(reopened.recordNotFoundAttempt(key)).toBe(2)
+    expect(reopened.recordNotFoundAttempt(key)).toBe(3)
+    const restored = new AppBillingOutbox(d).entries('account-a', scope.adminOrigin)
+    expect(restored[0]!.recovery).toEqual({ notFoundAttempts: 3 })
+  })
+
+  it('malformed recovery shapes are dropped instead of poisoning the entry', () => {
+    const d = folder(), outbox = new AppBillingOutbox(d)
+    const key = outbox.stageAdmission(scope, runId, admission)
+    const file = join(d, `${key}.json`)
+    const raw = readFileSync(file, 'utf8')
+    const poisoned = JSON.parse(raw) as Record<string, unknown>
+    poisoned.recovery = { pendingPoll: 'yes', nextPollAt: 'soon', notFoundAttempts: -5, extra: 'nope' }
+    writeFileSync(file, JSON.stringify(poisoned), 'utf8')
+    const restored = new AppBillingOutbox(d).entries('account-a', scope.adminOrigin)
+    expect(restored).toHaveLength(1)
+    expect(restored[0]!.recovery).toBeUndefined()
+    // A non-object recovery is dropped the same way.
+    poisoned.recovery = 42
+    writeFileSync(file, JSON.stringify(poisoned), 'utf8')
+    expect(new AppBillingOutbox(d).entries('account-a', scope.adminOrigin)[0]!.recovery).toBeUndefined()
+  })
+
+  it('a legacy v1 entry without recovery loads unchanged and keeps loading after a recovery write', () => {
+    const d = folder(), outbox = new AppBillingOutbox(d)
+    const key = outbox.stageAdmission(scope, runId, admission)
+    const raw = JSON.parse(readFileSync(join(d, `${key}.json`), 'utf8')) as Record<string, unknown>
+    expect('recovery' in raw).toBe(false)
+    const reopened = new AppBillingOutbox(d)
+    expect(reopened.entries('account-a', scope.adminOrigin)[0]!.recovery).toBeUndefined()
+    reopened.markPendingPoll(key, 7)
+    expect(new AppBillingOutbox(d).entries('account-a', scope.adminOrigin)[0]!.recovery).toEqual({ pendingPoll: true, nextPollAt: 7 })
   })
 })

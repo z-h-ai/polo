@@ -57,7 +57,7 @@ export type HostFeature =
   | 'image_generation' | 'vision_input' | 'storage_binary' | 'publish_binary'
   | 'session' | 'app_skills'
 export interface HostInfo { protocolVersion: 1; features: readonly HostFeature[] }
-export type Reply<T> = { ok: true; data: T } | { ok: false; error: { code: PoloErrorCode } }
+export type Reply<T> = { ok: true; data: T } | { ok: false; error: { code: PoloErrorCode; settlement?: Settlement } }
 export interface StorageEntry { path: string; kind: 'file' | 'dir'; bytes: number; modifiedAt: number }
 export interface StorageInfo { usedBytes: number; fileCount: number; limits: { maxWriteBytes: number; maxTotalBytes: number } }
 /** Direct children of the requested directory, sorted by path. */
@@ -103,9 +103,13 @@ export interface ImageBatchWireInput {
 export interface ImageBatchInput extends ImageBatchWireInput {
   signal?: AbortSignal
 }
+/** BRC-04 (POO-247): a failed batch item may carry the settlement annex
+ * (`pending`/`unknown` only) so hosts keep the product code instead of
+ * overwriting it with `metering_unconfirmed`. Older clients that only read
+ * `code` are unaffected; a missing field parses as `undefined`. */
 export type ImageBatchItemResult =
   | { index: number; ok: true; result: ImageResult }
-  | { index: number; ok: false; code: PoloErrorCode }
+  | { index: number; ok: false; code: PoloErrorCode; settlement?: Settlement }
 export interface ImageBatchResult {
   results: ImageBatchItemResult[]
   settlement: Settlement
@@ -185,7 +189,9 @@ export type SessionEvent =
   | { type: 'text'; text: string; delta?: boolean }
   | { type: 'compaction'; tokensBefore: number; tokensAfter: number; summary: string }
   | { type: 'done'; text: string; steps: number; toolCalls: number; settlement: Settlement }
-  | { type: 'failed'; code: PoloErrorCode; reason: string; steps: number; partialText?: string }
+  /** BRC-04 (POO-247): `settlement` rides failed events only when it is
+   * `pending`/`unknown`, aligned with SessionTurnResult.settlement. */
+  | { type: 'failed'; code: PoloErrorCode; reason: string; steps: number; partialText?: string; settlement?: Settlement }
 export interface SessionPromptInput {
   text: string
   images?: string[]

@@ -603,7 +603,11 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
   }, [hasElectronBridge])
 
   const bridgeReportsPinned = pinnedAppIds?.includes(appId) ?? null
-  const isPinned = pinState === 'pinned' || bridgeReportsPinned === true
+  // POO-339 净室复现更正：launcher 是唯一事实源。bridge 一旦给出报告（含「未钉住」），
+  // 必须覆盖卡片本地的保存结果——否则「我的应用」里移除本机项后，会话卡片的按钮永远
+  // 停在「取消保存到本机」（本地 pinState='pinned' 遮蔽了权威报告），用户无法再从
+  // 卡片重新保存。bridge 还没报告过（null / 无 bridge）时才退回本地结果。
+  const isPinned = bridgeReportsPinned ?? pinState === 'pinned'
 
   // ── POO-115 / POO-341: the app's tab in the right pane ────────────────────
   //

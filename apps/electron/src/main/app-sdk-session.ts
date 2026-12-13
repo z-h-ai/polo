@@ -694,6 +694,9 @@ export class AppSdkSessionManager {
           reason: limitFailure.reason,
           steps: reportedSteps(steps, session.limits.maxSteps),
           ...(finalText ? { partialText: finalText } : {}),
+          // POO-247 BRC-04: the failed event carries the settlement only when
+          // it is pending/unknown, aligned with SessionTurnResult.settlement.
+          ...(settlement === 'pending' || settlement === 'unknown' ? { settlement } : {}),
         })
         return {
           status: 'failed',
@@ -765,6 +768,7 @@ export class AppSdkSessionManager {
           reason: limitFailure.reason,
           steps: reportedSteps(steps, session.limits.maxSteps),
           ...(accumulatedText ? { partialText: accumulatedText } : {}),
+          ...(settlement === 'pending' || settlement === 'unknown' ? { settlement } : {}),
         })
         return {
           status: 'failed',
@@ -798,6 +802,9 @@ export class AppSdkSessionManager {
         reason,
         steps,
         ...(accumulatedText ? { partialText: accumulatedText } : {}),
+        // POO-247 BRC-04: the failed event carries the settlement only when
+        // it is pending/unknown, aligned with SessionTurnResult.settlement.
+        ...(settlement === 'pending' || settlement === 'unknown' ? { settlement } : {}),
       })
       return {
         status: 'failed',

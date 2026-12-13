@@ -60,6 +60,12 @@ export interface QueryRecord {
   receiptConfirmed: boolean
   receiptAccepted?: boolean
   settlement?: 'pending' | 'confirmed' | 'no_charge'
+  /** POO-247 BRC-02: `true` means the server answered 200 `pending` for this
+   * receipt — the POST was DELIVERED and only the ≥60s GET poll may continue
+   * (never another POST, including from performRunCleanup). Absent/false
+   * keeps the pre-POO-247 meaning: a locally staged receipt whose POST never
+   * completed is still replayable by one bounded POST. */
+  receiptDelivered?: boolean
 }
 
 export const PER_CAPABILITY_QUERY_SLOTS = 16
@@ -270,13 +276,17 @@ export class AppApiRunState {
     }
   }
 
-  noteReceiptPending(capabilityGeneration: number, runId: string, requestId: string): void {
+  /** POO-247 BRC-02: `delivered` records whether the server answered 200
+   * `pending` (`true`) or the receipt is only locally staged after a lost
+   * POST (`false`, the default). Only a delivered answer bans the re-post. */
+  noteReceiptPending(capabilityGeneration: number, runId: string, requestId: string, delivered = false): void {
     const record = this.getQuery(capabilityGeneration, runId, requestId)
     if (record?.state === 'receipt_unconfirmed' || record?.state === 'receipt_pending') {
       record.state = 'receipt_pending'
       record.receiptAccepted = true
       record.receiptConfirmed = false
       record.settlement = 'pending'
+      record.receiptDelivered = delivered
     }
   }
 

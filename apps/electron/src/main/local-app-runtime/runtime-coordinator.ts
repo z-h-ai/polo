@@ -12,7 +12,20 @@ import {
 } from '@polo-ai/shared/product-spaces'
 import type { CoordinatorImageExecutor } from '../app-sdk-image'
 import { AdminError } from '@polo-ai/shared/admin'
-import { BILLING_RECOVERY_BATCH, BillingChannelBackoff, BillingEntryBackoff, billingChannelKey, classifyBillingRecoveryError } from '@polo-ai/shared/admin/billing-recovery'
+import {
+  BILLING_RECOVERY_BATCH,
+  BILLING_RECOVERY_PENDING_POLL_INTERVAL_MS,
+  BillingChannelBackoff,
+  BillingEntryBackoff,
+  billingChannelKey,
+  buildBillingQuarantineDiagEvent,
+  classifyBillingRecoveryError,
+  decideBillingRecoveryError,
+  decideBillingRecoverySuccess,
+  isPendingPollDue,
+  selectBillingRecoveryOperation,
+  type BillingQuarantineReason,
+} from '@polo-ai/shared/admin/billing-recovery'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type {
   AdminAdmitAppRequestInput,
@@ -111,6 +124,9 @@ export interface RuntimeCoordinatorAdapters {
     runtimeGeneration: number
   }): Promise<void>
   now?: () => number
+  /** POO-247: injectable random for the ±20% per-entry backoff jitter
+   * (`() => 0.5` = zero jitter, deterministic test replay). */
+  random?: () => number
   /** Coordinator-wide cap on retained runId ownership tombstones. */
   runIdTombstoneHighWater?: number
   /**
@@ -186,20 +202,33 @@ function isUnknownAdminFailure(error: unknown): boolean {
     && (error.errorCode === 'TIMEOUT' || error.errorCode === 'NETWORK_ERROR')
 }
 
+/**
+ * Gateway handler answer: a data payload or ONE stable product error code,
+ * plus the optional settlement annex (POO-247 BRC-04/05). The annex carries
+ * only `pending`/`unknown` — a wire failure side never fabricates a
+ * `confirmed`/`no_charge` answer. The product code is never overwritten by
+ * metering uncertainty.
+ */
+type HandlerAnswer = {
+  data?: unknown
+  errorCode?: AppApiStableErrorCode
+  settlement?: 'pending' | 'unknown'
+}
+
 /** POO-256: quarantines (rejected/conflict) were completely invisible — one
- * bounded diag line makes them observable. Counts and codes only: never a
- * runId, requestId, receipt or file path. */
-function noteBillingEntryQuarantined(kind: 'rejected' | 'conflict', phase: 'receipt' | 'admission', error: unknown): void {
-  const source = error as { errorCode?: unknown; status?: unknown } | null
-  const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
-  const status = typeof source?.status === 'number' ? source.status : undefined
-  writeDiagEvent({
-    event: 'billing_entry_quarantined',
-    kind,
-    phase,
-    ...(errorCode !== undefined ? { errorCode } : {}),
-    ...(status !== undefined ? { status } : {}),
-  })
+ * bounded diag line makes them observable. POO-247: the event shape is built
+ * by the shared `buildBillingQuarantineDiagEvent` so both recovery paths write
+ * identical fields. Counts and codes only: never a runId, requestId, receipt
+ * or file path. */
+function noteBillingEntryQuarantined(
+  kind: 'rejected' | 'conflict',
+  phase: 'receipt' | 'admission',
+  reason: BillingQuarantineReason,
+  attempts: number | undefined,
+  entryKey: string,
+  error: unknown,
+): void {
+  writeDiagEvent(buildBillingQuarantineDiagEvent({ source: 'app', kind, phase, reason, ...(attempts !== undefined ? { attempts } : {}), entryKey, error }))
 }
 
 function hostErrorCode(result: HostLlmPublicResult, requestedModel = false): AppApiStableErrorCode | null {
@@ -350,9 +379,10 @@ export class LocalAppRuntimeCoordinator {
   private billingRecoveryRunning = false
   private billingRecoveryOffset = 0
   /** POO-256: channel (account × origin) and per-entry recovery backoff — a
-   * dead channel stops the whole sweep; one broken entry only slows itself. */
+   * dead channel stops the whole sweep; one broken entry only slows itself.
+   * POO-247: the per-entry backoff is jittered ±20% (injectable `random`). */
   private readonly billingChannelBackoff = new BillingChannelBackoff()
-  private readonly billingEntryBackoff = new BillingEntryBackoff()
+  private readonly billingEntryBackoff: BillingEntryBackoff
 
   constructor(private readonly adapters: RuntimeCoordinatorAdapters) {
     this.runState = new AppApiRunState(
@@ -360,6 +390,7 @@ export class LocalAppRuntimeCoordinator {
         ? { runIdTombstoneHighWater: adapters.runIdTombstoneHighWater }
         : undefined,
     )
+    this.billingEntryBackoff = new BillingEntryBackoff(adapters.random ?? Math.random)
   }
 
   /** Recovery never executes AI, signs an App capability, or replaces facts. */
@@ -369,15 +400,19 @@ export class LocalAppRuntimeCoordinator {
     // error) sends no requests at all until its cooldown elapses.
     const channelKey = billingChannelKey(accountId, adminOrigin)
     if (!this.billingChannelBackoff.isChannelOpen(channelKey, this.now())) return 0
+    const outbox = this.adapters.billingOutbox
     this.billingRecoveryRunning = true
     let reconciled = 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), CLEANUP_TOTAL_BUDGET_MS)
     try {
       // Due-filter precedes the ring slice: backing-off entries can never fill
-      // the whole batch and starve a fresh one (POO-256).
-      const entries = this.adapters.billingOutbox.entries(accountId, adminOrigin)
-        .filter(entry => this.billingEntryBackoff.isDue(entry.key, this.now()))
+      // the whole batch and starve a fresh one (POO-256). POO-247 BRC-02: a
+      // durably pending entry additionally waits on its own ≥60s GET clock
+      // while cooling down, so it never occupies a batch slot.
+      const entries = outbox.entries(accountId, adminOrigin)
+        .filter(entry => this.billingEntryBackoff.isDue(entry.key, this.now())
+          && isPendingPollDue(entry.recovery, this.now()))
       if (!entries.length) return 0
       const start = this.billingRecoveryOffset % entries.length
       this.billingRecoveryOffset = (start + BILLING_RECOVERY_BATCH) % entries.length
@@ -392,12 +427,17 @@ export class LocalAppRuntimeCoordinator {
             || [...this.inFlight.values()].some(query => query.runId === entry.runId && query.requestId === entry.admission.requestId)
           )
         ) continue
+        const hasReceipt = entry.phase === 'receipt' && entry.receipt !== undefined
+        // POO-247 BRC-02/06: the ONE shared operation decision. A pendingPoll
+        // entry inspects (GET) on its own clock and NEVER degrades to a POST.
+        const selection = selectBillingRecoveryOperation({ hasReceipt, recovery: entry.recovery }, this.now())
+        if (selection.action !== 'run') continue
         const options = { signal: controller.signal, accountId: entry.scope.accountId, adminOrigin: entry.scope.adminOrigin }
         let detachAbort = () => {}
         try {
           const ack = await Promise.race([
-            entry.phase === 'receipt' && entry.receipt
-              ? this.adapters.admin.recordAppUsage(entry.receipt, options)
+            selection.operation === 'report'
+              ? this.adapters.admin.recordAppUsage(entry.receipt!, options)
               : this.adapters.admin.getAppRequest?.(entry.runId, entry.admission.requestId, options) ?? Promise.resolve(undefined),
             new Promise<never>((_, reject) => {
               const abort = () => reject(new Error('Billing recovery budget expired'))
@@ -408,33 +448,67 @@ export class LocalAppRuntimeCoordinator {
               }
             }),
           ]) as { settlement?: 'pending' | 'confirmed' | 'no_charge' } | undefined
-          if (!ack?.settlement) continue
-          this.adapters.billingOutbox.applySettlement(entry.key, ack.settlement)
+          const decision = decideBillingRecoverySuccess(ack, this.now())
+          if (decision.action === 'keep_queued') continue
           // POO-256: any HTTP 200 — a `pending` one included — is one successful
           // request (auth, network, gateway all work): clear the channel cooldown
-          // and this entry's backoff. `pending` is still not a settlement: the
-          // entry stays in the journal and does not count towards `reconciled`.
+          // and this entry's backoff. POO-247: `pending` additionally persists
+          // the durable ≥60s GET poll so no restart can ever re-post it; it is
+          // still not a settlement, so it does not count towards `reconciled`.
           this.billingEntryBackoff.clear(entry.key)
           this.billingChannelBackoff.recordSuccess(channelKey)
-          if (ack.settlement !== 'pending') reconciled++
+          if (decision.action === 'pending_poll') {
+            outbox.markPendingPoll(entry.key, decision.nextPollAt)
+            continue
+          }
+          outbox.applySettlement(entry.key, decision.settlement)
+          reconciled++
         } catch (error) {
           // POO-256: the local budget abort is a scheduling decision, not an
           // observation of the channel — recording backoff for it would halve
           // throughput while a backlog drains.
           if (controller.signal.aborted) return reconciled
-          switch (classifyBillingRecoveryError(error, isAdminAuthError)) {
-            case 'conflict':
-              this.adapters.billingOutbox.markConflict(entry.key)
+          // POO-247 BRC-01/03/06: the ONE shared error decision (the App path
+          // has no finish probe — its admission-phase 404s converge through
+          // the persisted not-found counter).
+          const decision = decideBillingRecoveryError({
+            errorClass: classifyBillingRecoveryError(error, isAdminAuthError),
+            hasReceipt,
+            notFoundAttempts: entry.recovery?.notFoundAttempts ?? 0,
+            probeAvailable: false,
+          })
+          switch (decision.action) {
+            case 'quarantine_conflict':
+              outbox.markConflict(entry.key)
               // Quarantined entries never replay; drop any stale backoff too.
               this.billingEntryBackoff.clear(entry.key)
-              noteBillingEntryQuarantined('conflict', entry.receipt ? 'receipt' : 'admission', error)
+              noteBillingEntryQuarantined('conflict', hasReceipt ? 'receipt' : 'admission', 'conflict', undefined, entry.key, error)
               break
-            case 'rejected':
-              this.adapters.billingOutbox.markRejected(entry.key)
+            case 'quarantine_rejected':
+              outbox.markRejected(entry.key)
               this.billingEntryBackoff.clear(entry.key)
-              noteBillingEntryQuarantined('rejected', entry.receipt ? 'receipt' : 'admission', error)
+              noteBillingEntryQuarantined('rejected', hasReceipt ? 'receipt' : 'admission', 'rejected', undefined, entry.key, error)
               break
-            case 'channel':
+            case 'quarantine_not_found':
+            case 'quarantine_not_found_exhausted': {
+              // Persist the final attempt count before quarantining, so the
+              // audit file and the diag event tell the same story.
+              outbox.recordNotFoundAttempt(entry.key)
+              outbox.markRejected(entry.key)
+              this.billingEntryBackoff.clear(entry.key)
+              const reason = decision.action === 'quarantine_not_found' ? decision.reason : 'not_found_exhausted'
+              noteBillingEntryQuarantined('rejected', hasReceipt ? 'receipt' : 'admission', reason, decision.attempts, entry.key, error)
+              break
+            }
+            case 'not_found_probe':
+              // Unreachable with probeAvailable: false — defensive no-op that
+              // keeps the entry's existing clocks.
+              break
+            case 'not_found_count':
+              outbox.recordNotFoundAttempt(entry.key)
+              this.billingEntryBackoff.recordEntryFailure(entry.key, this.now())
+              break
+            case 'channel_backoff':
               this.billingChannelBackoff.recordChannelFailure(channelKey, this.now(), error)
               // POO-256: resume the ring AFTER the entry that broke the channel —
               // a status-less error that only this entry provokes must not pin
@@ -442,7 +516,7 @@ export class LocalAppRuntimeCoordinator {
               this.billingRecoveryOffset = (start + index + 1) % entries.length
               // Fail fast: stop the whole sweep for this channel.
               return reconciled
-            case 'entry': this.billingEntryBackoff.recordEntryFailure(entry.key, this.now()); break
+            case 'entry_backoff': this.billingEntryBackoff.recordEntryFailure(entry.key, this.now()); break
           }
         } finally { detachAbort() }
       }
@@ -584,7 +658,7 @@ export class LocalAppRuntimeCoordinator {
     body: Record<string, unknown>,
     signal: AbortSignal,
     current: () => Promise<boolean>,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     if (signal.aborted || !await this.verifyBrowserRuntime(runtime) || !await current()) {
       return { errorCode: 'capability_invalid' as const }
     }
@@ -706,8 +780,14 @@ export class LocalAppRuntimeCoordinator {
           }
           const ack = await this.adapters.admin.recordAppUsage(body, this.originalAdminOptions(runtime)) as { settlement?: 'pending' | 'confirmed' | 'no_charge' }
           const settlement = ack?.settlement ?? (this.adapters.admin.admitAppRequest ? 'unknown' : 'confirmed')
-          if (journalKey && (settlement === 'confirmed' || settlement === 'no_charge')) {
-            this.adapters.billingOutbox?.applySettlement(journalKey, settlement)
+          if (journalKey) {
+            if (settlement === 'confirmed' || settlement === 'no_charge') {
+              this.adapters.billingOutbox?.applySettlement(journalKey, settlement)
+            } else if (settlement === 'pending') {
+              // POO-247 BRC-02: the server answered 200 pending — persist the
+              // durable ≥60s GET poll so no restart can ever re-post it.
+              this.adapters.billingOutbox?.markPendingPoll(journalKey, this.now() + BILLING_RECOVERY_PENDING_POLL_INTERVAL_MS)
+            }
           }
           return settlement
         } catch (error) {
@@ -1211,6 +1291,10 @@ export class LocalAppRuntimeCoordinator {
         }
         for (const { requestId, record: query } of this.runState.queriesForRun(capabilityGeneration, runId)) {
           if ((query.state !== 'receipt_unconfirmed' && query.state !== 'receipt_pending') || !query.outcome) continue
+          // POO-247 BRC-02: the server already answered 200 `pending` for this
+          // receipt — never re-post it (not even once here); go straight to
+          // the run finish, which is allowed with an accepted pending receipt.
+          if (query.state === 'receipt_pending' && query.receiptDelivered === true) continue
           let settlement: 'pending' | 'confirmed' | 'no_charge' | undefined
           const receiptOk = await runBounded(async signal => {
             const ack = await admin.recordAppUsage(this.receiptBody(runtime, runId, requestId, query.outcome!), this.originalAdminOptions(runtime, signal)) as { settlement?: 'pending' | 'confirmed' | 'no_charge' }
@@ -1218,7 +1302,15 @@ export class LocalAppRuntimeCoordinator {
             if (!settlement) throw new Error('Canonical receipt acknowledgement is unavailable')
           })
           if (!receiptOk) return
-          if (settlement === 'pending') this.runState.noteReceiptPending(capabilityGeneration, runId, requestId)
+          if (settlement === 'pending') {
+            this.runState.noteReceiptPending(capabilityGeneration, runId, requestId, true)
+            if (this.adapters.billingOutbox && admin.admitAppRequest) {
+              try {
+                const key = this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), this.receiptBody(runtime, runId, requestId, query.outcome!))
+                this.adapters.billingOutbox.markPendingPoll(key, this.now() + BILLING_RECOVERY_PENDING_POLL_INTERVAL_MS)
+              } catch { /* The durable entry keeps its existing recovery clocks. */ }
+            }
+          }
           else {
             this.runState.noteReceiptConfirmed(capabilityGeneration, runId, requestId, settlement)
             if (this.adapters.billingOutbox && admin.admitAppRequest) {
@@ -1395,7 +1487,7 @@ export class LocalAppRuntimeCoordinator {
     body: Record<string, unknown>,
     capability: CapabilityRecord,
     signal: AbortSignal,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     const runtime = this.active.get(capability.identityKey)
     if (!runtime || runtime.capabilityGeneration !== capability.capabilityGeneration) {
       return { errorCode: 'capability_invalid' }
@@ -1413,7 +1505,7 @@ export class LocalAppRuntimeCoordinator {
     route: AppApiRoute,
     runtime: ActiveRuntime,
     body: Record<string, unknown>,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     const parsed = route === '/result/report'
       ? AppApiResultReportSchema.safeParse(body)
       : AppApiFileReportSchema.safeParse(body)
@@ -1448,7 +1540,7 @@ export class LocalAppRuntimeCoordinator {
     runtime: ActiveRuntime,
     body: Record<string, unknown>,
     signal: AbortSignal,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     const parsed = AppApiRunStartSchema.safeParse(body)
     if (!parsed.success) return { errorCode: 'invalid_request' }
     const capGen = capabilityGenerationOf(runtime)
@@ -1591,7 +1683,7 @@ export class LocalAppRuntimeCoordinator {
     runtime: ActiveRuntime,
     body: Record<string, unknown>,
     signal: AbortSignal,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     const parsed = AppApiRunFinishSchema.safeParse(body)
     if (!parsed.success) return { errorCode: 'invalid_request' }
     const capGen = capabilityGenerationOf(runtime)
@@ -1622,7 +1714,7 @@ export class LocalAppRuntimeCoordinator {
     runId: string,
     status: 'completed' | 'failed' | 'cancelled' | 'unknown',
     signal: AbortSignal,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     const capGen = capabilityGenerationOf(runtime)
     let settlement: 'pending' | 'confirmed' | 'no_charge' | undefined
     try {
@@ -1666,7 +1758,7 @@ export class LocalAppRuntimeCoordinator {
     body: Record<string, unknown>,
     signal: AbortSignal,
     current: () => Promise<boolean> = async () => true,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     const parsed = AppAiQuerySchema.safeParse(body)
     if (!parsed.success) return { errorCode: 'invalid_request' }
     const capGen = capabilityGenerationOf(runtime)
@@ -1892,7 +1984,7 @@ export class LocalAppRuntimeCoordinator {
     body: Record<string, unknown>,
     signal: AbortSignal,
     current: () => Promise<boolean> = async () => true,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     const parsed = AppImageQuerySchema.safeParse(body)
     if (!parsed.success) return { errorCode: 'invalid_request' }
     const capGen = capabilityGenerationOf(runtime)
@@ -2097,7 +2189,7 @@ export class LocalAppRuntimeCoordinator {
     runId: string,
     requestId: string,
     code: AppApiStableErrorCode,
-  ): { data?: unknown; errorCode?: AppApiStableErrorCode } {
+  ): HandlerAnswer {
     this.releaseReservation(capGen, runId, requestId)
     return { errorCode: code }
   }
@@ -2107,15 +2199,24 @@ export class LocalAppRuntimeCoordinator {
     runId: string,
     requestId: string,
     outcome: QueryOutcome,
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode } | null> {
+  ): Promise<HandlerAnswer | null> {
     const capGen = capabilityGenerationOf(runtime)
-    if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest) {
+    const managed = this.adapters.billingOutbox !== undefined && this.adapters.admin.admitAppRequest !== undefined
+    let journalKey: string | undefined
+    if (managed) {
       try {
-        this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), this.receiptBody(runtime, runId, requestId, outcome))
+        journalKey = this.adapters.billingOutbox!.stageReceipt(this.journalScope(runtime), this.receiptBody(runtime, runId, requestId, outcome))
       } catch {
         // Keep the unique terminal outcome replayable, but do not send or
-        // release it until its recovery metadata is durable.
-        return { errorCode: 'metering_unconfirmed' }
+        // release it until its recovery metadata is durable. POO-247 BRC-04:
+        // keep the product error code and annex `unknown` — only an outcome
+        // without any product code of its own (success/image) fails closed.
+        return {
+          errorCode: outcome.kind === 'success' || outcome.kind === 'image_success'
+            ? 'host_failed'
+            : outcome.kind === 'error' ? outcome.code : 'no_output',
+          settlement: 'unknown',
+        }
       }
     }
     try {
@@ -2127,13 +2228,15 @@ export class LocalAppRuntimeCoordinator {
         ) as { settlement?: 'pending' | 'confirmed' | 'no_charge' }
         if (this.adapters.admin.admitAppRequest && !ack?.settlement) throw new Error('Canonical receipt acknowledgement is unavailable')
         if (ack?.settlement === 'pending') {
-          this.runState.noteReceiptPending(capGen, runId, requestId)
+          // POO-247 BRC-02: the POST was DELIVERED and answered pending —
+          // record it and persist the durable ≥60s GET poll so neither the
+          // replay path, the recovery sweep, the cleanup lane nor a restart
+          // can ever re-post this receipt.
+          this.runState.noteReceiptPending(capGen, runId, requestId, true)
+          if (journalKey) this.adapters.billingOutbox!.markPendingPoll(journalKey, this.now() + BILLING_RECOVERY_PENDING_POLL_INTERVAL_MS)
           return null
         }
-        if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest) {
-          const key = this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), this.receiptBody(runtime, runId, requestId, outcome))
-          this.adapters.billingOutbox.applySettlement(key, ack.settlement!)
-        }
+        if (journalKey) this.adapters.billingOutbox!.applySettlement(journalKey, ack.settlement!)
         this.runState.noteReceiptConfirmed(capGen, runId, requestId, ack?.settlement === 'no_charge' ? 'no_charge' : 'confirmed')
       } finally {
         composed.dispose()
@@ -2141,10 +2244,7 @@ export class LocalAppRuntimeCoordinator {
     } catch (error) {
       if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') {
         this.runState.noteReceiptRejected(capGen, runId, requestId)
-        if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest) {
-          const key = this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), this.receiptBody(runtime, runId, requestId, outcome))
-          this.adapters.billingOutbox.markConflict(key)
-        }
+        if (journalKey) this.adapters.billingOutbox!.markConflict(journalKey)
         return { errorCode: 'idempotency_conflict' }
       }
       if (error instanceof AdminError && error.errorCode === 'run_finalized') {
@@ -2162,7 +2262,12 @@ export class LocalAppRuntimeCoordinator {
         }
         return { errorCode: 'host_auth_failed' }
       }
-      if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest && (outcome.kind === 'success' || outcome.kind === 'image_success')) {
+      if (managed) {
+        // POO-247 BRC-02/04: the receipt is durably staged, so an unconfirmed
+        // POST becomes a replayable pending (NOT delivered — the recovery
+        // sweep's bounded POST replay still applies), and the unique product
+        // error code rides the outcome response with a `pending` annex
+        // instead of being overwritten by metering_unconfirmed.
         this.runState.noteReceiptPending(capGen, runId, requestId)
         return null
       }
@@ -2176,7 +2281,7 @@ export class LocalAppRuntimeCoordinator {
     runId: string,
     requestId: string,
     record: { state: string; outcome?: QueryOutcome; requiredReceipt: boolean },
-  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+  ): Promise<HandlerAnswer> {
     if (record.state === 'executing') return { errorCode: 'request_in_progress' }
     if (record.state === 'receipt_rejected') return { errorCode: 'idempotency_conflict' }
     if ((record.state === 'receipt_unconfirmed' || record.state === 'receipt_pending') && record.outcome) {
@@ -2186,7 +2291,15 @@ export class LocalAppRuntimeCoordinator {
     }
     if (record.state === 'settled') {
       if (record.requiredReceipt && !this.hasConfirmedReceipt(runtime, runId, requestId)) {
-        return { errorCode: 'metering_unconfirmed' }
+        // POO-247 BRC-04: metering uncertainty no longer overwrites the
+        // product code — an error/no_output outcome keeps its code with an
+        // `unknown` annex; a provider result without a durable receipt still
+        // fails closed without releasing its content.
+        const outcome = record.outcome
+        if (outcome && (outcome.kind === 'error' || outcome.kind === 'no_output')) {
+          return this.outcomeResponse(requestId, outcome, 'unknown')
+        }
+        return { errorCode: outcome && (outcome.kind === 'success' || outcome.kind === 'image_success') ? 'host_failed' : 'metering_unconfirmed', settlement: 'unknown' }
       }
       if (record.outcome) return this.outcomeResponse(requestId, record.outcome, this.runState.getQuery(capabilityGenerationOf(runtime), runId, requestId)?.settlement)
     }
@@ -2205,8 +2318,8 @@ export class LocalAppRuntimeCoordinator {
   private outcomeResponse(
     requestId: string,
     outcome: QueryOutcome,
-    settlement?: 'pending' | 'confirmed' | 'no_charge',
-  ): { data?: unknown; errorCode?: AppApiStableErrorCode } {
+    settlement?: 'pending' | 'confirmed' | 'no_charge' | 'unknown',
+  ): HandlerAnswer {
     if (outcome.kind === 'success') {
       return {
         data: {
@@ -2236,6 +2349,8 @@ export class LocalAppRuntimeCoordinator {
     // POO-252: keep the stable errorCode, but surface the bounded upstream detail
     // alongside it so metered dispatchers can hand it to the agent. Outcomes
     // without the detail keep the previous shape exactly.
+    // POO-247 BRC-04: the failure side carries the settlement annex (only
+    // pending/unknown reach this error branch) instead of a metering code.
     if (outcome.kind === 'error' && outcome.upstreamMessage) {
       return {
         errorCode: outcome.code,
@@ -2245,9 +2360,13 @@ export class LocalAppRuntimeCoordinator {
           error: { code: outcome.code },
           upstreamMessage: outcome.upstreamMessage,
         },
+        ...(settlement === 'pending' || settlement === 'unknown' ? { settlement } : {}),
       }
     }
-    return { errorCode: outcome.code }
+    return {
+      errorCode: outcome.code,
+      ...(settlement === 'pending' || settlement === 'unknown' ? { settlement } : {}),
+    }
   }
 }
 

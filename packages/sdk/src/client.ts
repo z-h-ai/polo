@@ -8,11 +8,16 @@ import type {
   AppSdkHost, BundledSkillSummary, HostInfo, ImageBatchInput, ImageBatchResult, ImageGenerateInput, ImageResult,
   PoloErrorCode, PoloResult, PoloStatus, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus,
   PublishVisibilityResult, QueryInput, Reply, SessionCreateInput, SessionEvent, SessionMessage, SessionPromptInput,
-  SessionToolDef, SessionTurnResult, StorageBinaryMimeType, StorageInfo, StorageList, StorageRead, StorageReadBytes,
+  SessionToolDef, SessionTurnResult, Settlement, StorageBinaryMimeType, StorageInfo, StorageList, StorageRead, StorageReadBytes,
   StorageWriteResult,
 } from './protocol'
 export class PoloError extends Error {
-  constructor(readonly code: PoloErrorCode) { super(code); this.name = 'PoloError' }
+  /**
+   * BRC-04 (POO-247): a host may annex the settlement (`pending`/`unknown`)
+   * to a failed AI reply so callers keep the product code AND the metering
+   * visibility. Absent on every other failure; validated by `unwrap`.
+   */
+  constructor(readonly code: PoloErrorCode, readonly settlement?: Settlement) { super(code); this.name = 'PoloError' }
 }
 export interface PromptOptions extends QueryInput { signal?: AbortSignal }
 export interface PoloTask {
@@ -92,7 +97,10 @@ export interface PoloSkillsNamespace {
   list(): Promise<{ skills: BundledSkillSummary[] }>
 }
 function unwrap<T>(reply: Reply<T>): T {
-  if (!reply.ok) throw new PoloError(reply.error.code)
+  // BRC-04 (POO-247): the settlement annex is validated, not trusted — a host
+  // that sends anything but the four canonical values is treated as having
+  // sent none. `confirmed`/`no_charge` never ride the failure side.
+  if (!reply.ok) throw new PoloError(reply.error.code, isSettlement(reply.error.settlement) ? reply.error.settlement : undefined)
   return reply.data
 }
 function resolveHost(): AppSdkHost {
@@ -194,7 +202,13 @@ const isImageResult = shape(
 const isImageBatchItem = (v: unknown): boolean => {
   if (!isRecord(v) || typeof v.index !== 'number' || !Number.isInteger(v.index) || v.index < 0) return false
   if (v.ok === true) return isImageResult(v.result)
-  if (v.ok === false) return typeof v.code === 'string' && v.code.length > 0
+  if (v.ok === false) {
+    if (typeof v.code !== 'string' || v.code.length === 0) return false
+    // BRC-04: validate the optional annex; a malformed value is dropped (the
+    // stable code must survive a sloppy host), never the whole answer.
+    if (v.settlement !== undefined && !isSettlement(v.settlement)) delete v.settlement
+    return true
+  }
   return false
 }
 const isImageBatchResult = shape({ results: arrayOf(isImageBatchItem), settlement: isSettlement })

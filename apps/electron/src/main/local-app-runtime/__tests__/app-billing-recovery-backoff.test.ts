@@ -23,6 +23,9 @@ function stageReceipt(outbox: AppBillingOutbox, runId: string = crypto.randomUUI
 function coordinatorWith(outbox: AppBillingOutbox, directory: string, admin: CoordinatorAdminAdapter, now: () => number) {
   return new LocalAppRuntimeCoordinator({
     billingOutbox: new AppBillingOutbox(directory), admin, now,
+    // POO-247: the per-entry backoff jitters ±20%; the zero-jitter random
+    // keeps these deterministic clock boundaries exact.
+    random: () => 0.5,
     createExecutor: () => { throw new Error('Recovery must never rerun AI') },
     resolveWorkspaceRoot: () => null, loadWorkspaceConfig: () => null, getDefaultLlmConnection: () => null,
   })
@@ -186,19 +189,25 @@ it('APP-BREC-07: the local budget timeout is not a channel failure — the next 
   } finally { await coordinator.shutdown() }
 }, 30_000)
 
-it('APP-BREC-08: a pending 200 is a successful request — it resets the channel without settling or quarantining the entry', async () => {
-  // Script: 401 → (cooldown) → pending 200 → 401 → the second 401 must cost
-  // the FIRST escalation step again, because the pending 200 reset the counter.
-  const script: Array<'unauthorized' | 'pending'> = ['unauthorized', 'pending', 'unauthorized', 'unauthorized']
+it('APP-BREC-08: a pending 200 is a successful request — it parks the entry on the durable ≥60s GET poll and resets the channel', async () => {
+  // Script: POST 401 → (cooldown) → POST 401 → ... → POST pending 200 parks
+  // the entry and resets the channel counter → ≥60s later the GET 401 must
+  // cost the FIRST escalation step again, because the pending 200 reset it.
+  const postScript: Array<'unauthorized' | 'pending'> = ['unauthorized', 'pending']
   const directory = folder(), outbox = new AppBillingOutbox(directory)
   stageReceipt(outbox)
   const posts: string[] = []
+  const gets: string[] = []
   let now = 1_000_000
   const coordinator = coordinatorWith(outbox, directory, {
     startAppRun: async () => { throw new Error('never') },
+    getAppRequest: async input => {
+      gets.push(input)
+      return Promise.reject(new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 }))
+    },
     recordAppUsage: async input => {
       posts.push(input.runId)
-      return (script.shift() ?? 'unauthorized') === 'pending'
+      return (postScript.shift() ?? 'pending') === 'pending'
         ? { settlement: 'pending' as const }
         : Promise.reject(new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 }))
     },
@@ -210,19 +219,30 @@ it('APP-BREC-08: a pending 200 is a successful request — it resets the channel
     now += 30_000
     expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
     expect(posts).toHaveLength(2)
-    // Pending is not a settlement: the entry stays on disk, not quarantined.
+    // Pending is not a settlement: the entry stays on disk, not quarantined,
+    // and it is durably parked on the GET poll.
     expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
     expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
-    // The pending 200 reset the channel state: the very next sweep sends again.
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)[0]!.recovery?.pendingPoll).toBe(true)
+    // BRC-02: the pending 200 parks the entry — the immediate sweep sends
+    // NOTHING (no re-post, no early poll) even though the channel is open.
     expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
-    expect(posts).toHaveLength(3)
-    // ...and that fresh 401 only re-closes the channel for the FIRST step (30s),
-    // not the escalated second step (60s) the stale counter would have produced.
+    expect(posts).toHaveLength(2)
+    expect(gets).toHaveLength(0)
+    // ≥60s after the pending answer: the poll runs as a GET, never a POST.
+    now += 60_000
     expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
-    expect(posts).toHaveLength(3)
+    expect(gets).toHaveLength(1)
+    expect(posts).toHaveLength(2)
+    // ...and that fresh GET 401 only re-closes the channel for the FIRST step
+    // (30s), not the escalated second step (60s) the stale counter would have
+    // produced.
+    expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
+    expect(gets).toHaveLength(1)
     now += 30_000
     expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
-    expect(posts).toHaveLength(4)
+    expect(gets).toHaveLength(2)
+    expect(posts).toHaveLength(2)
   } finally { await coordinator.shutdown() }
 })
 

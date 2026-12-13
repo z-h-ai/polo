@@ -89,7 +89,12 @@ const EVENT_FIELDS = {
   project_file_upload_failed: ['stage', 'errorCode', 'errorSummary', 'suppressedCount'],
   // POO-256: a deterministically rejected/conflicting billing outbox entry was
   // quarantined (never replayed). Counts and codes only — never a runId.
-  billing_entry_quarantined: ['kind', 'phase', 'errorCode', 'status'],
+  // POO-247 (BRC): the shared quarantine decision adds `source` (app |
+  // assistant), `reason` (conflict | rejected | not_found |
+  // not_found_exhausted), `attempts` (persisted 404 counter) and `entryRef`
+  // (first 12 hex of the journal key). Still no runId / requestId / path /
+  // receipt — the APP-BREC-11 privacy constraint holds.
+  billing_entry_quarantined: ['kind', 'phase', 'source', 'reason', 'attempts', 'entryRef', 'errorCode', 'status'],
   // POO-288: a locally rejected credential-proxy request (never a plain client
   // cancel — those stay silent). `reason` is the caller-side sanitised message
   // (fixed text or scrubbed/pathless summary), `status` the HTTP status the

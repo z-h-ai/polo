@@ -188,7 +188,12 @@ async function downloadRemoteImageBounded(
 }
 
 export class AppSdkImageError extends Error {
-  constructor(readonly code: PoloErrorCode, detail: string) {
+  /**
+   * BRC-04 (POO-247): an optional settlement annex (`pending`/`unknown`)
+   * rides the stable code when metering is unconfirmed, so the wire failure
+   * side never replaces the product error code with `metering_unconfirmed`.
+   */
+  constructor(readonly code: PoloErrorCode, detail: string, readonly settlement?: Settlement) {
     super(`${code}: ${detail}`)
     this.name = 'AppSdkImageError'
   }
@@ -681,8 +686,15 @@ function aggregateBatchSettlement(items: readonly ImageBatchItemResult[]): Settl
   for (const item of items) {
     if (item.ok) {
       settlements.push(item.result.settlement)
-    } else if (item.code === 'metering_unconfirmed' || item.code === 'host_timed_out' || item.code === 'image_timeout') {
-      return 'unknown'
+    } else {
+      // BRC-04 (POO-247): a failed item may carry the settlement annex —
+      // `unknown` dominates; a `pending` item contributes its pending answer
+      // to the aggregate; anything else keeps the pre-POO-247 heuristics.
+      if (item.settlement === 'unknown') return 'unknown'
+      if (item.settlement === 'pending') settlements.push('pending')
+      if (item.code === 'metering_unconfirmed' || item.code === 'host_timed_out' || item.code === 'image_timeout') {
+        return 'unknown'
+      }
     }
   }
   if (settlements.length === 0) return 'no_charge'
@@ -830,7 +842,12 @@ export class AppSdkImageService {
           const code: PoloErrorCode = error instanceof AppSdkImageError || error instanceof AppSdkStorageError
             ? error.code
             : context.signal.aborted ? 'request_cancelled' : 'image_failed'
-          results[index] = { index, ok: false, code }
+          // BRC-04 (POO-247): a failed item keeps its product code and passes
+          // the settlement annex through (pending/unknown only).
+          const settlement = error instanceof AppSdkImageError && (error.settlement === 'pending' || error.settlement === 'unknown')
+            ? error.settlement
+            : undefined
+          results[index] = { index, ok: false, code, ...(settlement !== undefined ? { settlement } : {}) }
         }
       }
     }
