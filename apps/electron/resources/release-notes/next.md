@@ -26,6 +26,8 @@ This file accumulates release notes for the next unreleased version. PRs that ad
 
 ## Improvements
 
+- **Pi backend context slimming, on-demand tool & skill loading, and stable prompt prefix** — Pi sessions now keep their system-prompt prefix byte-stable across user turns (day-level date line, deterministic stable `<sources>` list, and compact system prompt variant with Pi-specific operating points attached to migrated tools) and load non-resident session tool schemas on demand via `load_tools` with tail-appended request-header activation, single `cache_control` breakpoint preservation, explicit-mention preloading, and a stable `<skill_catalog>` with per-turn hit hints. First-request fixed overhead drops ~2.4–2.6× and multi-turn prompt-cache hit rates rise sharply while preserving full native tool calling, schema validation, permission boundaries, and byte-identical Claude backend behavior. Both `contextStablePrefix` and `contextOnDemand` ship enabled by default and remain independently overridable in `~/.polo-ai/config.json`. (POO-346, POO-351, POO-348, POO-349, POO-350, POO-345)
+
 - **NewAPI SDK model labels** — Custom OpenAI-compatible SDK queries retain the provider response model label while binding execution and billing to the authorized model actually sent, matching managed CLI accounting.
 
 - **Creator quotation example packaging** — Build a static ZIP with a root file entry recognized by normal Creator upload, without reserving a published App ID. The same generator supplies the declarations required for a separate Enterprise internal import.

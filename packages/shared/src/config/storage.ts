@@ -116,10 +116,11 @@ export interface StoredConfig {
   // Prompt caching & context
   extendedPromptCache?: boolean;  // Use 1h prompt cache TTL instead of 5m (default: false)
   enable1MContext?: boolean;  // Enable 1M context window for supported models (default: false — opt-in; requires Anthropic Tier 4+)
-  // Context slimming (POO-351). Development-time defaults are false for both;
-  // user config overrides the bundled config-defaults.json value.
-  contextStablePrefix?: boolean;  // Pi: keep prompt prefix byte-stable across user turns (default: false)
-  contextOnDemand?: boolean;  // Reserved: on-demand context loading (default: false)
+  // Context slimming (POO-346 / POO-351). Enabled by default in v0.61.0 after
+  // POO-345 acceptance passed all three release gates; user config overrides
+  // the bundled config-defaults.json value.
+  contextStablePrefix?: boolean;  // Pi: keep prompt prefix byte-stable across user turns (default: true)
+  contextOnDemand?: boolean;  // Pi: load session tool schemas and skill catalogs on demand (default: true)
   // Token optimization
   rtkEnabled?: boolean;  // Route Bash commands through rtk to compress tool output (default: false). https://github.com/rtk-ai/rtk
   // Network proxy
@@ -205,9 +206,9 @@ const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     keepAwakeWhileRunning: false,
     richToolDescriptions: true,
     extendedPromptCache: false,
-    // POO-351: development-time defaults for the context-slimming switches.
-    contextStablePrefix: false,
-    contextOnDemand: false,
+    // POO-346 / POO-351: v0.61.0 defaults after POO-345 acceptance passed all three gates.
+    contextStablePrefix: true,
+    contextOnDemand: true,
     browserToolEnabled: true,
     adminUrl: 'https://polo-admin.z-h-ai.com/',
     allowRemoteEvaluate: true,
