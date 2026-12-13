@@ -18,3 +18,4 @@ packages/shared/src/admin/__tests__/client.test.ts
 # app-decision.test.ts —— dev 上 1/3 概率不稳定（token 过期时钟竞态，静默机器亦复现）；已向 POO-331 报 flake，修复后移回门禁
 apps/electron/src/renderer/components/messaging/__tests__/classify-messaging-error.test.ts
 packages/server-core/src/sessions/request-user-input-faults.test.ts
+apps/electron/src/renderer/components/app-shell/input/__tests__/working-directory-history.test.ts
