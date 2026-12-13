@@ -110,7 +110,9 @@ export const searchLog = log.scope('search')
  *   calls — with one exception the round-2 review found (N2): the
  *   `{ cmd: 'errorHandler', … }` IPC command reaches `logData` through
  *   `errorHandler.handle`, so the install brackets that handler too and the
- *   mirror skips everything it emits.
+ *   mirror skips what it emits from the RENDERER process (round 3, R3: the
+ *   handler also serves electron-log's own main-process catchers — those
+ *   must keep mirroring, so the skip keys on `details.processType`).
  *
  * The mirror never throws and never recurses: the diagnostic writer does not
  * call electron-log, and a guard flag breaks any accidental re-entry. Every
@@ -124,9 +126,15 @@ let mirroringLoggedError = false
  * the `{ cmd: 'errorHandler', error, errorName }` message a page sends —
  * runs `processMessage` → `errorHandler.handle` → `logFn` → `this.error` →
  * `logData`, so a page-crafted error object minted a `logged_error` record
- * through the `logData` seam. While the wrapped `handle` runs, this flag
- * holds and the mirror skips; electron-log's own error-dialog behaviour is
- * untouched (the original handle is kept and called).
+ * through the `logData` seam. While the wrapped `handle` runs a
+ * RENDERER-originated error, this flag holds and the mirror skips; round 3
+ * (R3): the same `handle` also serves electron-log's own main-process
+ * catchers (`handleError`/`handleRejection` call it with no `processType`,
+ * which defaults to 'browser' inside handle), and those MUST mirror — so
+ * the flag is keyed on `details.processType === 'renderer'`, the value
+ * electron-log's Logger sets only on the IPC command path
+ * (`core/Logger.js` processMessage). electron-log's own error-dialog
+ * behaviour is untouched (the original handle is kept and called).
  */
 let mirroringRendererError = false
 
@@ -161,6 +169,19 @@ const LOGGED_ERROR_UUID_PATTERN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
  * items took ~490 ms synchronously on the main process).
  */
 const MAX_OBJECT_SUMMARY_KEYS = 8
+
+/**
+ * Round 3 (R2): a KEY is not trusted either — it may be a file path or a
+ * person's name, and keys are printed verbatim today. Only identifier-shaped
+ * keys are printed as-is; every other own key collapses to the `[key]`
+ * placeholder. Sensitive key NAMES keep the whole-value `[REDACTED]` rule
+ * (`isSensitiveKey`) unchanged.
+ */
+const OBJECT_KEY_IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+function renderObjectKey(key: string): string {
+  return OBJECT_KEY_IDENTIFIER_PATTERN.test(key) ? key : '[key]'
+}
 
 function maskUuids(value: string): string {
   return value.replace(LOGGED_ERROR_UUID_PATTERN, '[UUID]')
@@ -200,7 +221,7 @@ function renderObjectSummary(item: object): string {
   const push = (key: string, value: unknown): void => {
     try {
       const rendered = isSensitiveKey(key) ? '[REDACTED]' : summaryValueOf(value)
-      if (rendered !== undefined) parts.push(`${key}=${rendered}`)
+      if (rendered !== undefined) parts.push(`${renderObjectKey(key)}=${rendered}`)
     } catch {
       // A throwing getter contributes nothing.
     }
@@ -240,6 +261,13 @@ function summaryPartOf(item: unknown): string | undefined {
     return pathless.length > 0 ? scrubDiagString(maskUuids(pathless)) : undefined
   }
   if (item === null || item === undefined) return undefined
+  // Round 3 (R4): a top-level number or boolean is a shape the diagnostic
+  // log may hold verbatim (`mainLog.error('exit code', 137, true)` used to
+  // render both as `[object]`) — the same rule `summaryValueOf` applies to
+  // primitive values, and a non-finite number contributes nothing. The
+  // scrub's cap still bounds the summary it lands in.
+  if (typeof item === 'number') return Number.isFinite(item) ? String(item) : undefined
+  if (typeof item === 'boolean') return String(item)
   return renderObjectSummary(item)
 }
 
@@ -313,12 +341,21 @@ export function installLoggedErrorMirror(target: LoggedErrorMirrorTarget): boole
   loggedErrorMirrorInstalled = true
   // Round 2 (N2): the `{ cmd: 'errorHandler', … }` IPC command runs
   // `errorHandler.handle` → `logFn` → `this.error` → `logData`. Bracket the
-  // original handle (dialog behaviour included) with the flag so nothing it
-  // emits is mirrored; a logger without the handler simply has no such path.
+  // original handle (dialog behaviour included) so nothing a RENDERER
+  // reports through it is mirrored — keyed on `details.processType`, which
+  // electron-log's Logger sets to 'renderer' only on that IPC path (round 3,
+  // R3): the main-process catchers call the same handle without a
+  // processType and keep mirroring. A logger without the handler simply has
+  // no such path.
   const errorHandler = target.errorHandler
   if (errorHandler && typeof errorHandler.handle === 'function') {
     const previousHandle = errorHandler.handle.bind(errorHandler)
     errorHandler.handle = (error, details) => {
+      const detailsShape = details as { processType?: unknown } | null | undefined
+      if (detailsShape?.processType !== 'renderer') {
+        previousHandle(error, details)
+        return
+      }
       mirroringRendererError = true
       try {
         previousHandle(error, details)

@@ -256,6 +256,37 @@ describe('the mirrored summary stays inside the POO-222 boundary (POO-343 review
     // A promise argument serializes to an empty stub, never its resolved value.
     expect(records[0]!.errorSummary).toContain('Unhandled rejection at:')
   })
+
+  it('never persists a non-identifier object key (path-fragment and dotted person-name key shapes, round 3 R2)', () => {
+    // The KEYS are constructed fakes: a home-path fragment and a person's
+    // name with a dot — both ride object arguments at real call sites.
+    mainLog.error('object keys probe', {
+      '/Users/alice/Documents/roadmap/secret-notes/automations.json': 'entry',
+      'Alice B. Cooper': 1,
+      ok: true,
+    })
+    const record = loggedErrorRecords().at(-1)!
+    const summary = record.errorSummary as string
+    // Identifier-shaped keys stay; every other own key collapses to [key]
+    // (the path key's VALUE additionally hits the pre-existing sensitive-key
+    // rule — a credential-looking key replaces its value whole — which is
+    // unchanged here; only the KEY text is pinned by this test).
+    expect(summary.startsWith('object keys probe {[key]=')).toBe(true)
+    expect(summary.match(/\[key\]/g)).toHaveLength(2)
+    expect(summary).toContain('[key]=1 ok=true')
+    expect(JSON.stringify(record)).not.toContain('/Users/alice')
+    expect(JSON.stringify(record)).not.toContain('Alice')
+  })
+
+  it('renders top-level number and boolean arguments verbatim (round 3 R4)', () => {
+    mainLog.error('exit code', 137, true)
+    const record = loggedErrorRecords().at(-1)!
+    expect(record.errorSummary).toContain('exit code 137 true')
+    // A non-finite number contributes nothing — the same rule
+    // `summaryValueOf` applies to number values.
+    mainLog.error('exit code', Number.NaN)
+    expect(loggedErrorRecords().at(-1)!.errorSummary).toBe('exit code')
+  })
 })
 
 // The forged renderer-originated entries (plain IPC log message and the

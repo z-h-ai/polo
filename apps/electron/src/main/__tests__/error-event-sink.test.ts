@@ -472,25 +472,62 @@ describe('error event sink gating and failures (POO-343, CERR-03/06)', () => {
     }
   })
 
-  it('mirrors only raw error/fatal events that carry a message (POO-343 review round 2, N9)', async () => {
+  it('mirrors only raw error/fatal events, and a message-less exception by its type (POO-343 review round 2, N9 / round 3, R1)', async () => {
     const control = makeSubmitControl()
     initErrorEventSink(sinkPorts(control))
     // An unknown level must not be coerced onto the mirror: `levelOf` maps
     // it to 'error' for the wire shape, but the raw level gates admission.
     enqueueErrorEvent(sinkEvent({ level: 'critical', exception: { values: [{ type: 'Error', value: 'critical probe' }] } }))
     enqueueErrorEvent(sinkEvent({ level: undefined, exception: { values: [{ type: 'Error', value: 'levelless probe' }] } }))
-    // An admitted level with nothing to say is not queued either.
+    // Round 3 (R1): an admitted level whose exception says nothing but its
+    // type is mirrored under that type name — not silently dropped.
     enqueueErrorEvent(sinkEvent({ level: 'error', message: '', exception: { values: [{ type: 'Error', value: '' }] } }))
     enqueueErrorEvent(sinkEvent({ level: 'error', message: undefined, exception: undefined })) // no exception at all
     await flushErrorEventQueue()
     await drain(control)
-    expect(control.recorded).toHaveLength(0)
+    expect(control.recorded).toHaveLength(1)
+    expect(control.recorded[0]!.events[0]!.message).toBe('Error')
     // A real error with a message flows.
     enqueueErrorEvent(sinkEvent({ level: 'error', exception: { values: [{ type: 'Error', value: 'real error probe' }] } }))
     await flushErrorEventQueue()
     await drain(control)
+    expect(control.recorded).toHaveLength(2)
+    expect(control.recorded[1]!.events[0]!.message).toBe('real error probe')
+  })
+
+  it('mirrors a message-less exception by its type name, drops only when nothing is left (POO-343 review round 3, R1)', async () => {
+    const control = makeSubmitControl()
+    initErrorEventSink(sinkPorts(control))
+    // A bare `new TypeError()`: no message, so the type name becomes the
+    // mirrored message instead of a silent drop.
+    enqueueErrorEvent(sinkEvent({
+      message: undefined,
+      exception: { values: [{ type: 'TypeError', value: '', mechanism: { type: 'onuncaughtexception' } }] },
+    }))
+    await flushErrorEventQueue()
+    await drain(control)
     expect(control.recorded).toHaveLength(1)
-    expect(control.recorded[0]!.events[0]!.message).toBe('real error probe')
+    expect(control.recorded[0]!.events[0]!.message).toBe('TypeError')
+    expect(control.recorded[0]!.events[0]!.name).toBe('TypeError')
+    // A coded error with an empty message mirrors once too — the type groups
+    // it and the allowlisted code still rides as its tag.
+    enqueueErrorEvent(sinkEvent({
+      message: '',
+      exception: { values: [{ type: 'Error', value: '', stacktrace: { frames: [{ filename: '/app/dist/main.cjs', lineno: 3 }] } }] },
+      tags: { error_code: 'EACCES' },
+    }))
+    await flushErrorEventQueue()
+    await drain(control)
+    expect(control.recorded).toHaveLength(2)
+    expect(control.recorded[1]!.events[0]!.message).toBe('Error')
+    expect(control.recorded[1]!.events[0]!.tags!.error_code).toBe('EACCES')
+    // Neither message nor exception type: still dropped (both shapes — no
+    // exception at all, and an exception without a type or value).
+    enqueueErrorEvent(sinkEvent({ level: 'error', message: undefined, exception: undefined }))
+    enqueueErrorEvent(sinkEvent({ level: 'error', message: '', exception: { values: [{ type: '', value: '' }] } }))
+    await flushErrorEventQueue()
+    await drain(control)
+    expect(control.recorded).toHaveLength(2)
   })
 
   it('records one admin_url_unreadable, gives up after 60 passes, recovers on a readable config (round 2, N10)', async () => {

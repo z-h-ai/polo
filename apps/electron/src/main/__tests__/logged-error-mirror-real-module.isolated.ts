@@ -151,6 +151,21 @@ describe('the mirror against the real electron-log module (POO-343 review round 
     expect(records.filter(record => (record.errorSummary as string).includes('forged renderer error'))).toEqual([])
   })
 
+  it('still mirrors a main-process error caught through errorHandler.handle (round 3, R3)', () => {
+    // The MAIN-process catcher shape: electron-log's own handleError /
+    // handleRejection call handle(error, { errorName }) with no processType
+    // — it defaults to 'browser' inside handle (node/ErrorHandler.js). Only
+    // the IPC `{ cmd: 'errorHandler', … }` command arrives with
+    // `details.processType === 'renderer'`, and only that stays out of the
+    // diagnostic log; a main-process error caught here is exactly what the
+    // mirror exists for. (showDialog is a no-op in the node build.)
+    realElectronLog.errorHandler.handle(new Error('main catcher probe password=hunter2'), { errorName: 'Unhandled' })
+
+    const records = loggedErrorRecords().filter(record => (record.errorSummary as string).includes('main catcher probe'))
+    expect(records).toHaveLength(1)
+    expect(records[0]!.errorSummary).toContain('main catcher probe password=[REDACTED]')
+  })
+
   it('still mirrors exactly one record for a main-process error after the forged command (N2)', () => {
     const mainError = new Error('main probe after forged password=hunter2')
     realElectronLog.logData(['main probe after forged', mainError], { level: 'error', scope: 'main' })

@@ -365,11 +365,20 @@ function kindOf(event: SinkErrorEvent): ClientErrorEventPayload['kind'] {
   return 'business_failure'
 }
 
-/** The exception value when there is one, else the event message. */
+/**
+ * The mirrored message: the exception's own value when there is one, else
+ * the event message, else — a message-less exception (a bare `new
+ * TypeError()`, a coded error with an empty message) still says something
+ * the server could group — the exception's TYPE (round 3, R1). Only an
+ * event with neither a message nor an exception type comes back empty, and
+ * enqueue drops exactly that.
+ */
 function messageOf(event: SinkErrorEvent): string {
   const value = event.exception?.values?.[0]?.value
   if (typeof value === 'string' && value.length > 0) return value
-  return typeof event.message === 'string' ? event.message : ''
+  if (typeof event.message === 'string' && event.message.length > 0) return event.message
+  const type = event.exception?.values?.[0]?.type
+  return typeof type === 'string' && type.length > 0 ? type : ''
 }
 
 /** The head of the first exception's stack: ≤ 5 frames, ≤ 600 characters. */
@@ -483,7 +492,9 @@ export function enqueueErrorEvent(event: SinkErrorEvent): void {
     }
 
     const payload = compactSinkErrorEvent(event)
-    // An event that says nothing the server could group is not queued.
+    // An event that says nothing the server could group is not queued: no
+    // message AND no exception type (round 3, R1 — a message-less exception
+    // rides its type name, e.g. `TypeError`).
     if (payload.message.length === 0) return
     const now = Date.now()
     sweepExpiredSignatureWindows(now)

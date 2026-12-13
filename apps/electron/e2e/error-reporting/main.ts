@@ -213,19 +213,19 @@ function createHandlerDependencies(): HandlerDeps {
     oauthFlowStore: safeMethodProxy({}),
     windowManager,
     browserPaneManager: safeMethodProxy({ listInstances: () => [], getInstances: () => [] }),
-      platform: {
-        appRootPath: process.cwd(),
-        resourcesPath: process.cwd(),
-        isPackaged: false,
-        appVersion: app.getVersion(),
-        // Round 2 (item 10): the real signal, not a stale `true` — with
-        // POLO_AI_IS_PACKAGED=true (what the runner launches this host with)
-        // this is false, exactly as a packaged build reports. Note: the
-        // session manager's debug-mode payload
-        // (SessionManager: `debugMode: _platform?.isDebugMode ? … : undefined`)
-        // therefore becomes undefined in e2e runs, matching a packaged build;
-        // no e2e assertion reads it.
-        isDebugMode,
+    platform: {
+      appRootPath: process.cwd(),
+      resourcesPath: process.cwd(),
+      isPackaged: false,
+      appVersion: app.getVersion(),
+      // Round 2 (item 10): the real signal, not a stale `true` — with
+      // POLO_AI_IS_PACKAGED=true (what the runner launches this host with)
+      // this is false, exactly as a packaged build reports. Note: the
+      // session manager's debug-mode payload
+      // (SessionManager: `debugMode: _platform?.isDebugMode ? … : undefined`)
+      // therefore becomes undefined in e2e runs, matching a packaged build;
+      // no e2e assertion reads it.
+      isDebugMode,
       logger,
       systemDarkMode: () => false,
       imageProcessor: { getMetadata: async () => null, process: async () => Buffer.from('') },
