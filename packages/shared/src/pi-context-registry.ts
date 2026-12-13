@@ -66,10 +66,10 @@ export function setActiveSessionTools(
   }
   const previous = readState();
   const registered = dedupe(registeredSessionTools ?? previous?.registered ?? []);
-  (globalThis as GlobalWithRegistry)[ACTIVE_SESSION_TOOLS] = {
-    active: dedupe(active),
-    registered,
-  };
+  (globalThis as GlobalWithRegistry)[ACTIVE_SESSION_TOOLS] = Object.freeze({
+    active: Object.freeze(dedupe(active)),
+    registered: Object.freeze(registered),
+  });
 }
 
 /** Read the registry. Returns null when unset. */
@@ -169,9 +169,13 @@ export function filterSessionToolsInBody(
     const lastKept = kept[lastKeptIndex];
     if (lastKept !== null && typeof lastKept === 'object'
       && (lastKept as Record<string, unknown>).cache_control === undefined) {
+      const clonedCacheControl =
+        droppedLastToolCacheControl !== null && typeof droppedLastToolCacheControl === 'object'
+          ? { ...(droppedLastToolCacheControl as Record<string, unknown>) }
+          : droppedLastToolCacheControl;
       kept[lastKeptIndex] = {
         ...(lastKept as Record<string, unknown>),
-        cache_control: droppedLastToolCacheControl,
+        cache_control: clonedCacheControl,
       };
     }
   }

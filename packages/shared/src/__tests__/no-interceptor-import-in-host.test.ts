@@ -4,9 +4,10 @@ import { join } from 'node:path';
 
 // POO-348 U2a source constraint: unified-network-interceptor.ts installs a
 // global fetch proxy at module top level, so host-side code (PiAgent host,
-// pi-agent-server subprocess service) must never import it. The only legal
-// import sources for registry/adapter-hint helpers are the side-effect-free
-// pi-context-registry.ts and (for interceptor-facing code) interceptor-common.ts.
+// pi-agent-server subprocess service) must never import it. Host and subprocess
+// code should import registry/adapter-hint helpers from the side-effect-free
+// pi-context-registry.ts (interceptor-common.ts re-exports them for
+// interceptor-facing consumers, but initializes log directories at load time).
 
 const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..');
 
@@ -16,16 +17,18 @@ const SCAN_ROOTS = [
 ];
 
 /**
- * Module-graph edges into the interceptor: static imports, dynamic import(),
- * require() and re-exports. Anything else (comments, plain string path
+ * Module-graph edges into the interceptor: static imports (including bare
+ * side-effect imports and multiline named imports), dynamic import(),
+ * require(), and re-exports. Anything else (comments, plain string path
  * arguments such as --require/--preload values, mentions in docs) is not an
  * import and must not be flagged.
  */
 const FORBIDDEN_PATTERNS = [
-  /import\s[^;\n]*?from\s*['"][^'"]*unified-network-interceptor/,
-  /import\s*\(\s*['"][^'"]*unified-network-interceptor/,
-  /require\s*\(\s*['"][^'"]*unified-network-interceptor/,
-  /export\s[^;\n]*?from\s*['"][^'"]*unified-network-interceptor/,
+  /\bimport\s+['"][^'"]*unified-network-interceptor/,
+  /\bimport\s+[^;]*?\bfrom\s*['"][^'"]*unified-network-interceptor/,
+  /\bimport\s*\(\s*['"][^'"]*unified-network-interceptor/,
+  /\brequire\s*\(\s*['"][^'"]*unified-network-interceptor/,
+  /\bexport\s+[^;]*?\bfrom\s*['"][^'"]*unified-network-interceptor/,
 ];
 
 function isSourceFile(name: string): boolean {
@@ -89,6 +92,10 @@ function stripComments(source: string): string {
   return stripLineComments(stripBlockComments(source));
 }
 
+function normalizeForScan(source: string): string {
+  return stripComments(source).replace(/\s+/g, ' ');
+}
+
 describe('host code never imports the fetch-patching interceptor', () => {
   it('scan roots exist and contain source files', () => {
     for (const root of SCAN_ROOTS) {
@@ -98,15 +105,21 @@ describe('host code never imports the fetch-patching interceptor', () => {
     expect(files.length).toBeGreaterThan(0);
   });
 
-  it('guard patterns catch real import statements but not comments or --require path strings', () => {
-    const realImport = stripComments(
-      `import { x } from '../unified-network-interceptor.ts';\n`
-      + `const m = await import('../unified-network-interceptor.ts');\n`
-      + `export { x } from './unified-network-interceptor.ts';\n`,
-    );
-    expect(FORBIDDEN_PATTERNS.some(p => p.test(realImport))).toBe(true);
+  it('guard patterns catch real import statements (incl. bare and multiline) but not comments or --require path strings', () => {
+    const forbiddenSamples = [
+      `import '../unified-network-interceptor.ts';`,
+      `import { x } from '../unified-network-interceptor.ts';`,
+      `import {\n  x,\n  y,\n} from '../unified-network-interceptor.ts';`,
+      `const m = await import('../unified-network-interceptor.ts');`,
+      `const m = require('../unified-network-interceptor.ts');`,
+      `export {\n  x,\n} from './unified-network-interceptor.ts';`,
+    ];
+    for (const sample of forbiddenSamples) {
+      const normalized = normalizeForScan(sample);
+      expect(FORBIDDEN_PATTERNS.some(p => p.test(normalized))).toBe(true);
+    }
 
-    const allowedForms = stripComments(
+    const allowedForms = normalizeForScan(
       `// see unified-network-interceptor.ts docs for the SSE contract\n`
       + `/* import x from 'unified-network-interceptor.ts' — removed */\n`
       + `const args = ['--require', join('packages', 'shared', 'src', 'unified-network-interceptor.ts')];\n`
@@ -118,9 +131,9 @@ describe('host code never imports the fetch-patching interceptor', () => {
   it('no production source file under host roots imports unified-network-interceptor', () => {
     const violations: string[] = [];
     for (const file of SCAN_ROOTS.flatMap(listSourceFiles)) {
-      const stripped = stripComments(readFileSync(file, 'utf-8'));
+      const normalized = normalizeForScan(readFileSync(file, 'utf-8'));
       for (const pattern of FORBIDDEN_PATTERNS) {
-        if (pattern.test(stripped)) {
+        if (pattern.test(normalized)) {
           violations.push(`${file} matches ${pattern.source}`);
         }
       }
@@ -128,7 +141,7 @@ describe('host code never imports the fetch-patching interceptor', () => {
     expect(violations).toEqual([]);
   });
 
-  it('the legal side-effect-free entry points exist for host imports', () => {
+  it('the side-effect-free host registry and interceptor-common re-export entry points exist', () => {
     expect(existsSync(join(REPO_ROOT, 'packages', 'shared', 'src', 'pi-context-registry.ts'))).toBe(true);
     expect(existsSync(join(REPO_ROOT, 'packages', 'shared', 'src', 'interceptor-common.ts'))).toBe(true);
   });
