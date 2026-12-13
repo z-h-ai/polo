@@ -206,11 +206,16 @@ describe('handleLoadTools', () => {
     expect(again.map(r => r.name)).toEqual(ranked.map(r => r.name));
   });
 
-  it('degrades skills-only requests to a friendly not-available error (U3 reserved)', async () => {
+  // POO-350 U3: the placeholder is gone — hosts that DO provide
+  // `onDemandTools.loadSkills` get real skill details (positive cases live in
+  // the shared package's skill-catalog-on-demand.test.ts). Hosts that do NOT
+  // (U2b-era) keep a friendly degradation, no longer an error when tools were
+  // requested alongside.
+  it('degrades skills-only requests to a friendly not-available error when the host has no loadSkills', async () => {
     const { ctx } = makeCtx();
     const result = await handleLoadTools(ctx, { skills: ['my-skill'] });
     expect(result.isError).toBe(true);
-    expect(resultText(result)).toContain('not available yet');
+    expect(resultText(result)).toContain('not available in this session');
   });
 
   it('appends a batch-loading tip and ignores skills when tools were also requested', async () => {
@@ -219,7 +224,43 @@ describe('handleLoadTools', () => {
     expect(result.isError).toBe(false);
     const text = resultText(result);
     expect(text).toContain('single load_tools call');
-    expect(text).toContain('not available yet');
+    expect(text).toContain('skill slugs were ignored');
+  });
+
+  it('U3: with a host-provided loadSkills, skills return as text and never touch the activation set', async () => {
+    const { ctx, active, activations } = makeCtx({
+      onDemand: {
+        getEligibleTools: () => CATALOG,
+        activateTools: (names) => {
+          const newlyActivated = [...names];
+          for (const name of names) if (!active.includes(name)) active.push(name);
+          activations.push({ newlyActivated, alreadyActive: [] });
+          return { newlyActivated, alreadyActive: [] };
+        },
+        loadSkills: (slugs) => ({
+          found: slugs.filter(s => s === 'real-skill').map(s => ({
+            slug: s,
+            name: 'Real Skill',
+            description: 'Full description.',
+            globs: ['**/*.md'],
+            readPath: '/skills/real-skill/SKILL.md',
+          })),
+          missing: slugs.filter(s => s !== 'real-skill'),
+        }),
+      },
+    });
+    const result = await handleLoadTools(ctx, { skills: ['real-skill', 'ghost-skill'] });
+    expect(result.isError).toBe(false);
+    const text = resultText(result);
+    expect(text).toContain('real-skill (Real Skill): Full description.');
+    expect(text).toContain('Matching globs: **/*.md');
+    expect(text).toContain('/skills/real-skill/SKILL.md');
+    expect(text).toContain('do not exist or are not available this turn: ghost-skill');
+    expect(text).not.toContain('not available in this session');
+    // Skills ride as TEXT only: no tool name was ever activated (the handler
+    // does call activateTools with an empty list — recorded as empty).
+    expect(active).toEqual([]);
+    expect(activations.every(record => record.newlyActivated.length === 0 && record.alreadyActive.length === 0)).toBe(true);
   });
 
   it('a non-empty query with ZERO matches reports the no-match explicitly (review item 6)', async () => {

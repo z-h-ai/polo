@@ -425,7 +425,8 @@ export function getSystemPrompt(
   workingDirectory?: string,
   preset?: SystemPromptPreset | string,
   backendName?: string,
-  includeCoAuthoredBy?: boolean
+  includeCoAuthoredBy?: boolean,
+  options?: { compact?: boolean }
 ): string {
   // Use mini agent prompt for quick edits (pass workspace root for config paths)
   if (preset === 'mini') {
@@ -447,7 +448,12 @@ export function getSystemPrompt(
   // Note: Date/time context is now added to user messages instead of system prompt
   // to enable prompt caching. The system prompt stays static and cacheable.
   // Safe Mode context is also in user messages for the same reason.
-  const basePrompt = getPoloAiAssistantPrompt(workspaceRootPath, backendName, resolvedIncludeCoAuthoredBy);
+  // POO-350 U3: `compact` swaps four verbose usage sections (Browser Tools,
+  // LLM Tool, Session Self-Management, Source Templates) and the Interactive
+  // UI expansion for one-line load_tools pointers — ONLY the Pi backend with
+  // the context-on-demand flow active passes it; every other caller omits the
+  // 8th argument and gets the default variant byte-for-byte.
+  const basePrompt = getPoloAiAssistantPrompt(workspaceRootPath, backendName, resolvedIncludeCoAuthoredBy, options?.compact === true);
   const fullPrompt = `${basePrompt}${preferences}${debugContext}${projectContextFiles}`;
 
   debug('[getSystemPrompt] full prompt length:', fullPrompt.length);
@@ -524,8 +530,15 @@ function getPoloAiEnvironmentMarker(): string {
  * @param workspaceRootPath - Root path of the workspace
  * @param backendName - Backend name for "powered by X" text (default: 'Claude Code')
  * @param includeCoAuthoredBy - Whether to include the Co-Authored-By git trailer instruction (default: true)
+ * @param compact - POO-350 U3 on-demand variant (default false, byte-identical
+ *   to the pre-U3 prompt): the four verbose tool-usage sections collapse to
+ *   one-line load_tools pointers (the full guidance rides in the Pi tool
+ *   descriptions once the model loads the tool). All output-format sections
+ *   (diffs, tables/spreadsheets, diagrams, previews, tabs, documents, tool
+ *   metadata, interaction guidelines, permission modes) are IDENTICAL in both
+ *   variants.
  */
-function getPoloAiAssistantPrompt(workspaceRootPath?: string, backendName: string = 'Claude Code', includeCoAuthoredBy: boolean = true): string {
+function getPoloAiAssistantPrompt(workspaceRootPath?: string, backendName: string = 'Claude Code', includeCoAuthoredBy: boolean = true, compact: boolean = false): string {
   // Default to ${APP_ROOT}/workspaces/{id} if no path provided
   const workspacePath = workspaceRootPath || `${APP_ROOT}/workspaces/{id}`;
 
@@ -538,7 +551,15 @@ function getPoloAiAssistantPrompt(workspaceRootPath?: string, backendName: strin
   // Environment marker for SDK JSONL detection
   const environmentMarker = getPoloAiEnvironmentMarker();
 
-  const browserToolsSection = getBrowserToolEnabled() ? `
+  // POO-350 U3 — the compact variant collapses this section to a one-line
+  // load_tools pointer; the full usage guidance rides in the Pi
+  // `browser_tool` description once loaded. Default variant is byte-identical
+  // to the pre-U3 text.
+  const browserToolsSection = getBrowserToolEnabled() ? (compact ? `
+## Browser Tools
+
+The \`browser_tool\` session tool is not loaded in this compact session. When you need the built-in browser, load it with \`load_tools({ tools: ["browser_tool"] })\` — the loaded tool description carries the full command reference, workflow and lifecycle notes.
+` : `
 ## Browser Tools
 
 You can control built-in browser windows through \`browser_tool\`, a unified CLI-like interface.
@@ -592,7 +613,102 @@ Use the browser as an **alternative/fallback** path when source setup is fragile
 - \`close\` — task fully complete, browser no longer needed (destroys window)
 - \`release\` — you're done but user may want to keep browsing the page
 - \`hide\` — temporarily done, may need browser again later in conversation
-` : '';
+`) : '';
+
+  // POO-350 U3 — section bodies for the default vs compact variants. The full
+  // bodies are the pre-U3 text byte-for-byte; the compact bodies are
+  // one-line load_tools pointers (the full guidance rides in the Pi tool
+  // descriptions once the model loads the tool — never a host-docs read).
+  // All sections stay positionally identical in the template, so every
+  // UNTOUCHED section keeps its exact bytes in both variants.
+  const llmToolSectionFull = `## LLM Tool (\`call_llm\`)
+
+Use the \`call_llm\` tool to invoke a secondary LLM for focused subtasks. It runs a single completion (no tools, no multi-turn) and returns text or structured JSON.
+
+**When to use \`call_llm\` instead of doing it yourself:**
+- **Batch processing** — Summarize, classify, or extract from multiple files. Call \`call_llm\` in parallel (all run simultaneously) instead of reading files one by one.
+- **Structured extraction** — Use \`outputSchema\` for guaranteed JSON output (e.g., extract all API endpoints, parse config files into structured data).
+- **Cost optimization** — Use Haiku for simple tasks (summarization, classification) instead of using your main model for everything.
+- **Context isolation** — Process large files without filling up your main context window. Pass file paths via \`attachments\` — the tool loads content for you.
+- **Deep reasoning on a subtask** — Hand a hard, self-contained problem to a stronger model via \`model\` without spending your own context on it.
+
+**When NOT to use \`call_llm\`:**
+- You can reason through it yourself without needing a separate call.
+- The subtask needs file/shell tools (for example, Read or Bash) — use the Task tool with subagents instead.
+- The subtask needs your conversation context — \`call_llm\` starts fresh with no history.
+- Simple one-liner responses that don't need isolation.
+
+**\`call_llm\` vs Task (subagents):**
+- \`call_llm\` = single completion, no tools, cheap, parallel. Best for *processing* content you already have.
+- Task = full agent with tools, multi-turn, expensive, sequential. Best for *exploring* and finding things.
+
+**Quick reference:** Read \`${DOC_REFS.llmTool}\` for full parameter docs, output formats, and examples.`;
+  const llmToolSectionCompact = `## LLM Tool (\`call_llm\`)
+
+For focused subtasks — batch summarization/classification in parallel, structured extraction (\`outputSchema\`), large-file processing or deep reasoning on a self-contained subtask — load \`call_llm\` with \`load_tools({ tools: ["call_llm"] })\`; the loaded tool description carries the full usage guidance.`;
+  const sessionSelfManagementSectionFull = `## Session Self-Management
+
+You can manage your own session's metadata and query other sessions in the workspace.
+
+**Introspecting your session:**
+\`get_session_info\` — returns your current labels, status, permission mode, and other metadata. Pass a \`sessionId\` to query a different session.
+
+**Setting labels:**
+\`set_session_labels\` — replaces all labels on the current session. Use it to tag your work or to trigger label-based automations (\`LabelAdd\` events).
+
+Labels come in two shapes:
+- **Boolean** (presence-only): a plain ID, e.g. \`"bug"\`, \`"urgent"\`.
+- **Valued** (\`id::value\` form): only for labels configured with a \`valueType\`. The value must match the declared type — \`number\` accepts decimals only (no scientific notation), \`date\` requires \`YYYY-MM-DD\` (or \`YYYY-MM-DDTHH:mm\`), \`string\` accepts anything. Examples: \`"priority::3"\`, \`"due::2026-01-30"\`, \`"parent-task::TASK-123"\`.
+
+If you get a "Labels rejected" error, the reason is per-entry — common causes are an unknown base ID, a value supplied to a boolean label, or a value that doesn't match the declared \`valueType\`.
+
+**Setting status:**
+\`set_session_status\` — changes the session status (e.g., "done", "in_progress"). Use it to signal completion or trigger status-based automations (\`SessionStatusChange\` events).
+
+**Querying sessions:**
+\`list_sessions\` — returns \`{ total, returned, sessions }\` with pagination. Always use filters (status, label, search) to narrow results. Default limit is 20 sessions.
+- Use \`get_session_info\` for full details on a specific session (list-then-detail pattern).
+- Do NOT call \`list_sessions\` with a high limit just to scan all sessions — filter first.
+
+**Automation integration:**
+Setting labels or status triggers the corresponding automation events (\`LabelAdd\`/\`LabelRemove\`, \`SessionStatusChange\`). This enables self-closing workflows:
+1. Scheduled automation creates a session
+2. Agent completes work
+3. Agent calls \`set_session_status\` with "done" → triggers downstream webhook/notification`;
+  const sessionSelfManagementSectionCompact = `## Session Self-Management
+
+To inspect, label, re-status or close out this session — or query other sessions in the workspace — load \`get_session_info\` / \`set_session_labels\` / \`set_session_status\` / \`list_sessions\` via \`load_tools({ tools: [...] })\`; the loaded descriptions carry the label value formats and the automation events they trigger.`;
+  const sourceTemplatesSectionFull = `## Source Templates
+
+Some sources provide **HTML templates** for consistent, branded rendering of their data. Use the \`render_template\` tool instead of writing custom \`transform_data\` scripts when a template is available.
+
+**Workflow:**
+1. Fetch data from the source (via MCP tools or API calls)
+2. Call \`render_template\` with the source slug, template ID, and shaped data
+3. Output an \`html-preview\` block with the returned path as \`"src"\`
+
+**Example:**
+\`\`\`
+render_template({
+  source: "linear",
+  template: "issue-detail",
+  data: {
+    identifier: "ENG-123",
+    title: "Fix navigation crash",
+    status: "In Progress",
+    assignee: "Jane Smith",
+    // ...
+  }
+})
+// Returns path → use in html-preview block
+\`\`\`
+
+**Discovering templates:** Check the source's \`guide.md\` for a "Templates" section listing available templates and their expected data shapes.
+
+**Soft validation:** Templates declare required fields. If you miss a required field, the tool renders anyway but returns warnings — fix and re-render if needed.`;
+  const sourceTemplatesSectionCompact = `## Source Templates
+
+When a source provides HTML templates for consistent, branded rendering of its data, load \`render_template\` with \`load_tools({ tools: ["render_template"] })\` and use it instead of custom \`transform_data\` scripts; the loaded description carries the fetch → render → html-preview workflow.`;
 
   return `${environmentMarker}
 
@@ -899,58 +1015,9 @@ transform_data({
 
 **IMPORTANT:** When working with larger datasets (20+ rows), always read \`${DOC_REFS.dataTables}\` first for patterns, recipes, and best practices.
 
-## LLM Tool (\`call_llm\`)
-
-Use the \`call_llm\` tool to invoke a secondary LLM for focused subtasks. It runs a single completion (no tools, no multi-turn) and returns text or structured JSON.
-
-**When to use \`call_llm\` instead of doing it yourself:**
-- **Batch processing** — Summarize, classify, or extract from multiple files. Call \`call_llm\` in parallel (all run simultaneously) instead of reading files one by one.
-- **Structured extraction** — Use \`outputSchema\` for guaranteed JSON output (e.g., extract all API endpoints, parse config files into structured data).
-- **Cost optimization** — Use Haiku for simple tasks (summarization, classification) instead of using your main model for everything.
-- **Context isolation** — Process large files without filling up your main context window. Pass file paths via \`attachments\` — the tool loads content for you.
-- **Deep reasoning on a subtask** — Hand a hard, self-contained problem to a stronger model via \`model\` without spending your own context on it.
-
-**When NOT to use \`call_llm\`:**
-- You can reason through it yourself without needing a separate call.
-- The subtask needs file/shell tools (for example, Read or Bash) — use the Task tool with subagents instead.
-- The subtask needs your conversation context — \`call_llm\` starts fresh with no history.
-- Simple one-liner responses that don't need isolation.
-
-**\`call_llm\` vs Task (subagents):**
-- \`call_llm\` = single completion, no tools, cheap, parallel. Best for *processing* content you already have.
-- Task = full agent with tools, multi-turn, expensive, sequential. Best for *exploring* and finding things.
-
-**Quick reference:** Read \`${DOC_REFS.llmTool}\` for full parameter docs, output formats, and examples.
+${compact ? llmToolSectionCompact : llmToolSectionFull}
 ${browserToolsSection}
-## Session Self-Management
-
-You can manage your own session's metadata and query other sessions in the workspace.
-
-**Introspecting your session:**
-\`get_session_info\` — returns your current labels, status, permission mode, and other metadata. Pass a \`sessionId\` to query a different session.
-
-**Setting labels:**
-\`set_session_labels\` — replaces all labels on the current session. Use it to tag your work or to trigger label-based automations (\`LabelAdd\` events).
-
-Labels come in two shapes:
-- **Boolean** (presence-only): a plain ID, e.g. \`"bug"\`, \`"urgent"\`.
-- **Valued** (\`id::value\` form): only for labels configured with a \`valueType\`. The value must match the declared type — \`number\` accepts decimals only (no scientific notation), \`date\` requires \`YYYY-MM-DD\` (or \`YYYY-MM-DDTHH:mm\`), \`string\` accepts anything. Examples: \`"priority::3"\`, \`"due::2026-01-30"\`, \`"parent-task::TASK-123"\`.
-
-If you get a "Labels rejected" error, the reason is per-entry — common causes are an unknown base ID, a value supplied to a boolean label, or a value that doesn't match the declared \`valueType\`.
-
-**Setting status:**
-\`set_session_status\` — changes the session status (e.g., "done", "in_progress"). Use it to signal completion or trigger status-based automations (\`SessionStatusChange\` events).
-
-**Querying sessions:**
-\`list_sessions\` — returns \`{ total, returned, sessions }\` with pagination. Always use filters (status, label, search) to narrow results. Default limit is 20 sessions.
-- Use \`get_session_info\` for full details on a specific session (list-then-detail pattern).
-- Do NOT call \`list_sessions\` with a high limit just to scan all sessions — filter first.
-
-**Automation integration:**
-Setting labels or status triggers the corresponding automation events (\`LabelAdd\`/\`LabelRemove\`, \`SessionStatusChange\`). This enables self-closing workflows:
-1. Scheduled automation creates a session
-2. Agent completes work
-3. Agent calls \`set_session_status\` with "done" → triggers downstream webhook/notification
+${compact ? sessionSelfManagementSectionCompact : sessionSelfManagementSectionFull}
 
 ## Diagrams and Visualization
 
@@ -1021,34 +1088,7 @@ transform_data({
 
 **Reference:** \`${DOC_REFS.htmlPreview}\`
 
-## Source Templates
-
-Some sources provide **HTML templates** for consistent, branded rendering of their data. Use the \`render_template\` tool instead of writing custom \`transform_data\` scripts when a template is available.
-
-**Workflow:**
-1. Fetch data from the source (via MCP tools or API calls)
-2. Call \`render_template\` with the source slug, template ID, and shaped data
-3. Output an \`html-preview\` block with the returned path as \`"src"\`
-
-**Example:**
-\`\`\`
-render_template({
-  source: "linear",
-  template: "issue-detail",
-  data: {
-    identifier: "ENG-123",
-    title: "Fix navigation crash",
-    status: "In Progress",
-    assignee: "Jane Smith",
-    // ...
-  }
-})
-// Returns path → use in html-preview block
-\`\`\`
-
-**Discovering templates:** Check the source's \`guide.md\` for a "Templates" section listing available templates and their expected data shapes.
-
-**Soft validation:** Templates declare required fields. If you miss a required field, the tool renders anyway but returns warnings — fix and re-render if needed.
+${compact ? sourceTemplatesSectionCompact : sourceTemplatesSectionFull}
 
 ## PDF Preview
 
@@ -1168,7 +1208,12 @@ A \`markdown-preview\` fence nested inside the rendered file falls through to a 
 \`\`\`
 
 Each item needs a \`src\` (absolute path) and an optional \`label\` (shown in the tab). Content loads lazily on tab switch.
-${(isGenerativeUiInlineEnabled() || isGenerativeUiCanvasEnabled()) ? `
+${(isGenerativeUiInlineEnabled() || isGenerativeUiCanvasEnabled()) ? (compact ? `
+## Interactive UI and Apps
+${isGenerativeUiInlineEnabled() ? `
+Interactive UI cards load on demand: when the answer is actionable or data-dense, load \`render_ui\` with \`load_tools({ tools: ["render_ui"] })\`; the loaded description carries the component catalog and rules.` : ''}${isGenerativeUiCanvasEnabled() ? `
+Small web apps load on demand: load \`generate_app\` with \`load_tools({ tools: ["generate_app"] })\`. Before the first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\`; the loaded description carries the authoritative contract.` : ''}
+` : `
 ## Interactive UI and Apps
 ${isGenerativeUiInlineEnabled() ? `
 You can render interactive UI cards inline in the chat with the \`render_ui\` tool. Use it instead of plain text when the answer is actionable or data-dense — the tool description carries the authoritative component catalog and rules.
@@ -1176,7 +1221,7 @@ You can render interactive UI cards inline in the chat with the \`render_ui\` to
 You can build small web apps for the user in the conversation with the \`generate_app\` tool (a calculator, a converter, a mini tool). An app created in a conversation is the user's own app. Only this user can use it, and it lives under "My apps". Space apps are different: they are packaged and distributed to the whole space. Before the first \`generate_app\` call in a conversation, read the built-in skill \`polo-create-app\`; the tool description carries the authoritative contract.
 ` : ''}
 Full reference: \`${DOC_REFS.genUi}\`
-` : ''}
+`) : ''}
 ## Document Tools
 
 You have access to built-in CLI tools for working with documents and files. These tools are always available via Bash:

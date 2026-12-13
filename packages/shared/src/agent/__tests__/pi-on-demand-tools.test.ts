@@ -163,7 +163,10 @@ describe('extractMentionedSessionTools', () => {
 
   it('BaseAgent.chat passes only user text + explicit skill texts as mentionScanTexts (review item 2)', () => {
     expect(BASE_AGENT_SOURCE).toContain('const mentionScanTexts = [directive, cleanMessage, invokedSkillsContext]');
-    expect(BASE_AGENT_SOURCE).toContain('{ ...options, mentionScanTexts }');
+    // POO-350 U3: the same spread now also carries the on-demand skill
+    // snapshot (onDemandSkills / onDemandLocalSkillsAllowed) — the scan texts
+    // still ride explicitly, and the skill hints never join this list.
+    expect(BASE_AGENT_SOURCE).toContain('{ ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal }');
     // The system-injected blocks stay OUT of the scan list.
     expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [branchSeedContext');
     expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [discovery');

@@ -69,7 +69,7 @@ import { buildTitlePrompt, buildRegenerateTitlePrompt, validateTitle } from '../
 
 // Skill extraction for Codex/Copilot backends (Claude uses native SDK Skill tool)
 import { parseMentions, resolveSkillMentions, resolveSourceMentions, resolveFileMentions } from '../mentions/index.ts';
-import { formatCanonicalSkillDiscovery } from './canonical-skill-discovery.ts';
+import { formatCanonicalSkillDiscovery, formatSkillHitHints } from './canonical-skill-discovery.ts';
 import { loadAllSkills, loadBundledSkills, loadEffectiveBundledSkills, GLOBAL_AGENT_SKILLS_DIR, PROJECT_AGENT_SKILLS_DIR } from '../skills/storage.ts';
 import { BUNDLED_CREATE_APP_SKILL_SLUG } from '../skills/bundled.ts';
 import { isGenerativeUiCanvasEnabled } from '../config/generative-ui.ts';
@@ -1311,24 +1311,45 @@ ${formattedMessages}
     const effectiveBundled = projectSkillSlugs.size > 0
       ? discoverableBundled.filter(skill => !projectSkillSlugs.has(skill.slug))
       : discoverableBundled;
-    const discovery = formatCanonicalSkillDiscovery([...effectiveBundled, ...canonical],message,(attachments ?? []).map(file=>file.name),allowLocal);
+    // POO-350 U3: two skill-advertisement flows, split on the backend's
+    // context-on-demand support (Pi + switch + supported model ONLY — Claude
+    // and non-on-demand Pi keep the legacy path byte-for-byte):
+    // - Legacy: the full per-turn <native_skill_discovery> JSON block inside
+    //   the message (unchanged output).
+    // - On-demand: NO discovery block in the message. The Pi backend builds a
+    //   stable, slug-sorted <skill_catalog> into the system prompt's stable
+    //   prefix from `options.onDemandSkills`, and THIS turn may carry at most
+    //   3 lines of <skill_hints> (only when ≥2 distinct terms matched). The
+    //   [skill:slug] explicit-mention directive/authorization path above is
+    //   untouched by either flow.
+    const effectiveSkills = [...effectiveBundled, ...canonical];
+    const attachmentNames = (attachments ?? []).map(file=>file.name);
+    const onDemandContextFlow = this.supportsOnDemandContext();
+    const discovery = onDemandContextFlow
+      ? ''
+      : formatCanonicalSkillDiscovery(effectiveSkills,message,attachmentNames,allowLocal);
+    const skillHints = onDemandContextFlow
+      ? formatSkillHitHints(effectiveSkills, message, attachmentNames)
+      : '';
     // POO-293: the server-inlined skill bodies (invokedSkillsContext) ride as
     // their own part AFTER mention parsing — never scanned for mentions, never
     // rewritten, never treated as the turn's user message, and never diluting
     // the discovery window (which reads only the user's message).
     const invokedSkillsContext = options?.invokedSkillsContext?.trim() || null;
-    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext].filter(Boolean);
+    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext, skillHints || null].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
     // POO-349 U2b (review item 2): on-demand tool mention preloading may scan
     // ONLY the user's text and the explicitly triggered skill directive /
     // inlined skill bodies. effectiveMessage additionally carries
-    // system-injected blocks — <native_skill_discovery> advertises bundled
-    // Skills whose descriptions name session tools (polo-create-app's
-    // description mentions render_ui / generate_app), and the branch seed /
-    // transfer / recovery blocks replay past transcript — so those are NOT in
-    // the scan list; the texts ride as an explicit chatImpl option (Claude
-    // ignores it) and backends additionally strip defensively.
+    // system-injected blocks — the legacy flow's <native_skill_discovery>
+    // advertises bundled Skills whose descriptions name session tools
+    // (polo-create-app's description mentions render_ui / generate_app), the
+    // U3 flow's <skill_hints> quotes skill descriptions for exactly this
+    // reason, and the branch seed / transfer / recovery blocks replay past
+    // transcript — so none of those are in the scan list; the texts ride as an
+    // explicit chatImpl option (Claude ignores it) and backends additionally
+    // strip defensively.
     const mentionScanTexts = [directive, cleanMessage, invokedSkillsContext]
       .filter((text): text is string => Boolean(text));
 
@@ -1337,7 +1358,7 @@ ${formattedMessages}
     // what we want to resend when an activation forces a turn restart.
     this.setCurrentTurnUserMessage(cleanMessage);
     try {
-      yield* this.chatImpl(effectiveMessage, attachments, { ...options, mentionScanTexts });
+      yield* this.chatImpl(effectiveMessage, attachments, { ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal });
     } finally {
       this.setCurrentTurnUserMessage(null);
     }
