@@ -192,7 +192,7 @@ test('BREC-07: a pending 200 is a successful request — it resets the channel w
   // poll and resets the channel counter → ≥60s later the GET 401 must cost the
   // FIRST escalation step again, because the pending 200 reset the counter.
   const script: Array<'unauthorized' | 'pending'> = ['unauthorized', 'pending', 'unauthorized']
-  const answer = () => (script.shift() ?? 'unauthorized') === 'pending'
+  const answer = async () => (script.shift() ?? 'unauthorized') === 'pending'
     ? { settlement: 'pending' as const }
     : Promise.reject(new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 }))
   const h = harness(answer, () => answer())
