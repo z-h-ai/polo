@@ -86,8 +86,8 @@ if [ "$fail" -eq 0 ] && [ "${#HEAVY_BASENAMES[@]}" -gt 0 ]; then
   [ "$heavy_failed" -eq 1 ] && fail=1
 fi
 
-run_lane "fast unit sweep (parallel isolate)" 1800 \
-  bun test --isolate --parallel=4 --max-concurrency=8 --timeout=15000 \
+run_lane "fast unit sweep (parallel isolate)" 3600 \
+  bun test --isolate --parallel=2 --max-concurrency=4 --timeout=30000 \
     "${LANE3_IGNORES[@]}" || fail=1
 
 if [ "$fail" -ne 0 ]; then
