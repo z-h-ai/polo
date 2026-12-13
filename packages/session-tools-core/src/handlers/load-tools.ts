@@ -59,9 +59,13 @@ export function canonicalLoadToolsName(raw: string): string {
 }
 
 /**
- * First-line summary of a description for the result text: the first non-empty
- * line (or the text before the first sentence break), truncated to a sane
- * one-liner length.
+ * One-line summary of a description — the ONE shared pure helper for both the
+ * <tool_catalog> index block (tool-defs.ts) and the load_tools result text
+ * (this file; review item 8 deduplicated the two near-identical copies).
+ *
+ * Takes the first non-empty line (or the text before the first sentence
+ * break), collapses internal whitespace, and truncates to a sane one-liner
+ * length.
  */
 export function summarizeDescription(description: string, maxChars = SUMMARY_MAX_CHARS): string {
   const firstNonEmptyLine = description
@@ -70,7 +74,7 @@ export function summarizeDescription(description: string, maxChars = SUMMARY_MAX
     .find(line => line.length > 0) ?? '';
   const sentenceEnd = firstNonEmptyLine.search(/[.!?。](\s|$)/);
   const firstSentence = sentenceEnd >= 0 ? firstNonEmptyLine.slice(0, sentenceEnd + 1) : firstNonEmptyLine;
-  const base = firstSentence.trim() || firstNonEmptyLine.trim();
+  const base = (firstSentence.trim() || firstNonEmptyLine.trim()).replace(/\s+/g, ' ');
   if (base.length <= maxChars) return base;
   return `${base.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
@@ -179,16 +183,24 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
   // 2. Keyword matches over the catalog — ordered, capped for auto-activation.
   let autoActivated: string[] = [];
   let queryOverflow: string[] = [];
+  let queryHadNoMatch = false;
   if (query !== '') {
     const ranked = rankToolsByQuery(eligibleTools, query);
+    // POO-349 review item 6: an empty result includes punctuation-only
+    // queries (tokenization yields no tokens) — report it explicitly instead
+    // of leaving only the generic Tip.
+    queryHadNoMatch = ranked.length === 0;
     autoActivated = ranked
       .slice(0, LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT)
       .map(candidate => candidate.name)
       .filter(name => !seen.has(name));
+    for (const name of autoActivated) seen.add(name);
+    // POO-349 review item 6: names already activated via `tools` (or by the
+    // auto-activation above) are never double-listed as overflow.
     queryOverflow = ranked
       .slice(LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT)
-      .map(candidate => candidate.name);
-    for (const name of autoActivated) seen.add(name);
+      .map(candidate => candidate.name)
+      .filter(name => !seen.has(name));
   }
 
   const toActivate = [...exactMatches, ...autoActivated];
@@ -208,6 +220,11 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
   if (unavailable.length > 0) {
     lines.push(
       `Not loaded — the following requested name(s) do not exist or are not available this turn: ${unavailable.join(', ')}.`
+    );
+  }
+  if (query !== '' && queryHadNoMatch) {
+    lines.push(
+      `No eligible tools matched query "${query}". Check the exact names in the <tool_catalog> block and load them with the \`tools\` argument instead.`
     );
   }
   if (queryOverflow.length > 0) {

@@ -400,6 +400,18 @@ export interface ChatOptions {
    *  its own part AFTER mention parsing — it is never scanned for mentions
    *  and never treated as the turn's user message. */
   invokedSkillsContext?: string;
+  /** POO-349 U2b (review item 2): the turn texts that on-demand tool mention
+   *  preloading may scan — the user's message (skill paths stripped) plus the
+   *  explicitly triggered skill read directive and the server-inlined skill
+   *  bodies. BaseAgent.chat assembles a SEPARATE effectiveMessage for the
+   *  model that also carries system-injected blocks (<native_skill_discovery>
+   *  advertises bundled Skills whose descriptions name session tools like
+   *  render_ui / generate_app; branch seed / transfer / recovery blocks replay
+   *  past transcript) — those must never preload tools on their own, so they
+   *  stay out of this list. When absent, backends fall back to defensively
+   *  stripping the assembled message (extractPreloadScannableText). Claude
+   *  ignores it. */
+  mentionScanTexts?: readonly string[];
 }
 
 /**

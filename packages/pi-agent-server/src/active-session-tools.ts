@@ -42,10 +42,14 @@ export function applyPromptActiveSessionTools(
  * already in the resident set when the model's next request of this turn is
  * assembled (the load_tools result and the registry write land atomically).
  *
- * - Field present and non-empty (an array): tail-append the names into the
- *   active set via mergeActiveSessionTools (never reorders existing entries).
- * - Field absent, empty, or not an array: no-op. A late/garbage response must
- *   never clear the registry and never open filtering from the unset state.
+ * - Field present and non-empty (an array): non-string and empty-string
+ *   elements are dropped first (POO-349 review item 7 — a malformed element
+ *   must never reach the registry); if anything valid remains, the names are
+ *   tail-appended into the active set via mergeActiveSessionTools (never
+ *   reorders existing entries).
+ * - Field absent, empty, not an array, or containing nothing valid: no-op. A
+ *   late/garbage response must never clear the registry and never open
+ *   filtering from the unset state.
  *
  * Returns whether the registry changed.
  */
@@ -53,8 +57,14 @@ export function applyToolResponseActiveSessionTools(
   activeSessionTools: unknown,
   registeredSessionToolNames: readonly string[],
 ): boolean {
-  if (!Array.isArray(activeSessionTools) || activeSessionTools.length === 0) {
+  if (!Array.isArray(activeSessionTools)) {
     return false;
   }
-  return mergeActiveSessionTools(activeSessionTools, registeredSessionToolNames);
+  const validNames = activeSessionTools.filter(
+    (name): name is string => typeof name === 'string' && name.length > 0,
+  );
+  if (validNames.length === 0) {
+    return false;
+  }
+  return mergeActiveSessionTools(validNames, registeredSessionToolNames);
 }

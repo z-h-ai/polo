@@ -129,6 +129,28 @@ describe('applyToolResponseActiveSessionTools (tool_execute_response registry me
       registered: ['ctx_a'],
     });
   });
+
+  it('drops malformed non-string and empty-string elements, merging only the valid names (POO-349 review item 7)', () => {
+    applyPromptActiveSessionTools(['ctx_a'], ['ctx_a', 'ctx_b']);
+
+    expect(applyToolResponseActiveSessionTools(
+      ['ctx_b', '', 42, null, undefined, {}, 'ctx_b'],
+      ['ctx_a', 'ctx_b'],
+    )).toBe(true);
+    expect(getActiveSessionToolFilterState()!.active).toEqual(['ctx_a', 'ctx_b']);
+  });
+
+  it('is a no-op when nothing valid remains after filtering — garbage never opens filtering (POO-349 review item 7)', () => {
+    // From the unset state: an all-invalid array must keep the registry unset.
+    expect(getActiveSessionToolFilterState()).toBeNull();
+    expect(applyToolResponseActiveSessionTools(['', 42, null, undefined, {}], ['ctx_a'])).toBe(false);
+    expect(getActiveSessionToolFilterState()).toBeNull();
+
+    // From a set state: nothing changes either.
+    applyPromptActiveSessionTools(['ctx_a'], ['ctx_a']);
+    expect(applyToolResponseActiveSessionTools(['', 0, false], ['ctx_a'])).toBe(false);
+    expect(getActiveSessionToolFilterState()!.active).toEqual(['ctx_a']);
+  });
 });
 
 describe('session-server wiring (structural, source-level)', () => {
@@ -192,5 +214,31 @@ describe('session-server wiring (structural, source-level)', () => {
 
   it('the prompt message type declares the optional activeSessionTools field', () => {
     expect(SESSION_SERVER_SOURCE).toContain('activeSessionTools?: string[]');
+  });
+});
+
+describe('handleSetModel initConfig.model sync (POO-349 review item 4, source-level)', () => {
+  it('persists the model switch BEFORE the no-session early return, so a register_tools-triggered rebuild uses the new model', () => {
+    // session-server.ts runs main() at module load and cannot be imported;
+    // the sync is a single unconditional statement that applies to BOTH the
+    // !piSession early-return path and the already-initialized-session path,
+    // so asserting its position relative to the early return covers both.
+    const body = extractFunctionSource(SESSION_SERVER_SOURCE, 'async function handleSetModel(');
+
+    const syncGuardIndex = body.indexOf('if (initConfig && msg.model)');
+    const syncIndex = body.indexOf('initConfig.model = msg.model;');
+    const earlyReturnIndex = body.indexOf('if (!piSession || !piModelRegistry)');
+
+    expect(syncGuardIndex).toBeGreaterThanOrEqual(0);
+    expect(syncIndex).toBeGreaterThan(syncGuardIndex);
+    expect(earlyReturnIndex).toBeGreaterThan(syncIndex);
+
+    // ensureSession's rebuild path actually resolves the session model from
+    // initConfig.model — that is the regression this sync prevents.
+    // (Checked with a plain tail-slice: extractFunctionSource truncates at
+    // the first `const` and ensureSession has many before its model block.)
+    const ensureStart = SESSION_SERVER_SOURCE.indexOf('async function ensureSession(');
+    expect(ensureStart).toBeGreaterThanOrEqual(0);
+    expect(SESSION_SERVER_SOURCE.slice(ensureStart)).toContain('if (initConfig.model) {');
   });
 });

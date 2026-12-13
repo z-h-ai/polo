@@ -221,6 +221,61 @@ describe('handleLoadTools', () => {
     expect(text).toContain('single load_tools call');
     expect(text).toContain('not available yet');
   });
+
+  it('a non-empty query with ZERO matches reports the no-match explicitly (review item 6)', async () => {
+    const { ctx } = makeCtx();
+    const result = await handleLoadTools(ctx, { query: 'zzz-nothing-matches' });
+    expect(result.isError).toBe(false);
+    const text = resultText(result);
+    expect(text).toContain('No eligible tools matched query "zzz-nothing-matches"');
+
+    // A punctuation-only query tokenizes to zero tokens → also zero matches,
+    // never a bare generic Tip. The echoed query is the model's own input, so
+    // no catalog name leaks.
+    const punct = await handleLoadTools(makeCtx().ctx, { query: '!!!。。。' });
+    expect(punct.isError).toBe(false);
+    expect(resultText(punct)).toContain('No eligible tools matched query');
+    expect(resultText(punct)).not.toContain('render_ui');
+    expect(resultText(punct)).not.toContain('transform_data');
+  });
+
+  it('tools + query: queryOverflow never re-lists names already activated via tools (review item 6)', async () => {
+    // Seven candidates, all matching; stable code-point order puts tool_6 in
+    // the overflow slice, but it was activated via the exact `tools` argument
+    // first — the overflow line must not double-list it.
+    const bigCatalog = Array.from({ length: 7 }, (_, i) => ({
+      name: `overflow_tool_${i}`,
+      description: `Overflow candidate number ${i}: search things with this tool.`,
+    }));
+    const activated: string[] = [];
+    const ctx = {
+      onDemandTools: {
+        getEligibleTools: () => bigCatalog,
+        activateTools: (names: readonly string[]) => {
+          activated.push(...names);
+          return { newlyActivated: [...names], alreadyActive: [] };
+        },
+      },
+    } as unknown as SessionToolContext;
+    const result = await handleLoadTools(ctx, { tools: ['overflow_tool_6'], query: 'overflow' });
+    expect(result.isError).toBe(false);
+
+    const text = resultText(result);
+    const overflowLine = text.split('\n').find(line => line.includes('auto-activation limit'));
+    expect(overflowLine).toBeDefined();
+    expect(overflowLine).toContain('overflow_tool_5');
+    expect(overflowLine).not.toContain('overflow_tool_6');
+    // Activated exactly once, via the exact-name argument, ahead of the
+    // query's auto-activation batch.
+    expect(activated).toEqual([
+      'overflow_tool_6',
+      'overflow_tool_0',
+      'overflow_tool_1',
+      'overflow_tool_2',
+      'overflow_tool_3',
+      'overflow_tool_4',
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------

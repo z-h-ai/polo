@@ -1,22 +1,51 @@
 /**
  * POO-349 U2b — Pi on-demand tool loading host logic.
  *
- * Covers: mention preloading, Pi API resolution + interceptor support
+ * Covers: mention preloading (including the real BaseAgent.chat assembly and
+ * the system-injected-block strip), Pi API resolution + interceptor support
  * gating, session-tool registration drift (switch toggle / model change),
- * per-request activation isolation, CTX-05 self-healing (success promotes,
- * failure/permission-block never promotes), eligibility revocation and
- * compaction persistence of the loaded set, permission-mode allowlisting of
- * load_tools, and the Claude zero-impact contract.
+ * per-request activation isolation, CTX-05 self-healing (success promotes —
+ * registry tools AND backend-executed tools — failure/permission-block never
+ * promotes; resident tools never bookkept), eligibility revocation and
+ * compaction persistence of the loaded set, the fullSystemPrompt assembly
+ * order, permission-mode allowlisting of load_tools, and the Claude
+ * zero-impact contract.
  *
  * No real network, no real subprocess: the agent is constructed from the
  * shared mock config and its private surface is exercised directly (the same
- * approach pi-question-tool-switching.test.ts uses).
+ * approach pi-question-tool-switching.test.ts uses). The real-assembly tests
+ * substitute the two Generative UI gates exactly like
+ * create-app-skill-discovery.test.ts does.
  */
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, mock } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createMockBackendConfig, createMockWorkspace } from './test-utils.ts';
+
+// Substitute the two Generative UI gates exactly like
+// prompts/__tests__/system-generative-ui.test.ts does, so the bundled
+// polo-create-app Skill (whose description names render_ui / generate_app) is
+// deterministically advertised in the discovery block of the real-assembly
+// tests below.
+let inlineEnabled = true;
+let canvasEnabled = true;
+mock.module('../../config/generative-ui.ts', () => ({
+  GenerativeUiCapabilitySchema: {
+    safeParse: (value: unknown) => ({ success: true as const, data: value }),
+    parse: (value: unknown) => value,
+  },
+  setGenerativeUiRemoteCapability: () => {},
+  isGenerativeUiRemoteInlineDisabled: () => false,
+  isGenerativeUiRemoteCanvasDisabled: () => false,
+  isGenerativeUiInlineEnabled: () => inlineEnabled,
+  isGenerativeUiCanvasEnabled: () => canvasEnabled,
+}));
+
+import { TestAgent, createMockBackendConfig, createMockWorkspace } from './test-utils.ts';
+import { clearBundledAssetsRoot, getBundledAssetsRoot, setBundledAssetsRoot } from '../../utils/paths.ts';
+import { invalidateSkillsCache } from '../../skills/storage.ts';
 import { isPiApiSupportedByInterceptor } from '../../pi-context-registry.ts';
 import {
   getSessionToolDefs,
@@ -28,10 +57,11 @@ import { shouldPromptInAskMode } from '../core/pre-tool-use.ts';
 import { PermissionManager } from '../core/permission-manager.ts';
 import { getModels } from '@mariozechner/pi-ai';
 
-const { PiAgent, resolvePiModelApi, extractMentionedSessionTools } = await import('../pi-agent.ts');
+const { PiAgent, resolvePiModelApi, extractMentionedSessionTools, extractPreloadScannableText } = await import('../pi-agent.ts');
 type PiAgentType = import('../pi-agent.ts').PiAgent;
 
 const PI_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'pi-agent.ts'), 'utf-8');
+const BASE_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'base-agent.ts'), 'utf-8');
 
 const PREFIX = 'mcp__session__';
 const LOAD_TOOLS = `${PREFIX}load_tools`;
@@ -122,8 +152,21 @@ describe('extractMentionedSessionTools', () => {
     // activeSessionTools field (header filtering), never a fabricated
     // message block.
     expect(PI_AGENT_SOURCE).not.toContain('<preloaded_tools>');
-    expect(PI_AGENT_SOURCE).toContain('extractMentionedSessionTools([message], catalogBareNames)');
+    // Review item 2: the scanner receives the explicitly provided scan texts
+    // (user text + explicit skill directive/bodies), each defensively
+    // stripped of system-injected blocks — never the raw assembled message.
+    expect(PI_AGENT_SOURCE).toContain('extractMentionedSessionTools(scanTexts, catalogBareNames)');
+    expect(PI_AGENT_SOURCE).toContain('options?.mentionScanTexts?.length');
+    expect(PI_AGENT_SOURCE).toContain('.map(text => extractPreloadScannableText(text))');
     expect(PI_AGENT_SOURCE).toContain('...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {})');
+  });
+
+  it('BaseAgent.chat passes only user text + explicit skill texts as mentionScanTexts (review item 2)', () => {
+    expect(BASE_AGENT_SOURCE).toContain('const mentionScanTexts = [directive, cleanMessage, invokedSkillsContext]');
+    expect(BASE_AGENT_SOURCE).toContain('{ ...options, mentionScanTexts }');
+    // The system-injected blocks stay OUT of the scan list.
+    expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [branchSeedContext');
+    expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [discovery');
   });
 });
 
@@ -464,5 +507,251 @@ describe('Claude zero impact', () => {
 
   it('Pi proxy defs pass includeLoadTools through so both backends derive from one filter', () => {
     expect(PI_AGENT_SOURCE).toContain('includeLoadTools: this.isOnDemandContextActive()');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. CTX-05 covers BACKEND-executed session tools (review item 1)
+// ---------------------------------------------------------------------------
+
+describe('CTX-05 backend-executed session tools (review item 1)', () => {
+  const makeExecute = (agent: PiAgentType) => (agent as unknown as {
+    handleToolExecuteRequest: (r: { requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<void>;
+  }).handleToolExecuteRequest.bind(agent) as (
+    r: { requestId: string; toolName: string; args: Record<string, unknown> },
+  ) => Promise<void>;
+
+  it('a successful direct call_llm promotes it; a failure never promotes', async () => {
+    const agent = makeAgent(true);
+    const sent = sendLog(agent);
+    // Stub the shared pre-execution pipeline (protected on BaseAgent).
+    (agent as unknown as { preExecuteCallLlm: (args: Record<string, unknown>) => Promise<{ text: string }> })
+      .preExecuteCallLlm = async () => ({ text: 'fast model answer' });
+
+    // 1. Success → promoted into the loaded set and the response atomically
+    //    carries activeSessionTools (the old code early-returned around it).
+    await makeExecute(agent)({ requestId: 'llm1', toolName: `${PREFIX}call_llm`, args: { prompt: 'hi' } });
+    expect(getLoaded(agent)).toEqual([`${PREFIX}call_llm`]);
+    const ok = sent.find(m => m.requestId === 'llm1');
+    expect((ok!.result as { isError: boolean }).isError).toBe(false);
+    expect(ok!.activeSessionTools).toEqual([`${PREFIX}call_llm`]);
+
+    // 2. Failure → isError, never promotes.
+    (agent as unknown as { preExecuteCallLlm: (args: Record<string, unknown>) => Promise<{ text: string }> })
+      .preExecuteCallLlm = async () => { throw new Error('boom'); };
+    await makeExecute(agent)({ requestId: 'llm2', toolName: `${PREFIX}call_llm`, args: { prompt: 'hi' } });
+    const failed = sent.find(m => m.requestId === 'llm2');
+    expect((failed!.result as { isError: boolean }).isError).toBe(true);
+    expect(failed!.activeSessionTools).toBeUndefined();
+    expect(getLoaded(agent)).toEqual([`${PREFIX}call_llm`]);
+  });
+
+  it('every backend branch routes through the shared promotion helper (source wiring)', () => {
+    // call_llm / spawn_session / host tools / browser_tool / registry tools
+    // all promote via maybePromoteSelfHealedSessionTool; the helper enforces
+    // the unified ON_DEMAND_RESIDENT_TOOL_NAMES exclusion (review item 5).
+    const promoteCalls = PI_AGENT_SOURCE.match(/this\.maybePromoteSelfHealedSessionTool\(/g) ?? [];
+    expect(promoteCalls.length).toBe(5); // call_llm, spawn_session, host tools, browser_tool, registry path
+    expect(PI_AGENT_SOURCE).toContain('ON_DEMAND_RESIDENT_TOOL_NAMES.has(toolName)');
+    expect(PI_AGENT_SOURCE).not.toContain('toolName !== LOAD_TOOLS_TOOL_NAME');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Resident request_user_input (review item 5)
+// ---------------------------------------------------------------------------
+
+describe('resident request_user_input (review item 5)', () => {
+  it('a successful direct request_user_input call never enters _loadedSessionTools', async () => {
+    const agent = makeAgent(true);
+    (agent as unknown as { allowRequestUserInput: boolean }).allowRequestUserInput = true;
+    const sent = sendLog(agent);
+    (agent as unknown as { _sessionToolContext: unknown })._sessionToolContext = {
+      callbacks: { onQuestionRequested: async () => {} },
+    };
+    const execute = (agent as unknown as {
+      handleToolExecuteRequest: (r: { requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<void>;
+    }).handleToolExecuteRequest.bind(agent) as (
+      r: { requestId: string; toolName: string; args: Record<string, unknown> },
+    ) => Promise<void>;
+
+    await execute({
+      requestId: 'rui1',
+      toolName: `${PREFIX}request_user_input`,
+      args: {
+        questions: [{
+          id: 'q1',
+          header: 'Pick one',
+          question: 'Which color do you prefer?',
+          options: [
+            { id: 'red', label: 'Red', description: 'The red one' },
+            { id: 'blue', label: 'Blue', description: 'The blue one' },
+          ],
+        }],
+      },
+    });
+
+    const msg = sent.find(m => m.requestId === 'rui1');
+    expect((msg!.result as { isError: boolean }).isError).toBe(false);
+    // The call succeeded, but the tool is resident: never booked into the
+    // loaded set and never sent back as newly-activated activeSessionTools.
+    expect(getLoaded(agent)).toEqual([]);
+    expect(msg!.activeSessionTools).toBeUndefined();
+  });
+
+  it('the on-demand catalog excludes the residents and activateTools treats them as already active', () => {
+    const agent = makeAgent(true);
+    (agent as unknown as { allowRequestUserInput: boolean }).allowRequestUserInput = true;
+
+    // The catalog served to load_tools never lists the residents — so
+    // load_tools({ query: "user" }) cannot burn quota on request_user_input.
+    const catalogNames = (agent as unknown as {
+      getOnDemandCatalogTools: () => Array<{ name: string }>;
+    }).getOnDemandCatalogTools().map(t => t.name);
+    expect(catalogNames).not.toContain('request_user_input');
+    expect(catalogNames).not.toContain('load_tools');
+
+    // Explicitly naming the eligible resident tool: acknowledged as already
+    // active, never written into _loadedSessionTools nor the collector.
+    const ctx = { sessionId: 's', workspacePath: '/w', sourcesPath: '', skillsPath: '' };
+    (agent as unknown as { _sessionToolContext: unknown })._sessionToolContext = ctx;
+    const collector = { newlyActivated: [] as string[] };
+    const wrapped = (agent as unknown as {
+      wrapContextForOnDemand: (
+        base: unknown,
+        collector: { newlyActivated: string[] } | undefined,
+      ) => { onDemandTools: { activateTools: (n: readonly string[]) => { newlyActivated: string[]; alreadyActive: string[] } } };
+    }).wrapContextForOnDemand(ctx, collector);
+    expect(wrapped.onDemandTools.activateTools(['request_user_input']))
+      .toEqual({ newlyActivated: [], alreadyActive: ['request_user_input'] });
+    expect(getLoaded(agent)).toEqual([]);
+    expect(collector.newlyActivated).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. fullSystemPrompt assembly order (review item 3)
+// ---------------------------------------------------------------------------
+
+describe('fullSystemPrompt assembly order (review item 3)', () => {
+  it('<tool_catalog> sits directly after systemPrompt and BEFORE the volatile contextParts', () => {
+    const start = PI_AGENT_SOURCE.indexOf('const fullSystemPrompt = [');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = PI_AGENT_SOURCE.indexOf('].filter(Boolean).join', start);
+    expect(end).toBeGreaterThan(start);
+    const assembly = PI_AGENT_SOURCE.slice(start, end);
+    const systemPromptIndex = assembly.indexOf('systemPrompt,');
+    const catalogIndex = assembly.indexOf('onDemandCatalogBlock,');
+    const contextPartsIndex = assembly.indexOf('...contextParts,');
+    expect(systemPromptIndex).toBeGreaterThanOrEqual(0);
+    expect(catalogIndex).toBeGreaterThan(systemPromptIndex);
+    expect(contextPartsIndex).toBeGreaterThan(catalogIndex);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. Mention preload scanning (review item 2)
+// ---------------------------------------------------------------------------
+
+describe('mention preload scanning (review item 2)', () => {
+  const MENTION_CATALOG = ['render_ui', 'generate_app', 'transform_data'];
+
+  /** Enterprise-space config: discovery reads the bundled tier directly. */
+  function enterpriseConfig(workspaceRoot: string) {
+    return createMockBackendConfig({
+      workspace: createMockWorkspace({ rootPath: workspaceRoot }),
+      canonicalSkills: { allowLocalSkills: async () => false, load: async () => [], authorize: async () => {}, finish: async () => {} },
+    });
+  }
+
+  /** Point the bundled assets root at the real shipped builtin-skills directory. */
+  const ASSETS = join(import.meta.dir, '..', '..', '..', '..', '..', 'apps', 'electron');
+
+  it('extractPreloadScannableText strips every system-injected block', () => {
+    const stripped = extractPreloadScannableText([
+      '<branch_seed_context>[User]: use generate_app please</branch_seed_context>',
+      '<session_transfer_summary>earlier render_ui work</session_transfer_summary>',
+      '<native_skill_discovery>[{"alias":"polo-create-app","description":"cards (render_ui) and apps (generate_app)"}]</native_skill_discovery>',
+      '<skill_catalog>render_ui lives here</skill_catalog>',
+      '<conversation_recovery>[Assistant]: generate_app was built</conversation_recovery>',
+      '<session_recovery_context>render_ui again</session_recovery_context>',
+      '你好',
+    ].join('\n\n'));
+    expect(stripped).not.toContain('render_ui');
+    expect(stripped).not.toContain('generate_app');
+    expect(stripped).toContain('你好');
+  });
+
+  it('a discovery block advertising render_ui/generate_app never preloads on "你好" — explicit user text still does', () => {
+    // The REAL bundled polo-create-app description names both tools; any
+    // message carrying the discovery block used to false-positive.
+    const discoveryBlock = '<native_skill_discovery>\n'
+      + '[{"alias":"polo-create-app","description":"when to use UI cards (render_ui) versus a self-contained HTML app (generate_app)"}]\n'
+      + '</native_skill_discovery>';
+    const assembled = `${discoveryBlock}\n\n你好`;
+
+    // Proof the raw assembled message WOULD preload (the bug being fixed):
+    expect(extractMentionedSessionTools([assembled], MENTION_CATALOG))
+      .toEqual([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+    // The fix: strip before scanning → no preload.
+    expect(extractMentionedSessionTools([extractPreloadScannableText(assembled)], MENTION_CATALOG))
+      .toEqual([]);
+
+    // A genuine user mention still preloads exactly the named tool.
+    expect(extractMentionedSessionTools([extractPreloadScannableText('用 render_ui 画一张卡片')], MENTION_CATALOG))
+      .toEqual([`${PREFIX}render_ui`]);
+    // Branch-seed replay of past transcript never preloads either.
+    expect(extractMentionedSessionTools(
+      [extractPreloadScannableText('<branch_seed_context>[Assistant]: built with generate_app</branch_seed_context>\n\n你好')],
+      MENTION_CATALOG,
+    )).toEqual([]);
+  });
+
+  it('real BaseAgent.chat assembly: scan texts carry only the user text, never the discovery block', async () => {
+    const workspaceRoot = await mkdtemp(join(tmpdir(), 'pi-mention-preload-ws-'));
+    const savedAssetsRoot = getBundledAssetsRoot();
+    try {
+      setBundledAssetsRoot(ASSETS);
+      const agent = new TestAgent(enterpriseConfig(workspaceRoot));
+      const turn = agent.chat('你好');
+      try {
+        await turn.next();
+        const call = agent.chatCalls[0]!;
+        // The assembled model input DOES carry the discovery block whose
+        // bundled polo-create-app description names render_ui / generate_app…
+        expect(call.message).toContain('<native_skill_discovery>');
+        expect(call.message).toContain('render_ui');
+        expect(call.message).toContain('你好');
+        // …but the explicit scan texts carry exactly the user text.
+        expect(call.options?.mentionScanTexts).toEqual(['你好']);
+        // Old behavior (scanning the assembled message) would preload both
+        // tools on a bare greeting; the fix must not:
+        expect(extractMentionedSessionTools(call.options!.mentionScanTexts!, MENTION_CATALOG)).toEqual([]);
+        expect(extractMentionedSessionTools([call.message], MENTION_CATALOG))
+          .toEqual([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+      } finally {
+        await turn.return(undefined as never);
+      }
+
+      // An explicit user mention rides the scan texts verbatim → preloads.
+      const agent2 = new TestAgent(enterpriseConfig(workspaceRoot));
+      const turn2 = agent2.chat('用 render_ui 画一张卡片');
+      try {
+        await turn2.next();
+        const call2 = agent2.chatCalls[0]!;
+        expect(call2.options?.mentionScanTexts).toEqual(['用 render_ui 画一张卡片']);
+        expect(extractMentionedSessionTools(call2.options!.mentionScanTexts!, MENTION_CATALOG))
+          .toEqual([`${PREFIX}render_ui`]);
+      } finally {
+        await turn2.return(undefined as never);
+      }
+    } finally {
+      canvasEnabled = true;
+      inlineEnabled = true;
+      invalidateSkillsCache();
+      if (savedAssetsRoot === undefined) clearBundledAssetsRoot();
+      else setBundledAssetsRoot(savedAssetsRoot);
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
   });
 });

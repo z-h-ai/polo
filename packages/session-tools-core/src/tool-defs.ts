@@ -40,7 +40,7 @@ import { RequestUserInputArgsSchema, REQUEST_USER_INPUT_OTHER_OPTION_ID } from '
 // POO-349 U2b on-demand loading entry — schema + handler live beside the other
 // handlers; the registry entry below is filtered out by default (see
 // SessionToolFilterOptions.includeLoadTools).
-import { handleLoadTools, LoadToolsArgsSchema, LOAD_TOOLS_TOOL_NAME } from './handlers/load-tools.ts';
+import { handleLoadTools, LoadToolsArgsSchema, LOAD_TOOLS_TOOL_NAME, summarizeDescription } from './handlers/load-tools.ts';
 import { handleGoalUpdate } from './handlers/goal-update.ts';
 import { GOAL_UPDATE_TOOL_NAME, GoalUpdateArgsSchema } from './goal-types.ts';
 import { handleUpdatePreferences } from './handlers/update-preferences.ts';
@@ -1716,9 +1716,6 @@ export const ON_DEMAND_RESIDENT_TOOL_NAMES: ReadonlySet<string> = new Set([
   'request_user_input',
 ]);
 
-/** Max characters of a catalog entry's description one-liner. */
-const TOOL_CATALOG_DESCRIPTION_MAX_CHARS = 160;
-
 /**
  * Build the `<tool_catalog>` index block appended to the system prompt of a
  * context-on-demand turn (POO-349 U2b).
@@ -1744,7 +1741,7 @@ export function buildToolCatalog(
   if (entries.length === 0) return '';
 
   const lines = entries.map(def => {
-    const summary = summarizeToolCatalogDescription(def.description);
+    const summary = summarizeDescription(def.description);
     return `- ${def.name}: ${summary}`;
   });
 
@@ -1754,17 +1751,4 @@ export function buildToolCatalog(
     ...lines,
     '</tool_catalog>',
   ].join('\n');
-}
-
-/** First sentence / first non-empty line of a description, one-liner capped. */
-function summarizeToolCatalogDescription(description: string): string {
-  const firstNonEmptyLine = description
-    .split('\n')
-    .map(line => line.trim())
-    .find(line => line.length > 0) ?? '';
-  const sentenceEnd = firstNonEmptyLine.search(/[.!?。](\s|$)/);
-  const firstSentence = sentenceEnd >= 0 ? firstNonEmptyLine.slice(0, sentenceEnd + 1) : firstNonEmptyLine;
-  const base = (firstSentence.trim() || firstNonEmptyLine.trim()).replace(/\s+/g, ' ');
-  if (base.length <= TOOL_CATALOG_DESCRIPTION_MAX_CHARS) return base;
-  return `${base.slice(0, TOOL_CATALOG_DESCRIPTION_MAX_CHARS - 1).trimEnd()}…`;
 }

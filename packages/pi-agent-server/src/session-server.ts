@@ -1859,6 +1859,17 @@ async function handleUpdateRuntimeConfig(msg: RuntimeConfigUpdateMessage): Promi
 
 async function handleSetModel(msg: Extract<InboundMessage, { type: 'set_model' }>): Promise<void> {
   debugLog(`[set_model] Received: ${msg.model}`);
+  // POO-349 review item 4: persist the model switch into initConfig BEFORE
+  // the no-session early return — handleUpdateRuntimeConfig already keeps
+  // initConfig.model in sync, and ensureSession()'s (re)build path resolves
+  // the session model FROM initConfig.model, so a set_model followed by a
+  // register_tools-triggered session rebuild must use the NEW model instead
+  // of silently falling back to the stale one. The interceptor model hints
+  // (POLO_AI_PI_MODEL_API et al.) stay in sync via setInterceptorApiHints in
+  // the resolved / failed branches below and in ensureSession.
+  if (initConfig && msg.model) {
+    initConfig.model = msg.model;
+  }
   if (!piSession || !piModelRegistry) {
     debugLog(`[set_model] No active session or model registry, ignoring`);
     return;

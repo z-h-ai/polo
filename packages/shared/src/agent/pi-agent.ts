@@ -261,6 +261,35 @@ export function extractMentionedSessionTools(
 }
 
 /**
+ * Strip system-injected blocks from an assembled turn message before
+ * mention-preload scanning (POO-349 U2b, defensive second layer — review
+ * item 2).
+ *
+ * BaseAgent.chat hands PiAgent the texts that MAY be scanned as an explicit
+ * chatImpl option (`mentionScanTexts`: the user's text plus the explicitly
+ * triggered skill directive / inlined skill bodies). This helper guarantees
+ * that even if an assembled `message` ever reaches the scanner, the
+ * system-injected blocks never preload tools on their own:
+ *
+ * - `<native_skill_discovery>` advertises bundled Skills whose descriptions
+ *   name session tools (polo-create-app's description mentions
+ *   `render_ui` / `generate_app`) — a plain "你好" must never preload them.
+ * - `<skill_catalog>` (provider-side catalogs) lists skill/tool names.
+ * - `<branch_seed_context>` / `<session_transfer_summary>` /
+ *   `<conversation_recovery>` / `<session_recovery_context>` replay past
+ *   transcript that no longer reflects THIS turn's intent.
+ */
+export function extractPreloadScannableText(rawMessage: string): string {
+  return rawMessage
+    .replace(/<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>/g, ' ')
+    .replace(/<skill_catalog>[\s\S]*?<\/skill_catalog>/g, ' ')
+    .replace(/<branch_seed_context>[\s\S]*?<\/branch_seed_context>/g, ' ')
+    .replace(/<session_transfer_summary>[\s\S]*?<\/session_transfer_summary>/g, ' ')
+    .replace(/<conversation_recovery>[\s\S]*?<\/conversation_recovery>/g, ' ')
+    .replace(/<session_recovery_context>[\s\S]*?<\/session_recovery_context>/g, ' ');
+}
+
+/**
  * Request-local activation collector for one tool_execute_request (POO-349
  * U2b): names (canonical, prefixed) that THIS request newly loaded. Lives in
  * the request's closure — parallel requests never share it.
@@ -2087,11 +2116,22 @@ export class PiAgent extends BaseAgent {
         };
       }
 
+      // POO-349 U2b (review item 1): the per-request on-demand state is
+      // resolved BEFORE every execution branch — backend-executed tools
+      // (call_llm / spawn_session / host tools / browser_tool) go through the
+      // SAME CTX-05 self-healing helper as registry tools, instead of
+      // early-returning around it. The capability-gate early rejects above
+      // are deliberately excluded: an ineligible tool never promotes.
+      const onDemandActive = this.isOnDemandContextActive();
+      const eligibleNames = onDemandActive ? this.currentEligibleSessionToolNames() : null;
+
       // call_llm uses the shared pre-execution pipeline from BaseAgent
       if (toolName === 'call_llm') {
         try {
           const result = await this.preExecuteCallLlm(args);
-          return { content: result.text || '(Model returned empty response)', isError: false };
+          const callLlmResult = { content: result.text || '(Model returned empty response)', isError: false };
+          this.maybePromoteSelfHealedSessionTool(toolName, callLlmResult, eligibleNames, onDemandCollector);
+          return callLlmResult;
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           return { content: `call_llm failed: ${msg}`, isError: true };
@@ -2102,7 +2142,9 @@ export class PiAgent extends BaseAgent {
       if (toolName === 'spawn_session') {
         try {
           const result = await this.preExecuteSpawnSession(args);
-          return { content: JSON.stringify(result, null, 2), isError: false };
+          const spawnResult = { content: JSON.stringify(result, null, 2), isError: false };
+          this.maybePromoteSelfHealedSessionTool(toolName, spawnResult, eligibleNames, onDemandCollector);
+          return spawnResult;
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           return { content: `spawn_session failed: ${msg}`, isError: true };
@@ -2116,7 +2158,9 @@ export class PiAgent extends BaseAgent {
       // "not available" text when the executor/callback is missing; the tools
       // are only advertised when assistantHostToolsAvailable() is true.
       if (isAssistantHostToolName(toolName)) {
-        return executeAssistantHostTool(this._sessionId, toolName, args);
+        const hostResult = await executeAssistantHostTool(this._sessionId, toolName, args);
+        this.maybePromoteSelfHealedSessionTool(toolName, hostResult, eligibleNames, onDemandCollector);
+        return hostResult;
       }
 
       // browser_tool — single CLI-like tool for all browser actions
@@ -2185,7 +2229,9 @@ export class PiAgent extends BaseAgent {
             }
           }
 
-          return { content, isError: false };
+          const browserResult = { content, isError: false };
+          this.maybePromoteSelfHealedSessionTool(toolName, browserResult, eligibleNames, onDemandCollector);
+          return browserResult;
         } catch (error) {
           // Branch on `err.code` (string), not `instanceof CodedError` — the
           // transport reconstructs a plain Error on the receiving side, so
@@ -2204,8 +2250,6 @@ export class PiAgent extends BaseAgent {
       // is mounted as a REQUEST-LOCAL wrapper (see wrapContextForOnDemand) so
       // parallel tool_execute_requests never share activation state. The
       // cached base context stays untouched.
-      const onDemandActive = this.isOnDemandContextActive();
-      const eligibleNames = onDemandActive ? this.currentEligibleSessionToolNames() : null;
       const executionCtx = onDemandActive
         ? this.wrapContextForOnDemand(cachedCtx, onDemandCollector)
         : cachedCtx;
@@ -2223,22 +2267,10 @@ export class PiAgent extends BaseAgent {
 
       const result: SessionToolResult = await def.handler(executionCtx, args);
 
-      // POO-349 U2b CTX-05 self-healing: when the on-demand flow is active
-      // and the model directly used an UNLOADED but ELIGIBLE session tool
-      // (anything except load_tools itself, which is resident) and the
-      // execution succeeded, promote it into the loaded set so it stays in
-      // the request header for the rest of the session. Permission-blocked
-      // paths above return isError before reaching this line; ineligible
-      // (capability-revoked / unknown) tools never match eligibleNames.
-      if (onDemandActive && eligibleNames
-        && !result.isError
-        && toolName !== LOAD_TOOLS_TOOL_NAME
-        && eligibleNames.has(`${SESSION_TOOL_NAME_PREFIX}${toolName}`)) {
-        const newlyAdded = this.addLoadedSessionTool(`${SESSION_TOOL_NAME_PREFIX}${toolName}`);
-        if (newlyAdded) {
-          onDemandCollector?.newlyActivated.push(`${SESSION_TOOL_NAME_PREFIX}${toolName}`);
-        }
-      }
+      // POO-349 U2b CTX-05 self-healing — the shared helper, same contract
+      // for every execution branch (review item 1). Resident tools
+      // (load_tools / request_user_input) are excluded inside the helper.
+      this.maybePromoteSelfHealedSessionTool(toolName, result, eligibleNames, onDemandCollector);
 
       // Convert ToolResult to subprocess response format
       const text = result.content.map(c => c.text).join('\n');
@@ -2664,13 +2696,16 @@ export class PiAgent extends BaseAgent {
 
   /**
    * The on-demand catalog the load_tools handler serves this turn: current
-   * eligible session tools minus load_tools itself, as bare name + description
-   * pairs. Never includes anything outside the turn's eligibility.
+   * eligible session tools minus the RESIDENT core (`load_tools` AND
+   * `request_user_input` — both are always active, never loadable), as bare
+   * name + description pairs. Never includes anything outside the turn's
+   * eligibility. Excluding the residents here is what keeps
+   * `load_tools({ query: "user" })` from matching the already-resident
+   * `request_user_input` and burning query quota on it.
    */
   private getOnDemandCatalogTools(): Array<{ name: string; description: string }> {
-    const loadToolsCanonical = `${SESSION_TOOL_NAME_PREFIX}${LOAD_TOOLS_TOOL_NAME}`;
     return this.buildSessionToolDefs()
-      .filter(def => def.name !== loadToolsCanonical)
+      .filter(def => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
       .map(def => ({
         name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length),
         description: def.description,
@@ -2685,6 +2720,40 @@ export class PiAgent extends BaseAgent {
     if (this._loadedSessionTools.includes(canonicalName)) return false;
     this._loadedSessionTools.push(canonicalName);
     return true;
+  }
+
+  /**
+   * POO-349 U2b CTX-05 self-healing promotion — the ONE helper every
+   * legitimate execution branch of {@link executeSessionTool} passes through
+   * (registry tools AND backend-executed tools alike; the review found the
+   * backend branches early-returning around the old inline block).
+   *
+   * When the on-demand flow is active and the model directly used an
+   * UNLOADED but ELIGIBLE session tool and the execution SUCCEEDED, promote
+   * it into the loaded set so it stays in the request header for the rest of
+   * the session, and report it into the request-local collector so the
+   * tool_execute_response atomically carries the new names.
+   *
+   * Never promotes:
+   * - failed or permission-blocked calls (`result.isError` — the gate
+   *   branches return before reaching here anyway);
+   * - resident tools (`load_tools`, `request_user_input` — always active,
+   *   never bookkept into the loaded set);
+   * - ineligible (capability-revoked / unknown) tools — they never match
+   *   `eligibleNames`.
+   */
+  private maybePromoteSelfHealedSessionTool(
+    toolName: string,
+    result: { isError?: boolean },
+    eligibleNames: ReadonlySet<string> | null,
+    onDemandCollector: OnDemandActivationCollector | undefined,
+  ): void {
+    if (!eligibleNames || result.isError) return;
+    if (ON_DEMAND_RESIDENT_TOOL_NAMES.has(toolName)) return;
+    if (!eligibleNames.has(`${SESSION_TOOL_NAME_PREFIX}${toolName}`)) return;
+    if (this.addLoadedSessionTool(`${SESSION_TOOL_NAME_PREFIX}${toolName}`)) {
+      onDemandCollector?.newlyActivated.push(`${SESSION_TOOL_NAME_PREFIX}${toolName}`);
+    }
   }
 
   /**
@@ -2733,6 +2802,15 @@ export class PiAgent extends BaseAgent {
           // Fail closed: a name outside this turn's eligibility is never
           // activated (and never echoed back as activated).
           if (!eligible.has(canonical)) continue;
+          // POO-349 review item 5: a RESIDENT tool that is eligible this turn
+          // (request_user_input when the capability bit allows it, load_tools)
+          // is always active — acknowledge it as already active (friendly
+          // "no change" reply) but never write it into _loadedSessionTools and
+          // never report it as newly activated / collector / activeSessionTools.
+          if (ON_DEMAND_RESIDENT_TOOL_NAMES.has(bareName)) {
+            alreadyActive.push(bareName);
+            continue;
+          }
           if (!this.addLoadedSessionTool(canonical)) {
             alreadyActive.push(bareName);
           } else {
@@ -2895,10 +2973,15 @@ export class PiAgent extends BaseAgent {
         `modeVersion=${promptModeDiagnostics.modeVersion} changedBy=${promptModeDiagnostics.lastChangedBy} changedAt=${promptModeDiagnostics.lastChangedAt}`
       )
 
-      // POO-349 U2b: the per-turn on-demand gating. `message` here already
-      // carries the user text + skill read directives + server-inlined skill
-      // bodies (see BaseAgent.chat) and NEVER the system prompt, so mention
-      // preloading scans exactly the intended texts. When the flow is
+      // POO-349 U2b: the per-turn on-demand gating. Mention preloading scans
+      // ONLY the current turn's user text plus the explicitly triggered skill
+      // directive / inlined skill bodies — BaseAgent.chat passes exactly those
+      // texts as `options.mentionScanTexts`; the assembled `message` also
+      // carries system-injected blocks (<native_skill_discovery> advertises
+      // bundled Skills whose descriptions name render_ui / generate_app, and
+      // branch seed / transfer / recovery blocks replay past transcript) that
+      // must NEVER preload tools on their own. Each text is additionally
+      // stripped defensively (extractPreloadScannableText). When the flow is
       // inactive, `activeSessionTools` stays undefined (absent key on the
       // prompt message → subprocess clears the registry to unset) and no
       // catalog is injected — the request path stays byte-for-byte as before.
@@ -2908,12 +2991,23 @@ export class PiAgent extends BaseAgent {
       if (onDemandActive) {
         const eligibleDefs = this.buildSessionToolDefs();
         const eligibleNameSet = new Set(eligibleDefs.map(def => def.name));
-        // 2. Mention preload: scan the turn texts for catalog tool names and
-        //    append new hits to the session's loaded set (order preserving).
+        // 2. Mention preload: scan the scannable turn texts for catalog tool
+        //    names and append new hits to the session's loaded set (order
+        //    preserving). catalogBareNames is sorted in the same stable
+        //    code-point order as buildToolCatalog (review item 8) so hits
+        //    return in catalog order regardless of the defs' registration
+        //    order.
+        const rawScanTexts: readonly string[] = options?.mentionScanTexts?.length
+          ? [...options.mentionScanTexts]
+          : [message];
+        const scanTexts = rawScanTexts
+          .map(text => extractPreloadScannableText(text))
+          .filter(text => text.length > 0);
         const catalogBareNames = eligibleDefs
           .filter(def => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
-          .map(def => def.name.slice(SESSION_TOOL_NAME_PREFIX.length));
-        for (const canonical of extractMentionedSessionTools([message], catalogBareNames)) {
+          .map(def => def.name.slice(SESSION_TOOL_NAME_PREFIX.length))
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const canonical of extractMentionedSessionTools(scanTexts, catalogBareNames)) {
           this.addLoadedSessionTool(canonical);
         }
         // 3. This turn's header set: resident core + everything loaded that
@@ -2965,12 +3059,17 @@ export class PiAgent extends BaseAgent {
       // For Pi, context parts go into the system prompt (not the user message).
       // Unlike Claude, other LLMs behind Pi don't know to ignore inline context
       // blocks and will echo <session_state>, <sources>, etc. back in their response.
-      // POO-349 U2b: the <tool_catalog> on-demand index rides the STABLE tail
-      // of the system prompt only on active turns (empty string filtered out).
+      // POO-349 U2b (review item 3): the <tool_catalog> on-demand index rides
+      // the STABLE PREFIX region — directly after the base systemPrompt and
+      // BEFORE the volatile contextParts (date line / <session_state> /
+      // <sources>), so ANY context change between turns keeps the catalog
+      // inside the stable prefix instead of pushing it into the
+      // invalidation zone behind the shifting parts. Empty string filtered
+      // out — inactive turns assemble byte-for-byte as before.
       const fullSystemPrompt = [
         systemPrompt,
-        ...contextParts,
         onDemandCatalogBlock,
+        ...contextParts,
       ].filter(Boolean).join('\n\n');
 
       // User message: attachments + the actual message
