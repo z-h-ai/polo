@@ -85,7 +85,6 @@ import {
   readHomeMyAppsDetail,
   readPromptSnapshot,
   readScopedInlineCards,
-  readUpgradeRunRecord,
   readValidatedSessionFile,
   readToastFacts,
   requireUpgradeRunId,
@@ -684,18 +683,24 @@ async function cmdVerify(argv: string[]): Promise<void> {
             if (dialog.dialog_seen || dialog.note) installDialogs.push(dialog)
           } catch { /* 读失败不中断轮询；下一轮再试 */ }
         }
-        let current: { judged: ReturnType<typeof judgeAppOpen>; after: AppOpenTargetFact[]; dom: AppOpenDomFact; toasts: AppOpenToastFact[] }
+        let current: { judged: ReturnType<typeof judgeAppOpen>; after: AppOpenTargetFact[]; dom: AppOpenDomFact; toasts: AppOpenToastFact[]; installDialogs: InstallDialogFact[] }
         try {
           const after = await listTargetFacts(conn.cdp)
           const dom = await readAppOpenDomFacts(conn.main, identity, appTitle)
           const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
-          current = { judged: judgeAppOpen(before, after, { appId: identity.kind === 'gen-ui-app' ? identity.appId : '', title: appTitle, tabIdentity: identity }, dom, toasts), after, dom, toasts }
+          current = { judged: judgeAppOpen(before, after, { appId: identity.kind === 'gen-ui-app' ? identity.appId : '', title: appTitle, tabIdentity: identity }, dom, toasts), after, dom, toasts, installDialogs }
+
+          // 空间身份复用已有页签时（无新目标、guest 标题还没读），页签一旦激活就不必
+          // 干等满窗口——guest 健康在 runOpenStep 里紧接着就查（复审 F3：每次多空等 60s）。
+          if (identity.kind === 'product-space-app' && (current.judged as { top_tab_active?: boolean }).top_tab_active === true && !current.judged.error_toast) {
+            return { ...current, installDialogs }
+          }
         } catch {
           await ensureConnection()
           const after = await listTargetFacts(conn.cdp)
           const dom = await readAppOpenDomFacts(conn.main, identity, appTitle)
           const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
-          current = { judged: judgeAppOpen(before, after, { appId: identity.kind === 'gen-ui-app' ? identity.appId : '', title: appTitle, tabIdentity: identity }, dom, toasts), after, dom, toasts }
+          current = { judged: judgeAppOpen(before, after, { appId: identity.kind === 'gen-ui-app' ? identity.appId : '', title: appTitle, tabIdentity: identity }, dom, toasts), after, dom, toasts, installDialogs }
         }
         if (current.judged.passed || current.judged.not_run || Date.now() >= deadline) return { ...current, installDialogs }
         await sleep(600)
@@ -745,7 +750,7 @@ async function cmdVerify(argv: string[]): Promise<void> {
         const beforeTargets = await listTargetFacts(conn.cdp)
         const rect = await clickRectWithScroll(conn.main, opts.openSelector)
         await clickAt(conn.main, rect.x, rect.y)
-        const { judged, after, dom, toasts, installDialogs } = await pollAppOpen(
+        const { after, dom, toasts, installDialogs } = await pollAppOpen(
           opts.identity,
           opts.appTitle,
           beforeTargets,
@@ -1162,6 +1167,9 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
   const backupEnv = (process.env[UPGRADE_ENV.backupDir] ?? '').trim()
   if (backupEnv) assertNotProtected(evidenceDir, backupEnv, '证据目录')
 
+  // run.json 的存在性在创建任何目录/落盘之前核对：缺 run.json = 升级运行没开始，
+  // 不能凭空在证据目录里建出 upgrade/result.json（证据纪律：不留 running，也不留空壳）。
+  const persistedRunIdEarly = requireUpgradeRunId(evidenceDir)
   const upgradeDir = join(evidenceDir, 'upgrade')
   ensureDir(upgradeDir)
   const run_id = newRunId()
@@ -1189,8 +1197,8 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
   const verifyRaw = readJson(join(evidenceDir, 'verify', 'result.json'))
   const quitRaw = readJson(join(evidenceDir, 'quit', 'result.json'))
   // 一次升级运行只有一个 run_id：restore 持久化在 <E>/upgrade/run.json（0600），
-  // 四步结果都必须带它。run.json 不在 = 升级运行没开始（或不是本旅程攒的证据）→ 拒绝。
-  const persistedRunId = requireUpgradeRunId(evidenceDir)
+  // 四步结果都必须带它（存在性已在函数开头核对，这里取值）。
+  const persistedRunId = persistedRunIdEarly
 
   // ---- 混批证据拒绝（决策 6）：restore / switch / verify（quit 在场时也算）必须同一个 run_id
   // 且等于 run.json 持久化的那个，verify 记录的构建 sha256 必须等于 switch 的观测值；

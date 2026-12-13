@@ -785,6 +785,15 @@ export function judgeAppOpen(
     }
   }
   if (!dom.top_tab.strip_readable || (identity.kind === 'gen-ui-app' && !dom.top_tab.app_ids_readable)) {
+    // 两种读不到要分开说：真没有 topbar-tab 元素，vs 元素在但都不带 data-app-id
+    //（旧构建）——文案与 DOM 事实一致，不误导人工复核。
+    const stripMissing = !dom.top_tab.strip_readable
+    const reason = stripMissing
+      ? `构建不带页签标识（页面里没有任何 [data-testid="topbar-tab"]），顶层页签路径无法判定`
+      : `页签元素在但都不带 data-app-id（构建早于应用标识），本机应用页签无法按应用对号，顶层页签路径无法判定`
+    const stripNote = stripMissing
+      ? '顶层页签条=读不到（没有任何 topbar-tab 元素）→ not_run（不判 failed）'
+      : `顶层页签条=可读但元素都不带 data-app-id（旧构建，应用页签无法按应用对号）→ not_run（不判 failed）`
     return {
       ...base,
       matched_url_tail: matchedUrlTail,
@@ -792,8 +801,8 @@ export function judgeAppOpen(
       via: null,
       not_run: true,
       not_run_code: 'TOPBAR_TAB_STRIP_NOT_READABLE',
-      not_run_reason: `构建不带页签标识（页面里没有任何 [data-testid="topbar-tab"]），顶层页签路径无法判定${errorToast ? `；错误 toast=${errorToastNote}` : ''}`,
-      observed: `顶层页签条=读不到（没有任何 topbar-tab 元素）→ not_run（不判 failed）；${targetNote}；右栏路径=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）；错误 toast=${errorToastNote}`,
+      not_run_reason: `${reason}${errorToast ? `；错误 toast=${errorToastNote}` : ''}`,
+      observed: `${stripNote}；${targetNote}；右栏路径=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）；错误 toast=${errorToastNote}`,
     }
   }
   return {
