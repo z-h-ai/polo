@@ -32,6 +32,12 @@ import {
 } from './interceptor-common.ts';
 import { FEATURE_FLAGS } from './feature-flags.ts';
 import { resolveRequestContext } from './interceptor-request-utils.ts';
+// Pure registry module (no side effects) — safe to inline into both the
+// interceptor bundle and the pi-agent-server bundle; Symbol.for keying keeps
+// their copies sharing one registry. Host code must never import THIS file
+// (module top level installs the fetch proxy) — it goes through
+// pi-context-registry.ts instead.
+import { filterSessionToolsInBody, resolveAdapterNameFromPiApiHint } from './pi-context-registry.ts';
 
 // Type alias for fetch's HeadersInit
 type HeadersInitType = Headers | Record<string, string> | string[][];
@@ -681,7 +687,9 @@ export function createAnthropicSseStrippingStream(): TransformStream<Uint8Array,
   });
 }
 
-const anthropicAdapter: ApiAdapter = {
+// Exported for focused unit testing of the request-header tool filter and its
+// ordering relative to metadata injection / cache-control handling.
+export const anthropicAdapter: ApiAdapter = {
   name: 'anthropic',
 
   shouldIntercept(url: string): boolean {
@@ -690,6 +698,9 @@ const anthropicAdapter: ApiAdapter = {
   },
 
   addMetadataToTools(body: Record<string, unknown>): Record<string, unknown> {
+    // Session-tool request-header filtering must run before metadata injection
+    // and therefore before modifyRequest/upgradePromptCacheTtl (POO-348 U2a).
+    filterSessionToolsInBody(body, tool => (tool as { name?: string } | undefined)?.name);
     const tools = body.tools as Array<{
       name?: string;
       input_schema?: {
@@ -1137,7 +1148,9 @@ export function createOpenAiSseStrippingStream(): TransformStream<Uint8Array, Ui
   });
 }
 
-const openAiAdapter: ApiAdapter = {
+// Exported for focused unit testing of the request-header tool filter and its
+// ordering relative to metadata injection / cache-control handling.
+export const openAiAdapter: ApiAdapter = {
   name: 'openai',
 
   shouldIntercept(url: string): boolean {
@@ -1145,6 +1158,9 @@ const openAiAdapter: ApiAdapter = {
   },
 
   addMetadataToTools(body: Record<string, unknown>): Record<string, unknown> {
+    // Session-tool request-header filtering must run before metadata injection
+    // and therefore before any cache-control handling (POO-348 U2a).
+    filterSessionToolsInBody(body, tool => (tool as { function?: { name?: string } } | undefined)?.function?.name);
     const tools = body.tools as Array<{
       type?: string;
       function?: {
@@ -1375,7 +1391,9 @@ export function createOpenAiResponsesSseStrippingStream(): TransformStream<Uint8
   });
 }
 
-const openAiResponsesAdapter: ApiAdapter = {
+// Exported for focused unit testing of the request-header tool filter and its
+// ordering relative to metadata injection / cache-control handling.
+export const openAiResponsesAdapter: ApiAdapter = {
   name: 'openai-responses',
 
   shouldIntercept(url: string): boolean {
@@ -1383,6 +1401,9 @@ const openAiResponsesAdapter: ApiAdapter = {
   },
 
   addMetadataToTools(body: Record<string, unknown>): Record<string, unknown> {
+    // Session-tool request-header filtering must run before metadata injection
+    // and therefore before any cache-control handling (POO-348 U2a).
+    filterSessionToolsInBody(body, tool => (tool as { name?: string } | undefined)?.name);
     const tools = body.tools as Array<{
       type?: string;
       name?: string;
@@ -1783,17 +1804,11 @@ function getPiApiHint(): string | undefined {
 
 /**
  * Map Pi API hint to adapter name.
- * Exported for focused unit testing.
+ * Definition lives in the side-effect-free pi-context-registry.ts so the host
+ * subprocess can use it without loading this file's fetch proxy; re-exported
+ * here to keep the existing public surface. Exported for focused unit testing.
  */
-export function resolveAdapterNameFromPiApiHint(piApiHint?: string): 'anthropic' | 'openai' | 'openai-responses' | undefined {
-  if (!piApiHint) return undefined;
-  if (piApiHint === 'anthropic-messages') return 'anthropic';
-  if (piApiHint === 'openai-completions') return 'openai';
-  if (piApiHint === 'openai-responses' || piApiHint === 'azure-openai-responses' || piApiHint === 'openai-codex-responses') {
-    return 'openai-responses';
-  }
-  return undefined;
-}
+export { resolveAdapterNameFromPiApiHint };
 
 /**
  * Find the matching adapter for a request.

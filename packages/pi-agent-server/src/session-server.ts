@@ -85,6 +85,11 @@ import { createSearchTool } from './tools/search/create-search-tool.ts';
 import { allowPoloAiMetadataProperties, stripPoloAiMetadata } from './polo-ai-metadata-schema.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 import { sanitizeShellToolInput } from '../../shared/src/agent/tool-env-sanitizer.ts';
+// Side-effect-free registry module ONLY — never unified-network-interceptor.ts
+// (module top level installs a global fetch proxy) nor interceptor-common.ts
+// (module top level creates/rotates the interceptor log) in this subprocess.
+import { clearActiveSessionTools } from '../../shared/src/pi-context-registry.ts';
+import { applyPromptActiveSessionTools } from './active-session-tools.ts';
 
 // ============================================================
 // Types — JSONL Protocol
@@ -145,7 +150,7 @@ interface RuntimeConfigUpdateMessage {
 /** Messages from main process (stdin) */
 type InboundMessage =
   | InitMessage
-  | { type: 'prompt'; id: string; canonicalTurnId: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }> }
+  | { type: 'prompt'; id: string; canonicalTurnId: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }>; activeSessionTools?: string[] }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean } }
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
@@ -1444,6 +1449,10 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
 
   initConfig = msg;
 
+  // POO-348 U2a: defense in depth — a fresh init always starts from the
+  // registry's "unset" (no filtering) state, whatever a previous session left.
+  clearActiveSessionTools();
+
   // Azure OpenAI requires a tenant-specific endpoint URL.
   // The Pi SDK (via Vercel AI SDK) reads AZURE_OPENAI_BASE_URL from env.
   if (msg.piAuth?.provider === 'azure-openai-responses' && (msg.credentialProxy?.baseUrl || msg.baseUrl)) {
@@ -1500,6 +1509,11 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
 }
 
 async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt' }>, bindProducer: (session: AgentSession) => void): Promise<void> {
+  // POO-348 U2a: settle the interceptor's session-tool registry BEFORE any
+  // await (the first one below is ensureSession()) so this turn's request
+  // headers are filtered with this turn's resident set. Absent field →
+  // "unset" (no filtering), the same state pre-U2a turns ran in.
+  applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
   currentUserMessage = msg.message;
 
   try {
