@@ -24,3 +24,4 @@ apps/electron/src/main/__tests__/terminal-integration-async.test.ts
 apps/electron/src/main/__tests__/terminal-integration-command.test.ts
 apps/electron/src/main/__tests__/terminal-integration-shutdown.test.ts
 apps/electron/src/main/__tests__/terminal-integration.test.ts
+apps/electron/src/renderer/__tests__/App.responsive-boundaries.test.ts
