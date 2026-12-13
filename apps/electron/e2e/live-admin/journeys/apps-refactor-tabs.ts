@@ -1071,6 +1071,20 @@ async function cmdRestore(argv: string[]): Promise<void> {
   }
   try {
     await ensureSessionOpen(main, pointer, projectId, sessionId)
+    // 前置自愈：中途失败的轮次可能只留下 A 页签（B 被 APPTAB-06/收尾关掉）。把 B 的
+    // 应用文件放回并重开 B 页签（与收尾前置同一套：id 兜底直点），否则这里只会干等超时。
+    {
+      const s0 = await readAreaState(main)
+      if (!s0.tabs.some((t) => t.tabId === tabB)) {
+        log('restore 前置：B 页签不在——恢复 B 的应用文件并重新打开页签')
+        const sessionDir = (await findSessionFiles(pointer.instanceDir, sessionId)).session_dir
+        const moved = sessionDir ? join(sessionDir, 'data', 'genui-apps', appB, 'index.html.poo339-moved') : null
+        if (moved && existsSync(moved)) renameSync(moved, moved.replace(/\.poo339-moved$/, ''))
+        const reopen = await clickCardOpenInPane(main, appB)
+        if (!reopen.clicked) throw new Error('B 卡片上没有「在右侧打开」按钮（restore 前置自愈失败）')
+        await sleep(1200)
+      }
+    }
     await waitAreaStable(main, {
       predicate: (s) => s.tabs.some((t) => t.tabId === tabA) && s.tabs.some((t) => t.tabId === tabB),
       label: '两个应用页签在位（restore 前置）',
