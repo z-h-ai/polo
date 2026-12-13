@@ -514,11 +514,11 @@ describe('config switches: contextStablePrefix / contextOnDemand', () => {
     expect(runSwitchProbe(configDir)).toBe('true,true')
   })
 
-  it('bundled apps/electron/resources/config-defaults.json enables both switches for v0.61.0', () => {
+  it('bundled apps/electron/resources/config-defaults.json enables contextStablePrefix and keeps contextOnDemand opt-in for v0.61.0', () => {
     const bundledPath = join(import.meta.dir, '..', '..', '..', '..', '..', 'apps', 'electron', 'resources', 'config-defaults.json')
     const bundled = JSON.parse(readFileSync(bundledPath, 'utf-8')) as { defaults: Record<string, unknown> }
     expect(bundled.defaults.contextStablePrefix).toBe(true)
-    expect(bundled.defaults.contextOnDemand).toBe(true)
+    expect(bundled.defaults.contextOnDemand).toBe(false)
   })
 })
 

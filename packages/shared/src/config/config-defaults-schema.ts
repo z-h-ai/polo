@@ -28,8 +28,10 @@ export interface ConfigDefaults {
     contextStablePrefix?: boolean;
     /**
      * POO-349 / POO-350: Pi loads session tool schemas and skill catalogs on
-     * demand (`load_tools`, stable `<skill_catalog>`). Default true since v0.61.0;
-     * user config overrides this.
+     * demand (`load_tools`, stable `<skill_catalog>`). Ships opt-in (default
+     * false) in v0.61.0 per the POO-346 release gate (DeepSeek passes every
+     * per-scenario cache gate; GLM invalidates prompt cache on mid-turn tool
+     * expansion); user config overrides this.
      */
     contextOnDemand?: boolean;
     browserToolEnabled: boolean;

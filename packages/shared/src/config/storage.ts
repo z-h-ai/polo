@@ -116,11 +116,12 @@ export interface StoredConfig {
   // Prompt caching & context
   extendedPromptCache?: boolean;  // Use 1h prompt cache TTL instead of 5m (default: false)
   enable1MContext?: boolean;  // Enable 1M context window for supported models (default: false — opt-in; requires Anthropic Tier 4+)
-  // Context slimming (POO-346 / POO-351). Enabled by default in v0.61.0 after
-  // POO-345 acceptance passed all three release gates; user config overrides
-  // the bundled config-defaults.json value.
+  // Context slimming (POO-346 / POO-351). In v0.61.0, `contextStablePrefix`
+  // ships enabled by default; `contextOnDemand` ships opt-in (default false)
+  // per the POO-346 per-scenario cache gate across cache-reporting providers.
+  // User config overrides the bundled config-defaults.json values.
   contextStablePrefix?: boolean;  // Pi: keep prompt prefix byte-stable across user turns (default: true)
-  contextOnDemand?: boolean;  // Pi: load session tool schemas and skill catalogs on demand (default: true)
+  contextOnDemand?: boolean;  // Pi: load session tool schemas and skill catalogs on demand (default: false — opt-in)
   // Token optimization
   rtkEnabled?: boolean;  // Route Bash commands through rtk to compress tool output (default: false). https://github.com/rtk-ai/rtk
   // Network proxy
@@ -206,9 +207,10 @@ const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     keepAwakeWhileRunning: false,
     richToolDescriptions: true,
     extendedPromptCache: false,
-    // POO-346 / POO-351: v0.61.0 defaults after POO-345 acceptance passed all three gates.
+    // POO-346 / POO-351: v0.61.0 defaults — stable prefix enabled by default;
+    // on-demand loading ships opt-in per the POO-346 per-scenario cache gate.
     contextStablePrefix: true,
-    contextOnDemand: true,
+    contextOnDemand: false,
     browserToolEnabled: true,
     adminUrl: 'https://polo-admin.z-h-ai.com/',
     allowRemoteEvaluate: true,
@@ -745,7 +747,7 @@ export function setGenerativeUiCanvasEnabled(enabled: boolean): void {
  * Get whether the Pi backend keeps its prompt prefix byte-stable across user
  * turns (POO-351): the source introduction list is always emitted (no `New:`
  * grouping) and the date line drops hour/minute, so provider prompt caches
- * keep hitting at every user-turn start. Development-time default is false;
+ * keep hitting at every user-turn start. Bundled default is true since v0.61.0;
  * user config (`~/.polo-ai/config.json` same-name key) overrides the bundled
  * config-defaults.json value. The shared prompt functions never read this —
  * the Pi call site resolves it and passes explicit arguments.
@@ -760,9 +762,9 @@ export function getContextStablePrefixEnabled(): boolean {
 }
 
 /**
- * Get whether on-demand context loading (POO-351) is enabled. Reserved
- * switch for the context-slimming workstream. Development-time default is
- * false; user config overrides the bundled config-defaults.json value.
+ * Get whether on-demand context loading (POO-349 / POO-350) is enabled.
+ * Bundled default is false (opt-in) in v0.61.0 per the POO-346 release gate;
+ * user config overrides the bundled config-defaults.json value.
  */
 export function getContextOnDemandEnabled(): boolean {
   const config = loadStoredConfig();
