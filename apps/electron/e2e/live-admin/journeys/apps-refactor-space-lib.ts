@@ -1743,24 +1743,31 @@ export function judgeLocalOpenEvidence(input: LocalOpenEvidenceInput): LocalOpen
     return { passed: false, not_run: false, code: 'TAB_NOT_ACTIVE', observed: '点击后本应用页签仍不是当前页签（data-active=false）', tab_active: false, new_target_seen: input.new_target_seen }
   }
   const after = input.carrier_after
-  const carrierOk = after !== null && after.visible
-  if (after === null || !carrierOk) {
+  // 顶层应用页签的载体是原生视图：DOM 里没有 <webview> 元素（探针返回 null 是常态，
+  // 发版构建实跑确认），此时载体证据由 guest 目标健康接棒（能附着且健康 = 视图活着）。
+  // DOM 探针真的读到 webview 时，才用矩形判可见性；读到 0x0/隐藏仍是产品失败。
+  if (after !== null && !after.visible && !input.guest_ok) {
+    return miss('LOCAL_OPEN_GUEST_UNHEALTHY', `页签已激活、载体矩形为零/隐藏（${after.width}x${after.height}），guest 目标也未附着成功（webview 健康证据拿不到）`)
+  }
+  if (after !== null && !after.visible) {
     return {
       passed: false,
       not_run: false,
       code: 'LOCAL_OPEN_CARRIER_NOT_VISIBLE',
-      observed: after === null
-        ? '页签已激活，但页面上找不到本应用的 webview 载体（webview[src*=genui-apps] 不在）'
-        : `页签已激活，但载体矩形仍为零/隐藏（${after.width}x${after.height}）`,
+      observed: `页签已激活，但载体矩形仍为零/隐藏（${after.width}x${after.height}）`,
       tab_active: true,
       new_target_seen: input.new_target_seen,
     }
   }
   if (!input.guest_ok) {
-    return miss('LOCAL_OPEN_GUEST_UNHEALTHY', '页签已激活且载体可见，但 guest 目标附着失败（webview 健康证据拿不到）')
+    return miss('LOCAL_OPEN_GUEST_UNHEALTHY', after === null
+      ? '页签已激活（顶层应用页签载体为原生视图，DOM 无 webview 元素），但 guest 目标附着失败（健康证据拿不到）'
+      : '页签已激活且载体可见，但 guest 目标附着失败（webview 健康证据拿不到）')
   }
   const transition = ownBefore.length > 0 ? `页签 data-active ${activeBefore ? 'true' : 'false'}→true` : '首次打开：新页签 data-active=true'
-  const carrierText = `载体 ${input.carrier_before ? `${input.carrier_before.width}x${input.carrier_before.height}${input.carrier_before.visible ? '可见' : '隐藏'}` : '点击前不在'}→${after.width}x${after.height} 可见`
+  const carrierText = after === null
+    ? `载体=原生视图（DOM 无 webview 元素）；guest 目标健康`
+    : `载体 ${input.carrier_before ? `${input.carrier_before.width}x${input.carrier_before.height}${input.carrier_before.visible ? '可见' : '隐藏'}` : '点击前不在'}→${after.width}x${after.height} 可见`
   return {
     passed: true,
     not_run: false,

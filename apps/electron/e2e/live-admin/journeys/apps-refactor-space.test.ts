@@ -606,9 +606,11 @@ describe('judgeLocalOpenEvidence（R1：「打开」证据 = 页签激活翻转 
       target_url_tail: null,
       app_id: 'b1',
     })
-    expect(carrierGone.passed).toBe(false)
+    // 发版构建实跑更正：顶层应用页签的载体是原生视图，DOM 没有 webview 元素
+    // （carrier_after=null）——此时载体证据由 guest 健康接棒，guest_ok=true 即通过。
+    expect(carrierGone.passed).toBe(true)
     expect(carrierGone.not_run).toBe(false)
-    expect(carrierGone.code).toBe('LOCAL_OPEN_CARRIER_NOT_VISIBLE')
+    expect(carrierGone.code).toBeUndefined()
     const carrierZero = judgeLocalOpenEvidence({
       tabs_before: [tab(false)],
       tabs_after: [tab(true)],
@@ -635,6 +637,20 @@ describe('judgeLocalOpenEvidence（R1：「打开」证据 = 页签激活翻转 
     })
     expect(verdict.not_run).toBe(true)
     expect(verdict.code).toBe('LOCAL_OPEN_GUEST_UNHEALTHY')
+    // 原生载体（DOM 无 webview）+ guest 附着失败 → not_run（健康证据拿不到）
+    const nativeNoGuest = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(true)],
+      carrier_before: null,
+      carrier_after: null,
+      guest_ok: false,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
+    expect(nativeNoGuest.not_run).toBe(true)
+    expect(nativeNoGuest.code).toBe('LOCAL_OPEN_GUEST_UNHEALTHY')
+    expect(nativeNoGuest.observed).toContain('原生视图')
   })
   test('页面没有 topbar-tab / 没有 data-app-id / 没有本应用页签 → not_run', () => {
     const noMarkers = judgeLocalOpenEvidence({ tabs_before: [], tabs_after: [], carrier_before: null, carrier_after: null, guest_ok: false, new_target_seen: false, target_url_tail: null, app_id: 'b1' })
