@@ -10,7 +10,7 @@
 #
 #   lane 1 — live-admin journeys, sequential isolate (they spawn subprocesses)
 #   lane 2 — integration-heavy files, sequential with a 60s per-test timeout
-#   lane 3 — fast unit sweep, parallel isolate (journeys + heavy files excluded)
+#   lane 3 — fast unit sweep, sequential isolate (journeys + heavy files excluded)
 #
 # The heavy-file list lives in scripts/test-lane-heavy.txt (one repo path per
 # line); lane 3 excludes each entry via a SHORT glob (`**/<basename>*` — bun's
@@ -96,8 +96,8 @@ sweep_rc=0
 for attempt in 1 2; do
   sweep_attempt=$attempt
   echo "── sweep attempt $attempt"
-  run_lane "fast unit sweep attempt $attempt (parallel isolate, explicit file list)" 3600 \
-    bun test --isolate --parallel=2 --max-concurrency=4 --timeout=30000 \
+  run_lane "fast unit sweep attempt $attempt (sequential isolate, explicit file list)" 3600 \
+    bun test --isolate --timeout=30000 \
       $LANE3_FILES
   sweep_rc=$?
   [ "$sweep_rc" -eq 0 ] && { sweep_ok=1; break; }
