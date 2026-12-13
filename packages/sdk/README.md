@@ -55,6 +55,8 @@ Receipt/admission recovery reuses Polo's original-identity outbox. Finish is **n
 
 `PoloError.code` is stable and content-free. Local errors: `host_unavailable`, `unsupported_host`, `invalid_request`. Runtime errors include `capability_invalid`, `insufficient_credit`, `in_flight_limit`, `request_cancelled`, `request_in_progress`, `idempotency_conflict`, `run_state_conflict`, `run_finalized`, `host_auth_failed`, `host_configuration_unavailable`, `model_not_allowed`, `host_failed`, `host_timed_out`, `no_output`, `metering_unconfirmed`, `shutting_down`, `response_cache_full`, `run_registry_full`, and the existing API validation/route codes. `host_auth_failed` means the Polo sign-in expired and the user should sign in again from the main window. Image generation answers `image_unavailable`, `image_invalid_input`, `image_failed`, `image_model_not_allowed` (preferring `model_not_allowed`), `image_timeout`, plus billing/cancellation codes; storage answers `storage_unavailable`, `storage_path_invalid`, `storage_not_found`, `storage_too_large`, `storage_limit_exceeded`, `storage_io_failed`; publish answers `publish_unavailable`, `publish_unbound`, `publish_bind_failed`, `publish_invalid_input`, `publish_failed`, plus `host_auth_failed` when the Polo session is gone. Messages do not expose secrets, absolute paths or internal stacks. A plain browser fails explicitly with `host_unavailable`; there is no public-provider fallback.
 
+**Backward-compatible settlement annex (POO-247, SDK 0.4.3).** A failed AI query, a failed `polo.image.batch` item, a failed session event and the thrown `PoloError` may now carry an optional `settlement` (`'pending'` or `'unknown'`) next to the stable `code`, so the host keeps the product error code instead of masking it as `metering_unconfirmed`. The field is additive and optional: code written against SDK 0.4.2 keeps compiling and running (it only reads `code` and ignores unknown keys), and code against 0.4.3 sees `settlement === undefined` whenever an older host omits it. The SDK validates the annex: anything outside the four canonical settlement values is dropped, and `confirmed`/`no_charge` never appear on a failure side. Protocol version and host features are unchanged.
+
 ## Image generation
 
 `polo.image` (POO-250, feature `image_generation`) runs metered image generation through Polo's managed gateway and writes the resulting image bytes directly into the App's storage sandbox (`outputDir`, default `assets/`). Image binaries do not cross IPC on generation; the App receives `{ path, mimeType, bytes, width?, height?, allImages?, requestId, settlement }` and can inspect bytes via `polo.storage.readBytes(path)` or publish directly via `{ path, storagePath }`.
@@ -113,7 +115,7 @@ Nothing is retried. A failed deploy is `publish_failed` and may have left a proj
 
 ## Compatibility and security
 
-SDK version **0.4.0**, bridge protocol **1**. Protocol 1 only grows by feature names:
+SDK version **0.4.3**, bridge protocol **1**. Protocol 1 only grows by feature names:
 
 | Feature | Capability | Degraded behavior on older hosts |
 | --- | --- | --- |

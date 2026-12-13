@@ -711,3 +711,61 @@ test('POO-242 session: local JS tool handler errors and timeouts are isolated an
   expect(huge?.result.content.length).toBeLessThanOrEqual(1024)
   await session.dispose()
 })
+
+test('BRC-04-SDK: a failed AI reply carries the validated settlement annex (passthrough / absent / malformed dropped)', async () => {
+  // A new host annexes `pending` to a failed query: the product code AND the
+  // metering visibility both survive.
+  install({ start: async () => ({ ok: false, error: { code: 'host_failed', settlement: 'pending' } }) })
+  let error = await polo.prompt({ prompt: 'x' }).catch((e: unknown) => e)
+  expect(error).toBeInstanceOf(PoloError)
+  expect((error as PoloError).code).toBe('host_failed')
+  expect((error as PoloError).settlement).toBe('pending')
+
+  // An unknown-valued annex is dropped, never surfaced: the code stays.
+  install({ start: async () => ({ ok: false, error: { code: 'host_failed', settlement: 'bogus' } }) })
+  error = await polo.prompt({ prompt: 'x' }).catch((e: unknown) => e)
+  expect((error as PoloError).code).toBe('host_failed')
+  expect((error as PoloError).settlement).toBeUndefined()
+
+  // A 0.4.2-style host sends no annex: it parses as undefined.
+  install({ start: async () => ({ ok: false, error: { code: 'insufficient_credit' } }) })
+  error = await polo.prompt({ prompt: 'x' }).catch((e: unknown) => e)
+  expect((error as PoloError).code).toBe('insufficient_credit')
+  expect((error as PoloError).settlement).toBeUndefined()
+
+  // Success replies are untouched by the annex logic.
+  install()
+  const result = await polo.prompt({ prompt: 'x' })
+  expect(result).toBe(value)
+})
+
+test('BRC-04-SDK: image batch failed items pass the settlement annex through; a malformed annex is dropped without losing the code', async () => {
+  const sampleImage = {
+    path: 'assets/img-1.png', mimeType: 'image/png' as const, bytes: 67, requestId: crypto.randomUUID(), settlement: 'confirmed' as const,
+  }
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: ['single_query', 'cancel', 'status', 'image_generation'] } }),
+    image: {
+      generate: async () => ({ ok: true, data: sampleImage }),
+      batch: async () => ({
+        ok: true,
+        data: {
+          results: [
+            { index: 0, ok: false, code: 'image_failed', settlement: 'unknown' },
+            { index: 1, ok: true, result: sampleImage },
+            { index: 2, ok: false, code: 'request_cancelled' },
+            { index: 3, ok: false, code: 'image_failed', settlement: 'bogus' },
+          ],
+          settlement: 'unknown',
+        },
+      }),
+    },
+  })
+  expect(await polo.image.isAvailable()).toBe(true)
+  const batch = await polo.image.batch({ items: [{ prompt: 'a' }, { prompt: 'b' }, { prompt: 'c' }, { prompt: 'd' }] })
+  expect(batch.results[0]).toEqual({ index: 0, ok: false, code: 'image_failed', settlement: 'unknown' })
+  expect(batch.results[1]).toMatchObject({ index: 1, ok: true })
+  expect(batch.results[2]).toEqual({ index: 2, ok: false, code: 'request_cancelled' })
+  // The malformed annex is dropped; the item keeps its stable code.
+  expect(batch.results[3]).toEqual({ index: 3, ok: false, code: 'image_failed' })
+})
