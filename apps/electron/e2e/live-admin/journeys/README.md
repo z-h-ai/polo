@@ -378,7 +378,7 @@ POO-339 六个首页/空间场景（APPNAME-02/03/05/06/08/09）在真实客户�
 | 子命令 | 参数 | 做什么 | 退出码 |
 |---|---|---|---|
 | `setup` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`（都必填）；`--project-id <编号>`（必填）；`--space-kind enterprise\|personal`（默认 enterprise，决定状态文件落 `<E>/space/setup/` 还是 `<E>/space/personal/`）；`--reuse`（可选，状态文件经校验有效才跳过生成） | **生成任何应用之前**先读一次目录快照写进 state（`directory_baseline`，企业空间目录共享——成员阶段泄漏断言的对照基线）→ 进项目 → 新建会话 → 两轮真实对话生成应用 A/B，两条消息各带本轮唯一后缀（run 标签派生 4 位，如「加法计算器 · k7f2」；仍是一次真实生成请求）→ 按 appId 圈定在 A 卡点「保存到本机」、B 卡点「保存到空间」（不发布）→ 回首页读一次，把本轮 B 的发布行 id（myapps 行 identity_key）、本机项 id（`gen-ui-app-<appId>`，产品规则派生）与 **A 的本机项实际名字**（首页 label，作卡片按钮排除的第二道约束）写进 state.json（后续阶段一律 id 优先定位；id 有记录但没命中 → not_run 不按名字点）。判定文字（轮次失败/402）读**聊天区**。模型轮次失败时读聊天区/会话日志/诊断日志，命中环境受阻信号记 `env_blocked`（附脱敏证据）。`--reuse` 会核实 `repo_head` 与实例一致、A/B 的 `index.html` 还在，不符就重新生成。写 `<E>/space/<setup|personal-setup>/{result.json,state.json}` + 截图 | 0 全过/reuse；1 有步骤未过或环境受阻（TURN_FAILED 命中环境信号时 status=`env_blocked`，如实带码退出 1）；2 用法 |
-| `home` | `--instance`；`--instance-root`；`--evidence-dir`（必填）；`--state <路径>`（可选，默认 `<E>/space/setup/state.json`） | 先落 `running` 占位结果（异常中断也有档），再回首页读「我的应用/空间应用」分区（标题/副标题/计数/行与标记/「我的应用」分区旧说法扫描）→ 全部空间应用入口与页面标题 → A 的本机项（testid=`home-myapp-local-<id>` 统一换算；id 优先，歧义记 `LOCAL_ITEM_AMBIGUOUS`、**id 有记录但没命中记 `LOCAL_ITEM_ID_MISSED`**，都不点击）「打开」（记录点击前目标基线，要求点击后出现**新** webview 目标 + 页签 `[data-testid="topbar-tab"][data-app-id="gen-ui-app-<appId>"][data-active="true"]` 激活；基线拿不到/缺新目标/构建不带页签应用标识 → not_run）→「移除」（计数前后对照；确认框按「移除 <名>」标题核对才点）→ B 行（id 优先；id 有记录但没命中记 `SPACE_ROW_ID_MISSED` 不点击，只有 state 没记录 id 才允许同名唯一兜底，同名多行记 `SPACE_ROW_AMBIGUOUS` 不点击）「发布到本空间」（确认对话框 + 提示 + 徽标；B 起点已发布先撤回，**基线在先撤回之后重取**再对照；发布/撤回窗口内 diag.log 新增 myapps 5xx 或白名单 errorCode（或超时类抛错）→ 该步 `not_run` + `env_blocked` 附脱敏证据；**toast「无法发布」只是旁证，不单独构成环境证据**；目录对照 delta 的 not_run（读失败/缺基线）同样传导到步级）→「撤回发布」→ APPNAME-08：挪走 B 的 `index.html`（先落 `pending-restore.json`，装 SIGINT/SIGTERM 还原兜底）→ 强制 transcript 重挂 → 按 B 卡标题点「保存到空间」（容器须含 B 标题、不含 A 标题，分不清不点）→ 读内联失败文案 → 还原文件（还原事实入结果）。写 `<E>/space/home/result.json` + 截图 | 0 全过（环境受阻段不算硬失败，带 `env_blocked` 落盘）；1 有产品性步骤未过；2 用法 |
+| `home` | `--instance`；`--instance-root`；`--evidence-dir`（必填）；`--state <路径>`（可选，默认 `<E>/space/setup/state.json`） | 先落 `running` 占位结果（异常中断也有档），再回首页读「我的应用/空间应用」分区（标题/副标题/计数/行与标记/「我的应用」分区旧说法扫描）→ 全部空间应用入口与页面标题 → A 的本机项（testid=`home-myapp-local-<id>` 统一换算；id 优先，歧义记 `LOCAL_ITEM_AMBIGUOUS`、**id 有记录但没命中记 `LOCAL_ITEM_ID_MISSED`**，都不点击）「打开」（R1 正向证据 = 点击前页签未激活、点击后 `[data-testid="topbar-tab"][data-app-id="gen-ui-app-<appId>"]` `data-active` 翻为 true + 本应用 webview 载体矩形由零/隐藏变非零 + guest 目标可附着；产品 openAppTabAtom 对已有页签只激活不新开，**不要求新 target**（是否出现新目标只作观察字段）；点击前已激活 → not_run，点击后未激活/载体不可见 → failed，页签/应用标识缺失或 guest 附着失败 → not_run）→「移除」（计数前后对照；确认框按「移除 <名>」标题核对才点）→ B 行（id 优先；id 有记录但没命中记 `SPACE_ROW_ID_MISSED` 不点击，只有 state 没记录 id 才允许同名唯一兜底，同名多行记 `SPACE_ROW_AMBIGUOUS` 不点击）「发布到本空间」（确认对话框 + 提示 + 徽标；B 起点已发布先撤回，**基线在先撤回之后重取**再对照；发布/撤回窗口内 diag.log 新增 myapps 5xx 或白名单 errorCode（或超时类抛错）→ 该步 `not_run` + `env_blocked` 附脱敏证据；**toast「无法发布」只是旁证，不单独构成环境证据**；目录对照 delta 的 not_run（读失败/缺基线）同样传导到步级）→「撤回发布」→ APPNAME-08：挪走 B 的 `index.html`（先落 `pending-restore.json`，装 SIGINT/SIGTERM 还原兜底）→ 强制 transcript 重挂 → 按 B 卡标题点「保存到空间」（容器须含 B 标题、不含 A 标题，分不清不点）→ 读内联失败文案 → 还原文件（还原事实入结果）。写 `<E>/space/home/result.json` + 截图 | 0 全过（环境受阻段不算硬失败，带 `env_blocked` 落盘）；1 有产品性步骤未过；2 用法 |
 | `personal` | 同 home 的三个必填；`--project-id <编号>`（个人空间里它自己的项目）；`--personal-space-name`（默认 `我的空间`）；`--reuse`（同样经校验） | 切到个人空间（合成指针序列，键盘兜底仅在焦点条目 kind/name 匹配时回车）→ 首页读数（APPNAME-06 个人半边）→ 有项目就进项目探输入框网关：模型 402（POLO_INSUFFICIENT_CREDIT，输入框被「余额不足」横幅取代）或环境受阻信号 → setup 记 not_run 带环境原因；网关干净才跑两轮生成与保存。写 `<E>/space/personal/{result.json,state.json}` | 0（读数完成；setup 因环境 not_run 也算 0，result 里注明）；1 真失败；2 用法 |
 | `member` | `--a-instance`；`--a-instance-root`（所有者）；`--b-instance`；`--b-instance-root`（成员）；`--evidence-dir`（必填）；`--state <路径>`（可选，默认所有者 setup 状态）；`--enterprise-space-name`（默认 `验收企业（POL-324）`） | 先落 `running` 占位，整段 try/catch（异常也写结果）。所有者侧确保 B 未发布、A 在本机（行/本机项均 id 优先、歧义与 id 未命中都不点击；缺就回会话免费重存）→ 成员侧切回企业空间（当前空间标签读不到/切不回都记 `SPACE_LABEL_UNVERIFIED`，目录读数不作判定证据）→ 发布前目录**稳定**快照（照录原始读数）→ 所有者发布 B（环境受阻只认 diag/超时，toast 仅旁证）→ 成员再读目录，两步判定由 `judgeMemberPhaseVerdicts` 用 **setup 生成应用之前的 `state.directory_baseline`** 组装：基线缺失 → 两步 not_run（`BASELINE_UNAVAILABLE`）；本轮「唯一」名在基线里已存在 → not_run（`BASELINE_PREMISE_BROKEN`）；**发布前泄漏（failed）优先于 after 缺失**，不被环境标记掩盖；发布生效面被服务端挡（带状态证据）时 after 失败降级 not_run → 收尾（B 已发布才撤回，行有歧义/id 未命中不动）。写 `<E>/space/member/result.json` + member-before/after 截图 | 0 保密半边过（发布被环境挡时发布生效面由 conclude-space 记 not_run）；1 泄漏或读数矛盾；2 用法 |
 | `conclude-space` | `--evidence-dir <E>`（必填） | 读 `<E>/space/{setup,home,personal,member}/result.json` 与 `setup/state.json`、`personal/state.json`，先做**绑定校验**（每个阶段结果的 `generated_at ≥ setup.saved_at`、`repo_head`/`session_id` 与 setup 一致，否则该阶段按旧遗留文件处理 → 相关场景 not_run），再对 APPNAME-02/03/05/06/08/09 逐个给结论（判定在 lib 的 `judgeSpaceScenario`，纯函数、分段三态组合），绑定结果写进 conclusions.json 的 `bindings` 字段。写 `<E>/space/conclusions.json` | 0 写出；1/2 同上 |
@@ -451,12 +451,14 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts conclude-space 
   not_run；本轮行找不到 → failed。
 - **APPNAME-03**：目录标题=「空间应用」、全部空间应用入口与页面标题（入口缺失 → not_applicable）、
   旧说法扫描**只扫「我的应用」分区**（分区不在 → not_applicable；扫描读失败 → not_run）。
-- **APPNAME-05**：四段独立三态——本机打开（必须新 target + 页签激活证据，基线拿不到/缺失
-  not_run）、本机移除（计数减一）、发布入目录、撤回出目录（都按发布前目录基线差值对照，
-  读失败/缺基线 not_run 且传导到步级）。环境受阻**只认带状态的证据**：diag 命中（status ≥ 500
-  或白名单 errorCode）或超时类抛错 → not_run（`env_blocked`，附脱敏证据）；**toast「无法发布」
-  只是旁证**，没有带状态证据时按产品 failed；其余失败照 failed。「我的应用」分区
-  present/loading/error 任一异常 → 场景判 not_run 不判 failed。
+- **APPNAME-05**：四段独立三态——本机打开（R1：页签激活翻转 + 载体非零 + guest 健康；
+  点击前已激活 → not_run，点击后未激活/载体不可见 → failed）、本机移除（计数减一）、
+  发布入目录、撤回出目录（都按发布前目录基线差值对照，读失败/缺基线 not_run 且传导到步级）。
+  环境受阻**只认带状态的证据**：diag 命中（status ≥ 500 或白名单 errorCode，含 402/credit
+  类）、传输类抛错（CDP 连接类）、或「等待超时 + diag 命中」→ not_run（`env_blocked`，附脱敏
+  证据，且只在动作未过时附加）；等待超时无 diag → 证据不足 not_run（不贴环境标签）；
+  **toast「无法发布」只是旁证**，没有带状态证据时按产品 failed；其余失败照 failed。
+  「我的应用」分区 present/loading/error 任一异常 → 场景判 not_run 不判 failed。
 - **APPNAME-06**：三段——企业（副标题 + 行上发布入口）/ 个人副标题 / 个人无发布入口。
   个人副标题段不依赖 setup、不被绑定校验门控压住（副标题错 → failed）；绑定失败只门控
   「个人无发布入口」段。个人空间 0 行（如 402 环境）→ 该段 not_run 并注明原因（写明实际
@@ -494,11 +496,14 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts conclude-space 
 | `APP_CARD_NOT_FOUND` / `APP_B_NOT_DISTINCT` / `APP_A_NOT_FOUND` | 应用卡片没等到 / B 不独立 / A 没生成 | 否 |
 | `SAVE_DEVICE_BUTTON_NOT_FOUND` / `SAVE_SPACE_BUTTON_NOT_FOUND` | 卡片保存按钮没点到 | 否 |
 | `LOCAL_ITEM_NOT_FOUND` | 「我的应用」里没有 A 的本机项（可能上一轮已移除） | 否 |
-| `LOCAL_ITEM_AMBIGUOUS` | 同名本机项多行且 id 未命中：不猜行，打开/移除记 not_run | 否（歧义不判） |
+| `LOCAL_ITEM_AMBIGUOUS` | 同名本机项多行且 state 没记录 id：不猜行，打开/移除记 not_run | 否（歧义不判） |
 | `SPACE_ROW_NOT_FOUND` | 「我的应用」里没有 B 的空间保存行 | 否 |
 | `SPACE_ROW_AMBIGUOUS` | 同名空间行多行且 state 没记录 id：不猜行，发布/撤回/收尾记 not_run，不点击 | 否（歧义不判） |
 | `LOCAL_ITEM_ID_MISSED` / `SPACE_ROW_ID_MISSED` | 本轮记录的本机项 id / 行 id 没命中：**不按名字点另一行**，对应动作记 not_run | 否（绑定断掉不猜） |
-| `LOCAL_OPEN_NO_NEW_TARGET` / `LOCAL_OPEN_BASELINE_UNAVAILABLE` | 点「打开」后没有新 webview 目标 / 点击前目标基线没拿到——打开证据不成立 → not_run | 否（证据不足） |
+| `LOCAL_OPEN_ALREADY_ACTIVE` / `LOCAL_OPEN_GUEST_UNHEALTHY` / `LOCAL_OPEN_BASELINE_UNAVAILABLE` | 点「打开」前页签已是激活态（无可观察效果）/ guest 目标附着失败 / 点击前基线拿不到（旧字段）——打开证据不成立 → not_run | 否（证据不足） |
+| `LOCAL_OPEN_NO_NEW_TARGET` | （旧字段）曾把「新 webview 目标」当硬性判据——产品对已有页签只激活不新开，已改为激活翻转证据；新结果不再产生此码 | 否 |
+| `LOCAL_OPEN_CARRIER_NOT_VISIBLE` / `TAB_NOT_ACTIVE` | 页签激活了但载体矩形仍为零/找不到 webview / 点击后页签仍未激活——产品问题 → failed | 否 |
+| `STEP_TIMEOUT_EVIDENCE_INSUFFICIENT` | 步骤等待超时但窗口内无 diag 命中：按证据不足 not_run，不贴环境标签（R4） | 否（证据不足） |
 | `TOPBAR_TAB_MARKERS_MISSING` / `TOPBAR_TAB_APP_ID_MISSING` / `TAB_ID_NOT_FOUND` / `TAB_NOT_ACTIVE` | 页签激活证据：页面没有 topbar-tab（构建不带页签标识）/ 有页签但都没有 data-app-id（构建不带页签应用标识）/ 没有本应用的 data-app-id / 页签在但未激活 | 前三个否（证据不足）；`TAB_NOT_ACTIVE` 是产品问题 |
 | `SPACE_LABEL_UNVERIFIED` | 成员当前空间标签读不到或切不回企业空间：目录读数不作判定证据 | 否（证据不足） |
 | `DIRECTORY_READ_FAILED` / `BASELINE_UNAVAILABLE` / `BASELINE_PREMISE_BROKEN` / `NAME_MISSING` / `AFTER_READ_MISSING` | 目录分区读失败 / setup 没记录生成前目录基线 / 本轮「唯一」名在基线里已存在 / 应用名缺失 / 发布后目录没读到——对应目录判定记 not_run（不再空态放过） | 否（证据不足） |
@@ -525,8 +530,9 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts conclude-space 
   `file://…/genui-apps/<appId>/index.html?poloCard=…`。
 - **空间保存行**：`home-myapp-card` 带 `data-identity-key="<myApps行id>"`——**行操作
   testid 用的是 myapps 行 id，不是会话里的 genui appId**（两者不同，实测教训）。
-  setup 保存成功后回首页读一次把本轮 B 的行 id 记进 state.json；后续阶段一律 id 优先、
-  同名唯一兜底，**同名多行且 id 未命中 = `SPACE_ROW_AMBIGUOUS` → not_run 不点击**
+  setup 保存成功后回首页读一次把本轮 B 的行 id 记进 state.json；后续阶段一律 id 优先——
+  **id 有记录但没命中 = `SPACE_ROW_ID_MISSED` → not_run 不点击（绝不按名字点另一行）**；
+  只有 state 没记录 id 才允许同名唯一兜底，同名多行 = `SPACE_ROW_AMBIGUOUS` → not_run
   （历史同名已发布行真实存在过，曾靠硬编码 UUID 排除——已去掉）。
   徽标 `home-myapp-badge-saved-<id>`（已保存到空间）与 `home-myapp-badge-<id>`
   （已发布/未发布）；按钮 `home-myapp-publish-<id>`（发布到本空间，仅企业且未发布）、
