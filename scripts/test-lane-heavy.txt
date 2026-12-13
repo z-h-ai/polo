@@ -1,0 +1,14 @@
+# POO-344 — gating heavy lane (lane 2): sequential, 60s per-test timeout.
+# 这些文件在并行 sweep 下会资源型 flake，但在串行 + 60s 下稳定通过（2026-12-13 实测）。
+packages/server-core/src/sessions/__tests__/app-decision.test.ts
+apps/electron/src/main/__tests__/app-sdk-publish.test.ts
+apps/cli/src/credential-reflection.integration.test.ts
+packages/pi-agent-server/src/__tests__/host-completion.test.ts
+packages/server-core/src/sessions/project-model-context.acceptance.test.ts
+packages/server-core/src/sessions/request-user-input-acceptance.test.ts
+packages/server-core/src/runtime/__tests__/canonical-skill-turns.test.ts
+packages/server-core/src/sessions/__tests__/app-decision-upload.test.ts
+packages/shared/src/admin/__tests__/support-configuration.test.ts
+apps/electron/src/main/local-app-runtime/__tests__/manager.test.ts
+apps/electron/src/main/local-app-runtime/__tests__/scoped-registry.test.ts
+apps/electron/src/renderer/components/app-shell/input/structured/QuestionRequest.test.tsx

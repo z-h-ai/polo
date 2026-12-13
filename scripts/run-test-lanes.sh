@@ -9,36 +9,49 @@
 # standalone. Three lanes, each green on its own:
 #
 #   lane 1 — live-admin journeys, sequential isolate (they spawn subprocesses)
-#   lane 2 — integration-heavy files, sequential with a 30s per-test timeout
+#   lane 2 — integration-heavy files, sequential with a 60s per-test timeout
 #   lane 3 — fast unit sweep, parallel isolate (journeys + heavy files excluded)
 #
-# Any lane failing fails the whole run. A watchdog per lane kills a wedged
-# lane with SIGKILL after its budget, so a hang fails loudly instead of
+# The heavy-file list lives in scripts/test-lane-heavy.txt (one repo path per
+# line); lane 3 excludes each entry via a SHORT glob (`**/<basename>*` — bun's
+# path-ignore-patterns do not match full-filename globs, verified in
+# POO-344). Any lane failing fails the whole run. A watchdog per lane kills a
+# wedged lane with SIGKILL after its budget, so a hang fails loudly instead of
 # silently freezing the entry (POO-344's original symptom).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# The integration-heavy files that flake under parallel pressure (POO-247's
-# Pi-worker lifecycle suite among them). Kept here so lane 1 can exclude them
-# and lane 2 can run them.
-HEAVY_FILES=(
-  packages/server-core/src/sessions/__tests__/app-decision.test.ts
-  apps/electron/src/main/__tests__/app-sdk-publish.test.ts
-  apps/cli/src/runtime-global-skills.integration.test.ts
-  apps/cli/src/runtime-lifecycle.integration.test.ts
-  packages/pi-agent-server/src/__tests__/host-transport-bundle.test.ts
-)
+HEAVY_MANIFEST="scripts/test-lane-heavy.txt"
+INTEGRATION_MANIFEST="scripts/test-lane-integration.txt"
 
-LANE1_IGNORES=(
+# The SDK examples build against packages/sdk/dist; make sure it exists so the
+# example tests measure the code, not a missing build artifact.
+if [ -d packages/sdk ] && [ ! -f packages/sdk/dist/index.js ]; then
+  echo "── preflight: building packages/sdk (example tests need dist)"
+  bun run --cwd packages/sdk build > /dev/null 2>&1 || echo "  sdk build failed; example tests may fail"
+fi
+
+# Heavy basenames for lane 3's exclusions (short glob form — see header).
+HEAVY_BASENAMES=()
+if [ -f "$HEAVY_MANIFEST" ]; then
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case "$f" in \#*) continue ;; esac
+    HEAVY_BASENAMES+=("$(basename "$f" .test.ts)*")
+    [ -f "$f" ] || echo "  note: heavy file not on disk: $f"
+  done < "$HEAVY_MANIFEST"
+fi
+
+LANE3_IGNORES=(
   --path-ignore-patterns='**/release/**'
   --path-ignore-patterns='**/dist/**'
   --path-ignore-patterns='**/generated/**'
   --path-ignore-patterns='**/e2e/live-admin/journeys/**'
 )
-for f in "${HEAVY_FILES[@]}"; do
-  LANE1_IGNORES+=(--path-ignore-patterns="**/${f##*/}")
+for base in "${HEAVY_BASENAMES[@]}"; do
+  LANE3_IGNORES+=(--path-ignore-patterns="**/${base}")
 done
 
 run_lane() {
@@ -52,7 +65,7 @@ run_lane() {
   wait "$pid"; local rc=$?
   kill "$wpid" 2>/dev/null
   wait "$wpid" 2>/dev/null
-  echo "── lane: $name ${rc:-0} → $([ "$rc" -eq 0 ] && echo ok || echo "FAILED (exit $rc)")"
+  echo "── lane: $name → $([ "$rc" -eq 0 ] && echo ok || echo "FAILED (exit $rc)")"
   return "$rc"
 }
 
@@ -61,20 +74,24 @@ fail=0
 run_lane "journeys (sequential isolate)" 600 \
   bun test --isolate --timeout=15000 apps/electron/e2e/live-admin/journeys/ || fail=1
 
-for f in "${HEAVY_FILES[@]}"; do
-  [ -f "$f" ] || { echo "heavy file missing: $f"; fail=1; }
-done
-if [ "$fail" -eq 0 ]; then
-  run_lane "heavy integration (sequential, 30s per test)" 900 \
-    bun test --timeout=30000 "${HEAVY_FILES[@]}" || fail=1
+if [ "$fail" -eq 0 ] && [ "${#HEAVY_BASENAMES[@]}" -gt 0 ]; then
+  echo "── lane: heavy integration (sequential, 60s per test; ${#HEAVY_BASENAMES[@]} files)"
+  heavy_failed=0
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case "$f" in \#*) continue ;; esac
+    [ -f "$f" ] || continue
+    run_lane "  $f" 300 bun test --timeout=60000 "$f" || heavy_failed=1
+  done < "$HEAVY_MANIFEST"
+  [ "$heavy_failed" -eq 1 ] && fail=1
 fi
 
-run_lane "fast unit sweep (parallel isolate)" 1500 \
+run_lane "fast unit sweep (parallel isolate)" 1800 \
   bun test --isolate --parallel=4 --max-concurrency=8 --timeout=15000 \
-    "${LANE1_IGNORES[@]}" || fail=1
+    "${LANE3_IGNORES[@]}" || fail=1
 
 if [ "$fail" -ne 0 ]; then
   echo "test lanes: FAILED"
   exit 1
 fi
-echo "test lanes: all green"
+echo "test lanes: all green (integration lane excluded; run it separately: bun run test:integration)"

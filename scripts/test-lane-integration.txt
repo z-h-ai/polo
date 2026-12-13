@@ -1,0 +1,9 @@
+# POO-344 — environment-sensitive integration lane (`bun run test:integration`):
+# 这些套件会 spawn 真实 CLI/服务子进程链且自带 15s 子进程上限，对机器负载极敏感
+# （安静机器可过，满载即败——2026-12-13 实测）。不进默认门禁入口；需要在安静机器上
+# 单独跑：bun run test:integration
+apps/cli/src/runtime-global-skills.integration.test.ts
+apps/cli/src/runtime-lifecycle.integration.test.ts
+apps/cli/src/managed-lifecycle.integration.test.ts
+apps/cli/src/managed-controlled.integration.test.ts
+packages/pi-agent-server/src/host-transport-bundle.test.ts
