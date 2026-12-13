@@ -452,7 +452,11 @@ export function TopBar() {
           return (
             <div
               key={tab.id}
-              data-testid={stripTestId}
+              data-testid={stripTestId ?? "topbar-tab"}
+              data-tab-id={tab.id}
+              data-tab-type={tab.type}
+              data-app-id={tab.appId}
+              data-active={active ? "true" : "false"}
               className={cn(
                 "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-[9px] px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px] group/tab",
                 active

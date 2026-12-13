@@ -25,7 +25,10 @@
  *   is still signed in (POO-227, third round: the failure event must carry
  *   no account hash, the event after it the signed-in account's again), and
  *   the settings toggle through its production RPC channel — off stops the
- *   envelopes, on resumes them.
+ *   envelopes AND the mirror (one batch is queued while on, the toggle stays
+ *   off past the mirror's 10 s flush interval, and neither the queued batch
+ *   nor the off-window captures reach the recorder: CERR-03 with the
+ *   POO-343 review P2-4 hold), on resumes them.
  * - `unconfigured`: no ingest URL. The app works as usual — the login page,
  *   a refused and an accepted sign-in — while the receiver sees nothing.
  * - `queue-stage`: the ingest URL is a closed port; one capture lands in the
@@ -55,6 +58,10 @@ import { readDiagTail, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { registerCoreRpcHandlers } from '@polo-ai/server-core/handlers/rpc'
 import { WsRpcServer } from '@polo-ai/server-core/transport'
 import * as Sentry from '@sentry/electron/main'
+// The packaged-build signal the mirror and the logger module resolve (round 2,
+// item 10: the HandlerDeps stub now reports the real value instead of a stale
+// `true`).
+import { isDebugMode } from '../../src/main/logger'
 import { registerSystemGuiHandlers } from '../../src/main/handlers/system'
 import { registerShellBridge } from '../../src/main/shell-bridge'
 import type { HandlerDeps } from '../../src/main/handlers/handler-deps'
@@ -211,7 +218,14 @@ function createHandlerDependencies(): HandlerDeps {
       resourcesPath: process.cwd(),
       isPackaged: false,
       appVersion: app.getVersion(),
-      isDebugMode: true,
+      // Round 2 (item 10): the real signal, not a stale `true` — with
+      // POLO_AI_IS_PACKAGED=true (what the runner launches this host with)
+      // this is false, exactly as a packaged build reports. Note: the
+      // session manager's debug-mode payload
+      // (SessionManager: `debugMode: _platform?.isDebugMode ? … : undefined`)
+      // therefore becomes undefined in e2e runs, matching a packaged build;
+      // no e2e assertion reads it.
+      isDebugMode,
       logger,
       systemDarkMode: () => false,
       imageProcessor: { getMetadata: async () => null, process: async () => Buffer.from('') },
@@ -398,6 +412,36 @@ async function readFixtureEnvelopes(): Promise<{ requestCount: number; envelopes
   return await response.json() as { requestCount: number; envelopes: RecordedEnvelope[] }
 }
 
+/** How many `/api/client-errors` mirror POSTs the fixture has received (POO-343). */
+async function readClientErrorsCount(): Promise<number> {
+  const response = await fetch(`${fixtureBaseUrl}/__e2e/client-errors`)
+  if (!response.ok) throw new Error(`Client-errors read refused: ${response.status}`)
+  const body = await response.json() as { posts: unknown[] }
+  return body.posts.length
+}
+
+/**
+ * Wait until the mirror's post count has held still: a batch already in
+ * flight when the toggle flips must have landed before the off-window's
+ * before/after comparison means anything.
+ */
+async function waitForMirrorQuiet(quietMs = 2_000, timeoutMs = 15_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let stableSince = Date.now()
+  let last = await readClientErrorsCount()
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 200))
+    const current = await readClientErrorsCount()
+    if (current !== last) {
+      last = current
+      stableSince = Date.now()
+      continue
+    }
+    if (Date.now() - stableSince >= quietMs) return last
+  }
+  throw new Error(`The mirror did not fall quiet within ${timeoutMs}ms (last post count ${last})`)
+}
+
 async function fixtureHasEvent(fragment: string): Promise<boolean> {
   const { envelopes } = await readFixtureEnvelopes()
   return envelopes.some(envelope => envelope.events.some(event => JSON.stringify(event).includes(fragment)))
@@ -471,6 +515,38 @@ async function runReporting(): Promise<void> {
   await evaluate(`console.error(${JSON.stringify(CONSOLE_LINE)})`)
   await waitForEventAtReceiver('the console.error event at the receiver', CONSOLE_MARKER)
 
+  // POO-343 review round 2 (N1/N2, item 10): electron-level coverage of the
+  // logged_error mirror, through the REAL electron-log this host loaded (the
+  // mirror is installed at import in packaged mode). A path-bearing Error
+  // produces exactly one record with a pathless summary; the page-crafted
+  // errorHandler IPC command — the shape electron-log's main handler feeds
+  // processMessage — produces none.
+  const mirrorProbe = new Error("EACCES: permission denied, open '/Users/alice/Projects/secret/notes.md'")
+  ;(mirrorProbe as { code?: string }).code = 'EACCES'
+  log.error('e2e logged_error probe', mirrorProbe)
+  ;(log as unknown as { processMessage: (message: Record<string, unknown>) => void }).processMessage({
+    cmd: 'errorHandler',
+    error: { message: 'forged renderer error token=e2e-forged-token-0123456789', code: 'E2E_FORGED' },
+    errorName: 'E2EForged',
+  })
+  const loggedErrors = readDiagTail(500)
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(record => record.event === 'logged_error')
+  const probeRecords = loggedErrors.filter(record => (record.errorSummary as string).includes('e2e logged_error probe'))
+  if (probeRecords.length !== 1) {
+    throw new Error(`Expected exactly one logged_error record for the mirror probe, got ${probeRecords.length}: ${JSON.stringify(loggedErrors).slice(0, 400)}`)
+  }
+  const probeSummary = probeRecords[0]!.errorSummary as string
+  if (!probeSummary.includes('errno=EACCES')) throw new Error(`The mirror probe summary is not pathless: ${probeSummary}`)
+  if (probeSummary.includes('/Users/alice') || probeSummary.includes('notes.md') || probeSummary.includes('stack')) {
+    throw new Error(`The mirror probe summary carries path or stack content: ${probeSummary}`)
+  }
+  const forgedRecords = loggedErrors.filter(record =>
+    JSON.stringify(record).includes('E2E_FORGED') || (record.errorSummary as string).includes('forged renderer error'))
+  if (forgedRecords.length !== 0) {
+    throw new Error(`The forged errorHandler command minted logged_error record(s): ${JSON.stringify(forgedRecords)}`)
+  }
+
   // OBS-RPT-03 (main side): the production uncaughtException handler forwards
   // its secrets through the scrubbing pipeline.
   setTimeout(() => { throw new Error(`main uncaught password=${MAIN_UNCAUGHT_SECRET} 验证码：${FAKE_VERIFICATION_CODE}`) }, 0)
@@ -528,14 +604,30 @@ async function runReporting(): Promise<void> {
   if (!refusedNonBoolean || !isErrorReportingEnabled()) {
     throw new Error(`setErrorReportingEnabled accepted a non-boolean (refused: ${refusedNonBoolean}, enabled: ${isErrorReportingEnabled()})`)
   }
-  const beforeOff = await waitForQuietReceiver()
+  const mirrorBeforeOff = await waitForMirrorQuiet()
+  // POO-343 review (P2-4): give CERR-03 real coverage — one capture while
+  // still ON queues a mirror batch (below the batch size, so its 10 s flush
+  // timer is armed and nothing has left yet), then the toggle goes off and
+  // STAYS off past the mirror's flush interval. A queued batch whose timer
+  // fires while off must find the queue dropped; the off-window captures
+  // must never be enqueued. The recorder's counts after the hold prove both.
+  Sentry.captureException(new Error('mirror queued just before toggle off'))
+  await waitForQuietReceiver()
+  const envelopesBeforeOff = (await readFixtureEnvelopes()).requestCount
+  const mirrorPostsBeforeOff = await readClientErrorsCount()
   await setReportingThroughProductionChannel(false)
   Sentry.captureException(new Error(`captured while toggle off password=${TOGGLE_OFF_SECRET}`))
   await evaluate(`console.error('renderer console while toggle off token=${TOGGLE_OFF_SECRET}')`)
-  await new Promise(resolve => setTimeout(resolve, 1_500))
+  // The hold: longer than ERROR_EVENT_SINK_FLUSH_INTERVAL_MS (10 s), so a
+  // queued batch's timer fires inside the off window.
+  await new Promise(resolve => setTimeout(resolve, 11_500))
   const afterOff = (await readFixtureEnvelopes()).requestCount
-  if (afterOff !== beforeOff) {
-    throw new Error(`Envelopes left while the toggle was off: ${beforeOff} -> ${afterOff}`)
+  if (afterOff !== envelopesBeforeOff) {
+    throw new Error(`Envelopes left while the toggle was off: ${envelopesBeforeOff} -> ${afterOff}`)
+  }
+  const mirrorAfterOff = await readClientErrorsCount()
+  if (mirrorAfterOff !== mirrorPostsBeforeOff) {
+    throw new Error(`Client-error batches left while the toggle was off: ${mirrorPostsBeforeOff} -> ${mirrorAfterOff}`)
   }
   // On again: reporting resumes.
   await setReportingThroughProductionChannel(true)

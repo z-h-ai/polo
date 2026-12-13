@@ -21,6 +21,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { dirname, join } from 'node:path';
 import { CONFIG_DIR } from '../config/paths.ts';
 import { setAdminRequestObserver, type AdminRequestFailureObservation } from '../admin/client.ts';
+import { CLIENT_ERRORS_PATH } from '../admin/types.ts';
 import { coerceDiagField, type DiagFieldValue } from './sanitize.ts';
 import { recordRecentAdminFailure } from './recent-failures.ts';
 
@@ -71,7 +72,13 @@ const EVENT_FIELDS = {
   // POO-222 K4 (OBS-RPT-05): one line at startup recording whether the
   // reporting endpoint is configured and whether the user's toggle is on —
   // answers "why is nothing being reported" without opening a debugger.
-  error_reporting_status: ['configured', 'enabled'],
+  // POO-343: `sink` says whether the polo-admin client-error mirror has
+  // somewhere to send to — `configured` (a resolvable admin URL),
+  // `unconfigured` (readable config without a URL: the mirror stays inert)
+  // or `pending` (POO-343 review P3: the config could not be read yet at
+  // startup, the mirror queues for a lazy re-resolution) — so the
+  // diagnostics page can answer "why does the server see no client errors".
+  error_reporting_status: ['configured', 'enabled', 'sink'],
   // POO-222 K4: "back up and reset" outcome. Counts and codes only — never
   // the backup paths or any store content.
   credential_store_reset: ['ok', 'errorCode', 'backupCount'],
@@ -98,6 +105,21 @@ const EVENT_FIELDS = {
   // (corrupt-header / target-exists-no-journal / diverged-kept-for-human / …)
   // or `pending-agent-resume` (an armed answer→resume kept the session busy).
   personal_history_migration: ['migrated', 'skipped', 'busy', 'conflicts', 'durationMs', 'reason'],
+  // POO-343: one batch of mirrored client-error events was dropped (refused
+  // or unreachable polo-admin). Counts and codes only — never the events
+  // themselves, which were already scrubbed but are not retried either.
+  // POO-343 review (P3): the counts have the sink's own field names —
+  // `droppedEvents` is the batch lost with a failed flush, `rejected` the
+  // events the server refused per its 202 receipt. `suppressedCount` stays
+  // reserved for the coalescer's own closure records (the count of folded
+  // identical records below), so the two meanings never collide in one
+  // family.
+  error_event_sink_failed: ['errorCode', 'status', 'rejected', 'droppedEvents'],
+  // POO-343: an error-level main-process log entry, mirrored into the
+  // diagnostic log in production builds (the debug file log does not exist
+  // there). `scope` is the electron-log scope, `errorSummary` a scrubbed,
+  // truncated summary — counts and codes only, never a stack.
+  logged_error: ['scope', 'errorCode', 'errorSummary', 'suppressedCount'],
 } as const;
 
 /**
@@ -113,6 +135,13 @@ export const COALESCE_KEY_FIELDS = {
   attachment_store_failed: ['stage', 'errorCode', 'isProjectSession'],
   project_file_upload_failed: ['stage', 'errorCode'],
   credential_proxy_rejected: ['status', 'reason'],
+  // POO-343: one signature per (code, status) — the same refusal of the same
+  // endpoint folds; a different answer does not.
+  error_event_sink_failed: ['errorCode', 'status'],
+  // POO-343: two `logged_error` records fold only when both the scope and the
+  // scrubbed summary match — different errors stay apart, a flood of the same
+  // error is bounded by the per-family budget.
+  logged_error: ['scope', 'errorSummary'],
 } as const;
 
 /** A coalescing window: 60 seconds per signature. */
@@ -288,6 +317,15 @@ function clampInteger(value: number | undefined, fallback: number, min: number, 
 
 function recordAdminRequestFailure(observation: AdminRequestFailureObservation): void {
   try {
+    // POO-343 review (P1-1): the client-error mirror's own failures are the
+    // sink's background traffic, not "the request that went wrong for the
+    // user". They must not enter the recent-failure ring (50 mirror failures
+    // during an incident would evict the real failures, and the feedback
+    // preview would offer the mirror's request id), and the sink already
+    // writes its own dedicated `error_event_sink_failed` record per dropped
+    // batch, so the generic `admin_request_failed` record would only
+    // duplicate it.
+    if (observation.method.toUpperCase() === 'POST' && observation.pathTemplate === CLIENT_ERRORS_PATH) return;
     recordRecentAdminFailure(observation);
     writeDiagEvent({ event: 'admin_request_failed', ...observation });
   } catch {
