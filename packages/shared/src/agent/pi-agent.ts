@@ -147,7 +147,9 @@ import {
   buildToolCatalog,
   type ToolResult as SessionToolResult,
   type OnDemandToolsContext,
+  type OnDemandSkillDetail,
 } from '@polo-ai/session-tools-core';
+import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
 import { getPermissionModeDiagnostics } from './mode-manager.ts';
 
@@ -275,6 +277,9 @@ export function extractMentionedSessionTools(
  *   name session tools (polo-create-app's description mentions
  *   `render_ui` / `generate_app`) — a plain "你好" must never preload them.
  * - `<skill_catalog>` (provider-side catalogs) lists skill/tool names.
+ * - `<skill_hints>` (POO-350 U3) quotes skill descriptions for the same
+ *   reason — BaseAgent.chat keeps it out of the scan texts; this strip is the
+ *   defensive second layer.
  * - `<branch_seed_context>` / `<session_transfer_summary>` /
  *   `<conversation_recovery>` / `<session_recovery_context>` replay past
  *   transcript that no longer reflects THIS turn's intent.
@@ -283,6 +288,7 @@ export function extractPreloadScannableText(rawMessage: string): string {
   return rawMessage
     .replace(/<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>/g, ' ')
     .replace(/<skill_catalog>[\s\S]*?<\/skill_catalog>/g, ' ')
+    .replace(/<skill_hints>[\s\S]*?<\/skill_hints>/g, ' ')
     .replace(/<branch_seed_context>[\s\S]*?<\/branch_seed_context>/g, ' ')
     .replace(/<session_transfer_summary>[\s\S]*?<\/session_transfer_summary>/g, ' ')
     .replace(/<conversation_recovery>[\s\S]*?<\/conversation_recovery>/g, ' ')
@@ -315,6 +321,47 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'polo_image_batch',
   'polo_publish_airdrop',
 ]);
+
+/**
+ * POO-350 U3 — Pi-specific description supplements for session tools whose
+ * usage guidance was moved OUT of the compact system prompt (## Browser Tools,
+ * ## LLM Tool (`call_llm`), ## Session Self-Management, ## Source Templates).
+ *
+ * When the context-on-demand flow is active, the compact prompt no longer
+ * carries those sections, so each tool's key operating points ride INSTEAD in
+ * the tool definition itself (`buildSessionToolDefs` appends these to
+ * `description`) — they enter `body.tools` the moment the model loads the tool
+ * via `load_tools`, with no dependency on reading host-machine docs. The keys
+ * are BARE tool names; values are appended verbatim.
+ *
+ * Shared contract, untouched: `SESSION_TOOL_DEFS` / `TOOL_DESCRIPTIONS` in
+ * session-tools-core stay byte-for-byte identical — this map only patches the
+ * Pi proxy copies, and ONLY while the on-demand flow is active. The
+ * `<tool_catalog>` summaries are unaffected (they read the description's first
+ * sentence, which these trailing supplements never change).
+ */
+const ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS: Record<string, string> = {
+  browser_tool: `Key operating points (the compact prompt carries no full Browser Tools section):
+- Core loop: \`open\` → \`navigate <url>\` → \`snapshot\` → \`click\`/\`fill\`/\`select\` on the returned @e refs.
+- Batch commands with semicolons in string mode (\`fill @e1 x; fill @e2 y; click @e3\`); a batch stops after navigation commands. Array mode preserves raw arguments exactly (recommended for semicolons, tabs, newlines).
+- Prefer \`snapshot\` over \`screenshot\` for element interaction, and re-run \`snapshot\` after every navigation — refs change with the DOM.
+- \`suggest <sub-step>\` asks a fast dual-model layer to locate a planned sub-step on the current snapshot; it is read-only — verify the suggested ref, then run the command yourself.
+- Run \`browser_tool --help\` whenever you are unsure about syntax or which commands exist.
+- Lifecycle when done: \`close\` destroys the window, \`release\` dismisses the agent overlay but leaves the page to the user, \`hide\` preserves state so \`open\` re-shows it instantly.`,
+  call_llm: `Key operating points (the compact prompt carries no full LLM Tool section):
+- It is a SINGLE completion: no tools, no multi-turn, and it never sees this conversation's history.
+- Best for batch/parallel processing, structured extraction (\`outputSchema\` guarantees JSON output), large files via \`attachments\` (content is loaded for you, off your context), and deep reasoning on a self-contained subtask via \`model\`.
+- If the subtask needs file/shell tools, delegate to a subagent (spawn_session) instead; if it needs this conversation's context, handle it yourself.`,
+  set_session_labels: `Key operating points (the compact prompt carries no full Session Self-Management section):
+- Labels come in two shapes: boolean (presence-only) labels are a plain ID (e.g. "bug"); valued labels use the \`id::value\` form and are only valid when the label declares a \`valueType\` — \`number\` accepts decimals only (no scientific notation), \`date\` requires \`YYYY-MM-DD\` (or \`YYYY-MM-DDTHH:mm\`), \`string\` accepts anything.
+- Setting labels triggers \`LabelAdd\`/\`LabelRemove\` automation events; a per-entry rejection names the offending entry (unknown base ID, value on a boolean label, or a value that does not match the declared \`valueType\`).`,
+  list_sessions: `Key operating points (the compact prompt carries no full Session Self-Management section):
+- Filter first, then detail: narrow with status/label/search instead of a high-limit full scan, and call \`get_session_info\` for the full picture of one session (list-then-detail).`,
+  render_template: `Key operating points (the compact prompt carries no full Source Templates section):
+- Workflow: fetch the data from the source → call \`render_template\` with the source slug, template ID and shaped data → output an \`html-preview\` block with the returned path as \`"src"\`.
+- Available templates and their expected data shapes are documented in the source's \`guide.md\` "Templates" section.
+- Soft validation: templates declare required fields — a missing field still renders, but the result carries warnings; fix and re-render if needed.`,
+};
 
 /**
  * Map a transport `err.code` to an agent-facing string for `browser_tool` failures.
@@ -540,6 +587,15 @@ export class PiAgent extends BaseAgent {
   // and each turn intersects it with the CURRENT eligible set so revoked
   // capabilities drop out at send time.
   private _loadedSessionTools: string[] = [];
+
+  // POO-350 U3: THIS turn's available skill snapshot (effective bundled +
+  // canonical, as assembled by BaseAgent.chat) plus its local-Skills policy
+  // bit. Set at the start of every on-demand chat turn; `load_tools({ skills })`
+  // resolves against STRICTLY this snapshot — slugs outside it are reported as
+  // missing and no unavailable skill is ever leaked. Null while the flow is
+  // inactive (no skill lookup exists then).
+  private _currentTurnSkills: import('../skills/types.ts').LoadedSkill[] | null = null;
+  private _currentTurnLocalSkillsAllowed = false;
 
   // RPC request counter for unique IDs
   private rpcIdCounter: number = 0;
@@ -890,6 +946,20 @@ export class PiAgent extends BaseAgent {
     // inconsistently depending on backend.
     if (!getBrowserToolEnabled()) {
       sessionToolDefs = sessionToolDefs.filter(d => d.name !== 'mcp__session__browser_tool');
+    }
+
+    // POO-350 U3: while the context-on-demand flow is active, the compact
+    // system prompt drops the verbose usage sections for these tools — the
+    // key operating points ride in the Pi tool descriptions instead (see
+    // ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS). Only the Pi proxy copies are
+    // patched, ONLY on this path: with the flow inactive (or on Claude) every
+    // description stays byte-for-byte the shared SESSION_TOOL_DEFS text.
+    // The flip is covered by the includeLoadTools registration drift.
+    if (this.isOnDemandContextActive()) {
+      for (const def of sessionToolDefs) {
+        const supplement = ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS[def.name.slice(SESSION_TOOL_NAME_PREFIX.length)];
+        if (supplement) def.description = `${def.description}\n\n${supplement}`;
+      }
     }
 
     // Patch call_llm description with provider-specific model hint
@@ -2820,6 +2890,38 @@ export class PiAgent extends BaseAgent {
         }
         return { newlyActivated, alreadyActive };
       },
+      // POO-350 U3: resolve skill slugs against STRICTLY this turn's available
+      // skill snapshot. Hits return the full (never truncated) description,
+      // matching globs and the exact SKILL.md path — reading that file stays on
+      // the existing turn-authorization path (checkCanonicalSkillUse), which
+      // this lookup deliberately does not touch. Slugs outside the snapshot go
+      // to `missing` as plain echoes of the model's own input — nothing about
+      // unavailable/unauthorized skills leaks.
+      loadSkills: (slugs: readonly string[]): { found: OnDemandSkillDetail[]; missing: string[] } => {
+        const snapshot = this._currentTurnSkills ?? [];
+        const bySlug = new Map(snapshot.map(skill => [skill.slug, skill]));
+        const found: OnDemandSkillDetail[] = [];
+        const missing: string[] = [];
+        const seen = new Set<string>();
+        for (const rawSlug of slugs) {
+          const slug = rawSlug.trim();
+          if (!slug || seen.has(slug)) continue;
+          seen.add(slug);
+          const skill = bySlug.get(slug);
+          if (!skill) {
+            if (!missing.includes(slug)) missing.push(slug);
+            continue;
+          }
+          found.push({
+            slug: skill.slug,
+            name: skill.metadata.name,
+            description: skill.metadata.description,
+            ...(skill.metadata.globs?.length ? { globs: [...skill.metadata.globs] } : {}),
+            readPath: join(skill.path, 'SKILL.md'),
+          });
+        }
+        return { found, missing };
+      },
     };
     return { ...baseCtx, onDemandTools: requestOnDemand };
   }
@@ -2940,6 +3042,12 @@ export class PiAgent extends BaseAgent {
       // POO-205 C7b (P1-5): an enterprise session never discovers personal
       // AGENTS.md/CLAUDE.md files — the working-directory context prompt
       // keys off this argument, so it reads as absent.
+      // POO-350 U3: the per-turn on-demand gate is resolved ONCE here — the
+      // compact system-prompt variant, the <tool_catalog>/<skill_catalog>
+      // blocks and the activeSessionTools header all key off the same value.
+      // When false the compact flag stays off and the prompt is byte-for-byte
+      // the default variant.
+      const onDemandActive = this.isOnDemandContextActive();
       const baseSystemPrompt = getSystemPrompt(
         undefined, // pinnedPreferencesPrompt
         this.config.debugMode,
@@ -2947,7 +3055,8 @@ export class PiAgent extends BaseAgent {
         this.isEnterpriseSession() ? undefined : this.config.session?.workingDirectory,
         this.config.systemPromptPreset,
         'Polo AI Backend', // backendName
-        getCoAuthorPreference() // respect user's includeCoAuthoredBy preference (#576)
+        getCoAuthorPreference(), // respect user's includeCoAuthoredBy preference (#576)
+        { compact: onDemandActive } // POO-350 U3: default off — Claude passes nothing at all
       );
       // POO-196 R3 P12-5: project context metadata rides EVERY turn of a
       // project-bound session (first and resumed alike) — on the system side,
@@ -2985,10 +3094,19 @@ export class PiAgent extends BaseAgent {
       // inactive, `activeSessionTools` stays undefined (absent key on the
       // prompt message → subprocess clears the registry to unset) and no
       // catalog is injected — the request path stays byte-for-byte as before.
-      const onDemandActive = this.isOnDemandContextActive();
       let onDemandCatalogBlock = '';
+      let onDemandSkillCatalogBlock = '';
       let promptActiveSessionTools: string[] | undefined;
       if (onDemandActive) {
+        // POO-350 U3: snapshot THIS turn's available skills (from
+        // BaseAgent.chat) for the load_tools({ skills }) lookup, and build the
+        // stable slug-sorted <skill_catalog> block for the system prompt's
+        // stable-prefix region — it replaces the legacy per-turn
+        // <native_skill_discovery> message block, which BaseAgent.chat no
+        // longer assembles on this path.
+        this._currentTurnSkills = [...(options?.onDemandSkills ?? [])];
+        this._currentTurnLocalSkillsAllowed = options?.onDemandLocalSkillsAllowed ?? false;
+        onDemandSkillCatalogBlock = formatStableSkillCatalog(this._currentTurnSkills, this._currentTurnLocalSkillsAllowed);
         const eligibleDefs = this.buildSessionToolDefs();
         const eligibleNameSet = new Set(eligibleDefs.map(def => def.name));
         // 2. Mention preload: scan the scannable turn texts for catalog tool
@@ -3018,6 +3136,10 @@ export class PiAgent extends BaseAgent {
         onDemandCatalogBlock = buildToolCatalog(
           eligibleDefs.map(def => ({ name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length), description: def.description })),
         );
+      } else {
+        // POO-350 U3: the flow turned off — no skill snapshot is kept, so a
+        // stale turn's skills can never answer a later lookup.
+        this._currentTurnSkills = null;
       }
 
       // Build context parts using centralized PromptBuilder
@@ -3066,9 +3188,14 @@ export class PiAgent extends BaseAgent {
       // inside the stable prefix instead of pushing it into the
       // invalidation zone behind the shifting parts. Empty string filtered
       // out — inactive turns assemble byte-for-byte as before.
+      // POO-350 U3: the stable <skill_catalog> rides the SAME stable-prefix
+      // region (after <tool_catalog>, still before the volatile parts); it is
+      // slug-sorted and byte-stable across turns while the skill set is
+      // unchanged. Inactive turns carry no block at all.
       const fullSystemPrompt = [
         systemPrompt,
         onDemandCatalogBlock,
+        onDemandSkillCatalogBlock,
         ...contextParts,
       ].filter(Boolean).join('\n\n');
 

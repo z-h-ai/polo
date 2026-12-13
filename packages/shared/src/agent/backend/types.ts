@@ -17,6 +17,7 @@ import type { FileAttachment } from '../../utils/files.ts';
 import type { ThinkingLevel } from '../thinking-levels.ts';
 import type { PermissionMode } from '../mode-manager.ts';
 import type { LoadedSource } from '../../sources/types.ts';
+import type { LoadedSkill } from '../../skills/types.ts';
 import type { AuthRequest } from '../session-scoped-tools.ts';
 // Type-only import — erased at runtime, never a runtime cycle. The
 // registry's narrowed lease is the single shared contract (R53): no
@@ -412,6 +413,18 @@ export interface ChatOptions {
    *  stripping the assembled message (extractPreloadScannableText). Claude
    *  ignores it. */
   mentionScanTexts?: readonly string[];
+  /**
+   * POO-350 U3: THIS turn's available skills (effective bundled + canonical),
+   * snapshot by BaseAgent.chat. When the context-on-demand flow is active the
+   * Pi backend turns this into the stable `<skill_catalog>` system-prompt
+   * block and the per-turn `load_tools({ skills })` lookup snapshot. Other
+   * backends (Claude) ignore it — zero impact.
+   */
+  onDemandSkills?: readonly LoadedSkill[];
+  /** POO-350 U3: whether personal local Skills are allowed this turn — rides
+   * alongside {@link ChatOptions.onDemandSkills} so the catalog carries the
+   * same local-Skills/bundled policy statement the discovery block had. */
+  onDemandLocalSkillsAllowed?: boolean;
 }
 
 /**
