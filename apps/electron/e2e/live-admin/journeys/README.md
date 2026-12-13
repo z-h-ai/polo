@@ -447,3 +447,285 @@ bun test apps/electron/e2e/live-admin/journeys/project-files.test.ts
 用例文件三条元数据与场景编号、run 只挑 via=run、conclude 汇总四键规则、fault-observe
 判据在状态文件与页面读数上的四种组合、夹具内容与记号、run 循环前早退（含 fake-admin
 实例放行地址核对）、夹具删除。
+
+---
+
+# journeys/apps-refactor-space.ts — 首页我的应用与空间阶段（POO-339）
+
+POO-339 六个首页/空间场景（APPNAME-02/03/05/06/08/09）在真实客户端上的执行脚本与
+判定。只引用上游卡的 `../cdp.ts`、`../launch.ts`、本目录 `apps-refactor-lib.ts`
+（全部只读使用）与本阶段自己的 `apps-refactor-space-lib.ts`；不改任何产品代码。
+红线：证据目录必须在仓库之外（`assertOutsideRepo`）；落盘统一过 `redactSecrets`、
+文件 0600；CDP 求值表达式里不出现密码；真实模型轮次只在 setup 里发生（每实例 2 轮、
+失败不重试，记 TURN_FAILED/TURN_TIMEOUT 如实入档）。
+判定纪律：每阶段先落 `running` 占位再干活（异常留档）；结论只认与本次 setup 绑定的
+结果（`generated_at ≥ setup.saved_at`、同 `repo_head`/`session_id`，旧遗留 → not_run）；
+行定位 id 优先、歧义不点击；服务端 5xx/确定性拒绝与模型/鉴权故障记 `not_run` +
+`env_blocked`（脱敏证据入档），不算产品 failed，也不得判 passed。
+
+## 子命令
+
+| 子命令 | 参数 | 做什么 | 退出码 |
+|---|---|---|---|
+| `setup` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`（都必填）；`--project-id <编号>`（必填）；`--space-kind enterprise\|personal`（默认 enterprise，决定状态文件落 `<E>/space/setup/` 还是 `<E>/space/personal/`）；`--reuse`（可选，状态文件经校验有效才跳过生成） | **生成任何应用之前**先读一次目录快照写进 state（`directory_baseline`，企业空间目录共享——成员阶段泄漏断言的对照基线）→ 进项目 → 新建会话 → 两轮真实对话生成应用 A/B，两条消息各带本轮唯一后缀（run 标签派生 4 位，如「加法计算器 · k7f2」；仍是一次真实生成请求）→ 按 appId 圈定在 A 卡点「保存到本机」、B 卡点「保存到空间」（不发布）→ 回首页读一次，把本轮 B 的发布行 id（myapps 行 identity_key）、本机项 id（`gen-ui-app-<appId>`，产品规则派生）与 **A 的本机项实际名字**（首页 label，作卡片按钮排除的第二道约束）写进 state.json（后续阶段一律 id 优先定位；id 有记录但没命中 → not_run 不按名字点）。判定文字（轮次失败/402）读**聊天区**。模型轮次失败时读聊天区/会话日志/诊断日志，命中环境受阻信号记 `env_blocked`（附脱敏证据）。`--reuse` 会核实 `repo_head` 与实例一致、A/B 的 `index.html` 还在，不符就重新生成。写 `<E>/space/<setup|personal-setup>/{result.json,state.json}` + 截图 | 0 全过/reuse；1 有步骤未过或环境受阻（TURN_FAILED 命中环境信号时 status=`env_blocked`，如实带码退出 1）；2 用法 |
+| `home` | `--instance`；`--instance-root`；`--evidence-dir`（必填）；`--state <路径>`（可选，默认 `<E>/space/setup/state.json`） | 先落 `running` 占位结果（异常中断也有档），再回首页读「我的应用/空间应用」分区（标题/副标题/计数/行与标记/「我的应用」分区旧说法扫描）→ 全部空间应用入口与页面标题 → A 的本机项（testid=`home-myapp-local-<id>` 统一换算；id 优先，歧义记 `LOCAL_ITEM_AMBIGUOUS`、**id 有记录但没命中记 `LOCAL_ITEM_ID_MISSED`**，都不点击）「打开」（R1 正向证据 = 点击前页签未激活、点击后 `[data-testid="topbar-tab"][data-app-id="gen-ui-app-<appId>"]` `data-active` 翻为 true + 本应用 webview 载体矩形由零/隐藏变非零 + guest 目标可附着；产品 openAppTabAtom 对已有页签只激活不新开，**不要求新 target**（是否出现新目标只作观察字段）；点击前已激活 → not_run，点击后未激活/载体不可见 → failed，页签/应用标识缺失或 guest 附着失败 → not_run）→「移除」（计数前后对照；确认框按「移除 <名>」标题核对才点）→ B 行（id 优先；id 有记录但没命中记 `SPACE_ROW_ID_MISSED` 不点击，只有 state 没记录 id 才允许同名唯一兜底，同名多行记 `SPACE_ROW_AMBIGUOUS` 不点击）「发布到本空间」（确认对话框 + 提示 + 徽标；B 起点已发布先撤回，**基线在先撤回之后重取**再对照；发布/撤回窗口内 diag.log 新增 myapps 5xx 或白名单 errorCode（或超时类抛错）→ 该步 `not_run` + `env_blocked` 附脱敏证据；**toast「无法发布」只是旁证，不单独构成环境证据**；目录对照 delta 的 not_run（读失败/缺基线）同样传导到步级）→「撤回发布」→ APPNAME-08：挪走 B 的 `index.html`（先落 `pending-restore.json`，装 SIGINT/SIGTERM 还原兜底）→ 强制 transcript 重挂 → 按 B 卡标题点「保存到空间」（容器须含 B 标题、不含 A 标题，分不清不点）→ 读内联失败文案 → 还原文件（还原事实入结果）。写 `<E>/space/home/result.json` + 截图 | 0 全过（环境受阻段不算硬失败，带 `env_blocked` 落盘）；1 有产品性步骤未过；2 用法 |
+| `personal` | 同 home 的三个必填；`--project-id <编号>`（个人空间里它自己的项目）；`--personal-space-name`（默认 `我的空间`）；`--reuse`（同样经校验） | 切到个人空间（合成指针序列，键盘兜底仅在焦点条目 kind/name 匹配时回车）→ 首页读数（APPNAME-06 个人半边）→ 有项目就进项目探输入框网关：模型 402（POLO_INSUFFICIENT_CREDIT，输入框被「余额不足」横幅取代）或环境受阻信号 → setup 记 not_run 带环境原因；网关干净才跑两轮生成与保存。写 `<E>/space/personal/{result.json,state.json}` | 0（读数完成；setup 因环境 not_run 也算 0，result 里注明）；1 真失败；2 用法 |
+| `member` | `--a-instance`；`--a-instance-root`（所有者）；`--b-instance`；`--b-instance-root`（成员）；`--evidence-dir`（必填）；`--state <路径>`（可选，默认所有者 setup 状态）；`--enterprise-space-name`（默认 `验收企业（POL-324）`） | 先落 `running` 占位，整段 try/catch（异常也写结果）。所有者侧确保 B 未发布、A 在本机（行/本机项均 id 优先、歧义与 id 未命中都不点击；缺就回会话免费重存）→ 成员侧切回企业空间（当前空间标签读不到/切不回都记 `SPACE_LABEL_UNVERIFIED`，目录读数不作判定证据）→ 发布前目录**稳定**快照（照录原始读数）→ 所有者发布 B（环境受阻只认 diag/超时，toast 仅旁证）→ 成员再读目录，两步判定由 `judgeMemberPhaseVerdicts` 用 **setup 生成应用之前的 `state.directory_baseline`** 组装：基线缺失 → 两步 not_run（`BASELINE_UNAVAILABLE`）；本轮「唯一」名在基线里已存在 → not_run（`BASELINE_PREMISE_BROKEN`）；**发布前泄漏（failed）优先于 after 缺失**，不被环境标记掩盖；发布生效面被服务端挡（带状态证据）时 after 失败降级 not_run → 收尾（B 已发布才撤回，行有歧义/id 未命中不动）。写 `<E>/space/member/result.json` + member-before/after 截图 | 0 保密半边过（发布被环境挡时发布生效面由 conclude-space 记 not_run）；1 泄漏或读数矛盾；2 用法 |
+| `conclude-space` | `--evidence-dir <E>`（必填） | 读 `<E>/space/{setup,home,personal,member}/result.json` 与 `setup/state.json`、`personal/state.json`，先做**绑定校验**（每个阶段结果的 `generated_at ≥ setup.saved_at`、`repo_head`/`session_id` 与 setup 一致，否则该阶段按旧遗留文件处理 → 相关场景 not_run），再对 APPNAME-02/03/05/06/08/09 逐个给结论（判定在 lib 的 `judgeSpaceScenario`，纯函数、分段三态组合），绑定结果写进 conclusions.json 的 `bindings` 字段。写 `<E>/space/conclusions.json` | 0 写出；1/2 同上 |
+
+## 用法示例
+
+```sh
+E=/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/POO-339/20261212-integration
+PID=prj_8004c9d9-bcf4-4c01-ba19-dfa85a7116ee   # 企业「验收项目」
+PIDS=prj_ba49bc08-91ab-4197-8ef5-6b6929c0e15a  # 个人空间里的项目（如无则 personal 只出读数）
+
+cd <客户端工作树>
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts setup  --instance 976 --instance-root /Users/wow/polo-acceptance-poo339-d --evidence-dir "$E" --project-id "$PID"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts home   --instance 976 --instance-root /Users/wow/polo-acceptance-poo339-d --evidence-dir "$E"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts personal --instance 975 --instance-root /Users/wow/polo-acceptance-poo339-p --evidence-dir "$E" --project-id "$PIDS"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts member --a-instance 976 --a-instance-root /Users/wow/polo-acceptance-poo339-d --b-instance 975 --b-instance-root /Users/wow/polo-acceptance-poo339-p --evidence-dir "$E"
+bun apps/electron/e2e/live-admin/journeys/apps-refactor-space.ts conclude-space --evidence-dir "$E"
+```
+
+## 证据布局
+
+```
+<E>/space/setup/result.json            setup 逐步结果（含 state.json 摘要；模型轮次失败时
+                                       带 env_blocked/env_signals/env_evidence）
+<E>/space/setup/state.json             会话 id、A/B 的 appId/标题/保存后按钮、
+                                       app_a.local_item_id（gen-ui-app-<appId>）、
+                                       app_b.myapps_row_id / myapps_row_name（本轮发布行）
+<E>/space/setup/*.png                  project-entered / app-*-card / saved-* 等
+<E>/space/home/result.json             分区读数、forbidden_scan（限「我的应用」分区的旧说法
+                                       扫描：read_ok/section_present/matches）、
+                                       local_item_of_a（matched_by）、
+                                       local_open（三态：passed/not_run/code/observed/
+                                       target_id/tab_active）、
+                                       local_remove（含 confirm_clicked/confirm_title_mismatch、
+                                       计数前后）、
+                                       directory_baseline / directory_after_publish /
+                                       directory_after_withdraw（基线差值对照）、
+                                       publish/withdraw（passed/not_run/env_blocked/
+                                       env_evidence/delta）、
+                                       save_failure（内联文案归类 + restore 事实）、
+                                       reading_end、setup_saved_at（绑定校验用）
+<E>/space/home/*.png                   home / all-apps / local-open(-webview) /
+                                       remove-confirm / removed / publish-confirm /
+                                       published / save-failure
+<E>/space/personal/result.json         空间切换、个人读数、composer_gate（横幅原文）、
+                                       personal_projects 清单；setup not_run 带环境原因
+                                       （402 / composer 横幅 / env_blocked 三类）
+<E>/space/member/result.json           所有者准备（owner_row_id + matched_by）、
+                                       member_space_label_ok（空间标签证实）、
+                                       member_baseline（稳定快照 + read_ok）、
+                                       before_publish / after_publish（三态判定 + code）、
+                                       owner_publish（含 service_error/env_blocked/
+                                       env_evidence）、收尾撤回；repo_head/setup_saved_at/
+                                       session_id（绑定校验用）
+<E>/space/conclusions.json             六个场景逐一的 passed/failed/not_run/
+                                       not_applicable_on_this_build + 观察与证据路径；
+                                       bindings（home/personal/member 与 setup 的绑定
+                                       校验结果，绑定失败 → 相关场景 not_run）
+```
+
+## 判定规则（conclude-space，全部拆段组合：任一 failed → failed；否则任一 not_run → not_run）
+
+- **绑定先于一切**：home/personal/member 任一阶段结果与本次 setup 绑定失败（generated_at
+  早于 saved_at、repo_head/session_id 不一致）→ 相关场景（02/03/05/08/09，含本应 failed 的）
+  一律 not_run，按旧轮次/旧构建遗留处理；个人副标题判读不受影响。
+
+- **APPNAME-02**：标题=「我的应用」、计数徽标=本机+空间、两行标记（`badge_local`/`badge_saved`）
+  与 setup 事实一致——标记按 id 绑定本轮 A/B（本机项 `home-myapp-local-gen-ui-app-<appId>`、
+  空间行 `data-identity-key=myapps_row_id`）；setup 事实缺失 → 标记段 not_run；同名歧义 →
+  not_run；本轮行找不到 → failed。
+- **APPNAME-03**：目录标题=「空间应用」、全部空间应用入口与页面标题（入口缺失 → not_applicable）、
+  旧说法扫描**只扫「我的应用」分区**（分区不在 → not_applicable；扫描读失败 → not_run）。
+- **APPNAME-05**：四段独立三态——本机打开（R1：页签激活翻转 + 载体非零 + guest 健康；
+  点击前已激活 → not_run，点击后未激活/载体不可见 → failed）、本机移除（计数减一）、
+  发布入目录、撤回出目录（都按发布前目录基线差值对照，读失败/缺基线 not_run 且传导到步级）。
+  环境受阻**只认带状态的证据**：diag 命中（status ≥ 500 或白名单 errorCode，含 402/credit
+  类）、传输类抛错（CDP 连接类）、或「等待超时 + diag 命中」→ not_run（`env_blocked`，附脱敏
+  证据，且只在动作未过时附加）；等待超时无 diag → 证据不足 not_run（不贴环境标签）；
+  **toast「无法发布」只是旁证**，没有带状态证据时按产品 failed；其余失败照 failed。
+  「我的应用」分区 present/loading/error 任一异常 → 场景判 not_run 不判 failed。
+- **APPNAME-06**：三段——企业（副标题 + 行上发布入口）/ 个人副标题 / 个人无发布入口。
+  个人副标题段不依赖 setup、不被绑定校验门控压住（副标题错 → failed）；绑定失败只门控
+  「个人无发布入口」段。个人空间 0 行（如 402 环境）→ 该段 not_run 并注明原因（写明实际
+  缺失的文件，如 `personal/state.json` 未生成），**不再按空态 vacuous 通过**；分区
+  present/loading/error 异常 → 对应段 not_run。
+- **APPNAME-08**：新文案命中且无旧文案 → passed；没触发或失败文案没读到 → not_run；
+  `index.html` 没还原成功 → not_run（实例残留被挪走的文件，先按 pending-restore 修复再复跑）。
+- **APPNAME-09**：两步目录判定（读失败/基线缺失/应用名缺失 → not_run），基线来自 setup
+  生成应用之前的 `state.directory_baseline`（本轮应用名带唯一后缀，基线非 0 即唯一名前提
+  被破坏 → not_run）。**发布前泄漏是产品性失败 → failed，且优先于 after 缺失**（缺 after
+  不把已发生的泄漏降级），不被发布侧环境受阻掩盖；发布生效面被服务端挡（带状态证据）时
+  after 的失败降级 not_run，toast 旁证不降级。
+
+## 副作用与红线
+
+- **真实模型轮次只在 setup**（每实例 2 轮，`--reuse` 可整段跳过）；home/personal/member
+  的所有动作（打开/移除/发布/撤回/重存到本机）都不消耗模型轮次。
+- `member` 与 `home` 会改动所有者空间的行状态（发布/撤回/移除/重存），收尾尽量恢复
+  「B 未发布」的起点；个人空间在 402 环境下只读。
+- APPNAME-08 会把 B 的 `index.html` 临时改名并在 `finally` 里还原；挪之前先落
+  `pending-restore.json`（Ctrl-C/杀进程后下一次运行或收尾逻辑按记录还原），还原成功才删；
+  SIGINT/SIGTERM 期间装了同步还原兜底。原位被产品重建时备份会被清掉（note=
+  `target_rebuilt_backup_removed`），不再静默 false。
+- 行定位一律 id 优先；**id 有记录但没命中 → not_run，绝不按名字点另一行**；只有 state 没记录
+  id（旧行 id 为 null）才允许同名唯一兜底；同名多行记 `SPACE_ROW_AMBIGUOUS` → not_run 不点击
+  （打错行比不验证更糟）。
+- CDP 求值表达式里不出现密码；本旅程不接触凭据；不读 `~/.polo-acceptance/accounts.json`。
+
+## 错误码
+
+| 码 | 含义 | 阻塞类 |
+|---|---|---|
+| `SETUP_STATE_MISSING` | home/member 找不到或读不懂 setup 状态文件 | 是（环境） |
+| `TURN_FAILED` / `TURN_TIMEOUT` | setup 的真实模型轮次没有正常产出 / 5 分钟未空闲；命中环境受阻信号时结果 status=`env_blocked`、带 `env_blocked/env_signals/env_evidence` | 否（环境类，如实带码） |
+| `APP_CARD_NOT_FOUND` / `APP_B_NOT_DISTINCT` / `APP_A_NOT_FOUND` | 应用卡片没等到 / B 不独立 / A 没生成 | 否 |
+| `SAVE_DEVICE_BUTTON_NOT_FOUND` / `SAVE_SPACE_BUTTON_NOT_FOUND` | 卡片保存按钮没点到 | 否 |
+| `LOCAL_ITEM_NOT_FOUND` | 「我的应用」里没有 A 的本机项（可能上一轮已移除） | 否 |
+| `LOCAL_ITEM_AMBIGUOUS` | 同名本机项多行且 state 没记录 id：不猜行，打开/移除记 not_run | 否（歧义不判） |
+| `SPACE_ROW_NOT_FOUND` | 「我的应用」里没有 B 的空间保存行 | 否 |
+| `SPACE_ROW_AMBIGUOUS` | 同名空间行多行且 state 没记录 id：不猜行，发布/撤回/收尾记 not_run，不点击 | 否（歧义不判） |
+| `LOCAL_ITEM_ID_MISSED` / `SPACE_ROW_ID_MISSED` | 本轮记录的本机项 id / 行 id 没命中：**不按名字点另一行**，对应动作记 not_run | 否（绑定断掉不猜） |
+| `LOCAL_OPEN_ALREADY_ACTIVE` / `LOCAL_OPEN_GUEST_UNHEALTHY` / `LOCAL_OPEN_BASELINE_UNAVAILABLE` | 点「打开」前页签已是激活态（无可观察效果）/ guest 目标附着失败 / 点击前基线拿不到（旧字段）——打开证据不成立 → not_run | 否（证据不足） |
+| `LOCAL_OPEN_NO_NEW_TARGET` | （旧字段）曾把「新 webview 目标」当硬性判据——产品对已有页签只激活不新开，已改为激活翻转证据；新结果不再产生此码 | 否 |
+| `LOCAL_OPEN_CARRIER_NOT_VISIBLE` / `TAB_NOT_ACTIVE` | 页签激活了但载体矩形仍为零/找不到 webview / 点击后页签仍未激活——产品问题 → failed | 否 |
+| `STEP_TIMEOUT_EVIDENCE_INSUFFICIENT` | 步骤等待超时但窗口内无 diag 命中：按证据不足 not_run，不贴环境标签（R4） | 否（证据不足） |
+| `TOPBAR_TAB_MARKERS_MISSING` / `TOPBAR_TAB_APP_ID_MISSING` / `TAB_ID_NOT_FOUND` / `TAB_NOT_ACTIVE` | 页签激活证据：页面没有 topbar-tab（构建不带页签标识）/ 有页签但都没有 data-app-id（构建不带页签应用标识）/ 没有本应用的 data-app-id / 页签在但未激活 | 前三个否（证据不足）；`TAB_NOT_ACTIVE` 是产品问题 |
+| `SPACE_LABEL_UNVERIFIED` | 成员当前空间标签读不到或切不回企业空间：目录读数不作判定证据 | 否（证据不足） |
+| `DIRECTORY_READ_FAILED` / `BASELINE_UNAVAILABLE` / `BASELINE_PREMISE_BROKEN` / `NAME_MISSING` / `AFTER_READ_MISSING` | 目录分区读失败 / setup 没记录生成前目录基线 / 本轮「唯一」名在基线里已存在 / 应用名缺失 / 发布后目录没读到——对应目录判定记 not_run（不再空态放过） | 否（证据不足） |
+| `PUBLISH_ENV_BLOCKED` / `WITHDRAW_ENV_BLOCKED` / `STEP_ERROR` | 发布/撤回步有带状态环境证据（diag 5xx/白名单 errorCode/超时抛错）→ not_run；非超时类步骤抛错 → 产品失败 | 前两个是（环境） |
+| `ENV_SERVICE_FAILED` | 模型/鉴权/管理服务故障（三类信号：聊天区类型化报错、会话日志合成/错误标记、diag.log 新增 admin_request_failed）→ env_blocked | 是（环境） |
+| `PUBLISH_FAILED_WITHDRAW_SKIPPED` | 发布失败（产品或环境），撤回入口不存在，撤回步跳过（not_run；提示原文在 publish.toast） | 否 |
+| `ENV_CREDIT_402` | 个人空间模型 402（POLO_INSUFFICIENT_CREDIT），输入框被「余额不足」横幅取代——setup 记 not_run | 是（环境） |
+| `PROJECT_NOT_IN_PERSONAL_SPACE` | 个人空间没有指定项目（personal 只出读数） | 否 |
+
+## 实测的 DOM 与行为事实（cand-341 构建 dev@38195a1fa，2026-12-12，后续任务直接引用）
+
+- **首页分区**：目录分区标题 `[data-testid="home-directory-title"]` 的文字是「首页」
+  （不是「空间应用」——「空间应用」在 `[data-testid="home-apps-title"]`，两者别混）。
+  「我的应用」分区 `home-my-apps` / `home-my-apps-title` / 计数徽标 `home-my-apps-count`
+  （= 本机行 + 空间行，实测 3=1+2）。副标题：企业「你在对话里做出来的应用，发布后空间成员
+  可见。」；个人（我的空间）「你在对话里做出来的应用。」——两者都实测核对。
+- **本机项**：`home-myapp-local-<id>`（id 形如 `gen-ui-app-<genuiAppId>`，产品规则
+  GenUiAppPinBridge 派生，setup 直接写进 state.json 不用读 DOM），行内文字含
+  「仅本机」；操作 `home-myapp-local-open-<id>`（打开）、`home-myapp-local-remove-<id>`
+  （移除）。**点「移除」没有确认对话框**（`confirm_shown=false` 实测；源码
+  HomePage.removeApp 直接删，通用 confirm-dialog 只服务别的入口）——若页面上出现
+  confirm-dialog，只核对标题为「移除 <本项名>」才点，别的对话框（如发布确认）一律不点
+  （`confirm_title_mismatch` 如实落盘）。「打开」会开 webapp 页签，webview 目标 URL 是
+  `file://…/genui-apps/<appId>/index.html?poloCard=…`。
+- **空间保存行**：`home-myapp-card` 带 `data-identity-key="<myApps行id>"`——**行操作
+  testid 用的是 myapps 行 id，不是会话里的 genui appId**（两者不同，实测教训）。
+  setup 保存成功后回首页读一次把本轮 B 的行 id 记进 state.json；后续阶段一律 id 优先——
+  **id 有记录但没命中 = `SPACE_ROW_ID_MISSED` → not_run 不点击（绝不按名字点另一行）**；
+  只有 state 没记录 id 才允许同名唯一兜底，同名多行 = `SPACE_ROW_AMBIGUOUS` → not_run
+  （历史同名已发布行真实存在过，曾靠硬编码 UUID 排除——已去掉）。
+  徽标 `home-myapp-badge-saved-<id>`（已保存到空间）与 `home-myapp-badge-<id>`
+  （已发布/未发布）；按钮 `home-myapp-publish-<id>`（发布到本空间，仅企业且未发布）、
+  `home-myapp-withdraw-<id>`（撤回发布，仅已发布行有）、`home-myapp-delete-<id>`（删除）、
+  `home-myapp-open-<id>`（打开）。发布/删除有专用确认对话框
+  （`home-myapp-publish-confirm-title/action`、`home-myapp-delete-confirm-title/action`）。
+  成功提示走 sonner toast（`[data-sonner-toast]`）：「「<名>」已发布到本空间的应用目录。」/
+  「「<名>」已撤回发布，回到「我的应用」。」。
+- **目录对照**：发布/撤回前后都用稳定读（`readDirectoryStable`，读数连续两次一致且分区标题
+  在才算读到）。home 的发布基线在「B 起点已发布的先撤回」**之后**重取；member 的泄漏断言
+  基线来自 **setup 生成任何应用之前的 `state.directory_baseline`**（生成消息带本轮唯一
+  后缀保证唯一名前提；基线里已有同名行 → not_run `BASELINE_PREMISE_BROKEN`）——同名
+  历史行让「按名字在不在」双向失真（入目录恒真、出目录恒假），读失败返回空数组曾让撤回后
+  空态误判通过、发布前读数自比基线曾让泄漏恒通过，都以基线差值 + `read_ok` 修掉。
+- **预发后端「发布到本空间」是确定性故障**（2026-12-12 查明：数据库检查约束不允许代码写入
+  的 `member_publish`；diag.log 里 `POST …/my-apps/:id/publish status=500
+  errorCode=myapps_service_unavailable` 每轮复现）——发布/撤回半边遇服务端 5xx 或 toast
+  「无法发布」**单独出现只作旁证**（不翻 not_run，按产品 failed 入档）；要翻 not_run 必须有
+  带状态证据（diag status ≥ 500 或白名单 errorCode，或超时类抛错）+ `env_blocked`（附脱敏
+  `env_evidence`），**不算产品 failed**；修好前 APPNAME-05 的发布/撤回半边每轮都应是
+  not_run（diag 里每轮都有 500）。
+- **空间目录**：分区标题 `home-apps-title`=「空间应用」，行是 `home-directory-app`
+  （应用名在 h3）。**首页没有「全部空间应用」入口**（两个实例一致；源码 AllAppsView
+  无渲染方）——APPNAME-03 的入口/页面标题半边按 `not_applicable_on_this_build` 记。
+- **APPNAME-08 失败文案**：挪走 `index.html` 后在 B 卡点「保存到空间」，约 1 秒后卡片
+  头部下方出现内联错误条（`div.text-destructive…`）=「无法将此应用打包保存。」——新文案，
+  无旧文案（「固定失败」「保存到我的应用失败」已不在文案表）。无 toast。
+- **空间切换**：账号菜单 `[data-testid="topbar-account"]` → 「切换空间」
+  `[data-testid="product-space-switcher"]` → 条目 `[data-testid="product-space-item"]`
+  （`data-space-kind`/`data-space-name`/`data-active`）。**CDP 真实鼠标点条目只会收起
+  子菜单、不触发 select**；要用页内合成指针序列（pointermove → pointerdown(buttons:1) →
+  mousedown → pointerup(buttons:0) → mouseup → click()，账号按钮是开关语义——先查条目
+  在不在再按）。键盘兜底也可行：菜单内 ArrowDown 走到「切换空间」→ ArrowRight 开子菜单 →
+  ArrowDown 按 data-space-* 找条目 → Enter——**只在焦点条目的 kind/name 与目标匹配时才
+  回车**，没匹配到就不按（无条件回车会把错误空间切上）。当前空间标签是
+  `[data-testid="product-space-current-label"]`；账号在多个企业空间时按全名选条目。
+- **顶栏页签**：应用卡片「保存到本机」会把应用作为 webapp 页签打开并**切过去**（对话盘面
+  留在隐藏 DOM：按钮读得到但矩形为零、点不了）——保存动作后要点回项目页签。
+  dev@f12b7cec4 起每个普通页签固定是 `[data-testid="topbar-tab"]`，带 `data-tab-id`、
+  `data-tab-type`、`data-active`（"true"/"false"）；dev@014c1e1a6 起还有 `data-app-id`。
+  **认「本机应用以顶层页签打开并成为当前页签」一律用
+  `[data-testid="topbar-tab"][data-app-id="gen-ui-app-<appId>"][data-active="true"]`，
+  不要用 `data-tab-id`**——本机应用页签的 `data-tab-id` 是随机的 `webapp-<uuid>`（实跑
+  踩过：按 data-tab-id 认永远不命中，把成功记成未通过）；空间保存行打开的页签 `data-tab-id`
+  前缀 `product-space-app-`、`data-app-id` 是旅程拿不到的产物实例 id。页签读数与「打开」
+  激活证据都按 data-app-id；一个 topbar-tab 都读不到 → not_run「构建不带页签标识」，
+  有页签但都没有 data-app-id → not_run「构建不带页签应用标识」。旧构建兜底走 `app-topbar`
+  里的 `group/tab` 容器类名（`client-material-card` + `shadow-minimal` 双信号才算活跃，
+  单类名很脆）。
+- **会话卡片按钮**：无 testid，按文字找；**同一会话两张卡都有「保存到本机/保存到空间」
+  文字，全文找第一个命中会点错卡**——按 appId（webview src）圈定；文件挪走后卡片 webview
+  加载失败不渲染，改为按卡片头部标题元素（span/h3 精确等于应用名）向上锚定容器，且要求
+  **容器含本卡标题、不含另一张卡的标题**——分不清两张卡就不点（M6）。
+  **卡片按钮状态是粘性组件态**（transcript 不重挂就不复位；保存到空间无桥镜像、保存到
+  本机有）——点之前先开一条空会话再回原会话强制重挂，一切以首页列表为服务端事实。
+- **聊天区与滚动区**：文档里第一个 `[data-radix-scroll-area-viewport]` 是**左侧栏会话列表**
+  （含 `[data-testid="session-row"]`），把它当聊天区/主读数区是错的；聊天消息区满足
+  `[data-focus-zone="chat"] [data-radix-scroll-area-viewport]`（祖先链
+  `div[data-testid="main-content-panel"] > … > div[data-focus-zone="chat"] > …`），设置页的
+  在 `[data-global-settings-surface]` 里。读聊天区要求恰好 1 个可见匹配且不含 session-row
+  后代，否则按读数失败处理（`probeChatArea`，真实 DOM 顺序有单测钉住）。
+- **环境受阻三类信号**（模型/鉴权/管理服务故障，命中记 `env_blocked` + 脱敏
+  `env_evidence`，不得记 failed，更不得判 passed）：① 聊天区类型化报错文字（
+  `No connection slug available`、`Token expired, refreshing session…`、
+  `Authentication Failed`、`Unable to authenticate. Your API key may be invalid or
+  expired.`、`Not logged in`、按钮「显示技术详情」）；② 会话日志 `*.jsonl` 里
+  `type:"assistant"` 且 `message.model === "<synthetic>"` 和/或顶层 `isApiErrorMessage
+  === true`；③ `<instance_dir>/config/logs/diag.log` 在步骤窗口内新增
+  `admin_request_failed`（status ≥ 500 或会话/鉴权/服务类 errorCode）。
+  该分类只在本阶段文件实现（apps-refactor-lib 的同类逻辑由另一任务维护，合并时去重）。
+- **首页滚动位置会保留**：进项目前先把目标项目卡 scrollIntoView（卡片可能在视口上方，
+  elementFromPoint 会判不可点）；首页行按钮同理（先滚动再点）。
+- **隐藏窗口**：实例窗口可能被最小化/隐藏（visibilityState=hidden，启动 splash 盖住全部，
+  点击与截图都做不了）；对进程做 macOS 前置（osascript System Events frontmost by pid）
+  后 splash 自动解开。lib 只在读到 hidden 时才前置。
+- **个人空间 402**：个人账号在「我的空间」模型调用返回 `402 POLO_INSUFFICIENT_CREDIT`；
+  一期表现是输入框被「计费错误/余额不足，请充值后重试。/余额不足，充值后可继续发送」
+  横幅取代（enterProject 等 composer 会超时——先读横幅定性），二期表现为消息发出后
+  无任何产出（客户端日志有 402 原文）。setup 据此记 not_run（环境）。
+- **本机项移除后偶发「复活」**：有一轮 reading_end 显示移除后的本机项重新出现（疑似
+  移除持久化与卡片状态广播的竞态）；最终轮未复现，出现时以 `reading_end` 如实留档。
+
+## 测试
+
+```sh
+bun test apps/electron/e2e/live-admin/journeys/apps-refactor-space.test.ts
+```
+
+不起客户端（103 例）：计数徽标不变式、旧说法扫描（画布/Apps 带上下文）、副标题与发布入口
+三态判定（含个人 0 行 not_run——不再空态 vacuous 通过）、保存失败文案归类（新文案/旧文案/
+空文本）、成员两步判定（接线组装 judgeMemberPhaseVerdicts 用 setup 基线：基线缺失/唯一名
+前提破坏 not_run；纯步判定三态：读失败/名字缺失 not_run，基线差值对照与同名
+历史行）、目录基线差值判定（发布/撤回两向 + 读失败 not_run）、行 id 解析（id 优先、同名
+唯一兜底、歧义不点击）、阶段绑定校验（generated_at/repo_head/session_id）、段状态组合与
+单步投影、空间条目选择器在 Node 侧构造（全角括号、引号转义——回归 Node 侧误用
+CSS.escape 的 ReferenceError）、键盘兜底回车门控、移除确认框标题门控、app id 记号校验
+（`..`/`/` 拒绝）、「打开」三态证据（新 target + 页签激活 + 构建不带页签标识）、
+index.html 挪走/还原/pending-restore（含 Ctrl-C 遗留修复与原位被重建，临时目录）、
+conclude-space 六场景映射（全过/标记绑定/绑定失败先于一切段判定/扫描分区/服务端受阻
+not_run/泄漏不被掩盖且优先于 after 缺失/402 原因到结论/分区 loading not_run）、聊天区/
+页签/卡片按钮三个页内探针（按真实 DOM 顺序造假 DOM：第一个滚动区是侧栏会话列表；页签
+按 data-app-id 认本机应用）、环境受阻信号分类（聊天文字/diag.log 白名单/会话 jsonl 时间窗，
+临时目录）、发布/撤回步组装（buildSpaceRowStep：toast 仅旁证、delta 传导、超时环境化）、
+本机项 id 换算（localItemTestId，新 setup 形状 + 真实 home 读数命中）、generated_at 落盘
+刷新（personal 内联 setup 时间关系）、排除标题为空的结构化判歧义、--reuse 校验与结果落盘
+建目录（临时目录）。
