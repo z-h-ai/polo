@@ -1172,16 +1172,22 @@ async function cmdRestore(argv: string[]): Promise<void> {
       // APPNAME-10：拖拽条无障碍名 + 键盘调宽。
       let appname10: Record<string, unknown>
       try {
-        const interaction = await sashKeyboardInteraction(main2, 1, 1)
-        const verdict = sashKeyboardVerdict(interaction.before, interaction.afterRight, interaction.afterLeft)
+        // 次序改为「先左后右」：宽度会被历史轮次逐步加宽，若已贴近上限，右键加宽
+        // 会被钳住、左键正常（发版构建第三轮实跑 before=70 时复现），反过来先左
+        // 一步就保证右键有加宽空间。无障碍断言不变：标签正确、左减右增。
+        const interaction = await sashKeyboardInteraction(main2, 0, 1)
+        const afterLeft = interaction.afterLeft
+        const rightBack = await sashKeyboardInteraction(main2, 1, 0)
+        const verdict = sashKeyboardVerdict(afterLeft, rightBack.afterRight, afterLeft)
         appname10 = {
           passed: interaction.label === '调整面板宽度' && verdict.passed,
           sash_label: interaction.label,
-          focused: interaction.focused,
+          focused: interaction.focused && rightBack.focused,
           step: SASH_KEYBOARD_STEP,
+          order: 'left-then-right',
           before: interaction.before,
-          after_right: interaction.afterRight,
-          after_left: interaction.afterLeft,
+          after_right: rightBack.afterRight,
+          after_left: afterLeft,
           keyboard: verdict,
         }
         await screenshotTo(main2, outDir, 'appname10-sash')
