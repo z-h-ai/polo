@@ -195,10 +195,16 @@ export function widthWithinTolerance(before: number | null, after: number | null
   return Math.abs(after - before) <= tolerance
 }
 
-/** APPNAME-10 键盘方向判定：右键后变大、左键后变小（四舍五入值直接比较）。 */
+/**
+ * APPNAME-10 键盘方向判定（纯函数）。输入三段原始读数：before=W0（点击前）、
+ * afterLeft=W1（左键后）、afterRight=W2（右键后）。两段各自对基线：
+ * 左键减小 = W1 < W0；右键增大 = W2 > W1（四舍五入值直接比较，缺读数该方向即假）。
+ * 注意 before 必须是点击前的原始宽度——此前 restore 步骤把它误传成 afterLeft，
+ * 两段共享同一个布尔，左键失灵/反向也会 passed。
+ */
 export function sashKeyboardVerdict(before: number | null, afterRight: number | null, afterLeft: number | null): { passed: boolean; right_increased: boolean; left_decreased: boolean } {
-  const rightIncreased = before !== null && afterRight !== null && afterRight > before
-  const leftDecreased = afterRight !== null && afterLeft !== null && afterLeft < afterRight
+  const leftDecreased = before !== null && afterLeft !== null && afterLeft < before
+  const rightIncreased = afterLeft !== null && afterRight !== null && afterRight > afterLeft
   return { passed: rightIncreased && leftDecreased, right_increased: rightIncreased, left_decreased: leftDecreased }
 }
 
@@ -226,7 +232,7 @@ export interface TabsConcludeInputs {
   }
   restore?: {
     apptab05?: { passed?: boolean; code?: string | null; tabs_restored?: string[]; current_tab?: string | null; width_before?: number | null; width_after?: number | null; expanded_before?: boolean; expanded_after?: boolean; app_displayed?: boolean }
-    appname10?: { passed?: boolean; sash_label?: string | null; keyboard?: { passed?: boolean; right_increased?: boolean; left_decreased?: boolean } }
+    appname10?: { passed?: boolean; sash_label?: string | null; before?: number | null; after_left?: number | null; after_right?: number | null; keyboard?: { passed?: boolean; right_increased?: boolean; left_decreased?: boolean } }
     apptab06?: { passed?: boolean; code?: string | null; tabs_after?: string[]; b_tab_absent?: boolean; error_dialogs?: string[]; app_displayed?: boolean }
   }
   teardown_check?: {
@@ -331,11 +337,13 @@ export function judgeTabsScenario(scenarioId: string, inputs: TabsConcludeInputs
         passed ? 'passed' : 'failed')
     }
     case 'APPTAB-04': {
-      const s = tabs?.scenarios?.['APPTAB-04'] as { passed?: boolean; code?: string | null; save_device?: { passed?: boolean; toasts?: string[]; evidence?: string[] }; save_space?: { passed?: boolean; toasts?: string[] }; failure_hint?: { status?: string; toasts?: string[]; reason?: string | null }; home_note?: Record<string, unknown> } | undefined
+      const s = tabs?.scenarios?.['APPTAB-04'] as { passed?: boolean; code?: string | null; save_device?: { passed?: boolean; toasts?: string[]; evidence?: string[] }; save_space?: { passed?: boolean; toasts?: string[]; evidence?: string[] }; failure_hint?: { status?: string; toasts?: string[]; reason?: string | null }; home_note?: Record<string, unknown> } | undefined
       if (!s) return notRun(scenarioId, 'tabs 阶段未跑')
       const parts: string[] = []
       parts.push(`保存到本机=${s.save_device?.passed ? '有成功证据' : '无'}（证据=${JSON.stringify(s.save_device?.evidence ?? [])}，提示=${JSON.stringify(s.save_device?.toasts ?? [])}）`)
-      parts.push(`保存到空间=${s.save_space?.passed ? '有成功证据' : '无'}（提示=${JSON.stringify(s.save_space?.toasts ?? [])}）`)
+      // save_space.passed 已按「保存到本机」同一规则判定（失败文案不算证据）；
+      // 它为假时整体 failed。
+      parts.push(`保存到空间=${s.save_space?.passed ? '有成功证据' : '无'}（证据=${JSON.stringify(s.save_space?.evidence ?? [])}，提示=${JSON.stringify(s.save_space?.toasts ?? [])}）`)
       parts.push(`失败提示尝试=${s.failure_hint?.status ?? 'not_run'}${s.failure_hint?.reason ? `（${s.failure_hint.reason}）` : ''}，提示=${JSON.stringify(s.failure_hint?.toasts ?? [])}`)
       // 两半都要有正向证据才通过；步骤自己写的 passed 不能单独放行。
       const passed = Boolean(s.passed) && Boolean(s.save_device?.passed) && Boolean(s.save_space?.passed)
@@ -419,11 +427,18 @@ export function judgeTabsScenario(scenarioId: string, inputs: TabsConcludeInputs
       if (!s) return notRun(scenarioId, 'restore 阶段未跑')
       const kb = s.keyboard ?? {}
       // 关键事实重算：无障碍名称正是「调整面板宽度」+ 右键增大、左键减小（各自否决）。
-      const facts: Array<boolean | undefined> = [s.sash_label === undefined || s.sash_label === null ? undefined : s.sash_label === '调整面板宽度', kb.right_increased, kb.left_decreased]
+      // 方向布尔不从步骤记录照抄：有三段原始读数（W0 点击前 → W1 左键后 → W2 右键后）
+      // 就直接重算（此前 before 误传 afterLeft，两段共享同一布尔、左键失灵也 passed）。
+      const raw = s.before !== undefined || s.after_left !== undefined || s.after_right !== undefined
+        ? sashKeyboardVerdict(s.before ?? null, s.after_right ?? null, s.after_left ?? null)
+        : null
+      const rightIncreased = raw ? raw.right_increased : kb.right_increased
+      const leftDecreased = raw ? raw.left_decreased : kb.left_decreased
+      const facts: Array<boolean | undefined> = [s.sash_label === undefined || s.sash_label === null ? undefined : s.sash_label === '调整面板宽度', rightIncreased, leftDecreased]
       const defined = facts.filter((f): f is boolean => f !== undefined)
       const passed = defined.length > 0 ? defined.every(Boolean) : Boolean(s.passed)
       return step(passed,
-        `拖拽条无障碍名称=${JSON.stringify(s.sash_label ?? null)}（期望「调整面板宽度」）；键盘 右键增大=${kb.right_increased ? '是' : '否'}、左键减小=${kb.left_decreased ? '是' : '否'}`,
+        `拖拽条无障碍名称=${JSON.stringify(s.sash_label ?? null)}（期望「调整面板宽度」）；键盘读数 原始=${s.before ?? '?'}% → 左键后=${s.after_left ?? '?'}% → 右键后=${s.after_right ?? '?'}%（原始宽度参与判定），右键增大=${rightIncreased ? '是' : '否'}、左键减小=${leftDecreased ? '是' : '否'}`,
         passed ? 'passed' : 'failed')
     }
     default:
@@ -834,14 +849,17 @@ export async function readToasts(main: CdpSession): Promise<string[]> {
   })()`).catch(() => [])
 }
 
-/** 轮询读提示直到非空或超时（提示几秒内会自动消失）。 */
-export async function waitToasts(main: CdpSession, timeoutMs = 6000): Promise<string[]> {
+/**
+ * 轮询读提示直到出现新提示或超时（提示几秒内会自动消失）。baseline 是点击前的
+ * 提示快照（readToasts）：只认点击后新出现的提示（做差），上一步残留的提示
+ * （如上一步的「已保存到空间」）不算这一步的证据。
+ */
+export async function waitToasts(main: CdpSession, timeoutMs = 6000, baseline: readonly string[] = []): Promise<string[]> {
   const deadline = Date.now() + timeoutMs
-  let last: string[] = []
   for (;;) {
-    last = await readToasts(main)
-    if (last.length > 0) return last
-    if (Date.now() >= deadline) return last
+    const fresh = freshToasts(await readToasts(main), baseline)
+    if (fresh.length > 0) return fresh
+    if (Date.now() >= deadline) return fresh
     await sleep(400)
   }
 }
@@ -906,6 +924,33 @@ export async function activateTopTabByType(main: CdpSession, tabType: string, ti
 }
 
 /**
+ * 顶层页签按 id 的选择器（纯函数，单测覆盖）：页签 id 里可能出现引号等字符，
+ * 统一用 JSON.stringify 转义。回会话页签优先按已取到的 id 点——按类型点会命中
+ * 第一枚同类页签，多项目/多会话时点错。
+ */
+export function topTabSelectorById(tabId: string): string {
+  return `[data-testid="topbar-tab"][data-tab-id=${JSON.stringify(tabId)}]`
+}
+
+/** 点顶层页签条里指定 id 的页签（真实点击）。 */
+export async function activateTopTabById(main: CdpSession, tabId: string, timeoutMs = 10_000): Promise<void> {
+  await clickSelector(main, topTabSelectorById(tabId), timeoutMs)
+}
+
+/**
+ * 回首页的路径选择（纯函数，单测覆盖）：顶栏在（或项目头部也没有「返回首页」按钮）
+ * → 直接点顶栏首页页签；顶栏不在且项目头部有「返回首页」→ 先点它离开项目再回首页。
+ * 背景：活跃顶层页签是「项目」时顶栏整个不渲染（POO-249 免顶栏设计，不是缺陷），
+ * openHome 点顶栏首页页签必超时。两者都没有时仍走顶栏路径——让 openHome 自己
+ * 超时报错，错误信息里带得点上下文。
+ */
+export type HomeNavPlan = 'topbar-home-tab' | 'leave-project-then-topbar'
+
+export function planHomeNavigation(reading: { topbar: boolean; homeButton: boolean }): HomeNavPlan {
+  return reading.topbar || !reading.homeButton ? 'topbar-home-tab' : 'leave-project-then-topbar'
+}
+
+/**
  * 「保存到本机」的成功证据，三者任一成立即通过：
  * 1. 出现成功提示（本流程成功时不弹提示，这条只是兜底）；
  * 2. 卡片按钮变成「取消保存到本机」；
@@ -921,9 +966,31 @@ export function judgeSaveDevice(input: {
   const evidence: string[] = []
   if (input.toasts.some((toast) => /已保存|保存成功/.test(toast))) evidence.push('toast')
   if ((input.card_button_text ?? '').includes('取消')) evidence.push('card_button')
-  const tab = input.strip?.tabs.find((candidate) => candidate.app_id === pinnedAppId(input.app_id))
+  const tab = (input.strip?.tabs ?? []).find((candidate) => candidate.app_id === pinnedAppId(input.app_id))
   if (tab?.active) evidence.push('app_tab_active')
   return { passed: evidence.length > 0, evidence }
+}
+
+/**
+ * 「保存到空间」的成功证据（与「保存到本机」同一规则）：成功提示匹配 /已保存|保存成功/
+ * 或卡片按钮含「已保存」。产品失败文案（「无法将此应用打包保存。」「保存应用失败。」
+ * 「当前没有可保存的空间。」）不是成功证据——此前「有任何提示就算成功」会把失败当成
+ * 成功。提示由 waitToasts 做过差：只含本步点击后新出现的提示，不含上一步残留。
+ */
+export function judgeSaveSpace(input: {
+  toasts: readonly string[]
+  card_button_text: string | null
+}): { passed: boolean; evidence: string[] } {
+  const evidence: string[] = []
+  if (input.toasts.some((toast) => /已保存|保存成功/.test(toast))) evidence.push('toast')
+  if ((input.card_button_text ?? '').includes('已保存')) evidence.push('card_button')
+  return { passed: evidence.length > 0, evidence }
+}
+
+/** 提示做差（纯函数）：只保留 baseline 里没有的新提示——上一步残留的提示不算这一步的证据。 */
+export function freshToasts(current: readonly string[], baseline: readonly string[]): string[] {
+  const base = new Set(baseline)
+  return current.filter((toast) => !base.has(toast))
 }
 
 // ------------------------------------------------------------------ 卡片按钮与应用卡片
@@ -933,6 +1000,60 @@ export interface CardButtonHit {
   y: number
   text: string
   matched: string
+}
+
+/**
+ * 卡片容器定位片段（纯字符串，嵌进 CDP 求值表达式；单测锁定契约）：
+ * 占位条直接当容器；内嵌形态从 webview 向上最多 8 层，找第一个挂着一类卡片
+ * 按钮的祖先。主路径 findCardButton 与 DOM 直点兜底共用这一个「找容器」规则，
+ * 不会出现两条路径对同一卡片圈出不同容器。
+ */
+export function cardContainerFinderJs(appId: string): string {
+  const patterns = [LABELS.open.source, LABELS.saveDevice.source, LABELS.saveSpace.source, LABELS.showInPane.source]
+  return `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const patterns = ${JSON.stringify(patterns)}
+    const hasCardButton = (el) => Array.from(el.querySelectorAll('button')).some((b) => patterns.some((re) => new RegExp(re).test(text(b))))
+    const placeholder = document.querySelector('[data-genui-canvas-placeholder="${appId}"]')
+    if (placeholder) return placeholder
+    for (const w of document.querySelectorAll('webview')) {
+      const src = w.getAttribute('src') || ''
+      if (!src.includes('/genui-apps/${appId}/index.html')) continue
+      let el = w.parentElement
+      for (let i = 0; i < 8 && el; i++) {
+        if (hasCardButton(el)) return el
+        el = el.parentElement
+      }
+    }
+    return null
+  })()`
+}
+
+/**
+ * DOM 直点兜底的求值表达式（纯字符串，单测锁定契约）：坐标点击被浮层盖住时，
+ * 按与主路径同一容器规则圈卡片，挑目标类按钮里第一个**非 disabled、非零矩形**的，
+ * 直接对元素派发 DOM click（元素精确，不受遮挡影响）。返回 via='dom' 标记兜底通道，
+ * 没点到时 via 为 null。
+ */
+export function directCardClickExpression(appId: string, patternSource: string): string {
+  return `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const patterns = ${JSON.stringify([patternSource])}
+    const cardPresent = () => document.querySelector('[data-genui-canvas-placeholder="${appId}"], webview[src*="/genui-apps/${appId}/index.html"]')
+    if (!cardPresent()) return { clicked: false, text: null, via: null }
+    const container = ${cardContainerFinderJs(appId)}
+    if (!container) return { clicked: false, text: null, via: null }
+    const button = Array.from(container.querySelectorAll('button')).find((b) => {
+      if (b.disabled) return false
+      const r = b.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return false
+      return patterns.some((re) => new RegExp(re).test(text(b)))
+    })
+    if (!button) return { clicked: false, text: null, via: null }
+    const label = text(button).slice(0, 40)
+    button.click()
+    return { clicked: true, text: label, via: 'dom' }
+  })()`
 }
 
 /**
@@ -952,20 +1073,7 @@ export async function findCardButton(main: CdpSession, appId: string, kind: 'ope
     const wanted = ${JSON.stringify(kind)}
     const cardPresent = () => document.querySelector('[data-genui-canvas-placeholder="${appId}"], webview[src*="/genui-apps/${appId}/index.html"]')
     if (!cardPresent()) return 'NO_CARD'
-    const placeholder = document.querySelector('[data-genui-canvas-placeholder="${appId}"]')
-    let container = placeholder
-    if (!container) {
-      for (const w of document.querySelectorAll('webview')) {
-        const src = w.getAttribute('src') || ''
-        if (!src.includes('/genui-apps/${appId}/index.html')) continue
-        let el = w.parentElement
-        for (let i = 0; i < 8 && el; i++) {
-          if (Array.from(el.querySelectorAll('button')).some((b) => classify(text(b)))) { container = el; break }
-          el = el.parentElement
-        }
-        if (container) break
-      }
-    }
+    const container = ${cardContainerFinderJs(appId)}
     if (!container) return 'NO_CONTAINER'
     const hits = []
     for (const b of container.querySelectorAll('button')) {
@@ -1022,40 +1130,26 @@ export async function findCardButton(main: CdpSession, appId: string, kind: 'ope
   }
 }
 
-/** 点应用卡片的「在右侧打开」（等真实点击完成），返回按钮文字。 */
-export async function clickCardOpenInPane(main: CdpSession, appId: string, timeoutMs = 12_000): Promise<{ clicked: boolean; text: string | null }> {
+/**
+ * 点应用卡片的「在右侧打开」（等真实点击完成）。返回按钮文字与点击通道：
+ * via='coordinate' 坐标点击（主路径）、via='dom' 坐标走不通时的 DOM 直点兜底
+ * （过滤 disabled 与零矩形按钮）、via=null 两路都没点上。两条路径都打一行日志，
+ * 便于实跑复盘兜底是否真实触发。
+ */
+export async function clickCardOpenInPane(main: CdpSession, appId: string, timeoutMs = 12_000): Promise<{ clicked: boolean; text: string | null; via: 'coordinate' | 'dom' | null }> {
   const hit = await findCardButton(main, appId, 'open', timeoutMs)
   if (hit) {
     await clickAt(main, hit.x, hit.y)
-    return { clicked: true, text: hit.text }
+    log(`卡片按钮坐标点击命中「${hit.text}」（appId=${appId}，via=coordinate）`)
+    return { clicked: true, text: hit.text, via: 'coordinate' }
   }
   // 兜底：坐标点击被浮层盖住（如「跳到最新」悬浮球）时不放弃——按同一容器规则直接
-  // 对按钮元素派发 DOM click（目标元素精确，不受遮挡影响），并回报按钮文字。
-  const direct = await evaluate<{ clicked: boolean; text: string | null }>(main, `(() => {
-    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const patterns = ${JSON.stringify([LABELS.open.source])}
-    const cardPresent = () => document.querySelector('[data-genui-canvas-placeholder="${appId}"], webview[src*="/genui-apps/${appId}/index.html"]')
-    if (!cardPresent()) return { clicked: false, text: null }
-    let container = document.querySelector('[data-genui-canvas-placeholder="${appId}"]')
-    if (!container) {
-      for (const w of document.querySelectorAll('webview')) {
-        const src = w.getAttribute('src') || ''
-        if (!src.includes('/genui-apps/${appId}/index.html')) continue
-        let el = w.parentElement
-        for (let i = 0; i < 8 && el; i++) {
-          if (Array.from(el.querySelectorAll('button')).some((b) => patterns.some((re) => new RegExp(re).test(text(b))))) { container = el; break }
-          el = el.parentElement
-        }
-        if (container) break
-      }
-    }
-    if (!container) return { clicked: false, text: null }
-    const button = Array.from(container.querySelectorAll('button')).find((b) => patterns.some((re) => new RegExp(re).test(text(b))))
-    if (!button) return { clicked: false, text: null }
-    const label = text(button).slice(0, 40)
-    button.click()
-    return { clicked: true, text: label }
-  })()`).catch(() => ({ clicked: false, text: null }))
+  // 对按钮元素派发 DOM click（元素精确，不受遮挡影响），并回报按钮文字与通道。
+  const direct = await evaluate<{ clicked: boolean; text: string | null; via: 'dom' | null }>(
+    main,
+    directCardClickExpression(appId, LABELS.open.source),
+  ).catch(() => ({ clicked: false, text: null, via: null as 'dom' | null }))
+  if (direct.clicked) log(`卡片按钮 DOM 直点兜底命中「${direct.text ?? ''}」（appId=${appId}，via=dom）`)
   return direct
 }
 

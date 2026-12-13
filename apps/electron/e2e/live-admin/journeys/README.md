@@ -481,7 +481,17 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts conclude-tabs --
   `data-tab-id` 是打开时随机生成的 `webapp-<uuid>`，不是应用 id（发版构建实跑时按页签 id
   对号读不到应用页签，已更正）。构建不带标识时读数 `supported:false`；没有一枚页签带
   `data-app-id` 时 `app_ids_readable:false`。看到应用页签后先截图留证，再回到会话页签
-  （`data-tab-type="project"`）读卡片按钮。
+  （按已取到的 `data-tab-id` 点，`activateTopTabById`；不按类型点——多项目时会命中
+  第一枚同类页签）读卡片按钮。
+- APPTAB-04「保存到空间」与「保存到本机」同一成功规则（`judgeSaveSpace`）：成功提示
+  匹配 /已保存|保存成功/ 或卡片按钮含「已保存」；产品失败文案（「无法将此应用打包保存。」
+  「保存应用失败。」「当前没有可保存的空间。」）不是成功证据——此前「有任何提示就算
+  成功」会把失败当成成功。提示统一先取基线再做差（`waitToasts` 的 baseline 参数）：
+  只认点击后新出现的提示，上一步残留的提示不算本步证据。
+- 项目页签下顶栏整个不渲染（POO-249 免顶栏设计，不是缺陷）：需要顶栏（首页记录、
+  退出登录、空间切换记录）时先点项目头部的「返回首页」离开项目（`planHomeNavigation`
+  按读数决策、`ensureTopbarForAccountMenu` 带重试），不再回退进会话视图——那会切回
+  项目页签，顶栏只会再次消失。
 - restore 与 teardown-check 会重启实例 / 改登录态：restore 用保留实例目录的重启
   （menuQuit → 原地拉起，session.json 更新）；teardown-check 之后实例应仍处于
   登录态。重启后若回登录界面，先 login.ts 再继续断言（`relogin_required` 入档）。
@@ -495,10 +505,16 @@ bun test apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.test.ts
 ```
 
 不起客户端：tabId 解析/构造、应用载体目标挑选（优先 canvas 形态）、⋯ 菜单四项判定
-（数量/顺序/独立窗口单项）、面板宽度容差与键盘方向、「保存到本机」成功证据
-（`pinnedAppTabId` / `judgeSaveDevice`：应用页签为当前页签才算证据，页签存在但不在
-前台不算）、conclude-tabs 12 个场景的
+（数量/顺序/独立窗口单项）、面板宽度容差与键盘方向（三读数 W0→左键 W1→右键 W2
+各自对基线：左键减小 = W1 < W0、右键增大 = W2 > W1，含左键被忽略/反向负例）、
+「保存到本机」成功证据（`pinnedAppId` / `judgeSaveDevice`：应用页签为当前页签才算
+证据，页签存在但不在前台不算）、「保存到空间」同一规则（`judgeSaveSpace`，失败文案
+负例）、提示做差（`freshToasts`）、回首页路径选择（`planHomeNavigation`）、顶层页签
+按 id 选择器（`topTabSelectorById`）、主窗口正向识别（cdp.ts 的 `pickMainWindowTarget`：
+「Polo AI」优先、无标题页只在无别的选择时兜底）、卡片容器/直点兜底表达式契约
+（`cardContainerFinderJs` / `directCardClickExpression`：过滤 disabled 与零矩形）、
+conclude-tabs 12 个场景的
 passed / failed / not_run 分路径（含生成轮 Service Error 传导、退出登录未完成、
-独立窗口缺失、步骤 passed 但半边无证据）。eslint 说明：仓库 eslint 配置只覆盖 `apps/electron/src/**`，
+独立窗口缺失、步骤 passed 但半边无证据、APPNAME-10 三读数重算）。eslint 说明：仓库 eslint 配置只覆盖 `apps/electron/src/**`，
 `e2e/live-admin`（含既有 journey 文件）都不在配置范围内，本阶段新文件与既有文件
 一致地不被 eslint 覆盖，静态检查以 `tsc --noEmit` 为准。

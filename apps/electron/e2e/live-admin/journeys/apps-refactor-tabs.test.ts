@@ -1,15 +1,22 @@
 // apps-refactor-tabs 旅程的纯函数单测（不起客户端、不出网）。
 // 覆盖：tabId 解析/构造、应用载体目标挑选、⋯ 菜单四项判定、面板宽度容差与键盘方向、
+// 「保存到本机/保存到空间」成功证据、提示做差、回首页路径选择、顶层页签选择器、
+// 主窗口正向识别（cdp.ts）、卡片容器/直点兜底表达式契约、
 // conclude-tabs 的 12 个场景判定（passed / failed / not_run 分路径）。
 // 运行：bun test apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.test.ts
 import { describe, expect, test } from 'bun:test'
+import { pickMainWindowTarget } from '../cdp.ts'
 import {
   CANVAS_MENU_ITEMS,
   TABS_SCENARIO_IDS,
   canvasTabId,
+  cardContainerFinderJs,
   chooseCancelResponse,
+  directCardClickExpression,
   evaluateCanvasMenu,
+  freshToasts,
   judgeSaveDevice,
+  judgeSaveSpace,
   judgeTabsScenario,
   mapTabsConclusions,
   noAppTargets,
@@ -17,7 +24,9 @@ import {
   parseTabId,
   pickAppTarget,
   pinnedAppId,
+  planHomeNavigation,
   sashKeyboardVerdict,
+  topTabSelectorById,
   widthWithinTolerance,
   type MenuItemReading,
   type TabsConcludeInputs,
@@ -132,12 +141,38 @@ describe('面板宽度容差与键盘方向（widthWithinTolerance / sashKeyboar
     expect(widthWithinTolerance(58, null)).toBe(false)
   })
 
-  test('键盘方向：右键增大且左键减小才 passed', () => {
-    expect(sashKeyboardVerdict(45, 48, 45).passed).toBe(true)
-    expect(sashKeyboardVerdict(45, 45, 45).passed).toBe(false)
-    expect(sashKeyboardVerdict(45, 48, 47).passed).toBe(true)
-    expect(sashKeyboardVerdict(null, 48, 45).passed).toBe(false)
-    expect(sashKeyboardVerdict(45, null, null).passed).toBe(false)
+  // 旧语义迁移说明：此前 sashKeyboardVerdict 的方向判定是「右键 > before、左键 < 右键」，
+  // 且 restore 步骤把 before 误传成左键后读数——right_increased 与 left_decreased 共享
+  // 同一个布尔，原始宽度 W0 不参与判定，左键失灵/反向也 passed。现按 N1 修复为两段
+  // 各自对基线：左键减小 = W1 < W0，右键增大 = W2 > W1；本用例断言随之显式迁移，
+  // 参数次序不变（before=W0, afterRight=W2, afterLeft=W1）。
+  test('键盘方向（迁移后语义，三读数各自对基线）：正常 65→62.5→65 → passed', () => {
+    // 左键减到 62.5（< W0=65），右键回加到 65（> W1=62.5）。
+    expect(sashKeyboardVerdict(65, 65, 62.5)).toEqual({ passed: true, right_increased: true, left_decreased: true })
+    // 右键过冲（65→62.5→67.5）：左键段仍对 W0、右键段 W2 > W1，仍 passed。
+    expect(sashKeyboardVerdict(65, 67.5, 62.5).passed).toBe(true)
+    // 全程没动（65→65→65）→ 两个方向都是假。
+    expect(sashKeyboardVerdict(65, 65, 65)).toEqual({ passed: false, right_increased: false, left_decreased: false })
+  })
+
+  test('左键被忽略（65→65→67.5）→ failed：right_increased 真、left_decreased 假（旧实现此形状误 passed）', () => {
+    const verdict = sashKeyboardVerdict(65, 67.5, 65)
+    expect(verdict.passed).toBe(false)
+    expect(verdict.right_increased).toBe(true)
+    expect(verdict.left_decreased).toBe(false)
+  })
+
+  test('左键反向（65→67.5→70）→ failed：左键把宽度加大，右键的增大救不回来', () => {
+    const verdict = sashKeyboardVerdict(65, 70, 67.5)
+    expect(verdict.passed).toBe(false)
+    expect(verdict.right_increased).toBe(true)
+    expect(verdict.left_decreased).toBe(false)
+  })
+
+  test('缺读数 → 对应方向假、整体不通过', () => {
+    expect(sashKeyboardVerdict(null, 65, 62.5)).toEqual({ passed: false, right_increased: true, left_decreased: false })
+    expect(sashKeyboardVerdict(65, null, 62.5)).toEqual({ passed: false, right_increased: false, left_decreased: true })
+    expect(sashKeyboardVerdict(65, 67.5, null)).toEqual({ passed: false, right_increased: false, left_decreased: false })
   })
 })
 
@@ -194,6 +229,140 @@ describe('顶层页签条与「保存到本机」成功证据（pinnedAppId / ju
     const none = { supported: false, app_ids_readable: false, tabs: [], active_id: null }
     expect(judgeSaveDevice({ toasts: ['无法将此应用打包保存。'], card_button_text: null, strip: none, app_id: appId }).passed).toBe(false)
     expect(judgeSaveDevice({ toasts: [], card_button_text: null, strip: null, app_id: appId }).passed).toBe(false)
+  })
+
+  test('负例：strip 缺 tabs 字段时兜底为空数组，不抛（落盘投影可能裁掉该字段）', () => {
+    const stripped = { supported: true, app_ids_readable: true, active_id: null } as unknown as Parameters<typeof judgeSaveDevice>[0]['strip']
+    expect(() => judgeSaveDevice({ toasts: [], card_button_text: null, strip: stripped, app_id: appId })).not.toThrow()
+    expect(judgeSaveDevice({ toasts: [], card_button_text: null, strip: stripped, app_id: appId })).toEqual({ passed: false, evidence: [] })
+  })
+})
+
+// ------------------------------------------------------------------ 「保存到空间」成功证据与提示做差
+
+describe('「保存到空间」成功证据（judgeSaveSpace：与保存到本机同一规则）', () => {
+  test('正例：成功提示或卡片按钮含「已保存」→ 通过', () => {
+    expect(judgeSaveSpace({ toasts: ['已保存到空间'], card_button_text: null })).toEqual({ passed: true, evidence: ['toast'] })
+    expect(judgeSaveSpace({ toasts: ['保存成功'], card_button_text: null })).toEqual({ passed: true, evidence: ['toast'] })
+    expect(judgeSaveSpace({ toasts: [], card_button_text: '已保存到空间' })).toEqual({ passed: true, evidence: ['card_button'] })
+  })
+
+  test('负例：产品失败文案不是成功证据（此前「有任何提示就算成功」会把它们当成功）', () => {
+    for (const toast of ['无法将此应用打包保存。', '保存应用失败。', '当前没有可保存的空间。']) {
+      const judged = judgeSaveSpace({ toasts: [toast], card_button_text: '保存到空间' })
+      expect(judged.passed).toBe(false)
+      expect(judged.evidence).toEqual([])
+    }
+  })
+
+  test('负例：什么都没有 → 不通过', () => {
+    expect(judgeSaveSpace({ toasts: [], card_button_text: null })).toEqual({ passed: false, evidence: [] })
+  })
+})
+
+describe('提示做差（freshToasts / waitToasts 基线）', () => {
+  test('正例：只保留 baseline 里没有的新提示', () => {
+    expect(freshToasts(['已保存到空间'], [])).toEqual(['已保存到空间'])
+    expect(freshToasts(['已保存到空间', '新提示'], ['已保存到空间'])).toEqual(['新提示'])
+  })
+
+  test('负例：上一步残留的提示（failure_hint 数组曾混进「已保存到空间」）不算本步证据', () => {
+    const residual = ['已保存到空间']
+    expect(freshToasts(residual, residual)).toEqual([])
+    expect(freshToasts(['无法将此应用打包保存。', '已保存到空间'], ['已保存到空间'])).toEqual(['无法将此应用打包保存。'])
+  })
+})
+
+// ------------------------------------------------------------------ 主窗口正向识别（cdp.ts）
+
+describe('主窗口正向识别（pickMainWindowTarget）', () => {
+  test('Canvas 弹出窗在前、主窗口在后 → 正向按标题挑「Polo AI」', () => {
+    const pages = [
+      { targetId: 't-canvas', type: 'page', url: 'renderer/index.html', title: 'Polo AI Canvas' },
+      { targetId: 't-main', type: 'page', url: 'renderer/index.html', title: 'Polo AI' },
+    ]
+    expect(pickMainWindowTarget(pages)?.targetId).toBe('t-main')
+  })
+
+  test('主窗口在前、Canvas 在后 → 仍挑主窗口（不做「排除 Canvas」的负向猜测）', () => {
+    const pages = [
+      { targetId: 't-main', type: 'page', url: 'renderer/index.html', title: 'Polo AI' },
+      { targetId: 't-canvas', type: 'page', url: 'renderer/index.html', title: 'Polo AI Canvas' },
+    ]
+    expect(pickMainWindowTarget(pages)?.targetId).toBe('t-main')
+  })
+
+  test('无标题页：有带标题的候选时不选无标题页；只剩无标题页才兜底选它', () => {
+    const withTitled = [
+      { targetId: 't-untitled', type: 'page', url: 'renderer/index.html', title: undefined },
+      { targetId: 't-canvas', type: 'page', url: 'renderer/index.html', title: 'Polo AI Canvas' },
+    ]
+    expect(pickMainWindowTarget(withTitled)?.targetId).toBe('t-canvas')
+    const untitledOnly = [{ targetId: 't-untitled', type: 'page', url: 'renderer/index.html', title: undefined }]
+    expect(pickMainWindowTarget(untitledOnly)?.targetId).toBe('t-untitled')
+  })
+
+  test('全是 Canvas（没有正向候选）→ 兜底返回第一枚（与旧 pages[0] 行为一致，交由上层读数判错）；空列表 → null', () => {
+    const allCanvas = [
+      { targetId: 't-canvas-1', type: 'page', url: 'renderer/index.html', title: 'Polo AI Canvas' },
+      { targetId: 't-canvas-2', type: 'page', url: 'renderer/index.html', title: 'Polo AI Canvas' },
+    ]
+    expect(pickMainWindowTarget(allCanvas)?.targetId).toBe('t-canvas-1')
+    expect(pickMainWindowTarget([])).toBeNull()
+  })
+})
+
+// ------------------------------------------------------------------ 回首页路径与顶层页签选择器
+
+describe('回首页路径选择（planHomeNavigation：免顶栏对齐）', () => {
+  test('正例：顶栏不渲染且项目头部有「返回首页」→ 先离开项目', () => {
+    expect(planHomeNavigation({ topbar: false, homeButton: true })).toBe('leave-project-then-topbar')
+  })
+
+  test('顶栏在 → 直接点顶栏首页页签', () => {
+    expect(planHomeNavigation({ topbar: true, homeButton: true })).toBe('topbar-home-tab')
+    expect(planHomeNavigation({ topbar: true, homeButton: false })).toBe('topbar-home-tab')
+  })
+
+  test('负例：两处都没有 → 仍走顶栏路径（让 openHome 带上下文超时报错，不盲点）', () => {
+    expect(planHomeNavigation({ topbar: false, homeButton: false })).toBe('topbar-home-tab')
+  })
+})
+
+describe('顶层页签按 id 的选择器（topTabSelectorById：回会话页签按 id 点）', () => {
+  test('正例：按已取到的 id 构造选择器，不按类型点第一枚', () => {
+    expect(topTabSelectorById('project-prj-1')).toBe('[data-testid="topbar-tab"][data-tab-id="project-prj-1"]')
+  })
+
+  test('负例：id 含引号等字符时转义，不会拼坏选择器', () => {
+    const selector = topTabSelectorById('project-x"y')
+    expect(selector).toBe('[data-testid="topbar-tab"][data-tab-id="project-x\\"y"]')
+  })
+})
+
+// ------------------------------------------------------------------ DOM 直点兜底表达式契约
+
+describe('DOM 直点兜底表达式契约（cardContainerFinderJs / directCardClickExpression）', () => {
+  test('容器查找片段：占位条与 webview 上溯同一规则（绑定 appId、上溯上限 8 层）', () => {
+    const js = cardContainerFinderJs('app-x')
+    expect(js).toContain('[data-genui-canvas-placeholder="app-x"]')
+    expect(js).toContain('/genui-apps/app-x/index.html')
+    expect(js).toContain('i < 8')
+    expect(js).toContain("querySelectorAll('button')")
+  })
+
+  test('直点表达式：过滤 disabled 与零矩形按钮，via=dom 标记兜底通道，容器与主路径同一构建', () => {
+    const js = directCardClickExpression('app-x', '^在右侧打开$')
+    expect(js).toContain('b.disabled')
+    expect(js).toContain('r.width <= 0 || r.height <= 0')
+    expect(js).toContain("via: 'dom'")
+    expect(js).toContain(cardContainerFinderJs('app-x'))
+  })
+
+  test('负例：没找到卡片/容器/按钮时返回未点击形状（via=null），不盲点', () => {
+    const js = directCardClickExpression('app-y', '^在右侧打开$')
+    expect(js.match(/clicked: false/g)?.length).toBe(3)
+    expect(js).toContain('via: null')
   })
 })
 
@@ -324,5 +493,42 @@ describe('conclude-tabs 场景判定（judgeTabsScenario / mapTabsConclusions）
     const noMove = goodInputs()
     noMove.restore!.appname10!.keyboard = { passed: false, right_increased: false, left_decreased: false }
     expect(judgeTabsScenario('APPNAME-10', noMove).status).toBe('failed')
+  })
+
+  test('APPNAME-10：三读数重算——步骤自称 passed、keyboard 也写真，但左键被忽略（65→65→67.5）→ failed', () => {
+    const inputs = goodInputs()
+    inputs.restore!.appname10 = {
+      passed: true,
+      sash_label: '调整面板宽度',
+      before: 65,
+      after_left: 65,
+      after_right: 67.5,
+      keyboard: { passed: true, right_increased: true, left_decreased: true },
+    }
+    const conclusion = judgeTabsScenario('APPNAME-10', inputs)
+    expect(conclusion.status).toBe('failed')
+    expect(conclusion.observed).toContain('65% → 左键后=65%')
+  })
+
+  test('APPNAME-10：左键反向（65→67.5→70）→ failed', () => {
+    const inputs = goodInputs()
+    inputs.restore!.appname10 = { passed: true, sash_label: '调整面板宽度', before: 65, after_left: 67.5, after_right: 70 }
+    expect(judgeTabsScenario('APPNAME-10', inputs).status).toBe('failed')
+  })
+
+  test('APPNAME-10：三读数正常但步骤漏写 keyboard 布尔 → 仍按读数给 passed', () => {
+    const inputs = goodInputs()
+    inputs.restore!.appname10 = { passed: true, sash_label: '调整面板宽度', before: 65, after_left: 62.5, after_right: 65 }
+    expect(judgeTabsScenario('APPNAME-10', inputs).status).toBe('passed')
+  })
+
+  test('APPTAB-04：save_space.passed=false（失败文案被当过成功）→ 整体 failed，观测里证据为空', () => {
+    const inputs = goodInputs()
+    const scenario = inputs.tabs!.scenarios!['APPTAB-04'] as Record<string, unknown>
+    scenario.save_space = { passed: false, evidence: [], toasts: ['无法将此应用打包保存。'] }
+    const conclusion = judgeTabsScenario('APPTAB-04', inputs)
+    expect(conclusion.status).toBe('failed')
+    expect(conclusion.observed).toContain('无法将此应用打包保存。')
+    expect(conclusion.observed).toContain('证据=[]')
   })
 })

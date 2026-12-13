@@ -53,7 +53,7 @@ import {
   SEL,
   SASH_KEYBOARD_STEP,
   TABS_SCENARIO_IDS,
-  activateTopTabByType,
+  activateTopTabById,
   attachAppCarrier,
   attachCarrierWindow,
   clickCanvasMenuItem,
@@ -62,6 +62,7 @@ import {
   clickTab,
   clickTabClose,
   judgeSaveDevice,
+  judgeSaveSpace,
   connectMain,
   defaultRepoRoot,
   ensureMainWindowVisible,
@@ -72,7 +73,9 @@ import {
   moveAppFileAway,
   chooseCancelResponse,
   clearMessageBoxAnswer,
+  planHomeNavigation,
   readMessageBoxCalls,
+  readToasts,
   readWrapperDiag,
   writeMessageBoxAnswer,
   openCanvasMenuAndRead,
@@ -542,7 +545,7 @@ async function cmdTabs(argv: string[]): Promise<void> {
         if (hit) {
           reopenText = hit.text
           await clickAt(main, hit.x, hit.y)
-          reopen = { clicked: true, text: hit.text }
+          reopen = { clicked: true, text: hit.text, via: 'coordinate' }
         }
       }
       if (!reopen.clicked) throw new Error('A 卡片（占位条）上没找到可点按钮')
@@ -668,9 +671,11 @@ async function cmdTabs(argv: string[]): Promise<void> {
           log('B 已是保存到本机态：先取消，再做干净的保存取证')
         }
       }
+      // 提示只认点击后新出现的：先取基线快照，waitToasts 做差（残留的旧提示不算证据）。
+      const devToastBaseline = await readToasts(main)
       const dev = await clickCanvasMenuItem(main, 'saveDevice')
       if (!dev.clicked) throw new Error(`菜单里没有「保存到本机」条目（读到的条目见 openCanvasMenuAndRead）`)
-      const devToasts = await waitToasts(main)
+      const devToasts = await waitToasts(main, 6000, devToastBaseline)
       await sleep(1500)
       // 成功反馈是「应用以顶层页签打开并成为当前页签」（本流程成功时不弹提示）。
       // 看到应用页签就截图留证，再回到会话页签读卡片按钮（视图已被切走时卡片不在屏上）。
@@ -681,9 +686,10 @@ async function cmdTabs(argv: string[]): Promise<void> {
       const devTabOpened = Boolean(devAppTab)
       if (devTabOpened) {
         await screenshotTo(main, outDir, 'APPTAB-04-save-device')
+        // 回会话页签按已取到的 id 点（按类型点会命中第一枚同类页签，多项目时点错）。
         const sessionTab = devStrip.tabs.find((tab) => tab.type === 'project')
         if (sessionTab && devAppTab?.active) {
-          await activateTopTabByType(main, 'project')
+          await activateTopTabById(main, sessionTab.id)
           await sleep(1500)
         }
       }
@@ -703,9 +709,10 @@ async function cmdTabs(argv: string[]): Promise<void> {
       }
       if (!reopen.clicked) throw new Error('A 卡片重新打开失败（重试 3 次，含会话视图恢复）')
       await waitAreaStable(main, { predicate: (x) => x.tabs.some((t) => t.tabId === tabA), label: 'A 页签重新出现', timeoutMs: 15_000 })
+      const spaceToastBaseline = await readToasts(main)
       const space = await clickCanvasMenuItem(main, 'saveSpace')
       if (!space.clicked) throw new Error('菜单里没有「保存到空间」条目')
-      const spaceToasts = await waitToasts(main)
+      const spaceToasts = await waitToasts(main, 6000, spaceToastBaseline)
       await sleep(1500)
       const spaceButton = await findCardButtonText(main, appA, 'saveSpace')
       await screenshotTo(main, outDir, 'APPTAB-04-save-space')
@@ -716,11 +723,12 @@ async function cmdTabs(argv: string[]): Promise<void> {
       try {
         moved = await moveAppFileAway(pointer.instanceDir, sessionId, appB)
         await clickTab(main, tabB)
+        const failToastBaseline = await readToasts(main)
         const fail = await clickCanvasMenuItem(main, 'saveSpace')
         if (!fail.clicked) {
           failure = { status: 'not_run', reason: 'B 页签菜单里没有「保存到空间」条目（B 已保存过？）', toasts: [] }
         } else {
-          const failToasts = await waitToasts(main, 8000)
+          const failToasts = await waitToasts(main, 8000, failToastBaseline)
           failure = { status: 'done', toasts: failToasts, reason: null }
           await screenshotTo(main, outDir, 'APPTAB-04-failure-hint')
         }
@@ -731,8 +739,19 @@ async function cmdTabs(argv: string[]): Promise<void> {
       }
 
       // 首页对应项：只记录不判（首页正式判定是另一张卡的事）。
+      // 新流程下此刻在项目页签：顶栏整个不渲染（POO-249 免顶栏设计），openHome 点
+      // 顶栏首页页签必超时——按读数决定先点项目头部的「返回首页」离开项目。
       let homeNote: Record<string, unknown> = { status: 'skipped' }
       try {
+        const nav = await evaluate<{ topbar: boolean; homeButton: boolean }>(main, `(() => ({
+          topbar: Boolean(document.querySelector('[data-testid="topbar-home-tab"]')),
+          homeButton: Boolean(document.querySelector('[data-testid="project-home-button"]')),
+        }))()`).catch(() => ({ topbar: false, homeButton: false }))
+        if (planHomeNavigation(nav) === 'leave-project-then-topbar') {
+          log('APPTAB-04 首页记录：顶栏不渲染，先点「返回首页」离开项目')
+          await clickSelector(main, '[data-testid="project-home-button"]', 10_000).catch(() => undefined)
+          await sleep(1200)
+        }
         await openHome(main, 20_000)
         const home = await readHomeSections(main)
         homeNote = { status: 'recorded', my_apps: home.my_apps }
@@ -743,13 +762,15 @@ async function cmdTabs(argv: string[]): Promise<void> {
       await ensureSessionOpen(main, pointer, projectId, sessionId)
       // 提示可能闪过没读到：卡片按钮状态变化（取消保存到本机 / 已保存到空间）、
       // 应用以顶层页签打开，同样是成功证据（见 judgeSaveDevice）。
+      // 保存到空间与保存到本机同一规则（judgeSaveSpace）：只有失败文案不算成功。
       const devPassed = devJudge.passed
-      const spacePassed = spaceToasts.length > 0 || Boolean(spaceButton && spaceButton.includes('已保存'))
+      const spaceJudge = judgeSaveSpace({ toasts: spaceToasts, card_button_text: spaceButton })
+      const spacePassed = spaceJudge.passed
       return {
         passed: devPassed && spacePassed,
         already_saved_before: alreadySaved,
         save_device: { passed: devPassed, evidence: devJudge.evidence, toasts: devToasts, button_text_after: devButton, app_tab_opened: devTabOpened, top_strip: devStrip },
-        save_space: { passed: spacePassed, toasts: spaceToasts, button_text_after: spaceButton },
+        save_space: { passed: spacePassed, evidence: spaceJudge.evidence, toasts: spaceToasts, button_text_after: spaceButton },
         failure_hint: failure,
         home_note: homeNote,
       }
@@ -1189,10 +1210,13 @@ async function cmdRestore(argv: string[]): Promise<void> {
         // 次序改为「先左后右」：宽度会被历史轮次逐步加宽，若已贴近上限，右键加宽
         // 会被钳住、左键正常（发版构建第三轮实跑 before=70 时复现），反过来先左
         // 一步就保证右键有加宽空间。无障碍断言不变：标签正确、左减右增。
+        // 三段原始读数 W0（点击前）→ W1（左键后）→ W2（右键后）：左键减小 = W1 < W0、
+        // 右键增大 = W2 > W1，两段各自对基线。此前 before 误传 afterLeft，两段共享
+        // 同一个布尔、原始宽度不参与判定——左键失灵/反向也会 passed，已修。
         const interaction = await sashKeyboardInteraction(main2, 0, 1)
         const afterLeft = interaction.afterLeft
         const rightBack = await sashKeyboardInteraction(main2, 1, 0)
-        const verdict = sashKeyboardVerdict(afterLeft, rightBack.afterRight, afterLeft)
+        const verdict = sashKeyboardVerdict(interaction.before, rightBack.afterRight, afterLeft)
         appname10 = {
           passed: interaction.label === '调整面板宽度' && verdict.passed,
           sash_label: interaction.label,
@@ -1288,6 +1312,37 @@ async function cmdRestore(argv: string[]): Promise<void> {
 
 // ------------------------------------------------------------------ teardown-check
 
+/**
+ * 项目页签不渲染顶栏（POO-249 免顶栏设计，不是缺陷）：需要账号菜单时先点项目头部
+ * 的「返回首页」离开项目，等 topbar-account 有矩形。顶栏本来就可见时不动界面；
+ * 首次没等到就再点一次重试（不再回退进会话视图——那是切回项目页签，顶栏只会
+ * 再次消失）。返回顶栏是否就绪。
+ */
+async function ensureTopbarForAccountMenu(main: CdpSession, timeoutMs = 12_000): Promise<boolean> {
+  const topbarVisible = `(() => {
+    const acct = document.querySelector('[data-testid="topbar-account"]')
+    return Boolean(acct && acct.getBoundingClientRect().width > 5)
+  })()`
+  if (await evaluate<boolean>(main, topbarVisible).catch(() => false)) return true
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const status = await evaluate<string>(main, `(() => {
+      if (document.querySelector('[data-testid="topbar-account"]')) return 'topbar-present'
+      const home = document.querySelector('[data-testid="project-home-button"]')
+      if (!home) return 'no-home-button'
+      home.click()
+      return 'clicked'
+    })()`).catch(() => 'eval-error')
+    log(`顶栏不可见：点「返回首页」离开项目（第 ${attempt} 次）：${status}`)
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      await sleep(700)
+      if (await evaluate<boolean>(main, topbarVisible).catch(() => false)) return true
+      if (Date.now() >= deadline) break
+    }
+  }
+  return false
+}
+
 async function cmdTeardownCheck(argv: string[]): Promise<void> {
   const { flags } = parseArgs(argv)
   const repoRoot = defaultRepoRoot()
@@ -1345,45 +1400,17 @@ async function cmdTeardownCheck(argv: string[]): Promise<void> {
       const pointer = await readPointer(repoRoot, instance, instanceRoot)
       const { cdp, main } = await connectVisible(pointer)
       try {
-        // shell 可能被顶层页签视图藏住（topbar-account 无矩形）：先恢复会话视图。
-        const shellOk = await evaluate<boolean>(main, `(() => {
-          const acct = document.querySelector('[data-testid="topbar-account"]')
-          return Boolean(acct && acct.getBoundingClientRect().width > 5)
-        })()`).catch(() => false)
-        if (!shellOk) {
-          // 活跃顶层页签是「项目」时顶栏整个不渲染（POO-249 免顶栏设计，不是缺陷）——
-          // 先点项目头部的「返回首页」离开项目，顶栏才会回来。
-          const leftProject = await evaluate<boolean>(main, `(() => {
-            if (document.querySelector('[data-testid="app-topbar"]')) return 'topbar-present'
-            const home = document.querySelector('[data-testid="project-home-button"]')
-            if (!home) return 'no-home-button'
-            home.click()
-            return 'clicked'
-          })()`).catch(() => 'eval-error')
-          log(`退出登录前顶栏不可见：${JSON.stringify(leftProject)}；等待顶栏出现`)
-          for (let i = 0; i < 20; i++) {
-            await sleep(700)
-            const ok = await evaluate<boolean>(main, `Boolean(document.querySelector('[data-testid="topbar-account"]'))`).catch(() => false)
-            if (ok) break
-          }
-          const still = await evaluate<boolean>(main, `(() => {
-            const acct = document.querySelector('[data-testid="topbar-account"]')
-            return Boolean(acct && acct.getBoundingClientRect().width > 5)
-          })()`).catch(() => false)
-          if (!still) {
-            log('返回首页后顶栏仍不可见：恢复会话视图再试')
-            await enterProject(main, projectId)
-            await openSessionFromList(main, sessionId, 45_000)
-            await sleep(1500)
-          }
-        }
+        // shell 可能被顶层页签视图藏住（topbar-account 无矩形）：活跃顶层页签是
+        // 「项目」时顶栏整个不渲染（POO-249 免顶栏设计，不是缺陷）——点项目头部的
+        // 「返回首页」离开项目，顶栏才会回来；首次没等到再重试一次「返回首页」。
+        const topbarReady = await ensureTopbarForAccountMenu(main)
+        if (!topbarReady) log('「返回首页」重试后顶栏仍不可见，账号菜单可能点不了')
         let accountClicked = false
         for (let attempt = 1; attempt <= 2 && !accountClicked; attempt++) {
           accountClicked = await clickSelector(main, SEL.accountMenu, 15_000).then(() => true).catch(() => false)
           if (!accountClicked && attempt < 2) {
-            await enterProject(main, projectId)
-            await openSessionFromList(main, sessionId, 45_000)
-            await sleep(1500)
+            const again = await ensureTopbarForAccountMenu(main)
+            log(`账号菜单点击失败：重试「返回首页」恢复顶栏=${again ? 'ok' : '仍不可见'}`)
           }
         }
         if (!accountClicked) throw new Error('账号菜单按钮两次都无法点击（topbar-account 不在可见 DOM）')
@@ -1483,6 +1510,10 @@ async function cmdTeardownCheck(argv: string[]): Promise<void> {
       const pointer = await readPointer(repoRoot, instance, instanceRoot)
       const { cdp, main } = await connectVisible(pointer)
       try {
+        // 项目页签下顶栏不渲染（免顶栏设计）：先点「返回首页」把顶栏带回来再开
+        // 账号菜单，否则读到的只会是「菜单项：无」——那是没开成菜单，不是没有入口。
+        const topbarOk = await ensureTopbarForAccountMenu(main)
+        if (!topbarOk) log('空间切换记录：顶栏无法恢复，账号菜单大概率开不成，照实记录')
         await clickSelector(main, SEL.accountMenu, 15_000).catch(() => {})
         await sleep(900)
         const items = await evaluate<Array<{ text: string }>>(main, `(() => {
