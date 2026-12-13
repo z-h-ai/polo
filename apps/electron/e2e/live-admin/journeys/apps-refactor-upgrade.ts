@@ -978,9 +978,19 @@ async function cmdVerify(argv: string[]): Promise<void> {
           if (tabPresent && nativeSurface) break
           await sleep(600)
         }
-        // 画布目标轮询（右栏原生视图的主进程目标）。
+        // 画布目标轮询（右栏原生视图的主进程目标）。右栏载体是懒重嵌：页签在但
+        // webview 可能迟迟不挂——先把右栏页签真实激活一次唤醒它，再轮询
+        //（页签旅程 APPTAB-05 在发版构建上遇到过同一时序，加二次附着重试后过关）。
+        if (tabPresent) {
+          await evaluate(conn.main, `(() => {
+            const tab = document.querySelector(${JSON.stringify(tabSelector)})
+            if (tab) { tab.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); return true }
+            return false
+          })()`).catch(() => undefined)
+          await sleep(800)
+        }
         let canvasTargetInfo = await findCanvasTarget(conn.cdp, UPGRADE_DEFAULTS.appIdSpace)
-        const targetDeadline = Date.now() + 20_000
+        const targetDeadline = Date.now() + 45_000
         while (!canvasTargetInfo && Date.now() < targetDeadline) {
           await sleep(600)
           canvasTargetInfo = await findCanvasTarget(conn.cdp, UPGRADE_DEFAULTS.appIdSpace)
