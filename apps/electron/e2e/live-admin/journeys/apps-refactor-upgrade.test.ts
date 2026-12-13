@@ -447,8 +447,9 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
   const mainUrl = 'file:///app/renderer/index.html'
   const runtimeUrl = 'http://127.0.0.1:5173/index.html'
   const t = (type: string, url: string, id: string) => ({ type, url, target_id: id })
-  const topTabOf = (over: Partial<{ strip_readable: boolean; matched_tab_ids: string[]; active_matched_count: number; identity_ambiguous: boolean }> = {}): AppOpenTopTabFact => ({
+  const topTabOf = (over: Partial<{ strip_readable: boolean; app_ids_readable: boolean; matched_tab_ids: string[]; active_matched_count: number; identity_ambiguous: boolean }> = {}): AppOpenTopTabFact => ({
     strip_readable: true,
+    app_ids_readable: true,
     matched_tab_ids: [],
     active_matched_count: 0,
     identity_ambiguous: false,
@@ -636,22 +637,29 @@ describe('guest 附着对象挑选（pickAppOpenGuestFact，按身份两套兜�
 })
 
 describe('顶层应用页签身份匹配（matchTopbarTabs，读者与判定共用的对号规则）', () => {
-  const tab = (over: Partial<RawTopbarTab>): RawTopbarTab => ({ tab_id: '', tab_type: null, text: '', active: false, ...over })
+  const tab = (over: Partial<RawTopbarTab>): RawTopbarTab => ({ tab_id: '', tab_type: null, app_id: null, text: '', active: false, ...over })
   const genUi = { kind: 'gen-ui-app' as const, appId: APPS.local }
   const space = { kind: 'product-space-app' as const, title: APPS.spaceTitle }
   const raw = (tabs: RawTopbarTab[]): { strip_readable: boolean; tabs: RawTopbarTab[] } => ({ strip_readable: tabs.length > 0, tabs })
 
-  test('gen-ui-app：data-tab-id 精确等于 gen-ui-app-<appId> 才算，不看标题文字', () => {
-    const hit = matchTopbarTabs(raw([tab({ tab_id: `gen-ui-app-${APPS.local}`, tab_type: 'webapp', text: '别的文字', active: true })]), genUi, APPS.localTitle)
-    expect(hit.matched_tab_ids).toEqual([`gen-ui-app-${APPS.local}`])
+  test('gen-ui-app：data-app-id 精确等于 gen-ui-app-<appId> 才算；页签 id 是随机的 webapp-<uuid>（2026-12-13 发版构建实跑事实），不看标题文字', () => {
+    const hit = matchTopbarTabs(raw([tab({ tab_id: 'webapp-1f0c4b6e-9f4f-4b3a-9c2d-7e5a1b2c3d4e', tab_type: 'webapp', app_id: `gen-ui-app-${APPS.local}`, text: '别的文字', active: true })]), genUi, APPS.localTitle)
+    expect(hit.matched_tab_ids).toEqual(['webapp-1f0c4b6e-9f4f-4b3a-9c2d-7e5a1b2c3d4e'])
     expect(hit.active_matched_count).toBe(1)
     expect(hit.identity_ambiguous).toBe(false)
-    const miss = matchTopbarTabs(raw([tab({ tab_id: 'gen-ui-app-other-app', tab_type: 'webapp', text: APPS.localTitle })]), genUi, APPS.localTitle)
+    const miss = matchTopbarTabs(raw([tab({ tab_id: 'webapp-8b1d0c27-5e3a-4f62-9a71-c4d2e0f1a2b3', tab_type: 'webapp', app_id: 'gen-ui-app-other-app', text: APPS.localTitle })]), genUi, APPS.localTitle)
     expect(miss.matched_tab_ids).toEqual([])
   })
 
-  test('product-space-app：前缀 + data-tab-type=webapp + 标题==应用名 三条同时成立才算', () => {
-    const hit = matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'webapp', text: APPS.spaceTitle, active: true })]), space, APPS.spaceTitle)
+  test('gen-ui-app：整条页签条都不带 data-app-id（旧构建）→ app_ids_readable=false，判定按 not_run 拒绝', () => {
+    const legacy = matchTopbarTabs(raw([tab({ tab_id: 'webapp-old', tab_type: 'webapp', text: APPS.localTitle, active: true })]), genUi, APPS.localTitle)
+    expect(legacy.matched_tab_ids).toEqual([])
+    expect(legacy.app_ids_readable).toBe(false)
+    expect(matchTopbarTabs(raw([tab({ tab_id: 'webapp-new', tab_type: 'webapp', app_id: 'gen-ui-app-x', text: '', active: false })]), genUi, APPS.localTitle).app_ids_readable).toBe(true)
+  })
+
+  test('product-space-app：前缀 + data-tab-type=webapp + 标题==应用名 三条同时成立才算（data-app-id 是产物实例 id，旅程对不上，不参与）', () => {
+    const hit = matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'webapp', app_id: 'ed1951af-31e8-47f2-a638-797da3b15a70', text: APPS.spaceTitle, active: true })]), space, APPS.spaceTitle)
     expect(hit.matched_tab_ids).toEqual(['product-space-app-abc'])
     // 缺任何一条都不算：类型不对 / 标题不符 / 前缀不对。
     expect(matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'project', text: APPS.spaceTitle })]), space, APPS.spaceTitle).matched_tab_ids).toEqual([])

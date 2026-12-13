@@ -125,7 +125,8 @@ export const UPGRADE_SELECTORS = {
    * 顶层页签条里的普通页签（2026-12-12 dev@f12b7cec4 起的页签标识）：每个普通页签固定
    * `data-testid="topbar-tab"`，带 data-tab-id / data-tab-type / data-active；单例页签
    * （支付中心等）保留各自专用 testid，不带 topbar-tab。两种应用页签身份（源码事实）：
-   * 本机应用（保存到本机）data-tab-id = `gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX）；
+   * 本机应用（保存到本机）页签的 data-app-id = `gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX；
+   * 页签自身的 data-tab-id 是打开时随机的 webapp-<uuid>，不是应用 id——2026-12-13 发版构建实跑确认）；
    * 空间保存行走 ProductSpaceAppLaunchBridge，data-tab-id = `product-space-app-<uuid>`
    * （每次随机，不能当身份），只能按 前缀 + data-tab-type="webapp" + 页签标题==应用名 对号。
    */
@@ -629,6 +630,8 @@ export type AppOpenTabIdentity =
 export interface AppOpenTopTabFact {
   /** 页面里读得到 topbar-tab 页签；读不到 = 构建不带页签标识 → not_run。 */
   strip_readable: boolean
+  /** 至少一枚页签带 data-app-id；都没有 = 构建早于应用标识，gen-ui 对号不了 → not_run。 */
+  app_ids_readable: boolean
   /** 按 identity 规则对上的应用页签（data-tab-id 清单）。 */
   matched_tab_ids: string[]
   /** 对上的页签里 data-active="true" 的个数。 */
@@ -687,7 +690,7 @@ const matchesAppNeedle = (fact: AppOpenTargetFact, appId: string): boolean =>
   APP_OPEN_TARGET_TYPES.has(fact.type) && fact.url.includes(`/genui-apps/${appId}/index.html`)
 
 const identityRuleText = (identity: AppOpenTabIdentity): string => identity.kind === 'gen-ui-app'
-  ? `data-tab-id=gen-ui-app-${identity.appId}`
+  ? `data-app-id=gen-ui-app-${identity.appId}`
   : 'data-tab-id 以 product-space-app- 开头 + data-tab-type=webapp + 页签标题==应用名'
 
 /**
@@ -781,7 +784,7 @@ export function judgeAppOpen(
       observed: `同名应用页签多条（规则=${identityRuleText(identity)}，对上 ${dom.top_tab.matched_tab_ids.length} 个）→ not_run（不判 failed，不确认归属）；${targetNote}；右栏路径=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）；错误 toast=${errorToastNote}`,
     }
   }
-  if (!dom.top_tab.strip_readable) {
+  if (!dom.top_tab.strip_readable || (identity.kind === 'gen-ui-app' && !dom.top_tab.app_ids_readable)) {
     return {
       ...base,
       matched_url_tail: matchedUrlTail,
@@ -958,7 +961,7 @@ export interface AppOpenOutcome {
   passed: boolean
   target_seen: boolean
   new_target_seen?: boolean
-  /** 顶层应用页签当前且激活（topbar-tab + data-tab-id=gen-ui-app-<appId> + data-active="true"）。 */
+  /** 顶层应用页签当前且激活（topbar-tab + data-app-id=gen-ui-app-<appId> + data-active="true"）。 */
   top_tab_active?: boolean
   /** 右栏路径成立（页签激活 + 原生载体 + 可见 webview）。 */
   pane_tab_active?: boolean
@@ -1972,6 +1975,8 @@ export async function readToastFacts(main: CdpSession): Promise<AppOpenToastFact
 export interface RawTopbarTab {
   tab_id: string
   tab_type: string | null
+  /** 页签所属应用 id（data-app-id；构建不带该属性时为 null）。 */
+  app_id: string | null
   /** 页签文字（空白折叠后）；空间路径拿它与应用名做全等比对。 */
   text: string
   active: boolean
@@ -1988,7 +1993,8 @@ export interface RawAppOpenDomFacts {
 
 /**
  * 顶层应用页签身份匹配（纯函数，单测覆盖；读者与判定共用这一条规则）：
- * - gen-ui-app：data-tab-id 精确等于 `gen-ui-app-<appId>`（不看标题文字）；
+ * - gen-ui-app：data-app-id 精确等于 `gen-ui-app-<appId>`（不看标题文字；页签自身
+ *   的 data-tab-id 是打开时随机的 webapp-<uuid>，不能当应用身份）；
  * - product-space-app：data-tab-id 以 `product-space-app-` 开头 + data-tab-type="webapp"
  *   + 页签文字 == 期望应用名（id 每次随机 `product-space-app-<uuid>`，不能当身份）。
  * 对上多条（空间路径同名页签）→ identity_ambiguous，判定记 not_run 不点击确认归属。
@@ -2001,11 +2007,15 @@ export function matchTopbarTabs(
   // 标题比对：两侧空白折叠后的全等（读者采集时已折叠一次，这里再折叠保证纯函数独立成立）。
   const collapse = (value: string): string => value.replace(/\s+/g, ' ').trim()
   const wanted = collapse(appTitle)
+  // 发版构建实跑事实（2026-12-13）：应用页签的 data-tab-id 是打开时随机生成的
+  // （openAppTabAtom → webapp-<uuid>；ProductSpaceAppLaunchBridge → product-space-app-<uuid>），
+  // 应用 id（gen-ui-app-<appId>）只在页签的 data-app-id 属性上。
   const matched = raw.tabs.filter((tab) => identity.kind === 'gen-ui-app'
-    ? tab.tab_id === `gen-ui-app-${identity.appId}`
+    ? tab.app_id === `gen-ui-app-${identity.appId}`
     : tab.tab_id.startsWith('product-space-app-') && tab.tab_type === 'webapp' && collapse(tab.text) === wanted)
   return {
     strip_readable: raw.strip_readable,
+    app_ids_readable: raw.tabs.some((tab) => tab.app_id),
     matched_tab_ids: matched.map((tab) => tab.tab_id),
     active_matched_count: matched.filter((tab) => tab.active).length,
     identity_ambiguous: matched.length > 1,
@@ -2026,6 +2036,7 @@ export async function readAppOpenDomFacts(main: CdpSession, identity: AppOpenTab
     const tabs = Array.from(document.querySelectorAll('[data-testid="topbar-tab"]')).map((tab) => ({
       tab_id: tab.getAttribute('data-tab-id') || '',
       tab_type: tab.getAttribute('data-tab-type'),
+      app_id: tab.getAttribute('data-app-id'),
       text: text(tab),
       active: tab.getAttribute('data-active') === 'true',
     }))
