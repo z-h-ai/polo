@@ -9,27 +9,28 @@
  * Main's webview gate allow-lists exactly this partition namespace and blocks
  * every navigation/popup attempt the guest can make.
  *
- * Pinning opens the same file as a tab-browser web app (plus an audit record
- * written Main-side); the request travels over a CustomEvent so this shared
- * package stays decoupled from the Electron renderer's contexts. POO-104's
- * publish action became POO-205's 保存到我的应用 on the same pattern (same
- * event names): Main packages the session-local bundle and the Electron-side
- * bridge saves it into the current space's 我的应用 list; publishing it into
- * the shared directory lives on the home partition, not on this card.
- * POO-154: pinning became a
- * toggle — the bridge mirrors the installed canvas-app ids back
+ * Saving to the device opens the same file as a tab-browser web app (plus an
+ * audit record written Main-side); the request travels over a CustomEvent so
+ * this shared package stays decoupled from the Electron renderer's contexts.
+ * POO-104's publish action became POO-205's 保存到空间 on the same pattern
+ * (same event names): Main packages the session-local bundle and the
+ * Electron-side bridge saves it into the current space's 我的应用 list;
+ * publishing it into the shared directory lives on the home partition, not on
+ * this card.
+ * POO-154: saving to the device became a
+ * toggle — the bridge mirrors the installed app ids back
  * (craft:genui-pin-state) so a remounted card offers 取消固定 instead of a
- * second pin, and an unpin request removes the launcher entry again.
+ * second 保存到本机, and an unpin request removes the launcher entry again.
  *
  * POO-103: the card's webview registers itself with the Main-owned
  * UiCardRegistry on attach (CustomEvent bridge, same decoupling), which is
  * what admits its ui-event deep links into the host's six-step validation —
  * only when the generated bundle declared the `ui-event` bridge capability.
  *
- * POO-115: the card can hand the app to the host's right-side canvas pane
- * (`craft:open-genui-canvas`). While the pane holds the app, the card renders
- * as a placeholder strip — one live webview per app at a time — and the pane
- * header's close action restores the inline card. The pane state itself lives
+ * POO-115: the card can open the app on the right (`craft:open-genui-canvas`).
+ * While the app has a tab in the right pane, the card renders as a
+ * placeholder strip — one live webview per app at a time — and closing the
+ * app's tab restores the inline card. The tab state itself lives
  * Electron-renderer-side; the card only mirrors it through the state/query
  * events below.
  */
@@ -253,7 +254,7 @@ function createPinRequestId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`
 }
 
-// ── Save bridge (POO-205: 保存到我的应用, ex-POO-104 publish) ─────────────────
+// ── Save bridge (POO-205: 保存到空间, ex-POO-104 publish) ────────────────────
 //
 // Same CustomEvent decoupling as pinning: the card asks to SAVE the app into
 // the current space's 我的应用 list, the Electron-side bridge packages the
@@ -300,18 +301,39 @@ export function dispatchGenUiAppPublishResult(result: GenUiAppPublishResult): vo
   window.dispatchEvent(new CustomEvent<GenUiAppPublishResult>(GENUI_APP_PUBLISH_RESULT_EVENT, { detail: result }))
 }
 
+/**
+ * Result listeners currently registered per save requestId — the same claim
+ * registry as the pin bridge above. A card registers its listener BEFORE
+ * dispatching, so at request-dispatch time the registry discriminates
+ * card-initiated saves (claimed) from saves nobody listens for (POO-341: the
+ * app tab's ⋯ menu 保存到空间 dispatch) — the Electron bridge surfaces only
+ * the latter as a result toast.
+ */
+const publishResultListenerCounts = new Map<string, number>()
+
+/** True while at least one `onGenUiAppPublishResult` subscription for `requestId` is live. */
+export function hasGenUiAppPublishResultListener(requestId: string): boolean {
+  return (publishResultListenerCounts.get(requestId) ?? 0) > 0
+}
+
 /** Subscribe to the save result for one requestId; returns an unsubscribe. */
 export function onGenUiAppPublishResult(
   requestId: string,
   handler: (result: GenUiAppPublishResult) => void,
 ): () => void {
+  publishResultListenerCounts.set(requestId, (publishResultListenerCounts.get(requestId) ?? 0) + 1)
   const listener = (event: Event) => {
     const detail = (event as CustomEvent<GenUiAppPublishResult>).detail
     if (detail?.requestId !== requestId) return
     handler(detail)
   }
   window.addEventListener(GENUI_APP_PUBLISH_RESULT_EVENT, listener)
-  return () => window.removeEventListener(GENUI_APP_PUBLISH_RESULT_EVENT, listener)
+  return () => {
+    const count = (publishResultListenerCounts.get(requestId) ?? 1) - 1
+    if (count <= 0) publishResultListenerCounts.delete(requestId)
+    else publishResultListenerCounts.set(requestId, count)
+    window.removeEventListener(GENUI_APP_PUBLISH_RESULT_EVENT, listener)
+  }
 }
 
 // ── Card registration bridge (POO-103, CustomEvent → Electron bridge) ────────
@@ -333,13 +355,14 @@ export function dispatchGenUiCardUnregister(registration: GenUiCardRegistration)
   window.dispatchEvent(new CustomEvent<GenUiCardRegistration>(GENUI_CARD_UNREGISTER_EVENT, { detail: registration }))
 }
 
-// ── Canvas pane bridge (POO-115: right-side expanded canvas) ─────────────────
+// ── Right-pane bridge (POO-115 origin; POO-341: one app TAB per app) ─────────
 //
-// Same CustomEvent decoupling as pin/publish: the Electron renderer owns the
-// pane state (which app a session has expanded, and how wide the pane is);
-// this shared package only emits requests and mirrors the state broadcasts
-// back onto the card. Fire-and-forget by design — the broadcast is the
-// acknowledgment, so card state has exactly one source (the pane).
+// Same CustomEvent decoupling as save/publish: the Electron renderer owns the
+// right-pane state (which apps of a session have a tab there, and how wide
+// the pane is); this shared package only emits requests and mirrors the
+// state broadcasts back onto the card. Fire-and-forget by design — the
+// broadcast is the acknowledgment, so card state has exactly one source (the
+// pane).
 
 export const GENUI_APP_CANVAS_OPEN_EVENT = 'craft:open-genui-canvas'
 export const GENUI_APP_CANVAS_STATE_EVENT = 'craft:genui-canvas-state'
@@ -355,14 +378,18 @@ export interface GenUiAppCanvasOpenRequest {
 }
 
 /**
- * Broadcast pane state for one session: the appId currently expanded in the
- * right-side canvas, or null when the pane is closed. Cards reconcile
- * against it (placeholder strip vs inline webview); the pane listens for its
- * own session to flash the focus highlight.
+ * Broadcast the right-pane tab state for one app: `{ sessionId, appId,
+ * open }` — POO-341 a session can host SEVERAL apps at once, so the payload
+ * names ONE app and `open` says whether it currently has a tab on the right.
+ * Cards reconcile against it (placeholder strip vs inline webview); the app
+ * tab listens for its own app to flash the focus highlight. `open` is
+ * optional so pre-POO-341 senders (which only ever announced a hosted app)
+ * keep working: absent = open.
  */
 export interface GenUiAppCanvasState {
   sessionId: string
   appId: string | null
+  open?: boolean
 }
 
 /** A card asking for the current pane state (e.g. after a remount). */
@@ -370,7 +397,7 @@ export interface GenUiAppCanvasQuery {
   sessionId: string
 }
 
-/** Placeholder → pane: flash the focus highlight, change nothing else. */
+/** Placeholder → app tab: flash the focus highlight, change nothing else. */
 export interface GenUiAppCanvasFocusRequest {
   sessionId: string
   appId: string
@@ -555,10 +582,10 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
   // ── POO-154: pinned-state mirror ───────────────────────────────────────────
   //
   // `pinState` alone forgets the pinned fact on every remount (and the button
-  // then re-offers a pin that already happened). The bridge owns the truth;
+  // then re-offers a save that already happened). The bridge owns the truth;
   // the card mirrors it and queries BEFORE rendering so a remounted card
-  // offers 取消固定 instead of a second pin. `null` = unknown (no bridge) —
-  // the button falls back to the local pin outcome only.
+  // offers 取消固定 instead of a second 保存到本机. `null` = unknown (no
+  // bridge) — the button falls back to the local save outcome only.
   const [pinnedAppIds, setPinnedAppIds] = React.useState<readonly string[] | null>(null)
 
   React.useEffect(() => {
@@ -576,29 +603,44 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
   }, [hasElectronBridge])
 
   const bridgeReportsPinned = pinnedAppIds?.includes(appId) ?? null
-  const isPinned = pinState === 'pinned' || bridgeReportsPinned === true
+  // POO-339 净室复现更正：launcher 是唯一事实源。bridge 一旦给出报告（含「未钉住」），
+  // 必须覆盖卡片本地的保存结果——否则「我的应用」里移除本机项后，会话卡片的按钮永远
+  // 停在「取消保存到本机」（本地 pinState='pinned' 遮蔽了权威报告），用户无法再从
+  // 卡片重新保存。bridge 还没报告过（null / 无 bridge）时才退回本地结果。
+  const isPinned = bridgeReportsPinned ?? pinState === 'pinned'
 
-  // ── POO-115: right-side canvas pane ────────────────────────────────────────
+  // ── POO-115 / POO-341: the app's tab in the right pane ────────────────────
   //
-  // The pane state lives Electron-renderer-side (per-session atom); the card
-  // mirrors it. `hasElectronBridge` keeps the entry out of shells where no
-  // bridge serves the CustomEvents (webui) — same structural probe as the
-  // pin action. Gating matches the pin action: only a real bundle in a
-  // real session can move to the pane, because the pane hosts the same file.
+  // The tab state lives Electron-renderer-side (mirror-derived per session);
+  // the card mirrors it for ITS app. `hasElectronBridge` keeps the entry out
+  // of shells where no bridge serves the CustomEvents (webui) — same
+  // structural probe as the save action. Gating matches the save action:
+  // only a real bundle in a real session can open on the right, because the
+  // right pane hosts the same file.
   const canOpenCanvas = canBridge && hasElectronBridge
   const [canvasOpen, setCanvasOpen] = React.useState(false)
 
   React.useEffect(() => {
     if (!canOpenCanvas || !sessionId) return
     // Reconcile on mount: a remount (session switch back, transcript
-    // virtualization) must not resurrect the inline webview while the pane
-    // still holds this app — and there is no push targeted at fresh cards.
-    // The state replay must land on a registered listener: the bridge answers
-    // the query synchronously, so subscribe BEFORE dispatching.
+    // virtualization) must not resurrect the inline webview while this app
+    // still has its tab on the right — and there is no push targeted at
+    // fresh cards. The state replay must land on a registered listener: the
+    // bridge answers the query synchronously, so subscribe BEFORE dispatching.
     const listener = (event: Event) => {
       const detail = (event as CustomEvent<GenUiAppCanvasState>).detail
       if (!detail || detail.sessionId !== sessionId) return
-      setCanvasOpen(detail.appId === appId)
+      // POO-341: a session hosts SEVERAL apps at once, so the broadcast names
+      // ONE app. A payload naming a DIFFERENT app must not touch this card —
+      // clobbering the state here would flip a still-hosted app's placeholder
+      // back to the inline webview the moment a sibling app opens. A null
+      // `detail.appId` is the session-level payload (pane closed): fall
+      // through to the original reconcile below.
+      if (detail.appId && detail.appId !== appId) return
+      // `open` follows the payload: absent `open` (old senders) means open —
+      // those broadcasts only ever announced a hosted app; `open: false`
+      // closes THIS app's placeholder back to the inline webview.
+      setCanvasOpen(detail.appId === appId && detail.open !== false)
     }
     window.addEventListener(GENUI_APP_CANVAS_STATE_EVENT, listener)
     dispatchGenUiAppCanvasQuery({ sessionId })
@@ -643,7 +685,7 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
 
   // POO-154: unpinning removes the launcher entry (and closes its tab). The
   // bridge's broadcast is the authoritative state; the local mirror update
-  // keeps the button on 取消固定→固定 without waiting for it.
+  // keeps the button on 取消固定→保存到本机 without waiting for it.
   const handleUnpin = React.useCallback(() => {
     if (pinState === 'pending') return
     const requestId = createPinRequestId()
@@ -666,13 +708,13 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
     })
   }, [appId, pinState, sessionId, t])
 
-  // POO-205 save: Main packages the bundle and the Electron bridge saves it
-  // into the current space's 我的应用 list (myapps:create). Only a real
-  // bundle file in a real session can save — the same gating as the pin
-  // action — and the packaging API must actually exist: a structural check
-  // (not the global electronAPI typing, which would leak Electron types into
-  // this shared package) keeps the button out of non-Electron shells (webui)
-  // where no bridge serves the CustomEvent.
+  // POO-205 save (保存到空间): Main packages the bundle and the Electron
+  // bridge saves it into the current space's 我的应用 list (myapps:create).
+  // Only a real bundle file in a real session can save — the same gating as
+  // the save-to-device action — and the packaging API must actually exist: a
+  // structural check (not the global electronAPI typing, which would leak
+  // Electron types into this shared package) keeps the button out of
+  // non-Electron shells (webui) where no bridge serves the CustomEvent.
   const hasElectronPublishBridge = typeof (window as {
     electronAPI?: { packageGenUiAppArtifact?: unknown }
   }).electronAPI?.packageGenUiAppArtifact === 'function'
@@ -720,10 +762,10 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
 
   const publishTitle = t('genui.app.saveHint')
 
-  // While the pane holds this app the card collapses to a placeholder strip:
-  // no second live webview (one per app, always), the name plus where it went
-  // and a way to find it again. Closing the pane flips this back via the
-  // state broadcast.
+  // While this app has its tab on the right the card collapses to a
+  // placeholder strip: no second live webview (one per app, always), the
+  // name plus where it went and a way to find it again. Closing the tab
+  // flips this back via the state broadcast.
   if (canvasOpen) {
     return (
       <div

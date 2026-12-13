@@ -17,6 +17,15 @@ import { getBundledAssetsRoot } from '../utils/paths.ts';
 export const BUNDLED_SKILLS_ASSET_DIRNAME = 'builtin-skills';
 
 /**
+ * Slug of the bundled Skill that teaches when to build a conversation app
+ * (`generate_app`) versus an inline card (`render_ui`). Declared once so the
+ * discovery gate in base-agent.ts filters this entry by slug when the canvas
+ * track is switched off, while explicit `$polo-create-app` mentions keep
+ * resolving.
+ */
+export const BUNDLED_CREATE_APP_SKILL_SLUG = 'polo-create-app';
+
+/**
  * Resolve the bundled skills root for the current runtime layout.
  *
  * Follows the getBundledAssetsDir candidate order (packaged assets root first,

@@ -1057,14 +1057,16 @@ export interface BrowserInstanceInfo {
 export type BrowserAreaTabKind = 'web' | 'file-html' | 'canvas'
 
 /**
- * Deterministic tab id of a conversation's canvas tab (U5 — one canvas app
- * per conversation, Spec D10). Web / file tabs carry their BPM instance id;
- * a canvas tab has NO backing instance — its carrier is keyed by the session
- * id (CanvasPopupManager) — so the id is derived. Main and renderer must
- * agree on it (close-by-id, the ⋯ pin entry, close confirmations).
+ * Deterministic tab id of a conversation's canvas tab for ONE app
+ * (POO-341 — one tab per app, Spec Q3-A; was `canvas:<sessionId>` with one
+ * canvas app per conversation). Web / file tabs carry their BPM instance id;
+ * a canvas tab has NO backing instance — its carrier is keyed by the
+ * (session id, app id) pair (CanvasPopupManager) — so the id is derived.
+ * Main and renderer must agree on it (close-by-id, the ⋯ menu entries, close
+ * confirmations).
  */
-export function browserAreaCanvasTabId(sessionId: string): string {
-  return `canvas:${sessionId}`
+export function browserAreaCanvasTabId(sessionId: string, appId: string): string {
+  return `canvas:${sessionId}:${appId}`
 }
 
 /**
@@ -1218,10 +1220,10 @@ export interface BrowserAreaMoveTabRequest {
 }
 
 /**
- * browserArea.openCanvasTab (POO-265 U5) — create-or-switch the session's
- * canvas tab. The renderer passes the app bundle it got from the GenUI
- * event; Main validates the bundle identity against the session directory
- * (same gate as the legacy `canvasPane.embed`).
+ * browserArea.openCanvasTab (POO-265 U5; POO-341: one tab PER app) —
+ * create-or-switch THAT APP's canvas tab. The renderer passes the app bundle
+ * it got from the GenUI event; Main validates the bundle identity against
+ * the session directory (same gate as the legacy `canvasPane.embed`).
  */
 export interface BrowserAreaOpenCanvasTabRequest {
   sessionId: string
@@ -1229,8 +1231,8 @@ export interface BrowserAreaOpenCanvasTabRequest {
 }
 
 /**
- * browserArea.pinCanvasTab (POO-265 U5) — 「固定到标签页」 for the canvas
- * tab's ⋯ menu. MAIN only performs the AUDIT leg of the existing pin flow
+ * browserArea.pinCanvasTab (POO-265 U5) — 「保存到本机」 for the app tab's
+ * ⋯ menu. MAIN only performs the AUDIT leg of the existing save flow
  * (the same validation + `audit.jsonl` record as `genui.auditAppPin`);
  * install + tab open stay renderer-side (GenUiAppPinBridge) — the flow is
  * forwarded, not changed.

@@ -49,12 +49,24 @@ import { join } from 'node:path'
 import { app } from 'electron'
 import * as Sentry from '@sentry/electron/main'
 import { loadConfigDefaults, loadStoredConfigReadonly } from '@polo-ai/shared/config/storage'
+// POO-343 review (P3): the sink only runs in a packaged build — the same
+// signal the logger module resolves for debug mode (`./logger` imports no
+// module of this file, so there is no cycle).
+import { isDebugMode } from './logger'
 import {
   onDiagEvent,
   writeDiagEvent,
   type DiagLogRecord,
 } from '@polo-ai/shared/diagnostics'
 import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize'
+// POO-343: the polo-admin mirror of already-scrubbed events; the sink itself
+// never imports this module (the toggle gate is injected), so there is no cycle.
+import {
+  clearErrorEventSinkQueue,
+  enqueueErrorEvent,
+  initErrorEventSink,
+  isErrorEventSinkConfigured,
+} from './error-event-sink'
 
 /** Whether Sentry was initialized with a real ingest endpoint. */
 let reportingConfigured = false
@@ -165,6 +177,19 @@ function readErrorReportingEnabled(): boolean {
 }
 
 /**
+ * POO-343: `getAdminUrl()` through the side-effect-free loader — the sink's
+ * enqueue-time inertness check and the `error_reporting_status` `sink` value
+ * run at init/startup, where the regular loader's workspace repair must not
+ * be triggered early. The value is the config entry, else the bundled
+ * default — exactly what `getAdminUrl()` answers at flush time.
+ */
+function getAdminUrlReadonly(): string | undefined {
+  const config = loadStoredConfigReadonly()
+  if (config?.adminUrl !== undefined) return config.adminUrl
+  return loadConfigDefaults().defaults.adminUrl
+}
+
+/**
  * Initialize Sentry for the main process. Called once at startup, before any
  * other module can fail. When `ingestUrl` is missing or unusable nothing is
  * initialized (OBS-RPT-05): `Sentry.capture*` calls elsewhere in the app
@@ -188,6 +213,21 @@ export function initErrorReporting(init: ErrorReportingInit): void {
     return
   }
   reportingConfigured = true
+  // POO-343: the polo-admin mirror rides on the same configured-ness as RUM —
+  // without a build-time ingest URL neither channel starts ("not configured ⇒
+  // everything off"). The toggle gate is the live value, read at enqueue and
+  // flush time, so turning the toggle off stops both channels at once. The
+  // enqueue-time/status admin URL goes through the read-only loader (the
+  // init read discipline above); the actual send resolves through the same
+  // `getAdminUrl` the one-click feedback flow uses. POO-343 review (P3): a
+  // dev (non-packaged) build must not mirror its errors to the bundled
+  // production admin URL — the sink only runs when this is a packaged build,
+  // the same signal `logger.ts` uses for debug mode.
+  initErrorEventSink({
+    isReportingEnabled: () => reportingToggledOn,
+    resolveAdminUrlReadonly: getAdminUrlReadonly,
+    isPackagedBuild: () => !isDebugMode,
+  })
 
   Sentry.init({
     dsn: init.ingestUrl,
@@ -219,7 +259,17 @@ export function initErrorReporting(init: ErrorReportingInit): void {
       // beforeSend altogether — sending the scope's unredacted breadcrumbs.
       // One lost event is the better outcome.
       try {
-        return applyAccountHash(scrubErrorEvent(event))
+        const scrubbed = applyAccountHash(scrubErrorEvent(event))
+        // POO-343: the polo-admin mirror sees only events that passed the
+        // toggle gate, the scrubber and the account tag — its input is the
+        // exact object this send puts on the RUM wire. Its own failure is
+        // swallowed here: the mirror must never affect the RUM report.
+        try {
+          enqueueErrorEvent(scrubbed)
+        } catch {
+          // Mirror failure is silent.
+        }
+        return scrubbed
       } catch {
         return null
       }
@@ -245,9 +295,28 @@ export function initErrorReporting(init: ErrorReportingInit): void {
 /**
  * Record the startup reporting status in the diagnostic log. Called right
  * after the diagnostic log starts (before then, `writeDiagEvent` is inert).
+ * POO-343: `sink` says whether the polo-admin client-error mirror has
+ * somewhere to send to — answers "why does the server see no client errors"
+ * without opening a debugger. POO-343 review (P3): a config that cannot be
+ * READ at startup (`config-defaults.json` missing before `ensureConfigDir()`)
+ * is reported as `pending`, not `unconfigured` — the sink queues for a lazy
+ * re-resolution and mirrors once the config exists, so claiming a permanent
+ * "unconfigured" would mislead the diagnostics page.
  */
 export function startErrorReportingForwarding(): void {
-  writeDiagEvent({ event: 'error_reporting_status', configured: reportingConfigured, enabled: reportingToggledOn })
+  const sinkState = (() => {
+    try {
+      return isErrorEventSinkConfigured() ? 'configured' as const : 'unconfigured' as const
+    } catch {
+      return 'pending' as const
+    }
+  })()
+  writeDiagEvent({
+    event: 'error_reporting_status',
+    configured: reportingConfigured,
+    enabled: reportingToggledOn,
+    sink: sinkState,
+  })
 }
 
 /** Whether the ingest endpoint was configured at build time. */
@@ -264,6 +333,8 @@ export function isErrorReportingEnabled(): boolean {
  * Apply a toggle change from the settings channel: the gate takes effect
  * immediately, and turning off purges the offline queue so envelopes that
  * failed to send earlier (and are queued for a retry) never leave the machine.
+ * POO-343: the mirror's queued events are dropped with it — turning the
+ * toggle off stops both channels, nothing already queued is sent later.
  */
 export function applyErrorReportingToggle(enabled: boolean): void {
   reportingToggledOn = enabled
@@ -274,6 +345,11 @@ export function applyErrorReportingToggle(enabled: boolean): void {
     rmSync(offlineQueuePath, { recursive: true, force: true })
   } catch {
     // Best effort: the transport gate alone already refuses every send.
+  }
+  try {
+    clearErrorEventSinkQueue()
+  } catch {
+    // Best effort: the flush gate alone already refuses every send.
   }
 }
 

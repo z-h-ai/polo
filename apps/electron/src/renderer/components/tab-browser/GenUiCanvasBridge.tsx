@@ -1,39 +1,41 @@
 /**
- * GenUiCanvasBridge - Electron-side keeper for the canvas AS AN AREA TAB
- * (POO-115 pane origin; POO-265 U5 rewires it onto the browser area).
+ * GenUiCanvasBridge - Electron-side keeper for GenUI apps as RIGHT-PANE TABS
+ * (POO-115 pane origin; POO-265 U5 rewired it onto the browser area; POO-341
+ * made it ONE TAB PER APP).
  *
  * packages/ui's GenUiAppCard dispatches `craft:*-genui-canvas` CustomEvents
  * (it lives below this tree but cannot import renderer state without a
- * package cycle — same decoupling as the pin/publish bridges). This bridge:
+ * package cycle — same decoupling as the save/publish bridges). This bridge:
  *
  * - open / focus: `browserArea.openCanvasTab` (open) or `activateTab`
- *   (focus) — Main creates-or-switches the conversation's `kind:'canvas'`
- *   tab and runs the open orchestration (expand + activate for the current
-   * conversation; mirror-only otherwise). ONE canvas app per conversation is
- *   Main's rule now: a newer app replaces the older bundle on the same tab.
- *   Closing a canvas tab has NO card-dispatched path since U9 (the old
+ *   (focus) — Main creates-or-switches THAT APP's `kind:'canvas'` tab and
+ *   runs the open orchestration (expand + activate for the current
+ *   conversation; mirror-only otherwise). A conversation may host SEVERAL
+ *   apps side by side (POO-341 Q3-A): opening a second app adds a second
+ *   tab, and opening an app that already has a tab only switches to it.
+ *   Closing an app tab has NO card-dispatched path since U9 (the old
  *   `craft:close-genui-canvas` listener had no product dispatcher after the
  *   U7 merge — tab strip ✕ / ⌘W / session teardown go through
  *   `browserArea.closeTab` in Main directly, which owns the 「AI 正在使用」
  *   close confirmation); the reconcile block below is what flips the cards
- *   back when a canvas tab closes through any of those routes.
+ *   back when an app tab closes through any of those routes.
  * - query: freshly mounted cards replay the current state from the AREA
- *   mirror (the derived atom in atoms/canvas-pane.ts) without changing it.
+ *   mirror — one replay PER app that has a tab — without changing it.
  *
  * - reconcile (U5 r1, review M2): the AREA mirror is the truth for the
  *   cards' placeholder ↔ inline reconciliation. This bridge subscribes to
- *   `browserAreaMirrorsAtom` and broadcasts `craft:genui-canvas-state`
- *   whenever a session's canvas app changes in the mirror — including the
- *   flip back to `null` when the tab closes (tab strip ✕ / ⌘W / area
- *   removal / session teardown). The open path announces only AFTER the RPC
- *   succeeds (the old unconditional optimistic announce stranded the card on
- *   the placeholder strip whenever Main refused the open); a failed open
- *   rolls the card back to the mirror truth and toasts.
+ *   `browserAreaMirrorsAtom` and broadcasts `craft:genui-canvas-state` for
+ *   every app whose "has a tab" fact changed — `open: true` when a tab is
+ *   added, `open: false` when it closes (tab strip ✕ / ⌘W / area removal /
+ *   session teardown). The open path announces only AFTER the RPC succeeds
+ *   (the old unconditional optimistic announce stranded the card on the
+ *   placeholder strip whenever Main refused the open); a failed open rolls
+ *   the card back to the mirror truth and toasts.
  *
- * The canvas app itself is mirrored through `BrowserAreaTabInfo.app`
- * (Main-validated bundle identity); the derived canvas-pane atoms read it —
- * this component no longer writes any atom. A popped-out canvas (U6) keeps
- * focusing through the legacy `canvasPane.focus`.
+ * The app bundle itself is mirrored through `BrowserAreaTabInfo.app`
+ * (Main-validated identity); the derived canvas-pane atoms read it — this
+ * component no longer writes any atom. A popped-out area (U6) keeps focusing
+ * through the legacy `canvasPane.focus`, now addressed per app.
  */
 
 import { useCallback, useEffect, useRef } from 'react'
@@ -50,9 +52,8 @@ import {
   type GenUiAppCanvasQuery,
   type GenUiAppCanvasState,
 } from '@polo-ai/ui/chat/GenUiAppCard'
-import { browserAreaCanvasTabId } from '@polo-ai/shared/protocol'
 import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area'
-import { canvasPaneAppAtomFamily, canvasPanePopoutAtomFamily, canvasTabOfArea } from '@/atoms/canvas-pane'
+import { canvasPanePopoutAtomFamily, canvasTabsOfArea } from '@/atoms/canvas-pane'
 
 export function GenUiCanvasBridge({ onPresented }: { onPresented?: () => void } = {}) {
   const { t } = useTranslation()
@@ -62,77 +63,99 @@ export function GenUiCanvasBridge({ onPresented }: { onPresented?: () => void } 
   const store = useStore()
   const handleFocus = useCallback((request: GenUiAppCanvasFocusRequest) => {
     if (!request.sessionId || !request.appId) return
-    const existing = store.get(canvasPaneAppAtomFamily(request.sessionId))
-    if (!existing || existing.appId !== request.appId) return
-    // U6: a popped-out canvas keeps its window focus; otherwise the canvas
-    // TAB is the surface.
+    // POO-341: locate THIS app's tab by (sessionId, appId) in the mirror —
+    // the active tab may be a different app's tab or a web tab; switching
+    // must not depend on what is on screen right now.
+    const mirror = resolveSessionArea(store.get(browserAreaMirrorsAtom), request.sessionId, null, null)
+    const tab = canvasTabsOfArea(mirror).find((candidate) => candidate.app.appId === request.appId)
+    if (!tab) return
+    // U6: a popped-out app keeps its window focus; otherwise the app TAB is
+    // the surface.
     if (store.get(canvasPanePopoutAtomFamily(request.sessionId))) {
-      void window.electronAPI?.canvasPane?.focus(request.sessionId).catch(() => {})
+      void window.electronAPI?.canvasPane?.focus(request.sessionId, request.appId).catch(() => {})
       return
     }
-    // U5 r1 (review M3): 「在画布中显示」 must SHOW the canvas. A COLLAPSED
+    // U5 r1 (review M3): 「在右侧显示」 must SHOW the app. A COLLAPSED
     // area stays 0-width after `activateTab` (activation never touches
     // `collapsed`, Spec D4 — tabs stay alive while collapsed), so expand
     // first — the same thing the open orchestration
     // (`expandAndActivateForCurrentSession`) and the baseline
     // `presentSidebar` did. Main re-broadcasts the area, so the mirror agrees.
-    if (resolveSessionArea(store.get(browserAreaMirrorsAtom), request.sessionId, null, null)?.info.collapsed) {
+    if (mirror?.info.collapsed) {
       void window.electronAPI?.browserArea?.setCollapsed({ sessionId: request.sessionId, collapsed: false }).catch(() => {})
     }
-    void window.electronAPI?.browserArea?.activateTab({ sessionId: request.sessionId, tabId: browserAreaCanvasTabId(request.sessionId) }).catch(() => {})
+    void window.electronAPI?.browserArea?.activateTab({ sessionId: request.sessionId, tabId: tab.id }).catch(() => {})
     onPresented?.()
   }, [store, onPresented])
 
   const handleOpen = useCallback((request: GenUiAppCanvasOpenRequest) => {
     if (!request.sessionId || !request.appId || !request.indexPath) return
-    // Main creates or switches the canvas tab and mirrors the app back; the
+    // Main creates or switches THAT APP's tab and mirrors the app back; the
     // broadcast drives the derived atoms, so no local atom write here.
     // U5 r1 (review M2): the card reconciliation announce fires only AFTER
     // the RPC succeeds — announcing optimistically stranded the card on the
     // placeholder strip whenever Main refused the open (identity gate, AI
     // confirmation races). A failure flips the card back to the mirror
-    // truth and toasts, so the inline webview entry never disappears.
+    // truth (this app may already have had a tab — then it stays open) and
+    // toasts, so the inline webview entry never disappears.
     window.electronAPI?.browserArea?.openCanvasTab({
       sessionId: request.sessionId,
       app: { appId: request.appId, title: request.title, indexPath: request.indexPath, version: request.version },
     })
       .then(() => {
-        dispatchGenUiAppCanvasState({ sessionId: request.sessionId, appId: request.appId })
+        dispatchGenUiAppCanvasState({ sessionId: request.sessionId, appId: request.appId, open: true })
       })
       .catch(() => {
-        // Roll back to the authoritative mirror state (null when nothing is
-        // hosted; an already-hosted app keeps ITS cards on the placeholder).
-        const current = store.get(canvasPaneAppAtomFamily(request.sessionId))
-        dispatchGenUiAppCanvasState({ sessionId: request.sessionId, appId: current?.appId ?? null })
+        // Roll back to the authoritative mirror state for THIS app: an app
+        // whose tab already existed keeps its cards on the placeholder, an
+        // app without one returns to the inline webview.
+        const mirror = resolveSessionArea(store.get(browserAreaMirrorsAtom), request.sessionId, null, null)
+        const stillHosted = canvasTabsOfArea(mirror).some((candidate) => candidate.app.appId === request.appId)
+        dispatchGenUiAppCanvasState({ sessionId: request.sessionId, appId: request.appId, open: stillHosted })
         toast.error(t('genui.app.openCanvasFailed'))
       })
   }, [store, t])
 
   const handleQuery = useCallback((query: GenUiAppCanvasQuery) => {
     if (!query.sessionId) return
-    const current = store.get(canvasPaneAppAtomFamily(query.sessionId))
-    dispatchGenUiAppCanvasState({ sessionId: query.sessionId, appId: current?.appId ?? null })
+    // POO-341: one replay PER app that has a tab — every mounted card
+    // reconciles against its own app. Apps without a tab get no replay:
+    // their cards keep the inline webview (the mount-time default).
+    const mirror = resolveSessionArea(store.get(browserAreaMirrorsAtom), query.sessionId, null, null)
+    for (const tab of canvasTabsOfArea(mirror)) {
+      dispatchGenUiAppCanvasState({ sessionId: query.sessionId, appId: tab.app.appId, open: true })
+    }
   }, [store])
 
-  // U5 r1 (review M2): mirror → cards reconciliation. The renderer's mirror
-  // map only ever holds THIS renderer's workspaces (U2 dual-id filter), so a
-  // bare session-id key is unambiguous here. Diffing against the previous
-  // snapshot keeps the broadcast to actual changes — including the session's
-  // app disappearing (tab closed / area removed → `appId: null`).
-  const lastCanvasAppsRef = useRef(new Map<string, string>())
+  // U5 r1 (review M2) / POO-341: mirror → cards reconciliation. The
+  // renderer's mirror map only ever holds THIS renderer's workspaces (U2
+  // dual-id filter), so a bare session-id key is unambiguous here. Diffing
+  // the SET OF APPS THAT HAVE A TAB against the previous snapshot keeps the
+  // broadcast to actual changes — one `open: true` per added app and one
+  // `open: false` per removed app (tab closed / area removed / session
+  // teardown), so a conversation's other app cards are never touched.
+  const lastCanvasAppsRef = useRef(new Map<string, Set<string>>())
   useEffect(() => {
     const sync = () => {
-      const current = new Map<string, string>()
+      const current = new Map<string, Set<string>>()
       for (const mirror of store.get(browserAreaMirrorsAtom).values()) {
-        const canvas = canvasTabOfArea(mirror)
-        if (canvas) current.set(mirror.info.sessionId, canvas.app.appId)
+        const appIds = current.get(mirror.info.sessionId) ?? new Set<string>()
+        for (const tab of canvasTabsOfArea(mirror)) appIds.add(tab.app.appId)
+        if (appIds.size > 0) current.set(mirror.info.sessionId, appIds)
       }
       const previous = lastCanvasAppsRef.current
-      for (const [sessionId, appId] of current) {
-        if (previous.get(sessionId) !== appId) dispatchGenUiAppCanvasState({ sessionId, appId } satisfies GenUiAppCanvasState)
+      for (const [sessionId, appIds] of current) {
+        const before = previous.get(sessionId) ?? new Set<string>()
+        for (const appId of appIds) {
+          if (!before.has(appId)) dispatchGenUiAppCanvasState({ sessionId, appId, open: true })
+        }
+        for (const appId of before) {
+          if (!appIds.has(appId)) dispatchGenUiAppCanvasState({ sessionId, appId, open: false })
+        }
       }
-      for (const [sessionId, appId] of previous) {
-        if (!current.has(sessionId)) dispatchGenUiAppCanvasState({ sessionId, appId: null })
+      for (const [sessionId, appIds] of previous) {
+        if (current.has(sessionId)) continue
+        for (const appId of appIds) dispatchGenUiAppCanvasState({ sessionId, appId, open: false })
       }
       lastCanvasAppsRef.current = current
     }

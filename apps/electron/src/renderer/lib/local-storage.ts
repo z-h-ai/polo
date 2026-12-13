@@ -34,6 +34,11 @@ export const KEYS = {
   // Panel layouts (dynamic key suffix)
   panelLayout: 'panel-layout', // Used as: panelLayout:${key}
 
+  // POO-341 (behavior 4): per-conversation right pane width ratio.
+  // Suffix = `rightPaneLayoutKey` (`${workspaceId}:${sessionId}`), so the
+  // width survives restarts and stays scoped to its conversation.
+  rightPaneLayout: 'right-pane-layout',
+
   // Tabs (workspace-scoped)
   tabs: 'tabs', // Used as: tabs-${workspaceId}
 

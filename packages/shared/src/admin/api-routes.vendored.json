@@ -221,6 +221,24 @@
       ]
     },
     {
+      "path": "/api/admin/operations/alerts",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/alerts/drill",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/alerts/status",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/admin/operations/artifact-versions/[versionId]/ordinary-violation",
       "methods": [
         "POST"
@@ -562,6 +580,19 @@
       ]
     },
     {
+      "path": "/api/admin/operations/errors",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/errors/[groupId]",
+      "methods": [
+        "GET",
+        "PATCH"
+      ]
+    },
+    {
       "path": "/api/admin/operations/events",
       "methods": [
         "GET",
@@ -709,6 +740,12 @@
     },
     {
       "path": "/api/admin/operations/objects/[objectType]/[stableId]/workflow",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/observability/drill",
       "methods": [
         "POST"
       ]
@@ -1244,6 +1281,13 @@
       "path": "/api/circle-join/[token]",
       "methods": [
         "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/client-errors",
+      "methods": [
+        "OPTIONS",
         "POST"
       ]
     },
@@ -1941,6 +1985,12 @@
     },
     {
       "path": "/api/health",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/health/deep",
       "methods": [
         "GET"
       ]

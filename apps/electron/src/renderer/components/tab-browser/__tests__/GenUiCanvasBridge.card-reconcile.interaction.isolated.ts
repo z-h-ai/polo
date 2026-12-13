@@ -1,15 +1,15 @@
 /**
- * POO-265 U5 r1 (review M2) — the chat-side GenUiAppCard reconciles with the
- * AREA mirror through GenUiCanvasBridge's canvas-state broadcasts:
+ * POO-265 U5 r1 (review M2) / POO-341 — the chat-side GenUiAppCard reconciles
+ * with the AREA mirror through GenUiCanvasBridge's canvas-state broadcasts:
  *
  * - open (RPC success) collapses the card to the placeholder strip;
- * - the canvas TAB closing (tab strip ✕ / ⌘W / area removal — Main
- *   broadcasts the area without the tab) flips the card BACK to the inline
- *   webview; before the fix the card stayed a dead placeholder whose only
- *   button did nothing;
+ * - the app TAB closing (tab strip ✕ / ⌘W / area removal — Main broadcasts
+ *   the area without the tab) flips the card BACK to the inline webview via
+ *   the per-app `open: false` broadcast; before the fix the card stayed a
+ *   dead placeholder whose only button did nothing;
  * - a REFUSED open (identity gate, HANDLER_ERROR) never strands the card on
  *   the placeholder — no optimistic announce, the rollback announces the
- *   mirror truth (null).
+ *   mirror truth (open: false for that app).
  *
  * Real bridge + real card + real atoms; only the Electron bridge API is a
  * stub. Run per-file:
@@ -74,7 +74,7 @@ function makeInfo(tabs: unknown[]): Record<string, unknown> {
   }
 }
 
-const canvasTab = { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP }
+const canvasTab = { id: browserAreaCanvasTabId('sess-1', APP.appId), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP }
 
 let sharedStore: ReturnType<typeof createStore>
 
@@ -135,10 +135,11 @@ describe('GenUiAppCard reconciles with the area mirror (U5 r1 M2)', () => {
     await seedMirror([canvasTab])
     expect(placeholder()).toBeTruthy()
 
-    // User closes the canvas tab from the tab strip (or ⌘W): the area
-    // broadcast no longer carries it → the card flips back.
+    // User closes the app tab from the tab strip (or ⌘W): the area
+    // broadcast no longer carries it → the per-app open:false flips the
+    // card back.
     await seedMirror([])
-    expect(states).toContainEqual({ sessionId: 'sess-1', appId: null })
+    expect(states).toContainEqual({ sessionId: 'sess-1', appId: APP.appId, open: false })
     expect(placeholder()).toBeNull()
     expect(webview()).toBeTruthy()
     window.removeEventListener(GENUI_APP_CANVAS_STATE_EVENT, listener)
@@ -171,9 +172,10 @@ describe('GenUiAppCard reconciles with the area mirror (U5 r1 M2)', () => {
     expect(areaCalls.openCanvasTab).toHaveLength(1)
     await act(async () => {})
 
-    // The rollback announces the mirror truth (nothing hosted → null) and the
-    // card keeps its inline webview — the only entry to the app survives.
-    expect(states).toEqual([{ sessionId: 'sess-1', appId: null }])
+    // The rollback announces the mirror truth (nothing hosted → open:false)
+    // and the card keeps its inline webview — the only entry to the app
+    // survives.
+    expect(states).toEqual([{ sessionId: 'sess-1', appId: APP.appId, open: false }])
     expect(placeholder()).toBeNull()
     expect(webview()).toBeTruthy()
     window.removeEventListener(GENUI_APP_CANVAS_STATE_EVENT, listener)

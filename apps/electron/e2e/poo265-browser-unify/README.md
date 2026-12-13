@@ -162,7 +162,7 @@ U7（快捷键，Ctrl 变体）：
 | BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | implemented |
 | BROWSER-07 | 助手操作：operating 原生浮层描边 + 禁点（浮层页内读样式，非 DOM ring class）、接管后底带胶囊 / 页面解锁 / 徽标可见、停止后徽标消失、用户标签页不受影响。隔离 U1b、服务端门控 U3a、置灰 / 徽标菜单 / 入口活动态 U4a 由各自单测承担；「接管后在页面中部点击聚焦」是一次性人工验证（CDP Input 不经过原生视图命中路由），场景不假装覆盖 | U3b / U4a（桌面段 U9） | implemented |
 | BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | implemented |
-| BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用、guest 状态切页保留 | U5 | implemented |
+| BROWSER-09 | 应用页签、无「画布 \| 浏览器」切换条、⋯ 菜单恰四项（刷新 / 保存到本机 / 保存到空间 / 回到对话中显示，无第五项）、「保存到本机」仍可用、guest 状态切页保留 | U5 | implemented |
 | BROWSER-10 | 右键菜单、⌘F、缩放、⌘W / ⌘⇧T（右栏与独立窗口；画布 guest 随 BROWSER-09 的挂载问题，见下） | U7 | implemented |
 | BROWSER-11 | 敏感浏览器操作确认卡回归：深流程（确认卡出现 / 拒绝 / 允许）由既有 `e2e/browser-authorization` harness 承接并随 U9 在合并树另跑记录；本场景钉桌面授权门（`executeAuthorizedAction` 无有效本机授权一律拒绝） | U9 | implemented |
 | BROWSER-12 | POO-198 遮挡回归（多标签：只有活动标签页让位、切标签后遮挡态跟随） | U4b | implemented |

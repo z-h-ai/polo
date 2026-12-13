@@ -14,7 +14,8 @@
   "journeys": {
     "login": { "tier": "core", "entrypoints": ["admin:login"] },
     "skill-import": { "tier": "core", "entrypoints": ["pskill:importFromLocal"] },
-    "project-files": { "tier": "core", "entrypoints": ["pc:uploadFile"] }
+    "project-files": { "tier": "core", "entrypoints": ["pc:uploadFile"] },
+    "apps-refactor": { "tier": "core", "entrypoints": ["genui:generate_app", "genui:render_ui"] }
   },
   "change_kinds": [
     {

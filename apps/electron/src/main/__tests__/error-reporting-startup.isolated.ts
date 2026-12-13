@@ -101,6 +101,13 @@ describe('error reporting startup state (POO-227)', () => {
     // One source for the gate and the record: whatever a failed or missing
     // read falls back to is what `error_reporting_status` says.
     expect(readDiagTail(50).some(line => line.includes('"event":"error_reporting_status"') && line.includes('"configured":true') && line.includes('"enabled":false'))).toBe(true)
+    // POO-343 review (P3): this config declares no admin URL AND
+    // `config-defaults.json` does not exist yet (`ensureConfigDir()` has not
+    // run) — the mirror's URL read throws at startup, so the record says
+    // `pending`, not `unconfigured`: the sink queues for a lazy
+    // re-resolution and mirrors once the config exists, so a permanent
+    // "unconfigured" would mislead the diagnostics page.
+    expect(readDiagTail(50).some(line => line.includes('"event":"error_reporting_status"') && line.includes('"sink":"pending"'))).toBe(true)
   })
 
   it('reads the toggle without repairing anything on the way', () => {

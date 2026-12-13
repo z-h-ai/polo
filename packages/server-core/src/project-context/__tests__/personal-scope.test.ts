@@ -283,9 +283,15 @@ describe('pc gate — manifest sweep over the personal space (POO-269 D7 review 
       [RPC_CHANNELS.projectContext.RELATED_ENTRIES]: { input: { title: 't', body: 'b' } },
       [RPC_CHANNELS.projectContext.GET_DIGEST]: {},
       [RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE]: { sessionId: 'sess-x', assetId: 'asset-1' },
+      // POO-332 chatTransfer 控制通道：sessionId + 不透明 id（ChatTransferControlInputSchema）。
+      [RPC_CHANNELS.chatTransfer.CANCEL]: { sessionId: 'sess-x', transferId: 'trf-1' },
+      [RPC_CHANNELS.chatTransfer.RETRY]: { sessionId: 'sess-x', transferId: 'trf-1' },
     }
 
-    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(34)
+    // POO-332（2026-12-11）把 chatTransfer 的 cancel / retry 两个控制通道挂进本模块
+    // （外加应用提问链路的 upload_confirm / file_conflict 两个提问通道），钉数随之
+    // 34 → 36；钉数的作用就是逼着改动 consciously 更新（本次连载荷样例一并补齐）。
+    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(36)
     for (const channel of PROJECT_CONTEXT_HANDLED_CHANNELS) {
       expect(`missing payload for ${channel}: ${payloads[channel] === undefined}`).toBe(`missing payload for ${channel}: false`)
     }
@@ -293,7 +299,11 @@ describe('pc gate — manifest sweep over the personal space (POO-269 D7 review 
     const outcomes = new Map<string, string | null>()
     for (const channel of PROJECT_CONTEXT_HANDLED_CHANNELS) {
       // STAGE_CLEANUP's strict schema carries ONLY the batchId — no scope keys.
+      // POO-332 的 chatTransfer 控制通道同理：载荷只有 sessionId + transferId（strict），
+      // 作用域护栏在处理器里按 session 解析，不收 scope 键。
       const scopedInput = channel === RPC_CHANNELS.projectContext.STAGE_CLEANUP
+        || channel === RPC_CHANNELS.chatTransfer.CANCEL
+        || channel === RPC_CHANNELS.chatTransfer.RETRY
         ? { ...payloads[channel]! }
         : {
             workspaceId: WORKSPACE_ID,

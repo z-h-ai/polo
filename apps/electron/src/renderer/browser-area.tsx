@@ -19,8 +19,11 @@
  * belong to the MAIN window (⌘N / ⌘, / ⌘/) are forwarded by Main — the carrier
  * never answers them itself (Plan decision G).
  *
- * Canvas tabs ride in this window from U5 (phase C — the carrier slot already
- * exists in `BrowserAreaContent`).
+ * Canvas tabs ride in this window from U5; POO-341 renders the ACTIVE app
+ * tab's carrier card (`CanvasPaneCard` → `NativeCanvasSurface`) into
+ * `BrowserAreaContent`'s canvas slot — its bounds report drives
+ * `canvasPane.embed` with THIS window as the host, so Main's persistent
+ * BrowserView view moves in (and back out on 「收回」/close).
  */
 
 import React, { useCallback } from 'react'
@@ -35,9 +38,11 @@ import { getFileManagerName } from './lib/platform'
 import { BrowserAreaChrome } from './components/browser/BrowserAreaChrome'
 import { BrowserAreaContent } from './components/browser/BrowserAreaContent'
 import { BrowserFindBar } from './components/browser/BrowserFindBar'
+import { CanvasPaneCard } from './components/app-shell/CanvasPane'
 import { useBrowserAreaSync } from './hooks/use-browser-area-sync'
 import { useBrowserPaneEvents } from './hooks/use-browser-pane-events'
 import { useBrowserAreaFocusReporting } from './hooks/use-browser-area-focus'
+import { useNativePaneOcclusion } from './hooks/use-native-pane-occlusion'
 import {
   activeTabOf,
   agentControlOperating,
@@ -196,6 +201,30 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
   // U7: the whole carrier is the area root.
   useBrowserAreaFocusReporting({ sessionId: mirror?.info.sessionId ?? payload.sessionId, rootRef, sync })
 
+  // r2 (review Medium-1): this window hosts the SAME native views the right
+  // pane does — the active app tab's persistent carrier (canvasPane.embed
+  // mounts it INTO this window) and, before POO-341, embedded web tabs. A
+  // native view always composites above window DOM (see the hook's header),
+  // and body-portaled surfaces — the ⋯ menu (SimpleDropdown), toasts,
+  // tooltips — land exactly over the content area. Without an occlusion
+  // report the view never yields, so the ⋯ menu's 「回到对话中显示」painted
+  // UNDER it and the menu looked dead. Main resolves both occlusion channels
+  // by the SENDING window (handlers/canvas.ts `findHost(ctx.webContentsId)` /
+  // handlers/browser.ts `resolveHostWindow`), so the carrier reports for
+  // itself — the same wiring RightSidebarPane mounts in the pane.
+  //
+  // r2 review Medium-A: paneVisible is `Boolean(mirror)`, NOT a constant —
+  // the carrier's FIRST frame is the empty card (the area mirror arrives via
+  // the async `list()` in use-browser-area-sync), so the ref'd root element
+  // does not exist yet and the hook's mount effect would find
+  // `rootRef.current === null` and arm NOTHING (its deps are stable — it
+  // never re-runs on its own; only the active-surface switch forces one
+  // scan). Flipping the boolean when the mirror lands re-runs the effect
+  // AFTER the commit that rendered the root, so the observers arm then. The
+  // value is a boolean primitive, so identity churn of the mirror object
+  // across broadcasts cannot re-arm it either.
+  useNativePaneOcclusion(rootRef, Boolean(mirror), activeTab?.id ?? null)
+
   if (!mirror) {
     return (
       <div
@@ -266,6 +295,24 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
           workspaceId={mirror.info.workspaceId ?? payload.workspaceId}
           agentControl={mirror.agentControl}
           host="popout"
+          // POO-341: the ACTIVE APP TAB's carrier slot — the same persistent
+          // BrowserView carrier the sidebar renders (canvasPane.embed), keyed
+          // by TAB id: each app mounts its OWN host element, so a switch
+          // between two app tabs only unembeds the outgoing carrier (its
+          // cleanup names its own appId) and the guest keeps its page state
+          // for the next activation. Main's `assertOwner` accepts the
+          // registered area popout window and `mountToHost` re-points the
+          // entry's host at THIS window, so the bounds report below moves the
+          // existing native view in here; 「收回」/close goes back through
+          // `carrierWentAway` + the pane's own re-embed. No 「刷新」 nonce —
+          // the popout ⋯ menu carries no refresh item.
+          canvasContent={activeTab?.kind === 'canvas' && activeTab.app ? (
+            <CanvasPaneCard
+              key={activeTab.id}
+              sessionId={sessionId}
+              app={activeTab.app}
+            />
+          ) : null}
         />
       </div>
     </div>

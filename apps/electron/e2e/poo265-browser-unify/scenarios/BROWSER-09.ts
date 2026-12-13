@@ -1,12 +1,13 @@
 /**
- * BROWSER-09 (U5, C1-A) 助手生成界面：出现画布标签页；不再出现「画布 | 浏览器」切换条；「固定到标签页」仍可用。
+ * BROWSER-09 (U5, C1-A) 助手生成界面：出现应用页签；不再出现「画布 | 浏览器」切换条；⋯ 菜单四项（POO-341），「保存到本机」仍可用。
  *
  * 通过 GenUiAppCard 的同一条 CustomEvent 路径（`craft:open-genui-canvas` →
- * GenUiCanvasBridge → `browserArea.openCanvasTab`）打开画布标签页，断言：
- * - 画布标签页出现并激活，右栏展开（Spec D10「新建 / 切换 + 展开右栏」）；
+ * GenUiCanvasBridge → `browserArea.openCanvasTab`）打开应用页签，断言：
+ * - 应用页签出现并激活，右栏展开（Spec D10「新建 / 切换 + 展开右栏」）；
  * - 「画布 | 浏览器」切换条不再出现（DOM 查询为空）；
  * - 载体挂载（native-canvas-surface 槽 + 真实 BrowserView 载体）；
- * - 「固定到标签页」可用：⋯ 菜单项走到安装流程的 IPC（audit 腿
+ * - ⋯ 菜单恰有 刷新 / 保存到本机 / 保存到空间 / 回到对话中显示 四项
+ *   （按 testid 断言，无第五项）；「保存到本机」走到安装流程的 IPC（audit 腿
  *   `browserArea.pinCanvasTab` + 渲染端 install/open 腿），不真的安装；
  * - 切到别的标签页再切回，guest 内状态保留（在 guest 里写一个变量再读）。
  * 状态只读自宿主页 `window.__harness`（镜像 + DOM 查询），无语言假设。
@@ -16,7 +17,7 @@ import { delay, until, untilValue } from './helpers'
 
 export const browser09: Scenario = {
   id: 'BROWSER-09',
-  title: "助手生成界面：出现画布标签页；不再出现「画布 | 浏览器」切换条；「固定到标签页」仍可用",
+  title: "助手生成界面：出现应用页签；不再出现「画布 | 浏览器」切换条；⋯ 菜单四项，「保存到本机」仍可用",
   unit: "U5",
   status: 'implemented',
   async run(ctx) {
@@ -73,32 +74,44 @@ export const browser09: Scenario = {
       await until(async () => (await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)) === 'poo265-guest-state', 10000)
       ctx.check('guest accepted state before the switch', true)
 
-      // ── 4. 「固定到标签页」：⋯ 菜单 → 安装流程的 IPC 被调用（不真安装）──
+      // ── 4. ⋯ 菜单（POO-341 四项）→「保存到本机」安装流程的 IPC 被调用（不真安装）──
       await hostJs(`(() => {
         const menu = document.querySelector('[data-testid="browser-area-canvas-menu"]')
         if (!menu) return false
         menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
         return true
       })()`)
-      // The host page runs REAL i18n (zh-Hans) — match the ITEM, not a key:
-      // the canvas ⋯ menu has exactly one entry (「固定到标签页」).
-      // integ fix: click + capture the item's label in ONE DOM pass — the old
-      // post-click query raced the dropdown's close and read null once the
-      // menu had unmounted.
+      // POO-341: the app tab's ⋯ menu has EXACTLY FOUR items — 刷新 / 保存到本机 /
+      // 保存到空间 / 回到对话中显示 — asserted BY TEST ID, and NO fifth item beyond
+      // them. The host page runs REAL i18n (zh-Hans), so the save-to-device label
+      // (「保存到本机」, POO-340) is asserted on the very item that gets clicked.
+      await until(async () => {
+        const dom = await canvasDom()
+        const items = dom.menuItems as boolean[]
+        return items.length === 4 && items.every(Boolean)
+      }, 10000)
+      const menuDom = await canvasDom()
+      ctx.check('⋯ menu has exactly the four POO-341 items (by test id)', (menuDom.menuItems as boolean[]).length === 4 && (menuDom.menuItems as boolean[]).every(Boolean), menuDom)
+      ctx.check('⋯ menu has NO fifth item beyond the four POO-341 entries', (menuDom.menuExtras as string[]).length === 0, menuDom)
+      // integ fix: click + capture in ONE DOM pass — the old post-click query
+      // raced the dropdown's close and read null once the menu had unmounted.
+      // Click the SAVE-DEVICE item (its click bubbles from the testid span to
+      // the SimpleDropdownItem button) and capture its label text.
       const itemText = await untilValue(async () => {
         const captured = await hostJs(`(() => {
-          const item = document.querySelector('[data-simple-dropdown-item="true"]')
-          if (!item) return null
-          const text = item.textContent
+          const span = document.querySelector('[data-testid="browser-area-canvas-menu-save-device"]')
+          if (!span) return null
+          const item = span.closest('[data-simple-dropdown-item="true"]') || span
+          const label = String(item.textContent || '').trim()
           item.click()
-          return text
+          return label || null
         })()`) as string | null
         return typeof captured === 'string' && captured.length > 0 ? captured : null
       }, 10000)
       await until(() => ctx.canvasPinCalls().length > 0, 10000)
       const pins = await ctx.canvasPinCalls()
       const pinApp = pins[0]!.app as Record<string, unknown>
-      ctx.check('pin menu item is 「固定到标签页」 and AUDIT leg reached (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas' && typeof itemText === 'string' && itemText.includes('固定到标签页'), { pins, itemText })
+      ctx.check('save-device menu item is 「保存到本机」 and reached the AUDIT leg (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas' && itemText.includes('保存到本机'), { pins, itemText })
       await until(async () => {
         const calls = await hostJs('window.__harness.pinCalls()') as Array<Record<string, unknown>>
         return calls.some(c => c.leg === 'installApp' && c.appId === 'poo265-canvas')

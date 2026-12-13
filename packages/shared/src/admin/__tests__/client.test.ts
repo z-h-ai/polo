@@ -2857,6 +2857,99 @@ describe('AdminClient POO-226 support report', () => {
   });
 });
 
+describe('AdminClient POO-343 submitClientErrors', () => {
+  /** One scrubbed-and-compacted mirror event, the shape the sink builds. */
+  const mirrorEvent = {
+    occurredAt: '2026-12-12T00:00:00.000Z',
+    level: 'error' as const,
+    kind: 'uncaught_exception' as const,
+    name: 'TypeError',
+    message: 'e2e sink probe',
+    tags: { error_code: 'E2E', account_hash: 'a'.repeat(32) },
+  };
+
+  /** The identity the desktop main process injects. */
+  const DESKTOP = { version: '0.33.2', os: 'darwin', arch: 'arm64' };
+
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    setAdminClientIdentity(null);
+  });
+
+  it('posts the batch anonymously to /api/client-errors with the identity and trace headers and a manual redirect policy', async () => {
+    setAdminClientIdentity(DESKTOP);
+    fetchCalls = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init: init ?? {} });
+      return new Response(JSON.stringify({ accepted: 1, rejected: 0 }), {
+        status: 202, headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof globalThis.fetch;
+
+    const receipt = await new AdminClient('https://admin.example.com').submitClientErrors([mirrorEvent]);
+
+    expect(receipt).toEqual({ accepted: 1, rejected: 0 });
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/client-errors');
+    const init = fetchCalls[0]!.init;
+    expect(init.method).toBe('POST');
+    expect(init.redirect).toBe('manual');
+    // The body is the events array under `events` — nothing else rides.
+    expect(JSON.parse(init.body as string)).toEqual({ events: [mirrorEvent] });
+    const headers = init.headers as Record<string, string>;
+    // Anonymous by contract: no Authorization header at all.
+    expect('Authorization' in headers).toBe(false);
+    expect(headers[ADMIN_CLIENT_IDENTITY_HEADER_NAME]).toBe('desktop/0.33.2/darwin/arm64');
+    expect(headers[ADMIN_TRACE_ID_HEADER_NAME]).toMatch(ADMIN_TRACE_ID_PATTERN);
+  });
+
+  it('tolerates extra fields in the 202 receipt but refuses a body without both counts', async () => {
+    mockJsonFetch({ accepted: 3, rejected: 1, batchId: 'opaque-server-detail' }, 202);
+    const receipt = await new AdminClient('https://admin.example.com').submitClientErrors([mirrorEvent]);
+    // The passthrough schema tolerates extra fields (the counts are what the
+    // sink reads); the two counts are exact.
+    expect(receipt).toMatchObject({ accepted: 3, rejected: 1 });
+    expect((receipt as unknown as Record<string, unknown>).batchId).toBe('opaque-server-detail');
+    // Missing or non-numeric counts fail closed (SERVER_ERROR, no upstream detail).
+    mockJsonFetch({ accepted: 3 }, 202);
+    await expect(new AdminClient('https://admin.example.com').submitClientErrors([mirrorEvent]))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    mockJsonFetch({ accepted: '3', rejected: 0 }, 202);
+    await expect(new AdminClient('https://admin.example.com').submitClientErrors([mirrorEvent]))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+
+  it('maps 404 (an admin that predates POL-360), 429 and 503 onto their ordinary AdminError codes', async () => {
+    const client = new AdminClient('https://admin.example.com');
+
+    mockJsonFetch({ errorCode: 'NOT_FOUND', message: 'no such route' }, 404);
+    await expect(client.submitClientErrors([mirrorEvent]))
+      .rejects.toMatchObject({ errorCode: 'NOT_FOUND', status: 404 });
+
+    mockJsonFetch({ error: 'rate_limited', details: { retryAfter: 30, window: 'minute' } }, 429);
+    const limited = await captureAdminError(client.submitClientErrors([mirrorEvent]));
+    expect(limited).toMatchObject({ errorCode: 'rate_limited', status: 429 });
+
+    mockJsonFetch({ errorCode: 'SERVER_ERROR' }, 503);
+    await expect(client.submitClientErrors([mirrorEvent]))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR', status: 503 });
+  });
+
+  it('maps a hanging endpoint onto TIMEOUT within the client timeout', async () => {
+    originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => (
+      new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new Error('should have timed out first')), 5_000);
+      })
+    )) as unknown as typeof globalThis.fetch;
+    const client = new AdminClient('https://admin.example.com', { requestTimeoutMs: 50 });
+    await expect(client.submitClientErrors([mirrorEvent]))
+      .rejects.toMatchObject({ errorCode: 'TIMEOUT' });
+  });
+});
+
 /**
  * POO-314 review F7: the embedded 401→refresh path must not mask a TEMPORARY
  * refresh failure behind the original 401 (which the refresh boundary reads

@@ -9,25 +9,14 @@ Generative UI has two tracks. They solve different problems and compose with the
 | Surface | Tool | Best For | Interactivity |
 |---------|------|----------|---------------|
 | **Card** (`render_ui`) | Declarative JSON components rendered inline in the chat | Answers the user should **act** on: KPIs with context, tables with row actions, charts, forms, confirmations | Buttons, forms, row actions — every interaction sends a message back to you (host-mediated) |
-| **Canvas app** (`generate_app`) | A complete single-file HTML document in a sandboxed `<webview>` | Small artifacts that cards cannot express: calculators, mini demos, converters with live preview, visual toys | Full client-side JS logic, zero network |
+| **App** (`generate_app`) | A complete single-file HTML document in a sandboxed `<webview>` | Small tools that cards cannot express: calculators, converters with live preview, mini games. The user's own app — only they can use it until they save it to the space and publish | Full client-side JS logic, zero network |
 | Markdown blocks | `datatable` / `spreadsheet` fences (see [data-tables.md](./data-tables.md)) | **Static** display of structured data — sort/filter/export, no follow-up | View-only (client-side sort/filter, nothing sent) |
 
-**Key principle:** prefer declarative cards. `render_ui` covers almost every "show data + let the user act" case with a fraction of the tokens. Reach for a canvas app only when the interaction needs real client-side logic (state machines, live recalculation, drawing). And keep mutable state out of HTML in both tracks — cards take data from your payload, canvas apps declare it in `<meta name="polo-app-data">` and read it from the host.
+**Key principle:** prefer declarative cards. `render_ui` covers almost every "show data + let the user act" case with a fraction of the tokens. Reach for an app only when the interaction needs real client-side logic (state machines, live recalculation, drawing). And keep mutable state out of HTML in both tracks — cards take data from your payload, apps declare it in `<meta name="polo-app-data">` and read it from the host.
 
 ## When to Use
 
-### Use `render_ui` when…
-
-- The user should **decide or act**: confirm a destructive step, pick from options, fill a small intake form.
-- A few KPIs tell the story better than a paragraph (`stat-card`).
-- Tabular results need **per-row follow-ups** ("draft follow-up", "open detail") — `data-table` with `rowAction`.
-- A trend, distribution, share, or funnel fits in ≤24 categories and ≤3 series — `chart`.
-- You want the answer to survive as a compact, restylable artifact instead of a wall of prose.
-
-### Use `generate_app` when…
-
-- The interaction needs **real client-side logic** cards cannot express: a tip splitter, an interactive unit converter, a playable demo, a what-if slider.
-- The user will **manipulate and watch** something update live.
+The choice between cards, apps and static blocks is defined in the built-in skill `polo-create-app` — read it before your first `generate_app` call. In short: use `render_ui` when the user should decide, act or fill something in, or for KPIs and a chart; use `generate_app` when the interaction needs real client-side logic (a calculator, a converter, a playable demo).
 
 ### Use something else when…
 
@@ -190,7 +179,7 @@ Submitting **always** sends the collected values object as the next user message
   ] }
 ```
 
-> Components from a third-party component catalog render **read-only** in this phase — their descriptions are marked "(read-only)" and they accept no interaction. Do not promise clicks on them.
+> **Third-party component catalogs: not available.** `render_ui` currently accepts only the seven builtin components above. Support for third-party catalogs was never connected and is on hold — do not tell the user such components exist.
 
 ### Value Semantics
 
@@ -238,15 +227,17 @@ Validation failures return one message listing every issue, each prefixed with a
 
 Fix the listed issues and retry **once**. If it fails again, fall back to a markdown block or plain text — do not loop.
 
-## Canvas Apps (`generate_app`)
+## Apps (`generate_app`)
 
 ### Lifecycle
+
+An app made here is the user's own app — only this user can use it until they save it to the space and publish it.
 
 1. **Create** — call `generate_app` with `title` (1–120 chars) and a complete `html` document. The host writes it under the session's `data/genui-apps/<appId>/` directory and a card appears in the chat (320px inline). The tool result ends with a machine-readable marker (`[genui-app id="…" version="…" path="…"]`) — the UI uses it to mount the card.
 2. **Iterate data** — call `update_app_data` with `appId`, `dataSrc` (a path declared in the HTML's `<meta name="polo-app-data">`), and `data` (any JSON, ≤ 1 MB). The mounted card re-renders immediately; nothing else changes.
 3. **Iterate structure** — call `generate_app` again with `updateOf: <appId>`. This is a **full HTML rewrite**: send the complete document every time, the version increments, last write wins.
-4. **Open in canvas** — the user can expand the card into the right-side canvas pane (see [Card Hosts](#card-hosts-in-the-chat)).
-5. **Pin / Publish** — the user can pin the app as a tab or publish it to their organization. Both are user actions; never promise them in prose.
+4. **Open on the right** — the user can open the app in the right pane, where each app gets its own tab (see [Card Hosts](#card-hosts)).
+5. **Save / Publish** — the user can save the app to this device or to the space, and publish it from the Home page. All of these are user actions; never promise them in prose.
 
 ### HTML Contract
 
@@ -290,26 +281,28 @@ The one channel for app → assistant communication:
 
 Do not re-emit HTML to change data — it is slower, burns tokens, and resets nothing but costs a full validation pass.
 
-## Card Hosts in the Chat
+## Card Hosts
 
-- **Inline card**: each app renders as a 320px card in the thread with its title and version badge. Repeated `generate_app` calls for the same app in one turn merge into a single card showing the latest content.
-- **Canvas pane**: "Open in canvas" moves the app into a resizable right-side pane (25%–70% of the window, default 45%; drag the sash or use ←/→ in 2.5% steps). One app per pane — opening another replaces it. While the pane holds the app, the inline card collapses to a placeholder strip with a "Show in canvas" button (it flashes the pane for way-finding); closing the pane restores the inline card automatically. The card and the pane share the same bundle — there is never a second live copy.
-- **Pinning**: "Pin to tabs" loads the app as a browser tab in the workspace. **Publishing**: "Publish" uploads the app as a web app artifact to the user's organization (disabled without an active organization; bundle layout must be `index.html` + optional `app.js`/`app.css`).
+- **Inline card**: each app renders as a 320px card in the thread with its title and version badge. Repeated `generate_app` calls for the same app in one turn merge into a single card showing the latest content. This is the default.
+- **Right pane**: 「在右侧打开」 (Open on the right) shows the app in a resizable right-side pane (25%–70% of the window, default 45%; drag the sash or use ←/→ in 2.5% steps). Each app gets its own tab, so one conversation can show several apps; opening an app that already has a tab only switches to it. While an app has a tab there, its inline card collapses to a placeholder strip; closing the tab restores the inline card. The card and the pane show the same bundle — there is never a second live copy.
+- **Tab menu** (⋯ on an app tab): Refresh (reloads the app), Save to this device, Save to space, Show in conversation (closes the tab).
+- **Restore**: open app tabs, the active tab and the collapsed state are restored after restarting Polo, once the conversation is reopened. A tab whose app file no longer exists is dropped.
+- **Saving and publishing**: 「保存到本机」 (Save to this device) installs the app on this device as a tab launcher — it then appears under 「我的应用」 (My apps) on the Home page with an 「仅本机」 (On this device) badge, and nobody else can use it. 「保存到空间」 (Save to space) saves the app to the current space, where it appears under 「我的应用」 with a 「已保存到空间」 (Saved to space) badge; without an active space it fails. Publishing is a separate, explicit action on that Home row — once the user publishes, space members can use the app. Saving and publishing are user actions; never promise them in prose.
 
 ## Availability and Toggles
 
 - These tools exist only in **interactive desktop sessions** — messaging, automation-spawned, and headless turns do not get them.
 - Two switches gate them, both default-on: a remote capability flag (`generativeUI.inline` / `generativeUI.canvas`, absent = enabled) and the local **Settings → Tools** kill switches.
-- If `render_ui` / `generate_app` are not in your tool list for a turn, they are unavailable — fall back to markdown blocks; do not mention the feature.
+- If `render_ui` / `generate_app` are not in your tool list for a turn, they are unavailable — fall back to markdown blocks; do not mention the feature, and do not stand in for a missing card with an app or `request_user_input`.
 
 ## Security Model
 
 | Feature | Status | Details |
 |---------|--------|---------|
-| External network (canvas app) | **Blocked** | No http(s)/ws(s) resource, CDN, web font, image hotlink, or runtime request. `data:` URIs only |
+| External network (app) | **Blocked** | No http(s)/ws(s) resource, CDN, web font, image hotlink, or runtime request. `data:` URIs only |
 | External network (cards) | **N/A** | Cards are declarative JSON; no code runs |
 | Node/Electron APIs | **Blocked** | `contextIsolation=yes`, `nodeIntegration=no`, `sandbox=yes`, ephemeral per-session partition |
-| Filesystem (canvas app) | **Fenced** | Reads only via declared `polo-app-data` paths; realpath-confined to the session `data/` directory; ≤ 3 files, ≤ 1 MB each |
+| Filesystem (app) | **Fenced** | Reads only via declared `polo-app-data` paths; realpath-confined to the session `data/` directory; ≤ 3 files, ≤ 1 MB each |
 | Assistant→app channel | **Fenced** | `update_app_data` writes declared paths only; content pushed as `ui_state`, never fetched by the app |
 | App→assistant channel | **Fenced** | Only `poloai://action/ui-event/`, requires the `ui-event` capability meta; 10 events/s; `modelContext` ≤ 2 KB (truncated), `privateState` card-local |
 | Cross-card leakage | **Blocked** | `ui_state` is addressed to one card; `privateState` returns only to the sender; channels die with the card |
@@ -319,22 +312,7 @@ Do not re-emit HTML to change data — it is slower, burns tokens, and resets no
 
 ### Decision Tree
 
-```
-Does the user need to ACT (decide, pick, fill, confirm)?
-├─ Yes → can 1–8 declarative components express it?
-│        ├─ Yes → render_ui  (action-buttons / form / data-table rowAction)
-│        └─ No  → generate_app (real client-side logic needed)
-├─ No → is it tabular data?
-│        ├─ 20+ rows or needs sort/filter/export
-│        │        → datatable/spreadsheet block + transform_data (data-tables.md)
-│        └─ Needs per-row follow-ups → render_ui data-table with rowAction
-├─ Is it a trend/share/funnel (≤24 categories, ≤3 series)?
-│        → render_ui chart (inline) — link a data-table for row detail
-├─ Is it rich HTML to LOOK at (email, report)?
-│        → html-preview block (html-preview.md)
-└─ Is it structure (flow, sequence, ER)?
-         → Mermaid (mermaid.md)
-```
+Choosing between a card, an app and a static block: follow the built-in skill `polo-create-app`.
 
 ### Sizing and Naming
 
@@ -358,7 +336,7 @@ Does the user need to ACT (decide, pick, fill, confirm)?
 - Payloads are strict: no `rows` on `data-table`, no `src` on `chart`, no `action` on `form`, no `goodWhen` on `chart` (reserved).
 - Check field names against the tables above — a typo'd key is reported, not ignored.
 
-### Canvas app rejected for an external reference
+### App rejected for an external reference
 - The error names the offending construct. Replace CDN links with inline CSS/JS, hotlinked images with `data:` URIs, and web fonts with system font stacks.
 - Runtime references count too: no `fetch`/`XHR`/`WebSocket`/`EventSource`/`sendBeacon`, even to your own API.
 - `data:` URIs are decoded and re-scanned — encoding an external URL inside one does not pass.

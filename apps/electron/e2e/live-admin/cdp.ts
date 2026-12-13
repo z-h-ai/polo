@@ -169,16 +169,37 @@ export async function attachTarget(cdp: CdpClient, target: CdpTargetInfo): Promi
   return { cdp, target, sessionId }
 }
 
-/** 主窗口：类型为 page 且地址是 renderer/index.html 的目标。 */
+/**
+ * 主窗口正向识别（纯函数，单测覆盖）：标题恰为「Polo AI」的 page 优先；其次带
+ * 标题的 page；title 缺失的 page 不当主窗口候选，除非没有别的选择（此时返回首个，
+ * 与旧行为一致）；没有 page 返回 null。CDP 实测主窗口标题是「Polo AI」。
+ */
+export function pickMainWindowTarget<T extends { title?: string }>(pages: readonly T[]): T | null {
+  const exact = pages.find((p) => (p.title ?? '') === 'Polo AI')
+  if (exact) return exact
+  const titled = pages.filter((p) => typeof p.title === 'string' && p.title.length > 0)
+  return titled[0] ?? pages[0] ?? null
+}
+
+/**
+ * 主窗口：类型为 page 且地址是 renderer/index.html 的目标，标题按
+ * pickMainWindowTarget 正向识别（「Polo AI」优先）。独立弹出窗口（APPTAB-11 的
+ * 载体窗口，标题「Polo AI Canvas」）与主窗口是同一个 dist 的 page 目标；弹窗
+ * 残留在场时必须挑主窗口，否则顶栏（账号按钮等）根本不在那个 DOM 里（发版构建
+ * 实跑踩过附着错窗口）。注意：「Polo AI Canvas」这个标题出自 canvas-popout.html，
+ * 按这里的 renderer/index.html URL 过滤本应选不中它——当时附着错窗口的真实机制
+ * 待实机复核，正向按标题识别是不依赖该机制的稳妥做法。
+ */
 export async function attachMainWindow(cdp: CdpClient, timeoutMs = 60000): Promise<CdpSession> {
   const deadline = Date.now() + timeoutMs
   let lastSeen = ''
   while (Date.now() < deadline) {
     try {
       const targets = await listTargets(cdp)
-      lastSeen = targets.map((t) => `${t.type}:${t.url}`).join('\n')
-      const page = targets.find((t) => t.type === 'page' && /renderer\/index\.html/.test(t.url))
-      if (page) return await attachTarget(cdp, page)
+      lastSeen = targets.map((t) => `${t.type}:${t.title}:${t.url}`).join('\n')
+      const pages = targets.filter((t) => t.type === 'page' && /renderer\/index\.html/.test(t.url))
+      const main = pickMainWindowTarget(pages)
+      if (main) return await attachTarget(cdp, main)
     } catch { /* 浏览器端点可能还没就绪 */ }
     await sleep(500)
   }

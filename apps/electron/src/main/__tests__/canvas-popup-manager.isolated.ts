@@ -53,7 +53,7 @@ async function setup() {
   const scopes = new Map<number, unknown>()
   manager.setWindowManager({ registerAuxRenderer: (id: number, _host: any, ws: string) => scopes.set(id, ws), unregisterAuxRenderer: (id: number) => scopes.delete(id) } as any)
   await manager.embed('sess-a', appInfo, host as any, 'ws-a', bounds)
-  const entry = () => (manager as any).popouts.get('sess-a')
+  const entry = () => (manager as any).popouts.get('sess-a')?.get('guide')
   return { host, manager, entry, scopes }
 }
 describe('persistent canvas carrier ownership and recovery', async () => {
@@ -155,7 +155,7 @@ describe('persistent canvas carrier ownership and recovery', async () => {
     const epoch = beginAccountTransition()
     try { await attempt() } finally { settleAccountTransition(epoch, 'abort') }
   })
-  it('a replacement with the same session cannot make an older EMBED report success', async () => {
+  it('a mid-flight replacement for the SAME app cannot make the older EMBED report success (POO-341: per-app carrier)', async () => {
     const { host, manager, entry } = await setup()
     manager.destroy('sess-a')
     let release!: () => void
@@ -163,10 +163,13 @@ describe('persistent canvas carrier ownership and recovery', async () => {
     const old = manager.embed('sess-a', appInfo, host as any, 'ws-a', bounds)
     const observed = old.catch(error => error)
     deferredLoad = null
-    await manager.embed('sess-a', { ...appInfo, appId: 'next', indexPath: '/owned/next/index.html' }, host as any, 'ws-a', bounds)
+    // The bundle regenerated mid-flight: the SAME app's stale carrier is
+    // destroyed and re-created — a DIFFERENT app would simply get its own
+    // carrier and the older embed would legitimately succeed.
+    await manager.embed('sess-a', { ...appInfo, indexPath: '/owned/session/guide/index-v2.html', version: 2 }, host as any, 'ws-a', bounds)
     release()
     expect(await observed).toBeInstanceOf(Error)
-    expect(entry().app.appId).toBe('next')
+    expect(entry().app.indexPath).toBe('/owned/session/guide/index-v2.html')
     manager.destroyAll()
   })
   it('foreign workspace and foreign sender controls fail before changing the surface', async () => {
@@ -266,11 +269,11 @@ describe('POO-265 U6 r1 (review M4-a/M4-b): the canvas carrier survives host cha
     const carrier = new FakeWindow()
     manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
     await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
-    const view = (manager as any).popouts.get('sess-a').view
+    const view = (manager as any).popouts.get('sess-a')?.get('guide').view
 
     // The area's carrier takes over: entry.host + the three release listeners follow.
     await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
-    const entry = (manager as any).popouts.get('sess-a')
+    const entry = (manager as any).popouts.get('sess-a')?.get('guide')
     expect(entry.host).toBe(carrier)
     expect(carrier.views).toContain(view)
     expect(main.views).not.toContain(view)
@@ -295,7 +298,7 @@ describe('POO-265 U6 r1 (review M4-a/M4-b): the canvas carrier survives host cha
     const carrier = new FakeWindow()
     manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
     await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
-    const view = (manager as any).popouts.get('sess-a').view
+    const view = (manager as any).popouts.get('sess-a')?.get('guide').view
     await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
     carrier.destroy()
     expect(view.webContents.dead).toBe(true)
@@ -308,7 +311,7 @@ describe('POO-265 U6 r1 (review M4-a/M4-b): the canvas carrier survives host cha
     const carrier = new FakeWindow()
     manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
     await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
-    const view = (manager as any).popouts.get('sess-a').view
+    const view = (manager as any).popouts.get('sess-a')?.get('guide').view
     await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
 
     // The carrier tears down (red traffic light / 「收回」 / narrow→wide return).
@@ -317,7 +320,7 @@ describe('POO-265 U6 r1 (review M4-a/M4-b): the canvas carrier survives host cha
     expect(view.webContents.dead).toBe(false)
     expect(carrier.views).not.toContain(view)
     // …and the owner binding points at the pane again.
-    expect((manager as any).popouts.get('sess-a').host).toBe(main)
+    expect((manager as any).popouts.get('sess-a')?.get('guide').host).toBe(main)
 
     // The right pane re-embeds the SAME view (assertOwner accepts the rebound host).
     await manager.mountToHost('sess-a', appInfo, main as any, 'ws-a', bounds)
@@ -331,7 +334,7 @@ describe('POO-265 U6 r1 (review M4-a/M4-b): the canvas carrier survives host cha
     const carrier = new FakeWindow()
     manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
     await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
-    const view = (manager as any).popouts.get('sess-a').view
+    const view = (manager as any).popouts.get('sess-a')?.get('guide').view
     await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
 
     // The OLD host's late container unmount (sender = the main window) — ignored.

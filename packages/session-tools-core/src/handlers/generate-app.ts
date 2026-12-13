@@ -1,7 +1,7 @@
 /**
  * Generate App Handler
  *
- * Creates single-file HTML canvas apps (Generative UI Track 2) inside the
+ * Creates single-file HTML apps (Generative UI Track 2) inside the
  * session data directory. This handler is the fail-closed gate — the bundle
  * is untrusted model output and must never reach the sandbox able to call
  * home or touch the host bridge:
