@@ -66,16 +66,21 @@ export class PromptBuilder {
    *
    * @param options - Context building options
    * @param sourceStateBlock - Pre-formatted source state (from SourceManager)
+   * @param contextOptions - POO-351: knobs that control byte-stability of the
+   *   prompt prefix. `datePrecision: 'day'` keeps the date line byte-stable
+   *   within a calendar day (stable-prefix mode). Omitted → default behavior,
+   *   byte-identical to the pre-POO-351 output.
    * @returns Array of context strings
    */
   buildContextParts(
     options: ContextBlockOptions,
-    sourceStateBlock?: string
+    sourceStateBlock?: string,
+    contextOptions?: { datePrecision?: 'minute' | 'day' }
   ): string[] {
     const parts: string[] = [];
 
     // Add date/time context first (enables prompt caching)
-    parts.push(getDateTimeContext());
+    parts.push(getDateTimeContext(contextOptions?.datePrecision ?? 'minute'));
 
     // Add session state (permission mode, plans folder path, data folder path)
     const sessionId = this.config.session?.id ?? `temp-${Date.now()}`;

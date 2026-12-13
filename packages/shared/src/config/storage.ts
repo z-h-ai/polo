@@ -116,6 +116,10 @@ export interface StoredConfig {
   // Prompt caching & context
   extendedPromptCache?: boolean;  // Use 1h prompt cache TTL instead of 5m (default: false)
   enable1MContext?: boolean;  // Enable 1M context window for supported models (default: false — opt-in; requires Anthropic Tier 4+)
+  // Context slimming (POO-351). Development-time defaults are false for both;
+  // user config overrides the bundled config-defaults.json value.
+  contextStablePrefix?: boolean;  // Pi: keep prompt prefix byte-stable across user turns (default: false)
+  contextOnDemand?: boolean;  // Reserved: on-demand context loading (default: false)
   // Token optimization
   rtkEnabled?: boolean;  // Route Bash commands through rtk to compress tool output (default: false). https://github.com/rtk-ai/rtk
   // Network proxy
@@ -201,6 +205,9 @@ const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     keepAwakeWhileRunning: false,
     richToolDescriptions: true,
     extendedPromptCache: false,
+    // POO-351: development-time defaults for the context-slimming switches.
+    contextStablePrefix: false,
+    contextOnDemand: false,
     browserToolEnabled: true,
     adminUrl: 'https://polo-admin.z-h-ai.com/',
     allowRemoteEvaluate: true,
@@ -731,6 +738,38 @@ export function setGenerativeUiCanvasEnabled(enabled: boolean): void {
   // Clear session tool caches so all sessions pick up the change immediately.
   // Lazy import to avoid circular dependency (storage ← session-scoped-tools ← storage).
   import('../agent/session-scoped-tools.ts').then(m => m.invalidateAllSessionToolsCaches()).catch(() => {});
+}
+
+/**
+ * Get whether the Pi backend keeps its prompt prefix byte-stable across user
+ * turns (POO-351): the source introduction list is always emitted (no `New:`
+ * grouping) and the date line drops hour/minute, so provider prompt caches
+ * keep hitting at every user-turn start. Development-time default is false;
+ * user config (`~/.polo-ai/config.json` same-name key) overrides the bundled
+ * config-defaults.json value. The shared prompt functions never read this —
+ * the Pi call site resolves it and passes explicit arguments.
+ */
+export function getContextStablePrefixEnabled(): boolean {
+  const config = loadStoredConfig();
+  if (config?.contextStablePrefix !== undefined) {
+    return config.contextStablePrefix;
+  }
+  const defaults = loadConfigDefaults();
+  return defaults.defaults.contextStablePrefix === true;
+}
+
+/**
+ * Get whether on-demand context loading (POO-351) is enabled. Reserved
+ * switch for the context-slimming workstream. Development-time default is
+ * false; user config overrides the bundled config-defaults.json value.
+ */
+export function getContextOnDemandEnabled(): boolean {
+  const config = loadStoredConfig();
+  if (config?.contextOnDemand !== undefined) {
+    return config.contextOnDemand;
+  }
+  const defaults = loadConfigDefaults();
+  return defaults.defaults.contextOnDemand === true;
 }
 
 /**

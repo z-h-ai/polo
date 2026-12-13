@@ -10,6 +10,8 @@
     "keepAwakeWhileRunning": false,
     "richToolDescriptions": true,
     "extendedPromptCache": false,
+    "contextStablePrefix": false,
+    "contextOnDemand": false,
     "browserToolEnabled": true,
     "generativeUiInlineEnabled": true,
     "adminUrl": "https://polo-admin.z-h-ai.com/",

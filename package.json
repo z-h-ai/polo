@@ -84,6 +84,7 @@
     "fresh-start": "bun run scripts/fresh-start.ts",
     "fresh-start:token": "bun run scripts/fresh-start.ts --token-only",
     "print:system-prompt": "bun run packages/shared/src/prompts/print-system-prompt.ts",
+    "context:report": "bun scripts/context-budget/report.ts",
     "browser-tool": "bun run scripts/browser-tool.ts",
     "electron:dist": "bun run scripts/assert-production-electron-output.ts && bun run scripts/electron-dist.ts",
     "electron:dist:mac": "bun run scripts/electron-dist.ts --platform=darwin",

@@ -163,7 +163,7 @@ import { isSessionWorkerExitText, parseError, sessionWorkerExitedError, type Age
 // Centralized PreToolUse pipeline
 import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool-use.ts';
 import { getRtkPath } from './core/rtk-detector.ts';
-import { getRtkEnabled, getBrowserToolEnabled } from '../config/storage.ts';
+import { getRtkEnabled, getBrowserToolEnabled, getContextStablePrefixEnabled } from '../config/storage.ts';
 import type { RtkContext } from './core/rtk-rewrite.ts';
 
 // Workspace slug extraction for skill qualification
@@ -2596,8 +2596,15 @@ export class PiAgent extends BaseAgent {
       // instruction edits take effect on THIS turn.
       const systemPrompt = this.buildTurnSystemPrompt(baseSystemPrompt);
 
-      // Build context from sources
-      const sourceContext = this.sourceManager.formatSourceState();
+      // Build context from sources.
+      // POO-351: when the contextStablePrefix switch is on, the Pi backend
+      // keeps its prompt prefix byte-stable across user turns — the source
+      // introduction list never disappears (no `New:` grouping) and the date
+      // line is date-only — so the provider prompt cache keeps hitting at
+      // every turn start. The shared functions never read config; the flags
+      // are passed here as explicit arguments.
+      const stablePrefix = getContextStablePrefixEnabled();
+      const sourceContext = this.sourceManager.formatSourceState(stablePrefix);
 
       const promptModeDiagnostics = getPermissionModeDiagnostics(this._sessionId)
       this.debug(
@@ -2612,7 +2619,8 @@ export class PiAgent extends BaseAgent {
             ? join(this.resolveSessionDir()!, 'plans')
             : this.sessionStorage.getPlansPath(this.config.workspace.rootPath, this._sessionId),
         },
-        sourceContext
+        sourceContext,
+        stablePrefix ? { datePrecision: 'day' } : undefined
       );
 
       // Process attachments
