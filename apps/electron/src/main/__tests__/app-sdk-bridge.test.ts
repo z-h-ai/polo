@@ -18,7 +18,7 @@ afterEach(async () => { for (const close of closers.splice(0)) await close() })
 async function setup(capabilities: { storage?: boolean; publish?: boolean | AppSdkPublishPort; preloadPath?: string; bundleRoot?: string; sessionManager?: AppSdkSessionManager } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'polo-sdk-test-'))
   let deny = false
-  let scope = true, now = Date.now(), hold = false, finishFails = false, pending = false, partial = false
+  let scope = true, now = Date.now(), hold = false, finishFails = false, pending = false, partial = false, queryFails = false
   let entered!: () => void, releaseStart!: () => void
   let startBarrier: Promise<void> | undefined
   const calls: { kind: string; signal?: AbortSignal; abortedAtCall?: boolean; accountId?: string; runId?: string; status?: string }[] = []
@@ -40,6 +40,7 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
       await beforeSend?.({ model: 'model', hostRequestId: 'host-' + crypto.randomUUID(), credentialFingerprint: 'a'.repeat(64), transportBaseUrl: 'https://provider.example/v1' })
       providers++
       if (hold) await new Promise<void>(resolve => { if (input.signal?.aborted) resolve(); else input.signal?.addEventListener('abort', () => resolve(), { once: true }) })
+      if (queryFails) return { status: 'failed', requestId: 'host-id', model: 'model', error: { code: 'host_failed', reason: 'provider exploded', message: 'provider exploded' } } as unknown as HostLlmPublicResult
       return input.signal?.aborted ? { status: 'cancelled', requestId: 'host-id', model: 'model', error: { code: 'cancelled', reason: 'caller_aborted', message: 'cancelled' } } as HostLlmPublicResult : {
         status: partial ? 'partial' : 'completed', requestId: 'host-id', model: 'model', provider: 'openai', text: 'ORIGINAL_PRIVATE_RESULT', usage: { inputTokens: 2, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 5, reportedModel: 'model', terminalReason: 'stop', provenance: 'provider_final' }, providerObservation: { version: 1, state: 'observed', responseStatus: 200, providerRequestId: 'id' },
       } as HostLlmPublicResult
@@ -95,7 +96,7 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
   closers.push(async () => { bridge.dispose(); await coordinator.shutdown(); rmSync(dir, { recursive: true, force: true }) })
   return { bridge, coordinator, runtime, prefs, ticket, guest, frame, events, makeGuest, invoke, calls, executedInputs, providers: () => providers, imageProviders: () => imageProviders,
     storageRoots, shown, publishCalls, dir, publishPort,
-    deny: () => { deny = true }, setScope: (v: boolean) => { scope = v }, expire: () => { now += 86_400_001 }, hold: () => { hold = true }, holdImage: () => { holdImage = true }, failImagePrompt: (p: string) => { failImagePrompt = p }, pending: () => { pending = true }, partial: () => { partial = true }, failFinish: () => { finishFails = true },
+    deny: () => { deny = true }, setScope: (v: boolean) => { scope = v }, expire: () => { now += 86_400_001 }, hold: () => { hold = true }, holdImage: () => { holdImage = true }, failImagePrompt: (p: string) => { failImagePrompt = p }, pending: () => { pending = true }, partial: () => { partial = true }, failFinish: () => { finishFails = true }, failQuery: () => { queryFails = true },
     barrier: () => { startBarrier = new Promise<void>(r => { releaseStart = r }); return new Promise<void>(r => { entered = r }) }, releaseStart: () => { startBarrier = undefined; releaseStart() },
   }
 }
@@ -671,4 +672,41 @@ test('POO-252: session host image tool keeps the stable error code and surfaces 
   const parsed = JSON.parse(toolResultContent!) as { error: string; message: string }
   expect(parsed.error).toBe('image_failed')
   expect(parsed.message).toBe("image_failed: The parameter 'size' specified in the request are not valid: image area must be at least 921600 pixels")
+})
+
+test('BRC-04-BRIDGE-QUERY: a failed query keeps its product error code and annexes unknown when cleanup cannot finish', async () => {
+  const f = await setup(); f.failQuery(); f.failFinish()
+  const reply = await f.invoke(start()) as any
+  // POO-247: metering uncertainty never replaces the product code.
+  expect(reply).toMatchObject({ ok: false, error: { code: 'host_failed', settlement: 'unknown' } })
+  expect(reply.error.code).not.toBe('metering_unconfirmed')
+  // The failed outcome still released nothing private.
+  expect(JSON.stringify(reply)).not.toContain('ORIGINAL_PRIVATE_RESULT')
+})
+
+test('BRC-05-BRIDGE: a pending receipt annexes `pending` onto the failed product code and stays released-safe', async () => {
+  const f = await setup(); f.failQuery(); f.pending()
+  const reply = await f.invoke(start()) as any
+  expect(reply).toMatchObject({ ok: false, error: { code: 'host_failed', settlement: 'pending' } })
+  expect(reply.error.code).not.toBe('metering_unconfirmed')
+})
+
+test('BRC-02-CLEANUP: a 200-pending receipt is never re-posted by the cleanup lane and is durably parked on the GET poll', async () => {
+  const f = await setup(); f.pending()
+  const reply = await f.invoke(start()) as any
+  expect(reply).toMatchObject({ ok: true, data: { settlement: 'pending' } })
+  // Exactly ONE usage POST total: sendReceipt's. The cleanup lane must skip
+  // the delivered pending receipt (pre-POO-247 it re-posted it once).
+  expect(f.calls.filter(c => c.kind === 'receipt')).toHaveLength(1)
+  const entries = new AppBillingOutbox(f.dir).entries(f.runtime.identity.accountId, 'https://sdk.example')
+  expect(entries).toHaveLength(1)
+  expect(entries[0]!.recovery).toMatchObject({ pendingPoll: true })
+  expect(entries[0]!.recovery!.nextPollAt).toBeGreaterThan(0)
+})
+
+test('BRC-04-BRIDGE-IMAGE: a failed image keeps its code and annexes unknown when cleanup cannot finish', async () => {
+  const f = await setup(); f.failImagePrompt('boom'); f.failFinish()
+  const reply = await f.invoke({ action: 'image.generate', callId: crypto.randomUUID(), input: { prompt: 'boom' } }) as any
+  expect(reply).toMatchObject({ ok: false, error: { code: 'image_failed', settlement: 'unknown' } })
+  expect(reply.error.code).not.toBe('metering_unconfirmed')
 })

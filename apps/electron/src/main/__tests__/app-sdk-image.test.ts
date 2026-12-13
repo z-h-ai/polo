@@ -447,3 +447,36 @@ describe('POO-250: app-sdk-image', () => {
     expect(blank.upstreamMessage).toBeUndefined()
   })
 })
+
+describe('POO-247 BRC-04: failed image batch items carry the settlement annex', () => {
+  test('failure items keep their code, pass the pending/unknown annex through, and the aggregate honors it', async () => {
+    const { storage } = makeStorage()
+    const service = new AppSdkImageService()
+    const dispatch: ImageGenerateDispatcher = async input => {
+      if (input.prompt === 'pending-fail') throw new AppSdkImageError('image_failed', 'metering pending', 'pending')
+      if (input.prompt === 'plain-fail') throw new AppSdkImageError('image_failed', 'plain failure')
+      return { requestId: crypto.randomUUID(), images: [{ b64Json: ONE_PIXEL_PNG_B64, mimeType: 'image/png' }], settlement: 'confirmed' }
+    }
+    const batch = await service.batch(
+      { items: [{ prompt: 'ok' }, { prompt: 'pending-fail' }, { prompt: 'plain-fail' }] },
+      { storage, dispatch, signal: new AbortController().signal },
+    )
+    expect(batch.results[0]).toMatchObject({ ok: true })
+    expect(batch.results[1]).toEqual({ index: 1, ok: false, code: 'image_failed', settlement: 'pending' })
+    expect(batch.results[2]).toEqual({ index: 2, ok: false, code: 'image_failed' })
+    // A pending annex alone turns the aggregate `pending` (pre-POO-247 a
+    // failed item contributed nothing and the aggregate stayed `confirmed`).
+    expect(batch.settlement).toBe('pending')
+
+    // An `unknown` annex dominates the aggregate.
+    const unknownDispatch: ImageGenerateDispatcher = async () => {
+      throw new AppSdkImageError('host_timed_out', 'unknown metering', 'unknown')
+    }
+    const unknownBatch = await service.batch(
+      { items: [{ prompt: 'a' }, { prompt: 'b' }] },
+      { storage, dispatch: unknownDispatch, signal: new AbortController().signal },
+    )
+    expect(unknownBatch.results.every(r => !r.ok && r.code === 'host_timed_out')).toBe(true)
+    expect(unknownBatch.settlement).toBe('unknown')
+  })
+})
