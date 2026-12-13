@@ -19,3 +19,4 @@ apps/cli/src/runtime-owned-resume-default.integration.test.ts
 apps/cli/src/runtime-safe-skills.integration.test.ts
 apps/cli/src/server-spawner.integration.test.ts
 packages/pi-agent-server/src/host-transport-bundle.test.ts
+packages/server-core/src/sessions/__tests__/app-decision.test.ts
