@@ -15,8 +15,10 @@ import {
   ENV_DIAG_ERROR_CODES,
   SPACE_LABELS,
   buildSpaceRowStep,
+  carrierProbe,
   classifyChatEnvErrorText,
   classifySaveFailureText,
+  classifyStepError,
   clearPendingRestore,
   collectEnvFailureEvidence,
   combineSpaceStatuses,
@@ -232,6 +234,26 @@ describe('judgeMemberPhaseVerdicts（APPNAME-09 的接线组装：基线来自 s
     })
     expect(v.before.code).toBe('SPACE_LABEL_UNVERIFIED')
     expect(v.after.code).toBe('SPACE_LABEL_UNVERIFIED')
+  })
+  test('R8：发布后本机应用也出现在成员目录（本机应用泄漏）→ after failed', () => {
+    const v = judgeMemberPhaseVerdicts({
+      directory_baseline: [],
+      before: base([]),
+      after: base(['BMI 计算器 · k7f2', '加法计算器 · k7f2']),
+      unpublished_name: 'BMI 计算器 · k7f2',
+      local_name: '加法计算器 · k7f2',
+      space_label_ok: true,
+    })
+    expect(v.after.status).toBe('failed')
+    expect(v.after.observed).toContain('发布后本机应用泄漏')
+    // 纯步判定同语义（基线 local_count=0，发布后 A 出现 → failed）。
+    const stepCtx = { read_ok: true, baseline_ok: true }
+    const direct = judgeMemberDirectoryStep('after_publish', ['BMI 计算器', '加法计算器'], 'BMI 计算器', '加法计算器', stepCtx, { unpublished_count: 0, local_count: 0 })
+    expect(direct.status).toBe('failed')
+    expect(direct.observed).toContain('本机「加法计算器」1 行')
+    // 对照：发布后只有 B 可见、A 没出现 → passed。
+    const clean = judgeMemberDirectoryStep('after_publish', ['BMI 计算器'], 'BMI 计算器', '加法计算器', stepCtx, { unpublished_count: 0, local_count: 0 })
+    expect(clean.status).toBe('passed')
   })
   test('发布前读失败 / after 缺失 → 对应 not_run（读数不可信不判 failed）', () => {
     const readFail = judgeMemberPhaseVerdicts({
@@ -491,43 +513,167 @@ describe('isSafeIdToken / genuiIndexPath（app id 按产品模式校验）', () 
 
 // ------------------------------------------------------------------ 本机打开证据（M3）
 
-describe('judgeLocalOpenEvidence（「打开」必须给出新 target + 页签激活证据）', () => {
-  // 真实形状（014c1e1a6 实测更正）：本机应用页签 data-tab-id 是随机 webapp-<uuid>，
-  // 稳定标识是 data-app-id="gen-ui-app-<appId>"。
-  const tabsActive: TopbarTabReading[] = [{ text: 'BMI 计算器', active: true, tab_id: 'webapp-4f2a90c1', app_id: 'gen-ui-app-b1', tab_type: 'webapp', source: 'topbar-tab' }]
-  test('正例：新 target + 页签按 data-app-id 认出且 data-active=true → 过（不用 data-tab-id 认应用）', () => {
-    const verdict = judgeLocalOpenEvidence({ baseline_captured: true, new_target_id: 't2', target_url_tail: 'index.html', tabs: tabsActive, app_id: 'b1' })
+describe('judgeLocalOpenEvidence（R1：「打开」证据 = 页签激活翻转 + 载体非零 + guest 健康）', () => {
+  // 产品事实：openAppTabAtom 对已有同 app.id 页签只激活不新开，WebTabLayer 常驻挂载 webview
+  // （非激活仅 CSS 隐藏）——「新 target」不是判据，只作观察字段 new_target_seen。
+  const tab = (active: boolean): TopbarTabReading => ({ text: 'BMI 计算器', active, tab_id: 'webapp-4f2a90c1', app_id: 'gen-ui-app-b1', tab_type: 'webapp', source: 'topbar-tab' })
+  const carrierHidden = { width: 0, height: 0, visible: false }
+  const carrierVisible = { width: 1200, height: 800, visible: true }
+  test('正例（产品主形态：已有页签激活翻转）→ 过，observed 带激活迁移与载体变化', () => {
+    const verdict = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(true)],
+      carrier_before: carrierHidden,
+      carrier_after: carrierVisible,
+      guest_ok: true,
+      new_target_seen: false,
+      target_url_tail: 'index.html',
+      app_id: 'b1',
+    })
     expect(verdict.passed).toBe(true)
     expect(verdict.not_run).toBe(false)
     expect(verdict.tab_active).toBe(true)
+    expect(verdict.observed).toContain('data-active false→true')
+    expect(verdict.observed).toContain('载体 0x0隐藏→1200x800 可见')
+    expect(verdict.observed).toContain('无新目标（已有页签被激活')
   })
-  test('翻转（N13）：点击前目标基线没拿到 → not_run（不得吞掉基线失败硬判）', () => {
-    const verdict = judgeLocalOpenEvidence({ baseline_captured: false, new_target_id: 't2', target_url_tail: 'index.html', tabs: tabsActive, app_id: 'b1' })
-    expect(verdict.passed).toBe(false)
+  test('正例（首次打开：点击前没有本应用页签）→ 过；new_target_seen 作为观察字段如实记录', () => {
+    const verdict = judgeLocalOpenEvidence({
+      tabs_before: [],
+      tabs_after: [tab(true)],
+      carrier_before: null,
+      carrier_after: carrierVisible,
+      guest_ok: true,
+      new_target_seen: true,
+      target_url_tail: 'index.html',
+      app_id: 'b1',
+    })
+    expect(verdict.passed).toBe(true)
+    expect(verdict.observed).toContain('首次打开')
+    expect(verdict.observed).toContain('观察到新 webview 目标')
+    expect(verdict.new_target_seen).toBe(true)
+  })
+  test('R1 负输入复现：点击后没有新 target（产品只激活已有页签）不再判 not_run——上面的主形态正例即证明', () => {
+    // 主形态正例 new_target_seen=false 仍 passed；本例只复核字段透传。
+    const verdict = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(true)],
+      carrier_before: carrierHidden,
+      carrier_after: carrierVisible,
+      guest_ok: true,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
+    expect(verdict.passed).toBe(true)
+    expect(verdict.new_target_seen).toBe(false)
+  })
+  test('点击前页签已是激活态 → not_run（LOCAL_OPEN_ALREADY_ACTIVE：点击没有可观察效果）', () => {
+    const verdict = judgeLocalOpenEvidence({
+      tabs_before: [tab(true)],
+      tabs_after: [tab(true)],
+      carrier_before: carrierVisible,
+      carrier_after: carrierVisible,
+      guest_ok: true,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
     expect(verdict.not_run).toBe(true)
-    expect(verdict.code).toBe('LOCAL_OPEN_BASELINE_UNAVAILABLE')
+    expect(verdict.code).toBe('LOCAL_OPEN_ALREADY_ACTIVE')
   })
-  test('负输入复现：没有新 target（只有旧目标）→ not_run，不再拿同 URL 旧目标当通过证据', () => {
-    const verdict = judgeLocalOpenEvidence({ baseline_captured: true, new_target_id: null, target_url_tail: null, tabs: tabsActive, app_id: 'b1' })
-    expect(verdict.passed).toBe(false)
-    expect(verdict.not_run).toBe(true)
-    expect(verdict.code).toBe('LOCAL_OPEN_NO_NEW_TARGET')
-  })
-  test('页面没有 topbar-tab（构建不带页签标识）/ 有页签但没有 data-app-id（不带应用标识）→ not_run', () => {
-    const noMarkers = judgeLocalOpenEvidence({ baseline_captured: true, new_target_id: 't2', target_url_tail: 'x', tabs: [], app_id: 'b1' })
-    expect(noMarkers.not_run).toBe(true)
-    expect(noMarkers.code).toBe('TOPBAR_TAB_MARKERS_MISSING')
-    const noAppId: TopbarTabReading[] = [{ text: 'Polo', active: true, tab_id: 'polo', app_id: null, tab_type: 'polo', source: 'topbar-tab' }]
-    const noAppIdVerdict = judgeLocalOpenEvidence({ baseline_captured: true, new_target_id: 't2', target_url_tail: 'x', tabs: noAppId, app_id: 'b1' })
-    expect(noAppIdVerdict.not_run).toBe(true)
-    expect(noAppIdVerdict.code).toBe('TOPBAR_TAB_APP_ID_MISSING')
-  })
-  test('页签在但没激活 → failed（产品问题）', () => {
-    const inactive: TopbarTabReading[] = [{ text: 'BMI', active: false, tab_id: 'webapp-4f2a90c1', app_id: 'gen-ui-app-b1', tab_type: 'webapp', source: 'topbar-tab' }]
-    const notActive = judgeLocalOpenEvidence({ baseline_captured: true, new_target_id: 't2', target_url_tail: 'x', tabs: inactive, app_id: 'b1' })
+  test('点击后仍未激活 → failed（TAB_NOT_ACTIVE，产品问题）；载体不可见/缺席 → failed（LOCAL_OPEN_CARRIER_NOT_VISIBLE）', () => {
+    const notActive = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(false)],
+      carrier_before: carrierHidden,
+      carrier_after: carrierHidden,
+      guest_ok: true,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
     expect(notActive.passed).toBe(false)
     expect(notActive.not_run).toBe(false)
     expect(notActive.code).toBe('TAB_NOT_ACTIVE')
+    const carrierGone = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(true)],
+      carrier_before: carrierHidden,
+      carrier_after: null,
+      guest_ok: true,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
+    expect(carrierGone.passed).toBe(false)
+    expect(carrierGone.not_run).toBe(false)
+    expect(carrierGone.code).toBe('LOCAL_OPEN_CARRIER_NOT_VISIBLE')
+    const carrierZero = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(true)],
+      carrier_before: carrierHidden,
+      carrier_after: carrierHidden,
+      guest_ok: true,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
+    expect(carrierZero.code).toBe('LOCAL_OPEN_CARRIER_NOT_VISIBLE')
+    expect(carrierZero.observed).toContain('0x0')
+  })
+  test('guest 附着失败 → not_run（LOCAL_OPEN_GUEST_UNHEALTHY：健康证据拿不到）', () => {
+    const verdict = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(true)],
+      carrier_before: carrierHidden,
+      carrier_after: carrierVisible,
+      guest_ok: false,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
+    expect(verdict.not_run).toBe(true)
+    expect(verdict.code).toBe('LOCAL_OPEN_GUEST_UNHEALTHY')
+  })
+  test('页面没有 topbar-tab / 没有 data-app-id / 没有本应用页签 → not_run', () => {
+    const noMarkers = judgeLocalOpenEvidence({ tabs_before: [], tabs_after: [], carrier_before: null, carrier_after: null, guest_ok: false, new_target_seen: false, target_url_tail: null, app_id: 'b1' })
+    expect(noMarkers.not_run).toBe(true)
+    expect(noMarkers.code).toBe('TOPBAR_TAB_MARKERS_MISSING')
+    const noAppId: TopbarTabReading[] = [{ text: 'Polo', active: true, tab_id: 'polo', app_id: null, tab_type: 'polo', source: 'topbar-tab' }]
+    const noAppIdVerdict = judgeLocalOpenEvidence({ tabs_before: [], tabs_after: noAppId, carrier_before: null, carrier_after: null, guest_ok: false, new_target_seen: false, target_url_tail: null, app_id: 'b1' })
+    expect(noAppIdVerdict.not_run).toBe(true)
+    expect(noAppIdVerdict.code).toBe('TOPBAR_TAB_APP_ID_MISSING')
+    const otherApp: TopbarTabReading[] = [{ text: '别的', active: true, tab_id: 'webapp-x', app_id: 'gen-ui-app-z9', tab_type: 'webapp', source: 'topbar-tab' }]
+    const notFound = judgeLocalOpenEvidence({ tabs_before: [], tabs_after: otherApp, carrier_before: null, carrier_after: null, guest_ok: false, new_target_seen: false, target_url_tail: null, app_id: 'b1' })
+    expect(notFound.not_run).toBe(true)
+    expect(notFound.code).toBe('TAB_ID_NOT_FOUND')
+  })
+  test('R3：两个同 app_id 页签只有后者激活 → 过（find 改「存在任一激活的同 app_id 页签」）', () => {
+    const verdict = judgeLocalOpenEvidence({
+      tabs_before: [tab(false)],
+      tabs_after: [tab(false), { ...tab(true), tab_id: 'webapp-99' }],
+      carrier_before: carrierHidden,
+      carrier_after: carrierVisible,
+      guest_ok: true,
+      new_target_seen: false,
+      target_url_tail: null,
+      app_id: 'b1',
+    })
+    expect(verdict.passed).toBe(true)
+  })
+})
+
+describe('carrierProbe（R1：本机应用 webview 载体读数）', () => {
+  const makeWv = (src: string, w: number, h: number) => fakeEl('webview', { attrs: { src }, rect: { width: w, height: h, top: 0, bottom: h, x: 0, y: 0 } })
+  test('src 匹配 → 读出矩形与可见性；不匹配/缺席 → null', () => {
+    const hit = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html?poloCard=c', 1200, 800))
+    expect(carrierProbe({ querySelector: () => hit }, '/genui-apps/b1/index.html')).toEqual({ width: 1200, height: 800, visible: true })
+    const hidden = asProbeEl(makeWv('file:///x/data/genui-apps/b1/index.html', 0, 0))
+    expect(carrierProbe({ querySelector: () => hidden }, '/genui-apps/b1/index.html')).toEqual({ width: 0, height: 0, visible: false })
+    const other = asProbeEl(makeWv('file:///x/data/genui-apps/zz/index.html', 100, 100))
+    expect(carrierProbe({ querySelector: () => other }, '/genui-apps/b1/index.html')).toBeNull()
+    expect(carrierProbe({ querySelector: () => null }, '/genui-apps/b1/index.html')).toBeNull()
   })
 })
 
@@ -831,15 +977,19 @@ describe('judgeSpaceScenario / mapSpaceConclusions（六场景映射，分段三
       ...goodInputs,
       personal: {
         status: 'setup_not_run_credit_402',
+        // R5：CLI 产出一定带 binding（402 路径 personal/state.json 没生成 → 绑定失败先门控入口段）。
+        binding: { ok: false, problems: ['personal/state.json 缺失（读不到或形状不对），绑定无从校验——对应场景按旧遗留处理记 not_run'] },
         switch: { passed: true, current_label: '我的空间' },
         reading: { my_apps: { present: true, loading: false, error: false, title: SPACE_LABELS.myAppsTitle, count_badge: '0', subtitle: SPACE_LABELS.subtitlePersonal }, counts: { local: 0, space: 0 }, space_rows: [] },
       },
     }
     const verdict = judgeSpaceScenario('APPNAME-06', blockedPersonal)
     expect(verdict.status).toBe('not_run')
-    // 翻转 T:651-663（N9a）：402 的原因文字要到达结论，并写明实际缺失的文件（personal/state.json）。
+    // 翻转 T:651-663（N9a）：绑定门控的文字里追加 402 的环境原因（否则是死代码），并写明
+    // 实际缺失的文件（personal/state.json）。
     expect(verdict.observed).toContain('POLO_INSUFFICIENT_CREDIT')
     expect(verdict.observed).toContain('personal/state.json')
+    expect(verdict.observed).toContain('原因：personal 阶段 status=setup_not_run_credit_402')
     // N9b：personal 带绑定失败时副标题段照判（副标题错 → failed，不被门控压成 not_run）。
     const subtitleWrong = judgeSpaceScenario('APPNAME-06', {
       ...goodInputs,
@@ -860,6 +1010,14 @@ describe('judgeSpaceScenario / mapSpaceConclusions（六场景映射，分段三
     expect(subtitleOk.status).toBe('not_run')
     expect(subtitleOk.observed).toContain('个人副标题：副标题=你在对话里做出来的应用。')
     expect(subtitleOk.observed).toContain('绑定失败')
+    // R6：home 绑定失败时企业段也 not_run（绑定先于一切段判定；个人副标题段不受牵连）。
+    const homeStale = judgeSpaceScenario('APPNAME-06', {
+      ...goodInputs,
+      home: { ...goodHome, binding: { ok: false, problems: ['result.generated_at 早于 setup.saved_at'] } },
+    })
+    expect(homeStale.status).toBe('not_run')
+    expect(homeStale.observed).toContain('企业段：绑定失败先于一切段判定')
+    expect(homeStale.observed).toContain('个人副标题：副标题=你在对话里做出来的应用。')
     // 切换没成功 → 个人两段 not_run。
     const switchFailed = judgeSpaceScenario('APPNAME-06', {
       ...goodInputs,
@@ -916,7 +1074,7 @@ describe('judgeSpaceScenario / mapSpaceConclusions（六场景映射，分段三
       space_label_ok: true,
     })
     const leakAfterMissing = judgeSpaceScenario('APPNAME-09', {
-      member: { status: 'ok', before_publish: { ...leakedVerdicts.before, directory: leakedVerdicts.before.observed.includes('x') ? [] : ['BMI 计算器 · k7f2'] } },
+      member: { status: 'ok', before_publish: { ...leakedVerdicts.before, directory: ['BMI 计算器 · k7f2'] } },
     })
     expect(leakAfterMissing.status).toBe('failed')
     expect(leakAfterMissing.observed).toContain('after 读数缺失')
@@ -1020,15 +1178,41 @@ describe('buildSpaceRowStep（N6/N7：发布/撤回步组装，toast 仅旁证�
     expect(step.env_blocked).toBeUndefined()
     expect(step.service_error).toBe(true)
   })
-  test('N6：撤回侧超时类抛错 → 环境受阻 not_run；非超时抛错 → 产品失败 failed（STEP_ERROR）', () => {
-    const timeout = buildSpaceRowStep('withdraw', { passed: false, toast: null, badge_after: null }, deltaOk, { diag_hits: [], step_error: '等待 发布徽标翻回未发布 超时（15000ms）' })
-    expect(timeout.not_run).toBe(true)
-    expect(timeout.env_blocked).toBe(true)
-    expect(timeout.env_evidence?.join('\n')).toContain('超时类，按环境')
+  test('R4：步骤抛错三分——传输类 → 环境受阻；等待超时只有 diag 命中才环境，否则证据不足 not_run；其余 failed', () => {
+    // 传输类（CDP WebSocket 已关闭 / CDP 未连接）→ 环境受阻（R4 指出的误失败路径）。
+    const transport = buildSpaceRowStep('publish', { passed: false, toast: null, badge_after: null }, deltaOk, { diag_hits: [], step_error: 'CDP WebSocket 已关闭' })
+    expect(transport.not_run).toBe(true)
+    expect(transport.env_blocked).toBe(true)
+    expect(transport.env_evidence?.join('\n')).toContain('传输类，按环境')
+    const transport2 = buildSpaceRowStep('withdraw', { passed: false, toast: null, badge_after: null }, deltaOk, { diag_hits: [], step_error: 'CDP 未连接，无法发送 Runtime.evaluate' })
+    expect(transport2.not_run).toBe(true)
+    expect(transport2.env_blocked).toBe(true)
+    // 等待超时 + diag 命中 → 环境。
+    const hit = { ts: 't', event: 'admin_request_failed', method: 'POST', path: '/api/x/my-apps/y/publish', status: 500, error_code: 'myapps_service_unavailable' }
+    const timeoutWithDiag = buildSpaceRowStep('withdraw', { passed: false, toast: null, badge_after: null }, deltaOk, { diag_hits: [hit], step_error: '等待 发布徽标翻回未发布 超时（15000ms）' })
+    expect(timeoutWithDiag.not_run).toBe(true)
+    expect(timeoutWithDiag.env_blocked).toBe(true)
+    // 等待超时无 diag → 证据不足 not_run，不贴环境标签（R4：等待超时反贴 PUBLISH_ENV_BLOCKED 的错位）。
+    const timeoutNoDiag = buildSpaceRowStep('publish', { passed: false, toast: null, badge_after: null }, deltaOk, { diag_hits: [], step_error: '等待 可点击且未被遮挡的 home-myapp-publish-x 超时（15000ms）' })
+    expect(timeoutNoDiag.not_run).toBe(true)
+    expect(timeoutNoDiag.env_blocked).toBeUndefined()
+    expect(timeoutNoDiag.code).toBe('STEP_TIMEOUT_EVIDENCE_INSUFFICIENT')
+    // 非传输/非超时抛错 → 产品失败（STEP_ERROR）。
     const fatal = buildSpaceRowStep('publish', { passed: false, toast: null, badge_after: null }, deltaOk, { diag_hits: [], step_error: '页面求值失败（Runtime.evaluate）' })
     expect(fatal.passed).toBe(false)
     expect(fatal.not_run).toBe(false)
     expect(fatal.code).toBe('STEP_ERROR')
+    expect(classifyStepError('CDP WebSocket 已关闭')).toBe('transport')
+    expect(classifyStepError('等待 xx 超时（15000ms）')).toBe('timeout')
+    expect(classifyStepError('输入框文字核对失败')).toBe('fatal')
+  })
+  test('R7：动作已过 + 窗口内另有 my-apps 500 → 仍 passed，不带 env_blocked/环境 code（不盖掉产品结论）', () => {
+    const hit = { ts: 't', event: 'admin_request_failed', method: 'POST', path: '/api/x/my-apps/y/publish', status: 500, error_code: 'myapps_service_unavailable' }
+    const step = buildSpaceRowStep('publish', passAction, deltaOk, { diag_hits: [hit] })
+    expect(step.passed).toBe(true)
+    expect(step.not_run).toBe(false)
+    expect(step.env_blocked).toBeUndefined()
+    expect(step.code).toBeUndefined()
   })
   test('deltaWaived：对照责任在别处（owner_publish / 回到起点撤回）时 delta 不参与判定', () => {
     const ownerPublishFail = buildSpaceRowStep('publish', { passed: false, toast: '无法发布「BMI 计算器」操作失败，请重试。', badge_after: null }, { status: 'not_run', passed: false, observed: '对照在成员侧', code: 'OWNER_PUBLISH' }, { diag_hits: [] }, { deltaWaived: true })
@@ -1093,26 +1277,36 @@ describe('stampGeneratedAt（N3：落盘那一刻刷新 generated_at，personal 
 })
 
 describe('findCardButtonByTitleAnchor（N5：排除标题为空时按结构判歧义，不点到另一张卡）', () => {
-  test('真实形状（app_a.title === ""，excludeTitles=[]）：B 卡无按钮时向上走到装下两张卡的容器 → ambiguous 不点', () => {
-    // 每张卡各一个 webview；B 卡（目标标题）没有保存按钮（已是保存态），A 卡有同名按钮。
+  test('真实形状（loadFailed）：B 卡渲染「此应用无法加载。」div 而非 webview，向上走到装下两张卡的容器 → 按两个设备保存按钮判 ambiguous 不点', () => {
+    // 产品形态（GenUiAppCard loadFailed）：卡根 = 头部（标题 span + 动作按钮）+ loadFailed div。
+    // A 卡已存本机（取消保存到本机）且有「保存到空间」；B 卡（目标标题）的「保存到空间」缺席
+    //（已是保存态）——从 B 标题锚点向上会走出卡根、撞到装下两张卡的容器。
     const cardA = fakeEl('div', {}, [
-      fakeEl('span', { text: '' }),
+      fakeEl('span', { text: '加法计算器 · k7f2' }),
       fakeEl('webview', {}),
+      fakeEl('button', { text: '取消保存到本机' }),
       fakeEl('button', { text: '保存到空间' }),
     ])
     const cardB = fakeEl('div', {}, [
-      fakeEl('span', { text: 'BMI 计算器' }),
-      fakeEl('webview', {}),
+      fakeEl('span', { text: 'BMI 计算器 · k7f2' }),
+      fakeEl('button', { text: '保存到本机' }),
+      fakeEl('div', { text: '此应用无法加载。' }),
     ])
     const big = fakeEl('div', {}, [cardA, cardB])
     const doc = { querySelectorAll: (selector: string) => qsAllFake(big, selector).map(asProbeEl) }
-    const found = findCardButtonByTitleAnchor(doc, { cardTitle: 'BMI 计算器', buttonText: '保存到空间', excludeTitles: [], viewportHeight: 800 })
+    const found = findCardButtonByTitleAnchor(doc, { cardTitle: 'BMI 计算器 · k7f2', buttonText: '保存到空间', excludeTitles: [], viewportHeight: 800 })
     expect(found).toEqual({ ambiguous: true })
   })
-  test('单卡（一个 webview + 唯一标题锚点 + 按钮）不受结构化约束影响 → 正常给坐标', () => {
-    const card = fakeEl('div', {}, [fakeEl('span', { text: 'BMI 计算器' }), fakeEl('webview', {}), fakeEl('button', { text: '保存到空间' })])
+  test('单卡（卡根含自己的「保存到本机」+「保存到空间」）不受结构化约束影响 → 正常给坐标', () => {
+    // 产品 B 卡根恰好有 1 个设备保存按钮——1 不算歧义（防误伤主形态）。
+    const card = fakeEl('div', {}, [
+      fakeEl('span', { text: 'BMI 计算器 · k7f2' }),
+      fakeEl('webview', {}),
+      fakeEl('button', { text: '保存到本机' }),
+      fakeEl('button', { text: '保存到空间' }),
+    ])
     const doc = { querySelectorAll: (selector: string) => qsAllFake(fakeEl('div', {}, [card]), selector).map(asProbeEl) }
-    const found = findCardButtonByTitleAnchor(doc, { cardTitle: 'BMI 计算器', buttonText: '保存到空间', excludeTitles: [], viewportHeight: 800 })
+    const found = findCardButtonByTitleAnchor(doc, { cardTitle: 'BMI 计算器 · k7f2', buttonText: '保存到空间', excludeTitles: [], viewportHeight: 800 })
     expect(found).not.toBeNull()
     expect((found as { t: string }).t).toBe('保存到空间')
   })
@@ -1122,6 +1316,11 @@ describe('环境 errorCode 白名单与时间窗（N14：收窄环境信号，�
   test('白名单内的 errorCode 即环境（含 401 会话类）；白名单外的 4xx 不是', () => {
     expect(ENV_DIAG_ERROR_CODES).toContain('myapps_service_unavailable')
     expect(ENV_DIAG_ERROR_CODES).toContain('pprompt_signin_required')
+    // R10：个人空间 402/积分类码入白名单（实测 POLO_INSUFFICIENT_CREDIT）。
+    expect(ENV_DIAG_ERROR_CODES).toContain('POLO_INSUFFICIENT_CREDIT')
+    expect(ENV_DIAG_ERROR_CODES).toContain('insufficient_credit')
+    const credit402 = parseDiagFailureLine('{"ts":"2026-12-12T20:00:00.000Z","event":"admin_request_failed","method":"POST","pathTemplate":"/api/client/model","status":402,"errorCode":"POLO_INSUFFICIENT_CREDIT"}')!
+    expect(isEnvClassDiagFailure(credit402)).toBe(true)
     const whitelisted401 = parseDiagFailureLine('{"ts":"2026-12-12T19:41:10.699Z","event":"admin_request_failed","method":"GET","pathTemplate":"/api/projects/:id/prompts","status":401,"errorCode":"pprompt_signin_required"}')!
     expect(isEnvClassDiagFailure(whitelisted401)).toBe(true)
     const product4xx = parseDiagFailureLine('{"ts":"2026-12-12T19:41:10.699Z","event":"admin_request_failed","method":"POST","pathTemplate":"/api/x/my-apps/y/publish","status":422,"errorCode":"validation_failed"}')!
@@ -1314,9 +1513,9 @@ describe('probeChatArea（实测事实一：聊天区滚动区的选择器）', 
 
 describe('topbarTabsProbe（页签标识：topbar-tab 优先，旧类名兜底，全无 → 空数组）', () => {
   const cfg = { tabSelector: '[data-testid="topbar-tab"]', topbarSelector: '[data-testid="app-topbar"]', legacySelector: '[class*="group/tab"]' }
-  test('新构建：data-tab-id / data-active 驱动（dev@f12b7cec4 事实）', () => {
+  test('新构建：data-tab-id（随机 webapp-<uuid>）/ data-app-id / data-active 驱动（014c1e1a6 发版事实）', () => {
     const topbar = fakeEl('div', { attrs: { 'data-testid': 'app-topbar' } }, [
-      fakeEl('div', { attrs: { 'data-testid': 'topbar-tab', 'data-tab-id': 'gen-ui-app-b1', 'data-tab-type': 'webapp', 'data-active': 'true' }, text: 'BMI 计算器' }),
+      fakeEl('div', { attrs: { 'data-testid': 'topbar-tab', 'data-tab-id': 'webapp-4f2a90c1-7b21', 'data-app-id': 'gen-ui-app-b1', 'data-tab-type': 'webapp', 'data-active': 'true' }, text: 'BMI 计算器' }),
       fakeEl('div', { attrs: { 'data-testid': 'topbar-tab', 'data-tab-id': 'polo', 'data-tab-type': 'polo', 'data-active': 'false' }, text: 'Polo' }),
     ])
     const doc = { querySelectorAll: (selector: string) => qsAllFake(topbar, selector).map(asProbeEl), querySelector: (selector: string) => {
@@ -1325,8 +1524,10 @@ describe('topbarTabsProbe（页签标识：topbar-tab 优先，旧类名兜底�
     } }
     const tabs = topbarTabsProbe(doc, cfg)
     expect(tabs).toHaveLength(2)
-    expect(tabs[0]).toMatchObject({ tab_id: 'gen-ui-app-b1', active: true, source: 'topbar-tab' })
+    // R3：app_id 读取有断言（应用页签的稳定标识是 data-app-id，不是随机的 data-tab-id）。
+    expect(tabs[0]).toMatchObject({ tab_id: 'webapp-4f2a90c1-7b21', app_id: 'gen-ui-app-b1', active: true, source: 'topbar-tab' })
     expect(tabs[1]!.active).toBe(false)
+    expect(tabs[1]!.app_id).toBeNull()
   })
   test('旧构建兜底：活跃判定要 client-material-card 与 shadow-minimal 双信号（单类名不算）', () => {
     const topbar = fakeEl('div', { attrs: { 'data-testid': 'app-topbar' } }, [
