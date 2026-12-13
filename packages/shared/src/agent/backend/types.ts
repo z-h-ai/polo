@@ -559,6 +559,16 @@ export interface AgentBackend {
    */
   isProcessing(): boolean;
 
+  /**
+   * POO-247: whether the backend's long-lived runtime (e.g. a persistent
+   * subprocess) is still usable. Optional: backends that spawn per query
+   * (and plain test doubles) are healthy by default and omit it. The session
+   * layer consults this before reusing a cached agent on a new prompt — a
+   * dead runtime is disposed and rebuilt instead of failing the turn locally
+   * before billing ever sees the request.
+   */
+  isRuntimeHealthy?(): boolean;
+
   // ============================================================
   // Model & Thinking Configuration
   // ============================================================

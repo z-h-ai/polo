@@ -158,7 +158,7 @@ import { homedir } from 'os';
 // Session storage (plans folder path)
 
 // Error typing
-import { parseError, type AgentError } from './errors.ts';
+import { isSessionWorkerExitText, parseError, sessionWorkerExitedError, type AgentError } from './errors.ts';
 
 // Centralized PreToolUse pipeline
 import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool-use.ts';
@@ -240,10 +240,21 @@ export class PiAgent extends BaseAgent {
 
   // Subprocess process handle
   private subprocess: ChildProcess | null = null;
+  // POO-247 review: children that killSubprocess / killSubprocessGracefully
+  // are killing ON PURPOSE. Registered BEFORE the SIGTERM is sent so the
+  // child's (possibly delayed) exit event can distinguish an intentional
+  // teardown from a genuine self-death — even after a stale child was
+  // replaced by a fresh spawn and `this.subprocess` no longer refers to it.
+  private intentionallyKilledChildren = new WeakSet<ChildProcess>();
   private readline: ReadlineInterface | null = null;
   private subprocessReady: Promise<void> | null = null;
   private subprocessReadyResolve: (() => void) | null = null;
   private invocationCredentialProxy: InvocationCredentialProxy | null = null;
+  // POO-247: set when the subprocess died or errored ON ITS OWN (exit/error
+  // events) — an intentionally-killed subprocess (destroy/killSubprocess)
+  // never sets it. `isRuntimeHealthy` reports on this so the session layer
+  // can rebuild the cached agent instead of failing the next turn locally.
+  private unexpectedSubprocessExit: boolean = false;
 
   // Pi session ID (managed by subprocess, reported back)
   private piSessionId: string | null = null;
@@ -507,6 +518,8 @@ export class PiAgent extends BaseAgent {
 
     this.debug(`Spawning Pi subprocess: ${nodePath} ${piServerPath}`);
     this.resetSubprocessErrorDedup();
+    // POO-247: a fresh spawn is a healthy runtime — clear any earlier death mark.
+    this.unexpectedSubprocessExit = false;
 
     // Set up ready promise before spawning
     this.subprocessReady = new Promise<void>((resolve) => {
@@ -608,13 +621,19 @@ export class PiAgent extends BaseAgent {
 
     // Handle subprocess exit
     child.on('exit', (code, signal) => {
-      this.handleSubprocessExit(code, signal);
+      this.handleSubprocessExit(child, code, signal);
     });
 
     child.on('error', (error) => {
       this.debug(`Subprocess error: ${error.message}`);
       this.resetSubprocessErrorDedup();
-      this.eventQueue.enqueue({ type: 'error', message: `Pi subprocess error: ${error.message}` });
+      // POO-247: a spawn/runtime failure is a LOCAL lifecycle failure — classify
+      // it honestly (session_worker_exited) instead of a bare error string.
+      this.unexpectedSubprocessExit = true;
+      this.eventQueue.enqueue({
+        type: 'typed_error',
+        error: sessionWorkerExitedError(`Pi subprocess error: ${error.message}`),
+      });
       this.eventQueue.complete();
     });
 
@@ -2167,23 +2186,55 @@ export class PiAgent extends BaseAgent {
 
   /**
    * Handle subprocess exit.
+   *
+   * POO-247 review: the exiting child is passed in explicitly. Two guards:
+   * 1. If `this.subprocess` points at a DIFFERENT (newer) child, this is a
+   *    STALE child's delayed exit (killSubprocess → spawnSubprocess race) —
+   *    ignore it entirely so it cannot clobber the new subprocess handle or
+   *    interrupt the active turn.
+   * 2. An intentional teardown (killSubprocess / killSubprocessGracefully)
+   *    registers the child in `intentionallyKilledChildren` BEFORE sending
+   *    SIGTERM — the handle may still be non-null at exit time (graceful
+   *    teardown nulls it only after awaiting exit), so the WeakSet, not the
+   *    handle, decides whether this death was self-inflicted.
    */
-  private handleSubprocessExit(code: number | null, signal: string | null): void {
+  private handleSubprocessExit(child: ChildProcess, code: number | null, signal: string | null): void {
     this.debug(`Pi subprocess exited: code=${code}, signal=${signal}`);
+
+    // Guard 1: a stale child's exit must not touch the CURRENT subprocess.
+    if (this.subprocess !== null && this.subprocess !== child) {
+      this.debug('Ignoring stale subprocess exit — a newer subprocess is already active');
+      return;
+    }
+
+    // Guard 2: intentional teardown (destroy/reconnect/dispose-for-restart) is
+    // a planned death — never mark the runtime unhealthy or fail the turn.
+    const intentionalTeardown = this.intentionallyKilledChildren.has(child);
 
     this.subprocess = null;
     this.readline = null;
     this.resetSubprocessErrorDedup();
     this.subprocessReady = null;
     this.subprocessReadyResolve = null;
+    this.unexpectedSubprocessExit = !intentionalTeardown;
 
-    // If we were processing, emit error + complete
+    // If we were processing: a genuine mid-turn death ends the turn with a
+    // typed session_worker_exited. An INTENTIONAL teardown (dispose/clearHistory/
+    // reconnect/setWorkspace while a turn is active) must not surface a spurious
+    // error — but the queue still completes so a parked drain() consumer ends
+    // cleanly instead of hanging (the pre-POO-247 termination guarantee).
     if (this._isProcessing) {
-      const exitReason = signal ? `signal ${signal}` : `code ${code}`;
-      this.eventQueue.enqueue({
-        type: 'error',
-        message: `Pi subprocess exited unexpectedly (${exitReason})`,
-      });
+      if (!intentionalTeardown) {
+        const exitReason = signal ? `signal ${signal}` : `code ${code}`;
+        // POO-247: the session's OWN worker died mid-turn — a local lifecycle
+        // failure, not an upstream outage. Classify it honestly
+        // (session_worker_exited) so the user's retry rebuilds the worker
+        // instead of waiting out a "Service Error" that never resolves.
+        this.eventQueue.enqueue({
+          type: 'typed_error',
+          error: sessionWorkerExitedError(`Pi subprocess exited unexpectedly (${exitReason})`),
+        });
+      }
       this.eventQueue.complete();
     }
 
@@ -2793,6 +2844,15 @@ export class PiAgent extends BaseAgent {
     return this._isProcessing;
   }
 
+  /**
+   * POO-247: the runtime is unhealthy once the subprocess died on its own
+   * (exit/error events). The session layer rebuilds the agent instead of
+   * sending the next prompt into a dead worker.
+   */
+  isRuntimeHealthy(): boolean {
+    return !this.unexpectedSubprocessExit;
+  }
+
   async abort(reason?: string): Promise<void> {
     // Fire Stop hook event (fire-and-forget)
     this.emitAutomationEvent('Stop', { hook_event_name: 'Stop' });
@@ -2953,6 +3013,9 @@ export class PiAgent extends BaseAgent {
       // stdin may already be closed
     }
 
+    // POO-247 review: mark the child as intentionally killed BEFORE the signal
+    // so its exit event is classified as a planned teardown, not a self-death.
+    this.intentionallyKilledChildren.add(child);
     child.kill('SIGTERM');
     let result = await Promise.race([
       waitForExit,
@@ -3003,6 +3066,10 @@ export class PiAgent extends BaseAgent {
       } catch {
         // stdin may already be closed
       }
+      // POO-247 review: register BEFORE the SIGTERM so the child's exit event
+      // (which may arrive while a NEW subprocess is already spawned) is
+      // classified as an intentional teardown.
+      this.intentionallyKilledChildren.add(this.subprocess);
       this.subprocess.kill('SIGTERM');
       this.subprocess = null;
     }
@@ -3165,6 +3232,14 @@ export class PiAgent extends BaseAgent {
    */
   private parsePiError(error: Error): AgentError {
     const errorMessage = error.message.toLowerCase();
+
+    // POO-247: LOCAL lifecycle failures must be classified BEFORE every
+    // upstream fallback below — the 5xx/'service' branches especially. A dead
+    // worker's exit text is a local fact: retrying rebuilds the worker, it
+    // does not wait for a remote recovery.
+    if (isSessionWorkerExitText(errorMessage)) {
+      return sessionWorkerExitedError(error.message);
+    }
 
     // Auth errors
     if (

@@ -1191,6 +1191,8 @@
   "errors.retryLoadingSessions": "Munkamenetek újratöltése",
   "errors.sessionMigrating": "Ez a beszélgetés éppen rendezés alatt áll — kérlek, próbáld újra később",
   "errors.sessionNotFound": "A munkamenet nem található",
+  "errors.sessionWorkerExitedMessage": "A munkamenet AI-folyamata váratlanul leállt. A beszélgetésed biztonságban van — az újrapróbálás újraépíti. Ha továbbra is hibát ad, indítsd újra a Polo AI-t.",
+  "errors.sessionWorkerExitedTitle": "A munkamenet háttérfolyamata leállt",
   "errors.technicalDetails": "Technikai részletek",
   "fileViewer.clickToView": "Kattints egy fájl útvonalra a chatben az itt való megtekintéshez",
   "fileViewer.errorLoading": "Hiba a fájl betöltésekor",
