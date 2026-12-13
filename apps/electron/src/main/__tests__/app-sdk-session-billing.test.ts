@@ -13,6 +13,7 @@ import {
   AppSdkSessionManager,
   createPiSandboxBackendFactory,
   type SessionOwnerContext,
+  type SessionRuntimeBackend,
 } from '../app-sdk-session'
 import { AppSdkStorage } from '../app-sdk-storage'
 import { wrapAdminAdapterWithSessionRefresh } from '../local-app-runtime/admin-session-refresh'
@@ -577,4 +578,73 @@ describe('POO-242: End-to-end managed billing integration (createPiSandboxBacken
     expect(resFlight).toMatchObject({ status: 'failed', code: 'in_flight_limit', steps: 0 })
     expect(hFlight.getUpstreamCallCount()).toBe(0)
   }, 60_000)
+})
+
+describe('POO-247 BRC-04-SESSION: failed session events carry the settlement when it is pending/unknown', () => {
+  function fakeBackendManager(events: SessionEventEnvelope[], runTurn: (callbacks: { onEvent: (event: unknown) => void }) => Promise<{ text: string; settlement?: string }>) {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-sess-brc04-'))
+    const storage = new AppSdkStorage({ root: join(dir, 'sdk-storage') })
+    const controller = new AbortController()
+    const owner: SessionOwnerContext = {
+      docKey: 'doc-brc04:0',
+      runtime: {
+        identityKey: 'k-brc04',
+        identity: { accountId: crypto.randomUUID(), productSpaceId: crypto.randomUUID(), artifactInstanceId: crypto.randomUUID(), versionId: crypto.randomUUID(), version: '1.0.0' },
+        executionId: 'exec-brc04',
+        runtimeGeneration: 1,
+        scopeGeneration: 1,
+        workspaceId: 'ws-brc04',
+        runtimeKind: 'static',
+        controller,
+      } as SessionOwnerContext['runtime'],
+      storage,
+      storageRootDir: join(dir, 'sdk-storage'),
+      current: async () => true,
+      emitEvent: env => events.push(env),
+      emitToolCall: () => {},
+    }
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        runTurn: async (_input: unknown, callbacks: { onEvent: (event: unknown) => void }) => runTurn(callbacks),
+        async abort() {},
+        async dispose() {},
+      }) as unknown as SessionRuntimeBackend,
+    })
+    return { manager, owner, cleanup: async () => { await manager.disposeAll().catch(() => {}); rmSync(dir, { recursive: true, force: true }) } }
+  }
+
+  test('a failing turn after a pending step emits failed WITH the annex and returns settlement=pending', async () => {
+    const events: SessionEventEnvelope[] = []
+    const { manager, owner, cleanup } = fakeBackendManager(events, async callbacks => {
+      callbacks.onEvent({ type: 'step', index: 0, settlement: 'pending' })
+      throw new Error('controlled backend failure')
+    })
+    try {
+      const session = await manager.create(owner, {})
+      const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'boom' }, owner.current)
+      expect(res.status).toBe('failed')
+      // turnResult settlement stays truthful: pending, never masked.
+      expect(res.settlement).toBe('pending')
+      const failed = events.filter(e => e.event.type === 'failed')
+      expect(failed.length).toBeGreaterThanOrEqual(1)
+      const terminal = failed[failed.length - 1]!
+      expect((terminal.event as { settlement?: string }).settlement).toBe('pending')
+      expect((terminal.event as { code?: string }).code).not.toBe('metering_unconfirmed')
+    } finally { await cleanup() }
+  })
+
+  test('a failing turn with no reported settlement emits failed WITHOUT a settlement field (no_charge)', async () => {
+    const events: SessionEventEnvelope[] = []
+    const { manager, owner, cleanup } = fakeBackendManager(events, async () => {
+      throw new Error('controlled backend failure')
+    })
+    try {
+      const session = await manager.create(owner, {})
+      const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'boom' }, owner.current)
+      expect(res).toMatchObject({ status: 'failed', settlement: 'no_charge' })
+      const failed = events.filter(e => e.event.type === 'failed')
+      expect(failed.length).toBeGreaterThanOrEqual(1)
+      for (const envelope of failed) expect('settlement' in envelope.event).toBe(false)
+    } finally { await cleanup() }
+  })
 })

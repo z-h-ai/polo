@@ -57,7 +57,18 @@ export interface AppSdkPublishPort {
   forget(accountId: string): Promise<{ bound: false }>
 }
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
-const failure = (code: PoloErrorCode): Reply<never> => ({ ok: false, error: { code } })
+/**
+ * POO-247 BRC-04/05: failure replies keep their stable product code; the
+ * optional settlement annex (`pending`/`unknown` only) rides beside it so
+ * metering uncertainty never masks WHAT failed. `unknown` > `pending` when
+ * both sources offer one; a missing annex stays absent.
+ */
+const failure = (code: PoloErrorCode, settlement?: Settlement): Reply<never> => ({
+  ok: false,
+  error: { code, ...(settlement === 'pending' || settlement === 'unknown' ? { settlement } : {}) },
+})
+const mergeSettlementAnnex = (a: Settlement | undefined, b: Settlement | undefined): Settlement | undefined =>
+  a === 'unknown' || b === 'unknown' ? 'unknown' : a ?? b
 export function sdkLocalOrigin(raw: string): string | null {
   try {
     const url = new URL(raw)
@@ -310,9 +321,11 @@ export class AppSdkBridge {
           finalStatus = 'completed'
           reply = { ok: true, data: { requestId, text: data.text, status: data.status, settlement: data.settlement ?? 'unknown' } }
         } else {
+          // POO-247 BRC-04: keep the product error code and its (optional)
+          // settlement annex from the coordinator answer.
           const code = result.errorCode ?? 'no_output'
           finalStatus = code === 'request_cancelled' ? 'cancelled' : 'failed'
-          reply = failure(code)
+          reply = failure(code, result.settlement)
         }
       }
     } catch (error) {
@@ -324,10 +337,21 @@ export class AppSdkBridge {
       await emit('settling')
       // Cleanup has its own bounded signal and the original run/runtime/account.
       const cleanup = await this.options.coordinator.cleanupBrowserRun(runtime, runId, finalStatus).catch(() => ({ finished: false, settlement: undefined }))
+      // POO-247 BRC-04/05: the settlement annex merges (unknown > pending)
+      // WITHOUT ever overwriting the product error code — an unfinished
+      // cleanup or a pending cleanup annexes onto the stable code instead of
+      // masking it as metering_unconfirmed.
+      const cleanupAnnex: Settlement | undefined = !cleanup.finished
+        ? 'unknown'
+        : cleanup.settlement === 'pending' ? 'pending' : undefined
       if (!cleanup.finished) {
         if (reply.ok) reply.data.settlement = 'unknown'
-        else if (startAccepted) reply = failure('metering_unconfirmed')
-      } else if (reply.ok && (reply.data.settlement === 'pending' || cleanup.settlement === 'pending')) reply.data.settlement = 'pending'
+        else if (startAccepted) reply = failure(reply.error.code, mergeSettlementAnnex(reply.error.settlement, cleanupAnnex))
+      } else if (reply.ok && (reply.data.settlement === 'pending' || cleanup.settlement === 'pending')) {
+        reply.data.settlement = 'pending'
+      } else if (!reply.ok && startAccepted) {
+        reply = failure(reply.error.code, mergeSettlementAnnex(reply.error.settlement, cleanupAnnex))
+      }
       await emit(reply.ok ? 'completed' : reply.error.code === 'request_cancelled' ? 'cancelled' : 'failed')
       runtime.controller.signal.removeEventListener('abort', abortRuntime)
       if (doc.calls.get(callId) === call) doc.calls.delete(callId)
@@ -431,6 +455,7 @@ export class AppSdkBridge {
       let finalStatus: 'completed' | 'failed' | 'cancelled' | 'unknown' = 'unknown'
       let resolved: { images: Array<{ b64Json: string; mimeType?: ImageMimeType }>; settlement: Settlement } | undefined
       let errorCode: PoloErrorCode = 'image_failed'
+      let settlementAnnex: Settlement | undefined
       let upstreamMessage: string | undefined
       try {
         const started = await this.options.coordinator.dispatchBrowser(runtime, '/run/start', { runId }, itemSignal, current)
@@ -457,6 +482,9 @@ export class AppSdkBridge {
             const code = result.errorCode ?? 'image_failed'
             finalStatus = code === 'request_cancelled' ? 'cancelled' : 'failed'
             errorCode = code
+            // POO-247 BRC-04: keep the product error code and its (optional)
+            // settlement annex from the coordinator answer.
+            settlementAnnex = result.settlement
             // POO-252: bounded upstream detail; the stable code stays untouched.
             if (typeof data?.upstreamMessage === 'string' && data.upstreamMessage.trim()) {
               upstreamMessage = data.upstreamMessage
@@ -469,14 +497,22 @@ export class AppSdkBridge {
       } finally {
         const cleanup = await this.options.coordinator.cleanupBrowserRun(runtime, runId, finalStatus)
           .catch(() => ({ finished: false, settlement: undefined }))
+        // POO-247 BRC-04/05: settle the annex (unknown > pending) without
+        // overwriting the product error code — an unfinished or pending
+        // cleanup annexes onto it instead of masking it as metering_unconfirmed.
+        const cleanupAnnex: Settlement | undefined = !cleanup.finished
+          ? 'unknown'
+          : cleanup.settlement === 'pending' ? 'pending' : undefined
         if (!cleanup.finished) {
           if (resolved) resolved.settlement = 'unknown'
-          else if (startAccepted) errorCode = 'metering_unconfirmed'
+          else if (startAccepted) settlementAnnex = mergeSettlementAnnex(settlementAnnex, cleanupAnnex)
         } else if (resolved && (resolved.settlement === 'pending' || cleanup.settlement === 'pending')) {
           resolved.settlement = 'pending'
+        } else if (!resolved && startAccepted) {
+          settlementAnnex = mergeSettlementAnnex(settlementAnnex, cleanupAnnex)
         }
       }
-      if (!resolved) throw new AppSdkImageError(errorCode, upstreamMessage ?? 'image generation failed')
+      if (!resolved) throw new AppSdkImageError(errorCode, upstreamMessage ?? 'image generation failed', settlementAnnex)
       return { requestId, images: resolved.images, settlement: resolved.settlement }
     }
   }
@@ -520,10 +556,15 @@ export class AppSdkBridge {
         : await this.imageService.batch(input as ImageBatchWireInput, { storage: sandbox, dispatch: dispatchOne, signal: controller.signal })
       reply = { ok: true, data }
     } catch (error) {
+      // POO-247 BRC-04: the stable code stays; a typed image failure may
+      // carry its settlement annex (pending/unknown only).
       reply = failure(
         error instanceof AppSdkImageError || error instanceof AppSdkStorageError
           ? error.code
           : controller.signal.aborted ? 'request_cancelled' : 'image_failed',
+        error instanceof AppSdkImageError && (error.settlement === 'pending' || error.settlement === 'unknown')
+          ? error.settlement
+          : undefined,
       )
     } finally {
       runtime.controller.signal.removeEventListener('abort', abortRuntime)
