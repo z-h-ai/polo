@@ -169,16 +169,20 @@ export async function attachTarget(cdp: CdpClient, target: CdpTargetInfo): Promi
   return { cdp, target, sessionId }
 }
 
-/** 主窗口：类型为 page 且地址是 renderer/index.html 的目标。 */
+/** 主窗口：类型为 page 且地址是 renderer/index.html 的目标。独立窗口（APPTAB-11
+ * 弹出的载体窗口）与主窗口是同一个 dist 的 page 目标，但 CDP 标题不同——主窗口是
+ * 「Polo AI」，独立窗口是「Polo AI Canvas」。弹窗残留在场时必须挑主窗口，否则顶栏
+ * （账号按钮等）根本不在那个 DOM 里（发版构建实跑踩过）。 */
 export async function attachMainWindow(cdp: CdpClient, timeoutMs = 60000): Promise<CdpSession> {
   const deadline = Date.now() + timeoutMs
   let lastSeen = ''
   while (Date.now() < deadline) {
     try {
       const targets = await listTargets(cdp)
-      lastSeen = targets.map((t) => `${t.type}:${t.url}`).join('\n')
-      const page = targets.find((t) => t.type === 'page' && /renderer\/index\.html/.test(t.url))
-      if (page) return await attachTarget(cdp, page)
+      lastSeen = targets.map((t) => `${t.type}:${t.title}:${t.url}`).join('\n')
+      const pages = targets.filter((t) => t.type === 'page' && /renderer\/index\.html/.test(t.url))
+      const main = pages.find((t) => !(t.title ?? '').includes('Canvas')) ?? pages[0]
+      if (main) return await attachTarget(cdp, main)
     } catch { /* 浏览器端点可能还没就绪 */ }
     await sleep(500)
   }

@@ -1121,7 +1121,10 @@ async function cmdRestore(argv: string[]): Promise<void> {
           widthAfter = await readSashNow(main2)
         }
         const domA = await (async (): Promise<Awaited<ReturnType<typeof readAppDom>> | null> => {
-          // 重启后载体是懒重嵌的：第一次附着常扑空，等 8 秒再试一次。
+          // 重启后只有当前页签（B）的载体是活的：应用 A 的载体是懒重嵌，不点它的
+          // 页签就永远不会出现（8 秒干等没用——发版构建实跑两轮都扑空）。先点 A
+          // 页签把它激活，等目标出现再附着读数；读完把当前页签切回 B，保持断言时的状态。
+          await clickTab(main2, tabA)
           let dom = await withAppCarrier(re1.cdp, appA, async (session) => {
             await screenshot(session, join(outDir, 'apptab05-app-A.png'))
             return readAppDom(session)
@@ -1130,6 +1133,8 @@ async function cmdRestore(argv: string[]): Promise<void> {
             await sleep(8_000)
             dom = await withAppCarrier(re1.cdp, appA, (session) => readAppDom(session))
           }
+          await clickTab(main2, tabB).catch(() => undefined)
+          await waitAreaStable(main2, { predicate: (x) => x.tabs.find((t) => t.selected)?.tabId === tabB, label: '读数后当前页签切回 B', timeoutMs: 10_000 }).catch(() => undefined)
           return dom
         })()
         await screenshotTo(main2, outDir, 'apptab05-after-restart')
