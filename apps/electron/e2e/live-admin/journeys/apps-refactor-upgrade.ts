@@ -6,9 +6,13 @@
 //   quit             经 CDP menuQuit 干净退出并等进程消失（不删除任何东西）
 //   conclude-upgrade 读各步 result.json，对 APPNAME-07 / APPSKILL-10 写结论（passed/failed/not_run/…）
 //
-// 证据纪律：每个子命令开始就写 <step>/result.json（status:'running' + run_id），
-// 任何结局（端口占用、实例在跑、拉起失败、步骤超时）都覆盖落盘；verify 每步做完就持久化。
-// conclude-upgrade 用 run_id 与构建 sha256 拒绝混批证据（不一致 = 报错，不是 passed）。
+// 证据纪律：一次升级运行只有一个 run_id —— restore（第一步）生成并持久化到
+// <E>/upgrade/run.json（0600），switch / verify / quit / conclude 沿用它（缺 run.json =
+// RUN_NOT_STARTED，动实例之前就拒）；重跑 restore 视为新的一次运行，旧 run 的各步
+// result.json 挪开为 *.prev-<旧id>.json。每个子命令开始就写 <step>/result.json
+// （status:'running' + run_id），任何结局（端口占用、实例在跑、拉起失败、步骤超时）都
+// 覆盖落盘；verify 每步做完就持久化。conclude-upgrade 用 run_id（含 run.json 持久化值）
+// 与构建 sha256 拒绝混批证据（不一致 = 报错，不是 passed）。
 // 机器相关素材（实例根 / 备份 / 新构建 / 包装模板 / 期望 sha256）不再写死在源码缺省里：
 // 一律 --参数 或 UPGRADE_ENV 列出的环境变量，缺了就是用法错误（退出码 2）。
 //
@@ -49,6 +53,7 @@ import {
   assertNotProtected,
   assertPortFree,
   assertSessionOwnership,
+  buildConcludeInputs,
   buildConclusionsOutput,
   buildWrapperConfig,
   clickPaneOpenOnCard,
@@ -72,24 +77,29 @@ import {
   newRunId,
   openHomeRobust,
   openProjectSession,
+  pickAppOpenGuestFact,
   quitViaCdp,
   readAppOpenDomFacts,
   readGuestHealth,
   readHomeMyAppsDetail,
   readPromptSnapshot,
   readScopedInlineCards,
+  readUpgradeRunRecord,
   readValidatedSessionFile,
   readToastFacts,
+  requireUpgradeRunId,
   restoreWorkingCopy,
   sha256File,
   spawnUpgradedClient,
+  startUpgradeRun,
   updateSessionPointer,
+  type AppOpenDomFact,
+  type AppOpenGuestFact,
   type AppOpenTargetFact,
   type AppOpenToastFact,
   type DocsFingerprint,
   type GuestHealthJudgment,
   type PromptReading,
-  type UpgradeConcludeInputs,
 } from './apps-refactor-upgrade-lib.ts'
 
 // ------------------------------------------------------------------ CLI 小助手（与 apps-refactor.ts 同款约定）
@@ -216,14 +226,24 @@ async function cmdRestore(argv: string[]): Promise<void> {
   // 备份保护（真实路径比对）：实例目录与证据目录都不得与备份重叠，建任何目录之前先拒绝。
   assertNotProtected(instanceDir, backupDir, '工作副本实例目录')
   assertNotProtected(evidenceDir, backupDir, '证据目录')
+  // 一次升级运行只有一个 run_id：restore（第一步）生成并持久化到 <E>/upgrade/run.json（0600）；
+  // switch / verify / quit 沿用它。重跑 restore 视为新的一次运行：旧 run 的各步
+  // result.json / conclusions.json 挪开为 *.prev-<旧id>.json，绝不被新运行沿用。
+  const run_id = newRunId()
+  const runStart = startUpgradeRun(evidenceDir, run_id, new Date().toISOString(), { instance, instance_root: instanceRoot })
+  if (runStart.previous_run_id) {
+    info(`重跑 restore：上一轮运行 ${runStart.previous_run_id} 作废，挪开 ${runStart.archived.length} 个旧结果文件（*.prev-*.json）`)
+  }
+  info(`升级运行 run_id=${run_id}（<E>/upgrade/run.json）`)
   const restoreDir = join(evidenceDir, 'restore')
   ensureDir(restoreDir)
-  const run_id = newRunId()
   const write = (fields: Record<string, unknown>): void => {
     writePrivateJson(join(restoreDir, 'result.json'), {
       schema_version: 1,
       phase: 'restore',
       run_id,
+      run_previous_id: runStart.previous_run_id,
+      run_archived: runStart.archived.map((entry) => entry.to),
       instance,
       instance_root: instanceRoot,
       working_dir: instanceDir,
@@ -248,6 +268,8 @@ async function cmdRestore(argv: string[]): Promise<void> {
       ok: true,
       phase: 'restore',
       run_id,
+      previous_run_id: runStart.previous_run_id,
+      archived_previous_results: runStart.archived.length,
       working_files: restore.working_files,
       baseline_sha256: restore.baseline_fingerprint.sha256,
       baseline_canvas_app_occurrences: restore.baseline_fingerprint.canvas_app_occurrences,
@@ -277,9 +299,12 @@ async function cmdSwitch(argv: string[]): Promise<void> {
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
   assertNotProtected(instanceDir, backupDir, '工作副本实例目录')
   assertNotProtected(evidenceDir, backupDir, '证据目录')
+  // 一次升级运行只有一个 run_id：沿用 restore 持久化的 <E>/upgrade/run.json。
+  // 缺它 = 升级运行没开始，动实例之前就拒绝（RUN_NOT_STARTED，退出码 1）。
+  const run_id = requireUpgradeRunId(evidenceDir)
+  info(`沿用升级运行 run_id=${run_id}（<E>/upgrade/run.json）`)
   const switchDir = join(evidenceDir, 'switch')
   ensureDir(switchDir)
-  const run_id = newRunId()
   const upgradeLogPath = join(instanceDir, 'run', 'client-stderr-upgrade.log')
   const fail: (code: string, message: string, extra?: Record<string, unknown>) => never = (code, message, extra = {}) => {
     writePrivateJson(join(switchDir, 'result.json'), {
@@ -535,9 +560,12 @@ async function cmdVerify(argv: string[]): Promise<void> {
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
   assertNotProtected(instanceDir, backupDir, '工作副本实例目录')
   assertNotProtected(evidenceDir, backupDir, '证据目录')
+  // 一次升级运行只有一个 run_id：沿用 restore 持久化的 <E>/upgrade/run.json；
+  // 缺它 = 升级运行没开始，动实例之前就拒绝（RUN_NOT_STARTED，退出码 1）。
+  const run_id = requireUpgradeRunId(evidenceDir)
+  info(`沿用升级运行 run_id=${run_id}（<E>/upgrade/run.json）`)
   const verifyDir = join(evidenceDir, 'verify')
   ensureDir(verifyDir)
-  const run_id = newRunId()
   const result: Record<string, unknown> = {
     schema_version: 1,
     phase: 'verify',
@@ -607,25 +635,48 @@ async function cmdVerify(argv: string[]): Promise<void> {
     }
     const promptReadings: PromptReading[] = []
     const guestHealths: Array<{ step: string; app_id: string | null; judgment: GuestHealthJudgment; screenshot: string | null }> = []
+    // 「打开」步的三档结论（本机项 / 空间保存行共用）：not_run = 旅程限制/数据不足，不判 failed。
+    type OpenStepStatus = 'passed' | 'failed' | 'not_run'
+    interface OpenStepRecord {
+      passed: boolean
+      status: OpenStepStatus
+      target_seen: boolean
+      new_target_seen: boolean
+      top_tab_active: boolean
+      pane_tab_active: boolean
+      error_toast: boolean
+      code: string | null
+      open_testid: string
+      observed?: string
+      guest_health?: GuestHealthJudgment
+      app_screenshot?: string | null
+      main_screenshot?: string | null
+      error?: string
+    }
     // 「打开」点击后的轮询判定：连接断了就重连再读（共享客户端，只读不关）。
-    const pollAppOpen = async (appId: string, appTitle: string, before: AppOpenTargetFact[], timeoutMs = 30_000): Promise<{ judged: ReturnType<typeof judgeAppOpen>; after: AppOpenTargetFact[] }> => {
+    // 退出条件：判定已通过 / 读不到页签条（构建不带页签标识，再等也不会变）/ 到期。
+    const pollAppOpen = async (appId: string, appTitle: string, before: AppOpenTargetFact[], timeoutMs = 30_000): Promise<{
+      judged: ReturnType<typeof judgeAppOpen>
+      after: AppOpenTargetFact[]
+      dom: AppOpenDomFact
+      toasts: AppOpenToastFact[]
+    }> => {
       const deadline = Date.now() + timeoutMs
       for (;;) {
-        let after: AppOpenTargetFact[]
-        let judged: ReturnType<typeof judgeAppOpen>
+        let current: { judged: ReturnType<typeof judgeAppOpen>; after: AppOpenTargetFact[]; dom: AppOpenDomFact; toasts: AppOpenToastFact[] }
         try {
-          after = await listTargetFacts(conn.cdp)
+          const after = await listTargetFacts(conn.cdp)
           const dom = await readAppOpenDomFacts(conn.main, appId, appTitle)
           const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
-          judged = judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts)
+          current = { judged: judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts), after, dom, toasts }
         } catch {
           await ensureConnection()
-          after = await listTargetFacts(conn.cdp)
+          const after = await listTargetFacts(conn.cdp)
           const dom = await readAppOpenDomFacts(conn.main, appId, appTitle)
           const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
-          judged = judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts)
+          current = { judged: judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts), after, dom, toasts }
         }
-        if (judged.new_target_seen || judged.active_app_tab || Date.now() >= deadline) return { judged, after }
+        if (current.judged.passed || current.judged.not_run || Date.now() >= deadline) return current
         await sleep(600)
       }
     }
@@ -649,8 +700,81 @@ async function cmdVerify(argv: string[]): Promise<void> {
       return judgment
     }
 
+    // 「打开」步共用执行器（②本机项 / ②b空间保存行）：基线 → 点击 → 轮询判定 →
+    // guest 健康 → 终判。三档结论：not_run（构建不带页签标识）不判 failed。
+    const runOpenStep = async (opts: {
+      appId: string
+      appTitle: string
+      openSelector: string
+      openTestid: string
+      guestStep: string
+      guestShot: string
+      failedCode: string
+      unhealthyCode: string
+      openFailedCode: string
+      mainShotName: string
+      failedShotName: string
+      promptStage: string
+    }): Promise<OpenStepRecord> => {
+      try {
+        // 基线（决策 4）：点击之前的目标清单——passed 不能躺在点击前就在的 guest 上。
+        const beforeTargets = await listTargetFacts(conn.cdp)
+        const rect = await clickRectWithScroll(conn.main, opts.openSelector)
+        await clickAt(conn.main, rect.x, rect.y)
+        const { judged, after, dom, toasts } = await pollAppOpen(opts.appId, opts.appTitle, beforeTargets)
+        // guest 健康检查（决策 5）：新出现的应用 URL 目标 → 任一应用 URL 目标 →
+        // 新出现的 webview 目标（空间应用走运行时 http URL 时的兜底，靠 guest 标题对号）。
+        const guestPick = pickAppOpenGuestFact(beforeTargets, after, opts.appId)
+        let health: GuestHealthJudgment | null = null
+        if (guestPick) {
+          health = await checkGuest(opts.guestStep, guestPick, opts.appId, opts.appTitle, opts.guestShot)
+        }
+        await ensureConnection()
+        const mainShot = await screenshotTo(conn.main, verifyDir, opts.mainShotName)
+        // 提示快照（决策 10：本步之后多采一份）；读失败 = 本步失败，不吞掉。
+        promptReadings.push(await readPromptSnapshot(conn.main, opts.promptStage))
+        const guestFact: AppOpenGuestFact | null = health
+          ? { target_id: guestPick?.target_id ?? null, title_seen: health.title_seen === true }
+          : null
+        const final = judgeAppOpen(beforeTargets, after, { appId: opts.appId, title: opts.appTitle }, dom, toasts, guestFact)
+        // 应用 URL 目标（无论新旧）的 guest 健康必须通过；健康读数缺（没有任何目标）时
+        // 判定本身已经过不了。
+        const passed = Boolean(final.passed && (health ? health.passed : true))
+        const status: OpenStepStatus = final.not_run ? 'not_run' : passed ? 'passed' : 'failed'
+        const code = status === 'passed'
+          ? null
+          : status === 'not_run'
+            ? 'TOPBAR_TAB_STRIP_NOT_READABLE'
+            : final.passed ? opts.unhealthyCode : opts.failedCode
+        return {
+          passed,
+          status,
+          target_seen: final.target_seen,
+          new_target_seen: final.new_target_seen,
+          top_tab_active: final.top_tab_active,
+          pane_tab_active: final.pane_tab_active,
+          error_toast: final.error_toast,
+          code,
+          open_testid: opts.openTestid,
+          observed: final.observed,
+          ...(health ? { guest_health: health } : {}),
+          app_screenshot: health ? join(verifyDir, opts.guestShot) : null,
+          main_screenshot: mainShot,
+        }
+      } catch (error) {
+        await ensureConnection().catch(() => undefined)
+        await screenshotTo(conn.main, verifyDir, opts.failedShotName).catch(() => undefined)
+        return {
+          passed: false, status: 'failed', target_seen: false, new_target_seen: false,
+          top_tab_active: false, pane_tab_active: false, error_toast: false,
+          code: opts.openFailedCode, open_testid: opts.openTestid,
+          error: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200),
+        }
+      }
+    }
+
     try {
-      // ---- ① 首页「我的应用」（空间保存行按 data-identity-key 钉住）
+      // ---- ① 首页「我的应用」（saved_present 只要有保存行就算；打开目标走 selectSpaceRow）
       await ensureConnection()
       const homeVia = await openHomeRobust(conn.main)
       info(`回首页（${homeVia.via}）`)
@@ -661,119 +785,72 @@ async function cmdVerify(argv: string[]): Promise<void> {
         localTitle: UPGRADE_DEFAULTS.appLocalTitle,
         spaceTitle: UPGRADE_DEFAULTS.appSpaceTitle,
       })
-      const spaceIdentity = homeJudgment.space_identity
       const homeShot = await screenshotTo(conn.main, verifyDir, 'home-my-apps')
       promptReadings.push(await readPromptSnapshot(conn.main, 'home'))
       info(`APPNAME-07 ①首页我的应用：${homeJudgment.observed}`)
       result.home_my_apps = { reading: homeReading, judgment: homeJudgment, screenshot: homeShot }
       persist()
 
-      // ---- ② 点本机项「打开」，断言该应用的新目标真的出现（基线在点击前取；按钮可能要滚动）
+      // ---- ② 点本机项「打开」，应用以顶层页签打开（topbar-tab + gen-ui-app-<appId>）
       const localOpenTestid = homeReading.local_open_testids.find((t) => t.includes(UPGRADE_DEFAULTS.appIdLocal))
         ?? `home-myapp-local-open-${UPGRADE_DEFAULTS.appIdLocal}`
-      const localOpenSelector = `[data-testid="${localOpenTestid}"]`
-      let localAppOpen: {
-        passed: boolean; target_seen: boolean; new_target_seen: boolean; active_app_tab: boolean; error_toast: boolean
-        code: string | null; open_testid: string; observed?: string
-        guest_health?: GuestHealthJudgment; app_screenshot?: string | null; main_screenshot?: string | null; error?: string
-      }
-      try {
-        // 基线（决策 4）：点击之前的目标清单——passed 不能躺在点击前就在的 guest 上。
-        const beforeTargets = await listTargetFacts(conn.cdp)
-        const rect = await clickRectWithScroll(conn.main, localOpenSelector)
-        await clickAt(conn.main, rect.x, rect.y)
-        const { judged, after } = await pollAppOpen(UPGRADE_DEFAULTS.appIdLocal, UPGRADE_DEFAULTS.appLocalTitle, beforeTargets)
-        // guest 健康检查（决策 5）：优先用新出现的目标本体。
-        const needle = `/genui-apps/${UPGRADE_DEFAULTS.appIdLocal}/index.html`
-        const newId = new Set(after.map((t) => t.target_id).filter((id) => !beforeTargets.some((b) => b.target_id === id)))
-        const healthFact = after.find((t) => newId.has(t.target_id) && t.url.includes(needle))
-          ?? after.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe') && t.url.includes(needle))
-        let health: GuestHealthJudgment | null = null
-        if (healthFact) {
-          health = await checkGuest('②本机应用', healthFact, UPGRADE_DEFAULTS.appIdLocal, UPGRADE_DEFAULTS.appLocalTitle, 'local-app-open.png')
-        }
-        await ensureConnection()
-        const mainShot = await screenshotTo(conn.main, verifyDir, 'local-app-open-main')
-        // 提示快照（决策 10：本步之后多采一份）；读失败 = 本步失败，不吞掉。
-        promptReadings.push(await readPromptSnapshot(conn.main, 'local-app-open'))
-        const passed = Boolean(judged.passed && health?.passed)
-        localAppOpen = {
-          passed,
-          target_seen: judged.passed,
-          new_target_seen: judged.new_target_seen,
-          active_app_tab: judged.active_app_tab,
-          error_toast: judged.error_toast,
-          code: passed ? null : judged.passed ? 'LOCAL_APP_GUEST_UNHEALTHY' : 'LOCAL_APP_TARGET_NOT_FOUND',
-          open_testid: localOpenTestid,
-          observed: judged.observed,
-          ...(health ? { guest_health: health } : {}),
-          app_screenshot: health ? join(verifyDir, 'local-app-open.png') : null,
-          main_screenshot: mainShot,
-        }
-      } catch (error) {
-        localAppOpen = {
-          passed: false, target_seen: false, new_target_seen: false, active_app_tab: false, error_toast: false,
-          code: 'LOCAL_APP_OPEN_FAILED', open_testid: localOpenTestid,
-          error: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200),
-        }
-        await ensureConnection()
-        await screenshotTo(conn.main, verifyDir, 'local-app-open-failed')
-      }
-      info(`APPNAME-07 ②本机应用打开：passed=${localAppOpen.passed}（按钮 ${localOpenTestid}）`)
+      const localAppOpen = await runOpenStep({
+        appId: UPGRADE_DEFAULTS.appIdLocal,
+        appTitle: UPGRADE_DEFAULTS.appLocalTitle,
+        openSelector: `[data-testid="${localOpenTestid}"]`,
+        openTestid: localOpenTestid,
+        guestStep: '②本机应用',
+        guestShot: 'local-app-open.png',
+        failedCode: 'LOCAL_APP_TARGET_NOT_FOUND',
+        unhealthyCode: 'LOCAL_APP_GUEST_UNHEALTHY',
+        openFailedCode: 'LOCAL_APP_OPEN_FAILED',
+        mainShotName: 'local-app-open-main',
+        failedShotName: 'local-app-open-failed',
+        promptStage: 'local-app-open',
+      })
+      info(`APPNAME-07 ②本机应用打开：status=${localAppOpen.status} passed=${localAppOpen.passed}（按钮 ${localOpenTestid}）`)
       result.local_app_open = localAppOpen
       persist()
 
-      // ---- ②b 点空间保存行「打开」（home-myapp-open-<identity>，按 identity 定位，不按标题）
-      let spaceAppOpen: {
-        passed: boolean; target_seen: boolean; new_target_seen: boolean; active_app_tab: boolean; error_toast: boolean
-        code: string | null; open_testid: string; observed?: string
-        guest_health?: GuestHealthJudgment; app_screenshot?: string | null; main_screenshot?: string | null; error?: string
-      }
-      try {
-        if (!spaceIdentity) throw new Error('首页判定没有钉住空间保存行的 identity（data-identity-key），无法按 identity 点「打开」')
+      // ---- ②b 点空间保存行「打开」（home-myapp-open-<identity>，按 identity 定位，不按标题）。
+      // 选择规则（selectSpaceRow）：优先与 会话内嵌空间应用 的 identity/标题唯一对应的那一行；
+      // 对应不上且恰好只有一张 → 打开它；多于一张且无法确定 → not_run（SPACE_ROW_AMBIGUOUS），
+      // 绝不按标题取第一行、绝不点击。
+      let spaceAppOpen: OpenStepRecord
+      const spaceSelection = homeJudgment.space_row
+      if (spaceSelection.status !== 'selected' || !spaceSelection.identity) {
+        spaceAppOpen = {
+          passed: false,
+          status: 'not_run',
+          target_seen: false,
+          new_target_seen: false,
+          top_tab_active: false,
+          pane_tab_active: false,
+          error_toast: false,
+          code: spaceSelection.status === 'none' ? 'SPACE_ROW_NONE' : 'SPACE_ROW_AMBIGUOUS',
+          open_testid: '',
+          observed: spaceSelection.reason,
+        }
+        info(`APPNAME-07 ②b空间应用打开：not_run 不点击（${spaceSelection.reason}）`)
+      } else {
         await ensureConnection()
         await openHomeRobust(conn.main)
-        const spaceOpenSelector = `[data-testid="home-myapp-open-${spaceIdentity}"]`
-        const beforeTargets = await listTargetFacts(conn.cdp)
-        const rect = await clickRectWithScroll(conn.main, spaceOpenSelector)
-        await clickAt(conn.main, rect.x, rect.y)
-        const { judged, after } = await pollAppOpen(UPGRADE_DEFAULTS.appIdSpace, UPGRADE_DEFAULTS.appSpaceTitle, beforeTargets)
-        const needle = `/genui-apps/${UPGRADE_DEFAULTS.appIdSpace}/index.html`
-        const newId = new Set(after.map((t) => t.target_id).filter((id) => !beforeTargets.some((b) => b.target_id === id)))
-        const healthFact = after.find((t) => newId.has(t.target_id) && t.url.includes(needle))
-          ?? after.find((t) => (t.type === 'webview' || t.type === 'page' || t.type === 'iframe') && t.url.includes(needle))
-        let health: GuestHealthJudgment | null = null
-        if (healthFact) {
-          health = await checkGuest('②b空间应用', healthFact, UPGRADE_DEFAULTS.appIdSpace, UPGRADE_DEFAULTS.appSpaceTitle, 'space-app-open.png')
-        }
-        await ensureConnection()
-        const mainShot = await screenshotTo(conn.main, verifyDir, 'space-app-open-main')
-        promptReadings.push(await readPromptSnapshot(conn.main, 'space-app-open'))
-        const passed = Boolean(judged.passed && health?.passed)
-        spaceAppOpen = {
-          passed,
-          target_seen: judged.passed,
-          new_target_seen: judged.new_target_seen,
-          active_app_tab: judged.active_app_tab,
-          error_toast: judged.error_toast,
-          code: passed ? null : judged.passed ? 'SPACE_APP_GUEST_UNHEALTHY' : 'SPACE_APP_TARGET_NOT_FOUND',
-          open_testid: spaceIdentity ? `home-myapp-open-${spaceIdentity}` : '',
-          observed: judged.observed,
-          ...(health ? { guest_health: health } : {}),
-          app_screenshot: health ? join(verifyDir, 'space-app-open.png') : null,
-          main_screenshot: mainShot,
-        }
-      } catch (error) {
-        spaceAppOpen = {
-          passed: false, target_seen: false, new_target_seen: false, active_app_tab: false, error_toast: false,
-          code: 'SPACE_APP_OPEN_FAILED',
-          open_testid: spaceIdentity ? `home-myapp-open-${spaceIdentity}` : '',
-          error: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200),
-        }
-        await ensureConnection().catch(() => undefined)
-        await screenshotTo(conn.main, verifyDir, 'space-app-open-failed').catch(() => undefined)
+        spaceAppOpen = await runOpenStep({
+          appId: UPGRADE_DEFAULTS.appIdSpace,
+          appTitle: UPGRADE_DEFAULTS.appSpaceTitle,
+          openSelector: `[data-testid="home-myapp-open-${spaceSelection.identity}"]`,
+          openTestid: `home-myapp-open-${spaceSelection.identity}`,
+          guestStep: '②b空间应用',
+          guestShot: 'space-app-open.png',
+          failedCode: 'SPACE_APP_TARGET_NOT_FOUND',
+          unhealthyCode: 'SPACE_APP_GUEST_UNHEALTHY',
+          openFailedCode: 'SPACE_APP_OPEN_FAILED',
+          mainShotName: 'space-app-open-main',
+          failedShotName: 'space-app-open-failed',
+          promptStage: 'space-app-open',
+        })
+        info(`APPNAME-07 ②b空间应用打开：status=${spaceAppOpen.status} passed=${spaceAppOpen.passed}（identity=${spaceSelection.identity}）`)
       }
-      info(`APPNAME-07 ②b空间应用打开：passed=${spaceAppOpen.passed}（identity=${spaceIdentity ?? '未钉住'}）`)
       result.space_app_open = spaceAppOpen
       persist()
 
@@ -926,6 +1003,8 @@ async function cmdVerify(argv: string[]): Promise<void> {
         phase: 'verify',
         run_id,
         appname_07_passed: appname07Passed,
+        local_app_open_status: localAppOpen.status,
+        space_app_open_status: spaceAppOpen.status,
         appskill_10_passed: docOverride.passed,
         evidence_dir: verifyDir,
       }))
@@ -958,9 +1037,10 @@ async function cmdQuit(argv: string[]): Promise<void> {
     // 与其余四个子命令一致：证据目录不得落在工作树内（决策 12）。
     assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
     assertNotProtected(evidenceDir, backupDir, '证据目录')
+    // 沿用 restore 持久化的运行标识；缺 run.json 在动客户端之前就拒绝（RUN_NOT_STARTED）。
+    run_id = requireUpgradeRunId(evidenceDir)
     quitDir = join(evidenceDir, 'quit')
     ensureDir(quitDir)
-    run_id = newRunId()
     writePrivateJson(join(quitDir, 'result.json'), {
       schema_version: 1,
       phase: 'quit',
@@ -1053,9 +1133,13 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
   const switchRaw = readJson(join(evidenceDir, 'switch', 'result.json'))
   const verifyRaw = readJson(join(evidenceDir, 'verify', 'result.json'))
   const quitRaw = readJson(join(evidenceDir, 'quit', 'result.json'))
+  // 一次升级运行只有一个 run_id：restore 持久化在 <E>/upgrade/run.json（0600），
+  // 四步结果都必须带它。run.json 不在 = 升级运行没开始（或不是本旅程攒的证据）→ 拒绝。
+  const persistedRunId = requireUpgradeRunId(evidenceDir)
 
-  // ---- 混批证据拒绝（决策 6）：restore / switch / verify（quit 在场时也算）必须同一个 run_id，
-  // verify 记录的构建 sha256 必须等于 switch 的观测值；不一致是错误，不是 passed。
+  // ---- 混批证据拒绝（决策 6）：restore / switch / verify（quit 在场时也算）必须同一个 run_id
+  // 且等于 run.json 持久化的那个，verify 记录的构建 sha256 必须等于 switch 的观测值；
+  // 不一致是错误，不是 passed。
   const identity = judgeRunIdentity({
     restore_run_id: restoreRaw ? asString(restoreRaw.run_id) : null,
     switch_run_id: switchRaw ? asString(switchRaw.run_id) : null,
@@ -1063,6 +1147,7 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
     quit_run_id: quitRaw ? asString(quitRaw.run_id) : undefined,
     switch_main_sha256: switchRaw ? asString(switchRaw.observed_main_sha256) : null,
     verify_main_sha256: verifyRaw ? asString(verifyRaw.build_main_sha256) : null,
+    persisted_run_id: persistedRunId,
   })
   if (!identity.consistent) {
     const message = `证据不属于同一次升级运行：${identity.problems.join('；')}`
@@ -1070,42 +1155,7 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
     throw new LiveAdminError('RUN_IDENTITY_MISMATCH', message, 1)
   }
 
-  const verifyScenarios = (verifyRaw?.scenarios ?? {}) as Record<string, Record<string, unknown>>
-  const appskill = (verifyScenarios.APPSKILL_10 ?? {}) as Record<string, unknown>
-  const appname = (verifyScenarios.APPNAME_07 ?? {}) as Record<string, unknown>
-  const restoreOk = restoreRaw ? (restoreRaw.ok === true || restoreRaw.restored === true) : false
-  const inputs: UpgradeConcludeInputs = {
-    restore: restoreRaw
-      ? { ran: true, ok: restoreOk, code: restoreOk ? null : 'RESTORE_FAILED' }
-      : { ran: false, code: 'RESTORE_NOT_RUN' },
-    switch: switchRaw
-      ? {
-          ran: true,
-          ok: switchRaw.ok === true,
-          code: switchRaw.ok === true ? null : String(switchRaw.code ?? 'SWITCH_FAILED'),
-          relogin_required: typeof switchRaw.relogin_required === 'boolean' ? switchRaw.relogin_required : undefined,
-          landed_on: typeof switchRaw.landed_on === 'string' ? switchRaw.landed_on : null,
-          login_ok: typeof switchRaw.login_ok === 'boolean' ? switchRaw.login_ok : null,
-        }
-      : { ran: false, code: 'SWITCH_NOT_RUN' },
-    verify: verifyRaw
-      ? {
-          ran: verifyRaw.status === 'ok',
-          code: verifyRaw.status === 'ok' ? null : String(verifyRaw.error_code ?? 'VERIFY_FAILED'),
-          doc_override: appskill.doc_override as UpgradeConcludeInputs['verify'] extends { doc_override?: infer T } ? T : never,
-          docs_sync: appskill.docs_sync as UpgradeConcludeInputs['verify'] extends { docs_sync?: infer T } ? T : never,
-          home_my_apps: appname.home_my_apps as UpgradeConcludeInputs['verify'] extends { home_my_apps?: infer T } ? T : never,
-          local_app_open: appname.local_app_open as UpgradeConcludeInputs['verify'] extends { local_app_open?: infer T } ? T : never,
-          space_app_open: appname.space_app_open as UpgradeConcludeInputs['verify'] extends { space_app_open?: infer T } ? T : never,
-          session_cards: appname.session_cards as UpgradeConcludeInputs['verify'] extends { session_cards?: infer T } ? T : never,
-          pane_open: appname.pane_open as UpgradeConcludeInputs['verify'] extends { pane_open?: infer T } ? T : never,
-          prompts: appname.prompts as UpgradeConcludeInputs['verify'] extends { prompts?: infer T } ? T : never,
-        }
-      : { ran: false, code: 'VERIFY_NOT_RUN' },
-    quit: quitRaw
-      ? { ran: true, ok: quitRaw.ok === true, code: quitRaw.ok === true ? null : 'QUIT_FAILED' }
-      : { ran: false, code: 'QUIT_NOT_RUN' },
-  }
+  const inputs = buildConcludeInputs({ restore: restoreRaw, switch: switchRaw, verify: verifyRaw, quit: quitRaw })
 
   const output = buildConclusionsOutput(inputs, new Date().toISOString())
   const outFile = join(upgradeDir, 'conclusions.json')
@@ -1114,12 +1164,14 @@ async function cmdConcludeUpgrade(argv: string[]): Promise<void> {
     status: 'ok',
     ok: true,
     problems: [],
+    persisted_run_id: persistedRunId,
     conclusions: Object.fromEntries(Object.entries(output.conclusions).map(([id, c]) => [id, c.status])),
   })
   console.log(JSON.stringify({
     ok: true,
     phase: 'conclude-upgrade',
     run_id,
+    persisted_run_id: persistedRunId,
     out: outFile,
     conclusions: Object.fromEntries(Object.entries(output.conclusions).map(([id, c]) => [id, c.status])),
     upgrade_side_facts: output.upgrade_side_facts,

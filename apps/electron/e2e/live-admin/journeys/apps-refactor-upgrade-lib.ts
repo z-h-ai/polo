@@ -8,8 +8,10 @@
 // 与 apps-refactor.ts 那套旅程的关系：只 import 已导出的助手（只读使用，不改那个文件）；
 // 那边没导出的助手（按标题开会话等）在本文件自写一份。launch.ts 导出的
 // resolveInstanceDir / stderrTail / extractDevToolsPort / commandLineOf / processesWithMarker
-// 直接复用，不再本地重写。每次运行的各子命令都写 <step>/result.json（开始时 status:'running'
-// + run_id，任何结局都覆盖落盘），conclude-upgrade 用 run_id 与构建 sha256 拒绝混批证据。
+// 直接复用，不再本地重写。一次升级运行只有一个 run_id：restore 写 <E>/upgrade/run.json，
+// 其余步沿用（startUpgradeRun / requireUpgradeRunId）；每次运行的各子命令都写
+// <step>/result.json（开始时 status:'running' + run_id，任何结局都覆盖落盘），
+// conclude-upgrade 用 run_id（含 run.json 持久化值）与构建 sha256 拒绝混批证据。
 // 红线：CDP 求值表达式里不出现密码；落盘文字先过 redactSecrets；文件一律 0600；
 // 证据目录必须在仓库之外；绝不按进程名杀进程，只按自己记下的 pid 收拾自己拉起的进程；
 // 动实例之前先核对所有权（pid 活着且命令行带本实例标记）；实例/证据目录与备份目录
@@ -27,6 +29,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -57,9 +60,11 @@ import {
   type SessionInfo,
 } from '../launch.ts'
 import {
+  ensureDir,
   enterProject,
   LABELS,
   readSessionPointer,
+  writePrivateJson,
   type SessionPointer,
 } from './apps-refactor-lib.ts'
 
@@ -116,6 +121,18 @@ export const UPGRADE_SELECTORS = {
   homeMyAppCard: '[data-testid="home-myapp-card"]',
   /** 空间保存行的「打开」按钮（testid 内嵌 member-app id，即卡片 data-identity-key）。 */
   homeMyAppOpen: (identity: string) => `[data-testid="home-myapp-open-${identity}"]`,
+  /**
+   * 顶层页签条里的普通页签（2026-12-12 dev@f12b7cec4 起的页签标识）：每个普通页签固定
+   * `data-testid="topbar-tab"`，带 data-tab-id / data-tab-type / data-active；单例页签
+   * （支付中心等）保留各自专用 testid，不带 topbar-tab。从首页「打开」或「保存到本机」
+   * 打开的应用页签 data-tab-id = `gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX）。
+   * 判定只按 data 属性对号，不依赖类名或标题文字。
+   */
+  topbarTab: '[data-testid="topbar-tab"]',
+  /** 顶层应用页签（不限激活）。 */
+  topbarAppTab: (appId: string) => `[data-testid="topbar-tab"][data-tab-id="gen-ui-app-${appId}"]`,
+  /** 顶层应用页签且为当前页签（data-active="true"）。 */
+  topbarActiveAppTab: (appId: string) => `[data-testid="topbar-tab"][data-tab-id="gen-ui-app-${appId}"][data-active="true"]`,
   projectCard: (projectId: string) => `[data-testid="home-project-card"][data-product-space-id="${projectId}"]`,
   /** 右栏页签（页签 id 是 canvas:<sessionId>:<appId>，只能前缀匹配）。 */
   paneTabFor: (sessionId: string, appId: string) => `[data-testid^="browser-area-tab-canvas:${sessionId}:${appId}"]`,
@@ -252,41 +269,124 @@ export function localCardTestids(reading: HomeMyAppsReading): string[] {
   return reading.local_entry_testids.filter((t) => !/^home-myapp-local-(open|remove)-/.test(t))
 }
 
-/** 空间保存卡（卡内带 saved 徽标的卡片）。 */
-export function savedCards(reading: HomeMyAppsReading): Array<{ identity: string; title: string }> {
+const SAVED_BADGE_PREFIX = 'home-myapp-badge-saved-'
+
+/** 空间保存行（卡内带 home-myapp-badge-saved- 徽标的卡片）投影。 */
+export interface SavedSpaceRow {
+  /**
+   * 行身份：卡片 data-identity-key 优先；缺属性时退回 saved 徽标尾段
+   * （2026-12-12 实测两处与「打开」按钮尾段同键，但判定不再要求属性在场）。
+   */
+  identity: string
+  /** 卡片文字（含徽标/按钮串；只用于与会话应用标题对号，绝不用于定位元素）。 */
+  title: string
+  /** 卡片是否真的带 data-identity-key。 */
+  identity_attr_present: boolean
+  badge_testids: string[]
+}
+
+/** 空间保存卡（卡内带 saved 徽标的卡片），行身份按 data-identity-key → 徽标尾段退化。 */
+export function savedCards(reading: HomeMyAppsReading): SavedSpaceRow[] {
   return reading.cards
-    .filter((card) => card.badge_testids.some((b) => /^home-myapp-badge-saved-/.test(b)))
-    .map((card) => ({ identity: card.identity, title: card.title }))
+    .filter((card) => card.badge_testids.some((b) => b.startsWith(SAVED_BADGE_PREFIX)))
+    .map((card) => {
+      const identityAttr = card.identity.trim()
+      const badgeTail = card.badge_testids
+        .filter((b) => b.startsWith(SAVED_BADGE_PREFIX))
+        .map((b) => b.slice(SAVED_BADGE_PREFIX.length))
+        .find((t) => t.length > 0) ?? ''
+      return {
+        identity: identityAttr || badgeTail,
+        title: card.title,
+        identity_attr_present: identityAttr.length > 0,
+        badge_testids: card.badge_testids,
+      }
+    })
+    .filter((row) => row.identity.length > 0)
+}
+
+export interface SpaceRowSelection {
+  status: 'selected' | 'ambiguous' | 'none'
+  /** 选中行的 identity；ambiguous/none 一律 null（不点击任何行）。 */
+  identity: string | null
+  /** 选中行的「打开」按钮 testid（home-myapp-open-<identity>）。 */
+  open_testid: string | null
+  /** 选/不选的原因（SPACE_ROW_SELECTED / SPACE_ROW_AMBIGUOUS / SPACE_ROW_NONE + 明细）。 */
+  reason: string
+}
+
+export interface SpaceRowExpectation {
+  /** 会话里内嵌的空间应用 id（gen-ui app id；行 identity 与它相等时优先对号）。 */
+  spaceAppId?: string | null
+  /** 该应用的标题（与会话卡片同名；行文字含它且恰好一行时对号）。 */
+  spaceTitle?: string | null
+}
+
+/**
+ * 空间保存行的「打开」目标选择（纯函数，单测覆盖）。
+ * 规矩（2026-12-12 实测：空间保存行的行身份是 member-app id（UUID），与会话内嵌应用的
+ * gen-ui app id（app-*）不同名，页面上也没有两者的对照，所以「身份对应」只能是
+ * identity 相等或标题唯一命中）：
+ * 1. 行 identity === spaceAppId 的行恰好一行 → 选它（身份对号优先）；
+ * 2. 行文字含 spaceTitle 的行恰好一行 → 选它（标题唯一命中）；
+ * 3. 对应不上且恰好只有一行 → 选它（唯一行无需消歧）；
+ * 4. 其余（多行且对不上 / 对出多行）→ ambiguous——绝不按标题取第一行、绝不点击。
+ */
+export function selectSpaceRow(rows: SavedSpaceRow[], expected: SpaceRowExpectation): SpaceRowSelection {
+  if (rows.length === 0) {
+    return {
+      status: 'none',
+      identity: null,
+      open_testid: null,
+      reason: 'SPACE_ROW_NONE: 首页没有空间保存行（没有 saved 徽标或行 identity），「打开」无从点起',
+    }
+  }
+  const byIdentity = expected.spaceAppId ? rows.filter((row) => row.identity === expected.spaceAppId) : []
+  const byTitle = expected.spaceTitle ? rows.filter((row) => row.title.includes(expected.spaceTitle ?? '')) : []
+  const pick = (row: SavedSpaceRow, how: string): SpaceRowSelection => ({
+    status: 'selected',
+    identity: row.identity,
+    open_testid: `home-myapp-open-${row.identity}`,
+    reason: `SPACE_ROW_SELECTED: ${how}（identity=${row.identity}）`,
+  })
+  if (byIdentity.length === 1) return pick(byIdentity[0]!, `行 identity 与会话空间应用（${expected.spaceAppId}）相等`)
+  if (byTitle.length === 1) return pick(byTitle[0]!, `行文字唯一命中会话空间应用标题「${expected.spaceTitle}」`)
+  if (rows.length === 1) return pick(rows[0]!, '空间保存行恰好一张（无需消歧）')
+  return {
+    status: 'ambiguous',
+    identity: null,
+    open_testid: null,
+    reason: `SPACE_ROW_AMBIGUOUS: 空间保存行 ${rows.length} 张，按身份（${expected.spaceAppId ?? '未知'}）命中 ${byIdentity.length} 行、按标题（${expected.spaceTitle ?? '未知'}）命中 ${byTitle.length} 行，无法确定唯一打开目标，不点击`,
+  }
 }
 
 export interface HomeMyAppsJudgment {
   passed: boolean
   local_present: boolean
   local_open_present: boolean
+  /** 至少渲染出一张空间保存行（有 saved 徽标或行 identity 即算）。 */
   saved_present: boolean
-  /** 被钉住的空间保存行 identity（= 卡片 data-identity-key = 徽标/打开按钮尾段）。 */
-  space_identity: string | null
-  /** home-myapp-open-<spaceIdentity> 打开按钮在。 */
-  space_open_present: boolean
-  /** 每条 identity 恰好出现一次（无重复、无空 identity）。 */
+  saved_rows: SavedSpaceRow[]
+  /** 打开目标的选择结果（selectSpaceRow；ambiguous/none 时不点击，打开步记 not_run）。 */
+  space_row: SpaceRowSelection
+  /** 选中行的「打开」按钮在否；没选中行时为 null（无从核对，不参与 passed）。 */
+  space_open_present: boolean | null
+  /** 每条行身份恰好出现一次（无重复、无空身份）。 */
   identity_unique: boolean
   local_title_seen: boolean
   count_matches: boolean
   observed: string
 }
 
-const SAVED_BADGE_PREFIX = 'home-myapp-badge-saved-'
-
 /**
  * 首页「我的应用」分区判定（纯函数，单测覆盖）。
- * 实测 DOM 事实（2026-12-12 候选构建，HomePage.tsx）：空间保存行的卡片 data-identity-key、
- * saved 徽标尾段与打开按钮尾段都键在同一个 member-app id 上；本机项 testid 内嵌
- * gen-ui-app-<appId>。所以：
+ * DOM 事实（2026-12-12 候选构建 HomePage.tsx）：本机项 testid 内嵌 gen-ui-app-<appId>；
+ * 空间保存行是 data-testid="home-myapp-card" 卡片，data-identity-key、saved 徽标尾段与
+ * 打开按钮尾段都键在 member-app id 上（属性可能缺席，此时按徽标尾段对号）。所以：
  * - 本机项按 testid 是否包含 appId 对号，「打开」按钮同理；
- * - 空间保存行按 identity 对号：徽标尾段必须等于卡片 data-identity-key（自洽），在自洽的
- *   保存行里按已知标题确认是期望的应用，并断言该 identity 恰好出现一次、
- *   `home-myapp-open-<identity>` 打开按钮在——标题只用于「是哪个应用」，钉住与后续
- *   点击全部走 identity，不按标题定位元素；
+ * - saved_present = 至少一张空间保存行（有 saved 徽标或行 identity 即算），不再要求
+ *   data-identity-key 在场或按标题钉住（旧口径在真实数据上必然 saved_present=false）；
+ * - 打开目标走 selectSpaceRow（身份/标题唯一对应 → 唯一行兜底 → 否则 ambiguous 不点击）；
  * - 本机项标题必须出现在分区正文（localTitleSeen）；
  * - 计数徽标 = 本机卡数 + 空间保存卡数。
  */
@@ -297,29 +397,44 @@ export function judgeHomeMyApps(
   const localCardsNow = localCardTestids(reading)
   const localPresent = localCardsNow.some((t) => t.includes(expected.local))
   const localOpenPresent = reading.local_open_testids.some((t) => t.includes(expected.local))
-  const identities = reading.cards.map((card) => card.identity)
-  const identityUnique = identities.length > 0 && identities.every((id) => id.length > 0) && new Set(identities).size === identities.length
-  // 自洽的空间保存行：徽标尾段 === data-identity-key。
-  const savedConsistent = reading.cards.filter((card) =>
-    card.badge_testids.some((b) => b.startsWith(SAVED_BADGE_PREFIX) && b.slice(SAVED_BADGE_PREFIX.length) === card.identity))
-  const savedAll = savedCards(reading)
-  const pinned = savedConsistent.filter((card) => card.title.includes(expected.spaceTitle))
-  const spaceIdentity = pinned.length === 1 ? pinned[0]!.identity : null
-  const savedPresent = spaceIdentity !== null && identities.filter((id) => id === spaceIdentity).length === 1
-  const spaceOpenPresent = spaceIdentity !== null && (reading.space_open_testids ?? []).includes(`home-myapp-open-${spaceIdentity}`)
+  const rows = savedCards(reading)
+  const savedPresent = rows.length > 0 || reading.saved_badge_testids.length > 0
+  const identities = rows.map((row) => row.identity)
+  const identityUnique = rows.length > 0 && identities.every((id) => id.length > 0) && new Set(identities).size === identities.length
+  const spaceRow = selectSpaceRow(rows, { spaceAppId: expected.space, spaceTitle: expected.spaceTitle })
+  const spaceOpenPresent = spaceRow.identity !== null
+    ? (reading.space_open_testids ?? []).includes(`home-myapp-open-${spaceRow.identity}`)
+    : null
   const localTitleSeen = reading.section_text.includes(expected.localTitle)
-  const expectedCount = localCardsNow.length + savedAll.length
+  const expectedCount = localCardsNow.length + rows.length
   const countBadge = reading.count_badge === null ? null : Number.parseInt(reading.count_badge, 10)
   const countMatches = countBadge !== null && !Number.isNaN(countBadge) && countBadge === expectedCount
-  const passed = reading.section_present && localPresent && localOpenPresent && savedPresent && spaceOpenPresent && identityUnique && localTitleSeen && countMatches
+  const passed = reading.section_present && localPresent && localOpenPresent && savedPresent
+    && (spaceOpenPresent === null || spaceOpenPresent === true)
+    && identityUnique && localTitleSeen && countMatches
+  const missingAttr = rows.filter((row) => !row.identity_attr_present).length
   const observed = [
     `分区${reading.section_present ? '在' : '缺失'}`,
     `本机项（${expected.local}）=${localPresent ? '在' : '缺'}，「打开」按钮=${localOpenPresent ? '在' : '缺'}，标题「${expected.localTitle}」${localTitleSeen ? '见' : '未见'}于分区正文`,
-    `空间保存行=${savedPresent ? '在' : '缺'}（identity=${spaceIdentity ?? '未钉住'}，自洽保存行 ${savedConsistent.length} 张，badge=${reading.saved_badge_testids.join('、') || '无'}），「打开」按钮=${spaceOpenPresent ? '在' : '缺'}`,
-    `identity 恰好一条=${identityUnique ? '是' : '否'}（卡片 ${identities.length} 张）`,
-    `计数徽标=${reading.count_badge ?? '无'}，本机 ${localCardsNow.length} 张 + 空间 ${savedAll.length} 张 = 期望 ${expectedCount}`,
+    `空间保存行 ${rows.length} 张${missingAttr > 0 ? `（${missingAttr} 行不带 data-identity-key，按徽标尾段对号）` : ''}（badge=${reading.saved_badge_testids.join('、') || '无'}）`,
+    `打开目标=${spaceRow.reason}`,
+    `选中行的「打开」按钮=${spaceOpenPresent === null ? '未核对（没选中行）' : spaceOpenPresent ? '在' : '缺'}`,
+    `行身份恰好一条=${identityUnique ? '是' : '否'}（保存行 ${rows.length} 张）`,
+    `计数徽标=${reading.count_badge ?? '无'}，本机 ${localCardsNow.length} 张 + 空间 ${rows.length} 张 = 期望 ${expectedCount}`,
   ].join('；')
-  return { passed, local_present: localPresent, local_open_present: localOpenPresent, saved_present: savedPresent, space_identity: spaceIdentity, space_open_present: spaceOpenPresent, identity_unique: identityUnique, local_title_seen: localTitleSeen, count_matches: countMatches, observed }
+  return {
+    passed,
+    local_present: localPresent,
+    local_open_present: localOpenPresent,
+    saved_present: savedPresent,
+    saved_rows: rows,
+    space_row: spaceRow,
+    space_open_present: spaceOpenPresent,
+    identity_unique: identityUnique,
+    local_title_seen: localTitleSeen,
+    count_matches: countMatches,
+    observed,
+  }
 }
 
 // ------------------------------------------------------------------ 纯函数：会话内应用卡片判定（APPNAME-07 之二）
@@ -489,11 +604,29 @@ export interface AppOpenTargetFact {
   url: string
 }
 
+/**
+ * 顶层页签条事实（页签标识来自 dev@f12b7cec4：普通页签固定 `data-testid="topbar-tab"`，
+ * 带 data-tab-id / data-tab-type / data-active；从首页「打开」或「保存到本机」打开的
+ * 应用页签 data-tab-id = `gen-ui-app-<appId>`）。
+ */
+export interface AppOpenTopTabFact {
+  /** 页面里读得到 topbar-tab 页签；读不到 = 构建不带页签标识 → not_run。 */
+  strip_readable: boolean
+  /** 应用页签在（不限激活）。 */
+  app_tab_present: boolean
+  /** 应用页签是当前页签（data-active="true"）。 */
+  app_tab_active: boolean
+}
+
 /** 「打开」点击后的 DOM 事实。 */
 export interface AppOpenDomFact {
-  /** 激活页签（aria-selected=true 的 browser-area-tab）的可及文字里见到了应用标题。 */
+  /** 顶层页签条与应用页签（路径 a 用，按 data 属性对号，不看标题文字）。 */
+  top_tab: AppOpenTopTabFact
+  /** 右栏应用页签（aria-selected=true 的 browser-area-tab）可及文字命中应用标题（路径 b 用）。 */
   active_tab_title_hit: boolean
-  /** 内容区当前可见（checkVisibility）且 src 命中应用标识的 webview。 */
+  /** 右栏原生载体占位（native-canvas-surface）在（路径 b 用）。 */
+  native_surface: boolean
+  /** 内容区当前可见（checkVisibility）且 src 命中应用标识的 webview（路径 b 用）。 */
   visible_webview_hit: boolean
 }
 
@@ -503,10 +636,25 @@ export interface AppOpenToastFact {
   text: string
 }
 
+/** guest（应用本体）健康投影：判定「新的 webview 目标加载了该应用」用。 */
+export interface AppOpenGuestFact {
+  /** guest 健康检查附着的目标（没附着任何目标为 null）。 */
+  target_id: string | null
+  /** guest 文档标题命中应用标题。 */
+  title_seen: boolean
+}
+
 export interface AppOpenJudgment {
   passed: boolean
+  /** 哪条路径通过：'top_tab'（顶层应用页签 + 目标证据）| 'pane_tab'（右栏页签 + 载体 + webview）| null。 */
+  via: 'top_tab' | 'pane_tab' | null
+  /** 读不到顶层页签条（构建不带页签标识）且右栏路径也不成立 → 无法判定，记 not_run（不判 failed）。 */
+  not_run: boolean
+  not_run_reason: string | null
+  top_tab_active: boolean
+  pane_tab_active: boolean
+  target_seen: boolean
   new_target_seen: boolean
-  active_app_tab: boolean
   error_toast: boolean
   matched_url_tail: string | null
   observed: string
@@ -518,10 +666,17 @@ const matchesAppNeedle = (fact: AppOpenTargetFact, appId: string): boolean =>
   APP_OPEN_TARGET_TYPES.has(fact.type) && fact.url.includes(`/genui-apps/${appId}/index.html`)
 
 /**
- * 「打开」点击前后的判定（纯函数，单测覆盖）。
- * passed = （点击后出现了该应用的新目标（targetId 不在点击前清单里）或该应用页签已激活
- * 且可见 webview 命中）且没有错误 toast。只有点击前就存在的 guest 不算数——
- * passed 不能躺在旧 guest 上。
+ * 「打开」点击前后的判定（纯函数，单测覆盖；首页本机项与空间保存行共用一套规则）。
+ * 通过 = 两条路径二选一，且没有错误 toast：
+ * (a) 顶层应用页签存在且为当前页签（`[data-testid="topbar-tab"][data-tab-id="gen-ui-app-<appId>"]
+ *     [data-active="true"]`，按 data 属性对号），并且有 webview 目标加载了该应用——
+ *     URL 命中 `/genui-apps/<appId>/index.html` 的目标在（新目标，或点击前就在——它的
+ *     guest 健康由调用方另查、必须通过才算），或点击后**新**出现的目标（target_id 不在
+ *     点击前清单里）的 guest 文档标题命中应用标题（空间应用从首页打开走运行时 http URL，
+ *     不带 /genui-apps/ 路径，只能靠 guest 标题对号）；
+ * (b) 右栏应用页签激活（browser-area-tab-*）+ 原生载体在 + 可见 webview 命中。
+ * 两条都不成立：读不到任何 topbar-tab → not_run（构建不带页签标识，不判 failed）；
+ * 否则 failed。
  */
 export function judgeAppOpen(
   before: AppOpenTargetFact[],
@@ -529,19 +684,87 @@ export function judgeAppOpen(
   app: { appId: string; title: string },
   dom: AppOpenDomFact,
   toasts: AppOpenToastFact[],
+  guest: AppOpenGuestFact | null = null,
 ): AppOpenJudgment {
   const beforeIds = new Set(before.map((t) => t.target_id))
-  const newTarget = after.find((t) => matchesAppNeedle(t, app.appId) && !beforeIds.has(t.target_id)) ?? null
-  const newTargetSeen = newTarget !== null
-  const activeAppTab = dom.active_tab_title_hit && dom.visible_webview_hit
+  const needleTargets = after.filter((t) => matchesAppNeedle(t, app.appId))
+  const targetSeen = needleTargets.length > 0
+  const newNeedle = needleTargets.find((t) => !beforeIds.has(t.target_id)) ?? null
+  const newTargetSeen = newNeedle !== null
   const errorToast = toasts.some((t) => t.type === 'error' || APP_LOAD_ERROR_PATTERN.test(t.text))
-  const passed = (newTargetSeen || activeAppTab) && !errorToast
-  const observed = [
-    `新应用目标=${newTargetSeen ? '在' : '缺'}${newTarget ? `（${newTarget.url.slice(-100)}）` : ''}`,
-    `应用页签激活且可见 webview 命中「${app.title}」=${activeAppTab ? '是' : '否'}（页签=${dom.active_tab_title_hit ? '见' : '未见'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）`,
-    `错误 toast=${errorToast ? toasts.filter((t) => t.type === 'error' || APP_LOAD_ERROR_PATTERN.test(t.text)).map((t) => t.text.slice(0, 40)).join('、') : '无'}`,
-  ].join('；')
-  return { passed, new_target_seen: newTargetSeen, active_app_tab: activeAppTab, error_toast: errorToast, matched_url_tail: newTarget ? newTarget.url.slice(-120) : null, observed }
+  const errorToastNote = errorToast
+    ? toasts.filter((t) => t.type === 'error' || APP_LOAD_ERROR_PATTERN.test(t.text)).map((t) => t.text.slice(0, 40)).join('、')
+    : '无'
+  const paneTabEvidence = dom.active_tab_title_hit && dom.native_surface && dom.visible_webview_hit
+  // 语义新目标：点击后新出现的 webview/page 目标，其 guest 文档标题命中应用标题。
+  const guestOnAppTypeTarget = Boolean(guest?.target_id
+    && after.some((t) => t.target_id === guest.target_id && APP_OPEN_TARGET_TYPES.has(t.type)))
+  const guestTitleHitOnNew = Boolean(
+    guest && guest.title_seen && guestOnAppTypeTarget && guest.target_id !== null && !beforeIds.has(guest.target_id))
+  const topTabEvidence = dom.top_tab.app_tab_active && (targetSeen || guestTitleHitOnNew)
+  const matchedUrlTail = newNeedle ? newNeedle.url.slice(-120) : null
+  const base = {
+    via: (topTabEvidence ? 'top_tab' : paneTabEvidence ? 'pane_tab' : null) as 'top_tab' | 'pane_tab' | null,
+    top_tab_active: dom.top_tab.app_tab_active,
+    pane_tab_active: paneTabEvidence,
+    target_seen: targetSeen,
+    new_target_seen: newTargetSeen,
+    error_toast: errorToast,
+  }
+  if (paneTabEvidence) {
+    return {
+      ...base,
+      matched_url_tail: matchedUrlTail,
+      passed: !errorToast,
+      not_run: false,
+      not_run_reason: null,
+      observed: [
+        `右栏页签激活+原生载体+可见 webview 命中「${app.title}」=是（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）`,
+        `顶层应用页签当前且激活=${dom.top_tab.app_tab_active ? '是' : '否'}（页签条=${dom.top_tab.strip_readable ? '可读' : '读不到'}，页签在场=${dom.top_tab.app_tab_present ? '是' : '否'}）`,
+        `应用目标=${targetSeen ? '在' : '缺'}（新=${newTargetSeen ? '在' : '缺'}${newNeedle ? `，${newNeedle.url.slice(-100)}` : ''}）；新目标 guest 标题命中=${guestTitleHitOnNew ? '是' : '否'}`,
+        `错误 toast=${errorToastNote}`,
+      ].join('；'),
+    }
+  }
+  if (!dom.top_tab.strip_readable) {
+    return {
+      ...base,
+      matched_url_tail: matchedUrlTail,
+      passed: false,
+      via: null,
+      not_run: true,
+      not_run_reason: `构建不带页签标识（页面里没有任何 [data-testid="topbar-tab"]），顶层页签路径无法判定${errorToast ? `；错误 toast=${errorToastNote}` : ''}`,
+      observed: `顶层页签条=读不到（没有任何 topbar-tab 元素）→ not_run（不判 failed）；应用目标=${targetSeen ? '在' : '缺'}（新=${newTargetSeen ? '在' : '缺'}）；右栏路径=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）；错误 toast=${errorToastNote}`,
+    }
+  }
+  return {
+    ...base,
+    matched_url_tail: matchedUrlTail,
+    passed: topTabEvidence && !errorToast,
+    not_run: false,
+    not_run_reason: null,
+    observed: [
+      `顶层应用页签当前且激活=${dom.top_tab.app_tab_active ? '是' : '否'}（页签条=${dom.top_tab.strip_readable ? '可读' : '读不到'}，页签在场=${dom.top_tab.app_tab_present ? '是' : '否'}）`,
+      `应用目标=${targetSeen ? '在' : '缺'}（新=${newTargetSeen ? '在' : '缺'}${newNeedle ? `，${newNeedle.url.slice(-100)}` : ''}）；新目标 guest 标题命中=${guestTitleHitOnNew ? '是' : '否'}${guest && !guestOnAppTypeTarget ? '（guest 未附着到 webview/page 目标）' : guest ? '' : '（未附着 guest）'}`,
+      `右栏页签激活+原生载体+可见 webview=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）`,
+      `错误 toast=${errorToastNote}`,
+    ].join('；'),
+  }
+}
+
+/**
+ * 从点击后的目标清单里挑 guest 健康检查的附着对象（纯函数，单测覆盖）：
+ * 新出现的应用 URL 目标 → 任一应用 URL 目标 → 新出现的 webview/page 目标
+ * （空间应用走运行时 http URL 时的兜底；是否真是该应用由 guest 文档标题裁决）。
+ */
+export function pickAppOpenGuestFact(before: AppOpenTargetFact[], after: AppOpenTargetFact[], appId: string): AppOpenTargetFact | null {
+  const beforeIds = new Set(before.map((t) => t.target_id))
+  const isAppType = (t: AppOpenTargetFact): boolean => APP_OPEN_TARGET_TYPES.has(t.type)
+  const hasNeedle = (t: AppOpenTargetFact): boolean => isAppType(t) && t.url.includes(`/genui-apps/${appId}/index.html`)
+  return after.find((t) => hasNeedle(t) && !beforeIds.has(t.target_id))
+    ?? after.find(hasNeedle)
+    ?? after.find((t) => isAppType(t) && !beforeIds.has(t.target_id))
+    ?? null
 }
 
 // ------------------------------------------------------------------ 纯函数：guest（应用本体）健康判定
@@ -669,8 +892,16 @@ export interface AppOpenOutcome {
   passed: boolean
   target_seen: boolean
   new_target_seen?: boolean
-  active_app_tab?: boolean
+  /** 顶层应用页签当前且激活（topbar-tab + data-tab-id=gen-ui-app-<appId> + data-active="true"）。 */
+  top_tab_active?: boolean
+  /** 右栏路径成立（页签激活 + 原生载体 + 可见 webview）。 */
+  pane_tab_active?: boolean
   error_toast?: boolean
+  /**
+   * 三档结论：'not_run' = 旅程限制/数据不足（空间行无法消歧、构建不带页签标识等），
+   * 结论按未跑记，不判 failed。缺省（旧证据没有 status 字段）按 passed 推导。
+   */
+  status?: 'passed' | 'failed' | 'not_run'
   code?: string | null
 }
 
@@ -713,6 +944,11 @@ export interface RunIdentityInputs {
   quit_run_id?: string | null
   switch_main_sha256?: string | null
   verify_main_sha256?: string | null
+  /**
+   * `<E>/upgrade/run.json` 持久化的 run_id（restore 写、其余步沿用）。
+   * 在场时四步结果都必须等于它；缺省（run.json 不在）只做四步互相对账。
+   */
+  persisted_run_id?: string | null
 }
 
 export interface RunIdentityJudgment {
@@ -723,7 +959,8 @@ export interface RunIdentityJudgment {
 /**
  * 混批证据拒绝（纯函数，单测覆盖）：restore / switch / verify（quit 在场时也算）
  * 的 result.json 必须带同一个 run_id；verify 记录的构建 sha256 必须等于 switch 观测的
- * observed_main_sha256。任一不满足 → consistent=false（conclude 直接报错，不给 passed）。
+ * observed_main_sha256；给了 persisted_run_id（run.json 在场）时四步都必须等于它。
+ * 任一不满足 → consistent=false（conclude 直接报错，不给 passed）。
  */
 export function judgeRunIdentity(inputs: RunIdentityInputs): RunIdentityJudgment {
   const problems: string[] = []
@@ -745,6 +982,18 @@ export function judgeRunIdentity(inputs: RunIdentityInputs): RunIdentityJudgment
   } else if (typeof inputs.quit_run_id === 'string' && present.length > 0 && !present.includes(inputs.quit_run_id)) {
     problems.push(`quit/result.json 的 run_id 与 restore/switch/verify 不一致（${inputs.quit_run_id.slice(0, 8)}…）`)
   }
+  const persisted = inputs.persisted_run_id
+  if (persisted) {
+    const stepIds: Array<[string, string | null | undefined]> = [
+      ...required,
+      ['quit', inputs.quit_run_id],
+    ]
+    for (const [name, id] of stepIds) {
+      if (typeof id === 'string' && id && id !== persisted) {
+        problems.push(`${name}/result.json 的 run_id 与 run.json 持久化的不一致（${id.slice(0, 8)}… vs ${persisted.slice(0, 8)}…）`)
+      }
+    }
+  }
   const switchSha = inputs.switch_main_sha256
   const verifySha = inputs.verify_main_sha256
   if (!switchSha) problems.push('switch/result.json 缺 observed_main_sha256')
@@ -759,8 +1008,10 @@ export function judgeRunIdentity(inputs: RunIdentityInputs): RunIdentityJudgment
  * conclude-upgrade 的判定（纯函数，单测覆盖）。
  * 规矩：只有正向证据才 passed；restore / switch 没跑成或证据缺项 → not_run（附原因）；
  * 有正向证据但事实不符 → failed——一部分明确不过、另一部分缺证据时，结论是 failed
- * 不是 not_run（clear failure 优先）。「升级后需要重新登录」不混进通过判定，
- * 作为 side fact 单列（见 buildConclusionsOutput）。
+ * 不是 not_run（clear failure 优先）；**子判定记 not_run（旅程限制/数据不足，如空间行
+ * 无法消歧、构建不带页签标识）不判 failed**——没有失败项时按 not_run 记，附每个子判定
+ * 的状态方便人工复核。「升级后需要重新登录」不混进通过判定，作为 side fact 单列
+ * （见 buildConclusionsOutput）。
  */
 export function judgeUpgradeConclusions(inputs: UpgradeConcludeInputs): Record<'APPNAME-07' | 'APPSKILL-10', UpgradeConclusion> {
   const gate = (label: string): string | null => {
@@ -781,10 +1032,14 @@ export function judgeUpgradeConclusions(inputs: UpgradeConcludeInputs): Record<'
     appskill10 = { scenario_id: 'APPSKILL-10', status: 'not_run', observed: 'verify 没有产出文档覆盖判定', evidence: ['verify/result.json'] }
   } else {
     const doc = inputs.verify.doc_override
+    const docsSync = inputs.verify.docs_sync
+    const docsNote = docsSync
+      ? `docs_sync=参考（用户目录 ${docsSync.user_docs_total} 个文档里 ${docsSync.matched_new_build} 个与新构建一致）`
+      : 'docs_sync=（缺）'
     appskill10 = {
       scenario_id: 'APPSKILL-10',
       status: doc.passed ? 'passed' : 'failed',
-      observed: doc.observed,
+      observed: `doc_override=${doc.passed ? '过' : '不过'}（${doc.observed}）；${docsNote}`,
       evidence: ['verify/result.json', 'restore/result.json'],
     }
   }
@@ -797,28 +1052,35 @@ export function judgeUpgradeConclusions(inputs: UpgradeConcludeInputs): Record<'
   } else {
     const verify = inputs.verify!
     const describeOpen = (open: AppOpenOutcome | undefined): string => open
-      ? `新目标=${open.new_target_seen === undefined ? '?' : open.new_target_seen ? '在' : '缺'}，页签激活=${open.active_app_tab === undefined ? '?' : open.active_app_tab ? '是' : '否'}，错误toast=${open.error_toast === undefined ? '?' : open.error_toast ? '有' : '无'}${open.code ? `（${open.code}）` : ''}`
+      ? `新目标=${open.new_target_seen === undefined ? '?' : open.new_target_seen ? '在' : '缺'}，顶层页签激活=${open.top_tab_active === undefined ? '?' : open.top_tab_active ? '是' : '否'}，右栏页签=${open.pane_tab_active === undefined ? '?' : open.pane_tab_active ? '是' : '否'}，错误toast=${open.error_toast === undefined ? '?' : open.error_toast ? '有' : '无'}${open.code ? `（${open.code}）` : ''}`
       : '（缺）'
-    const parts: Array<{ name: string; passed: boolean | undefined; observed: string }> = [
-      { name: 'home_my_apps', passed: verify.home_my_apps?.passed, observed: verify.home_my_apps?.observed ?? '（缺）' },
-      { name: 'local_app_open', passed: verify.local_app_open?.passed, observed: describeOpen(verify.local_app_open) },
-      { name: 'space_app_open', passed: verify.space_app_open?.passed, observed: describeOpen(verify.space_app_open) },
-      { name: 'session_cards', passed: verify.session_cards?.passed, observed: verify.session_cards?.observed ?? '（缺）' },
-      { name: 'pane_open', passed: verify.pane_open?.passed, observed: verify.pane_open?.observed ?? '（缺）' },
-      { name: 'prompts', passed: verify.prompts?.passed, observed: verify.prompts?.observed ?? '（缺）' },
+    type PartStatus = 'passed' | 'failed' | 'not_run' | undefined
+    const openPartStatus = (open: AppOpenOutcome | undefined): PartStatus =>
+      open === undefined ? undefined : open.status ?? (open.passed ? 'passed' : 'failed')
+    const boolPartStatus = (part: { passed?: boolean } | undefined): PartStatus =>
+      part === undefined || part.passed === undefined ? undefined : part.passed ? 'passed' : 'failed'
+    const parts: Array<{ name: string; status: PartStatus; observed: string }> = [
+      { name: 'home_my_apps', status: boolPartStatus(verify.home_my_apps), observed: verify.home_my_apps?.observed ?? '（缺）' },
+      { name: 'local_app_open', status: openPartStatus(verify.local_app_open), observed: describeOpen(verify.local_app_open) },
+      { name: 'space_app_open', status: openPartStatus(verify.space_app_open), observed: describeOpen(verify.space_app_open) },
+      { name: 'session_cards', status: boolPartStatus(verify.session_cards), observed: verify.session_cards?.observed ?? '（缺）' },
+      { name: 'pane_open', status: boolPartStatus(verify.pane_open), observed: verify.pane_open?.observed ?? '（缺）' },
+      { name: 'prompts', status: boolPartStatus(verify.prompts), observed: verify.prompts?.observed ?? '（缺）' },
     ]
-    const missing = parts.filter((p) => p.passed === undefined).map((p) => p.name)
-    const failed = parts.filter((p) => p.passed === false)
+    const label = (status: PartStatus): string => status === 'passed' ? '过' : status === 'failed' ? '不过' : status === 'not_run' ? '未跑' : '缺证据'
+    const timeline = parts.map((p) => `${p.name}=${label(p.status)}（${p.observed}）`).join('；')
+    const failed = parts.filter((p) => p.status === 'failed')
+    const notRun = parts.filter((p) => p.status === 'not_run' || p.status === undefined)
     const evidence = ['verify/result.json', 'switch/result.json']
     if (failed.length > 0) {
-      // 明确的失败优先于证据缺项：一部分不过、另一部分没取证 → failed（缺项写进 observed）。
-      const missingNote = missing.length > 0 ? `（另有证据缺项：${missing.join('、')}）` : ''
-      appname07 = { scenario_id: 'APPNAME-07', status: 'failed', observed: failed.map((p) => `${p.name}：${p.observed}`).join('；') + missingNote, evidence }
-    } else if (missing.length > 0) {
-      const judgedSoFar = parts.filter((p) => p.passed !== undefined).map((p) => `${p.name}=${p.passed ? '过' : '不过'}`).join('、') || '无'
-      appname07 = { scenario_id: 'APPNAME-07', status: 'not_run', observed: `证据缺项：${missing.join('、')}；已取证部分：${judgedSoFar}`, evidence }
+      // 明确的失败优先于未跑/缺证据：一部分不过 → failed（未跑项写进 observed）。
+      const notRunNote = notRun.length > 0 ? `——未跑/缺证据：${notRun.map((p) => p.name).join('、')}` : ''
+      appname07 = { scenario_id: 'APPNAME-07', status: 'failed', observed: `各子判定：${timeline}——不过项：${failed.map((p) => p.name).join('、')}${notRunNote}`, evidence }
+    } else if (notRun.length > 0) {
+      // 没有失败项：未跑（旅程限制/数据不足）或缺证据 → not_run，逐项点名，不判 failed。
+      appname07 = { scenario_id: 'APPNAME-07', status: 'not_run', observed: `各子判定：${timeline}——未跑/缺证据：${notRun.map((p) => p.name).join('、')}`, evidence }
     } else {
-      appname07 = { scenario_id: 'APPNAME-07', status: 'passed', observed: parts.map((p) => `${p.name}：${p.observed}`).join('；'), evidence }
+      appname07 = { scenario_id: 'APPNAME-07', status: 'passed', observed: `各子判定：${timeline}`, evidence }
     }
   }
 
@@ -868,6 +1130,62 @@ export function buildConclusionsOutput(
   }
 }
 
+// ------------------------------------------------------------------ 纯函数：conclude 的输入投影（四份 result.json → 判定输入）
+
+/** conclude-upgrade 读到的四份 result.json 原始读数（缺文件为 null）。 */
+export interface ConcludeRawResults {
+  restore: Record<string, unknown> | null
+  switch: Record<string, unknown> | null
+  verify: Record<string, unknown> | null
+  quit: Record<string, unknown> | null
+}
+
+const resultString = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() !== '' ? value : null
+
+/**
+ * 把四份 result.json 的原始读数折成 conclude 的判定输入（纯函数，单测覆盖）。
+ * 缺文件 → ran:false + NOT_RUN 错误码；restore 的 ok 兼容 `restored:true` 旧字段。
+ */
+export function buildConcludeInputs(raw: ConcludeRawResults): UpgradeConcludeInputs {
+  const verifyScenarios = ((raw.verify?.scenarios ?? {}) ) as Record<string, Record<string, unknown>>
+  const appskill = verifyScenarios.APPSKILL_10 ?? {}
+  const appname = verifyScenarios.APPNAME_07 ?? {}
+  const restoreOk = raw.restore ? (raw.restore.ok === true || raw.restore.restored === true) : false
+  return {
+    restore: raw.restore
+      ? { ran: true, ok: restoreOk, code: restoreOk ? null : 'RESTORE_FAILED' }
+      : { ran: false, code: 'RESTORE_NOT_RUN' },
+    switch: raw.switch
+      ? {
+          ran: true,
+          ok: raw.switch.ok === true,
+          code: raw.switch.ok === true ? null : String(raw.switch.code ?? 'SWITCH_FAILED'),
+          relogin_required: typeof raw.switch.relogin_required === 'boolean' ? raw.switch.relogin_required : undefined,
+          landed_on: resultString(raw.switch.landed_on),
+          login_ok: typeof raw.switch.login_ok === 'boolean' ? raw.switch.login_ok : null,
+        }
+      : { ran: false, code: 'SWITCH_NOT_RUN' },
+    verify: raw.verify
+      ? {
+          ran: raw.verify.status === 'ok',
+          code: raw.verify.status === 'ok' ? null : String(raw.verify.error_code ?? 'VERIFY_FAILED'),
+          doc_override: appskill.doc_override as DocOverrideJudgment | undefined,
+          docs_sync: appskill.docs_sync as DocsSyncReading | undefined,
+          home_my_apps: appname.home_my_apps as HomeMyAppsJudgment | undefined,
+          local_app_open: appname.local_app_open as AppOpenOutcome | undefined,
+          space_app_open: appname.space_app_open as AppOpenOutcome | undefined,
+          session_cards: appname.session_cards as SessionCardsJudgment | undefined,
+          pane_open: appname.pane_open as PaneOpenJudgment | undefined,
+          prompts: appname.prompts as PromptJudgment | undefined,
+        }
+      : { ran: false, code: 'VERIFY_NOT_RUN' },
+    quit: raw.quit
+      ? { ran: true, ok: raw.quit.ok === true, code: raw.quit.ok === true ? null : 'QUIT_FAILED' }
+      : { ran: false, code: 'QUIT_NOT_RUN' },
+  }
+}
+
 // ------------------------------------------------------------------ IO：路径、守卫、备份还原
 
 export function upgradeInfo(message: string): void {
@@ -877,6 +1195,116 @@ export function upgradeInfo(message: string): void {
 /** 一次运行的标识（各子命令写进自己的 result.json，conclude-upgrade 用它拒绝混批证据）。 */
 export function newRunId(): string {
   return randomUUID()
+}
+
+// ------------------------------------------------------------------ 升级运行标识：一次升级运行只有一个 run_id（<E>/upgrade/run.json）
+
+/** 持久化的升级运行标识（restore 生成并写 run.json；switch/verify/quit/conclude 沿用）。 */
+export interface UpgradeRunRecord {
+  run_id: string
+  started_at: string
+  instance?: number
+  instance_root?: string
+}
+
+/** 各步证据文件相对证据根的路径（restore 重跑作废旧运行时按这份清单挪文件）。 */
+export const UPGRADE_STEP_RESULT_FILES = [
+  'restore/result.json',
+  'switch/result.json',
+  'verify/result.json',
+  'quit/result.json',
+  'upgrade/result.json',
+  'upgrade/conclusions.json',
+] as const
+
+/**
+ * 旧运行结果的作废改名（纯函数，单测覆盖）：`<step>/result.json` →
+ * `<step>/result.prev-<旧run_id>.json`，`upgrade/conclusions.json` →
+ * `upgrade/conclusions.prev-<旧run_id>.json`。只映射给出的存在清单；旧 run_id
+ * 里不安全字符折成 `-`，空则用 unknown。
+ */
+export function previousRunArchiveTargets(existingFiles: readonly string[], previousRunId: string): Array<{ from: string; to: string }> {
+  const oldId = previousRunId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '') || 'unknown'
+  const out: Array<{ from: string; to: string }> = []
+  for (const from of existingFiles) {
+    if (from.endsWith('/result.json')) {
+      out.push({ from, to: `${from.slice(0, -'result.json'.length)}result.prev-${oldId}.json` })
+    } else if (from.endsWith('/conclusions.json')) {
+      out.push({ from, to: `${from.slice(0, -'conclusions.json'.length)}conclusions.prev-${oldId}.json` })
+    }
+  }
+  return out
+}
+
+/** 读持久化的运行标识（`<E>/upgrade/run.json`）。缺文件 / 坏 JSON / 缺 run_id → null。 */
+export function readUpgradeRunRecord(evidenceDir: string): UpgradeRunRecord | null {
+  let raw: string
+  try {
+    raw = readFileSync(join(evidenceDir, 'upgrade', 'run.json'), 'utf8')
+  } catch {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const runId = typeof parsed.run_id === 'string' ? parsed.run_id.trim() : ''
+    if (!runId) return null
+    return {
+      run_id: runId,
+      started_at: typeof parsed.started_at === 'string' ? parsed.started_at : '',
+      instance: typeof parsed.instance === 'number' ? parsed.instance : undefined,
+      instance_root: typeof parsed.instance_root === 'string' ? parsed.instance_root : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * switch / verify / quit 沿用 restore 持久化的运行标识。
+ * 缺 run.json = 升级运行没开始：`RUN_NOT_STARTED`（退出码 1），调用方必须在触碰实例之前调用。
+ */
+export function requireUpgradeRunId(evidenceDir: string): string {
+  const record = readUpgradeRunRecord(evidenceDir)
+  if (!record) {
+    throw new LiveAdminError(
+      'RUN_NOT_STARTED',
+      `证据目录没有这次升级运行的 run.json（${join(evidenceDir, 'upgrade', 'run.json')}）：先跑 restore 生成运行标识，再跑后续步骤`,
+      1,
+    )
+  }
+  return record.run_id
+}
+
+/**
+ * restore 开一次新的升级运行：写 `<E>/upgrade/run.json`（0600），并把旧运行留在各步的
+ * result.json / conclusions.json 挪开为 `*.prev-<旧run_id>.json`——旧结果绝不被新运行沿用
+ * （run.json 不在时按 unknown 命名）。返回旧 run_id 与实际挪走的文件。
+ */
+export function startUpgradeRun(
+  evidenceDir: string,
+  runId: string,
+  nowIso: string,
+  meta: { instance?: number; instance_root?: string } = {},
+): { previous_run_id: string | null; archived: Array<{ from: string; to: string }> } {
+  const upgradeDir = join(evidenceDir, 'upgrade')
+  ensureDir(upgradeDir)
+  const previous = readUpgradeRunRecord(evidenceDir)
+  const archived: Array<{ from: string; to: string }> = []
+  const existing = UPGRADE_STEP_RESULT_FILES.filter((relative) => existsSync(join(evidenceDir, relative)))
+  for (const target of previousRunArchiveTargets(existing, previous?.run_id ?? 'unknown')) {
+    try {
+      renameSync(join(evidenceDir, target.from), join(evidenceDir, target.to))
+      archived.push(target)
+    } catch {
+      // 挪不动就留着：conclude 的 run_id 对账（含 persisted_run_id）仍会拒绝旧结果。
+    }
+  }
+  writePrivateJson(join(upgradeDir, 'run.json'), {
+    run_id: runId,
+    started_at: nowIso,
+    ...meta,
+  })
+  return { previous_run_id: previous?.run_id ?? null, archived }
 }
 
 /** 真实路径解析：路径还不存在时，往上找第一个存在的祖先，解析后把整段剩余尾段拼回。 */
@@ -1475,25 +1903,36 @@ export async function readToastFacts(main: CdpSession): Promise<AppOpenToastFact
 }
 
 /**
- * 「打开」点击后的 DOM 事实：激活页签（aria-selected=true）文字是否含应用标题、
- * 内容区是否可见的 webview 命中该应用的 index.html。
+ * 「打开」点击后的 DOM 事实。顶层页签按 data 属性对号（dev@f12b7cec4 起的页签标识：
+ * `[data-testid="topbar-tab"]` + `data-tab-id="gen-ui-app-<appId>"` + `data-active`），
+ * 不看类名或标题文字；右栏路径沿用 browser-area-tab 激活页签的标题命中；
+ * native-canvas-surface 与可见 webview（src 命中应用 index.html）照旧。
  */
 export async function readAppOpenDomFacts(main: CdpSession, appId: string, appTitle: string): Promise<AppOpenDomFact> {
+  const appTabSelector = UPGRADE_SELECTORS.topbarAppTab(appId)
+  const activeAppTabSelector = UPGRADE_SELECTORS.topbarActiveAppTab(appId)
   return evaluate<AppOpenDomFact>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
     const visible = (el) => typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent || el.getClientRects().length)
     const needle = ${JSON.stringify(`/genui-apps/${appId}/index.html`)}
     const wanted = ${JSON.stringify(appTitle)}
+    const topbarTabs = document.querySelectorAll('[data-testid="topbar-tab"]')
+    const top_tab = {
+      strip_readable: topbarTabs.length > 0,
+      app_tab_present: Boolean(document.querySelector(${JSON.stringify(appTabSelector)})),
+      app_tab_active: Boolean(document.querySelector(${JSON.stringify(activeAppTabSelector)})),
+    }
     let tabHit = false
     for (const tab of document.querySelectorAll('[role="tab"][data-testid^="browser-area-tab-"]')) {
       if (tab.getAttribute('aria-selected') !== 'true') continue
       if (text(tab).includes(wanted)) { tabHit = true; break }
     }
+    const native_surface = Boolean(document.querySelector('[data-testid="native-canvas-surface"]'))
     let webviewHit = false
     for (const w of document.querySelectorAll('webview')) {
       if ((w.getAttribute('src') || '').includes(needle) && visible(w)) { webviewHit = true; break }
     }
-    return { active_tab_title_hit: tabHit, visible_webview_hit: webviewHit }
+    return { top_tab, active_tab_title_hit: tabHit, native_surface, visible_webview_hit: webviewHit }
   })()`)
 }
 

@@ -1,14 +1,17 @@
 // apps-refactor-upgrade 旅程的纯函数/决策表单测（不起客户端、不出网、不连任何实例）。
 // 覆盖：文档指纹与 "canvas app" 计数、覆盖判定、文档同步比对、首页「我的应用」判定
-// （按 data-identity-key 钉住空间行）、会话卡片判定（作用域过滤 + 卡片自身错误文字）、
-// 「打开」点击判定（基线/新目标/页签激活/错误 toast）、guest 健康判定、右栏页签与画布
-// 目标判定、提示快照判定（空读数不判过）、run_id / sha 混批拒绝、conclude-upgrade 判定
-// （四档结论、restore 门槛、缺项与失败分账、重登事实单列）、备份保护（真实路径）、
-// 所有权核对（注入探针的决策表）、session.json 校验、稳定轮询、包装配置与安装（0600）、
-// DevTools 端口提取、实例目录推导与 launch.ts 同源。
+// （saved_present 按保存行算、打开目标 selectSpaceRow 身份/标题唯一对应 + 唯一行兜底 +
+// SPACE_ROW_AMBIGUOUS 不点击）、「打开」判定（共用规则：顶层页签 topbar-tab 路径 (a) /
+// 右栏路径 (b) / 读不到页签条 not_run、guest 标题语义新目标、错误 toast）、guest 健康判定、
+// 右栏页签与画布目标判定、提示快照判定（空读数不判过）、run_id / sha 混批拒绝（含
+// run.json 持久化 id 对账）、升级运行标识（restore 生成 / 其余步沿用 / 重跑作废）与
+// restore→switch→verify→quit→conclude 链路（临时证据目录、不连实例）、conclude-upgrade
+// 判定（子判定 not_run 不判 failed、每子判定状态入 observed、重登事实单列）、备份保护
+// （真实路径）、所有权核对（注入探针的决策表）、session.json 校验、稳定轮询、包装配置
+// 与安装（0600）、DevTools 端口提取、实例目录推导与 launch.ts 同源。
 // 运行：bun test apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.test.ts
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveInstanceDir } from '../launch.ts'
@@ -16,6 +19,7 @@ import {
   UPGRADE_DEFAULTS,
   assertNotProtected,
   assertSessionOwnership,
+  buildConcludeInputs,
   buildConclusionsOutput,
   buildWrapperConfig,
   compareDocsDirs,
@@ -33,14 +37,23 @@ import {
   judgeSessionCards,
   judgeUpgradeConclusions,
   localCardTestids,
+  pickAppOpenGuestFact,
+  previousRunArchiveTargets,
+  readUpgradeRunRecord,
   readValidatedSessionFile,
+  requireUpgradeRunId,
   savedCards,
   scopeInlineCards,
   sha256Text,
+  startUpgradeRun,
   upgradeInstanceDir,
   upgradeMarker,
   waitForStableRead,
+  type AppOpenDomFact,
+  type AppOpenOutcome,
+  type AppOpenTargetFact,
   type DocsFingerprint,
+  type HomeMyAppsJudgment,
   type HomeMyAppsReading,
   type PromptReading,
   type RawPlaceholderFact,
@@ -126,9 +139,11 @@ describe('文档指纹与出现计数（APPSKILL-10 的读数面）', () => {
 
 // ------------------------------------------------------------------ 首页「我的应用」判定
 
-describe('首页「我的应用」判定（judgeHomeMyApps，按 data-identity-key 钉住空间行）', () => {
-  // 形状照候选构建实测（HomePage.tsx）：空间保存行卡片 data-identity-key、saved 徽标尾段、
-  // 打开按钮尾段都在同一个 member-app id 上；本机项 testid 内嵌 gen-ui-app-<appId>。
+describe('首页「我的应用」判定（judgeHomeMyApps + selectSpaceRow）', () => {
+  // 形状照候选构建实测（HomePage.tsx）与 2026-12-12 真实读数：本机项 testid 内嵌
+  // gen-ui-app-<appId>；空间保存行是 home-myapp-card，data-identity-key、saved 徽标尾段、
+  // 打开按钮尾段都在 member-app id（UUID）上；行文字含应用名但混着徽标/按钮串，且
+  // 同名行可能不止一张——所以 saved_present 只要有保存行就算，打开目标走 selectSpaceRow。
   const goodReading: HomeMyAppsReading = {
     section_present: true,
     count_badge: '2',
@@ -142,29 +157,39 @@ describe('首页「我的应用」判定（judgeHomeMyApps，按 data-identity-k
     section_text: `仅本机 ${APPS.localTitle} 移除 打开  已保存到空间 未发布 ${APPS.spaceTitle} 打开`,
   }
 
-  test('本机项在、打开按钮在、空间行按 identity 钉住、打开按钮在、计数一致 → passed', () => {
+  test('本机项在、打开按钮在、保存行按标题唯一对应选中、打开按钮在、计数一致 → passed', () => {
     const judgment = judgeHomeMyApps(goodReading, APPS)
     expect(judgment.passed).toBe(true)
     expect(judgment.local_present).toBe(true)
     expect(judgment.local_open_present).toBe(true)
     expect(judgment.saved_present).toBe(true)
-    expect(judgment.space_identity).toBe('uuid-a')
+    expect(judgment.space_row.status).toBe('selected')
+    expect(judgment.space_row.identity).toBe('uuid-a')
+    expect(judgment.space_row.open_testid).toBe('home-myapp-open-uuid-a')
     expect(judgment.space_open_present).toBe(true)
     expect(judgment.identity_unique).toBe(true)
     expect(judgment.local_title_seen).toBe(true)
     expect(judgment.count_matches).toBe(true)
   })
 
-  test('本机项 testid 不含 appId / 打开按钮缺 / 空间行标题不符 / 计数不符 / 分区不在 → 都不过', () => {
+  test('saved_present：有 saved 徽标就算；行缺 data-identity-key 也认（按徽标尾段对号）', () => {
+    const noAttr = judgeHomeMyApps({
+      ...goodReading,
+      cards: [{ identity: '', title: `已保存到空间 未发布 ${APPS.spaceTitle}`, badge_testids: ['home-myapp-badge-saved-uuid-a'], has_local_marker: false }],
+    }, APPS)
+    expect(noAttr.saved_present).toBe(true)
+    expect(noAttr.space_row.status).toBe('selected')
+    expect(noAttr.space_row.identity).toBe('uuid-a')
+    expect(noAttr.passed).toBe(true)
+  })
+
+  test('本机项 testid 不含 appId / 打开按钮缺 / 选中行缺「打开」按钮 / 计数不符 / 分区不在 → 都不过', () => {
     const noLocal = judgeHomeMyApps({ ...goodReading, local_entry_testids: [], local_open_testids: [] }, APPS)
     expect(noLocal.passed).toBe(false)
     expect(noLocal.local_present).toBe(false)
     const noOpen = judgeHomeMyApps({ ...goodReading, local_open_testids: [] }, APPS)
     expect(noOpen.passed).toBe(false)
     expect(noOpen.local_open_present).toBe(false)
-    const wrongTitle = judgeHomeMyApps({ ...goodReading, cards: [{ identity: 'uuid-a', title: '别的应用', badge_testids: ['home-myapp-badge-saved-uuid-a'], has_local_marker: false }] }, APPS)
-    expect(wrongTitle.passed).toBe(false)
-    expect(wrongTitle.saved_present).toBe(false)
     const wrongCount = judgeHomeMyApps({ ...goodReading, count_badge: '5' }, APPS)
     expect(wrongCount.passed).toBe(false)
     expect(wrongCount.count_matches).toBe(false)
@@ -172,26 +197,85 @@ describe('首页「我的应用」判定（judgeHomeMyApps，按 data-identity-k
     expect(noSection.passed).toBe(false)
   })
 
-  test('空间行的「打开」按钮缺（home-myapp-open-<identity>）→ 不过；钉住结果就是 identity，不靠标题定位', () => {
-    const noSpaceOpen = judgeHomeMyApps({ ...goodReading, space_open_testids: [] }, APPS)
-    expect(noSpaceOpen.passed).toBe(false)
-    expect(noSpaceOpen.space_open_present).toBe(false)
-    const otherOpen = judgeHomeMyApps({ ...goodReading, space_open_testids: ['home-myapp-open-uuid-other'] }, APPS)
-    expect(otherOpen.passed).toBe(false)
-    // 标题只用于确认「是哪个应用」；点开用的 identity 与标题出现与否无关。
-    const judgment = judgeHomeMyApps(goodReading, APPS)
-    expect(judgment.space_identity).toBe('uuid-a')
+  test('U3 真实形状：三行无 identity（缺 data-identity-key）+ 会话空间应用标题唯一命中 → 通过并点对行', () => {
+    // 照 2026-12-12 真实读数（去路径）：三张空间保存行，标题混着徽标/按钮串。
+    const rows = [
+      { identity: '', title: '加已保存到空间未发布加法计算器暂无描述。发布到本空间删除打开', badge: 'home-myapp-badge-saved-f01c93cb-8110-4958-939c-9f9e66551f86' },
+      { identity: '', title: 'B已保存到空间未发布BMI 计算器暂无描述。发布到本空间删除打开', badge: 'home-myapp-badge-saved-dd46d6a9-dd21-413e-a0ca-53de8f5eae59' },
+      { identity: '', title: 'B已保存到空间未发布BMI 计算器暂无描述。发布到本空间删除打开', badge: 'home-myapp-badge-saved-62659c18-9cb5-45e8-aaf2-ad35fa70c0db' },
+    ]
+    const reading: HomeMyAppsReading = {
+      ...goodReading,
+      count_badge: '4',
+      space_open_testids: rows.map((row) => `home-myapp-open-${row.badge.replace('home-myapp-badge-saved-', '')}`),
+      cards: rows.map((row) => ({ identity: row.identity, title: row.title, badge_testids: [row.badge], has_local_marker: false })),
+      saved_badge_testids: rows.map((row) => row.badge),
+    }
+    // 会话空间应用（app-mxkncdpd-7eba551b）标题改成「加法计算器」——恰好一行命中 → 选中那一行。
+    const matchable = judgeHomeMyApps(reading, { ...APPS, spaceTitle: '加法计算器' })
+    expect(matchable.saved_present).toBe(true)
+    expect(matchable.passed).toBe(true)
+    expect(matchable.space_row.status).toBe('selected')
+    expect(matchable.space_row.identity).toBe('f01c93cb-8110-4958-939c-9f9e66551f86')
+    expect(matchable.space_row.open_testid).toBe('home-myapp-open-f01c93cb-8110-4958-939c-9f9e66551f86')
+    // 真实标题（BMI 计算器）命中两行 → 无法确定 → SPACE_ROW_AMBIGUOUS，不点击。
+    const ambiguous = judgeHomeMyApps(reading, APPS)
+    expect(ambiguous.saved_present).toBe(true)
+    expect(ambiguous.passed).toBe(true) // 分区本身健康；打开步按 not_run 记
+    expect(ambiguous.space_row.status).toBe('ambiguous')
+    expect(ambiguous.space_row.identity).toBeNull()
+    expect(ambiguous.space_row.reason).toContain('SPACE_ROW_AMBIGUOUS')
+    expect(ambiguous.space_open_present).toBeNull()
   })
 
-  test('徽标尾段 ≠ data-identity-key 的保存行不认（自洽检查）', () => {
-    const mismatch = judgeHomeMyApps({
+  test('三行无法对应（标题命中 0 行）→ SPACE_ROW_AMBIGUOUS 不点击；行都在 → home 仍 passed', () => {
+    const rows = ['uuid-1', 'uuid-2', 'uuid-3'].map((id) => ({ identity: id, title: `已保存到空间 未发布 别的应用${id}`, badge: `home-myapp-badge-saved-${id}` }))
+    const judgment = judgeHomeMyApps({
       ...goodReading,
-      cards: [{ identity: 'uuid-a', title: `已保存到空间 未发布 ${APPS.spaceTitle}`, badge_testids: ['home-myapp-badge-saved-uuid-b'], has_local_marker: false }],
-      saved_badge_testids: ['home-myapp-badge-saved-uuid-b'],
+      count_badge: '4',
+      space_open_testids: rows.map((row) => `home-myapp-open-${row.identity}`),
+      cards: rows.map((row) => ({ identity: row.identity, title: row.title, badge_testids: [row.badge], has_local_marker: false })),
+      saved_badge_testids: rows.map((row) => row.badge),
     }, APPS)
-    expect(mismatch.saved_present).toBe(false)
-    expect(mismatch.space_identity).toBeNull()
-    expect(mismatch.passed).toBe(false)
+    expect(judgment.passed).toBe(true)
+    expect(judgment.space_row.status).toBe('ambiguous')
+    expect(judgment.space_row.reason).toContain('SPACE_ROW_AMBIGUOUS')
+  })
+
+  test('零行 → saved_present=false、SPACE_ROW_NONE、passed=false', () => {
+    const empty = judgeHomeMyApps({ ...goodReading, cards: [], saved_badge_testids: [], space_open_testids: [], count_badge: '1' }, APPS)
+    expect(empty.saved_present).toBe(false)
+    expect(empty.space_row.status).toBe('none')
+    expect(empty.space_row.reason).toContain('SPACE_ROW_NONE')
+    expect(empty.passed).toBe(false)
+    // 有徽标但卡片结构读不到（home-myapp-card 选择器落空）→ saved_present 仍算在。
+    const badgeOnly = judgeHomeMyApps({ ...goodReading, cards: [], count_badge: '1' }, APPS)
+    expect(badgeOnly.saved_present).toBe(true)
+  })
+
+  test('唯一行兜底：对应不上但恰好一张 → 打开它（绝不因标题不符拒开唯一行）', () => {
+    const sole = judgeHomeMyApps({
+      ...goodReading,
+      cards: [{ identity: 'uuid-a', title: '已保存到空间 未发布 另一个名字', badge_testids: ['home-myapp-badge-saved-uuid-a'], has_local_marker: false }],
+    }, APPS)
+    expect(sole.saved_present).toBe(true)
+    expect(sole.space_row.status).toBe('selected')
+    expect(sole.space_row.identity).toBe('uuid-a')
+  })
+
+  test('行 identity 与会话空间应用 id 相等 → 身份对号优先于标题', () => {
+    const judgment = judgeHomeMyApps({
+      ...goodReading,
+      space_open_testids: [`home-myapp-open-${APPS.space}`, 'home-myapp-open-uuid-b'],
+      count_badge: '3',
+      cards: [
+        { identity: APPS.space, title: '已保存到空间 未发布 某个名字', badge_testids: [`home-myapp-badge-saved-${APPS.space}`], has_local_marker: false },
+        { identity: 'uuid-b', title: `已保存到空间 未发布 ${APPS.spaceTitle}`, badge_testids: ['home-myapp-badge-saved-uuid-b'], has_local_marker: false },
+      ],
+      saved_badge_testids: [`home-myapp-badge-saved-${APPS.space}`, 'home-myapp-badge-saved-uuid-b'],
+    }, APPS)
+    expect(judgment.space_row.status).toBe('selected')
+    expect(judgment.space_row.identity).toBe(APPS.space)
   })
 
   test('identity 重复（同一行出现两次）→ identity_unique=false → 不过', () => {
@@ -208,31 +292,21 @@ describe('首页「我的应用」判定（judgeHomeMyApps，按 data-identity-k
     expect(duplicated.passed).toBe(false)
   })
 
-  test('两张自洽保存行都匹配已知标题 → 钉不住（恰好一条才认）→ 不过', () => {
-    const ambiguous = judgeHomeMyApps({
-      ...goodReading,
-      count_badge: '3',
-      space_open_testids: ['home-myapp-open-uuid-a', 'home-myapp-open-uuid-c'],
-      cards: [
-        { identity: 'uuid-a', title: `已保存到空间 未发布 ${APPS.spaceTitle}`, badge_testids: ['home-myapp-badge-saved-uuid-a'], has_local_marker: false },
-        { identity: 'uuid-c', title: `已保存到空间 未发布 ${APPS.spaceTitle} 二号`, badge_testids: ['home-myapp-badge-saved-uuid-c'], has_local_marker: false },
-      ],
-      saved_badge_testids: ['home-myapp-badge-saved-uuid-a', 'home-myapp-badge-saved-uuid-c'],
-    }, APPS)
-    expect(ambiguous.space_identity).toBeNull()
-    expect(ambiguous.saved_present).toBe(false)
-    expect(ambiguous.passed).toBe(false)
-  })
-
   test('本机项标题没出现在分区正文（localTitleSeen）→ 不过（决策 14：它参与 passed）', () => {
     const noTitle = judgeHomeMyApps({ ...goodReading, section_text: `已保存到空间 未发布 ${APPS.spaceTitle} 打开` }, APPS)
     expect(noTitle.local_title_seen).toBe(false)
     expect(noTitle.passed).toBe(false)
   })
 
-  test('localCardTestids 排除 open/remove 按钮变体；savedCards 只收带 saved 徽标的卡片', () => {
+  test('localCardTestids 排除 open/remove 按钮变体；savedCards 退化取 identity（属性优先，徽标尾段兜底）', () => {
     expect(localCardTestids(goodReading)).toEqual([`home-myapp-local-gen-ui-app-${APPS.local}`])
     expect(savedCards(goodReading).map((card) => card.identity)).toEqual(['uuid-a'])
+    const fallback = savedCards({
+      ...goodReading,
+      cards: [{ identity: '', title: 'x', badge_testids: ['home-myapp-badge-saved-uuid-z'], has_local_marker: false }],
+    })
+    expect(fallback.map((card) => card.identity)).toEqual(['uuid-z'])
+    expect(fallback[0]!.identity_attr_present).toBe(false)
     expect(savedCards({ ...goodReading, cards: [] })).toEqual([])
   })
 })
@@ -361,58 +435,138 @@ describe('稳定轮询（waitForStableRead）：连续两次一致才收，超�
   })
 })
 
-// ------------------------------------------------------------------ 「打开」点击判定
+// ------------------------------------------------------------------ 「打开」点击判定（本机项 / 空间行共用）
 
-describe('「打开」点击判定（judgeAppOpen）：基线对照 + 新目标/页签激活 + 错误 toast', () => {
+describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) / 右栏 (b) / not_run', () => {
+  const APP = { appId: APPS.local, title: APPS.localTitle }
   const appUrl = `file:///x/genui-apps/${APPS.local}/index.html?poloSession=${SESSION_ID}`
   const mainUrl = 'file:///app/renderer/index.html'
+  const runtimeUrl = 'http://127.0.0.1:5173/index.html'
   const t = (type: string, url: string, id: string) => ({ type, url, target_id: id })
-  const cleanDom = { active_tab_title_hit: false, visible_webview_hit: false }
+  const domOf = (
+    top: Partial<{ strip_readable: boolean; app_tab_present: boolean; app_tab_active: boolean }>,
+    rest: Partial<{ active_tab_title_hit: boolean; native_surface: boolean; visible_webview_hit: boolean }> = {},
+  ): AppOpenDomFact => ({
+    top_tab: { strip_readable: true, app_tab_present: false, app_tab_active: false, ...top },
+    active_tab_title_hit: false,
+    native_surface: false,
+    visible_webview_hit: false,
+    ...rest,
+  })
+  const cleanTargets = (): AppOpenTargetFact[] => [t('page', mainUrl, 'main')]
 
-  test('点击后出现该应用的新目标 → passed（新 targetId 不在基线里）', () => {
-    const before = [t('page', mainUrl, 'main')]
-    const after = [t('page', mainUrl, 'main'), t('webview', appUrl, 'guest-new')]
-    const judgment = judgeAppOpen(before, after, { appId: APPS.local, title: APPS.localTitle }, cleanDom, [])
+  test('(a) 成立：顶层应用页签当前且激活（data 属性对号）+ 应用 URL 目标在 → passed via top_tab', () => {
+    const after = [...cleanTargets(), t('webview', appUrl, 'guest-new')]
+    const judgment = judgeAppOpen(cleanTargets(), after, APP, domOf({ app_tab_present: true, app_tab_active: true }), [])
     expect(judgment.passed).toBe(true)
+    expect(judgment.via).toBe('top_tab')
+    expect(judgment.not_run).toBe(false)
+    expect(judgment.top_tab_active).toBe(true)
     expect(judgment.new_target_seen).toBe(true)
     expect(judgment.matched_url_tail).toBe(appUrl.slice(-120))
   })
 
-  test('点击前就有同应用 guest、点击后没有新目标、页签也没激活 → 不过（不能躺在旧 guest 上）', () => {
-    const before = [t('page', mainUrl, 'main'), t('webview', appUrl, 'guest-old')]
-    const after = [t('page', mainUrl, 'main'), t('webview', appUrl, 'guest-old')]
-    const judgment = judgeAppOpen(before, after, { appId: APPS.local, title: APPS.localTitle }, cleanDom, [])
-    expect(judgment.passed).toBe(false)
-    expect(judgment.new_target_seen).toBe(false)
-    expect(judgment.active_app_tab).toBe(false)
+  test('(a) 语义新目标：页签激活、URL 不带 /genui-apps/（空间应用走运行时 http）、新目标 guest 标题命中 → passed', () => {
+    const after = [...cleanTargets(), t('webview', runtimeUrl, 'rt-new')]
+    const dom = domOf({ app_tab_present: true, app_tab_active: true })
+    const hit = judgeAppOpen(cleanTargets(), after, APP, dom, [], { target_id: 'rt-new', title_seen: true })
+    expect(hit.passed).toBe(true)
+    expect(hit.via).toBe('top_tab')
+    // 同一新目标标题没命中 → 目标证据不成立 → 不过。
+    const miss = judgeAppOpen(cleanTargets(), after, APP, dom, [], { target_id: 'rt-new', title_seen: false })
+    expect(miss.passed).toBe(false)
+    // 点击前就在的目标：标题命中也不算「新的 webview 目标」。
+    const before = [...cleanTargets(), t('webview', runtimeUrl, 'rt-old')]
+    const stale = judgeAppOpen(before, before, APP, dom, [], { target_id: 'rt-old', title_seen: true })
+    expect(stale.passed).toBe(false)
+    // guest 附着的目标不是 webview/page 类型（如 service_worker）→ 不算目标证据。
+    const svc = [...cleanTargets(), t('service_worker', runtimeUrl, 'svc-new')]
+    const nonAppType = judgeAppOpen(cleanTargets(), svc, APP, dom, [], { target_id: 'svc-new', title_seen: true })
+    expect(nonAppType.passed).toBe(false)
   })
 
-  test('页签激活 + 可见 webview 命中 → 兜底也算过', () => {
-    const before = [t('page', mainUrl, 'main')]
-    const after = [t('page', mainUrl, 'main')]
-    const dom = { active_tab_title_hit: true, visible_webview_hit: true }
-    const judgment = judgeAppOpen(before, after, { appId: APPS.local, title: APPS.localTitle }, dom, [])
+  test('页签激活但没有任何目标证据（URL 与新目标标题都没有）→ 不过（不能只靠页签）', () => {
+    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({ app_tab_present: true, app_tab_active: true }), [])
+    expect(judgment.passed).toBe(false)
+    expect(judgment.target_seen).toBe(false)
+  })
+
+  test('仅 (b) 成立：右栏页签激活 + 原生载体在 + 可见 webview 命中 → passed via pane_tab（顶层页签没激活也算）', () => {
+    const dom = domOf({}, { active_tab_title_hit: true, native_surface: true, visible_webview_hit: true })
+    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), APP, dom, [])
     expect(judgment.passed).toBe(true)
-    expect(judgment.active_app_tab).toBe(true)
+    expect(judgment.via).toBe('pane_tab')
+    expect(judgment.pane_tab_active).toBe(true)
   })
 
-  test('页签命中但 webview 不可见 → 兜底不成立 → 不过', () => {
-    const dom = { active_tab_title_hit: true, visible_webview_hit: false }
-    const judgment = judgeAppOpen([t('page', mainUrl, 'main')], [t('page', mainUrl, 'main')], { appId: APPS.local, title: APPS.localTitle }, dom, [])
+  test('(b) 缺一件（载体 / webview / 页签）→ 不成立；两路都不成立 → failed（不是 not_run）', () => {
+    const base = { active_tab_title_hit: true, native_surface: true, visible_webview_hit: true }
+    expect(judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({}, { ...base, native_surface: false }), []).passed).toBe(false)
+    expect(judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({}, { ...base, visible_webview_hit: false }), []).passed).toBe(false)
+    expect(judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({}, { ...base, active_tab_title_hit: false }), []).passed).toBe(false)
+    const neither = judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({ app_tab_present: false }), [])
+    expect(neither.passed).toBe(false)
+    expect(neither.not_run).toBe(false)
+    expect(neither.via).toBeNull()
+  })
+
+  test('读不到页签条且右栏路径不成立 → not_run（构建不带页签标识，不判 failed）', () => {
+    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({ strip_readable: false }), [])
+    expect(judgment.not_run).toBe(true)
     expect(judgment.passed).toBe(false)
+    expect(judgment.via).toBeNull()
+    expect(judgment.not_run_reason).toContain('页签标识')
+    expect(judgment.observed).toContain('not_run')
+  })
+
+  test('读不到页签条但右栏路径成立 → 仍按 (b) passed（右栏事实不依赖页签条）', () => {
+    const dom = domOf({ strip_readable: false }, { active_tab_title_hit: true, native_surface: true, visible_webview_hit: true })
+    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), APP, dom, [])
+    expect(judgment.passed).toBe(true)
+    expect(judgment.via).toBe('pane_tab')
+    expect(judgment.not_run).toBe(false)
+  })
+
+  test('点击前就有同应用 guest、页签没激活、右栏不成立 → 不过（旧 guest 不抵通过条件）', () => {
+    const before = [...cleanTargets(), t('webview', appUrl, 'guest-old')]
+    const judgment = judgeAppOpen(before, before, APP, domOf({ app_tab_present: true, app_tab_active: false }), [])
+    expect(judgment.passed).toBe(false)
+    expect(judgment.target_seen).toBe(true)
+    expect(judgment.new_target_seen).toBe(false)
   })
 
   test('错误 toast（data-type=error 或错误文案）→ 不过；良性 toast 不影响', () => {
-    const before = [t('page', mainUrl, 'main')]
-    const after = [t('page', mainUrl, 'main'), t('webview', appUrl, 'guest-new')]
-    const byType = judgeAppOpen(before, after, { appId: APPS.local, title: APPS.localTitle }, cleanDom, [{ type: 'error', text: '打开失败' }])
+    const after = [...cleanTargets(), t('webview', appUrl, 'guest-new')]
+    const dom = domOf({ app_tab_present: true, app_tab_active: true })
+    const byType = judgeAppOpen(cleanTargets(), after, APP, dom, [{ type: 'error', text: '打开失败' }])
     expect(byType.passed).toBe(false)
     expect(byType.error_toast).toBe(true)
-    const byText = judgeAppOpen(before, after, { appId: APPS.local, title: APPS.localTitle }, cleanDom, [{ type: null, text: '此应用无法加载' }])
+    const byText = judgeAppOpen(cleanTargets(), after, APP, dom, [{ type: null, text: '此应用无法加载' }])
     expect(byText.passed).toBe(false)
-    const benign = judgeAppOpen(before, after, { appId: APPS.local, title: APPS.localTitle }, cleanDom, [{ type: 'success', text: '已完成' }])
+    const benign = judgeAppOpen(cleanTargets(), after, APP, dom, [{ type: 'success', text: '已完成' }])
     expect(benign.passed).toBe(true)
     expect(benign.error_toast).toBe(false)
+  })
+})
+
+describe('guest 附着对象挑选（pickAppOpenGuestFact）', () => {
+  const mainUrl = 'file:///app/renderer/index.html'
+  const t = (type: string, url: string, id: string) => ({ type, url, target_id: id })
+
+  test('新应用 URL 目标优先 → 任一应用 URL 目标 → 新 webview（运行时 http）→ null', () => {
+    const appUrl = `file:///x/genui-apps/${APPS.local}/index.html`
+    const main = t('page', mainUrl, 'main')
+    // 新旧应用目标都在 → 取新的那个。
+    const both = [main, t('webview', appUrl, 'guest-old'), t('webview', appUrl, 'guest-new')]
+    expect(pickAppOpenGuestFact([main, t('webview', appUrl, 'guest-old')], both, APPS.local)?.target_id).toBe('guest-new')
+    // 只有旧的应用目标 → 取它（健康检查另查）。
+    const oldOnly = [main, t('webview', appUrl, 'guest-old')]
+    expect(pickAppOpenGuestFact(oldOnly, oldOnly, APPS.local)?.target_id).toBe('guest-old')
+    // 没有 /genui-apps/ 目标（空间应用走 http 运行时）→ 取新出现的 webview。
+    const runtime = [main, t('webview', 'http://127.0.0.1:5173/', 'rt-new')]
+    expect(pickAppOpenGuestFact([main], runtime, APPS.local)?.target_id).toBe('rt-new')
+    // 什么都没有 → null。
+    expect(pickAppOpenGuestFact([main], [main], APPS.local)).toBeNull()
   })
 })
 
@@ -590,6 +744,305 @@ describe('run 身份判定（judgeRunIdentity）：run_id 与构建 sha256 对�
     expect(noId.consistent).toBe(false)
     expect(noId.problems.join()).toContain('没有 run_id')
   })
+
+  test('persisted_run_id（run.json）在场：四步都必须等于它；不一致逐个点名', () => {
+    const base = { switch_main_sha256: 'sha-a', verify_main_sha256: 'sha-a' }
+    const allMatch = judgeRunIdentity({ restore_run_id: 'r1', switch_run_id: 'r1', verify_run_id: 'r1', quit_run_id: 'r1', ...base, persisted_run_id: 'r1' })
+    expect(allMatch.consistent).toBe(true)
+    const staleSwitch = judgeRunIdentity({ restore_run_id: 'r2', switch_run_id: 'r1', verify_run_id: 'r2', quit_run_id: 'r2', ...base, persisted_run_id: 'r2' })
+    expect(staleSwitch.consistent).toBe(false)
+    expect(staleSwitch.problems.join()).toContain('switch/result.json 的 run_id 与 run.json 持久化的不一致')
+    // run.json 不在（persisted_run_id 缺省/null）→ 退回四步互相对账，不新增检查。
+    const noPersisted = judgeRunIdentity({ restore_run_id: 'r1', switch_run_id: 'r1', verify_run_id: 'r1', ...base })
+    expect(noPersisted.consistent).toBe(true)
+  })
+})
+
+// ------------------------------------------------------------------ 升级运行标识（run.json）与证据链路
+
+describe('升级运行标识（run.json）：restore 生成、其余步沿用、重跑作废', () => {
+  const newEvidenceDir = (): string => mkdtempSync(join(tmpdir(), 'upgrade-run-test-'))
+  const stepResult = (dir: string, step: string, runId: string, extra: Record<string, unknown> = {}): void => {
+    mkdirSync(join(dir, step), { recursive: true })
+    writeFileSync(join(dir, step, 'result.json'), JSON.stringify({ status: 'ok', ok: true, run_id: runId, ...extra }), { mode: 0o600 })
+  }
+
+  test('startUpgradeRun：写 run.json（0600）并带 instance 元数据；requireUpgradeRunId 读回同一个 id', () => {
+    const dir = newEvidenceDir()
+    try {
+      const started = startUpgradeRun(dir, 'run-1', '2026-12-12T00:00:00Z', { instance: 973, instance_root: '/tmp/acc' })
+      expect(started.previous_run_id).toBeNull()
+      expect(started.archived).toEqual([])
+      const record = readUpgradeRunRecord(dir)
+      expect(record?.run_id).toBe('run-1')
+      expect(record?.instance).toBe(973)
+      expect(requireUpgradeRunId(dir)).toBe('run-1')
+      expect(statSync(join(dir, 'upgrade', 'run.json')).mode & 0o777).toBe(0o600)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('缺 run.json → requireUpgradeRunId 抛 RUN_NOT_STARTED（switch/verify/quit 动实例之前拒绝）；坏文件同样拒', () => {
+    const dir = newEvidenceDir()
+    try {
+      expect(() => requireUpgradeRunId(dir)).toThrow(/RUN_NOT_STARTED|run\.json/)
+      // run.json 在但内容坏 / 缺 run_id 字段 → 同样视为运行没开始。
+      mkdirSync(join(dir, 'upgrade'), { recursive: true })
+      writeFileSync(join(dir, 'upgrade', 'run.json'), '{not json', { mode: 0o600 })
+      expect(() => requireUpgradeRunId(dir)).toThrow(/RUN_NOT_STARTED|run\.json/)
+      writeFileSync(join(dir, 'upgrade', 'run.json'), JSON.stringify({ started_at: 'x' }), { mode: 0o600 })
+      expect(() => requireUpgradeRunId(dir)).toThrow(/RUN_NOT_STARTED|run\.json/)
+      expect(readUpgradeRunRecord(dir)).toBeNull()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('previousRunArchiveTargets：result.json → result.prev-<旧id>.json；conclusions.json 同理；不安全字符折成 -', () => {
+    const targets = previousRunArchiveTargets(
+      ['restore/result.json', 'switch/result.json', 'verify/result.json', 'quit/result.json', 'upgrade/result.json', 'upgrade/conclusions.json'],
+      '272d4929-8bd1-4bc2-ac08-f4e942b06ea7',
+    )
+    expect(targets).toEqual([
+      { from: 'restore/result.json', to: 'restore/result.prev-272d4929-8bd1-4bc2-ac08-f4e942b06ea7.json' },
+      { from: 'switch/result.json', to: 'switch/result.prev-272d4929-8bd1-4bc2-ac08-f4e942b06ea7.json' },
+      { from: 'verify/result.json', to: 'verify/result.prev-272d4929-8bd1-4bc2-ac08-f4e942b06ea7.json' },
+      { from: 'quit/result.json', to: 'quit/result.prev-272d4929-8bd1-4bc2-ac08-f4e942b06ea7.json' },
+      { from: 'upgrade/result.json', to: 'upgrade/result.prev-272d4929-8bd1-4bc2-ac08-f4e942b06ea7.json' },
+      { from: 'upgrade/conclusions.json', to: 'upgrade/conclusions.prev-272d4929-8bd1-4bc2-ac08-f4e942b06ea7.json' },
+    ])
+    const odd = previousRunArchiveTargets(['restore/result.json'], 'bad/id with 空格')
+    expect(odd[0]!.to).toBe('restore/result.prev-bad-id-with.json')
+    expect(previousRunArchiveTargets(['switch/login/login-result.json'], 'r1')).toEqual([]) // 非 step 结果不动
+  })
+
+  test('中途重跑 restore：旧 run 的各步结果挪开为 *.prev-<旧id>.json，run.json 换新 id，旧结果不被沿用', () => {
+    const dir = newEvidenceDir()
+    try {
+      startUpgradeRun(dir, 'run-1', '2026-12-12T00:00:00Z')
+      stepResult(dir, 'restore', 'run-1')
+      stepResult(dir, 'switch', 'run-1', { observed_main_sha256: 'sha-a' })
+      stepResult(dir, 'verify', 'run-1', { build_main_sha256: 'sha-a' })
+      stepResult(dir, 'quit', 'run-1')
+      mkdirSync(join(dir, 'upgrade'), { recursive: true })
+      writeFileSync(join(dir, 'upgrade', 'conclusions.json'), '{}', { mode: 0o600 })
+
+      const restarted = startUpgradeRun(dir, 'run-2', '2026-12-12T01:00:00Z')
+      expect(restarted.previous_run_id).toBe('run-1')
+      expect(restarted.archived.map((entry) => entry.to).sort()).toEqual([
+        'quit/result.prev-run-1.json',
+        'restore/result.prev-run-1.json',
+        'switch/result.prev-run-1.json',
+        'upgrade/conclusions.prev-run-1.json',
+        'verify/result.prev-run-1.json',
+      ])
+      for (const step of ['restore', 'switch', 'verify', 'quit']) {
+        expect(existsSync(join(dir, step, 'result.json'))).toBe(false)
+        expect(existsSync(join(dir, step, `result.prev-run-1.json`))).toBe(true)
+      }
+      expect(requireUpgradeRunId(dir)).toBe('run-2')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('run.json 缺失但旧 step 结果还在（旧格式证据目录）→ 重跑 restore 按 unknown 命名挪开', () => {
+    const dir = newEvidenceDir()
+    try {
+      stepResult(dir, 'switch', 'legacy-id')
+      const restarted = startUpgradeRun(dir, 'run-1', '2026-12-12T00:00:00Z')
+      expect(restarted.previous_run_id).toBeNull()
+      expect(restarted.archived.map((entry) => entry.to)).toEqual(['switch/result.prev-unknown.json'])
+      expect(existsSync(join(dir, 'switch', 'result.json'))).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+/** 共享夹具（conclude 判定与链路测试都用）：正向 verify 读数按当前证据 schema 造。 */
+const docOverride = { differs_from_old: true, matches_new_build: true, canvas_app_gone: true, passed: true, observed: '覆盖到位' }
+const makeGoodHome = (): HomeMyAppsJudgment => ({
+  passed: true,
+  local_present: true,
+  local_open_present: true,
+  saved_present: true,
+  saved_rows: [{ identity: 'uuid-a', title: `已保存到空间 未发布 ${APPS.spaceTitle}`, identity_attr_present: true, badge_testids: ['home-myapp-badge-saved-uuid-a'] }],
+  space_row: { status: 'selected', identity: 'uuid-a', open_testid: 'home-myapp-open-uuid-a', reason: 'SPACE_ROW_SELECTED: 行文字唯一命中会话空间应用标题' },
+  space_open_present: true,
+  identity_unique: true,
+  local_title_seen: true,
+  count_matches: true,
+  observed: '两项都在，计数 2',
+})
+const makeGoodOpen = (over: Partial<AppOpenOutcome> = {}): AppOpenOutcome => ({
+  passed: true,
+  target_seen: true,
+  new_target_seen: true,
+  top_tab_active: true,
+  pane_tab_active: false,
+  error_toast: false,
+  status: 'passed',
+  code: null,
+  ...over,
+})
+const makeGoodVerify = (over: Partial<UpgradeVerifyOutcome> = {}): UpgradeVerifyOutcome => ({
+  ran: true,
+  code: null,
+  doc_override: docOverride,
+  home_my_apps: makeGoodHome(),
+  local_app_open: makeGoodOpen(),
+  space_app_open: makeGoodOpen(),
+  session_cards: { passed: true, local_inline: true, space_inline: true, placeholders: [], error_text_found: false, error_matches: [], observed: '两张都内嵌' },
+  pane_open: { passed: true, tab_present: true, native_surface: true, canvas_target: true, canvas_url_tail: 'x', observed: '右栏就位' },
+  prompts: { passed: true, migration_found: false, canvas_found: false, observed: '无提示' },
+  ...over,
+})
+const makeGoodInputs = (over: Partial<UpgradeConcludeInputs> = {}): UpgradeConcludeInputs => ({
+  restore: { ran: true, ok: true },
+  switch: { ran: true, ok: true, relogin_required: false, landed_on: 'home' },
+  verify: makeGoodVerify(),
+  quit: { ran: true, ok: true },
+  ...over,
+})
+
+describe('升级链路（restore→switch→verify→quit→conclude）的证据文件与 run_id 逻辑（不连实例）', () => {
+  const newEvidenceDir = (): string => mkdtempSync(join(tmpdir(), 'upgrade-chain-test-'))
+  const writeStepResult = (dir: string, step: string, value: unknown): void => {
+    mkdirSync(join(dir, step), { recursive: true })
+    writeFileSync(join(dir, step, 'result.json'), JSON.stringify(value), { mode: 0o600 })
+  }
+  /** 模拟 verify 的 result.json（正向数据，JSON 往返一遍证明普通 JSON 就够）。 */
+  const verifyResultJson = (runId: string, sha: string): unknown => ({
+    status: 'ok',
+    run_id: runId,
+    build_main_sha256: sha,
+    scenarios: {
+      APPSKILL_10: { doc_override: docOverride, docs_sync: { user_docs_total: 19, matched_new_build: 19, mismatched: [], user_only: [] } },
+      APPNAME_07: {
+        home_my_apps: makeGoodHome(),
+        local_app_open: makeGoodOpen(),
+        space_app_open: makeGoodOpen(),
+        session_cards: { passed: true, local_inline: true, space_inline: true, placeholders: [], error_text_found: false, error_matches: [], observed: '两张都内嵌' },
+        pane_open: { passed: true, tab_present: true, native_surface: true, canvas_target: true, canvas_url_tail: 'x', observed: '右栏就位' },
+        prompts: { passed: true, migration_found: false, canvas_found: false, observed: '无提示' },
+      },
+    },
+  })
+  /** conclude 的对账输入（与 CLI 同一条路径：judgeRunIdentity + buildConcludeInputs）。 */
+  const judgeFromFiles = (dir: string) => {
+    const readJson = (path: string): Record<string, unknown> | null => {
+      try {
+        const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
+        return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
+      } catch { return null }
+    }
+    const restoreRaw = readJson(join(dir, 'restore', 'result.json'))
+    const switchRaw = readJson(join(dir, 'switch', 'result.json'))
+    const verifyRaw = readJson(join(dir, 'verify', 'result.json'))
+    const quitRaw = readJson(join(dir, 'quit', 'result.json'))
+    const asString = (value: unknown): string | null => typeof value === 'string' && value.trim() !== '' ? value : null
+    const identity = judgeRunIdentity({
+      restore_run_id: restoreRaw ? asString(restoreRaw.run_id) : null,
+      switch_run_id: switchRaw ? asString(switchRaw.run_id) : null,
+      verify_run_id: verifyRaw ? asString(verifyRaw.run_id) : null,
+      quit_run_id: quitRaw ? asString(quitRaw.run_id) : undefined,
+      switch_main_sha256: switchRaw ? asString(switchRaw.observed_main_sha256) : null,
+      verify_main_sha256: verifyRaw ? asString(verifyRaw.build_main_sha256) : null,
+      persisted_run_id: readUpgradeRunRecord(dir)?.run_id ?? null,
+    })
+    return { identity, inputs: buildConcludeInputs({ restore: restoreRaw, switch: switchRaw, verify: verifyRaw, quit: quitRaw }) }
+  }
+
+  test('一次运行跑完四步 → 对账一致、结论不再 RUN_IDENTITY_MISMATCH（正向数据 → 两场景 passed）', () => {
+    const dir = newEvidenceDir()
+    try {
+      startUpgradeRun(dir, 'run-1', '2026-12-12T00:00:00Z')
+      const runId = requireUpgradeRunId(dir) // restore 写完 run.json 后，restore 与后续步都用它
+      expect(runId).toBe('run-1')
+      writeStepResult(dir, 'restore', { status: 'ok', ok: true, restored: true, run_id: runId, baseline_fingerprint: { sha256: 'old', bytes: 1, canvas_app_occurrences: 0 } })
+      writeStepResult(dir, 'switch', { status: 'ok', ok: true, run_id: requireUpgradeRunId(dir), observed_main_sha256: 'sha-a', relogin_required: false, landed_on: 'home', login_ok: null })
+      writeStepResult(dir, 'verify', verifyResultJson(requireUpgradeRunId(dir), 'sha-a'))
+      writeStepResult(dir, 'quit', { status: 'ok', ok: true, run_id: requireUpgradeRunId(dir) })
+
+      const { identity, inputs } = judgeFromFiles(dir)
+      expect(identity.consistent).toBe(true)
+      expect(identity.problems).toEqual([])
+      const judged = judgeUpgradeConclusions(inputs)
+      expect(judged['APPNAME-07'].status).toBe('passed')
+      expect(judged['APPSKILL-10'].status).toBe('passed')
+      expect(judged['APPNAME-07'].observed).toContain('home_my_apps=过')
+      expect(judged['APPNAME-07'].observed).toContain('space_app_open=过')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('缺 run.json：switch/verify/quit 一步都不会跑（RUN_NOT_STARTED），手工拼的四份结果 conclude 也拒收', () => {
+    const dir = newEvidenceDir()
+    try {
+      // CLI 真实顺序：每个后续步先 requireUpgradeRunId，缺 run.json 在动实例之前就拒绝——
+      // 所以这个目录里一步的结果都写不出来；conclude 同样在 run.json 门口就拒绝。
+      expect(() => requireUpgradeRunId(dir)).toThrow(/RUN_NOT_STARTED|run\.json/)
+      // 就算有人手工放了四份同 id 的结果（旧格式目录 / 手工拼装），run.json 不在，
+      // requireUpgradeRunId（conclude 的第一道门）照样拒——不存在绕过持久化 id 的口子。
+      writeStepResult(dir, 'restore', { status: 'ok', ok: true, run_id: 'r1' })
+      writeStepResult(dir, 'switch', { status: 'ok', ok: true, run_id: 'r1', observed_main_sha256: 'sha-a' })
+      writeStepResult(dir, 'verify', verifyResultJson('r1', 'sha-a'))
+      writeStepResult(dir, 'quit', { status: 'ok', ok: true, run_id: 'r1' })
+      expect(() => requireUpgradeRunId(dir)).toThrow(/RUN_NOT_STARTED|run\.json/)
+      expect(readUpgradeRunRecord(dir)).toBeNull()
+      // 纯函数层面的既定语义（judgeRunIdentity 的老调用方）：不给 persisted_run_id 时
+      // 只做四步互相对账——但这在 CLI 里已经到不了 conclude。
+      const legacy = judgeRunIdentity({
+        restore_run_id: 'r1',
+        switch_run_id: 'r1',
+        verify_run_id: 'r1',
+        quit_run_id: 'r1',
+        switch_main_sha256: 'sha-a',
+        verify_main_sha256: 'sha-a',
+      })
+      expect(legacy.consistent).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('中途重跑 restore：旧结果作废挪开；新运行证据不全 → conclude 拒绝（RUN_IDENTITY_MISMATCH / not_run），不 passed', () => {
+    const dir = newEvidenceDir()
+    try {
+      startUpgradeRun(dir, 'run-1', '2026-12-12T00:00:00Z')
+      writeStepResult(dir, 'restore', { status: 'ok', ok: true, run_id: 'run-1' })
+      writeStepResult(dir, 'switch', { status: 'ok', ok: true, run_id: 'run-1', observed_main_sha256: 'sha-a' })
+      writeStepResult(dir, 'verify', verifyResultJson('run-1', 'sha-a'))
+      writeStepResult(dir, 'quit', { status: 'ok', ok: true, run_id: 'run-1' })
+      // 重跑 restore：run-1 全部作废。
+      startUpgradeRun(dir, 'run-2', '2026-12-12T01:00:00Z')
+      expect(existsSync(join(dir, 'verify', 'result.json'))).toBe(false)
+      // 新 restore 跑完（run-2），switch/verify 还没跑：
+      writeStepResult(dir, 'restore', { status: 'ok', ok: true, run_id: requireUpgradeRunId(dir) })
+      const { identity, inputs } = judgeFromFiles(dir)
+      expect(identity.consistent).toBe(false)
+      expect(identity.problems.join()).toContain('switch/result.json 缺 run_id')
+      const judged = judgeUpgradeConclusions(inputs)
+      expect(judged['APPNAME-07'].status).toBe('not_run')
+      // 残留一份旧 switch/result.json（没挪走的假想情形）→ persisted 对账逐个点名。
+      writeStepResult(dir, 'switch', { status: 'ok', ok: true, run_id: 'run-1', observed_main_sha256: 'sha-a' })
+      const stale = judgeRunIdentity({
+        restore_run_id: 'run-2',
+        switch_run_id: 'run-1',
+        verify_run_id: null,
+        switch_main_sha256: 'sha-a',
+        verify_main_sha256: null,
+        persisted_run_id: 'run-2',
+      })
+      expect(stale.consistent).toBe(false)
+      expect(stale.problems.join()).toContain('与 run.json 持久化的不一致')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 // ------------------------------------------------------------------ 备份保护（真实路径）
@@ -724,94 +1177,159 @@ describe('session.json 校验（readValidatedSessionFile）', () => {
 // ------------------------------------------------------------------ conclude-upgrade 判定
 
 describe('conclude-upgrade 判定（judgeUpgradeConclusions / buildConclusionsOutput）', () => {
-  const docOverride = { differs_from_old: true, matches_new_build: true, canvas_app_gone: true, passed: true, observed: '覆盖到位' }
-  const goodVerify: UpgradeVerifyOutcome = {
-    ran: true,
-    code: null,
-    doc_override: docOverride,
-    home_my_apps: { passed: true, local_present: true, local_open_present: true, saved_present: true, space_identity: 'uuid-a', space_open_present: true, identity_unique: true, local_title_seen: true, count_matches: true, observed: '两项都在，计数 2' },
-    local_app_open: { passed: true, target_seen: true, new_target_seen: true, active_app_tab: false, error_toast: false, code: null },
-    space_app_open: { passed: true, target_seen: true, new_target_seen: true, active_app_tab: false, error_toast: false, code: null },
-    session_cards: { passed: true, local_inline: true, space_inline: true, placeholders: [], error_text_found: false, error_matches: [], observed: '两张都内嵌' },
-    pane_open: { passed: true, tab_present: true, native_surface: true, canvas_target: true, canvas_url_tail: 'x', observed: '右栏就位' },
-    prompts: { passed: true, migration_found: false, canvas_found: false, observed: '无提示' },
-  }
-  const goodInputs: UpgradeConcludeInputs = {
-    restore: { ran: true, ok: true },
-    switch: { ran: true, ok: true, relogin_required: false, landed_on: 'home' },
-    verify: goodVerify,
-    quit: { ran: true, ok: true },
-  }
-
-  test('全部正向 → 两个场景都 passed；重登事实单列不混进结论', () => {
-    const judged = judgeUpgradeConclusions(goodInputs)
+  test('全部正向 → 两个场景都 passed，observed 带每个子判定状态；重登事实单列不混进结论', () => {
+    const judged = judgeUpgradeConclusions(makeGoodInputs())
     expect(judged['APPNAME-07'].status).toBe('passed')
     expect(judged['APPSKILL-10'].status).toBe('passed')
-    const output = buildConclusionsOutput({ ...goodInputs, switch: { ran: true, ok: true, relogin_required: true, landed_on: 'login', login_ok: true } }, '2026-12-12T00:00:00Z')
+    expect(judged['APPNAME-07'].observed).toContain('home_my_apps=过')
+    expect(judged['APPNAME-07'].observed).toContain('local_app_open=过')
+    expect(judged['APPNAME-07'].observed).toContain('space_app_open=过')
+    expect(judged['APPSKILL-10'].observed).toContain('doc_override=过')
+    const output = buildConclusionsOutput(
+      { ...makeGoodInputs(), switch: { ran: true, ok: true, relogin_required: true, landed_on: 'login', login_ok: true } },
+      '2026-12-12T00:00:00Z',
+    )
     expect(output.conclusions['APPNAME-07'].status).toBe('passed')
     expect(output.upgrade_side_facts.relogin_required).toBe(true)
     expect(output.upgrade_side_facts.notes.join()).toContain('重新登录')
   })
 
   test('restore 没跑成 → not_run（restore.ok 是门槛的一部分）', () => {
-    const failedRestore = judgeUpgradeConclusions({ ...goodInputs, restore: { ran: true, ok: false, code: 'RESTORE_MISMATCH' } })
+    const failedRestore = judgeUpgradeConclusions({ ...makeGoodInputs(), restore: { ran: true, ok: false, code: 'RESTORE_MISMATCH' } })
     expect(failedRestore['APPNAME-07'].status).toBe('not_run')
     expect(failedRestore['APPNAME-07'].observed).toContain('restore')
     expect(failedRestore['APPSKILL-10'].status).toBe('not_run')
-    const notRun = judgeUpgradeConclusions({ ...goodInputs, restore: { ran: false, code: 'RESTORE_NOT_RUN' } })
+    const notRun = judgeUpgradeConclusions({ ...makeGoodInputs(), restore: { ran: false, code: 'RESTORE_NOT_RUN' } })
     expect(notRun['APPNAME-07'].status).toBe('not_run')
   })
 
   test('前置步骤没跑 / switch 失败 / verify 缺 → not_run 且写明原因', () => {
     expect(judgeUpgradeConclusions({})['APPNAME-07'].status).toBe('not_run')
-    const switchFailed = judgeUpgradeConclusions({ ...goodInputs, switch: { ran: true, ok: false, code: 'DEBUG_PORT_TIMEOUT' } })
+    const switchFailed = judgeUpgradeConclusions({ ...makeGoodInputs(), switch: { ran: true, ok: false, code: 'DEBUG_PORT_TIMEOUT' } })
     expect(switchFailed['APPNAME-07'].status).toBe('not_run')
     expect(switchFailed['APPNAME-07'].observed).toContain('DEBUG_PORT_TIMEOUT')
     expect(switchFailed['APPSKILL-10'].status).toBe('not_run')
-    const verifyErrored = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, ran: false, code: 'CDP_CONNECT_FAILED' } })
+    const verifyErrored = judgeUpgradeConclusions({ ...makeGoodInputs(), verify: { ...makeGoodVerify(), ran: false, code: 'CDP_CONNECT_FAILED' } })
     expect(verifyErrored['APPSKILL-10'].status).toBe('not_run')
     expect(verifyErrored['APPSKILL-10'].observed).toContain('CDP_CONNECT_FAILED')
   })
 
   test('结论的强制项：删掉 local_app_open / space_app_open / prompts 任一 → not_run 并点名缺项', () => {
-    const noLocal = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, local_app_open: undefined } })
+    const noLocal = judgeUpgradeConclusions({ ...makeGoodInputs(), verify: { ...makeGoodVerify(), local_app_open: undefined } })
     expect(noLocal['APPNAME-07'].status).toBe('not_run')
     expect(noLocal['APPNAME-07'].observed).toContain('local_app_open')
-    const noSpace = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, space_app_open: undefined } })
+    const noSpace = judgeUpgradeConclusions({ ...makeGoodInputs(), verify: { ...makeGoodVerify(), space_app_open: undefined } })
     expect(noSpace['APPNAME-07'].status).toBe('not_run')
     expect(noSpace['APPNAME-07'].observed).toContain('space_app_open')
-    const noPrompts = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, prompts: undefined } })
+    const noPrompts = judgeUpgradeConclusions({ ...makeGoodInputs(), verify: { ...makeGoodVerify(), prompts: undefined } })
     expect(noPrompts['APPNAME-07'].status).toBe('not_run')
     expect(noPrompts['APPNAME-07'].observed).toContain('prompts')
   })
 
+  test('U4：子判定记 not_run（空间行无法消歧 / 构建不带页签标识）→ APPNAME-07 not_run，不判 failed', () => {
+    const ambiguous = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: { ...makeGoodVerify(), space_app_open: makeGoodOpen({ passed: false, status: 'not_run', code: 'SPACE_ROW_AMBIGUOUS', target_seen: false, new_target_seen: false, top_tab_active: false }) },
+    })
+    expect(ambiguous['APPNAME-07'].status).toBe('not_run')
+    expect(ambiguous['APPNAME-07'].observed).toContain('space_app_open=未跑')
+    expect(ambiguous['APPNAME-07'].observed).toContain('SPACE_ROW_AMBIGUOUS')
+    const noStrip = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: { ...makeGoodVerify(), local_app_open: makeGoodOpen({ passed: false, status: 'not_run', code: 'TOPBAR_TAB_STRIP_NOT_READABLE' }) },
+    })
+    expect(noStrip['APPNAME-07'].status).toBe('not_run')
+    expect(noStrip['APPNAME-07'].observed).toContain('TOPBAR_TAB_STRIP_NOT_READABLE')
+    // 两个打开步都 not_run → 仍 not_run（没有失败项就不判 failed）。
+    const both = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: {
+        ...makeGoodVerify(),
+        local_app_open: makeGoodOpen({ passed: false, status: 'not_run', code: 'TOPBAR_TAB_STRIP_NOT_READABLE' }),
+        space_app_open: makeGoodOpen({ passed: false, status: 'not_run', code: 'SPACE_ROW_AMBIGUOUS' }),
+      },
+    })
+    expect(both['APPNAME-07'].status).toBe('not_run')
+    expect(both['APPNAME-07'].observed).toContain('未跑/缺证据：local_app_open、space_app_open')
+  })
+
+  test('U4：not_run 与明确不过并存 → failed（明确失败优先），未跑项写进 observed', () => {
+    const mixed = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: {
+        ...makeGoodVerify(),
+        pane_open: { passed: false, tab_present: false, native_surface: false, canvas_target: false, canvas_url_tail: null, observed: '右栏没起来' },
+        space_app_open: makeGoodOpen({ passed: false, status: 'not_run', code: 'SPACE_ROW_AMBIGUOUS' }),
+      },
+    })
+    expect(mixed['APPNAME-07'].status).toBe('failed')
+    expect(mixed['APPNAME-07'].observed).toContain('不过项：pane_open')
+    expect(mixed['APPNAME-07'].observed).toContain('space_app_open')
+  })
+
   test('一部分明确不过、另一部分缺证据 → failed（不是 not_run），缺项写进 observed', () => {
-    const mixed = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, pane_open: { ...goodVerify.pane_open!, passed: false, observed: '右栏没起来' }, prompts: undefined } })
+    const mixed = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: { ...makeGoodVerify(), pane_open: { ...makeGoodVerify().pane_open!, passed: false, observed: '右栏没起来' }, prompts: undefined },
+    })
     expect(mixed['APPNAME-07'].status).toBe('failed')
     expect(mixed['APPNAME-07'].observed).toContain('pane_open')
     expect(mixed['APPNAME-07'].observed).toContain('prompts')
   })
 
-  test('证据缺项（无失败项）→ not_run；正向证据下的不符 → failed', () => {
-    const partial = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, pane_open: undefined } })
+  test('证据缺项（无失败项）→ not_run；正向证据下的不符 → failed；旧证据没有 status 字段按 passed 推导', () => {
+    const partial = judgeUpgradeConclusions({ ...makeGoodInputs(), verify: { ...makeGoodVerify(), pane_open: undefined } })
     expect(partial['APPNAME-07'].status).toBe('not_run')
     expect(partial['APPNAME-07'].observed).toContain('pane_open')
     expect(partial['APPSKILL-10'].status).toBe('passed') // 文档判定不受影响
-    const docFailed = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, doc_override: { ...docOverride, passed: false, matches_new_build: false, observed: '内容不对' } } })
+    const docFailed = judgeUpgradeConclusions({ ...makeGoodInputs(), verify: { ...makeGoodVerify(), doc_override: { ...docOverride, passed: false, matches_new_build: false, observed: '内容不对' } } })
     expect(docFailed['APPSKILL-10'].status).toBe('failed')
-    const homeFailed = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, home_my_apps: { passed: false, local_present: false, local_open_present: false, saved_present: false, space_identity: null, space_open_present: false, identity_unique: false, local_title_seen: false, count_matches: false, observed: '本机项缺失' } } })
+    expect(docFailed['APPSKILL-10'].observed).toContain('doc_override=不过')
+    const homeFailed = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: { ...makeGoodVerify(), home_my_apps: { ...makeGoodHome(), passed: false, local_present: false, local_open_present: false, saved_present: false, space_open_present: null, identity_unique: false, local_title_seen: false, count_matches: false, observed: '本机项缺失' } },
+    })
     expect(homeFailed['APPNAME-07'].status).toBe('failed')
     expect(homeFailed['APPNAME-07'].observed).toContain('本机项缺失')
-    const spaceFailed = judgeUpgradeConclusions({ ...goodInputs, verify: { ...goodVerify, space_app_open: { ...goodVerify.space_app_open!, passed: false, code: 'SPACE_APP_OPEN_FAILED' } } })
-    expect(spaceFailed['APPNAME-07'].status).toBe('failed')
-    expect(spaceFailed['APPNAME-07'].observed).toContain('space_app_open')
+    // 旧证据没有 status 字段：passed=true 推导为过（向后兼容，历史 result.json 还能 conclude）。
+    const legacy = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: { ...makeGoodVerify(), space_app_open: { passed: true, target_seen: true, new_target_seen: true, error_toast: false, code: null } },
+    })
+    expect(legacy['APPNAME-07'].status).toBe('passed')
+    const legacyFailed = judgeUpgradeConclusions({
+      ...makeGoodInputs(),
+      verify: { ...makeGoodVerify(), space_app_open: { passed: false, target_seen: false, new_target_seen: false, error_toast: false, code: 'SPACE_APP_OPEN_FAILED' } },
+    })
+    expect(legacyFailed['APPNAME-07'].status).toBe('failed')
+    expect(legacyFailed['APPNAME-07'].observed).toContain('space_app_open')
+  })
+
+  test('buildConcludeInputs：缺文件 → NOT_RUN 码；restore 兼容 restored:true；run.json 对账不在其内', () => {
+    const inputs = buildConcludeInputs({ restore: null, switch: null, verify: null, quit: null })
+    expect(inputs.restore).toEqual({ ran: false, code: 'RESTORE_NOT_RUN' })
+    expect(inputs.switch).toEqual({ ran: false, code: 'SWITCH_NOT_RUN' })
+    expect(inputs.verify).toEqual({ ran: false, code: 'VERIFY_NOT_RUN' })
+    expect(inputs.quit).toEqual({ ran: false, code: 'QUIT_NOT_RUN' })
+    expect(judgeUpgradeConclusions(inputs)['APPNAME-07'].status).toBe('not_run')
+    const restoredOnly = buildConcludeInputs({ restore: { ok: null, restored: true }, switch: null, verify: null, quit: null })
+    expect(restoredOnly.restore).toEqual({ ran: true, ok: true, code: null })
+    const verifyError = buildConcludeInputs({
+      restore: { ok: true },
+      switch: { ok: true, relogin_required: true, landed_on: 'login' },
+      verify: { status: 'error', error_code: 'VERIFY_STEP_FAILED', scenarios: {} },
+      quit: { ok: false, code: 'QUIT_FAILED' },
+    })
+    expect(verifyError.verify).toMatchObject({ ran: false, code: 'VERIFY_STEP_FAILED' })
+    expect(verifyError.switch).toMatchObject({ ran: true, ok: true, relogin_required: true, landed_on: 'login' })
+    expect(verifyError.quit).toEqual({ ran: true, ok: false, code: 'QUIT_FAILED' })
   })
 
   test('side facts 如实映射 switch / quit / docs_sync（不掺进通过判定）', () => {
     const output = buildConclusionsOutput({
-      ...goodInputs,
+      ...makeGoodInputs(),
       switch: { ran: true, ok: true, relogin_required: true, landed_on: 'login', login_ok: true },
-      verify: { ...goodVerify, docs_sync: { user_docs_total: 19, matched_new_build: 18, mismatched: [], user_only: [] } },
+      verify: { ...makeGoodVerify(), docs_sync: { user_docs_total: 19, matched_new_build: 18, mismatched: [], user_only: [] } },
       quit: { ran: true, ok: false, code: 'QUIT_FAILED' },
     }, '2026-12-12T00:00:00Z')
     expect(output.upgrade_side_facts.quit_ok).toBe(false)

@@ -394,25 +394,55 @@ CLI 参数优先，其次环境变量，都没有就是用法错误（退出码 
 | `--wrapper-template` | `POO339_UPGRADE_WRAPPER_TEMPLATE` | 新版启动包装脚本模板 |
 | `--expected-main-sha256` | `POO339_UPGRADE_MAIN_SHA256` | 新构建产物 `main.cjs` 的期望 sha256（switch 前重新计算核对，不一致就不动任何东西） |
 
-## run_id 与构建 sha 门槛（拒绝混批证据）
+## run_id 与构建 sha 门槛（一次升级运行只有一个 run_id）
 
-每个子命令一开始就写 `<step>/result.json`（`status: 'running'` + `run_id`），任何结局
-（端口占用、实例在跑、拉起失败、步骤超时）都**覆盖**落盘；verify 每步做完就持久化。
-`conclude-upgrade` 读各步 `result.json` 并对账：restore / switch / verify（quit 在场时
-也算）的 `run_id` 必须一致，verify 记录的 `build_main_sha256`（读自 session.json，
-即真正在跑的构建）必须等于 switch 的 `observed_main_sha256`——不一致直接报错
-（`RUN_IDENTITY_MISMATCH`，退出码 1），绝不给 passed。restore 没跑成（`ok !== true`）
-同样是结论的硬门槛。
+**run_id 的生成与沿用**：`restore`（链路第一步）生成 run_id 并持久化到
+`<E>/upgrade/run.json`（0600，带 started_at / instance / instance_root）；`switch` /
+`verify` / `quit` / `conclude-upgrade` 沿用这个持久化的 id（`requireUpgradeRunId`）。
+**缺 run.json = 升级运行没开始**：后续各步在动实例之前就报 `RUN_NOT_STARTED` 退出 1，
+一步都不会执行（conclude 同样在第一道门拒绝，手工拼装的证据目录进不来）。
+
+**重跑 restore = 新的一次运行**：生成新 id，并把旧 run 留在各步的
+`result.json` / `conclusions.json` 挪开为 `*.prev-<旧run_id>.json`——旧结果绝不被新运行
+沿用（run.json 不在的旧格式目录按 `unknown` 命名挪开）。
+
+**每个子命令一开始就写 `<step>/result.json`**（`status: 'running'` + 上面那个 run_id），
+任何结局（端口占用、实例在跑、拉起失败、步骤超时）都**覆盖**落盘；verify 每步做完就
+持久化。`conclude-upgrade` 读各步 `result.json` 并对账：restore / switch / verify（quit
+在场时也算）的 `run_id` 必须一致**且等于 run.json 持久化的那个**，verify 记录的
+`build_main_sha256`（读自 session.json，即真正在跑的构建）必须等于 switch 的
+`observed_main_sha256`——不一致直接报错（`RUN_IDENTITY_MISMATCH`，退出码 1），绝不给
+passed。restore 没跑成（`ok !== true`）同样是结论的硬门槛。
 
 ## 子命令
 
 | 子命令 | 参数 | 做什么 | 退出码 |
 |---|---|---|---|
-| `restore` | `--evidence-dir <E>`（必填）；`--instance-root`；`--backup-instance-dir`；`--instance <N>`（缺省 973） | 备份保护 → 确认工作副本上没有活着的客户端（有就报错停下，不杀）→ 删工作副本再 `cp -a` 备份过去 → 还原后与备份核对：文件数与 `genui.md` 指纹必须一致（不一致 = `RESTORE_MISMATCH` 失败，半截还原不能当基线）→ 记录旧版指纹（sha256 / 字节 / "canvas app" 次数）作升级前基线。写 `<E>/restore/result.json` | 0 还原成功；1 失败（含指纹/文件数不符）；2 用法/守卫 |
-| `switch` | `--new-port <P>`（必填）与 `--evidence-dir <E>`（必填）；素材四件见上表 | 先校验 `session.json`（坏文件在装包装/拉起之前就拒）→ 备份保护与端口预检 → 核对新构建 `main.cjs` sha256 → 换 `run/launch-wrapper.cjs` 为新版模板、写新 `run/wrapper-config.json` → 用新构建 Electron 原地拉起（cwd=新构建树，日志追加 `run/client-stderr-upgrade.log`；拉起失败只按记下的 pid 收拾并等它消失）→ 更新 `session.json` 的 pid/debug_port/cdp_ws_url，并把 `main_bundle_sha256` / `head` / `repo_root` 换成新构建的值 → 观测落点：**登录态丢了先如实记录**，再用会话里记录的账号档案调仓库 `login.ts` 重新登录；**重登失败 = switch 失败（退出码 1）**，失败现场带的是升级客户端真正写的 `client-stderr-upgrade.log` 尾巴。写 `<E>/switch/result.json` + 截图 | 0 成功；1 失败（失败现场已落盘，下一次 restore 可以接手）；2 用法 |
-| `verify` | `--evidence-dir <E>`（必填）；`--instance-root`；`--instance`；`--new-build-root`；`--backup-instance-dir` | 先所有权核对 + 记录 `build_main_sha256`（读自 session.json）。APPSKILL-10：用户目录 `config/docs/genui.md` 指纹 ≠ 旧基线、= 新构建 `resources/docs/genui.md`、不再含 "canvas app"，并统计其他文档的同步数。APPNAME-07 六个强制项，每步做完即持久化：① 首页「我的应用」判定（空间保存行按 `data-identity-key` 钉住：徽标尾段必须等于 identity，恰好一条，`localTitleSeen` 参与判定）；② 点本机项「打开」——点击前先取 CDP 目标基线，点击后必须出现**新的**应用目标（或应用页签激活），并附着 guest 断言 readyState=complete、协议非 `chrome-error:`、正文非空、见到期望标题，各截一图；②b 回首页点空间保存行 `home-myapp-open-<identity>`（按 identity 定位，不按标题）同样断言新目标/页签激活 + 无错误 toast + guest 健康；③ 进项目开会话——**只读本会话且可见**的 webview（`poloSession=<sessionId>` + `checkVisibility()`；早先步骤打开、仍挂载的隐藏页签不算），等读数稳定（短轮询，不固定睡 2.5 秒），错误文字只看各卡片自身、不看历史会话原文，每个内嵌 guest 同样做健康检查与截图；④ 点「在右侧打开」断言右栏页签 + `native-canvas-surface` + `?poloCard=<appId>-canvas-` 画布目标 + guest 健康；⑤ 汇总全程提示快照（迁移提示/alert/toast/「画布」按界面与会话原文分账；「画布」还扫 aria-label/title/placeholder 属性；一份读数都没有不判过）。共享 CDP 客户端只 `Target.detachFromTarget`，绝不 `close()`；提示快照/健康读数失败 = 该步失败，不吞掉。写 `<E>/verify/result.json` + 截图 | 0 取证完成（各场景判定在 JSON 里）；1 取证中断（带错误码，现场已落盘）；2 用法 |
-| `quit` | `--instance-root`；`--instance`；`--backup-instance-dir`；`--evidence-dir <E>`（可选） | 备份保护 → 所有权核对 → 经 CDP `window.electronAPI.menuQuit()` 干净退出，等进程消失。不删除任何东西；证据目录同样过 `assertOutsideRepo` 与备份保护；给了 `--evidence-dir` 时写 `<E>/quit/result.json`（running → ok/error） | 0 进程消失；1 超时未退；2 用法/守卫 |
-| `conclude-upgrade` | `--evidence-dir <E>`（必填） | run_id / sha 对账（见上）→ 读各步 `result.json`，对 APPNAME-07 / APPSKILL-10 给 `passed / failed / not_run / not_applicable_on_this_build`（只有正向证据才 passed；restore/switch 没跑成或证据缺项 → not_run 附原因；**一部分明确不过、另一部分缺证据 → failed**；「升级后需要重新登录」单列为 side fact 不混进通过判定）。写 `<E>/upgrade/conclusions.json` 与 `<E>/upgrade/result.json` | 0 写出；1 对账失败/写不出；2 用法 |
+| `restore` | `--evidence-dir <E>`（必填）；`--instance-root`；`--backup-instance-dir`；`--instance <N>`（缺省 973） | **生成并持久化本次升级运行的 run_id 到 `<E>/upgrade/run.json`（0600）；重跑 = 新的一次运行，旧 run 的各步 `result.json` / `conclusions.json` 挪开为 `*.prev-<旧id>.json`** → 备份保护 → 确认工作副本上没有活着的客户端（有就报错停下，不杀）→ 删工作副本再 `cp -a` 备份过去 → 还原后与备份核对：文件数与 `genui.md` 指纹必须一致（不一致 = `RESTORE_MISMATCH` 失败，半截还原不能当基线）→ 记录旧版指纹（sha256 / 字节 / "canvas app" 次数）作升级前基线。写 `<E>/restore/result.json`（带 `run_previous_id` 与挪走的旧结果清单） | 0 还原成功；1 失败（含指纹/文件数不符）；2 用法/守卫 |
+| `switch` | `--new-port <P>`（必填）与 `--evidence-dir <E>`（必填）；素材四件见上表 | **沿用 `<E>/upgrade/run.json` 的 run_id；缺它 = `RUN_NOT_STARTED` 退出 1，动实例之前就拒** → 先校验 `session.json`（坏文件在装包装/拉起之前就拒）→ 备份保护与端口预检 → 核对新构建 `main.cjs` sha256 → 换 `run/launch-wrapper.cjs` 为新版模板、写新 `run/wrapper-config.json` → 用新构建 Electron 原地拉起（cwd=新构建树，日志追加 `run/client-stderr-upgrade.log`；拉起失败只按记下的 pid 收拾并等它消失）→ 更新 `session.json` 的 pid/debug_port/cdp_ws_url，并把 `main_bundle_sha256` / `head` / `repo_root` 换成新构建的值 → 观测落点：**登录态丢了先如实记录**，再用会话里记录的账号档案调仓库 `login.ts` 重新登录；**重登失败 = switch 失败（退出码 1）**，失败现场带的是升级客户端真正写的 `client-stderr-upgrade.log` 尾巴。写 `<E>/switch/result.json` + 截图 | 0 成功；1 失败（含 RUN_NOT_STARTED；失败现场已落盘，下一次 restore 可以接手）；2 用法 |
+| `verify` | `--evidence-dir <E>`（必填）；`--instance-root`；`--instance`；`--new-build-root`；`--backup-instance-dir` | **沿用 `<E>/upgrade/run.json` 的 run_id；缺它 = `RUN_NOT_STARTED` 退出 1，动实例之前就拒** → 所有权核对 + 记录 `build_main_sha256`（读自 session.json）。APPSKILL-10：用户目录 `config/docs/genui.md` 指纹 ≠ 旧基线、= 新构建 `resources/docs/genui.md`、不再含 "canvas app"，并统计其他文档的同步数。APPNAME-07 六个强制项，每步做完即持久化：① 首页「我的应用」判定（本机项按 testid 内嵌 appId 对号；`saved_present` = 至少渲染出一张空间保存行（有 `home-myapp-badge-saved-*` 徽标或行 identity 即算）；打开目标走 selectSpaceRow：优先与 会话内嵌空间应用 的 identity/标题**唯一**对应的那一行，对应不上且恰好一张就打开它，多于一张且无法确定 → `SPACE_ROW_AMBIGUOUS` **不点击**，绝不按标题取第一行；`localTitleSeen` 参与判定）；② 点本机项「打开」——点击前先取 CDP 目标基线，点击后按共用规则判定（见下「顶层页签」）；②b 回首页按选中行的 identity 点 `home-myapp-open-<identity>`（按 identity 定位，不按标题）同样判定；两步各附着 guest 断言 readyState=complete、协议非 `chrome-error:`、正文非空、见到期望标题，各截一图；③ 进项目开会话——**只读本会话且可见**的 webview（`poloSession=<sessionId>` + `checkVisibility()`；早先步骤打开、仍挂载的隐藏页签不算），等读数稳定（短轮询，不固定睡 2.5 秒），错误文字只看各卡片自身、不看历史会话原文，每个内嵌 guest 同样做健康检查与截图；④ 点「在右侧打开」断言右栏页签 + `native-canvas-surface` + `?poloCard=<appId>-canvas-` 画布目标 + guest 健康；⑤ 汇总全程提示快照（迁移提示/alert/toast/「画布」按界面与会话原文分账；「画布」还扫 aria-label/title/placeholder 属性；一份读数都没有不判过）。共享 CDP 客户端只 `Target.detachFromTarget`，绝不 `close()`；提示快照/健康读数失败 = 该步失败，不吞掉。写 `<E>/verify/result.json` + 截图 | 0 取证完成（各场景判定在 JSON 里）；1 取证中断（含 RUN_NOT_STARTED；带错误码，现场已落盘）；2 用法 |
+| `quit` | `--instance-root`；`--instance`；`--backup-instance-dir`；`--evidence-dir <E>`（可选） | 给了 `--evidence-dir` 时先**沿用 `<E>/upgrade/run.json` 的 run_id（缺它 = `RUN_NOT_STARTED`，动客户端之前就拒）** → 备份保护 → 所有权核对 → 经 CDP `window.electronAPI.menuQuit()` 干净退出，等进程消失。不删除任何东西；证据目录同样过 `assertOutsideRepo` 与备份保护；写 `<E>/quit/result.json`（running → ok/error） | 0 进程消失；1 超时未退（含 RUN_NOT_STARTED）；2 用法/守卫 |
+| `conclude-upgrade` | `--evidence-dir <E>`（必填） | **先核对 `<E>/upgrade/run.json` 在场（缺 = `RUN_NOT_STARTED`，手工拼装的证据进不来）** → run_id / sha 对账（四步一致且等于持久化的那个）→ 读各步 `result.json`，对 APPNAME-07 / APPSKILL-10 给 `passed / failed / not_run / not_applicable_on_this_build`（只有正向证据才 passed；restore/switch 没跑成或证据缺项 → not_run 附原因；**子判定记 not_run（旅程限制/数据不足，如空间行无法消歧、构建不带页签标识）不判 failed**；**一部分明确不过、另一部分缺证据/未跑 → failed**；结论的 observed 带每个子判定的状态（过/不过/未跑/缺证据）方便人工复核；「升级后需要重新登录」单列为 side fact 不混进通过判定）。写 `<E>/upgrade/conclusions.json` 与 `<E>/upgrade/result.json` | 0 写出；1 对账失败/写不出（含 RUN_NOT_STARTED）；2 用法 |
+
+### 顶层页签（从首页「打开」应用后的判定，本机项与空间保存行共用一套规则）
+
+2026-12-12 实跑发现：应用从首页「打开」后以**顶层页签**打开——顶部页签条出现一个以应用
+命名的页签，内容区是整块原生 webview；它不是右栏应用页签。判定按 dev@f12b7cec4 起的
+页签标识（**只按 data 属性对号，不看类名或标题文字**）：
+
+- 普通页签固定 `[data-testid="topbar-tab"]`，带 `data-tab-id` / `data-tab-type` /
+  `data-active`；从首页「打开」或「保存到本机」打开的应用页签
+  `data-tab-id="gen-ui-app-<appId>"`（前缀常量 `GENUI_PINNED_APP_ID_PREFIX`）；
+- **通过条件二选一**（都没有才是 failed，错误 toast 仍一票否决）：
+  - (a) 顶层应用页签存在且为当前页签
+    （`[data-testid="topbar-tab"][data-tab-id="gen-ui-app-<appId>"][data-active="true"]`），
+    并且有 webview 目标加载了该应用——URL 命中 `/genui-apps/<appId>/index.html` 的目标
+    （guest 健康另查、必须通过），或点击后**新**出现目标的 guest 文档标题命中应用标题
+    （空间应用从首页打开走运行时 http URL，不带 /genui-apps/ 路径，只能靠 guest 标题对号）；
+  - (b) 右栏应用页签激活（`browser-area-tab-*` + aria-selected=true 标题命中）+
+    `native-canvas-surface` 在 + 可见 webview 命中；
+- 页面里读不到任何 `topbar-tab`（构建不带页签标识）且右栏路径也不成立 → 该步记
+  **not_run**（不判 failed），错误码 `TOPBAR_TAB_STRIP_NOT_READABLE`。
 
 ## 用法示例
 
@@ -436,10 +466,19 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts conclude-upgr
 
 （也可不用环境变量，逐条命令带对应 `--参数`；两条路等价，CLI 参数优先。）
 
+按顺序跑：restore 生成 `<E>/upgrade/run.json` 之后，switch / verify / quit /
+conclude-upgrade 才能沿用同一个 run_id（缺它 = `RUN_NOT_STARTED` 退出 1）。
+**重跑整条链路从 restore 开始**——它会作废上一轮的各步结果（挪开为
+`*.prev-<旧run_id>.json`）；只重跑中间一步而不重跑 restore，会被 conclude 的
+run_id 对账拒为混批证据。
+
 ## 证据布局
 
 ```
-<E>/restore/result.json                run_id + 还原读数（文件数、新旧指纹一致性）与升级前基线指纹
+<E>/upgrade/run.json                   本次升级运行的 run_id（restore 写，0600；switch/verify/quit/conclude 沿用）
+<E>/restore/result.json                run_id + run_previous_id/run_archived（重跑时挪开的旧结果）
+                                       + 还原读数（文件数、新旧指纹一致性）与升级前基线指纹
+<E>/restore/result.prev-<旧id>.json    上一轮运行的 restore 结果（重跑 restore 时挪开作废，其余各步同理）
 <E>/switch/result.json                 run_id + 新构建 sha256（观测与期望）、包装配置、pid/端口、
                                        session.json 更新项（main_bundle_sha256/head/repo_root）、
                                        落点、是否重新登录及结果（含所用账号档案）
@@ -454,24 +493,31 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.ts conclude-upgr
 <E>/verify/pane-open-main.png          「在右侧打开」后的主窗口（右栏区在原生视图下是空白）
 <E>/verify/pane-open-app.png           右栏应用本体（按 CDP 目标附着截）
 <E>/quit/result.json                   run_id + 退出方式、耗时、进程消失确认
-<E>/upgrade/result.json                conclude 自身的运行状态（running/ok/error + run_id）
-<E>/upgrade/conclusions.json           APPNAME-07 / APPSKILL-10 的结论与升级侧事实（重登单列）
+<E>/upgrade/result.json                conclude 自身的运行状态（running/ok/error + run_id + persisted_run_id）
+<E>/upgrade/conclusions.json           APPNAME-07 / APPSKILL-10 的结论（observed 带每个子判定状态）
+                                       与升级侧事实（重登单列）
 ```
 
 `result.json` 的新增字段（均为只增不改名）：各步的 `status`（running/ok/error）、
-`run_id`；switch 的 `session_updated`、`login_account_profile`、重登失败时的
-`stderr_tail`；verify 的 `build_main_sha256`、`space_app_open`、`guest_healths`、
-`session_guest_healths`、各打开步的 `new_target_seen` / `active_app_tab` /
-`error_toast` / `guest_health` / `observed`；conclude 的 `problems`、`status`。
+`run_id`；restore 的 `run_previous_id`、`run_archived`；switch 的 `session_updated`、
+`login_account_profile`、重登失败时的 `stderr_tail`；verify 的 `build_main_sha256`、
+`space_app_open`、`guest_healths`、`session_guest_healths`、各打开步的 `status`
+（passed/failed/not_run）、`target_seen` / `new_target_seen` / `top_tab_active` /
+`pane_tab_active` / `error_toast` / `guest_health` / `observed`；conclude 的
+`problems`、`persisted_run_id`、`status`。
 
 ## 判定规矩
 
 - 只有**正向证据**才给 `passed`，每条结论引用具体读数与截图路径；一份读数都没有
   （如提示快照为空）不判过；
 - `not_run`：前置没跑成（含 restore.ok ≠ true）、证据缺项、预发偶发不可用导致页面
-  加载失败（附错误码）；
-- 一部分明确不过、另一部分缺证据 → **failed**（缺项写进 observed）；
-- run_id / 构建 sha 对不上 → conclude 直接报错退出，不写任何 passed；
+  加载失败（附错误码）、**旅程限制/数据不足**（空间保存行无法消歧 `SPACE_ROW_AMBIGUOUS`
+  / `SPACE_ROW_NONE`、构建不带页签标识 `TOPBAR_TAB_STRIP_NOT_READABLE`）；
+- 子判定记 not_run → 场景结论是 not_run，**不判 failed**（数据不足不是产品失败）；
+- 一部分明确不过、另一部分缺证据/未跑 → **failed**（缺项写进 observed）；两个场景的
+  observed 都带每个子判定的状态（过/不过/未跑/缺证据），人工复核不用翻原始 JSON；
+- run_id（四步互对 + 与 run.json 持久化值）/ 构建 sha 对不上 → conclude 直接报错退出，
+  不写任何 passed；
 - 「升级后需要重新登录」是升级侧事实，单列在 `upgrade_side_facts`，不混进通过判定；
 - 某一步做不下去：现场落盘（result.json 带 status:'error' + code），不吞异常。
 
@@ -500,11 +546,16 @@ bun test apps/electron/e2e/live-admin/journeys/apps-refactor-upgrade.test.ts
 ```
 
 不起客户端：文档指纹与 "canvas app" 计数、覆盖判定（含「新旧指纹全同」的退化情形）、
-文档同步比对、首页「我的应用」判定（identity 钉住/自洽/唯一性/标题参与）、会话内嵌
-卡片的作用域过滤与判定（别的会话/隐藏页签不算；错误文字只看卡片自身）、「打开」点击
-判定（基线/新目标/页签激活/错误 toast）、guest 健康判定（错误页/空白正文必败）、右栏
-页签与画布目标判定、提示快照判定（空读数不判过）、run_id / sha 混批拒绝、conclude
-四档结论（restore 门槛、强制项缺一不可、失败优先于缺项）、重登事实单列、备份保护
-（真实路径/软链/不存在的子路径）、所有权核对决策表（注入探针）、session.json 校验、
-稳定轮询、包装配置与安装（0600）、DevTools 端口按偏移提取、实例目录推导与
-launch.ts 同源。
+文档同步比对、首页「我的应用」判定（saved_present 按保存行算、selectSpaceRow 身份/标题
+唯一对应 + 唯一行兜底 + SPACE_ROW_AMBIGUOUS 不点击、唯一性/标题参与）、会话内嵌
+卡片的作用域过滤与判定（别的会话/隐藏页签不算；错误文字只看卡片自身）、「打开」判定
+（共用规则：顶层页签 topbar-tab 路径 (a) / 右栏路径 (b) / 读不到页签条 not_run、guest
+标题语义新目标、错误 toast、guest 附着对象挑选）、guest 健康判定（错误页/空白正文必败）、
+右栏页签与画布目标判定、提示快照判定（空读数不判过）、run_id / sha 混批拒绝（含
+run.json 持久化 id 对账）、升级运行标识（restore 生成 / 其余步沿用 / 重跑作废改名）与
+restore→switch→verify→quit→conclude 链路（临时证据目录、不连实例：正向链路不再
+RUN_IDENTITY_MISMATCH；缺 run.json 各步拒绝；中途重跑 restore 旧结果作废）、conclude
+四档结论（restore 门槛、强制项缺一不可、子判定 not_run 不判 failed、失败优先于缺项、
+observed 带每个子判定状态）、重登事实单列、备份保护（真实路径/软链/不存在的子路径）、
+所有权核对决策表（注入探针）、session.json 校验、稳定轮询、包装配置与安装（0600）、
+DevTools 端口按偏移提取、实例目录推导与 launch.ts 同源。
