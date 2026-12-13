@@ -446,4 +446,26 @@ describe('latestFailedRequestId', () => {
     // The attachment still carries every entry, the feedback flow's included.
     expect(buildRecentFailuresAttachment([login, ...feedbackFlow, other])!.content).toContain('req_report');
   });
+
+  it('does not offer the client-error mirror\'s failed request as the last failure (POO-343 review P1-1)', () => {
+    // During an incident every mirrored batch that polo-admin refuses (404 on
+    // an older server, 429, 5xx, timeout) fails the same route; the newest
+    // ring entry then names the MIRROR's request id, not the user's real
+    // failed request.
+    const mirrorRefusals: RecentAdminFailure[] = [
+      { at: '1', method: 'POST', pathTemplate: '/api/client-errors', errorCode: 'NOT_FOUND', status: 404, requestId: 'req_mirror_1', durationMs: 1 },
+      { at: '2', method: 'POST', pathTemplate: '/api/client-errors', errorCode: 'rate_limited', status: 429, requestId: 'req_mirror_2', durationMs: 1 },
+    ];
+    const userRequest: RecentAdminFailure = { at: '0', method: 'POST', pathTemplate: '/api/auth/login', errorCode: 'INVALID_CREDENTIALS', status: 401, requestId: 'req_login', durationMs: 1 };
+    // The mirror's ids are never offered — the user's real failure is.
+    expect(latestFailedRequestId([userRequest, ...mirrorRefusals])).toBe('req_login');
+    // Nothing but mirror refusals: no id is offered rather than the mirror's.
+    expect(latestFailedRequestId(mirrorRefusals)).toBeUndefined();
+    // The exclusion is by method and route: a different method on the same
+    // route (or a POST on a look-alike route) still counts.
+    expect(latestFailedRequestId([{ ...mirrorRefusals[0]!, method: 'GET' }])).toBe('req_mirror_1');
+    expect(latestFailedRequestId([
+      { at: '3', method: 'POST', pathTemplate: '/api/client-errors-v2', errorCode: 'NOT_FOUND', status: 404, requestId: 'req_other', durationMs: 1 },
+    ])).toBe('req_other');
+  });
 });

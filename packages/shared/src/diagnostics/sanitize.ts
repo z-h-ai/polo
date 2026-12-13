@@ -417,7 +417,13 @@ function isCodeLabelKey(key: string): boolean {
   return segments.some(segment => CODE_LABEL_SEGMENTS.has(segment) || segment.startsWith('verif'));
 }
 
-function isSensitiveKey(key: string): boolean {
+/**
+ * Exported for the `logged_error` mirror's shallow object projection (POO-343
+ * review): the same rule `redactDeep` applies at depth, used at the shallow
+ * boundary — a value under a key that names a credential is replaced whole,
+ * whatever the value looks like.
+ */
+export function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_PATTERN.test(key) || isCodeLabelKey(key);
 }
 

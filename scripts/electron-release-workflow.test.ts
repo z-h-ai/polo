@@ -276,4 +276,59 @@ describe("Electron release workflow boundaries", () => {
     expect(release).toContain("Create immutable Draft GitHub Release");
     expect(release).toContain("Publish approved GitHub Release");
   });
+
+  it("reports the notification gap to the monitoring group, wording it by the production result (POO-343 review P3, round 2 N4)", () => {
+    const notifyJob = release.slice(release.indexOf("\n  notify:"));
+    expect(notifyJob).toContain("needs: [preflight, build, draft-release, recover-draft, production]");
+    // The workflow-level job runs regardless of upstream results and fires
+    // exactly when the production job did not itself deliver a notification:
+    // no output at all for a job that never ran (skipped upstream, declined
+    // approval, cancellation), and `false` when its webhook call was refused
+    // after a successful release.
+    expect(notifyJob).toContain(
+      "if: always() && needs.production.outputs.feishu_notified != 'true'",
+    );
+    // The text says which of the two happened (N4) — a success must never be
+    // reported as "did not complete".
+    expect(notifyJob).toContain('if [ "${PRODUCTION_RESULT:-}" == "success" ]; then');
+    expect(notifyJob).toContain("finished, but its Feishu notification in the production job was not delivered");
+    expect(notifyJob).toContain("production job did not complete: ${PRODUCTION_RESULT}");
+    // It must NOT wait on the production approval gate it reports about, and
+    // it uses no token at all — empty permissions (round 2, item 9).
+    expect(notifyJob).not.toContain("environment: production");
+    expect(notifyJob).toContain("permissions: {}");
+    // The production job hands its own step's outcome up to this job.
+    expect(release).toContain("feishu_notified: ${{ steps.feishu-notify.outputs.notified }}");
+  });
+
+  it("checks the Feishu webhook answer instead of assuming delivery (POO-343 review P2-3, round 2 N5/N6)", () => {
+    const notifyStep = release.slice(
+      release.indexOf("Notify the polo monitoring Feishu group of the release result"),
+    );
+    // The HTTP status and the Feishu envelope's own code/msg are read from
+    // the response; a refusal becomes a warning that carries those facts.
+    expect(notifyStep).toContain("-w '%{http_code}'");
+    expect(notifyStep).toContain('(.code // .statusCode // "") | tostring');
+    // N5: delivered requires the Feishu envelope's code to be 0 — an empty
+    // body on a 2xx is not a delivery.
+    expect(notifyStep).toContain('if [ -z "$feishu_code" ] || [ "$feishu_code" != "0" ]; then delivered=false; fi');
+    expect(notifyStep).toContain("::warning::The polo release notification was not delivered by the Feishu webhook (curl_exit=");
+    // N6: CR/LF are stripped from the echoed values, so a hostile body
+    // cannot inject a workflow-command line. Both notify blocks do it.
+    expect(notifyStep).toContain('gsub("[\\\\r\\\\n]"; " ")');
+    expect(notifyStep).not.toContain(".code // .statusCode // empty");
+    // The warning (and every log line) carries the status and code only —
+    // never the webhook URL.
+    const warningLines = notifyStep.split("\n").filter((line) => line.includes("::warning::"));
+    expect(warningLines.length).toBeGreaterThan(0);
+    for (const line of warningLines) {
+      expect(line).not.toContain("FEISHU_WEBHOOK_URL");
+    }
+    // A notification outcome can never change the release's conclusion.
+    expect(notifyStep).toContain("exit 0");
+    // The workflow-level notify job applies the same checks.
+    const notifyJob = release.slice(release.indexOf("\n  notify:"));
+    expect(notifyJob).toContain('if [ -z "$feishu_code" ] || [ "$feishu_code" != "0" ]; then delivered=false; fi');
+    expect(notifyJob).toContain('gsub("[\\\\r\\\\n]"; " ")');
+  });
 });

@@ -628,6 +628,70 @@ export const DESKTOP_LOGIN_ERROR_CODES = {
 
 export type DesktopLoginErrorCode = (typeof DESKTOP_LOGIN_ERROR_CODES)[keyof typeof DESKTOP_LOGIN_ERROR_CODES];
 
+/**
+ * POO-343: wire codes of the public client-error ingest endpoint (polo-admin
+ * POL-360, `POST /api/client-errors`). Registered so a refused mirror batch is
+ * recorded in the diagnostic log (`error_event_sink_failed`) under its real
+ * code instead of a status-derived `VALIDATION_ERROR`/`SERVER_ERROR` — the
+ * same discipline as SUPPORT_REPORT_ERROR_CODES above. `rate_limited`,
+ * `payload_too_large` and `unsupported_media_type` are shared spellings with
+ * the feedback endpoint's codes; the Set dedupes, the union literal is
+ * identical.
+ */
+export const CLIENT_ERRORS_ERROR_CODES = {
+  /** Per-IP request ceiling hit (429). */
+  rateLimited: 'rate_limited',
+  /** Request body above the server's 64 KB ceiling. */
+  payloadTooLarge: 'payload_too_large',
+  /** Content-Type the endpoint does not read. */
+  unsupportedMediaType: 'unsupported_media_type',
+  /** Storage/backend failure on the server; the batch is dropped, not retried. */
+  unavailable: 'client_errors_unavailable',
+} as const;
+
+export type ClientErrorsErrorCode = (typeof CLIENT_ERRORS_ERROR_CODES)[keyof typeof CLIENT_ERRORS_ERROR_CODES];
+
+/**
+ * POO-343 review (P1-1): the mirror route in one place. The admin client posts
+ * here, and both the feedback-flow exclusion (`latestFailedRequestId`) and the
+ * diag-log filter that keeps mirror failures out of the recent-failure ring
+ * match against it — one literal, three consumers, no drift.
+ */
+export const CLIENT_ERRORS_PATH = '/api/client-errors';
+
+/**
+ * POO-343: one mirrored error event, exactly what polo-admin's public
+ * `POST /api/client-errors` accepts per POL-358. The text fields are already
+ * scrubbed by the sender (the same rules the Alibaba Cloud RUM report went
+ * through); the server applies its own pass again. `path` is deliberately
+ * never sent by the desktop (a path can carry a query string, and the events
+ * are not about a route).
+ */
+export interface ClientErrorEventPayload {
+  /** ISO-8601 UTC, when the error was captured. */
+  occurredAt: string;
+  /** Sentry level vocabulary; the desktop only mirrors error-level events. */
+  level: 'fatal' | 'error' | 'warning' | 'info';
+  /** What produced the event (POL-358 kind vocabulary). */
+  kind: 'uncaught_exception' | 'unhandled_rejection' | 'render_error' | 'console_error' | 'business_failure';
+  /** Exception class name, when the event has an exception. */
+  name?: string;
+  /** Scrubbed, length-capped message (the desktop caps at 300 characters). */
+  message: string;
+  /** Scrubbed, length-capped stack head (the desktop caps at 600 characters). */
+  stack?: string;
+  /** Server-side correlation id, when the event carries one. */
+  requestId?: string;
+  /** At most 20 tags of at most 200 characters each; `account_hash` included. */
+  tags?: Record<string, string>;
+}
+
+/** The 202 answer's body: counts only — no stored data is echoed back. */
+export interface ClientErrorsReceipt {
+  accepted: number;
+  rejected: number;
+}
+
 /** POO-326: which embedded console a handoff ticket/capability refers to. */
 export type ConsoleHandoffTarget = 'enterprise' | 'creator';
 
@@ -746,7 +810,10 @@ export type AdminErrorCode =
   | ConsoleHandoffErrorCode
   // POO-338 desktop browser-login wire codes (POL-357); same discipline —
   // callers branch on the code itself.
-  | DesktopLoginErrorCode;
+  | DesktopLoginErrorCode
+  // POO-343 client-error mirror wire codes (POL-360); same discipline — the
+  // diagnostic log records the real code, callers branch on it.
+  | ClientErrorsErrorCode;
 
 export interface AdminErrorDetails {
   retryAfter?: number;
