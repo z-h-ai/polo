@@ -26,17 +26,20 @@ function harness(
   const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
   const reports: BillingRuntimeUsageInput[] = []
   const inspects: Array<{ runId: string; requestId: string }> = []
+  const finishes: Array<{ runId: string; input: { status: 'completed' | 'unknown' | 'failed' } }> = []
   let now = 1_000_000
   const transport: AssistantBillingTransport = {
     start: async () => {},
     admit: async (_s, _r, input) => ({ request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false }),
     report: async (_s, input) => { reports.push(input); return report(input) },
     inspect: async (s, runId, requestId) => { inspects.push({ runId, requestId }); return inspect ? inspect(s, runId, requestId) : { settlement: 'pending' } },
-    finish: async () => {},
+    finish: async (s, runId, input) => { finishes.push({ runId, input }) },
   }
   let current: AssistantBillingTransport | null = transport
-  const coordinator = new AssistantBillingCoordinator(outbox, () => current, () => now)
-  return { dir, outbox, reports, inspects, coordinator, transportRef: () => current, setTransport(next: AssistantBillingTransport) { current = next }, advance(ms: number) { now += ms } }
+  // POO-247: the per-entry backoff jitters ±20%; the zero-jitter random keeps
+  // these deterministic clock boundaries exact.
+  const coordinator = new AssistantBillingCoordinator(outbox, () => current, () => now, () => 0.5)
+  return { dir, outbox, reports, inspects, finishes, coordinator, transportRef: () => current, setTransport(next: AssistantBillingTransport) { current = next }, advance(ms: number) { now += ms } }
 }
 
 function stage(outbox: BillingOutbox<AssistantBillingJournalScope>, runId = randomUUID()) {
@@ -99,7 +102,7 @@ test('BREC-03: the entry retries after its cooldown, and a restart (fresh coordi
   const again = stage(h.outbox)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(3)
-  const restarted = new AssistantBillingCoordinator(new BillingOutbox<AssistantBillingJournalScope>(h.dir), h.transportRef, () => 1_000_000)
+  const restarted = new AssistantBillingCoordinator(new BillingOutbox<AssistantBillingJournalScope>(h.dir), h.transportRef, () => 1_000_000, () => 0.5)
   await restarted.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(4)
   expect(h.reports[3]!.runId).toBe(again.runId)
@@ -133,13 +136,23 @@ test('BREC-05: forty backing-off entries never starve one fresh entry (due-filte
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(40)
 })
 
-test('BREC-05b: an HTTP 200 pending settlement is not an entry failure', async () => {
+test('BREC-05b: an HTTP 200 pending settlement is not an entry failure — it parks the entry on the durable ≥60s GET poll', async () => {
   const h = harness(async () => ({ settlement: 'pending' as const }))
   stage(h.outbox)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(1)
+  // BRC-02: the pending 200 persisted pendingPoll — the immediate next sweep
+  // sends NOTHING (no re-post, no early poll).
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
-  expect(h.reports).toHaveLength(2)
+  expect(h.reports).toHaveLength(1)
+  expect(h.inspects).toHaveLength(0)
+  expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  expect(h.outbox.entries(scope.accountId, scope.adminOrigin)[0]!.recovery?.pendingPoll).toBe(true)
+  // ≥60s later the entry is examined via GET (inspect), never another POST.
+  h.advance(60_000)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.reports).toHaveLength(1)
+  expect(h.inspects).toHaveLength(1)
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
 })
 
@@ -174,12 +187,15 @@ test('BREC-06b: resetChannel drops the cooldown like a fresh session binding', a
 })
 
 test('BREC-07: a pending 200 is a successful request — it resets the channel without settling or quarantining the entry', async () => {
-  // Script: 401 → (cooldown) → pending 200 → 401 → the second 401 must cost
-  // the FIRST escalation step again, because the pending 200 reset the counter.
-  const script: Array<'unauthorized' | 'pending'> = ['unauthorized', 'pending', 'unauthorized', 'unauthorized']
-  const h = harness(async () => (script.shift() ?? 'unauthorized') === 'pending'
+  // Script: POST 401 → (cooldown) → POST 401?? no: [unauthorized, pending, unauthorized]
+  // POST 401 → cooldown → POST pending 200 → parks the entry on the ≥60s GET
+  // poll and resets the channel counter → ≥60s later the GET 401 must cost the
+  // FIRST escalation step again, because the pending 200 reset the counter.
+  const script: Array<'unauthorized' | 'pending'> = ['unauthorized', 'pending', 'unauthorized']
+  const answer = () => (script.shift() ?? 'unauthorized') === 'pending'
     ? { settlement: 'pending' as const }
-    : Promise.reject(new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 })))
+    : Promise.reject(new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 }))
+  const h = harness(answer, () => answer())
   stage(h.outbox)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(1)
@@ -191,16 +207,21 @@ test('BREC-07: a pending 200 is a successful request — it resets the channel w
   // Pending is not a settlement: the entry stays on disk, not quarantined.
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
   expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
-  // The pending 200 reset the channel state: the very next sweep sends again.
+  // BRC-02: the pending 200 parks the entry — the immediate sweep sends nothing.
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
-  expect(h.reports).toHaveLength(3)
-  // ...and that fresh 401 only re-closes the channel for the FIRST step (30s),
-  // not the escalated second step (60s) the stale counter would have produced.
+  expect(h.reports).toHaveLength(2)
+  expect(h.inspects).toHaveLength(0)
+  h.advance(60_000)
+  // The GET 401 only re-closes the channel for the FIRST step (30s), not the
+  // escalated second step (60s) the stale counter would have produced.
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
-  expect(h.reports).toHaveLength(3)
+  expect(h.inspects).toHaveLength(1)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(1)
   h.advance(30_000)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
-  expect(h.reports).toHaveLength(4)
+  expect(h.inspects).toHaveLength(2)
+  expect(h.reports).toHaveLength(2)
 })
 
 test('BREC-08: a channel break advances the ring start past the failing entry, so a status-less entry-local error cannot starve the rest', async () => {
@@ -243,7 +264,7 @@ test('BREC-09: quarantining an entry writes the billing_entry_quarantined diag e
   } finally { disableDiagLog() }
 })
 
-test('BREC-10: an admission-only inspect returning pending resets channel cooldown without settling or quarantining', async () => {
+test('BREC-10: an admission-only inspect returning pending parks the entry on the durable GET poll and resets the channel', async () => {
   // Discriminator for assistant-billing.ts inspect pending branch:
   // without clearing the channel failure counter on `pending`, the 3rd call's
   // 401 would be a 2nd consecutive failure (60s cooldown) so advancing 30s
@@ -269,13 +290,20 @@ test('BREC-10: an admission-only inspect returning pending resets channel cooldo
   h.advance(29_000)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.inspects).toHaveLength(1)
-  // T + 30s: 2nd inspect returns pending -> clears channel & entry backoff, entry stays queued.
+  // T + 30s: 2nd inspect returns pending -> clears channel & entry backoff and
+  // persists the ≥60s GET poll; the entry stays queued, never re-reported.
   h.advance(1_000)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.inspects).toHaveLength(2)
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
   expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
-  // Immediately due (no entry backoff): 3rd inspect fails with 401 -> closes at step 1 (30s).
+  // BRC-02: the pending 200 parks the entry on the 60s poll clock — an
+  // immediate sweep sends nothing even though the channel is open.
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(2)
+  // 60s after the pending answer: the poll clock elapses; the 3rd inspect
+  // fails with 401 -> closes the channel at step 1 (30s, counter was reset).
+  h.advance(60_000)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.inspects).toHaveLength(3)
   // +29s: channel still closed.
@@ -287,4 +315,179 @@ test('BREC-10: an admission-only inspect returning pending resets channel cooldo
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.inspects).toHaveLength(4)
   expect(h.reports).toHaveLength(0)
+})
+
+test('BRC-01-ASST: 404 quarantines a receipt entry immediately; a non-conflict 409 quarantines like a 400', async () => {
+  // Receipt phase 404: the metered request no longer exists server-side —
+  // quarantine on the FIRST observation (reason not_found, attempts 1).
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-brc01-diag-')); dirs.push(diagDir)
+  const h404 = harness(async () => { throw new AdminError('gone', 'NOT_FOUND', { status: 404 }) })
+  stage(h404.outbox)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    await h404.coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(h404.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(h404.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    // 1h later there is still no retry: quarantine is terminal.
+    h404.advance(3_600_000)
+    await h404.coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(h404.reports).toHaveLength(1)
+    const events = readDiagTail()
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.event === 'billing_entry_quarantined')
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ kind: 'rejected', phase: 'receipt', source: 'assistant', reason: 'not_found', attempts: 1, errorCode: 'NOT_FOUND', status: 404 })
+    for (const key of ['runId', 'requestId', 'path', 'receipt']) expect(events[0]![key]).toBeUndefined()
+  } finally { disableDiagLog() }
+
+  // A 409 that is NOT idempotency_conflict is a definitive refusal.
+  const h409 = harness(async () => { throw new AdminError('no', 'run_finalized', { status: 409 }) })
+  stage(h409.outbox)
+  await h409.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h409.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  expect(h409.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  expect(h409.reports).toHaveLength(1)
+})
+
+test('BRC-01-ASST: run_finalized 409 with a pending settlement is silently accepted, not quarantined', async () => {
+  // The server's timeout finished the run while its receipt answer is still
+  // `pending`: the PATCH finish 409 must not fail the sweep, so the entry
+  // survives and keeps its canonical pending state until the GET poll settles.
+  const dir2 = mkdtempSync(join(tmpdir(), 'polo-brc01-pending-409-')); dirs.push(dir2)
+  const outbox2 = new BillingOutbox<AssistantBillingJournalScope>(dir2)
+  let now = 1_000_000
+  let pollAnswer: 'pending' | 'confirmed' = 'pending'
+  const coordinator = new AssistantBillingCoordinator(outbox2, () => ({
+    start: async () => {}, admit: async () => { throw new Error('never') },
+    report: async () => ({ settlement: 'pending' as const }),
+    inspect: async () => pollAnswer === 'pending' ? { settlement: 'pending' as const } : { settlement: 'confirmed' as const },
+    finish: async () => { throw new AdminError('finalized', 'run_finalized', { status: 409 }) },
+  }), () => now, () => 0.5)
+  stage(outbox2)
+  await coordinator.recover(scope.accountId, scope.adminOrigin)
+  // report answered pending (no finish call in settle for pending), the entry
+  // parked on the poll; a later poll answers confirmed -> finish 409 is
+  // silently accepted and the entry settles to deletion.
+  expect(outbox2.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  expect(outbox2.entries(scope.accountId, scope.adminOrigin)[0]!.recovery?.pendingPoll).toBe(true)
+  pollAnswer = 'confirmed'
+  now += 60_000
+  await coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(outbox2.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  expect(outbox2.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('BRC-02-ASST: a pending receipt never re-posts after a restart and settles through GET + finish', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-brc02-asst-')); dirs.push(dir)
+  const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+  let now = 1_000_000
+  let reportAnswer: 'pending' | 'confirmed' = 'pending'
+  const reports: BillingRuntimeUsageInput[] = []
+  const inspects: Array<{ runId: string; requestId: string }> = []
+  const finishes: Array<{ status: 'completed' | 'unknown' | 'failed' }> = []
+  const makeCoordinator = () => new AssistantBillingCoordinator(new BillingOutbox<AssistantBillingJournalScope>(dir), () => ({
+    start: async () => {}, admit: async () => { throw new Error('never') },
+    report: async (_s, input) => { reports.push(input); if (reportAnswer === 'pending') return { settlement: 'pending' as const }; return { settlement: 'confirmed' as const } },
+    inspect: async (_s, runId, requestId) => { inspects.push({ runId, requestId }); return reportAnswer === 'pending' ? { settlement: 'pending' as const } : { settlement: 'confirmed' as const } },
+    finish: async (_s, _runId, input) => { finishes.push(input) },
+  }), () => now, () => 0.5)
+  const coordinator = makeCoordinator()
+  stage(outbox)
+  await coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(reports).toHaveLength(1)
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)[0]!.recovery?.pendingPoll).toBe(true)
+  // RESTART: a fresh coordinator reads the persisted pendingPoll from disk —
+  // the immediate sweep must not re-post the receipt.
+  now += 1_000
+  const restarted = makeCoordinator()
+  await restarted.recover(scope.accountId, scope.adminOrigin)
+  expect(reports).toHaveLength(1)
+  expect(inspects).toHaveLength(0)
+  // ≥60s after the pending answer: the GET poll runs; still pending.
+  now += 60_000
+  await restarted.recover(scope.accountId, scope.adminOrigin)
+  expect(inspects).toHaveLength(1)
+  expect(reports).toHaveLength(1)
+  expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  // The poll comes back confirmed: finish first (then delete the file).
+  reportAnswer = 'confirmed'
+  now += 60_000
+  await restarted.recover(scope.accountId, scope.adminOrigin)
+  expect(inspects).toHaveLength(2)
+  expect(finishes).toEqual([{ status: 'unknown' }])
+  expect(new BillingOutbox<AssistantBillingJournalScope>(dir).entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('BRC-03-ASST: a finish-404 probe quarantines once; persistent transient finishes quarantine on the 3rd persisted attempt; validated no_charge discards', async () => {
+  const runId = randomUUID(), requestId = randomUUID()
+  const stageAdmission = (dir: string) => {
+    const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+    outbox.stageAdmission(scope, runId, { productSpaceId: scope.productSpaceId, requestId, model: 'deepseek-chat', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.example/v1', credentialFingerprint: 'a'.repeat(64) })
+    return outbox
+  }
+
+  // (a) The finish probe itself 404s: the run never existed — quarantine NOW.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-brc03-finish404-')); dirs.push(dir)
+    const outbox = stageAdmission(dir)
+    const coordinator = new AssistantBillingCoordinator(outbox, () => ({
+      start: async () => {}, admit: async () => { throw new Error('never resend') }, report: async () => { throw new Error('never report') },
+      inspect: async () => { throw new AdminError('Missing', 'NOT_FOUND', { status: 404 }) },
+      finish: async () => { throw new AdminError('Missing run', 'NOT_FOUND', { status: 404 }) },
+    }), () => 1_000_000, () => 0.5)
+    await coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  }
+
+  // (b) The finish probe keeps failing transiently: attempts persist across
+  // restarts and the 3rd sweep quarantines as exhausted.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-brc03-exhaust-')); dirs.push(dir)
+    const outbox = stageAdmission(dir)
+    const finishes: number[] = []
+    const makeCoordinator = () => new AssistantBillingCoordinator(new BillingOutbox<AssistantBillingJournalScope>(dir), () => ({
+      start: async () => {}, admit: async () => { throw new Error('never resend') }, report: async () => { throw new Error('never report') },
+      inspect: async () => { throw new AdminError('Missing', 'NOT_FOUND', { status: 404 }) },
+      finish: async () => { finishes.push(finishes.length + 1); throw new AdminError('offline', 'NETWORK_ERROR') },
+    }), () => 1_000_000, () => 0.5)
+    let coordinator = makeCoordinator()
+    await coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(finishes).toHaveLength(1)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)[0]!.recovery?.notFoundAttempts).toBe(1)
+    // Restart: the counter is durable — the second sweep still does not quarantine.
+    coordinator = makeCoordinator()
+    await coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(finishes).toHaveLength(2)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)[0]!.recovery?.notFoundAttempts).toBe(2)
+    coordinator = makeCoordinator()
+    await coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(finishes).toHaveLength(3)
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    const exhausted = outbox.rejectedEntries(scope.accountId, scope.adminOrigin)[0]!
+    expect(exhausted.recovery?.notFoundAttempts).toBe(3)
+  }
+
+  // (c) The finish probe returns a validated no_charge: discard + move on.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-brc03-nocharge-')); dirs.push(dir)
+    const outbox = stageAdmission(dir)
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-brc03-nocharge-diag-')); dirs.push(diagDir)
+    enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+    try {
+      const coordinator = new AssistantBillingCoordinator(outbox, () => ({
+        start: async () => {}, admit: async () => { throw new Error('never resend') }, report: async () => { throw new Error('never report') },
+        inspect: async () => { throw new AdminError('Missing', 'NOT_FOUND', { status: 404 }) },
+        finish: async (_s, finishedRunId) => ({ runId: finishedRunId, status: 'failed' as const, settlement: 'no_charge' as const }),
+      }), () => 1_000_000, () => 0.5)
+      await coordinator.recover(scope.accountId, scope.adminOrigin)
+      expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+      expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+      // No quarantine diagnostics for a cleanly retired unused intent.
+      expect(readDiagTail().filter(line => line.includes('billing_entry_quarantined'))).toHaveLength(0)
+    } finally { disableDiagLog() }
+  }
 })
