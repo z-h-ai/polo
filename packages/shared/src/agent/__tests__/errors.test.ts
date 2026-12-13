@@ -69,3 +69,47 @@ describe('parseError tool-support classification', () => {
     }
   })
 })
+
+describe('parseError local session-worker-exit classification (POO-247)', () => {
+  // A dead session worker is a LOCAL lifecycle failure. It must never ride the
+  // upstream fallbacks: not the 5xx "Service Error" branches, not the old
+  // exit-branch heuristic that guessed invalid_api_key/service_error from the
+  // same text (the wedge behind POO-247's never-self-healing session).
+  it('maps "process exited" texts to session_worker_exited, NOT service_error', () => {
+    const parsed = parseError(new Error('Claude CLI process exited with code 1'))
+    expect(parsed.code).toBe('session_worker_exited')
+    expect(parsed.canRetry).toBe(true)
+    expect(parsed.title).not.toBe('Service Error')
+  })
+
+  it('maps Pi subprocess exit texts to session_worker_exited', () => {
+    const parsed = parseError(new Error('Pi subprocess exited unexpectedly (code 1, signal null)'))
+    expect(parsed.code).toBe('session_worker_exited')
+    // The raw exit text stays in the technical details (显示技术详情).
+    expect(parsed.originalError).toBe('Pi subprocess exited unexpectedly (code 1, signal null)')
+    expect(parsed.details?.some(d => d.includes('exited unexpectedly'))).toBe(true)
+  })
+
+  it('catches exit texts BEFORE the 5xx fallback (exit code digits are not HTTP statuses)', () => {
+    const parsed = parseError(new Error('subprocess exited with code 503'))
+    expect(parsed.code).toBe('session_worker_exited')
+  })
+
+  it('still classifies genuine HTTP 503 as service_error', () => {
+    const parsed = parseError(new Error('503 Service Unavailable: upstream temporarily overloaded'))
+    expect(parsed.code).toBe('service_error')
+  })
+
+  it('still classifies genuine HTTP 500 as service_error', () => {
+    const parsed = parseError(new Error('500 Internal Server Error'))
+    expect(parsed.code).toBe('service_error')
+  })
+
+  it('no longer guesses invalid_api_key from an exit text that happens to mention credentials', () => {
+    // The old bottom-of-chain exit branch remapped exit+credential texts to
+    // invalid_api_key, triggering token-refresh retries against a dead local
+    // process. Exit texts now honestly report the local lifecycle failure.
+    const parsed = parseError(new Error('process exited with code 1 (bad api key file)'))
+    expect(parsed.code).toBe('session_worker_exited')
+  })
+})

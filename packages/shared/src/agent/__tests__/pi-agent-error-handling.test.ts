@@ -122,3 +122,60 @@ describe('PiAgent subprocess error handling', () => {
     agent.destroy()
   })
 })
+
+describe('PiAgent local worker lifecycle classification (POO-247)', () => {
+  it('handleSubprocessExit enqueues a typed session_worker_exited error while processing', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any)._isProcessing = true
+    // A live handle at exit entry = the subprocess died ON ITS OWN.
+    ;(agent as any).subprocess = { kill: () => {}, stdin: null }
+
+    ;(agent as any).handleSubprocessExit(1, null)
+
+    expect(enqueued).toHaveLength(1)
+    expect(enqueued[0].type).toBe('typed_error')
+    expect(enqueued[0].error.code).toBe('session_worker_exited')
+    expect(enqueued[0].error.title).not.toBe('Service Error')
+    expect(enqueued[0].error.originalError).toContain('exited unexpectedly')
+    // The runtime reports unhealthy so the session layer rebuilds the agent.
+    expect(agent.isRuntimeHealthy()).toBe(false)
+    agent.destroy()
+  })
+
+  it('an intentional teardown is NOT marked as an unexpected exit', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    // Idle teardown (destroy / setWorkspace / clearHistory): no turn is
+    // consuming the queue, so nothing may be enqueued either.
+    ;(agent as any)._isProcessing = false
+    // killSubprocess nulls the handle BEFORE the exit event arrives.
+    ;(agent as any).subprocess = { kill: () => {}, stdin: null }
+    ;(agent as any).killSubprocess()
+
+    ;(agent as any).handleSubprocessExit(null, 'SIGTERM')
+
+    expect(enqueued).toHaveLength(0)
+    // A deliberate kill never marks the runtime unhealthy.
+    expect(agent.isRuntimeHealthy()).toBe(true)
+    agent.destroy()
+  })
+
+  it('parsePiError maps worker-exit messages to session_worker_exited, not service_error', () => {
+    const agent = new PiAgent(createConfig())
+    const parsed = (agent as any).parsePiError(new Error('Pi subprocess exited unexpectedly (code 137)'))
+    expect(parsed.code).toBe('session_worker_exited')
+    expect(parsed.canRetry).toBe(true)
+    expect(parsed.title).not.toBe('Service Error')
+    agent.destroy()
+  })
+
+  it('parsePiError still maps genuine upstream 503 texts to service_error', () => {
+    const agent = new PiAgent(createConfig())
+    const parsed = (agent as any).parsePiError(new Error('503 service unavailable'))
+    expect(parsed.code).toBe('service_error')
+    agent.destroy()
+  })
+})
