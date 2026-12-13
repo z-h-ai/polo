@@ -1263,6 +1263,18 @@ interface ManagedSession {
   authRetryAttempted?: boolean
   // Flag indicating auth retry is in progress (to prevent complete handler from interfering)
   authRetryInProgress?: boolean
+  /**
+   * POO-247: outcome of the LAST turn that ended with an error — set when an
+   * error-class event is processed (typed_error / plain error) or when the
+   * turn cleanup runs with reason 'error'; cleared by the prompt path's
+   * recovery (below) once the possibly-broken agent runtime was disposed so
+   * the next send rebuilds it fresh. A successful turn never writes this, so
+   * a healthy session is reused as-is. Class-agnostic by design: ANY error
+   * class (billing_error/402, subprocess death, service errors, …) ends the
+   * turn here, and ANY of them triggers the same rebuild — the cached
+   * instance must never survive its own failed turn into the next send.
+   */
+  lastTurnFailure?: { code?: string; at: number }
   // Whether this session is hidden from session list (e.g., mini edit sessions)
   hidden?: boolean
   branchFromMessageId?: string
@@ -11386,6 +11398,10 @@ export class SessionManager implements ISessionManager {
       let resolvedAgent: AgentBackend | null = null
       await this.withQuestionStateLock(sessionId, async () => {
         if (this.sessions.get(sessionId) !== managed) return
+        // POO-247: dispose a cached agent whose last turn failed (any error
+        // class) or whose runtime is dead, so the getOrCreateAgent below
+        // rebuilds it fresh from the session's current connection.
+        await this.recoverAgentAfterTurnFailure(managed)
         resolvedAgent = await this.getOrCreateAgent(managed)
       })
       if (resolvedAgent === null) {
@@ -12246,6 +12262,48 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-247: prompt-path recovery fallback, evaluated right before
+   * `getOrCreateAgent` inside the question-state lock. When the LAST turn
+   * ended with an error outcome (`lastTurnFailure` — class-agnostic: billing,
+   * subprocess death, service errors, anything) or the cached agent's own
+   * runtime reports itself dead (`isRuntimeHealthy`), the cached instance is
+   * torn down with the SAME bounded disposal every other recreate path uses,
+   * and `getOrCreateAgent` then constructs a fresh backend from the session's
+   * CURRENT connection. The rebuilt agent continues the SAME persisted
+   * session: `constructAgentUnlocked` passes `managed.sdkSessionId` in its
+   * session config — the identical contract attemptAuthRetry relies on when
+   * it nulls `managed.agent` and retries.
+   *
+   * This is the wedge fix: a session whose turn died mid-flight (e.g. an
+   * upstream 402, a subprocess crash) used to keep the cached instance, so
+   * every later send failed instantly WITHOUT reaching billing or the
+   * gateway. A successful turn never writes the flag and a healthy runtime
+   * never triggers disposal — healthy-session reuse is untouched (REC-04).
+   */
+  private async recoverAgentAfterTurnFailure(managed: ManagedSession): Promise<void> {
+    // Serialized against any in-flight runtime refresh on this session (same
+    // contract as getOrCreateAgent, which runs right after under its own
+    // acquisition — the non-reentrant lock is never held across both).
+    await this.withAgentRuntimeLifecycleLock(managed, async () => {
+      const failure = managed.lastTurnFailure
+      const runtimeDead = managed.agent?.isRuntimeHealthy?.() === false
+      if (!failure && !runtimeDead) return
+      const reason = failure
+        ? `turn-failure recovery (code: ${failure.code ?? 'unclassified'})`
+        : 'unusable agent runtime recovery'
+      sessionLog.info(`Rebuilding agent runtime for session ${managed.id} before next prompt: ${reason}`)
+      if (managed.agent) {
+        // Strict disposal: if teardown fails the error propagates into the
+        // pre-chat bootstrap catch (which stops processing with 'error' and
+        // re-marks the failure) — a successor is never built over retained
+        // faces, and the flag stays set for the next retry.
+        await this.disposeManagedAgentRuntime(managed, reason)
+      }
+      managed.lastTurnFailure = undefined
+    })
+  }
+
+  /**
    * Attempt auth retry: refresh token, destroy agent, resend last message.
    * Shared by both typed_error and plain error auth-retry paths.
    * Returns true if retry was initiated, false if conditions not met.
@@ -12374,6 +12432,16 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-247: an 'error' cleanup is a turn that ended in failure — every
+    // caller of this path (chat-loop exceptions, pre-chat bootstrap failures,
+    // replay failures) must leave the failure marked so the next prompt
+    // rebuilds the agent runtime instead of reusing a possibly-broken one.
+    // Handled error EVENTS were already marked in processEvent (they end the
+    // turn as 'complete'); interrupts/completes never write this.
+    // A typed failure code recorded earlier in the turn is preserved.
+    if (reason === 'error') {
+      managed.lastTurnFailure = { code: managed.lastTurnFailure?.code, at: Date.now() }
+    }
     // POO-265 U3a (decision E): the turn's browser-control authority dies with
     // the turn — a lingering taken_over / stopped mode never survives cleanup
     // (the next turn additionally resets at start). The reference is dropped
@@ -16588,6 +16656,12 @@ export class SessionManager implements ISessionManager {
           break
         }
 
+        // POO-247: this turn ends with an error outcome — mark it so the next
+        // prompt rebuilds the agent runtime instead of reusing the instance
+        // that just failed (class-agnostic; the auth-retry path above opted
+        // out because it manages its own teardown).
+        managed.lastTurnFailure = { at: Date.now() }
+
         // AgentEvent uses `message` not `error`
         const errorMessage: Message = {
           id: generateMessageId(),
@@ -16629,6 +16703,13 @@ export class SessionManager implements ISessionManager {
           // Don't add error message or send to renderer - we're handling it via retry
           break
         }
+
+        // POO-247: this turn ends with an error outcome — record the failure
+        // class so the next prompt rebuilds the agent runtime instead of
+        // reusing the instance that just failed (the auth-retry path above
+        // opted out because attemptAuthRetry already tears the agent down and
+        // retries with a fresh one).
+        managed.lastTurnFailure = { code: event.error.code, at: Date.now() }
 
         // Build rich error message with all diagnostic fields for persistence and UI display
         const typedErrorMessage: Message = {

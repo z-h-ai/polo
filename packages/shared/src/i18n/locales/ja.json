@@ -1190,6 +1190,8 @@
   "errors.retryLoadingSessions": "セッション一覧を再読み込み",
   "errors.sessionMigrating": "この会話は整理中です。しばらくしてからもう一度お試しください",
   "errors.sessionNotFound": "セッションが見つかりません",
+  "errors.sessionWorkerExitedMessage": "このセッションの AI ワーカーが予期せず終了しました。会話の内容は失われていません。再試行すると再構築されます。失敗が続く場合は Polo AI を再起動してください。",
+  "errors.sessionWorkerExitedTitle": "セッションのバックエンドが終了しました",
   "errors.technicalDetails": "技術詳細",
   "fileViewer.clickToView": "チャット内のファイルパスをクリックすると、ここに表示されます",
   "fileViewer.errorLoading": "ファイルの読み込みエラー",

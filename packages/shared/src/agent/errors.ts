@@ -11,6 +11,7 @@
 
 import type { ErrorCode } from '@polo-ai/core/types';
 import { getProviderMetadata } from '../config/provider-metadata.ts';
+import { i18n } from '../i18n';
 
 export type { ErrorCode };
 
@@ -261,6 +262,20 @@ const ERROR_DEFINITIONS: Record<ErrorCode, Omit<AgentError, 'code' | 'originalEr
     canRetry: true,
     retryDelayMs: 1000,
   },
+  // POO-247: LOCAL lifecycle failure — the session's own backend worker died.
+  // This must never be presented as an upstream 5xx "Service Error": retrying
+  // rebuilds the worker, it does not wait for a remote recovery.
+  session_worker_exited: {
+    title: 'Session Backend Exited',
+    message:
+      'The AI worker behind this session exited unexpectedly. Your conversation is safe — ' +
+      'retrying will rebuild it. If retrying keeps failing, restart Polo AI.',
+    actions: [
+      { key: 'r', label: 'Retry', action: 'retry' },
+    ],
+    canRetry: true,
+    retryDelayMs: 1000,
+  },
   unknown_error: {
     title: 'Error',
     message: 'Something went wrong. If this persists, check the provider status page or retry.',
@@ -270,6 +285,57 @@ const ERROR_DEFINITIONS: Record<ErrorCode, Omit<AgentError, 'code' | 'originalEr
     canRetry: true,
   },
 };
+
+/**
+ * POO-247: substring fingerprints of LOCAL worker lifecycle failures — the
+ * session's own subprocess/worker died. These are matched BEFORE any
+ * upstream-5xx or generic "service" fallback so a dead local worker is never
+ * presented as a remote outage (the user's retries produced zero network
+ * traffic while every send reported "Service Error").
+ */
+const SESSION_WORKER_EXIT_PATTERNS = [
+  'exited with code',
+  'process exited',
+  'subprocess exited',
+  'subprocess error',
+  'worker exited',
+] as const;
+
+export function isSessionWorkerExitText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return SESSION_WORKER_EXIT_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+/**
+ * POO-247: localized AgentError for a dead session worker. The catalog entry
+ * stays the English fallback (mode-manager.ts:localizedBlockReason pattern):
+ * resolve through the shared i18n instance when the host process initialized
+ * it, fall back to the catalog copy otherwise — never surface a bare i18n key.
+ * The raw exit text rides `originalError` (and the technical-details panel) so
+ * the renderer's 「显示技术详情」 keeps the diagnostics.
+ */
+export function sessionWorkerExitedError(originalError: string): AgentError {
+  const definition = ERROR_DEFINITIONS.session_worker_exited;
+  const localize = (key: string, fallback: string): string => {
+    try {
+      const translated: unknown = i18n.t(key, { defaultValue: fallback });
+      if (typeof translated === 'string' && translated.trim() && translated !== key) return translated;
+    } catch {
+      // i18n not initialized in this process — use the English catalog copy.
+    }
+    return fallback;
+  };
+  return {
+    code: 'session_worker_exited',
+    title: localize('errors.sessionWorkerExitedTitle', definition.title),
+    message: localize('errors.sessionWorkerExitedMessage', definition.message),
+    actions: [...definition.actions],
+    canRetry: definition.canRetry,
+    retryDelayMs: definition.retryDelayMs,
+    originalError: originalError,
+    details: [originalError],
+  };
+}
 
 /**
  * Extract all error messages from an error object, including nested causes.
@@ -391,8 +457,15 @@ export function parseError(
   // Detect error type from message/status
   let code: ErrorCode = 'unknown_error';
 
+  // POO-247: LOCAL lifecycle failures (the session's own worker/subprocess
+  // died) must be classified BEFORE every upstream substring fallback —
+  // including the 5xx checks below — so exit texts are never mislabeled as a
+  // remote "Service Error" (or as an auth error by the old exit-branch
+  // heuristic that used to live near the bottom of this chain).
+  if (isSessionWorkerExitText(lowerMessage)) {
+    code = 'session_worker_exited';
   // Check for OpenRouter data policy errors first (these contain "no endpoints" which could confuse other checks)
-  if (lowerMessage.includes('data policy') || lowerMessage.includes('privacy')) {
+  } else if (lowerMessage.includes('data policy') || lowerMessage.includes('privacy')) {
     code = 'data_policy_error';
   // Check for model-specific errors (OpenRouter, etc.)
   // Tool support errors must be checked BEFORE model errors since tool errors often contain "model"
@@ -443,14 +516,6 @@ export function parseError(
     (lowerMessage.includes('exceed') || lowerMessage.includes('too large'))
   ) {
     code = 'image_too_large';
-  } else if (lowerMessage.includes('exited with code') || lowerMessage.includes('process exited')) {
-    // SDK subprocess crashed - likely auth/setup issue
-    // Check if the error contains more specific info
-    if (lowerMessage.includes('api') || lowerMessage.includes('key') || lowerMessage.includes('credential')) {
-      code = 'invalid_api_key';
-    } else {
-      code = 'service_error';
-    }
   } else if (lowerMessage.includes('invalid_request_error') || lowerMessage.includes('400 ')) {
     // Generic Anthropic-style API validation failures (cache_control ordering, malformed
     // payloads, etc.). Lands here only after all the more specific branches above have
@@ -480,6 +545,14 @@ export function parseError(
       originalError: errorMessage,
       providerInfo,
     };
+  }
+
+  // POO-247: a session-worker exit surfaces through the shared localized
+  // builder so every classification site (parseError, Pi parse/exit paths)
+  // carries identical copy and keeps the raw exit text in the technical
+  // details.
+  if (code === 'session_worker_exited') {
+    return { ...sessionWorkerExitedError(errorMessage), providerInfo };
   }
 
   // For model_no_tool_support errors, try to extract the model name for a more helpful message

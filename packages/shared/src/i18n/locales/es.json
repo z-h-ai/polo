@@ -1190,6 +1190,8 @@
   "errors.retryLoadingSessions": "Reintentar cargar sesiones",
   "errors.sessionMigrating": "Esta conversación se está reorganizando; inténtalo de nuevo en un momento",
   "errors.sessionNotFound": "Sesión no encontrada",
+  "errors.sessionWorkerExitedMessage": "El proceso de IA de esta sesión se cerró inesperadamente. Tu conversación está a salvo: al reintentar se reconstruirá. Si sigue fallando, reinicia Polo AI.",
+  "errors.sessionWorkerExitedTitle": "El backend de la sesión se cerró",
   "errors.technicalDetails": "Detalles técnicos",
   "fileViewer.clickToView": "Haz clic en una ruta de archivo en el chat para verlo aquí",
   "fileViewer.errorLoading": "Error al cargar archivo",

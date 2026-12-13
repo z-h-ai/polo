@@ -158,7 +158,7 @@ import { homedir } from 'os';
 // Session storage (plans folder path)
 
 // Error typing
-import { parseError, type AgentError } from './errors.ts';
+import { isSessionWorkerExitText, parseError, sessionWorkerExitedError, type AgentError } from './errors.ts';
 
 // Centralized PreToolUse pipeline
 import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool-use.ts';
@@ -244,6 +244,11 @@ export class PiAgent extends BaseAgent {
   private subprocessReady: Promise<void> | null = null;
   private subprocessReadyResolve: (() => void) | null = null;
   private invocationCredentialProxy: InvocationCredentialProxy | null = null;
+  // POO-247: set when the subprocess died or errored ON ITS OWN (exit/error
+  // events) — an intentionally-killed subprocess (destroy/killSubprocess)
+  // never sets it. `isRuntimeHealthy` reports on this so the session layer
+  // can rebuild the cached agent instead of failing the next turn locally.
+  private unexpectedSubprocessExit: boolean = false;
 
   // Pi session ID (managed by subprocess, reported back)
   private piSessionId: string | null = null;
@@ -507,6 +512,8 @@ export class PiAgent extends BaseAgent {
 
     this.debug(`Spawning Pi subprocess: ${nodePath} ${piServerPath}`);
     this.resetSubprocessErrorDedup();
+    // POO-247: a fresh spawn is a healthy runtime — clear any earlier death mark.
+    this.unexpectedSubprocessExit = false;
 
     // Set up ready promise before spawning
     this.subprocessReady = new Promise<void>((resolve) => {
@@ -614,7 +621,13 @@ export class PiAgent extends BaseAgent {
     child.on('error', (error) => {
       this.debug(`Subprocess error: ${error.message}`);
       this.resetSubprocessErrorDedup();
-      this.eventQueue.enqueue({ type: 'error', message: `Pi subprocess error: ${error.message}` });
+      // POO-247: a spawn/runtime failure is a LOCAL lifecycle failure — classify
+      // it honestly (session_worker_exited) instead of a bare error string.
+      this.unexpectedSubprocessExit = true;
+      this.eventQueue.enqueue({
+        type: 'typed_error',
+        error: sessionWorkerExitedError(`Pi subprocess error: ${error.message}`),
+      });
       this.eventQueue.complete();
     });
 
@@ -2171,18 +2184,28 @@ export class PiAgent extends BaseAgent {
   private handleSubprocessExit(code: number | null, signal: string | null): void {
     this.debug(`Pi subprocess exited: code=${code}, signal=${signal}`);
 
+    // POO-247: an intentional teardown (killSubprocess / killSubprocessGracefully)
+    // nulls the handle BEFORE the child's exit event arrives — a non-null handle
+    // at exit entry means the subprocess died ON ITS OWN.
+    const intentionalTeardown = this.subprocess === null;
+
     this.subprocess = null;
     this.readline = null;
     this.resetSubprocessErrorDedup();
     this.subprocessReady = null;
     this.subprocessReadyResolve = null;
+    this.unexpectedSubprocessExit = !intentionalTeardown;
 
     // If we were processing, emit error + complete
     if (this._isProcessing) {
       const exitReason = signal ? `signal ${signal}` : `code ${code}`;
+      // POO-247: the session's OWN worker died mid-turn — a local lifecycle
+      // failure, not an upstream outage. Classify it honestly
+      // (session_worker_exited) so the user's retry rebuilds the worker
+      // instead of waiting out a "Service Error" that never resolves.
       this.eventQueue.enqueue({
-        type: 'error',
-        message: `Pi subprocess exited unexpectedly (${exitReason})`,
+        type: 'typed_error',
+        error: sessionWorkerExitedError(`Pi subprocess exited unexpectedly (${exitReason})`),
       });
       this.eventQueue.complete();
     }
@@ -2793,6 +2816,15 @@ export class PiAgent extends BaseAgent {
     return this._isProcessing;
   }
 
+  /**
+   * POO-247: the runtime is unhealthy once the subprocess died on its own
+   * (exit/error events). The session layer rebuilds the agent instead of
+   * sending the next prompt into a dead worker.
+   */
+  isRuntimeHealthy(): boolean {
+    return !this.unexpectedSubprocessExit;
+  }
+
   async abort(reason?: string): Promise<void> {
     // Fire Stop hook event (fire-and-forget)
     this.emitAutomationEvent('Stop', { hook_event_name: 'Stop' });
@@ -3165,6 +3197,14 @@ export class PiAgent extends BaseAgent {
    */
   private parsePiError(error: Error): AgentError {
     const errorMessage = error.message.toLowerCase();
+
+    // POO-247: LOCAL lifecycle failures must be classified BEFORE every
+    // upstream fallback below — the 5xx/'service' branches especially. A dead
+    // worker's exit text is a local fact: retrying rebuilds the worker, it
+    // does not wait for a remote recovery.
+    if (isSessionWorkerExitText(errorMessage)) {
+      return sessionWorkerExitedError(error.message);
+    }
 
     // Auth errors
     if (

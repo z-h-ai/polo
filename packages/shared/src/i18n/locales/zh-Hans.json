@@ -1190,6 +1190,8 @@
   "errors.retryLoadingSessions": "重试加载会话",
   "errors.sessionMigrating": "这条对话正在整理，请稍后重试",
   "errors.sessionNotFound": "未找到会话",
+  "errors.sessionWorkerExitedMessage": "本会话的 AI 后端进程意外退出。对话内容不会丢失，重试即可重建；如果重试仍失败，请重启 Polo AI。",
+  "errors.sessionWorkerExitedTitle": "会话后端已退出",
   "errors.technicalDetails": "技术详情",
   "fileViewer.clickToView": "点击聊天中的文件路径在此查看",
   "fileViewer.errorLoading": "加载文件出错",

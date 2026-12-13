@@ -587,6 +587,7 @@ export type ErrorCode =
   | 'queued_message_replay_failed'  // A message queued during an active turn could not be auto-replayed (#616)
   | 'sdk_binary_missing'     // SDK subprocess binary not present on disk (incomplete bundle)
   | 'sdk_cwd_missing'        // SDK subprocess cwd not present on disk (stale cross-machine import)
+  | 'session_worker_exited'  // POO-247: the session's LOCAL backend worker (subprocess) died — a local lifecycle failure, never an upstream 5xx
   | 'unknown_error';
 
 /**
