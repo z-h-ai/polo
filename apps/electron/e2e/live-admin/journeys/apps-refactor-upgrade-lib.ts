@@ -124,15 +124,19 @@ export const UPGRADE_SELECTORS = {
   /**
    * 顶层页签条里的普通页签（2026-12-12 dev@f12b7cec4 起的页签标识）：每个普通页签固定
    * `data-testid="topbar-tab"`，带 data-tab-id / data-tab-type / data-active；单例页签
-   * （支付中心等）保留各自专用 testid，不带 topbar-tab。从首页「打开」或「保存到本机」
-   * 打开的应用页签 data-tab-id = `gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX）。
-   * 判定只按 data 属性对号，不依赖类名或标题文字。
+   * （支付中心等）保留各自专用 testid，不带 topbar-tab。两种应用页签身份（源码事实）：
+   * 本机应用（保存到本机）data-tab-id = `gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX）；
+   * 空间保存行走 ProductSpaceAppLaunchBridge，data-tab-id = `product-space-app-<uuid>`
+   * （每次随机，不能当身份），只能按 前缀 + data-tab-type="webapp" + 页签标题==应用名 对号。
    */
   topbarTab: '[data-testid="topbar-tab"]',
-  /** 顶层应用页签（不限激活）。 */
-  topbarAppTab: (appId: string) => `[data-testid="topbar-tab"][data-tab-id="gen-ui-app-${appId}"]`,
-  /** 顶层应用页签且为当前页签（data-active="true"）。 */
-  topbarActiveAppTab: (appId: string) => `[data-testid="topbar-tab"][data-tab-id="gen-ui-app-${appId}"][data-active="true"]`,
+  /**
+   * 通用确认框（components/ui/confirm-dialog.tsx；安装路径 POO-237 不弹它，只作兜底观察）。
+   * 两种应用页签的对号规则不在选择器里（id 前缀 + 标题全等的组合选择器写不出全等），
+   * 在纯函数 matchTopbarTabs 里，读者采集原始页签清单后套用。
+   */
+  confirmDialog: '[data-testid="confirm-dialog"], [role="dialog"], [role="alertdialog"]',
+  confirmDialogAction: '[data-testid="confirm-dialog-action"]',
   projectCard: (projectId: string) => `[data-testid="home-project-card"][data-product-space-id="${projectId}"]`,
   /** 右栏页签（页签 id 是 canvas:<sessionId>:<appId>，只能前缀匹配）。 */
   paneTabFor: (sessionId: string, appId: string) => `[data-testid^="browser-area-tab-canvas:${sessionId}:${appId}"]`,
@@ -605,17 +609,32 @@ export interface AppOpenTargetFact {
 }
 
 /**
+ * 顶层应用页签的身份匹配方式（源码事实，两套对号规则）：
+ * - 本机应用（会话里点过「保存到本机」）：TabShell openApp 建固定 id 的页签，
+ *   `data-tab-id = gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX），按属性精确对号；
+ * - 空间保存行（HomePage.handleOpenMyApp → ProductSpaceAppLaunchBridge）：页签
+ *   `id = createTabId('product-space-app')`（每次随机，不能当身份），data-tab-type="webapp"、
+ *   标题 = 应用名——只能按 前缀 `product-space-app-` + 类型 + 标题==期望应用名 对号，
+ *   且要求该匹配在页签条里唯一（同名多条 → 无法确定，记 not_run）。
+ */
+export type AppOpenTabIdentity =
+  | { kind: 'gen-ui-app'; appId: string }
+  | { kind: 'product-space-app'; title: string }
+
+/**
  * 顶层页签条事实（页签标识来自 dev@f12b7cec4：普通页签固定 `data-testid="topbar-tab"`，
- * 带 data-tab-id / data-tab-type / data-active；从首页「打开」或「保存到本机」打开的
- * 应用页签 data-tab-id = `gen-ui-app-<appId>`）。
+ * 带 data-tab-id / data-tab-type / data-active）。匹配按 AppOpenTabIdentity 的规则
+ * 在读者里算好，判定只消费结果。
  */
 export interface AppOpenTopTabFact {
   /** 页面里读得到 topbar-tab 页签；读不到 = 构建不带页签标识 → not_run。 */
   strip_readable: boolean
-  /** 应用页签在（不限激活）。 */
-  app_tab_present: boolean
-  /** 应用页签是当前页签（data-active="true"）。 */
-  app_tab_active: boolean
+  /** 按 identity 规则对上的应用页签（data-tab-id 清单）。 */
+  matched_tab_ids: string[]
+  /** 对上的页签里 data-active="true" 的个数。 */
+  active_matched_count: number
+  /** 对号无法唯一（空间路径：同名应用页签多条）→ 该步记 not_run，不判 failed。 */
+  identity_ambiguous: boolean
 }
 
 /** 「打开」点击后的 DOM 事实。 */
@@ -648,8 +667,10 @@ export interface AppOpenJudgment {
   passed: boolean
   /** 哪条路径通过：'top_tab'（顶层应用页签 + 目标证据）| 'pane_tab'（右栏页签 + 载体 + webview）| null。 */
   via: 'top_tab' | 'pane_tab' | null
-  /** 读不到顶层页签条（构建不带页签标识）且右栏路径也不成立 → 无法判定，记 not_run（不判 failed）。 */
+  /** 无法判定（页签条读不到 / 应用页签对号不唯一）且右栏路径也不成立 → 记 not_run（不判 failed）。 */
   not_run: boolean
+  /** not_run 的两档机器码：页签条读不到 / 同名应用页签多条（空间路径）。 */
+  not_run_code: 'TOPBAR_TAB_STRIP_NOT_READABLE' | 'SPACE_TAB_AMBIGUOUS' | null
   not_run_reason: string | null
   top_tab_active: boolean
   pane_tab_active: boolean
@@ -665,49 +686,70 @@ const APP_OPEN_TARGET_TYPES = new Set(['webview', 'page', 'iframe'])
 const matchesAppNeedle = (fact: AppOpenTargetFact, appId: string): boolean =>
   APP_OPEN_TARGET_TYPES.has(fact.type) && fact.url.includes(`/genui-apps/${appId}/index.html`)
 
+const identityRuleText = (identity: AppOpenTabIdentity): string => identity.kind === 'gen-ui-app'
+  ? `data-tab-id=gen-ui-app-${identity.appId}`
+  : 'data-tab-id 以 product-space-app- 开头 + data-tab-type=webapp + 页签标题==应用名'
+
 /**
- * 「打开」点击前后的判定（纯函数，单测覆盖；首页本机项与空间保存行共用一套规则）。
+ * 「打开」点击前后的判定（纯函数，单测覆盖；首页本机项与空间保存行共用一套规则，
+ * 按 AppOpenTabIdentity 分两种页签身份）。
  * 通过 = 两条路径二选一，且没有错误 toast：
- * (a) 顶层应用页签存在且为当前页签（`[data-testid="topbar-tab"][data-tab-id="gen-ui-app-<appId>"]
- *     [data-active="true"]`，按 data 属性对号），并且有 webview 目标加载了该应用——
- *     URL 命中 `/genui-apps/<appId>/index.html` 的目标在（新目标，或点击前就在——它的
- *     guest 健康由调用方另查、必须通过才算），或点击后**新**出现的目标（target_id 不在
- *     点击前清单里）的 guest 文档标题命中应用标题（空间应用从首页打开走运行时 http URL，
- *     不带 /genui-apps/ 路径，只能靠 guest 标题对号）；
+ * (a) 顶层应用页签按身份规则对上且唯一、且是当前页签（data-active="true"），并且有目标证据：
+ *     - gen-ui-app（本机应用）：URL 命中 `/genui-apps/<appId>/index.html` 的目标在
+ *       （新目标，或点击前就在——它的 guest 健康由调用方另查、必须通过才算），
+ *       或点击后**新**出现目标的 guest 文档标题命中；
+ *     - product-space-app（空间保存行）：地址是本机运行时 `http://127.0.0.1:<port>/…` 或
+ *       web_url，没有 /genui-apps/ 路径——接受「点击后新出现的 webview/page 目标」或
+ *       「附着目标的 guest 文档标题命中」（复用已有页签、没有新目标时就靠后者）；
+ *       guest 健康由调用方另查且必须通过。
  * (b) 右栏应用页签激活（browser-area-tab-*）+ 原生载体在 + 可见 webview 命中。
- * 两条都不成立：读不到任何 topbar-tab → not_run（构建不带页签标识，不判 failed）；
- * 否则 failed。
+ * 都不成立：同名应用页签多条（空间路径对号不唯一）→ not_run（SPACE_TAB_AMBIGUOUS）；
+ * 读不到任何 topbar-tab → not_run（TOPBAR_TAB_STRIP_NOT_READABLE）；两者都不判 failed。
  */
 export function judgeAppOpen(
   before: AppOpenTargetFact[],
   after: AppOpenTargetFact[],
-  app: { appId: string; title: string },
+  app: { appId: string; title: string; tabIdentity: AppOpenTabIdentity },
   dom: AppOpenDomFact,
   toasts: AppOpenToastFact[],
   guest: AppOpenGuestFact | null = null,
 ): AppOpenJudgment {
   const beforeIds = new Set(before.map((t) => t.target_id))
-  const needleTargets = after.filter((t) => matchesAppNeedle(t, app.appId))
+  const identity = app.tabIdentity
+  const genUi = identity.kind === 'gen-ui-app'
+  // 顶层应用页签：按身份规则对上恰好一条，且它是当前页签。
+  const appTabActive = dom.top_tab.matched_tab_ids.length === 1 && dom.top_tab.active_matched_count > 0
+  // 目标证据：gen-ui 按 /genui-apps/ 路径对号；空间没有该路径，按「新目标或 guest 标题命中」。
+  const needleTargets = genUi ? after.filter((t) => matchesAppNeedle(t, app.appId)) : []
   const targetSeen = needleTargets.length > 0
   const newNeedle = needleTargets.find((t) => !beforeIds.has(t.target_id)) ?? null
-  const newTargetSeen = newNeedle !== null
+  const newAppTypeTarget = after.find((t) => APP_OPEN_TARGET_TYPES.has(t.type) && !beforeIds.has(t.target_id)) ?? null
+  const newTargetSeen = genUi ? newNeedle !== null : newAppTypeTarget !== null
   const errorToast = toasts.some((t) => t.type === 'error' || APP_LOAD_ERROR_PATTERN.test(t.text))
   const errorToastNote = errorToast
     ? toasts.filter((t) => t.type === 'error' || APP_LOAD_ERROR_PATTERN.test(t.text)).map((t) => t.text.slice(0, 40)).join('、')
     : '无'
   const paneTabEvidence = dom.active_tab_title_hit && dom.native_surface && dom.visible_webview_hit
-  // 语义新目标：点击后新出现的 webview/page 目标，其 guest 文档标题命中应用标题。
+  // guest 文档标题命中（附着目标须是 webview/page 类型）。复用已有页签（无新目标）就靠它。
   const guestOnAppTypeTarget = Boolean(guest?.target_id
     && after.some((t) => t.target_id === guest.target_id && APP_OPEN_TARGET_TYPES.has(t.type)))
-  const guestTitleHitOnNew = Boolean(
-    guest && guest.title_seen && guestOnAppTypeTarget && guest.target_id !== null && !beforeIds.has(guest.target_id))
-  const topTabEvidence = dom.top_tab.app_tab_active && (targetSeen || guestTitleHitOnNew)
-  const matchedUrlTail = newNeedle ? newNeedle.url.slice(-120) : null
+  const guestTitleHit = Boolean(guest && guest.title_seen && guestOnAppTypeTarget)
+  const guestTitleHitOnNew = Boolean(guestTitleHit && guest?.target_id && !beforeIds.has(guest.target_id))
+  const targetEvidence = genUi ? (targetSeen || guestTitleHitOnNew) : (newTargetSeen || guestTitleHit)
+  const topTabEvidence = appTabActive && targetEvidence
+  const matchedUrlTail = newNeedle ? newNeedle.url.slice(-120) : (newAppTypeTarget && !genUi ? newAppTypeTarget.url.slice(-120) : null)
+  const tabNote = `顶层应用页签=${dom.top_tab.matched_tab_ids.length}个（规则=${identityRuleText(identity)}），其中当前激活=${dom.top_tab.active_matched_count}个，页签条=${dom.top_tab.strip_readable ? '可读' : '读不到'}`
+  const targetNote = genUi
+    ? `应用目标（/genui-apps/ 路径）=${targetSeen ? '在' : '缺'}（新=${newTargetSeen ? '在' : '缺'}${newNeedle ? `，${newNeedle.url.slice(-100)}` : ''}）；新目标 guest 标题命中=${guestTitleHitOnNew ? '是' : '否'}`
+    : `应用目标（本机运行时/web_url）=${newTargetSeen ? '有新目标' : '无新目标'}${newAppTypeTarget ? `（${newAppTypeTarget.url.slice(-100)}）` : ''}；guest 文档标题命中（复用已有页签的证据）=${guestTitleHit ? '是' : '否'}`
+  const guestNote = guest
+    ? (guestOnAppTypeTarget ? '' : '（guest 未附着到 webview/page 目标）')
+    : '（未附着 guest）'
   const base = {
     via: (topTabEvidence ? 'top_tab' : paneTabEvidence ? 'pane_tab' : null) as 'top_tab' | 'pane_tab' | null,
-    top_tab_active: dom.top_tab.app_tab_active,
+    top_tab_active: appTabActive,
     pane_tab_active: paneTabEvidence,
-    target_seen: targetSeen,
+    target_seen: genUi ? targetSeen : newTargetSeen || Boolean(guestTitleHit),
     new_target_seen: newTargetSeen,
     error_toast: errorToast,
   }
@@ -717,13 +759,26 @@ export function judgeAppOpen(
       matched_url_tail: matchedUrlTail,
       passed: !errorToast,
       not_run: false,
+      not_run_code: null,
       not_run_reason: null,
       observed: [
         `右栏页签激活+原生载体+可见 webview 命中「${app.title}」=是（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）`,
-        `顶层应用页签当前且激活=${dom.top_tab.app_tab_active ? '是' : '否'}（页签条=${dom.top_tab.strip_readable ? '可读' : '读不到'}，页签在场=${dom.top_tab.app_tab_present ? '是' : '否'}）`,
-        `应用目标=${targetSeen ? '在' : '缺'}（新=${newTargetSeen ? '在' : '缺'}${newNeedle ? `，${newNeedle.url.slice(-100)}` : ''}）；新目标 guest 标题命中=${guestTitleHitOnNew ? '是' : '否'}`,
+        tabNote,
+        targetNote,
         `错误 toast=${errorToastNote}`,
       ].join('；'),
+    }
+  }
+  if (dom.top_tab.identity_ambiguous) {
+    return {
+      ...base,
+      matched_url_tail: matchedUrlTail,
+      passed: false,
+      via: null,
+      not_run: true,
+      not_run_code: 'SPACE_TAB_AMBIGUOUS',
+      not_run_reason: `顶层页签条里同名应用页签多条（product-space-app- 前缀且标题都是「${app.title}」），无法唯一对号${errorToast ? `；错误 toast=${errorToastNote}` : ''}`,
+      observed: `同名应用页签多条（规则=${identityRuleText(identity)}，对上 ${dom.top_tab.matched_tab_ids.length} 个）→ not_run（不判 failed，不确认归属）；${targetNote}；右栏路径=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）；错误 toast=${errorToastNote}`,
     }
   }
   if (!dom.top_tab.strip_readable) {
@@ -733,8 +788,9 @@ export function judgeAppOpen(
       passed: false,
       via: null,
       not_run: true,
+      not_run_code: 'TOPBAR_TAB_STRIP_NOT_READABLE',
       not_run_reason: `构建不带页签标识（页面里没有任何 [data-testid="topbar-tab"]），顶层页签路径无法判定${errorToast ? `；错误 toast=${errorToastNote}` : ''}`,
-      observed: `顶层页签条=读不到（没有任何 topbar-tab 元素）→ not_run（不判 failed）；应用目标=${targetSeen ? '在' : '缺'}（新=${newTargetSeen ? '在' : '缺'}）；右栏路径=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）；错误 toast=${errorToastNote}`,
+      observed: `顶层页签条=读不到（没有任何 topbar-tab 元素）→ not_run（不判 failed）；${targetNote}；右栏路径=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）；错误 toast=${errorToastNote}`,
     }
   }
   return {
@@ -742,10 +798,11 @@ export function judgeAppOpen(
     matched_url_tail: matchedUrlTail,
     passed: topTabEvidence && !errorToast,
     not_run: false,
+    not_run_code: null,
     not_run_reason: null,
     observed: [
-      `顶层应用页签当前且激活=${dom.top_tab.app_tab_active ? '是' : '否'}（页签条=${dom.top_tab.strip_readable ? '可读' : '读不到'}，页签在场=${dom.top_tab.app_tab_present ? '是' : '否'}）`,
-      `应用目标=${targetSeen ? '在' : '缺'}（新=${newTargetSeen ? '在' : '缺'}${newNeedle ? `，${newNeedle.url.slice(-100)}` : ''}）；新目标 guest 标题命中=${guestTitleHitOnNew ? '是' : '否'}${guest && !guestOnAppTypeTarget ? '（guest 未附着到 webview/page 目标）' : guest ? '' : '（未附着 guest）'}`,
+      tabNote,
+      targetNote + guestNote,
       `右栏页签激活+原生载体+可见 webview=否（页签=${dom.active_tab_title_hit ? '见' : '未见'}，载体=${dom.native_surface ? '在' : '缺'}，webview=${dom.visible_webview_hit ? '见' : '未见'}）`,
       `错误 toast=${errorToastNote}`,
     ].join('；'),
@@ -753,18 +810,27 @@ export function judgeAppOpen(
 }
 
 /**
- * 从点击后的目标清单里挑 guest 健康检查的附着对象（纯函数，单测覆盖）：
- * 新出现的应用 URL 目标 → 任一应用 URL 目标 → 新出现的 webview/page 目标
- * （空间应用走运行时 http URL 时的兜底；是否真是该应用由 guest 文档标题裁决）。
+ * 从点击后的目标清单里挑 guest 健康检查的附着对象（纯函数，单测覆盖）。
+ * gen-ui-app 模式：新出现的应用 URL 目标 → 任一应用 URL 目标 → 新出现的 webview/page 目标。
+ * product-space-app 模式：地址是本机运行时 `http://127.0.0.1:<port>/…` 或 web_url，
+ * 没有 /genui-apps/ 路径——新出现的应用 URL 目标（兼容未来）→ 任一应用 URL 目标 →
+ * 新出现的 webview/page 目标（fresh launch）→ 任一 `http://127.0.0.1:` 目标（复用已有
+ * 页签时没有新目标，就附着它）；是否真是该应用由 guest 文档标题裁决。
  */
-export function pickAppOpenGuestFact(before: AppOpenTargetFact[], after: AppOpenTargetFact[], appId: string): AppOpenTargetFact | null {
+export function pickAppOpenGuestFact(
+  before: AppOpenTargetFact[],
+  after: AppOpenTargetFact[],
+  appId: string,
+  identity: AppOpenTabIdentity,
+): AppOpenTargetFact | null {
   const beforeIds = new Set(before.map((t) => t.target_id))
   const isAppType = (t: AppOpenTargetFact): boolean => APP_OPEN_TARGET_TYPES.has(t.type)
   const hasNeedle = (t: AppOpenTargetFact): boolean => isAppType(t) && t.url.includes(`/genui-apps/${appId}/index.html`)
+  const isRuntimeHttp = (t: AppOpenTargetFact): boolean => isAppType(t) && t.url.startsWith('http://127.0.0.1:')
   return after.find((t) => hasNeedle(t) && !beforeIds.has(t.target_id))
     ?? after.find(hasNeedle)
     ?? after.find((t) => isAppType(t) && !beforeIds.has(t.target_id))
-    ?? null
+    ?? (identity.kind === 'product-space-app' ? after.find(isRuntimeHttp) ?? null : null)
 }
 
 // ------------------------------------------------------------------ 纯函数：guest（应用本体）健康判定
@@ -1902,26 +1968,67 @@ export async function readToastFacts(main: CdpSession): Promise<AppOpenToastFact
   })()`)
 }
 
+/** 页签条里一个普通页签的原始读数（属性原样采集，身份匹配在纯函数里做）。 */
+export interface RawTopbarTab {
+  tab_id: string
+  tab_type: string | null
+  /** 页签文字（空白折叠后）；空间路径拿它与应用名做全等比对。 */
+  text: string
+  active: boolean
+}
+
+/** 「打开」点击后的页面原始读数（页签条原样清单 + 右栏/载体/webview 事实）。 */
+export interface RawAppOpenDomFacts {
+  strip_readable: boolean
+  tabs: RawTopbarTab[]
+  active_tab_title_hit: boolean
+  native_surface: boolean
+  visible_webview_hit: boolean
+}
+
 /**
- * 「打开」点击后的 DOM 事实。顶层页签按 data 属性对号（dev@f12b7cec4 起的页签标识：
- * `[data-testid="topbar-tab"]` + `data-tab-id="gen-ui-app-<appId>"` + `data-active`），
- * 不看类名或标题文字；右栏路径沿用 browser-area-tab 激活页签的标题命中；
- * native-canvas-surface 与可见 webview（src 命中应用 index.html）照旧。
+ * 顶层应用页签身份匹配（纯函数，单测覆盖；读者与判定共用这一条规则）：
+ * - gen-ui-app：data-tab-id 精确等于 `gen-ui-app-<appId>`（不看标题文字）；
+ * - product-space-app：data-tab-id 以 `product-space-app-` 开头 + data-tab-type="webapp"
+ *   + 页签文字 == 期望应用名（id 每次随机 `product-space-app-<uuid>`，不能当身份）。
+ * 对上多条（空间路径同名页签）→ identity_ambiguous，判定记 not_run 不点击确认归属。
  */
-export async function readAppOpenDomFacts(main: CdpSession, appId: string, appTitle: string): Promise<AppOpenDomFact> {
-  const appTabSelector = UPGRADE_SELECTORS.topbarAppTab(appId)
-  const activeAppTabSelector = UPGRADE_SELECTORS.topbarActiveAppTab(appId)
-  return evaluate<AppOpenDomFact>(main, `(() => {
+export function matchTopbarTabs(
+  raw: { strip_readable: boolean; tabs: RawTopbarTab[] },
+  identity: AppOpenTabIdentity,
+  appTitle: string,
+): AppOpenTopTabFact {
+  // 标题比对：两侧空白折叠后的全等（读者采集时已折叠一次，这里再折叠保证纯函数独立成立）。
+  const collapse = (value: string): string => value.replace(/\s+/g, ' ').trim()
+  const wanted = collapse(appTitle)
+  const matched = raw.tabs.filter((tab) => identity.kind === 'gen-ui-app'
+    ? tab.tab_id === `gen-ui-app-${identity.appId}`
+    : tab.tab_id.startsWith('product-space-app-') && tab.tab_type === 'webapp' && collapse(tab.text) === wanted)
+  return {
+    strip_readable: raw.strip_readable,
+    matched_tab_ids: matched.map((tab) => tab.tab_id),
+    active_matched_count: matched.filter((tab) => tab.active).length,
+    identity_ambiguous: matched.length > 1,
+  }
+}
+
+/**
+ * 「打开」点击后的 DOM 事实：页签条原样清单 + 右栏 browser-area-tab 标题命中 +
+ * native-canvas-surface + 可见 webview（src 命中应用 index.html，仅 gen-ui 路径用）。
+ * 顶层应用页签的身份匹配在 matchTopbarTabs（纯函数）里做。
+ */
+export async function readAppOpenDomFacts(main: CdpSession, identity: AppOpenTabIdentity, appTitle: string): Promise<AppOpenDomFact> {
+  const raw = await evaluate<RawAppOpenDomFacts>(main, `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
     const visible = (el) => typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent || el.getClientRects().length)
-    const needle = ${JSON.stringify(`/genui-apps/${appId}/index.html`)}
+    const needle = ${JSON.stringify(identity.kind === 'gen-ui-app' ? `/genui-apps/${identity.appId}/index.html` : '')}
     const wanted = ${JSON.stringify(appTitle)}
-    const topbarTabs = document.querySelectorAll('[data-testid="topbar-tab"]')
-    const top_tab = {
-      strip_readable: topbarTabs.length > 0,
-      app_tab_present: Boolean(document.querySelector(${JSON.stringify(appTabSelector)})),
-      app_tab_active: Boolean(document.querySelector(${JSON.stringify(activeAppTabSelector)})),
-    }
+    const tabs = Array.from(document.querySelectorAll('[data-testid="topbar-tab"]')).map((tab) => ({
+      tab_id: tab.getAttribute('data-tab-id') || '',
+      tab_type: tab.getAttribute('data-tab-type'),
+      text: text(tab),
+      active: tab.getAttribute('data-active') === 'true',
+    }))
     let tabHit = false
     for (const tab of document.querySelectorAll('[role="tab"][data-testid^="browser-area-tab-"]')) {
       if (tab.getAttribute('aria-selected') !== 'true') continue
@@ -1932,7 +2039,56 @@ export async function readAppOpenDomFacts(main: CdpSession, appId: string, appTi
     for (const w of document.querySelectorAll('webview')) {
       if ((w.getAttribute('src') || '').includes(needle) && visible(w)) { webviewHit = true; break }
     }
-    return { top_tab, active_tab_title_hit: tabHit, native_surface, visible_webview_hit: webviewHit }
+    return {
+      strip_readable: tabs.length > 0,
+      tabs,
+      active_tab_title_hit: tabHit,
+      native_surface,
+      visible_webview_hit: webviewHit,
+    }
+  })()`)
+  return {
+    top_tab: matchTopbarTabs({ strip_readable: raw.strip_readable, tabs: raw.tabs }, identity, appTitle),
+    active_tab_title_hit: raw.active_tab_title_hit,
+    native_surface: raw.native_surface,
+    visible_webview_hit: raw.visible_webview_hit,
+  }
+}
+
+/**
+ * 安装确认框兜底（只读源码结论：useMemberAppActions.installAndLaunch 走 POO-237 的
+ * **无确认安装**——resolveLaunch → installProductSpaceBundle → 成功 toast → 重 resolve →
+ * launchHandoff.publish，正常流程不弹框；取消静默、失败只 toast）。这里保守兜底：
+ * 页面出现可见确认框（confirm-dialog / role=dialog）时，仅当框内文字包含应用名才点
+ * `[data-testid="confirm-dialog-action"]`；否则一个都不点，原样记录框内文字片段。
+ * 返回的事实原样进 result.json（writePrivateJson 过 redactSecrets）。
+ */
+export interface InstallDialogFact {
+  dialog_seen: boolean
+  clicked: boolean
+  note: string | null
+}
+
+export async function handleInstallConfirmDialog(main: CdpSession, appTitle: string): Promise<InstallDialogFact> {
+  const dialogSelector = UPGRADE_SELECTORS.confirmDialog
+  const actionSelector = UPGRADE_SELECTORS.confirmDialogAction
+  return evaluate<InstallDialogFact>(main, `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const visible = (el) => typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent || el.getClientRects().length)
+    const dialog = Array.from(document.querySelectorAll(${JSON.stringify(dialogSelector)}))
+      .find((el) => visible(el))
+    if (!dialog) return { dialog_seen: false, clicked: false, note: null }
+    const dialogText = text(dialog)
+    const wanted = ${JSON.stringify(appTitle)}
+    if (!dialogText.includes(wanted)) {
+      return { dialog_seen: true, clicked: false, note: '确认框出现但文字不含应用名「' + wanted + '」，不点击（框内文字：' + dialogText.slice(0, 120) + '）' }
+    }
+    const action = dialog.querySelector(${JSON.stringify(actionSelector)})
+    if (!action) {
+      return { dialog_seen: true, clicked: false, note: '确认框文字含应用名「' + wanted + '」但没找到确认按钮（confirm-dialog-action），不点击' }
+    }
+    action.click()
+    return { dialog_seen: true, clicked: true, note: '确认框文字含应用名「' + wanted + '」，已点确认（confirm-dialog-action）' }
   })()`)
 }
 

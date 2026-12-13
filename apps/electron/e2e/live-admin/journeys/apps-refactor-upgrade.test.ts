@@ -37,6 +37,7 @@ import {
   judgeSessionCards,
   judgeUpgradeConclusions,
   localCardTestids,
+  matchTopbarTabs,
   pickAppOpenGuestFact,
   previousRunArchiveTargets,
   readUpgradeRunRecord,
@@ -52,6 +53,8 @@ import {
   type AppOpenDomFact,
   type AppOpenOutcome,
   type AppOpenTargetFact,
+  type AppOpenTopTabFact,
+  type RawTopbarTab,
   type DocsFingerprint,
   type HomeMyAppsJudgment,
   type HomeMyAppsReading,
@@ -438,16 +441,24 @@ describe('稳定轮询（waitForStableRead）：连续两次一致才收，超�
 // ------------------------------------------------------------------ 「打开」点击判定（本机项 / 空间行共用）
 
 describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) / 右栏 (b) / not_run', () => {
-  const APP = { appId: APPS.local, title: APPS.localTitle }
+  const APP = { appId: APPS.local, title: APPS.localTitle, tabIdentity: { kind: 'gen-ui-app' as const, appId: APPS.local } }
+  const SPACE_APP = { appId: APPS.space, title: APPS.spaceTitle, tabIdentity: { kind: 'product-space-app' as const, title: APPS.spaceTitle } }
   const appUrl = `file:///x/genui-apps/${APPS.local}/index.html?poloSession=${SESSION_ID}`
   const mainUrl = 'file:///app/renderer/index.html'
   const runtimeUrl = 'http://127.0.0.1:5173/index.html'
   const t = (type: string, url: string, id: string) => ({ type, url, target_id: id })
+  const topTabOf = (over: Partial<{ strip_readable: boolean; matched_tab_ids: string[]; active_matched_count: number; identity_ambiguous: boolean }> = {}): AppOpenTopTabFact => ({
+    strip_readable: true,
+    matched_tab_ids: [],
+    active_matched_count: 0,
+    identity_ambiguous: false,
+    ...over,
+  })
   const domOf = (
-    top: Partial<{ strip_readable: boolean; app_tab_present: boolean; app_tab_active: boolean }>,
+    top: Partial<AppOpenTopTabFact>,
     rest: Partial<{ active_tab_title_hit: boolean; native_surface: boolean; visible_webview_hit: boolean }> = {},
   ): AppOpenDomFact => ({
-    top_tab: { strip_readable: true, app_tab_present: false, app_tab_active: false, ...top },
+    top_tab: topTabOf(top),
     active_tab_title_hit: false,
     native_surface: false,
     visible_webview_hit: false,
@@ -455,9 +466,10 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
   })
   const cleanTargets = (): AppOpenTargetFact[] => [t('page', mainUrl, 'main')]
 
-  test('(a) 成立：顶层应用页签当前且激活（data 属性对号）+ 应用 URL 目标在 → passed via top_tab', () => {
+  test('(a) gen-ui 成立：本机应用页签（data-tab-id=gen-ui-app-<appId>）当前且激活 + 应用 URL 目标在 → passed via top_tab', () => {
     const after = [...cleanTargets(), t('webview', appUrl, 'guest-new')]
-    const judgment = judgeAppOpen(cleanTargets(), after, APP, domOf({ app_tab_present: true, app_tab_active: true }), [])
+    const dom = domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 1 })
+    const judgment = judgeAppOpen(cleanTargets(), after, APP, dom, [])
     expect(judgment.passed).toBe(true)
     expect(judgment.via).toBe('top_tab')
     expect(judgment.not_run).toBe(false)
@@ -466,12 +478,11 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
     expect(judgment.matched_url_tail).toBe(appUrl.slice(-120))
   })
 
-  test('(a) 语义新目标：页签激活、URL 不带 /genui-apps/（空间应用走运行时 http）、新目标 guest 标题命中 → passed', () => {
+  test('(a) gen-ui 语义新目标：页签激活、URL 不带 /genui-apps/、新目标 guest 标题命中 → passed', () => {
     const after = [...cleanTargets(), t('webview', runtimeUrl, 'rt-new')]
-    const dom = domOf({ app_tab_present: true, app_tab_active: true })
+    const dom = domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 1 })
     const hit = judgeAppOpen(cleanTargets(), after, APP, dom, [], { target_id: 'rt-new', title_seen: true })
     expect(hit.passed).toBe(true)
-    expect(hit.via).toBe('top_tab')
     // 同一新目标标题没命中 → 目标证据不成立 → 不过。
     const miss = judgeAppOpen(cleanTargets(), after, APP, dom, [], { target_id: 'rt-new', title_seen: false })
     expect(miss.passed).toBe(false)
@@ -485,8 +496,53 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
     expect(nonAppType.passed).toBe(false)
   })
 
+  test('(a) 空间保存行成立：product-space-app- 前缀 + webapp 页签激活 + 新运行时 http 目标 → passed', () => {
+    const after = [...cleanTargets(), t('webview', runtimeUrl, 'rt-new')]
+    const dom = domOf({ matched_tab_ids: ['product-space-app-abc123'], active_matched_count: 1 })
+    const fresh = judgeAppOpen(cleanTargets(), after, SPACE_APP, dom, [])
+    expect(fresh.passed).toBe(true)
+    expect(fresh.via).toBe('top_tab')
+    expect(fresh.new_target_seen).toBe(true)
+    // guest 标题命中也是目标证据（健康在调用方另查必须通过）。
+    const viaGuest = judgeAppOpen(cleanTargets(), after, SPACE_APP, dom, [], { target_id: 'rt-new', title_seen: true })
+    expect(viaGuest.passed).toBe(true)
+  })
+
+  test('(a) 空间保存行复用已有页签：无新目标，页签点击后 data-active=true + guest 标题命中 → passed；标题没命中 → failed', () => {
+    const dom = domOf({ matched_tab_ids: ['product-space-app-reused'], active_matched_count: 1 })
+    const before = [...cleanTargets(), t('webview', runtimeUrl, 'rt-old')]
+    const reused = judgeAppOpen(before, before, SPACE_APP, dom, [], { target_id: 'rt-old', title_seen: true })
+    expect(reused.passed).toBe(true)
+    expect(reused.via).toBe('top_tab')
+    expect(reused.new_target_seen).toBe(false)
+    // 复用路径的 guest 标题没命中 → 目标证据不成立 → 不过（不能只靠页签激活）。
+    const noHit = judgeAppOpen(before, before, SPACE_APP, dom, [], { target_id: 'rt-old', title_seen: false })
+    expect(noHit.passed).toBe(false)
+    // 页签在但没被前置激活（data-active=false）→ 不过。
+    const inactive = judgeAppOpen(before, before, SPACE_APP, domOf({ matched_tab_ids: ['product-space-app-reused'], active_matched_count: 0 }), [], { target_id: 'rt-old', title_seen: true })
+    expect(inactive.passed).toBe(false)
+  })
+
+  test('空间保存行同名页签两条（data-tab-id 每次随机、标题同名）→ not_run（SPACE_TAB_AMBIGUOUS），不判 failed', () => {
+    const dom = domOf({ matched_tab_ids: [], active_matched_count: 0, identity_ambiguous: true })
+    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), SPACE_APP, dom, [])
+    expect(judgment.not_run).toBe(true)
+    expect(judgment.passed).toBe(false)
+    expect(judgment.not_run_code).toBe('SPACE_TAB_AMBIGUOUS')
+    expect(judgment.not_run_reason).toContain('同名应用页签多条')
+    expect(judgment.via).toBeNull()
+  })
+
+  test('空间保存行标题不符（页签条里没有同名的 product-space-app webapp 页签）→ failed（不是 not_run）', () => {
+    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), SPACE_APP, domOf({}), [])
+    expect(judgment.passed).toBe(false)
+    expect(judgment.not_run).toBe(false)
+    expect(judgment.via).toBeNull()
+  })
+
   test('页签激活但没有任何目标证据（URL 与新目标标题都没有）→ 不过（不能只靠页签）', () => {
-    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({ app_tab_present: true, app_tab_active: true }), [])
+    const dom = domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 1 })
+    const judgment = judgeAppOpen(cleanTargets(), cleanTargets(), APP, dom, [])
     expect(judgment.passed).toBe(false)
     expect(judgment.target_seen).toBe(false)
   })
@@ -504,7 +560,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
     expect(judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({}, { ...base, native_surface: false }), []).passed).toBe(false)
     expect(judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({}, { ...base, visible_webview_hit: false }), []).passed).toBe(false)
     expect(judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({}, { ...base, active_tab_title_hit: false }), []).passed).toBe(false)
-    const neither = judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({ app_tab_present: false }), [])
+    const neither = judgeAppOpen(cleanTargets(), cleanTargets(), APP, domOf({}), [])
     expect(neither.passed).toBe(false)
     expect(neither.not_run).toBe(false)
     expect(neither.via).toBeNull()
@@ -515,6 +571,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
     expect(judgment.not_run).toBe(true)
     expect(judgment.passed).toBe(false)
     expect(judgment.via).toBeNull()
+    expect(judgment.not_run_code).toBe('TOPBAR_TAB_STRIP_NOT_READABLE')
     expect(judgment.not_run_reason).toContain('页签标识')
     expect(judgment.observed).toContain('not_run')
   })
@@ -529,7 +586,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
 
   test('点击前就有同应用 guest、页签没激活、右栏不成立 → 不过（旧 guest 不抵通过条件）', () => {
     const before = [...cleanTargets(), t('webview', appUrl, 'guest-old')]
-    const judgment = judgeAppOpen(before, before, APP, domOf({ app_tab_present: true, app_tab_active: false }), [])
+    const judgment = judgeAppOpen(before, before, APP, domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 0 }), [])
     expect(judgment.passed).toBe(false)
     expect(judgment.target_seen).toBe(true)
     expect(judgment.new_target_seen).toBe(false)
@@ -537,7 +594,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
 
   test('错误 toast（data-type=error 或错误文案）→ 不过；良性 toast 不影响', () => {
     const after = [...cleanTargets(), t('webview', appUrl, 'guest-new')]
-    const dom = domOf({ app_tab_present: true, app_tab_active: true })
+    const dom = domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 1 })
     const byType = judgeAppOpen(cleanTargets(), after, APP, dom, [{ type: 'error', text: '打开失败' }])
     expect(byType.passed).toBe(false)
     expect(byType.error_toast).toBe(true)
@@ -549,24 +606,75 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
   })
 })
 
-describe('guest 附着对象挑选（pickAppOpenGuestFact）', () => {
+describe('guest 附着对象挑选（pickAppOpenGuestFact，按身份两套兜底）', () => {
   const mainUrl = 'file:///app/renderer/index.html'
   const t = (type: string, url: string, id: string) => ({ type, url, target_id: id })
+  const genUi = { kind: 'gen-ui-app' as const, appId: APPS.local }
+  const space = { kind: 'product-space-app' as const, title: APPS.spaceTitle }
 
-  test('新应用 URL 目标优先 → 任一应用 URL 目标 → 新 webview（运行时 http）→ null', () => {
+  test('gen-ui 模式：新应用 URL 目标优先 → 任一应用 URL 目标 → 新 webview → null', () => {
     const appUrl = `file:///x/genui-apps/${APPS.local}/index.html`
     const main = t('page', mainUrl, 'main')
-    // 新旧应用目标都在 → 取新的那个。
     const both = [main, t('webview', appUrl, 'guest-old'), t('webview', appUrl, 'guest-new')]
-    expect(pickAppOpenGuestFact([main, t('webview', appUrl, 'guest-old')], both, APPS.local)?.target_id).toBe('guest-new')
-    // 只有旧的应用目标 → 取它（健康检查另查）。
+    expect(pickAppOpenGuestFact([main, t('webview', appUrl, 'guest-old')], both, APPS.local, genUi)?.target_id).toBe('guest-new')
     const oldOnly = [main, t('webview', appUrl, 'guest-old')]
-    expect(pickAppOpenGuestFact(oldOnly, oldOnly, APPS.local)?.target_id).toBe('guest-old')
-    // 没有 /genui-apps/ 目标（空间应用走 http 运行时）→ 取新出现的 webview。
-    const runtime = [main, t('webview', 'http://127.0.0.1:5173/', 'rt-new')]
-    expect(pickAppOpenGuestFact([main], runtime, APPS.local)?.target_id).toBe('rt-new')
+    expect(pickAppOpenGuestFact(oldOnly, oldOnly, APPS.local, genUi)?.target_id).toBe('guest-old')
+    expect(pickAppOpenGuestFact([main], [main], APPS.local, genUi)).toBeNull()
+  })
+
+  test('space 模式：新目标（任意 URL）优先；复用已有页签时没有新目标 → 附着本机运行时 http://127.0.0.1: 目标', () => {
+    const main = t('page', mainUrl, 'main')
+    // fresh：新出现的 http 运行时目标。
+    const fresh = [main, t('webview', 'http://127.0.0.1:5173/', 'rt-new')]
+    expect(pickAppOpenGuestFact([main], fresh, APPS.space, space)?.target_id).toBe('rt-new')
+    // 复用：没有新目标 → 附着任一 http://127.0.0.1: 目标（guest 标题另查裁决）。
+    const reused = [main, t('webview', 'http://127.0.0.1:5173/', 'rt-old')]
+    expect(pickAppOpenGuestFact(reused, reused, APPS.space, space)?.target_id).toBe('rt-old')
     // 什么都没有 → null。
-    expect(pickAppOpenGuestFact([main], [main], APPS.local)).toBeNull()
+    expect(pickAppOpenGuestFact([main], [main], APPS.space, space)).toBeNull()
+  })
+})
+
+describe('顶层应用页签身份匹配（matchTopbarTabs，读者与判定共用的对号规则）', () => {
+  const tab = (over: Partial<RawTopbarTab>): RawTopbarTab => ({ tab_id: '', tab_type: null, text: '', active: false, ...over })
+  const genUi = { kind: 'gen-ui-app' as const, appId: APPS.local }
+  const space = { kind: 'product-space-app' as const, title: APPS.spaceTitle }
+  const raw = (tabs: RawTopbarTab[]): { strip_readable: boolean; tabs: RawTopbarTab[] } => ({ strip_readable: tabs.length > 0, tabs })
+
+  test('gen-ui-app：data-tab-id 精确等于 gen-ui-app-<appId> 才算，不看标题文字', () => {
+    const hit = matchTopbarTabs(raw([tab({ tab_id: `gen-ui-app-${APPS.local}`, tab_type: 'webapp', text: '别的文字', active: true })]), genUi, APPS.localTitle)
+    expect(hit.matched_tab_ids).toEqual([`gen-ui-app-${APPS.local}`])
+    expect(hit.active_matched_count).toBe(1)
+    expect(hit.identity_ambiguous).toBe(false)
+    const miss = matchTopbarTabs(raw([tab({ tab_id: 'gen-ui-app-other-app', tab_type: 'webapp', text: APPS.localTitle })]), genUi, APPS.localTitle)
+    expect(miss.matched_tab_ids).toEqual([])
+  })
+
+  test('product-space-app：前缀 + data-tab-type=webapp + 标题==应用名 三条同时成立才算', () => {
+    const hit = matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'webapp', text: APPS.spaceTitle, active: true })]), space, APPS.spaceTitle)
+    expect(hit.matched_tab_ids).toEqual(['product-space-app-abc'])
+    // 缺任何一条都不算：类型不对 / 标题不符 / 前缀不对。
+    expect(matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'project', text: APPS.spaceTitle })]), space, APPS.spaceTitle).matched_tab_ids).toEqual([])
+    expect(matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'webapp', text: '别的应用' })]), space, APPS.spaceTitle).matched_tab_ids).toEqual([])
+    expect(matchTopbarTabs(raw([tab({ tab_id: 'webapp-xyz', tab_type: 'webapp', text: APPS.spaceTitle })]), space, APPS.spaceTitle).matched_tab_ids).toEqual([])
+    // 标题比对是空白折叠后的全等，不是 includes。
+    expect(matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'webapp', text: `  ${APPS.spaceTitle}  ` })]), space, APPS.spaceTitle).matched_tab_ids).toEqual(['product-space-app-abc'])
+    expect(matchTopbarTabs(raw([tab({ tab_id: 'product-space-app-abc', tab_type: 'webapp', text: `${APPS.spaceTitle} 后缀` })]), space, APPS.spaceTitle).matched_tab_ids).toEqual([])
+  })
+
+  test('同名应用页签两条（id 每次随机、标题同名）→ identity_ambiguous，判定按 not_run 记', () => {
+    const ambiguous = matchTopbarTabs(raw([
+      tab({ tab_id: 'product-space-app-a', tab_type: 'webapp', text: APPS.spaceTitle, active: true }),
+      tab({ tab_id: 'product-space-app-b', tab_type: 'webapp', text: APPS.spaceTitle, active: false }),
+    ]), space, APPS.spaceTitle)
+    expect(ambiguous.identity_ambiguous).toBe(true)
+    expect(ambiguous.matched_tab_ids).toEqual(['product-space-app-a', 'product-space-app-b'])
+    expect(ambiguous.active_matched_count).toBe(1)
+  })
+
+  test('strip_readable 取自原始读数（页签条一个元素都没有 → false）', () => {
+    expect(matchTopbarTabs({ strip_readable: false, tabs: [] }, genUi, APPS.localTitle).strip_readable).toBe(false)
+    expect(matchTopbarTabs(raw([tab({ tab_id: 'home', tab_type: 'home', text: '首页' })]), genUi, APPS.localTitle).strip_readable).toBe(true)
   })
 })
 

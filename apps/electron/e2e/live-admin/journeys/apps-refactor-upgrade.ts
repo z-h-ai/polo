@@ -64,6 +64,7 @@ import {
   fingerprintFile,
   findCanvasTarget,
   gitHeadOf,
+  handleInstallConfirmDialog,
   installWrapper,
   judgeAppOpen,
   judgeDocOverride,
@@ -95,6 +96,8 @@ import {
   updateSessionPointer,
   type AppOpenDomFact,
   type AppOpenGuestFact,
+  type AppOpenTabIdentity,
+  type InstallDialogFact,
   type AppOpenTargetFact,
   type AppOpenToastFact,
   type DocsFingerprint,
@@ -649,34 +652,52 @@ async function cmdVerify(argv: string[]): Promise<void> {
       open_testid: string
       observed?: string
       guest_health?: GuestHealthJudgment
+      /** 轮询期间看到的安装确认框事实（源码事实：安装路径 POO-237 无确认框，出现即兜底记录）。 */
+      install_dialog?: InstallDialogFact
       app_screenshot?: string | null
       main_screenshot?: string | null
       error?: string
     }
     // 「打开」点击后的轮询判定：连接断了就重连再读（共享客户端，只读不关）。
-    // 退出条件：判定已通过 / 读不到页签条（构建不带页签标识，再等也不会变）/ 到期。
-    const pollAppOpen = async (appId: string, appTitle: string, before: AppOpenTargetFact[], timeoutMs = 30_000): Promise<{
+    // 退出条件：判定已通过 / 记 not_run（页签条读不到、同名页签不唯一——再等也不会变）/ 到期。
+    // watchInstallDialog：空间保存行打开可能在轮询期间弹确认框，每次迭代先按
+    // handleInstallConfirmDialog 的规矩处理（文字含应用名才点确认，否则只记录），不吞掉。
+    const pollAppOpen = async (
+      identity: AppOpenTabIdentity,
+      appTitle: string,
+      before: AppOpenTargetFact[],
+      timeoutMs = 30_000,
+      watchInstallDialog = false,
+    ): Promise<{
       judged: ReturnType<typeof judgeAppOpen>
       after: AppOpenTargetFact[]
       dom: AppOpenDomFact
       toasts: AppOpenToastFact[]
+      installDialogs: InstallDialogFact[]
     }> => {
       const deadline = Date.now() + timeoutMs
+      const installDialogs: InstallDialogFact[] = []
       for (;;) {
+        if (watchInstallDialog) {
+          try {
+            const dialog = await handleInstallConfirmDialog(conn.main, appTitle)
+            if (dialog.dialog_seen || dialog.note) installDialogs.push(dialog)
+          } catch { /* 读失败不中断轮询；下一轮再试 */ }
+        }
         let current: { judged: ReturnType<typeof judgeAppOpen>; after: AppOpenTargetFact[]; dom: AppOpenDomFact; toasts: AppOpenToastFact[] }
         try {
           const after = await listTargetFacts(conn.cdp)
-          const dom = await readAppOpenDomFacts(conn.main, appId, appTitle)
+          const dom = await readAppOpenDomFacts(conn.main, identity, appTitle)
           const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
-          current = { judged: judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts), after, dom, toasts }
+          current = { judged: judgeAppOpen(before, after, { appId: identity.kind === 'gen-ui-app' ? identity.appId : '', title: appTitle, tabIdentity: identity }, dom, toasts), after, dom, toasts }
         } catch {
           await ensureConnection()
           const after = await listTargetFacts(conn.cdp)
-          const dom = await readAppOpenDomFacts(conn.main, appId, appTitle)
+          const dom = await readAppOpenDomFacts(conn.main, identity, appTitle)
           const toasts: AppOpenToastFact[] = await readToastFacts(conn.main)
-          current = { judged: judgeAppOpen(before, after, { appId, title: appTitle }, dom, toasts), after, dom, toasts }
+          current = { judged: judgeAppOpen(before, after, { appId: identity.kind === 'gen-ui-app' ? identity.appId : '', title: appTitle, tabIdentity: identity }, dom, toasts), after, dom, toasts }
         }
-        if (current.judged.passed || current.judged.not_run || Date.now() >= deadline) return current
+        if (current.judged.passed || current.judged.not_run || Date.now() >= deadline) return { ...current, installDialogs }
         await sleep(600)
       }
     }
@@ -705,6 +726,7 @@ async function cmdVerify(argv: string[]): Promise<void> {
     const runOpenStep = async (opts: {
       appId: string
       appTitle: string
+      identity: AppOpenTabIdentity
       openSelector: string
       openTestid: string
       guestStep: string
@@ -715,16 +737,25 @@ async function cmdVerify(argv: string[]): Promise<void> {
       mainShotName: string
       failedShotName: string
       promptStage: string
+      /** 空间保存行传 60_000：未安装时要先装（POO-237 无确认安装）再打开。 */
+      timeoutMs?: number
     }): Promise<OpenStepRecord> => {
       try {
         // 基线（决策 4）：点击之前的目标清单——passed 不能躺在点击前就在的 guest 上。
         const beforeTargets = await listTargetFacts(conn.cdp)
         const rect = await clickRectWithScroll(conn.main, opts.openSelector)
         await clickAt(conn.main, rect.x, rect.y)
-        const { judged, after, dom, toasts } = await pollAppOpen(opts.appId, opts.appTitle, beforeTargets)
-        // guest 健康检查（决策 5）：新出现的应用 URL 目标 → 任一应用 URL 目标 →
-        // 新出现的 webview 目标（空间应用走运行时 http URL 时的兜底，靠 guest 标题对号）。
-        const guestPick = pickAppOpenGuestFact(beforeTargets, after, opts.appId)
+        const { judged, after, dom, toasts, installDialogs } = await pollAppOpen(
+          opts.identity,
+          opts.appTitle,
+          beforeTargets,
+          opts.timeoutMs ?? 30_000,
+          opts.identity.kind === 'product-space-app',
+        )
+        // guest 健康检查（决策 5）：gen-ui 按 /genui-apps/ 路径挑；空间按「新目标 →
+        // 任一本机运行时 http://127.0.0.1: 目标」挑（复用已有页签时没有新目标，靠
+        // guest 文档标题对号）。
+        const guestPick = pickAppOpenGuestFact(beforeTargets, after, opts.appId, opts.identity)
         let health: GuestHealthJudgment | null = null
         if (guestPick) {
           health = await checkGuest(opts.guestStep, guestPick, opts.appId, opts.appTitle, opts.guestShot)
@@ -736,16 +767,26 @@ async function cmdVerify(argv: string[]): Promise<void> {
         const guestFact: AppOpenGuestFact | null = health
           ? { target_id: guestPick?.target_id ?? null, title_seen: health.title_seen === true }
           : null
-        const final = judgeAppOpen(beforeTargets, after, { appId: opts.appId, title: opts.appTitle }, dom, toasts, guestFact)
-        // 应用 URL 目标（无论新旧）的 guest 健康必须通过；健康读数缺（没有任何目标）时
+        const final = judgeAppOpen(
+          beforeTargets,
+          after,
+          { appId: opts.appId, title: opts.appTitle, tabIdentity: opts.identity },
+          dom,
+          toasts,
+          guestFact,
+        )
+        // 应用目标（无论新旧）的 guest 健康必须通过；健康读数缺（没有任何目标）时
         // 判定本身已经过不了。
         const passed = Boolean(final.passed && (health ? health.passed : true))
         const status: OpenStepStatus = final.not_run ? 'not_run' : passed ? 'passed' : 'failed'
         const code = status === 'passed'
           ? null
           : status === 'not_run'
-            ? 'TOPBAR_TAB_STRIP_NOT_READABLE'
+            ? final.not_run_code === 'SPACE_TAB_AMBIGUOUS' ? 'SPACE_ROW_AMBIGUOUS' : 'TOPBAR_TAB_STRIP_NOT_READABLE'
             : final.passed ? opts.unhealthyCode : opts.failedCode
+        const dialogSeen = installDialogs.some((d) => d.dialog_seen)
+        const dialogClicked = installDialogs.some((d) => d.clicked)
+        const dialogNote = installDialogs.map((d) => d.note).filter((n): n is string => Boolean(n)).join('；') || null
         return {
           passed,
           status,
@@ -758,6 +799,7 @@ async function cmdVerify(argv: string[]): Promise<void> {
           open_testid: opts.openTestid,
           observed: final.observed,
           ...(health ? { guest_health: health } : {}),
+          ...(dialogSeen ? { install_dialog: { dialog_seen: dialogSeen, clicked: dialogClicked, note: dialogNote } } : {}),
           app_screenshot: health ? join(verifyDir, opts.guestShot) : null,
           main_screenshot: mainShot,
         }
@@ -797,6 +839,7 @@ async function cmdVerify(argv: string[]): Promise<void> {
       const localAppOpen = await runOpenStep({
         appId: UPGRADE_DEFAULTS.appIdLocal,
         appTitle: UPGRADE_DEFAULTS.appLocalTitle,
+        identity: { kind: 'gen-ui-app', appId: UPGRADE_DEFAULTS.appIdLocal },
         openSelector: `[data-testid="${localOpenTestid}"]`,
         openTestid: localOpenTestid,
         guestStep: '②本机应用',
@@ -838,6 +881,8 @@ async function cmdVerify(argv: string[]): Promise<void> {
         spaceAppOpen = await runOpenStep({
           appId: UPGRADE_DEFAULTS.appIdSpace,
           appTitle: UPGRADE_DEFAULTS.appSpaceTitle,
+          identity: { kind: 'product-space-app', title: UPGRADE_DEFAULTS.appSpaceTitle },
+          timeoutMs: 60_000,
           openSelector: `[data-testid="home-myapp-open-${spaceSelection.identity}"]`,
           openTestid: `home-myapp-open-${spaceSelection.identity}`,
           guestStep: '②b空间应用',
