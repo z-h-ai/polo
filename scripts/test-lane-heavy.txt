@@ -4,6 +4,7 @@ apps/electron/src/main/__tests__/app-sdk-publish.test.ts
 apps/cli/src/credential-reflection.integration.test.ts
 packages/pi-agent-server/src/__tests__/host-completion.test.ts
 packages/pi-agent-server/src/__tests__/host-production-bundle.test.ts
+packages/pi-agent-server/src/__tests__/host-bootstrap.test.ts
 packages/server-core/src/sessions/project-model-context.acceptance.test.ts
 packages/server-core/src/sessions/request-user-input-acceptance.test.ts
 packages/server-core/src/runtime/__tests__/canonical-skill-turns.test.ts
