@@ -1329,7 +1329,7 @@ ${formattedMessages}
       ? ''
       : formatCanonicalSkillDiscovery(effectiveSkills,message,attachmentNames,allowLocal);
     const skillHints = onDemandContextFlow
-      ? formatSkillHitHints(effectiveSkills, cleanMessage, attachmentNames)
+      ? formatSkillHitHints(effectiveSkills, message, attachmentNames)
       : '';
     // POO-293: the server-inlined skill bodies (invokedSkillsContext) ride as
     // their own part AFTER mention parsing — never scanned for mentions, never

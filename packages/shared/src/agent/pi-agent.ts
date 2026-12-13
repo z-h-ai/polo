@@ -589,13 +589,13 @@ export class PiAgent extends BaseAgent {
   private _loadedSessionTools: string[] = [];
 
   // POO-350 U3: THIS turn's available skill snapshot (effective bundled +
-  // canonical, as assembled by BaseAgent.chat) plus its local-Skills policy
-  // bit. Set at the start of every on-demand chat turn; `load_tools({ skills })`
+  // canonical, as assembled by BaseAgent.chat). Set at the start of every
+  // on-demand chat turn and cleared in `chatImpl`'s `finally` block so a
+  // finished/aborted turn never retains a stale snapshot; `load_tools({ skills })`
   // resolves against STRICTLY this snapshot — slugs outside it are reported as
   // missing and no unavailable skill is ever leaked. Null while the flow is
-  // inactive (no skill lookup exists then).
+  // inactive or between turns.
   private _currentTurnSkills: import('../skills/types.ts').LoadedSkill[] | null = null;
-  private _currentTurnLocalSkillsAllowed = false;
 
   // RPC request counter for unique IDs
   private rpcIdCounter: number = 0;
@@ -3105,8 +3105,8 @@ export class PiAgent extends BaseAgent {
         // <native_skill_discovery> message block, which BaseAgent.chat no
         // longer assembles on this path.
         this._currentTurnSkills = [...(options?.onDemandSkills ?? [])];
-        this._currentTurnLocalSkillsAllowed = options?.onDemandLocalSkillsAllowed ?? false;
-        onDemandSkillCatalogBlock = formatStableSkillCatalog(this._currentTurnSkills, this._currentTurnLocalSkillsAllowed);
+        const currentTurnLocalSkillsAllowed = options?.onDemandLocalSkillsAllowed ?? false;
+        onDemandSkillCatalogBlock = formatStableSkillCatalog(this._currentTurnSkills, currentTurnLocalSkillsAllowed);
         const eligibleDefs = this.buildSessionToolDefs();
         const eligibleNameSet = new Set(eligibleDefs.map(def => def.name));
         // 2. Mention preload: scan the scannable turn texts for catalog tool
@@ -3285,6 +3285,7 @@ export class PiAgent extends BaseAgent {
 
       yield { type: 'complete' };
     } finally {
+      this._currentTurnSkills = null;
       this._isProcessing = false;
     }
   }

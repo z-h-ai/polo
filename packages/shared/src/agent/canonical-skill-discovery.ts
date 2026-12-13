@@ -147,18 +147,34 @@ export function formatStableSkillCatalog(
  * preload scan texts (skill descriptions name session tools), and they never
  * grant execution permission.
  */
+const SKILL_MENTION_TAG_RE = /\[skill:(?:[\w .-]+:)?([\w-]+)\]/g
+const REWRITTEN_SKILL_MENTION_RE = /\[Mentioned skill:[^\]]*\(slug:\s*([\w-]+)\)\]/g
+const REWRITTEN_FILE_MENTION_RE = /\[Mentioned file:[^\]]*\]/g
+
 export function formatSkillHitHints(
   skills: readonly LoadedSkill[],
   message: string,
   fileNames: readonly string[] = [],
 ): string {
   if (skills.length === 0) return ''
-  const terms = collectDiscoveryTerms(message, fileNames)
+  const explicitlyNamed = new Set<string>()
+  for (const match of message.matchAll(SKILL_MENTION_TAG_RE)) {
+    if (match[1]) explicitlyNamed.add(match[1])
+  }
+  for (const match of message.matchAll(REWRITTEN_SKILL_MENTION_RE)) {
+    if (match[1]) explicitlyNamed.add(match[1])
+  }
+  // Strip explicit mention wrappers before tokenizing so synthetic marker words
+  // ("mentioned", "skill", "slug") or expanded absolute file paths cannot
+  // spuriously trigger unrelated skills.
+  const strippedMessage = message
+    .replace(SKILL_MENTION_TAG_RE, ' ')
+    .replace(REWRITTEN_SKILL_MENTION_RE, ' ')
+    .replace(REWRITTEN_FILE_MENTION_RE, ' ')
+  const terms = collectDiscoveryTerms(strippedMessage, fileNames)
   if (terms.size === 0) return ''
-  const explicitlyNamed = (slug: string): boolean =>
-    message.includes(`[skill:${slug}]`) || message.includes(`(slug: ${slug})]`)
   const hits = skills
-    .filter(skill => !explicitlyNamed(skill.slug))
+    .filter(skill => !explicitlyNamed.has(skill.slug))
     .map(skill => {
       const haystack = [skill.metadata.name, skill.metadata.description, ...(skill.metadata.globs ?? [])].join(' ').toLowerCase()
       let matchedTerms = 0

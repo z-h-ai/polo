@@ -152,8 +152,9 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
   const skillsRequestedOnly = requestedSkills.length > 0 && requestedTools.length === 0 && query === '';
 
   if (requestedTools.length === 0 && query === '' && requestedSkills.length === 0) {
+    const skillHint = onDemand.loadSkills ? ', `skills` (aliases from `<skill_catalog>`),' : '';
     return errorResponse(
-      'load_tools needs something to load: pass `tools` (exact names from the <tool_catalog> block) '
+      `load_tools needs something to load: pass \`tools\` (exact names from the <tool_catalog> block)${skillHint} `
       + `or \`query\` (keyword search). This turn's catalog currently lists ${eligibleTools.length} loadable tool(s).`
     );
   }

@@ -351,7 +351,7 @@ function makeAgent(onDemandActive: boolean): PiAgentType {
 function wrapForOnDemand(agent: PiAgentType, base: unknown): { onDemandTools: OnDemandToolsContext } {
   return (agent as unknown as {
     wrapContextForOnDemand: (base: unknown, collector: { newlyActivated: string[] } | undefined) => { onDemandTools: OnDemandToolsContext };
-  }).wrapContextForOnDemand(agent, undefined) as { onDemandTools: OnDemandToolsContext };
+  }).wrapContextForOnDemand(base, undefined) as { onDemandTools: OnDemandToolsContext };
 }
 
 describe('PiAgent loadSkills lookup', () => {
@@ -403,7 +403,7 @@ describe('PiAgent loadSkills lookup', () => {
 describe('PiAgent onDemandSkills wiring and <skill_catalog> placement', () => {
   it('chatImpl snapshots options.onDemandSkills for the turn and clears it when the flow is inactive (source wiring)', () => {
     expect(PI_AGENT_SOURCE).toContain('this._currentTurnSkills = [...(options?.onDemandSkills ?? [])]');
-    expect(PI_AGENT_SOURCE).toContain('formatStableSkillCatalog(this._currentTurnSkills, this._currentTurnLocalSkillsAllowed)');
+    expect(PI_AGENT_SOURCE).toContain('formatStableSkillCatalog(this._currentTurnSkills, currentTurnLocalSkillsAllowed)');
     expect(PI_AGENT_SOURCE).toContain('this._currentTurnSkills = null;');
   });
 
@@ -578,5 +578,56 @@ describe('Pi-only description supplements on the on-demand path', () => {
     }
     expect(PI_AGENT_SOURCE).toContain('ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS');
     expect(PI_AGENT_SOURCE).toContain('def.description = `${def.description}\\n\\n${supplement}`');
+  });
+
+  it('toggling onDemandActive false -> true -> false via syncSessionToolRegistration leaves zero supplement residue', () => {
+    let active = false;
+    const agent = makeAgent(false);
+    (agent as unknown as { isOnDemandContextActive: () => boolean }).isOnDemandContextActive = () => active;
+    const sent: Array<{ type: string; tools?: Array<{ name: string; description: string }> }> = [];
+    (agent as unknown as { send: (msg: { type: string; tools?: Array<{ name: string; description: string }> }) => void }).send = msg => {
+      sent.push(msg);
+    };
+    const sync = () => (agent as unknown as { syncSessionToolRegistration: () => void }).syncSessionToolRegistration();
+
+    // Baseline false -> true: supplements appear
+    active = true;
+    sync();
+    expect(sent).toHaveLength(1);
+    const onCallLlm = sent[0]!.tools!.find(t => t.name === `${SESSION_TOOL_NAME_PREFIX}call_llm`);
+    expect(onCallLlm?.description).toContain(MARKER);
+
+    // Toggle back true -> false: supplements disappear completely
+    active = false;
+    sync();
+    expect(sent).toHaveLength(2);
+    const offCallLlm = sent[1]!.tools!.find(t => t.name === `${SESSION_TOOL_NAME_PREFIX}call_llm`);
+    expect(offCallLlm?.description).not.toContain(MARKER);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Review regression guards (mention-wrapper stripping, workspace-qualified
+//    skill exclusion, and _currentTurnSkills finally cleanup)
+// ---------------------------------------------------------------------------
+
+describe('U3 review regressions', () => {
+  it('excludes [skill:workspaceId:slug] and does not trigger unrelated skills from mention wrapper words or file paths', () => {
+    const skills = [
+      skill('report-export', 'Export quarterly revenue summary reports.'),
+      skill('skill-creator', 'Create a custom skill with a slug and mentioned metadata.'),
+    ];
+    // Workspace-qualified explicit mention must be excluded.
+    expect(formatSkillHitHints(skills, '[skill:My Workspace:report-export] export quarterly revenue', [])).toBe('');
+
+    // Rewritten mention markers must not leak wrapper words ("mentioned", "skill", "slug")
+    // or expanded path segments ("quarterly", "revenue") into discovery terms.
+    expect(formatSkillHitHints(skills, '[Mentioned skill: Foo Tool (slug: foo)] hi', [])).toBe('');
+    expect(formatSkillHitHints(skills, 'check [Mentioned file: a.txt (at /Users/alice/quarterly/revenue/a.txt)]', [])).toBe('');
+  });
+
+  it('PiAgent.chatImpl clears _currentTurnSkills in finally and keeps no redundant local-skills instance field', () => {
+    expect(PI_AGENT_SOURCE).toMatch(/\}\s*finally\s*\{\s*this\._currentTurnSkills = null;\s*this\._isProcessing = false;\s*\}/);
+    expect(PI_AGENT_SOURCE).not.toContain('_currentTurnLocalSkillsAllowed');
   });
 });
