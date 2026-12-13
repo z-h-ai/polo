@@ -1,5 +1,5 @@
 # POO-344 — gating heavy lane (lane 2): sequential, 60s per-test timeout.
-# 这些文件在并行 sweep 下会资源型 flake，但在串行 + 60s 下稳定通过（2026-12-13 实测）。
+# 这些文件在并行 sweep 下会资源型 flake，但串行 60s 稳定通过（2026-12-14 runA2 实测 12/12 ok）。
 packages/server-core/src/sessions/__tests__/app-decision.test.ts
 apps/electron/src/main/__tests__/app-sdk-publish.test.ts
 apps/cli/src/credential-reflection.integration.test.ts

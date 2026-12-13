@@ -231,5 +231,5 @@
     "@img/sharp-libvips-linux-x64": "1.2.4"
   },
   "test": "bash scripts/run-test-lanes.sh",
-  "test:integration": "while IFS= read -r f; do case \"$f\" in \\#*) continue ;; esac; [ -f \"$f\" ] || continue; echo \"── $f\"; bun test --timeout=60000 \"$f\" || exit 1; done < scripts/test-lane-integration.txt"
+  "test:integration": "bash scripts/run-test-lane-integration.sh"
 }

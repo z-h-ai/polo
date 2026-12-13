@@ -49,6 +49,7 @@ LANE3_IGNORES=(
   --path-ignore-patterns='**/dist/**'
   --path-ignore-patterns='**/generated/**'
   --path-ignore-patterns='**/e2e/live-admin/journeys/**'
+  --path-ignore-patterns='**/*.integration.test.ts'
 )
 for base in "${HEAVY_BASENAMES[@]}"; do
   LANE3_IGNORES+=(--path-ignore-patterns="**/${base}")
