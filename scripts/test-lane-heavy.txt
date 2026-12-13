@@ -13,3 +13,5 @@ packages/shared/src/admin/__tests__/support-configuration.test.ts
 apps/electron/src/main/local-app-runtime/__tests__/manager.test.ts
 apps/electron/src/main/local-app-runtime/__tests__/scoped-registry.test.ts
 apps/electron/src/renderer/components/app-shell/input/structured/QuestionRequest.test.tsx
+# packages/shared/src/admin/__tests__/client.test.ts —— admin observer wiring 并行下端口/单例冲突（单跑 122/122 过），故进门禁顺序泳道
+packages/shared/src/admin/__tests__/client.test.ts
