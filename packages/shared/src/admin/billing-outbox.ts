@@ -17,6 +17,20 @@ export interface AssistantBillingJournalScope {
   productSpaceId: string
 }
 export type BillingJournalScope = AppBillingJournalScope | AssistantBillingJournalScope
+/** POO-247 (BRC): durable per-entry recovery facts. A `pending` receipt must
+ * never be re-posted — including after a restart — and the bounded not-found
+ * convergence only works if attempts survive relaunches, so BOTH facts live
+ * on the journal entry (unlike the 5xx/network backoff, which stays in
+ * memory by the POO-256 BREC-03 contract). `version` stays 1 and the field
+ * is optional: old entries need no migration, and a rollback to v0.60.1
+ * keeps the recovery file on disk (the old read() skips unknown fields). */
+export interface BillingEntryRecovery {
+  /** The server answered `pending`: only GET polling on the ≥60s clock, never another POST. */
+  pendingPoll?: true
+  nextPollAt?: number
+  /** Persisted 404-attempt counter for admission-phase convergence (BRC-03). */
+  notFoundAttempts?: number
+}
 export interface BillingJournalEntry<S extends BillingJournalScope = BillingJournalScope> {
   version: 1
   key: string
@@ -25,10 +39,23 @@ export interface BillingJournalEntry<S extends BillingJournalScope = BillingJour
   phase: 'admission' | 'receipt' | 'conflict' | 'rejected'
   admission: BillingRuntimeAdmissionInput
   receipt?: BillingRuntimeUsageInput
+  recovery?: BillingEntryRecovery
 }
 const MAX_ENTRIES = 4096
 const MAX_ENTRY_BYTES = 16384
 const encoded = (value: unknown) => JSON.stringify(value)
+/** Keeps only the known, well-typed recovery fields; any malformed shape is
+ * dropped (the entry continues under its base semantics) instead of throwing,
+ * so one corrupt historical file can never brick the whole journal. */
+function sanitizeRecovery(value: unknown): BillingEntryRecovery | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const source = value as Record<string, unknown>
+  const recovery: BillingEntryRecovery = {}
+  if (source.pendingPoll === true) recovery.pendingPoll = true
+  if (typeof source.nextPollAt === 'number' && Number.isFinite(source.nextPollAt)) recovery.nextPollAt = source.nextPollAt
+  if (typeof source.notFoundAttempts === 'number' && Number.isSafeInteger(source.notFoundAttempts) && source.notFoundAttempts >= 0) recovery.notFoundAttempts = source.notFoundAttempts
+  return Object.keys(recovery).length > 0 ? recovery : undefined
+}
 function checkedScope<S extends BillingJournalScope>(value: S): S {
   const assistant = 'subjectKind' in value && value.subjectKind === 'polo_assistant'
   const allowed = assistant ? ['subjectKind', 'accountId', 'adminOrigin', 'productSpaceId'] : ['accountId', 'adminOrigin', 'productSpaceId', 'artifactInstanceId', 'artifactVersionId']
@@ -57,11 +84,12 @@ export class BillingOutbox<S extends BillingJournalScope = AppBillingJournalScop
     const text = readFileSync(path, 'utf8')
     if (Buffer.byteLength(text) > MAX_ENTRY_BYTES) throw new Error('Billing journal exceeds bounded metadata')
     const row = JSON.parse(text) as BillingJournalEntry<S>
-    if (row.version !== 1 || row.key !== key || !['admission', 'receipt', 'conflict', 'rejected'].includes(row.phase) || Object.keys(row).some(k => !['version', 'key', 'scope', 'runId', 'phase', 'admission', 'receipt'].includes(k))) throw new Error('Invalid billing journal record')
+    if (row.version !== 1 || row.key !== key || !['admission', 'receipt', 'conflict', 'rejected'].includes(row.phase) || Object.keys(row).some(k => !['version', 'key', 'scope', 'runId', 'phase', 'admission', 'receipt', 'recovery'].includes(k))) throw new Error('Invalid billing journal record')
     row.scope = checkedScope(row.scope)
     billingExternalIdSchema.parse(row.runId)
     row.admission = billingRequestAdmissionSchema.parse(row.admission)
     if (row.receipt !== undefined) row.receipt = billingUsageSchema.parse(row.receipt)
+    row.recovery = sanitizeRecovery(row.recovery)
     if (this.key(row.scope, row.runId, row.admission.requestId) !== key || row.admission.productSpaceId !== row.scope.productSpaceId || row.receipt && (row.receipt.runId !== row.runId || row.receipt.requestId !== row.admission.requestId || row.receipt.productSpaceId !== row.scope.productSpaceId)) throw new Error('Billing journal identity mismatch')
     return row
   }
@@ -139,12 +167,30 @@ export class BillingOutbox<S extends BillingJournalScope = AppBillingJournalScop
     const prior = this.read(key)
     if (prior) this.write({ ...prior, phase: 'conflict' })
   }
-  /** POO-256: quarantine a deterministically refused entry (HTTP 400/422).
-   * Like conflict, it never replays; the journal file stays on disk for
-   * audit (rejectedEntries) instead of being deleted or retried forever. */
+  /** POO-256: quarantine a deterministically refused entry (HTTP 400/422 and
+   * every non-conflict 409 — POO-247 BRC-01). Like conflict, it never
+   * replays; the journal file stays on disk for audit (rejectedEntries)
+   * instead of being deleted or retried forever. */
   markRejected(key: string): void {
     const prior = this.read(key)
     if (prior) this.write({ ...prior, phase: 'rejected' })
+  }
+  /** POO-247 BRC-02: the server answered `pending` — persist the durable GET
+   * poll so no path (live settle, recovery sweep, cleanup, restart) ever
+   * re-posts this receipt. */
+  markPendingPoll(key: string, nextPollAt: number): void {
+    const prior = this.read(key)
+    if (!prior) return
+    this.write({ ...prior, recovery: { ...prior.recovery, pendingPoll: true, nextPollAt } })
+  }
+  /** POO-247 BRC-03: count one persisted not-found observation and return
+   * the new total; the caller quarantines once the shared maximum is hit. */
+  recordNotFoundAttempt(key: string): number {
+    const prior = this.read(key)
+    if (!prior) return 0
+    const attempts = (prior.recovery?.notFoundAttempts ?? 0) + 1
+    this.write({ ...prior, recovery: { ...prior.recovery, notFoundAttempts: attempts } })
+    return attempts
   }
 }
 
