@@ -19,7 +19,15 @@ import { randomUUID } from 'node:crypto';
 
 const REPO_ROOT = resolve(process.argv[2] ?? process.cwd());
 const OUT_FILE = process.argv[3] ?? '/Users/wow/.polo-acceptance/evidence/POO-345/gate3-eval-replay.json';
-const MODE_ARG = process.argv[4] ?? 'all'; // 'all' | 'behavior-only'
+// argv[4] 'all' | 'behavior-only' | 'replay-only' | 'probe'
+//   probe = ON-only targeted re-verification (e.g. scenario B × N on one model).
+// argv[5] comma-separated replay scenario ids (default: all of B,D,F,G,H)
+// argv[6] repeat count for replay-only / probe runs (default 1)
+// argv[7] comma-separated model ids (default: every available replay model)
+const MODE_ARG = process.argv[4] ?? 'all';
+const SCENARIO_FILTER = (process.argv[5] ?? '').split(',').map(s => s.trim()).filter(Boolean);
+const REPEAT = Math.max(1, Number(process.argv[6] ?? '1') || 1);
+const MODEL_FILTER = (process.argv[7] ?? '').split(',').map(s => s.trim()).filter(Boolean);
 const STAGING_ADMIN_URL = 'https://staging.admin.z-h-ai.com/';
 
 // Isolate config dir before importing shared/server-core
@@ -44,7 +52,7 @@ const { getSessionToolProxyDefs } = await import(join(REPO_ROOT, 'packages/share
 const { SESSION_TOOL_DEFS, buildToolCatalog, ON_DEMAND_RESIDENT_TOOL_NAMES } = await import(join(REPO_ROOT, 'packages/session-tools-core/src/tool-defs.ts'));
 const { handleLoadTools } = await import(join(REPO_ROOT, 'packages/session-tools-core/src/handlers/load-tools.ts'));
 const { formatCanonicalSkillDiscovery, formatStableSkillCatalog, formatSkillHitHints } = await import(join(REPO_ROOT, 'packages/shared/src/agent/canonical-skill-discovery.ts'));
-const { extractMentionedSessionTools, ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS } = await import(join(REPO_ROOT, 'packages/shared/src/agent/pi-agent.ts'));
+const { extractMentionedSessionTools, formatActiveToolsHint, ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS } = await import(join(REPO_ROOT, 'packages/shared/src/agent/pi-agent.ts'));
 const { analyzeSessionFile, groupTotals } = await import(join(REPO_ROOT, 'scripts/context-budget/report.ts'));
 
 const INTERCEPTOR_BUNDLE = join(REPO_ROOT, 'apps/electron/dist/interceptor.cjs');
@@ -58,7 +66,13 @@ for (const def of SESSION_TOOL_DEFS) {
 }
 
 // 1. Resolve real staging managed connection & start billing proxy
-setAdminClientIdentity({ version: '0.60.3', os: process.platform, arch: process.arch });
+// The client identity version is the version under test (single source of
+// truth) — never a literal, so a release run reports its own version.
+setAdminClientIdentity({
+  version: (JSON.parse(readFileSync(join(REPO_ROOT, 'apps/electron/package.json'), 'utf-8')) as { version: string }).version,
+  os: process.platform,
+  arch: process.arch,
+});
 const profile = await loadAccountProfile('enterprise');
 const admin = new AdminClient(STAGING_ADMIN_URL);
 const loginResp = await admin.login(profile.identifier, profile.password);
@@ -469,6 +483,15 @@ async function runPackagedSession(opts: {
         activeSessionTools = [...new Set([...resident, ...loadedSessionTools.filter(n => eligibleCanonicalSet.has(n))])];
         const hints = formatSkillHitHints(SYNTH_SKILLS, turn.message, []);
         if (hints) userMessage = `${userMessage}\n\n${hints}`;
+        // POO-349 CTX-04 follow-up: mirror the real host — the per-turn
+        // <active_tools> hint (names of the on-demand tools already in this
+        // turn's header) rides LAST in the user message. The harness assembles
+        // the turn itself, so without this line Gate #3 would exercise a
+        // prompt the product never sends.
+        const activeHint = formatActiveToolsHint(
+          activeSessionTools.filter(n => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(n.slice(PREFIX.length))),
+        );
+        if (activeHint) userMessage = `${userMessage}\n\n${activeHint}`;
       } else {
         const discovery = formatCanonicalSkillDiscovery(SYNTH_SKILLS, turn.message, [], false);
         userMessage = `${discovery}\n\n${userMessage}`;
@@ -598,30 +621,50 @@ const BEHAVIOR_TASKS: Array<{
 ];
 
 // Choose 2 provider families available in staging: GLM (`glm-5.3-flash`) + DeepSeek (`deepseek-chat`)
-const REPLAY_MODELS = ['glm-5.3-flash', 'deepseek-chat'].filter(m => modelList.includes(m));
+const REPLAY_MODELS = ['glm-5.3-flash', 'deepseek-chat']
+  .filter(m => modelList.includes(m) && (MODEL_FILTER.length === 0 || MODEL_FILTER.includes(m)));
 const EVAL_MODEL = modelList.includes('glm-5.3-flash') ? 'glm-5.3-flash' : modelList[0]!;
 
+const UNKNOWN_SCENARIOS = SCENARIO_FILTER.filter(id => !REPLAY_SCENARIOS.some(sc => sc.id === id));
+if (UNKNOWN_SCENARIOS.length > 0) {
+  throw new Error(`Unknown replay scenario(s): ${UNKNOWN_SCENARIOS.join(', ')} (known: ${REPLAY_SCENARIOS.map(sc => sc.id).join(', ')})`);
+}
+const ACTIVE_SCENARIOS = REPLAY_SCENARIOS.filter(sc => SCENARIO_FILTER.length === 0 || SCENARIO_FILTER.includes(sc.id));
+const RUN_REPLAY = MODE_ARG !== 'behavior-only';
+const RUN_BEHAVIOR = MODE_ARG === 'all' || MODE_ARG === 'behavior-only';
+// probe = ON-only, REPEAT times, no OFF baseline: targeted re-verification of
+// one behaviour (e.g. "does model X still spend a load_tools round trip on a
+// mention-preloaded tool?") without paying for the whole matrix.
+const PROBE_ONLY = MODE_ARG === 'probe';
+
 try {
-  console.error(`[gate3] Starting replay on models=[${REPLAY_MODELS.join(', ')}], behavior eval on ${EVAL_MODEL}`);
+  console.error(`[gate3] mode=${MODE_ARG} replay=${RUN_REPLAY ? `${ACTIVE_SCENARIOS.map(sc => sc.id).join(',') || 'none'}×${PROBE_ONLY ? REPEAT : 1}` : 'skipped'} on models=[${(RUN_REPLAY ? REPLAY_MODELS : []).join(', ')}], behavior eval=${RUN_BEHAVIOR ? EVAL_MODEL : 'skipped'}`);
 
   // 1. Strengthened Cache Replay across BOTH provider families (skipped in behavior-only mode)
-  const replayResults: Record<string, Record<string, { off: unknown; on: unknown }>> = {};
+  const replayResults: Record<string, Record<string, { off?: unknown; on: unknown; onRuns?: unknown[] }>> = {};
   const providerTotals: Record<string, { off: unknown; on: unknown }> = {};
 
-  const activeReplayModels = MODE_ARG === 'behavior-only' ? [] : REPLAY_MODELS;
-  for (const model of activeReplayModels) {
+  for (const model of (RUN_REPLAY ? REPLAY_MODELS : [])) {
     replayResults[model] = {};
     const offAnalyses: NonNullable<SessionRunResult['usage']>[] = [];
     const onAnalyses: NonNullable<SessionRunResult['usage']>[] = [];
 
-    for (const sc of REPLAY_SCENARIOS) {
-      console.error(`[gate3] Replay ${model} Scenario ${sc.id} (OFF)...`);
-      const offRun = await runPackagedSession({ name: `replay-${sc.id}`, mode: 'off', model, turns: sc.turns });
-      console.error(`[gate3] Replay ${model} Scenario ${sc.id} (ON)...`);
-      const onRun = await runPackagedSession({ name: `replay-${sc.id}`, mode: 'on', model, turns: sc.turns });
+    for (const sc of ACTIVE_SCENARIOS) {
+      let offRun: SessionRunResult | null = null;
+      if (!PROBE_ONLY) {
+        console.error(`[gate3] Replay ${model} Scenario ${sc.id} (OFF)...`);
+        offRun = await runPackagedSession({ name: `replay-${sc.id}`, mode: 'off', model, turns: sc.turns });
+        if (offRun.usage) offAnalyses.push(offRun.usage);
+      }
 
-      if (offRun.usage) offAnalyses.push(offRun.usage);
-      if (onRun.usage) onAnalyses.push(onRun.usage);
+      const onRuns: SessionRunResult[] = [];
+      for (let attempt = 1; attempt <= (PROBE_ONLY ? REPEAT : 1); attempt++) {
+        console.error(`[gate3] Replay ${model} Scenario ${sc.id} (ON${PROBE_ONLY ? ` ${attempt}/${REPEAT}` : ''})...`);
+        const onRun = await runPackagedSession({ name: `replay-${sc.id}${PROBE_ONLY ? `-${attempt}` : ''}`, mode: 'on', model, turns: sc.turns });
+        onRuns.push(onRun);
+        if (onRun.usage) onAnalyses.push(onRun.usage);
+      }
+      const onRun = onRuns[onRuns.length - 1]!;
 
       const summarize = (r: SessionRunResult) => ({
         reqCount: r.usage?.requestCount ?? 0,
@@ -642,15 +685,22 @@ try {
         errors: r.errors,
       });
 
-      replayResults[model]![sc.id] = { off: summarize(offRun), on: summarize(onRun) };
+      replayResults[model]![sc.id] = {
+        ...(offRun ? { off: summarize(offRun) } : {}),
+        on: summarize(onRun),
+        ...(onRuns.length > 1 ? { onRuns: onRuns.map(summarize) } : {}),
+      };
       console.error(
-        `[gate3]   ${model} ${sc.id}: OFF(miss=${offRun.usage?.totals.miss}, hit=${((offRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((offRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${offRun.wireMetrics[0]?.toolCount}) `
-        + `vs ON(miss=${onRun.usage?.totals.miss}, hit=${((onRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((onRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${onRun.wireMetrics[0]?.toolCount}, called=[${onRun.toolCalls.map(t => t.bareName).join(',')}])`,
+        `[gate3]   ${model} ${sc.id}: ` + (offRun
+          ? `OFF(miss=${offRun.usage?.totals.miss}, hit=${((offRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((offRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${offRun.wireMetrics[0]?.toolCount}) `
+          : '')
+        + `vs ON(miss=${onRun.usage?.totals.miss}, hit=${((onRun.usage?.aggregateHitRate ?? 0) * 100).toFixed(1)}%, turnHit=${((onRun.usage?.turnStart?.hitRate ?? 0) * 100).toFixed(1)}%, tools=${onRun.wireMetrics[0]?.toolCount}, called=[${onRun.toolCalls.map(t => t.bareName).join(',')}])`
+        + (onRuns.length > 1 ? ` | runs called=[${onRuns.map(r => r.toolCalls.map(t => t.bareName).join('+') || '-').join(' ; ')}]` : ''),
       );
     }
 
     providerTotals[model] = {
-      off: groupTotals(offAnalyses),
+      off: offAnalyses.length > 0 ? groupTotals(offAnalyses) : null,
       on: groupTotals(onAnalyses),
     };
   }
@@ -664,7 +714,7 @@ try {
     on: { success: boolean; schemaValid: boolean; calls: string[]; readPaths: string[]; errors: string[] };
   }> = [];
 
-  for (const task of BEHAVIOR_TASKS) {
+  for (const task of (RUN_BEHAVIOR ? BEHAVIOR_TASKS : [])) {
     console.error(`[gate3] Behavior ${task.id} (${task.target}) OFF...`);
     const offRun = await runPackagedSession({ name: `eval-${task.id}`, mode: 'off', model: EVAL_MODEL, turns: [{ message: task.prompt }] });
     console.error(`[gate3] Behavior ${task.id} (${task.target}) ON...`);
@@ -705,23 +755,26 @@ try {
   const onPassCount = behaviorTasks.filter(t => t.on.success).length;
   const offToolValid = behaviorTasks.filter(t => t.kind === 'tool' && t.off.schemaValid).length;
   const onToolValid = behaviorTasks.filter(t => t.kind === 'tool' && t.on.schemaValid).length;
+  const behaviorTotal = behaviorTasks.length;
 
   const report = {
     generatedAt: new Date().toISOString(),
+    mode: MODE_ARG,
+    clientVersion: (JSON.parse(readFileSync(join(REPO_ROOT, 'apps/electron/package.json'), 'utf-8')) as { version: string }).version,
     modelsEvaluated: REPLAY_MODELS,
     behaviorEvalModel: EVAL_MODEL,
     replayResults,
     providerTotals,
     behaviorEval: {
-      totalTasks: behaviorTasks.length,
+      totalTasks: behaviorTotal,
       offSuccessCount: offPassCount,
       onSuccessCount: onPassCount,
-      offSuccessRate: offPassCount / behaviorTasks.length,
-      onSuccessRate: onPassCount / behaviorTasks.length,
-      deltaSuccessRate: (onPassCount - offPassCount) / behaviorTasks.length,
+      offSuccessRate: behaviorTotal > 0 ? offPassCount / behaviorTotal : null,
+      onSuccessRate: behaviorTotal > 0 ? onPassCount / behaviorTotal : null,
+      deltaSuccessRate: behaviorTotal > 0 ? (onPassCount - offPassCount) / behaviorTotal : null,
       toolSchemaValidOff: `${offToolValid}/10`,
       toolSchemaValidOn: `${onToolValid}/10`,
-      meetsBehaviorGate: (onPassCount / behaviorTasks.length) >= (offPassCount / behaviorTasks.length) - 0.02,
+      meetsBehaviorGate: behaviorTotal > 0 ? (onPassCount / behaviorTotal) >= (offPassCount / behaviorTotal) - 0.02 : null,
       tasks: behaviorTasks,
     },
   };
@@ -731,10 +784,11 @@ try {
   console.log(JSON.stringify({
     ok: true,
     outFile: OUT_FILE,
+    mode: MODE_ARG,
     providerTotals,
     behaviorSummary: {
-      off: `${offPassCount}/${behaviorTasks.length} (${((offPassCount / behaviorTasks.length) * 100).toFixed(1)}%)`,
-      on: `${onPassCount}/${behaviorTasks.length} (${((onPassCount / behaviorTasks.length) * 100).toFixed(1)}%)`,
+      off: `${offPassCount}/${behaviorTotal}${behaviorTotal > 0 ? ` (${((offPassCount / behaviorTotal) * 100).toFixed(1)}%)` : ''}`,
+      on: `${onPassCount}/${behaviorTotal}${behaviorTotal > 0 ? ` (${((onPassCount / behaviorTotal) * 100).toFixed(1)}%)` : ''}`,
       toolSchemaValidOff: `${offToolValid}/10`,
       toolSchemaValidOn: `${onToolValid}/10`,
       meetsBehaviorGate: report.behaviorEval.meetsBehaviorGate,

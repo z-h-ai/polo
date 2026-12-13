@@ -57,7 +57,7 @@ import { shouldPromptInAskMode } from '../core/pre-tool-use.ts';
 import { PermissionManager } from '../core/permission-manager.ts';
 import { getModels } from '@mariozechner/pi-ai';
 
-const { PiAgent, resolvePiModelApi, extractMentionedSessionTools, extractPreloadScannableText } = await import('../pi-agent.ts');
+const { PiAgent, resolvePiModelApi, extractMentionedSessionTools, extractPreloadScannableText, formatActiveToolsHint } = await import('../pi-agent.ts');
 type PiAgentType = import('../pi-agent.ts').PiAgent;
 
 const PI_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'pi-agent.ts'), 'utf-8');
@@ -159,6 +159,38 @@ describe('extractMentionedSessionTools', () => {
     expect(PI_AGENT_SOURCE).toContain('options?.mentionScanTexts?.length');
     expect(PI_AGENT_SOURCE).toContain('.map(text => extractPreloadScannableText(text))');
     expect(PI_AGENT_SOURCE).toContain('...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {})');
+  });
+
+  it('CTX-04 follow-up: the host appends a NAME-ONLY <active_tools> hint for tools already in this turn\'s header', () => {
+    // The U2b-revision contract still holds: definitions ride the header only.
+    expect(PI_AGENT_SOURCE).not.toContain('<preloaded_tools>');
+
+    const hint = formatActiveToolsHint([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+    expect(hint.startsWith('<active_tools>\n')).toBe(true);
+    expect(hint.endsWith('\n</active_tools>')).toBe(true);
+    // The model is told, per turn, exactly which callables are loaded and
+    // that load_tools is a wasted round trip for them.
+    expect(hint).toContain('do NOT call load_tools for them: mcp__session__render_ui, mcp__session__generate_app');
+    expect(hint).toContain('Any <tool_catalog> tool not named here is not loaded yet.');
+    // Names only — never a schema/definition smuggled into the message.
+    expect(hint).not.toContain('"type"');
+    expect(hint).not.toContain('parameters');
+    // Nothing active on demand → no block at all (absent, never an empty tag).
+    expect(formatActiveToolsHint([])).toBe('');
+
+    // The hint rides LAST in the user message: this turn's new bytes only, so
+    // the stable system-prompt prefix and every earlier message keep their cache.
+    const start = PI_AGENT_SOURCE.indexOf('const userParts = [');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const assembly = PI_AGENT_SOURCE.slice(start, PI_AGENT_SOURCE.indexOf('].filter(Boolean);', start));
+    expect(assembly.indexOf('...attachmentParts,')).toBeLessThan(assembly.indexOf('message,'));
+    expect(assembly.indexOf('message,')).toBeLessThan(assembly.indexOf('onDemandActiveToolsHint,'));
+    // It is derived from the same header set the prompt sends — one source of truth.
+    expect(PI_AGENT_SOURCE).toContain('onDemandActiveToolsHint = this.computeTurnActiveToolsHint(promptActiveSessionTools);');
+    // Inactive turns never compute it (stays '' → filtered out).
+    const gateStart = PI_AGENT_SOURCE.indexOf('let onDemandActiveToolsHint = \'\';');
+    const gateEnd = PI_AGENT_SOURCE.indexOf('} else {', gateStart);
+    expect(PI_AGENT_SOURCE.slice(gateStart, gateEnd)).toContain('onDemandActiveToolsHint = this.computeTurnActiveToolsHint(');
   });
 
   it('BaseAgent.chat passes only user text + explicit skill texts as mentionScanTexts (review item 2)', () => {
@@ -345,6 +377,36 @@ describe('turn activeSessionTools assembly', () => {
     expect(PI_AGENT_SOURCE.match(/_loadedSessionTools\s*=\s*\[/g)).toBeNull();
     expect(PI_AGENT_SOURCE.match(/_loadedSessionTools\.length\s*=\s*0/g)).toBeNull();
     expect(PI_AGENT_SOURCE).toContain('this._loadedSessionTools.push');
+  });
+
+  it('CTX-04 follow-up: the hint names exactly the non-resident active tools, in header order, and is empty without them', () => {
+    const agent = makeAgent(true);
+    const helper = (agent as unknown as {
+      computeTurnActiveToolsHint: (active: readonly string[] | undefined) => string;
+    });
+
+    // Nothing to tell: no header set, an empty one, or the resident core alone.
+    expect(helper.computeTurnActiveToolsHint(undefined)).toBe('');
+    expect(helper.computeTurnActiveToolsHint([])).toBe('');
+    expect(helper.computeTurnActiveToolsHint([LOAD_TOOLS, REQUEST_USER_INPUT])).toBe('');
+
+    // Eligibility-revoked tools are already dropped out of the header set by
+    // computeTurnActiveSessionTools, so a tool the model may NOT call this
+    // turn is never advertised as loaded.
+    setLoaded(agent, [REQUEST_USER_INPUT, `${PREFIX}render_ui`, `${PREFIX}transform_data`]);
+    const messagingHeader = (agent as unknown as {
+      computeTurnActiveSessionTools: (e: ReadonlySet<string>, rui: boolean) => string[];
+    }).computeTurnActiveSessionTools(ELIGIBLE_MESSAGING, false);
+    const messagingHint = helper.computeTurnActiveToolsHint(messagingHeader);
+    expect(messagingHint).toContain(': mcp__session__transform_data');
+    expect(messagingHint).not.toContain('render_ui');
+    expect(messagingHint).not.toContain('request_user_input');
+
+    // Header order is preserved; the resident core never appears.
+    const hint = helper.computeTurnActiveToolsHint([LOAD_TOOLS, `${PREFIX}generate_app`, REQUEST_USER_INPUT, `${PREFIX}render_ui`]);
+    expect(hint.split('\n')[1]).toContain('do NOT call load_tools for them: mcp__session__generate_app, mcp__session__render_ui');
+    expect(hint).not.toContain('mcp__session__request_user_input');
+    expect(hint).not.toContain('mcp__session__load_tools');
   });
 });
 
@@ -676,6 +738,7 @@ describe('mention preload scanning (review item 2)', () => {
       '<session_transfer_summary>earlier render_ui work</session_transfer_summary>',
       '<native_skill_discovery>[{"alias":"polo-create-app","description":"cards (render_ui) and apps (generate_app)"}]</native_skill_discovery>',
       '<skill_catalog>render_ui lives here</skill_catalog>',
+      '<active_tools>Already loaded in this turn — call directly: mcp__session__render_ui, mcp__session__generate_app</active_tools>',
       '<conversation_recovery>[Assistant]: generate_app was built</conversation_recovery>',
       '<session_recovery_context>render_ui again</session_recovery_context>',
       '你好',
