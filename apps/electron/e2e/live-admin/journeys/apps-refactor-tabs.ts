@@ -53,6 +53,7 @@ import {
   SEL,
   SASH_KEYBOARD_STEP,
   TABS_SCENARIO_IDS,
+  activateTopTab,
   attachAppCarrier,
   attachCarrierWindow,
   clickCanvasMenuItem,
@@ -60,6 +61,7 @@ import {
   clickCarrierTab,
   clickTab,
   clickTabClose,
+  judgeSaveDevice,
   connectMain,
   defaultRepoRoot,
   ensureMainWindowVisible,
@@ -79,12 +81,14 @@ import {
   openWebTab,
   parseCount,
   parseFlags,
+  pinnedAppTabId,
   pressEscape,
   readAppDom,
   readAreaState,
   readCarrierWindow,
   readNativeSheets,
   readSashNow,
+  readTopStrip,
   reloginViaScript,
   requireFlag,
   requireStagingSession,
@@ -668,8 +672,22 @@ async function cmdTabs(argv: string[]): Promise<void> {
       if (!dev.clicked) throw new Error(`菜单里没有「保存到本机」条目（读到的条目见 openCanvasMenuAndRead）`)
       const devToasts = await waitToasts(main)
       await sleep(1500)
+      // 成功反馈是「应用以顶层页签打开并成为当前页签」（本流程成功时不弹提示）。
+      // 看到应用页签就截图留证，再回到会话页签读卡片按钮（视图已被切走时卡片不在屏上）。
+      const devStrip = await readTopStrip(main)
+      const devAppTabId = pinnedAppTabId(appB)
+      const devTabOpened = devStrip.tabs.some((tab) => tab.id === devAppTabId)
+      if (devTabOpened) {
+        await screenshotTo(main, outDir, 'APPTAB-04-save-device')
+        const sessionTab = devStrip.tabs.find((tab) => tab.type === 'project')
+        if (sessionTab && devStrip.active_id === devAppTabId) {
+          await activateTopTab(main, sessionTab.id)
+          await sleep(1500)
+        }
+      }
       const devButton = await findCardButtonText(main, appB, 'saveDevice')
-      await screenshotTo(main, outDir, 'APPTAB-04-save-device')
+      if (!devTabOpened) await screenshotTo(main, outDir, 'APPTAB-04-save-device')
+      const devJudge = judgeSaveDevice({ toasts: devToasts, card_button_text: devButton, strip: devStrip, app_id: appB })
       // 保存到空间：先把 A 重新打开成页签（失败就恢复会话视图再试，最多 3 次——
       // 内嵌卡片可能被顶层浏览器页签视图盖住或处于零矩形瞬态）。
       let reopen: { clicked: boolean; text: string | null } = { clicked: false, text: null }
@@ -721,13 +739,14 @@ async function cmdTabs(argv: string[]): Promise<void> {
         homeNote = { status: 'not_recorded', reason: redactSecrets(homeError instanceof Error ? homeError.message : String(homeError)).slice(0, 160) }
       }
       await ensureSessionOpen(main, pointer, projectId, sessionId)
-      // 提示可能闪过没读到：卡片按钮状态变化（取消保存到本机 / 已保存到空间）同样是成功证据。
-      const devPassed = devToasts.length > 0 || Boolean(devButton && devButton.includes('取消'))
+      // 提示可能闪过没读到：卡片按钮状态变化（取消保存到本机 / 已保存到空间）、
+      // 应用以顶层页签打开，同样是成功证据（见 judgeSaveDevice）。
+      const devPassed = devJudge.passed
       const spacePassed = spaceToasts.length > 0 || Boolean(spaceButton && spaceButton.includes('已保存'))
       return {
         passed: devPassed && spacePassed,
         already_saved_before: alreadySaved,
-        save_device: { passed: devPassed, toasts: devToasts, button_text_after: devButton },
+        save_device: { passed: devPassed, evidence: devJudge.evidence, toasts: devToasts, button_text_after: devButton, app_tab_opened: devTabOpened, top_strip: devStrip },
         save_space: { passed: spacePassed, toasts: spaceToasts, button_text_after: spaceButton },
         failure_hint: failure,
         home_note: homeNote,

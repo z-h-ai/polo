@@ -9,12 +9,14 @@ import {
   canvasTabId,
   chooseCancelResponse,
   evaluateCanvasMenu,
+  judgeSaveDevice,
   judgeTabsScenario,
   mapTabsConclusions,
   noAppTargets,
   parseMessageBoxCalls,
   parseTabId,
   pickAppTarget,
+  pinnedAppTabId,
   sashKeyboardVerdict,
   widthWithinTolerance,
   type MenuItemReading,
@@ -139,6 +141,52 @@ describe('面板宽度容差与键盘方向（widthWithinTolerance / sashKeyboar
   })
 })
 
+// ------------------------------------------------------------------ 「保存到本机」成功证据
+
+describe('顶层页签条与「保存到本机」成功证据（pinnedAppTabId / judgeSaveDevice）', () => {
+  const appId = 'app-mxkqjcf0-7e63d6b2'
+  const strip = (tabs: Array<{ id: string; type: string; active: boolean }>) => ({
+    supported: tabs.length > 0,
+    tabs: tabs.map((tab) => ({ ...tab, title: '' })),
+    active_id: tabs.find((tab) => tab.active)?.id ?? null,
+  })
+
+  test('pinnedAppTabId：应用页签 id = gen-ui-app-<appId>', () => {
+    expect(pinnedAppTabId(appId)).toBe('gen-ui-app-app-mxkqjcf0-7e63d6b2')
+  })
+
+  test('真实现场：没有提示、卡片不在屏上，但应用页签打开且为当前页签 → 通过（证据=app_tab_active）', () => {
+    const reading = strip([
+      { id: 'project-prj-1', type: 'project', active: false },
+      { id: pinnedAppTabId(appId), type: 'webapp', active: true },
+    ])
+    const judged = judgeSaveDevice({ toasts: [], card_button_text: null, strip: reading, app_id: appId })
+    expect(judged).toEqual({ passed: true, evidence: ['app_tab_active'] })
+  })
+
+  test('回到会话后卡片按钮变成「取消保存到本机」→ 通过（证据=card_button）', () => {
+    const reading = strip([{ id: 'project-prj-1', type: 'project', active: true }])
+    const judged = judgeSaveDevice({ toasts: [], card_button_text: '取消保存到本机', strip: reading, app_id: appId })
+    expect(judged).toEqual({ passed: true, evidence: ['card_button'] })
+  })
+
+  test('应用页签在页签条里但不是当前页签、卡片也没变 → 不通过（不能把「页签存在」当成功证据）', () => {
+    const reading = strip([
+      { id: 'project-prj-1', type: 'project', active: true },
+      { id: pinnedAppTabId(appId), type: 'webapp', active: false },
+    ])
+    const judged = judgeSaveDevice({ toasts: [], card_button_text: null, strip: reading, app_id: appId })
+    expect(judged.passed).toBe(false)
+    expect(judged.evidence).toEqual([])
+  })
+
+  test('只有报错文字的提示、构建不带页签标识 → 不通过', () => {
+    const none = { supported: false, tabs: [], active_id: null }
+    expect(judgeSaveDevice({ toasts: ['无法将此应用打包保存。'], card_button_text: null, strip: none, app_id: appId }).passed).toBe(false)
+    expect(judgeSaveDevice({ toasts: [], card_button_text: null, strip: null, app_id: appId }).passed).toBe(false)
+  })
+})
+
 // ------------------------------------------------------------------ conclude-tabs 判定
 
 /** 组一份「全绿」的阶段结果（各字段与 CLI 落盘形状一致）。 */
@@ -194,6 +242,16 @@ describe('conclude-tabs 场景判定（judgeTabsScenario / mapTabsConclusions）
       expect(conclusions[id].observed.length).toBeGreaterThan(0)
       expect(conclusions[id].evidence.length).toBeGreaterThan(0)
     }
+  })
+
+  test('APPTAB-04：步骤写了 passed 但「保存到本机」半边没有成功证据 → failed，观测里写明证据清单', () => {
+    const inputs = goodInputs()
+    const scenario = inputs.tabs!.scenarios!['APPTAB-04'] as Record<string, unknown>
+    scenario.passed = true
+    scenario.save_device = { passed: false, evidence: [], toasts: [] }
+    const conclusion = judgeTabsScenario('APPTAB-04', inputs)
+    expect(conclusion.status).toBe('failed')
+    expect(conclusion.observed).toContain('证据=[]')
   })
 
   test('阶段没跑 → 相关场景 not_run 并写明缺什么', () => {

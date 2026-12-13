@@ -472,6 +472,13 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts conclude-tabs --
   `TURN_FAILED`/`TURN_TIMEOUT` 不重试；预发「Service Error」记 not_run 不算产品失败。
 - APPTAB-04 会把应用 B 的 `index.html` 改名挪走再**放回**；APPTAB-06 删除动作也是
   改名留档（`.poo339-moved`），teardown-check 会把它放回并重开 B 页签。
+- APPTAB-04「保存到本机」的成功证据（三者任一，`judgeSaveDevice`）：成功提示；卡片
+  按钮变成「取消保存到本机」；应用以**顶层页签**打开且为当前页签。第三条是产品真实
+  的成功反馈（与卡片上「保存到本机」同一条流程：安装后打开应用页签，不弹提示），
+  之前只找提示与卡片按钮，把成功误判成了「无反馈」。顶层页签条按产品标识读取
+  （`[data-testid="topbar-tab"]` + `data-tab-id` / `data-tab-type` / `data-active`；
+  应用页签 id = `gen-ui-app-<appId>`），不靠类名或标题文字；构建不带标识时读数
+  `supported:false`。看到应用页签后先截图留证，再回到会话页签读卡片按钮。
 - restore 与 teardown-check 会重启实例 / 改登录态：restore 用保留实例目录的重启
   （menuQuit → 原地拉起，session.json 更新）；teardown-check 之后实例应仍处于
   登录态。重启后若回登录界面，先 login.ts 再继续断言（`relogin_required` 入档）。
@@ -485,8 +492,10 @@ bun test apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.test.ts
 ```
 
 不起客户端：tabId 解析/构造、应用载体目标挑选（优先 canvas 形态）、⋯ 菜单四项判定
-（数量/顺序/独立窗口单项）、面板宽度容差与键盘方向、conclude-tabs 12 个场景的
+（数量/顺序/独立窗口单项）、面板宽度容差与键盘方向、「保存到本机」成功证据
+（`pinnedAppTabId` / `judgeSaveDevice`：应用页签为当前页签才算证据，页签存在但不在
+前台不算）、conclude-tabs 12 个场景的
 passed / failed / not_run 分路径（含生成轮 Service Error 传导、退出登录未完成、
-独立窗口缺失）。eslint 说明：仓库 eslint 配置只覆盖 `apps/electron/src/**`，
+独立窗口缺失、步骤 passed 但半边无证据）。eslint 说明：仓库 eslint 配置只覆盖 `apps/electron/src/**`，
 `e2e/live-admin`（含既有 journey 文件）都不在配置范围内，本阶段新文件与既有文件
 一致地不被 eslint 覆盖，静态检查以 `tsc --noEmit` 为准。

@@ -331,13 +331,14 @@ export function judgeTabsScenario(scenarioId: string, inputs: TabsConcludeInputs
         passed ? 'passed' : 'failed')
     }
     case 'APPTAB-04': {
-      const s = tabs?.scenarios?.['APPTAB-04'] as { passed?: boolean; code?: string | null; save_device?: { passed?: boolean; toasts?: string[] }; save_space?: { passed?: boolean; toasts?: string[] }; failure_hint?: { status?: string; toasts?: string[]; reason?: string | null }; home_note?: Record<string, unknown> } | undefined
+      const s = tabs?.scenarios?.['APPTAB-04'] as { passed?: boolean; code?: string | null; save_device?: { passed?: boolean; toasts?: string[]; evidence?: string[] }; save_space?: { passed?: boolean; toasts?: string[] }; failure_hint?: { status?: string; toasts?: string[]; reason?: string | null }; home_note?: Record<string, unknown> } | undefined
       if (!s) return notRun(scenarioId, 'tabs 阶段未跑')
       const parts: string[] = []
-      parts.push(`保存到本机=${s.save_device?.passed ? '有成功证据' : '无'}（提示=${JSON.stringify(s.save_device?.toasts ?? [])}）`)
+      parts.push(`保存到本机=${s.save_device?.passed ? '有成功证据' : '无'}（证据=${JSON.stringify(s.save_device?.evidence ?? [])}，提示=${JSON.stringify(s.save_device?.toasts ?? [])}）`)
       parts.push(`保存到空间=${s.save_space?.passed ? '有成功证据' : '无'}（提示=${JSON.stringify(s.save_space?.toasts ?? [])}）`)
       parts.push(`失败提示尝试=${s.failure_hint?.status ?? 'not_run'}${s.failure_hint?.reason ? `（${s.failure_hint.reason}）` : ''}，提示=${JSON.stringify(s.failure_hint?.toasts ?? [])}`)
-      const passed = Boolean(s.passed)
+      // 两半都要有正向证据才通过；步骤自己写的 passed 不能单独放行。
+      const passed = Boolean(s.passed) && Boolean(s.save_device?.passed) && Boolean(s.save_space?.passed)
       return step(passed, parts.join('；'), passed ? 'passed' : 'failed')
     }
     case 'APPTAB-05': {
@@ -843,6 +844,69 @@ export async function waitToasts(main: CdpSession, timeoutMs = 6000): Promise<st
     if (Date.now() >= deadline) return last
     await sleep(400)
   }
+}
+
+// ------------------------------------------------------------------ 顶层页签条
+
+/** 顶层页签条里的一枚页签。产品给普通页签提供了稳定标识（data-tab-id / data-tab-type / data-active）。 */
+export interface TopStripTab {
+  id: string
+  type: string
+  active: boolean
+  title: string
+}
+
+export interface TopStripReading {
+  /** 读到至少一枚带标识的页签才算支持；否则是构建不带标识，或页面不在工作区根。 */
+  supported: boolean
+  tabs: TopStripTab[]
+  active_id: string | null
+}
+
+/** 「保存到本机」与首页「打开」之后应用页签的 id：`gen-ui-app-<appId>`（GENUI_PINNED_APP_ID_PREFIX）。 */
+export function pinnedAppTabId(appId: string): string {
+  return `gen-ui-app-${appId}`
+}
+
+/** 读顶层页签条：只认 data 标识，不靠类名或标题文字。 */
+export async function readTopStrip(main: CdpSession): Promise<TopStripReading> {
+  return evaluate<TopStripReading>(main, `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    const tabs = Array.from(document.querySelectorAll('[data-testid="topbar-tab"]')).map((el) => ({
+      id: el.getAttribute('data-tab-id') || '',
+      type: el.getAttribute('data-tab-type') || '',
+      active: el.getAttribute('data-active') === 'true',
+      title: text(el).slice(0, 120),
+    }))
+    const active = tabs.find((tab) => tab.active)
+    return { supported: tabs.length > 0, tabs, active_id: active ? active.id : null }
+  })()`).catch(() => ({ supported: false, tabs: [], active_id: null }))
+}
+
+/** 点顶层页签条里指定 id 的页签（真实点击）。 */
+export async function activateTopTab(main: CdpSession, tabId: string, timeoutMs = 10_000): Promise<void> {
+  await clickSelector(main, `[data-testid="topbar-tab"][data-tab-id=${JSON.stringify(tabId)}]`, timeoutMs)
+}
+
+/**
+ * 「保存到本机」的成功证据，三者任一成立即通过：
+ * 1. 出现成功提示（本流程成功时不弹提示，这条只是兜底）；
+ * 2. 卡片按钮变成「取消保存到本机」；
+ * 3. 应用以顶层页签打开并且是当前页签（与卡片上「保存到本机」是同一条流程：安装后打开应用页签）。
+ * 只有提示文字、没有成功字样的不算证据。
+ */
+export function judgeSaveDevice(input: {
+  toasts: readonly string[]
+  card_button_text: string | null
+  strip: TopStripReading | null
+  app_id: string
+}): { passed: boolean; evidence: string[] } {
+  const evidence: string[] = []
+  if (input.toasts.some((toast) => /已保存|保存成功/.test(toast))) evidence.push('toast')
+  if ((input.card_button_text ?? '').includes('取消')) evidence.push('card_button')
+  const tab = input.strip?.tabs.find((candidate) => candidate.id === pinnedAppTabId(input.app_id))
+  if (tab?.active) evidence.push('app_tab_active')
+  return { passed: evidence.length > 0, evidence }
 }
 
 // ------------------------------------------------------------------ 卡片按钮与应用卡片
