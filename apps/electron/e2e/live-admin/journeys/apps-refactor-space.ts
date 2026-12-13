@@ -49,6 +49,7 @@ import {
 import {
   SPACE_LABELS,
   backToConversationTab,
+  buildSpaceRowStep,
   classifySaveFailureText,
   clearPendingRestore,
   clickGenuiCardButton,
@@ -61,8 +62,9 @@ import {
   indexHtmlPresent,
   installRestoreSignalHandlers,
   judgeDirectoryContainsByDelta,
-  judgeMemberDirectoryStep,
+  judgeMemberPhaseVerdicts,
   judgePhaseBinding,
+  localItemTestId,
   mapSpaceConclusions,
   moveIndexHtmlAway,
   openAllAppsPage,
@@ -85,11 +87,13 @@ import {
   waitForCardInlineError,
   withdrawSpaceApp,
   isSafeIdToken,
+  type DirectoryDeltaVerdict,
   type EnvFailureEvidence,
-  type MemberDirectoryReadContext,
   type MyAppsReading,
   type RowResolution,
   type SpaceConcludeInputs,
+  type SpaceRowActionReading,
+  type SpaceRowStepResult,
 } from './apps-refactor-space-lib.ts'
 
 // ------------------------------------------------------------------ CLI 小助手
@@ -156,6 +160,28 @@ export function writeResultJson(file: string, value: unknown): void {
   writePrivateJson(file, value)
 }
 
+/**
+ * 落盘那一刻刷新 generated_at（N3）：personal 的 setup 在阶段中途才写 state.saved_at，
+ * 阶段开头取的 generated_at 会比 saved_at 早——绑定校验会误判「旧文件」。所有阶段结果
+ * 一律在写盘前打上当下时间。纯函数，便于和时间关系单测组合。
+ */
+export function stampGeneratedAt<T extends { generated_at?: string }>(result: T): T {
+  return { ...result, generated_at: new Date().toISOString() }
+}
+
+function writePhaseResult(file: string, result: Record<string, unknown>): void {
+  writeResultJson(file, stampGeneratedAt(result))
+}
+
+/**
+ * 本机项 id → 首页行 testid（N1 的接线出口）：state 记录的是本机项 id
+ * （`gen-ui-app-<appId>`），DOM testid 是 `home-myapp-local-<id>`——三处定位统一走这里。
+ */
+export function expectedLocalTestIdOf(appA: { app_id?: string | null; local_item_id?: string | null } | null | undefined): string | null {
+  const itemId = appA?.local_item_id ?? (appA?.app_id ? localItemIdOf(appA.app_id) : null)
+  return itemId ? localItemTestId(itemId) : null
+}
+
 /** 应用卡片保存动作的新旧文案（本构建应是新文案；旧文案兜底让判定不至于哑掉）。 */
 const CARD_ACTIONS = {
   saveDevice: ['保存到本机', '固定到标签页'],
@@ -184,8 +210,10 @@ interface SetupState {
   project_id: string
   session_id: string | null
   space_kind: 'enterprise' | 'personal'
-  app_a: { app_id: string | null; title: string | null; saved_local: boolean; buttons_after: string[]; local_item_id?: string | null }
+  app_a: { app_id: string | null; title: string | null; saved_local: boolean; buttons_after: string[]; local_item_id?: string | null; local_item_label?: string | null }
   app_b: { app_id: string | null; title: string | null; saved_space: boolean; buttons_after: string[]; myapps_row_id?: string | null; myapps_row_name?: string | null }
+  /** 生成任何应用之前的成员目录快照（企业空间目录共享；N2 泄漏断言的对照基线）。 */
+  directory_baseline?: string[] | null
   saved_at: string
   repo_head: string | null
 }
@@ -233,19 +261,22 @@ async function sendAndAwaitTurn(
   await sendMessage(main)
   const turn = await waitTurnEnd(main, { timeoutMs: TURN_TIMEOUT_MS })
   await screenshotTo(main, stepDir, 'turn-end')
-  const failed = turnFailed(turn.reading, { sawRunning: turn.sawRunning })
+  // N15：判定用的文字读聊天区（[data-focus-zone="chat"] 的滚动区）——B 的 readThread.text
+  // 读的是文档第一个滚动区，实测那是左侧栏会话列表，判轮次失败/402 都会看错位置。
+  const chat = await readChatAreaText(main)
+  const judgeReading: ThreadReading = chat.read_ok && chat.text ? { ...turn.reading, text: chat.text } : turn.reading
+  const failed = turnFailed(judgeReading, { sawRunning: turn.sawRunning })
   const sessionId = await currentSessionId(main)
   // 轮次失败时收集环境受阻证据（聊天区类型化报错 + 会话日志 + diag.log，实测三类信号）。
   let env: EnvFailureEvidence | undefined
   if (failed && envCtx) {
-    const chat = await readChatAreaText(main)
     env = await collectEnvFailureEvidence({ instanceDir: envCtx.instanceDir, sessionId, sinceIso: startedAt, chat })
     if (env.env_blocked) info(`轮次失败但命中环境受阻信号：${env.signals.join('、')}`)
   }
   return {
     passed: !turn.timedOut && !failed,
     code: turn.timedOut ? 'TURN_TIMEOUT' : failed ? 'TURN_FAILED' : undefined,
-    reading: turn.reading,
+    reading: judgeReading,
     session_id: sessionId,
     env,
   }
@@ -253,28 +284,39 @@ async function sendAndAwaitTurn(
 
 // ------------------------------------------------------------------ setup
 
-const MESSAGE_APP_A = '做一个加法计算器应用：两个输入框，输入数字后显示两数之和'
-const MESSAGE_APP_B = '再做一个 BMI 计算器应用：输入身高体重后显示 BMI'
+// N2：生成消息带本轮唯一后缀（从时间派生 4 位 base36；仍是一次真实生成请求）。
+// 唯一名让成员目录的泄漏断言可判（历史同名行不再让差值对照失真）；模型若没把后缀写进
+// 标题，setup 落盘的是首页实际读到的名字，唯一名前提被破坏时成员阶段如实记 not_run。
+const runTag4 = (): string => Date.now().toString(36).slice(-4)
+const messageAppA = (tag: string): string => `做一个加法计算器应用，应用名取「加法计算器 · ${tag}」：两个输入框，输入数字后显示两数之和`
+const messageAppB = (tag: string): string => `再做第二个应用：BMI 计算器，应用名取「BMI 计算器 · ${tag}」，输入身高体重后显示 BMI`
 
 /** 本机项 id 的产品规则（GenUiAppPinBridge：id = gen-ui-app-<appId>，2026-12-12 源码核对）。 */
 const localItemIdOf = (appId: string): string => `gen-ui-app-${appId}`
 
 /**
- * setup 保存动作之后回首页读一次「我的应用」，把本轮 B 的发布行（myapps 行）id 与名字
- * 记进状态（H3）：后续阶段一律按这个 id 定位行；标题空/没命中时只有「恰好 1 行」才认领，
- * 同名多行记 ambiguous，绝不猜。
+ * setup 保存动作之后回首页读一次「我的应用」，把本轮 B 的发布行（myapps 行）id、名字与
+ * A 的本机项 label 记进状态（H3/N5）：后续阶段一律按 id 定位行；A 的实际名字（首页本机项
+ * label）作为卡片按钮圈定的第二道排除约束（卡片标题常是空串）。标题空/没命中时只有
+ * 「恰好 1 行」才认领，同名多行记 ambiguous，绝不猜。
  */
 async function collectSpaceRowFactsAfterSave(
   main: CdpSession,
   appBTitleHint: string,
-): Promise<{ row_id: string | null; row_name: string | null; ambiguous: boolean; rows_seen: Array<{ identity_key: string | null; name: string }>; note?: string }> {
-  const facts: { row_id: string | null; row_name: string | null; ambiguous: boolean; rows_seen: Array<{ identity_key: string | null; name: string }>; note?: string } = {
-    row_id: null, row_name: null, ambiguous: false, rows_seen: [],
+  appALocalTestId: string | null,
+): Promise<{ row_id: string | null; row_name: string | null; ambiguous: boolean; a_label: string | null; rows_seen: Array<{ identity_key: string | null; name: string }>; note?: string }> {
+  const facts: { row_id: string | null; row_name: string | null; ambiguous: boolean; a_label: string | null; rows_seen: Array<{ identity_key: string | null; name: string }>; note?: string } = {
+    row_id: null, row_name: null, ambiguous: false, a_label: null, rows_seen: [],
   }
   try {
     await goHome(main)
     const homeFacts = await readHomeSpaceFacts(main)
     facts.rows_seen = homeFacts.space_rows.map((row) => ({ identity_key: row.identity_key, name: row.name }))
+    // A 的本机项 label（N5：卡片按钮排除的第二道约束）。
+    if (appALocalTestId) {
+      const aResolution = resolveByIdOrUniqueName(homeFacts.local_items, appALocalTestId, null, (item) => item.testid, (item) => item.label)
+      facts.a_label = aResolution.row?.label ?? null
+    }
     const resolution = resolveByIdOrUniqueName(
       homeFacts.space_rows,
       null,
@@ -303,6 +345,24 @@ async function collectSpaceRowFactsAfterSave(
     facts.note = `保存后回首页读行失败：${redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 160)}`
   }
   return facts
+}
+
+/**
+ * 生成任何应用之前读一次目录快照（N2）：企业空间目录对所有成员共享，这就是成员阶段
+ * 泄漏断言的「本轮开始前」基线。读失败返回 null（成员阶段据此记 not_run，绝不拿空数组
+ * 冒充「目录本来就空」）。
+ */
+async function readDirectoryBaselineBeforeSetup(main: CdpSession): Promise<{ rows: string[] | null; read_ok: boolean; note?: string }> {
+  try {
+    await goHome(main)
+    const baseline = await readDirectoryStable(main)
+    if (!baseline.read_ok) {
+      return { rows: null, read_ok: false, note: '目录分区没读到（标题不在），基线记 null——成员阶段将按 BASELINE_UNAVAILABLE 处理' }
+    }
+    return { rows: baseline.rows, read_ok: true }
+  } catch (error) {
+    return { rows: null, read_ok: false, note: `目录基线读取失败：${redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 160)}` }
+  }
 }
 
 /** --reuse 前核实状态还配得上本轮（L4）：repo_head 一致、A/B 的应用文件还在。 */
@@ -347,7 +407,7 @@ async function cmdSetup(argv: string[]): Promise<void> {
     if (state) {
       const problems = await validateReuseState(state, repoRoot, instance, instanceRoot)
       if (problems.length === 0) {
-        writeResultJson(join(outDir, 'result.json'), {
+        writePhaseResult(join(outDir, 'result.json'), {
           schema_version: 1,
           status: 'reused',
           reuse_validated: true,
@@ -373,13 +433,19 @@ async function cmdSetup(argv: string[]): Promise<void> {
   try {
     const { cdp: conn, main } = await connectInstance(repoRoot, instance, instanceRoot)
     cdp = conn
+    // N2：生成任何应用之前先记成员目录基线（企业空间目录共享，即成员侧的「本轮开始前」）。
+    info('生成应用前先读目录基线（成员阶段泄漏断言的对照）')
+    const baseline = await readDirectoryBaselineBeforeSetup(main)
+    const directoryBaseline = baseline.rows
+    info(`生成应用前先读目录基线（N2）：${directoryBaseline === null ? `读失败（成员阶段将按 BASELINE_UNAVAILABLE 处理）${baseline.note ? `：${baseline.note}` : ''}` : `[${directoryBaseline.join('、') || '空'}]`}`)
     info(`进入项目 ${projectId}`)
     await enterProject(main, projectId)
     await screenshotTo(main, outDir, 'project-entered')
     await startNewSession(main)
     const sessionId = await currentSessionId(main)
-    info(`新会话 ${sessionId ?? '?'}：第一轮要应用 A（加法计算器）`)
-    const turnA = await sendAndAwaitTurn(main, MESSAGE_APP_A, outDir, { instanceDir: pointer.instanceDir })
+    const runTag = runTag4()
+    info(`新会话 ${sessionId ?? '?'}（本轮唯一后缀 ${runTag}）：第一轮要应用 A（加法计算器）`)
+    const turnA = await sendAndAwaitTurn(main, messageAppA(runTag), outDir, { instanceDir: pointer.instanceDir })
     const summariesA = await readAppCardSummariesStable(main)
     const appAId = summariesA.at(-1)?.appId ?? null
     const appATitle = summariesA.at(-1)?.title ?? null
@@ -396,7 +462,7 @@ async function cmdSetup(argv: string[]): Promise<void> {
     if (!turnA.passed || !appAId) {
       steps['turn-a'].turn_tail = turnA.reading.text.slice(-800)
       const envBlocked = turnA.env?.env_blocked === true
-      writeResultJson(join(outDir, 'result.json'), {
+      writePhaseResult(join(outDir, 'result.json'), {
         schema_version: 1,
         status: envBlocked ? 'env_blocked' : 'TURN_FAILED',
         env_blocked: envBlocked || undefined,
@@ -415,7 +481,7 @@ async function cmdSetup(argv: string[]): Promise<void> {
     }
 
     info('第二轮要应用 B（BMI 计算器）')
-    const turnB = await sendAndAwaitTurn(main, MESSAGE_APP_B, outDir, { instanceDir: pointer.instanceDir })
+    const turnB = await sendAndAwaitTurn(main, messageAppB(runTag), outDir, { instanceDir: pointer.instanceDir })
     const summariesB = await readAppCardSummariesStable(main)
     const appBId = summariesB.filter((card) => card.appId && card.appId !== appAId).at(-1)?.appId ?? null
     const appBTitle = summariesB.find((card) => card.appId === appBId)?.title ?? null
@@ -431,7 +497,7 @@ async function cmdSetup(argv: string[]): Promise<void> {
     await screenshotTo(main, outDir, 'app-b-card')
     if (!turnB.passed || !appBId || appBId === appAId) {
       const envBlocked = turnB.env?.env_blocked === true
-      writeResultJson(join(outDir, 'result.json'), {
+      writePhaseResult(join(outDir, 'result.json'), {
         schema_version: 1,
         status: envBlocked ? 'env_blocked' : 'TURN_FAILED',
         env_blocked: envBlocked || undefined,
@@ -478,10 +544,10 @@ async function cmdSetup(argv: string[]): Promise<void> {
     }
     await screenshotTo(main, outDir, 'saved-b')
 
-    // 保存成功后回首页一次：把本轮 B 的发布行 id 记进状态（H3；A 的本机项 id 是产品规则派生）。
-    info('回首页读本轮 B 的发布行 id（后续阶段 id 优先定位）')
-    const rowFacts = await collectSpaceRowFactsAfterSave(main, appBTitle ?? '')
-    steps['row-facts'] = { name: 'row-facts', passed: rowFacts.row_id !== null || rowFacts.rows_seen.length === 0, row_id: rowFacts.row_id, row_name: rowFacts.row_name, ambiguous: rowFacts.ambiguous, rows_seen: rowFacts.rows_seen, note: rowFacts.note }
+    // 保存成功后回首页一次：把本轮 B 的发布行 id、A 的本机项 label 记进状态（H3/N5）。
+    info('回首页读本轮 B 的发布行 id 与 A 的本机项名（后续阶段 id 优先定位）')
+    const rowFacts = await collectSpaceRowFactsAfterSave(main, appBTitle ?? '', localItemTestId(localItemIdOf(appAId)))
+    steps['row-facts'] = { name: 'row-facts', passed: rowFacts.row_id !== null || rowFacts.rows_seen.length === 0, row_id: rowFacts.row_id, row_name: rowFacts.row_name, ambiguous: rowFacts.ambiguous, a_label: rowFacts.a_label, rows_seen: rowFacts.rows_seen, note: rowFacts.note }
 
     state = {
       schema_version: 1,
@@ -496,6 +562,7 @@ async function cmdSetup(argv: string[]): Promise<void> {
         saved_local: steps['save-a'].passed,
         buttons_after: stateA.buttons.map((b) => b.text),
         local_item_id: localItemIdOf(appAId),
+        local_item_label: rowFacts.a_label,
       },
       app_b: {
         app_id: appBId,
@@ -505,12 +572,13 @@ async function cmdSetup(argv: string[]): Promise<void> {
         myapps_row_id: rowFacts.row_id,
         myapps_row_name: rowFacts.row_name ?? appBTitle ?? null,
       },
+      directory_baseline: directoryBaseline,
       saved_at: new Date().toISOString(),
       repo_head: pointer.session.head,
     }
     const allOk = Object.values(steps).every((step) => step.passed)
     writeResultJson(statePath, state)
-    writeResultJson(join(outDir, 'result.json'), { schema_version: 1, status: allOk ? 'ok' : 'partial', steps, state, generated_at: new Date().toISOString() })
+    writePhaseResult(join(outDir, 'result.json'), { schema_version: 1, status: allOk ? 'ok' : 'partial', steps, state, run_tag: runTag, directory_baseline: directoryBaseline })
     console.log(JSON.stringify({
       ok: allOk,
       phase: 'setup',
@@ -523,7 +591,7 @@ async function cmdSetup(argv: string[]): Promise<void> {
     }))
     process.exitCode = allOk ? 0 : 1
   } catch (error) {
-    writeResultJson(join(outDir, 'result.json'), {
+    writePhaseResult(join(outDir, 'result.json'), {
       schema_version: 1,
       status: 'error',
       code: 'PHASE_ERROR',
@@ -582,7 +650,7 @@ async function runHomePhase(
   const outDir = join(args.evidenceRoot, 'space', opts.outDirName)
   const state = readSetupState(args.statePath)
   if (!state) {
-    writeResultJson(join(outDir, 'result.json'), {
+    writePhaseResult(join(outDir, 'result.json'), {
       schema_version: 1,
       status: 'setup_state_missing',
       note: `setup 状态文件读不到或没有两个应用：${args.statePath}（先跑对应实例的 setup）`,
@@ -606,7 +674,7 @@ async function runHomePhase(
   }
   let hardFail = false
   // H2：先落 running 占位——旧轮次/旧构建的 result.json 不会被误当成结果；异常中断也有档。
-  writeResultJson(join(outDir, 'result.json'), { ...result, status: 'running', note: '阶段进行中（占位，结束时覆盖）' })
+  writePhaseResult(join(outDir, 'result.json'), { ...result, status: 'running', note: '阶段进行中（占位，结束时覆盖）' })
   let cdp: CdpClient | null = null
   try {
     const { cdp: conn, main, activated } = await connectInstance(repoRoot, args.instance, args.instanceRoot)
@@ -627,9 +695,10 @@ async function runHomePhase(
     await goHome(main)
     result.reading_after_all_apps = await readDirectory(main)
 
-    // 定位 A 的本机项（H3）：id 优先（state.local_item_id = gen-ui-app-<appId>），标题唯一兜底。
+    // 定位 A 的本机项（H3/N1/N11）：id 优先（testid 统一走 expectedLocalTestIdOf），
+    // 仅当 state 没记录 id 时才允许同名唯一兜底；id 有记录但没命中 → not_run 不点击。
     const appATitle = state.app_a.title ?? ''
-    const expectedLocalTestId = state.app_a.local_item_id ?? (state.app_a.app_id ? `home-myapp-local-${localItemIdOf(state.app_a.app_id)}` : null)
+    const expectedLocalTestId = expectedLocalTestIdOf(state.app_a)
     const localResolution = resolveByIdOrUniqueName(
       reading.local_items,
       expectedLocalTestId,
@@ -640,12 +709,16 @@ async function runHomePhase(
     const localItem = localResolution.row
     result.local_item_of_a = localItem
       ? { testid: localItem.testid, label: localItem.label, matched_by: localResolution.matched_by }
-      : { testid: null, label: null, matched_by: null, ambiguous: localResolution.ambiguous, same_name_count: localResolution.same_name_count, expected_testid: expectedLocalTestId }
+      : { testid: null, label: null, matched_by: null, ambiguous: localResolution.ambiguous, id_missed: localResolution.id_missed, same_name_count: localResolution.same_name_count, expected_testid: expectedLocalTestId }
 
-    // APPNAME-05 前半：本机打开与移除（共用同一定位；歧义不点击）。
+    // APPNAME-05 前半：本机打开与移除（共用同一定位；歧义与 id 未命中都不点击）。
     if (localResolution.ambiguous) {
-      result.local_open = { passed: false, not_run: true, code: 'LOCAL_ITEM_AMBIGUOUS', note: `「我的应用」里 A 同名 ${localResolution.same_name_count} 行，id 未命中——不猜行，不点击（H3）` }
+      result.local_open = { passed: false, not_run: true, code: 'LOCAL_ITEM_AMBIGUOUS', note: `「我的应用」里 A 同名 ${localResolution.same_name_count} 行：不猜行，不点击（H3）` }
       result.local_remove = { passed: false, not_run: true, code: 'LOCAL_ITEM_AMBIGUOUS', note: '本机项有歧义，移除不执行' }
+    } else if (localResolution.id_missed) {
+      // N11：id 有记录但没命中——不按名字点另一行。
+      result.local_open = { passed: false, not_run: true, code: 'LOCAL_ITEM_ID_MISSED', note: `本轮记录的本机项 id 没命中（期望 testid=${expectedLocalTestId}）：不按名字点另一行（N11）` }
+      result.local_remove = { passed: false, not_run: true, code: 'LOCAL_ITEM_ID_MISSED', note: 'id 未命中，移除不执行' }
     } else if (localItem && state.app_a.app_id) {
       const itemId = localItem.testid.replace(/^home-myapp-local-/, '')
       info(`本机打开 ${localItem.label}（${localItem.testid}）`)
@@ -677,7 +750,8 @@ async function runHomePhase(
     }
 
     if (opts.withPublishCycle) {
-      // 首页行操作按 myapps 行 id（data-identity-key）键入（H3：id 优先，标题唯一兜底）。
+      // 首页行操作按 myapps 行 id（data-identity-key）键入（H3/N11：id 优先；
+      // id 有记录但没命中 → not_run，只有 state 没记录 id 时才允许同名唯一兜底）。
       // 列表在本机移除等动作后会重载，行读数要等稳定再匹配（否则误判 SPACE_ROW_NOT_FOUND）。
       const appBName = state.app_b.myapps_row_name ?? state.app_b.title ?? ''
       let rowsNow = (await readHomeSpaceFacts(main)).space_rows
@@ -698,9 +772,13 @@ async function runHomePhase(
       const rowBId = rowB?.identity_key ?? null
       if (!rowB || !rowBId) {
         if (rowResolution.ambiguous) {
-          // H3：同名行数 ≠ 1 → SPACE_ROW_AMBIGUOUS → not_run，不点击（打错行比不验证更糟）。
-          result.publish = { passed: false, not_run: true, code: 'SPACE_ROW_AMBIGUOUS', note: `「我的应用」里「${appBName}」同名 ${rowResolution.same_name_count} 行且 id（${state.app_b.myapps_row_id ?? '无'}）未命中：不猜行，不点击` }
+          // H3：同名行数 ≠ 1 且无 id 可依 → SPACE_ROW_AMBIGUOUS → not_run，不点击。
+          result.publish = { passed: false, not_run: true, code: 'SPACE_ROW_AMBIGUOUS', note: `「我的应用」里「${appBName}」同名 ${rowResolution.same_name_count} 行且无 id 可依：不猜行，不点击` }
           result.withdraw = { passed: false, not_run: true, code: 'SPACE_ROW_AMBIGUOUS', note: '行有歧义，撤回不执行' }
+        } else if (rowResolution.id_missed) {
+          // N11：本轮记录的行 id 没命中——不按名字点另一行。
+          result.publish = { passed: false, not_run: true, code: 'SPACE_ROW_ID_MISSED', note: `本轮记录的行 id（${state.app_b.myapps_row_id}）没命中：不按名字点另一行（N11）` }
+          result.withdraw = { passed: false, not_run: true, code: 'SPACE_ROW_ID_MISSED', note: 'id 未命中，撤回不执行' }
         } else {
           result.publish = { passed: false, code: 'SPACE_ROW_NOT_FOUND', note: `「我的应用」里没有 B（${appBName}/${state.app_b.myapps_row_id ?? state.app_b.app_id}）的空间保存行` }
           result.withdraw = { passed: false, not_run: true, code: 'SPACE_ROW_NOT_FOUND', note: '行不在，撤回不执行' }
@@ -709,73 +787,74 @@ async function runHomePhase(
       } else {
         result.publish_row = { identity_key: rowBId, name: rowB.name, publish_state: rowB.publish_state, matched_by: rowResolution.matched_by }
         const publishedName = appBName || rowB.name
-        // 基线：发布前的目录稳定读（同名历史行用差值对照，M4；读失败基线为 null → not_run）。
-        const baselineDir = await readDirectoryStable(main)
-        const baselineCount = baselineDir.read_ok && publishedName ? baselineDir.rows.filter((row) => row === publishedName).length : null
-        result.directory_baseline = { ...baselineDir, baseline_count: baselineCount, note: '发布前稳定快照；同名历史行按差值对照' }
-        // 已发布就先撤回回到起点；然后 发布 → 读目录 → 撤回 → 读目录。
+        // 已发布就先撤回回到起点。
         if (rowB.publish_state === SPACE_LABELS.badgePublished) {
           info('B 已是发布态，先撤回回到起点')
-          result.pre_withdraw = await withdrawSpaceApp(main, rowBId, outDir)
+          const preStartedAt = new Date().toISOString()
+          let preAction: SpaceRowActionReading = { passed: false, toast: null, badge_after: null }
+          let preError: string | null = null
+          try {
+            preAction = await withdrawSpaceApp(main, rowBId, outDir)
+          } catch (error) {
+            preError = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200)
+          }
+          result.pre_withdraw = buildSpaceRowStep('withdraw', preAction, { status: 'not_run', passed: false, observed: '回到起点的撤回，不参与判定对照', code: 'PRE_WITHDRAW' }, { diag_hits: scanDiagFailures(diagPath, preStartedAt, new Date().toISOString(), /my-apps/).hits, step_error: preError }, { deltaWaived: true })
           await sleep(1000)
         }
+        // N7a：基线在「先撤回」之后重取——撤回本身会改目录，基线必须是本轮发布动作前的目录
+        //（读失败基线为 null → delta not_run，不判 failed）。
+        const baselineDir = await readDirectoryStable(main)
+        const baselineCount = baselineDir.read_ok && publishedName ? baselineDir.rows.filter((row) => row === publishedName).length : null
+        result.directory_baseline = { ...baselineDir, baseline_count: baselineCount, note: '本轮发布动作前的稳定快照（先撤回之后重取）；差值对照' }
         info('发布 B')
         const publishStartedAt = new Date().toISOString()
-        const publish = await publishSpaceApp(main, rowBId, publishedName, outDir)
+        let publishAction: SpaceRowActionReading = { passed: false, toast: null, badge_after: null }
+        let publishError: string | null = null
+        try {
+          publishAction = await publishSpaceApp(main, rowBId, publishedName, outDir)
+        } catch (error) {
+          publishError = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200)
+        }
         const publishEndedAt = new Date().toISOString()
         const directoryAfterPublish = await readDirectoryStable(main)
-        const publishDelta = judgeDirectoryContainsByDelta('after_publish', directoryAfterPublish.rows, publishedName || null, baselineCount, directoryAfterPublish.read_ok)
+        const publishDelta: DirectoryDeltaVerdict = publishError
+          ? { status: 'not_run', passed: false, observed: `发布步抛错，目录对照没跑：${publishError}`, code: 'STEP_ERROR' }
+          : judgeDirectoryContainsByDelta('after_publish', directoryAfterPublish.rows, publishedName || null, baselineCount, directoryAfterPublish.read_ok)
         result.directory_after_publish = { ...directoryAfterPublish, delta: publishDelta.observed, delta_status: publishDelta.status, delta_code: publishDelta.code }
-        const publishOk = publish.passed && publishDelta.passed
-        // 环境受阻分类（H4 + 实测事实）：toast「无法发布」或 diag.log 在发布窗口内新增
-        // myapps 接口的 5xx → not_run（环境受阻，附脱敏证据），不算产品 failed。
-        const publishDiagHits = scanDiagFailures(diagPath, publishStartedAt, publishEndedAt, /my-apps/).hits.filter((hit) => (hit.status ?? 0) >= 500)
-        const publishToastServiceError = !publishOk && typeof publish.toast === 'string' && publish.toast.includes('无法发布')
-        const publishEnvBlocked = publishToastServiceError || publishDiagHits.length > 0
-        result.publish = {
-          ...publish,
-          delta: { status: publishDelta.status, observed: publishDelta.observed, code: publishDelta.code },
-          directory: directoryAfterPublish.rows,
-          directory_contains: publishDelta.passed,
-          passed: publishOk,
-          not_run: !publishOk && publishEnvBlocked,
-          service_error: publishToastServiceError || undefined,
-          env_blocked: publishEnvBlocked || undefined,
-          env_evidence: publishEnvBlocked
-            ? [
-                ...publishDiagHits.map((hit) => `diag: admin_request_failed ${hit.method ?? '?'} ${hit.path ?? '?'} status=${hit.status ?? '?'} errorCode=${hit.error_code ?? '?'} ts=${hit.ts ?? '?'}`),
-                ...(publishToastServiceError ? [`toast: ${publish.toast ?? ''}`] : []),
-              ]
-            : undefined,
-        }
-        if (!publishOk && !publishEnvBlocked) hardFail = true
-        if (!publishOk) {
-          result.withdraw = { passed: false, not_run: true, code: 'PUBLISH_FAILED_WITHDRAW_SKIPPED', note: `发布没成功（提示=${publish.toast ?? '?'}；${publishEnvBlocked ? '环境受阻' : '产品失败'}），撤回入口只在已发布行上出现，撤回步跳过` }
+        // N6/N7：环境证据只认带状态的（diag status≥500 或白名单 errorCode；超时类抛错也算），
+        // toast「无法发布」仅旁证；delta 的 not_run 传导到步级。
+        const publishStep = buildSpaceRowStep('publish', publishAction, publishDelta, {
+          diag_hits: scanDiagFailures(diagPath, publishStartedAt, publishEndedAt, /my-apps/).hits,
+          step_error: publishError,
+        })
+        result.publish = { ...publishStep, directory: directoryAfterPublish.rows, delta: { status: publishDelta.status, observed: publishDelta.observed, code: publishDelta.code } }
+        if (!publishStep.passed && !publishStep.not_run) hardFail = true
+        if (!publishStep.passed) {
+          result.withdraw = { passed: false, not_run: true, code: 'PUBLISH_FAILED_WITHDRAW_SKIPPED', note: `发布没成功（提示=${publishStep.toast ?? '?'}；${publishStep.not_run ? (publishStep.env_blocked ? '环境受阻' : '证据不足（delta not_run）') : '产品失败'}），撤回入口只在已发布行上出现，撤回步跳过` }
         } else {
           await goHome(main)
           info('撤回 B')
           const withdrawStartedAt = new Date().toISOString()
-          const withdraw = await withdrawSpaceApp(main, rowBId, outDir)
+          let withdrawAction: SpaceRowActionReading = { passed: false, toast: null, badge_after: null }
+          let withdrawError: string | null = null
+          try {
+            withdrawAction = await withdrawSpaceApp(main, rowBId, outDir)
+          } catch (error) {
+            withdrawError = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200)
+          }
           const withdrawEndedAt = new Date().toISOString()
           const directoryAfterWithdraw = await readDirectoryStable(main)
-          const withdrawDelta = judgeDirectoryContainsByDelta('after_withdraw', directoryAfterWithdraw.rows, publishedName || null, baselineCount, directoryAfterWithdraw.read_ok)
+          const withdrawDelta: DirectoryDeltaVerdict = withdrawError
+            ? { status: 'not_run', passed: false, observed: `撤回步抛错，目录对照没跑：${withdrawError}`, code: 'STEP_ERROR' }
+            : judgeDirectoryContainsByDelta('after_withdraw', directoryAfterWithdraw.rows, publishedName || null, baselineCount, directoryAfterWithdraw.read_ok)
           result.directory_after_withdraw = { ...directoryAfterWithdraw, delta: withdrawDelta.observed, delta_status: withdrawDelta.status, delta_code: withdrawDelta.code }
-          const withdrawOk = withdraw.passed && withdrawDelta.passed
-          const withdrawDiagHits = scanDiagFailures(diagPath, withdrawStartedAt, withdrawEndedAt, /my-apps/).hits.filter((hit) => (hit.status ?? 0) >= 500)
-          const withdrawEnvBlocked = withdrawDiagHits.length > 0
-          result.withdraw = {
-            ...withdraw,
-            delta: { status: withdrawDelta.status, observed: withdrawDelta.observed, code: withdrawDelta.code },
-            directory: directoryAfterWithdraw.rows,
-            directory_contains: withdrawDelta.passed,
-            passed: withdrawOk,
-            not_run: !withdrawOk && withdrawEnvBlocked,
-            env_blocked: withdrawEnvBlocked || undefined,
-            env_evidence: withdrawEnvBlocked
-              ? withdrawDiagHits.map((hit) => `diag: admin_request_failed ${hit.method ?? '?'} ${hit.path ?? '?'} status=${hit.status ?? '?'} errorCode=${hit.error_code ?? '?'} ts=${hit.ts ?? '?'}`)
-              : undefined,
-          }
-          if (!withdrawOk && !withdrawEnvBlocked) hardFail = true
+          // N6：撤回侧同样只认带状态的环境证据（TIMEOUT 类抛错 / diag 白名单含 401 类）。
+          const withdrawStep = buildSpaceRowStep('withdraw', withdrawAction, withdrawDelta, {
+            diag_hits: scanDiagFailures(diagPath, withdrawStartedAt, withdrawEndedAt, /my-apps/).hits,
+            step_error: withdrawError,
+          })
+          result.withdraw = { ...withdrawStep, directory: directoryAfterWithdraw.rows, delta: { status: withdrawDelta.status, observed: withdrawDelta.observed, code: withdrawDelta.code } }
+          if (!withdrawStep.passed && !withdrawStep.not_run) hardFail = true
         }
       }
     }
@@ -792,7 +871,7 @@ async function runHomePhase(
     await goHome(main)
     result.reading_end = await readHomeSpaceFacts(main)
     result.status = hardFail ? 'failed' : 'ok'
-    writeResultJson(join(outDir, 'result.json'), result)
+    writePhaseResult(join(outDir, 'result.json'), result)
     const steps = [result.local_open, result.local_remove, result.publish, result.withdraw]
     const codes = steps
       .filter((step) => step && typeof step === 'object' && (step as { passed?: boolean }).passed === false)
@@ -812,7 +891,7 @@ async function runHomePhase(
   } catch (error) {
     result.status = 'error'
     result.error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 400)
-    writeResultJson(join(outDir, 'result.json'), result)
+    writePhaseResult(join(outDir, 'result.json'), result)
     console.log(JSON.stringify({ ok: false, phase: opts.outDirName, code: 'PHASE_ERROR', evidence_dir: outDir }))
     console.error(`[apps-refactor-space] 失败：${result.error as string}`)
     process.exitCode = 1
@@ -870,7 +949,9 @@ async function runSaveFailureProbe(
     // appId 圈定（排除带「取消保存到本机」的卡片，那是 A 的卡）。
     const saveLabel = CARD_ACTIONS.saveSpace[0] ?? '保存到空间'
     const cardTitle = state.app_b.myapps_row_name ?? state.app_b.title ?? ''
-    const excludeTitles = [state.app_a.title ?? ''].filter((title) => title.length > 0)
+    // N5：卡片标题常是空串——排除约束用「A 的卡片标题」+「setup 从首页本机项记录的 A 实际名」，
+    // 两者都空时由探针的结构化判歧义兜底（容器含第二张卡就不点）。
+    const excludeTitles = [...new Set([state.app_a.title ?? '', state.app_a.local_item_label ?? ''])].filter((title) => title.length > 0)
     const scopedClick = await clickGenuiCardButtonByTitle(main, cardTitle, saveLabel, 25_000, { excludeTitles })
     if (scopedClick.ambiguous) info('按标题圈定容器同时含两张卡的标题：放弃点击（M6），不再兜底（宁可 not_run 不点错）')
     const clickedText = scopedClick.clicked ? scopedClick.text : scopedClick.ambiguous ? null : await clickCardActionScoped(main, state.app_b.app_id ?? '', CARD_ACTIONS.saveSpace)
@@ -918,7 +999,7 @@ async function cmdPersonal(argv: string[]): Promise<void> {
   }
   let hardFail = false
   // H2：running 占位先落盘，connect 进 try，异常也有结果。
-  writeResultJson(join(outDir, 'result.json'), { ...result, status: 'running', note: '阶段进行中（占位，结束时覆盖）' })
+  writePhaseResult(join(outDir, 'result.json'), { ...result, status: 'running', note: '阶段进行中（占位，结束时覆盖）' })
   let cdp: CdpClient | null = null
   try {
     const { cdp: conn, main, activated } = await connectInstance(repoRoot, instance, instanceRoot)
@@ -963,7 +1044,7 @@ async function cmdPersonal(argv: string[]): Promise<void> {
       result.note = `个人空间首页没有项目卡片 data-product-space-id=${projectId}（现有项目见 personal_projects）；依赖应用的步骤（setup/本机项操作）记 not_run，读数照录`
       result.local_open = { passed: false, not_run: true, code: 'NOT_RUN_NO_PROJECT' }
       result.local_remove = { passed: false, not_run: true, code: 'NOT_RUN_NO_PROJECT' }
-      writeResultJson(join(outDir, 'result.json'), result)
+      writePhaseResult(join(outDir, 'result.json'), result)
       console.log(JSON.stringify({ ok: true, phase: 'personal', setup: 'not_run', code: 'PROJECT_NOT_IN_PERSONAL_SPACE', evidence_dir: outDir }))
       process.exitCode = 0
       return
@@ -1002,7 +1083,7 @@ async function cmdPersonal(argv: string[]): Promise<void> {
           result.forbidden_scan = (result.reading as { forbidden_scan?: unknown }).forbidden_scan
           result.forbidden_word_matches = (result.reading as { forbidden_word_matches?: unknown }).forbidden_word_matches
           await screenshotTo(main, outDir, 'personal-reading')
-          writeResultJson(join(outDir, 'result.json'), result)
+          writePhaseResult(join(outDir, 'result.json'), result)
           console.log(JSON.stringify({ ok: true, phase: 'personal', setup: 'not_run', code: 'ENV_CREDIT_402', evidence_dir: outDir }))
           process.exitCode = 0
           return
@@ -1018,7 +1099,7 @@ async function cmdPersonal(argv: string[]): Promise<void> {
         result.local_open = { passed: false, not_run: true, code: 'NOT_RUN_SETUP_BLOCKED' }
         result.local_remove = { passed: false, not_run: true, code: 'NOT_RUN_SETUP_BLOCKED' }
         await screenshotTo(main, outDir, 'composer-gate')
-        writeResultJson(join(outDir, 'result.json'), result)
+        writePhaseResult(join(outDir, 'result.json'), result)
         console.log(JSON.stringify({ ok: true, phase: 'personal', setup: 'not_run', code: 'COMPOSER_GATE_CREDIT', evidence_dir: outDir }))
         process.exitCode = 0
         return
@@ -1039,7 +1120,7 @@ async function cmdPersonal(argv: string[]): Promise<void> {
           result.forbidden_scan = (result.reading as { forbidden_scan?: unknown }).forbidden_scan
           result.forbidden_word_matches = (result.reading as { forbidden_word_matches?: unknown }).forbidden_word_matches
           await screenshotTo(main, outDir, 'personal-reading')
-          writeResultJson(join(outDir, 'result.json'), result)
+          writePhaseResult(join(outDir, 'result.json'), result)
           console.log(JSON.stringify({ ok: true, phase: 'personal', setup: 'not_run', code: 'ENV_CREDIT_402', evidence_dir: outDir }))
           process.exitCode = 0
           return
@@ -1059,13 +1140,13 @@ async function cmdPersonal(argv: string[]): Promise<void> {
           result.forbidden_scan = (result.reading as { forbidden_scan?: unknown }).forbidden_scan
           result.forbidden_word_matches = (result.reading as { forbidden_word_matches?: unknown }).forbidden_word_matches
           await screenshotTo(main, outDir, 'personal-reading')
-          writeResultJson(join(outDir, 'result.json'), result)
+          writePhaseResult(join(outDir, 'result.json'), result)
           console.log(JSON.stringify({ ok: true, phase: 'personal', setup: 'not_run', env_blocked: true, code: 'ENV_SERVICE_FAILED', evidence_dir: outDir }))
           process.exitCode = 0
           return
         }
         result.status = 'setup_failed'
-        writeResultJson(join(outDir, 'result.json'), result)
+        writePhaseResult(join(outDir, 'result.json'), result)
         console.log(JSON.stringify({ ok: false, phase: 'personal', code: setup.code ?? 'SETUP_FAILED', evidence_dir: outDir }))
         process.exitCode = 1
         return
@@ -1087,7 +1168,7 @@ async function cmdPersonal(argv: string[]): Promise<void> {
     await goHome(main)
 
     const appATitle = state?.app_a.title ?? ''
-    const expectedLocalTestId = state?.app_a.local_item_id ?? (state?.app_a.app_id ? `home-myapp-local-${localItemIdOf(state.app_a.app_id)}` : null)
+    const expectedLocalTestId = expectedLocalTestIdOf(state?.app_a)
     const localResolution = resolveByIdOrUniqueName(
       reading.local_items,
       expectedLocalTestId,
@@ -1098,10 +1179,13 @@ async function cmdPersonal(argv: string[]): Promise<void> {
     const localItem = localResolution.row
     result.local_item_of_a = localItem
       ? { testid: localItem.testid, label: localItem.label, matched_by: localResolution.matched_by }
-      : { testid: null, label: null, matched_by: null, ambiguous: localResolution.ambiguous, same_name_count: localResolution.same_name_count }
+      : { testid: null, label: null, matched_by: null, ambiguous: localResolution.ambiguous, id_missed: localResolution.id_missed, same_name_count: localResolution.same_name_count }
     if (localResolution.ambiguous) {
       result.local_open = { passed: false, not_run: true, code: 'LOCAL_ITEM_AMBIGUOUS', note: `同名本机项 ${localResolution.same_name_count} 行，不点击（H3）` }
       result.local_remove = { passed: false, not_run: true, code: 'LOCAL_ITEM_AMBIGUOUS', note: '本机项有歧义，移除不执行' }
+    } else if (localResolution.id_missed) {
+      result.local_open = { passed: false, not_run: true, code: 'LOCAL_ITEM_ID_MISSED', note: `本轮记录的本机项 id 没命中（期望 testid=${expectedLocalTestId}）：不按名字点另一行（N11）` }
+      result.local_remove = { passed: false, not_run: true, code: 'LOCAL_ITEM_ID_MISSED', note: 'id 未命中，移除不执行' }
     } else if (localItem && state?.app_a.app_id) {
       const itemId = localItem.testid.replace(/^home-myapp-local-/, '')
       result.local_open = await openLocalApp(main, itemId, state.app_a.app_id, outDir, cdp as CdpClient)
@@ -1121,13 +1205,13 @@ async function cmdPersonal(argv: string[]): Promise<void> {
     await goHome(main)
     result.reading_end = await readHomeSpaceFacts(main)
     result.status = hardFail ? 'failed' : 'ok'
-    writeResultJson(join(outDir, 'result.json'), result)
+    writePhaseResult(join(outDir, 'result.json'), result)
     console.log(JSON.stringify({ ok: !hardFail, phase: 'personal', evidence_dir: outDir }))
     process.exitCode = hardFail ? 1 : 0
   } catch (error) {
     result.status = 'error'
     result.error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 400)
-    writeResultJson(join(outDir, 'result.json'), result)
+    writePhaseResult(join(outDir, 'result.json'), result)
     console.log(JSON.stringify({ ok: false, phase: 'personal', code: 'PHASE_ERROR', evidence_dir: outDir }))
     console.error(`[apps-refactor-space] 失败：${result.error as string}`)
     process.exitCode = 1
@@ -1148,7 +1232,9 @@ async function runPersonalSetup(
     await enterProject(main, projectId)
     await startNewSession(main)
     const sessionId = await currentSessionId(main)
-    const turnA = await sendAndAwaitTurn(main, MESSAGE_APP_A, outDir, envCtx)
+    const runTag = runTag4()
+    info(`个人空间 setup（本轮唯一后缀 ${runTag}）：第一轮要应用 A`)
+    const turnA = await sendAndAwaitTurn(main, messageAppA(runTag), outDir, envCtx)
     const summariesA = await readAppCardSummariesStable(main)
     const appAId = summariesA.at(-1)?.appId ?? null
     const appATitle = summariesA.at(-1)?.title ?? null
@@ -1160,7 +1246,7 @@ async function runPersonalSetup(
       if (turnA.env?.env_blocked) return { code: turnA.code ?? 'TURN_FAILED', state: null, steps, env: turnA.env }
       return { code: turnA.code ?? 'APP_A_NOT_FOUND', state: null, steps }
     }
-    const turnB = await sendAndAwaitTurn(main, MESSAGE_APP_B, outDir, envCtx)
+    const turnB = await sendAndAwaitTurn(main, messageAppB(runTag), outDir, envCtx)
     const summariesB = await readAppCardSummariesStable(main)
     const appBId = summariesB.filter((card) => card.appId && card.appId !== appAId).at(-1)?.appId ?? null
     const appBTitle = summariesB.find((card) => card.appId === appBId)?.title ?? null
@@ -1181,7 +1267,7 @@ async function runPersonalSetup(
     steps['save-b'] = { clicked: saveSpaceText, buttons_after: stateB.buttons.map((b) => b.text) }
     const savedLocal = stateA.buttons.some((b) => CARD_ACTIONS.savedDeviceMirror.some((mirror) => b.text.includes(mirror)))
     const savedSpace = stateB.buttons.some((b) => CARD_ACTIONS.savedSpaceMirror.some((mirror) => b.text.includes(mirror)))
-    const rowFacts = await collectSpaceRowFactsAfterSave(main, appBTitle ?? '')
+    const rowFacts = await collectSpaceRowFactsAfterSave(main, appBTitle ?? '', localItemTestId(localItemIdOf(appAId)))
     steps['row-facts'] = { row_id: rowFacts.row_id, row_name: rowFacts.row_name, ambiguous: rowFacts.ambiguous, note: rowFacts.note }
     return {
       state: {
@@ -1197,6 +1283,7 @@ async function runPersonalSetup(
           saved_local: savedLocal,
           buttons_after: stateA.buttons.map((b) => b.text),
           local_item_id: localItemIdOf(appAId),
+          local_item_label: rowFacts.a_label,
         },
         app_b: {
           app_id: appBId,
@@ -1233,7 +1320,7 @@ async function cmdMember(argv: string[]): Promise<void> {
   const outDir = join(evidenceRoot, 'space', 'member')
   const state = readSetupState(statePath)
   if (!state) {
-    writeResultJson(join(outDir, 'result.json'), {
+    writePhaseResult(join(outDir, 'result.json'), {
       schema_version: 1,
       status: 'setup_state_missing',
       note: `所有者 setup 状态文件读不到：${statePath}`,
@@ -1258,7 +1345,7 @@ async function cmdMember(argv: string[]): Promise<void> {
   }
   let hardFail = false
   // H2：running 占位先落盘；整段 try/catch/finally——connect 失败、中途抛错都留结果。
-  writeResultJson(join(outDir, 'result.json'), { ...result, status: 'running', note: '阶段进行中（占位，结束时覆盖）' })
+  writePhaseResult(join(outDir, 'result.json'), { ...result, status: 'running', note: '阶段进行中（占位，结束时覆盖）' })
   try {
     // ---- 所有者侧：确保 B 未发布、A 在本机。
     {
@@ -1278,33 +1365,54 @@ async function cmdMember(argv: string[]): Promise<void> {
         )
         const rowB = rowResolution.row
         if (!rowB) {
-          const ambiguous = rowResolution.ambiguous
-          result.owner_prepare = {
-            passed: false,
-            not_run: ambiguous,
-            code: ambiguous ? 'SPACE_ROW_AMBIGUOUS' : 'SPACE_ROW_NOT_FOUND',
-            note: ambiguous
-              ? `所有者首页「${bNameHint}」同名 ${rowResolution.same_name_count} 行且 id 未命中：不猜行，不点击`
-              : `所有者首页没有 B 的空间保存行（${state.app_b.title}/${state.app_b.app_id}）`,
+          if (rowResolution.ambiguous) {
+            result.owner_prepare = {
+              passed: false,
+              not_run: true,
+              code: 'SPACE_ROW_AMBIGUOUS',
+              note: `所有者首页「${bNameHint}」同名 ${rowResolution.same_name_count} 行且无 id 可依：不猜行，不点击`,
+            }
+          } else if (rowResolution.id_missed) {
+            // N11：本轮记录的行 id 没命中——不按名字点另一行。
+            result.owner_prepare = {
+              passed: false,
+              not_run: true,
+              code: 'SPACE_ROW_ID_MISSED',
+              note: `本轮记录的行 id（${state.app_b.myapps_row_id}）没命中：不按名字点另一行（N11）`,
+            }
+          } else {
+            result.owner_prepare = {
+              passed: false,
+              code: 'SPACE_ROW_NOT_FOUND',
+              note: `所有者首页没有 B 的空间保存行（${state.app_b.title}/${state.app_b.app_id}）`,
+            }
+            hardFail = true
           }
-          if (!ambiguous) hardFail = true
         } else {
           result.owner_prepare = { passed: true, b_publish_state: rowB.publish_state, b_name: rowB.name, matched_by: rowResolution.matched_by }
           const ownerRowId = rowB.identity_key ?? state.app_b.myapps_row_id ?? ''
           result.owner_row_id = ownerRowId
           if (rowB.publish_state === SPACE_LABELS.badgePublished) {
             info('所有者侧 B 已发布，先撤回（member 场景要求未发布起点）')
-            result.owner_pre_withdraw = await withdrawSpaceApp(main, ownerRowId, outDir)
+            const preStartedAt = new Date().toISOString()
+            let preAction: SpaceRowActionReading = { passed: false, toast: null, badge_after: null }
+            let preError: string | null = null
+            try {
+              preAction = await withdrawSpaceApp(main, ownerRowId, outDir)
+            } catch (error) {
+              preError = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200)
+            }
+            result.owner_pre_withdraw = buildSpaceRowStep('withdraw', preAction, { status: 'not_run', passed: false, observed: '回到未发布起点的撤回，不参与判定对照', code: 'PRE_WITHDRAW' }, { diag_hits: scanDiagFailures(diagPath, preStartedAt, new Date().toISOString(), /my-apps/).hits, step_error: preError }, { deltaWaived: true })
           }
         }
-        // A 的本机项（H3）：id 优先。
+        // A 的本机项（H3/N1/N11）：id 优先；id 有记录但没命中 → 不按名字凑，也不重存别的行。
         const appATitle = state.app_a.title ?? ''
-        const expectedLocalTestId = state.app_a.local_item_id ?? (state.app_a.app_id ? `home-myapp-local-${localItemIdOf(state.app_a.app_id)}` : null)
+        const expectedLocalTestId = expectedLocalTestIdOf(state.app_a)
         const resolveLocalA = (items: MyAppsReading['local_items']): RowResolution<MyAppsReading['local_items'][number]> =>
           resolveByIdOrUniqueName(items, expectedLocalTestId, appATitle || null, (item) => item.testid, (item) => item.label)
         let localResolution = resolveLocalA(ownerReading.local_items)
         let localA = localResolution.row
-        if (!localA && !localResolution.ambiguous && state.app_a.app_id && state.session_id) {
+        if (!localA && !localResolution.ambiguous && !localResolution.id_missed && state.app_a.app_id && state.session_id) {
           // 本机项没了（比如 home 阶段移除过）：回对话把 A 重新保存到本机（不消耗模型轮次）。
           info('所有者侧 A 的本机项不在，回会话重新保存到本机（不消耗模型轮次）')
           await enterProjectSession(main, state.project_id, state.session_id)
@@ -1318,6 +1426,7 @@ async function cmdMember(argv: string[]): Promise<void> {
           result.owner_reading_after_repin = { local_items: reReading.local_items.map((item) => ({ testid: item.testid, label: item.label })) }
         }
         if (localResolution.ambiguous) result.a_local_ambiguous = { same_name_count: localResolution.same_name_count, note: '同名本机项多行，不点击' }
+        if (localResolution.id_missed) result.a_local_id_missed = { expected_testid: expectedLocalTestId, note: '本轮记录的本机项 id 没命中：不按名字凑（N11）' }
         result.a_local_ready = Boolean(localA)
         result.a_name = localA?.label ?? appATitle
         result.b_name = rowB?.name ?? state.app_b.title
@@ -1353,22 +1462,11 @@ async function cmdMember(argv: string[]): Promise<void> {
         }
         result.member_space_label_ok = spaceLabelOk
         const memberDirectory = await readDirectoryStable(main)
-        result.member_baseline_read_ok = memberDirectory.read_ok
-        const bName = (result.b_name as string | null) ?? ''
-        const aName = (result.a_name as string | null) ?? ''
-        const baseline = {
-          unpublished_count: memberDirectory.read_ok && bName ? memberDirectory.rows.filter((row) => row === bName).length : 0,
-          local_count: memberDirectory.read_ok && aName ? memberDirectory.rows.filter((row) => row === aName).length : 0,
-          note: '基线取自所有者动作（撤回/重存/发布）之前的成员目录稳定快照',
-        }
-        result.member_baseline = { ...baseline, directory: memberDirectory.rows, directory_title: memberDirectory.title }
-        const ctx: MemberDirectoryReadContext = { read_ok: memberDirectory.read_ok, baseline_ok: memberDirectory.read_ok && spaceLabelOk }
-        const beforeVerdict = !spaceLabelOk
-          ? { status: 'not_run' as const, passed: false, not_run: true, code: 'SPACE_LABEL_UNVERIFIED', observed: `成员当前空间标签不可证实（${memberBefore.current_space_label ?? '读不到'}），目录读数不作为判定证据；目录行照录=[${memberDirectory.rows.join('、') || '空'}]` }
-          : judgeMemberDirectoryStep('before_publish', memberDirectory.rows, bName || null, aName || null, ctx, baseline)
-        result.before_publish = { ...beforeVerdict, directory: memberDirectory.rows, directory_title: memberDirectory.title }
+        // N2：这里只照录发布前的原始快照；泄漏判定统一挪到「发布后」块用
+        // judgeMemberPhaseVerdicts 组装——基线来自 setup 生成应用之前的
+        // state.directory_baseline，不再拿本次读数自己跟自己比（那是恒通过的漏检）。
+        result.member_before_read = { rows: memberDirectory.rows, read_ok: memberDirectory.read_ok, directory_title: memberDirectory.title, note: '发布前稳定快照（原始读数）；泄漏断言见 before_publish' }
         await screenshotTo(main, outDir, 'member-before')
-        if (beforeVerdict.status === 'failed') hardFail = true
       } finally {
         cdp.close()
       }
@@ -1383,26 +1481,20 @@ async function cmdMember(argv: string[]): Promise<void> {
         const ownerRowId = (result.owner_row_id as string | undefined) ?? state.app_b.myapps_row_id ?? state.app_b.app_id ?? ''
         const bName = (result.b_name as string | null) ?? state.app_b.title ?? ''
         const publishStartedAt = new Date().toISOString()
-        const publish = await publishSpaceApp(main, ownerRowId, bName, outDir)
+        let publishAction: SpaceRowActionReading = { passed: false, toast: null, badge_after: null }
+        let publishError: string | null = null
+        try {
+          publishAction = await publishSpaceApp(main, ownerRowId, bName, outDir)
+        } catch (error) {
+          publishError = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200)
+        }
         const publishEndedAt = new Date().toISOString()
         const ownerDirectory = await readDirectoryStable(main)
-        const publishDiagHits = scanDiagFailures(diagPath, publishStartedAt, publishEndedAt, /my-apps/).hits.filter((hit) => (hit.status ?? 0) >= 500)
-        const publishToastServiceError = !publish.passed && typeof publish.toast === 'string' && publish.toast.includes('无法发布')
-        const publishEnvBlocked = publishToastServiceError || publishDiagHits.length > 0
-        result.owner_publish = {
-          ...publish,
-          owner_directory: ownerDirectory.rows,
-          service_error: publishToastServiceError || undefined,
-          not_run: !publish.passed && publishEnvBlocked,
-          env_blocked: publishEnvBlocked || undefined,
-          env_evidence: publishEnvBlocked
-            ? [
-                ...publishDiagHits.map((hit) => `diag: admin_request_failed ${hit.method ?? '?'} ${hit.path ?? '?'} status=${hit.status ?? '?'} errorCode=${hit.error_code ?? '?'} ts=${hit.ts ?? '?'}`),
-                ...(publishToastServiceError ? [`toast: ${publish.toast ?? ''}`] : []),
-              ]
-            : undefined,
-        }
-        if (!publish.passed && !publishEnvBlocked) hardFail = true
+        // N6：环境证据只认带状态的（diag status≥500 或白名单 errorCode；超时类抛错也算），
+        // toast「无法发布」仅旁证；目录对照由成员侧 after_publish 承担。
+        const publishStep = buildSpaceRowStep('publish', publishAction, { status: 'not_run', passed: false, observed: '所有者侧发布动作，目录对照由成员侧 after_publish 承担', code: 'OWNER_PUBLISH' }, { diag_hits: scanDiagFailures(diagPath, publishStartedAt, publishEndedAt, /my-apps/).hits, step_error: publishError }, { deltaWaived: true })
+        result.owner_publish = { ...publishStep, owner_directory: ownerDirectory.rows }
+        if (!publishStep.passed && !publishStep.not_run) hardFail = true
       } finally {
         cdp.close()
       }
@@ -1415,22 +1507,34 @@ async function cmdMember(argv: string[]): Promise<void> {
         await goHome(main)
         await sleep(1500)
         const afterReading = await readDirectoryStable(main)
-        const baseline = result.member_baseline as { unpublished_count: number; local_count: number; note?: string } | undefined
-        const baselineOk = Boolean(baseline) && (result.member_baseline_read_ok as boolean | undefined) === true && (result.member_space_label_ok as boolean | undefined) === true
         const bName = (result.b_name as string | null) ?? ''
         const aName = (result.a_name as string | null) ?? ''
-        const afterVerdict = (result.member_space_label_ok as boolean | undefined) !== true
-          ? { status: 'not_run' as const, passed: false, not_run: true, code: 'SPACE_LABEL_UNVERIFIED', observed: `成员当前空间标签不可证实（${result.member_space_label ?? '读不到'}），发布后目录读数不作为判定证据；目录行照录=[${afterReading.rows.join('、') || '空'}]` }
-          : judgeMemberDirectoryStep('after_publish', afterReading.rows, bName || null, aName || null, { read_ok: afterReading.read_ok, baseline_ok: baselineOk }, baseline)
-        result.after_publish = { ...afterVerdict, directory: afterReading.rows, directory_title: afterReading.title }
+        const beforeSnapshot = result.member_before_read as { rows: string[]; read_ok: boolean } | undefined
+        // N2：两步判定用 setup 生成应用之前的目录基线组装（纯函数 judgeMemberPhaseVerdicts）。
+        const verdicts = judgeMemberPhaseVerdicts({
+          directory_baseline: state.directory_baseline ?? null,
+          before: beforeSnapshot ?? { rows: [], read_ok: false },
+          after: { rows: afterReading.rows, read_ok: afterReading.read_ok },
+          unpublished_name: bName || null,
+          local_name: aName || null,
+          space_label_ok: (result.member_space_label_ok as boolean | undefined) === true,
+        })
+        result.member_baseline = {
+          directory_baseline: state.directory_baseline ?? null,
+          baseline_source: 'setup 生成应用之前的目录快照（state.directory_baseline，企业空间目录共享）',
+          baseline_rows_count: Array.isArray(state.directory_baseline) ? state.directory_baseline.length : null,
+        }
+        result.before_publish = { ...verdicts.before, directory: beforeSnapshot?.rows ?? [] }
+        result.after_publish = { ...verdicts.after, directory: afterReading.rows, directory_title: afterReading.title }
         await screenshotTo(main, outDir, 'member-after')
         const ownerPublish = result.owner_publish as { env_blocked?: boolean; service_error?: boolean } | undefined
         const publishBlocked = ownerPublish?.env_blocked === true || ownerPublish?.service_error === true
-        // 发布生效面被服务端挡住时 after 的失败不 hardFail（conclude 会降级 not_run）；
-        // 泄漏（before failed）不因环境受阻降级（M2）。
-        if (!publishBlocked && afterVerdict.status === 'failed') hardFail = true
+        // 泄漏（before failed）是产品性失败，直接 hardFail（N8：优先于 after 缺失/环境受阻）；
+        // 发布生效面被服务端挡住时 after 的失败不 hardFail（conclude 会降级 not_run）。
+        if (verdicts.before.status === 'failed') hardFail = true
+        if (!publishBlocked && verdicts.after.status === 'failed') hardFail = true
         if (publishBlocked) {
-          result.after_publish = { ...(result.after_publish as Record<string, unknown>), note: '发布被服务端挡（环境受阻，证据见 owner_publish.env_evidence），本步读数只证目录未变，发布生效面由 conclude 记 not_run' }
+          result.after_publish = { ...(result.after_publish as Record<string, unknown>), note: '发布被服务端挡（环境受阻，证据见 owner_publish.env_evidence），after 失败由 conclude 降级 not_run' }
         }
       } finally {
         cdp.close()
@@ -1446,11 +1550,22 @@ async function cmdMember(argv: string[]): Promise<void> {
         const cleanupRowId = (result.owner_row_id as string | undefined) ?? state.app_b.myapps_row_id ?? ''
         const cleanupResolution = resolveByIdOrUniqueName(endRows, cleanupRowId || null, (result.b_name as string | null) ?? null, (row) => row.identity_key, (row) => row.name)
         const rowBEnd = cleanupResolution.row
-        if (cleanupResolution.ambiguous) {
-          result.owner_cleanup_withdraw = { skipped: true, not_run: true, code: 'SPACE_ROW_AMBIGUOUS', note: `收尾撤回：同名行 ${cleanupResolution.same_name_count} 行且 id 未命中，不点击（如实留档）` }
+        if (cleanupResolution.ambiguous || cleanupResolution.id_missed) {
+          result.owner_cleanup_withdraw = {
+            skipped: true,
+            not_run: true,
+            code: cleanupResolution.ambiguous ? 'SPACE_ROW_AMBIGUOUS' : 'SPACE_ROW_ID_MISSED',
+            note: cleanupResolution.ambiguous
+              ? `收尾撤回：同名行 ${cleanupResolution.same_name_count} 行且无 id 可依，不点击（如实留档）`
+              : `收尾撤回：本轮记录的行 id（${cleanupRowId}）没命中，不按名字点另一行（N11）`,
+          }
         } else if (rowBEnd?.publish_state === SPACE_LABELS.badgePublished) {
           info('收尾：撤回 B（恢复所有者空间的未发布起点）')
-          result.owner_cleanup_withdraw = await withdrawSpaceApp(main, rowBEnd.identity_key ?? cleanupRowId, outDir)
+          try {
+            result.owner_cleanup_withdraw = await withdrawSpaceApp(main, rowBEnd.identity_key ?? cleanupRowId, outDir)
+          } catch (error) {
+            result.owner_cleanup_withdraw = { passed: false, not_run: /timeout|timed?\s*out|超时/i.test(error instanceof Error ? error.message : String(error)), code: 'STEP_ERROR', note: `收尾撤回抛错：${redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 160)}` }
+          }
         } else {
           // 发布失败时行仍是未发布态，没有撤回入口可点——如实记录，不硬点。
           result.owner_cleanup_withdraw = { skipped: true, note: `B 仍是 ${rowBEnd?.publish_state ?? '?'}，无需撤回` }
@@ -1461,13 +1576,13 @@ async function cmdMember(argv: string[]): Promise<void> {
     }
 
     result.status = hardFail ? 'failed' : 'ok'
-    writeResultJson(join(outDir, 'result.json'), result)
+    writePhaseResult(join(outDir, 'result.json'), result)
     console.log(JSON.stringify({ ok: !hardFail, phase: 'member', evidence_dir: outDir }))
     process.exitCode = hardFail ? 1 : 0
   } catch (error) {
     result.status = 'error'
     result.error = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 400)
-    writeResultJson(join(outDir, 'result.json'), result)
+    writePhaseResult(join(outDir, 'result.json'), result)
     console.log(JSON.stringify({ ok: false, phase: 'member', code: 'PHASE_ERROR', evidence_dir: outDir }))
     console.error(`[apps-refactor-space] 失败：${result.error as string}`)
     process.exitCode = 1
@@ -1580,7 +1695,7 @@ async function cmdConcludeSpace(argv: string[]): Promise<void> {
     out.statuses[conclusion.status] = (out.statuses[conclusion.status] ?? 0) + 1
   }
   const outFile = join(spaceDir, 'conclusions.json')
-  writeResultJson(outFile, out)
+  writePhaseResult(outFile, out)
   console.log(JSON.stringify({ ok: true, phase: 'conclude-space', out: outFile, statuses: out.statuses, bindings }))
   process.exitCode = 0
 }
