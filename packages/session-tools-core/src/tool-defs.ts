@@ -1747,7 +1747,7 @@ export function buildToolCatalog(
 
   return [
     '<tool_catalog>',
-    'The session tools below are NOT loaded yet — only their names and a one-line purpose are listed here. To use one, call the load_tools tool first (load several at once in a single call before reading large files); after loading, call the tool directly by its name (`mcp__session__<name>`).',
+    'The session tools below are loaded on demand (only their names and a one-line purpose are listed here). If a tool you need is ALREADY present in your available function/tool list, call it directly without calling load_tools. Otherwise, call load_tools first (load several needed tools together in one call before reading large files), then call the tool directly by its name (`mcp__session__<name>`).',
     ...lines,
     '</tool_catalog>',
   ].join('\n');
