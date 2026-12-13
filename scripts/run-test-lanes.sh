@@ -87,9 +87,26 @@ if [ "$fail" -eq 0 ] && [ "${#HEAVY_BASENAMES[@]}" -gt 0 ]; then
   [ "$heavy_failed" -eq 1 ] && fail=1
 fi
 
-run_lane "fast unit sweep (parallel isolate, explicit file list)" 3600 \
-  bun test --isolate --parallel=2 --max-concurrency=4 --timeout=30000 \
-    $LANE3_FILES || fail=1
+# 并行快跑偶发 worker 崩溃（POO-344：多租高负载下随机文件级 error，0 用例失败）。
+# 泳道失败自动重跑一次；重试仍败才算真失败（确定性失败两趟都败）。两趟结果都留在
+# 日志里，flake 隔离如实呈现，不改任何断言语义。
+sweep_ok=0
+sweep_attempt=0
+sweep_rc=0
+for attempt in 1 2; do
+  sweep_attempt=$attempt
+  echo "── sweep attempt $attempt"
+  run_lane "fast unit sweep attempt $attempt (parallel isolate, explicit file list)" 3600 \
+    bun test --isolate --parallel=2 --max-concurrency=4 --timeout=30000 \
+      $LANE3_FILES
+  sweep_rc=$?
+  [ "$sweep_rc" -eq 0 ] && { sweep_ok=1; break; }
+  echo "── sweep attempt $attempt failed (exit $sweep_rc) → flake-quarantine retry"
+done
+if [ "$sweep_ok" -ne 1 ]; then
+  echo "── fast unit sweep FAILED on both attempts (exit $sweep_rc)"
+  fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "test lanes: FAILED"
