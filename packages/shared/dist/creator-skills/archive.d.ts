@@ -13,6 +13,18 @@ export declare class CreatorSkillArchiveError extends Error {
     readonly issues: SkillValidationIssue[];
     constructor(code: CreatorSkillArchiveError['code'], message: string, issues?: SkillValidationIssue[]);
 }
+/**
+ * Decode a ZIP entry name from its raw bytes.
+ *
+ * yauzl's `decodeStrings: true` honours the UTF-8 flag (general purpose bit
+ * 11) and otherwise decodes as CP437 — an archive whose writer stored UTF-8
+ * names WITHOUT the flag (the POO-268 user package: 77 entries, 0 flagged, 52
+ * CJK names) lands as mojibake and the skill installs under garbled paths.
+ * Rule (same as Info-ZIP / p7zip): flag set → UTF-8; otherwise strict UTF-8
+ * when the bytes are valid UTF-8 (ASCII-only names decode identically either
+ * way), CP437 only as the last resort for legacy 8-bit names.
+ */
+export declare function decodeZipEntryName(raw: Buffer, utf8Flag: boolean): string;
 export declare function canonicalManifestJson(manifest: CreatorSkillManifestEntry[]): string;
 export declare function calculateContentDigest(manifest: CreatorSkillManifestEntry[]): string;
 /**
@@ -52,6 +64,7 @@ export interface ProjectSkillArchivePolicy {
     maxUncompressedBytes: number;
 }
 export declare const DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY: ProjectSkillArchivePolicy;
+export declare const HARD_PROJECT_SKILL_ARCHIVE_POLICY: ProjectSkillArchivePolicy;
 export interface ProjectSkillValidatedFile {
     path: string;
     bytes: Uint8Array;
@@ -69,10 +82,11 @@ export interface ProjectSkillArchiveExtractionResult extends ProjectSkillFilesVa
     inferredSlug?: string;
 }
 /**
- * Validates an in-memory set of relative skill files against the POO-253
+ * Validates an in-memory set of relative skill files against the POO-253/POO-268
  * project skill package rules: safe normalized paths, no duplicates or
  * case/type conflicts, bounded file count/sizes, no nested archives or
- * executable binaries, valid icon.png if present, and a non-empty SKILL.md.
+ * executable binaries, and a non-empty valid UTF-8 root SKILL.md (accepting
+ * case variants like Skill.md / skill.md and normalizing to SKILL.md).
  */
 export declare function validateProjectSkillFiles(rawFiles: readonly {
     path: string;
