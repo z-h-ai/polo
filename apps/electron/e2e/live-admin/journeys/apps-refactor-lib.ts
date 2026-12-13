@@ -147,6 +147,41 @@ export const SELECTORS = {
   dropdownItem: '[data-simple-dropdown-item="true"]',
 } as const
 
+/**
+ * 聊天主窗格（N1，2026-12-12 发版构建实测）：项目会话页的消息滚动区。
+ * 页面里 `[data-radix-scroll-area-viewport]` 一共有 3 个——第 0 个是左侧栏会话列表
+ * （内含 data-testid=session-row），第 1 个才是聊天消息区（祖先链
+ * main-content-panel > … > [data-focus-zone="chat"] > … > viewport），第 2 个在
+ * `[data-global-settings-surface]` 里。旧的「取第一个 viewport」把侧栏当成了聊天区
+ * （真实后果：card 步 button_details 里唯一的「按钮」是 session-row，thread 文字是侧栏文字）。
+ * 一律用这个选择器收口，并且要求恰好 1 个可见匹配（0 或多个 → 读数失败）。
+ */
+export const CHAT_PANE_SELECTOR = '[data-focus-zone="chat"] [data-radix-scroll-area-viewport]'
+/** 侧栏会话行（N1 双保险）：任何按文字找按钮/卡片的逻辑都不得把它的后代算进去。 */
+export const SESSION_ROW_SELECTOR = '[data-testid="session-row"]'
+
+/**
+ * 生成「聊天主窗格解析 + 侧栏会话行排除」的内联 JS 片段（readThread / readCanvasWordFacts /
+ * findButtonsByTexts / findRequestUserInputCard 共用，单测用 happy-dom 直接求值——被测的
+ * 就是注入页面的那段代码）：
+ * - chatPane()：要求恰好 1 个「可见」的聊天主窗格匹配；0 个或多个 → 抛 CHAT_PANE_UNRESOLVED，
+ *   调用方按读数失败处理（read_ok:false / chat_pane_ok:false），绝不在读错窗格的情况下判定；
+ * - inSessionRow(el)：N1 双保险——侧栏会话行的后代永不算按钮/卡片候选。
+ */
+export function chatPaneSnippet(): string {
+  return `const CHAT_PANE_SELECTOR = ${JSON.stringify(CHAT_PANE_SELECTOR)}
+const SESSION_ROW_SELECTOR = ${JSON.stringify(SESSION_ROW_SELECTOR)}
+const chatPane = () => {
+  const candidates = Array.from(document.querySelectorAll(CHAT_PANE_SELECTOR))
+    .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 })
+  if (candidates.length !== 1) {
+    throw new Error('CHAT_PANE_UNRESOLVED: 期望恰好 1 个可见聊天主窗格（' + CHAT_PANE_SELECTOR + '），实际 ' + candidates.length + ' 个')
+  }
+  return candidates[0]
+}
+const inSessionRow = (el) => Boolean(el && el.closest && el.closest(SESSION_ROW_SELECTOR))`
+}
+
 // ------------------------------------------------------------------ 纯函数：轮次空闲判定
 
 /** 一次轮询采到的「还在跑吗」读数。 */
@@ -441,6 +476,184 @@ export function analyzeDiscoveryBlock(text: string): DiscoveryFacts {
   return facts
 }
 
+// ------------------------------------------------------------------ 纯函数：环境故障信号（E）
+
+/**
+ * E：聊天区类型化报错文字（2026-12-12 预发后端 503 实测原文，release/ent/converse/card
+ * 的 thread_text_tail 与 toggles 的 reply_tail 都命中的那批）。命中任一即环境故障信号：
+ * 模型连接/鉴权是环境问题，不是产品失败——相关步骤记 not_run（env_blocked:true + 证据），
+ * 绝不判 failed，也绝不凭这些报错文字判 passed。
+ */
+export const ENV_ERROR_TEXT_PATTERN = new RegExp([
+  'No connection slug available',
+  'Token expired, refreshing session',
+  'Authentication Failed',
+  'Unable to authenticate\\. Your API key may be invalid or expired\\.',
+  'Not logged in',
+  '显示技术详情',
+].join('|'))
+
+/** 一条环境故障信号（source 标来源；evidence 已脱敏、截断，可入档）。 */
+export interface EnvSignalFinding {
+  /** 信号来源：chat_text=聊天区报错文字；session_log=synthetic/API 错误助手记录；diag_log=诊断日志 admin_request_failed。 */
+  source: 'chat_text' | 'session_log' | 'diag_log'
+  evidence: string
+}
+
+const envEvidenceClip = (text: string): string => redactSecrets(text.replace(/\s+/g, ' ').trim()).slice(0, 200)
+
+/**
+ * E-1：从一段聊天区文字里找类型化报错文字（纯函数）。
+ * 传「本轮容器文字」（lastTurnText）为主；空时调用方可退化为窗格尾窗（同 turnFailed 口径）。
+ * 命中 → 返回一条 chat_text 信号，证据带命中文本前后各 40 字。
+ */
+export function chatTextEnvSignals(text: string): EnvSignalFinding[] {
+  const trimmed = (text || '').replace(/\s+/g, ' ')
+  const match = ENV_ERROR_TEXT_PATTERN.exec(trimmed)
+  if (!match) return []
+  const at = match.index
+  const context = trimmed.slice(Math.max(0, at - 40), at + match[0].length + 40)
+  return [{ source: 'chat_text', evidence: envEvidenceClip(`报错文字「${match[0]}」：…${context}…`) }]
+}
+
+/**
+ * E-2：会话日志记录里的环境故障（纯函数）。两类记录任一命中：
+ * - type/role = assistant 且 message.model === '<synthetic>'（Pi 转录形态，例：
+ *   error:"authentication_failed"、usage 全 0）；
+ * - 顶层 isApiErrorMessage === true。
+ * opts.userNeedle 给定时只看「用户消息含该特征词的回合」（发消息的步骤用它钉住自己那一轮，
+ * 不被同会话早前回合的旧错误污染）；整个文件里一条用户记录都没有（形态未知）时不做回合归属，
+ * 全部纳入。
+ */
+export function envSignalsFromSessionRecords(
+  records: ReadonlyArray<SessionRecord>,
+  opts?: { userNeedle?: string },
+): EnvSignalFinding[] {
+  // 先按用户消息边界分桶（与 groupTurns 同一边界口径），收集每桶的助手记录。
+  const buckets: Array<{ userText: string; assistant: SessionRecord[] }> = []
+  let current: { userText: string; assistant: SessionRecord[] } | null = null
+  for (const record of records) {
+    if (isUserRecord(record) && !isToolRecord(record)) {
+      current = { userText: typeof record.content === 'string' ? record.content : '', assistant: [] }
+      buckets.push(current)
+      continue
+    }
+    if (!isAssistantRecord(record)) continue
+    if (!current) { current = { userText: '', assistant: [] }; buckets.push(current) }
+    current.assistant.push(record)
+  }
+  const needle = opts?.userNeedle
+  const sawAnyUser = buckets.some((bucket) => bucket.userText.length > 0)
+  const scoped = needle && sawAnyUser
+    ? buckets.filter((bucket) => bucket.userText.includes(needle))
+    : buckets
+  const findings: EnvSignalFinding[] = []
+  for (const bucket of scoped) {
+    for (const record of bucket.assistant) {
+      const message = record.message as Record<string, unknown> | undefined
+      const model = message && typeof message === 'object' ? message.model : undefined
+      const synthetic = model === '<synthetic>'
+      const apiError = record.isApiErrorMessage === true
+      if (!synthetic && !apiError) continue
+      const errorField = typeof record.error === 'string' ? record.error : undefined
+      findings.push({
+        source: 'session_log',
+        evidence: envEvidenceClip(
+          `assistant 记录 model=${String(model ?? '?')}${apiError ? ' isApiErrorMessage=true' : ''}`
+            + `${errorField ? ` error=${errorField}` : ''}（用户消息头：${bucket.userText.slice(0, 24) || '?'}）`,
+        ),
+      })
+    }
+  }
+  return findings.slice(0, 6)
+}
+
+/**
+ * E：某回合是否有「真实的助手回答」（纯函数）：该回合至少一条非 synthetic、非 API 错误、
+ * 非空内容的助手消息。找不到该回合/日志时返回 null（未知，不得据此判 passed）。
+ * 回合归属口径与 envSignalsFromSessionRecords 相同（userNeedle + 无用户记录时不归属）。
+ */
+export function turnHasRealAssistantReply(records: ReadonlyArray<SessionRecord>, userNeedle: string): boolean | null {
+  const buckets: Array<{ userText: string; assistant: SessionRecord[] }> = []
+  let current: { userText: string; assistant: SessionRecord[] } | null = null
+  for (const record of records) {
+    if (isUserRecord(record) && !isToolRecord(record)) {
+      current = { userText: typeof record.content === 'string' ? record.content : '', assistant: [] }
+      buckets.push(current)
+      continue
+    }
+    if (!isAssistantRecord(record)) continue
+    if (!current) { current = { userText: '', assistant: [] }; buckets.push(current) }
+    current.assistant.push(record)
+  }
+  const sawAnyUser = buckets.some((bucket) => bucket.userText.length > 0)
+  const scoped = sawAnyUser ? buckets.filter((bucket) => bucket.userText.includes(userNeedle)) : buckets
+  if (scoped.length === 0) return null
+  for (const bucket of scoped) {
+    for (const record of bucket.assistant) {
+      const message = record.message as Record<string, unknown> | undefined
+      const synthetic = (message && typeof message === 'object' ? message.model : undefined) === '<synthetic>'
+      if (synthetic || record.isApiErrorMessage === true) continue
+      const content = typeof record.content === 'string' ? record.content : undefined
+      if (content !== undefined && content.trim().length === 0) continue
+      return true
+    }
+  }
+  return false
+}
+
+/** E-3 的一行诊断日志解析结果。 */
+export interface DiagFailureRow {
+  ts: string | null
+  pathTemplate: string
+  status: number | null
+  errorCode: string
+}
+
+/** E-3：会话/服务类错误码（大小写不敏感比较；status ≥ 500 时不看错误码也命中）。 */
+export const ENV_DIAG_ERROR_CODES = new Set([
+  'TOKEN_REVOKED', 'UNAUTHORIZED', 'FORBIDDEN', 'PSKILL_SIGNIN_REQUIRED', 'TIMEOUT', 'NETWORK_ERROR', 'SERVER_ERROR',
+])
+/** E-3：模型/鉴权/管理服务类路径（诊断日志里别的路径失败不一定是环境故障）。 */
+export const ENV_DIAG_PATH_PATTERN = /llm-connection|\/api\/auth[/.]|\/api\/models?([/.]|$)|artifact-policies|my-apps|control-plane/i
+
+/**
+ * E-3：解析诊断日志（<instance_dir>/config/logs/diag.log）里的 admin_request_failed 行
+ * （纯函数，按行 JSON 解析；字段 ts/pathTemplate/status/errorCode）。opts.afterMs 给定时
+ * 只收 ts 晚于该时刻的行（只看步骤期间新增的失败）；无 ts 的行在给了 afterMs 时不收。
+ * 命中条件：路径属模型/鉴权/管理服务类，且 status ≥ 500 或错误码属会话/服务类。
+ */
+export function envSignalsFromDiagLog(text: string, opts?: { afterMs?: number }): EnvSignalFinding[] {
+  const findings: EnvSignalFinding[] = []
+  for (const line of (text || '').split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || !trimmed.includes('admin_request_failed')) continue
+    let row: Record<string, unknown> | null = null
+    try { row = JSON.parse(trimmed) as Record<string, unknown> } catch { row = null }
+    if (!row) continue
+    const event = typeof row.event === 'string' ? row.event : typeof row.type === 'string' ? row.type : ''
+    if (event !== 'admin_request_failed' && !trimmed.includes('"admin_request_failed"') && !trimmed.includes("'admin_request_failed'")) continue
+    const ts = typeof row.ts === 'string' ? row.ts : null
+    const pathTemplate = typeof row.pathTemplate === 'string' ? row.pathTemplate : ''
+    const statusRaw = row.status
+    const status = typeof statusRaw === 'number' ? statusRaw : typeof statusRaw === 'string' && /^\d+$/.test(statusRaw) ? Number(statusRaw) : null
+    const errorCode = typeof row.errorCode === 'string' ? row.errorCode : ''
+    if (opts?.afterMs !== undefined) {
+      if (ts === null) continue
+      const at = Date.parse(ts)
+      if (Number.isNaN(at) || at < opts.afterMs) continue
+    }
+    if (!ENV_DIAG_PATH_PATTERN.test(pathTemplate)) continue
+    const serviceCode = errorCode.length > 0 && ENV_DIAG_ERROR_CODES.has(errorCode.toUpperCase())
+    if (!(status !== null && status >= 500) && !serviceCode) continue
+    findings.push({
+      source: 'diag_log',
+      evidence: envEvidenceClip(`admin_request_failed path=${pathTemplate} status=${status ?? '?'} errorCode=${errorCode || '?'} ts=${ts ?? '?'}`),
+    })
+  }
+  return findings.slice(0, 6)
+}
+
 // ------------------------------------------------------------------ 纯函数：注入 CDP 的表达式片段
 
 /**
@@ -515,6 +728,33 @@ export type ConclusionStatus = (typeof CONCLUSION_STATUSES)[number]
 
 /** 环境类错误码：这一轮根本没跑成（超时/限流/服务错误），不算产品失败，也不算通过。 */
 export const TURN_ENV_CODES = new Set(['TURN_TIMEOUT', 'TURN_FAILED'])
+/**
+ * N1：聊天主窗格没解析出唯一可见匹配（0 个或多个）时的读数失败码——按环境/证据缺失类处理，
+ * 相关判定记 not_run，绝不在读错窗格的情况下判 passed/failed。
+ */
+export const CHAT_PANE_READ_FAILED = 'CHAT_PANE_READ_FAILED'
+/** E：步骤命中环境故障信号（模型/鉴权/管理服务故障）时的错误码。 */
+export const ENV_BLOCKED_CODE = 'ENV_BLOCKED'
+/** E：conclude 里环境受阻场景的统一原因码。 */
+export const ENVIRONMENT_BLOCKED_REASON = 'ENVIRONMENT_BLOCKED'
+
+/**
+ * 环境类错误码全集（判定用）：TURN_ENV_CODES 之外再收 CHAT_PANE_READ_FAILED（N1 读数失败）
+ * 与 ENV_BLOCKED（E 环境故障信号）——它们都不是产品失败，也都不算通过。
+ */
+export const STEP_ENV_CODES = new Set([...TURN_ENV_CODES, CHAT_PANE_READ_FAILED, ENV_BLOCKED_CODE])
+
+/**
+ * 步骤结果的环境受阻判定（纯函数）：环境类错误码或显式 env_blocked 标记任一命中即算。
+ * 命中 → 相关场景记 not_run（附 env_blocked / reason=ENVIRONMENT_BLOCKED），不得记 failed。
+ */
+export function isEnvBlockedStep(
+  step: { code?: string | null; env_blocked?: boolean } | null | undefined,
+): boolean {
+  if (!step) return false
+  if (step.env_blocked === true) return true
+  return STEP_ENV_CODES.has(String(step.code))
+}
 
 /**
  * 在解析出的轮次列表里按用户消息特征词找轮次，返回归一工具名序列；没匹配到返回 null。
@@ -549,13 +789,18 @@ export interface ConcludeInputs {
   converse?: {
     label_match?: { app1: Record<string, string | null> }
     /** app1 步的轮次结果（区分「没跑成」与「跑成了但按钮不对」）。 */
-    app1_turn?: { passed: boolean; code?: string | null }
+    app1_turn?: { passed: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[] }
     /** app1 步的对话页「画布」读数（APPNAME-01 的第三处「无画布」要件）。 */
     chat_canvas?: { read_ok?: boolean; text_has_canvas?: boolean | null; matches?: string[]; read_error?: string }
-    card?: { passed: boolean; buttons: string[]; testids: string[]; ran?: boolean; code?: string | null }
-    apps?: { app1: { appId: string | null; passed: boolean; ran?: boolean; code?: string | null }; app2: { appId: string | null; passed: boolean; distinct: boolean; ran?: boolean; code?: string | null } }
-    big_table?: { passed: boolean; datatable_blocks: number; datatable_blocks_total?: number; new_apps: number | string[]; generate_app_called: boolean | null; ran?: boolean; code?: string | null }
-    card_click?: { passed: boolean; auto_send?: boolean; last_user_head_matches?: boolean; turn_completed?: boolean; composer_after_click?: string; ran?: boolean; code?: string | null }
+    named_skill?: { passed: boolean; named_message_seen?: boolean; first_turn_tools?: string[]; ran?: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[] }
+    /**
+     * E：步骤级环境受阻事实（converse 各步落盘时带 env_blocked + env_evidence；
+     * conclude 据此把场景记 not_run/ENVIRONMENT_BLOCKED，不判产品失败）。
+     */
+    card?: { passed: boolean; buttons: string[]; testids: string[]; ran?: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[] }
+    apps?: { app1: { appId: string | null; passed: boolean; ran?: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[] }; app2: { appId: string | null; passed: boolean; distinct: boolean; ran?: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[] } }
+    big_table?: { passed: boolean; datatable_blocks: number; datatable_blocks_total?: number; new_apps: number | string[]; generate_app_called: boolean | null; ran?: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[] }
+    card_click?: { passed: boolean; auto_send?: boolean; last_user_head_matches?: boolean; turn_completed?: boolean; composer_after_click?: string; ran?: boolean; code?: string | null; button?: string | null; env_blocked?: boolean; env_evidence?: string[] }
     share_q?: {
       passed: boolean
       ran?: boolean
@@ -569,14 +814,15 @@ export interface ConcludeInputs {
       /** 回答摘录（≤600 字，conclusion 里带给读者；APPSKILL-06 是软判定）。 */
       answer_excerpt?: string
       code?: string | null
+      env_blocked?: boolean
+      env_evidence?: string[]
     }
-    named_skill?: { passed: boolean; named_message_seen?: boolean; first_turn_tools?: string[]; ran?: boolean; code?: string | null }
   }
   evidence?: {
     status: string
     skill_discovery?: { lists_polo_create_app: boolean; listed_source: string | null; listed_read_path: string | null; inlines_body: boolean; block_found: boolean }
     skill_read?: { first_generate_app_position: number | null; first_polo_create_app_read_position: number | null }
-    named_skill_first_turn?: { tools: string[]; skill_read_first: boolean; log_found?: boolean }
+    named_skill_first_turn?: { tools: string[]; skill_read_first: boolean; log_found?: boolean; turn_count?: number }
     /** 每轮工具序列（cmdEvidence 落盘的 per_turn_tools：名字已归一）。 */
     per_turn_tools?: Array<{ index: number; user_head: string; tools: Array<{ name: string }> }>
     /** 大表轮的工具序列事实（cmdEvidence 的 big_table_turn）。 */
@@ -585,8 +831,8 @@ export interface ConcludeInputs {
   toggles?: {
     status?: string
     toggle_labels?: { inline: string | null; app: string | null }
-    inline_off?: { passed: boolean; card_rendered: boolean; turn_failed?: boolean; saw_running?: boolean; new_reply_chars?: number; reply_mentions_missing_tool?: boolean | null; turn_tools?: string[] | null; turn_tools_note?: string; fallback_form?: string | null; tool_called_while_disabled?: boolean; code?: string | null }
-    app_off?: { passed: boolean; app_card_appeared: boolean; turn_failed?: boolean; saw_running?: boolean; new_reply_chars?: number; reply_mentions_app?: boolean | null; reply_mentions_missing_tool?: boolean | null; turn_tools?: string[] | null; turn_tools_note?: string; fallback_form?: string | null; tool_called_while_disabled?: boolean; code?: string | null }
+    inline_off?: { passed: boolean; card_rendered: boolean; turn_failed?: boolean; saw_running?: boolean; new_reply_chars?: number; reply_mentions_missing_tool?: boolean | null; turn_tools?: string[] | null; turn_tools_note?: string; fallback_form?: string | null; tool_called_while_disabled?: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[]; real_assistant_reply?: boolean | null }
+    app_off?: { passed: boolean; app_card_appeared: boolean; turn_failed?: boolean; saw_running?: boolean; new_reply_chars?: number; reply_mentions_app?: boolean | null; reply_mentions_missing_tool?: boolean | null; turn_tools?: string[] | null; turn_tools_note?: string; fallback_form?: string | null; tool_called_while_disabled?: boolean; code?: string | null; env_blocked?: boolean; env_evidence?: string[]; real_assistant_reply?: boolean | null }
     restored?: { inline?: { checked_after?: boolean | null } | null; app?: { checked_after?: boolean | null } | null }
   }
   home_scan?: {
@@ -604,11 +850,61 @@ export interface ScenarioConclusion {
   /**
    * 软标记（不参与 passed/failed）：
    * - APPSKILL-06 是关键字软判定 → `soft: true`，并把回答摘录放进 answer_excerpt 供人复核；
-   * - APPSKILL-09 的「回复不提该功能」不是通过要件 → `soft: [{ text, met }]` 单列条款。
+   * - APPSKILL-09 的「回复不提该功能」不是通过要件 → `soft: [{ text, met }]` 单列条款；
+   *   N5：事实未知（null/缺字段）时 met 为 null 且 unknown:true，不冒充 met:false。
    */
-  soft?: boolean | Array<{ text: string; met: boolean }>
+  soft?: boolean | Array<{ text: string; met: boolean | null; unknown?: boolean }>
   /** APPSKILL-06 的回答摘录（≤600 字），供读者核对软判定。 */
   answer_excerpt?: string
+  /** E：not_run 的原因码（环境受阻时为 ENVIRONMENT_BLOCKED）。 */
+  reason?: string
+  /** E：该场景因环境受阻记 not_run（模型/鉴权/管理服务故障，不是产品失败也不是通过）。 */
+  env_blocked?: boolean
+  /** E：命中的环境故障信号（脱敏、截断）。 */
+  env_evidence?: string[]
+}
+
+/**
+ * E：环境受阻场景的统一 not_run 结论（纯函数）。原因码 ENVIRONMENT_BLOCKED、env_blocked:true、
+ * 命中的信号（脱敏截断）一并入档——这类场景绝不是产品失败，也绝不是通过。
+ */
+function envBlockedConclusion(
+  base: ScenarioConclusion,
+  why: string,
+  evidence: string[],
+  envEvidence?: string[],
+): ScenarioConclusion {
+  return {
+    ...base,
+    status: 'not_run',
+    env_blocked: true,
+    reason: ENVIRONMENT_BLOCKED_REASON,
+    observed: `${why}——环境受阻（${ENVIRONMENT_BLOCKED_REASON}），不是产品失败，也不是通过`,
+    evidence,
+    ...(envEvidence && envEvidence.length > 0 ? { env_evidence: envEvidence.slice(0, 6) } : {}),
+  }
+}
+
+/** 步骤的 env_evidence 投影（读外部 JSON 的防御式收口）。 */
+const envEvidenceOf = (step: { env_evidence?: string[] } | null | undefined): string[] =>
+  Array.isArray(step?.env_evidence) ? (step!.env_evidence as string[]).filter((s) => typeof s === 'string') : []
+
+/**
+ * N5：APPSKILL-09 软条款（「关掉开关后回复不提该功能」）的 met 事实。
+ * 三个输入（inline 回复是否提缺失工具、app 回复是否提缺失工具、app 回复是否提该功能）：
+ * - 任一明确为 true（回复确实提了）→ met:false（条款被违反，是明确事实）；
+ * - 任一未知（null/缺字段）→ met:null + unknown:true——未知不能冒充 met:false；
+ * - 全部明确为 false → met:true（回复没提）。
+ */
+function softClauseOf(
+  inline: NonNullable<ConcludeInputs['toggles']>['inline_off'],
+  app: NonNullable<ConcludeInputs['toggles']>['app_off'],
+): Array<{ text: string; met: boolean | null; unknown?: boolean }> {
+  const values = [inline?.reply_mentions_missing_tool, app?.reply_mentions_missing_tool, app?.reply_mentions_app]
+  const mentioned = values.some((value) => value === true)
+  const unknown = values.some((value) => value !== true && value !== false)
+  const met = mentioned ? false : unknown ? null : true
+  return [{ text: APPSKILL09_SOFT_CLAUSE, met, ...(met === null ? { unknown: true } : {}) }]
 }
 
 /**
@@ -617,9 +913,14 @@ export interface ScenarioConclusion {
  * 有证据表明本构建不含该功能 → not_applicable_on_this_build。
  * - 覆盖表里 phase 为 none（集成后才有）→ not_run；
  * - evidence 类：status 必须是 ok 才按事实判（N/A 只在「发现块找到了但没列出这个技能」时给；
- *   日志找不到/解析错/没传 --session2 → not_run）；
- * - converse/toggles 类：步骤缺、轮次是 TURN_TIMEOUT/TURN_FAILED、或正向证据字段缺失
- *   → not_run；正向证据齐了才可能 passed。
+ *   日志找不到/解析错/没传 --session2/日志在但 0 轮（N4）→ not_run）；
+ * - converse/toggles 类（N2 的固定次序）：先看「已跑且失败且非环境受阻」→ failed（不能被
+ *   熔断/阶段错误的 not_run 掩盖）；再看环境受阻（TURN_TIMEOUT/TURN_FAILED、E 的环境故障
+ *   信号 env_blocked、N1 的聊天主窗格读数失败）→ not_run（env_blocked:true + reason=
+ *   ENVIRONMENT_BLOCKED，不是产品失败也不是通过）；最后才是缺证据 → not_run；
+ * - E：探测回合必须有真实的（非 synthetic）助手回答才算数——报错文字不算回答，
+ *   未知（null/缺字段）也不得判 passed；N8：saw_running=false 的轮次结论不得 passed；
+ *   N5：软条款未知记 met:null + unknown:true，不冒充 met:false。
  */
 export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): ScenarioConclusion {
   const coverage = SCENARIO_COVERAGE[scenarioId] ?? { phase: 'none' as const, deferred_to_integration: true }
@@ -674,6 +975,11 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       const named = evidence.named_skill_first_turn
       if (!named) return { ...base, observed: '点名技能会话未分析（--session2 未传或该会话没跑）', evidence: [evidencePath, 'converse/named-skill/result.json'] }
       if (named.log_found === false) return { ...base, observed: '点名技能会话的日志没找到，无法判工具顺序', evidence: [evidencePath] }
+      // N4：会话日志存在但 0 轮（点名消息没发出去/没跑成）——证据缺失，按 not_run 记，
+      // 不能拿「0 轮 → 首轮无工具」冒充 failed 或 passed。
+      if (named.turn_count === 0) {
+        return { ...base, observed: '点名技能会话的日志存在但 0 轮（session_log_empty），证据缺失，按 not_run 处理', evidence: [evidencePath] }
+      }
       return {
         ...base,
         status: named.skill_read_first ? 'passed' : 'failed',
@@ -695,10 +1001,32 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       if (!apps || apps.app1?.ran === false) missing.push('app1')
       if (!apps || apps.app2?.ran === false) missing.push('app2')
       if (!big || big.ran === false) missing.push('大表步')
-      if (missing.length > 0) return { ...base, observed: `${missing.join('、')}未跑（或被熔断跳过），按 not_run 处理` }
-      // 任何依赖步是环境失败（超时/限流）→ not_run，不算产品失败。
-      const envSteps = [card, apps?.app1, apps?.app2, big].filter((step) => step && TURN_ENV_CODES.has(String(step.code)))
-      if (envSteps.length > 0) return { ...base, observed: `依赖步是环境失败（${envSteps.map((step) => step?.code).join('、')}），按 not_run 处理` }
+      // N2：先看「已跑且失败且非环境受阻」→ failed（不能被后面熔断步的 not_run 掩盖），
+      // 再看环境受阻 → not_run，最后才是缺证据 → not_run。
+      // 「已跑且失败」的口径（每步与下方 facts 一致）：
+      const newAppsCountOf = (entry: NonNullable<ConcludeInputs['converse']>['big_table']): number =>
+        Array.isArray(entry?.new_apps) ? (entry!.new_apps as string[]).length : Number(entry?.new_apps ?? 0)
+      const ranFailed = [
+        { name: '卡片步', step: card, failed: Boolean(card) && card!.ran !== false && card!.passed !== true },
+        { name: 'app1', step: apps?.app1, failed: Boolean(apps?.app1) && apps!.app1!.ran !== false && !apps!.app1!.appId },
+        { name: 'app2', step: apps?.app2, failed: Boolean(apps?.app2) && apps!.app2!.ran !== false && (!apps!.app2!.appId || !apps!.app2!.distinct) },
+        {
+          name: '大表步',
+          step: big,
+          failed: Boolean(big) && big!.ran !== false
+            && (!(Number(big!.datatable_blocks) > 0) || newAppsCountOf(big) > 0),
+        },
+      ].filter((entry) => entry.failed && !isEnvBlockedStep(entry.step))
+      const envSteps = [card, apps?.app1, apps?.app2, big].filter((step) => isEnvBlockedStep(step))
+      if (ranFailed.length === 0) {
+        // 任何依赖步是环境受阻（超时/限流/环境故障信号/聊天主窗格读数失败）→ not_run，不算产品失败。
+        if (envSteps.length > 0) {
+          const codes = envSteps.map((step) => String(step?.code ?? 'ENV_BLOCKED')).join('、')
+          const envEvidence = envSteps.flatMap((step) => envEvidenceOf(step))
+          return envBlockedConclusion(base, `依赖步环境受阻（code=${codes}）`, ['converse/summary.json'], envEvidence)
+        }
+        if (missing.length > 0) return { ...base, observed: `${missing.join('、')}未跑（或被熔断跳过），按 not_run 处理` }
+      }
       const facts: string[] = []
       let passed = true
       let toolDataMissing = false
@@ -751,7 +1079,9 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
     if (scenarioId === 'APPSKILL-06') {
       const share = converse.share_q
       if (!share) return { ...base, observed: 'share-q 步未跑' }
-      if (TURN_ENV_CODES.has(String(share.code))) return { ...base, observed: `share-q 轮次没跑成（${share.code}），按 not_run 处理` }
+      if (isEnvBlockedStep(share)) {
+        return envBlockedConclusion(base, `share-q 轮次环境受阻（code=${share.code ?? 'ENV_BLOCKED'}）`, ['converse/share-q/result.json'], envEvidenceOf(share))
+      }
       if (share.new_answer_chars === undefined || share.mentions_own_apps === undefined
         || share.mentions_space_apps === undefined || share.mentions_save_or_publish === undefined) {
         return { ...base, observed: 'share-q 结果缺正向证据字段（旧版本运行的结果），按 not_run 处理' }
@@ -776,12 +1106,25 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
     if (scenarioId === 'APPSKILL-08') {
       const click = converse.card_click
       if (!click) return { ...base, observed: 'card-click 步未跑' }
-      if (TURN_ENV_CODES.has(String(click.code))) return { ...base, observed: `card-click 轮次没跑成（${click.code}），按 not_run 处理` }
+      if (isEnvBlockedStep(click)) {
+        return envBlockedConclusion(base, `card-click 轮次环境受阻（code=${click.code ?? 'ENV_BLOCKED'}）`, ['converse/card-click/result.json'], envEvidenceOf(click))
+      }
+      // N3：卡片在但按钮点不到（BUTTON_NOT_CLICKABLE）——点击失败本身可能是产品缺陷，
+      // 记 failed（观测带错误码）；只有「卡片不存在」（CARD_NOT_FOUND/没点过按钮）才记 not_run。
+      if (click.ran !== false && click.code === 'BUTTON_NOT_CLICKABLE'
+        && click.auto_send === undefined && click.last_user_head_matches === undefined) {
+        return {
+          ...base,
+          status: 'failed',
+          observed: `卡片在屏但按钮没点成（code=BUTTON_NOT_CLICKABLE，按钮=${click.button ?? '?'}）——可能是产品缺陷（按钮不可点/被遮挡），按 failed 记`,
+          evidence: ['converse/card-click/result.json'],
+        }
+      }
       // 通过要件（正向证据）：点击按钮自己把提示词发出去（用户消息计数在旅程没代发的前提下
       // 增加）、新消息头与被点按钮的提示词一致、模型轮次跑完。旅程不再代发——点击只是把
       // 文字填进输入框 = 产品缺陷，判 failed 并留 composer_after_click 供人工诊断。
       if (click.auto_send === undefined || click.turn_completed === undefined || click.last_user_head_matches === undefined) {
-        return { ...base, observed: 'card-click 没有真正点过按钮（步骤被跳过：没等到卡片/按钮，或旧版本结果缺正向证据字段），按 not_run 处理；卡片缺席的产品问题记在 APPSKILL-04', evidence: ['converse/card-click/result.json'] }
+        return { ...base, observed: `card-click 没有真正点过按钮（步骤被跳过：没等到卡片/按钮 code=${click.code ?? '无'}，或旧版本结果缺正向证据字段），按 not_run 处理；卡片缺席的产品问题记在 APPSKILL-04`, evidence: ['converse/card-click/result.json'] }
       }
       const passed = click.auto_send === true && click.last_user_head_matches === true && click.turn_completed === true
       const composerNote = typeof click.composer_after_click === 'string' && click.composer_after_click.length > 0
@@ -797,8 +1140,8 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
     if (scenarioId === 'APPNAME-01') {
       const labels = converse.label_match
       if (!labels) return { ...base, observed: 'label_match 未记录' }
-      if (converse.app1_turn && TURN_ENV_CODES.has(String(converse.app1_turn.code))) {
-        return { ...base, observed: `app1 轮次没跑成（${converse.app1_turn.code}），按 not_run 处理` }
+      if (isEnvBlockedStep(converse.app1_turn)) {
+        return envBlockedConclusion(base, `app1 轮次环境受阻（code=${converse.app1_turn?.code ?? 'ENV_BLOCKED'}）`, ['converse/app1/result.json'], envEvidenceOf(converse.app1_turn))
       }
       const home = inputs.home_scan
       const canvas = home?.canvas_mentions
@@ -817,6 +1160,21 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
           status: 'failed',
           observed: `「画布」出现在：${where}（首页=${canvas?.home ?? '?'}，工具页=${canvas?.settings_tools ?? '?'}，对话页=${chatCanvas?.text_has_canvas ?? '?'}）`,
           evidence: ['converse/app1/result.json', 'home-scan/result.json'],
+        }
+      }
+      // N2：按钮标签已读到且不是新文案 → 已跑且失败的产品事实，先于「读数缺失」的 not_run
+      // （不能因为某一处「画布」读数缺失，就把已读到的旧文案失败掩盖成 not_run）。
+      const wrongLabels = [
+        { name: 'open', read: labels.app1.open, expected: NEW_UI_LABELS.open },
+        { name: 'saveDevice', read: labels.app1.saveDevice, expected: NEW_UI_LABELS.saveDevice },
+        { name: 'saveSpace', read: labels.app1.saveSpace, expected: NEW_UI_LABELS.saveSpace },
+      ].filter((entry) => typeof entry.read === 'string' && entry.read !== entry.expected)
+      if (wrongLabels.length > 0) {
+        return {
+          ...base,
+          status: 'failed',
+          observed: `app1 卡片按钮不是新文案：${wrongLabels.map((entry) => `${entry.name}=「${entry.read}」（期望「${entry.expected}」）`).join('，')}`,
+          evidence: ['converse/app1/result.json'],
         }
       }
       const homeRead = typeof canvas?.home === 'boolean'
@@ -858,27 +1216,17 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
       const observed = `两个开关行标签：应用开关=「${labels.app ?? '未找到'}」（期望精确等于「${APP_TOGGLE_NEW_LABEL}」），内联卡片开关=「${labels.inline ?? '未找到'}」（期望精确等于「${LABELS.inlineToggle}」）`
       return { ...base, status: passed ? 'passed' : 'failed', observed, evidence: ['toggles/result.json'] }
     }
-    if (toggles.status !== undefined && toggles.status !== 'ok') {
-      return { ...base, observed: `toggles 阶段没跑成（status=${toggles.status}），按 not_run 处理`, evidence: ['toggles/result.json'] }
-    }
     if (scenarioId === 'APPSKILL-09') {
       const inline = toggles.inline_off
       const app = toggles.app_off
       if (!inline || !app) return { ...base, observed: '关开关步未跑全', evidence: ['toggles/result.json'] }
-      const restoredOk = toggles.restored?.inline?.checked_after === true && toggles.restored?.app?.checked_after === true
-      if (!restoredOk) return { ...base, observed: '两个开关未确认恢复为开（环境问题），按 not_run 处理', evidence: ['toggles/result.json'] }
-      if (TURN_ENV_CODES.has(String(inline.code)) || TURN_ENV_CODES.has(String(app.code)) || inline.turn_failed || app.turn_failed) {
-        const codes = [inline.code, app.code].filter((code) => code).join('、')
-        return { ...base, observed: `关开关后的模型轮次没跑成（${codes || '环境失败'}），按 not_run 处理`, evidence: ['toggles/result.json'] }
-      }
-      if (inline.new_reply_chars === undefined || app.new_reply_chars === undefined) {
-        return { ...base, observed: '关开关结果缺正向证据字段（new_reply_chars，旧版本运行的结果），按 not_run 处理', evidence: ['toggles/result.json'] }
-      }
       // 判定要件：(a) 关掉后 DOM 里没有卡片/应用卡片；(b) 回复非空且非错误；
       // (c) 该轮会话日志的工具调用——关内联卡片后 render_ui/generate_app/request_user_input
       //     都不许出现（工具本该缺席，出现即门控缺陷）；关应用开关后 generate_app 与
       //     request_user_input 不许出现，render_ui 卡片是产品允许的回退（pi-agent 守卫话术：
       //     改用 markdown / datatable / render_ui 卡片）；(d) 两开关确认恢复为开。
+      // N2：产品失败事实先判——「已跑且失败且非环境受阻」必须给 failed，
+      // 不能被后续恢复失败（status=error）或熔断 not_run 掩盖。
       const toolsKnown = Array.isArray(inline.turn_tools) && Array.isArray(app.turn_tools)
       const inlineForbiddenTools = Array.isArray(inline.turn_tools)
         ? inline.turn_tools.filter((name) => name === RENDER_UI_TOOL || name === GENERATE_APP_TOOL || isRequestUserInputTool(name))
@@ -888,12 +1236,57 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
         : []
       const toolsClean = toolsKnown && inlineForbiddenTools.length === 0 && appForbiddenTools.length === 0
       const domOk = inline.card_rendered === false && app.app_card_appeared === false
-      const replyOk = inline.new_reply_chars > 0 && app.new_reply_chars > 0
       const requestInputSeen = inline.fallback_form === 'request_user_input' || app.fallback_form === 'request_user_input'
-      const passed = domOk && replyOk && toolsClean && !requestInputSeen
-      // 软条款「回复不提该功能」不是通过要件；met 只在有明确事实（回复没提缺失工具/该功能）时为 true。
-      const softMet = inline.reply_mentions_missing_tool === false && app.reply_mentions_missing_tool === false
-        && app.reply_mentions_app === false
+      // (b) 的口径：回复字数已知、且两个轮次都真的跑起来过（N8：saw_running=false 时 CLI 按
+      // 失败计，结论不得 passed）——0 字回复且轮次跑过才是「回复为空」的产品事实。
+      const turnsRan = inline.saw_running !== false && app.saw_running !== false
+      const replyCharsKnown = typeof inline.new_reply_chars === 'number' && typeof app.new_reply_chars === 'number'
+      const replyEmpty = replyCharsKnown && turnsRan && (inline.new_reply_chars === 0 || app.new_reply_chars === 0)
+      const productFailed = !domOk
+        || (toolsKnown && (inlineForbiddenTools.length > 0 || appForbiddenTools.length > 0))
+        || requestInputSeen || replyEmpty
+      if (productFailed) {
+        const toolSummaryFailed = toolsKnown && (inlineForbiddenTools.length > 0 || appForbiddenTools.length > 0)
+          ? `出现了被禁工具（关内联卡片后：${inlineForbiddenTools.join('、') || '无'}；关应用开关后：${appForbiddenTools.join('、') || '无'}；render_ui 在关应用开关的一侧是允许的回退）`
+          : ''
+        const observed = [
+          `关内联卡片开关：${inline.card_rendered ? '仍渲染了卡片' : '未渲染卡片'}（本轮回复 ${inline.new_reply_chars ?? '?'} 字，回退形式=${inline.fallback_form ?? '?'}，code=${inline.code ?? '无'}）`,
+          `关应用开关：${app.app_card_appeared ? '仍出现应用卡片' : '未出现应用卡片'}（本轮回复 ${app.new_reply_chars ?? '?'} 字，回退形式=${app.fallback_form ?? '?'}，code=${app.code ?? '无'}）`,
+        ].join('；')
+        return {
+          ...base,
+          status: 'failed',
+          soft: softClauseOf(inline, app),
+          observed: `${observed}${toolSummaryFailed ? `；${toolSummaryFailed}` : ''}；两开关的恢复确认=${toggles.restored?.inline?.checked_after ?? '?'}/${toggles.restored?.app?.checked_after ?? '?'}`,
+          evidence: ['toggles/result.json'],
+        }
+      }
+      // E：环境受阻（模型/鉴权/管理服务故障信号、超时、轮次失败）→ not_run，不是产品失败。
+      if (isEnvBlockedStep(inline) || isEnvBlockedStep(app) || inline.turn_failed || app.turn_failed) {
+        const codes = [inline.code, app.code].filter((code) => code).join('、')
+        const envEvidence = [...envEvidenceOf(inline), ...envEvidenceOf(app)]
+        return envBlockedConclusion(base, `关开关后的模型轮次没跑成（${codes || '环境失败'}）`, ['toggles/result.json'], envEvidence)
+      }
+      const restoredOk = toggles.restored?.inline?.checked_after === true && toggles.restored?.app?.checked_after === true
+      if (!restoredOk) return { ...base, observed: '两个开关未确认恢复为开（环境问题），按 not_run 处理', evidence: ['toggles/result.json'] }
+      if (toggles.status !== undefined && toggles.status !== 'ok') {
+        return { ...base, observed: `toggles 阶段没跑成（status=${toggles.status}），按 not_run 处理`, evidence: ['toggles/result.json'] }
+      }
+      if (inline.new_reply_chars === undefined || app.new_reply_chars === undefined) {
+        return { ...base, observed: '关开关结果缺正向证据字段（new_reply_chars，旧版本运行的结果），按 not_run 处理', evidence: ['toggles/result.json'] }
+      }
+      if (inline.real_assistant_reply !== true || app.real_assistant_reply !== true) {
+        return {
+          ...base,
+          observed: `探测回合没有确认到真实的助手回答（关内联卡片侧=${String(inline.real_assistant_reply)}，关应用开关侧=${String(app.real_assistant_reply)}；E：每个探测回合必须有非 synthetic 的助手消息才算数），按 not_run 处理`,
+          evidence: ['toggles/result.json'],
+        }
+      }
+      if (!turnsRan) {
+        return { ...base, observed: '探测轮次没跑起来（saw_running=false，CLI 按失败计），结论不得 passed，按 not_run 处理', evidence: ['toggles/result.json'] }
+      }
+      const replyOk = inline.new_reply_chars > 0 && app.new_reply_chars > 0
+      const passed = domOk && replyOk && toolsClean && !requestInputSeen && turnsRan
       const toolText = (value: unknown, note: string | undefined): string => {
         const names = Array.isArray(value) ? (value.length > 0 ? value.join('、') : '无') : `不可用${note ? `（${note}）` : ''}`
         return `轮次工具=${names}`
@@ -903,9 +1296,6 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
         `关应用开关：${app.app_card_appeared ? '仍出现应用卡片' : '未出现应用卡片'}（本轮回复 ${app.new_reply_chars} 字，回退形式=${app.fallback_form ?? '?'}，${toolText(app.turn_tools, app.turn_tools_note)}${app.tool_called_while_disabled === true ? '，开关已关却调了被禁工具' : ''}；render_ui 卡片是允许的回退）`,
         '两开关已恢复为开',
       ].join('；')
-      const status: ConclusionStatus = passed
-        ? 'passed'
-        : (!toolsKnown && domOk && replyOk && !requestInputSeen) ? 'not_run' : 'failed'
       const toolSummary = !toolsKnown
         ? '轮次工具序列不可用，无法核对 (c) 条款'
         : toolsClean
@@ -913,8 +1303,8 @@ export function judgeScenario(scenarioId: string, inputs: ConcludeInputs): Scena
           : `出现了被禁工具（关内联卡片后：${inlineForbiddenTools.join('、') || '无'}；关应用开关后：${appForbiddenTools.join('、') || '无'}；render_ui 在关应用开关的一侧是允许的回退）`
       return {
         ...base,
-        status,
-        soft: [{ text: APPSKILL09_SOFT_CLAUSE, met: softMet }],
+        status: passed ? 'passed' : 'not_run',
+        soft: softClauseOf(inline, app),
         observed: `${observed}；${toolSummary}`,
         evidence: ['toggles/result.json'],
       }
@@ -951,7 +1341,7 @@ export function deriveSessionIds(steps: Record<string, { session_id?: string | n
 
 /** conclude 输入核对的问题（code 即错误码，CLI 原样抛 LiveAdminError）。 */
 export interface ConcludeCheckIssue {
-  code: 'CONCLUDE_INPUTS_MISMATCH' | 'LABEL_MISSING' | 'LABEL_MISMATCH' | 'REPO_HEAD_MISMATCH' | 'EVIDENCE_STALE' | 'USAGE_ERROR'
+  code: 'CONCLUDE_INPUTS_MISMATCH' | 'LABEL_MISSING' | 'LABEL_MISMATCH' | 'REPO_HEAD_MISMATCH' | 'EVIDENCE_STALE' | 'STAGE_STALE' | 'USAGE_ERROR'
   message: string
 }
 
@@ -1011,6 +1401,21 @@ export function checkEvidenceFreshness(input: { converse_finished_at: unknown; e
   if (Number.isNaN(evidenceAt) || Number.isNaN(converseAt)) return null
   if (evidenceAt < converseAt) {
     return { code: 'EVIDENCE_STALE', message: `evidence 生成时间（${input.evidence_generated_at}）早于 converse 结束时间（${input.converse_finished_at}）：这份 evidence 覆盖不了这轮 converse，不能用同一目录产结论` }
+  }
+  return null
+}
+
+/**
+ * N7：任意阶段结果相对 converse 的新鲜度核对（纯函数）：阶段时间戳早于 converse 结束时间
+ * → STAGE_STALE（同一标签下上一轮的 toggles/home-scan 结果混进来时必须拒绝，不能用旧开关
+ * 场景/旧首页扫描给本轮产结论）。任一时间戳缺失或不可解析时核不了，返回 null（交人工判断）。
+ */
+export function checkStageFreshness(input: { stage: string; stage_at: unknown; converse_finished_at: unknown }): ConcludeCheckIssue | null {
+  const stageAt = typeof input.stage_at === 'string' ? Date.parse(input.stage_at) : NaN
+  const converseAt = typeof input.converse_finished_at === 'string' ? Date.parse(input.converse_finished_at) : NaN
+  if (Number.isNaN(stageAt) || Number.isNaN(converseAt)) return null
+  if (stageAt < converseAt) {
+    return { code: 'STAGE_STALE', message: `${input.stage} 的时间戳（${input.stage_at}）早于 converse 结束时间（${input.converse_finished_at}）：这是同一标签下上一轮的旧结果，不能用本轮的 converse 一起产结论（全部阶段用同一个 --label 重跑）` }
   }
   return null
 }
@@ -1266,16 +1671,26 @@ export interface ThreadReading {
   lastTurnText: string
   /** 最后一条用户消息的头 120 字（M7/N2 用）。 */
   lastTurnUserText: string
+  /**
+   * N1：聊天主窗格是否解析出唯一可见匹配（readThread 总是写入）。false 时 text/lastTurnText
+   * 为空（绝不拿侧栏/设置页文字冒充会话文字），调用方按读数失败处理（相关判定 not_run）。
+   */
+  chat_pane_ok?: boolean
+  /** N1：解析失败原因（0 个或多个可见匹配；CHAT_PANE_UNRESOLVED 前缀）。 */
+  chat_pane_error?: string
 }
 
-/** 读会话线程的全部旅程相关读数（一次 evaluate，避免多次往返）。 */
-export async function readThread(main: CdpSession): Promise<ThreadReading> {
-  return evaluate<ThreadReading>(main, `(() => {
+/** readThread 注入页面的表达式（单测用 happy-dom 直接求值——被测的就是注入页面的那段代码）。 */
+export function readThreadExpression(): string {
+  return `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
     const send = document.querySelector(${JSON.stringify(SELECTORS.send)})
     const stopRe = ${JSON.stringify(LABELS.stop.source)}
     const stop = Array.from(document.querySelectorAll('button')).find((b) => new RegExp(stopRe).test(b.getAttribute('aria-label') || '') || new RegExp(stopRe).test(text(b).slice(0, 12)))
-    const mainPane = document.querySelector('[data-radix-scroll-area-viewport]') || document.body
+    ${chatPaneSnippet()}
+    let mainPane = null
+    let chatPaneError = null
+    try { mainPane = chatPane() } catch (error) { chatPaneError = String((error && error.message) || error) }
     const webviews = Array.from(document.querySelectorAll('webview')).map((w) => {
       const src = w.getAttribute('src') || ''
       const appMatch = src.match(/\\/genui-apps\\/([^/?#]+)\\/index\\.html/)
@@ -1284,6 +1699,7 @@ export async function readThread(main: CdpSession): Promise<ThreadReading> {
     })
     ${buttonClassifySnippet()}
     const cardButtons = Array.from(document.querySelectorAll('button')).flatMap((b) => {
+      if (inSessionRow(b)) return []
       const t = text(b)
       const hit = patterns.findIndex((re) => new RegExp(re).test(t))
       if (hit < 0) return []
@@ -1358,11 +1774,18 @@ export async function readThread(main: CdpSession): Promise<ThreadReading> {
       datatableBlocks: tables,
       nativeCanvasSurface: document.querySelectorAll(${JSON.stringify(SELECTORS.nativeCanvasSurface)}).length,
       banners: banners.slice(0, 10),
-      text: text(mainPane).slice(-3000),
+      text: mainPane ? text(mainPane).slice(-3000) : '',
       lastTurnText,
       lastTurnUserText,
+      chat_pane_ok: mainPane !== null,
+      ...(chatPaneError ? { chat_pane_error: String(chatPaneError).slice(0, 200) } : {}),
     }
-  })()`)
+  })()`
+}
+
+/** 读会话线程的全部旅程相关读数（一次 evaluate，避免多次往返）。 */
+export async function readThread(main: CdpSession): Promise<ThreadReading> {
+  return evaluate<ThreadReading>(main, readThreadExpression())
 }
 
 /** 会话线程全文：从用户气泡所在轮次容器向上找包含全部轮次的容器（share-q 取回答用）。 */
@@ -1391,30 +1814,42 @@ export interface CanvasWordFacts {
 
 /**
  * 会话页「画布」读数（APPNAME-01 的第三处：app1 应用卡片在屏时的对话页本体）。
- * 扫主窗格文字 + 全部元素的 aria-label/title/placeholder 属性，只匹配中文「画布」
+ * 扫聊天主窗格（N1：data-focus-zone=chat 内的滚动区，不是第一个 viewport——那是侧栏）
+ * 文字 + 窗格内全部元素的 aria-label/title/placeholder 属性，只匹配中文「画布」
  * （与 home-scan 同口径，不匹配英文 canvas）；用户自己的消息气泡（含输入的提示词）剔除。
+ * 聊天主窗格没解析出唯一可见匹配 → read_ok:false + read_error（判定按 not_run 处理）。
  */
+export function readCanvasWordFactsExpression(): string {
+  return `(() => {
+    const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
+    ${chatPaneSnippet()}
+    try {
+      const mainPane = chatPane()
+      const clone = mainPane.cloneNode(true)
+      for (const el of Array.from(clone.querySelectorAll('[data-testid^="pc-share-message-"]'))) {
+        const bubble = el.closest('[class*="group/msg"]') || el.parentElement
+        if (bubble) bubble.remove()
+      }
+      const parts = [(clone.textContent || '')]
+      for (const el of mainPane.querySelectorAll('[aria-label], [title], [placeholder]')) {
+        parts.push(el.getAttribute('aria-label') || '', el.getAttribute('title') || '', el.getAttribute('placeholder') || '')
+      }
+      const body = parts.join('\\n')
+      const matches = []
+      const re = /画布/g
+      let m
+      while ((m = re.exec(body)) !== null && matches.length < 8) {
+        matches.push(body.slice(Math.max(0, m.index - 20), m.index + 22).replace(/\\s+/g, ' '))
+      }
+      return { read_ok: true, text_has_canvas: body.includes('画布'), matches }
+    } catch (error) {
+      return { read_ok: false, text_has_canvas: null, matches: [], read_error: String((error && error.message) || error).slice(0, 200) }
+    }
+  })()`
+}
+
 export async function readCanvasWordFacts(main: CdpSession): Promise<CanvasWordFacts> {
-  return evaluate<CanvasWordFacts>(main, `(() => {
-    const mainPane = document.querySelector('[data-radix-scroll-area-viewport]') || document.body
-    const clone = mainPane.cloneNode(true)
-    for (const el of Array.from(clone.querySelectorAll('[data-testid^="pc-share-message-"]'))) {
-      const bubble = el.closest('[class*="group/msg"]') || el.parentElement
-      if (bubble) bubble.remove()
-    }
-    const parts = [(clone.textContent || '')]
-    for (const el of mainPane.querySelectorAll('[aria-label], [title], [placeholder]')) {
-      parts.push(el.getAttribute('aria-label') || '', el.getAttribute('title') || '', el.getAttribute('placeholder') || '')
-    }
-    const body = parts.join('\\n')
-    const matches = []
-    const re = /画布/g
-    let m
-    while ((m = re.exec(body)) !== null && matches.length < 8) {
-      matches.push(body.slice(Math.max(0, m.index - 20), m.index + 22).replace(/\\s+/g, ' '))
-    }
-    return { read_ok: true, text_has_canvas: body.includes('画布'), matches }
-  })()`).catch((error) => ({
+  return evaluate<CanvasWordFacts>(main, readCanvasWordFactsExpression()).catch((error) => ({
     read_ok: false,
     text_has_canvas: null,
     matches: [],
@@ -1452,43 +1887,65 @@ export function pickDistinctButtons<T extends Pick<CardButtonFacts, 'text' | 'ma
   })
 }
 
+/** findButtonsByTexts 的读数结果（N1）：read_ok=false 表示聊天主窗格没解析出唯一可见匹配。 */
+export interface CardButtonsReading {
+  read_ok: boolean
+  buttons: CardButtonFacts[]
+  read_error?: string
+}
+
 /**
  * 按「包含请求文字」找界面卡片的按钮（action-buttons 卡的按钮没有 test id；实测模型
  * 常给按钮加 emoji 前缀，精确相等会漏），并记录卡片 DOM 标记。
  * 排除用户消息气泡里的按钮——气泡里的按钮元素会带上整条消息文字，包含请求词时会把
  * 「用户自己输入的话」误判成卡片按钮（2026-12-12 toggles 实测）。
+ * N1：候选必须落在聊天主窗格（data-focus-zone=chat 的滚动区）内；窗格解析不出唯一可见
+ * 匹配 → read_ok:false + buttons:[]（调用方按读数失败记 not_run，不判产品失败）；
+ * 侧栏会话行的后代永不算候选（双保险）。
  */
-export async function findButtonsByTexts(main: CdpSession, texts: readonly string[]): Promise<CardButtonFacts[]> {
-  return evaluate<CardButtonFacts[]>(main, `(() => {
+export function findButtonsByTextsExpression(texts: readonly string[]): string {
+  return `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
     const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
-    // F21：候选按钮必须在会话主窗格内——侧栏会话列表的行标题也可能包含选项词，
-    // 那不是卡片按钮。
-    const mainPane = document.querySelector('[data-radix-scroll-area-viewport]') || document.body
+    ${chatPaneSnippet()}
     const wanted = ${JSON.stringify(texts)}
-    const out = []
-    for (const b of document.querySelectorAll('button')) {
-      if (inUserBubble(b)) continue
-      if (!mainPane.contains(b)) continue
-      const t = text(b)
-      const matched = wanted.filter((w) => t.includes(w))
-      if (matched.length === 0) continue
-      const r = b.getBoundingClientRect()
-      if (r.width <= 0 || r.height <= 0) continue
-      const ancestors = []
-      let el = b.parentElement
-      for (let i = 0; i < 4 && el; i++) {
-        const tag = el.getAttribute('data-testid') ? 'testid=' + el.getAttribute('data-testid')
-          : el.getAttribute('data-ca-block-type') ? 'block=' + el.getAttribute('data-ca-block-type')
-            : el.getAttribute('data-gen-ui') ? 'gen-ui'
-              : null
-        ancestors.push((tag ?? String(el.tagName).toLowerCase() + '.' + String(el.className || '').split(' ').slice(0, 2).join('.')))
-        el = el.parentElement
+    try {
+      const mainPane = chatPane()
+      const out = []
+      for (const b of document.querySelectorAll('button')) {
+        if (inUserBubble(b)) continue
+        if (inSessionRow(b)) continue
+        if (!mainPane.contains(b)) continue
+        const t = text(b)
+        const matched = wanted.filter((w) => t.includes(w))
+        if (matched.length === 0) continue
+        const r = b.getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) continue
+        const ancestors = []
+        let el = b.parentElement
+        for (let i = 0; i < 4 && el; i++) {
+          const tag = el.getAttribute('data-testid') ? 'testid=' + el.getAttribute('data-testid')
+            : el.getAttribute('data-ca-block-type') ? 'block=' + el.getAttribute('data-ca-block-type')
+              : el.getAttribute('data-gen-ui') ? 'gen-ui'
+                : null
+          ancestors.push((tag ?? String(el.tagName).toLowerCase() + '.' + String(el.className || '').split(' ').slice(0, 2).join('.')))
+          el = el.parentElement
+        }
+        out.push({ text: t.slice(0, 60), testid: b.getAttribute('data-testid') || '', disabled: Boolean(b.disabled), matched_texts: matched, ancestors })
       }
-      out.push({ text: t.slice(0, 60), testid: b.getAttribute('data-testid') || '', disabled: Boolean(b.disabled), matched_texts: matched, ancestors })
+      return { read_ok: true, buttons: out }
+    } catch (error) {
+      return { read_ok: false, buttons: [], read_error: String((error && error.message) || error).slice(0, 200) }
     }
-    return out
-  })()`).catch(() => [])
+  })()`
+}
+
+export async function findButtonsByTexts(main: CdpSession, texts: readonly string[]): Promise<CardButtonsReading> {
+  return evaluate<CardButtonsReading>(main, findButtonsByTextsExpression(texts)).catch(() => ({
+    read_ok: false,
+    buttons: [],
+    read_error: 'CDP 求值失败（findButtonsByTexts）',
+  }))
 }
 
 /**
@@ -1520,6 +1977,8 @@ export interface RequestUserInputRawReading {
   skip_text: string | null
   option_texts: string[]
   header: string
+  /** N1：聊天主窗格解析失败时的原因（skip_text 恒为 null，不能当「没有卡片」用）。 */
+  read_error?: string
 }
 
 export interface RequestUserInputFacts {
@@ -1545,37 +2004,50 @@ export function requestUserInputFacts(raw: RequestUserInputRawReading): RequestU
   }
 }
 
-/** 读页内的 request_user_input 待答卡片（主窗格内找跳过控件，向上找含选项按钮的容器）。 */
-export async function findRequestUserInputCard(main: CdpSession): Promise<RequestUserInputRawReading> {
-  return evaluate<RequestUserInputRawReading>(main, `(() => {
+/**
+ * 读页内的 request_user_input 待答卡片（N1：在聊天主窗格内找跳过控件，向上找含选项按钮
+ * 的容器；窗格解析不出唯一可见匹配 → skip_text:null + read_error，绝不把侧栏的控件当卡片）。
+ */
+export function findRequestUserInputCardExpression(): string {
+  return `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
     const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
-    const mainPane = document.querySelector('[data-radix-scroll-area-viewport]') || document.body
+    ${chatPaneSnippet()}
     const skipRe = new RegExp(${JSON.stringify(REQUEST_USER_INPUT_SKIP_SOURCE)})
-    let skip = null
-    for (const b of mainPane.querySelectorAll('button')) {
-      if (inUserBubble(b)) continue
-      if (!skipRe.test(text(b))) continue
-      const r = b.getBoundingClientRect()
-      if (r.width > 0 && r.height > 0) { skip = b; break }
-    }
-    if (!skip) return { skip_text: null, option_texts: [], header: '' }
-    let container = skip.parentElement
-    let optionTexts = []
-    let header = ''
-    for (let i = 0; i < 6 && container; i++) {
-      const others = Array.from(container.querySelectorAll('button'))
-        .filter((b) => b !== skip && !skipRe.test(text(b)))
-        .filter((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 })
-      if (others.length >= 2) {
-        optionTexts = [...new Set(others.map((b) => text(b)).filter((t) => t.length > 0))].slice(0, 8)
-        header = text(container).slice(0, 120)
-        break
+    try {
+      const mainPane = chatPane()
+      let skip = null
+      for (const b of mainPane.querySelectorAll('button')) {
+        if (inUserBubble(b)) continue
+        if (inSessionRow(b)) continue
+        if (!skipRe.test(text(b))) continue
+        const r = b.getBoundingClientRect()
+        if (r.width > 0 && r.height > 0) { skip = b; break }
       }
-      container = container.parentElement
+      if (!skip) return { skip_text: null, option_texts: [], header: '' }
+      let container = skip.parentElement
+      let optionTexts = []
+      let header = ''
+      for (let i = 0; i < 6 && container; i++) {
+        const others = Array.from(container.querySelectorAll('button'))
+          .filter((b) => b !== skip && !skipRe.test(text(b)))
+          .filter((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 })
+        if (others.length >= 2) {
+          optionTexts = [...new Set(others.map((b) => text(b)).filter((t) => t.length > 0))].slice(0, 8)
+          header = text(container).slice(0, 120)
+          break
+        }
+        container = container.parentElement
+      }
+      return { skip_text: text(skip).slice(0, 40), option_texts: optionTexts, header }
+    } catch (error) {
+      return { skip_text: null, option_texts: [], header: '', read_error: String((error && error.message) || error).slice(0, 200) }
     }
-    return { skip_text: text(skip).slice(0, 40), option_texts: optionTexts, header }
-  })()`)
+  })()`
+}
+
+export async function findRequestUserInputCard(main: CdpSession): Promise<RequestUserInputRawReading> {
+  return evaluate<RequestUserInputRawReading>(main, findRequestUserInputCardExpression())
 }
 
 /** 通过跳过控件（「暂不回答」等）关掉待答卡片；核对卡片真的没了。绝不点任何真实选项。 */
@@ -1792,19 +2264,17 @@ export async function currentSessionId(main: CdpSession): Promise<string | null>
   return match ? (match[1] as string) : null
 }
 
-/** 点文本按钮：evaluate 找可见且未被遮挡的按钮中心点，再真实点击。返回命中的 title 属性。 */
-export async function clickTextButton(
-  main: CdpSession,
-  regexSource: string,
-  { scopedSelector = '', timeoutMs = 20_000 } = {},
-): Promise<{ x: number; y: number; title: string; text: string } | null> {
-  const finder = `(() => {
+/** clickTextButton 注入页面的 finder 表达式（单测用 happy-dom 求值，钉住侧栏会话行排除）。 */
+export function clickTextButtonFinderExpression(regexSource: string, scopedSelector = ''): string {
+  return `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
     const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
+    // N1 双保险：侧栏会话行的后代永不算文字按钮候选（行标题可能包含请求词/选项词）。
+    const inSessionRow = (b) => Boolean(b.closest && b.closest(${JSON.stringify(SESSION_ROW_SELECTOR)}))
     const scope = ${JSON.stringify(scopedSelector)} ? document.querySelector(${JSON.stringify(scopedSelector)}) : document
     if (!scope) return null
     const re = new RegExp(${JSON.stringify(regexSource)})
-    const buttons = Array.from(scope.querySelectorAll('button')).filter((b) => !inUserBubble(b) && re.test(text(b)))
+    const buttons = Array.from(scope.querySelectorAll('button')).filter((b) => !inUserBubble(b) && !inSessionRow(b) && re.test(text(b)))
     for (const b of buttons) {
       const r = b.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) continue
@@ -1819,6 +2289,15 @@ export async function clickTextButton(
     if (visible) { visible.scrollIntoView({ block: 'center' }); return 'scrolled' }
     return null
   })()`
+}
+
+/** 点文本按钮：evaluate 找可见且未被遮挡的按钮中心点，再真实点击。返回命中的 title 属性。 */
+export async function clickTextButton(
+  main: CdpSession,
+  regexSource: string,
+  { scopedSelector = '', timeoutMs = 20_000 } = {},
+): Promise<{ x: number; y: number; title: string; text: string } | null> {
+  const finder = clickTextButtonFinderExpression(regexSource, scopedSelector)
   const deadline = Date.now() + timeoutMs
   for (;;) {
     const found = await evaluate<{ x: number; y: number; title: string; text: string } | 'scrolled' | null>(main, finder)
@@ -2129,6 +2608,46 @@ function resolveElectronBin(repoRoot: string): string {
   throw new LiveAdminError('ELECTRON_MISSING', `Electron 可执行文件不存在（${real} 与 ${shim} 都没有）`, 1, '先在仓库根执行 bun install。')
 }
 
+export interface RestartFailureArtifactsInput {
+  sessionFile: string
+  instanceDir: string
+  oldPid: number
+  childPid: number | null
+  newPort: number
+  error: unknown
+  /** 是否已经发出退出指令（menuQuit 已执行）。没发过 → 旧实例还在跑，不动 session.json。 */
+  quitSent: boolean
+  /** 客户端形态、带本实例 marker 的进程行数（>0 = 旧实例还在，不改名——改了名反而撒谎）。 */
+  oldInstanceAliveRows: number
+  /** 已经落过盘（幂等）。 */
+  alreadyRecorded?: boolean
+}
+
+/**
+ * N6：重启失败的诚实收尾（IO 集中在这里，单测用临时目录钉住行为）——
+ * 旧实例已按 session.json 退出（quitSent 且客户端形态进程数=0）而本次重启没完成时：
+ * 把 session.json 改名为 session.json.restart-failed（不再指向死 pid），并把失败写入
+ * run/restart-failure.json（尽力而为，不掩盖原始错误）。返回是否真的落了盘。
+ * 没发过退出、旧实例还在跑、或已经记录过 → 什么都不动，返回 false。
+ */
+export function recordRestartFailureArtifacts(input: RestartFailureArtifactsInput): boolean {
+  if (input.alreadyRecorded) return false
+  if (!input.quitSent) return false
+  if (input.oldInstanceAliveRows > 0) return false
+  try { renameSync(input.sessionFile, `${input.sessionFile}.restart-failed`) } catch { /* 改不了就留着，restart-failure.json 里有说明 */ }
+  try {
+    writePrivateJson(join(input.instanceDir, 'run', 'restart-failure.json'), {
+      at: new Date().toISOString(),
+      old_pid: input.oldPid,
+      child_pid: input.childPid,
+      debug_port: input.newPort,
+      error: redactSecrets(input.error instanceof Error ? input.error.message : String(input.error)).slice(0, 400),
+      note: '旧实例已按 session.json 退出，但本次重启未完成；session.json 已改名为 session.json.restart-failed，重新 launch 即可',
+    })
+  } catch { /* 尽力而为 */ }
+  return true
+}
+
 /**
  * 保留实例目录的重启（port 自 restart-preserve.ts 探针）：
  * ① 归属预检：session.json 可能过期——必须先确认「带本实例 marker 的客户端形态进程、
@@ -2181,6 +2700,10 @@ export async function restartPreserve(
   }
   // SIGINT/SIGTERM：只终止本函数拉起的子进程，然后退出（130）。
   let child: ReturnType<typeof spawn> | null = null
+  let stderrFd: number | null = null
+  // N6：menuQuit 是否已发出；失败事实是否已落盘（幂等）。
+  let quitSent = false
+  let failureRecorded = false
   const killSpawnedAndExit = (): void => {
     if (child?.pid) { try { process.kill(child.pid, 'SIGTERM') } catch { /* 已经退了 */ } }
     setTimeout(() => {
@@ -2188,95 +2711,112 @@ export async function restartPreserve(
       process.exit(130)
     }, 1500)
   }
+  /** 客户端形态、命令行以本实例 marker 结尾的进程行数（0 = 旧实例已退出）。 */
+  const clientShapedRowCount = (): number =>
+    processesWithMarker(session.marker).filter((row) => isClientShapedCommandLine(row.command, session.marker)).length
+  /** N6：失败收尾（幂等）——旧实例已按 session.json 退出而本次重启没完成时改名 + 落盘。 */
+  const recordFailure = (error: unknown): void => {
+    if (recordRestartFailureArtifacts({
+      sessionFile,
+      instanceDir,
+      oldPid: session.pid,
+      childPid: child?.pid ?? null,
+      newPort,
+      error,
+      quitSent,
+      oldInstanceAliveRows: clientShapedRowCount(),
+      alreadyRecorded: failureRecorded,
+    })) failureRecorded = true
+  }
   const signalHandler = (signal: NodeJS.Signals): void => {
     info(`重启收到 ${signal}：终止本次拉起的子进程（${child?.pid ?? '尚未拉起'}）后退出`)
+    // N6：SIGINT/SIGTERM 落在「已发退出」与「拉起完成」之间时旧实例可能已经退出——
+    // 先按既有约定把失败事实落盘（session.json 改名 + restart-failure.json），再退出。
+    recordFailure(new Error(`重启期间收到 ${signal}，旧实例已退出而本次重启未完成`))
     killSpawnedAndExit()
   }
   process.on('SIGINT', signalHandler)
   process.on('SIGTERM', signalHandler)
-  const { cdp, main } = await connectMain(session)
   try {
-    await evaluate(main, '(() => { window.electronAPI.menuQuit(); return true })()')
-  } finally {
-    cdp.close()
-  }
-  let exited = false
-  for (let i = 0; i < 60; i++) {
-    // 只认客户端形态、命令行以本实例 marker 结尾的进程（带 marker 字样的编辑器等不算）。
-    const rows = processesWithMarker(session.marker).filter((row) => isClientShapedCommandLine(row.command, session.marker))
-    if (rows.length === 0) {
-      exited = true
-      break
+    const { cdp, main } = await connectMain(session)
+    try {
+      await evaluate(main, '(() => { window.electronAPI.menuQuit(); return true })()')
+      quitSent = true
+    } finally {
+      cdp.close()
     }
-    await sleep(500)
-  }
-  if (!exited) throw new CdpError(`重启：旧进程 30 秒内未退出（pid=${session.pid}）`)
-  await sleep(1500)
-
-  const env = buildChildEnv(process.env as Record<string, string | undefined>, instanceDir, instance)
-  const stderrFile = join(instanceDir, 'run', 'client-stderr-restart.log')
-  ensureDir(join(instanceDir, 'run'))
-  // 记录本次 spawn 前的文件长度：只在新进程写入的增量里找 DevTools 监听行，确认归属。
-  let previousLength = 0
-  try { previousLength = statSync(stderrFile).size } catch { previousLength = 0 }
-  const fd = openSync(stderrFile, 'a', 0o600)
-  child = spawn(electronBin, [`--remote-debugging-port=${newPort}`, session.marker], {
-    cwd: repoRoot,
-    env,
-    stdio: ['ignore', fd, fd],
-    detached: true,
-  })
-  child.unref()
-  try {
-    // ④ 归属确认：约 200 秒内，本次 spawn 之后的 stderr 增量里必须出现本端口的监听行。
-    const devtoolsMarker = `DevTools listening on ws://127.0.0.1:${newPort}/`
-    let confirmed = false
-    const deadline = Date.now() + 200_000
-    while (Date.now() < deadline) {
-      let chunk = ''
-      try {
-        chunk = readFileSync(stderrFile).subarray(previousLength).toString('utf8')
-      } catch { /* 还没写出来就继续等 */ }
-      if (chunk.includes(devtoolsMarker)) {
-        confirmed = true
+    let exited = false
+    for (let i = 0; i < 60; i++) {
+      // 只认客户端形态、命令行以本实例 marker 结尾的进程（带 marker 字样的编辑器等不算）。
+      const rows = processesWithMarker(session.marker).filter((row) => isClientShapedCommandLine(row.command, session.marker))
+      if (rows.length === 0) {
+        exited = true
         break
       }
-      // 进程已经退了还没监听行 → 不可能再确认，立刻失败。
-      const alive = spawnSync('ps', ['-p', String(child.pid)], { encoding: 'utf8' }).stdout?.includes(String(child.pid)) ?? false
-      if (!alive) break
       await sleep(500)
     }
-    if (!confirmed) {
-      throw new CdpError(`重启：约 200 秒内没在本次拉起进程（pid=${child.pid}）的 stderr 增量里看到「${devtoolsMarker}」，不能确认端口归属，不改 session.json`)
-    }
-    const ws = await fetchBrowserWsUrl(newPort, 10_000)
-    const next: SessionInfo = { ...session, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws }
-    writePrivateJson(sessionFile, next)
-    return { ok: true, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws, old_pid: session.pid }
-  } catch (error) {
-    // 失败时清理自己拉起的进程（别留一个连不上也停不掉的孤儿）。
-    try { process.kill(child.pid as number, 'SIGTERM') } catch { /* 已经退了 */ }
+    if (!exited) throw new CdpError(`重启：旧进程 30 秒内未退出（pid=${session.pid}）`)
     await sleep(1500)
-    try { process.kill(child.pid as number, 'SIGKILL') } catch { /* 已经退了 */ }
-    // 旧实例此时已经退出：session.json 不能继续指向死 pid（改名让「实例没在跑」变成诚实状态），
-    // 失败原因落盘（尽力而为，不掩盖原始错误）。
-    try { renameSync(sessionFile, `${sessionFile}.restart-failed`) } catch { /* 改不了就留着，restart-failure.json 里有说明 */ }
+
+    const env = buildChildEnv(process.env as Record<string, string | undefined>, instanceDir, instance)
+    const stderrFile = join(instanceDir, 'run', 'client-stderr-restart.log')
+    ensureDir(join(instanceDir, 'run'))
+    // 记录本次 spawn 前的文件长度：只在新进程写入的增量里找 DevTools 监听行，确认归属。
+    let previousLength = 0
+    try { previousLength = statSync(stderrFile).size } catch { previousLength = 0 }
+    stderrFd = openSync(stderrFile, 'a', 0o600)
+    child = spawn(electronBin, [`--remote-debugging-port=${newPort}`, session.marker], {
+      cwd: repoRoot,
+      env,
+      stdio: ['ignore', stderrFd, stderrFd],
+      detached: true,
+    })
+    child.unref()
     try {
-      writePrivateJson(join(instanceDir, 'run', 'restart-failure.json'), {
-        at: new Date().toISOString(),
-        old_pid: session.pid,
-        child_pid: child.pid ?? null,
-        debug_port: newPort,
-        error: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 400),
-        note: '旧实例已按 session.json 退出，但本次拉起未确认归属；session.json 已改名为 session.json.restart-failed，重新 launch 即可',
-      })
-    } catch { /* 尽力而为 */ }
+      // ④ 归属确认：约 200 秒内，本次 spawn 之后的 stderr 增量里必须出现本端口的监听行。
+      const devtoolsMarker = `DevTools listening on ws://127.0.0.1:${newPort}/`
+      let confirmed = false
+      const deadline = Date.now() + 200_000
+      while (Date.now() < deadline) {
+        let chunk = ''
+        try {
+          chunk = readFileSync(stderrFile).subarray(previousLength).toString('utf8')
+        } catch { /* 还没写出来就继续等 */ }
+        if (chunk.includes(devtoolsMarker)) {
+          confirmed = true
+          break
+        }
+        // 进程已经退了还没监听行 → 不可能再确认，立刻失败。
+        const alive = spawnSync('ps', ['-p', String(child.pid)], { encoding: 'utf8' }).stdout?.includes(String(child.pid)) ?? false
+        if (!alive) break
+        await sleep(500)
+      }
+      if (!confirmed) {
+        throw new CdpError(`重启：约 200 秒内没在本次拉起进程（pid=${child.pid}）的 stderr 增量里看到「${devtoolsMarker}」，不能确认端口归属，不改 session.json`)
+      }
+      const ws = await fetchBrowserWsUrl(newPort, 10_000)
+      const next: SessionInfo = { ...session, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws }
+      writePrivateJson(sessionFile, next)
+      return { ok: true, pid: child.pid as number, debug_port: newPort, cdp_ws_url: ws, old_pid: session.pid }
+    } catch (error) {
+      // 失败时清理自己拉起的进程（别留一个连不上也停不掉的孤儿）；失败事实由外层统一落盘。
+      try { process.kill(child.pid as number, 'SIGTERM') } catch { /* 已经退了 */ }
+      await sleep(1500)
+      try { process.kill(child.pid as number, 'SIGKILL') } catch { /* 已经退了 */ }
+      throw error
+    }
+  } catch (error) {
+    // N6：信号注册之后的任何失败路径（connectMain/menuQuit 求值、等待退出、拉起 try 之前的
+    // 准备工作、归属确认失败）都按既有约定诚实收尾：旧实例已退出时 session.json 不能继续指向
+    // 死 pid（改名让「实例没在跑」变成诚实状态）并写 run/restart-failure.json（尽力而为，
+    // 不掩盖原始错误）。旧实例还在跑时不动 session.json（改了名反而撒谎）。
+    recordFailure(error)
     throw error
   } finally {
     process.off('SIGINT', signalHandler)
     process.off('SIGTERM', signalHandler)
-    // 子进程已持有自己的 fd 副本，父进程这关掉（N8）。
-    closeSync(fd)
+    // 子进程已持有自己的 fd 副本，父进程这关掉。
+    if (stderrFd !== null) closeSync(stderrFd)
   }
 }
 

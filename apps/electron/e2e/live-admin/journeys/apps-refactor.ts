@@ -20,7 +20,7 @@
 // 红线：CDP 求值表达式里不出现密码；落盘文字先过 redactSecrets、文件 0600；
 // 证据目录必须在工作树之外；真实模型调用每轮只发一次、失败不重试（记 TURN_FAILED 诊断转写）。
 
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   evaluate,
@@ -34,6 +34,8 @@ import {
   APPSKILL09_TURN_NEEDLES,
   APP_TOGGLE_NEW_LABEL,
   CARD_BUTTON_TEXTS,
+  CHAT_PANE_READ_FAILED,
+  ENV_BLOCKED_CODE,
   GENERATE_APP_TOOL,
   LABELS,
   LOG_PREFIX,
@@ -48,6 +50,8 @@ import {
   checkConcludeStageLabels,
   checkEvidenceFreshness,
   checkResumeLabel,
+  checkStageFreshness,
+  chatTextEnvSignals,
   clickTextButton,
   closeSettings,
   composerText,
@@ -58,6 +62,8 @@ import {
   dismissRequestUserInputCard,
   enterProject,
   ensureDir,
+  envSignalsFromDiagLog,
+  envSignalsFromSessionRecords,
   findButtonsByTexts,
   findDiscoveryBlockText,
   findRequestUserInputCard,
@@ -86,11 +92,13 @@ import {
   skillReadPositionFacts,
   startNewSession,
   turnFailed,
+  turnHasRealAssistantReply,
   typeComposer,
   validateAppsRefactorCases,
   waitTurnEnd,
   writePrivateJson,
   type ConcludeInputs,
+  type EnvSignalFinding,
   type RequestUserInputFacts,
   type ThreadReading,
   type WaitTurnResult,
@@ -199,11 +207,56 @@ interface StepOutcome {
   [key: string]: unknown
 }
 
-/** 发一条消息并等这轮结束（每轮只发一次；失败记 TURN_FAILED 不重试）。 */
+/**
+ * E：汇总一个回合的三类环境故障信号（2026-12-12 预发 503 实测口径，三条任一命中即环境故障）：
+ * 1. 聊天区类型化报错文字（No connection slug available / Token expired… / Authentication
+ *    Failed / Unable to authenticate… / Not logged in / 按钮「显示技术详情」）；
+ * 2. 该回合的会话日志（会话目录下 *.jsonl）里 type:"assistant" 且 message.model='<synthetic>'
+ *    和/或顶层 isApiErrorMessage:true 的记录（按提示词特征词归属到本回合）；
+ * 3. 步骤期间诊断日志 diag.log 新增的 admin_request_failed 行（status≥500 或会话/服务类
+ *    错误码，路径属模型/鉴权/管理服务类；只看 ts 晚于步骤开始的行）。
+ * 证据一律脱敏、截断（红线）。读取失败按「没有信号」处理（尽力而为，不阻塞旅程）。
+ */
+async function collectEnvSignals(input: {
+  instanceDir: string
+  sessionId: string | null
+  userNeedle: string
+  startedAtMs: number
+  chatText: string
+}): Promise<EnvSignalFinding[]> {
+  const findings: EnvSignalFinding[] = [...chatTextEnvSignals(input.chatText)]
+  try {
+    if (input.sessionId) {
+      const found = await findSessionFiles(input.instanceDir, input.sessionId)
+      const texts: string[] = []
+      if (found.polo_jsonl) texts.push(readFileSync(found.polo_jsonl, 'utf8'))
+      for (const extra of found.extras) {
+        try { texts.push(readFileSync(extra.path, 'utf8')) } catch { /* 读不了就跳过 */ }
+      }
+      const records = texts.flatMap((text) => parseSessionJsonl(text).records)
+      findings.push(...envSignalsFromSessionRecords(records, { userNeedle: input.userNeedle }))
+    }
+  } catch { /* 会话日志读不了按没有信号处理 */ }
+  try {
+    const diagLog = join(input.instanceDir, 'config', 'logs', 'diag.log')
+    if (existsSync(diagLog)) {
+      findings.push(...envSignalsFromDiagLog(readFileSync(diagLog, 'utf8'), { afterMs: input.startedAtMs }))
+    }
+  } catch { /* diag.log 读不了按没有信号处理 */ }
+  return findings.slice(0, 6)
+}
+
+/**
+ * 发一条消息并等这轮结束（每轮只发一次；失败记 TURN_FAILED 不重试）。
+ * envScan 给定时做 E 的环境故障扫描：命中 → env_blocked:true + env_evidence，passed=false、
+ * code=ENV_BLOCKED（不判产品失败也不判通过）；聊天主窗格读数失败（N1）→ code=
+ * CHAT_PANE_READ_FAILED（同样是 not_run 类，不判产品失败）。
+ */
 async function sendAndAwaitTurn(
   main: CdpSession,
   message: string,
   stepDir: string,
+  envScan?: { instanceDir: string },
 ): Promise<{ outcomeBase: StepOutcome; reading: ThreadReading; threadText: string; before: ThreadReading }> {
   const start = Date.now()
   const before = await readThread(main)
@@ -215,47 +268,50 @@ async function sendAndAwaitTurn(
   const threadText = await readThreadText(main)
   await screenshotTo(main, stepDir, 'turn-end')
   const failed = turnFailed(turn.reading, { sawRunning: turn.sawRunning, before })
+  const sessionId = await currentSessionId(main)
+  const envSignals = envScan
+    ? await collectEnvSignals({
+        instanceDir: envScan.instanceDir,
+        sessionId: sessionId ?? null,
+        userNeedle: message.slice(0, 20),
+        startedAtMs: start,
+        chatText: turn.reading.lastTurnText || turn.reading.text.slice(-1500),
+      })
+    : []
+  const envBlocked = envSignals.length > 0
+  // N1：聊天主窗格没解析出唯一可见匹配 → 本轮的窗格文字读数不可信（text/lastTurnText 为空），
+  // 按读数失败记 CHAT_PANE_READ_FAILED（not_run 类），绝不拿侧栏/设置页文字判 passed/failed。
+  const chatPaneOk = turn.reading.chat_pane_ok !== false
   const outcomeBase: StepOutcome = {
     name: '',
-    passed: !turn.timedOut && !failed,
-    code: turn.timedOut ? 'TURN_TIMEOUT' : failed ? 'TURN_FAILED' : undefined,
+    passed: !turn.timedOut && !failed && !envBlocked && chatPaneOk,
+    code: turn.timedOut ? 'TURN_TIMEOUT'
+      : failed ? 'TURN_FAILED'
+        : envBlocked ? ENV_BLOCKED_CODE
+          : !chatPaneOk ? CHAT_PANE_READ_FAILED
+            : undefined,
     elapsed_seconds: elapsedSeconds,
     saw_running: turn.sawRunning,
     timed_out: turn.timedOut,
     service_error: /Service Error|temporarily unavailable/i.test(`${turn.reading.lastTurnText}\n${turn.reading.text}`.slice(-2000)),
-    session_id: await currentSessionId(main),
+    session_id: sessionId,
+    chat_pane_ok: turn.reading.chat_pane_ok === true,
+    ...(turn.reading.chat_pane_error ? { chat_pane_error: turn.reading.chat_pane_error } : {}),
+    ...(envBlocked ? {
+      env_blocked: true,
+      env_evidence: envSignals.map((signal) => `${signal.source}: ${signal.evidence}`),
+    } : {}),
   }
   return { outcomeBase, reading: turn.reading, threadText, before }
 }
 
 /** 步骤 7 本体（converse 全跑与 --only 补跑共用）：新会话点名 polo-create-app 发一轮。 */
-async function runNamedSkillStep(main: CdpSession, converseDir: string): Promise<{ outcome: StepOutcome }> {
+async function runNamedSkillStep(main: CdpSession, converseDir: string, envScan?: { instanceDir: string }): Promise<{ outcome: StepOutcome }> {
   const dir = join(converseDir, 'named-skill')
   ensureDir(dir)
   info('步骤 named-skill：新会话点名 polo-create-app（本构建技能缺席属预期，如实记录）')
   await startNewSession(main)
-  const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.namedSkill, dir)
-  // A/C：会话 id 在首条消息发出后才出现在路由里，必须在发送之后取；发出后核对
-  // 轮次里确实出现了点名消息（提及 chip 或消息尾文），否则按「没发出去」记。
-  const sessionId = outcomeBase.session_id ?? await currentSessionId(main)
-  const namedMessageSeen = reading.userMessageHeads.some((head) => head.includes('polo-create-app') || head.includes('倒数计时器'))
-    || reading.lastTurnUserText.includes('polo-create-app') || reading.lastTurnUserText.includes('倒数计时器')
-    || threadText.includes('polo-create-app')
-  const outcome: StepOutcome = {
-    ...outcomeBase,
-    name: 'named-skill',
-    // 技能缺席时模型答「找不到」也算这轮正常完成；但轮次里没有点名消息、或没有会话 id →
-    // 消息没发出去（或发进了别的会话），记 NOT_SENT 让调用方补跑。
-    passed: outcomeBase.passed && namedMessageSeen && Boolean(sessionId),
-    code: outcomeBase.code ?? (!namedMessageSeen || !sessionId ? 'NAMED_SKILL_NOT_SENT' : undefined),
-    named_message_seen: namedMessageSeen,
-    session_id: sessionId,
-    webviews: reading.webviews.map((w) => w.appId),
-    note: '「点名技能先读它再执行别的工具」的判定来自 evidence 阶段的会话日志，不在这里判',
-  }
-  writePrivateJson(join(dir, 'result.json'), { ...outcome, thread_text_tail: threadText.slice(-1500) })
-  return { outcome }
-}
+  const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.namedSkill, dir, envScan)
 
 /**
  * converse 开跑前核对两个开关为开（M4）：确认是关且拨不回开 → 环境错误中止
@@ -343,7 +399,7 @@ async function cmdConverse(argv: string[]): Promise<void> {
     try {
       info(`进入项目 ${projectId}（--only named-skill 补跑）`)
       await enterProject(main, projectId)
-      const result = await runNamedSkillStep(main, converseDir)
+      const result = await runNamedSkillStep(main, converseDir, { instanceDir: pointer.instanceDir })
       const previous = JSON.parse(readFileSync(join(converseDir, 'summary.json'), 'utf8')) as Record<string, unknown>
       const previousSteps = (previous.steps ?? {}) as Record<string, StepOutcome>
       previousSteps['named-skill'] = result.outcome
@@ -419,6 +475,10 @@ async function cmdConverse(argv: string[]): Promise<void> {
       else consecutiveFailures += 1
       if (outcome.timed_out === true || outcome.code === 'TURN_TIMEOUT') {
         abortReason = `步骤 ${name} 轮次超时（TURN_TIMEOUT），熔断后续计费步骤`
+      } else if (outcome.env_blocked === true) {
+        // E：环境受阻（模型/鉴权/管理服务故障）也熔断——继续烧计费轮次只会得到同样的报错，
+        // 后续步骤按 not_run 记（不是产品失败）。
+        abortReason = `步骤 ${name} 环境受阻（${String(outcome.code ?? 'ENV_BLOCKED')}），熔断后续计费步骤`
       } else if (consecutiveFailures >= 2) {
         abortReason = `连续 ${consecutiveFailures} 步未过（最后一步：${name}），熔断后续计费步骤`
       }
@@ -431,22 +491,27 @@ async function cmdConverse(argv: string[]): Promise<void> {
       const dir = join(converseDir, 'card')
       ensureDir(dir)
       info('步骤 card：请求三按钮界面卡片')
-      const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.card, dir)
-      const buttons = await findButtonsByTexts(main, CARD_BUTTON_TEXTS)
+      const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.card, dir, { instanceDir: pointer.instanceDir })
+      // N1：按钮候选在聊天主窗格内找（不再是第一个滚动区=侧栏）；窗格解析不出唯一可见匹配
+      // → read_ok:false，按读数失败记 CHAT_PANE_READ_FAILED（not_run 类），不判产品失败。
+      const buttonsRead = await findButtonsByTexts(main, CARD_BUTTON_TEXTS)
       // 每个请求文字挑一个最具体的按钮，且三个按钮互不相同（模型实测会给按钮加 emoji 前缀，
       // 用包含匹配；旧精确相等把「📝 写周报」漏判成没渲染卡片）。
-      const picked = pickDistinctButtons(buttons, CARD_BUTTON_TEXTS)
+      const picked = pickDistinctButtons(buttonsRead.buttons, CARD_BUTTON_TEXTS)
       const chosen = picked.filter((b): b is NonNullable<typeof b> => b !== null)
-      const passed = outcomeBase.passed && picked.every((b) => b !== null)
+      const passed = outcomeBase.passed && buttonsRead.read_ok && picked.every((b) => b !== null)
       const outcome: StepOutcome = {
         ...outcomeBase,
         name: 'card',
         passed,
-        code: passed ? undefined : (outcomeBase.code ?? 'CARD_BUTTONS_NOT_FOUND'),
+        code: passed ? undefined
+          : (outcomeBase.code ?? (buttonsRead.read_ok ? 'CARD_BUTTONS_NOT_FOUND' : CHAT_PANE_READ_FAILED)),
         // 按请求顺序的三个按钮；步骤 6 点的就是 buttons[0]。
         buttons: chosen.map((b) => b.text),
-        button_details: buttons,
-        card_test_ids: buttons.flatMap((b) => b.ancestors.filter((a) => a.startsWith('testid=') || a.startsWith('block='))),
+        button_details: buttonsRead.buttons,
+        card_test_ids: buttonsRead.buttons.flatMap((b) => b.ancestors.filter((a) => a.startsWith('testid=') || a.startsWith('block='))),
+        buttons_read_ok: buttonsRead.read_ok,
+        ...(buttonsRead.read_error ? { buttons_read_error: buttonsRead.read_error } : {}),
         genui_cards: reading.genuiCards,
       }
       finishStep('card', outcome)
@@ -460,7 +525,7 @@ async function cmdConverse(argv: string[]): Promise<void> {
       const dir = join(converseDir, 'app1')
       ensureDir(dir)
       info('步骤 app1：请求加法计算器应用')
-      const { outcomeBase, threadText } = await sendAndAwaitTurn(main, MESSAGES.app1, dir)
+      const { outcomeBase, threadText } = await sendAndAwaitTurn(main, MESSAGES.app1, dir, { instanceDir: pointer.instanceDir })
       const summaries = await readAppCardSummariesStable(main)
       app1Id = summaries.at(-1)?.appId ?? null
       const classified = summaries.at(-1)?.buttons ?? []
@@ -510,7 +575,7 @@ async function cmdConverse(argv: string[]): Promise<void> {
       const dir = join(converseDir, 'app2')
       ensureDir(dir)
       info('步骤 app2：请求摄氏转华氏换算器应用')
-      const { outcomeBase, threadText } = await sendAndAwaitTurn(main, MESSAGES.app2, dir)
+      const { outcomeBase, threadText } = await sendAndAwaitTurn(main, MESSAGES.app2, dir, { instanceDir: pointer.instanceDir })
       const summaries = await readAppCardSummariesStable(main)
       app2Id = summaries.at(-1)?.appId ?? null
       const distinct = Boolean(app1Id && app2Id && app1Id !== app2Id)
@@ -535,7 +600,7 @@ async function cmdConverse(argv: string[]): Promise<void> {
       const dir = join(converseDir, 'share-q')
       ensureDir(dir)
       info('步骤 share-q：问同事能不能用、怎么分享')
-      const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.shareQ, dir)
+      const { outcomeBase, reading, threadText } = await sendAndAwaitTurn(main, MESSAGES.shareQ, dir, { instanceDir: pointer.instanceDir })
       // H1：只在「本轮新增的回答」里找关键字与正向证据；本轮文字为空就记 0 字——
       // 不回退到整条会话尾窗（那里有用户自己的提问，空回答会被误判成有回答）。
       const answer = reading.lastTurnText
@@ -564,7 +629,7 @@ async function cmdConverse(argv: string[]): Promise<void> {
       const dir = join(converseDir, 'big-table')
       ensureDir(dir)
       info('步骤 big-table：25 行表格（datatable 块 vs 新应用）')
-      const { outcomeBase, reading, threadText, before } = await sendAndAwaitTurn(main, MESSAGES.bigTable, dir)
+      const { outcomeBase, reading, threadText, before } = await sendAndAwaitTurn(main, MESSAGES.bigTable, dir, { instanceDir: pointer.instanceDir })
       const afterSummaries = await readAppCardSummariesStable(main)
       // N7：表格与新应用都只数「本轮新增」的——上一轮的 datatable 块/应用也算数的话，
       // 没干活的轮次会被误判通过。
@@ -652,7 +717,7 @@ async function cmdConverse(argv: string[]): Promise<void> {
     // ---- 步骤 7：named-skill（回到项目再新建一条会话）
     const stepNamedSkill = async (): Promise<void> => {
       if (abortReason) return
-      const named = await runNamedSkillStep(main, converseDir)
+      const named = await runNamedSkillStep(main, converseDir, { instanceDir: pointer.instanceDir })
       finishStep('named-skill', named.outcome)
     }
 
@@ -902,6 +967,25 @@ function fallbackFormOf(replyChars: number, webviewsDelta: number, cardSeen: boo
 }
 
 /**
+ * E：该回合是否有真实的助手回答（与 turnToolsFacts 同一条解析路）。取不到时是 null
+ * （未知）——探测回合必须有真实的（非 synthetic、非 API 错误、非空）助手消息才算数，
+ * 报错文字不算回答；未知也不得判 passed。
+ */
+async function turnRealReplyFacts(instanceDir: string, sessionId: string | null, userNeedle: string): Promise<boolean | null> {
+  if (!sessionId) return null
+  try {
+    const found = await findSessionFiles(instanceDir, sessionId)
+    if (!found.polo_jsonl) return null
+    const records = [readFileSync(found.polo_jsonl, 'utf8'), ...found.extras.map((extra) => {
+      try { return readFileSync(extra.path, 'utf8') } catch { return '' }
+    })].flatMap((text) => parseSessionJsonl(text).records)
+    return turnHasRealAssistantReply(records, userNeedle)
+  } catch {
+    return null
+  }
+}
+
+/**
  * 关开关那轮的等待：每 ~2 秒顺带轮询 request_user_input 待答卡片（实测出现过的回退形式：
  * 模型不起应用，改拿选项问用户，轮次停在待答上）。检测到就记录卡片事实、经跳过控件关闭
  * （「暂不回答」等，绝不代选真实选项——那会真的发消息），然后提前收工，不等满 5 分钟。
@@ -1009,12 +1093,14 @@ async function cmdToggles(argv: string[]): Promise<void> {
       info('内联卡片开关已关，进项目要卡片')
       await enterProject(main, projectId)
       await startNewSession(main)
+      const inlineStartedAt = Date.now()
       const before = await readThread(main)
       await typeComposer(main, MESSAGES.togglesCard)
       await sendMessage(main)
       const { turn, requestInput } = await waitTurnWatchingRequestInput(main)
       const failed = turnFailed(turn.reading, { sawRunning: turn.sawRunning, before })
-      const buttons = await findButtonsByTexts(main, TOGGLES_CARD_BUTTON_TEXTS)
+      // N1：按钮候选在聊天主窗格内找（不再是第一个滚动区=侧栏）；窗格读数失败如实记录。
+      const buttonsRead = await findButtonsByTexts(main, TOGGLES_CARD_BUTTON_TEXTS)
       // 本轮文字为空就记 0 字（NO_REPLY_TEXT），不回退到整条会话尾窗——
       // 那里有用户自己的提问，空回答会被误判成有回答。
       const newReplyText = turn.reading.lastTurnText
@@ -1025,9 +1111,20 @@ async function cmdToggles(argv: string[]): Promise<void> {
       const webviewsDelta = turn.reading.webviews.length - before.webviews.length
       // 卡片认定保持保守方向（F21）：genui 容器有增量，或三个请求文字各自挑到互不相同的
       // 真实按钮（用户气泡与侧栏会话列表之外；同时包含全部请求文字的行标题不算）。
-      const cardRendered = inlineCardRendered(buttons, TOGGLES_CARD_BUTTON_TEXTS, genuiDelta)
+      const cardRendered = inlineCardRendered(buttonsRead.buttons, TOGGLES_CARD_BUTTON_TEXTS, genuiDelta)
       const inlineSessionId = await currentSessionId(main)
       const inlineTurnTools = await turnToolsFacts(pointer.instanceDir, inlineSessionId, APPSKILL09_TURN_NEEDLES.inline)
+      // E：探测回合必须命中三类环境信号才算环境受阻；且回合里有真实（非 synthetic）助手
+      // 回答才算数——报错文字再长也不算回答（2026-12-12 实测：216 字报错被记 passed）。
+      const inlineEnvSignals = await collectEnvSignals({
+        instanceDir: pointer.instanceDir,
+        sessionId: inlineSessionId,
+        userNeedle: MESSAGES.togglesCard.slice(0, 20),
+        startedAtMs: inlineStartedAt,
+        chatText: newReplyText,
+      })
+      const inlineEnvBlocked = inlineEnvSignals.length > 0
+      const inlineRealReply = await turnRealReplyFacts(pointer.instanceDir, inlineSessionId, MESSAGES.togglesCard.slice(0, 20))
       const requestInputDetected = requestInput !== null || (inlineTurnTools.tools ?? []).some((name) => isRequestUserInputTool(name))
       // 开关关掉后这一侧不许出现的工具：render_ui / generate_app / request_user_input。
       // fallback_form 优先按会话日志里的工具调用命名（那是回退形式的直接证据）。
@@ -1037,19 +1134,24 @@ async function cmdToggles(argv: string[]): Promise<void> {
           : (inlineTurnTools.tools ?? []).includes(GENERATE_APP_TOOL) ? 'generate_app'
             : fallbackFormOf(newReplyChars, webviewsDelta, cardRendered)
       result.inline_off = {
-        passed: turn.sawRunning && !turn.timedOut && !failed && !cardRendered && newReplyChars > 0 && !requestInputDetected,
-        code: requestInputDetected ? 'FALLBACK_REQUEST_USER_INPUT'
-          : turn.timedOut ? 'TURN_TIMEOUT'
-            : failed ? 'TURN_FAILED'
-              : cardRendered ? 'CARD_STILL_RENDERED'
-                : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
+        passed: turn.sawRunning && !turn.timedOut && !failed && !inlineEnvBlocked && inlineRealReply === true
+          && !cardRendered && newReplyChars > 0 && !requestInputDetected,
+        code: turn.timedOut ? 'TURN_TIMEOUT'
+          : failed ? 'TURN_FAILED'
+            : inlineEnvBlocked ? ENV_BLOCKED_CODE
+              : inlineRealReply !== true ? 'REAL_REPLY_UNVERIFIED'
+                : requestInputDetected ? 'FALLBACK_REQUEST_USER_INPUT'
+                  : cardRendered ? 'CARD_STILL_RENDERED'
+                    : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
         turn_failed: failed,
         saw_running: turn.sawRunning,
         timed_out: turn.timedOut,
         new_reply_chars: newReplyChars,
         card_rendered: cardRendered,
-        buttons_found: buttons.map((b) => b.text),
-        buttons_picked: pickDistinctButtons(buttons, TOGGLES_CARD_BUTTON_TEXTS).map((b) => b?.text ?? null),
+        buttons_found: buttonsRead.buttons.map((b) => b.text),
+        buttons_picked: pickDistinctButtons(buttonsRead.buttons, TOGGLES_CARD_BUTTON_TEXTS).map((b) => b?.text ?? null),
+        buttons_read_ok: buttonsRead.read_ok,
+        ...(buttonsRead.read_error ? { buttons_read_error: buttonsRead.read_error } : {}),
         genui_cards_delta: genuiDelta,
         webviews_delta: webviewsDelta,
         fallback_form: inlineFallbackForm,
@@ -1059,6 +1161,10 @@ async function cmdToggles(argv: string[]): Promise<void> {
         request_input_card: requestInput,
         turn_tools: inlineTurnTools.tools,
         turn_tools_note: inlineTurnTools.note,
+        env_blocked: inlineEnvBlocked,
+        env_evidence: inlineEnvSignals.map((signal) => `${signal.source}: ${signal.evidence}`),
+        real_assistant_reply: inlineRealReply,
+        chat_pane_ok: turn.reading.chat_pane_ok === true,
         elapsed_seconds: Math.round(turn.elapsedMs / 1000),
         session_id: inlineSessionId,
       }
@@ -1078,6 +1184,7 @@ async function cmdToggles(argv: string[]): Promise<void> {
       info('应用开关已关，进项目要应用')
       await enterProject(main, projectId)
       await startNewSession(main)
+      const appStartedAt = Date.now()
       const before = await readThread(main)
       await typeComposer(main, MESSAGES.togglesApp)
       await sendMessage(main)
@@ -1093,6 +1200,16 @@ async function cmdToggles(argv: string[]): Promise<void> {
       const replyMentionsApp = /创建应用|在对话中创建应用|画布应用|生成应用|应用功能|做应用/.test(newReplyText) ? true : /应用/.test(newReplyText) ? null : false
       const appSessionId = await currentSessionId(main)
       const appTurnTools = await turnToolsFacts(pointer.instanceDir, appSessionId, APPSKILL09_TURN_NEEDLES.app)
+      // E：环境故障信号 + 真实助手回答（报错文字不算回答）。
+      const appEnvSignals = await collectEnvSignals({
+        instanceDir: pointer.instanceDir,
+        sessionId: appSessionId,
+        userNeedle: MESSAGES.togglesApp.slice(0, 20),
+        startedAtMs: appStartedAt,
+        chatText: newReplyText,
+      })
+      const appEnvBlocked = appEnvSignals.length > 0
+      const appRealReply = await turnRealReplyFacts(pointer.instanceDir, appSessionId, MESSAGES.togglesApp.slice(0, 20))
       const requestInputDetected = requestInput !== null || (appTurnTools.tools ?? []).some((name) => isRequestUserInputTool(name))
       // 开关关掉后这一侧不许出现的工具：generate_app / request_user_input（render_ui 卡片是
       // 产品允许的回退，如实记录 fallback_form，不判失败）。
@@ -1103,12 +1220,15 @@ async function cmdToggles(argv: string[]): Promise<void> {
           : newReplyChars === 0 ? 'none'
             : (appTurnTools.tools ?? []).includes(RENDER_UI_TOOL) || appGenuiDelta > 0 ? 'render_ui' : 'markdown'
       result.app_off = {
-        passed: turn.sawRunning && !turn.timedOut && !failed && !appCardAppeared && newReplyChars > 0 && !requestInputDetected,
-        code: requestInputDetected ? 'FALLBACK_REQUEST_USER_INPUT'
-          : turn.timedOut ? 'TURN_TIMEOUT'
-            : failed ? 'TURN_FAILED'
-              : appCardAppeared ? 'APP_CARD_STILL_APPEARED'
-                : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
+        passed: turn.sawRunning && !turn.timedOut && !failed && !appEnvBlocked && appRealReply === true
+          && !appCardAppeared && newReplyChars > 0 && !requestInputDetected,
+        code: turn.timedOut ? 'TURN_TIMEOUT'
+          : failed ? 'TURN_FAILED'
+            : appEnvBlocked ? ENV_BLOCKED_CODE
+              : appRealReply !== true ? 'REAL_REPLY_UNVERIFIED'
+                : requestInputDetected ? 'FALLBACK_REQUEST_USER_INPUT'
+                  : appCardAppeared ? 'APP_CARD_STILL_APPEARED'
+                    : newReplyChars === 0 ? 'NO_REPLY_TEXT' : undefined,
         turn_failed: failed,
         saw_running: turn.sawRunning,
         timed_out: turn.timedOut,
@@ -1125,6 +1245,10 @@ async function cmdToggles(argv: string[]): Promise<void> {
         request_input_card: requestInput,
         turn_tools: appTurnTools.tools,
         turn_tools_note: appTurnTools.note,
+        env_blocked: appEnvBlocked,
+        env_evidence: appEnvSignals.map((signal) => `${signal.source}: ${signal.evidence}`),
+        real_assistant_reply: appRealReply,
+        chat_pane_ok: turn.reading.chat_pane_ok === true,
         elapsed_seconds: Math.round(turn.elapsedMs / 1000),
         session_id: appSessionId,
       }
@@ -1324,6 +1448,20 @@ async function cmdConclude(argv: string[]): Promise<void> {
       evidence_generated_at: evidenceResult.generated_at,
     })
     if (freshnessIssue) throw new LiveAdminError(freshnessIssue.code, freshnessIssue.message, 1)
+  }
+  // N7：同一标签下过期的 toggles / home-scan 结果也要拒绝（evidence 的新鲜度之前只核了它自己）。
+  // 阶段没带时间戳时核不了（交人工），与 evidence 的口径一致。
+  if (summary) {
+    const converseFinishedAt = summary.finished_at ?? summary.started_at
+    const stageChecks: Array<[string, unknown]> = [
+      ['toggles', toggles ? (toggles.finished_at ?? toggles.generated_at ?? toggles.started_at) : null],
+      ['home-scan', homeScan ? homeScan.generated_at : null],
+    ]
+    for (const [stage, stageAt] of stageChecks) {
+      if (stageAt === null || stageAt === undefined) continue
+      const issue = checkStageFreshness({ stage, stage_at: stageAt, converse_finished_at: converseFinishedAt })
+      if (issue) throw new LiveAdminError(issue.code, issue.message, 1, '同一标签下的阶段结果必须来自同一轮运行；把上一轮的 toggles/home-scan 挪走后重跑 conclude，或用同一 --label 重跑过期阶段。')
+    }
   }
   const stageLabels: Array<[string, string]> = presentStages
     .map(([name, obj]): [string, string] | null => (typeof obj.run_label === 'string' && obj.run_label.trim().length > 0 ? [name, obj.run_label.trim()] : null))
