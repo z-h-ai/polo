@@ -36,7 +36,7 @@ if (!(MODES as readonly string[]).includes(MODE_ARG)) {
   throw new Error(`Unknown mode "${MODE_ARG}" (expected one of: ${MODES.join(', ')})`);
 }
 const SCENARIO_FILTER = (process.argv[5] ?? '').split(',').map(s => s.trim()).filter(Boolean);
-const REPEAT_RAW = process.argv[6] ?? '1';
+const REPEAT_RAW = (process.argv[6] ?? '').trim() || '1';
 const REPEAT = Number(REPEAT_RAW);
 if (!Number.isInteger(REPEAT) || REPEAT < 1) {
   throw new Error(`Repeat count must be a positive integer, got "${REPEAT_RAW}"`);
@@ -800,7 +800,7 @@ try {
   const report = {
     generatedAt: new Date().toISOString(),
     mode: MODE_ARG,
-    clientVersion: (JSON.parse(readFileSync(join(REPO_ROOT, 'apps/electron/package.json'), 'utf-8')) as { version: string }).version,
+    clientVersion: CLIENT_VERSION,
     modelsEvaluated: REPLAY_MODELS,
     behaviorEvalModel: EVAL_MODEL,
     replayResults,
