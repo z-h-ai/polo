@@ -189,6 +189,34 @@ describe('launch.ts 源码含对话框应答拦截（Plan 4.1）', () => {
   })
 })
 
+describe('launch.ts 原生确认框的脚本应答（POO-339 APPTAB-07：AI 处理中关应用页签的确认走主进程原生弹窗）', () => {
+  test('包装入口挂了 electron.dialog.showMessageBox，答案文件与调用记录各一个', () => {
+    expect(LAUNCH_SOURCE).toContain('message_box_answer_file')
+    expect(LAUNCH_SOURCE).toContain('message_box_calls_file')
+    expect(LAUNCH_SOURCE).toContain('electron.dialog.showMessageBox = answeredShowMessageBox')
+    // 自检标志进 diag：launch 证据能看到钩子是否真的挂上。
+    expect(LAUNCH_SOURCE).toContain('dialog_hooked, message_box_hooked }')
+  })
+
+  test('答案必须是整数按钮下标才算脚本应答，否则走真实对话框；应答原样返回 response 与 checkboxChecked', () => {
+    expect(LAUNCH_SOURCE).toContain('Number.isInteger(answer.response)')
+    expect(LAUNCH_SOURCE).toContain('return { response: answer.response, checkboxChecked: Boolean(answer.checkboxChecked) }')
+    expect(LAUNCH_SOURCE).toContain('return realShowMessageBox.apply(this, args)')
+    // 一问一答：脚本答案用掉即删，之后的对话框（如停止实例时的退出确认）不会被旧答案自动应答。
+    const i = LAUNCH_SOURCE.indexOf('if (scripted) {')
+    const j = LAUNCH_SOURCE.indexOf("fs.unlinkSync(config.message_box_answer_file)")
+    const k = LAUNCH_SOURCE.indexOf('return { response: answer.response, checkboxChecked: Boolean(answer.checkboxChecked) }')
+    expect(i).toBeGreaterThan(0)
+    expect(j).toBeGreaterThan(i)
+    expect(k).toBeGreaterThan(j)
+  })
+
+  test('wrapper-config 写出 message-box-answer.json 与 message-box-calls.jsonl 两个键', () => {
+    expect(LAUNCH_SOURCE).toContain(`join(runDir, 'message-box-answer.json')`)
+    expect(LAUNCH_SOURCE).toContain(`join(runDir, 'message-box-calls.jsonl')`)
+  })
+})
+
 describe('writeResult（同账号重跑替换既有条目，另一账号追加；审查应改 3）', () => {
   const dirs: string[] = []
   function tempDir(): string {
