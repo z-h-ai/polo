@@ -673,6 +673,12 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         isHeadless: true,
       });
       try {
+        // POO-363: unlike ClaudeAgent, PiAgent does not self-initialize its
+        // mode state, and the pre-init fallback is now the shared default
+        // 'allow-all' — the ask-mode prompt card would never fire. Explicitly
+        // start this session in 'ask' (same as the beforeEach for the base id).
+        initializeModeState(`${TEST_SESSION_ID}-pi`, 'ask');
+
         const requests: PermissionRequestPayload[] = [];
         agent.onPermissionRequest = (request: PermissionRequestPayload) => {
           requests.push(request);
@@ -700,6 +706,7 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         expect(pm.getWhitelistedDomains().size).toBe(0);
       } finally {
         agent.destroy();
+        cleanupModeState(`${TEST_SESSION_ID}-pi`);
       }
     });
 
