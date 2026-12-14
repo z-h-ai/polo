@@ -1,0 +1,600 @@
+import * as React from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+import type { PcAssetDto, PcAssetListResponse } from '@polo-ai/shared/protocol'
+import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
+import type { FileAttachment } from '../../../shared/types'
+import { basenameOfPath, prepareAssetUploadFile } from './asset-upload-prep'
+import { projectContextUploadErrorKey } from './AssetUploadDialog'
+import { type PcScope } from './useProjectAssets'
+
+/**
+ * POO-367 unit 1/3 — the upload controller behind「保存到项目文件」.
+ *
+ * ONE place that knows the whole flow, so the entry points (turn footer,
+ * markdown-preview card header, link context menu, right-pane tab menu —
+ * later units) stay thin callbacks:
+ *
+ *   1. exact same-name dedupe against the CURRENT project library
+ *      (`pcListAssets` view:'active' — the trash-excluding posture the files
+ *      page itself uses);
+ *   2. no conflict → `pcUploadFile({mode:'create'})`;
+ *   3. conflict → the host (SaveToProjectDialogs) raises Q5-A and the user
+ *      picks: 「更新为新版本」→ `mode:'replace'` with the assetId +
+ *      expectedRevision the caller saw (CAS, protocol :157-175);
+ *      「保留两份」→ an auto `-2` suffix (`-3`, `-4`, … on repeated clashes)
+ *      followed by a create; 取消 → nothing;
+ *   4. success → sonner toast with 「去文件页查看」 (the conversation view
+ *      itself never jumps — POO-327 posture); failure → toast with a retry
+ *      action and the status record removed, so no half state survives.
+ *
+ * Text artifacts have no file on disk: they are written through the existing
+ * sanctioned attachment store (`storeAttachment`, the same channel
+ * ShareToProjectDialog uses) because the upload RPC takes a PATH.
+ * Metadata is always `source:{kind:'session'}` (Q4 备注: no source note —
+ * the files page shows no provenance UI).
+ *
+ * The per-entry green state (Q6-B) lives in a module-level Map keyed by
+ * `(projectId, originKey)` — a window-session memory, never persisted
+ * (PFU-11: after a restart entries are idle again and a re-upload walks the
+ * conflict dialog into a version bump).
+ */
+
+/* ------------------------------------------------------------------ */
+/* Pure helpers (exported for the unit tests)                          */
+/* ------------------------------------------------------------------ */
+
+/** Characters every desktop filesystem rejects in a file name, plus the
+ * Windows-reserved set; control characters are stripped separately. */
+const ILLEGAL_NAME_CHARS = /[/\\:*?"<>|]/g
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g
+
+/** Cap for a name derived from reply text (a heading can be arbitrarily
+ * long; a file name should not be). */
+export const SAVE_TO_PROJECT_STEM_MAX = 80
+/** General cap for any name this controller puts on the wire. */
+export const SAVE_TO_PROJECT_NAME_MAX = 120
+
+/** Cleans a raw display string into a legal cross-platform file name:
+ * control characters out, illegal characters to `_`, whitespace collapsed,
+ * leading/trailing dots and spaces stripped (Windows invalidates names that
+ * begin or end with them), then length-capped. */
+export function sanitizeFileName(raw: string, maxLength = SAVE_TO_PROJECT_NAME_MAX): string {
+  const cleaned = raw
+    .replace(CONTROL_CHARS, ' ')
+    .replace(ILLEGAL_NAME_CHARS, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '')
+  if (cleaned.length <= maxLength) return cleaned
+  return cleaned.slice(0, maxLength).replace(/[\s.]+$/, '')
+}
+
+/** Text saves are always Markdown: an existing `.md`/`.markdown` suffix is
+ * kept (case-insensitive), any OTHER trailing extension is replaced — a
+ * conversation artifact named 「方案.txt」 lands as 「方案.md」 — and a bare
+ * stem gains `.md`. */
+export function withMarkdownExtension(name: string): string {
+  const trimmed = name.trim().replace(/\.+$/, '')
+  if (/\.md$/i.test(trimmed)) return trimmed
+  return `${trimmed.replace(/\.[a-z0-9]{1,12}$/i, '')}.md`
+}
+
+/**
+ * The Q4-A default name: the reply's FIRST Markdown heading (setext-style
+ * `#` ATX only), falling back to the first non-empty line. Styling
+ * characters (emphasis, links, quotes) are stripped before sanitizing.
+ * Returns '' when the text has nothing usable — the caller substitutes its
+ * localized fallback.
+ */
+export function suggestedNameFromText(text: string): string {
+  const lines = text.split(/\r?\n/)
+  // Bound the scan: chat replies are short, and a pathological paste must
+  // not make the dialog open crawl.
+  const scanLimit = Math.min(lines.length, 200)
+  let firstNonEmpty: string | null = null
+  for (let index = 0; index < scanLimit; index++) {
+    const trimmed = lines[index]?.trim() ?? ''
+    if (!trimmed) continue
+    if (firstNonEmpty === null) firstNonEmpty = trimmed
+    const heading = /^#{1,6}\s+(.+)$/.exec(trimmed)
+    if (heading) return sanitizeFileName(stripInlineMarkdown(heading[1]), SAVE_TO_PROJECT_STEM_MAX)
+  }
+  return firstNonEmpty ? sanitizeFileName(stripInlineMarkdown(firstNonEmpty), SAVE_TO_PROJECT_STEM_MAX) : ''
+}
+
+/** Removes the inline-markdown dressing a heading may carry: emphasis and
+ * code markers, blockquote marks, images (dropped) and links (kept label). */
+function stripInlineMarkdown(line: string): string {
+  return line
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[#*_~`>]+/g, '')
+}
+
+/** Exact same-name match over an already-fetched asset page set. */
+export function findExistingAsset(assets: readonly PcAssetDto[], name: string): PcAssetDto | null {
+  return assets.find((asset) => asset.name === name) ?? null
+}
+
+const KEEP_BOTH_START = 2
+const KEEP_BOTH_MAX = 99
+
+/**
+ * 「保留两份」 naming: `-2` inserted before the extension; a taken candidate
+ * increments (`-3`, `-4`, …). Always returns a name NOT in `takenNames`
+ * (a hard cap falls back to a timestamped name so the loop cannot spin).
+ */
+export function keepBothName(name: string, takenNames: ReadonlySet<string>): string {
+  const dot = name.lastIndexOf('.')
+  const stem = dot > 0 ? name.slice(0, dot) : name
+  const ext = dot > 0 ? name.slice(dot) : ''
+  for (let n = KEEP_BOTH_START; n <= KEEP_BOTH_MAX; n++) {
+    const candidate = `${stem}-${n}${ext}`
+    if (!takenNames.has(candidate)) return candidate
+  }
+  return `${stem}-${Date.now()}${ext}`
+}
+
+/* ------------------------------------------------------------------ */
+/* Exact-name scan over the current library                            */
+/* ------------------------------------------------------------------ */
+
+/** The exact-dedupe scan follows the q-narrowed list pages; this bounds it
+ * (5 × PC_LIST_LIMIT_DEFAULT rows) so a huge library cannot turn one click
+ * into a runaway scan. */
+export const SAVE_TO_PROJECT_SCAN_MAX_PAGES = 5
+
+export interface AssetNameScan {
+  /** The asset whose name equals the candidate exactly, when present. */
+  exact: PcAssetDto | null
+  /** Every name seen on the scanned pages — the taken set for keep-both. */
+  names: string[]
+}
+
+type ListAssetsFn = (input: {
+  workspaceId: string
+  productSpaceId: string
+  projectId: string
+  view: 'active'
+  q?: string
+  limit?: number
+  cursor?: string
+}) => Promise<PcAssetListResponse>
+
+/**
+ * Same-name dedupe against the CURRENT library (view:'active' — the same
+ * trash-excluding posture as the files page). `q` narrows server-side,
+ * the EXACT comparison is client-side (the one authoritative check), and
+ * the cursor walk keeps the exact match findable beyond one page.
+ */
+export async function scanProjectAssetNames(
+  scope: PcScope,
+  name: string,
+  listAssets: ListAssetsFn = (input) => window.electronAPI.pcListAssets(input),
+): Promise<AssetNameScan> {
+  const names = new Set<string>()
+  let exact: PcAssetDto | null = null
+  let cursor: string | undefined
+  for (let page = 0; page < SAVE_TO_PROJECT_SCAN_MAX_PAGES; page++) {
+    const response = await listAssets({
+      workspaceId: scope.workspaceId,
+      productSpaceId: scope.productSpaceId,
+      projectId: scope.projectId,
+      view: 'active',
+      q: name,
+      limit: PC_LIST_LIMIT_DEFAULT,
+      cursor,
+    })
+    for (const asset of response.assets) {
+      names.add(asset.name)
+      if (!exact && asset.name === name) exact = asset
+    }
+    cursor = response.nextCursor
+    if (!cursor) break
+  }
+  return { exact, names: [...names] }
+}
+
+/* ------------------------------------------------------------------ */
+/* Status store — window-session memory, keyed (projectId, originKey)  */
+/* ------------------------------------------------------------------ */
+
+export type UploadStatusPhase = 'uploading' | 'done'
+
+export interface UploadStatusRecord {
+  phase: UploadStatusPhase
+  name: string
+  /** Set when `done`; null while `uploading`. */
+  assetId: string | null
+  mode: 'create' | 'replace' | null
+}
+
+/** `file:<path>` for direct file uploads; text saves carry the caller's
+ * turn identity when it exists, else fall back to the file name. */
+export function defaultOriginKey(request: SaveToProjectRequest, name: string): string {
+  return request.kind === 'file' ? `file:${request.filePath}` : `text:${name}`
+}
+
+export function uploadStatusKey(projectId: string, originKey: string): string {
+  return `${projectId}::${originKey}`
+}
+
+const uploadStatuses = new Map<string, UploadStatusRecord>()
+const uploadStatusListeners = new Set<() => void>()
+let uploadStatusVersion = 0
+
+function notifyUploadStatuses(): void {
+  uploadStatusVersion += 1
+  for (const listener of uploadStatusListeners) listener()
+}
+
+export function getUploadStatus(projectId: string, originKey: string): UploadStatusRecord | null {
+  return uploadStatuses.get(uploadStatusKey(projectId, originKey)) ?? null
+}
+
+export function subscribeUploadStatus(listener: () => void): () => void {
+  uploadStatusListeners.add(listener)
+  return () => {
+    uploadStatusListeners.delete(listener)
+  }
+}
+
+/** Snapshot for `useSyncExternalStore` (records are read imperatively). */
+export function getUploadStatusVersion(): number {
+  return uploadStatusVersion
+}
+
+/** idle → uploading. */
+export function beginUploadStatus(projectId: string, originKey: string, name: string): void {
+  uploadStatuses.set(uploadStatusKey(projectId, originKey), {
+    phase: 'uploading',
+    name,
+    assetId: null,
+    mode: null,
+  })
+  notifyUploadStatuses()
+}
+
+/** uploading → done (the green 已上传 state). */
+export function completeUploadStatus(
+  projectId: string,
+  originKey: string,
+  assetId: string,
+  mode: 'create' | 'replace',
+): void {
+  const key = uploadStatusKey(projectId, originKey)
+  const previous = uploadStatuses.get(key)
+  if (!previous) return
+  uploadStatuses.set(key, { ...previous, phase: 'done', assetId, mode })
+  notifyUploadStatuses()
+}
+
+/** uploading → idle: the record is REMOVED so a failed run leaves no half
+ * state (PFU-12) and the entry is clickable again. */
+export function failUploadStatus(projectId: string, originKey: string): void {
+  if (uploadStatuses.delete(uploadStatusKey(projectId, originKey))) notifyUploadStatuses()
+}
+
+/* ------------------------------------------------------------------ */
+/* The controller hook                                                 */
+/* ------------------------------------------------------------------ */
+
+export type SaveToProjectRequest =
+  | { kind: 'file'; filePath: string; originKey?: string }
+  | { kind: 'text'; textContent: string; suggestedName?: string; originKey?: string }
+
+export type UploadOutcome =
+  | { status: 'uploaded'; asset: PcAssetDto; mode: 'create' | 'replace' }
+  | { status: 'cancelled' }
+  | { status: 'failed'; errorKey: string }
+  /** No project scope — the caller's gate failed; nothing was attempted. */
+  | { status: 'unavailable' }
+
+export type ConflictChoice = 'replace' | 'keep-both' | 'cancel'
+
+/** Q4-A naming dialog state (text saves only). */
+export interface NamingDialogState {
+  textContent: string
+  defaultName: string
+  originKey: string | null
+  submitting: boolean
+}
+
+/** Q5-A conflict dialog state. */
+export interface ConflictDialogState {
+  existing: PcAssetDto
+  /** The name the new copy would take (what the user asked for). */
+  proposedName: string
+  /** A replace/keep-both upload is in flight — dialog buttons lock. */
+  busy: boolean
+}
+
+export interface UseProjectFileUploadOptions {
+  scope: PcScope | null
+  /** Text saves write their temp file through this session's attachment store. */
+  sessionId: string
+  /** 「去文件页查看」navigation: opens the files view highlighting the asset. */
+  onViewAsset?: (assetId: string) => void
+}
+
+export interface UseProjectFileUploadResult {
+  /** Dialog states for the SaveToProjectDialogs host. */
+  naming: NamingDialogState | null
+  conflict: ConflictDialogState | null
+  /** One-click direct upload of a local file (Q1/Q2/Q3 entries). */
+  uploadFile(input: { filePath: string; originKey?: string }): Promise<UploadOutcome>
+  /** Opens the Q4-A naming dialog for a text artifact. */
+  beginTextSave(input: { textContent: string; suggestedName?: string; originKey?: string }): void
+  /** Q4-A submit (Enter / 保存): sanitizes, then runs the flow. */
+  confirmTextName(rawName: string): void
+  /** Q4-A cancel / Esc. */
+  cancelTextSave(): void
+  /** Q5-A choice (the host's three buttons). */
+  resolveConflict(choice: ConflictChoice): void
+  /** The green-state lookup for one entry identity. */
+  statusOf(originKey: string): UploadStatusRecord | null
+  /** Version counter of the status store (reactive re-render support). */
+  statusVersion: number
+  /** Re-runs the last failed attempt (toast 重试). */
+  retryLast(): void
+}
+
+interface ConflictGate {
+  resolve: (choice: ConflictChoice) => void
+}
+
+export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProjectFileUploadOptions): UseProjectFileUploadResult {
+  const { t } = useTranslation()
+  const [naming, setNaming] = React.useState<NamingDialogState | null>(null)
+  const [conflict, setConflict] = React.useState<ConflictDialogState | null>(null)
+
+  // Latest-value holders: the async flow reads these through refs so the
+  // chain never needs re-binding on re-render (the useProjectAssets style).
+  const scopeRef = React.useRef(scope)
+  scopeRef.current = scope
+  const sessionIdRef = React.useRef(sessionId)
+  sessionIdRef.current = sessionId
+  const onViewAssetRef = React.useRef(onViewAsset)
+  onViewAssetRef.current = onViewAsset
+  const tRef = React.useRef(t)
+  tRef.current = t
+  const namingRef = React.useRef(naming)
+  namingRef.current = naming
+
+  // One save session at a time: a second click while a dialog/upload runs
+  // queues behind the first (entries disable themselves while uploading,
+  // but the serialization also protects direct double clicks).
+  const chainRef = React.useRef<Promise<unknown>>(Promise.resolve())
+  const enqueue = React.useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = chainRef.current.then(task, task)
+    chainRef.current = run.then(() => undefined, () => undefined)
+    return run
+  }, [])
+
+  // The conflict gate: the flow awaits the user's Q5-A choice through this
+  // promise; resolveConflict() completes it from the host.
+  const conflictGateRef = React.useRef<ConflictGate | null>(null)
+  const lastRunRef = React.useRef<{ request: SaveToProjectRequest; name: string } | null>(null)
+  // Synchronous re-entry fence for the Q4-A submit: a second Enter inside
+  // the same frame (before the submitting state re-renders) must not queue a
+  // duplicate upload. Cleared when the flow settles.
+  const textSubmitGuardRef = React.useRef(false)
+  // Forward-declared so the failure toast (inside runFlow below) can reach
+  // the retry without a circular hook dependency.
+  const retryLastRef = React.useRef(() => {})
+
+  // Unmount with a dialog open must not strand the chain: the pending gate
+  // resolves as 取消 and every dialog state dies with the component.
+  React.useEffect(() => () => {
+    conflictGateRef.current?.resolve('cancel')
+    conflictGateRef.current = null
+  }, [])
+
+  const statusVersion = React.useSyncExternalStore(subscribeUploadStatus, getUploadStatusVersion)
+
+  const statusOf = React.useCallback((originKey: string): UploadStatusRecord | null => {
+    const currentScope = scopeRef.current
+    return currentScope ? getUploadStatus(currentScope.projectId, originKey) : null
+  }, [])
+
+  /** Prepares what the upload RPC needs from a request: a PATH (local file
+   * rides the existing main-process direct stream; text lands through the
+   * attachment store first), size, mime and integrity digest. */
+  const prepareRequestFile = React.useCallback(async (
+    flowScope: PcScope,
+    request: SaveToProjectRequest,
+    name: string,
+  ): Promise<{ filePath: string; sizeBytes: number; mime: string; digestSha256: string }> => {
+    const capabilities = await window.electronAPI.pcListCapabilities({
+      workspaceId: flowScope.workspaceId,
+      productSpaceId: flowScope.productSpaceId,
+      projectId: flowScope.projectId,
+    })
+    let filePath: string
+    if (request.kind === 'file') {
+      filePath = request.filePath
+    } else {
+      const text = request.textContent
+      const attachment: FileAttachment = {
+        type: 'text',
+        path: '',
+        name,
+        mimeType: 'text/markdown',
+        text,
+        size: new TextEncoder().encode(text).byteLength,
+      }
+      const stored = await window.electronAPI.storeAttachment(sessionIdRef.current, attachment)
+      filePath = stored.storedPath
+    }
+    const prepared = await prepareAssetUploadFile(filePath, capabilities.limits.maxUploadBytes)
+    return {
+      filePath: prepared.filePath,
+      sizeBytes: prepared.sizeBytes,
+      mime: prepared.mime,
+      digestSha256: prepared.digestSha256,
+    }
+  }, [])
+
+  const runFlow = React.useCallback(async (request: SaveToProjectRequest, name: string): Promise<UploadOutcome> => {
+    const flowScope = scopeRef.current
+    if (!flowScope) return { status: 'unavailable' }
+    const projectId = flowScope.projectId
+    const originKey = request.originKey ?? defaultOriginKey(request, name)
+    lastRunRef.current = { request, name }
+    beginUploadStatus(projectId, originKey, name)
+    textSubmitGuardRef.current = true
+    try {
+      // 1. exact same-name dedupe (view:'active' — trash excluded).
+      const scan = await scanProjectAssetNames(flowScope, name)
+
+      // 2. conflict → the host's Q5-A; the promise resolves on user choice.
+      let effectiveName = name
+      let replaceTarget: PcAssetDto | null = scan.exact
+      if (scan.exact) {
+        setConflict({ existing: scan.exact, proposedName: name, busy: false })
+        const choice = await new Promise<ConflictChoice>((resolve) => {
+          conflictGateRef.current = { resolve }
+        })
+        conflictGateRef.current = null
+        if (choice === 'cancel') {
+          failUploadStatus(projectId, originKey)
+          return { status: 'cancelled' }
+        }
+        if (choice === 'keep-both') {
+          // 「保留两份」: `-2` before the extension. The suffixed name could
+          // itself be taken (raced or long history) — re-check and increment
+          // until the name is free (bounded).
+          replaceTarget = null
+          effectiveName = keepBothName(name, new Set(scan.names))
+          for (let recheck = 0; recheck < 5; recheck++) {
+            const suffixedScan = await scanProjectAssetNames(flowScope, effectiveName)
+            if (!suffixedScan.exact) break
+            effectiveName = keepBothName(effectiveName, new Set(suffixedScan.names))
+          }
+        } else {
+          setConflict((previous) => (previous ? { ...previous, busy: true } : previous))
+        }
+      }
+
+      // 3. upload (the RPC contract: create gets no assetId/expectedRevision,
+      // replace carries both — CAS against the revision the caller saw).
+      const prepared = await prepareRequestFile(flowScope, request, effectiveName)
+      const uploaded = await window.electronAPI.pcUploadFile({
+        workspaceId: flowScope.workspaceId,
+        productSpaceId: flowScope.productSpaceId,
+        projectId,
+        mode: replaceTarget ? 'replace' : 'create',
+        filePath: prepared.filePath,
+        name: replaceTarget ? replaceTarget.name : effectiveName,
+        tags: [],
+        source: { kind: 'session' },
+        sizeBytes: prepared.sizeBytes,
+        mime: prepared.mime,
+        checksumSha256: prepared.digestSha256,
+        ...(replaceTarget ? { assetId: replaceTarget.id, expectedRevision: replaceTarget.revision } : {}),
+      })
+      const mode: 'create' | 'replace' = replaceTarget ? 'replace' : 'create'
+      completeUploadStatus(projectId, originKey, uploaded.asset.id, mode)
+
+      // 4. Q6-B: the toast is the confirmation; the conversation view never
+      // jumps (POO-327 posture). 「去文件页查看」 rides the caller's
+      // open-files-view-and-highlight navigation.
+      const currentT = tRef.current
+      toast.success(mode === 'replace'
+        ? currentT('projectContext.saveToProject.toast.updated', { name: uploaded.asset.name })
+        : currentT('projectContext.saveToProject.toast.saved', { name: uploaded.asset.name }), {
+        action: onViewAssetRef.current
+          ? {
+              label: currentT('projectContext.saveToProject.toast.viewFiles'),
+              onClick: () => onViewAssetRef.current?.(uploaded.asset.id),
+            }
+          : undefined,
+      })
+      return { status: 'uploaded', asset: uploaded.asset, mode }
+    } catch (error) {
+      // No half state: the status record is removed so the entry is idle and
+      // clickable again, and the toast offers the retry.
+      failUploadStatus(projectId, originKey)
+      const errorKey = projectContextUploadErrorKey(error)
+      const currentT = tRef.current
+      toast.error(currentT('projectContext.saveToProject.toast.failed', {
+        name,
+        reason: currentT(errorKey),
+      }), {
+        action: {
+          label: currentT('projectContext.saveToProject.toast.retry'),
+          onClick: () => retryLastRef.current(),
+        },
+      })
+      return { status: 'failed', errorKey }
+    } finally {
+      conflictGateRef.current = null
+      textSubmitGuardRef.current = false
+      setConflict(null)
+      setNaming(null)
+    }
+  }, [prepareRequestFile])
+
+  const retryLast = React.useCallback(() => {
+    const last = lastRunRef.current
+    if (!last) return
+    void enqueue(() => runFlow(last.request, last.name))
+  }, [enqueue, runFlow])
+  retryLastRef.current = retryLast
+
+  const uploadFile = React.useCallback((input: { filePath: string; originKey?: string }): Promise<UploadOutcome> => {
+    const name = basenameOfPath(input.filePath)
+    return enqueue(() => runFlow({ kind: 'file', filePath: input.filePath, originKey: input.originKey }, name))
+  }, [enqueue, runFlow])
+
+  const beginTextSave = React.useCallback((input: { textContent: string; suggestedName?: string; originKey?: string }): void => {
+    if (!scopeRef.current || !input.textContent.trim()) return
+    const currentT = tRef.current
+    const stem = sanitizeFileName(input.suggestedName ?? suggestedNameFromText(input.textContent))
+      || currentT('projectContext.saveToProject.unnamedFile')
+    setNaming({
+      textContent: input.textContent,
+      defaultName: withMarkdownExtension(stem),
+      originKey: input.originKey ?? null,
+      submitting: false,
+    })
+  }, [])
+
+  const confirmTextName = React.useCallback((rawName: string): void => {
+    const current = namingRef.current
+    if (!current || current.submitting || textSubmitGuardRef.current) return
+    const currentT = tRef.current
+    const stem = sanitizeFileName(rawName) || currentT('projectContext.saveToProject.unnamedFile')
+    const name = withMarkdownExtension(stem)
+    setNaming((previous) => (previous ? { ...previous, submitting: true } : previous))
+    const request: SaveToProjectRequest = {
+      kind: 'text',
+      textContent: current.textContent,
+      originKey: current.originKey ?? undefined,
+    }
+    void enqueue(() => runFlow(request, name))
+  }, [enqueue, runFlow])
+
+  const cancelTextSave = React.useCallback((): void => {
+    setNaming(null)
+  }, [])
+
+  const resolveConflict = React.useCallback((choice: ConflictChoice): void => {
+    conflictGateRef.current?.resolve(choice)
+  }, [])
+
+  return {
+    naming,
+    conflict,
+    uploadFile,
+    beginTextSave,
+    confirmTextName,
+    cancelTextSave,
+    resolveConflict,
+    statusOf,
+    statusVersion,
+    retryLast,
+  }
+}
