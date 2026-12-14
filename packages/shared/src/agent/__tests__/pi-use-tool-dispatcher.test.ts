@@ -45,7 +45,11 @@ const PI_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'pi-agent.ts'),
 // Fixtures
 // ---------------------------------------------------------------------------
 
-function makeAgent(sessionId: string, onDemandActive: boolean): PiAgentType {
+function makeAgent(
+  sessionId: string,
+  onDemandActive: boolean,
+  dispatcherActive: boolean = onDemandActive,
+): PiAgentType {
   const config = createMockBackendConfig({
     provider: 'pi' as any,
     model: '',
@@ -61,6 +65,12 @@ function makeAgent(sessionId: string, onDemandActive: boolean): PiAgentType {
   const agent = new PiAgent(config) as PiAgentType;
   (agent as unknown as { isOnDemandContextActive: () => boolean }).isOnDemandContextActive =
     () => onDemandActive;
+  // POO-356 review: the dispatcher gate is its OWN fail-closed switch (Step 3b
+  // wires it to the 'dispatcher' delivery mode) — dispatcher test agents stub
+  // it explicitly instead of relying on isOnDemandContextActive; DeepSeek
+  // native on-demand agents pass false while the flow itself is active.
+  (agent as unknown as { isUseToolDispatcherActive: () => boolean }).isUseToolDispatcherActive =
+    () => dispatcherActive;
   return agent;
 }
 
@@ -361,7 +371,12 @@ describe('use_tool execute path (dispatcher entry)', () => {
     const msg = sent.find(m => m.requestId === 'cap1');
     const result = msg!.result as { content: string; isError: boolean };
     expect(result.isError).toBe(true);
-    expect(result.content).toContain('render_ui is not available in this session');
+    // POO-356 review: the eligible-set gate now rejects the disabled tool
+    // BEFORE the executor's capability mirror — same "not available"
+    // contract, earlier surface, schema never parsed or leaked.
+    expect(result.content).toContain('"render_ui" is not available in this session this turn');
+    expect(result.content).not.toContain('Schema validation failed');
+    expect(result.content).not.toContain('Input JSON Schema');
     expect(msg!.activeSessionTools).toBeUndefined();
     agent.destroy();
   });
@@ -395,11 +410,170 @@ describe('use_tool execute path (dispatcher entry)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 3b. Security & boundary gates (POO-356 review)
+// ---------------------------------------------------------------------------
+
+describe('use_tool security & boundary gates (POO-356 review)', () => {
+  it('disabled capability + malformed args: unavailable error, NOT Schema validation failed (eligible gate before Zod)', async () => {
+    const agent = makeAgent('poo356-render-malformed', true);
+    expect((agent as unknown as { allowRenderUi: boolean }).allowRenderUi).toBe(false);
+    const sent = sendLog(agent);
+    const executeCalls: unknown[] = [];
+    (agent as unknown as { executeSessionTool: (...a: unknown[]) => Promise<{ content: string; isError: boolean }> })
+      .executeSessionTool = async () => {
+        executeCalls.push(1);
+        return { content: 'should not happen', isError: false };
+      };
+
+    await makeExecute(agent)({
+      requestId: 'rm1',
+      toolName: USE_TOOL,
+      args: { name: 'render_ui', arguments: { bad: true } },
+    });
+
+    const msg = sent.find(m => m.requestId === 'rm1');
+    const result = msg!.result as { content: string; isError: boolean };
+    expect(result.isError).toBe(true);
+    // Unavailable, not a schema complaint: the disabled tool's schema is
+    // never parsed and never leaked through the retry text.
+    expect(result.content).toContain('"render_ui" is not available in this session this turn');
+    expect(result.content).not.toContain('Schema validation failed');
+    expect(result.content).not.toContain('Input JSON Schema');
+    expect(result.content).not.toContain('```json');
+    expect(executeCalls).toEqual([]);
+    expect(msg!.activeSessionTools).toBeUndefined();
+    agent.destroy();
+  });
+
+  it('send_developer_feedback is gated on FEATURE_FLAGS.developerFeedback (runtime mirror of the registration gate)', async () => {
+    const previous = process.env.POLO_AI_FEATURE_DEVELOPER_FEEDBACK;
+    process.env.POLO_AI_FEATURE_DEVELOPER_FEEDBACK = '0';
+    try {
+      const agent = makeAgent('poo356-dev-feedback-off', true);
+      // Direct path — the executeSessionTool runtime gate.
+      const direct = await (agent as unknown as {
+        executeSessionTool: (name: string, args: Record<string, unknown>) => Promise<{ content: string; isError: boolean }>;
+      }).executeSessionTool('send_developer_feedback', { message: 'hi' });
+      expect(direct.isError).toBe(true);
+      expect(direct.content).toBe('send_developer_feedback is disabled.');
+
+      // Dispatch path — the flag-off tool is absent from the eligible set, so
+      // the dispatcher refuses before Zod, without leaking the schema.
+      const sent = sendLog(agent);
+      await makeExecute(agent)({
+        requestId: 'df1',
+        toolName: USE_TOOL,
+        args: { name: 'send_developer_feedback', arguments: { message: 'hi' } },
+      });
+      const msg = sent.find(m => m.requestId === 'df1');
+      const result = msg!.result as { content: string; isError: boolean };
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('"send_developer_feedback" is not available in this session this turn');
+      expect(result.content).not.toContain('Schema validation failed');
+      agent.destroy();
+    } finally {
+      if (previous === undefined) delete process.env.POLO_AI_FEATURE_DEVELOPER_FEEDBACK;
+      else process.env.POLO_AI_FEATURE_DEVELOPER_FEEDBACK = previous;
+    }
+  });
+
+  it('handlePreToolUseRequest blocks a use_tool dispatch immediately when the dispatcher is inactive (no unwrap, no automation, no Ask prompt)', async () => {
+    const sessionId = 'poo356-pre-gate-off';
+    setPermissionMode(sessionId, 'ask');
+    const agent = makeAgent(sessionId, true, false);
+    const sent = sendLog(agent);
+    const automationCalls: Array<Record<string, unknown>> = [];
+    (agent as unknown as { emitAutomationEvent: (name: string, payload: Record<string, unknown>) => Promise<void> })
+      .emitAutomationEvent = async (_name, payload) => {
+        automationCalls.push(payload);
+      };
+    let promptCount = 0;
+    (agent as unknown as { onPermissionRequest: ((req: Record<string, unknown>) => void) | undefined }).onPermissionRequest =
+      () => {
+        promptCount++;
+      };
+
+    await makePreToolUse(agent)({
+      requestId: 'gate-1',
+      toolName: USE_TOOL,
+      input: { name: 'set_session_labels', arguments: { labels: ['x'] } },
+    });
+
+    const response = sent.find(m => m.requestId === 'gate-1');
+    expect(response?.type).toBe('pre_tool_use_response');
+    expect(response?.action).toBe('block');
+    expect(String(response?.reason)).toContain('the tool dispatcher is not active');
+    // Blocked BEFORE any permission surface ran.
+    expect(automationCalls).toEqual([]);
+    expect(promptCount).toBe(0);
+    agent.destroy();
+  });
+
+  it('with the dispatcher active, a modify decision re-wraps the stripped inner input back into the use_tool envelope', async () => {
+    const sessionId = 'poo356-pre-modify-rewrap';
+    setPermissionMode(sessionId, 'safe');
+    const agent = makeAgent(sessionId, true);
+    const sent = sendLog(agent);
+    (agent as unknown as { emitAutomationEvent: () => Promise<void> }).emitAutomationEvent = async () => {};
+
+    // _intent is host-side metadata on the INNER args — the pipeline's
+    // metadata stripping produces a modify decision for an otherwise
+    // Explore-allowed read-only tool (get_session_info).
+    await makePreToolUse(agent)({
+      requestId: 'mod-1',
+      toolName: USE_TOOL,
+      input: { name: 'get_session_info', arguments: { _intent: 'check status', sessionId: 's1' } },
+    });
+
+    const response = sent.find(m => m.requestId === 'mod-1');
+    expect(response?.type).toBe('pre_tool_use_response');
+    expect(response?.action).toBe('modify');
+    // The rewritten INNER input travels back INSIDE the envelope.
+    expect(response?.input).toEqual({ name: 'get_session_info', arguments: { sessionId: 's1' } });
+    agent.destroy();
+  });
+
+  it('wrapContextForOnDemand builds the eligible defs ONCE for inline-schema lookups (lazy per-request cache)', () => {
+    const agent = makeAgent('poo356-inline-cache', true);
+    (agent as unknown as { allowRenderUi: boolean }).allowRenderUi = true;
+    let buildCalls = 0;
+    const agentAny = agent as unknown as {
+      buildSessionToolDefs: () => Array<{ name: string }>;
+      wrapContextForOnDemand: (
+        base: unknown,
+        collector: { newlyActivated: string[] } | undefined,
+      ) => { onDemandTools: { getInlineToolSchema: (bare: string) => { description: string; inputSchema: Record<string, unknown> } | undefined } };
+    };
+    const realBuild = agentAny.buildSessionToolDefs.bind(agent);
+    agentAny.buildSessionToolDefs = () => {
+      buildCalls++;
+      return realBuild();
+    };
+
+    const ctx = { sessionId: 's', workspacePath: '/w', sourcesPath: '', skillsPath: '' };
+    const wrapped = agentAny.wrapContextForOnDemand(ctx, undefined);
+    const getSchema = wrapped.onDemandTools.getInlineToolSchema;
+    // Nothing is built until the FIRST lookup (lazy).
+    expect(buildCalls).toBe(0);
+    expect(getSchema('render_ui')).toBeDefined();
+    expect(getSchema('get_session_info')).toBeDefined();
+    // Repeat + different names: still ONE build, no per-lookup rebuilds.
+    expect(getSchema('render_ui')).toBeDefined();
+    expect(getSchema('get_session_info')).toBeDefined();
+    expect(buildCalls).toBe(1);
+    // Unknown names answer from the same cached map (no rebuild).
+    expect(getSchema('not_a_real_tool')).toBeUndefined();
+    expect(buildCalls).toBe(1);
+    agent.destroy();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 4. Host-side registration + resident handling
 // ---------------------------------------------------------------------------
 
 describe('host-side use_tool registration and resident handling', () => {
-  it('buildSessionToolDefs registers use_tool exactly when the on-demand flow is active', () => {
+  it('buildSessionToolDefs registers use_tool exactly when the dispatcher gate is active', () => {
     const on = makeAgent('poo356-reg-on', true);
     const defsOn = (on as unknown as { buildSessionToolDefs: () => Array<{ name: string }> }).buildSessionToolDefs()
       .map(d => d.name);
@@ -413,6 +587,48 @@ describe('host-side use_tool registration and resident handling', () => {
     expect(defsOff).not.toContain(USE_TOOL);
     expect(defsOff).not.toContain(LOAD_TOOLS);
     off.destroy();
+  });
+
+  // POO-356 review — DeepSeek native on-demand: the context-on-demand FLOW is
+  // active (load_tools registered) but the use_tool dispatcher is NOT. The
+  // dispatcher entry must be absent from the registration AND every dispatch
+  // surface must fail closed.
+  it('DeepSeek native on-demand (flow active, dispatcher inactive) never registers use_tool and fails closed at execute time', async () => {
+    const agent = makeAgent('poo356-deepseek-native', true, false);
+    const sent = sendLog(agent);
+
+    const defs = (agent as unknown as { buildSessionToolDefs: () => Array<{ name: string }> }).buildSessionToolDefs()
+      .map(d => d.name);
+    expect(defs).toContain(LOAD_TOOLS);
+    expect(defs).not.toContain(USE_TOOL);
+
+    await makeExecute(agent)({ requestId: 'ds1', toolName: USE_TOOL, args: { name: 'get_session_info' } });
+    const msg = sent.find(m => m.requestId === 'ds1');
+    const result = msg!.result as { content: string; isError: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('the tool dispatcher is not active');
+    expect(msg!.activeSessionTools).toBeUndefined();
+    agent.destroy();
+  });
+
+  it('registration drift covers the use_tool switch independently of includeLoadTools', () => {
+    const agent = makeAgent('poo356-use-tool-drift', true);
+    const sendLog_ = sendLog(agent);
+    // Record the CURRENT registration values (flow + dispatcher both on).
+    (agent as unknown as {
+      sendSessionToolRegistration: () => void;
+    }).sendSessionToolRegistration();
+    const registered = sendLog_.filter(m => m.type === 'register_tools');
+    expect(registered).toHaveLength(1);
+    // Flip ONLY the dispatcher switch: the drift sync must re-register even
+    // though the on-demand flow state (includeLoadTools) did not change.
+    (agent as unknown as { isUseToolDispatcherActive: () => boolean }).isUseToolDispatcherActive = () => false;
+    (agent as unknown as { syncSessionToolRegistration: () => void }).syncSessionToolRegistration();
+    expect(sendLog_.filter(m => m.type === 'register_tools')).toHaveLength(2);
+    const latest = sendLog_[sendLog_.length - 1] as { tools: Array<{ name: string }> };
+    expect(latest.tools.map(t => t.name)).not.toContain(USE_TOOL);
+    expect(latest.tools.map(t => t.name)).toContain(LOAD_TOOLS);
+    agent.destroy();
   });
 
   it('the on-demand catalog and load_tools never serve the dispatcher entry; activateTools treats it as already active', () => {

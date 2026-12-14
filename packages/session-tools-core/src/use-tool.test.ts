@@ -320,6 +320,51 @@ describe('handleLoadTools inline-schema delivery (dispatcher mode)', () => {
     expect(resultText(result)).toContain('No matching loadable tool');
     expect(resultText(result)).toContain('render_ui');
   });
+
+  it('delivers each matched tool with exactly ONE getInlineToolSchema lookup (deliverability capture reused, POO-356 review)', async () => {
+    const { ctx } = makeInlineCtx({ deliveryMode: 'inline-schema' });
+    let lookups = 0;
+    const onDemand = (ctx as { onDemandTools: OnDemandToolsContext }).onDemandTools;
+    const realLookup = onDemand.getInlineToolSchema!;
+    onDemand.getInlineToolSchema = (bare) => {
+      lookups++;
+      return realLookup(bare);
+    };
+    const result = await handleLoadTools(ctx, { tools: ['render_ui', 'get_session_info'] });
+    expect(result.isError).toBe(false);
+    expect(resultText(result)).toContain('Loaded 2 tool schema(s).');
+    // One lookup per tool — the render loop reuses the deliverability capture
+    // instead of querying the host a second time per tool.
+    expect(lookups).toBe(2);
+  });
+
+  it('tools + query: names delivered via `tools` are never counted as inline overflow (POO-356 review, matches header mode)', async () => {
+    // Seven matching candidates; overflow_tool_6 is delivered via the exact
+    // `tools` argument first, so only overflow_tool_5 remains as overflow —
+    // the count line must say 1, never 2.
+    const bigCatalog = Array.from({ length: 7 }, (_, i) => ({
+      name: `overflow_tool_${i}`,
+      description: `Overflow candidate number ${i}: search things with this tool.`,
+    }));
+    const schemas = Object.fromEntries(bigCatalog.map(t => [t.name, { description: t.description, inputSchema: { type: 'object' } as Record<string, unknown> }]));
+    const ctx = {
+      onDemandTools: {
+        getEligibleTools: () => bigCatalog,
+        activateTools: () => ({ newlyActivated: [], alreadyActive: [] }),
+        deliveryMode: 'inline-schema' as const,
+        getInlineToolSchema: (bare: string) => schemas[bare],
+        markSchemaDelivered: () => {},
+      },
+    } as unknown as SessionToolContext;
+    const result = await handleLoadTools(ctx, { tools: ['overflow_tool_6'], query: 'overflow' });
+    expect(result.isError).toBe(false);
+    const text = resultText(result);
+    expect(text).toContain('Loaded 6 tool schema(s).');
+    expect(text).toContain('(1 further catalog match(es) beyond the auto-load limit');
+    expect(text).not.toContain('(2 further');
+    expect(text).toContain('### overflow_tool_6');
+    expect(text).not.toContain('### overflow_tool_5');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -460,6 +505,39 @@ describe('unwrapUseToolInvocation', () => {
     const nullArgs = unwrapUseToolInvocation({ name: 'mermaid_validate', arguments: null }, known);
     expect(nullArgs.ok).toBe(false);
     if (!nullArgs.ok) expect(nullArgs.reason).toBe('invalid-arguments');
+  });
+
+  it('rejects prototype-member names, a bare mcp__session__ prefix, and non-lowercase spellings (POO-356 review)', () => {
+    // Prototype member names must never resolve through the known-set
+    // predicate (a plain-object lookup would hand them the Object prototype).
+    for (const name of ['__proto__', 'constructor']) {
+      const res = unwrapUseToolInvocation({ name, arguments: {} }, known);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toBe('not-session-tool');
+        expect(res.message).toContain(`"${name}" is not an available session tool here`);
+      }
+    }
+
+    // A BARE prefix strips to the EMPTY name — invalid-name, never an unnamed
+    // tool that could fall through to some default target.
+    for (const name of ['mcp__session__', '  mcp__session__  ']) {
+      const res = unwrapUseToolInvocation({ name }, known);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.reason).toBe('invalid-name');
+    }
+
+    // Matching is EXACT-CASE against the canonical (lowercase) registry: an
+    // uppercase or mixed-case spelling of an eligible tool is NOT that tool.
+    for (const name of ['RENDER_UI', 'Render_Ui', 'GET_SESSION_INFO']) {
+      const res = unwrapUseToolInvocation({ name }, known);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.reason).toBe('not-session-tool');
+    }
+    // And the prefixed variants behave identically to their bare forms.
+    const prefixedUpper = unwrapUseToolInvocation({ name: 'mcp__session__RENDER_UI' }, known);
+    expect(prefixedUpper.ok).toBe(false);
+    if (!prefixedUpper.ok) expect(prefixedUpper.reason).toBe('not-session-tool');
   });
 
   it('every rejection carries a non-empty model-facing message', () => {

@@ -289,11 +289,20 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
     const toolLines: string[] = [];
     let toolsError = false;
     if (hasToolsRequest) {
+      // POO-356 review: deliverability LOOKS the full inline definition up to
+      // decide if a tool can be served — capture that lookup so the render
+      // loop below REUSES it instead of calling getInlineToolSchema a second
+      // time per matched tool.
+      const inlineSchemas = new Map<string, { description: string; inputSchema: Record<string, unknown> }>();
       /** A bare name is deliverable only when catalog-eligible AND the host can supply its full inline definition. */
-      const deliverable = (bare: string): boolean =>
-        !isOnDemandResidentBareName(bare)
-        && eligibleByName.has(bare)
-        && onDemand.getInlineToolSchema?.(bare) !== undefined;
+      const deliverable = (bare: string): boolean => {
+        if (isOnDemandResidentBareName(bare) || !eligibleByName.has(bare)) return false;
+        if (inlineSchemas.has(bare)) return true;
+        const inline = onDemand.getInlineToolSchema?.(bare);
+        if (!inline) return false;
+        inlineSchemas.set(bare, inline);
+        return true;
+      };
 
       // 1. Exact-name matches (bare or mcp__session__-prefixed), catalog-scoped.
       const loaded: string[] = [];
@@ -323,7 +332,12 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
             loaded.push(cand.name);
           }
         }
-        queryOverflowCount = ranked.slice(LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT).length;
+        // POO-356 review: names already delivered via the exact `tools`
+        // argument (or the auto-batch above) are never counted as overflow —
+        // matching the header mode (POO-349 review item 6).
+        queryOverflowCount = ranked
+          .slice(LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT)
+          .filter(cand => !seen.has(cand.name)).length;
       }
 
       if (loaded.length > 0) {
@@ -332,8 +346,10 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
         // JSON schema.
         toolLines.push(`Loaded ${loaded.length} tool schema(s). Invoke via mcp__session__use_tool({ name: "<name>", arguments: { ... } }):`);
         for (const bare of loaded) {
-          const inline = onDemand.getInlineToolSchema?.(bare);
-          if (!inline) continue; // unreachable — deliverable() checked the schema exists
+          // POO-356 review: reuse the definition captured during the
+          // deliverable() lookup — one host lookup per tool, not two.
+          const inline = inlineSchemas.get(bare);
+          if (!inline) continue; // unreachable — deliverable() captured every loaded schema
           toolLines.push(formatInlineToolSchemaEntry(bare, inline.description, inline.inputSchema));
         }
         // Record "known schema" bookkeeping so the host can re-emit the
