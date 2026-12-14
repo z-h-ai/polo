@@ -469,7 +469,15 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     // 「关闭后聚焦输入框」— the composer is this page's input.
     onOnboardingClosed: () => dispatchFocusInputEvent({ sessionId }),
   })
-  const handleOpenProjectMembers = membersPanelHost.openPanel
+  // POO-368 M1 (rule 14): the header entry TOGGLES the members panel — while
+  // it is open a second click closes it again (closePanel hands focus back to
+  // this trigger through membersTriggerRef). One button serves BOTH form
+  // factors: push and drawer are resolved by the host, and the drawer's
+  // native right-pane suspension stays owned by the hook.
+  const handleToggleProjectMembers = () => {
+    if (membersPanelHost.open) membersPanelHost.closePanel()
+    else membersPanelHost.openPanel()
+  }
   // POO-196 R3 D13.1 + UB2 U11: the entry-in-flight fence. The PRIMARY gate
   // is the composer's synchronous admission callback (submitGate below — it
   // refuses INSIDE FreeFormInput before the draft clears/annotation markers),
@@ -610,7 +618,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       aria-label={t(membersCanInvite ? 'projectMembers.openMembersAndInvite' : 'projectMembers.buttonAria')}
       aria-haspopup="dialog"
       aria-expanded={membersPanelHost.open}
-      onClick={handleOpenProjectMembers}
+      onClick={handleToggleProjectMembers}
       className={cn(
         'inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5 titlebar-no-drag text-muted-foreground transition-[background-color,box-shadow,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         membersPanelHost.open
