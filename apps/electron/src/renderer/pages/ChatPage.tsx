@@ -44,7 +44,9 @@ import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibr
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { SaveToProjectDialogs } from '@/components/project-context/SaveToProjectDialogs'
-import { useProjectFileUpload } from '@/components/project-context/useProjectFileUpload'
+import { useProjectFileUpload, subscribeUploadStatus, getUploadStatusVersion, setSaveToProjectBridge } from '@/components/project-context/useProjectFileUpload'
+import { useProjectShareCapability } from '@/components/project-context/useProjectShareCapability'
+import { SaveToProjectProvider } from '@polo-ai/ui'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
@@ -1045,6 +1047,40 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     // files view with the row highlighted); the conversation stays put.
     onViewAsset: handleOpenProjectAsset,
   })
+  // POO-367 unit 2/3: the provider-side gate is decided ONCE here — project
+  // session (`showProjectTabs`) AND write capability (`canShare`) — and the
+  // leaf entries render whatever comes through the context, null = hidden.
+  const saveToProjectShareAllowed = useProjectShareCapability(projectScope)
+  const saveToProjectEntryActions = React.useMemo(() => (
+    showProjectTabs && projectScope && saveToProjectShareAllowed
+      ? {
+          uploadFile: (filePath: string, originKey?: string) => saveToProjectController.uploadFile({ filePath, originKey }),
+          beginTextSave: (input: { textContent: string; suggestedName?: string; originKey?: string }) => saveToProjectController.beginTextSave(input),
+          statusOf: (originKey: string) => saveToProjectController.statusOf(originKey),
+          subscribeStatus: subscribeUploadStatus,
+          getStatusVersion: getUploadStatusVersion,
+          onViewAsset: handleOpenProjectAsset,
+        }
+      : null
+  ), [showProjectTabs, projectScope, saveToProjectShareAllowed, saveToProjectController, handleOpenProjectAsset])
+  // The right-pane browser area mounts OUTSIDE this subtree (AppShell
+  // sibling), so the tab's ⋯ menu reads the controller through the module
+  // bridge instead of the context. Cleared on gate loss / unmount.
+  React.useEffect(() => {
+    if (!saveToProjectEntryActions) {
+      setSaveToProjectBridge(null)
+      return
+    }
+    setSaveToProjectBridge({
+      uploadFile: (filePath: string) => saveToProjectController.uploadFile({ filePath }),
+      statusOf: (originKey: string) => saveToProjectController.statusOf(originKey),
+      subscribe: subscribeUploadStatus,
+      getVersion: getUploadStatusVersion,
+    })
+    return () => {
+      setSaveToProjectBridge(null)
+    }
+  }, [saveToProjectEntryActions, saveToProjectController])
   // POO-304 (D11): the tab-menu jumps (「在文件页中显示」 / 「在事实页
   // 打开」) arrive as one-shot revealRequests on the area broadcast — Main
   // stamps them for BOTH hosts (sidebar + popout window), and THIS resident
@@ -1497,7 +1533,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }
 
   return (
-    <>
+    // POO-367 unit 2/3: the entries' action channel — null while the gate
+    // fails (project session × canShare), so TurnCard / MarkdownDocBlock /
+    // FileLinkContextMenu hide their entries without re-deriving permissions.
+    <SaveToProjectProvider value={saveToProjectEntryActions}>
       {/* The chat lane (D8 measurement node) — see the skeleton branch. */}
       <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
         <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1631,9 +1670,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       )}
       {/* POO-367 unit 1/3: 命名框 + 同名冲突弹窗宿主 — mounted at page level
           (same shelf as ShareToProjectDialog) and rendered only while the
-          controller raises a dialog; entry wiring lands in a later unit. */}
+          controller raises a dialog; the four entries wired in unit 2 talk to
+          it through SaveToProjectProvider / the module bridge. */}
       {projectScope && <SaveToProjectDialogs controller={saveToProjectController} />}
-    </>
+    </SaveToProjectProvider>
   )
 })
 

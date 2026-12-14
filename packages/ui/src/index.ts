@@ -23,6 +23,10 @@ export {
   ShikiThemeProvider,
   useShikiTheme,
   type ShikiThemeProviderProps,
+  SaveToProjectProvider,
+  useSaveToProject,
+  type SaveToProjectEntryActions,
+  type SaveToProjectEntryStatus,
 } from './context'
 
 // Chat components

@@ -278,6 +278,37 @@ export function failUploadStatus(projectId: string, originKey: string): void {
 }
 
 /* ------------------------------------------------------------------ */
+/* Bridge for surfaces OUTSIDE the ChatPage subtree (POO-367 Q3-B)     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The right-pane browser area mounts OUTSIDE the ChatPage React subtree
+ * (AppShell sibling), so the SaveToProjectContext provider cannot reach
+ * BrowserAreaNavRow. The chat host instead publishes the active session's
+ * controller here (a plain module slot — apps/electron-internal, no
+ * packages/ui involvement): the tab menu reads it for the 「上传到项目文件」
+ * item and everything stays gated by whether a project-scoped controller is
+ * currently live (personal sessions / popout windows publish nothing).
+ */
+export interface SaveToProjectBridge {
+  uploadFile(filePath: string): Promise<UploadOutcome>
+  statusOf(originKey: string): UploadStatusRecord | null
+  subscribe(listener: () => void): () => void
+  getVersion(): number
+}
+
+const saveToProjectBridgeRef: { current: SaveToProjectBridge | null } = { current: null }
+
+/** Publishes (or clears) the live controller bridge. */
+export function setSaveToProjectBridge(bridge: SaveToProjectBridge | null): void {
+  saveToProjectBridgeRef.current = bridge
+}
+
+export function getSaveToProjectBridge(): SaveToProjectBridge | null {
+  return saveToProjectBridgeRef.current
+}
+
+/* ------------------------------------------------------------------ */
 /* The controller hook                                                 */
 /* ------------------------------------------------------------------ */
 
