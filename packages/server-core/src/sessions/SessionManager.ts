@@ -12007,6 +12007,10 @@ export class SessionManager implements ISessionManager {
     if (!managed) {
       return // Session not found, nothing to cancel
     }
+    // POO-362: snapshot BEFORE the cleanup below consumes it — the idle
+    // early-return needs to know whether this stop already has a terminal
+    // question_resolved heading to the renderers.
+    const hadPendingQuestion = !!managed.pendingQuestion
     // Stop host-side model transport before awaiting durable question cleanup.
     managed.browserFastAbortController?.abort()
 
@@ -12022,6 +12026,16 @@ export class SessionManager implements ISessionManager {
     await this.clearPendingAgentResume(managed, 'user stopped the session')
 
     if (!managed.isProcessing) {
+      // POO-362: a user stop on a session the server already considers idle
+      // must still answer the renderer, or the UI stays stuck on「工作中」
+      // until the stale-session watchdog fires. The bare `interrupted` (the
+      // existing silent-stop shape) is enough: the renderer's
+      // handleInterrupted clears isProcessing without an interruption marker
+      // or a completion notice. When a question WAS pending, the cleanup
+      // above already broadcast question_resolved — stay silent.
+      if (!silent && !hadPendingQuestion) {
+        this.sendEvent({ type: 'interrupted', sessionId }, managed.workspace.id)
+      }
       return // Not processing, nothing to cancel
     }
 
