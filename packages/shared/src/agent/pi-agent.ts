@@ -159,6 +159,8 @@ import {
 } from '@polo-ai/session-tools-core';
 import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
+// POO-361 (rule 05): session-tool argument rejections land in the diagnostic log.
+import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts';
 import { getPermissionModeDiagnostics } from './mode-manager.ts';
 
 // POO-349 U2b: context-on-demand gating. The interceptor-support predicate
@@ -2585,6 +2587,12 @@ export class PiAgent extends BaseAgent {
       // the ctx, so a session that leaves the project fence stops resolving
       // immediately. Null factory = the handlers fail closed.
       getProjectContext: () => this.getProjectContext?.() ?? null,
+      // POO-361 (rule 05): a rejected session-tool call lands in the
+      // diagnostic log (and from there in the feedback diag-tail and the
+      // polo-admin client-error mirror). `this._model` is the RUNTIME model —
+      // BaseAgent keeps it current across model-change events — not the
+      // constructor snapshot (`config.model` was only the initial value).
+      onArgsRejected: (info) => reportSessionToolArgsRejected(info, { model: this._model }),
       onPlanSubmitted: (planPath: string) => {
         setLastPlanFilePath(sessionId, planPath);
         this.onPlanSubmitted?.(planPath);

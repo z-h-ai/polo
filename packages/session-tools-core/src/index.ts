@@ -286,6 +286,9 @@ export type { SessionMcpSpawnOptions } from './spawn-spec.ts';
 export type {
   SessionToolContext,
   SessionToolCallbacks,
+  // POO-361: one session-tool argument rejection (observability payload for
+  // the hosts' diagnostic wiring, carried by SessionToolContext.onArgsRejected).
+  SessionToolArgsRejectedInfo,
   FileSystemInterface,
   CredentialManagerInterface,
   ValidatorInterface,

@@ -125,6 +125,14 @@ const EVENT_FIELDS = {
   // there). `scope` is the electron-log scope, `errorSummary` a scrubbed,
   // truncated summary — counts and codes only, never a stack.
   logged_error: ['scope', 'errorCode', 'errorSummary', 'suppressedCount'],
+  // POO-361 (rule 05): a session tool rejected its arguments (strict
+  // validation after UI-metadata stripping). Names and categories only:
+  // `toolName`/`kind`/`model` identify who failed and why, `unknownKeys` and
+  // `issues` carry field NAMES and validation paths (never a parameter
+  // value), so the feedback diag-tail can explain a rejected call without
+  // recording what the model sent. `suppressedCount` is the coalescer's
+  // closure counter (POO-255), below.
+  session_tool_args_rejected: ['toolName', 'kind', 'unknownKeys', 'issues', 'model', 'suppressedCount'],
 } as const;
 
 /**
@@ -147,6 +155,13 @@ export const COALESCE_KEY_FIELDS = {
   // scrubbed summary match — different errors stay apart, a flood of the same
   // error is bounded by the per-family budget.
   logged_error: ['scope', 'errorSummary'],
+  // POO-361: one signature per (toolName, kind) — a model retrying the same
+  // rejected call in a tight loop (FB-RQZB-Y2D7: 10 identical retries in
+  // ~30s) folds into one bucket instead of flooding the diag tail; a
+  // different tool, or a different failure category of the same tool, keeps
+  // its own bucket. Window, pass-through and per-family budget are the
+  // shared constants below.
+  session_tool_args_rejected: ['toolName', 'kind'],
 } as const;
 
 /** A coalescing window: 60 seconds per signature. */

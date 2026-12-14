@@ -618,6 +618,21 @@ export function forwardDiagRecord(record: DiagLogRecord): void {
         void refreshErrorReportingAccountHash()
         return
       }
+      // POO-361 (rule 06): a session tool rejected its arguments, mirrored as
+      // the existing business_failure category. The polo-admin error grouping
+      // signature is (kind | name | normalized message), so carrying the tool
+      // name AND the reason kind in the message groups rejections per tool
+      // per reason — the observability table's "grouped by tool name". The
+      // only tag is `error_code` (an existing TAG_ALLOWLIST name) with the
+      // reason kind; the record's names-only fields carry no argument values,
+      // and the local diagnostic log stays the always-on record when the
+      // reporting toggle is off.
+      case 'session_tool_args_rejected': {
+        if (typeof record.toolName !== 'string') return
+        const kind = record.kind === 'unknown_keys' ? 'unknown_keys' : 'invalid'
+        reportBusinessFailure(`Session tool arguments rejected: ${record.toolName} (${kind})`, { error_code: kind })
+        return
+      }
       default:
         return
     }

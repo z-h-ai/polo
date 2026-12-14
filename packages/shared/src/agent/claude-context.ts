@@ -106,6 +106,13 @@ export interface ClaudeContextOptions {
    * omit it.
    */
   getProjectContext?: () => import('@polo-ai/session-tools-core').ProjectContextFacade | null;
+  /**
+   * POO-361: invoked when a session tool rejects its arguments (strict
+   * validation after UI-metadata stripping). Observability only — the handler
+   * still returns the readable error to the model itself. Optional: hosts
+   * without diagnostic wiring omit it.
+   */
+  onArgsRejected?: (info: import('@polo-ai/session-tools-core').SessionToolArgsRejectedInfo) => void;
   sessionStorage?: SessionStorage;
   workingDirectory?: string;
   /**
@@ -131,7 +138,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, onArgsRejected } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -263,6 +270,7 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
     workspacePath,
     getTurnGeneration,
     getProjectContext,
+    onArgsRejected,
     get sourcesPath() { return join(workspacePath, 'sources'); },
     get skillsPath() { return join(workspacePath, 'skills'); },
     // POO-205 C5-fix (§5 X7): a host-provided sessionDir (the project store)

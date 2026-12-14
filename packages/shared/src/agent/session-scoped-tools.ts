@@ -23,6 +23,8 @@ import {
 import { DOC_REFS } from '../docs/index.ts';
 import { createClaudeContext } from './claude-context.ts';
 import { basename } from 'node:path';
+// POO-361 (rule 05): session-tool argument rejections land in the diagnostic log.
+import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts';
 
 // Import from session-tools-core: registry + schemas + base descriptions
 import {
@@ -377,6 +379,11 @@ export function getSessionScopedTools(
         const callbacks = getSessionScopedToolCallbacks(sessionId);
         return callbacks?.onGoalUpdateReport?.(report, generationAtRequest);
       },
+      // POO-361 (rule 05): a rejected session-tool call lands in the
+      // diagnostic log, the same bridge the Pi backend uses. No model
+      // accessor exists on this path (the callback registry carries none), so
+      // the event goes without the model field.
+      onArgsRejected: (info) => reportSessionToolArgsRejected(info),
     });
 
     // Attach session self-management bindings (lazy getters from callback registry)
