@@ -101,6 +101,7 @@ mock.module('@/components/ui/styled-dropdown', () => ({
 }))
 
 const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@testing-library/react')
+const userEvent = (await import('@testing-library/user-event')).default
 const { createElement } = await import('react')
 const { getDefaultStore } = await import('jotai')
 const { committedSpaceKindAtom } = await import('@/atoms/tab-browser')
@@ -166,6 +167,17 @@ interface Harness {
   listFailuresLeft: number
   /** POO-368 U4 wiring tests: artificial latency for the ACTIVE list read. */
   listDelayMs: number
+  /** FIX3 批六: artificial latency for the FACTS list read (borrow window). */
+  factsDelayMs: number
+  /** FIX3 批六: failures for the FACTS list revalidation (stale-bar path). */
+  factsFailuresLeft: number
+  /**
+   * FIX3 批六 (P1-4): latency of Main's COLLAPSE BROADCAST in the setCollapsed
+   * mock. The synchronous broadcast HIDES the restore-direction race (the
+   * real IPC lands a beat later), so the default is one beat (30ms) and the
+   * mutex waits for the mirrored truth before judging.
+   */
+  broadcastDelayMs: number
   /** POO-368 rules 09/11: the browserArea calls the library rides. */
   openFileCalls: Array<Record<string, unknown>>
   setCollapsedCalls: Array<Record<string, unknown>>
@@ -185,6 +197,9 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
     indexRetryFailuresLeft: 0,
     listFailuresLeft: 0,
     listDelayMs: 0,
+    factsDelayMs: 0,
+    factsFailuresLeft: 0,
+    broadcastDelayMs: 30,
     openFileCalls: [],
     setCollapsedCalls: [],
     factEntries: [],
@@ -233,7 +248,10 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
         setCollapsed: async (input: Record<string, unknown>) => {
           harness.setCollapsedCalls.push(input)
           // Simulate Main's broadcast so the mirror reflects the collapse —
-          // the mutex's restore branch keys on the mirrored truth.
+          // the mutex's restore branch keys on the mirrored truth. FIX3 批六
+          // (P1-4): the broadcast lands a BEAT later (real IPC shape) — the
+          // synchronous version hid the restore-direction race.
+          if (harness.broadcastDelayMs > 0) await sleep(harness.broadcastDelayMs)
           const store = getDefaultStore()
           const mirrors = store.get(browserAreaMirrorsAtom)
           const key = areaKey(SCOPE.workspaceId, String(input.sessionId))
@@ -255,37 +273,66 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
       // POO-328: the merged page mounts the facts hook too (idle under the
       // 文件/事实源文件 type filters, entries-only otherwise). Entries are
       // inert here — the facts-side behavior is covered by
-      // ProjectFileLibrary.facts-merge.isolated.ts.
-      pcListFacts: async () => ({
-        items: harness.factEntries.map((entry) => ({ kind: 'entry', entry })),
-      }),
-      pcGetEntry: async (input: Record<string, unknown>) => ({ entry: { id: String(input.entryId), title: 'x', bodyPreview: '', source: null, sourceNotice: null, status: 'active', revision: 1, version: 1, createdById: 'u', createdByName: null, createdAt: '', lastEditedById: null, lastEditedByName: null, lastEditedAt: '', archivedAt: null, archivedById: null, archivedByName: null, trashedAt: null, trashExpiresAt: null, deletedById: null, deletedByName: null, body: '' } }),
+      // ProjectFileLibrary.facts-merge.isolated.ts. FIX3 批六: latency and
+      // failure budgets for the borrow / stale-bar tests.
+      pcListFacts: async () => {
+        if (harness.factsDelayMs > 0) await sleep(harness.factsDelayMs)
+        if (harness.factsFailuresLeft > 0) {
+          harness.factsFailuresLeft -= 1
+          throw Object.assign(new Error('down'), { code: 'pc_service_unavailable' })
+        }
+        return {
+          items: harness.factEntries.map((entry) => ({ kind: 'entry', entry })),
+        }
+      },
+      // The detail panel back-fills the body (and title) with pcGetEntry —
+      // answer with the SAME fixture the list carries, so a jumped-open
+      // detail keeps its real title (the jump fallback uses it too).
+      pcGetEntry: async (input: Record<string, unknown>) => {
+        const hit = harness.factEntries.find((candidate) => candidate.id === String(input.entryId))
+        return { entry: hit ?? { id: String(input.entryId), title: 'x', bodyPreview: '', source: null, sourceNotice: null, status: 'active', revision: 1, version: 1, createdById: 'u', createdByName: null, createdAt: '', lastEditedById: null, lastEditedByName: null, lastEditedAt: '', archivedAt: null, archivedById: null, archivedByName: null, trashedAt: null, trashExpiresAt: null, deletedById: null, deletedByName: null, body: '' } }
+      },
       pcRelatedEntries: async () => ({ related: [] }),
     },
   })
   return harness
 }
 
-function renderLibrary(harness: Harness, currentUserId: string | null = 'user-a', options: { sessionId?: string } = {}) {
+function renderLibrary(
+  harness: Harness,
+  currentUserId: string | null = 'user-a',
+  options: { sessionId?: string; compact?: boolean; initialEntryId?: { id: string } | null } = {},
+) {
   const AppProvider = AppShellProvider as unknown as (props: { children?: React.ReactNode; value?: unknown }) => React.ReactElement
   const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement
-  return render(createElement(
-    AppProvider,
-    { value: { isCompactMode: false } },
+  const library = ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement
+  const tree = (overrides: { sessionId?: string; compact?: boolean; initialEntryId?: { id: string } | null } = {}) =>
     createElement(
-      LayerProvider,
-      {},
+      AppProvider,
+      { value: { isCompactMode: overrides.compact ?? false } },
       createElement(
-        I18nextProvider,
-        { i18n },
-        createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
-          scope: SCOPE,
-          currentUserId,
-          ...(options.sessionId ? { sessionId: options.sessionId } : {}),
-        }),
+        LayerProvider,
+        {},
+        createElement(
+          I18nextProvider,
+          { i18n },
+          createElement(library, {
+            scope: SCOPE,
+            currentUserId,
+            ...(overrides.sessionId ? { sessionId: overrides.sessionId } : {}),
+            ...(overrides.initialEntryId !== undefined ? { initialEntryId: overrides.initialEntryId } : {}),
+          }),
+        ),
       ),
-    ),
-  ))
+    )
+  const view = render(tree(options))
+  // FIX3 批六: rerender with different sessionId / compact / jump props for
+  // the mutex hand-over tests (the production shell switches the prop).
+  return {
+    view,
+    rerender: (overrides: { sessionId?: string; compact?: boolean; initialEntryId?: { id: string } | null } = {}) =>
+      view.rerender(tree(overrides)),
+  }
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -353,8 +400,13 @@ beforeEach(async () => {
   getDefaultStore().set(browserAreaMirrorsAtom, new Map())
   await i18n.changeLanguage('en')
 })
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  // FIX3 批六 (P1-4): the collapse BROADCAST now lands a beat late — wait it
+  // out BEFORE clearing the shared mirrors atom, or a previous test's
+  // in-flight broadcast writes into the NEXT test's mirror (same session
+  // key) and flips its pane state under it.
+  await sleep(50)
   getDefaultStore().set(browserAreaMirrorsAtom, new Map())
 })
 
@@ -676,15 +728,17 @@ describe('POO-368 rule 09: 点行即右栏预览（Q8）', () => {
     const name = screen.getByTestId('pc-asset-name-a-1')
 
     // Word-selection drag: the press and the (pseudo-element covered) release
-    // land far apart — the displacement guard skips the activation.
+    // land far apart — the displacement guard skips the activation. FIX3 批六
+    // (P2-8): `detail: 1` — a REAL mouse click's event.detail (happy-dom's
+    // fireEvent default of 0 is the KEYBOARD activation shape now).
     fireEvent.mouseDown(name, { clientX: 10, clientY: 10 })
-    fireEvent.click(name, { clientX: 90, clientY: 14 })
+    fireEvent.click(name, { clientX: 90, clientY: 14, detail: 1 })
     await act(async () => { await sleep(40) })
     expect(harness.openFileCalls).toHaveLength(0)
 
     // A clean click still activates.
     fireEvent.mouseDown(name, { clientX: 10, clientY: 10 })
-    fireEvent.click(name, { clientX: 11, clientY: 10 })
+    fireEvent.click(name, { clientX: 11, clientY: 10, detail: 1 })
     await waitFor(() => expect(harness.openFileCalls).toHaveLength(1))
   })
 
@@ -698,7 +752,9 @@ describe('POO-368 rule 09: 点行即右栏预览（Q8）', () => {
     window.getSelection = () => ({ toString: () => 'selected words' }) as Selection
     try {
       fireEvent.mouseDown(name, { clientX: 10, clientY: 10 })
-      fireEvent.click(name, { clientX: 11, clientY: 10 })
+      // FIX3 批六 (P2-8): a real mouse click rides detail 1 (detail 0 is the
+      // keyboard shape now and passes the guards by design).
+      fireEvent.click(name, { clientX: 11, clientY: 10, detail: 1 })
       await act(async () => { await sleep(40) })
       expect(harness.openFileCalls).toHaveLength(0)
     } finally {
@@ -785,6 +841,10 @@ describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
     await waitFor(() => expect(harness.setCollapsedCalls).toEqual([
       { sessionId: 'sess-9', collapsed: true },
     ]))
+    // FIX3 批六: the broadcast lands a beat later — wait for the mirrored
+    // truth (the row's activation outline clears) before the next step, as
+    // the real flow does.
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
 
     // ANY close (the × here) restores the pane — the mutex's own collapse is
     // what gets undone.
@@ -804,6 +864,8 @@ describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
 
     fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
     await waitFor(() => expect(harness.setCollapsedCalls.some((call) => call.collapsed === true)).toBe(true))
+    // FIX3 批六: wait for the collapse broadcast to land before closing.
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
 
     // Switching to 文件 re-targets the list → the detail closes → restore.
     fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
@@ -904,5 +966,241 @@ describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ +
     fireEvent.click(screen.getByTestId('pc-stale-retry'))
     await waitFor(() => expect(screen.queryByTestId('pc-stale-banner')).toBeNull(), { timeout: 3000 })
     expect(harness.listCalls.filter((call) => call.processing === 'failed').length).toBeGreaterThanOrEqual(2)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// FIX3 修复批六 — P1-3 / P1-4 / P2-7 / P2-10 / P2-12 / P2-13.
+// ---------------------------------------------------------------------------
+
+describe('FIX3 批六 (P1-3): 事实借用的降权只压需要事实的视图', () => {
+  it('facts 借用在途时切「文件」→ 列表立即恢复正常（不被禁用 hook 的降权旗锁死）', async () => {
+    const harness = makeHarness({ factEntries: [FACT_ENTRY], factsDelayMs: 400 })
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+    // The initial facts read must land BEFORE the search re-keys (a
+    // key-change over an empty cache is a plain load, not a borrow).
+    await screen.findByTestId('pc-fact-row-entry-e-1')
+
+    // The search re-keys BOTH hooks: assets land instantly, the facts read
+    // is held 400ms — the cached facts rows borrow DEGRADED meanwhile.
+    fireEvent.change(screen.getByTestId('pc-search'), { target: { value: 'File' } })
+    await waitFor(() => expect(harness.listCalls.at(-1)).toMatchObject({ q: 'File' }), { timeout: 3000 })
+    await waitFor(() => expect(screen.getByTestId('pc-list').className).toContain('opacity-60'), { timeout: 3000 })
+    expect(screen.getByTestId('pc-list').getAttribute('aria-busy')).toBe('true')
+
+    // 切「文件」 while the facts borrow is still in flight: the list returns
+    // to normal weight IMMEDIATELY (pre-fix the disabled facts hook's stale
+    // `isDegraded` kept the file list locked inert).
+    fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
+    await waitFor(() => expect(screen.getByTestId('pc-list').className).not.toContain('opacity-60'), { timeout: 3000 })
+    expect(screen.getByTestId('pc-list').getAttribute('aria-busy')).toBeNull()
+
+    // The held facts answer lands later — the file list stays normal.
+    await act(async () => { await sleep(500) })
+    expect(screen.getByTestId('pc-list').className).not.toContain('opacity-60')
+    expect(screen.getByTestId('pc-asset-row-a-1')).toBeTruthy()
+  })
+})
+
+describe('FIX3 批六 (P1-4): 恢复方向竞态 — 「参考了」跳转重开详情，右栏按最近动作重新收栏', () => {
+  it('详情 A 开着跳事实 B：详情保持 B、收栏重发（修复前：右栏在 B 下展开，或 B 被关掉）', async () => {
+    setAreaMirror('sess-9')
+    const entryB = { ...FACT_ENTRY, id: 'e-2', title: '节奏口径' }
+    const harness = makeHarness({ factEntries: [FACT_ENTRY, entryB] })
+    const { rerender } = renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    // Detail A opens → the pane collapses (the mutex) — and the broadcast
+    // lands (the async one-beat mock).
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+
+    // The 「参考了」 jump to fact B: it closes the detail (the mutex sends
+    // the restore) and re-opens it on B once the list settles — all before
+    // the restore's broadcast lands.
+    rerender({ sessionId: 'sess-9', initialEntryId: { id: 'e-2' } })
+
+    await waitFor(() => expect(screen.getByTestId('pc-fact-detail-title').textContent).toContain('节奏口径'), { timeout: 3000 })
+    // The restore lands under the RE-OPENED detail: the detail is the most
+    // recent action — the mutex re-sends the collapse (never closes B).
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([
+      { sessionId: 'sess-9', collapsed: true },
+      { sessionId: 'sess-9', collapsed: false },
+      { sessionId: 'sess-9', collapsed: true },
+    ]), { timeout: 3000 })
+    expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy()
+    expect(screen.getByTestId('pc-fact-detail-title').textContent).toContain('节奏口径')
+  })
+})
+
+describe('FIX3 批六 (P2-7): stale 条与 error 条同门控', () => {
+  it('facts 的 stale 条不悬挂在「文件」视图', async () => {
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-1')
+    await screen.findByTestId('pc-fact-row-entry-e-1')
+
+    // Only the FACTS revalidation fails over kept data — the staleness bar
+    // shows while facts are wanted (rule 13⑦).
+    harness.factsFailuresLeft = 1
+    fireEvent.change(screen.getByTestId('pc-search'), { target: { value: 'File' } })
+    await screen.findByTestId('pc-stale-banner', {}, { timeout: 3000 })
+    expect(screen.getByTestId('pc-asset-row-a-1')).toBeTruthy()
+
+    // 切「文件」: facts are no longer wanted — the disabled hook's stale
+    // flag must stop gating the banner (the error bar's exact gate).
+    fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
+    await waitFor(() => expect(screen.queryByTestId('pc-stale-banner')).toBeNull(), { timeout: 3000 })
+  })
+})
+
+describe('FIX3 批六 (P2-10): 互斥边角三条', () => {
+  it('a) 镜像未到时开详情 → 镜像首到（expanded）补发收栏而非关详情', async () => {
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+    expect(harness.setCollapsedCalls).toHaveLength(0)
+
+    // The detail opens while NO mirror exists (the area has not reported).
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+    await act(async () => { await sleep(40) })
+    expect(harness.setCollapsedCalls).toHaveLength(0)
+
+    // The mirror's FIRST arrival reads expanded — the detail's yield was
+    // never sent, so it is sent NOW, and the detail stays (pre-fix the
+    // arrival was misread as a user re-expand and closed the detail).
+    setAreaMirror('sess-9')
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
+    expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy()
+  })
+
+  it('b) 带详情切会话：原会话互斥收起的栏恢复，新会话镜像首到再收栏', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    const { rerender } = renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+
+    // Switching the session with the detail open: the OLD session's mutex
+    // collapse is undone — the pane must not stay collapsed by a mutex that
+    // no longer owns it.
+    rerender({ sessionId: 'sess-10' })
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([
+      { sessionId: 'sess-9', collapsed: true },
+      { sessionId: 'sess-9', collapsed: false },
+    ]))
+
+    // The new session's mirror arrives expanded — the (still open) detail
+    // wins and the new pane collapses.
+    setAreaMirror('sess-10')
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([
+      { sessionId: 'sess-9', collapsed: true },
+      { sessionId: 'sess-9', collapsed: false },
+      { sessionId: 'sess-10', collapsed: true },
+    ]))
+    expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy()
+  })
+
+  it('c) compact 开着详情切宽屏：收栏而非关详情', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    const { rerender } = renderLibrary(harness, 'user-a', { sessionId: 'sess-9', compact: true })
+    await screen.findByTestId('pc-fact-row-entry-e-1')
+
+    // The compact overlay form — the mutex never participates.
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-overlay')).toBeTruthy())
+    await act(async () => { await sleep(40) })
+    expect(harness.setCollapsedCalls).toHaveLength(0)
+
+    // Widening with the detail open: the detail's yield was never sent (the
+    // mutex was compact-exempt) — the PANE yields, not the detail (pre-fix
+    // the wide re-judge closed the detail instead).
+    rerender({ sessionId: 'sess-9', compact: false })
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+    expect(screen.queryByTestId('pc-facts-detail-overlay')).toBeNull()
+  })
+})
+
+describe('FIX3 批六 (P2-12): rule 13⑤ 首载骨架行', () => {
+  it('首载（无借用内容）渲染 5 条固定行高骨架行，而非「加载中」文字', async () => {
+    const harness = makeHarness({ listDelayMs: 250 })
+    renderLibrary(harness)
+    const loading = await screen.findByTestId('pc-loading')
+    expect(loading.children).toHaveLength(5)
+    for (const child of Array.from(loading.children)) {
+      expect(child.className).toContain('animate-pulse')
+      expect(child.className).toContain('h-[52px]')
+      expect(child.className).toContain('rounded-[10px]')
+    }
+    // No 「加载中」 text — the skeleton IS the status face (role=status stays).
+    expect(loading.textContent).toBe('')
+    await waitFor(() => expect(screen.queryByTestId('pc-loading')).toBeNull(), { timeout: 3000 })
+    await screen.findByTestId('pc-asset-row-a-1')
+  })
+})
+
+describe('FIX3 批六 (P2-13): 互斥与跳转的断言缺口', () => {
+  it('栏重现（用户自行展开）→ 详情让位；用户展开不被重发的 IPC 覆盖', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }]))
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+
+    // The user expands the pane under the open detail — the pane is the
+    // most recent action: the detail yields (栏重现→关详情).
+    setAreaMirror('sess-9', { collapsed: false })
+    await waitFor(() => expect(screen.queryByTestId('pc-facts-detail-column')).toBeNull())
+    await act(async () => { await sleep(60) })
+    // …and the mutex neither re-collapses nor sends a redundant restore —
+    // the user's own expand is not overridden.
+    expect(harness.setCollapsedCalls).toEqual([{ sessionId: 'sess-9', collapsed: true }])
+  })
+
+  it('facts 校对在途的「参考了」跳转不永久等待（isValidating 单独翻转即清闸）', async () => {
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    const { rerender } = renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-1')
+    await screen.findByTestId('pc-fact-row-entry-e-1')
+
+    // A settled search seeds both caches; the jump then resets it — the
+    // cleared facts key revalidates from CACHE (isValidating alone marks
+    // that pass, never `loading`), so the settle gate must clear on it.
+    fireEvent.change(screen.getByTestId('pc-search'), { target: { value: 'zz' } })
+    await waitFor(() => expect(harness.listCalls.at(-1)).toMatchObject({ q: 'zz' }), { timeout: 3000 })
+    await act(async () => { await sleep(120) })
+
+    rerender({ initialEntryId: { id: 'e-1' } })
+    // The anti-starvation pin: the settle gate (awaitFactsSettleRef) must
+    // clear on the silent revalidation's isValidating flip — whichever path
+    // then resolves (the cached list hit or the direct pcGetEntry fallback,
+    // depending on which list snapshot the gate clears against), the detail
+    // OPENS instead of waiting forever.
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy(), { timeout: 3000 })
+    await waitFor(() => expect(screen.getByTestId('pc-fact-detail-title').textContent.length).toBeGreaterThan(0), { timeout: 3000 })
+  })
+
+  it('打开详情后焦点留在行上（详情列不抢焦点）', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-fact-row-entry-e-1')
+
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('pc-fact-row-entry-e-1')
   })
 })

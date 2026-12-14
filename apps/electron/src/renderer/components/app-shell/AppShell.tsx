@@ -2199,11 +2199,12 @@ function AppShellContent({
   // state (not atoms), so this bridge writes the suspension atom; the
   // unmount cleanup resets it. Left mounted, the pane reacts through
   // rightPaneSurfaceFoldedAtom / rightPaneSuspendedAtom.
-  // POO-368 U2 复查 (P2-4): the FOURTH overlay surface — the TabShell-level
-  // global settings face (账户菜单 / ⌘, / 原生菜单 entry) — also lifts this
-  // source. Its flag lives in TabShell (above every tab), so TabShell writes
-  // this same atom from its own effect; each writer only asserts its own
-  // fact and resets on its own unmount.
+  // FIX3 复查 (P1-5): this atom is now exclusively AppShell's overlays —
+  // the TabShell-level global settings face (账户菜单 / ⌘, / 原生菜单
+  // entry) writes its OWN `rightPaneGlobalSettingsSuspendAtom` (OR-ed into
+  // the summaries). The two bridges used to share THIS atom and their
+  // "reset on cleanup" writes clobbered each other (skills view open +
+  // settings opened/closed unfolded the pane under the still-open view).
   const rightPaneProjectOverlayOpen =
     projectSkillsViewOpen
     || projectPromptsViewOpen

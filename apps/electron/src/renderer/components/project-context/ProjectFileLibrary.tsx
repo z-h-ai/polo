@@ -816,7 +816,32 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   // overlay form never participates.
   const mutexCollapsedPaneRef = React.useRef(false)
   const pendingPaneCollapseRef = React.useRef(false)
+  // FIX3 复查 (P1-4): set when the mutex SENDS a restore; cleared when the
+  // mirror is observed `collapsed === false`. While it is up, a detail that
+  // re-opens (a 「参考了」 jump re-opened the wide column after the close that
+  // triggered the restore) is the most recent action — the landing re-sends
+  // the collapse instead of closing the detail (the old code left the pane
+  // expanding under the open detail, or closed the re-opened detail).
+  const pendingPaneRestoreRef = React.useRef(false)
+  // FIX3 复查 (P2-10): per-handover bookkeeping — the session that owns the
+  // mutex collapse (also read by the unmount cleanup), the compact state on
+  // the previous run (compact→wide hand-off), and whether this session's
+  // mirror has EVER been observed (the first arrival must not read as a
+  // user re-expand).
+  const mutexSessionRef = React.useRef<string | null>(null)
+  const prevCompactRef = React.useRef(isCompactMode)
+  const mirrorObservedRef = React.useRef(false)
   const prevDetailOpenRef = React.useRef(false)
+  // FIX3 复查 (P2-10 b): the library remounts on a session switch (the
+  // AppShell keys it) — with OUR mutex collapse still up the old session's
+  // pane would stay collapsed forever. The cleanup undoes it. (The ref is
+  // read into a local first — narrowing does not cross the closure.)
+  React.useEffect(() => () => {
+    const session = mutexSessionRef.current
+    if (mutexCollapsedPaneRef.current && session) {
+      void window.electronAPI?.browserArea?.setCollapsed?.({ sessionId: session, collapsed: false })?.catch(() => {})
+    }
+  }, [])
   React.useEffect(() => {
     const justOpened = detailOpen && !prevDetailOpenRef.current
     const justClosed = !detailOpen && prevDetailOpenRef.current
@@ -824,20 +849,62 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     if (!sessionId) return
     const paneCollapsed = areaMirror?.info.collapsed
     const popoutOpen = (areaMirror?.info.popout ?? null) !== null
+    const compactToWide = prevCompactRef.current && !isCompactMode
+    prevCompactRef.current = isCompactMode
+    // P2-10 b) (prop-change variant): the session switched while the mutex
+    // held the OLD session's pane — restore it before judging the new one.
+    const mutexSessionSwitched = mutexSessionRef.current !== null && mutexSessionRef.current !== sessionId
+    if (mutexSessionSwitched) {
+      const previousSession = mutexSessionRef.current
+      if (mutexCollapsedPaneRef.current && previousSession) {
+        mutexCollapsedPaneRef.current = false
+        pendingPaneRestoreRef.current = false
+        void window.electronAPI?.browserArea?.setCollapsed?.({ sessionId: previousSession, collapsed: false })?.catch(() => {})
+      }
+      pendingPaneCollapseRef.current = false
+    }
+    mutexSessionRef.current = sessionId
+    const mirrorFirstArrival = areaMirror !== null && !mirrorObservedRef.current
+    mirrorObservedRef.current = areaMirror !== null
     if (paneCollapsed === true) pendingPaneCollapseRef.current = false
+    const restoreLanded = paneCollapsed === false && pendingPaneRestoreRef.current
+    if (paneCollapsed === false) pendingPaneRestoreRef.current = false
     // The detail closed: undo OUR collapse — but only when the pane really
-    // still is collapsed (a user re-expand already did the work).
+    // still is collapsed (a user re-expand already did the work). The
+    // restore is TRACKED (P1-4): if the detail re-opens before the mirrored
+    // truth lands, the landing re-judges by the most recent action.
     if (justClosed) {
       if (mutexCollapsedPaneRef.current) {
         mutexCollapsedPaneRef.current = false
         if (paneCollapsed === true) {
+          pendingPaneRestoreRef.current = true
           void window.electronAPI?.browserArea?.setCollapsed?.({ sessionId, collapsed: false })?.catch(() => {})
         }
       }
       return
     }
     if (isCompactMode || popoutOpen) return
-    if (justOpened && paneCollapsed === false) {
+    if (restoreLanded) {
+      // P1-4: OUR restore landed — the detail re-opened meanwhile (the
+      // 「参考了」 jump), so the detail is the most recent action: re-send
+      // the collapse. Never closeDetail here (the landing is not a user
+      // re-expand).
+      if (detailOpen) {
+        mutexCollapsedPaneRef.current = true
+        pendingPaneCollapseRef.current = true
+        void window.electronAPI?.browserArea?.setCollapsed?.({ sessionId, collapsed: true })?.catch(() => {})
+      }
+      return
+    }
+    if (
+      detailOpen
+      && paneCollapsed === false
+      && (justOpened || compactToWide || mutexSessionSwitched || mirrorFirstArrival)
+    ) {
+      // P2-10 a)/b)/c): the detail's yield was never sent (the mirror was
+      // absent at open, the session handed over, or the mutex was compact-
+      // exempt) — the DETAIL is the most recent action: collapse the pane
+      // rather than punishing the detail.
       mutexCollapsedPaneRef.current = true
       pendingPaneCollapseRef.current = true
       void window.electronAPI?.browserArea?.setCollapsed?.({ sessionId, collapsed: true })?.catch(() => {})
@@ -861,7 +928,11 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   // rule stops into a static highlight bar (rule 17⑥).
   const listValidating = isValidating || (factsWanted && facts.isValidating)
   const listValidatingSince = isValidating ? validatingSince : facts.isValidating ? facts.validatingSince : null
-  const listDegraded = isDegraded || facts.isDegraded
+  // FIX3 复查 (P1-3): the FACTS hook's borrow flag must not degrade the
+  // list once no view needs facts (切到「文件」) — a disabled hook keeps its
+  // last `isDegraded`, and the un-gated OR locked the whole file list inert
+  // behind a borrow that no longer applies to it.
+  const listDegraded = isDegraded || (factsWanted && facts.isDegraded)
   const [progressLineVisible, setProgressLineVisible] = React.useState(false)
   React.useEffect(() => {
     if (!listValidating || listValidatingSince == null) {
@@ -1039,6 +1110,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       // POO-368 rule 09: the activation outline, derived from the pane mirror
       // (the file whose tab the expanded pane shows).
       activeInPane={activePaneAssetId === asset.id}
+      // FIX3 复查 (P1-2): the borrow-degraded state reaches the row so its
+      // click entry can stand down with the list's pointer-events:none.
+      degraded={listDegraded}
       busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
       canManage={canManage}
       // POO-261 D4: replace and per-file retry are member actions now
@@ -1262,9 +1336,12 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
               </div>
             )}
 
-            {/* POO-368 rule 13⑦: the revalidation failed but the kept data
-                stays — the inline staleness bar with the retry. */}
-            {(staleError || facts.staleError) && (
+            {/* POO-368 rule 13⑦ + FIX3 复查 (P2-7): the revalidation failed
+                but the kept data stays — the inline staleness bar with the
+                retry. The facts half is gated like the error bar above: a
+                stale flag carried by the disabled facts hook must not hang
+                over the 文件 view. */}
+            {(staleError || (factsWanted && facts.staleError)) && (
               <div
                 className="flex flex-wrap items-center gap-2 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600"
                 role="status"
@@ -1285,11 +1362,21 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
               </div>
             )}
 
-            {/* Loading / empty / list — the three required faces. */}
+            {/* Loading / empty / list — the three required faces. FIX3 复查
+                (rule 13⑤ 骨架行): the first load (no borrowed content to
+                show) renders fixed-height skeleton rows instead of the
+                「加载中」 text — same rhythm as the rows they become; the
+                global reduced-motion rule stops the pulse. */}
             {pendingLoad && visibleRowCount === 0 && (
-              <p className="py-6 text-center text-[13px] text-muted-foreground" role="status" data-testid="pc-loading">
-                {t('projectContext.library.loading')}
-              </p>
+              <div className="flex flex-col gap-1.5 py-1" role="status" data-testid="pc-loading">
+                {Array.from({ length: 5 }, (_, index) => (
+                  <div
+                    key={index}
+                    aria-hidden="true"
+                    className="h-[52px] animate-pulse rounded-[10px] bg-foreground/[0.04]"
+                  />
+                ))}
+              </div>
             )}
 
             {!pendingLoad && visibleRowCount === 0 && !errorKey && !(factsWanted && facts.errorKey) && (

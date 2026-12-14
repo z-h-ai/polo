@@ -56,6 +56,7 @@ import { CanvasPaneCard } from './CanvasPane'
 import { KEYS, set as setStored } from '@/lib/local-storage'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
 import {
+  rightPaneGlobalSettingsSuspendAtom,
   rightPaneProjectOverlaySuspendAtom,
   rightPaneSuspendedAtom,
   rightPaneSurfaceFoldedAtom,
@@ -673,7 +674,10 @@ export function useRightPaneReturnVisibility(options: RightPaneReturnVisibilityO
       const areaSessionId = mirror.info.sessionId
       const decision = resolveRightPaneReturnVisibility({
         poloSurfaceVisible: !store.get(rightPaneSurfaceHiddenSuspendAtom),
-        projectOverlayOpen: store.get(rightPaneProjectOverlaySuspendAtom),
+        // FIX3 复查 (P1-5): the overlay fact is the OR of BOTH source-C
+        // atoms since the global-settings face got its own atom.
+        projectOverlayOpen: store.get(rightPaneProjectOverlaySuspendAtom)
+          || store.get(rightPaneGlobalSettingsSuspendAtom),
         selectedSessionId: optionsRef.current.currentSessionId,
         areaSessionId,
       })

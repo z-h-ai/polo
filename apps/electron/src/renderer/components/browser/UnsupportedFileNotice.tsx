@@ -26,6 +26,12 @@ import { getFileManagerName } from '@/lib/platform'
 export interface UnsupportedFileNoticeProps {
   /** The local path the primary exit opens with the default app. */
   path: string
+  /** FIX3 复查 (P1-1): override for the primary exit's click. The
+   * not-previewable PROJECT tab's explanation page passes one — its `path`
+   * is an unbound `polo-ref://` marker that validateFilePath would reject,
+   * so the caller fetches the local copy first and opens the fetched
+   * ABSOLUTE path. Absent → the default `onOpenFileExternal(path)`. */
+  onOpen?: () => void
   /** The 「下载到本机」 action (POO-261's fetch-to-local). Omitted → the
    * reveal action renders as the second exit instead. */
   onDownload?: () => void
@@ -35,7 +41,7 @@ export interface UnsupportedFileNoticeProps {
   testIdPrefix: string
 }
 
-export function UnsupportedFileNotice({ path, onDownload, testId, testIdPrefix }: UnsupportedFileNoticeProps) {
+export function UnsupportedFileNotice({ path, onOpen, onDownload, testId, testIdPrefix }: UnsupportedFileNoticeProps) {
   const { t } = useTranslation()
   const platform = usePlatform()
   return (
@@ -50,7 +56,13 @@ export function UnsupportedFileNotice({ path, onDownload, testId, testIdPrefix }
         <button
           type="button"
           data-testid={`${testIdPrefix}-open-default-app`}
-          onClick={() => platform.onOpenFileExternal?.(path)}
+          onClick={() => {
+            if (onOpen) {
+              onOpen()
+              return
+            }
+            platform.onOpenFileExternal?.(path)
+          }}
           className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           <ExternalLink className="size-3.5" aria-hidden="true" />

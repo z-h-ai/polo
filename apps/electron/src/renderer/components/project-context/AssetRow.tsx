@@ -118,14 +118,26 @@ export interface AssetRowProps extends AssetRowActionHandlers {
    */
   highlight?: boolean
   /**
-   * POO-368 rule 09 (Q8): the ACTIVATION outline, derived by the caller from
-   * the right-pane mirror — true only while THIS file's preview tab is the
-   * area's active tab AND the pane is expanded (a tab close/switch or a pane
-   * collapse clears it from the caller side). Accent-colored and inset so it
-   * reads apart from the 「参考了」 info highlight's outward ring (rule 17 ④:
-   * the outline is instant — it rides no transition).
+   * POO-368 rule 09 (Q8): the ACTIVATION highlight, derived by the caller
+   * from the right-pane mirror — true only while THIS file's preview tab is
+   * the area's active tab AND the pane is expanded (a tab close/switch or a
+   * pane collapse clears it from the caller side). FIX3 复查 (P2-9): it is a
+   * `ring` (box-shadow) so it can coexist VISIBLY with the 「参考了」 info
+   * highlight's `outline` — the two used to fight over the one outline
+   * property and only the later class survived. Inset accent ring, instant
+   * (rule 17 ④: it rides no transition).
    */
   activeInPane?: boolean
+  /**
+   * FIX3 复查 (P1-2): the borrow-degraded state from the caller (the list's
+   * `listDegraded`). The row is INERT — `pointer-events:none` inherits into
+   * every child (the name button's row-spanning ::after included), the row
+   * carries `aria-busy` + `data-degraded`, and the click handler returns
+   * before anything fires. Previously the name button's
+   * `after:pointer-events-auto` re-enabled hit-testing on the spanning
+   * pseudo-element, so a degraded row still opened previews.
+   */
+  degraded?: boolean
 }
 
 export function AssetRow({
@@ -139,6 +151,7 @@ export function AssetRow({
   prepTimedOut = false,
   highlight = false,
   activeInPane = false,
+  degraded = false,
   onRecheck,
   onPreview,
   onDownload,
@@ -199,14 +212,17 @@ export function AssetRow({
         'relative flex items-center gap-3 rounded-[10px] border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
         busy && 'opacity-60',
         highlight && 'outline outline-2 outline-info outline-offset-2',
-        // POO-368 rule 09/17④: the activation outline is ACCENT and inset
-        // (negative offset) — apart from the info highlight's outward ring,
-        // and instant (only colors transition on this row).
-        activeInPane && 'outline outline-2 outline-accent outline-offset-[-2px]',
+        // POO-368 rule 09/17④ + FIX3 复查 (P2-9): the activation highlight
+        // is an INSET ACCENT ring (box-shadow) — the 「参考了」 info outline
+        // keeps the outline property, so when both ride the same row each
+        // stays visible instead of the later class winning.
+        activeInPane && 'ring-2 ring-accent',
       )}
       data-testid={`pc-asset-row-${asset.id}`}
       data-highlighted={highlight ? 'true' : undefined}
       data-active-in-pane={activeInPane ? 'true' : undefined}
+      data-degraded={degraded ? 'true' : undefined}
+      aria-busy={degraded ? 'true' : undefined}
       data-confirmed={currentConfirmed ? 'true' : 'false'}
       data-processing={asset.current.processing}
     >
@@ -226,6 +242,15 @@ export function AssetRow({
               type="button"
               onMouseDown={(event) => { namePointerDownRef.current = { x: event.clientX, y: event.clientY } }}
               onClick={(event) => {
+                // FIX3 复查 (P1-2): a degraded (borrowed) row never activates.
+                if (degraded) return
+                // FIX3 复查 (P2-8): a KEYBOARD activation (Enter/Space fires
+                // click with detail 0) has no mousedown pair — pass it
+                // straight through instead of tripping the drag guards.
+                if (event.detail === 0) {
+                  onPreview?.(asset)
+                  return
+                }
                 const down = namePointerDownRef.current
                 namePointerDownRef.current = null
                 if (down && Math.abs(event.clientX - down.x) + Math.abs(event.clientY - down.y) > 4) return
@@ -236,8 +261,11 @@ export function AssetRow({
               // The ::after overlays the WHOLE row (containing block = the
               // positioned row div); the row-end controls stay above it via
               // their own `relative`, and their clicks never reach the name
-              // button. Keyboard focus keeps the standard visible ring.
-              className="min-w-0 cursor-pointer truncate text-left text-[13px] font-medium text-foreground after:pointer-events-auto after:absolute after:inset-0 after:rounded-[10px] after:content-[''] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              // button. Keyboard focus keeps the standard visible ring. NO
+              // `after:pointer-events-auto` — the pseudo-element must inherit
+              // the caller's degraded `pointer-events:none` (P1-2), which the
+              // explicit auto used to defeat.
+              className="min-w-0 cursor-pointer truncate text-left text-[13px] font-medium text-foreground after:absolute after:inset-0 after:rounded-[10px] after:content-[''] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {asset.name}
             </button>

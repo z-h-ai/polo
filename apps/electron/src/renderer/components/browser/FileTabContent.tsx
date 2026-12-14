@@ -39,6 +39,7 @@ import { Code } from 'lucide-react'
 import { toast } from 'sonner'
 import { CodeBlock, classifyFile, isPreviewableFileName, usePlatform } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
+import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
@@ -141,11 +142,13 @@ export function FileTabContent({
 /**
  * POO-368 rule 10: the not-previewable PROJECT file's explanation page — the
  * unified face (UnsupportedFileNotice) with the project tab's REAL exits.
- * 「用默认应用打开」 opens the bound local copy when the tab carries one (an
- * unbound `polo-ref://` marker cannot open — the download exit binds it
- * instead); 「下载到本机」 is the production pcFetchProjectFile call (the
- * same RPC the row menu runs, with the explicit click as the size
- * confirmation), answered by the fetched-to-local toast.
+ * 「用默认应用打开」 rides the production pcFetchProjectFile fetch and opens
+ * the fetched ABSOLUTE path (FIX3 复查 P1-1: the tab's `polo-ref://` marker
+ * was being handed to openFileExternal as a path — validateFilePath rejected
+ * it, so the primary button failed EVERY time; an oversized grant answers
+ * `needsConfirm` and the shared large-file dialog confirms before the
+ * retry); 「下载到本机」 is the same RPC with the explicit click as the
+ * size confirmation (D5), answered by the fetched-to-local toast.
  */
 function UnsupportedProjectPreviewFace({ tab, sessionId, workspaceId }: {
   tab: BrowserAreaTabInfo
@@ -153,7 +156,10 @@ function UnsupportedProjectPreviewFace({ tab, sessionId, workspaceId }: {
   workspaceId?: string | null
 }) {
   const { t } = useTranslation()
+  const platform = usePlatform()
+  const { requestConfirm, confirmElement } = useConfirmDialog()
   const file = tab.file?.state === 'project' ? tab.file : null
+  const canFetch = !!workspaceId && !!file?.productSpaceId && !!file.projectId
   const fetchToLocal = useCallback(() => {
     if (!workspaceId || !file?.productSpaceId || !file.projectId) return
     void window.electronAPI?.pcFetchProjectFile?.({
@@ -181,13 +187,61 @@ function UnsupportedProjectPreviewFace({ tab, sessionId, workspaceId }: {
     })
   }, [workspaceId, file, sessionId, t])
 
+  // The primary exit: fetch the local copy (honoring the oversized gate),
+  // then hand the ABSOLUTE path to the platform bridge — the marker URL
+  // itself is never opened.
+  const openExternal = useCallback(() => {
+    // Destructure first: the closure below needs the narrowed locals (TS
+    // does not carry optional-chain narrowing into nested functions).
+    const productSpaceId = file?.productSpaceId
+    const projectId = file?.projectId
+    if (!workspaceId || !productSpaceId || !projectId) return
+    const fetch = (largeFileConfirmed: boolean) => window.electronAPI?.pcFetchProjectFile?.({
+      workspaceId,
+      productSpaceId,
+      projectId,
+      ...(sessionId ? { sessionId } : {}),
+      assetId: file.assetId,
+      ...(largeFileConfirmed ? { largeFileConfirmed: true } : {}),
+    })
+    void (async () => {
+      try {
+        const first = await fetch(false)
+        if (!first) return
+        let result = first
+        if ('needsConfirm' in result) {
+          const confirmed = await requestConfirm({
+            testId: 'browser-area-file-open-large-confirm',
+            title: t('browserArea.file.largeTitle', { size: Math.ceil(result.sizeBytes / 1_000_000) }),
+            description: t('browserArea.file.largeBody'),
+            confirmLabel: t('browserArea.file.downloadToLocal'),
+            destructive: false,
+          })
+          if (!confirmed) return
+          const retry = await fetch(true)
+          if (!retry || 'needsConfirm' in retry) throw new Error('unexpected needsConfirm after confirmation')
+          result = retry
+        }
+        platform.onOpenFileExternal?.(result.path)
+      } catch (error: unknown) {
+        // The row menu's shared pc_* copy — no new face for the failure.
+        toast.error(t('projectContext.errors.localFileFailed'))
+        console.error('Open-external from the explanation page failed:', error)
+      }
+    })()
+  }, [workspaceId, file, sessionId, requestConfirm, platform, t])
+
   return (
-    <UnsupportedFileNotice
-      path={tab.url}
-      onDownload={file ? fetchToLocal : undefined}
-      testId="browser-area-file-unsupported-preview"
-      testIdPrefix="browser-area-file-unsupported"
-    />
+    <>
+      <UnsupportedFileNotice
+        path={tab.url}
+        onOpen={canFetch ? openExternal : undefined}
+        onDownload={file ? fetchToLocal : undefined}
+        testId="browser-area-file-unsupported-preview"
+        testIdPrefix="browser-area-file-unsupported"
+      />
+      {confirmElement}
+    </>
   )
 }
 

@@ -61,6 +61,20 @@ export const rightPaneSurfaceHiddenSuspendAtom = atom(false)
 export const rightPaneProjectOverlaySuspendAtom = atom(false)
 
 /**
+ * Source C′ — the TabShell-level GLOBAL settings face (账户菜单 / ⌘, / 原生
+ * 菜单 entry). FIX3 复查 (P1-5): AppShell's source-C bridge and TabShell's
+ * global-settings bridge used to write the SAME raw atom, each with its own
+ * "assert my fact + reset on cleanup" write — two writers on one boolean
+ * clobber each other (skills view open + global settings opened and closed
+ * ⇒ the reset wrote `false` over AppShell's `true` and the pane unfolded
+ * under the still-open skills view). Each writer now owns its own atom; the
+ * derived summaries below OR them. `rightPaneProjectOverlaySuspendAtom`
+ * keeps meaning exactly AppShell's overlays (skills / prompts / navState
+ * settings) — TabShell no longer writes it.
+ */
+export const rightPaneGlobalSettingsSuspendAtom = atom(false)
+
+/**
  * POO-368 U2 derived summary — ANY source suspends the native hosts: the
  * content slot unmounts (`RightSidebarPane`'s `{!suspended && …}` path) and
  * the unembed runs the area tab's park lifecycle (decision A: unembed of an
@@ -69,7 +83,8 @@ export const rightPaneProjectOverlaySuspendAtom = atom(false)
 export const rightPaneSuspendedAtom = atom((get) =>
   get(rightPaneNativeSuspendAtom)
   || get(rightPaneSurfaceHiddenSuspendAtom)
-  || get(rightPaneProjectOverlaySuspendAtom),
+  || get(rightPaneProjectOverlaySuspendAtom)
+  || get(rightPaneGlobalSettingsSuspendAtom),
 )
 
 /**
@@ -80,7 +95,9 @@ export const rightPaneSuspendedAtom = atom((get) =>
  * pane at its width (现状) and only withdraws the native views.
  */
 export const rightPaneSurfaceFoldedAtom = atom((get) =>
-  get(rightPaneSurfaceHiddenSuspendAtom) || get(rightPaneProjectOverlaySuspendAtom),
+  get(rightPaneSurfaceHiddenSuspendAtom)
+  || get(rightPaneProjectOverlaySuspendAtom)
+  || get(rightPaneGlobalSettingsSuspendAtom),
 )
 
 // ---------------------------------------------------------------------------
@@ -95,13 +112,14 @@ export const rightPaneSurfaceFoldedAtom = atom((get) =>
 // presentation (pane re-embeds); foreign → silent (the suspension channel
 // keeps the views parked) + a toast with a 「前往」 action.
 //
-// P2 (U2 复查): foreign is STRICTLY the spec's surfaces — 首页 / 别的项目 /
-// 空间应用, the ones that HIDE the polo/project surface (source B). A project
-// sub-view overlay (source C: skills / prompts / settings route) is a view
-// INSIDE the owning project's surface — a return under it takes the owning
+// P2 (U2 复查, FIX3 裁决改): foreign is STRICTLY the spec's surfaces — 首页 /
+// 别的项目 / 空间应用, the ones that HIDE the polo/project surface (source B).
+// The SESSION dimension is judged first: another conversation's return is
+// foreign even under a project sub-view overlay (source C). A return under an
+// overlay with the area's conversation STILL selected takes the owning
 // branch (no toast, no 「前往」): the main window is already in front, the
 // pane stays folded by source C until the overlay closes, then the Q6 resume
-// restores it. Pure function so all three branches are pinned by tests.
+// restores it. Pure function so all branches are pinned by tests.
 // ---------------------------------------------------------------------------
 
 export type RightPaneReturnVisibility = 'owning' | 'foreign'
@@ -109,18 +127,24 @@ export type RightPaneReturnVisibility = 'owning' | 'foreign'
 export function resolveRightPaneReturnVisibility(input: {
   /** The polo/project surface is visible (source B down). */
   poloSurfaceVisible: boolean
-  /** A project sub-view overlay is up (source C) — owning-branch treatment. */
+  /** A project sub-view overlay is up (source C) — surface-dimension guard. */
   projectOverlayOpen: boolean
   /** The conversation currently selected in the shell (null on no selection). */
   selectedSessionId: string | null
   /** The conversation the returned area belongs to. */
   areaSessionId: string
 }): RightPaneReturnVisibility {
-  if (!input.poloSurfaceVisible) return 'foreign'
-  // Overlay = a view inside the owning project's surface — never foreign
-  // (checked BEFORE the session match: the surface under the overlay is the
-  // area's home view regardless of which conversation is selected).
-  if (input.projectOverlayOpen) return 'owning'
+  // FIX3 复查裁决 (判据顺序): the SESSION dimension is judged FIRST — a
+  // session mismatch is foreign NO MATTER what covers the surface. An
+  // overlay is a view inside the owning project's surface, but it does not
+  // turn another conversation's return into an owning one (the toast's
+  // 「前往」 is exactly the exit that leaves the overlay for the area's
+  // conversation).
   if (input.selectedSessionId !== input.areaSessionId) return 'foreign'
+  // Surface dimension: a hidden surface is foreign — UNLESS a project
+  // overlay is up, which can only live INSIDE the visible surface (the
+  // overlay therefore only ever excludes the surface dimension; with the
+  // session matched the branch below is owning).
+  if (!input.poloSurfaceVisible && !input.projectOverlayOpen) return 'foreign'
   return 'owning'
 }

@@ -302,18 +302,45 @@ describe('POO-368 U2 — popout return visibility (rule 02 C)', () => {
     view.unmount()
   })
 
-  it('project overlay (source C) is NOT foreign: the return under an open overlay raises nothing and goes nowhere', async () => {
-    // P2 (U2 复查): an overlay is a view INSIDE the owning project's surface
-    // (skills / prompts / settings route) — the spec's foreign set is 首页 /
-    // 别的项目 / 空间应用 only. The pre-fix code folded the overlay into
-    // `poloSurfaceVisible=false` and toasted here; now the owning branch
-    // runs (the main window is already in front, the pane stays folded by
-    // source C until the overlay closes, then the Q6 resume restores it).
+  it('project overlay under a session MISMATCH is foreign (FIX3 裁决): the return toasts and 「前往」 exits through the overlay', async () => {
+    // FIX3 复查 (P2-11, 判据顺序裁决): the session dimension is judged
+    // FIRST — the old order let the open overlay short-circuit the session
+    // match and stayed silent for ANOTHER conversation's return. An overlay
+    // is a view inside the owning project's surface, but it does not make
+    // the area's conversation the one on screen; the toast's 「前往」 is
+    // exactly the exit that leaves the overlay for it.
     const store = createStore()
     store.set(openTabsAtom, [PROJECT_TAB])
     store.set(sessionMetaMapAtom, new Map([[SESSION, { id: SESSION, workspaceId: WS, projectId: PROJECT_ID }]]) as never)
     seedArea(store, { popout: { windowId: 99, manual: true, bounds: null } })
     const view = mount(store, 'sess-other')
+    await act(async () => {})
+    store.set(rightPaneProjectOverlaySuspendAtom, true)
+    await act(async () => {})
+
+    await returnArea(store)
+
+    expect(toastInfo).toHaveBeenCalledTimes(1)
+    expect(toastInfo.mock.calls[0]?.[0]).toBe('browserArea.window.returnedToast:项目A')
+    const action = lastToastAction()
+    expect(action).toBeTruthy()
+    action?.()
+    expect(navCalls.activate).toEqual([[PROJECT_TAB_ID]])
+    expect(navCalls.navigate).toEqual([[SESSION]])
+    expect(navCalls.expand).toEqual([[SESSION]])
+    view.unmount()
+  })
+
+  it('project overlay with the area conversation STILL selected is owning: the return raises nothing (P2 复查 kept)', async () => {
+    // The surface-dimension guard only: the overlay is a view INSIDE the
+    // owning project's surface, so a return under it with the session
+    // matched stays silent (the pane stays folded by source C until the
+    // overlay closes, then the Q6 resume restores it).
+    const store = createStore()
+    store.set(openTabsAtom, [PROJECT_TAB])
+    store.set(sessionMetaMapAtom, new Map([[SESSION, { id: SESSION, workspaceId: WS, projectId: PROJECT_ID }]]) as never)
+    seedArea(store, { popout: { windowId: 99, manual: true, bounds: null } })
+    const view = mount(store, SESSION)
     await act(async () => {})
     store.set(rightPaneProjectOverlaySuspendAtom, true)
     await act(async () => {})
