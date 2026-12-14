@@ -2548,6 +2548,7 @@
   "projectContext.saveToProject.toast.updated": "「{{name}}」已更新为新版本",
   "projectContext.saveToProject.toast.viewFiles": "去文件页查看",
   "projectContext.saveToProject.unnamedFile": "未命名",
+  "projectContext.saveToProject.uploaded": "已上传",
   "projectContext.share.description": "所选内容会沉淀到项目文件库，供整个团队使用。",
   "projectContext.share.descriptionPersonal": "所选内容会沉淀到项目文件库。",
   "projectContext.share.discardConfirm": "放弃",

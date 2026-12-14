@@ -2548,6 +2548,7 @@
   "projectContext.saveToProject.toast.updated": "「{{name}}」を新バージョンに更新しました",
   "projectContext.saveToProject.toast.viewFiles": "ファイルページで見る",
   "projectContext.saveToProject.unnamedFile": "無題",
+  "projectContext.saveToProject.uploaded": "アップロード済み",
   "projectContext.share.description": "メッセージから選択した項目がプロジェクトライブラリに整理・保存され、チーム全員が利用できます。",
   "projectContext.share.descriptionPersonal": "メッセージから選択した項目がプロジェクトライブラリに整理・保存されます。",
   "projectContext.share.discardConfirm": "破棄",

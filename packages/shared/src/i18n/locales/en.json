@@ -2548,6 +2548,7 @@
   "projectContext.saveToProject.toast.updated": "“{{name}}” updated to a new version",
   "projectContext.saveToProject.toast.viewFiles": "View in files",
   "projectContext.saveToProject.unnamedFile": "Untitled",
+  "projectContext.saveToProject.uploaded": "Uploaded",
   "projectContext.share.description": "These items from your message are distilled into the project library for the whole team.",
   "projectContext.share.descriptionPersonal": "These items from your message are distilled into the project library.",
   "projectContext.share.discardConfirm": "Discard",

@@ -2558,6 +2558,7 @@
   "projectContext.saveToProject.toast.updated": "Zaktualizowano „{{name}}” do nowej wersji",
   "projectContext.saveToProject.toast.viewFiles": "Zobacz w plikach",
   "projectContext.saveToProject.unnamedFile": "Bez nazwy",
+  "projectContext.saveToProject.uploaded": "Przesłano",
   "projectContext.share.description": "Wybrane elementy z wiadomości zostaną zachowane w bibliotece projektu dla całego zespołu.",
   "projectContext.share.descriptionPersonal": "Wybrane elementy z wiadomości zostaną zachowane w bibliotece projektu.",
   "projectContext.share.discardConfirm": "Odrzuć",

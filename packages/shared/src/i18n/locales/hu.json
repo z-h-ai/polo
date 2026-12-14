@@ -2548,6 +2548,7 @@
   "projectContext.saveToProject.toast.updated": "„{{name}}” frissítve új verzióra",
   "projectContext.saveToProject.toast.viewFiles": "Megtekintés a fájlokban",
   "projectContext.saveToProject.unnamedFile": "Névtelen",
+  "projectContext.saveToProject.uploaded": "Feltöltve",
   "projectContext.share.description": "Az üzenetedből kiválasztott elemek a csapat projektkönyvtárába vonódnak ki.",
   "projectContext.share.descriptionPersonal": "Az üzenetedből kiválasztott elemek a projekt könyvtárába vonódnak ki.",
   "projectContext.share.discardConfirm": "Elvetés",

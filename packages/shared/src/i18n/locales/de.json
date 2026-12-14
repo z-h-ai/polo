@@ -2548,6 +2548,7 @@
   "projectContext.saveToProject.toast.updated": "„{{name}}“ wurde auf eine neue Version aktualisiert",
   "projectContext.saveToProject.toast.viewFiles": "In den Dateien ansehen",
   "projectContext.saveToProject.unnamedFile": "Unbenannt",
+  "projectContext.saveToProject.uploaded": "Hochgeladen",
   "projectContext.share.description": "Diese Elemente aus deiner Nachricht werden für das ganze Team in die Projektbibliothek destilliert.",
   "projectContext.share.descriptionPersonal": "Diese Elemente aus deiner Nachricht werden in die Projektbibliothek destilliert.",
   "projectContext.share.discardConfirm": "Verwerfen",
