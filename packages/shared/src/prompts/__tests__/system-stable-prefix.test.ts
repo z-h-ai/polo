@@ -564,6 +564,18 @@ describe('config switches: contextStablePrefix / contextOnDemand (POO-354 tri-st
     }
   })
 
+  it('a corrupt bundled default fails closed to false when user config omits the key', () => {
+    // Step 3 of getContextOnDemandSetting: an unparseable config-defaults.json
+    // value (hand-edited or stale bundled file) also fails closed — never
+    // coerced ("AUTO" ≠ 'auto', 123 ≠ true).
+    for (const corrupt of ['AUTO', 123]) {
+      const { configDir } = setupSwitchFixture({
+        defaultsOverrides: { contextOnDemand: corrupt },
+      })
+      expect(runSwitchProbe(configDir)).toBe('false,false,false')
+    }
+  })
+
   it('bundled apps/electron/resources/config-defaults.json keeps contextStablePrefix on and ships the "auto" tri-state default for v0.62.0', () => {
     const bundledPath = join(import.meta.dir, '..', '..', '..', '..', '..', 'apps', 'electron', 'resources', 'config-defaults.json')
     const bundled = JSON.parse(readFileSync(bundledPath, 'utf-8')) as { defaults: Record<string, unknown> }

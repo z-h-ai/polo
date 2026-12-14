@@ -307,7 +307,13 @@ describe('resolveContextOnDemandForModel (POO-354 provider-aware routing)', () =
   it('interceptor-API gate applies to BOTH true and "auto" (google / bedrock never activate)', () => {
     expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro' })).toBe(false);
     expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro' })).toBe(false);
-    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'amazon-bedrock' }, modelId: 'pi/anthropic.claude-sonnet-4-5' })).toBe(false);
+    // A REAL catalog-resolvable bedrock model (so the gate — not an
+    // unresolvable id — is what rejects it): every amazon-bedrock model speaks
+    // bedrock-converse-stream, which the interceptor does not support.
+    const bedrockModel = getModels('amazon-bedrock')[0]!.id;
+    expect(resolvePiModelApi({ piAuthProvider: 'amazon-bedrock' }, `pi/${bedrockModel}`)).toBe('bedrock-converse-stream');
+    expect(isPiApiSupportedByInterceptor('bedrock-converse-stream')).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'amazon-bedrock' }, modelId: `pi/${bedrockModel}` })).toBe(false);
   });
 
   it('polo-space-* managed connection: verified DeepSeek leaves are on under "auto"', () => {
@@ -362,7 +368,17 @@ describe('resolveContextOnDemandForModel (POO-354 provider-aware routing)', () =
   it('standard Pi connection: anthropic / openrouter / zai providers fail closed', () => {
     expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'anthropic' }, modelId: 'pi/claude-sonnet-4-5' })).toBe(false);
     expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/deepseek/deepseek-chat' })).toBe(false);
-    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-4.5' })).toBe(false);
+    // glm-5.1 DOES resolve to openai-completions in the zai catalog, so this
+    // fails closed via the Step-5 GLM denylist, not an unresolvable API.
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1' })).toBe(false);
+  });
+
+  it('Branch A aligns strictly with resolvePiModelApi: a customEndpoint without an api falls through to Branch B', () => {
+    // resolvePiModelApi only honors customEndpoint when `api` is set; here the
+    // openrouter catalog resolves the model (gate passes), so Branch B — not
+    // Branch A — must decide: provider 'openrouter' is not 'deepseek' → off.
+    expect(resolvePiModelApi({ customEndpoint: { api: undefined }, piAuthProvider: 'openrouter' }, 'deepseek/deepseek-chat')).toBe('openai-completions');
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { customEndpoint: { api: undefined }, piAuthProvider: 'openrouter' }, modelId: 'deepseek/deepseek-chat' })).toBe(false);
   });
 
   it('explicit true overrides the GLM denylist on an interceptor-supported API', () => {
@@ -377,6 +393,35 @@ describe('resolveContextOnDemandForModel (POO-354 provider-aware routing)', () =
     expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: '' })).toBe(false);
     expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: 'deepseek//chat' })).toBe(false);
     expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: 'pi/' })).toBe(false);
+  });
+
+  it('model-id normalization boundaries (customEndpoint under "auto")', () => {
+    // Branch A (custom endpoint) answers after the interceptor gate, so these
+    // expectations are pure Steps 4-6 (normalization / denylist / allowlist).
+    const route = (modelId: string) =>
+      resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId });
+
+    // On: case-insensitive `pi/` strip + lowercase normalization, 2 segments.
+    expect(route('PI/DeepSeek/DeepSeek-Chat')).toBe(true);
+    // On: digit boundary of the DeepSeek leaf pattern (`deepseek` + digit).
+    expect(route('deepseek2')).toBe(true);
+
+    // Off: only ONE `pi/` transport prefix is stripped — the second `pi`
+    // segment is an unverified vendor, not part of the prefix.
+    expect(route('pi/pi/deepseek')).toBe(false);
+    // Off: empty segments are malformed.
+    expect(route('deepseek-chat/')).toBe(false);
+    expect(route('/deepseek-chat')).toBe(false);
+    // Off: GLM leaf inside an otherwise DeepSeek-shaped path — denylist wins.
+    expect(route('deepseek/glm-5')).toBe(false);
+    // Off: GLM vendor prefix beats a DeepSeek leaf (denylist before allowlist).
+    expect(route('z-ai/deepseek')).toBe(false);
+    expect(route('zhipu/deepseek-chat')).toBe(false);
+    expect(route('zhipuai/deepseek-chat')).toBe(false);
+    // Off: GLM leaf digit boundary (`glm` + digit).
+    expect(route('glm5')).toBe(false);
+    // Off: the DeepSeek leaf must START the leaf segment.
+    expect(route('my-deepseek')).toBe(false);
   });
 });
 

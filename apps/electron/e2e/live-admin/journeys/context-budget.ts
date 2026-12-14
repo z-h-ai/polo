@@ -79,16 +79,21 @@ function parseOnDemandFlag(v: string | undefined, name: string): OnDemandSetting
 
 /**
  * POO-354: read the tri-state contextOnDemand actually in effect for the
- * instance — the user config value when it is a valid tri-state, else the
- * bundled config-defaults.json value (same resolution order as
- * getContextOnDemandSetting), else undefined. NEVER Boolean() coercion:
- * `Boolean('auto')` would report the provider-aware 'auto' mode as plain on.
+ * instance (same resolution as getContextOnDemandSetting):
+ * 1. a user-written value that is present wins outright — a valid tri-state
+ *    passes through, a CORRUPT one fails CLOSED to false (never falls through
+ *    to the bundled default, so a typo cannot silently enable 'auto');
+ * 2. otherwise the bundled config-defaults.json value, else undefined.
+ * NEVER Boolean() coercion: `Boolean('auto')` would report the provider-aware
+ * 'auto' mode as plain on.
  */
 function readOnDemandSetting(
   userConfig: Record<string, unknown>,
   bundledDefaults: Record<string, unknown>,
 ): OnDemandSetting | undefined {
-  if (isOnDemandSetting(userConfig.contextOnDemand)) return userConfig.contextOnDemand
+  if (Object.hasOwn(userConfig, 'contextOnDemand') && userConfig.contextOnDemand !== undefined) {
+    return isOnDemandSetting(userConfig.contextOnDemand) ? userConfig.contextOnDemand : false
+  }
   const bundled = bundledDefaults.defaults as Record<string, unknown> | undefined
   if (bundled && isOnDemandSetting(bundled.contextOnDemand)) return bundled.contextOnDemand as OnDemandSetting
   return undefined
