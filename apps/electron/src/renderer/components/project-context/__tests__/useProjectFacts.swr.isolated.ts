@@ -263,3 +263,76 @@ describe('useProjectFacts SWR contracts (POO-368 U4 / rule 13)', () => {
     await waitFor(() => expect(idsOf(handles.result)).toEqual(['e-1', 'e-2']))
   })
 })
+
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-368 FIX4 — facts-side isomorphic regressions (U4 review P0-1 / P1-3).
+ * The facts family re-syncs its writes THROUGH refresh (no local fold), so
+ * a write-op refresh bumps the mutation epoch: the second write's refresh is
+ * its own wire read and the first's in-flight answer cannot revert it.
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+describe('useProjectFacts FIX4 regressions (POO-368 U4 review P0-1 / P1-3)', () => {
+  it('P0-1: a second write-op refresh never joins (nor gets reverted by) the first one\'s in-flight answer', async () => {
+    const firstGate = deferred<Record<string, unknown>>()
+    const secondGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    const { handles, listCalls } = mountFactsSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return factsResponse([entryItem('e-1'), entryItem('e-2')])
+        if (calls === 2) return firstGate.promise // write #1's re-sync
+        return secondGate.promise // write #2's own fresh read
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['e-1', 'e-2']))
+
+    // Write #1 lands server-side; the pane re-syncs (the read hangs —
+    // fire-and-forget: the refresh promise must not be awaited inside act).
+    await act(async () => { void handles.result?.refresh() })
+    expect(listCalls.length).toBe(2)
+
+    // Write #2 lands; its re-sync must be its OWN wire read — the old dedup
+    // joined write #1's still-in-flight page here (no second call, and that
+    // page then wiped write #2's effect).
+    await act(async () => { void handles.result?.refresh() })
+    await act(async () => { await sleep(10) })
+    expect(listCalls.length).toBe(3)
+
+    // The stale post-write-#1 answer lands first: discarded (older epoch).
+    firstGate.resolve(factsResponse([entryItem('e-1'), entryItem('e-2', { title: 'Entry e-2 (v2)' })]))
+    await act(async () => {})
+    // The post-write-#2 answer confirms the latest state.
+    secondGate.resolve(factsResponse([entryItem('e-1'), entryItem('e-2', { title: 'Entry e-2 (v3)' })]))
+    await act(async () => {})
+    const last = handles.result?.items[1]
+    expect(last && last.kind === 'entry' && last.entry.title).toBe('Entry e-2 (v3)')
+    expect(idsOf(handles.result)).toEqual(['e-1', 'e-2'])
+  })
+
+  it('P1-3: a load-more in flight across a view switch never lands in the new view (display or cache)', async () => {
+    const cursorGate = deferred<Record<string, unknown>>()
+    const archivedGate = deferred<Record<string, unknown>>()
+    const { handles } = mountFactsSwrHarness({
+      list: (input) => {
+        if (input.view === 'archived') return archivedGate.promise
+        if (input.cursor) return cursorGate.promise
+        return factsResponse([entryItem('e-1'), entryItem('e-2')], 'cursor-1')
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['e-1', 'e-2']))
+
+    await act(async () => { void handles.result?.loadMore() })
+    expect(handles.result?.loadingMore).toBe(true)
+    // The user switches views while the page-2 read is in flight.
+    await act(async () => { handles.result?.setView('archived') })
+    cursorGate.resolve(factsResponse([entryItem('e-3')]))
+    await act(async () => {})
+    // The abandoned page-2 never merges into the borrowed display…
+    expect(idsOf(handles.result)).toEqual(['e-1', 'e-2'])
+    // …and the archived key's cache is unpolluted: its own answer replaces.
+    archivedGate.resolve(factsResponse([entryItem('ar-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['ar-1'])
+    expect(handles.result?.loadingMore).toBe(false)
+  })
+})

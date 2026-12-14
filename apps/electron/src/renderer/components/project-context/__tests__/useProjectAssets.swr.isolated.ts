@@ -17,6 +17,9 @@ GlobalRegistrator.register()
 const { cleanup, render, act, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { useProjectAssets, __resetProjectListCachesForTests } = await import('../useProjectAssets')
+// P1-1 (FIX4): the combined production reset lives in useProjectFacts (it
+// wipes BOTH families — see resetProjectContextListCaches there).
+const { resetProjectContextListCaches } = await import('../useProjectFacts')
 
 const SCOPE = { workspaceId: 'ws-swr', productSpaceId: 'ps-1', projectId: 'pj-1' }
 const SCOPE_OTHER = { workspaceId: 'ws-swr', productSpaceId: 'ps-2', projectId: 'pj-1' }
@@ -78,25 +81,34 @@ interface AssetsSwrHarnessOptions {
   /** Answers page-1 list calls (by request shape, like the wire does). */
   list?: (input: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>
   capabilities?: Promise<Record<string, unknown>> | Record<string, unknown>
+  /** P1-2 (FIX4): rebuild the scope object on EVERY render (fresh identity,
+   * same value — what the landing page's inline scope does to the hooks). */
+  unstableScope?: boolean
 }
 
-function mountSwrHarness(options: AssetsSwrHarnessOptions = {}, scopeHolder: { current: HarnessScope } = { current: SCOPE }) {
+function mountSwrHarness(options: AssetsSwrHarnessOptions = {}, scopeHolder: { current: HarnessScope } = { current: SCOPE }, activeHolder?: { current: boolean }) {
   const capsCalls: number[] = []
   const listCalls: Array<Record<string, unknown>> = []
   const handles: {
     result: ReturnType<typeof useProjectAssets> | null
     setScope: (scope: HarnessScope) => void
-  } = { result: null, setScope: () => {} }
+    /** Re-render without touching the scope value (a plain parent re-render). */
+    bump: () => void
+  } = { result: null, setScope: () => {}, bump: () => {} }
   function SwrHarness() {
     const [, setBump] = React.useState(0)
     handles.setScope = (next) => {
       scopeHolder.current = next
       setBump((b) => b + 1)
     }
+    handles.bump = () => setBump((b) => b + 1)
+    const scope = scopeHolder.current === null
+      ? null
+      : (options.unstableScope ? { ...scopeHolder.current } : scopeHolder.current)
     handles.result = useProjectAssets({
-      scope: scopeHolder.current,
+      scope,
       enabled: true,
-      active: true,
+      active: activeHolder ? activeHolder.current : true,
     })
     return null
   }
@@ -390,5 +402,393 @@ describe('useProjectAssets SWR contracts (POO-368 U4 / rule 13)', () => {
     expect(idsOf(handles.result)).toEqual(['f-1'])
     expect(handles.result?.isDegraded).toBe(false)
     expect(failedCalls()).toBe(1)
+  })
+})
+
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-368 FIX4 — U4 review P0-1 / P1-1 / P1-2 / P1-3 / P2-4 + coverage gaps.
+ * The mutation algebra (P0-1): every local write bumps the cache's mutation
+ * epoch; the dedup key carries the epoch (a post-write reconcile never joins
+ * a pre-write read) and the apply guard discards responses carrying an older
+ * epoch. The three review scenarios are pinned verbatim below (a/b/c).
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+const factSourceOf = (result: ReturnType<typeof useProjectAssets> | null, id: string) =>
+  (result?.assets.find((row) => row.id === id)?.current as Record<string, unknown> | undefined)?.factSource
+
+/** FIX4: like `deferred`, but the gate can also REJECT (the failure legs of
+ * the P2-4 scenario). */
+function rejectableDeferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+describe('useProjectAssets FIX4 regressions (POO-368 U4 review P0-1…P2-4)', () => {
+  it('P0-1a: a reconcile in flight before a write never shares (nor lands into) the post-write read — the uploaded row survives', async () => {
+    const staleGate = deferred<Record<string, unknown>>() // the pre-write reconcile's read
+    const freshGate = deferred<Record<string, unknown>>() // the post-write reconcile's read
+    let calls = 0
+    const { handles, listCalls } = mountSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return listResponse([assetRow('a-1'), assetRow('a-2')])
+        if (calls === 2) return staleGate.promise
+        return freshGate.promise
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // The pre-write reconcile goes out and hangs (fire-and-forget: the wire
+    // is gated, so the refresh promise itself must not be awaited inside act).
+    await act(async () => { void handles.result?.refresh() })
+    expect(listCalls.length).toBe(2)
+
+    // The upload lands locally (epoch bump) and schedules its revalidate.
+    act(() => { handles.result?.upsertAsset(assetRow('new-1') as never) })
+    expect(idsOf(handles.result)).toEqual(['new-1', 'a-1', 'a-2'])
+
+    // The coalesced post-write reconcile gets its OWN wire read (the dedup
+    // key carries the new epoch — it never shares the pre-write request).
+    await act(async () => { await sleep(20) })
+    expect(listCalls.length).toBe(3)
+    // A refresh in the same window JOINS that post-write read: one fresh read
+    // per write, never a second one.
+    await act(async () => { void handles.result?.refresh() })
+    await act(async () => { await sleep(10) })
+    expect(listCalls.length).toBe(3)
+
+    // The STALE pre-write page lands first: discarded wholesale (older epoch)
+    // — the row the user just uploaded does NOT vanish.
+    staleGate.resolve(listResponse([assetRow('a-1'), assetRow('a-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['new-1', 'a-1', 'a-2'])
+    // The post-write page then confirms the row from the server side.
+    freshGate.resolve(listResponse([assetRow('a-1'), assetRow('a-2'), assetRow('new-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2', 'new-1'])
+    expect(handles.result?.isValidating).toBe(false)
+  })
+
+  it('P0-1b: two consecutive fact-source marks — the second mark\'s reconcile never joins the first\'s read, so it cannot be reverted by it', async () => {
+    const firstGate = deferred<Record<string, unknown>>()
+    const secondGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    const mark = (id: string) => assetRow(id, 'indexed', {
+      current: { ...(assetRow(id).current as Record<string, unknown>), factSource: 'true' },
+    })
+    const { handles, listCalls } = mountSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return listResponse([assetRow('a-1'), assetRow('a-2')])
+        if (calls === 2) return firstGate.promise
+        return secondGate.promise
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // Write #1 (mark a-1): its coalesced revalidate goes out and hangs.
+    act(() => { handles.result?.upsertAsset(mark('a-1') as never) })
+    await act(async () => { await sleep(20) })
+    expect(listCalls.length).toBe(2)
+
+    // Write #2 (mark a-2) bumps the epoch again — its revalidate must be its
+    // OWN fresh read, never a join onto write #1's still-in-flight page.
+    act(() => { handles.result?.upsertAsset(mark('a-2') as never) })
+    await act(async () => { await sleep(20) })
+    expect(listCalls.length).toBe(3)
+
+    // The server snapshot taken between the two writes lands: it knows a-1's
+    // mark but not a-2's. Older epoch → discarded — a-2's mark does not regress.
+    firstGate.resolve(listResponse([mark('a-1'), assetRow('a-2')]))
+    await act(async () => {})
+    expect(factSourceOf(handles.result, 'a-2')).toBe('true')
+    // The post-write-#2 page confirms both marks.
+    secondGate.resolve(listResponse([mark('a-1'), mark('a-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2'])
+    expect(factSourceOf(handles.result, 'a-1')).toBe('true')
+    expect(factSourceOf(handles.result, 'a-2')).toBe('true')
+  })
+
+  it('P0-1c: a stale pre-delete page landing after removeAsset cannot resurrect the row (no ghost)', async () => {
+    const staleGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    let deleted = false
+    const { handles, listCalls } = mountSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return listResponse([assetRow('a-1'), assetRow('a-2')])
+        if (calls === 2) return staleGate.promise
+        return deleted ? listResponse([assetRow('a-2')]) : listResponse([assetRow('a-1'), assetRow('a-2')])
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // A reconcile read (pre-delete) goes out and hangs (fire-and-forget).
+    await act(async () => { void handles.result?.refresh() })
+    expect(listCalls.length).toBe(2)
+
+    // The delete folds locally (epoch bump) and schedules its own revalidate.
+    act(() => { handles.result?.removeAsset('a-1') })
+    deleted = true
+    expect(idsOf(handles.result)).toEqual(['a-2'])
+    await act(async () => { await sleep(20) })
+    expect(listCalls.length).toBe(3)
+
+    // The stale pre-delete page lands: discarded (older epoch) — a-1 stays gone.
+    staleGate.resolve(listResponse([assetRow('a-1'), assetRow('a-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['a-2'])
+  })
+
+  it('P1-1: resetProjectContextListCaches drops entries AND discards pre-reset in-flight reads (a same-ws::ps account switch never flashes old rows)', async () => {
+    const hangGate = deferred<Record<string, unknown>>()
+    const remountGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    const { handles, listCalls } = mountSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return listResponse([assetRow('a-1'), assetRow('a-2')])
+        return hangGate.promise
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // The leaving account's list read is still in flight when the account
+    // exits (fire-and-forget: the wire is gated).
+    await act(async () => { void handles.result?.refresh() })
+    expect(listCalls.length).toBe(2)
+    act(() => { resetProjectContextListCaches() })
+    hangGate.resolve(listResponse([assetRow('a-1'), assetRow('a-2')]))
+    await act(async () => {})
+    // The stale page is discarded (epoch bumped by the reset) and the face it
+    // owned is released.
+    expect(handles.result?.isValidating).toBe(false)
+
+    // A cold mount under the NEXT account (wire hanging): nothing may be
+    // adopted — no old rows flash while the wire is pending.
+    cleanup()
+    let remountCalls = 0
+    const second = mountSwrHarness({
+      list: () => {
+        remountCalls += 1
+        return remountGate.promise
+      },
+    })
+    await act(async () => { await sleep(20) })
+    expect(idsOf(second.handles.result)).toEqual([])
+    expect(second.handles.result?.loading).toBe(true)
+    remountCalls = 0
+    remountGate.resolve(listResponse([assetRow('fresh-1')]))
+    await act(async () => {})
+    expect(idsOf(second.handles.result)).toEqual(['fresh-1'])
+    void listCalls
+  })
+
+  it('P1-1: switching the WORKSPACE wipes the cache too — the old project\'s rows never serve a hit (contract ⑪, ws dimension)', async () => {
+    const scopeHolder: { current: HarnessScope } = { current: SCOPE }
+    const wsScope = { workspaceId: 'ws-other', productSpaceId: 'ps-1', projectId: 'pj-1' }
+    const gate = deferred<Record<string, unknown>>()
+    const { handles, listCalls } = mountSwrHarness({
+      list: (input) => (input.workspaceId === 'ws-other' ? gate.promise : listResponse([assetRow('a-1'), assetRow('a-2')])),
+    }, scopeHolder)
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    await act(async () => { handles.setScope(wsScope as typeof SCOPE) })
+    await act(async () => { await sleep(20) })
+    // First visit: the loading face runs (cache wiped by the scope change)…
+    expect(handles.result?.loading).toBe(true)
+    expect(handles.result?.isDegraded).toBe(false)
+    gate.resolve(listResponse([assetRow('w-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['w-1'])
+
+    // …and back: the old workspace's page is refetched from the wire, never
+    // adopted from a surviving cache entry.
+    const wsCallsBefore = listCalls.filter((input) => input.workspaceId === 'ws-other').length
+    await act(async () => { handles.setScope(SCOPE) })
+    await act(async () => { await sleep(20) })
+    expect(listCalls.filter((input) => input.workspaceId === 'ws-other').length).toBe(wsCallsBefore)
+    expect(listCalls.filter((input) => input.workspaceId === 'ws-swr').length).toBe(2)
+  })
+
+  it('P1-2: a parent re-render that rebuilds the scope object never strands the loading face (guards compare ws::ps::pj by value)', async () => {
+    const gate = deferred<Record<string, unknown>>()
+    const { handles } = mountSwrHarness({ unstableScope: true, list: () => gate.promise })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.loading).toBe(true)
+
+    // One parent re-render mid-flight: fresh scope object, same value.
+    await act(async () => { handles.bump() })
+    gate.resolve(listResponse([assetRow('a-1'), assetRow('a-2')]))
+    await act(async () => {})
+    // The response is applied (value-equal scope) and the loading face clears
+    // — the old identity compare dropped it and latched loading forever.
+    expect(handles.result?.loading).toBe(false)
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2'])
+  })
+
+  it('P1-2: a first-visit foreground fetch abandoned for a cached project converges — loading clears, the late answer is dropped', async () => {
+    const SCOPE_B = { workspaceId: 'ws-swr', productSpaceId: 'ps-1', projectId: 'pj-2' }
+    const gateB = deferred<Record<string, unknown>>()
+    const scopeHolder: { current: HarnessScope } = { current: SCOPE }
+    const { handles } = mountSwrHarness({
+      list: (input) => (input.projectId === 'pj-2' ? gateB.promise : listResponse([assetRow('a-1'), assetRow('a-2')])),
+    }, scopeHolder)
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // First visit of pj-2: foreground fetch (loading), wire hanging.
+    await act(async () => { handles.setScope(SCOPE_B as typeof SCOPE) })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.loading).toBe(true)
+
+    // Back to the cached pj-1: rows adopt the same frame and the loading face
+    // left behind by the abandoned fetch converges NOW.
+    await act(async () => { handles.setScope(SCOPE) })
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2'])
+    expect(handles.result?.loading).toBe(false)
+
+    // The abandoned pj-2 answer lands late: dropped (scope value mismatch) —
+    // the adopted rows stay.
+    gateB.resolve(listResponse([assetRow('b-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2'])
+    expect(handles.result?.loading).toBe(false)
+  })
+
+  it('P1-3: a load-more inside the borrow window is a no-op (no cursor request, nothing polluted)', async () => {
+    const failedGate = deferred<Record<string, unknown>>()
+    const { handles, listCalls } = mountSwrHarness({
+      list: (input) => {
+        if (input.processing === 'failed') return failedGate.promise
+        if (input.cursor) return listResponse([assetRow('a-3')], 'cursor-2')
+        return listResponse([assetRow('a-1'), assetRow('a-2')], 'cursor-1')
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // Borrowing for the failed key (its read hangs); the borrowed rows still
+    // carry the ALL key's cursor.
+    await act(async () => { handles.result?.setFilters({ q: '', factSource: null, status: 'failed' }) })
+    expect(handles.result?.isDegraded).toBe(true)
+    const callsBefore = listCalls.length
+
+    await act(async () => { await handles.result?.loadMore() })
+    expect(listCalls.length).toBe(callsBefore)
+    expect(handles.result?.loadingMore).toBe(false)
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2'])
+  })
+
+  it('P1-3: a load-more in flight across a filter switch never lands in the new key (display or cache)', async () => {
+    const cursorGate = deferred<Record<string, unknown>>()
+    const failedGate = deferred<Record<string, unknown>>()
+    const { handles } = mountSwrHarness({
+      list: (input) => {
+        if (input.processing === 'failed') return failedGate.promise
+        if (input.cursor) return cursorGate.promise
+        return listResponse([assetRow('a-1'), assetRow('a-2')], 'cursor-1')
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    await act(async () => { void handles.result?.loadMore() })
+    expect(handles.result?.loadingMore).toBe(true)
+    // The user switches keys while the page-2 read is in flight.
+    await act(async () => { handles.result?.setFilters({ q: '', factSource: null, status: 'failed' }) })
+    cursorGate.resolve(listResponse([assetRow('a-3')]))
+    await act(async () => {})
+    // The abandoned page-2 never merges into the borrowed display…
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2'])
+    // …and the failed key's cache is unpolluted: its own answer replaces.
+    failedGate.resolve(listResponse([assetRow('f-1', 'failed')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['f-1'])
+    expect(handles.result?.loadingMore).toBe(false)
+  })
+
+  it('P2-4: a local write inside the abandoned-key window never plants a dirty cache entry (a revisit foregrounds instead of hitting ghosts)', async () => {
+    const bGate = rejectableDeferred<Record<string, unknown>>()
+    const revisitGate = rejectableDeferred<Record<string, unknown>>()
+    let calls = 0
+    const activeHolder = { current: true }
+    const { handles } = mountSwrHarness({
+      list: (input) => {
+        if (input.q !== 'x') return listResponse([assetRow('a-1')])
+        calls += 1
+        if (calls === 1) return bGate.promise
+        if (calls === 2) return Promise.reject(Object.assign(new Error('down'), { code: 'pc_service_unavailable' }))
+        return revisitGate.promise
+      },
+    }, { current: SCOPE }, activeHolder)
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1']))
+
+    // Hide the pane and settle the debounced query: the committed key moves to
+    // B while the pane is suspended (no borrow/adoption runs).
+    await act(async () => { activeHolder.current = false; handles.bump() })
+    await act(async () => { handles.result?.setFilters({ q: 'x', factSource: null, status: 'all' }) })
+    await act(async () => { await sleep(400) })
+    // Show it again: B's first fetch foregrounds with nothing to adopt.
+    await act(async () => { activeHolder.current = true; handles.bump() })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.loading).toBe(true)
+
+    // A write lands in this window (the rows on screen are STILL the previous
+    // key's) and BOTH of B's reads fail.
+    act(() => { handles.result?.upsertAsset(assetRow('new-1') as never) })
+    bGate.reject(Object.assign(new Error('down'), { code: 'pc_service_unavailable' }))
+    await act(async () => { await sleep(20) })
+    await act(async () => { await sleep(20) })
+
+    // Revisit B: the committed key has NO cache entry (the write was recorded
+    // against the displayed key — null here) → the loading face runs. The old
+    // behavior adopted a dirty [new-1, a-1] entry and skipped the fetch.
+    await act(async () => { void handles.result?.refresh() })
+    expect(handles.result?.loading).toBe(true)
+    revisitGate.resolve(listResponse([assetRow('b-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['b-1'])
+    expect(handles.result?.loading).toBe(false)
+  })
+
+  it('fromPoll write-backs update the row without issuing any list request', async () => {
+    const { handles, listCalls } = mountSwrHarness()
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+    const baseline = listCalls.length
+
+    act(() => {
+      handles.result?.upsertAsset(assetRow('a-1', 'indexed', { name: 'File a-1 (renamed by poll)' }) as never, { fromPoll: true })
+    })
+    expect(idsOf(handles.result)).toEqual(['a-1', 'a-2'])
+    expect(handles.result?.assets[0]?.name).toBe('File a-1 (renamed by poll)')
+    await act(async () => { await sleep(20) })
+    // The poll's per-asset GET IS its fresh read — no whole-list call may fire.
+    expect(listCalls.length).toBe(baseline)
+  })
+
+  it('⑩ direct: a gate-blocked response is sent once but never cached (a cold remount foregrounds instead of adopting)', async () => {
+    const capsGate = deferred<Record<string, unknown>>()
+    const first = mountSwrHarness({ capabilities: capsGate.promise })
+    await act(async () => { await sleep(20) })
+    // SX-15: the request DID go out (once) even though the gate is pending.
+    expect(first.capsCalls.length).toBe(1)
+    expect(first.listCalls.length).toBe(1)
+    capsGate.resolve({ ...CAPABILITIES, featureEnabled: false })
+    await act(async () => {})
+    expect(first.handles.result?.capabilityState).toBe('not_configured')
+    expect(idsOf(first.handles.result)).toEqual([])
+
+    // A cold remount against the SAME module cache: nothing may be adopted —
+    // the loading face runs until a fresh wire answer lands.
+    cleanup()
+    const listGate = deferred<Record<string, unknown>>()
+    const second = mountSwrHarness({ list: () => listGate.promise })
+    await act(async () => { await sleep(20) })
+    expect(second.handles.result?.loading).toBe(true)
+    expect(idsOf(second.handles.result)).toEqual([])
+    listGate.resolve(listResponse([assetRow('a-1'), assetRow('a-2')]))
+    await act(async () => {})
+    expect(idsOf(second.handles.result)).toEqual(['a-1', 'a-2'])
   })
 })
