@@ -11497,9 +11497,12 @@ export class SessionManager implements ISessionManager {
       // per-project capability probe (60s cache; failure answers WRITABLE —
       // visibility is only visibility, the admin re-judges every call). Only
       // meaningful on a project turn; everything else keeps the writable
-      // default so non-project consumers never change.
+      // default so non-project consumers never change. Review round 2 (N4):
+      // the account falls back to the committed runtime scope's, mirroring
+      // the projectContext resolution above — a legacy record without its
+      // own account never shares a verdict with the WRONG account.
       const projectFilesWritableNow = allowProjectContextNow && managed.productSpaceId && managed.projectId
-        ? await probeProjectFilesWritable(managed.productSpaceId, managed.projectId, managed.accountId)
+        ? await probeProjectFilesWritable(managed.productSpaceId, managed.projectId, managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId)
         : true
       if (agent.projectFilesWritable !== projectFilesWritableNow) {
         agent.projectFilesWritable = projectFilesWritableNow

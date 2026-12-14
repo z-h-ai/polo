@@ -177,6 +177,48 @@ describe('the shared capability store (POO-358 review fix B3)', () => {
     expect(wire.calls).toBe(3)
   })
 
+  // Review round 2 (N3): an invalidation must NOT adopt a read that started
+  // BEFORE it — the pre-switch answer is discarded (generation-gated), even
+  // when it lands AFTER the post-invalidation refetch, and the refetch does
+  // NOT join the pre-invalidation read (a fresh wire read starts).
+  it('a pre-invalidation in-flight read never writes over the refreshed verdict', async () => {
+    // Deterministic wire: each call registers its own deferred resolver.
+    const pending: Array<(caps: Record<string, unknown>) => void> = []
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pcListCapabilities: () => new Promise<Record<string, unknown>>((resolve) => {
+          wire.calls += 1
+          pending.push(resolve)
+        }),
+      },
+    })
+
+    const handles: { a: HookResult | null } = { a: null }
+    render(createElement(MountOne, { handles, scope: SCOPE }))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(wire.calls).toBe(1)
+
+    // The policy flipped; the invalidation bumps the generation, drops the
+    // stale in-flight slot and starts its OWN read (call 2 — NOT a join).
+    wire.caps = { ...EVERYONE, canShare: false }
+    await act(async () => {
+      invalidateProjectCapabilities(SCOPE)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(wire.calls).toBe(2)
+
+    // The NEW read lands first, the STALE pre-invalidation read (call 1)
+    // lands after with the old answer.
+    pending[1]!({ ...wire.caps })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(handles.a?.capabilities?.canShare).toBe(false)
+    pending[0]!({ ...EVERYONE })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    // The stale true must NOT have overwritten the fresh verdict.
+    expect(handles.a?.capabilities?.canShare).toBe(false)
+  })
+
   it('a fresh mount ADOPTS the cached answer without a wire call (TTL-fresh)', async () => {
     const first: { a: HookResult | null } = { a: null }
     render(createElement(MountOne, { handles: first, scope: SCOPE }))

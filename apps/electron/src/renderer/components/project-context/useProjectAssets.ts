@@ -179,6 +179,13 @@ const EMPTY_CAPABILITIES_SNAPSHOT: SharedCapabilitiesSnapshot = {
 
 const capabilitiesStore = new Map<string, StoreEntry>()
 const capabilitiesInflight = new Map<string, Promise<boolean>>()
+/**
+ * POO-358 review round 2 (N3): monotonic per-key generation. An invalidation
+ * bumps it, so a wire read that STARTED before the invalidation can never
+ * write its (pre-switch) answer over the fresh one — its completion writes
+ * are generation-gated below.
+ */
+const capabilitiesGeneration = new Map<string, number>()
 
 function capabilitiesKeyOf(scope: PcScope): string {
   // POO-358 review fix (m1): the account id partitions the store — an
@@ -226,15 +233,26 @@ function writeCapabilitiesSnapshot(
   const entry = storeEntryOf(key)
   entry.snapshot = next(entry.snapshot)
   // Write-through: EVERY same-key subscriber (the file page, the
-  // conversation, …) re-renders with the new answer.
-  for (const listener of entry.listeners) listener()
+  // conversation, …) re-renders with the new answer. POO-358 review round 2
+  // (N2): one throwing subscriber must never escape the write — an escaped
+  // throw used to abort the fetch body before its finally could clear the
+  // in-flight entry, permanently wedging the key on a dead promise.
+  for (const listener of [...entry.listeners]) {
+    try {
+      listener()
+    } catch {
+      // Subscriber errors stay subscriber-local; the store keeps serving.
+    }
+  }
 }
 
 /**
  * The ONE wire read behind every consumer. `adopt-or-fetch` adopts a fresh
  * success answer without a wire call; `force` always rides (or starts) a
  * read. Single-flight per key: concurrent readers share one call, and a
- * completion writes through to every subscriber.
+ * completion writes through to every subscriber — UNLESS a generation bump
+ * (an invalidation) happened after this read started (review round 2, N3):
+ * the pre-invalidation answer is then discarded instead of written.
  */
 async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'force'): Promise<boolean> {
   const key = capabilitiesKeyOf(scope)
@@ -248,6 +266,11 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
   }
   const inflight = capabilitiesInflight.get(key)
   if (inflight) return inflight
+  const generation = capabilitiesGeneration.get(key) ?? 0
+  // N2: the in-flight slot holds THIS request; the completion deletes it
+  // only while it still owns the slot (a re-entrant or superseded
+  // completion must never delete a sibling's registration).
+  const own: { request?: Promise<boolean> } = {}
   const request = (async () => {
     // The fetch START is itself a write: with no answer in the snapshot the
     // subscribers flip to the loading face; with one, they keep it (no
@@ -264,6 +287,11 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
         productSpaceId: scope.productSpaceId,
         projectId: scope.projectId,
       })
+      if ((capabilitiesGeneration.get(key) ?? 0) !== generation) {
+        // N3: superseded mid-flight (an invalidation fired after this read
+        // started) — the post-invalidation refetch owns the answer now.
+        return capabilityStateOf(caps, null) === 'ok'
+      }
       // ONLY a success is cached as the answer — a failed read must not pin
       // a stale verdict.
       storeEntryOf(key).fetchedAt = Date.now()
@@ -275,6 +303,7 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
       }))
       return capabilityStateOf(caps, null) === 'ok'
     } catch (error) {
+      if ((capabilitiesGeneration.get(key) ?? 0) !== generation) return false
       storeEntryOf(key).fetchedAt = 0
       writeCapabilitiesSnapshot(key, (previous) => ({
         caps: null,
@@ -284,9 +313,10 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
       }))
       return false
     } finally {
-      capabilitiesInflight.delete(key)
+      if (capabilitiesInflight.get(key) === own.request) capabilitiesInflight.delete(key)
     }
   })()
+  own.request = request
   capabilitiesInflight.set(key, request)
   return request
 }
@@ -307,15 +337,57 @@ export function invalidateProjectCapabilities(scope: PcScope): void {
   // would only serve a surface that never asked (e.g. a disabled instance).
   if (!entry || entry.snapshot.version === 0) return
   entry.fetchedAt = 0
+  // N3: bump the generation and drop the pre-invalidation in-flight read —
+  // its completion is generation-gated anyway (never written), and dropping
+  // the slot lets the refetch below start a FRESH wire read instead of
+  // joining the very read this invalidation just declared stale.
+  capabilitiesGeneration.set(key, (capabilitiesGeneration.get(key) ?? 0) + 1)
+  capabilitiesInflight.delete(key)
   // The refetch START writes + notifies every subscriber; this call is the
   // single trigger — no per-instance timers, no double reads.
   void requestCapabilities(scope, 'adopt-or-fetch')
+}
+
+/**
+ * POO-358 review round 2 (必改 2): invalidate AND await the refreshed
+ * answer. Resolves with the store's capabilities AFTER the single-flight
+ * refetch settles — null when the read failed. The refusal-copy classifier
+ * uses this to judge the PRECISE policy copy off the NEW verdict instead of
+ * guessing from the stale local snapshot.
+ */
+export async function refetchProjectCapabilities(scope: PcScope): Promise<PcCapabilitiesCompat | null> {
+  const key = capabilitiesKeyOf(scope)
+  const entry = capabilitiesStore.get(key)
+  if (!entry || entry.snapshot.version === 0) {
+    // Nothing cached and no readers yet: just fetch (nothing adoptable, so
+    // this is always a wire read; no generation bump needed — nothing stale
+    // is pinned).
+    await requestCapabilities(scope, 'adopt-or-fetch')
+    return capabilitiesStore.get(key)?.snapshot.caps ?? null
+  }
+  entry.fetchedAt = 0
+  capabilitiesGeneration.set(key, (capabilitiesGeneration.get(key) ?? 0) + 1)
+  capabilitiesInflight.delete(key)
+  await requestCapabilities(scope, 'adopt-or-fetch')
+  return capabilitiesStore.get(key)?.snapshot.caps ?? null
+}
+
+/**
+ * POO-358 review round 2 (M1 残留, rule 20): converge ONE project's answer
+ * BEFORE a conversation send — fire-and-forget from the send path. This is
+ * adopt-or-fetch: a TTL-fresh answer costs NOTHING (no wire call), a stale
+ * or invalidated one re-reads NOW, so「发送下一条消息即按新策略呈现」holds
+ * without a per-send forced refresh.
+ */
+export function convergeProjectCapabilities(scope: PcScope): Promise<boolean> {
+  return requestCapabilities(scope, 'adopt-or-fetch')
 }
 
 /** Test seam: clear the whole shared store (per-file isolation). */
 export function resetProjectCapabilitiesCacheForTests(): void {
   capabilitiesStore.clear()
   capabilitiesInflight.clear()
+  capabilitiesGeneration.clear()
 }
 
 export interface UseProjectCapabilitiesResult {

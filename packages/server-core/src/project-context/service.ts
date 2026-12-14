@@ -403,6 +403,10 @@ export async function probeProjectFilesWritable(productSpaceId: string, projectI
   if (cached && Date.now() < cached.expiresAt) return cached.writable
   const inflight = writeProbeInflight.get(key)
   if (inflight) return inflight
+  // Review round 2 (N2): only the request that OWNS the in-flight slot may
+  // clear it — a superseded completion must never delete a sibling's
+  // registration (same discipline as the renderer store).
+  const own: { request?: Promise<boolean> } = {}
   const request = (async () => {
     try {
       const caps = await theAdmin().capabilities(productSpaceId, projectId)
@@ -417,9 +421,10 @@ export async function probeProjectFilesWritable(productSpaceId: string, projectI
       writeProbeCache.set(key, { writable: true, expiresAt: Date.now() + PC_WRITE_PROBE_FAILURE_TTL_MS })
       return true
     } finally {
-      writeProbeInflight.delete(key)
+      if (writeProbeInflight.get(key) === own.request) writeProbeInflight.delete(key)
     }
   })()
+  own.request = request
   writeProbeInflight.set(key, request)
   return request
 }
