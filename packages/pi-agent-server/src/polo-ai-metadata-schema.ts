@@ -8,13 +8,15 @@
  */
 const POLO_AI_METADATA_KEYS = ['_displayName', '_intent', 'displayName', 'intent'] as const;
 
+// No `type`: the metadata VALUES are display-only and tolerated in any
+// shape (the strip below drops whatever arrives) — a `type: 'string'` entry
+// here would newly reject `_intent: null` / `intent: 42` at schema level,
+// before the tolerant strip could remove them. Review finding, 2026-12-14.
 const POLO_AI_DISPLAY_NAME_SCHEMA = {
-  type: 'string',
   description: 'Polo AI UI metadata: human-friendly action name for display only.',
 };
 
 const POLO_AI_INTENT_SCHEMA = {
-  type: 'string',
   description: 'Polo AI UI metadata: concise tool-call intent for display only.',
 };
 
@@ -28,8 +30,12 @@ function cloneWithDescriptors<T extends object>(value: T): T {
   return clone;
 }
 
-function poloAiMetadataSchema(key: string): { type: string; description: string } {
-  return key.endsWith('Intent') ? POLO_AI_INTENT_SCHEMA : POLO_AI_DISPLAY_NAME_SCHEMA;
+function poloAiMetadataSchema(key: string): { description: string } {
+  // Compare on the underscore-stripped name: `_intent` ends in lowercase
+  // `intent`, so an `endsWith('Intent')` check never fires and `_intent`
+  // used to get the display-name description. Review finding, 2026-12-14.
+  const bare = key.replace(/^_+/, '');
+  return bare === 'intent' ? POLO_AI_INTENT_SCHEMA : POLO_AI_DISPLAY_NAME_SCHEMA;
 }
 
 /**

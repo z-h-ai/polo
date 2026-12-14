@@ -70,8 +70,8 @@ describe('reportSessionToolArgsRejected (POO-361 rule 05)', () => {
     const issues = Array.from({ length: 12 }, (_, index) => `args.field_${index}: bad`);
     reportSessionToolArgsRejected(infoOf({ kind: 'invalid', unknownKeys: [], issues }));
     const [record] = readDiagTail(10).map(line => JSON.parse(line) as Record<string, unknown>);
-    expect(record.issues).toHaveLength(5);
-    expect(record.issues).toEqual(issues.slice(0, 5));
+    expect(record?.issues).toHaveLength(5);
+    expect(record?.issues).toEqual(issues.slice(0, 5));
   });
 
   it('omits the model field when the host has none (and trims an empty one away)', () => {

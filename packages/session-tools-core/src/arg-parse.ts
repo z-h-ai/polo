@@ -34,8 +34,13 @@ export const POLO_AI_METADATA_KEYS = ['_displayName', '_intent', 'displayName', 
  * versions ("Mixed Zod versions detected"), and other packages resolve a
  * different `zod` than this package does.
  */
-export const POLO_AI_METADATA_SHAPE_ENTRIES: Readonly<Record<string, z.ZodOptional<z.ZodString>>> = Object.freeze(
-  Object.fromEntries(POLO_AI_METADATA_KEYS.map(key => [key, z.string().optional()])),
+export const POLO_AI_METADATA_SHAPE_ENTRIES: Readonly<Record<string, z.ZodOptional<z.ZodUnknown>>> = Object.freeze(
+  // z.unknown(): the metadata VALUES are display-only and were tolerated in
+  // any shape before POO-361 (the Claude SDK's strip mode dropped malformed
+  // ones silently) — a `z.string()` entry here would newly reject
+  // `intent: 42` / `_intent: null` at schema level, before the tolerant
+  // parse could strip them. Review finding, 2026-12-14.
+  Object.fromEntries(POLO_AI_METADATA_KEYS.map(key => [key, z.unknown().optional()])),
 );
 
 /**

@@ -90,12 +90,17 @@ describe('POO-361 registryTool metadata tolerance (Claude backend)', () => {
     for (const key of ['_displayName', '_intent', 'displayName', 'intent']) {
       expect(captured.shape[key]).toBe(POLO_AI_METADATA_SHAPE_ENTRIES[key]);
     }
-    // …and the added entries are OPTIONAL strings — anything a model sends
-    // for them passes the SDK-level validation (values are display-only).
+    // …and the added entries are value-agnostic (z.unknown) — metadata
+    // VALUES are display-only and were tolerated in any shape before
+    // POO-361 (the SDK's strip mode dropped malformed ones silently); a
+    // string-only entry would newly reject `intent: 42` / `_intent: null`
+    // at schema level, before the tolerant parse could strip them
+    // (review finding, 2026-12-14).
     for (const key of ['_displayName', '_intent', 'displayName', 'intent']) {
       const entry = POLO_AI_METADATA_SHAPE_ENTRIES[key]!;
       expect(entry.safeParse('any string').success).toBe(true);
-      expect(entry.safeParse(42).success).toBe(false);
+      expect(entry.safeParse(42).success).toBe(true);
+      expect(entry.safeParse(null).success).toBe(true);
       expect(entry.safeParse(undefined).success).toBe(true);
     }
   });
