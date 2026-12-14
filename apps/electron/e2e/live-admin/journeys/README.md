@@ -958,7 +958,7 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts conclude-tabs --
   `[role="tab"][data-tab-id]`，testid `browser-area-tab-<tabId>`；应用页签 tabId 是
   `canvas:<sessionId>:<appId>`；页签内 × 的 aria-label 是 `关闭 <标题>`（激活页签的
   × 常显，非激活页签 hover 才显）；行尾三个按钮 aria-label 依次
-  「新建标签页」「弹出为独立窗口」「收起浏览器」。
+  「新建标签页」「弹出为独立窗口」「收起右侧栏」（独立窗口为「放回主窗口」）。
 - ⋯ 菜单：触发按钮 `[data-testid="browser-area-canvas-menu"]`（aria-label「更多操作」），
   **键盘开启**：`el.focus()` 后对触发按钮派发 keydown（Enter）；条目 testid 在内层
   span 上（`browser-area-canvas-menu-refresh / -save-device / -save-space /
