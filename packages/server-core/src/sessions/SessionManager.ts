@@ -5976,8 +5976,14 @@ export class SessionManager implements ISessionManager {
       // decision (Q4-A): copy trouble warns and never blocks the branch.
       if (sourceDir !== branchDir) {
         try {
-          const copyStats = copySessionContentDirsForBranch(sourceDir, branchDir, {
+          // Fix-1: the walk is async and yields to the event loop — a big
+          // source tree no longer stalls branch creation. Per-item skip
+          // detail rides the debug channel; `log` stays warn-only (summary +
+          // truncated), so the copy stays best effort (Q4-A): trouble below
+          // NEVER blocks the branch.
+          const copyStats = await copySessionContentDirsForBranch(sourceDir, branchDir, {
             log: (message, meta) => sessionLog.warn(message, { sessionId: storedSession.id, sourceSessionId: validatedBranch.sourceSessionId, ...meta }),
+            debug: (message, meta) => sessionLog.debug(message, { sessionId: storedSession.id, sourceSessionId: validatedBranch.sourceSessionId, ...meta }),
           })
           if (copyStats.skippedFiles > 0 || copyStats.truncated) {
             sessionLog.warn('Branch content copy skipped some files', {

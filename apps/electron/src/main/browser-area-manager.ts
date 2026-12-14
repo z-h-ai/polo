@@ -1028,9 +1028,11 @@ export class BrowserAreaManager {
     // remapped references — resolve the same relative file from the ancestor
     // chain so an old branch's links still open. The candidate re-runs the
     // FULL preview decision (containment, sensitive list, renderScope), so
-    // this widens what resolves, never what is authorized. Same-name
-    // candidate recovery (openMissingPath) stays upstream of this: it only
-    // runs when the resolution is still `missing` here.
+    // this widens what resolves, never what is authorized. Ordering: the
+    // ancestor fallback runs BEFORE the same-name candidate recovery
+    // (openMissingPath, a downstream caller of this method's result) — that
+    // recovery only runs when the resolution is still `missing` after this
+    // method.
     if (!resolution.ok && resolution.reason === 'missing') {
       const fallback = resolveBranchSessionFileFallback(requestedPath, scopeDirs)
       if (fallback) {
