@@ -9,6 +9,7 @@ import type { Message, StoredMessage, MessageRole } from '@polo-ai/core'
 import { isParentTaskTool } from '@polo-ai/shared/utils/toolNames'
 import { storedToMessage } from '@polo-ai/core'
 import i18n from 'i18next'
+import { normalizePreviewItems, parseMarkdownPreviewSpec } from '../markdown/markdown-preview-helpers'
 
 export { storedToMessage }
 import type { ActivityItem, ActivityStatus, ActivityType, ResponseContent, TodoItem } from './TurnCard'
@@ -1482,4 +1483,73 @@ export function countTotalActivities(items: (ActivityItem | ActivityGroup)[]): n
     }
   }
   return count
+}
+
+// ============================================================================
+// 保存到项目文件 entry helpers (POO-367 unit 2/3)
+// ============================================================================
+
+/** The controller's originKey convention for a direct file upload. */
+export function saveToProjectFileOriginKey(filePath: string): string {
+  return `file:${filePath}`
+}
+
+/** The controller's originKey convention for a turn-level text save. */
+export function saveToProjectTurnOriginKey(messageId: string): string {
+  return `turn:${messageId}`
+}
+
+/**
+ * The controller's originKey convention for a TURN-SCOPED file upload
+ * (review P2-3): keyed by the turn FIRST so the green face reflects "did
+ * THIS turn upload this file" — a later turn editing the same file starts
+ * fresh (its re-upload then walks the conflict dialog into a version bump,
+ * PFU-11). The card-header entry keys by block and stays turn-independent.
+ */
+export function saveToProjectTurnFileOriginKey(messageId: string, filePath: string): string {
+  return `turn:${messageId}:file:${filePath}`
+}
+
+/** Tool activities whose `toolInput.file_path` names a file the assistant wrote this turn. */
+const SAVE_TO_PROJECT_WRITE_TOOLS = new Set(['Write', 'Edit'])
+
+/**
+ * The uploadable file set behind the response footer's「保存到项目文件」:
+ * files the assistant WROTE this turn (completed Write/Edit tool activities —
+ * the tool-result file blocks; TODAY only Write/Edit tool outputs are
+ * collected — Bash-written files carry no deterministic path) plus the files
+ * the reply's own ```markdown-preview blocks render from (their
+ * `src`/`items[].src`).
+ * Plain referenced links in the text (old files the reply merely mentions)
+ * never appear as preview fences, so they are not collected.
+ * Deduped by path, in first-seen order; empty → the reply is text-only and
+ * the entry opens the naming dialog instead.
+ */
+export function turnSaveToProjectFiles(activities: ActivityItem[], responseText: string | undefined): string[] {
+  const files: string[] = []
+  const seen = new Set<string>()
+  const push = (path: string) => {
+    if (path.length === 0 || seen.has(path)) return
+    seen.add(path)
+    files.push(path)
+  }
+  for (const activity of activities) {
+    if (activity.type !== 'tool') continue
+    if (!SAVE_TO_PROJECT_WRITE_TOOLS.has(activity.toolName ?? '')) continue
+    if (activity.status !== 'completed') continue
+    const filePath = activity.toolInput?.file_path
+    if (typeof filePath === 'string') push(filePath)
+  }
+  if (responseText) {
+    // ```markdown-preview fenced JSON blocks — the same shape Markdown.tsx
+    // renders as preview cards (fences always start at line start).
+    const fence = /^[ \t]*```[ \t]*markdown-preview[ \t]*\r?\n([\s\S]*?)```[ \t]*$/gm
+    let match: RegExpExecArray | null
+    while ((match = fence.exec(responseText)) !== null) {
+      for (const item of normalizePreviewItems(parseMarkdownPreviewSpec(match[1] ?? ''))) {
+        push(item.src)
+      }
+    }
+  }
+  return files
 }

@@ -55,6 +55,14 @@ mock.module('sonner', () => ({
   toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
 }))
 
+// The controller bridge import drags the AssetUploadDialog chain (workbench
+// style + ThemeContext's Vite-only import.meta.glob) — the same stub the
+// project-context dialog tests install before importing.
+mock.module('@/lib/client-workbench-style', () => ({
+  useClientWorkbenchStyle: () => ({}),
+  useClientMaterialScope: () => ({}),
+}))
+
 // The REAL SimpleDropdown (the menu mechanics under test) + the REAL
 // BrowserControls; the barrel's preview overlays are omitted — the nav row
 // only needs these exports. POO-323: the row-end copy / ⋯ buttons are
@@ -107,6 +115,7 @@ const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@test
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
+const { setSaveToProjectBridge } = await import('../../project-context/useProjectFileUpload')
 const { BrowserAreaChrome } = await import('../BrowserAreaChrome')
 const { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } = await import('../browser-area-row-geometry')
 
@@ -217,6 +226,7 @@ function openMenuLabels(): string[] {
 afterEach(() => {
   cleanup()
   areaCalls.openFile = []
+  setSaveToProjectBridge(null)
 })
 
 describe('POO-304 FP-22: the 「⋯」 menu opens with REAL mouse events and keeps the composed order', () => {
@@ -454,5 +464,80 @@ describe('POO-323: the row-end actions live OUTSIDE the address box, in the tab 
     await act(async () => { fireEvent.click(copy) })
     await Promise.resolve()
     expect(written).toEqual(['/tmp/sess/notes.txt'])
+  })
+})
+
+// ============================================================================
+// POO-367 unit 2/3 (Q3-B): 「上传到项目文件」 as the ⋯ menu's FIRST item on
+// local file tabs, delivered through the chat host's controller bridge.
+// The bridge is published only while a PROJECT-scoped ChatPage is live, so a
+// menu without it keeps the plain OS trio (the cases above run bridge-less
+// and must stay exactly that).
+// ============================================================================
+
+import type { SaveToProjectBridge } from '../../project-context/useProjectFileUpload'
+
+function fakeBridge(overrides: Partial<Record<'statusOf', unknown>> = {}, uploads?: string[]): SaveToProjectBridge {
+  return {
+    uploadFile: async (filePath: string) => {
+      uploads?.push(filePath)
+      return { status: 'uploaded', asset: { id: 'up-1' } as never, mode: 'create' }
+    },
+    statusOf: (overrides.statusOf as SaveToProjectBridge['statusOf']) ?? (() => null),
+    subscribe: () => () => {},
+    getVersion: () => 1,
+  }
+}
+
+describe('POO-367 Q3-B: the ⋯ menu upload item rides the controller bridge', () => {
+  it('a LOCAL file menu gains 上传到项目文件 FIRST and uploads the decoded path on click', async () => {
+    const uploads: string[] = []
+    setSaveToProjectBridge(fakeBridge({}, uploads))
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
+    expect(openMenuLabels()).toEqual([
+      label('projectContext.saveToProject.entryMenu'),
+      label('browserArea.file.openWithDefaultApp'),
+      label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
+      label('browserArea.file.copyPath'),
+    ])
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('browser-area-file-menu-upload-to-project'))
+    })
+    await waitFor(() => expect(uploads).toEqual(['/tmp/sess/notes.txt']))
+  })
+
+  it('a PROJECT file tab never shows the upload item, even with a live bridge', async () => {
+    setSaveToProjectBridge(fakeBridge())
+    const view = renderRow(tabFixture({
+      url: '/Users/me/Polo/项目文件/space/需求说明.md',
+      file: { state: 'project', assetId: 'as-1', version: 3, refVersion: 1 },
+    }))
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
+    expect(openMenuLabels()).toEqual([
+      label('browserArea.file.showInFilesPage'),
+      label('browserArea.file.openWithDefaultApp'),
+      label('browserArea.file.revealInFolder', { fileManager: FILE_MANAGER }),
+      label('browserArea.file.copyPath'),
+    ])
+  })
+
+  it('uploading locks the item: spinner face and the click is a guarded no-op', async () => {
+    const uploads: string[] = []
+    setSaveToProjectBridge(fakeBridge({
+      statusOf: () => ({ phase: 'uploading', name: 'notes.txt', assetId: null, mode: null }),
+    }, uploads))
+    const view = renderRow(tabFixture({ url: '/tmp/sess/notes.txt' }))
+    await openMenuWithPointerClick(view)
+    await waitFor(() => expect(openMenuLabels()).toHaveLength(4))
+    const item = screen.getByTestId('browser-area-file-menu-upload-to-project')
+    // The spinner replaces the upload glyph while the file is in flight…
+    expect(item.querySelector('.animate-spin')).not.toBeNull()
+    await act(async () => { fireEvent.click(item) })
+    // …and the re-click is swallowed by the controller-facing guard (PFU-07
+    // 防重复; fireEvent bypasses the CSS pointer-events dimming on purpose).
+    expect(uploads).toEqual([])
   })
 })

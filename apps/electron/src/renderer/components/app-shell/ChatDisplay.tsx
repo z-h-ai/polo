@@ -9,7 +9,6 @@ import {
   ChevronUp,
   CircleAlert,
   ExternalLink,
-  FolderUp,
   Info,
   X,
 } from "lucide-react"
@@ -304,11 +303,9 @@ interface ChatDisplayProps {
   // exactly as before (non-project consumers keep the original behavior).
   submitGate?: () => boolean
   gateNotice?: string | null
-  // POO-196 S-01: present only in an enterprise project session — it turns on
-  // the hover "share to project" action on user messages.
-  projectShareEnabled?: boolean
-  /** Called with the user message the user wants to land in the project library. */
-  onShareToProject?: (message: Message) => void
+  // POO-367 PFU-16: the user-message hover「沉淀到项目文件」entry (POO-196
+  // S-01) was removed — saving to project files goes through the new
+  // conversation entries wired by SaveToProjectProvider instead.
   /** POO-215 U1, POO-261 C5: deposit round-trip behind the distillation
    * checklist card (one pcCreateEntry per confirmed suggestion).
    * Present only in an enterprise project session; absent → the card renders
@@ -610,8 +607,6 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   inputStatusBanner,
   submitGate,
   gateNotice,
-  projectShareEnabled = false,
-  onShareToProject,
   onDistillConfirm,
   onLoadRelated,
   onLoadRelatedEntry,
@@ -2127,8 +2122,6 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                             sessionId={session?.id}
                             workspaceId={session?.workspaceId}
                             compactMode={compactMode}
-                            canShareToProject={projectShareEnabled}
-                            onShareToProject={onShareToProject}
                           />
                         </div>
                       )
@@ -2760,10 +2753,7 @@ interface MessageBubbleProps {
   compactMode?: boolean
   /** Callback to resend the user message that preceded an error */
   onRetry?: () => void
-  /** S-01: whether this session can share into the project library at all. */
-  canShareToProject?: boolean
-  /** S-01: opens the share dialog for this message. */
-  onShareToProject?: (message: Message) => void
+  // POO-367 PFU-16: the S-01 hover share props were removed with the entry.
 }
 
 /**
@@ -2857,8 +2847,6 @@ function MessageBubble({
   onPopOut,
   compactMode,
   onRetry,
-  canShareToProject = false,
-  onShareToProject,
 }: MessageBubbleProps) {
   const { t } = useTranslation()
 
@@ -2866,21 +2854,10 @@ function MessageBubble({
   if (message.role === 'user') {
     return (
       <div className="group/msg relative">
-        {/* S-01: the share entry sits on the free left side of the right-aligned
-            bubble and appears on hover, mirroring the assistant pop-out. */}
-        {canShareToProject && onShareToProject && (
-          <button
-            type="button"
-            onClick={() => onShareToProject(message)}
-            data-touch-reveal="true"
-            className="absolute left-0 top-1 rounded-[8px] p-1.5 opacity-0 transition-opacity hover:bg-foreground/5 group-hover/msg:opacity-100"
-            title={t('projectContext.share.entryTitle')}
-            aria-label={t('projectContext.share.entryTitle')}
-            data-testid={`pc-share-message-${message.id}`}
-          >
-            <FolderUp className="h-4 w-4 text-muted-foreground hover:text-foreground" />
-          </button>
-        )}
+        {/* POO-367 PFU-16: the old S-01 hover「沉淀到项目文件」button is gone —
+            saving to project files now rides the conversation entries the host
+            wires through SaveToProjectProvider (turn footer / preview card
+            header / link context menu). */}
         <UserMessageBubble
           content={message.content}
           attachments={message.attachments}
@@ -3086,8 +3063,6 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     prev.compactMode === next.compactMode &&
     prev.onOpenSourceUrl === next.onOpenSourceUrl &&
     prev.onProjectFileClick === next.onProjectFileClick &&
-    prev.onFactEntryClick === next.onFactEntryClick &&
-    prev.canShareToProject === next.canShareToProject &&
-    prev.onShareToProject === next.onShareToProject
+    prev.onFactEntryClick === next.onFactEntryClick
   )
 })

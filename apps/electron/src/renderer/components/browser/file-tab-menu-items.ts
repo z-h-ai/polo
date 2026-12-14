@@ -82,6 +82,8 @@ export function fileTabPathFromUrl(url: string): string {
 }
 
 export type FileTabMenuItemId =
+  /** POO-367 Q3-B: upload the tab's local file into the project library (the chat host's upload controller). */
+  | 'upload-to-project-files'
   /** Launch the file in the OS default application (electronAPI.openFile). */
   | 'open-default-app'
   /** Reveal the file in Finder / Explorer (electronAPI.showInFolder). */
@@ -100,7 +102,7 @@ export type FileTabMenuItemId =
 
 export interface FileTabMenuItem {
   id: FileTabMenuItemId
-  /** i18n key — `browserArea.file.*` (view source reuses the existing `browserPane.sidebar.viewSource`). */
+  /** i18n key — `browserArea.file.*` (view source reuses the existing `browserPane.sidebar.viewSource`; the POO-367 upload item reuses `projectContext.saveToProject.entryMenu`). */
   i18nKey: string
   /** The key carries a `{{fileManager}}` interpolation — resolve with `getFileManagerName()` (lib/platform). */
   fileManagerInterpolated?: boolean
@@ -108,6 +110,7 @@ export interface FileTabMenuItem {
   renderedDocumentOnly?: boolean
 }
 
+const UPLOAD_TO_PROJECT_FILES: FileTabMenuItem = { id: 'upload-to-project-files', i18nKey: 'projectContext.saveToProject.entryMenu' }
 const OPEN_DEFAULT_APP: FileTabMenuItem = { id: 'open-default-app', i18nKey: 'browserArea.file.openWithDefaultApp' }
 const REVEAL_IN_FOLDER: FileTabMenuItem = { id: 'reveal-in-folder', i18nKey: 'browserArea.file.revealInFolder', fileManagerInterpolated: true }
 const VIEW_SOURCE: FileTabMenuItem = { id: 'view-source', i18nKey: 'browserPane.sidebar.viewSource', renderedDocumentOnly: true }
@@ -123,9 +126,11 @@ const COPY_PATH: FileTabMenuItem = { id: 'copy-path', i18nKey: 'browserArea.file
  * address line):
  * fact entry = 「查看这条事实」 (POO-328 D11 rename — the jump lands on the
  * merged files page); project file = 「在文件页中显示」 first, the
- * OS trio only once the local copy is BOUND; local file = the OS trio, with
- * 「查看源码」 kept after them for browser-rendered documents; a `missing`
- * tab = 「复制路径」 only (its face carries the session folder).
+ * OS trio only once the local copy is BOUND; local file = POO-367's
+ * 「上传到项目文件」 FIRST (Q3-B: 顶栏零新增图标，上传只进 ⋯ 菜单首项),
+ * then the OS trio, with 「查看源码」 kept after them for browser-rendered
+ * documents; a `missing` tab = 「复制路径」 only (its face carries the
+ * session folder).
  */
 export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'file'>): FileTabMenuItem[] {
   const state = tab.file?.state
@@ -140,6 +145,7 @@ export function fileTabActionMenuItems(tab: Pick<BrowserAreaTabInfo, 'url' | 'fi
   }
   const rendered = isFileTabRenderedDocument(tab.url)
   return [
+    UPLOAD_TO_PROJECT_FILES,
     OPEN_DEFAULT_APP,
     REVEAL_IN_FOLDER,
     COPY_PATH,

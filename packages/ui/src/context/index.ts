@@ -14,3 +14,10 @@ export {
   useShikiTheme,
   type ShikiThemeProviderProps,
 } from './ShikiThemeContext'
+
+export {
+  SaveToProjectProvider,
+  useSaveToProject,
+  type SaveToProjectEntryActions,
+  type SaveToProjectEntryStatus,
+} from './SaveToProjectContext'

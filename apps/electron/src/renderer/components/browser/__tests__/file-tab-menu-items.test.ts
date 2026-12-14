@@ -54,11 +54,13 @@ describe('fileTabPathFromUrl — the renderer-side mirror of the Main URL shape'
 })
 
 describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review m12)', () => {
-  it('a rendered document gets open-with-default-app, reveal, copy path, view source', () => {
-    // POO-304 (D11): the local-file trio + view source AFTER them (FP-22).
+  it('a rendered document gets upload-to-project first, the OS trio, then view source', () => {
+    // POO-367 Q3-B: 「上传到项目文件」 FIRST on local file tabs (顶栏零新增图标);
+    // POO-304 (D11): the local-file trio, view source AFTER them (FP-22).
     const items = fileTabActionMenuItems({ url: 'polo-file://local/tmp/a.html' })
-    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'copy-path', 'view-source'])
+    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path', 'view-source'])
     expect(items.map(i => i.i18nKey)).toEqual([
+      'projectContext.saveToProject.entryMenu',
       'browserArea.file.openWithDefaultApp',
       'browserArea.file.revealInFolder',
       'browserArea.file.copyPath',
@@ -66,9 +68,9 @@ describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review
     ])
   })
 
-  it('a viewer tab has no view source (its content IS the source)', () => {
+  it('a viewer tab gets the upload item first and has no view source (its content IS the source)', () => {
     const items = fileTabActionMenuItems({ url: '/tmp/notes.txt' })
-    expect(items.map(i => i.id)).toEqual(['open-default-app', 'reveal-in-folder', 'copy-path'])
+    expect(items.map(i => i.id)).toEqual(['upload-to-project-files', 'open-default-app', 'reveal-in-folder', 'copy-path'])
   })
 
   it('the reveal item is marked for fileManager interpolation', () => {
