@@ -45,6 +45,7 @@ const {
   resolveFileLinkMenuAvailability,
 } = await import('../FileLinkContextMenu')
 const { PlatformProvider } = await import('../../../context/PlatformContext')
+const { SaveToProjectProvider } = await import('../../../context/SaveToProjectContext')
 const { resolveMarkdownLinkTarget } = await import('../link-target')
 
 afterEach(cleanup)
@@ -64,6 +65,9 @@ interface Harness {
 interface HarnessOverrides {
   /** PlatformActions overrides (undefined values hide the capability). */
   actions?: Record<string, unknown>
+  /** POO-367: when provided, the doc renders inside a SaveToProjectProvider
+   *  with these entry actions (the「上传到项目文件」first item). */
+  saveActions?: Record<string, unknown> | null
 }
 
 async function renderMarkdownDoc(markdown: string, overrides: HarnessOverrides = {}) {
@@ -85,22 +89,22 @@ async function renderMarkdownDoc(markdown: string, overrides: HarnessOverrides =
       fileManagerName: 'Finder',
       ...(overrides.actions ?? {}),
     }
+    const markdownElement = React.createElement(
+      Markdown,
+      {
+        mode: 'minimal',
+        onFileClick: (path: string) => harness.fileClicked.push(path),
+        onUrlClick: (url: string) => harness.urlClicked.push(url),
+      },
+      markdown,
+    )
+    const platformElement = React.createElement(PlatformProvider, { actions }, markdownElement)
     render(React.createElement(
       I18nextProvider,
       { i18n: harness.i18n },
-      React.createElement(
-        PlatformProvider,
-        { actions },
-        React.createElement(
-          Markdown,
-          {
-            mode: 'minimal',
-            onFileClick: (path: string) => harness.fileClicked.push(path),
-            onUrlClick: (url: string) => harness.urlClicked.push(url),
-          },
-          markdown,
-        ),
-      ),
+      overrides.saveActions !== undefined
+        ? React.createElement(SaveToProjectProvider, { value: overrides.saveActions as never }, platformElement)
+        : platformElement,
     ))
   }
 
@@ -118,6 +122,7 @@ async function makeI18n() {
           'sessionMenu.showInFileManager': '在 {{fileManager}} 中显示',
           'sessionMenu.copyPath': '复制路径',
           'toast.copyFailed': '复制失败',
+          'projectContext.saveToProject.entryMenu': '上传到项目文件',
         },
       },
     },
@@ -524,5 +529,70 @@ describe('static markdown structure', () => {
       expect(html).toContain('/tmp/report.md')
       expect(html).toContain('data-state="closed"')
     })
+  })
+})
+
+// ============================================================================
+// POO-367 (PFU-05): the「上传到项目文件」FIRST item on filesystem targets
+// ============================================================================
+
+describe('save-to-project first item (POO-367 PFU-05)', () => {
+  const FILE_DOC = '[报告](file:///Users/tester/report.pdf)'
+  const UPLOAD_LABEL = '上传到项目文件' // projectContext.saveToProject.entryMenu
+
+  function saveHarness() {
+    const uploads: Array<{ filePath?: string; originKey?: string }> = []
+    return {
+      uploads,
+      actions: {
+        uploadFile: async (filePath?: string, originKey?: string) => {
+          uploads.push({ filePath, originKey })
+          return { status: 'uploaded' }
+        },
+        beginTextSave: () => {},
+        statusOf: () => null,
+        subscribeStatus: () => () => {},
+        getStatusVersion: () => 0,
+        onViewAsset: () => {},
+      },
+    }
+  }
+
+  it('with a live controller the file menu shows the upload item FIRST, above a separator', async () => {
+    const save = saveHarness()
+    await renderMarkdownDoc(FILE_DOC, { saveActions: save.actions })
+
+    await openMenuOn('报告')
+    // The first menuitem is the upload entry; the separator sits between it
+    // and the reveal/copy pair.
+    const menu = screen.getByRole('menu')
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+    expect(items).toHaveLength(3)
+    expect(items[0]!.textContent).toContain(UPLOAD_LABEL)
+    expect(items[1]!.textContent).toContain(REVEAL_LABEL)
+    expect(menu.querySelector('[role="menuitem"] ~ [role="separator"], [role="separator"]')).not.toBeNull()
+    expect(screen.queryByText(REVEAL_LABEL)?.previousElementSibling?.getAttribute('role')).toBe('separator')
+  })
+
+  it('clicking the upload item hands the resolved file:-stripped path to the controller', async () => {
+    const save = saveHarness()
+    await renderMarkdownDoc(FILE_DOC, { saveActions: save.actions })
+
+    await openMenuOn('报告')
+    fireEvent.click(screen.getByText(UPLOAD_LABEL))
+    expect(save.uploads).toEqual([{ filePath: '/Users/tester/report.pdf', originKey: undefined }])
+    // Left-click routing is untouched by the menu item.
+  })
+
+  it('without a controller the menu keeps its old two-item face (no upload item, no separator)', async () => {
+    await renderMarkdownDoc(FILE_DOC)
+
+    await openMenuOn('报告')
+    const menu = screen.getByRole('menu')
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+    expect(items).toHaveLength(2)
+    expect(items[0]!.textContent).toContain(REVEAL_LABEL)
+    expect(menu.textContent).not.toContain(UPLOAD_LABEL)
+    expect(menu.querySelector('[role="separator"]')).toBeNull()
   })
 })

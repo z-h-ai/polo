@@ -19,8 +19,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import * as ContextMenu from '@radix-ui/react-context-menu'
-import { Copy, Check, FolderOpen } from 'lucide-react'
+import { Copy, Check, FolderOpen, Upload } from 'lucide-react'
 import { usePlatform, type PlatformActions } from '../../context/PlatformContext'
+import { useSaveToProject } from '../../context/SaveToProjectContext'
 import { cn } from '../../lib/utils'
 
 export interface FileLinkContextMenuProps {
@@ -121,6 +122,11 @@ const menuItemClasses = cn(
 export function FileLinkContextMenu({ path, children }: FileLinkContextMenuProps) {
   const { t } = useTranslation()
   const platform = usePlatform()
+  // POO-367 (PFU-05): the「上传到项目文件」first item. The component is only
+  // mounted for filesystem-classified links (Markdown.tsx), so project-file
+  // targets never see it; the context being null (no controller — personal /
+  // non-project session) hides the item and the whole menu keeps its old face.
+  const saveActions = useSaveToProject()
 
   const { canReveal, canCopy } = resolveFileLinkMenuAvailability(platform)
 
@@ -159,6 +165,13 @@ export function FileLinkContextMenu({ path, children }: FileLinkContextMenuProps
     void executeFileLinkMenuAction('reveal', path, platform)
   }, [path, platform])
 
+  // POO-367: the upload rides the host's controller (originKey defaults to
+  // `file:<path>` there); the outcome surfaces through its toasts, so the
+  // menu just closes like a native item.
+  const handleUpload = useCallback(() => {
+    void saveActions?.uploadFile(path)
+  }, [path, saveActions])
+
   const handleCopy = useCallback((event: Event) => {
     event.preventDefault()
     void executeFileLinkMenuAction('copy', path, platform).then((result) => {
@@ -167,7 +180,7 @@ export function FileLinkContextMenu({ path, children }: FileLinkContextMenuProps
     })
   }, [path, platform, scheduleCopyStateReset])
 
-  if (!canReveal && !canCopy) {
+  if (!canReveal && !canCopy && !saveActions) {
     // No action available (e.g. restricted web viewer without clipboard access):
     // render the anchor untouched so right-click falls back to the native menu.
     return <>{children}</>
@@ -189,6 +202,17 @@ export function FileLinkContextMenu({ path, children }: FileLinkContextMenuProps
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
         <ContextMenu.Content className={menuContentClasses}>
+          {saveActions && (
+            <>
+              {/* POO-367 首项 + 分隔线: the upload entry sits above the
+                  reveal/copy pair, separated like a primary action. */}
+              <ContextMenu.Item className={menuItemClasses} onSelect={handleUpload}>
+                <Upload />
+                {t('projectContext.saveToProject.entryMenu')}
+              </ContextMenu.Item>
+              <ContextMenu.Separator className="bg-foreground/10 -mx-1 my-1 h-px" />
+            </>
+          )}
           {canReveal && (
             <ContextMenu.Item className={menuItemClasses} onSelect={handleReveal}>
               <FolderOpen />
