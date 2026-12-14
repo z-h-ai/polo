@@ -25,7 +25,13 @@ GlobalRegistrator.register()
 
 const { cleanup, render, waitFor, act } = await import('@testing-library/react')
 const { createElement } = await import('react')
-const { useProjectCapabilities, invalidateProjectCapabilities, resetProjectCapabilitiesCacheForTests } = await import('../useProjectAssets')
+const {
+  useProjectCapabilities,
+  invalidateProjectCapabilities,
+  convergeProjectCapabilities,
+  resetProjectCapabilitiesCacheForTests,
+  PC_CAPABILITIES_CACHE_TTL_MS,
+} = await import('../useProjectAssets')
 
 type Caps = Record<string, unknown>
 type HookResult = ReturnType<typeof useProjectCapabilities>
@@ -263,6 +269,43 @@ describe('the shared capability store (POO-358 review fix B3)', () => {
     // touched this key).
     expect(accountAgain.a?.capabilities?.canShare).toBe(true)
     expect(wire.calls).toBe(3)
+  })
+
+  // Review round 3 (顺手 3): the send-path convergence, driven directly —
+  // a TTL-fresh answer costs NO wire call; an expired one re-reads AND
+  // writes through to the mounted instances (rule 20: 发送下一条消息即按新
+  // 策略呈现).
+  it('convergeProjectCapabilities: fresh answer is free, expired answer re-reads and writes through', async () => {
+    const handles: { a: HookResult | null } = { a: null }
+    render(createElement(MountOne, { handles, scope: SCOPE }))
+    await waitFor(() => expect(handles.a?.capabilityState).toBe('ok'))
+    expect(wire.calls).toBe(1)
+
+    // Clock shim for the TTL arithmetic (restored in finally).
+    const realNow = Date.now
+    let clockSkewMs = 0
+    Date.now = () => realNow() + clockSkewMs
+    try {
+      // TTL-fresh: the convergence is free — no wire call, verdict unchanged.
+      await act(async () => {
+        await convergeProjectCapabilities(SCOPE)
+      })
+      expect(wire.calls).toBe(1)
+      expect(handles.a?.capabilities?.canShare).toBe(true)
+
+      // Past the TTL: the convergence re-reads and the refreshed verdict
+      // lands on the mounted instance (write-through, no reload).
+      wire.caps = { ...EVERYONE, canShare: false }
+      clockSkewMs = PC_CAPABILITIES_CACHE_TTL_MS + 1
+      await act(async () => {
+        await convergeProjectCapabilities(SCOPE)
+      })
+      expect(wire.calls).toBe(2)
+      expect(handles.a?.capabilities?.canShare).toBe(false)
+      expect(handles.a?.capabilityState).toBe('ok')
+    } finally {
+      Date.now = realNow
+    }
   })
 
   it('enabled=false keeps the instance idle and wire-silent; an invalidate on an unknown scope is a no-op', async () => {

@@ -408,6 +408,11 @@ export async function probeProjectFilesWritable(productSpaceId: string, projectI
   // registration (same discipline as the renderer store).
   const own: { request?: Promise<boolean> } = {}
   const request = (async () => {
+    // Review round 3 (N2 residual): yield before any awaitable work so the
+    // registration below is always in place first — a synchronous throw or
+    // a re-entrant probe during the prelude can never start a rival read
+    // (or wedge the slot on a dead promise).
+    await Promise.resolve()
     try {
       const caps = await theAdmin().capabilities(productSpaceId, projectId)
       const writable = caps.canShare === true

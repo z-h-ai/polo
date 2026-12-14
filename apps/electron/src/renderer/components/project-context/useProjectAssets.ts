@@ -272,6 +272,11 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
   // completion must never delete a sibling's registration).
   const own: { request?: Promise<boolean> } = {}
   const request = (async () => {
+    // N2 residual: yield to the microtask queue BEFORE the fetch-START
+    // write. The registration below is synchronous; without the yield, a
+    // listener (or any re-entrant caller) woken by the START write could
+    // start a SECOND read before the slot existed, racing this one.
+    await Promise.resolve()
     // The fetch START is itself a write: with no answer in the snapshot the
     // subscribers flip to the loading face; with one, they keep it (no
     // flicker while the refresh runs).
@@ -290,7 +295,11 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
       if ((capabilitiesGeneration.get(key) ?? 0) !== generation) {
         // N3: superseded mid-flight (an invalidation fired after this read
         // started) — the post-invalidation refetch owns the answer now.
-        return capabilityStateOf(caps, null) === 'ok'
+        // R2: do NOT answer from the superseded verdict — wait for the
+        // newest read (whose own supersede logic chains further), or fall
+        // back to the store's current (authoritative) answer when the
+        // newest read already finished.
+        return await latestCapabilitiesVerdict(key, own.request)
       }
       // ONLY a success is cached as the answer — a failed read must not pin
       // a stale verdict.
@@ -303,7 +312,9 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
       }))
       return capabilityStateOf(caps, null) === 'ok'
     } catch (error) {
-      if ((capabilitiesGeneration.get(key) ?? 0) !== generation) return false
+      if ((capabilitiesGeneration.get(key) ?? 0) !== generation) {
+        return await latestCapabilitiesVerdict(key, own.request)
+      }
       storeEntryOf(key).fetchedAt = 0
       writeCapabilitiesSnapshot(key, (previous) => ({
         caps: null,
@@ -319,6 +330,17 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
   own.request = request
   capabilitiesInflight.set(key, request)
   return request
+}
+
+/** R2: the verdict of the CURRENT generation — the newest in-flight read's
+ * own answer (it chains through its own supersede checks), or, when no read
+ * is in flight anymore (the newest one already finished), the store's
+ * current snapshot. */
+function latestCapabilitiesVerdict(key: string, self?: Promise<boolean>): Promise<boolean> {
+  const latest = capabilitiesInflight.get(key)
+  if (latest && latest !== self) return latest
+  const snapshot = readCapabilitiesSnapshot(key)
+  return Promise.resolve(snapshot.caps ? capabilityStateOf(snapshot.caps, null) === 'ok' : false)
 }
 
 /**
