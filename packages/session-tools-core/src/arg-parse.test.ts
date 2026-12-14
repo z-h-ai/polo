@@ -82,18 +82,39 @@ describe('parseSessionToolArgs — metadata tolerance', () => {
   });
 
   it('strips BOTH spellings when the plain and underscored forms appear together', () => {
-    const stripped: string[][] = [];
     const result = parseSessionToolArgs(SearchSchema, {
       query: 'q', scope: 'facts', intent: 'j', _intent: 'canonical', displayName: 'B', _displayName: 'A',
-    }, { onStrippedMetadata: keys => stripped.push(keys) });
+    });
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.data).toEqual({ query: 'q', scope: 'facts' });
+      expect(Object.keys(result.data).sort()).toEqual(['query', 'scope']);
     }
-    // Exactly the four metadata keys ride in the callback (order follows the
-    // input's own key order, so compare as sets).
-    expect(stripped).toHaveLength(1);
-    expect([...stripped[0]!].sort()).toEqual(['_displayName', '_intent', 'displayName', 'intent']);
+  });
+
+  it('nested unknown keys are reported without the ROOT allowed-keys list (review 2026-12-14)', () => {
+    const NestedSchema = z.object({
+      entries: z.array(z.object({ title: z.string(), body: z.string() }).strict()).min(1),
+    }).strict();
+    const result = parseSessionToolArgs(NestedSchema, {
+      entries: [{ title: 't', body: 'b', extra: 1 }],
+    });
+    expect(result.ok).toBe(false);
+    // The rejection names the nested path and the offending key…
+    expect(result.ok === false && result.message).toContain('entries.0');
+    expect(result.ok === false && result.message).toContain('extra');
+    // …but NOT the root allowed-keys list, which would be wrong here.
+    expect(result.ok === false && result.message).not.toContain('allowed keys');
+    // Root-level rejections keep the list.
+    const root = parseSessionToolArgs(SearchSchema, { query: 'q', scope: 'files', qury: 1 });
+    expect(root.ok).toBe(false);
+    expect(root.ok === false && root.message).toContain('allowed keys');
+  });
+
+  it('non-object args go to the schema as-is (the model sees the received type, not missing fields)', () => {
+    const result = parseSessionToolArgs(SearchSchema, 'oops');
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.message).toContain('Expected object');
   });
 
   it('strips metadata even when the value is not a string (display-only, never validated)', () => {

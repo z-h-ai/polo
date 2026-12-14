@@ -263,17 +263,24 @@ describe('project_context handlers tolerate plain metadata keys (POO-361)', () =
 
   it('rule 08 keeps priority: metadata keys do NOT bypass the missing-facade fail-closed reply', async () => {
     const metadataArgs = { displayName: '示例', intent: '示例', _displayName: '示例', _intent: '示例' };
-    const search = await handleProjectContextSearch(makeCtx(), { query: 'q', scope: 'files', ...metadataArgs });
+    // INVALID business args on purpose: if the facade check ever moved after
+    // the argument parse, this case would return the readable `Invalid …`
+    // reply instead of the fail-closed one — the negative assertion below
+    // makes the ORDER observable (review finding, 2026-12-14).
+    const search = await handleProjectContextSearch(makeCtx(), { query: 'q', ...metadataArgs });
     expect(search.isError).toBe(true);
     expect(textOf(search)).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(search)).not.toContain('Invalid project_context_search arguments');
 
-    const read = await handleProjectContextRead(makeCtx(), { assetId: 'asset-1', ...metadataArgs });
+    const read = await handleProjectContextRead(makeCtx(), { ...metadataArgs });
     expect(read.isError).toBe(true);
     expect(textOf(read)).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(read)).not.toContain('Invalid project_context_read arguments');
 
-    const suggest = await handleProjectContextSuggest(makeCtx(), { entries: [ENTRY], ...metadataArgs });
+    const suggest = await handleProjectContextSuggest(makeCtx(), { ...metadataArgs });
     expect(suggest.isError).toBe(true);
     expect(textOf(suggest)).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(suggest)).not.toContain('Invalid project_context_suggest arguments');
   });
 });
 

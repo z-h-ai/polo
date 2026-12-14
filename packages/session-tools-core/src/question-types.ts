@@ -141,8 +141,10 @@ export function parseRequestUserInputArgs(args: unknown):
   if (!parsed.ok) {
     return { ok: false, error: parsed.message };
   }
-  // Cross-field rules stay exactly as before and are appended AFTER the zod
-  // issues in the aggregate (they can only run once the schema passed).
+  // Cross-field rules stay exactly as before. They only run once the schema
+  // passed, so they form a separate failure branch — the two issue kinds
+  // never appear in the same message (the aggregate carries one or the
+  // other, each complete).
   const crossFieldIssues = validateRequestUserInputArgs(parsed.data)
     .map(issue => `${issue.path}: ${issue.message}`);
   if (crossFieldIssues.length > 0) {

@@ -1,12 +1,13 @@
 /**
- * POO-361 — registryTool metadata tolerance on the Claude backend.
+ * POO-361 — registryTool metadata handling on the Claude backend.
  *
- * The Claude SDK validates tool arguments INSIDE tool() with the zod schema
- * built from the raw shape — on a validation failure the handler below never
- * runs, so the plain-spelling UI metadata keys (`displayName` / `intent`)
- * must be allowed through AT THE SHAPE LEVEL. The handler then strips the
- * undeclared metadata keys before the canonical session-tools-core handler,
- * which must only ever see business args.
+ * The SDK validates tool() arguments against the zod object built from the
+ * raw shape in STRIP mode (review-verified 2026-12-14): unknown root keys —
+ * both metadata spellings included — are silently dropped BEFORE the
+ * callback. registryTool therefore hands the SDK the CANONICAL shape
+ * unchanged (no widening: the wire schema stays byte-identical to the
+ * baseline) and strips undeclared metadata keys in the callback as defense
+ * in depth, so the canonical handler only ever sees business args.
  *
  * Focused test: the SDK's `tool()` is mocked to CAPTURE what registryTool
  * hands it (shape + handler); everything else in the SDK stays real. No
@@ -39,7 +40,7 @@ mock.module('@anthropic-ai/claude-agent-sdk', () => ({
 const { getSessionScopedTools, invalidateAllSessionToolsCaches } = await import('../session-scoped-tools.ts');
 const { registerSessionScopedToolCallbacks, unregisterSessionScopedToolCallbacks } = await import('../session-scoped-tool-callback-registry.ts');
 // The canonical (UNwidened) shape + the v3 metadata entries, for identity checks.
-const { SESSION_TOOL_REGISTRY, POLO_AI_METADATA_SHAPE_ENTRIES } = await import('@polo-ai/session-tools-core');
+const { SESSION_TOOL_REGISTRY } = await import('@polo-ai/session-tools-core');
 
 const SESSION_ID = 'poo361-claude-metadata';
 
@@ -73,35 +74,30 @@ describe('POO-361 registryTool metadata tolerance (Claude backend)', () => {
     invalidateAllSessionToolsCaches();
   });
 
-  it('widens the raw shape ONCE per tool with the undeclared metadata keys; business keys survive untouched', () => {
-    registerSessionScopedToolCallbacks(SESSION_ID, { getSessionInfoFn: (sid?: string) => sessionInfo(sid ?? SESSION_ID) }, 'poo361-owner');
+  it('hands the SDK the canonical shape unchanged; the callback strips undeclared metadata keys', async () => {
+    const received: Array<string | undefined> = [];
+    registerSessionScopedToolCallbacks(SESSION_ID, {
+      getSessionInfoFn: (sid) => {
+        received.push(sid);
+        return sessionInfo(sid ?? SESSION_ID);
+      },
+    }, 'poo361-owner');
 
     const server = getSessionScopedTools(SESSION_ID, '/tmp/poo361-workspace', 'poo361-ws');
     void server;
 
     const captured = findCaptured('get_session_info');
-    const canonicalShape = SESSION_TOOL_REGISTRY.get('get_session_info')!.inputSchema.shape as Record<string, unknown>;
-
-    // Every canonical business key keeps its ORIGINAL zod entry (same object).
+    const canonicalShape = SESSION_TOOL_REGISTRY.get('get_session_info')!.inputSchema.shape;
+    // NO widening: every captured shape entry is the ORIGINAL zod entry, and
+    // none of the four metadata spellings were added (the SDK's strip mode
+    // already drops them before the callback — the wire schema stays
+    // byte-identical to the baseline; review finding, 2026-12-14).
+    expect(Object.keys(captured.shape).sort()).toEqual(Object.keys(canonicalShape).sort());
     for (const [key, entry] of Object.entries(canonicalShape)) {
       expect(captured.shape[key]).toBe(entry);
     }
-    // The four metadata keys were ADDED to the shape (none are declared)…
     for (const key of ['_displayName', '_intent', 'displayName', 'intent']) {
-      expect(captured.shape[key]).toBe(POLO_AI_METADATA_SHAPE_ENTRIES[key]);
-    }
-    // …and the added entries are value-agnostic (z.unknown) — metadata
-    // VALUES are display-only and were tolerated in any shape before
-    // POO-361 (the SDK's strip mode dropped malformed ones silently); a
-    // string-only entry would newly reject `intent: 42` / `_intent: null`
-    // at schema level, before the tolerant parse could strip them
-    // (review finding, 2026-12-14).
-    for (const key of ['_displayName', '_intent', 'displayName', 'intent']) {
-      const entry = POLO_AI_METADATA_SHAPE_ENTRIES[key]!;
-      expect(entry.safeParse('any string').success).toBe(true);
-      expect(entry.safeParse(42).success).toBe(true);
-      expect(entry.safeParse(null).success).toBe(true);
-      expect(entry.safeParse(undefined).success).toBe(true);
+      expect(captured.shape[key]).toBeUndefined();
     }
   });
 

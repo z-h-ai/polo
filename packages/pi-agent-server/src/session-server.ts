@@ -869,6 +869,11 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     toolProperties && typeof toolProperties === 'object' && !Array.isArray(toolProperties)
       ? Object.keys(toolProperties as Record<string, unknown>)
       : undefined;
+  // undefined = the schema shape is unreadable (allOf / no properties). We
+  // cannot tell declared keys from metadata there, so stripping is SKIPPED
+  // for such tools — a third-party tool that really declares `intent`
+  // keeps receiving it; metadata keys it failed to declare will be (wrongly)
+  // validated upstream instead of silently eaten. Review finding, 2026-12-14.
   const parameters = allowPoloAiMetadataProperties(tool.parameters);
 
   const wrappedExecute: ToolDefinition<any, any>['execute'] = async (
@@ -909,7 +914,9 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     // even if a future pre-tool-use path returns `allow` without modification.
     // Declared keys win: the tool's own `intent`/`displayName` is business
     // data and survives the strip (POO-361 rule 02).
-    inputObj = stripPoloAiMetadata(inputObj, toolDeclaredKeys);
+    if (toolDeclaredKeys !== undefined) {
+      inputObj = stripPoloAiMetadata(inputObj, toolDeclaredKeys);
+    }
 
     // Execute original tool with (potentially modified) input
     promptTurns.assert(originalTurn, signal);

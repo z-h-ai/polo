@@ -101,6 +101,7 @@ describe('Polo AI metadata schema compatibility for Pi tools', () => {
     expect(allowPoloAiMetadataProperties('schema')).toBe('schema');
 
     const noProperties = { type: 'string' };
+
     expect(allowPoloAiMetadataProperties(noProperties)).toBe(noProperties);
   });
 
@@ -150,4 +151,22 @@ describe('Polo AI metadata schema compatibility for Pi tools', () => {
     const input = { path: 'random' };
     expect(stripPoloAiMetadata(input)).toBe(input);
   });
+});
+
+it('poloAiMetadataSchema mapping: _intent/intent get the intent description, the display-name keys theirs (review 2026-12-14)', () => {
+  // The mapping used to check endsWith('Intent') — `_intent` ends in
+  // lowercase `intent`, so every key silently received the display-name
+  // description. Lock the correct mapping here so a regression is visible.
+  const schema = {
+    type: 'object',
+    properties: { path: { type: 'string' } },
+    additionalProperties: false,
+    required: ['path'],
+  };
+  const widened = allowPoloAiMetadataProperties(schema) as typeof schema & { properties: Record<string, { description?: string }> };
+  expect(widened.properties._intent?.description).toContain('intent');
+  expect(widened.properties.intent?.description).toContain('intent');
+  expect(widened.properties._displayName?.description).toContain('display only');
+  expect(widened.properties.displayName?.description).toContain('display only');
+  expect(widened.properties._intent?.description).not.toBe(widened.properties._displayName?.description);
 });

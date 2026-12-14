@@ -11,17 +11,18 @@
  * an opaque `invalid arguments` the model could not act on (FB-RQZB-Y2D7:
  * the model retried identical args 10× in ~30s).
  *
- * This module is the single choke point for registry-tool argument parsing:
+ * This module is the registry handlers' shared parse step:
  * - strip undeclared UI-metadata keys (both spellings, ROOT level only)
  *   before strict validation — declared keys keep their meaning (rule 02);
  * - keep strict validation intact afterwards (rule 03);
  * - turn failures into a COMPLETE, model-actionable message (every issue,
- *   unknown keys named, allowed keys listed) — never a bare `invalid
- *   arguments` (rule 04).
+ *   unknown keys named, allowed keys listed at the ROOT level) — never a
+ *   bare `invalid arguments` (rule 04). The use_tool dispatcher gate and
+ *   the Pi subprocess wrapper strip independently before their own
+ *   validation layers; hosts without those layers rely on this parse.
  */
 
 import type { SessionToolArgsRejectedInfo } from './context.ts';
-import { z } from 'zod';
 
 /** Polo AI UI-metadata keys in both spellings (underscored = canonical). */
 export const POLO_AI_METADATA_KEYS = ['_displayName', '_intent', 'displayName', 'intent'] as const;
@@ -34,15 +35,6 @@ export const POLO_AI_METADATA_KEYS = ['_displayName', '_intent', 'displayName', 
  * versions ("Mixed Zod versions detected"), and other packages resolve a
  * different `zod` than this package does.
  */
-export const POLO_AI_METADATA_SHAPE_ENTRIES: Readonly<Record<string, z.ZodOptional<z.ZodUnknown>>> = Object.freeze(
-  // z.unknown(): the metadata VALUES are display-only and were tolerated in
-  // any shape before POO-361 (the Claude SDK's strip mode dropped malformed
-  // ones silently) — a `z.string()` entry here would newly reject
-  // `intent: 42` / `_intent: null` at schema level, before the tolerant
-  // parse could strip them. Review finding, 2026-12-14.
-  Object.fromEntries(POLO_AI_METADATA_KEYS.map(key => [key, z.unknown().optional()])),
-);
-
 /**
  * Structural view of a zod object schema — enough for parse + declared-key
  * introspection without tying callers to a concrete zod class.
@@ -111,19 +103,30 @@ export function parseSessionToolArgs<T>(
   opts?: {
     /** Override the declared-key set (use when the schema is refined and has no `.shape`). */
     declaredKeys?: readonly string[];
-    onStrippedMetadata?: (keys: string[]) => void;
   },
 ): ParsedSessionToolArgs<T> {
-  const source = args && typeof args === 'object' && !Array.isArray(args)
-    ? (args as Record<string, unknown>)
-    : {};
   const declared = new Set(opts?.declaredKeys ?? sessionToolDeclaredKeys(schema));
-  const stripped = Object.keys(source).filter(
-    key => (POLO_AI_METADATA_KEYS as readonly string[]).includes(key) && !declared.has(key),
-  );
-  const working: Record<string, unknown> = { ...source };
-  for (const key of stripped) delete working[key];
-  if (stripped.length > 0) opts?.onStrippedMetadata?.(stripped);
+  // Absent args mean "no arguments"; anything else non-object goes to the
+  // schema AS-IS so the model sees `Expected object, received string`-type
+  // reasons instead of a misleading list of missing fields.
+  const source = args === null || args === undefined
+    ? {}
+    : args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : args;
+  let working: unknown = source;
+  let stripped: string[] = [];
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    const record = source as Record<string, unknown>;
+    stripped = Object.keys(record).filter(
+      key => (POLO_AI_METADATA_KEYS as readonly string[]).includes(key) && !declared.has(key),
+    );
+    if (stripped.length > 0) {
+      const clean: Record<string, unknown> = { ...record };
+      for (const key of stripped) delete clean[key];
+      working = clean;
+    }
+  }
 
   const parsed = schema.safeParse(working);
   if (parsed.success && parsed.data !== undefined) {
@@ -136,7 +139,11 @@ export function parseSessionToolArgs<T>(
   const parts = rawIssues.map((issue) => {
     if (issue.code === 'unrecognized_keys') {
       for (const key of issue.keys ?? []) unknownKeys.push(String(key));
-      const allowed = [...declared];
+      // The allowed-keys list is derived from the ROOT schema, so it is only
+      // truthful for root-level rejections; a nested strict object rejects
+      // against ITS OWN keys (review finding, 2026-12-14 — the root list
+      // used to be appended to nested paths and mislead the model).
+      const allowed = issue.path.length === 0 ? [...declared] : [];
       return allowed.length > 0
         ? `${formatIssue(issue)} (allowed keys: ${allowed.join(', ')})`
         : formatIssue(issue);
@@ -145,7 +152,7 @@ export function parseSessionToolArgs<T>(
   });
   return {
     ok: false,
-    message: parts.join('; ') || 'invalid arguments',
+    message: parts.join('; ') || 'args failed validation',
     kind: unknownKeys.length > 0 ? 'unknown_keys' : 'invalid',
     unknownKeys,
     issues,

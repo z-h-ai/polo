@@ -134,7 +134,6 @@ export type {
 // complete rejection reasons) — the public surface shared by both backends.
 export {
   POLO_AI_METADATA_KEYS,
-  POLO_AI_METADATA_SHAPE_ENTRIES,
   sessionToolDeclaredKeys,
   stripUndeclaredPoloAiMetadata,
   parseSessionToolArgs,
