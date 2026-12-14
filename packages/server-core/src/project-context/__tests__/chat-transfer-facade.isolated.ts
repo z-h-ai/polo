@@ -7,7 +7,7 @@
 // and multi, with the frozen id+revision binding), the per-session transfer
 // mutex, the progress event sequence and the popover refusal.
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -492,17 +492,21 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
   })
 
   // ---------------------------------------------------------------------------
-  // POO-367 (PFU-14, 业务规则 4): the session-directory confirm exemption —
-  // Agent-generated files inside the session directory (incl. data/) skip the
-  // confirm card; anything outside still asks; conflicts always ask.
+  // POO-367 (PFU-14, 业务规则 4; review P2-6): ONLY the session directory's
+  // data/ subdirectory (the Agent's POO-325 artifact area) skips the confirm
+  // card; the session ROOT, attachments/ and anything else still ask;
+  // symlink escapes confirm because items carry their REAL path; conflicts
+  // always ask.
   // ---------------------------------------------------------------------------
 
-  it('PFU-14: a session-dir generated file uploads DIRECTLY without a confirm card', async () => {
-    // Lives inside the session directory (getSessionPath) but has NO
-    // attachment position — the old rule confirmed it, the exemption uploads it.
-    const generated = join(sessionDir, '方案.md')
-    writeFileSync(generated, 'agent generated in session')
-    const sha = createHash('sha256').update('agent generated in session').digest('hex')
+  it('PFU-14: a data/ artifact uploads DIRECTLY without a confirm card', async () => {
+    // The Agent's own artifact area (POO-325): no attachment position, but
+    // inside sessionDir/data — the exemption uploads it.
+    const dataDir = join(sessionDir, 'data')
+    mkdirSync(dataDir, { recursive: true })
+    const generated = join(dataDir, '方案.md')
+    writeFileSync(generated, 'agent generated in data dir')
+    const sha = createHash('sha256').update('agent generated in data dir').digest('hex')
 
     const result = await makeFacade().uploadProjectFiles!({ paths: [generated] })
     expect(result.ok).toBe(true)
@@ -514,22 +518,52 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect('transferId' in result).toBe(false)
   })
 
-  it('PFU-14: the data/ subdirectory of the session dir is exempt too', async () => {
-    const dataDir = join(sessionDir, 'data')
-    mkdirSync(dataDir, { recursive: true })
-    const artifact = join(dataDir, 'agent-output.json')
-    writeFileSync(artifact, '{"result": "ok"}')
+  it('PFU-14 (P2-6): a session-ROOT generated file still walks the confirm card', async () => {
+    // Narrowed boundary: only data/ is the Agent's area — a file at the
+    // session root (no attachment position) keeps the old confirm behavior.
+    const generated = join(sessionDir, '方案.md')
+    writeFileSync(generated, 'agent generated at root')
 
-    const result = await makeFacade().uploadProjectFiles!({ paths: [artifact] })
+    const result = await makeFacade().uploadProjectFiles!({ paths: [generated] })
     expect(result.ok).toBe(true)
-    if (!result.ok || result.status !== 'uploaded') throw new Error('expected direct upload')
-    expect(createdGrants.map(grant => grant.name)).toEqual(['agent-output.json'])
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for a root-level file')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
   })
 
-  it('PFU-14 mixed: the session-dir file uploads in-turn, the FOREIGN file still waits at upload_confirm', async () => {
-    const inSession = join(sessionDir, '本轮方案.md')
+  it('PFU-14 (P2-7d): a SYMLINK argument (escape or not) never rides the exemption — fail closed', async () => {
+    // lstat does not follow links, so a symlink ARGUMENT is neither a
+    // directory nor a file: the item FAILS outright — it can never reach the
+    // data/ exemption NOR the confirm card. Pinned in both target states:
+    const dataDir = join(sessionDir, 'data')
+    mkdirSync(dataDir, { recursive: true })
+    // (1) target inside allowed dirs (the session dir, outside data/):
+    const insideTarget = join(sessionDir, 'attachments-store')
+    mkdirSync(insideTarget, { recursive: true })
+    writeFileSync(join(insideTarget, 'leak.md'), 'leaked bytes')
+    const insideLink = join(dataDir, 'link-inside.md')
+    await symlinkSync(join(insideTarget, 'leak.md'), insideLink)
+    // (2) target OUTSIDE the session dir entirely:
+    const outsideLink = join(dataDir, 'link-outside.md')
+    await symlinkSync(join(fixtureRoot, 'nonexistent-external.md'), outsideLink)
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [insideLink, outsideLink] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected the terminal snapshot')
+    // No grants (nothing uploaded through the exemption), no decision token,
+    // and BOTH rows report the honest failure.
+    expect(createdGrants).toHaveLength(0)
+    expect('transferId' in result).toBe(false)
+    expect(result.payload.rows?.find(row => row.n === 'link-inside.md')).toMatchObject({ t: 'failed' })
+    expect(result.payload.rows?.find(row => row.n === 'link-outside.md')).toMatchObject({ t: 'failed' })
+  })
+
+  it('PFU-14 mixed: the data/ artifact uploads in-turn, the FOREIGN file still waits at upload_confirm', async () => {
+    const dataDir = join(sessionDir, 'data')
+    mkdirSync(dataDir, { recursive: true })
+    const inSession = join(dataDir, '本轮方案.md')
     const foreign = join(fixtureRoot, '外部.md')
-    writeFileSync(inSession, 'inside the session dir')
+    writeFileSync(inSession, 'inside the data dir')
     writeFileSync(foreign, 'outside the session dir')
 
     const result = await makeFacade().uploadProjectFiles!({ paths: [inSession, foreign] })
@@ -547,8 +581,10 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(token?.manifest.map(item => item.name)).toEqual(['外部.md'])
   })
 
-  it('PFU-14: a session-dir file CLASHING with an existing asset still asks file_conflict', async () => {
-    const clashing = join(sessionDir, '已有.md')
+  it('PFU-14: a data/ artifact CLASHING with an existing asset still asks file_conflict', async () => {
+    const dataDir = join(sessionDir, 'data')
+    mkdirSync(dataDir, { recursive: true })
+    const clashing = join(dataDir, '已有.md')
     writeFileSync(clashing, 'clashing bytes')
     seededAssets = [{ id: 'as-clash', name: '已有.md', revision: 7 }]
 
