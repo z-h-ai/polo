@@ -666,6 +666,13 @@ export function HomePage({ onEnterProject }: {
             memberCount: project.memberCount,
             organizationEnterpriseId: normalized.organizationEnterpriseId,
             organizationProductSpaceId: normalized.organizationProductSpaceId,
+            // POL-379 (POO-358): an r3 answer's policy travels with the row
+            // (the settings view renders the 单选项 from it). `null` (the r1
+            // normalization) and `undefined` (a personal row) both drop the
+            // key — the directory row speaks "unknown" through ABSENCE.
+            ...(normalized.fileEditPolicy
+              ? { fileEditPolicy: normalized.fileEditPolicy }
+              : {}),
           }
         })
         setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, entryDecisionAtRead })
@@ -969,6 +976,12 @@ export function HomePage({ onEnterProject }: {
           // an enterprise project; a personal row omits the key.
           ...(targetRow.organizationEnterpriseId !== undefined
             ? { organizationEnterpriseId: targetRow.organizationEnterpriseId }
+            : {}),
+          // POL-379 (POO-358): the row's policy rides the entry — without it
+          // the tab payload and the active ref lose the key on every re-enter
+          // and the settings view falls back to its read-only posture.
+          ...(targetRow.fileEditPolicy !== undefined
+            ? { fileEditPolicy: targetRow.fileEditPolicy }
             : {}),
           myRole: targetRow.role,
         }, jotaiStore)

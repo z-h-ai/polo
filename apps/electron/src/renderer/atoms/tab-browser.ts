@@ -73,7 +73,11 @@ export const openProjectTabAtom = atom(
     if (existing) {
       if (existing.title !== project.name
         || existing.project?.purpose !== project.purpose
-        || existing.project?.instructions !== project.instructions) {
+        || existing.project?.instructions !== project.instructions
+        // POL-379 (POO-358): a policy-only re-enter (a directory refresh
+        // between two entries) must still refresh the carried snapshot —
+        // same discipline as updateProjectTabSnapshotAtom below.
+        || existing.project?.fileEditPolicy !== project.fileEditPolicy) {
         set(openTabsAtom, tabs.map(tab => (
           tab.id === tabId ? { ...tab, title: project.name, project } : tab
         )))
