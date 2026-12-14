@@ -51,7 +51,7 @@ import { useFocusZone } from "@/hooks/keyboard"
 import { useTheme } from "@/hooks/useTheme"
 import type { Session, Message, FileAttachment, StoredAttachment, PermissionRequest, CredentialRequest, CredentialResponse, LoadedSource, LoadedSkill } from "../../../shared/types"
 import type { WebElementReference } from "@polo-ai/core/types"
-import type { PermissionMode } from "@polo-ai/shared/agent/modes"
+import { DEFAULT_PERMISSION_MODE, type PermissionMode } from "@polo-ai/shared/agent/modes"
 import type { ThinkingLevel } from "@polo-ai/shared/agent/thinking-levels"
 import {
   TurnCard,
@@ -560,7 +560,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
    pendingQuestion,
    onRespondToQuestion,
   // Advanced options
-  permissionMode = 'ask',
+  // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
+  permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
   enabledModes,
   // Input value preservation

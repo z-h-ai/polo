@@ -103,6 +103,14 @@ mac:
   # The value must match --app-icon used in actool (see afterPack.js)
   extendInfo:
     CFBundleIconName: AppIcon
+    # POO-365: macOS TCC usage descriptions for folders the assistant may be
+    # pointed at (personal folders, external/network volumes, cloud providers).
+    NSDesktopFolderUsageDescription: Polo 需要访问桌面文件夹，以便 AI 助手读取你指定的文件。
+    NSDocumentsFolderUsageDescription: Polo 需要访问文稿文件夹，以便 AI 助手读取你指定的文件。
+    NSDownloadsFolderUsageDescription: Polo 需要访问下载文件夹，以便 AI 助手读取你指定的文件。
+    NSRemovableVolumesUsageDescription: Polo 需要访问外接存储卷，以便 AI 助手读取你指定的文件。
+    NSNetworkVolumesUsageDescription: Polo 需要访问网络存储卷，以便 AI 助手读取你指定的文件。
+    NSFileProviderDomainUsageDescription: Polo 需要访问文件提供器（如云盘）中的内容，以便 AI 助手读取你指定的文件。
   target:
     - target: dmg
     - target: zip

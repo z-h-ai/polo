@@ -552,6 +552,8 @@
   "chat.permission.alwaysAllow": "Permitir siempre",
   "chat.permission.deny": "Denegar",
   "chat.permission.rememberForSession": "“{{action}}” recuerda este comando durante la sesión",
+  "chat.permission.folderAccess": "Acceder a la carpeta: {{folders}}",
+  "chat.permission.rememberFolderForSession": "“Permitir siempre” recuerda esta carpeta durante la sesión",
   "chat.permissionRequired": "Permiso requerido",
   "chat.plusButton": "Añadir",
   "chat.plusMenu.createPrompt": "Nuevo prompt…",

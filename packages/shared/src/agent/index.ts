@@ -48,6 +48,8 @@ export {
   subscribeModeChanges,
   PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
+  DEFAULT_PERMISSION_MODE,
+  DEFAULT_CYCLABLE_PERMISSION_MODES,
   type PermissionMode,
   getModeState,
   hydratePreviousPermissionMode,

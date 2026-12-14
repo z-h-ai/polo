@@ -45,17 +45,18 @@ describe('PermissionManager', () => {
     });
 
     it('should cycle through permission modes', () => {
-      // Starting from 'ask'
+      // Starting from 'ask' — not in the POO-363 two-mode default cycle
+      // (['safe', 'allow-all']), so cycling jumps to the first enabled mode.
       permissionManager.setPermissionMode('ask');
 
       const nextMode = permissionManager.cyclePermissionMode();
-      expect(nextMode).toBe('allow-all');
+      expect(nextMode).toBe('safe');
 
       const nextMode2 = permissionManager.cyclePermissionMode();
-      expect(nextMode2).toBe('safe');
+      expect(nextMode2).toBe('allow-all');
 
       const nextMode3 = permissionManager.cyclePermissionMode();
-      expect(nextMode3).toBe('ask');
+      expect(nextMode3).toBe('safe');
     });
   });
 

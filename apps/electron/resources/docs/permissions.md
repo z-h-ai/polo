@@ -362,3 +362,19 @@ The recommended workflow:
 5. **Execute** - Implement the plan with full permissions
 
 This provides a smooth transition from exploration to implementation with user oversight.
+
+## Local file access scope
+
+Independent of permission rules and mode, Polo guards where the assistant looks for local files:
+
+**Search order.** The assistant looks in order and stops at the first hit: (1) the session folder, the attached files and the working directory; (2) in a project conversation, the project tools and the project or workspace `skills/` folder; (3) only for a personal document, one of `~/Desktop`, `~/Documents` or `~/Downloads`.
+
+**Ask before personal folders.** Before the first access to each of these three folders in a session, Polo shows an in-app confirmation card. "Allow" approves that one call; "Always allow" remembers that folder for the rest of the session; "Deny" tells the assistant to move on. The memory is per session and expires with it.
+
+**Blanket scans are blocked.** Searching the whole home directory, `/`, `~/Library`, or another app's storage (`~/Library/Containers`, Group Containers, cloud-drive providers, mail, messages, browser data) is blocked silently in every mode — there is no one-click override. These locations are only readable when you explicitly designate them.
+
+**Explicit designation.** You designate a location by setting it as the session's working directory, attaching the folder to the conversation, or pasting its full path into your message. Project material lives in the project's own tools and skills; the assistant will say so if it is missing there instead of widening the search.
+
+**Unattended sessions.** Automations, messaging-channel sessions, and spawned subagents cannot answer confirmation cards. Access that would need approval is denied automatically with guidance: put the full path in the automation prompt, or set the workspace's default working directory.
+
+**Known limits.** The guard is best-effort and lexical. It cannot see paths assembled at runtime by scripts or dynamically constructed commands, so it protects against unintentional broad scans, not deliberate circumvention.

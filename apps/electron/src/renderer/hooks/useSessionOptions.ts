@@ -13,6 +13,7 @@
 import type { PermissionMode } from '../../shared/types'
 import type { ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import { DEFAULT_THINKING_LEVEL } from '@polo-ai/shared/agent/thinking-levels'
+import { DEFAULT_PERMISSION_MODE } from '@polo-ai/shared/agent/modes'
 
 /**
  * All session-scoped options in one place.
@@ -28,7 +29,8 @@ export interface SessionOptions {
 
 /** Default values for new sessions */
 export const defaultSessionOptions: SessionOptions = {
-  permissionMode: 'ask', // Default to ask mode (prompt for permissions)
+  // POO-363 规则 01: default to the shared default mode (完全访问)
+  permissionMode: DEFAULT_PERMISSION_MODE,
   thinkingLevel: DEFAULT_THINKING_LEVEL, // Default to 'medium' level
 }
 

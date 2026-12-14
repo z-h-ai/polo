@@ -38,6 +38,17 @@ const toolCard = (requestId: string): PermissionRequest => ({
   description: 'run a command',
 })
 
+// POO-365: folder access cards ride the same queue as plain permission cards.
+const folderCard = (requestId: string): PermissionRequest => ({
+  requestId,
+  sessionId: 's',
+  toolName: 'bash',
+  type: 'local_folder_access',
+  description: 'confirm folder access',
+  folderKeys: ['~/Downloads'],
+  folderPaths: ['~/Downloads'],
+})
+
 describe('selectPendingPermission — a settled browser card must not hide the next live one', () => {
   test('an invalidated card in front does not hide a live request behind it', () => {
     const live = browserCard('live-2', 'awaiting_authorization')
@@ -70,6 +81,12 @@ describe('selectPendingPermission — a settled browser card must not hide the n
     const tool = toolCard('tool-1')
     const queue = [tool, browserCard('live-2', 'awaiting_authorization')]
     expect(selectPendingPermission(queue)).toBe(tool)
+  })
+
+  test('a POO-365 folder access card is a plain card: it neither hides nor is hidden by a live browser card', () => {
+    const folder = folderCard('folder-1')
+    expect(selectPendingPermission([folder, browserCard('live-2', 'awaiting_authorization')])).toBe(folder)
+    expect(selectPendingPermission([browserCard('settled-1', 'invalidated_before_dispatch'), folder])).toBe(folder)
   })
 
   test('with nothing awaiting, the queue head (informational settled card) is shown', () => {

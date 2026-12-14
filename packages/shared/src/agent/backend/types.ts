@@ -67,7 +67,7 @@ export type AgentProvider = ModelProvider;
 /**
  * Permission prompt types for different tool categories.
  */
-export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action';
+export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
 
 /**
  * Permission request callback signature.
@@ -93,6 +93,14 @@ export type PermissionCallback = (request: {
    * credential and never enters PermissionResponseOptions.
    */
   canRememberForSession?: boolean;
+  /**
+   * POO-365, type 'local_folder_access' only: the personal folders this call
+   * touches, as the display keys (`~/Downloads`) the per-session folder
+   * memory is written with on "Always Allow".
+   */
+  folderKeys?: string[];
+  /** POO-365, 'local_folder_access' only: display paths for the card. */
+  folderPaths?: string[];
 }) => void;
 
 /**
@@ -823,6 +831,42 @@ export interface AgentBackend {
    * space, unbound, non-desktop, hidden/mini) fails closed without it.
    */
   allowProjectContext: boolean;
+
+  /**
+   * POO-365: per-turn capability flag (rule 11): whether the in-app local
+   * folder confirm card may be shown. Set by the session layer before each
+   * turn — desktop sources on non-hidden, non-mini sessions ONLY (deliberately
+   * WITHOUT the edit-popover exception of request_user_input). Every other
+   * combination fails closed: the agent denies `local_folder_access` prompts
+   * with the unattended guidance before any card is created.
+   */
+  allowLocalFolderAsking: boolean;
+
+  /**
+   * POO-365: bind the invocation source of the turn that is actually starting.
+   * The agent collects explicit-designation paths (rule 01) and gates the
+   * folder-card capability on HUMAN sources only (desktop / messaging /
+   * automation); internal and spawn_session-originated turns never designate
+   * and never ask.
+   */
+  setCurrentTurnInvocationSource(source: import('../../protocol/dto.ts').InvocationSource | null): void;
+
+  /**
+   * POO-365: inject the session's OWN project directory under
+   * `~/Polo/项目文件` (resolved by the main process from the session's
+   * ProductSpace/project binding). Own territory for the access-scope guard;
+   * `null` = no local project dir (accesses to the project-files root stay
+   * classified by the root rules). Enterprise/project isolation is decided
+   * by the RESOLVER, not by the agent.
+   */
+  setLocalAccessProjectDir(path: string | null): void;
+
+  /**
+   * POO-365 (rule 08): attach the session-lived folder memory so "Always
+   * Allow" on a folder card survives mid-session agent rebuilds and dies
+   * with the session.
+   */
+  attachSessionFolderMemory(memory: import('../core/local-access-scope.ts').FolderMemory): void;
 
   /**
    * Agent-native LLM query (also the call_llm transport). POO-134 uses it with

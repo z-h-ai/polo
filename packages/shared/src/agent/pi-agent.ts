@@ -184,6 +184,7 @@ import { isSessionWorkerExitText, parseError, sessionWorkerExitedError, type Age
 
 // Centralized PreToolUse pipeline
 import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool-use.ts';
+import { LOCAL_ACCESS_GUIDANCE } from './core/local-access-scope.ts';
 import { getRtkPath } from './core/rtk-detector.ts';
 import { getRtkEnabled, getBrowserToolEnabled, getContextStablePrefixEnabled, getContextOnDemandSetting, type ContextOnDemandSetting } from '../config/storage.ts';
 import type { RtkContext } from './core/rtk-rewrite.ts';
@@ -729,6 +730,10 @@ export class PiAgent extends BaseAgent {
   private pendingPermissions: Map<string, {
     resolve: (allowed: boolean) => void;
     toolName: string;
+    /** POO-365: prompt type of THIS request — respondToPermission branches on it. */
+    promptType?: string;
+    /** POO-365: 'local_folder_access' only — the folder keys "Always Allow" remembers. */
+    folderKeys?: string[];
   }> = new Map();
 
   // Pending tool executions (correlation map for subprocess tool_execute_request -> main process -> tool_execute_response)
@@ -2137,15 +2142,24 @@ export class PiAgent extends BaseAgent {
       permissionManager: this.permissionManager,
       prerequisiteManager: this.prerequisiteManager,
       rtkContext,
+      localAccess: this.buildLocalAccessGuardInput(),
       onDebug: (msg) => this.debug(`PreToolUse(sessionId=${sessionId}): ${msg}`),
     });
 
     switch (checkResult.type) {
       case 'allow':
+        // POO-365 (rule 04): a Bash call that will execute feeds the session's
+        // last-cd base (LAS-25 cross-call `cd` tracking).
+        if (effectiveToolName === 'Bash' && typeof effectiveInput.command === 'string') {
+          this.noteBashCommandForScopeGuard(effectiveInput.command);
+        }
         await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
         return;
 
       case 'modify':
+        if (effectiveToolName === 'Bash' && typeof effectiveInput.command === 'string') {
+          this.noteBashCommandForScopeGuard(effectiveInput.command);
+        }
         await respond({ type: 'pre_tool_use_response', requestId, action: 'modify', input: checkResult.input });
         return;
 
@@ -2217,14 +2231,27 @@ export class PiAgent extends BaseAgent {
           permissionManager: this.permissionManager,
           prerequisiteManager: this.prerequisiteManager,
           rtkContext,
+          localAccess: this.buildLocalAccessGuardInput(),
           onDebug: (msg) => this.debug(`PreToolUse(sessionId=${sessionId}): ${msg}`),
         });
 
         if (postResult.type === 'modify') {
+          if (effectiveToolName === 'Bash' && typeof effectiveInput.command === 'string') {
+            this.noteBashCommandForScopeGuard(effectiveInput.command);
+          }
           await respond({ type: 'pre_tool_use_response', requestId, action: 'modify', input: postResult.input });
         } else if (postResult.type === 'block') {
           await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: postResult.reason });
+        } else if (postResult.type === 'prompt') {
+          // POO-365 (rule 09 continuation): a prompt raised AFTER activation
+          // (e.g. ask-mode bash, or a folder card) follows the exact same
+          // prompt path as the direct case — it must never fall through to a
+          // silent allow.
+          await this.respondToPromptCheckResult(respond, requestId, postResult, effectiveToolName);
         } else {
+          if (effectiveToolName === 'Bash' && typeof effectiveInput.command === 'string') {
+            this.noteBashCommandForScopeGuard(effectiveInput.command);
+          }
           await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
         }
         return;
@@ -2237,63 +2264,106 @@ export class PiAgent extends BaseAgent {
         return;
 
       case 'prompt': {
-        if (!this.onPermissionRequest) {
-          // No permission handler — allow
-          if (checkResult.modifiedInput) {
-            await respond({ type: 'pre_tool_use_response', requestId, action: 'modify', input: checkResult.modifiedInput });
-          } else {
-            await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
-          }
-          return;
-        }
-
-        const permRequestId = `pi-perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        this.debug(`PreToolUse(sessionId=${sessionId}): Prompting user for ${effectiveToolName} - ${checkResult.description}`);
-
-        // Wait for user response via pendingPermissions
-        const permissionPromise = new Promise<boolean>((resolve) => {
-          this.pendingPermissions.set(permRequestId, {
-            resolve,
-            toolName: effectiveToolName,
-          });
-        });
-
-        // POO-356: the Ask dialog shows the REAL inner tool name + input for a
-        // use_tool dispatch — the user must approve what actually executes.
-        this.onPermissionRequest({
-          requestId: permRequestId,
-          toolName: effectiveToolName,
-          command: checkResult.command,
-          description: checkResult.description,
-          type: checkResult.promptType,
-          appName: checkResult.appName,
-          reason: checkResult.reason,
-          impact: checkResult.impact,
-          requiresSystemPrompt: checkResult.requiresSystemPrompt,
-          rememberForMinutes: checkResult.rememberForMinutes,
-          commandHash: checkResult.commandHash,
-          approvalTtlSeconds: checkResult.approvalTtlSeconds,
-          // POO-179: Pi ignores `_alwaysAllow` in respondToPermission, so the
-          // origin metadata states false — the UI must not promise a session
-          // memory this backend will not honor.
-          canRememberForSession: false,
-        });
-
-        const allowed = await permissionPromise;
-        this.pendingPermissions.delete(permRequestId);
-
-        if (!allowed) {
-          await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: 'Permission denied by user.' });
-          return;
-        }
-
-        if (checkResult.modifiedInput) {
-          await respond({ type: 'pre_tool_use_response', requestId, action: 'modify', input: checkResult.modifiedInput });
-        } else {
-          await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
-        }
+        await this.respondToPromptCheckResult(respond, requestId, checkResult, effectiveToolName);
         return;
       }
+    }
+  }
+
+  /**
+   * POO-365: the single prompt path for every `prompt` pipeline result — used
+   * by both the direct `case 'prompt'` and the post-source-activation re-run.
+   *
+   * `local_folder_access` rules (POO-365 rules 07/08/11):
+   * - capability bit false, or no handler → deny with the unattended guidance
+   *   BEFORE any card is created. The legacy "no handler → allow" fail-open
+   *   must never apply to a folder card.
+   * - with a handler → one card, `canRememberForSession: true` + folderKeys;
+   *   "Always Allow" remembers the FOLDER KEYS (never a command whitelist).
+   * - deny → the guidance text (rule 07) instead of the generic message.
+   */
+  private async respondToPromptCheckResult(
+    respond: (response: Record<string, unknown>) => Promise<void>,
+    requestId: string,
+    checkResult: Extract<PreToolUseCheckResult, { type: 'prompt' }>,
+    effectiveToolName: string
+  ): Promise<void> {
+    const isFolderAccess = checkResult.promptType === 'local_folder_access';
+    const folderList = (checkResult.folderKeys ?? []).join(', ');
+    const folderDenyReason = LOCAL_ACCESS_GUIDANCE.denied(folderList);
+    const denyReason = isFolderAccess ? folderDenyReason : 'Permission denied by user.';
+
+    if (!this.onPermissionRequest || (isFolderAccess && !this.allowLocalFolderAsking)) {
+      if (isFolderAccess) {
+        // Rule 11: unattended (or handler-less) sessions fail CLOSED — the
+        // model gets the remediation guidance and the turn continues.
+        this.debug(`PreToolUse: local folder access denied without card (canAsk=${this.allowLocalFolderAsking}, hasHandler=${!!this.onPermissionRequest}): ${folderList}`);
+        await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: LOCAL_ACCESS_GUIDANCE.unattended(folderList) });
+        return;
+      }
+      // No permission handler — allow (legacy behavior for other types)
+      if (checkResult.modifiedInput) {
+        await respond({ type: 'pre_tool_use_response', requestId, action: 'modify', input: checkResult.modifiedInput });
+      } else {
+        await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
+      }
+      return;
+    }
+
+    const permRequestId = `pi-perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    this.debug(`PreToolUse: Prompting user for ${effectiveToolName} - ${checkResult.description}`);
+
+    // Wait for user response via pendingPermissions
+    const permissionPromise = new Promise<boolean>((resolve) => {
+      this.pendingPermissions.set(permRequestId, {
+        resolve,
+        toolName: effectiveToolName,
+        promptType: checkResult.promptType,
+        folderKeys: checkResult.folderKeys,
+      });
+    });
+
+    // POO-356: the Ask dialog shows the REAL inner tool name + input for a
+    // use_tool dispatch — the user must approve what actually executes.
+    this.onPermissionRequest({
+      requestId: permRequestId,
+      toolName: effectiveToolName,
+      command: checkResult.command,
+      description: checkResult.description,
+      type: checkResult.promptType,
+      appName: checkResult.appName,
+      reason: checkResult.reason,
+      impact: checkResult.impact,
+      requiresSystemPrompt: checkResult.requiresSystemPrompt,
+      rememberForMinutes: checkResult.rememberForMinutes,
+      commandHash: checkResult.commandHash,
+      approvalTtlSeconds: checkResult.approvalTtlSeconds,
+      folderKeys: checkResult.folderKeys,
+      folderPaths: checkResult.folderPaths,
+      // POO-179: Pi ignores `_alwaysAllow` in respondToPermission, so the
+      // origin metadata states false — the UI must not promise a session
+      // memory this backend will not honor.
+      // POO-365 exception: a folder card's "Always Allow" IS honored (the
+      // folder keys enter the per-session folder memory), so it states true.
+      canRememberForSession: isFolderAccess ? true : false,
+    });
+
+    const allowed = await permissionPromise;
+    this.pendingPermissions.delete(permRequestId);
+
+    if (!allowed) {
+      await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: denyReason });
+      return;
+    }
+
+    if (effectiveToolName === 'Bash' && checkResult.command) {
+      this.noteBashCommandForScopeGuard(checkResult.command);
+    }
+
+    if (checkResult.modifiedInput) {
+      await respond({ type: 'pre_tool_use_response', requestId, action: 'modify', input: checkResult.modifiedInput });
+    } else {
+      await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
     }
   }
 
@@ -4126,6 +4196,16 @@ export class PiAgent extends BaseAgent {
     const pending = this.pendingPermissions.get(requestId);
     if (pending) {
       this.pendingPermissions.delete(requestId);
+      // POO-365 (rules 07/08) — the ONE honored `_alwaysAllow` on the Pi
+      // backend: a folder card's "Always Allow" writes the FOLDER KEYS into
+      // the per-session folder memory. It never touches the command/domain
+      // whitelists (Pi keeps ignoring `_alwaysAllow` for every other type).
+      if (allowed && _alwaysAllow && pending.promptType === 'local_folder_access') {
+        for (const key of pending.folderKeys ?? []) {
+          this.permissionManager.rememberFolder(key);
+          this.debug(`Scope guard: folder "${key}" remembered for this session`);
+        }
+      }
       pending.resolve(allowed);
     }
   }

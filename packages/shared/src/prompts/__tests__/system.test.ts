@@ -37,6 +37,47 @@ describe('system prompt guidance', () => {
   })
 })
 
+describe('POO-365 local file access scope guidance', () => {
+  const FINDING_FILES_HEADING = '## Finding files'
+  const PERSONAL_FOLDERS_SENTENCE =
+    "In every mode, Polo asks before the first access to the user's Desktop, Documents or Downloads folder, and blocks searches of the whole home directory or of another app's storage."
+
+  it('default prompt carries the Finding files section and the personal-folders guard sentence', () => {
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+
+    expect(prompt).toContain(FINDING_FILES_HEADING)
+    expect(prompt).toContain('Polo asks the user before the first access to each of these folders')
+    expect(prompt).toContain(PERSONAL_FOLDERS_SENTENCE)
+    // The allow-all row no longer promises a prompt-free experience.
+    expect(prompt).toContain("Full autonomous execution. Asks only before the first access to the user's personal folders.")
+    expect(prompt).not.toContain('No prompts.')
+  })
+
+  it('mini preset stays free of the Finding files section', () => {
+    const mini = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', 'mini')
+
+    expect(mini).not.toContain(FINDING_FILES_HEADING)
+    expect(mini).not.toContain(PERSONAL_FOLDERS_SENTENCE)
+  })
+
+  it('compact variant carries the same Finding files section', () => {
+    const compact = getSystemPrompt(
+      undefined,
+      undefined,
+      '/tmp/workspace',
+      '/tmp/workspace',
+      undefined,
+      undefined,
+      undefined,
+      { compact: true }
+    )
+
+    expect(compact).toContain(FINDING_FILES_HEADING)
+    expect(compact).toContain('Polo asks the user before the first access to each of these folders')
+    expect(compact).toContain(PERSONAL_FOLDERS_SENTENCE)
+  })
+})
+
 describe('includeCoAuthoredBy handling', () => {
   beforeEach(() => {
     mockIncludeCoAuthoredBy = true

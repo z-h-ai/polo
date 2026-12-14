@@ -33,6 +33,28 @@ export type PermissionModeCanonical = 'explore' | 'ask' | 'execute';
  */
 export const PERMISSION_MODE_ORDER: PermissionMode[] = ['safe', 'ask', 'allow-all'];
 
+// ============================================================
+// POO-363: default permission-mode constants (single fallback source)
+// ============================================================
+// Spec 规则 01: with no settings at all, the default permission mode is
+// 'allow-all' (完全访问) and the default SHIFT+TAB cycle is exactly these two
+// modes, in this order. The bundled apps/electron/resources/config-defaults.json
+// mirrors these values; all code and UI fallbacks must reference THESE
+// constants instead of hardcoding literals. Enforced by
+// packages/shared/src/config/__tests__/permission-mode-default.test.ts.
+
+/**
+ * Default permission mode when nothing else is configured
+ * (workspace default → global default chain ends here).
+ */
+export const DEFAULT_PERMISSION_MODE: PermissionMode = 'allow-all';
+
+/**
+ * Default set of modes cycled with SHIFT+TAB when no user selection exists.
+ * Order mirrors the bundled config-defaults.json: 计划模式 ↔ 完全访问.
+ */
+export const DEFAULT_CYCLABLE_PERMISSION_MODES: PermissionMode[] = ['safe', 'allow-all'];
+
 /**
  * Internal -> canonical mapping.
  */

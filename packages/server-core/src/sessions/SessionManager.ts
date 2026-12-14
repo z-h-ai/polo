@@ -3,6 +3,7 @@ import {BrowserActionAuthorization,BrowserActionNotDispatched,type BrowserAction
 import {readBrowserPolicy} from '../runtime/browser-policy'
 import { MANAGED_TOOL_UNSUPPORTED } from '../../../shared/src/agent/tool-execution-policy'
 import { CliExecutionAuthority } from './cli-execution-authority'
+import { copySessionContentDirsForBranch } from './branch-session-files'
 import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
 import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
@@ -22,6 +23,10 @@ import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tool
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
+// POO-365: the session's own local project dir resolver (own territory for
+// the access-scope guard) and the session-lived folder memory type.
+import { resolveSessionProjectLocalDir } from '../project-context/local-files'
+import { FolderMemory } from '@polo-ai/shared/agent/core/local-access-scope'
 // POO-331 S3 / D6: the app-decision token registry (main-process memory only)
 // and the chat-side install orchestration the user's choice executes through.
 import {
@@ -155,11 +160,12 @@ import {
   migrateLegacyCredentials,
   migrateLegacyLlmConnectionsConfig,
   migrateOrphanedDefaultConnections,
+  DEFAULT_PERMISSION_MODE,
   type Workspace,
   type WorkspaceInfo,
 } from '@polo-ai/shared/config'
 import type { ActiveSessionInfo, SessionProcessingStatus } from '@polo-ai/core/types'
-import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
+import { loadWorkspaceConfig, migrateWorkspacePermissionModeDefaults } from '@polo-ai/shared/workspaces'
 import {
   // Session persistence functions
   updateSessionMetadata,
@@ -1504,6 +1510,24 @@ export function computeRequestUserInputEligibility(
 }
 
 /**
+ * POO-365 (rule 11): per-turn eligibility for the local folder confirm card.
+ * The same desktop/hidden/mini matrix as request_user_input MINUS the
+ * edit-popover exception — an edit-popover mini session is unattended (the
+ * card would render in a surface nobody answers), so it fails closed here.
+ * messaging / automation / headless / internal turns and spawn_session child
+ * sessions all fail closed: the agent denies `local_folder_access` prompts
+ * with the unattended guidance before any card is created.
+ */
+export function computeLocalFolderAskingEligibility(
+  invocationSource: InvocationSource | undefined,
+  hidden: boolean | undefined,
+  isMini: boolean | undefined,
+): boolean {
+  if (invocationSource !== 'desktop') return false
+  return !hidden && !isMini
+}
+
+/**
  * Per-turn eligibility for the render_ui tool (Generative UI inline cards).
  * Same fail-closed desktop/hidden/mini matrix as request_user_input (the
  * cards render on the same interactive chat surface), intersected with the
@@ -2019,7 +2043,9 @@ export class SessionManager implements ISessionManager {
           name: session.name ?? session.id,
           labels: session.labels ?? [],
           status: session.sessionStatus ?? 'todo',
-          permissionMode: session.permissionMode ?? 'ask',
+          // POO-363 规则 05: no stored mode → resolve via the restore chain
+          // (workspace default → global default) instead of a hardcoded mode.
+          permissionMode: session.permissionMode ?? this.resolveRestorePermissionMode(target.workspace.rootPath),
           createdAt: session.createdAt ?? 0,
           workingDirectory: session.workingDirectory,
           llmConnection: session.llmConnection,
@@ -2793,7 +2819,7 @@ export class SessionManager implements ISessionManager {
   private browserActionAuthorizations = new Map<string, BrowserActionAuthorization>()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm'
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access'
     browserScope?: BrowserActionScope
     actionDigest?: string
     commandHash?: string
@@ -2929,7 +2955,7 @@ export class SessionManager implements ISessionManager {
     toolName: string;
     command?: string;
     description: string;
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action';
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
     appName?: string;
     reason?: string;
     impact?: string;
@@ -2938,8 +2964,22 @@ export class SessionManager implements ISessionManager {
     commandHash?: string;
     approvalTtlSeconds?: number;
     canRememberForSession?: boolean;
+    /** POO-365: 'local_folder_access' only — the folder memory keys + display paths. */
+    folderKeys?: string[];
+    folderPaths?: string[];
   }): void {
     if (this.isOwnedCliSession(managed)) {
+      managed.agent?.respondToPermission(request.requestId, false, false)
+      return
+    }
+    // POO-365 (rule 11) — second line of defense: a folder card must never
+    // render for an unattended session even if an agent-side capability bit
+    // slipped (turn source flipped mid-turn, in-process Task subagent …).
+    // The agent resolves the request as denied and answers the model with the
+    // unattended guidance; nothing reaches the renderer.
+    if (request.type === 'local_folder_access'
+      && !computeLocalFolderAskingEligibility(managed.activeTurnSource, managed.hidden, managed.systemPromptPreset === 'mini')) {
+      sessionLog.info(`Local folder access request auto-denied for unattended session ${managed.id} (source=${managed.activeTurnSource ?? 'unknown'}, hidden=${managed.hidden ?? false}, mini=${managed.systemPromptPreset === 'mini'})`)
       managed.agent?.respondToPermission(request.requestId, false, false)
       return
     }
@@ -3971,6 +4011,24 @@ export class SessionManager implements ISessionManager {
         migrateLegacyLlmConnectionsConfig()
         migrateOrphanedDefaultConnections()
         await migrateLegacyCredentials()
+
+        // POO-363 规则 04: one-time per-workspace migration of old permission
+        // mode defaults (safe/ask + 3-mode cycle → allow-all + 2-mode cycle).
+        // Must run before workspaces are consumed below (config watchers,
+        // session restore, automations). Best-effort: workspaces that cannot
+        // be migrated are skipped without a marker and retried next boot
+        // (PMD-08/PMD-12); a failure here must never block startup.
+        try {
+          const modeDefaultsMigration = migrateWorkspacePermissionModeDefaults()
+          if (modeDefaultsMigration.migrated.length > 0) {
+            sessionLog.info(`[POO-363] Migrated permission-mode defaults for ${modeDefaultsMigration.migrated.length} workspace(s)`)
+          }
+          if (modeDefaultsMigration.failed.length > 0) {
+            sessionLog.warn(`[POO-363] Permission-mode default migration failed for ${modeDefaultsMigration.failed.length} workspace(s); will retry next boot`)
+          }
+        } catch (error) {
+          sessionLog.warn('[POO-363] Workspace permission-mode default migration errored; continuing startup:', error)
+        }
       }
 
       // Desktop preserves its legacy process-wide auth initialization. A CLI
@@ -4079,6 +4137,28 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-363 规则 05: resolve the permission mode for a session that has NO
+   * stored mode (very old sessions) via the SAME chain as new sessions
+   * (SessionManager.createSession): workspace default → global default.
+   * The chain ends at the shared default constant — never a hardcoded mode.
+   * Cheap by design: two small synchronous JSON reads; safe: any read
+   * failure degrades to the shared default instead of throwing.
+   */
+  private resolveRestorePermissionMode(workspaceRootPath: string | undefined): PermissionMode {
+    try {
+      const wsDefault = workspaceRootPath
+        ? loadWorkspaceConfig(workspaceRootPath)?.defaults?.permissionMode
+        : undefined
+      if (wsDefault) return wsDefault
+      const globalDefault = loadConfigDefaults().workspaceDefaults.permissionMode
+      if (globalDefault) return globalDefault
+    } catch (error) {
+      sessionLog.warn('Failed to resolve default permission mode for session restore; using shared default', error)
+    }
+    return DEFAULT_PERMISSION_MODE
+  }
+
+  /**
    * The single-session hydration of `loadSessionsFromDisk`, extracted verbatim
    * (POO-240 step 8 reuses it to rebuild a migrated record from its project
    * store metadata). Behavior is unchanged for the startup path: everything
@@ -4115,7 +4195,9 @@ export class SessionManager implements ISessionManager {
 
     // Initialize mode-manager state for restored sessions even before agent creation.
     // This keeps diagnostics/effective mode aligned with persisted session metadata.
-    setPermissionMode(meta.id, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
+    // POO-363 规则 05: no stored mode → restore chain (workspace default →
+    // global default) instead of a hardcoded mode.
+    setPermissionMode(meta.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspace.rootPath), { changedBy: 'restore' })
     if (managed.previousPermissionMode) {
       hydratePreviousPermissionMode(meta.id, managed.previousPermissionMode)
     }
@@ -5968,6 +6050,38 @@ export class SessionManager implements ISessionManager {
       }
       await this.sessionStorage.save(branchedStored)
 
+      // POO-359: the path remap above repoints message-embedded references at
+      // the branch dir — the content itself must follow or every embedded file
+      // (markdown/HTML doc blocks, datatable/spreadsheet blocks, attachments,
+      // plans, downloads) ENOENTs on first read in the branch. Best effort by
+      // decision (Q4-A): copy trouble warns and never blocks the branch.
+      if (sourceDir !== branchDir) {
+        try {
+          // Fix-1: the walk is async and yields to the event loop — a big
+          // source tree no longer stalls branch creation. Per-item skip
+          // detail rides the debug channel; `log` stays warn-only (summary +
+          // truncated), so the copy stays best effort (Q4-A): trouble below
+          // NEVER blocks the branch.
+          const copyStats = await copySessionContentDirsForBranch(sourceDir, branchDir, {
+            log: (message, meta) => sessionLog.warn(message, { sessionId: storedSession.id, sourceSessionId: validatedBranch.sourceSessionId, ...meta }),
+            debug: (message, meta) => sessionLog.debug(message, { sessionId: storedSession.id, sourceSessionId: validatedBranch.sourceSessionId, ...meta }),
+          })
+          if (copyStats.skippedFiles > 0 || copyStats.truncated) {
+            sessionLog.warn('Branch content copy skipped some files', {
+              sessionId: storedSession.id,
+              sourceSessionId: validatedBranch.sourceSessionId,
+              ...copyStats,
+            })
+          }
+        } catch (err) {
+          sessionLog.warn('Failed to copy session content dirs to branch', {
+            err,
+            sessionId: storedSession.id,
+            sourceSessionId: validatedBranch.sourceSessionId,
+          })
+        }
+      }
+
       // Propagate the Pi turn-anchor sidecar into the branch so a downstream
       // branch can still resolve anchors for messages copied here from the
       // source. Without this step, branch-of-branch silently falls back to
@@ -6049,7 +6163,12 @@ export class SessionManager implements ISessionManager {
 
           await rollbackFailedBranchCreation({
             managed,
-            workspaceRootPath,
+            // POO-359 fix-batch: the branch dir was created under
+            // createStoreRoot — for a PROJECT session that is the project
+            // store, not the workspace root. Deleting via the legacy root
+            // would silently no-op and leave the orphan branch dir (plus any
+            // content copies) behind in the project store.
+            workspaceRootPath: createStoreRoot,
             sessionId: storedSession.id,
             deleteFromRuntimeSessions: (id) => {
               const m = this.sessions.get(id)
@@ -6129,7 +6248,9 @@ export class SessionManager implements ISessionManager {
 
     // Initialize mode-manager state immediately to avoid UI/enforcement races
     // before the agent instance is lazily created.
-    setPermissionMode(storedSession.id, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
+    // POO-363 规则 05: no stored mode → restore chain (workspace default →
+    // global default) instead of a hardcoded mode.
+    setPermissionMode(storedSession.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
     if (managed.previousPermissionMode) {
       hydratePreviousPermissionMode(storedSession.id, managed.previousPermissionMode)
     }
@@ -7786,6 +7907,29 @@ export class SessionManager implements ISessionManager {
       }) as AgentInstance
       managed.agent = createdAgent
 
+      // ============================================================
+      // POO-365: session-scoped local access scope context. The folder
+      // memory hangs on the SESSION (rule 08 — survives agent rebuilds,
+      // dies with the session); the project local dir is resolved from the
+      // session's own ProductSpace/project binding only (enterprise /
+      // project isolation decided by the resolver, never by the agent).
+      // Both are best-effort — a failure here must not break agent creation.
+      // ============================================================
+      try {
+        createdAgent.attachSessionFolderMemory(this.getSessionFolderMemory(managed.id))
+      } catch (error) {
+        sessionLog.warn(`Scope guard: failed to attach folder memory for session ${managed.id}:`, error)
+      }
+      try {
+        const projectLocalDir = await resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId)
+        createdAgent.setLocalAccessProjectDir(projectLocalDir)
+        if (projectLocalDir) {
+          sessionLog.info(`Scope guard: session ${managed.id} own project dir → ${projectLocalDir}`)
+        }
+      } catch (error) {
+        sessionLog.warn(`Scope guard: failed to resolve project local dir for session ${managed.id}:`, error)
+      }
+
       // R50/R51: the backend's constructor registered its core callback
       // record under the guard installed above (BEFORE the factory) — bind
       // that exact lease to THIS managed owner. The construction lease
@@ -8156,7 +8300,7 @@ export class SessionManager implements ISessionManager {
         toolName: string;
         command?: string;
         description: string;
-        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action';
+        type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
         appName?: string;
         reason?: string;
         impact?: string;
@@ -8166,6 +8310,9 @@ export class SessionManager implements ISessionManager {
         approvalTtlSeconds?: number;
         /** POO-179 read-only presentation metadata; passed through verbatim. */
         canRememberForSession?: boolean;
+        /** POO-365: 'local_folder_access' only — folder memory keys + display paths, passed through. */
+        folderKeys?: string[];
+        folderPaths?: string[];
       }) => {
         this.handleAgentPermissionRequest(managed, request)
       })
@@ -10027,6 +10174,30 @@ export class SessionManager implements ISessionManager {
     await this.cleanupDeletedSession(managed)
   }
 
+  // ============================================================
+  // POO-365 (rule 08): per-session folder memory — the "Always Allow" state
+  // of the local folder confirm card. Lives on the SESSION (survives agent
+  // rebuilds), invalidated when the session is deleted.
+  // ============================================================
+  private readonly sessionFolderMemories = new Map<string, FolderMemory>()
+
+  private getSessionFolderMemory(sessionId: string): FolderMemory {
+    let memory = this.sessionFolderMemories.get(sessionId)
+    if (!memory) {
+      memory = new FolderMemory()
+      this.sessionFolderMemories.set(sessionId, memory)
+    }
+    return memory
+  }
+
+  private disposeSessionFolderMemory(sessionId: string): void {
+    const memory = this.sessionFolderMemories.get(sessionId)
+    if (memory) {
+      memory.clear()
+      this.sessionFolderMemories.delete(sessionId)
+    }
+  }
+
   /**
    * LOCKED declaration — caller must hold the question-state lock. Marks the
    * session terminally deleted and removes it from the available-session map
@@ -10051,6 +10222,8 @@ export class SessionManager implements ISessionManager {
     }
     managed.questionLifecycleTombstone = { reason: 'deleted', at: Date.now() }
     this.sessions.delete(managed.id)
+    // POO-365 (rule 08): the session's folder memory dies with the session.
+    this.disposeSessionFolderMemory(managed.id)
     try {
       this.taskSubscriptionManagers.get(managed.workspace.rootPath)
         ?.pruneForRemovedSessions(new Set(this.sessions.keys()))
@@ -11433,6 +11606,17 @@ export class SessionManager implements ISessionManager {
       if (agent.allowRequestUserInput !== allowRequestUserInputNow) {
         agent.allowRequestUserInput = allowRequestUserInputNow
       }
+      // POO-365 (rule 11): folder-card capability bit + turn-source binding
+      // for the freshly created agent (defaults are false/null = fail closed).
+      const allowLocalFolderAskingNow = computeLocalFolderAskingEligibility(
+        invocationSource,
+        managed.hidden,
+        managed.systemPromptPreset === 'mini',
+      )
+      if (agent.allowLocalFolderAsking !== allowLocalFolderAskingNow) {
+        agent.allowLocalFolderAsking = allowLocalFolderAskingNow
+      }
+      agent.setCurrentTurnInvocationSource(invocationSource)
       const allowRenderUiNow = computeRenderUiEligibility(
         invocationSource,
         managed.hidden,
@@ -12926,6 +13110,20 @@ export class SessionManager implements ISessionManager {
     )
     if (managed.agent && managed.agent.allowRequestUserInput !== allowRequestUserInput) {
       managed.agent.allowRequestUserInput = allowRequestUserInput
+    }
+    // POO-365 (rule 11): the folder-card capability bit — desktop only, no
+    // edit-popover exception — plus the turn-source binding the agent needs
+    // to decide which turns may accumulate explicit designations (rule 01).
+    if (managed.agent) {
+      const allowLocalFolderAsking = computeLocalFolderAskingEligibility(
+        invocationSource,
+        managed.hidden,
+        managed.systemPromptPreset === 'mini',
+      )
+      if (managed.agent.allowLocalFolderAsking !== allowLocalFolderAsking) {
+        managed.agent.allowLocalFolderAsking = allowLocalFolderAsking
+      }
+      managed.agent.setCurrentTurnInvocationSource(invocationSource)
     }
     const allowRenderUi = computeRenderUiEligibility(
       invocationSource,
@@ -15836,7 +16034,9 @@ export class SessionManager implements ISessionManager {
   setSessionPermissionMode(sessionId: string, mode: PermissionMode): void {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      const previousManagedMode = managed.permissionMode ?? 'ask'
+      // POO-363 规则 05: no stored mode → restore chain (workspace default →
+      // global default) instead of a hardcoded mode.
+      const previousManagedMode = managed.permissionMode ?? this.resolveRestorePermissionMode(managed.workspace.rootPath)
       const diagnosticsBefore = getPermissionModeDiagnostics(sessionId)
       const previousEffectiveMode = diagnosticsBefore.permissionMode
 
@@ -17676,7 +17876,9 @@ export class SessionManager implements ISessionManager {
         throw new Error('PRODUCT_SPACE_CONTEXT_REQUIRED')
       }
 
-      setPermissionMode(sessionId, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
+      // POO-363 规则 05: no stored mode → restore chain (workspace default →
+      // global default) instead of a hardcoded mode.
+      setPermissionMode(sessionId, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
       if (managed.previousPermissionMode) {
         hydratePreviousPermissionMode(sessionId, managed.previousPermissionMode)
       }

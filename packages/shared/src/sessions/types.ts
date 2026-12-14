@@ -375,6 +375,17 @@ export interface SessionHeader {
   workingDirectory?: string;
   /** SDK cwd for session storage - set once at creation, never changes */
   sdkCwd?: string;
+  /**
+   * POO-359: branching stamps persisted on line 1 (same fields as
+   * StoredSession) — declared here so header readers (e.g. the legacy-branch
+   * file fallback) can walk the ancestor chain without a cast.
+   */
+  branchFromMessageId?: string;
+  branchFromSdkSessionId?: string;
+  /** Parent session's storage path — the legacy-branch fallback's chain. */
+  branchFromSessionPath?: string;
+  branchFromSdkCwd?: string;
+  branchFromSdkTurnId?: string;
   /** POO-240: migration stamp on a migrated personal-history session's first line. */
   historyMigration?: SessionHistoryMigration;
   /** Shared viewer URL (if shared via viewer) */

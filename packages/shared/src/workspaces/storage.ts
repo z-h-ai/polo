@@ -22,8 +22,9 @@ import { expandPath, toPortablePath } from '../utils/paths.ts';
 import { atomicWriteFileSync, readJsonFileSync } from '../utils/files.ts';
 import { getDefaultStatusConfig, saveStatusConfig, ensureDefaultIconFiles } from '../statuses/storage.ts';
 import { getDefaultLabelConfig, saveLabelConfig } from '../labels/storage.ts';
-import { loadConfigDefaults } from '../config/storage.ts';
-import { parsePermissionMode, PERMISSION_MODE_ORDER } from '../agent/mode-types.ts';
+import { loadConfigDefaults, loadStoredConfigReadonly, recordMigrationApplied } from '../config/storage.ts';
+import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
+import { debug } from '../utils/debug.ts';
 import { normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import type {
   WorkspaceConfig,
@@ -123,7 +124,8 @@ export function loadWorkspaceConfig(rootPath: string): WorkspaceConfig | null {
 
       config.defaults.cyclablePermissionModes = normalized.length >= 2
         ? normalized
-        : [...PERMISSION_MODE_ORDER];
+        // POO-363 规则 01: fall back to the shared two-mode default cycle.
+        : [...DEFAULT_CYCLABLE_PERMISSION_MODES];
     }
 
     if (config.defaults && 'thinkingLevel' in config.defaults) {
@@ -141,8 +143,17 @@ export function loadWorkspaceConfig(rootPath: string): WorkspaceConfig | null {
 /**
  * Save workspace config.json to a workspace folder
  * @param rootPath - Absolute path to workspace root folder
+ * @param config - Workspace config to persist
+ * @param options - Optional overrides. `updatedAt` lets callers preserve the
+ *   previous timestamp when the save is not a user-visible content change
+ *   (POO-363 规则 04: the one-time permission-mode migration must keep the
+ *   workspace's original updatedAt). Default remains `Date.now()`.
  */
-export function saveWorkspaceConfig(rootPath: string, config: WorkspaceConfig): void {
+export function saveWorkspaceConfig(
+  rootPath: string,
+  config: WorkspaceConfig,
+  options?: { updatedAt?: number },
+): void {
   if (!existsSync(rootPath)) {
     mkdirSync(rootPath, { recursive: true });
   }
@@ -150,7 +161,7 @@ export function saveWorkspaceConfig(rootPath: string, config: WorkspaceConfig): 
   // Convert paths to portable form for cross-machine compatibility
   const storageConfig: WorkspaceConfig = {
     ...config,
-    updatedAt: Date.now(),
+    updatedAt: options?.updatedAt ?? Date.now(),
   };
 
   if (storageConfig.defaults?.workingDirectory) {
@@ -414,6 +425,145 @@ export function discoverWorkspacesInDefaultLocation(): string[] {
   }
 
   return discovered;
+}
+
+// ============================================================
+// One-time Workspace Defaults Migration (POO-363 规则 04)
+// ============================================================
+
+/** Prefix of the per-workspace marker stored in the global config's `migrationsApplied`. */
+const WORKSPACE_PERMISSION_MODE_MARKER_PREFIX = 'workspace-permission-mode-default-allow-all:';
+
+/** Per-workspace outcome of migrateWorkspacePermissionModeDefaults (rootPaths). */
+export interface WorkspacePermissionModeMigrationSummary {
+  /** Workspace rootPaths whose defaults were migrated and marker recorded this run. */
+  migrated: string[];
+  /**
+   * Workspace rootPaths intentionally left untouched: marker already present,
+   * or the workspace config could not be read / the folder is missing (no
+   * marker written — retried next boot).
+   */
+  skipped: string[];
+  /** Workspace rootPaths where an attempted save or marker write failed (no marker — retried next boot). */
+  failed: string[];
+}
+
+/**
+ * One-time migration of old workspace permission-mode defaults (POO-363 规则 04).
+ *
+ * For every known workspace (folders discovered in the default location plus
+ * externally-registered workspaces from the global config, deduped by
+ * rootPath), sets `defaults.permissionMode` to DEFAULT_PERMISSION_MODE and
+ * `defaults.cyclablePermissionModes` to DEFAULT_CYCLABLE_PERMISSION_MODES —
+ * preserving the workspace's original `updatedAt` — then records a
+ * per-workspace marker in the global config. A recorded marker means the
+ * workspace has been migrated once; any later user change to those fields
+ * must stick (PMD-04).
+ *
+ * Failure semantics:
+ * - Load failure / missing folder / save failure → no marker for that
+ *   workspace, so it is retried on the next boot (PMD-08 / PMD-12).
+ * - One bad workspace never stops the others, and this function never throws:
+ *   it runs on the SessionManager startup path.
+ *
+ * Owned by the desktop/headless host (SessionManager.initialize default
+ * profile); the CLI one-shot profile never calls it (PMD-11).
+ */
+export function migrateWorkspacePermissionModeDefaults(): WorkspacePermissionModeMigrationSummary {
+  const summary: WorkspacePermissionModeMigrationSummary = {
+    migrated: [],
+    skipped: [],
+    failed: [],
+  };
+
+  try {
+    // Read-only snapshot of the global config: registered external workspaces
+    // and the markers recorded so far. Never repairs or writes here — the
+    // only writes are the per-workspace config saves and marker records below.
+    const globalConfig = loadStoredConfigReadonly();
+    const appliedMarkers = new Set(globalConfig?.migrationsApplied ?? []);
+
+    const registeredIdByRootPath = new Map<string, string>();
+    for (const workspace of globalConfig?.workspaces ?? []) {
+      if (workspace.rootPath && workspace.id) {
+        registeredIdByRootPath.set(workspace.rootPath, workspace.id);
+      }
+    }
+
+    // Default-location discoveries first, then globally-registered external
+    // workspaces; dedupe by rootPath (discovery covers the same folders).
+    const rootPaths = [
+      ...new Set([
+        ...discoverWorkspacesInDefaultLocation(),
+        ...registeredIdByRootPath.keys(),
+      ]),
+    ];
+
+    for (const rootPath of rootPaths) {
+      try {
+        const config = loadWorkspaceConfig(rootPath);
+
+        // Marker identity: the registered workspace id when the workspace is
+        // registered (stable even if config.json becomes unreadable), else the
+        // workspace config id, else the rootPath as a last resort.
+        const registeredId = registeredIdByRootPath.get(rootPath);
+        const marker = WORKSPACE_PERMISSION_MODE_MARKER_PREFIX
+          + (registeredId ?? config?.id ?? rootPath);
+
+        if (appliedMarkers.has(marker)) {
+          summary.skipped.push(rootPath);
+          continue;
+        }
+
+        if (!config) {
+          // Missing folder (e.g. unmounted external drive) or corrupt/unreadable
+          // config.json — log, leave unmarked, retry next boot (PMD-08/12).
+          debug('[workspace-migration] Skipping unreadable workspace (will retry next boot):', rootPath);
+          summary.skipped.push(rootPath);
+          continue;
+        }
+
+        if (!config.defaults) {
+          config.defaults = {};
+        }
+
+        const originalUpdatedAt = config.updatedAt;
+        config.defaults.permissionMode = DEFAULT_PERMISSION_MODE;
+        config.defaults.cyclablePermissionModes = [...DEFAULT_CYCLABLE_PERMISSION_MODES];
+
+        try {
+          // saveWorkspaceConfig stamps Date.now() by default; pass the original
+          // timestamp so migration only changes the two default fields (PMD-15).
+          saveWorkspaceConfig(rootPath, config, { updatedAt: originalUpdatedAt });
+        } catch (error) {
+          debug('[workspace-migration] Failed to save workspace config (will retry next boot):', rootPath, error instanceof Error ? error.message : error);
+          summary.failed.push(rootPath);
+          continue;
+        }
+
+        // Record the marker only after a successful save (成功一个记一个).
+        // If recording fails (e.g. no readable global config yet), the values
+        // are already correct and the retry next boot is a harmless no-op, but
+        // the workspace stays unmarked — counted as failed, not migrated.
+        if (!recordMigrationApplied(marker)) {
+          debug('[workspace-migration] Failed to record migration marker (will retry next boot):', marker);
+          summary.failed.push(rootPath);
+          continue;
+        }
+
+        summary.migrated.push(rootPath);
+      } catch (error) {
+        // One broken workspace must never block the others (PMD-08).
+        debug('[workspace-migration] Unexpected error migrating workspace (will retry next boot):', rootPath, error instanceof Error ? error.message : error);
+        summary.failed.push(rootPath);
+      }
+    }
+  } catch (error) {
+    // Never propagate to the caller — this runs during startup.
+    debug('[workspace-migration] Migration pass failed (non-fatal):', error instanceof Error ? error.message : error);
+  }
+
+  return summary;
 }
 
 // ============================================================

@@ -1065,9 +1065,12 @@ export function NavigationProvider({
               const parsedMode = parsed.params.mode ? parsePermissionMode(parsed.params.mode) : null
               if (parsedMode === 'allow-all') {
                 createOptions.permissionMode = 'ask'
-              } else {
-                createOptions.permissionMode = parsedMode ?? 'safe'
+              } else if (parsedMode) {
+                createOptions.permissionMode = parsedMode
               }
+              // POO-363 规则 03/05: with callbackId but NO mode param, leave
+              // permissionMode unset so the normal resolution chain applies
+              // (workspace default → global default), not a hardcoded mode.
             } else if (parsed.params.mode) {
               const parsedMode = parsePermissionMode(parsed.params.mode)
               if (parsedMode) {

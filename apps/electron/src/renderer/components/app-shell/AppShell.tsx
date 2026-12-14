@@ -156,6 +156,7 @@ import { createLabelMenuItems, filterItems as filterLabelMenuItems, type LabelMe
 import { buildLabelTree, getDescendantIds, getLabelDisplayName, flattenLabels, extractLabelId, findLabelById, sortLabelsForDisplay } from "@polo-ai/shared/labels"
 import type { LabelConfig, LabelTreeNode } from "@polo-ai/shared/labels"
 import { resolveEntityColor } from "@polo-ai/shared/colors"
+import { DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from "@polo-ai/shared/agent/modes"
 import * as storage from "@/lib/local-storage"
 import { toast } from "sonner"
 import { navigate, routes } from "@/lib/navigate"
@@ -1116,7 +1117,8 @@ function AppShellContent({
   const [localMcpEnabled, setLocalMcpEnabled] = React.useState(true)
 
   // Enabled permission modes for Shift+Tab cycling (min 2 modes)
-  const [enabledModes, setEnabledModes] = React.useState<PermissionMode[]>(['safe', 'ask', 'allow-all'])
+  // POO-363 规则 01: pre-settings state mirrors the shared two-mode default.
+  const [enabledModes, setEnabledModes] = React.useState<PermissionMode[]>([...DEFAULT_CYCLABLE_PERMISSION_MODES])
   // Workspace default permission mode (used by empty-state composer before session creation)
   const [defaultPermissionMode, setDefaultPermissionMode] = React.useState<PermissionMode | undefined>(undefined)
 
@@ -1412,9 +1414,10 @@ function AppShellContent({
   useAction('chat.cyclePermissionMode', () => {
     if (cyclePermissionTargetSessionId) {
       const currentOptions = contextValue.sessionOptions.get(cyclePermissionTargetSessionId)
-      const currentMode = currentOptions?.permissionMode ?? 'ask'
-      // Cycle through enabled permission modes
-      const modes = enabledModes.length >= 2 ? enabledModes : ['safe', 'ask', 'allow-all'] as PermissionMode[]
+      const currentMode = currentOptions?.permissionMode ?? DEFAULT_PERMISSION_MODE
+      // Cycle through enabled permission modes (POO-363 规则 01: fallback is
+      // the shared two-mode default cycle)
+      const modes = enabledModes.length >= 2 ? enabledModes : DEFAULT_CYCLABLE_PERMISSION_MODES
       const currentIndex = modes.indexOf(currentMode)
       // If current mode not in enabled list, jump to first enabled mode
       const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length

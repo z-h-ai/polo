@@ -36,7 +36,7 @@ import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/a
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import type { ClientMemberRole } from '@polo-ai/shared/admin/client-enterprise-contract'
-import type { PermissionMode } from '@polo-ai/shared/agent/modes'
+import { DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES, type PermissionMode } from '@polo-ai/shared/agent/modes'
 import type { FileAttachment } from '../../../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
 import type { ProjectAssetMentionDraft } from '@/atoms/project-context'
@@ -167,7 +167,7 @@ export function ProjectConversationEmptyState({
   })
   const activePermissionMode: PermissionMode = (
     modeState.key === draftKey ? modeState.mode : draft.permissionMode
-  ) ?? defaultPermissionMode ?? 'ask'
+  ) ?? defaultPermissionMode ?? DEFAULT_PERMISSION_MODE
 
   const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
     draft.permissionMode = mode
@@ -468,7 +468,7 @@ export function ProjectConversationEmptyState({
   useAction('chat.cyclePermissionMode', () => {
     const modes = enabledModes && enabledModes.length >= 2
       ? enabledModes
-      : (['safe', 'ask', 'allow-all'] as PermissionMode[])
+      : DEFAULT_CYCLABLE_PERMISSION_MODES
     const currentIndex = modes.indexOf(activePermissionMode)
     const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
     handlePermissionModeChange(modes[nextIndex])
