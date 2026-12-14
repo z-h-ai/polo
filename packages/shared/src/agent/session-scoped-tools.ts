@@ -275,6 +275,15 @@ export interface SessionScopedToolsOptions {
    */
   allowProjectContext?: boolean;
   /**
+   * POO-358 (POL-379): register the two project WRITE tools
+   * (upload_project_files / project_context_suggest) ONLY when the turn may
+   * write the project's files & facts. Default true — a consumer that does
+   * not know the flag keeps its exact previous tool set. Participates in the
+   * cache key so a managers-only turn and a writable turn never share a
+   * toolset.
+   */
+  projectFilesWritable?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -310,6 +319,7 @@ export function getSessionScopedTools(
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
+  const projectFilesWritable = options?.projectFilesWritable ?? true;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -319,7 +329,7 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -408,6 +418,7 @@ export function getSessionScopedTools(
       allowGenerateApp,
       allowGoalUpdate,
       allowProjectContext,
+      projectFilesWritable,
       allowHostTools,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)

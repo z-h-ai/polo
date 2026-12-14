@@ -1,0 +1,220 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { AdminError } from '@polo-ai/shared/admin'
+import type { RequestContext } from '@polo-ai/server-core/transport'
+import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import {
+  chatTransferUploadOneFile,
+  invalidateProjectFilesWritable,
+  probeProjectFilesWritable,
+  resetProjectContextActiveProductSpaceReaderForTests,
+  resetProjectContextAdminForTests,
+  resetProjectFilesWritableProbeForTests,
+  setProjectContextActiveProductSpaceReaderForTests,
+  setProjectContextAdminForTests,
+} from '../service'
+import type { HandlerDeps } from '../../handlers/handler-deps'
+import type { ISessionManager } from '../../handlers/session-manager-interface'
+import {
+  setRuntimeActiveProductSpace,
+  setRuntimeActiveProductSpaceAccount,
+} from '../../runtime/product-space-executions'
+import {
+  setSyncTrustedProductSpaceAccountId,
+  setTrustedProductSpaceAccountProvider,
+} from '../../handlers/rpc/trusted-product-space-account'
+
+/**
+ * POO-358 (POL-379 rules 11/17/18) — the trusted process's project WRITE
+ * probe and the chat-upload policy refusal mapping:
+ *
+ * - `probeProjectFilesWritable` shares ONE admin capabilities answer per
+ *   (space, project) for the TTL, answers "writable" on ANY probe failure
+ *   (never cached), and `invalidateProjectFilesWritable` drops the verdict;
+ * - `chatTransferUploadOneFile` maps a `pc_forbidden` refusal onto the fixed
+ *   `no_write_permission` reason (rule 18: the result line says 没有权限,
+ *   never 服务不可用) and invalidates the probe so the NEXT turn's tool
+ *   visibility follows the new policy.
+ */
+
+const ACCOUNT_ID = 'account-probe'
+const SPACE_ID = 'space-probe'
+const PROJECT_ID = 'project-probe'
+const WORKSPACE_ID = 'ws-probe'
+
+const ENTERPRISE_SPACE = {
+  id: SPACE_ID,
+  kind: 'enterprise',
+  enterpriseId: 'ent-probe',
+  name: 'Probe Project',
+  role: 'member',
+  accessMode: 'active',
+  payer: { kind: 'enterprise', enterpriseId: 'ent-probe' },
+} as unknown as TrustedProductSpaceSummary
+
+function makeDeps(): HandlerDeps<ISessionManager> {
+  return {
+    sessionManager: {
+      getWorkspaces: () => [{ id: WORKSPACE_ID }],
+    },
+    platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+  } as unknown as HandlerDeps<ISessionManager>
+}
+
+const ctx = (): RequestContext => ({ clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null })
+
+const CAPS_BASE = {
+  featureEnabled: true,
+  role: 'member',
+  canManage: false,
+  library: { status: 'ready' },
+  limits: { maxUploadBytes: 100, downloadUrlTtlSeconds: 60 },
+}
+
+beforeEach(() => {
+  setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
+  setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+  setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+  setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+  setProjectContextActiveProductSpaceReaderForTests((accountId, productSpaceId) => {
+    if (accountId !== ACCOUNT_ID || productSpaceId !== SPACE_ID) return null
+    return ENTERPRISE_SPACE
+  })
+})
+
+afterEach(() => {
+  resetProjectContextActiveProductSpaceReaderForTests()
+  resetProjectContextAdminForTests()
+  resetProjectFilesWritableProbeForTests()
+  setRuntimeActiveProductSpace(null)
+  setSyncTrustedProductSpaceAccountId(null)
+  setTrustedProductSpaceAccountProvider(async () => null)
+})
+
+describe('probeProjectFilesWritable (POO-358 rule 17)', () => {
+  it('answers caps.canShare: managers-only member not writable, manager writable, personal writable', async () => {
+    let canShare = false
+    let calls = 0
+    setProjectContextAdminForTests({
+      capabilities: async () => {
+        calls += 1
+        return { ...CAPS_BASE, canShare }
+      },
+    } as never)
+
+    // A plain member under 仅管理员可编辑.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+    // The manager of the same project (canShare = policy everyone OR manage).
+    canShare = true
+    invalidateProjectFilesWritable(SPACE_ID, PROJECT_ID)
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(calls).toBe(2)
+  })
+
+  it('caches ONE wire read per (space, project) for the TTL; invalidation forces a fresh read', async () => {
+    let calls = 0
+    setProjectContextAdminForTests({
+      capabilities: async () => {
+        calls += 1
+        return { ...CAPS_BASE, canShare: true }
+      },
+    } as never)
+
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    // Same key again: the cached verdict answers without a second wire call.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(calls).toBe(1)
+
+    invalidateProjectFilesWritable(SPACE_ID, PROJECT_ID)
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(calls).toBe(2)
+
+    // A DIFFERENT project never shares the answer.
+    expect(await probeProjectFilesWritable(SPACE_ID, 'project-other')).toBe(true)
+    expect(calls).toBe(3)
+  })
+
+  it('a probe FAILURE answers WRITABLE and is never cached', async () => {
+    let fail = true
+    let calls = 0
+    setProjectContextAdminForTests({
+      capabilities: async () => {
+        calls += 1
+        if (fail) throw new Error('admin down')
+        return { ...CAPS_BASE, canShare: false }
+      },
+    } as never)
+
+    // Fail-open at the visibility layer: the admin re-judges every call.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(calls).toBe(2)
+
+    // Recovery lands the real verdict (the failures were never cached).
+    fail = false
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+    expect(calls).toBe(3)
+  })
+})
+
+describe('chatTransferUploadOneFile policy refusal (POO-358 rule 18)', () => {
+  it('maps pc_forbidden onto no_write_permission and invalidates the cached write verdict', async () => {
+    let canShare = true
+    const capabilityCalls = 0
+    setProjectContextAdminForTests({
+      capabilities: async () => {
+        void capabilityCalls
+        return { ...CAPS_BASE, canShare }
+      },
+      createAsset: async () => {
+        // The policy gate on the wire: a 403 with the pc code.
+        throw new AdminError('policy refuses', 'pc_forbidden', { status: 403 })
+      },
+    } as never)
+
+    // Warm the probe with the STALE everyone-editable verdict...
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    canShare = false
+    // ...the upload is refused with the precise reason...
+    const result = await chatTransferUploadOneFile(makeDeps(), ctx(), {
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      filePath: '/tmp/poo358-nonexistent-upload.bin',
+      name: 'refused.bin',
+      sizeBytes: 3,
+      checksumSha256: 'aa'.repeat(32),
+      mode: 'create',
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toBe('no_write_permission')
+    }
+    // ...and the stale verdict is gone: the next probe reads the NEW policy.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+  })
+
+  it('a pc_validation_error refusal keeps the generic service_unavailable mapping', async () => {
+    setProjectContextAdminForTests({
+      capabilities: async () => ({ ...CAPS_BASE, canShare: true }),
+      createAsset: async () => {
+        throw new AdminError('bad payload', 'pc_validation_error', { status: 422 })
+      },
+    } as never)
+
+    const result = await chatTransferUploadOneFile(makeDeps(), ctx(), {
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      filePath: '/tmp/poo358-nonexistent-upload.bin',
+      name: 'broken.bin',
+      sizeBytes: 3,
+      checksumSha256: 'aa'.repeat(32),
+      mode: 'create',
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toBe('service_unavailable')
+    }
+  })
+})

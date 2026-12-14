@@ -53,7 +53,7 @@ import {
   stopChatTransferProcessingWatchesForSession,
   watchAssetsOfRows,
 } from '../project-context/chat-transfer-watch'
-import { chatTransferUploadOneFile, pcGetAsset } from '../project-context/service'
+import { chatTransferUploadOneFile, pcGetAsset, probeProjectFilesWritable } from '../project-context/service'
 // POO-331 S3: transfer marker builders/parser + the data-only decision payload.
 import {
   AppDecisionRequestSchema,
@@ -1329,6 +1329,14 @@ interface ManagedSession {
   /** POO-196: staged project-context block (header + @ references). One-shot
    * runtime-only: never persisted, consumed the moment it is injected. */
   pendingProjectModelContext?: { block: string; docs: number; bytes: number }
+  /** POO-358: THIS turn's project write visibility verdict, computed at the
+   * per-turn capability boundary and consumed at the effectiveMessage
+   * assembly point (the restricted-turn one-line note). Runtime-only —
+   * never persisted. */
+  turnProjectFilesWritable?: boolean
+  /** POO-358: whether THIS turn carries the project context tools at all
+   * (the write note only makes sense then). Runtime-only. */
+  turnAllowProjectContext?: boolean
   /** POO-293: this turn's skill directory index (project + space skills of
    *  the session's project), written by the canonicalSkills.load callback so
    *  the tool_start handler can tag skill reads. Runtime-only — never
@@ -1635,6 +1643,19 @@ function sanitizeModelContextBlock(block: string): string {
  */
 export function buildProjectModelContextReminder(block: string): string {
   return `<system-reminder>以下是本项目文件库的上下文（检索于发送时）：首轮含项目概况，其余为本轮 @ 引用文件的正文。回答时请依据这些内容；@ 引用的文件若标注未成功读取，请如实说明而不是假设其内容；需要更多项目资料时，用 project_context_search 检索、project_context_read 读取。\n\n${sanitizeModelContextBlock(block)}\n</system-reminder>`
+}
+
+/**
+ * POO-358 (POL-379 rule 17): the ONE-line read-only note for a RESTRICTED
+ * turn (the session's project is 仅管理员可编辑 and the viewer is a plain
+ * member). Rides the same runtime-only discipline as the other one-shot
+ * reminders: injected at the effectiveMessage assembly point on THIS turn
+ * only, never persisted, never part of the stored message — 项目知识不常驻
+ * 提示词. Null unless the turn has project tools AND the write gate closed.
+ */
+export function buildProjectFilesReadOnlyNotice(allowProjectContext: boolean, projectFilesWritable: boolean): string | null {
+  if (!allowProjectContext || projectFilesWritable) return null
+  return `<system-reminder>${i18n.t('chat.projectReadOnlyNotice')}</system-reminder>`
 }
 
 /** POO-293: resolution budget for one message's skill mentions; a slow or
@@ -11472,6 +11493,21 @@ export class SessionManager implements ISessionManager {
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow
       }
+      // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
+      // per-project capability probe (60s cache; failure answers WRITABLE —
+      // visibility is only visibility, the admin re-judges every call). Only
+      // meaningful on a project turn; everything else keeps the writable
+      // default so non-project consumers never change.
+      const projectFilesWritableNow = allowProjectContextNow && managed.productSpaceId && managed.projectId
+        ? await probeProjectFilesWritable(managed.productSpaceId, managed.projectId)
+        : true
+      if (agent.projectFilesWritable !== projectFilesWritableNow) {
+        agent.projectFilesWritable = projectFilesWritableNow
+      }
+      // The effectiveMessage assembly point reads THIS turn's verdict from
+      // the managed session (different closure, same turn).
+      managed.turnProjectFilesWritable = projectFilesWritableNow
+      managed.turnAllowProjectContext = allowProjectContextNow
 
       // Always set all sources for context (even if none are enabled), including built-ins
       // POO-205 C7b (P1-5): an enterprise session gets an EMPTY context list —
@@ -11608,6 +11644,17 @@ export class SessionManager implements ISessionManager {
         managed.pendingProjectModelContext = undefined
         effectiveMessage = `${effectiveMessage}\n\n${buildProjectModelContextReminder(pendingProject.block)}`
         sessionLog.info(`PC_INJECT_MODEL_CONTEXT docs=${pendingProject.docs} bytes=${pendingProject.bytes}`)
+      }
+
+      // POO-358 (rule 17): a RESTRICTED turn tells the model ONCE — one line
+      // (检索与读取照常；写入需要项目管理员), this turn only, never persisted.
+      const projectWriteNotice = buildProjectFilesReadOnlyNotice(
+        managed.turnAllowProjectContext === true,
+        managed.turnProjectFilesWritable !== false,
+      )
+      if (projectWriteNotice) {
+        effectiveMessage = `${effectiveMessage}\n\n${projectWriteNotice}`
+        sessionLog.info('PC_WRITE_RESTRICTED_NOTICE injected')
       }
 
       const messageBackendContext = resolveBackendContext({
