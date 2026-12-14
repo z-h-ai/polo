@@ -284,6 +284,7 @@
   "browserArea.tabStrip.closeTab": "关闭 {{title}}",
   "browserArea.tabStrip.collapse": "收起右侧栏",
   "browserArea.tabStrip.label": "右侧栏标签页",
+  "browserArea.tabStrip.labelPopout": "标签页",
   "browserArea.tabStrip.newTab": "新建标签页",
   "browserArea.tabStrip.overflow": "更多标签页",
   "browserArea.tabStrip.popOut": "弹出为独立窗口",

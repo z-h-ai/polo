@@ -590,7 +590,7 @@ confirmation dialog, no second click」），正常流程不弹框，此兜底�
 
 | `setup` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`；`--project-id <编号>`（都必填）；`--reuse <会话id>`（可选，复用已有会话免重复计费，此时 apps 由 `--app-a/--app-b` 或上次 result.json 提供） | 进项目 → 新建会话 → 两条真实消息（加法计算器两输入框 + 摄氏转华氏换算器），等轮次、记 app id/标题/卡片按钮、载体目标（type+URL 尾段）；断言默认内嵌态（webview 在、无占位条、右栏无页签条）——APPTAB-10 前半段证据。写 `<E>/tabs/setup/result.json` + 截图 | 0 全过；1 未过/阻塞；2 用法 |
 | `tabs` | 同上（读 `<E>/tabs/setup/result.json` 取会话与应用 id，可用 `--session/--app-a/--app-b` 覆盖） | 在 setup 的会话上依次取证：APPTAB-10（点「在右侧打开」→ 占位条+页签+右栏展开）→ APPTAB-01（页签标题=应用标题；再开 B 两页签并存；再点 A 卡片数量不变、当前切回 A）→ APPTAB-02（经载体目标给 A 打值、B 打值，开网页页签再切回，值都在）→ APPTAB-03（键盘开启 ⋯ 菜单断言恰四项按序；刷新清值；「回到对话中显示」页签关、卡片内嵌）→ APPTAB-04（菜单存 B 到本机、重开 A 存空间；把 B 的 index.html 挪走再点「保存到空间」试失败提示并还原；首页对应项只记录）→ APPTAB-07（发一条让 AI 处理一会儿的消息，处理中点页签 × → 原生确认框（System Events 读按钮并点「取消」）→ 页签保留 → 等本轮跑完）→ APPTAB-08（新会话右栏无会话 1 页签，切回页签在）。每场景写 `<E>/tabs/tabs/APPTAB-XX.json` + 截图，汇总写 `<E>/tabs/tabs/result.json`；单场景异常不阻塞后续场景 | 0 全过；1 有未过；2 用法 |
-| `popout` | 同上 | 前置两个应用页签、A 当前；经载体目标给 A/B 打标记值；点「弹出为独立窗口」→ 附着 `browser-area.html` page 目标：断言窗口内页签 A/B、当前 A、`native-canvas-surface`；应用 A 目标截图；独立窗口内切 B 读值、切回 A 读值；⋯ 菜单表现照实记录（独立窗口缺遮挡上报、原生视图可能盖住下拉项——**已知，修复中**）；点「收回右栏」→ 断言目标消失、主窗口两页签可来回切换。写 `<E>/tabs/popout/result.json` + 截图 | 0 全过；1 未过；2 用法 |
+| `popout` | 同上 | 前置两个应用页签、A 当前；经载体目标给 A/B 打标记值；点「弹出为独立窗口」→ 附着 `browser-area.html` page 目标：断言窗口内页签 A/B、当前 A、`native-canvas-surface`；应用 A 目标截图；独立窗口内切 B 读值、切回 A 读值；⋯ 菜单表现照实记录（独立窗口缺遮挡上报、原生视图可能盖住下拉项——**已知，修复中**）；点「放回主窗口」→ 断言目标消失、主窗口两页签可来回切换。写 `<E>/tabs/popout/result.json` + 截图 | 0 全过；1 未过；2 用法 |
 | `restore` | 同上；`--new-port <P>`（必填）；`--new-port-2 <P2>`（可选，APPTAB-06 第二次重启端口，默认 P+1）；`--collapsed`（可选：先收起右栏再重启） | APPTAB-05：两页签、当前 B，键盘把拖拽条调到明显不同值（记 `aria-valuenow`）→ 保留登录态重启（menuQuit → 原地拉起 → 更新 session.json）→ 重开同条会话：断言页签 A/B 恢复、当前 B、宽度差 ≤2 点、展开/收起状态一致（收起分支改为断言仍收起，展开后核对页签）。APPNAME-10：拖拽条无障碍名=「调整面板宽度」、右键增大左键减小。APPTAB-06：再干净退出 → **退出与拉起之间**删掉应用 B 的 `data/genui-apps/<id>/index.html`（改名留档）→ 重启重开会话：只恢复 A、无错误对话框/提示、A 能显示。重启后若回登录界面，自动调用现成 login.ts 重登录（凭据脚本自管，`relogin_required` 如实入档）。写 `<E>/tabs/restore/result.json` + 截图 | 0 全过；1 未过；2 用法 |
 | `teardown-check` | 同上（**放在所有其它子命令之后跑，会改登录态**） | APPTAB-09：前置两页签（APPTAB-06 之后会自动把 B 的文件放回并重开 B 页签）→ 记载体目标清单 → 真实退出登录（账号菜单 `[data-testid="topbar-account"]` → 菜单项「退出登录」→ DOM 确认框 `topbar-logout-confirm` → `confirm-dialog-action`）→ 断言 `/genui-apps/` 载体目标清零、回到登录界面 → 用现成 login.ts 重登录 → 重开会话断言**没有**恢复应用页签、两张卡片内嵌 → 空间切换：读账号菜单找入口，找到也只留档不自动切（空间选择面的自动化路径未实现），没找到记 `not_run` 带菜单项清单。写 `<E>/tabs/teardown-check/result.json` + 截图 | 0 全过；1 未过；2 用法 |
 | `conclude-tabs` | `--evidence-dir <E>`（必填） | 读五个阶段的 result.json，对 APPTAB-01/02/03/04/05/06/07/08/09/10/11 与 APPNAME-10 逐个给 `passed / failed / not_run / not_applicable_on_this_build`（判定规则在 tabs-lib 的 `judgeTabsScenario`：关键事实重算、各自否决；轮次环境失败传导为 not_run），写 `<E>/tabs/conclusions.json` | 0 写出；2 用法 |
@@ -971,9 +971,9 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts conclude-tabs --
   的 `aria-pressed=false`。
 - **独立窗口**：点「弹出为独立窗口」后出现新的 page 目标
   `file://…/dist/renderer/browser-area.html?sessionId=<id>&workspaceId=<id>`；
-  窗口根 `[data-testid="browser-area-window"]`，收回按钮
-  `[data-testid="browser-area-return-to-sidebar"]`（aria-label「收回右栏」，在地址行
-  行尾）。独立窗口是自己的 React 根，页签/地址行与主窗口同一份 mirror。
+  窗口根 `[data-testid="browser-area-window"]`，放回主窗口按钮
+  `[data-testid="browser-area-return-to-sidebar"]`（aria-label「放回主窗口」，在页签条
+  〔第一行〕行尾）。独立窗口是自己的 React 根，页签/地址行与主窗口同一份 mirror。
 - **主窗口可能被 macOS 藏到后台**：`document.visibilityState === 'hidden'` 时 rAF
   暂停，右栏宽度动画停在 0%（页签条只剩 ~11px，页签的 × 落在窗口外，点击全部失效）。
   框架的处理：几何交互前 `ensureMainWindowVisible`——不可见就用

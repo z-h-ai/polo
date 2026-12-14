@@ -284,6 +284,7 @@
   "browserArea.tabStrip.closeTab": "{{title}} bezárása",
   "browserArea.tabStrip.collapse": "Jobb oldalsáv összecsukása",
   "browserArea.tabStrip.label": "Jobb oldalsáv lapjai",
+  "browserArea.tabStrip.labelPopout": "Lapok",
   "browserArea.tabStrip.newTab": "Új lap",
   "browserArea.tabStrip.overflow": "További lapok",
   "browserArea.tabStrip.popOut": "Open in standalone window",

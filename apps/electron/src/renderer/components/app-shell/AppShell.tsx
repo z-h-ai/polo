@@ -3101,14 +3101,15 @@ function AppShellContent({
     sessionStatuses: effectiveSessionStatuses,
     onSessionSourcesChange: handleSessionSourcesChange,
     // Spec D5: the header entry lives entirely in the U4a component — hidden
-    // without an area, the 🌐 toggle with one, the standalone-window chip once
-    // U6 fills `popout`. Toggle = browserArea.setCollapsed on this area.
+    // without an area, the 右栏入口 (PanelRight) toggle with one, the
+    // standalone-window chip once U6 fills `popout`. Toggle =
+    // browserArea.setCollapsed on this area.
     rightSidebarButton: (
       <BrowserAreaEntry
         hasArea={sessionAreaHasTabs}
         collapsed={sessionBrowserArea?.info.collapsed ?? false}
         // U6: the mirror's carrier state — non-null while the standalone
-        // window hosts the area (the chip renders 「独立窗口中 · 收回」, or the
+        // window hosts the area (the chip renders 「在独立窗口中 · 放回主窗口」, or the
         // narrow 「在独立窗口中 · 显示」).
         popout={sessionBrowserArea ? sessionBrowserArea.info.popout != null : null}
         // Spec D5 active look = the assistant is operating (U3b/U4a M4 contract:
@@ -3128,7 +3129,7 @@ function AppShellContent({
           void browserArea.setCollapsed(session.selected, !sessionBrowserArea.info.collapsed)
         }}
         onReturn={() => {
-          // U6 (Spec D5/D6): 「独立窗口中 · 收回」 — the area moves back to the
+          // U6 (Spec D5/D6): 「在独立窗口中 · 放回主窗口」 — the area moves back to the
           // pane; Main parks the tabs off the carrier, the pane re-embeds.
           // (Narrow layout has no pane: the r1 narrow-layout hook collapses
           // the area when the carrier disappears — review M2.)

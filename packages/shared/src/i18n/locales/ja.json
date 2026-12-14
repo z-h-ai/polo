@@ -284,6 +284,7 @@
   "browserArea.tabStrip.closeTab": "{{title}} を閉じる",
   "browserArea.tabStrip.collapse": "右サイドバーを折りたたむ",
   "browserArea.tabStrip.label": "右サイドバータブ",
+  "browserArea.tabStrip.labelPopout": "タブ",
   "browserArea.tabStrip.newTab": "新しいタブ",
   "browserArea.tabStrip.overflow": "他のタブ",
   "browserArea.tabStrip.popOut": "Open in standalone window",

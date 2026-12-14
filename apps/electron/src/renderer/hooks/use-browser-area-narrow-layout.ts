@@ -15,7 +15,7 @@
  * POO-265 U6 r1 (review M2): the AUTO pop-out fires ONLY on an EDGE — the
  * layout just went narrow, the conversation just gained its first tab while
  * narrow (0 → >0), or the conversation just switched. A carrier that simply
- * VANISHED while narrow is the USER closing it (red traffic light, 「收回右栏」,
+ * VANISHED while narrow is the USER closing it (red traffic light, 「放回主窗口」,
  * the carrier's 「收起」): the area COLLAPSES instead of re-popping out —
  * tabs stay alive, the entry shows the chip, and no window rebuild loop can
  * start. A collapsed area is never auto-popped; the entry click pops it out
@@ -125,7 +125,7 @@ export function useBrowserAreaNarrowLayout({
         if (hasTabs && !popout && !collapsed) void syncRef.current.popOut(sid, false)
       } else if (prevHadCarrierRef.current && !popout && mirror) {
         // The CURRENT conversation's carrier vanished while narrow — the user
-        // closed it (red traffic light), hit 「收回右栏」 or the carrier's
+        // closed it (red traffic light), hit 「放回主窗口」 or the carrier's
         // 「收起」. COLLAPSE the area (tabs kept, entry chip) instead of
         // re-popping it out; a dropped mirror (deleted area) is ignored.
         // F7: unless the vanish is this hook's own return (switch-follow /

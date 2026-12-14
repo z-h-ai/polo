@@ -284,6 +284,7 @@
   "browserArea.tabStrip.closeTab": "Cerrar {{title}}",
   "browserArea.tabStrip.collapse": "Contraer panel lateral derecho",
   "browserArea.tabStrip.label": "Pestañas del panel lateral derecho",
+  "browserArea.tabStrip.labelPopout": "Pestañas",
   "browserArea.tabStrip.newTab": "Nueva pestaña",
   "browserArea.tabStrip.overflow": "Más pestañas",
   "browserArea.tabStrip.popOut": "Open in standalone window",

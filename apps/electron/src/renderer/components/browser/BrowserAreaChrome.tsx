@@ -42,9 +42,17 @@ export interface BrowserAreaChromeProps {
   onActivateTab: (tabId: string) => void
   onCloseTab: (tabId: string) => void
   onOpenNewTab: () => void
-  /** Sidebar-only (POO-368 rule 02): the popout strip renders no 「弹出」. */
+  /**
+   * Sidebar-only (POO-368 rule 02): the popout strip renders no 「弹出」.
+   * U1 review P2-3: the strip renders the button ONLY when this handler is
+   * wired — an unwired host gets no dead button.
+   */
   onPopOut?: () => void
-  /** Sidebar-only (POO-368 rule 02): the popout strip renders no 「收起」. */
+  /**
+   * Sidebar-only (POO-368 rule 02): the popout strip renders no 「收起」.
+   * U1 review P2-3: the strip renders the button ONLY when this handler is
+   * wired — an unwired host gets no dead button.
+   */
   onCollapse?: () => void
   onMoveTab: (tabId: string, toIndex: number) => void
   // assistant control (sessions:browserControl via the sync hook)

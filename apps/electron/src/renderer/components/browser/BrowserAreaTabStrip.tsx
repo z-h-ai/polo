@@ -563,7 +563,7 @@ export function BrowserAreaTabStrip({
         ref={rowRef}
         role="tablist"
         aria-orientation="horizontal"
-        aria-label={t('browserArea.tabStrip.label')}
+        aria-label={t(host === 'popout' ? 'browserArea.tabStrip.labelPopout' : 'browserArea.tabStrip.label')}
         className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden"
         data-testid="browser-area-tab-row"
       >
@@ -701,11 +701,12 @@ export function BrowserAreaTabStrip({
         className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
       />
       {/* POO-368 rule 02 (Q2+B): host-conditional row-end actions. The sidebar
-          keeps the ＋ / 弹出 / 收起 trio; the popout window renders ONLY ＋ +
-          「放回主窗口」 (returnToSidebar — no pop-out of an already standalone
-          area, no in-window collapse) and carries the
-          `browser-area-return-to-sidebar` testid that moved here from the nav
-          row's trailing slot. */}
+          keeps the ＋ / 弹出 / 收起 trio (U1 review P2-3: each action button
+          renders ONLY when its handler is wired — no dead button can leak);
+          the popout window renders ONLY ＋ + 「放回主窗口」 (returnToSidebar —
+          no pop-out of an already standalone area, no in-window collapse) and
+          carries the `browser-area-return-to-sidebar` testid that moved here
+          from the nav row's trailing slot. */}
       {host === 'popout' ? (
         onReturnToSidebar ? (
           <HeaderIconButton
@@ -719,20 +720,24 @@ export function BrowserAreaTabStrip({
         ) : null
       ) : (
         <>
-          <HeaderIconButton
-            icon={<ExternalLink className="size-3.5" aria-hidden="true" />}
-            tooltip={t('browserArea.tabStrip.popOut')}
-            aria-label={t('browserArea.tabStrip.popOut')}
-            onClick={onPopOut}
-            className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
-          />
-          <HeaderIconButton
-            icon={<PanelRightClose className="size-4" aria-hidden="true" />}
-            tooltip={t('browserArea.tabStrip.collapse')}
-            aria-label={t('browserArea.tabStrip.collapse')}
-            onClick={onCollapse}
-            className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
-          />
+          {onPopOut && (
+            <HeaderIconButton
+              icon={<ExternalLink className="size-3.5" aria-hidden="true" />}
+              tooltip={t('browserArea.tabStrip.popOut')}
+              aria-label={t('browserArea.tabStrip.popOut')}
+              onClick={onPopOut}
+              className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+            />
+          )}
+          {onCollapse && (
+            <HeaderIconButton
+              icon={<PanelRightClose className="size-4" aria-hidden="true" />}
+              tooltip={t('browserArea.tabStrip.collapse')}
+              aria-label={t('browserArea.tabStrip.collapse')}
+              onClick={onCollapse}
+              className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+            />
+          )}
         </>
       )}
     </div>

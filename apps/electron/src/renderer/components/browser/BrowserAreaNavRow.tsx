@@ -41,8 +41,10 @@
  * `browserPane.setElementPicking(tab.id, true, { targetSessionId })` and the
  * `activeElementPickingAtom` (again on the button disarms), with the area's
  * conversation as the pick target. While armed the button keeps the primary
- * tint and its tooltip/aria switch to the picking-active prompt
- * (`browserPane.sidebar.pickingActive`).
+ * tint and its tooltip switches to the picking-active prompt
+ * (`browserPane.sidebar.pickingActive`); the aria-label stays the idle
+ * 「选择网页元素」 — the accessible name is constant, the armed state rides
+ * aria-pressed (U1 review P1-1).
  *
  * Spec D8 graying (U4a r1 M3 semantics): `agentControlActive` means "the
  * assistant is operating ON THIS TAB" (callers pass the role-checked
@@ -290,8 +292,10 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     // button reflects the armed picker without waiting for a caller prop.
     const armedPicker = useAtomValue(activeElementPickingAtom)
     const armedHere = elementPicking || (tab != null && armedPicker?.instanceId === tab.id)
-    // POO-368 rule 01: the idle label stays 「选择网页元素」; while armed the
-    // SAME button switches its tooltip/aria to the cancel prompt.
+    // POO-368 rule 01 (U1 review P1-1): the ACCESSIBLE NAME stays the idle
+    // 「选择网页元素」 in both states (a constant name — the armed state is
+    // already exposed through aria-pressed); only the hover tooltip switches
+    // to the cancel prompt.
     const pickLabel = t(armedHere ? 'browserPane.sidebar.pickingActive' : 'browserPane.sidebar.pickElement')
 
     const pickElement = useCallback(() => guard(() => {
@@ -388,13 +392,15 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
               // POO-368 rule 01 (Q1): the entry is a PURE icon button in the
               // row-end HeaderIconButton geometry (h-7 w-6 + rounded-[4px] —
               // the same box as the tab strip's row-end icons, one right
-              // edge); the armed state keeps the primary tint and the
-              // tooltip/aria switch to the picking-active prompt (the
-              // previously unused `browserPane.sidebar.pickingActive`).
+              // edge); the armed state keeps the primary tint and the tooltip
+              // switches to the picking-active prompt (the previously unused
+              // `browserPane.sidebar.pickingActive`) while the aria-label
+              // stays the idle pick prompt (U1 review P1-1: a constant
+              // accessible name — the armed state rides aria-pressed).
               <HeaderIconButton
                 icon={<MousePointerClick className="size-3.5" aria-hidden="true" />}
                 tooltip={pickLabel}
-                aria-label={pickLabel}
+                aria-label={t('browserPane.sidebar.pickElement')}
                 aria-pressed={armedHere}
                 disabled={agentControlActive}
                 onClick={pickElement}

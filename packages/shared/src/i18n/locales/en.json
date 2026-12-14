@@ -284,6 +284,7 @@
   "browserArea.tabStrip.closeTab": "Close {{title}}",
   "browserArea.tabStrip.collapse": "Collapse right sidebar",
   "browserArea.tabStrip.label": "Right sidebar tabs",
+  "browserArea.tabStrip.labelPopout": "Tabs",
   "browserArea.tabStrip.newTab": "New tab",
   "browserArea.tabStrip.overflow": "More tabs",
   "browserArea.tabStrip.popOut": "Open in standalone window",
