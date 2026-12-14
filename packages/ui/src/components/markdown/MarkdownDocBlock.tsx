@@ -186,7 +186,10 @@ export function MarkdownDocBlock({ code, className, onUrlClick, onFileClick, onP
                   "p-1 rounded-[6px] transition-all select-none",
                   "bg-background shadow-minimal",
                   "focus:outline-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:opacity-100",
-                  hasMultiple ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                  // P2-5: a DONE upload stays VISIBLE without hover (the green
+                  // ✓ is the persistent Q6-B face); the idle entry fades in
+                  // with the zoom button like before.
+                  uploadDone || hasMultiple ? "opacity-100" : "opacity-0 group-hover:opacity-100",
                   uploadDone
                     ? "text-success"
                     : "text-muted-foreground/50 hover:text-foreground",

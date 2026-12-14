@@ -3,18 +3,25 @@
  *「保存到项目文件」entry, styled like the sibling unframed footer text buttons
  * (复制 / Markdown).
  *
- * Behavior (界面定案 Q1-A + Q6-B):
+ * Behavior (界面定案 Q1-A + Q6-B, review P2-3):
  * - 0 files (text-only reply) → click opens the naming dialog
  *   (`beginTextSave`; the controller derives the default name from the
  *   reply's first Markdown heading); the turn originKey tracks the green face.
  * - exactly 1 file → click uploads it directly (no dialog).
  * - multiple files → a light dropdown list right above the button (radix
  *   DropdownMenu: Esc / outside click close, no fullscreen overlay); each row
- *   uploads its file; no「全部上传」row.
+ *   uploads its own file; no「全部上传」row. Rows read the status store: an
+ *   already-uploaded row shows ✓ and its click NAVIGATES to the files view
+ *   instead of re-uploading (a second upload would only walk the conflict
+ *   dialog).
  * - uploading → spinner, re-clicks ignored (no duplicate uploads).
  * - every collected file uploaded (or the text save, for text-only replies) →
  *   the button turns green「✓ 已上传」and click lands on the files view via
  *   `onViewAsset`; otherwise it stays a normal entry.
+ * - originKeys are TURN-SCOPED (`turn:<messageId>:file:<path>` / `turn:
+ *   <messageId>`): the green face reflects THIS turn — a later turn that
+ *   edits the same file starts fresh and its upload walks the conflict
+ *   dialog into a version bump (PFU-11).
  *
  * Rendering is gated by the SaveToProjectContext: null (personal /
  * non-project session / no controller) → no button at all. The permission
@@ -28,9 +35,9 @@ import { Check, FileText, Loader2 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { useSaveToProject, type SaveToProjectEntryActions } from '../../context/SaveToProjectContext'
 import { DropdownMenu, DropdownMenuTrigger, StyledDropdownMenuContent, StyledDropdownMenuItem } from '../ui/StyledDropdown'
-import { saveToProjectFileOriginKey, saveToProjectTurnOriginKey } from './turn-utils'
+import { saveToProjectTurnFileOriginKey, saveToProjectTurnOriginKey } from './turn-utils'
 
-/** The footer text buttons' icon size (TurnCard FOOTER_ICON_SIZE). */
+/** The footer text buttons' icon size (TurnCard SIZE_CONFIG.iconSize). */
 const FOOTER_ICON_SIZE = 'w-3 h-3'
 
 /** Stable no-ops so useSyncExternalStore stays legal while gated off. */
@@ -46,7 +53,7 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
   files: string[]
   /** The reply markdown (the naming dialog's content + default-name source). */
   text: string
-  /** The response message id — the text save's green-state identity. */
+  /** The response message id — the anchor of every turn-scoped originKey. */
   messageId?: string
 }) {
   const { t } = useTranslation()
@@ -59,14 +66,19 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
     actions ? actions.getStatusVersion : noopVersion,
   )
 
+  // P2-3: turn-scoped identity — without a message id (defensive only) the
+  // keys fall back to the path spelling the controller itself would derive.
+  const turnFileKey = useCallback((filePath: string) => (
+    messageId ? saveToProjectTurnFileOriginKey(messageId, filePath) : `file:${filePath}`
+  ), [messageId])
   const turnKey = messageId ? saveToProjectTurnOriginKey(messageId) : null
-  const fileKeys = useMemo(() => files.map(saveToProjectFileOriginKey), [files])
+  const fileKeys = useMemo(() => files.map(turnFileKey), [files, turnFileKey])
 
   const uploading = fileKeys.some((key) => statusOfKey(actions, key)?.phase === 'uploading')
     || (files.length === 0 && turnKey !== null && statusOfKey(actions, turnKey)?.phase === 'uploading')
 
-  // Q6-B green face: EVERY collected file landed (text-only replies: the one
-  // text save). Partial uploads keep the normal entry.
+  // Q6-B green face: EVERY collected file landed THIS turn (text-only
+  // replies: the one text save). Partial uploads keep the normal entry.
   const doneRecords = fileKeys.map((key) => statusOfKey(actions, key))
   const allDone = files.length > 0
     ? doneRecords.every((record) => record?.phase === 'done')
@@ -76,8 +88,8 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
     : statusOfKey(actions, turnKey ?? '')?.assetId) ?? null
 
   const handleUpload = useCallback((filePath: string) => {
-    actions?.uploadFile(filePath, saveToProjectFileOriginKey(filePath))
-  }, [actions])
+    actions?.uploadFile(filePath, turnFileKey(filePath))
+  }, [actions, turnFileKey])
 
   const handleClick = useCallback(() => {
     if (!actions) return
@@ -142,20 +154,32 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
       </DropdownMenuTrigger>
       {files.length > 1 && !allDone && (
         <StyledDropdownMenuContent align="start" side="top" sideOffset={6}>
-          {files.map((filePath) => (
-            <StyledDropdownMenuItem
-              key={filePath}
-              onClick={() => handleUpload(filePath)}
-              data-testid="save-to-project-turn-file-row"
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                <FileText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="truncate max-w-[240px]" title={filePath}>
-                  {filePath.split('/').pop() || filePath}
+          {files.map((filePath) => {
+            // P2-3: a row already uploaded THIS TURN shows ✓ and navigates
+            // instead of re-uploading (a second upload would only walk the
+            // conflict dialog).
+            const record = statusOfKey(actions, turnFileKey(filePath))
+            const rowDone = record?.phase === 'done'
+            return (
+              <StyledDropdownMenuItem
+                key={filePath}
+                onClick={() => {
+                  if (rowDone && record?.assetId) actions.onViewAsset(record.assetId)
+                  else handleUpload(filePath)
+                }}
+                data-testid="save-to-project-turn-file-row"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {rowDone
+                    ? <Check className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+                    : <FileText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
+                  <span className="truncate max-w-[240px]" title={filePath}>
+                    {filePath.split('/').pop() || filePath}
+                  </span>
                 </span>
-              </span>
-            </StyledDropdownMenuItem>
-          ))}
+              </StyledDropdownMenuItem>
+            )
+          })}
         </StyledDropdownMenuContent>
       )}
     </DropdownMenu>

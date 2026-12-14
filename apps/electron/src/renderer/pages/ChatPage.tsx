@@ -43,7 +43,8 @@ import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab }
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { SaveToProjectDialogs } from '@/components/project-context/SaveToProjectDialogs'
-import { useProjectFileUpload, subscribeUploadStatus, getUploadStatusVersion, setSaveToProjectBridge } from '@/components/project-context/useProjectFileUpload'
+import { useProjectFileUpload, setSaveToProjectBridge, subscribeUploadStatus, getUploadStatusVersion } from '@/components/project-context/useProjectFileUpload'
+import { createSaveToProjectEntryActions } from '@/components/project-context/save-to-project-entry-actions'
 import { useProjectShareCapability } from '@/components/project-context/useProjectShareCapability'
 import { SaveToProjectProvider } from '@polo-ai/ui'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
@@ -1027,36 +1028,50 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // session (`showProjectTabs`) AND write capability (`canShare`) — and the
   // leaf entries render whatever comes through the context, null = hidden.
   const saveToProjectShareAllowed = useProjectShareCapability(projectScope)
+  // P2-4: only the controller's STABLE method identities go into the memo —
+  // the hook object itself is a fresh literal every render, and keying on it
+  // would rebuild the context value per streaming frame (leaf re-render
+  // storm + bridge effect churn).
+  const saveToProjectControllerUploadFile = saveToProjectController.uploadFile
+  const saveToProjectControllerBeginTextSave = saveToProjectController.beginTextSave
+  const saveToProjectControllerStatusOf = saveToProjectController.statusOf
   const saveToProjectEntryActions = React.useMemo(() => (
     showProjectTabs && projectScope && saveToProjectShareAllowed
-      ? {
-          uploadFile: (filePath: string, originKey?: string) => saveToProjectController.uploadFile({ filePath, originKey }),
-          beginTextSave: (input: { textContent: string; suggestedName?: string; originKey?: string }) => saveToProjectController.beginTextSave(input),
-          statusOf: (originKey: string) => saveToProjectController.statusOf(originKey),
-          subscribeStatus: subscribeUploadStatus,
-          getStatusVersion: getUploadStatusVersion,
+      ? createSaveToProjectEntryActions({
+          uploadFile: saveToProjectControllerUploadFile,
+          beginTextSave: saveToProjectControllerBeginTextSave,
+          statusOf: saveToProjectControllerStatusOf,
           onViewAsset: handleOpenProjectAsset,
-        }
+          // PFU-05: display-layer link paths may be session-relative; the
+          // upload needs absolute paths, resolved on the SAME baseline as
+          // the open-file chain. originKey keeps the original spelling.
+          resolvePath: (path: string) => resolveChatOpenFilePath(path, {
+            workingDirectory,
+            workspaceRoot: activeWorkspace?.rootPath,
+          }),
+        })
       : null
-  ), [showProjectTabs, projectScope, saveToProjectShareAllowed, saveToProjectController, handleOpenProjectAsset])
+  ), [showProjectTabs, projectScope, saveToProjectShareAllowed, saveToProjectControllerUploadFile, saveToProjectControllerBeginTextSave, saveToProjectControllerStatusOf, handleOpenProjectAsset, workingDirectory, activeWorkspace?.rootPath])
   // The right-pane browser area mounts OUTSIDE this subtree (AppShell
   // sibling), so the tab's ⋯ menu reads the controller through the module
-  // bridge instead of the context. Cleared on gate loss / unmount.
+  // bridge instead of the context (its paths arrive decoded-absolute from
+  // fileTabPathFromUrl, so no display-path resolution here). Cleared on
+  // gate loss / unmount.
   React.useEffect(() => {
     if (!saveToProjectEntryActions) {
       setSaveToProjectBridge(null)
       return
     }
     setSaveToProjectBridge({
-      uploadFile: (filePath: string) => saveToProjectController.uploadFile({ filePath }),
-      statusOf: (originKey: string) => saveToProjectController.statusOf(originKey),
+      uploadFile: (filePath: string) => saveToProjectControllerUploadFile({ filePath }),
+      statusOf: saveToProjectControllerStatusOf,
       subscribe: subscribeUploadStatus,
       getVersion: getUploadStatusVersion,
     })
     return () => {
       setSaveToProjectBridge(null)
     }
-  }, [saveToProjectEntryActions, saveToProjectController])
+  }, [saveToProjectEntryActions, saveToProjectControllerUploadFile, saveToProjectControllerStatusOf])
   // POO-304 (D11): the tab-menu jumps (「在文件页中显示」 / 「在事实页
   // 打开」) arrive as one-shot revealRequests on the area broadcast — Main
   // stamps them for BOTH hosts (sidebar + popout window), and THIS resident

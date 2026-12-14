@@ -1499,14 +1499,27 @@ export function saveToProjectTurnOriginKey(messageId: string): string {
   return `turn:${messageId}`
 }
 
+/**
+ * The controller's originKey convention for a TURN-SCOPED file upload
+ * (review P2-3): keyed by the turn FIRST so the green face reflects "did
+ * THIS turn upload this file" — a later turn editing the same file starts
+ * fresh (its re-upload then walks the conflict dialog into a version bump,
+ * PFU-11). The card-header entry keys by block and stays turn-independent.
+ */
+export function saveToProjectTurnFileOriginKey(messageId: string, filePath: string): string {
+  return `turn:${messageId}:file:${filePath}`
+}
+
 /** Tool activities whose `toolInput.file_path` names a file the assistant wrote this turn. */
 const SAVE_TO_PROJECT_WRITE_TOOLS = new Set(['Write', 'Edit'])
 
 /**
  * The uploadable file set behind the response footer's「保存到项目文件」:
  * files the assistant WROTE this turn (completed Write/Edit tool activities —
- * the tool-result file blocks) plus the files the reply's own
- * ```markdown-preview blocks render from (their `src`/`items[].src`).
+ * the tool-result file blocks; TODAY only Write/Edit tool outputs are
+ * collected — Bash-written files carry no deterministic path) plus the files
+ * the reply's own ```markdown-preview blocks render from (their
+ * `src`/`items[].src`).
  * Plain referenced links in the text (old files the reply merely mentions)
  * never appear as preview fences, so they are not collected.
  * Deduped by path, in first-seen order; empty → the reply is text-only and

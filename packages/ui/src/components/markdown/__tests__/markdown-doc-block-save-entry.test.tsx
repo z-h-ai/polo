@@ -182,13 +182,16 @@ describe('MarkdownDocBlock save entry (POO-367 Q2-C)', () => {
     expect(controller.uploads).toEqual([])
   })
 
-  it('done: green ✓ face and the click lands on the files view (no re-upload)', async () => {
+  it('done: green ✓ face, VISIBLE without hover (P2-5), and the click lands on the files view', async () => {
     const controller = makeMockController()
     controller.setStatus('block:blk-doc-4', { phase: 'done', name: '方案.md', assetId: 'asset-9', mode: 'create' })
     await renderDocBlock({ code: SINGLE_SRC, blockId: 'blk-doc-4', controller })
     const entry = screen.getByTestId('save-to-project-block-entry')
     expect(entry.getAttribute('data-state')).toBe('uploaded')
     expect(entry.className).toContain('text-success')
+    // P2-5: the green face persists — the idle hover-fade classes are gone.
+    expect(entry.className).toContain('opacity-100')
+    expect(entry.className).not.toContain('opacity-0')
     await act(async () => {
       fireEvent.click(entry)
     })

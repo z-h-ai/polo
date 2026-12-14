@@ -59,10 +59,18 @@ export function SaveToProjectDialogs({ controller }: SaveToProjectDialogsProps) 
 
   // Q4-A input value: a local draft seeded from the controller's default so
   // the user's edits survive the host's re-renders (streaming re-renders
-  // ChatPage constantly). The dialog instance key resets the draft per open.
+  // ChatPage constantly). P3: the seed fires ONLY on the null → open
+  // transition — the submitting flag also produces a fresh `naming` object,
+  // and re-seeding on THAT would flash the user's draft back to the default
+  // name mid-upload.
   const [nameDraft, setNameDraft] = React.useState('')
+  const namingOpenRef = React.useRef(false)
   React.useEffect(() => {
-    if (naming) setNameDraft(naming.defaultName)
+    if (naming && !namingOpenRef.current) {
+      namingOpenRef.current = true
+      setNameDraft(naming.defaultName)
+    }
+    if (!naming) namingOpenRef.current = false
   }, [naming])
 
   const nameInputRef = React.useRef<HTMLInputElement | null>(null)

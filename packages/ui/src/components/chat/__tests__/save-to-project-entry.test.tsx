@@ -34,7 +34,7 @@ const { I18nextProvider } = await import('react-i18next')
 const i18next = (await import('i18next')).default
 
 const { SaveToProjectTurnButton } = await import('../SaveToProjectTurnButton')
-const { turnSaveToProjectFiles, saveToProjectFileOriginKey, saveToProjectTurnOriginKey } = await import('../turn-utils')
+const { turnSaveToProjectFiles, saveToProjectFileOriginKey, saveToProjectTurnOriginKey, saveToProjectTurnFileOriginKey } = await import('../turn-utils')
 const { SaveToProjectProvider } = await import('../../../context/SaveToProjectContext')
 
 afterEach(cleanup)
@@ -162,9 +162,10 @@ describe('turnSaveToProjectFiles — the footer collection (POO-367 Q1-A)', () =
     expect(turnSaveToProjectFiles([], undefined)).toEqual([])
   })
 
-  it('keeps the controller originKey conventions (unit 1 contract)', () => {
+  it('keeps the controller originKey conventions (unit 1 contract + review P2-3 turn scoping)', () => {
     expect(saveToProjectFileOriginKey('/tmp/方案.md')).toBe('file:/tmp/方案.md')
     expect(saveToProjectTurnOriginKey('msg-9')).toBe('turn:msg-9')
+    expect(saveToProjectTurnFileOriginKey('msg-9', '/tmp/方案.md')).toBe('turn:msg-9:file:/tmp/方案.md')
   })
 })
 
@@ -186,13 +187,15 @@ describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q
     ])
   })
 
-  it('exactly 1 file: the click uploads directly with the file originKey (无弹窗)', async () => {
+  it('exactly 1 file: the click uploads directly with the TURN-SCOPED originKey (无弹窗)', async () => {
     const controller = makeMockController()
     await renderButton(['/tmp/方案.md'], '正文', controller, 'msg-2')
     await act(async () => {
       fireEvent.click(screen.getByTestId('save-to-project-turn-entry'))
     })
-    expect(controller.uploads).toEqual([{ filePath: '/tmp/方案.md', originKey: 'file:/tmp/方案.md' }])
+    // P2-3: keyed by the turn so a LATER turn editing the same file starts
+    // fresh (its re-upload walks the conflict dialog → PFU-11).
+    expect(controller.uploads).toEqual([{ filePath: '/tmp/方案.md', originKey: 'turn:msg-2:file:/tmp/方案.md' }])
     expect(controller.textSaves).toEqual([])
   })
 
@@ -213,22 +216,35 @@ describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q
     await act(async () => {
       fireEvent.click(rows[1]!)
     })
-    expect(controller.uploads).toEqual([{ filePath: '/tmp/b.md', originKey: 'file:/tmp/b.md' }])
+    expect(controller.uploads).toEqual([{ filePath: '/tmp/b.md', originKey: 'turn:msg-3:file:/tmp/b.md' }])
   })
 
-  it('partial uploads keep the normal entry; the click uploads the remaining file', async () => {
+  it('partial uploads keep the normal entry; rows show per-row state', async () => {
     const controller = makeMockController()
-    controller.setStatus('file:/tmp/a.md', { phase: 'done', name: 'a.md', assetId: 'asset-a', mode: 'create' })
+    controller.setStatus('turn:msg-4:file:/tmp/a.md', { phase: 'done', name: 'a.md', assetId: 'asset-a', mode: 'create' })
     await renderButton(['/tmp/a.md', '/tmp/b.md'], '正文', controller, 'msg-4')
     const entry = screen.getByTestId('save-to-project-turn-entry')
     expect(entry.getAttribute('data-state')).toBe('idle')
     expect(entry.textContent).not.toContain('已上传')
+    // The list marks the landed row with a ✓ (row-level state).
+    await act(async () => {
+      fireEvent.pointerDown(entry, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(entry, { button: 0, pointerId: 1 })
+      fireEvent.click(entry)
+    })
+    const rows = await act(async () => screen.getAllByTestId('save-to-project-turn-file-row'))
+    expect(rows[0]!.querySelector('.text-success')).not.toBeNull()
+    expect(rows[1]!.querySelector('.text-success')).toBeNull()
+    // Clicking the DONE row navigates instead of re-uploading (P2-3).
+    await act(async () => { fireEvent.click(rows[0]!) })
+    expect(controller.viewAssetIds).toEqual(['asset-a'])
+    expect(controller.uploads).toEqual([])
   })
 
   it('every file done: green ✓ 已上传 and the click lands on the files view (no re-upload)', async () => {
     const controller = makeMockController()
-    controller.setStatus('file:/tmp/a.md', { phase: 'done', name: 'a.md', assetId: 'asset-a', mode: 'create' })
-    controller.setStatus('file:/tmp/b.md', { phase: 'done', name: 'b.md', assetId: 'asset-b', mode: 'create' })
+    controller.setStatus('turn:msg-5:file:/tmp/a.md', { phase: 'done', name: 'a.md', assetId: 'asset-a', mode: 'create' })
+    controller.setStatus('turn:msg-5:file:/tmp/b.md', { phase: 'done', name: 'b.md', assetId: 'asset-b', mode: 'create' })
     await renderButton(['/tmp/a.md', '/tmp/b.md'], '正文', controller, 'msg-5')
     const entry = screen.getByTestId('save-to-project-turn-entry')
     expect(entry.getAttribute('data-state')).toBe('uploaded')
@@ -255,7 +271,7 @@ describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q
 
   it('uploading ignores re-clicks (防重复)', async () => {
     const controller = makeMockController()
-    controller.setStatus('file:/tmp/x.md', { phase: 'uploading', name: 'x.md', assetId: null, mode: null })
+    controller.setStatus('turn:msg-7:file:/tmp/x.md', { phase: 'uploading', name: 'x.md', assetId: null, mode: null })
     await renderButton(['/tmp/x.md'], '正文', controller, 'msg-7')
     const entry = screen.getByTestId('save-to-project-turn-entry')
     expect(entry.getAttribute('data-state')).toBe('uploading')
