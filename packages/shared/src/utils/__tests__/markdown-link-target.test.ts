@@ -11,6 +11,7 @@ import { describe, it, expect } from 'bun:test'
 import {
   buildPoloFileLink,
   classifyMarkdownLinkTarget,
+  decodeFileLinkTarget,
   parsePoloFileLink,
   resolveFileUrlPath,
 } from '../markdown-link-target.ts'
@@ -110,6 +111,7 @@ describe('classifyMarkdownLinkTarget — ③ path prefixes', () => {
       kind: 'file',
       path: '/Users/balintorosz/sessions/abc/image.jpg',
       relativeToSession: false,
+      raw: '/Users/balintorosz/sessions/abc/image.jpg',
     })
   })
 
@@ -118,6 +120,7 @@ describe('classifyMarkdownLinkTarget — ③ path prefixes', () => {
       kind: 'file',
       path: '~/src/app.ts',
       relativeToSession: false,
+      raw: '~/src/app.ts',
     })
   })
 
@@ -126,16 +129,19 @@ describe('classifyMarkdownLinkTarget — ③ path prefixes', () => {
       kind: 'file',
       path: 'C:\\Users\\我\\文档\\需求 v2.docx',
       relativeToSession: false,
+      raw: 'C:\\Users\\我\\文档\\需求 v2.docx',
     })
     expect(classifyMarkdownLinkTarget('C:/Users/Tester/Deck.pptx')).toEqual({
       kind: 'file',
       path: 'C:/Users/Tester/Deck.pptx',
       relativeToSession: false,
+      raw: 'C:/Users/Tester/Deck.pptx',
     })
     expect(classifyMarkdownLinkTarget('d:\\data\\file.cmd')).toEqual({
       kind: 'file',
       path: 'd:\\data\\file.cmd',
       relativeToSession: false,
+      raw: 'd:\\data\\file.cmd',
     })
   })
 
@@ -144,6 +150,7 @@ describe('classifyMarkdownLinkTarget — ③ path prefixes', () => {
       kind: 'file',
       path: '\\\\server\\share\\report.docx',
       relativeToSession: false,
+      raw: '\\\\server\\share\\report.docx',
     })
   })
 
@@ -152,11 +159,13 @@ describe('classifyMarkdownLinkTarget — ③ path prefixes', () => {
       kind: 'file',
       path: './README.md',
       relativeToSession: true,
+      raw: './README.md',
     })
     expect(classifyMarkdownLinkTarget('../downloads/assets/screenshot.png#thumb')).toEqual({
       kind: 'file',
       path: '../downloads/assets/screenshot.png',
       relativeToSession: true,
+      raw: '../downloads/assets/screenshot.png',
     })
   })
 
@@ -165,11 +174,13 @@ describe('classifyMarkdownLinkTarget — ③ path prefixes', () => {
       kind: 'file',
       path: '/tmp/计划',
       relativeToSession: false,
+      raw: '/tmp/计划',
     })
     expect(classifyMarkdownLinkTarget('/tmp/report.md#page=2')).toEqual({
       kind: 'file',
       path: '/tmp/report.md',
       relativeToSession: false,
+      raw: '/tmp/report.md',
     })
   })
 })
@@ -180,11 +191,13 @@ describe('classifyMarkdownLinkTarget — ④ no scheme header', () => {
       kind: 'file',
       path: 'docs/brief.docx',
       relativeToSession: true,
+      raw: 'docs/brief.docx',
     })
     expect(classifyMarkdownLinkTarget('README.md')).toEqual({
       kind: 'file',
       path: 'README.md',
       relativeToSession: true,
+      raw: 'README.md',
     })
   })
 
@@ -193,6 +206,7 @@ describe('classifyMarkdownLinkTarget — ④ no scheme header', () => {
       kind: 'file',
       path: '/Users/me/文档/需求 v2.md',
       relativeToSession: false,
+      raw: '/Users/me/文档/需求 v2.md',
     })
   })
 })
@@ -256,6 +270,7 @@ describe('classifyMarkdownLinkTarget — ⑦ anchors and unparsable input', () =
       kind: 'file',
       path: '/Users/me/文档/需求 v2.md',
       relativeToSession: false,
+      raw: '/Users/me/文档/需求 v2.md',
     })
     expect(classifyMarkdownLinkTarget('<https://example.com/a b>')).toEqual({
       kind: 'url',
@@ -318,5 +333,238 @@ describe('resolveFileUrlPath (moved from ui/link-target)', () => {
 
   it('resolves file URLs with a hostname to UNC-style paths', () => {
     expect(resolveFileUrlPath('file://server/share/doc.md')).toBe('//server/share/doc.md')
+  })
+})
+
+describe('decodeFileLinkTarget — POO-366 percent-decoding matrix', () => {
+  it('decodes a Chinese file name in an absolute path', () => {
+    expect(decodeFileLinkTarget('/Users/%E4%BC%9A%E8%AF%9D/md_1219_%E7%AD%96%E5%88%92.md')).toBe(
+      '/Users/会话/md_1219_策划.md'
+    )
+  })
+
+  it('decodes spaces (%20) back to literal spaces', () => {
+    expect(decodeFileLinkTarget('/Users/me/%E6%96%87%E6%A1%A3/%E9%9C%80%E6%B1%82%20v2.md')).toBe(
+      '/Users/me/文档/需求 v2.md'
+    )
+  })
+
+  it('decodes a literal % once (%25 → %), never recursively', () => {
+    expect(decodeFileLinkTarget('/tmp/50%25off.md')).toBe('/tmp/50%off.md')
+    // `%25E7` → `%E7` (one pass), NOT `策` (two passes).
+    expect(decodeFileLinkTarget('/tmp/%25E7%25AD%2596.md')).toBe('/tmp/%E7%AD%96.md')
+  })
+
+  it('decodes mixed Chinese/Latin names in nested subdirectories', () => {
+    expect(decodeFileLinkTarget('/Users/me/docs/%E8%A7%84%E5%88%92%20v2/POO-366%20%E8%AE%A1%E5%88%92.md')).toBe(
+      '/Users/me/docs/规划 v2/POO-366 计划.md'
+    )
+  })
+
+  it('decodes Windows drive paths whose backslashes arrive encoded (%5C)', () => {
+    expect(decodeFileLinkTarget('C:%5CUsers%5C%E6%88%91%5C%E6%96%87%E6%A1%A3%5C%E9%9C%80%E6%B1%82%20v2.docx')).toBe(
+      'C:\\Users\\我\\文档\\需求 v2.docx'
+    )
+  })
+
+  it('decodes per segment: a backslash separator survives, an illegal % sequence stays raw in ITS segment only', () => {
+    // `100%.md` has an illegal `%` sequence — the segment keeps its raw text
+    // while the sibling segments still decode.
+    expect(decodeFileLinkTarget('/tmp/%E4%BC%9A%E8%AF%9D/100%.md')).toBe('/tmp/会话/100%.md')
+    expect(decodeFileLinkTarget('/tmp/a%ZZ b/%E7%AD%96%E5%88%92.md')).toBe('/tmp/a%ZZ b/策划.md')
+    // A dangling `%` at the end of the string is illegal too.
+    expect(decodeFileLinkTarget('/tmp/report%.md')).toBe('/tmp/report%.md')
+    expect(decodeFileLinkTarget('/tmp/a%2.md')).toBe('/tmp/a%2.md')
+  })
+
+  it('passes an already-decoded string through unchanged (no second decode)', () => {
+    expect(decodeFileLinkTarget('/Users/会话/md_1219_策划.md')).toBe('/Users/会话/md_1219_策划.md')
+    expect(decodeFileLinkTarget('/Users/me/docs/规划 v2/POO-366 计划.md')).toBe(
+      '/Users/me/docs/规划 v2/POO-366 计划.md'
+    )
+    // `+` is a literal plus in a path (decodeURIComponent never maps it to a space).
+    expect(decodeFileLinkTarget('/tmp/a+b.md')).toBe('/tmp/a+b.md')
+  })
+
+  it('decodes ONE pass only: a name whose text really contains %XX decodes once and stops', () => {
+    // One pass: `%2520` → `%20` (the literal text), never a space.
+    expect(decodeFileLinkTarget('/tmp/a%2520b.md')).toBe('/tmp/a%20b.md')
+    // A name that really contains `%20` text is itself a legal sequence, so a
+    // single decode DOES turn it into a space — the main process recovers that
+    // disk spelling via its raw-spelling retry (POO-366 DEC-03), not by
+    // re-decoding here.
+    expect(decodeFileLinkTarget('/tmp/a%20b.md')).toBe('/tmp/a b.md')
+  })
+
+  it('preserves empty segments and separator style (UNC, trailing slash)', () => {
+    expect(decodeFileLinkTarget('\\\\server%5Cshare%5C%E6%8A%A5%E5%91%8A.docx')).toBe(
+      '\\\\server\\share\\报告.docx'
+    )
+    expect(decodeFileLinkTarget('/tmp/%E7%AD%96%E5%88%92/')).toBe('/tmp/策划/')
+    expect(decodeFileLinkTarget('')).toBe('')
+  })
+})
+
+describe('classifyMarkdownLinkTarget — POO-366 steps ③④ decode percent-encoded targets', () => {
+  it('step ③ decodes a Chinese/space absolute path (DEC-01)', () => {
+    expect(
+      classifyMarkdownLinkTarget('/Users/%E4%BC%9A%E8%AF%9D/data/md_1219_%E7%AD%96%E5%88%92.md')
+    ).toEqual({
+      kind: 'file',
+      path: '/Users/会话/data/md_1219_策划.md',
+      relativeToSession: false,
+      raw: '/Users/%E4%BC%9A%E8%AF%9D/data/md_1219_%E7%AD%96%E5%88%92.md',
+    })
+    expect(classifyMarkdownLinkTarget('/Users/me/%E6%96%87%E6%A1%A3/%E9%9C%80%E6%B1%82%20v2.md')).toEqual({
+      kind: 'file',
+      path: '/Users/me/文档/需求 v2.md',
+      relativeToSession: false,
+      raw: '/Users/me/%E6%96%87%E6%A1%A3/%E9%9C%80%E6%B1%82%20v2.md',
+    })
+  })
+
+  it('step ③ decodes a `~/` home path (DEC-01); raw drive paths keep working', () => {
+    expect(classifyMarkdownLinkTarget('~/Docs/%E9%9C%80%E6%B1%82%20v2.md')).toEqual({
+      kind: 'file',
+      path: '~/Docs/需求 v2.md',
+      relativeToSession: false,
+      raw: '~/Docs/%E9%9C%80%E6%B1%82%20v2.md',
+    })
+    // A RAW Windows drive path (both slash styles) is untouched by the decode —
+    // the existing contract holds.
+    expect(classifyMarkdownLinkTarget('C:\\Users\\我\\文档\\需求 v2.docx')).toEqual({
+      kind: 'file',
+      path: 'C:\\Users\\我\\文档\\需求 v2.docx',
+      relativeToSession: false,
+      raw: 'C:\\Users\\我\\文档\\需求 v2.docx',
+    })
+  })
+
+  it('POO-366 known boundary: an ENCODED Windows drive href (C:%5C…) still hits the scheme branch (none)', () => {
+    // react-markdown encodes `\` as `%5C`, so the raw spelling `C:%5CUsers…`
+    // matches SCHEME_RE before step ③'s drive detection runs. The Plan decodes
+    // at steps ③④ RETURNS only (step matching stays on the raw spelling), so
+    // this stays plain text — pinned here as the documented boundary, not a
+    // regression (it behaved the same before the card).
+    expect(classifyMarkdownLinkTarget('C:%5CUsers%5C%E6%88%91%5C%E6%96%87%E6%A1%A3%5C%E9%9C%80%E6%B1%82%20v2.docx').kind).toBe('none')
+  })
+
+  it('step ④ decodes a schemeless session-relative path (DEC-02)', () => {
+    expect(classifyMarkdownLinkTarget('data/md_1219_%E7%AD%96%E5%88%92.md')).toEqual({
+      kind: 'file',
+      path: 'data/md_1219_策划.md',
+      relativeToSession: true,
+      raw: 'data/md_1219_%E7%AD%96%E5%88%92.md',
+    })
+    expect(classifyMarkdownLinkTarget('%E7%AD%96%E5%88%92.md')).toEqual({
+      kind: 'file',
+      path: '策划.md',
+      relativeToSession: true,
+      raw: '%E7%AD%96%E5%88%92.md',
+    })
+  })
+
+  it('steps ③④ decode a literal % once and never twice (%25, DEC-03/06)', () => {
+    expect(classifyMarkdownLinkTarget('/tmp/50%25off.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/50%off.md',
+      relativeToSession: false,
+      raw: '/tmp/50%25off.md',
+    })
+    // `%2520` → `%20` (one pass), NOT a space (two passes).
+    expect(classifyMarkdownLinkTarget('/tmp/a%2520b.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/a%20b.md',
+      relativeToSession: false,
+      raw: '/tmp/a%2520b.md',
+    })
+  })
+
+  it('steps ③④ keep an illegal % sequence as-is (DEC-06)', () => {
+    expect(classifyMarkdownLinkTarget('/tmp/%E4%BC%9A%E8%AF%9D/100%.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/会话/100%.md',
+      relativeToSession: false,
+      raw: '/tmp/%E4%BC%9A%E8%AF%9D/100%.md',
+    })
+    expect(classifyMarkdownLinkTarget('100%.md')).toEqual({
+      kind: 'file',
+      path: '100%.md',
+      relativeToSession: true,
+      raw: '100%.md',
+    })
+  })
+
+  it('step ③ cuts the fragment on the RAW spelling — an encoded %23 is a name character, not a fragment', () => {
+    expect(classifyMarkdownLinkTarget('/tmp/%E7%AD%96%E5%88%92.md#page=2')).toEqual({
+      kind: 'file',
+      path: '/tmp/策划.md',
+      relativeToSession: false,
+      raw: '/tmp/%E7%AD%96%E5%88%92.md',
+    })
+    expect(classifyMarkdownLinkTarget('/tmp/a%23b.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/a#b.md',
+      relativeToSession: false,
+      raw: '/tmp/a%23b.md',
+    })
+  })
+
+  it('steps ①② stay single-decode — polo-file:// and file:// regress nothing (DEC-04)', () => {
+    // ① polo-file:// keeps its existing one-shot id decode.
+    expect(classifyMarkdownLinkTarget('polo-file://project/%E9%9C%80%E6%B1%82id')).toEqual({
+      kind: 'project-file',
+      assetId: '需求id',
+      version: null,
+    })
+    // ② file:// keeps its existing one-shot pathname decode: `%2520` → `%20`.
+    expect(classifyMarkdownLinkTarget('file:///tmp/a%2520b.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/a%20b.md',
+      relativeToSession: false,
+    })
+    expect(classifyMarkdownLinkTarget('file:///tmp/%E7%AD%96%E5%88%92.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/策划.md',
+      relativeToSession: false,
+    })
+  })
+
+  it('POO-366: steps ③④ carry `raw` (the undecoded spelling); steps ①② do not', () => {
+    // ③ — `raw` is the fragment-stripped UNDECODED spelling the decode ran on.
+    const step3 = classifyMarkdownLinkTarget('/Users/%E4%BC%9A%E8%AF%9D/data/md_1219_%E7%AD%96%E5%88%92.md')
+    expect(step3.kind).toBe('file')
+    if (step3.kind === 'file') {
+      expect(step3.path).toBe('/Users/会话/data/md_1219_策划.md')
+      expect(step3.raw).toBe('/Users/%E4%BC%9A%E8%AF%9D/data/md_1219_%E7%AD%96%E5%88%92.md')
+    }
+    // ④ — same contract on the session-relative branch.
+    const step4 = classifyMarkdownLinkTarget('data/md_1219_%E7%AD%96%E5%88%92.md')
+    expect(step4.kind).toBe('file')
+    if (step4.kind === 'file') {
+      expect(step4.path).toBe('data/md_1219_策划.md')
+      expect(step4.raw).toBe('data/md_1219_%E7%AD%96%E5%88%92.md')
+    }
+    // The fragment cut precedes `raw` — the fragment is display metadata and
+    // never part of either spelling.
+    const fragmented = classifyMarkdownLinkTarget('/tmp/%E7%AD%96%E5%88%92.md#page=2')
+    expect(fragmented.kind).toBe('file')
+    if (fragmented.kind === 'file') {
+      expect(fragmented.path).toBe('/tmp/策划.md')
+      expect(fragmented.raw).toBe('/tmp/%E7%AD%96%E5%88%92.md')
+    }
+    // An illegal % sequence: `raw` keeps the original segment text.
+    const illegal = classifyMarkdownLinkTarget('/tmp/%E4%BC%9A%E8%AF%9D/100%.md')
+    expect(illegal.kind).toBe('file')
+    if (illegal.kind === 'file') {
+      expect(illegal.path).toBe('/tmp/会话/100%.md')
+      expect(illegal.raw).toBe('/tmp/%E4%BC%9A%E8%AF%9D/100%.md')
+    }
+    // ① polo-file:// decodes by its own contract — no `raw` rides.
+    const polo = classifyMarkdownLinkTarget('polo-file://project/ast%5F1')
+    expect('raw' in polo).toBe(false)
+    // ② file:// likewise.
+    const fileUrl = classifyMarkdownLinkTarget('file:///tmp/a%2520b.md')
+    expect('raw' in fileUrl).toBe(false)
   })
 })

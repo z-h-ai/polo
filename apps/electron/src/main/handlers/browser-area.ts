@@ -232,6 +232,11 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     if (typeof input?.relativeToSession !== 'undefined' && typeof input.relativeToSession !== 'boolean') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires relativeToSession as a boolean.')
     }
+    // POO-366: the undecoded href spelling rides `rawPath` — same size cap
+    // as `path` (an over-long spelling must fail coded, not silently).
+    if (typeof input?.rawPath !== 'undefined' && (typeof input.rawPath !== 'string' || input.rawPath.length > 4096)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires rawPath as a string of at most 4096 characters.')
+    }
     if (typeof input?.reveal !== 'undefined' && typeof input.reveal !== 'boolean') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires reveal as a boolean.')
     }
@@ -246,6 +251,7 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
       workspaceId,
       sessionId: input.sessionId,
       ...(hasPath && pathValue !== null ? { path: pathValue } : {}),
+      ...(typeof input.rawPath === 'string' && input.rawPath.trim() ? { rawPath: input.rawPath } : {}),
       ...(input.relativeToSession === true ? { relativeToSession: true } : {}),
       ...(hasRef ? { ref } : {}),
       ...(input.title !== undefined ? { title: input.title } : {}),

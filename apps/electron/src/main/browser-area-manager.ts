@@ -753,6 +753,8 @@ export class BrowserAreaManager {
     sessionId: string
     path?: string
     relativeToSession?: boolean
+    /** POO-366: the UNDECODED href spelling (classifier steps ③④) — retried when `path` is missing on disk. */
+    rawPath?: string
     ref?: BrowserAreaOpenFileRef
     title?: string
     reveal?: boolean
@@ -768,14 +770,32 @@ export class BrowserAreaManager {
     }
 
     const requestedPath = typeof input.path === 'string' ? input.path : ''
+    // POO-366 (review P1): the caller's `path` is trusted as-is — every
+    // production caller already hands over a DECODED / real spelling (the
+    // renderer classifier decodes steps ③④, `resolvePoloFileUrlPath` decodes
+    // file:// tabs, the missing-face candidate clicks and ⌘⇧T pass real
+    // paths). Main NEVER decodes a second time: a literal `%XX` name plus a
+    // decoded-name sibling would otherwise resolve to the wrong file.
     const effectivePath = this.resolveRelativeToSession(requestedPath, input.relativeToSession === true, sessionId, area)
 
-    const resolution = this.resolvePreviewablePath(effectivePath, sessionId, area)
+    let resolution = this.resolvePreviewablePath(effectivePath, sessionId, area)
+    // POO-366 (DEC-03): the caller may also carry the UNDECODED href spelling
+    // (`rawPath`, from classifier steps ③④). Only when the decoded path is
+    // MISSING does the raw spelling get one retry — a name that really
+    // contains `%XX` text is then the disk truth. The retry passes through
+    // the SAME preview-scope gate (scope + sensitive), never bypasses it, and
+    // a `sensitive` / `outside-scope` verdict on `path` never triggers it.
+    const rawPath = typeof input.rawPath === 'string' ? input.rawPath.trim() : ''
+    if (!resolution.ok && resolution.reason === 'missing' && rawPath && rawPath !== requestedPath) {
+      const rawEffective = this.resolveRelativeToSession(rawPath, input.relativeToSession === true, sessionId, area)
+      const rawResolution = this.resolvePreviewablePath(rawEffective, sessionId, area)
+      if (rawResolution.ok) resolution = rawResolution
+    }
     if (!resolution.ok) {
       // D3: a missing path with a resolvable session dir runs the same-name
       // lookup — never a bare fallback while a candidate may exist.
       if (resolution.reason === 'missing') {
-        const recovered = this.openMissingPath(area, sessionId, requestedPath, effectivePath, input)
+        const recovered = this.openMissingPath(area, sessionId, requestedPath, effectivePath, rawPath, input)
         if (recovered) return recovered
       }
       this.emitFileFallback(area, requestedPath, resolution.reason)
@@ -1093,13 +1113,24 @@ export class BrowserAreaManager {
     sessionId: string,
     requestedPath: string,
     effectivePath: string,
+    rawPath: string,
     input: { activation?: 'active' | 'background' },
   ): BrowserAreaOpenFileResult | null {
     const resolver = this.openFileSessionDirResolver
     const sessionDir = resolver ? resolver({ sessionId, workspaceId: area.workspaceId }) : null
     if (!sessionDir || !requestedPath.trim()) return null
 
-    const candidates = findFileCandidates(sessionDir, basename(effectivePath))
+    // POO-366: the lookup keys on the CALLER spelling's basename (production
+    // callers pass the decoded name — Main never decodes a second time,
+    // review P1). When it finds nothing AND the caller carried a DIFFERENT
+    // raw href spelling, that spelling's basename gets one fallback pass
+    // (a moved file whose real name contains `%XX` text).
+    const decodedBase = basename(effectivePath)
+    let candidates = findFileCandidates(sessionDir, decodedBase)
+    const rawBase = rawPath ? basename(rawPath) : ''
+    if (candidates.length === 0 && rawBase && rawBase !== decodedBase) {
+      candidates = findFileCandidates(sessionDir, rawBase)
+    }
     if (candidates.length === 1) {
       const rawFound = candidates[0]!
       // The recovered tab joins the SAME dedup key space as openFile — the
@@ -1575,7 +1606,7 @@ export class BrowserAreaManager {
         // 「找不到文件」 tab flow as openFile — same-name lookup, then the
         // missing face — instead of the plain sandbox-viewer fallback.
         if (resolution.reason === 'missing') {
-          const recovered = this.openMissingPath(area, sessionId, path, path, { activation: 'active' })
+          const recovered = this.openMissingPath(area, sessionId, path, path, '', { activation: 'active' })
           if (recovered) {
             return recovered.area
           }

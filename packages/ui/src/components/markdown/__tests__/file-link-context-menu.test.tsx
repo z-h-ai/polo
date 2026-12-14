@@ -58,6 +58,8 @@ interface Harness {
   revealed: string[]
   copied: string[]
   fileClicked: string[]
+  /** POO-366: the FULL click payload (path + opts) for wire-shape assertions. */
+  fileClickPayloads: Array<{ path: string; opts?: { relativeToSession?: boolean; rawPath?: string } }>
   urlClicked: string[]
 }
 
@@ -72,6 +74,7 @@ async function renderMarkdownDoc(markdown: string, overrides: HarnessOverrides =
     revealed: [],
     copied: [],
     fileClicked: [],
+    fileClickPayloads: [],
     urlClicked: [],
   }
 
@@ -95,7 +98,10 @@ async function renderMarkdownDoc(markdown: string, overrides: HarnessOverrides =
           Markdown,
           {
             mode: 'minimal',
-            onFileClick: (path: string) => harness.fileClicked.push(path),
+            onFileClick: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => {
+              harness.fileClicked.push(path)
+              harness.fileClickPayloads.push({ path, opts })
+            },
             onUrlClick: (url: string) => harness.urlClicked.push(url),
           },
           markdown,
@@ -263,6 +269,51 @@ describe('native context menu is preserved for non-file targets (FILELINK-02)', 
     harness.fileClicked.length = 0
     fireEvent.keyDown(link, { key: 'Enter' })
     expect(harness.fileClicked).toEqual(['/Users/tester/report.pdf'])
+  })
+})
+
+// ============================================================================
+// POO-366: the REAL click payload — decoded path + rawPath + relativeToSession
+// ============================================================================
+
+describe('POO-366 file-link click payload (decoded path + rawPath + relativeToSession)', () => {
+  it('an encoded 中文/空格 absolute link dispatches the decoded path with rawPath', async () => {
+    const harness = await renderMarkdownDoc(
+      '[策划 v2](/Users/me/%E6%96%87%E6%A1%A3/%E7%AD%96%E5%88%92%20v2.md)'
+    )
+    fireEvent.click(screen.getByText('策划 v2'))
+    expect(harness.fileClickPayloads).toEqual([
+      {
+        path: '/Users/me/文档/策划 v2.md',
+        opts: {
+          relativeToSession: false,
+          rawPath: '/Users/me/%E6%96%87%E6%A1%A3/%E7%AD%96%E5%88%92%20v2.md',
+        },
+      },
+    ])
+  })
+
+  it('an encoded session-relative link carries relativeToSession: true plus rawPath', async () => {
+    const harness = await renderMarkdownDoc('[策划](data/md_1219_%E7%AD%96%E5%88%92.md)')
+    fireEvent.click(screen.getByText('策划'))
+    expect(harness.fileClickPayloads).toEqual([
+      {
+        path: 'data/md_1219_策划.md',
+        opts: {
+          relativeToSession: true,
+          rawPath: 'data/md_1219_%E7%AD%96%E5%88%92.md',
+        },
+      },
+    ])
+  })
+
+  it('a file:// link (step ②) carries NO rawPath — its own decode is the contract', async () => {
+    const harness = await renderMarkdownDoc('[报告](file:///Users/tester/%E6%8A%A5%E5%91%8A.pdf)')
+    fireEvent.click(screen.getByText('报告'))
+    expect(harness.fileClickPayloads).toHaveLength(1)
+    expect(harness.fileClickPayloads[0]!.path).toBe('/Users/tester/报告.pdf')
+    expect(harness.fileClickPayloads[0]!.opts).toEqual({ relativeToSession: false })
+    expect(harness.fileClickPayloads[0]!.opts?.rawPath).toBeUndefined()
   })
 })
 
@@ -457,10 +508,12 @@ describe('static markdown structure', () => {
     // The old extension/charset whitelist rejected `%`; the deterministic
     // classifier has no whitelist — any no-scheme target is a session
     // -relative file and gets the context-menu wrap like any other file link.
+    // POO-366: the returned path is now DECODED (step ④ decodes before
+    // returning), so the menu actions see the real on-disk name.
     await withNavigatorClipboard(undefined, () => {
       expect(resolveMarkdownLinkTarget('apps/notes/read%20me.md')).toEqual({
         kind: 'file',
-        path: 'apps/notes/read%20me.md',
+        path: 'apps/notes/read me.md',
       })
       const html = staticRender('[相对](apps/notes/read%20me.md)', {
         onRevealInFinder: () => {},

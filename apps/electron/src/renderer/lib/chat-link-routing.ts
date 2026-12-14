@@ -159,6 +159,17 @@ export function routeChatFileLink({ path, hasBrowserArea, sessionId }: ChatFileL
   return { kind: 'area-file', path, sessionId }
 }
 
+/**
+ * POO-366: what a file-link CLICK carries besides the path — `rawPath` is the
+ * UNDECODED href spelling (classifier steps ③④) Main may retry when the
+ * decoded path is missing on disk; `relativeToSession` routes step-④ targets
+ * against the session directory. Both optional; older callers omit them.
+ */
+export interface ChatFileLinkClickOptions {
+  relativeToSession?: boolean
+  rawPath?: string
+}
+
 /** What the file-link opener did: `opened` = a file tab shows the file, `preview` = the caller's legacy path. */
 export type ChatFileLinkOpenOutcome = 'opened' | 'preview'
 
@@ -181,22 +192,24 @@ export interface CreateChatFileLinkOpenerOptions {
    * `window.electronAPI` lazily per call.
    */
   bridges?: {
-    area: { openFile(input: { sessionId: string; path: string }): Promise<unknown> } | null
+    area: { openFile(input: { sessionId: string; path: string; relativeToSession?: boolean; rawPath?: string }): Promise<unknown> } | null
   }
 }
 
 /**
- * Build the `(path) => Promise<ChatFileLinkOpenOutcome>` conversation
+ * Build the `(path, click?) => Promise<ChatFileLinkOpenOutcome>` conversation
  * file-link callback. With `onPreview` the caller's preview path runs for
  * every 'preview' outcome (webui / no selected conversation / a coded bridge
  * failure), keeping them on the sandbox viewer. F1: a Main-side fallback
  * (`status:'fallback'`) is NOT one of them — Main broadcasts FILE_FALLBACK
  * for it and the resident consumer (lib/file-fallback) handles the fallback
  * exactly once, so this opener reports 'preview' without running
- * `onPreview`.
+ * `onPreview`. POO-366: the click's `relativeToSession` / `rawPath` ride the
+ * openFile request (both optional — backward compatible with callers that
+ * pass only the path).
  */
-export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOptions): (path: string) => Promise<ChatFileLinkOpenOutcome> {
-  return async (path: string) => {
+export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOptions): (path: string, click?: ChatFileLinkClickOptions) => Promise<ChatFileLinkOpenOutcome> {
+  return async (path: string, click?: ChatFileLinkClickOptions) => {
     const areaApi = options.bridges
       ? options.bridges.area
       : window.electronAPI?.browserArea ?? null
@@ -206,7 +219,12 @@ export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOption
       return 'preview'
     }
     try {
-      const result = await areaApi!.openFile({ sessionId: route.sessionId, path: route.path }) as { status?: string }
+      const result = await areaApi!.openFile({
+        sessionId: route.sessionId,
+        path: route.path,
+        ...(click?.relativeToSession ? { relativeToSession: true } : {}),
+        ...(click?.rawPath ? { rawPath: click.rawPath } : {}),
+      }) as { status?: string }
       if (result?.status === 'opened') return 'opened'
       // F1: a Main-side fallback — Main also broadcast FILE_FALLBACK and its
       // consumer (lib/file-fallback) handles it once; do NOT double-open the

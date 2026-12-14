@@ -29,7 +29,7 @@ import { coerceInputText } from '@/lib/input-text'
 import { deriveSessionMessagesLoadState, formatSessionLoadFailure, isSessionSendBlockedByLoadState } from '@/lib/session-load'
 import { decideChatAccessBanner } from '@/lib/chat-access-banner'
 import { createCitationSourceOpener, type CitationSourceScope } from '@/lib/open-citation-source'
-import { resolveChatOpenFilePath } from '@/lib/chat-open-file-path'
+import { createChatOpenFileHandler } from '@/lib/chat-open-file-path'
 import { formatQuotaResetTime } from '@/lib/quota-reset-time'
 import { useAdminPaymentHandoff } from '@/hooks/useAdminPaymentHandoff'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
@@ -779,48 +779,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }, [session])
 
   const handleOpenFile = React.useCallback(
-    async (path: string) => {
-      // POO-304 修复批 P1-3: absolute path forms (unix, home, Windows drive
-      // letter, UNC) pass through UNTOUCHED; only bare relative targets
-      // resolve against the session working directory (workspace root as
-      // fallback). The pure decision lives in lib/chat-open-file-path —
-      // its unit tests own the drive-letter/UNC matrix.
-      const resolved = resolveChatOpenFilePath(path, {
-        workingDirectory,
-        workspaceRoot: activeWorkspace?.rootPath,
-      })
-
-      // Smart fallback for missing files in AI output:
-      // if the exact path doesn't exist, search nearby for same basename
-      // (e.g. markdown/linkify.test.ts -> markdown/__tests__/linkify.test.ts).
-      if (resolved.startsWith('/')) {
-        const lastSlash = resolved.lastIndexOf('/')
-        if (lastSlash > 0 && lastSlash < resolved.length - 1) {
-          const parentDir = resolved.slice(0, lastSlash)
-          const fileName = resolved.slice(lastSlash + 1)
-          try {
-            const matches = await window.electronAPI.searchFiles(parentDir, fileName)
-            const files = matches.filter((m) => m.type === 'file' && m.name === fileName)
-            const exact = files.find((m) => m.path === resolved)
-            if (exact) {
-              onOpenFile(exact.path)
-              return
-            }
-
-            if (files.length === 1) {
-              onOpenFile(files[0].path)
-              toast.info(t('chat.openedClosestMatch', { path: files[0].relativePath }))
-              return
-            }
-          } catch {
-            // Search fallback is best-effort; proceed with original resolved path.
-          }
-        }
-      }
-
-      onOpenFile(resolved)
-    },
-    [onOpenFile, workingDirectory, activeWorkspace?.rootPath]
+    // POO-366: the handler body lives in lib/chat-open-file-path (unit-owned)
+    // — it resolves BOTH the clicked path and the classifier's rawPath onto
+    // the SAME base (working directory → workspace root) before forwarding,
+    // so Main never sees a relative rawPath it would join against the
+    // session dir (review P2), and it never decodes a second time.
+    createChatOpenFileHandler({
+      workingDirectory,
+      workspaceRoot: activeWorkspace?.rootPath,
+      onOpenFile,
+      searchFiles: (basePath, query) => window.electronAPI.searchFiles(basePath, query),
+      onOpenClosestMatch: (relativePath) => toast.info(t('chat.openedClosestMatch', { path: relativePath })),
+    }),
+    [onOpenFile, workingDirectory, activeWorkspace?.rootPath, t]
   )
 
   const handleOpenUrl = React.useCallback(
