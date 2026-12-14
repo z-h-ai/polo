@@ -880,8 +880,13 @@ describe('POO-366: openFile — trusted decoded path + rawPath retry (production
   it('safety gate: a rawPath OUTSIDE the preview scope is refused — 0 tabs', () => {
     const scope = makeTempWorkspace()
     const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
-    const outside = process.platform === 'win32' ? 'C:\\Windows\\notepad.exe' : '/etc/hosts'
-    if (!existsSync(outside)) return
+    // The probe MUST exist: resolvePreviewableFilePath checks existsSync
+    // BEFORE containment, so a ghost path would come back `missing` and the
+    // case would assert nothing. A probe chain keeps it live on every host.
+    const outside = process.platform === 'win32'
+      ? 'C:\\Windows\\notepad.exe'
+      : ['/etc/hosts', '/etc/passwd', '/usr/bin/env'].find((p) => existsSync(p))
+    if (!outside) return
     const result = h.manager.openFile({
       workspaceId: 'ws-a',
       sessionId: 'sess-a',
@@ -966,6 +971,38 @@ describe('POO-366: openFile — trusted decoded path + rawPath retry (production
     const tab = result.area.tabs.find((t) => t.id === result.tabId)!
     expect(tab.file?.state).toBe('missing')
     expect(tab.file).toMatchObject({ state: 'missing', requestedPath: ghost })
+  })
+
+  it('restore: a deleted literal %XX name with a decoded-name sibling lands MISSING — never recovered to the sibling', async () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    // The literal `%20` name existed and was opened; a decoded-name sibling
+    // (`a b.md`) lives in the session dir. After the deletion, ⌘⇧T must NOT
+    // "recover" the click onto the sibling — restore passes no rawPath and
+    // Main never decodes a second time (review P1), so the D3 walk finds
+    // nothing and the missing face is the answer.
+    const literal = join(scope.sessionDir, 'a%20b.md')
+    writeFileSync(literal, '# raw')
+    const sibling = join(scope.sessionDir, 'a b.md')
+    writeFileSync(sibling, '# sibling')
+    const realLiteral = realpathSync(literal)
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: literal })
+    if (opened.status !== 'opened') throw new Error('expected open')
+    // Keep-alive tab: the REMOVED forward would otherwise delete the emptied
+    // area before the ⌘⇧T (see the U8 restore suite above).
+    h.manager.openNewTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    await h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
+    rmSync(literal)
+
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    expect(restored).not.toBeNull()
+    const missing = restored?.tabs.find((t) => t.file?.state === 'missing')
+    expect(missing).toBeDefined()
+    expect(missing?.file).toMatchObject({ state: 'missing', requestedPath: realLiteral })
+    // No tab shows the sibling.
+    const siblingTabs = (restored?.tabs ?? []).filter((t) => t.kind !== 'canvas' && t.url === realpathSync(sibling))
+    expect(siblingTabs).toHaveLength(0)
   })
 })
 
