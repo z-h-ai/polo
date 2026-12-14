@@ -375,6 +375,10 @@ window.electronAPI = {
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
+// FIX4: the page tree touches the module-level project-context list caches —
+// reset both families before every case (same seam the hook suites use).
+const { __resetProjectListCachesForTests } = await import('../components/project-context/useProjectAssets')
+const { __resetProjectFactsCacheForTests } = await import('../components/project-context/useProjectFacts')
 const { default: ChatPage } = await import('../pages/ChatPage')
 // POO-221 D2: the header view buttons carry tooltips — PanelHeaderCenterButton
 // wraps them in the @polo-ai/ui Tooltip, which requires a provider ancestor
@@ -397,6 +401,8 @@ function renderChatPage(sessionId: string) {
 
 beforeEach(async () => {
   cleanup()
+  __resetProjectListCachesForTests()
+  __resetProjectFactsCacheForTests()
   setActiveProject(null)
   sessionFixture = PROJECT_SESSION
   skeletonSessionUnloaded = false

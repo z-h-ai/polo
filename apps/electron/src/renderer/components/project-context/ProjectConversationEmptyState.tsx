@@ -448,6 +448,21 @@ export function ProjectConversationEmptyState({
       : Promise.resolve({ degraded: true, hits: [] }),
   }), [productSpaceId, projectId, workspaceId])
 
+  // P1-2 (FIX4): the library scope is memoized BY VALUE — the previous
+  // inline object handed the hooks a fresh identity on every parent render.
+  // The hook guards now compare the `ws::ps::pj` string, but the stable prop
+  // also keeps the memoized pane subtree from churning on unrelated renders.
+  // Keyed by VALUE pieces — `projectScope` itself is an inline per-render
+  // object, so keying on it would defeat the memo entirely.
+  const hasProjectScope = projectScope !== null
+  const libraryScope = useMemo(
+    () => (hasProjectScope
+      ? { workspaceId, productSpaceId, projectId: projectScope!.projectId }
+      : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [hasProjectScope, projectId, productSpaceId, workspaceId],
+  )
+
   // POO-306 D4: the project's callable-skill directory for the landing-page
   // composer ('+' menu / '$' panel / badge merge).
   const projectCallableSkills = useProjectCallableSkills(
@@ -655,7 +670,7 @@ export function ProjectConversationEmptyState({
           <div className={projectTab === 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
             <ProjectFileLibrary
               key={projectPaneKey}
-              scope={{ workspaceId, productSpaceId, projectId: projectScope!.projectId }}
+              scope={libraryScope!}
               active={projectTab === 'files'}
             />
           </div>

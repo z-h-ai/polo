@@ -167,6 +167,10 @@ const { ActionRegistryProvider, useAction } = await import('@/actions')
 const { isSessionsNavigation } = await import('../../../../shared/types')
 type NavigationState = import('../../../../shared/types').NavigationState
 const { TooltipProvider } = await import('@polo-ai/ui')
+// FIX4: the pane tree touches the module-level project-context list caches —
+// reset both families before every case (same seam the hook suites use).
+const { __resetProjectListCachesForTests } = await import('../useProjectAssets')
+const { __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
 const { ProductSpaceProvider } = await import('@/context/ProductSpaceContext')
@@ -324,6 +328,8 @@ function renderEmptyState(contextValue: Record<string, unknown>, options: { tabS
 }
 
 beforeEach(async () => {
+  __resetProjectListCachesForTests()
+  __resetProjectFactsCacheForTests()
   await i18n.changeLanguage('zh-Hans')
   navigatedTo.length = 0
   composerFocusCalls = 0
