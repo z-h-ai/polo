@@ -456,7 +456,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // is decided ONLY by an explicit capability verdict — enterprise space +
   // loaded answer + role member + the server's own !canShare. Loading,
   // failure, a personal space and the everyone policy all keep the card
-  // writable (the old `!projectShareEnabled` face disabled it while the
+  // writable (the old share-ENTRY flag face disabled it while the
   // capabilities were still loading or had failed).
   // Round 2 (N1): a READ-ONLY enterprise space is excluded — its members
   // keep the space-wide 只读 copy; labeling them 仅管理员可编辑 would name
@@ -1042,7 +1042,11 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   saveToProjectAccessModeRef.current = activeProductSpace?.accessMode ?? null
   const saveToProjectWriteRefusalCopyKey = React.useCallback(async (error: unknown, fallbackKey: string): Promise<string> => {
     if (!isPcError(error, 'pc_forbidden')) return fallbackKey
-    const refreshed = await refetchProjectCapabilities(saveToProjectScopeRef.current)
+    const scopeNow = saveToProjectScopeRef.current
+    // No scope → no project to re-judge against; the refusal keeps the
+    // caller's fallback copy.
+    if (!scopeNow) return fallbackKey
+    const refreshed = await refetchProjectCapabilities(scopeNow)
     if (!saveToProjectIsPersonalRef.current
       && saveToProjectAccessModeRef.current !== 'read_only'
       && refreshed?.role === 'member'

@@ -311,9 +311,10 @@ interface ChatDisplayProps {
    * face. TRUE only on an EXPLICIT capability verdict (enterprise space,
    * answer loaded, role member, !canShare) — loading, failure, a personal
    * space and the everyone policy keep the card writable. Deliberately NOT
-   * derived from `projectShareEnabled`: that flag is false while the
-   * capabilities are still loading (the honest hidden-entry face), which
-   * must not read as "this viewer lost the write permission".
+   * derived from the share-ENTRY visibility flag (the gate that hides the
+   * 保存到项目文件 entries): that flag reads false while the capabilities
+   * are still loading (the honest hidden-entry face), which must not read
+   * as "this viewer lost the write permission".
    */
   distillWriteDisabled?: boolean
   /** POO-215 U1, POO-261 C5: deposit round-trip behind the distillation

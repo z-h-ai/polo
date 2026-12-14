@@ -7,7 +7,8 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
  *
  * - WRITE-THROUGH: any instance's fetch completion updates EVERY same-key
  *   instance — the file page and the ChatPage conversation (`canShare` →
- *   `projectShareEnabled`) converge without timers, on ONE wire call;
+ *   the conversation entries' visibility gate) converge without timers, on
+ *   ONE wire call;
  * - `invalidateProjectCapabilities` refetches for all of them at once
  *   (single-flight) and the previous answer HOLDS while the refresh runs
  *   (刷新期间保留旧面不闪烁);
@@ -17,8 +18,8 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
  *
  * These instances stand in for ChatPage + ProjectFileLibrary: the store's
  * write-through notification is exactly the path that flips ChatPage's
- * `projectShareEnabled` when the file page (or a settings save) refreshed
- * the answer.
+ * conversation share gate (the 保存到项目文件 entries' visibility) when the
+ * file page (or a settings save) refreshed the answer.
  */
 
 GlobalRegistrator.register()
@@ -115,8 +116,8 @@ describe('the shared capability store (POO-358 review fix B3)', () => {
     expect(wire.calls).toBe(1)
 
     // The policy switched under us; the next write-through flips BOTH
-    // instances on the same mount — this is the path ChatPage's
-    // `projectShareEnabled` follows (no timer, no per-instance fetch).
+    // instances on the same mount — this is the path ChatPage's conversation
+    // share gate follows (no timer, no per-instance fetch).
     wire.caps = { ...EVERYONE, canShare: false }
     await act(async () => {
       invalidateProjectCapabilities(SCOPE)
