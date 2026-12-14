@@ -1,5 +1,6 @@
 import * as React from 'react'
 import type { DistillEntryResult, DistillRelatedItem, DistillRelatedSummary, DistillSuggestion } from '@polo-ai/ui'
+import { isPcError, invalidateProjectCapabilities } from './useProjectAssets'
 import { factsErrorKey, type PcScope } from './useProjectFacts'
 
 /**
@@ -89,6 +90,12 @@ export function useDistillEntries(input: {
         })
         results.push({ id: entry.id, status: 'success' })
       } catch (error) {
+        // POO-358 review fix (B3): a `pc_forbidden` deposit is the policy
+        // verdict changing under us — invalidate the shared capability store
+        // unconditionally (same rule as every write on the surface), so the
+        // file page AND this conversation's own capability read converge on
+        // the refreshed answer.
+        if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(activeScope)
         results.push({
           id: entry.id,
           status: 'failed',

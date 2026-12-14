@@ -121,15 +121,21 @@ export function isPcError(error: unknown, code: string): boolean {
 
 /** POO-205: the pc* wire scopes every call with the session's PROJECT
  * (Spec Q2: every enterprise session lives in exactly one project — the
- * shared library is the project's, not the space's). */
+ * shared library is the project's, not the space's).
+ * POO-358 review fix (m1): the optional account id partitions the shared
+ * capability store — present on every production scope (ChatPage /
+ * ProjectConversationEmptyState), absent only in older callers and tests,
+ * which read as the '' bucket and never mix with a named account. */
 export interface PcScope {
   workspaceId: string
   productSpaceId: string
   projectId: string
+  accountId?: string
 }
 
 /* ------------------------------------------------------------------ */
-/* POO-358: the ONE shared capability read (workspace x space x project) */
+/* POO-358: the ONE shared capability store (account x workspace x     */
+/* space x project) — a true module-level external store.              */
 /* ------------------------------------------------------------------ */
 
 /** The shared capability cache TTL (POO-358): the file page and the
@@ -138,65 +144,178 @@ export interface PcScope {
  * invalidation — never a per-keystroke refetch. */
 export const PC_CAPABILITIES_CACHE_TTL_MS = 60_000
 
-interface SharedCapabilitiesEntry {
-  caps: PcCapabilitiesCompat
-  expiresAt: number
+/**
+ * The store's immutable per-key snapshot. Every write replaces the object
+ * (stable reference between writes — the useSyncExternalStore contract) and
+ * bumps `version`. A fetch START also writes (`fetching: true`) so a first
+ * reader shows the loading face while a refresh keeps its previous answer
+ * in the snapshot — 刷新期间保留旧面不闪烁.
+ */
+interface SharedCapabilitiesSnapshot {
+  /** The last SUCCESSFUL answer; null while loading or after a failure. */
+  caps: PcCapabilitiesCompat | null
+  /** The last fetch failure — never an adopted answer (failures are not
+   * cached; the next mount re-reads). */
+  error: unknown | null
+  fetching: boolean
+  version: number
 }
 
-const capabilitiesCache = new Map<string, SharedCapabilitiesEntry>()
-const capabilitiesListeners = new Map<string, Set<() => void>>()
-const capabilitiesInflight = new Map<string, Promise<PcCapabilitiesCompat>>()
+interface StoreEntry {
+  snapshot: SharedCapabilitiesSnapshot
+  /** Epoch ms of the snapshot's successful fetch; 0 = no adoptable answer
+   * (a failure, an invalidation, or nothing yet). The TTL gates ADOPTION
+   * only — a mounted reader keeps its last answer until a write lands. */
+  fetchedAt: number
+  listeners: Set<() => void>
+}
+
+const EMPTY_CAPABILITIES_SNAPSHOT: SharedCapabilitiesSnapshot = {
+  caps: null,
+  error: null,
+  fetching: false,
+  version: 0,
+}
+
+const capabilitiesStore = new Map<string, StoreEntry>()
+const capabilitiesInflight = new Map<string, Promise<boolean>>()
 
 function capabilitiesKeyOf(scope: PcScope): string {
-  return `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}`
+  // POO-358 review fix (m1): the account id partitions the store — an
+  // account switch inside one renderer can never adopt the previous
+  // account's still-fresh verdict.
+  return `${scope.accountId ?? ''}::${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}`
 }
 
-function cachedCapabilities(scope: PcScope): PcCapabilitiesCompat | null {
-  const entry = capabilitiesCache.get(capabilitiesKeyOf(scope))
-  if (!entry) return null
-  if (Date.now() >= entry.expiresAt) {
-    // Stale: drop it (failure semantics below decide the next face).
-    capabilitiesCache.delete(capabilitiesKeyOf(scope))
-    return null
+function storeEntryOf(key: string): StoreEntry {
+  let entry = capabilitiesStore.get(key)
+  if (!entry) {
+    entry = { snapshot: EMPTY_CAPABILITIES_SNAPSHOT, fetchedAt: 0, listeners: new Set() }
+    capabilitiesStore.set(key, entry)
   }
-  return entry.caps
+  return entry
 }
 
-/** POO-358: drop the shared capability answer for ONE project and poke every
- * mounted reader to refetch now. This is the PFC-09/PFC-10 convergence
- * path — a pc_forbidden write failure (the policy switched under us) or any
- * other freshness need calls this instead of waiting out the TTL. */
-export function invalidateProjectCapabilities(scope: PcScope): void {
+function readCapabilitiesSnapshot(key: string | null): SharedCapabilitiesSnapshot {
+  if (!key) return EMPTY_CAPABILITIES_SNAPSHOT
+  return capabilitiesStore.get(key)?.snapshot ?? EMPTY_CAPABILITIES_SNAPSHOT
+}
+
+function subscribeCapabilities(key: string | null, listener: () => void): () => void {
+  if (!key) return () => {}
+  const entry = storeEntryOf(key)
+  entry.listeners.add(listener)
+  return () => {
+    const current = capabilitiesStore.get(key)
+    if (!current) return
+    current.listeners.delete(listener)
+    // An never-written, not-inflight entry with no readers left is dead
+    // weight — drop it. A written entry stays (the cache survives remounts).
+    if (current.listeners.size === 0
+      && current.snapshot.version === 0
+      && !capabilitiesInflight.has(key)) {
+      capabilitiesStore.delete(key)
+    }
+  }
+}
+
+function writeCapabilitiesSnapshot(
+  key: string,
+  next: (previous: SharedCapabilitiesSnapshot) => SharedCapabilitiesSnapshot,
+): void {
+  const entry = storeEntryOf(key)
+  entry.snapshot = next(entry.snapshot)
+  // Write-through: EVERY same-key subscriber (the file page, the
+  // conversation, …) re-renders with the new answer.
+  for (const listener of entry.listeners) listener()
+}
+
+/**
+ * The ONE wire read behind every consumer. `adopt-or-fetch` adopts a fresh
+ * success answer without a wire call; `force` always rides (or starts) a
+ * read. Single-flight per key: concurrent readers share one call, and a
+ * completion writes through to every subscriber.
+ */
+async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'force'): Promise<boolean> {
   const key = capabilitiesKeyOf(scope)
-  capabilitiesCache.delete(key)
-  for (const listener of capabilitiesListeners.get(key) ?? []) listener()
-}
-
-/** Test seam: clear the whole shared cache (per-file isolation). */
-export function resetProjectCapabilitiesCacheForTests(): void {
-  capabilitiesCache.clear()
-  capabilitiesInflight.clear()
-}
-
-async function fetchSharedCapabilities(scope: PcScope): Promise<PcCapabilitiesCompat> {
-  const key = capabilitiesKeyOf(scope)
-  // Single-flight: concurrent readers (file page + conversation) share one
-  // wire call.
+  if (mode === 'adopt-or-fetch') {
+    const entry = capabilitiesStore.get(key)
+    const { caps, error } = entry?.snapshot ?? EMPTY_CAPABILITIES_SNAPSHOT
+    const fetchedAt = entry?.fetchedAt ?? 0
+    if (caps && !error && fetchedAt > 0 && Date.now() - fetchedAt < PC_CAPABILITIES_CACHE_TTL_MS) {
+      return capabilityStateOf(caps, null) === 'ok'
+    }
+  }
   const inflight = capabilitiesInflight.get(key)
   if (inflight) return inflight
-  const request = window.electronAPI.pcListCapabilities({
-    workspaceId: scope.workspaceId,
-    productSpaceId: scope.productSpaceId,
-    projectId: scope.projectId,
-  }).then((caps) => {
-    // ONLY a success is cached — a failed read must not pin a stale verdict.
-    capabilitiesCache.set(key, { caps, expiresAt: Date.now() + PC_CAPABILITIES_CACHE_TTL_MS })
-    return caps
-  }).finally(() => {
-    capabilitiesInflight.delete(key)
-  })
+  const request = (async () => {
+    // The fetch START is itself a write: with no answer in the snapshot the
+    // subscribers flip to the loading face; with one, they keep it (no
+    // flicker while the refresh runs).
+    writeCapabilitiesSnapshot(key, (previous) => ({
+      caps: previous.caps,
+      error: previous.error,
+      fetching: true,
+      version: previous.version + 1,
+    }))
+    try {
+      const caps = await window.electronAPI.pcListCapabilities({
+        workspaceId: scope.workspaceId,
+        productSpaceId: scope.productSpaceId,
+        projectId: scope.projectId,
+      })
+      // ONLY a success is cached as the answer — a failed read must not pin
+      // a stale verdict.
+      storeEntryOf(key).fetchedAt = Date.now()
+      writeCapabilitiesSnapshot(key, (previous) => ({
+        caps,
+        error: null,
+        fetching: false,
+        version: previous.version + 1,
+      }))
+      return capabilityStateOf(caps, null) === 'ok'
+    } catch (error) {
+      storeEntryOf(key).fetchedAt = 0
+      writeCapabilitiesSnapshot(key, (previous) => ({
+        caps: null,
+        error,
+        fetching: false,
+        version: previous.version + 1,
+      }))
+      return false
+    } finally {
+      capabilitiesInflight.delete(key)
+    }
+  })()
   capabilitiesInflight.set(key, request)
   return request
+}
+
+/**
+ * POO-358: drop the shared capability answer for ONE project and refetch it
+ * immediately — 同键全部挂载实例同时收敛到新答案，单飞在 requestCapabilities
+ * 内部. This is the PFC-09/PFC-10 convergence path: ANY pc_forbidden write
+ * failure (the policy switched under us, in either direction) or any other
+ * freshness need calls this instead of waiting out the TTL. The previous
+ * answer STAYS in the snapshot until the fresh one lands (no flicker).
+ */
+export function invalidateProjectCapabilities(scope: PcScope): void {
+  const key = capabilitiesKeyOf(scope)
+  const entry = capabilitiesStore.get(key)
+  // A version-0 entry (a subscription stub, nothing ever fetched) has no
+  // cached verdict to drop and no reader of one — firing a wire read here
+  // would only serve a surface that never asked (e.g. a disabled instance).
+  if (!entry || entry.snapshot.version === 0) return
+  entry.fetchedAt = 0
+  // The refetch START writes + notifies every subscriber; this call is the
+  // single trigger — no per-instance timers, no double reads.
+  void requestCapabilities(scope, 'adopt-or-fetch')
+}
+
+/** Test seam: clear the whole shared store (per-file isolation). */
+export function resetProjectCapabilitiesCacheForTests(): void {
+  capabilitiesStore.clear()
+  capabilitiesInflight.clear()
 }
 
 export interface UseProjectCapabilitiesResult {
@@ -208,12 +327,14 @@ export interface UseProjectCapabilitiesResult {
 }
 
 /**
- * POO-358: the project capability read, SHARED per (workspace, space,
- * project). The file page, the conversation page and any future reader all
+ * POO-358 (review fix B3): the project capability read, SHARED per
+ * (account, workspace, space, project) through the module-level external
+ * store. The file page, the conversation page and any future reader all
  * consume this one hook: a fresh cached answer is adopted without a wire
  * call and without the loading face, a stale/missing one rides a
- * single-flight fetch, failures are never cached, and
- * `invalidateProjectCapabilities` pokes every mounted instance.
+ * single-flight fetch whose completion is written through to EVERY same-key
+ * instance, failures are never cached as answers, and
+ * `invalidateProjectCapabilities` refetches for all of them at once.
  */
 export function useProjectCapabilities(input: {
   scope: PcScope | null
@@ -222,71 +343,47 @@ export function useProjectCapabilities(input: {
 }): UseProjectCapabilitiesResult {
   const { scope, enabled } = input
   const scopeKey = scope ? capabilitiesKeyOf(scope) : null
-  const [capabilities, setCapabilities] = React.useState<PcCapabilitiesCompat | null>(null)
-  const [capabilityState, setCapabilityState] = React.useState<PcCapabilityState>('idle')
-  const [capabilitiesErrorKey, setCapabilitiesErrorKey] = React.useState<string | null>(null)
-  const seqRef = React.useRef(0)
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
+
+  const subscribe = React.useCallback(
+    (listener: () => void) => subscribeCapabilities(scopeKey, listener),
+    [scopeKey],
+  )
+  const getSnapshot = React.useCallback(
+    () => readCapabilitiesSnapshot(scopeKey),
+    [scopeKey],
+  )
+  const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   const runFetch = React.useCallback(async (mode: 'adopt-or-fetch' | 'force'): Promise<boolean> => {
     const currentScope = scopeRef.current
     if (!currentScope || !enabled) return false
-    const seq = ++seqRef.current
-    if (mode === 'adopt-or-fetch') {
-      const cached = cachedCapabilities(currentScope)
-      if (cached) {
-        if (seq !== seqRef.current) return false
-        setCapabilities(cached)
-        setCapabilityState(capabilityStateOf(cached, null))
-        setCapabilitiesErrorKey(null)
-        return capabilityStateOf(cached, null) === 'ok'
-      }
-    }
-    setCapabilityState((previous) => (previous === 'ok' && mode !== 'force' ? previous : 'loading'))
-    try {
-      const caps = await fetchSharedCapabilities(currentScope)
-      if (seq !== seqRef.current || scopeRef.current !== currentScope) return false
-      const next = capabilityStateOf(caps, null)
-      setCapabilities(caps)
-      setCapabilityState(next)
-      setCapabilitiesErrorKey(null)
-      return next === 'ok'
-    } catch (error) {
-      if (seq !== seqRef.current || scopeRef.current !== currentScope) return false
-      setCapabilities(null)
-      setCapabilityState(capabilityStateOf(null, error))
-      setCapabilitiesErrorKey(projectContextErrorKey(error))
-      return false
-    }
+    return requestCapabilities(currentScope, mode)
   }, [enabled])
 
   React.useEffect(() => {
-    if (!scope || !enabled) {
-      seqRef.current += 1
-      setCapabilities(null)
-      setCapabilityState('idle')
-      setCapabilitiesErrorKey(null)
-      return
-    }
+    if (!scope || !enabled) return
     void runFetch('adopt-or-fetch')
-    // POO-358: an invalidation (a pc_forbidden write failure elsewhere)
-    // pokes THIS instance to refetch immediately.
-    const key = capabilitiesKeyOf(scope)
-    let listeners = capabilitiesListeners.get(key)
-    if (!listeners) {
-      listeners = new Set()
-      capabilitiesListeners.set(key, listeners)
-    }
-    const listener = () => { void runFetch('adopt-or-fetch') }
-    listeners.add(listener)
-    return () => {
-      listeners.delete(listener)
-      if (listeners.size === 0) capabilitiesListeners.delete(key)
-    }
   }, [scopeKey, enabled, runFetch]) // eslint-disable-line react-hooks/exhaustive-deps -- scope identity churn is keyed by scopeKey
 
   const refetchCapabilities = React.useCallback(() => runFetch('force'), [runFetch])
+
+  let capabilities: PcCapabilitiesCompat | null = null
+  let capabilityState: PcCapabilityState = 'idle'
+  let capabilitiesErrorKey: string | null = null
+  if (!scope || !enabled) {
+    // Idle: no wire call, no state — the disabled instance never reports a
+    // verdict (not even a cached one).
+  } else if (snapshot.caps) {
+    capabilities = snapshot.caps
+    capabilityState = capabilityStateOf(snapshot.caps, null)
+  } else if (snapshot.error != null) {
+    capabilityState = capabilityStateOf(null, snapshot.error)
+    capabilitiesErrorKey = projectContextErrorKey(snapshot.error)
+  } else {
+    capabilityState = snapshot.fetching ? 'loading' : 'idle'
+  }
 
   return { capabilities, capabilityState, capabilitiesErrorKey, refetchCapabilities }
 }

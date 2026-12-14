@@ -62,15 +62,6 @@ export interface ProjectFileLibraryProps {
   /** False pauses refresh + the processing poll while the pane is hidden. */
   active?: boolean
   /**
-   * POO-358 (POL-379): the project's file edit policy from the r3 summary
-   * (the host reads it off the active-project ref). `null`/undefined =
-   * unknown (old backend / personal project) — the everyone-editable
-   * posture, no read-only notice. The policy feeds the member read-only
-   * NOTICE only; every write entry's master gate stays the server's
-   * `canShare` capability bit.
-   */
-  fileEditPolicy?: import('@polo-ai/shared/protocol').ProjectFileEditPolicy | null
-  /**
    * UB4 (U5): one-shot open request for the EXISTING upload dialog — the
    * project empty-state「上传」action card switches to this tab and raises
    * the signal; the dialog opens through the same `setUploadOpen` the
@@ -144,7 +135,7 @@ type LibraryDisplayMode =
   | 'facts-only'  // 事实
   | 'archived'    // the 已归档 toggle
 
-export function ProjectFileLibrary({ scope, active = true, fileEditPolicy = null, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed, initialEntryId, onInitialEntryConsumed }: ProjectFileLibraryProps) {
+export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed, initialEntryId, onInitialEntryConsumed }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -171,7 +162,6 @@ export function ProjectFileLibrary({ scope, active = true, fileEditPolicy = null
     trashHasMore,
     trashLoadingMore,
     refresh,
-    refetchCapabilities,
     loadMore,
     loadMoreTrash,
     timedOutIds,
@@ -252,54 +242,48 @@ export function ProjectFileLibrary({ scope, active = true, fileEditPolicy = null
   // enterprise gate keeps `libraryReady`; an un-hydrated kind keeps it too.
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isPersonalSpace = committedSpaceKind === 'personal'
-  // POO-358 (POL-379 rule 14): the member read-only face. The NOTICE shows
-  // only for the precise verdict (policy = managers AND my project role is
-  // member) — the enterprise-wide read-only keeps its own copy and the old
-  // backend (policy unknown) keeps the everyone-editable posture. Every
-  // write entry below ALSO gates on `canShare` (the server's own bit).
-  const managersOnlyForMe = fileEditPolicy === 'managers'
-    && !isPersonalSpace
-    && capabilities?.role === 'member'
+  // POO-358 review fix (B3): the member read-only face is decided by the
+  // REFRESHED capability answer — role member + the server's own !canShare —
+  // never by a local policy snapshot. After a pc_forbidden write anywhere on
+  // the surface, the unconditional invalidation + refetch lands the new
+  // answer here, so the precise policy notice and the read-only face take
+  // over without a reload (PFC-09), and a policy back to everyone restores
+  // the write face on the same mount (PFC-10). A capabilities READ failure
+  // keeps its own faces (the blocked guidance / the retryable banner), and
+  // pc_read_only errors keep their dedicated copy — neither ever shows the
+  // policy notice. Every write entry below ALSO gates on `canShare` (the
+  // server's own bit).
+  const managersOnlyForMe = !isPersonalSpace
     && !isPcCapabilityBlocked(capabilityState)
-  // The write-failure convergence face (PFC-09): a pc_forbidden WRITE while
-  // the policy is managers-only means the switch landed under us — say the
-  // precise reason and force a fresh capability read so the read-only face
-  // takes over without a reload.
-  const managersOnlyProject = fileEditPolicy === 'managers' && !isPersonalSpace
+    && capabilities?.role === 'member'
+    && capabilities?.canShare === false
 
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
-  // POO-358: the managers-only verdict read LIVE inside the write-failure
-  // classifier (a stable callback that never goes stale).
-  const managersOnlyProjectRef = React.useRef(managersOnlyProject)
-  managersOnlyProjectRef.current = managersOnlyProject
 
   /**
-   * POO-358 (PFC-09): the copy key + convergence for the confirm-dialog
-   * write handlers (delete / restore throw the KEY into the dialog's error
-   * face). A `pc_forbidden` write under a managers-only policy is the
-   * policy switch landing under us: invalidate + refetch capabilities so
-   * the read-only face takes over, and answer the precise reason (rule 18).
+   * POO-358 (PFC-09, review fix B3): the copy key + convergence for the
+   * confirm-dialog write handlers (delete / restore throw the KEY into the
+   * dialog's error face). ANY `pc_forbidden` WRITE invalidates the shared
+   * capability store unconditionally — the policy may have switched under us
+   * in either direction, and the store's write-through lands the refreshed
+   * verdict on every mounted reader (the read-only face + policy copy follow
+   * the NEW answer; the store keeps the previous face while the refresh
+   * runs). The immediate dialog copy stays on the shared pc_* table — the
+   * PRECISE policy copy is judged from the refreshed answer, not from the
+   * stale local snapshot.
    */
   const pcForbiddenWriteKey = React.useCallback((error: unknown): string => {
-    if (managersOnlyProjectRef.current && isPcError(error, 'pc_forbidden')) {
-      invalidateProjectCapabilities(scopeRef.current)
-      void refetchCapabilities()
-      return 'projectContext.errors.fileEditPolicyForbidden'
-    }
+    if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(scopeRef.current)
     return projectContextErrorKey(error)
-  }, [refetchCapabilities])
+  }, [])
 
   /** Same classifier for the FACTS-side writes (quick archive/delete) whose
    * shared table is `factsErrorKey`. */
   const factsWriteErrorCopy = React.useCallback((error: unknown): string => {
-    if (managersOnlyProjectRef.current && isPcError(error, 'pc_forbidden')) {
-      invalidateProjectCapabilities(scopeRef.current)
-      void refetchCapabilities()
-      return 'projectContext.errors.fileEditPolicyForbidden'
-    }
+    if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(scopeRef.current)
     return factsErrorKey(error)
-  }, [refetchCapabilities])
+  }, [])
 
   // UB4 (U5): consume the empty-state upload card's one-shot request — the
   // dialog opens only through the existing `setUploadOpen` once the REAL
@@ -321,21 +305,16 @@ export function ProjectFileLibrary({ scope, active = true, fileEditPolicy = null
   }, [uploadSignal, canShare])
 
   /**
-   * POO-358 (PFC-09): one write-failure classifier for the whole page. A
-   * `pc_forbidden` on a WRITE while the policy is managers-only is the
-   * policy switch landing under us: toast the precise reason (rule 18) and
-   * force a fresh capability read — the read-only face takes over from the
-   * new answer without a reload. Every other failure keeps its shared copy.
+   * POO-358 (PFC-09, review fix B3): one write-failure classifier for the
+   * whole page. ANY `pc_forbidden` on a WRITE invalidates the shared
+   * capability store unconditionally (see pcForbiddenWriteKey) — the
+   * refreshed verdict decides the read-only face and the policy copy. The
+   * immediate toast stays on the shared pc_* table.
    */
   const handleWriteFailure = React.useCallback((error: unknown) => {
-    if (managersOnlyProjectRef.current && isPcError(error, 'pc_forbidden')) {
-      toast.error(t('projectContext.errors.fileEditPolicyForbidden'))
-      invalidateProjectCapabilities(scopeRef.current)
-      void refetchCapabilities()
-      return
-    }
+    if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(scopeRef.current)
     toast.error(t(projectContextErrorKey(error)))
-  }, [refetchCapabilities, t])
+  }, [t])
 
   const withBusy = async (assetId: string, write: () => Promise<PcAssetDto | null>): Promise<boolean> => {
     setBusyAssetId(assetId)
@@ -854,6 +833,17 @@ export function ProjectFileLibrary({ scope, active = true, fileEditPolicy = null
     closeDetail()
   }, [displayMode, closeDetail])
 
+  // POO-358 review fix (M3): the trash surface is WRITE affordances (恢复,
+  // 清理). A viewer that lost the write permission while sitting INSIDE the
+  // trash view (the policy flipped under us — PFC-09's invalidation just
+  // landed canShare=false) falls back to the list face with the read-only
+  // notice; no restore button or purge entry can render there. The view
+  // state normalizes back below so the hook's lazy trash loads stop too.
+  const trashViewAllowed = canShare
+  React.useEffect(() => {
+    if (view === 'trash' && !trashViewAllowed) setView('active')
+  }, [view, trashViewAllowed, setView])
+
   const factsRefresh = React.useCallback(() => {
     void facts.refresh()
   }, [facts])
@@ -1087,7 +1077,7 @@ export function ProjectFileLibrary({ scope, active = true, fileEditPolicy = null
     )
   }
 
-  if (view === 'trash') {
+  if (view === 'trash' && trashViewAllowed) {
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 py-2" data-testid="pc-library-trash">
         {/* D7: ONE trash entry; inside, the 「文件 | 事实」 switch (default

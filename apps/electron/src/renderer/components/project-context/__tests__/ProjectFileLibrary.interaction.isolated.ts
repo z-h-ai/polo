@@ -381,6 +381,9 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5, POO-261 D4)', 
   it('a member sees an enabled retry entry on a failed row only; the click reaches the wire with scope + assetId and re-syncs', async () => {
     const harness = makeHarness({
       activeAssets: [asset({ id: 'a-1' }), failedRow('a-2', 'user-a')],
+      // POO-358 review fix (B2): the retry rides the WRITE permission — a
+      // writable (everyone-policy) member is the caller here.
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-2')
@@ -408,6 +411,8 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5, POO-261 D4)', 
   it('POO-261 D4: a member who is neither the uploader nor a manager sees an ENABLED entry on someone else\'s failed row', async () => {
     const harness = makeHarness({
       activeAssets: [failedRow('a-2', 'user-b')],
+      // POO-358 review fix (B2): the retry rides the WRITE permission.
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-2')
@@ -455,6 +460,8 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5, POO-261 D4)', 
     const harness = makeHarness({
       activeAssets: [failedRow('a-2', 'user-a')],
       indexRetryFailuresLeft: 1,
+      // POO-358 review fix (B2): the retry rides the WRITE permission.
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-2')

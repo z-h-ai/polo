@@ -306,6 +306,16 @@ interface ChatDisplayProps {
   // POO-196 S-01: present only in an enterprise project session — it turns on
   // the hover "share to project" action on user messages.
   projectShareEnabled?: boolean
+  /**
+   * POO-358 review fix (M2): the historical distill card's writeDisabled
+   * face. TRUE only on an EXPLICIT capability verdict (enterprise space,
+   * answer loaded, role member, !canShare) — loading, failure, a personal
+   * space and the everyone policy keep the card writable. Deliberately NOT
+   * derived from `projectShareEnabled`: that flag is false while the
+   * capabilities are still loading (the honest hidden-entry face), which
+   * must not read as "this viewer lost the write permission".
+   */
+  distillWriteDisabled?: boolean
   /** Called with the user message the user wants to land in the project library. */
   onShareToProject?: (message: Message) => void
   /** POO-215 U1, POO-261 C5: deposit round-trip behind the distillation
@@ -609,6 +619,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   submitGate,
   gateNotice,
   projectShareEnabled = false,
+  distillWriteDisabled = false,
   onShareToProject,
   onDistillConfirm,
   onLoadRelated,
@@ -2249,7 +2260,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         // POO-358 (rule 16): a viewer that can no longer
                         // write project facts sees the historical distill
                         // card with its write affordances disabled + reason.
-                        distillWriteDisabled={!projectShareEnabled}
+                        // M2: the verdict is the refreshed capability
+                        // answer's (see the prop contract above) — never the
+                        // share-entry flag's loading-time false.
+                        distillWriteDisabled={distillWriteDisabled}
                         onLoadRelated={onLoadRelated}
                         onLoadRelatedEntry={onLoadRelatedEntry}
                         // POO-304 (U3/D12): the row's item is a ProjectRefItem —

@@ -15,12 +15,17 @@ import { fileURLToPath } from 'node:url'
  *   and browse/search/preview/download stay;
  * - PFC-06: no trash entry, the 已归档 filter keeps working, and the fact
  *   detail is the pure reading face (history readable, no restore buttons);
- * - PFC-09: a `pc_forbidden` write under the managers-only policy says the
- *   precise reason and flips the page to the read-only face without a
- *   reload (shared-capability invalidation + refetch);
+ * - PFC-09 (review fix B3): a `pc_forbidden` write on a STALE everyone
+ *   answer invalidates the shared capability store unconditionally; the
+ *   refreshed verdict (role member + !canShare) flips the page to the
+ *   read-only face with the POLICY copy — no local policy snapshot, no
+ *   reload, no generic no-permission face;
  * - PFC-10: the reverse convergence — a policy back to everyone restores
  *   the write entries on the SAME mounted page once the capabilities are
- *   invalidated and refetched.
+ *   invalidated and refetched;
+ * - review fixes: the per-file retry on a FAILED row rides canShare (B2),
+ *   and losing canShare INSIDE the trash view falls back to the read-only
+ *   list face (M3).
  */
 
 GlobalRegistrator.register()
@@ -242,7 +247,7 @@ const AppProvider = AppShellProvider as unknown as (props: { children?: ReactEle
 const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: ReactElement }) => ReactElement
 const TooltipWrapper = TooltipProvider as unknown as (props: { children?: ReactElement }) => ReactElement
 
-function renderLibrary(harness: ReadOnlyHarness, options: { fileEditPolicy?: 'everyone' | 'managers' | null } = {}) {
+function renderLibrary(harness: ReadOnlyHarness) {
   return render(createElement(
     AppProvider,
     { value: { isCompactMode: false } },
@@ -258,7 +263,6 @@ function renderLibrary(harness: ReadOnlyHarness, options: { fileEditPolicy?: 'ev
           createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
             scope: SCOPE,
             active: true,
-            fileEditPolicy: options.fileEditPolicy ?? null,
           }),
         ),
       ),
@@ -284,7 +288,7 @@ afterEach(cleanup)
 describe('ProjectFileLibrary read-only face (POO-358 / PFC-05)', () => {
   it('a member of a managers-only project sees the light notice and NO write entries; browse/search/download stay', async () => {
     const harness = makeHarness()
-    renderLibrary(harness, { fileEditPolicy: 'managers' })
+    renderLibrary(harness)
     await waitFor(() => expect(screen.getByTestId('pc-list')).toBeTruthy())
 
     // The notice: the settings read-only bar's exact color/size language.
@@ -306,16 +310,36 @@ describe('ProjectFileLibrary read-only face (POO-358 / PFC-05)', () => {
     expect(screen.queryByTestId(`pc-asset-action-confirm-f-1`)).toBeNull()
     expect(screen.queryByTestId(`pc-asset-action-delete-f-1`)).toBeNull()
     expect(screen.queryByTestId('pc-asset-bookmark-f-1')).toBeNull()
+  })
 
-    // A failed version's per-file retry rides the write permission: the
-    // fixture row is `indexed`, so no retry entry exists to leak anyway —
-    // assert the structural gate directly on the bookmark + delete above.
+  // POO-358 review fix (B2): the per-file retry on a FAILED row rides the
+  // WRITE permission like every other mutation affordance.
+  it('a FAILED row offers the per-file retry only when the viewer canShare; a read-only viewer sees none', async () => {
+    const failedRow = assetFixture({
+      id: 'f-fail',
+      current: { ...assetFixture({ id: 'f-fail' }).current, processing: 'failed' },
+    })
+
+    const readOnly = makeHarness({ assets: [failedRow] })
+    renderLibrary(readOnly)
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-f-fail')).toBeTruthy())
+    await openRowMenu('f-fail')
+    expect(screen.queryByTestId('pc-asset-action-index-retry-f-fail')).toBeNull()
+    expect(screen.getByTestId('pc-asset-action-versions-f-fail')).toBeTruthy()
+    cleanup()
+
+    const writable = makeHarness({ assets: [failedRow] })
+    writable.caps = { ...writable.caps, canShare: true }
+    renderLibrary(writable)
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-f-fail')).toBeTruthy())
+    await openRowMenu('f-fail')
+    expect(screen.getByTestId('pc-asset-action-index-retry-f-fail')).toBeTruthy()
   })
 
   it('PFC-04 regression on the same mount: an everyone-editable member keeps the full write face', async () => {
     const harness = makeHarness()
     harness.caps = { ...harness.caps, canShare: true }
-    renderLibrary(harness, { fileEditPolicy: 'everyone' })
+    renderLibrary(harness)
     await waitFor(() => expect(screen.getByTestId('pc-list')).toBeTruthy())
 
     expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
@@ -333,7 +357,7 @@ describe('ProjectFileLibrary read-only face (POO-358 / PFC-05)', () => {
 describe('ProjectFileLibrary read-only face (POO-358 / PFC-06)', () => {
   it('no trash entry, the archived filter keeps working, and the fact detail is the pure reading face', async () => {
     const harness = makeHarness()
-    renderLibrary(harness, { fileEditPolicy: 'managers' })
+    renderLibrary(harness)
     await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-1')).toBeTruthy())
 
     expect(screen.queryByTestId('pc-trash-button')).toBeNull()
@@ -362,14 +386,15 @@ describe('ProjectFileLibrary read-only face (POO-358 / PFC-06)', () => {
 })
 
 describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', () => {
-  it('PFC-09: a pc_forbidden write says the precise reason and flips the page read-only without a reload', async () => {
+  it('PFC-09 (review fix B3): a pc_forbidden write on a STALE everyone answer refetches the capabilities; the refreshed verdict flips the page read-only with the POLICY copy', async () => {
     const harness = makeHarness()
-    // The mid-switch state: the host already knows the new policy (the
-    // settings save broadcast), but this page's capability snapshot is still
-    // the stale everyone-editable answer.
+    // The true stale state: this page's capability snapshot still says
+    // everyone-editable (canShare=true) while the server has already
+    // switched to managers-only — the refusal is the FIRST signal, no local
+    // policy snapshot involved.
     harness.caps = { ...harness.caps, canShare: true }
     harness.trashFailuresLeft = 1
-    renderLibrary(harness, { fileEditPolicy: 'managers' })
+    renderLibrary(harness)
     await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
     const capabilitiesBeforeDelete = harness.listCapabilitiesCalls
 
@@ -379,17 +404,26 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     fireEvent.click(screen.getByTestId('pc-asset-action-delete-f-1'))
     fireEvent.click(screen.getByTestId('confirm-dialog-action'))
 
-    // Rule 18: the refusal names the POLICY, not a generic failure. The
-    // confirm-dialog write throws the copy INTO the dialog's error face
-    // (the dialog machinery, not a toast).
+    // The IMMEDIATE dialog copy comes from the shared pc_* table (the
+    // generic no-permission line) — the PRECISE policy copy is judged from
+    // the REFRESHED answer, never from the stale local snapshot.
     await waitFor(() => {
-      expect(screen.getByTestId('confirm-dialog-error').textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden'))
+      expect(screen.getByTestId('confirm-dialog-error').textContent).toContain(i18n.t('projectContext.errors.forbidden'))
     })
-    // PFC-09 convergence: the invalidation forced a FRESH capability read,
-    // and its canShare=false answer took the write entries away — no
-    // remount, no reload.
+    // PFC-09 convergence: the unconditional invalidation forced a FRESH
+    // capability read, and its canShare=false answer took the write entries
+    // away and put the POLICY notice up — no remount, no reload, and NOT the
+    // generic no-permission face (no pc-error banner: the re-read itself
+    // succeeded).
     await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
     expect(harness.listCapabilitiesCalls).toBeGreaterThan(capabilitiesBeforeDelete)
+    await waitFor(() => expect(screen.getByTestId('pc-readonly-notice')).toBeTruthy())
+    expect(screen.getByTestId('pc-readonly-notice').textContent).toContain(i18n.t('projectContext.readOnlyNotice'))
+    expect(screen.queryByTestId('pc-error')).toBeNull()
+    // The refreshed read-only face hides the rest of the write affordances.
+    expect(screen.queryByTestId('pc-facts-new')).toBeNull()
+    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
+    expect(screen.queryByTestId('pc-asset-bookmark-f-1')).toBeNull()
   })
 
   it('PFC-10: invalidation + refetch on the SAME mount restores the write entries when the policy returns to everyone', async () => {
@@ -397,7 +431,7 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     // The stale verdict: policy everyone, but the cached snapshot still says
     // canShare=false (the managers-only window just ended).
     harness.caps = { ...harness.caps, canShare: false }
-    renderLibrary(harness, { fileEditPolicy: 'everyone' })
+    renderLibrary(harness)
     await waitFor(() => expect(screen.getByTestId('pc-list')).toBeTruthy())
     expect(screen.queryByTestId('pc-upload-button')).toBeNull()
 
@@ -409,5 +443,36 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
     expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
     expect(screen.getByTestId('pc-asset-bookmark-f-1')).toBeTruthy()
+  })
+
+  // POO-358 review fix (M3): a viewer who lost the write permission while
+  // sitting INSIDE the trash view falls back to the list face — no restore
+  // buttons, no trash chrome, the read-only notice instead.
+  it('M3: losing canShare inside the trash view falls back to the read-only list face', async () => {
+    const harness = makeHarness()
+    harness.caps = { ...harness.caps, canShare: true }
+    renderLibrary(harness)
+    await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
+
+    // Enter the trash view while still writable.
+    fireEvent.click(screen.getByTestId('pc-trash-button'))
+    await waitFor(() => expect(screen.getByTestId('pc-library-trash')).toBeTruthy())
+    expect(screen.getByTestId('pc-trash-kind-files')).toBeTruthy()
+
+    // The policy flips under us; the store invalidation + refetch lands the
+    // new verdict on the same mount.
+    harness.caps = { ...harness.caps, canShare: false }
+    act(() => {
+      invalidateProjectCapabilities(SCOPE)
+    })
+
+    // The trash UI is gone — the list face with the policy notice shows.
+    await waitFor(() => expect(screen.queryByTestId('pc-library-trash')).toBeNull())
+    expect(screen.queryByTestId('pc-trash-kind-files')).toBeNull()
+    expect(screen.getByTestId('pc-readonly-notice')).toBeTruthy()
+    expect(screen.getByTestId('pc-readonly-notice').textContent).toContain(i18n.t('projectContext.readOnlyNotice'))
+    // The write affordances stay gone in the fallback face.
+    expect(screen.queryByTestId('pc-upload-button')).toBeNull()
+    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
   })
 })

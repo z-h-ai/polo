@@ -93,6 +93,7 @@ import { useSetAtom } from "jotai"
 import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter, AutomationFilter } from "../../../shared/types"
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
+import { invalidateProjectCapabilities } from '@/components/project-context/useProjectAssets'
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isProjectTabLayout } from "./ProjectTabSidebar"
 import { ProjectTabHomeButton, resolveProjectCornerHomeHost } from "./project-corner-home"
@@ -1920,7 +1921,22 @@ function AppShellContent({
       organizationProductSpaceId: carried.organizationProductSpaceId,
       myRole: fresh.myRole,
     })
-  }, [shellActiveTab])
+    // POO-358 review fix (M1, PFC-10): the settings save is the PRODUCTION
+    // trigger for the reverse policy switch (managers → everyone). The
+    // broadcast above refreshes tabs + the active ref; the shared capability
+    // store must be invalidated too, so the mounted file page and the
+    // conversation refetch NOW and the write entries come back without
+    // waiting out the 60s TTL. (The forward switch needs no special trigger:
+    // the next pc_forbidden write invalidates — PFC-09.)
+    if (activeProject?.projectId === carried.projectId && activeWorkspaceId) {
+      invalidateProjectCapabilities({
+        accountId: activeProject.accountId,
+        workspaceId: activeWorkspaceId,
+        productSpaceId: carried.organizationProductSpaceId,
+        projectId: carried.projectId,
+      })
+    }
+  }, [shellActiveTab, activeProject, activeWorkspaceId])
   /** C8 (R7): the sidebar trim is a no-op everywhere except an enterprise
    * project tab — the unified list passes through untouched there.
    * POO-253 v2: `reviewsItem` (when present) is inserted after

@@ -419,17 +419,43 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     && (activeProductSpace?.kind === 'enterprise' || activeProductSpace?.kind === 'personal')
   const projectScope = React.useMemo(() => (
     isProjectSession && activeWorkspaceId && sessionProductSpaceId && sessionProjectId
-      ? { workspaceId: activeWorkspaceId, productSpaceId: sessionProductSpaceId, projectId: sessionProjectId }
+      ? {
+        workspaceId: activeWorkspaceId,
+        productSpaceId: sessionProductSpaceId,
+        projectId: sessionProjectId,
+        // POO-358 review fix (m1): the account id partitions the shared
+        // capability store — an account switch never adopts the previous
+        // account's still-fresh verdict.
+        accountId: productSpace?.accountId,
+      }
       : null
-  ), [isProjectSession, activeWorkspaceId, sessionProductSpaceId, sessionProjectId])
+  ), [isProjectSession, activeWorkspaceId, sessionProductSpaceId, sessionProjectId, productSpace?.accountId])
   const showProjectTabs = isProjectSession && projectScope !== null
   // POO-358 (POL-379 rule 11): `canShare` is「我现在可以写项目文件与事实」
   // and now gates the CONVERSATION's write entries too. The read rides the
-  // SAME shared per-project capability hook the file page uses (60s cache,
-  // one wire call); while it has not spoken yet the share entry stays hidden
-  // (the honest face — the same rule the upload button already applies).
+  // SAME shared per-project capability store the file page uses (one wire
+  // call; a completion — here or on the file page — is written through to
+  // every mounted instance of the same project, so the two surfaces converge
+  // without timers).
+  // POO-358 review note (M1, PFC-10): NEITHER the project pane activating
+  // NOR a session send forces a refresh — the 60s TTL, an explicit refetch
+  // and the invalidation triggers (a pc_forbidden write anywhere on the
+  // surface, or the settings save broadcast) are the only freshness paths,
+  // by design: a policy flip lands on this page through the store's
+  // write-through notification instead of a per-activation wire read.
   const projectCapabilities = useProjectCapabilities({ scope: projectScope, enabled: showProjectTabs })
   const projectCanShare = projectCapabilities.capabilities?.canShare ?? false
+  // POO-358 review fix (M2): the historical distill card's writeDisabled face
+  // is decided ONLY by an explicit capability verdict — enterprise space +
+  // loaded answer + role member + the server's own !canShare. Loading,
+  // failure, a personal space and the everyone policy all keep the card
+  // writable (the old `!projectShareEnabled` face disabled it while the
+  // capabilities were still loading or had failed).
+  const projectDistillWriteDisabled = showProjectTabs
+    && activeProductSpace?.kind === 'enterprise'
+    && projectCapabilities.capabilityState === 'ok'
+    && projectCapabilities.capabilities?.role === 'member'
+    && projectCapabilities.capabilities?.canShare === false
   // POO-196 R3 (P8/D8): the members PANEL is project-level and shared by BOTH
   // ChatPage branches (with-messages and skeleton). The host hook owns the
   // open state, the push/drawer form factor (lane measurement + tool-pane
@@ -1430,6 +1456,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   compactMode={!!isCompactMode}
                   projectComposer={showProjectTabs}
                   projectShareEnabled={showProjectTabs && projectCanShare}
+                  distillWriteDisabled={projectDistillWriteDisabled}
                   onShareToProject={handleShareToProject}
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
@@ -1452,7 +1479,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       key={projectPaneKey}
                       scope={projectScope}
                       active={projectPaneVisible && projectTab === 'files'}
-                      fileEditPolicy={activeProject?.fileEditPolicy ?? null}
                       sessionId={sessionId}
                       highlightAssetId={pcRefHighlightAssetId}
                       onHighlightConsumed={handlePcRefHighlightConsumed}
@@ -1567,6 +1593,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               compactMode={!!isCompactMode}
               projectComposer={showProjectTabs}
               projectShareEnabled={showProjectTabs && projectCanShare}
+              distillWriteDisabled={projectDistillWriteDisabled}
               onShareToProject={handleShareToProject}
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
@@ -1589,7 +1616,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   key={projectPaneKey}
                   scope={projectScope}
                   active={projectPaneVisible && projectTab === 'files'}
-                  fileEditPolicy={activeProject?.fileEditPolicy ?? null}
                   sessionId={sessionId}
                   highlightAssetId={pcRefHighlightAssetId}
                   onHighlightConsumed={handlePcRefHighlightConsumed}
