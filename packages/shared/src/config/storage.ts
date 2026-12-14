@@ -25,9 +25,13 @@ import type { Plan } from '../agent/plan-types.ts';
 import type { PermissionMode } from '../agent/mode-manager.ts';
 import type { ThinkingLevel } from '../agent/thinking-levels.ts';
 import { isValidThinkingLevel, normalizeThinkingLevel } from '../agent/thinking-levels.ts';
-import { parsePermissionMode, PERMISSION_MODE_ORDER } from '../agent/mode-types.ts';
+import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
 import { type ConfigDefaults, type ContextOnDemandSetting } from './config-defaults-schema.ts';
 import { isValidThemeFile } from './validators.ts';
+
+// POO-363 规则 01: re-export the single fallback source so consumers of this
+// module resolve permission-mode defaults through the shared constants.
+export { DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES };
 
 // POO-354: the tri-state on-demand setting flows to consumers through this
 // module (config/index.ts re-exports storage with `export *`).
@@ -207,7 +211,10 @@ let configDefaultsSynced = false;
  * Source of truth: apps/electron/resources/config-defaults.json
  */
 /** Minimal config-defaults used when bundled assets aren't available (CI, standalone server). */
-const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
+// POO-363: exported (read-only in spirit) so the three-source agreement test
+// (config/__tests__/permission-mode-default.test.ts) can assert it mirrors the
+// bundled config-defaults.json via the shared constants.
+export const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
   version: '1.0',
   description: 'Default configuration values for Polo AI',
   defaults: {
@@ -234,8 +241,10 @@ const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
   },
   workspaceDefaults: {
     thinkingLevel: 'medium',
-    permissionMode: 'ask',
-    cyclablePermissionModes: ['safe', 'ask', 'allow-all'],
+    // POO-363 规则 01: fallback mirrors the bundled config-defaults.json via
+    // the shared constants (single fallback source).
+    permissionMode: DEFAULT_PERMISSION_MODE,
+    cyclablePermissionModes: [...DEFAULT_CYCLABLE_PERMISSION_MODES],
     localMcpServers: { enabled: true },
   },
 };
@@ -284,7 +293,7 @@ export function loadConfigDefaults(): ConfigDefaults {
     typeof defaults.workspaceDefaults?.permissionMode === 'string'
       ? parsePermissionMode(defaults.workspaceDefaults.permissionMode)
       : null;
-  defaults.workspaceDefaults.permissionMode = parsedPermissionMode ?? 'ask';
+  defaults.workspaceDefaults.permissionMode = parsedPermissionMode ?? DEFAULT_PERMISSION_MODE;
 
   const rawCyclable = Array.isArray(defaults.workspaceDefaults?.cyclablePermissionModes)
     ? defaults.workspaceDefaults.cyclablePermissionModes
@@ -301,7 +310,7 @@ export function loadConfigDefaults(): ConfigDefaults {
   }
 
   defaults.workspaceDefaults.cyclablePermissionModes =
-    normalizedCyclable.length >= 2 ? normalizedCyclable : [...PERMISSION_MODE_ORDER];
+    normalizedCyclable.length >= 2 ? normalizedCyclable : [...DEFAULT_CYCLABLE_PERMISSION_MODES];
 
   return defaults;
 }
@@ -449,6 +458,27 @@ export function saveConfig(config: StoredConfig): void {
   withCrossProcessFileLockSync(CONFIG_TRANSACTION_LOCK, () => {
     writeConfigUnlocked(config);
   });
+}
+
+/**
+ * Record a one-shot migration marker in the global config's
+ * `migrationsApplied` list (POO-363 规则 04: one marker per workspace, written
+ * by migrateWorkspacePermissionModeDefaults). Synchronous and callable from
+ * server-core startup paths; runs under the same cross-process config lock as
+ * every other config mutation.
+ *
+ * Returns true when the marker is now recorded, false when there is no
+ * readable global config to attach it to (fresh install before config.json
+ * exists) or it was already present — callers treat false as "not recorded,
+ * retry next boot".
+ */
+export function recordMigrationApplied(marker: string): boolean {
+  const result = updateStoredConfig(config => {
+    if (config.migrationsApplied?.includes(marker)) return false;
+    config.migrationsApplied = [...(config.migrationsApplied ?? []), marker];
+    return true;
+  });
+  return result ?? false;
 }
 
 export function initializeStoredConfigIfMissing(initial: StoredConfig): boolean {

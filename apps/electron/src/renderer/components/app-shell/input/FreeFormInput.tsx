@@ -83,7 +83,7 @@ import { ElementReferenceChips } from '@/components/chat/ElementReferenceChips'
 import type { FileAttachment, LoadedSource, LoadedSkill } from '../../../../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
 import type { PcSearchResponseCompat } from '@polo-ai/shared/protocol'
-import type { PermissionMode } from '@polo-ai/shared/agent/modes'
+import { DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES, type PermissionMode } from '@polo-ai/shared/agent/modes'
 import type { ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import {
   AssetMentionPopover,
@@ -381,9 +381,10 @@ export function FreeFormInput({
   onStop,
   inputRef: externalInputRef,
   currentModel,
-  permissionMode = 'ask',
+  // POO-363 规则 01: defaults come from the shared constants, not literals.
+  permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
-  enabledModes = ['safe', 'ask', 'allow-all'],
+  enabledModes = DEFAULT_CYCLABLE_PERMISSION_MODES,
   inputValue,
   onInputChange,
   attachmentsValue,

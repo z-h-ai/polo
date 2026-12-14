@@ -61,6 +61,7 @@ import { formatSessionLoadFailure, shouldTreatSessionLoadFailureAsTransportFallb
 import { FOCUS_REFRESH_MIN_INTERVAL_MS, shouldRefreshOnFocus, shouldSilentlyResyncConnections } from './lib/refresh-throttle'
 import { extractWorkspaceSlugFromPath } from '@polo-ai/shared/utils/workspace-slug'
 import { DEFAULT_THINKING_LEVEL } from '@polo-ai/shared/agent/thinking-levels'
+import { DEFAULT_PERMISSION_MODE } from '@polo-ai/shared/agent/modes'
 import { initRendererPerf } from './lib/perf'
 import {
   initializeSessionsAtom,
@@ -1029,11 +1030,13 @@ export default function App() {
       if (accountSessionEpochRef.current !== capturedEpoch) return
       const optionsMap = new Map<string, SessionOptions>()
       for (const s of loadedSessions) {
-        const hasNonDefaultMode = s.permissionMode && s.permissionMode !== 'ask'
+        // POO-363 规则 01: "deviation from default" is judged against the
+        // shared default constant, not a hardcoded mode.
+        const hasNonDefaultMode = s.permissionMode && s.permissionMode !== DEFAULT_PERMISSION_MODE
         const hasNonDefaultThinking = s.thinkingLevel && s.thinkingLevel !== DEFAULT_THINKING_LEVEL
         if (hasNonDefaultMode || hasNonDefaultThinking) {
           optionsMap.set(s.id, {
-            permissionMode: s.permissionMode ?? 'ask',
+            permissionMode: s.permissionMode ?? DEFAULT_PERMISSION_MODE,
             thinkingLevel: s.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
           })
         }

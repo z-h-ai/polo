@@ -159,11 +159,12 @@ import {
   migrateLegacyCredentials,
   migrateLegacyLlmConnectionsConfig,
   migrateOrphanedDefaultConnections,
+  DEFAULT_PERMISSION_MODE,
   type Workspace,
   type WorkspaceInfo,
 } from '@polo-ai/shared/config'
 import type { ActiveSessionInfo, SessionProcessingStatus } from '@polo-ai/core/types'
-import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
+import { loadWorkspaceConfig, migrateWorkspacePermissionModeDefaults } from '@polo-ai/shared/workspaces'
 import {
   // Session persistence functions
   updateSessionMetadata,
@@ -2041,7 +2042,9 @@ export class SessionManager implements ISessionManager {
           name: session.name ?? session.id,
           labels: session.labels ?? [],
           status: session.sessionStatus ?? 'todo',
-          permissionMode: session.permissionMode ?? 'ask',
+          // POO-363 规则 05: no stored mode → resolve via the restore chain
+          // (workspace default → global default) instead of a hardcoded mode.
+          permissionMode: session.permissionMode ?? this.resolveRestorePermissionMode(target.workspace.rootPath),
           createdAt: session.createdAt ?? 0,
           workingDirectory: session.workingDirectory,
           llmConnection: session.llmConnection,
@@ -4007,6 +4010,24 @@ export class SessionManager implements ISessionManager {
         migrateLegacyLlmConnectionsConfig()
         migrateOrphanedDefaultConnections()
         await migrateLegacyCredentials()
+
+        // POO-363 规则 04: one-time per-workspace migration of old permission
+        // mode defaults (safe/ask + 3-mode cycle → allow-all + 2-mode cycle).
+        // Must run before workspaces are consumed below (config watchers,
+        // session restore, automations). Best-effort: workspaces that cannot
+        // be migrated are skipped without a marker and retried next boot
+        // (PMD-08/PMD-12); a failure here must never block startup.
+        try {
+          const modeDefaultsMigration = migrateWorkspacePermissionModeDefaults()
+          if (modeDefaultsMigration.migrated.length > 0) {
+            sessionLog.info(`[POO-363] Migrated permission-mode defaults for ${modeDefaultsMigration.migrated.length} workspace(s)`)
+          }
+          if (modeDefaultsMigration.failed.length > 0) {
+            sessionLog.warn(`[POO-363] Permission-mode default migration failed for ${modeDefaultsMigration.failed.length} workspace(s); will retry next boot`)
+          }
+        } catch (error) {
+          sessionLog.warn('[POO-363] Workspace permission-mode default migration errored; continuing startup:', error)
+        }
       }
 
       // Desktop preserves its legacy process-wide auth initialization. A CLI
@@ -4115,6 +4136,28 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-363 规则 05: resolve the permission mode for a session that has NO
+   * stored mode (very old sessions) via the SAME chain as new sessions
+   * (SessionManager.createSession): workspace default → global default.
+   * The chain ends at the shared default constant — never a hardcoded mode.
+   * Cheap by design: two small synchronous JSON reads; safe: any read
+   * failure degrades to the shared default instead of throwing.
+   */
+  private resolveRestorePermissionMode(workspaceRootPath: string | undefined): PermissionMode {
+    try {
+      const wsDefault = workspaceRootPath
+        ? loadWorkspaceConfig(workspaceRootPath)?.defaults?.permissionMode
+        : undefined
+      if (wsDefault) return wsDefault
+      const globalDefault = loadConfigDefaults().workspaceDefaults.permissionMode
+      if (globalDefault) return globalDefault
+    } catch (error) {
+      sessionLog.warn('Failed to resolve default permission mode for session restore; using shared default', error)
+    }
+    return DEFAULT_PERMISSION_MODE
+  }
+
+  /**
    * The single-session hydration of `loadSessionsFromDisk`, extracted verbatim
    * (POO-240 step 8 reuses it to rebuild a migrated record from its project
    * store metadata). Behavior is unchanged for the startup path: everything
@@ -4151,7 +4194,9 @@ export class SessionManager implements ISessionManager {
 
     // Initialize mode-manager state for restored sessions even before agent creation.
     // This keeps diagnostics/effective mode aligned with persisted session metadata.
-    setPermissionMode(meta.id, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
+    // POO-363 规则 05: no stored mode → restore chain (workspace default →
+    // global default) instead of a hardcoded mode.
+    setPermissionMode(meta.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspace.rootPath), { changedBy: 'restore' })
     if (managed.previousPermissionMode) {
       hydratePreviousPermissionMode(meta.id, managed.previousPermissionMode)
     }
@@ -6165,7 +6210,9 @@ export class SessionManager implements ISessionManager {
 
     // Initialize mode-manager state immediately to avoid UI/enforcement races
     // before the agent instance is lazily created.
-    setPermissionMode(storedSession.id, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
+    // POO-363 规则 05: no stored mode → restore chain (workspace default →
+    // global default) instead of a hardcoded mode.
+    setPermissionMode(storedSession.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
     if (managed.previousPermissionMode) {
       hydratePreviousPermissionMode(storedSession.id, managed.previousPermissionMode)
     }
@@ -15949,7 +15996,9 @@ export class SessionManager implements ISessionManager {
   setSessionPermissionMode(sessionId: string, mode: PermissionMode): void {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      const previousManagedMode = managed.permissionMode ?? 'ask'
+      // POO-363 规则 05: no stored mode → restore chain (workspace default →
+      // global default) instead of a hardcoded mode.
+      const previousManagedMode = managed.permissionMode ?? this.resolveRestorePermissionMode(managed.workspace.rootPath)
       const diagnosticsBefore = getPermissionModeDiagnostics(sessionId)
       const previousEffectiveMode = diagnosticsBefore.permissionMode
 
@@ -17789,7 +17838,9 @@ export class SessionManager implements ISessionManager {
         throw new Error('PRODUCT_SPACE_CONTEXT_REQUIRED')
       }
 
-      setPermissionMode(sessionId, managed.permissionMode ?? 'ask', { changedBy: 'restore' })
+      // POO-363 规则 05: no stored mode → restore chain (workspace default →
+      // global default) instead of a hardcoded mode.
+      setPermissionMode(sessionId, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
       if (managed.previousPermissionMode) {
         hydratePreviousPermissionMode(sessionId, managed.previousPermissionMode)
       }

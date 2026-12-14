@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 import { CHAT_LAYOUT } from '@/config/layout'
 import { flattenLabels, type LabelConfig } from '@polo-ai/shared/labels'
-import type { PermissionMode } from '@polo-ai/shared/agent/modes'
+import { DEFAULT_PERMISSION_MODE, type PermissionMode } from '@polo-ai/shared/agent/modes'
 import { isGoalTerminal } from '@polo-ai/shared/protocol'
 import type { SessionStatus } from '@/config/session-status-config'
 import type { BackgroundTask } from '../ActiveTasksBar'
@@ -61,7 +61,8 @@ interface ChatInputZoneProps {
 export function ChatInputZone({
   compactMode = false,
   showOptionBadges,
-  permissionMode = 'ask',
+  // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
+  permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
   tasks = [],
   sessionId,

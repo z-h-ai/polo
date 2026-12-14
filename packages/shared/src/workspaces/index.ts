@@ -12,6 +12,10 @@ export type {
   WorkspaceSummary,
 } from './types.ts';
 
+// One-time workspace defaults migration (POO-363 规则 04)
+export { migrateWorkspacePermissionModeDefaults } from './storage.ts';
+export type { WorkspacePermissionModeMigrationSummary } from './storage.ts';
+
 // Storage functions
 export {
   // Path utilities

@@ -988,7 +988,9 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
 
     const trigger = document.querySelector('[data-tutorial="permission-mode-dropdown"]') as HTMLElement
     expect(trigger).toBeTruthy()
-    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
+    // POO-363 规则 01: no defaultPermissionMode in context → the shared
+    // default mode (allow-all) is displayed.
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
 
     // Open dropdown: goal-mode item must NOT appear (no onGoalModeToggle on landing).
     fireEvent.click(trigger)
@@ -1054,22 +1056,23 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     renderEmptyState(contextValue)
 
     const composer = screen.getByTestId('empty-state-composer')
-    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
-
-    // Shift+Tab cycles ask -> allow-all -> safe
-    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    // POO-363 规则 01: initial mode is the shared default (allow-all).
     expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
 
+    // Shift+Tab cycles allow-all -> safe -> ask (harness enables all 3 modes)
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
     expect(composer.getAttribute('data-permission-mode')).toBe('safe')
 
-    // When a dialog overlay is open, Shift+Tab must NOT cycle
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
+
+    // When a dialog overlay is open, Shift+Tab must NOT cycle (mode stays at 'ask')
     const dialog = document.createElement('div')
     dialog.setAttribute('role', 'dialog')
     document.body.appendChild(dialog)
     try {
       fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-      expect(composer.getAttribute('data-permission-mode')).toBe('safe')
+      expect(composer.getAttribute('data-permission-mode')).toBe('ask')
     } finally {
       dialog.remove()
     }
@@ -1078,7 +1081,7 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     const filesBtn = screen.getByTestId('pc-tab-files')
     fireEvent.click(filesBtn)
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-    expect(composer.getAttribute('data-permission-mode')).toBe('safe')
+    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
   })
 
   it('switching between Project A and Project B keeps per-project permissionMode drafts isolated without stale state', async () => {
@@ -1100,19 +1103,20 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
 
     setActiveProject(projectA)
     const { rerender } = renderEmptyState(contextValue)
-    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
+    // POO-363 规则 01: initial mode is the shared default (allow-all).
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
 
-    // Pick 'allow-all' on Project A
+    // Pick 'allow-all' on Project A (explicit selection through the trigger)
     fireEvent.click(screen.getByTestId('compact-permission-mode-trigger'))
     expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
 
-    // Switch to Project B -> immediately sees default 'ask' (no stale 'allow-all')
+    // Switch to Project B -> immediately sees the default mode again (no stale draft)
     setActiveProject(projectB)
     rerender(withProviders(createElement(Provider, { value: contextValue }, createElement(
       ProjectConversationEmptyState,
       { ...SCOPE, projectName: '项目 B' },
     ))))
-    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
 
     // Switch back to Project A -> retains 'allow-all'
     setActiveProject(projectA)
@@ -1295,19 +1299,20 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     const composer = screen.getByTestId('empty-state-composer')
     const trigger = document.querySelector('[data-tutorial="permission-mode-dropdown"]') as HTMLElement
     expect(trigger).toBeTruthy()
-    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
-    expect(trigger.textContent).toContain(i18n.t('mode.ask'))
-
-    // Dispatch Shift+Tab: landing page cycles ask -> allow-all -> safe,
-    // and the competing AppShell handler is NOT invoked (0 calls).
-    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    // POO-363 规则 01: initial mode is the shared default (allow-all).
     expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
     expect(trigger.textContent).toContain(i18n.t('mode.allow-all'))
-    expect(appShellCycleCalls).toHaveLength(0)
 
+    // Dispatch Shift+Tab: landing page cycles allow-all -> safe -> ask,
+    // and the competing AppShell handler is NOT invoked (0 calls).
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
     expect(composer.getAttribute('data-permission-mode')).toBe('safe')
     expect(trigger.textContent).toContain(i18n.t('mode.safe'))
+    expect(appShellCycleCalls).toHaveLength(0)
+
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
+    expect(trigger.textContent).toContain(i18n.t('mode.ask'))
     expect(appShellCycleCalls).toHaveLength(0)
   })
 })

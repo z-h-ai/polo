@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { SlashCommandMenu, DEFAULT_SLASH_COMMAND_GROUPS, type SlashCommandId, type CommandGroup } from '@/components/ui/slash-command-menu'
 import { ChevronDown, Info, Target } from 'lucide-react'
-import { PERMISSION_MODE_CONFIG, type PermissionMode } from '@polo-ai/shared/agent/modes'
+import { PERMISSION_MODE_CONFIG, DEFAULT_PERMISSION_MODE, type PermissionMode } from '@polo-ai/shared/agent/modes'
 import { isGoalTerminal } from '@polo-ai/shared/protocol'
 import type { BackgroundTask } from './ActiveTasksBar'
 import { LabelIcon, LabelValueTypeIcon } from '@/components/ui/label-icon'
@@ -118,7 +118,8 @@ export function resolveSessionStateBadge(
 }
 
 export function ActiveOptionBadges({
-  permissionMode = 'ask',
+  // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
+  permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
   goalModeActive = false,
   goalRunning = false,

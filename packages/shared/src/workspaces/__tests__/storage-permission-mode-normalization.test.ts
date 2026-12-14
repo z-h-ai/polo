@@ -62,7 +62,9 @@ describe('workspace storage: config normalization', () => {
     const loaded = loadWorkspaceConfig(workspaceRoot);
     expect(loaded).not.toBeNull();
     expect(loaded?.defaults?.permissionMode).toBe('allow-all');
-    expect(loaded?.defaults?.cyclablePermissionModes).toEqual(['safe', 'ask', 'allow-all']);
+    // POO-363 规则 01: an unusable (<2 valid) cycle falls back to the shared
+    // two-mode default, not the full three-mode order.
+    expect(loaded?.defaults?.cyclablePermissionModes).toEqual(['safe', 'allow-all']);
   });
 
   it('normalizes legacy defaults.thinkingLevel=think on read', () => {
