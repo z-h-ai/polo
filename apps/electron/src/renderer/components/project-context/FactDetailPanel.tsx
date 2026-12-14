@@ -47,10 +47,12 @@ export interface FactDetailPanelProps {
    * edit / archive / trash / restore / version-restore buttons all hide.
    * Default true (hostless usages keep the old behavior). */
   canWrite?: boolean
-  /** POO-358 (PFC-09): classifies a write failure for the host — a
-   * `pc_forbidden` while the policy is managers-only returns the precise
-   * policy copy key AND drives the host's capability invalidation. */
-  onWriteForbidden?: (error: unknown) => string
+  /** POO-358 (PFC-09, review round 2 必改 2): classifies a write failure for
+   * the host — a `pc_forbidden` invalidates the host's shared capability
+   * store and AWAITS the refreshed answer: the precise policy copy key when
+   * the new verdict says member+!canShare on a writable space, else the
+   * caller's shared table copy. */
+  onWriteForbidden?: (error: unknown) => Promise<string>
 }
 
 export function FactDetailPanel({ scope, selection, createMode = false, onBack, onClose, onChanged, onCreated, onOpenInFiles, canWrite = true, onWriteForbidden }: FactDetailPanelProps) {
@@ -127,10 +129,11 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
     return () => { cancelled = true }
   }, [entry, scope.workspaceId, scope.productSpaceId, scope.projectId])
 
-  /** POO-358: the failure copy for THIS panel's writes — the host's policy
-   * classifier (precise manager-only copy + capability refresh) when wired,
-   * else the shared facts table. The 409 exit keeps its dedicated flow. */
-  const writeErrorCopy = (error: unknown): string => {
+  /** POO-358: the failure copy for THIS panel's writes — the host's
+   * refreshed-answer classifier (precise manager-only copy + capability
+   * refresh) when wired, else the shared facts table. The 409 exit keeps its
+   * dedicated flow. */
+  const writeErrorCopy = async (error: unknown): Promise<string> => {
     if (onWriteForbidden) return onWriteForbidden(error)
     return factsErrorKey(error)
   }
@@ -151,7 +154,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
         toast.error(t('projectContext.errors.entryRevisionConflict'))
         if (entryId) void loadEntry(entryId)
       } else {
-        toast.error(t(writeErrorCopy(error)))
+        toast.error(t(await writeErrorCopy(error)))
       }
       return false
     } finally {
@@ -208,7 +211,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
           onChanged()
           toast.success(t('projectContext.toast.trashed'))
         } catch (error) {
-          throw new Error(t(writeErrorCopy(error)))
+          throw new Error(t(await writeErrorCopy(error)))
         }
       },
     })
@@ -238,7 +241,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
           onChanged()
           toast.success(t('projectContext.toast.restored', { name: current.title }))
         } catch (error) {
-          throw new Error(t(writeErrorCopy(error)))
+          throw new Error(t(await writeErrorCopy(error)))
         }
       },
     })

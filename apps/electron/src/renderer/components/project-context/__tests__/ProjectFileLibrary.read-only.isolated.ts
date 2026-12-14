@@ -90,6 +90,7 @@ const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@test
 const { createElement } = await import('react')
 const { AppShellProvider } = await import('@/context/AppShellContext')
 const { DismissibleLayerProvider } = await import('@/context/DismissibleLayerContext')
+const { ProductSpaceProvider: SpaceProvider } = await import('@/context/ProductSpaceContext')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
 const { invalidateProjectCapabilities, resetProjectCapabilitiesCacheForTests } = await import('../useProjectAssets')
@@ -247,7 +248,11 @@ const AppProvider = AppShellProvider as unknown as (props: { children?: ReactEle
 const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: ReactElement }) => ReactElement
 const TooltipWrapper = TooltipProvider as unknown as (props: { children?: ReactElement }) => ReactElement
 
-function renderLibrary(harness: ReadOnlyHarness) {
+function renderLibrary(harness: ReadOnlyHarness, space?: Record<string, unknown>) {
+  const library = createElement(
+    ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement,
+    { scope: SCOPE, active: true },
+  )
   return render(createElement(
     AppProvider,
     { value: { isCompactMode: false } },
@@ -260,10 +265,9 @@ function renderLibrary(harness: ReadOnlyHarness) {
         createElement(
           I18nextProvider,
           { i18n },
-          createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
-            scope: SCOPE,
-            active: true,
-          }),
+          space
+            ? createElement(SpaceProvider as unknown as (props: Record<string, unknown>) => React.ReactElement, { value: space }, library)
+            : library,
         ),
       ),
     ),
@@ -404,11 +408,12 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     fireEvent.click(screen.getByTestId('pc-asset-action-delete-f-1'))
     fireEvent.click(screen.getByTestId('confirm-dialog-action'))
 
-    // The IMMEDIATE dialog copy comes from the shared pc_* table (the
-    // generic no-permission line) — the PRECISE policy copy is judged from
-    // the REFRESHED answer, never from the stale local snapshot.
+    // Review round 2 (必改 2): the dialog copy is judged from the REFRESHED
+    // answer — this space is writable (no committed-space context reads as
+    // not-read-only), so member+!canShare names the PRECISE policy, never
+    // the generic no-permission line.
     await waitFor(() => {
-      expect(screen.getByTestId('confirm-dialog-error').textContent).toContain(i18n.t('projectContext.errors.forbidden'))
+      expect(screen.getByTestId('confirm-dialog-error').textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden'))
     })
     // PFC-09 convergence: the unconditional invalidation forced a FRESH
     // capability read, and its canShare=false answer took the write entries
@@ -424,6 +429,53 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     expect(screen.queryByTestId('pc-facts-new')).toBeNull()
     expect(screen.queryByTestId('pc-trash-button')).toBeNull()
     expect(screen.queryByTestId('pc-asset-bookmark-f-1')).toBeNull()
+  })
+
+  // Review round 2 (必改 2 contrast + N1): the SAME refusal in a READ-ONLY
+  // enterprise space keeps the GENERIC copy — the refreshed answer says
+  // member+!canShare, but the space-level read-only must never be labeled
+  // 仅管理员可编辑, and the policy notice never shows (N1).
+  it('a pc_forbidden write in a READ-ONLY enterprise space keeps the generic copy and never shows the policy notice', async () => {
+    const harness = makeHarness()
+    harness.caps = { ...harness.caps, canShare: true }
+    harness.trashFailuresLeft = 1
+    renderLibrary(harness, {
+      accountId: 'acct-readonly-space',
+      activeProductSpaceId: 'ps-1',
+      activeProductSpace: { id: 'ps-1', kind: 'enterprise', accessMode: 'read_only', name: 'Read-only space' },
+      productSpaces: [],
+      allProductSpaces: [],
+      personalProductSpaceId: 'ps-personal',
+      productSpaceContextKey: 'acct-readonly-space|ps-1',
+      contextVersion: 1,
+      pendingSwitch: null,
+      onSelectProductSpace: () => {},
+      onConfirmStopAndSwitch: () => {},
+      onRetryFailedStops: () => {},
+      onRetryTargetLoad: () => {},
+      onCancelSwitch: () => {},
+      onDismissTargetAccessLost: () => {},
+      onStopSwitchExecution: () => {},
+    })
+    await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
+    // N1 sanity on the pre-refusal stale face: member + canShare=true shows
+    // no notice even before anything fails.
+    expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('pc-asset-menu-f-1'))
+    fireEvent.click(screen.getByTestId('pc-asset-action-delete-f-1'))
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+
+    // The refreshed verdict (member + !canShare) does NOT name the policy:
+    // the read-only space's remedy is the space, not the project setting.
+    await waitFor(() => {
+      expect(screen.getByTestId('confirm-dialog-error').textContent).toContain(i18n.t('projectContext.errors.forbidden'))
+    })
+    expect(screen.getByTestId('confirm-dialog-error').textContent).not.toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden'))
+    // The write entries still hide (the server's own canShare bit), but the
+    // POLICY notice stays absent (N1).
+    await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
+    expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
   })
 
   it('PFC-10: invalidation + refetch on the SAME mount restores the write entries when the policy returns to everyone', async () => {

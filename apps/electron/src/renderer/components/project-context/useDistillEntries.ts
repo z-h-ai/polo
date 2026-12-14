@@ -1,6 +1,8 @@
 import * as React from 'react'
+import type { PcCapabilitiesCompat } from '@polo-ai/shared/protocol'
 import type { DistillEntryResult, DistillRelatedItem, DistillRelatedSummary, DistillSuggestion } from '@polo-ai/ui'
-import { isPcError, invalidateProjectCapabilities } from './useProjectAssets'
+import { isPcError, refetchProjectCapabilities } from './useProjectAssets'
+import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { factsErrorKey, type PcScope } from './useProjectFacts'
 
 /**
@@ -67,6 +69,15 @@ export function useDistillEntries(input: {
   sessionTitleRef.current = sessionTitle
   const timeoutRef = React.useRef(relatedTimeoutMs)
   timeoutRef.current = relatedTimeoutMs
+  // POO-358 review round 2 (必改 2): the space facts the refusal-copy
+  // judgment needs (a read-only enterprise space must keep the GENERIC
+  // copy, never be labeled 仅管理员可编辑). Read live through refs — the
+  // confirm callback stays stable.
+  const productSpace = useOptionalProductSpaceContext()
+  const spaceReadOnlyRef = React.useRef(productSpace?.activeProductSpace?.accessMode === 'read_only')
+  spaceReadOnlyRef.current = productSpace?.activeProductSpace?.accessMode === 'read_only'
+  const spacePersonalRef = React.useRef(productSpace?.activeProductSpace?.kind === 'personal')
+  spacePersonalRef.current = productSpace?.activeProductSpace?.kind === 'personal'
 
   const confirm = React.useCallback(async (entries: DistillSuggestion[]): Promise<DistillEntryResult[]> => {
     const activeScope = scopeRef.current
@@ -79,6 +90,10 @@ export function useDistillEntries(input: {
     }
     const rawTitle = sessionTitleRef.current?.trim()
     const source = { kind: 'session' as const, title: rawTitle ? rawTitle : null }
+    // The refreshed verdict, fetched ONCE per queue: every refused row in one
+    // confirm batch is judged against the SAME fresh answer (a batch cannot
+    // change the policy between its own rows, and one wire read serves all).
+    let refreshedCaps: PcCapabilitiesCompat | null | undefined
 
     for (const entry of entries) {
       try {
@@ -90,16 +105,28 @@ export function useDistillEntries(input: {
         })
         results.push({ id: entry.id, status: 'success' })
       } catch (error) {
-        // POO-358 review fix (B3): a `pc_forbidden` deposit is the policy
-        // verdict changing under us — invalidate the shared capability store
-        // unconditionally (same rule as every write on the surface), so the
-        // file page AND this conversation's own capability read converge on
-        // the refreshed answer.
-        if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(activeScope)
+        // POO-358 review fix (B3 + round 2 必改 2): a `pc_forbidden` deposit
+        // is the policy verdict changing under us — invalidate the shared
+        // capability store unconditionally (same rule as every write on the
+        // surface) and AWAIT the refreshed answer; the row's copy is judged
+        // by that NEW verdict: the precise 仅管理员可编辑 key only for a
+        // member without write permission on a writable space, else the
+        // shared facts table (e.g. an enterprise read-only space keeps the
+        // generic copy — the remedy there is NOT the project policy).
+        let errorKey = factsErrorKey(error)
+        if (isPcError(error, 'pc_forbidden')) {
+          if (refreshedCaps === undefined) refreshedCaps = await refetchProjectCapabilities(activeScope)
+          if (!spacePersonalRef.current
+            && !spaceReadOnlyRef.current
+            && refreshedCaps?.role === 'member'
+            && refreshedCaps?.canShare === false) {
+            errorKey = 'projectContext.errors.fileEditPolicyForbidden'
+          }
+        }
         results.push({
           id: entry.id,
           status: 'failed',
-          errorKey: factsErrorKey(error),
+          errorKey,
           errorDetail: error instanceof Error ? error.message : String(error),
         })
       }

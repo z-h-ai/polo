@@ -44,7 +44,7 @@ import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibr
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
-import { useProjectCapabilities } from '@/components/project-context/useProjectAssets'
+import { convergeProjectCapabilities, useProjectCapabilities } from '@/components/project-context/useProjectAssets'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
@@ -437,11 +437,14 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // call; a completion — here or on the file page — is written through to
   // every mounted instance of the same project, so the two surfaces converge
   // without timers).
-  // POO-358 review note (M1, PFC-10): NEITHER the project pane activating
-  // NOR a session send forces a refresh — the 60s TTL, an explicit refetch
-  // and the invalidation triggers (a pc_forbidden write anywhere on the
-  // surface, or the settings save broadcast) are the only freshness paths,
-  // by design: a policy flip lands on this page through the store's
+  // POO-358 review note (M1, PFC-10, round 2): the project pane activating
+  // never forces a refresh; a session SEND only CONVERGES (converge
+  // ProjectCapabilities at the send site below): a TTL-fresh answer costs no
+  // wire call, a stale/invalidated one re-reads — that is exactly rule 20's
+  // 「发送下一条消息即按新策略呈现」. Otherwise the freshness paths are the
+  // 60s TTL, an explicit refetch and the invalidation triggers (a
+  // pc_forbidden write anywhere on the surface, or the settings save
+  // broadcast): a policy flip lands on this page through the store's
   // write-through notification instead of a per-activation wire read.
   const projectCapabilities = useProjectCapabilities({ scope: projectScope, enabled: showProjectTabs })
   const projectCanShare = projectCapabilities.capabilities?.canShare ?? false
@@ -451,8 +454,12 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // failure, a personal space and the everyone policy all keep the card
   // writable (the old `!projectShareEnabled` face disabled it while the
   // capabilities were still loading or had failed).
+  // Round 2 (N1): a READ-ONLY enterprise space is excluded — its members
+  // keep the space-wide 只读 copy; labeling them 仅管理员可编辑 would name
+  // the wrong remedy.
   const projectDistillWriteDisabled = showProjectTabs
     && activeProductSpace?.kind === 'enterprise'
+    && activeProductSpace?.accessMode !== 'read_only'
     && projectCapabilities.capabilityState === 'ok'
     && projectCapabilities.capabilities?.role === 'member'
     && projectCapabilities.capabilities?.canShare === false
@@ -1543,6 +1550,13 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   // U11: an ACCEPTED send consumes this conversation's
                   // blocked-send notice marker — the guidance did its job.
                   clearSendNotice(session.id)
+                  // POO-358 review round 2 (M1 残留, rule 20): converge the
+                  // project's capability answer at the turn boundary —
+                  // fire-and-forget, and only a STALE/invalidated answer
+                  // re-reads (a TTL-fresh one costs no wire call), so
+                  // 「发送下一条消息即按新策略呈现」 without a forced
+                  // per-send refresh.
+                  if (projectScope) void convergeProjectCapabilities(projectScope)
                   onSendMessage(session.id, message, attachments, skillSlugs, undefined, elementReferences, projectAssetRefs)
                 }
               }}

@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { useAppShellContext } from '@/context/AppShellContext'
+import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useTheme } from '@/hooks/useTheme'
@@ -30,10 +31,10 @@ import { ProjectLibraryFilterBar, PROJECT_LIBRARY_CHIP_IDLE, PROJECT_LIBRARY_CHI
 import { mergeLibraryRows, type FactEntryItem } from './merge-library-rows'
 import { factsErrorKey, useProjectFacts, type FactItem } from './useProjectFacts'
 import {
-  invalidateProjectCapabilities,
   isPcCapabilityBlocked,
   isPcError,
   projectContextErrorKey,
+  refetchProjectCapabilities,
   useProjectAssets,
   type PcFilters,
   type PcScope,
@@ -242,48 +243,70 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   // enterprise gate keeps `libraryReady`; an un-hydrated kind keeps it too.
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isPersonalSpace = committedSpaceKind === 'personal'
-  // POO-358 review fix (B3): the member read-only face is decided by the
-  // REFRESHED capability answer — role member + the server's own !canShare —
-  // never by a local policy snapshot. After a pc_forbidden write anywhere on
-  // the surface, the unconditional invalidation + refetch lands the new
-  // answer here, so the precise policy notice and the read-only face take
-  // over without a reload (PFC-09), and a policy back to everyone restores
-  // the write face on the same mount (PFC-10). A capabilities READ failure
-  // keeps its own faces (the blocked guidance / the retryable banner), and
-  // pc_read_only errors keep their dedicated copy — neither ever shows the
-  // policy notice. Every write entry below ALSO gates on `canShare` (the
-  // server's own bit).
+  // POO-358 review fix (B3 + review round 2 N1): the member read-only face
+  // is decided by the REFRESHED capability answer — role member + the
+  // server's own !canShare — never by a local policy snapshot, and NEVER for
+  // an enterprise-wide READ-ONLY space (accessMode read_only keeps its own
+  // 只读 copy; labeling it 仅管理员可编辑 would name the wrong remedy). After
+  // a pc_forbidden write anywhere on the surface, the unconditional
+  // invalidation + refetch lands the new answer here, so the precise policy
+  // notice and the read-only face take over without a reload (PFC-09), and a
+  // policy back to everyone restores the write face on the same mount
+  // (PFC-10). A capabilities READ failure keeps its own faces (the blocked
+  // guidance / the retryable banner), and pc_read_only errors keep their
+  // dedicated copy — neither ever shows the policy notice. Every write entry
+  // below ALSO gates on `canShare` (the server's own bit).
+  const spaceAccessMode = useOptionalProductSpaceContext()?.activeProductSpace?.accessMode ?? null
   const managersOnlyForMe = !isPersonalSpace
+    && spaceAccessMode !== 'read_only'
     && !isPcCapabilityBlocked(capabilityState)
     && capabilities?.role === 'member'
     && capabilities?.canShare === false
 
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
+  // Read LIVE inside the async refusal classifier (stable callbacks never go
+  // stale).
+  const isPersonalSpaceRef = React.useRef(isPersonalSpace)
+  isPersonalSpaceRef.current = isPersonalSpace
+  const spaceAccessModeRef = React.useRef(spaceAccessMode)
+  spaceAccessModeRef.current = spaceAccessMode
 
   /**
-   * POO-358 (PFC-09, review fix B3): the copy key + convergence for the
-   * confirm-dialog write handlers (delete / restore throw the KEY into the
-   * dialog's error face). ANY `pc_forbidden` WRITE invalidates the shared
-   * capability store unconditionally — the policy may have switched under us
-   * in either direction, and the store's write-through lands the refreshed
-   * verdict on every mounted reader (the read-only face + policy copy follow
-   * the NEW answer; the store keeps the previous face while the refresh
-   * runs). The immediate dialog copy stays on the shared pc_* table — the
-   * PRECISE policy copy is judged from the refreshed answer, not from the
-   * stale local snapshot.
+   * POO-358 (PFC-09, review round 2 必改 2): the refusal copy + convergence
+   * for EVERY write classifier on the page. A `pc_forbidden` WRITE
+   * invalidates the shared capability store unconditionally and AWAITS the
+   * refreshed answer; the copy is then judged by that NEW verdict:
+   * member + !canShare + a writable (non-personal, non-read-only) space →
+   * the precise 仅管理员可编辑 key; anything else (enterprise read-only, a
+   * manager viewer, a failed re-read) keeps the caller's shared pc_* table
+   * copy. `fallbackKey` lets the FACTS-side writes keep their own table.
    */
-  const pcForbiddenWriteKey = React.useCallback((error: unknown): string => {
-    if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(scopeRef.current)
-    return projectContextErrorKey(error)
+  const writeRefusalCopyKey = React.useCallback(async (error: unknown, fallbackKey: string): Promise<string> => {
+    if (!isPcError(error, 'pc_forbidden')) return fallbackKey
+    const refreshed = await refetchProjectCapabilities(scopeRef.current)
+    if (!isPersonalSpaceRef.current
+      && spaceAccessModeRef.current !== 'read_only'
+      && refreshed?.role === 'member'
+      && refreshed?.canShare === false) {
+      return 'projectContext.errors.fileEditPolicyForbidden'
+    }
+    return fallbackKey
   }, [])
+
+  /** The confirm-dialog write handlers (delete / rebuild / restore throw the
+   * KEY into the dialog's error face) — shared pc_* table fallback. */
+  const pcForbiddenWriteKey = React.useCallback(
+    (error: unknown) => writeRefusalCopyKey(error, projectContextErrorKey(error)),
+    [writeRefusalCopyKey],
+  )
 
   /** Same classifier for the FACTS-side writes (quick archive/delete) whose
    * shared table is `factsErrorKey`. */
-  const factsWriteErrorCopy = React.useCallback((error: unknown): string => {
-    if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(scopeRef.current)
-    return factsErrorKey(error)
-  }, [])
+  const factsWriteErrorCopy = React.useCallback(
+    (error: unknown) => writeRefusalCopyKey(error, factsErrorKey(error)),
+    [writeRefusalCopyKey],
+  )
 
   // UB4 (U5): consume the empty-state upload card's one-shot request — the
   // dialog opens only through the existing `setUploadOpen` once the REAL
@@ -305,16 +328,15 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   }, [uploadSignal, canShare])
 
   /**
-   * POO-358 (PFC-09, review fix B3): one write-failure classifier for the
-   * whole page. ANY `pc_forbidden` on a WRITE invalidates the shared
-   * capability store unconditionally (see pcForbiddenWriteKey) — the
-   * refreshed verdict decides the read-only face and the policy copy. The
-   * immediate toast stays on the shared pc_* table.
+   * POO-358 (PFC-09, review round 2 必改 2): one write-failure classifier for
+   * the whole page. A `pc_forbidden` toast waits for the REFRESHED answer
+   * (writeRefusalCopyKey) and names the policy ONLY when the new verdict says
+   * member+!canShare on a writable space; everything else keeps the shared
+   * pc_* table copy.
    */
-  const handleWriteFailure = React.useCallback((error: unknown) => {
-    if (isPcError(error, 'pc_forbidden')) invalidateProjectCapabilities(scopeRef.current)
-    toast.error(t(projectContextErrorKey(error)))
-  }, [t])
+  const handleWriteFailure = React.useCallback(async (error: unknown) => {
+    toast.error(t(await writeRefusalCopyKey(error, projectContextErrorKey(error))))
+  }, [writeRefusalCopyKey, t])
 
   const withBusy = async (assetId: string, write: () => Promise<PcAssetDto | null>): Promise<boolean> => {
     setBusyAssetId(assetId)
@@ -323,7 +345,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       if (updated) upsertAsset(updated)
       return true
     } catch (error) {
-      handleWriteFailure(error)
+      void handleWriteFailure(error)
       return false
     } finally {
       setBusyAssetId(null)
@@ -377,7 +399,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           upsertTrashAsset(result.asset)
           toast.success(t('projectContext.toast.trashed'))
         } catch (error) {
-          throw new Error(t(pcForbiddenWriteKey(error)))
+          throw new Error(t(await pcForbiddenWriteKey(error)))
         }
       },
     })
@@ -413,7 +435,8 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           toast.success(t('projectContext.toast.rebuildRequested'))
           void refresh()
         } catch (error) {
-          throw new Error(t(projectContextErrorKey(error)))
+          // A WRITE refusal: same refreshed-answer copy judgment as delete.
+          throw new Error(t(await pcForbiddenWriteKey(error)))
         }
       },
     })
@@ -443,7 +466,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           : t('projectContext.toast.indexRetryRequestedSlow'))
         void refresh()
       } catch (error) {
-        handleWriteFailure(error)
+        void handleWriteFailure(error)
       } finally {
         setBusyAssetId(null)
       }
@@ -675,7 +698,8 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           toast.error(t('projectContext.errors.revisionConflict'))
           void refreshTrash()
         } else {
-          toast.error(t(projectContextErrorKey(error)))
+          // A WRITE refusal: same refreshed-answer copy judgment as delete.
+          toast.error(t(await pcForbiddenWriteKey(error)))
         }
       } finally {
         setBusyAssetId(null)
@@ -861,8 +885,8 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     }).then(() => {
       toast.success(t('projectContext.toast.entryArchived'))
       factsRefresh()
-    }).catch((error: unknown) => {
-      toast.error(t(factsWriteErrorCopy(error)))
+    }).catch(async (error: unknown) => {
+      toast.error(t(await factsWriteErrorCopy(error)))
     })
   }
 
@@ -886,7 +910,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           toast.success(t('projectContext.toast.trashed'))
           factsRefresh()
         } catch (error) {
-          throw new Error(t(factsWriteErrorCopy(error)))
+          throw new Error(t(await factsWriteErrorCopy(error)))
         }
       },
     })
