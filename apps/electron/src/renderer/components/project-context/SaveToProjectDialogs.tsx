@@ -21,8 +21,7 @@ import type { UseProjectFileUploadResult } from './useProjectFileUpload'
 /**
  * POO-367 unit 1/3 — the dialog host for「保存到项目文件」(Q4-A + Q5-A;
  * the Q6-B toasts live in the controller). Mounted once at the ChatPage
- * level next to ShareToProjectDialog; it renders nothing until the upload
- * controller raises a dialog, and the entry points (turn footer, preview
+ * level; it renders nothing until the upload controller raises a dialog, and the entry points (turn footer, preview
  * card header, context menu, right-pane tab menu — later units) talk to the
  * controller, never to this component directly.
  *

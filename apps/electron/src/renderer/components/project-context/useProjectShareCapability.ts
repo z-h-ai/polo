@@ -5,9 +5,8 @@ import type { PcScope } from './useProjectAssets'
  * POO-367 unit 2/3 — the provider-side write gate behind the 保存到项目文件
  * entries: the active project scope's `canShare` capability (PFU-01), read
  * straight from `pcListCapabilities` so the entries inherit the SAME
- * authority the files page enforces. The conversation surface's existing
- * `projectShareEnabled` (= the project-session gate) stays a separate,
- * cheaper check the caller ANDs with this.
+ * authority the files page enforces. The conversation surface's session-level
+ * project gate stays a separate, cheaper check the caller ANDs with this.
  *
  * False while loading or on failure — an entry that can't prove write access
  * hides rather than promises. Re-reads on scope change; failures don't retry

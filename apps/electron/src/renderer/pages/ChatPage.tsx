@@ -42,7 +42,6 @@ import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
-import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { SaveToProjectDialogs } from '@/components/project-context/SaveToProjectDialogs'
 import { useProjectFileUpload, subscribeUploadStatus, getUploadStatusVersion, setSaveToProjectBridge } from '@/components/project-context/useProjectFileUpload'
 import { useProjectShareCapability } from '@/components/project-context/useProjectShareCapability'
@@ -632,10 +631,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // across scopes.
   const projectPaneKey = `${activeWorkspaceId ?? ''}::${sessionProductSpaceId ?? ''}`
 
-  // S-01: the message staged for "share to project". Non-null opens the
-  // dialog; a successful share lands the files and flips to the Files tab.
-  const [shareTarget, setShareTarget] = React.useState<ShareToProjectTarget | null>(null)
-
   // Journey #8: a failed local send leaves a session-scoped prompt (not a
   // message). The explicit action restores the preserved draft into the
   // composer and focuses it — re-sending stays a deliberate user act, so a
@@ -949,27 +944,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     />
   ) : null
 
-  // S-01: staging a share snapshots {text, attachments, sessionTitle} at
-  // share-click time instead of keeping the live message. ChatPage re-renders
-  // on session streaming and metadata updates; a target rebuilt per render
-  // would hand the dialog a fresh reference, re-run its init effect, and
-  // silently wipe whatever the user had already typed there (name, tags,
-  // source note). The stable snapshot keeps the dialog's edits intact.
-  const handleShareToProject = React.useCallback((message: import('../../shared/types').Message) => {
-    setShareTarget({
-      text: message.content,
-      attachments: message.attachments ?? [],
-      sessionTitle: displayTitle,
-    })
-  }, [displayTitle])
-  // POO-327: a full success keeps the user in the CONVERSATION — the toast is
-  // the confirmation and the header's 文件 icon is the visible door to the
-  // files view. (Pre-327 this flipped projectTab to 'files' and dragged the
-  // user off the chat.) Partial failures stay inside the dialog for retry.
-  const handleSharedToProject = React.useCallback((shared: import('@polo-ai/shared/protocol').PcAssetDto[]) => {
-    setShareTarget(null)
-    toast.success(t('projectContext.toast.shared', { count: shared.length }))
-  }, [t])
+  // POO-367 PFU-16: the old S-01 share staging (target state + staging/success
+  // handlers) died with the hover entry and the S-01 dialog; the new entries
+  // toast through the unit-1 upload controller.
 
   // POO-261 C7/D12 「参考了」host jumps: a referenced file lands on the files
   // view with its row highlighted; a referenced fact entry lands on the facts
@@ -1036,10 +1013,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }, [sessionId, projectScope])
   // POO-367 unit 1/3: the「保存到项目文件」upload controller — one instance
   // per chat page. It owns the dedupe/conflict/upload flow, the Q4-A + Q5-A
-  // dialog states (rendered by SaveToProjectDialogs below, next to
-  // ShareToProjectDialog) and the Q6-B toasts. The entry points themselves
-  // (turn footer / preview card header / context menu / tab menu) are wired
-  // in a later unit — they will receive `saveToProjectController`'s methods.
+  // dialog states (rendered by SaveToProjectDialogs at the page level) and
+  // the Q6-B toasts. The four entries are wired in unit 2 through
+  // SaveToProjectProvider / the module bridge.
   const saveToProjectController = useProjectFileUpload({
     scope: projectScope,
     sessionId,
@@ -1472,8 +1448,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   inputStatusBanner={inputStatusBanner}
                   compactMode={!!isCompactMode}
                   projectComposer={showProjectTabs}
-                  projectShareEnabled={showProjectTabs}
-                  onShareToProject={handleShareToProject}
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
@@ -1611,8 +1585,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               inputStatusBanner={inputStatusBanner}
               compactMode={!!isCompactMode}
               projectComposer={showProjectTabs}
-              projectShareEnabled={showProjectTabs}
-              onShareToProject={handleShareToProject}
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
@@ -1658,20 +1630,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       {/* Share-confirm dialog (first create of a public link) — lives at page
           level so it survives the header dropdown / compact drawer closing. */}
       {shareConfirmElement}
-      {projectScope && (
-        <ShareToProjectDialog
-          open={shareTarget !== null}
-          scope={projectScope}
-          sessionId={sessionId}
-          target={shareTarget}
-          onClose={() => setShareTarget(null)}
-          onShared={handleSharedToProject}
-        />
-      )}
       {/* POO-367 unit 1/3: 命名框 + 同名冲突弹窗宿主 — mounted at page level
-          (same shelf as ShareToProjectDialog) and rendered only while the
-          controller raises a dialog; the four entries wired in unit 2 talk to
-          it through SaveToProjectProvider / the module bridge. */}
+          (the old S-01 share dialog died in PFU-16) and rendered only
+          while the controller raises a dialog; the four entries wired in
+          unit 2 talk to it through SaveToProjectProvider / the module bridge. */}
       {projectScope && <SaveToProjectDialogs controller={saveToProjectController} />}
     </SaveToProjectProvider>
   )

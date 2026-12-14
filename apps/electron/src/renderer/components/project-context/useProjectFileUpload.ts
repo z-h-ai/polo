@@ -29,8 +29,8 @@ import { type PcScope } from './useProjectAssets'
  *      action and the status record removed, so no half state survives.
  *
  * Text artifacts have no file on disk: they are written through the existing
- * sanctioned attachment store (`storeAttachment`, the same channel
- * ShareToProjectDialog uses) because the upload RPC takes a PATH.
+ * sanctioned attachment store (`storeAttachment` — the same channel the
+ * removed POO-196 S-01 dialog used) because the upload RPC takes a PATH.
  * Metadata is always `source:{kind:'session'}` (Q4 备注: no source note —
  * the files page shows no provenance UI).
  *
