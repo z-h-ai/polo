@@ -308,6 +308,19 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     [writeRefusalCopyKey],
   )
 
+  /**
+   * POO-358 review round 3 (R1): the DIALOG-path classifier — the upload,
+   * batch-entry and replace submits rethrow with the judged copy key riding
+   * the error (`pcErrorCopyKey`), which `projectContextUploadErrorKey` picks
+   * up for the dialog face. A non-policy error travels UNCHANGED so the
+   * mapper's own tables (prep failures, revision conflicts, …) keep working.
+   */
+  const uploadRefusalError = React.useCallback(async (error: unknown): Promise<unknown> => {
+    if (!isPcError(error, 'pc_forbidden')) return error
+    const key = await writeRefusalCopyKey(error, projectContextErrorKey(error))
+    return Object.assign(new Error(key), { pcErrorCopyKey: key })
+  }, [writeRefusalCopyKey])
+
   // UB4 (U5): consume the empty-state upload card's one-shot request — the
   // dialog opens only through the existing `setUploadOpen` once the REAL
   // capability has spoken (`canShare`); the signal is acknowledged exactly
@@ -709,21 +722,29 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
 
   const handleUploadSubmit = async (input: AssetUploadInput) => {
     const activeScope = scopeRef.current
-    const result = await window.electronAPI.pcUploadFile({
-      workspaceId: activeScope.workspaceId,
-      productSpaceId: activeScope.productSpaceId,
-      projectId: activeScope.projectId,
-      mode: 'create',
-      filePath: input.filePath,
-      name: input.name,
-      // POO-261: the client no longer writes tags (the wire field stays for
-      // the frozen contract); every upload lands with the empty set.
-      tags: [],
-      source: input.source,
-      sizeBytes: input.sizeBytes,
-      mime: input.mime,
-      checksumSha256: input.checksumSha256,
-    })
+    let result: Awaited<ReturnType<typeof window.electronAPI.pcUploadFile>>
+    try {
+      result = await window.electronAPI.pcUploadFile({
+        workspaceId: activeScope.workspaceId,
+        productSpaceId: activeScope.productSpaceId,
+        projectId: activeScope.projectId,
+        mode: 'create',
+        filePath: input.filePath,
+        name: input.name,
+        // POO-261: the client no longer writes tags (the wire field stays for
+        // the frozen contract); every upload lands with the empty set.
+        tags: [],
+        source: input.source,
+        sizeBytes: input.sizeBytes,
+        mime: input.mime,
+        checksumSha256: input.checksumSha256,
+      })
+    } catch (error) {
+      // R1: a policy refusal awaits the refreshed answer and throws the
+      // judged copy key to the dialog; the page behind flips read-only via
+      // the store's write-through.
+      throw await uploadRefusalError(error)
+    }
     upsertAsset(result.asset)
     setUploadOpen(false)
     // published=false ⇒ the version is still processing; the status badge
@@ -737,19 +758,26 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   // and reports once, via onBatchSettled.
   const handleBatchEntrySubmit = async (input: AssetUploadInput) => {
     const activeScope = scopeRef.current
-    const result = await window.electronAPI.pcUploadFile({
-      workspaceId: activeScope.workspaceId,
-      productSpaceId: activeScope.productSpaceId,
-      projectId: activeScope.projectId,
-      mode: 'create',
-      filePath: input.filePath,
-      name: input.name,
-      tags: [],
-      source: input.source,
-      sizeBytes: input.sizeBytes,
-      mime: input.mime,
-      checksumSha256: input.checksumSha256,
-    })
+    let result: Awaited<ReturnType<typeof window.electronAPI.pcUploadFile>>
+    try {
+      result = await window.electronAPI.pcUploadFile({
+        workspaceId: activeScope.workspaceId,
+        productSpaceId: activeScope.productSpaceId,
+        projectId: activeScope.projectId,
+        mode: 'create',
+        filePath: input.filePath,
+        name: input.name,
+        tags: [],
+        source: input.source,
+        sizeBytes: input.sizeBytes,
+        mime: input.mime,
+        checksumSha256: input.checksumSha256,
+      })
+    } catch (error) {
+      // R1: same dialog-copy judgment as the single upload (the batch row
+      // shows the judged key; a refusal mid-batch also flips the page).
+      throw await uploadRefusalError(error)
+    }
     upsertAsset(result.asset)
   }
 
@@ -762,7 +790,14 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
 
   const handleReplaceSubmit = async (input: import('@polo-ai/shared/protocol').PcUploadFileInput) => {
     const activeScope = scopeRef.current
-    const result = await window.electronAPI.pcUploadFile({ ...input, workspaceId: activeScope.workspaceId, productSpaceId: activeScope.productSpaceId, projectId: activeScope.projectId })
+    let result: Awaited<ReturnType<typeof window.electronAPI.pcUploadFile>>
+    try {
+      result = await window.electronAPI.pcUploadFile({ ...input, workspaceId: activeScope.workspaceId, productSpaceId: activeScope.productSpaceId, projectId: activeScope.projectId })
+    } catch (error) {
+      // R1: same dialog-copy judgment as the upload (the replace dialog
+      // shows the judged key; the page behind flips read-only).
+      throw await uploadRefusalError(error)
+    }
     upsertAsset(result.asset)
     setReplaceAsset(null)
     toast.success(t(result.published ? 'projectContext.toast.replaced' : 'projectContext.toast.replaceProcessing'))

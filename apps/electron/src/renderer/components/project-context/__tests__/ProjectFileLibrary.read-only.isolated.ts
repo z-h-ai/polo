@@ -171,6 +171,10 @@ interface ReadOnlyHarness {
   trashCalls: Array<Record<string, unknown>>
   trashFailuresLeft: number
   listCapabilitiesCalls: number
+  uploadCalls: number
+  uploadFailuresLeft: number
+  dialogPaths: string[][]
+  fileBodies: Record<string, Uint8Array>
 }
 
 function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness {
@@ -186,6 +190,10 @@ function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness 
     trashCalls: [],
     trashFailuresLeft: 0,
     listCapabilitiesCalls: 0,
+    uploadCalls: 0,
+    uploadFailuresLeft: 0,
+    dialogPaths: [],
+    fileBodies: {},
     ...overrides,
   }
   const entryById = (id: unknown) => harness.entries.find((candidate) => candidate.id === id)
@@ -196,6 +204,24 @@ function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness 
         harness.listCapabilitiesCalls += 1
         return { ...harness.caps }
       },
+      pcUploadFile: async () => {
+        harness.uploadCalls += 1
+        if (harness.uploadFailuresLeft > 0) {
+          harness.uploadFailuresLeft -= 1
+          // The policy switch landed admin-side: the fresh capability read
+          // that follows the refusal answers the NEW verdict.
+          harness.caps = { ...harness.caps, canShare: false }
+          throw Object.assign(new Error('policy refuses'), { code: 'pc_forbidden' })
+        }
+        return { asset: assetFixture({ id: `up-${harness.uploadCalls}`, status: 'active' }), published: true }
+      },
+      openFileDialog: async () => harness.dialogPaths.shift() ?? [],
+      readFileBinary: async (path: string) => {
+        const bytes = harness.fileBodies[path]
+        if (!bytes) throw new Error('not found')
+        return bytes
+      },
+      getFilePath: (file: File) => `/picked/${file.name}`,
       pcListAssets: async (input: Record<string, unknown>) => {
         if (input.view === 'trash') return { assets: [], canManage: false }
         return { assets: harness.assets.map((row) => ({ ...row })), nextCursor: undefined, canManage: false }
@@ -476,6 +502,62 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     // POLICY notice stays absent (N1).
     await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
     expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
+  })
+
+  // Review round 3 (R1): the UPLOAD dialog path — a stale-everyone upload
+  // refused with pc_forbidden shows the PRECISE policy copy in the dialog
+  // face while the page behind flips read-only (write-through).
+  it('R1: a refused UPLOAD shows the precise policy copy in the dialog and flips the page read-only', async () => {
+    const harness = makeHarness()
+    harness.caps = { ...harness.caps, canShare: true }
+    harness.uploadFailuresLeft = 1
+    renderLibrary(harness)
+    await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
+
+    // Open the upload dialog and prepare a small file (real pick machinery).
+    fireEvent.click(screen.getByTestId('pc-upload-button'))
+    await waitFor(() => expect(screen.getByTestId('pc-upload-form')).toBeTruthy())
+    harness.dialogPaths.push(['/tmp/late-upload.md'])
+    harness.fileBodies['/tmp/late-upload.md'] = new TextEncoder().encode('# late upload')
+    fireEvent.click(screen.getByTestId('pc-upload-pick'))
+    await screen.findByTestId('pc-upload-file-summary')
+
+    const capabilitiesBeforeUpload = harness.listCapabilitiesCalls
+    fireEvent.click(screen.getByTestId('pc-upload-submit'))
+
+    // The dialog face names the POLICY, never the generic no-permission line.
+    const dialogError = await screen.findByTestId('pc-upload-error')
+    await waitFor(() => expect(dialogError.textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden')))
+    expect(dialogError.textContent).not.toContain(i18n.t('projectContext.errors.forbidden'))
+    // The refusal forced a FRESH capability read, and its canShare=false
+    // answer flipped the page behind the dialog — no reload.
+    expect(harness.listCapabilitiesCalls).toBeGreaterThan(capabilitiesBeforeUpload)
+    await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
+    expect(screen.getByTestId('pc-readonly-notice')).toBeTruthy()
+  })
+
+  // Review round 3 (R1): the REPLACE dialog path — same judgment, same flip.
+  it('R1: a refused REPLACE shows the precise policy copy in the dialog and flips the page read-only', async () => {
+    const harness = makeHarness()
+    harness.caps = { ...harness.caps, canShare: true }
+    harness.uploadFailuresLeft = 1
+    renderLibrary(harness)
+    await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
+
+    fireEvent.click(screen.getByTestId('pc-asset-menu-f-1'))
+    fireEvent.click(screen.getByTestId('pc-asset-action-replace-f-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-replace-dialog')).toBeTruthy())
+    harness.dialogPaths.push(['/tmp/replacement.md'])
+    harness.fileBodies['/tmp/replacement.md'] = new TextEncoder().encode('# replacement')
+    fireEvent.click(screen.getByTestId('pc-replace-pick'))
+    await screen.findByTestId('pc-replace-file-summary')
+
+    fireEvent.click(screen.getByTestId('pc-replace-submit'))
+
+    const dialogError = await screen.findByTestId('pc-replace-error')
+    await waitFor(() => expect(dialogError.textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden')))
+    await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
+    expect(screen.getByTestId('pc-readonly-notice')).toBeTruthy()
   })
 
   it('PFC-10: invalidation + refetch on the SAME mount restores the write entries when the policy returns to everyone', async () => {
