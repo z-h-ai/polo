@@ -40,6 +40,7 @@ import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
 import type { PlatformServices } from '../../runtime/platform'
 import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs, realpathDirs } from '@polo-ai/server-core/handlers'
+import { resolveBranchSessionFileFallback } from '../../sessions/branch-session-files'
 import { MarkItDown } from 'markitdown-js'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
@@ -706,12 +707,31 @@ async function writePrivateSessionArtifact(
   await handle.close()
 }
 
+/**
+ * POO-359: `validateFilePath`, plus the read-only legacy-branch fallback.
+ *
+ * `validateFilePath` itself does NOT fail on a missing file — the ENOENT
+ * surfaces later at `readFile`. So after validation this checks existence:
+ * when the path is missing AND sits inside a session content dir, the
+ * ancestor chain (`branchFromSessionPath`) of a branch created before
+ * POO-359 content copying may still hold the file. The fallback candidate is
+ * re-run through the FULL gate (`validateFilePath`: containment, sensitive
+ * list, realpath) — this widens what resolves, never what is authorized.
+ */
+async function validateFilePathWithBranchFallback(path: string, allowedDirs: string[]): Promise<string> {
+  const safePath = await validateFilePath(path, allowedDirs)
+  if (existsSync(safePath)) return safePath
+  const fallback = resolveBranchSessionFileFallback(safePath, allowedDirs)
+  if (!fallback) return safePath // keep the caller's original ENOENT behavior
+  return validateFilePath(fallback, allowedDirs)
+}
+
 export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): void {
   // Read a file (with path validation to prevent traversal attacks)
   server.handle(RPC_CHANNELS.file.READ, async (ctx, path: string) => {
     try {
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-      const safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
+      const safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
       const content = await readFile(safePath, 'utf-8')
       return content
     } catch (error) {
@@ -731,7 +751,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
   server.handle(RPC_CHANNELS.file.READ_DATA_URL, async (ctx, path: string) => {
     try {
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-      const safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
+      const safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
       const ext = safePath.split('.').pop()?.toLowerCase() ?? ''
 
       // POO-304 (D9): no Chromium codec for these — transcode to a JPEG the
@@ -790,7 +810,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
   server.handle(RPC_CHANNELS.file.READ_PREVIEW_DATA_URL, async (ctx, path: string, maxSize = 64) => {
     try {
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-      const safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
+      const safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
       const size = Number.isFinite(maxSize) ? Math.max(16, Math.min(256, Math.floor(maxSize))) : 64
       const preview = await deps.platform.imageProcessor.process(safePath, {
         resize: { width: size, height: size },
@@ -810,7 +830,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
   server.handle(RPC_CHANNELS.file.READ_BINARY, async (ctx, path: string) => {
     try {
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-      const safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
+      const safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
       const buffer = await readFile(safePath)
       // Return as Uint8Array (serializes to ArrayBuffer over IPC)
       return new Uint8Array(buffer)
@@ -831,7 +851,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
     const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
     let safePath: string
     try {
-      safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
+      safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
     } catch (validationError) {
       deps.platform.logger.warn(
         'extractDocumentText: path validation refused:',
@@ -891,7 +911,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
   server.handle(RPC_CHANNELS.file.READ_ATTACHMENT, async (ctx, path: string) => {
     try {
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-      const safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
+      const safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
       // Use shared utility that handles file type detection, encoding, etc.
       const attachment = await readFileAttachment(safePath)
       if (!attachment) return null

@@ -60,6 +60,7 @@ import {
 import { i18n } from '@polo-ai/shared/i18n'
 import {
   resolvePreviewableFilePath,
+  resolveBranchSessionFileFallback,
   type PreviewableFilePathResolution,
 } from '@polo-ai/server-core/handlers'
 import { basename, dirname } from 'node:path'
@@ -1022,7 +1023,22 @@ export class BrowserAreaManager {
       // sandbox viewer handles it.
       return { ok: false, reason: 'missing' }
     }
-    return resolvePreviewableFilePath(requestedPath, scopeDirs)
+    const resolution = resolvePreviewableFilePath(requestedPath, scopeDirs)
+    // POO-359: branches created before branch content copying hold only the
+    // remapped references — resolve the same relative file from the ancestor
+    // chain so an old branch's links still open. The candidate re-runs the
+    // FULL preview decision (containment, sensitive list, renderScope), so
+    // this widens what resolves, never what is authorized. Same-name
+    // candidate recovery (openMissingPath) stays upstream of this: it only
+    // runs when the resolution is still `missing` here.
+    if (!resolution.ok && resolution.reason === 'missing') {
+      const fallback = resolveBranchSessionFileFallback(requestedPath, scopeDirs)
+      if (fallback) {
+        const fallbackResolution = resolvePreviewableFilePath(fallback, scopeDirs)
+        if (fallbackResolution.ok) return fallbackResolution
+      }
+    }
+    return resolution
   }
 
   /**
