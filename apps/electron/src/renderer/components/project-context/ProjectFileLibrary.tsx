@@ -1263,16 +1263,14 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             )}
 
             {/* POO-368 rule 13⑦: the revalidation failed but the kept data
-                stays — the inline staleness bar with the retry. (文案注记:
-                「列表可能不是最新」/「重试」的 i18n key 归 U1 补——此处按派工单
-                先写死中文。) */}
+                stays — the inline staleness bar with the retry. */}
             {(staleError || facts.staleError) && (
               <div
                 className="flex flex-wrap items-center gap-2 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600"
                 role="status"
                 data-testid="pc-stale-banner"
               >
-                <span className="flex-1">列表可能不是最新 ·</span>
+                <span className="flex-1">{t('projectContext.library.staleListTitle')} ·</span>
                 <Button
                   variant="ghost"
                   className="h-6 px-2 text-[12px] text-amber-600"
@@ -1282,7 +1280,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                     facts.staleError?.retry()
                   }}
                 >
-                  重试
+                  {t('projectContext.library.retry')}
                 </Button>
               </div>
             )}
