@@ -34,6 +34,10 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // the per-turn context-on-demand flag (default false, fail closed; the
     // Claude adapter never passes it, so its toolset is unchanged).
     includeLoadTools: options?.includeLoadTools,
+    // POO-356 Plan A Step 3a: the use_tool dispatcher entry — pass-through of
+    // the same fail-closed flag (default false; the Claude adapter never
+    // passes it, so its toolset is unchanged).
+    includeUseTool: options?.includeUseTool,
     // POO-104 model-side component index: default to the host runtime
     // registry (builtin catalog until third-party installs exist); an explicit
     // renderUiCatalog option wins.

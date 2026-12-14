@@ -87,6 +87,11 @@ export const CLAUDE_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'call_llm',
   'spawn_session',
   'browser_tool',
+  // POO-356 Plan A Step 3a: the use_tool dispatcher entry is Pi-side only —
+  // the canonical registry declares it as a backend tool (parity guard), but
+  // the Claude adapter never passes includeUseTool so the tool is never
+  // VISIBLE here and needs no adapter wiring.
+  'use_tool',
   // POO-286: main-assistant host tools — desktop-executed via the
   // executeAssistantHostTool thin wrappers (see getSessionScopedTools). The
   // canonical registry declares them as backend tools, so the parity guard

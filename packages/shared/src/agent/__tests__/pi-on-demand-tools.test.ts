@@ -57,8 +57,11 @@ import { shouldPromptInAskMode } from '../core/pre-tool-use.ts';
 import { PermissionManager } from '../core/permission-manager.ts';
 import { getModels } from '@mariozechner/pi-ai';
 
-const { PiAgent, resolvePiModelApi, extractMentionedSessionTools, extractPreloadScannableText, formatActiveToolsHint, buildTurnUserMessage } = await import('../pi-agent.ts');
+const { PiAgent, resolvePiModelApi, resolveContextOnDemandForModel, resolveContextOnDemandMode, extractMentionedSessionTools, extractPreloadScannableText, formatActiveToolsHint, buildTurnUserMessage } = await import('../pi-agent.ts');
 type PiAgentType = import('../pi-agent.ts').PiAgent;
+type PiRuntimeModelApiHint = import('../pi-agent.ts').PiRuntimeModelApiHint;
+type PiOnDemandMode = import('../pi-agent.ts').PiOnDemandMode;
+type ContextOnDemandSetting = import('../../config/storage.ts').ContextOnDemandSetting;
 
 const PI_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'pi-agent.ts'), 'utf-8');
 const BASE_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'base-agent.ts'), 'utf-8');
@@ -66,6 +69,7 @@ const BASE_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'base-agent.t
 const PREFIX = 'mcp__session__';
 const LOAD_TOOLS = `${PREFIX}load_tools`;
 const REQUEST_USER_INPUT = `${PREFIX}request_user_input`;
+const USE_TOOL = `${PREFIX}use_tool`;
 
 // ---------------------------------------------------------------------------
 // Agent fixture
@@ -201,7 +205,9 @@ describe('extractMentionedSessionTools', () => {
     // The identifier occurs exactly three times: the declaration, the gated
     // assignment and the hand-off into the user-message builder.
     expect(PI_AGENT_SOURCE.match(/onDemandActiveToolsHint/g)).toHaveLength(3);
-    expect(PI_AGENT_SOURCE).toContain('const userMessage = buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint);');
+    // POO-357 Step 3b: the dispatcher <preloaded_tool_schemas> block is the
+    // 4th trailing part of the same builder (zero bytes outside dispatcher mode).
+    expect(PI_AGENT_SOURCE).toContain('const userMessage = buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint, onDemandPreloadedSchemasBlock);');
   });
 
   it('CTX-04 follow-up: the turn user message carries the hint LAST, and an empty hint contributes no bytes', () => {
@@ -219,6 +225,26 @@ describe('extractMentionedSessionTools', () => {
     expect(withHint.endsWith(hint)).toBe(true);
     expect(withHint.endsWith('\n')).toBe(false);
     expect(withHint.split('\n\n').at(-1)).toBe(hint);
+  });
+
+  it('POO-357 Step 3b: the <preloaded_tool_schemas> block rides AFTER the hint, and both empty parts contribute zero bytes', () => {
+    const block = [
+      '<preloaded_tool_schemas>',
+      'Tool schemas preloaded for this turn (call via mcp__session__use_tool({ name: "<name>", arguments: { ... } }) without calling load_tools again):',
+      '',
+      '### render_ui',
+    ].join('\n');
+    // Native mode (hint only): the 4th part defaults to empty — zero bytes.
+    expect(buildTurnUserMessage([], '你好', 'hint')).toBe('你好\n\nhint');
+    expect(buildTurnUserMessage([], '你好', 'hint', '')).toBe('你好\n\nhint');
+    // Dispatcher mode (empty hint + schema block): attachments → message →
+    // block; the block is the very LAST bytes of the message.
+    const withBlock = buildTurnUserMessage(['[Attached image: a.png]'], '用 render_ui 画卡片', '', block);
+    expect(withBlock).toBe(`[Attached image: a.png]\n\n用 render_ui 画卡片\n\n${block}`);
+    expect(withBlock.endsWith(block)).toBe(true);
+    expect(withBlock.endsWith('\n')).toBe(false);
+    // The empty hint never leaves a stray separator between message and block.
+    expect(withBlock).not.toContain('画卡片\n\n\n');
   });
 
   it('BaseAgent.chat passes only user text + explicit skill texts as mentionScanTexts (review item 2)', () => {
@@ -275,13 +301,383 @@ describe('resolvePiModelApi + isPiApiSupportedByInterceptor', () => {
     expect(isPiApiSupportedByInterceptor(undefined)).toBe(false);
   });
 
-  it('the instance gate combines switch + supported API', () => {
+  it('the instance gates route the tri-state through resolveCurrentOnDemandMode (POO-354 + POO-357 Step 3b)', () => {
     // makeAgent patches isOnDemandContextActive itself; the real wiring is
-    // covered by the composition: getContextOnDemandEnabled() &&
-    // isPiApiSupportedByInterceptor(resolveCurrentPiModelApi()). Assert the
-    // source keeps both conjuncts wired.
-    expect(PI_AGENT_SOURCE).toContain('getContextOnDemandEnabled()');
-    expect(PI_AGENT_SOURCE).toMatch(/isOnDemandContextActive\(\): boolean \{\s*\n\s*return getContextOnDemandEnabled\(\)\s*\n\s*&& isPiApiSupportedByInterceptor\(this\.resolveCurrentPiModelApi\(\)\);/);
+    // covered by the POO-354/357 composition: the resolved tri-state setting
+    // plus the current runtime/model feed the pure tri-state mode router, and
+    // BOTH gates (flow + dispatcher) derive from that single mode.
+    expect(PI_AGENT_SOURCE).toContain('setting: getContextOnDemandSetting(),');
+    expect(PI_AGENT_SOURCE).toMatch(/resolveCurrentOnDemandMode\(\): PiOnDemandMode \{\s*\n\s*return resolveContextOnDemandMode\(\{\s*\n\s*setting: getContextOnDemandSetting\(\),\s*\n\s*runtime: getBackendRuntime\(this\.config\),\s*\n\s*modelId: this\.getModel\(\),\s*\n\s*\}\);/);
+    expect(PI_AGENT_SOURCE).toMatch(/isOnDemandContextActive\(\): boolean \{\s*\n\s*return this\.resolveCurrentOnDemandMode\(\) !== 'off';/);
+    expect(PI_AGENT_SOURCE).toMatch(/isUseToolDispatcherActive\(\): boolean \{\s*\n\s*return this\.resolveCurrentOnDemandMode\(\) === 'dispatcher';/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. POO-354 — provider-aware tri-state routing (pure unit tests)
+// ---------------------------------------------------------------------------
+
+describe('resolveContextOnDemandForModel (POO-354 provider-aware routing)', () => {
+  /** polo-space-style managed runtime: one custom endpoint, openai auth provider. */
+  const managed = (api = 'openai-completions'): PiRuntimeModelApiHint => ({
+    customEndpoint: { api },
+    piAuthProvider: 'openai',
+    baseUrl: 'http://127.0.0.1:12345/v1',
+  });
+
+  it('setting gate: only true / "auto" may proceed', () => {
+    expect(resolveContextOnDemandForModel({ setting: false, runtime: managed(), modelId: 'deepseek-chat' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: false, runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-v4-pro' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: null as unknown as ContextOnDemandSetting, runtime: managed(), modelId: 'deepseek-chat' })).toBe(false);
+  });
+
+  it('interceptor-API gate applies to BOTH true and "auto" (google / bedrock never activate)', () => {
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro' })).toBe(false);
+    // A REAL catalog-resolvable bedrock model (so the gate — not an
+    // unresolvable id — is what rejects it): every amazon-bedrock model speaks
+    // bedrock-converse-stream, which the interceptor does not support.
+    const bedrockModel = getModels('amazon-bedrock')[0]!.id;
+    expect(resolvePiModelApi({ piAuthProvider: 'amazon-bedrock' }, `pi/${bedrockModel}`)).toBe('bedrock-converse-stream');
+    expect(isPiApiSupportedByInterceptor('bedrock-converse-stream')).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'amazon-bedrock' }, modelId: `pi/${bedrockModel}` })).toBe(false);
+  });
+
+  it('polo-space-* managed connection: verified DeepSeek leaves are on under "auto"', () => {
+    for (const model of ['deepseek-chat', 'deepseek-flash', 'deepseek-reasoner', 'deepseek-v4-pro']) {
+      expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: model })).toBe(true);
+    }
+  });
+
+  it('polo-space-* managed connection: GLM family routes to the fixed-header dispatcher (POO-357 Step 3b)', () => {
+    // Plan A Step 3b (GO_V1): GLM invalidates the prompt cache on mid-turn
+    // header expansion, so 'auto' routes the family to the spike-validated
+    // fixed-header use_tool dispatcher instead of failing closed.
+    for (const model of ['glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3', 'chatglm-6b']) {
+      expect(resolveContextOnDemandMode({ setting: 'auto', runtime: managed(), modelId: model })).toBe('dispatcher');
+      expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: model })).toBe(true);
+    }
+    // Non-GLM unverified ids stay fail-closed 'off'.
+    for (const model of ['unlisted-model', 'gpt-5', 'claude-sonnet-4-5', 'MiniMax-M2.7']) {
+      expect(resolveContextOnDemandMode({ setting: 'auto', runtime: managed(), modelId: model })).toBe('off');
+      expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: model })).toBe(false);
+    }
+    // Distilled variants are not first-party DeepSeek — still 'off' under 'auto'.
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: managed(), modelId: 'deepseek-r1-distill-llama-70b' })).toBe('off');
+  });
+
+  it('polo-space-* managed connection: verified DeepSeek leaves route NATIVE (header-tail, not dispatcher)', () => {
+    for (const model of ['deepseek-chat', 'deepseek-flash', 'deepseek-reasoner', 'deepseek-v4-pro']) {
+      expect(resolveContextOnDemandMode({ setting: 'auto', runtime: managed(), modelId: model })).toBe('native');
+    }
+  });
+
+  it('pi_compat custom endpoint: deepseek/deepseek-chat is on for both endpoint APIs', () => {
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'deepseek/deepseek-chat' })).toBe('native');
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: managed('openai-completions'), modelId: 'deepseek/deepseek-chat' })).toBe('native');
+  });
+
+  it('pi_compat custom endpoint: the z-ai GLM vendor path routes to the dispatcher; multi-segment unverified ids, MiniMax and Claude fail closed', () => {
+    // POO-357 Step 3b: 'z-ai' is the first-party Z.ai gateway prefix — the
+    // gateway may serve any GLM family member, so the whole vendor path takes
+    // the fixed-header dispatcher route.
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'z-ai/glm-5.3-flash' })).toBe('dispatcher');
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'z-ai/glm-5.3-flash' })).toBe(true);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('openai-completions'), modelId: 'accounts/fireworks/models/deepseek-v3' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'MiniMax-M2.7' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'claude-sonnet-4-5' })).toBe(false);
+  });
+
+  it('standard Pi connection: deepseek auth provider + a catalog-resolvable verified DeepSeek model is on', () => {
+    // pi/deepseek-v4-pro / deepseek-v4-flash resolve to openai-completions via
+    // the SDK catalog — the real catalog-backed DeepSeek models.
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-v4-pro' })).toBe('native');
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: { piAuthProvider: 'deepseek' }, modelId: 'deepseek-v4-flash' })).toBe('native');
+  });
+
+  it('standard Pi connection: a DeepSeek leaf the SDK catalog cannot resolve fails closed at the interceptor gate', () => {
+    // 'deepseek-chat' is NOT in the @mariozechner/pi-ai catalog for provider
+    // 'deepseek' (only deepseek-v4-pro / deepseek-v4-flash), so the Pi API is
+    // unresolvable and the interceptor gate — which applies to both true and
+    // 'auto' — fails closed, even though the leaf name itself looks verified.
+    expect(resolvePiModelApi({ piAuthProvider: 'deepseek' }, 'pi/deepseek-chat')).toBeUndefined();
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-chat' })).toBe(false);
+  });
+
+  it('standard Pi connection: anthropic / openrouter stay fail-closed; the first-party zai GLM gateway routes to the dispatcher (POO-357 Step 3b)', () => {
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'anthropic' }, modelId: 'pi/claude-sonnet-4-5' })).toBe(false);
+    // Third-party GLM listings on openrouter are NOT the first-party gateway:
+    // unverified relay → 'off' under 'auto' (explicit `true` would dispatcher it).
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/z-ai/glm-5' })).toBe('off');
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/deepseek/deepseek-chat' })).toBe('off');
+    // glm-5.1 DOES resolve to openai-completions in the zai catalog — the
+    // first-party GLM gateway takes the fixed-header dispatcher route.
+    expect(resolveContextOnDemandMode({ setting: 'auto', runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1' })).toBe('dispatcher');
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1' })).toBe(true);
+  });
+
+  it('Branch A aligns strictly with resolvePiModelApi: a customEndpoint without an api falls through to Branch B', () => {
+    // resolvePiModelApi only honors customEndpoint when `api` is set; here the
+    // openrouter catalog resolves the model (gate passes), so Branch B — not
+    // Branch A — must decide: provider 'openrouter' is not 'deepseek' → off.
+    expect(resolvePiModelApi({ customEndpoint: { api: undefined }, piAuthProvider: 'openrouter' }, 'deepseek/deepseek-chat')).toBe('openai-completions');
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { customEndpoint: { api: undefined }, piAuthProvider: 'openrouter' }, modelId: 'deepseek/deepseek-chat' })).toBe(false);
+  });
+
+  it('explicit true routes GLM to the dispatcher and everything else NATIVE on an interceptor-supported API', () => {
+    // POO-357 Step 3b: explicit `true` must NEVER re-enable GLM's native
+    // mid-turn header mutation — the family goes to the fixed-header
+    // dispatcher (mode 'dispatcher'), while the boolean view stays `true`.
+    expect(resolveContextOnDemandMode({ setting: true, runtime: managed(), modelId: 'glm-5.3-flash' })).toBe('dispatcher');
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: managed(), modelId: 'glm-5.3-flash' })).toBe(true);
+    // Explicit true on ANY GLM listing with a supported API (openrouter relay):
+    expect(resolveContextOnDemandMode({ setting: true, runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/z-ai/glm-5' })).toBe('dispatcher');
+    // pi/glm-5.1 resolves via the zai catalog (glm-4.5 itself is not in it,
+    // so `pi/glm-4.5` fails closed at the interceptor gate even with true).
+    expect(resolveContextOnDemandMode({ setting: true, runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1' })).toBe('dispatcher');
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-4.5' })).toBe(false);
+    // Explicit true on non-GLM models keeps the POO-354 NATIVE shape.
+    expect(resolveContextOnDemandMode({ setting: true, runtime: managed(), modelId: 'gpt-5' })).toBe('native');
+    expect(resolveContextOnDemandMode({ setting: true, runtime: managed(), modelId: 'claude-sonnet-4-5' })).toBe('native');
+    expect(resolveContextOnDemandMode({ setting: true, runtime: managed(), modelId: 'deepseek-chat' })).toBe('native');
+    // Distilled variants are non-GLM → explicit true gives NATIVE.
+    expect(resolveContextOnDemandMode({ setting: true, runtime: managed(), modelId: 'deepseek-r1-distill-llama-70b' })).toBe('native');
+  });
+
+  it('malformed model ids fail closed under "auto"', () => {
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: '' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: 'deepseek//chat' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: 'pi/' })).toBe(false);
+    // Explicit `true` preserves the POO-354 behavior on malformed ids: they
+    // are not GLM-shaped, so the override still activates — as NATIVE.
+    expect(resolveContextOnDemandMode({ setting: true, runtime: managed(), modelId: '' })).toBe('native');
+    expect(resolveContextOnDemandMode({ setting: true, runtime: managed(), modelId: 'deepseek//chat' })).toBe('native');
+  });
+
+  it('model-id normalization boundaries (customEndpoint under "auto")', () => {
+    // Branch A (custom endpoint) answers after the interceptor gate, so these
+    // expectations are pure Steps 3-7 (normalization / GLM detect / denylist /
+    // allowlist). POO-357 Step 3b: GLM-shaped ids route to the dispatcher
+    // instead of failing closed.
+    const route = (modelId: string) =>
+      resolveContextOnDemandMode({ setting: 'auto', runtime: managed(), modelId });
+    const routeBool = (modelId: string) =>
+      resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId });
+
+    // 'native': case-insensitive `pi/` strip + lowercase normalization, 2 segments.
+    expect(route('PI/DeepSeek/DeepSeek-Chat')).toBe('native');
+    // 'native': digit boundary of the DeepSeek leaf pattern (`deepseek` + digit).
+    expect(route('deepseek2')).toBe('native');
+
+    // 'off': only ONE `pi/` transport prefix is stripped — the second `pi`
+    // segment is an unverified vendor, not part of the prefix.
+    expect(route('pi/pi/deepseek')).toBe('off');
+    // 'off': empty segments are malformed.
+    expect(route('deepseek-chat/')).toBe('off');
+    expect(route('/deepseek-chat')).toBe('off');
+    // 'dispatcher': a GLM leaf inside an otherwise DeepSeek-shaped path — the
+    // family detection wins over the vendor shape (POO-357 Step 3b; was a
+    // POO-354 denylist 'off').
+    expect(route('deepseek/glm-5')).toBe('dispatcher');
+    // 'dispatcher': the GLM vendor prefixes ARE the Z.ai gateway — the whole
+    // path routes like GLM even over a DeepSeek leaf (was POO-354 'off').
+    expect(route('z-ai/deepseek')).toBe('dispatcher');
+    expect(route('zhipu/deepseek-chat')).toBe('dispatcher');
+    expect(route('zhipuai/deepseek-chat')).toBe('dispatcher');
+    // 'dispatcher': GLM leaf digit boundary (`glm` + digit).
+    expect(route('glm5')).toBe('dispatcher');
+    // The boolean view follows: every dispatcher route is "on".
+    for (const id of ['deepseek/glm-5', 'z-ai/deepseek', 'zhipu/deepseek-chat', 'zhipuai/deepseek-chat', 'glm5']) {
+      expect(routeBool(id)).toBe(true);
+    }
+    // 'off': the DeepSeek leaf must START the leaf segment.
+    expect(route('my-deepseek')).toBe('off');
+  });
+
+  it('POO-357 full mode matrix (setting × runtime × model family)', () => {
+    const managedRuntime = managed();
+    const cases: Array<{
+      setting: ContextOnDemandSetting;
+      runtime: PiRuntimeModelApiHint;
+      modelId: string;
+      mode: PiOnDemandMode;
+    }> = [
+      // ── polo-space-* managed endpoint (customEndpoint openai-completions) ──
+      { setting: 'auto', runtime: managedRuntime, modelId: 'glm-5.3-flash', mode: 'dispatcher' },
+      { setting: 'auto', runtime: managedRuntime, modelId: 'z-ai/glm-5.3-flash', mode: 'dispatcher' },
+      { setting: 'auto', runtime: managedRuntime, modelId: 'chatglm-6b', mode: 'dispatcher' },
+      { setting: 'auto', runtime: managedRuntime, modelId: 'deepseek-chat', mode: 'native' },
+      { setting: true, runtime: managedRuntime, modelId: 'glm-5.3-flash', mode: 'dispatcher' },
+      { setting: true, runtime: managedRuntime, modelId: 'deepseek-chat', mode: 'native' },
+      { setting: true, runtime: managedRuntime, modelId: 'unlisted-model', mode: 'native' },
+      { setting: false, runtime: managedRuntime, modelId: 'glm-5.3-flash', mode: 'off' },
+      { setting: false, runtime: managedRuntime, modelId: 'deepseek-chat', mode: 'off' },
+      // ── pi_compat (customEndpoint anthropic-messages) ──
+      { setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'glm-5.3', mode: 'dispatcher' },
+      { setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'deepseek/deepseek-chat', mode: 'native' },
+      // ── standard Pi: deepseek provider ──
+      { setting: 'auto', runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-v4-pro', mode: 'native' },
+      { setting: true, runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-v4-pro', mode: 'native' },
+      { setting: false, runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-v4-pro', mode: 'off' },
+      // ── standard Pi: first-party zai GLM gateway ──
+      { setting: 'auto', runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1', mode: 'dispatcher' },
+      { setting: true, runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1', mode: 'dispatcher' },
+      { setting: false, runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1', mode: 'off' },
+      // ── standard Pi: third-party relays / other providers fail closed under 'auto' ──
+      { setting: 'auto', runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/z-ai/glm-5', mode: 'off' },
+      { setting: 'auto', runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/deepseek/deepseek-chat', mode: 'off' },
+      { setting: true, runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/deepseek/deepseek-chat', mode: 'native' },
+      { setting: true, runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/z-ai/glm-5', mode: 'dispatcher' },
+      { setting: 'auto', runtime: { piAuthProvider: 'anthropic' }, modelId: 'pi/claude-sonnet-4-5', mode: 'off' },
+      { setting: true, runtime: { piAuthProvider: 'anthropic' }, modelId: 'pi/claude-sonnet-4-5', mode: 'native' },
+      // ── interceptor-unsupported APIs (google / bedrock) never activate ──
+      { setting: 'auto', runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro', mode: 'off' },
+      { setting: true, runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro', mode: 'off' },
+      { setting: 'auto', runtime: { piAuthProvider: 'amazon-bedrock' }, modelId: `pi/${getModels('amazon-bedrock')[0]!.id}`, mode: 'off' },
+      { setting: true, runtime: { piAuthProvider: 'amazon-bedrock' }, modelId: `pi/${getModels('amazon-bedrock')[0]!.id}`, mode: 'off' },
+      // ── malformed ids: 'auto' off, explicit true native (POO-354 preserved) ──
+      { setting: 'auto', runtime: managedRuntime, modelId: '', mode: 'off' },
+      { setting: true, runtime: managedRuntime, modelId: '', mode: 'native' },
+      { setting: 'auto', runtime: managedRuntime, modelId: 'deepseek//chat', mode: 'off' },
+      { setting: true, runtime: managedRuntime, modelId: 'deepseek//chat', mode: 'native' },
+    ];
+    for (const tc of cases) {
+      expect(resolveContextOnDemandMode({ setting: tc.setting, runtime: tc.runtime, modelId: tc.modelId })).toBe(tc.mode);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2c. POO-357 — mid-session switching across ALL THREE modes on one PiAgent
+// ---------------------------------------------------------------------------
+
+describe('mid-session switching across native / dispatcher / off (POO-357 Step 3b)', () => {
+  /** polo-space-style managed runtime: DeepSeek and GLM share one endpoint. */
+  const AUTO_RUNTIME: PiRuntimeModelApiHint = {
+    customEndpoint: { api: 'openai-completions' },
+    piAuthProvider: 'openai',
+    baseUrl: 'http://127.0.0.1:12345/v1',
+  };
+
+  function makeAutoAgent(model: string): PiAgentType {
+    const config = createMockBackendConfig({
+      provider: 'pi' as any,
+      model,
+      isHeadless: true,
+      workspace: createMockWorkspace({ rootPath: '/tmp/pi-on-demand-auto-switch' }),
+    });
+    const agent = new PiAgent(config) as PiAgentType;
+    // Same stubbing contract as makeAgent, but BOTH instance gates run the
+    // REAL POO-357 tri-state router with the setting pinned to 'auto' against
+    // the agent's live model id — only the config READ is pinned (the storage
+    // resolution of 'auto' is covered by the subprocess probes in
+    // system-stable-prefix.test.ts).
+    const mode = () => resolveContextOnDemandMode({ setting: 'auto', runtime: AUTO_RUNTIME, modelId: agent.getModel() });
+    (agent as unknown as { isOnDemandContextActive: () => boolean }).isOnDemandContextActive = () =>
+      mode() !== 'off';
+    (agent as unknown as { isUseToolDispatcherActive: () => boolean }).isUseToolDispatcherActive = () =>
+      mode() === 'dispatcher';
+    return agent;
+  }
+
+  const registrationNames = (msg: Record<string, unknown>) =>
+    (msg.tools as Array<{ name: string }>).map(t => t.name);
+
+  it('deepseek (native) → glm (dispatcher) → unlisted (off) → deepseek (native): register_tools tracks includeLoadTools AND includeUseTool cleanly at every transition', () => {
+    const agent = makeAutoAgent('pi/deepseek-chat');
+    // Pretend the subprocess is up so setModel forwards + syncs exactly like
+    // production; send() itself is stubbed by sendLog.
+    (agent as unknown as { subprocess: unknown }).subprocess = {} as never;
+    const sent = sendLog(agent);
+    const gates = agent as unknown as { isOnDemandContextActive: () => boolean; isUseToolDispatcherActive: () => boolean };
+
+    // The constructor's cold-start registration ran BEFORE the gate patch, so
+    // its snapshots reflect a real config read, not our pinned 'auto'.
+    // Establish the DeepSeek-phase baseline explicitly: this registers WITH
+    // load_tools (WITHOUT use_tool — DeepSeek is native) and updates the
+    // drift snapshots.
+    (agent as unknown as { sendSessionToolRegistration: () => void }).sendSessionToolRegistration();
+
+    // ── Phase 1: deepseek-chat → 'native' (load_tools yes, use_tool no) ──
+    expect(gates.isOnDemandContextActive()).toBe(true);
+    expect(gates.isUseToolDispatcherActive()).toBe(false);
+    const registrationsBaseline = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(registrationsBaseline).toHaveLength(1);
+    expect(registrationNames(registrationsBaseline[0]!)).toContain(LOAD_TOOLS);
+    expect(registrationNames(registrationsBaseline[0]!)).not.toContain(USE_TOOL);
+    // Tools loaded during the DeepSeek phase (load_tools / mention preload).
+    const deepseekPhaseTools = [`${PREFIX}render_ui`, `${PREFIX}transform_data`];
+    setLoaded(agent, deepseekPhaseTools);
+
+    // ── Phase 2: glm-5.3-flash → 'dispatcher' (use_tool flips ON, flow stays
+    //    on → exactly ONE drift re-registration with BOTH entries) ──
+    agent.setModel('pi/glm-5.3-flash');
+    expect(gates.isOnDemandContextActive()).toBe(true);
+    expect(gates.isUseToolDispatcherActive()).toBe(true);
+    const afterGlm = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(afterGlm).toHaveLength(2);
+    const glmNames = registrationNames(afterGlm[1]!);
+    expect(glmNames).toContain(LOAD_TOOLS);
+    expect(glmNames).toContain(USE_TOOL);
+    // The turn header source registers both dispatcher entries too.
+    expect((agent as unknown as { buildSessionToolDefs: () => Array<{ name: string }> }).buildSessionToolDefs().map(d => d.name))
+      .toEqual(expect.arrayContaining([LOAD_TOOLS, USE_TOOL]));
+
+    // ── Phase 3: unlisted-model → 'off' (BOTH bits flip off → one drift
+    //    re-registration with NEITHER entry) ──
+    agent.setModel('pi/unlisted-model');
+    expect(gates.isOnDemandContextActive()).toBe(false);
+    expect(gates.isUseToolDispatcherActive()).toBe(false);
+    const afterOff = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(afterOff).toHaveLength(3);
+    const offNames = registrationNames(afterOff[2]!);
+    expect(offNames).not.toContain(LOAD_TOOLS);
+    expect(offNames).not.toContain(USE_TOOL);
+    expect((agent as unknown as { buildSessionToolDefs: () => Array<{ name: string }> }).buildSessionToolDefs().map(d => d.name))
+      .not.toContain(LOAD_TOOLS);
+
+    // ── Phase 4: back to deepseek-chat → 'native' (load_tools returns,
+    //    use_tool stays out → one drift re-registration) ──
+    agent.setModel('pi/deepseek-chat');
+    expect(gates.isOnDemandContextActive()).toBe(true);
+    expect(gates.isUseToolDispatcherActive()).toBe(false);
+    const registrations = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(registrations).toHaveLength(4); // baseline + the three flips — no stale extra registrations
+    const backNames = registrationNames(registrations[3]!);
+    expect(backNames).toContain(LOAD_TOOLS);
+    expect(backNames).not.toContain(USE_TOOL);
+    // The previously loaded session tools survive the GLM AND the OFF gaps
+    // (_loadedSessionTools is never wholesale-cleared).
+    expect(getLoaded(agent)).toEqual(deepseekPhaseTools);
+    // Every model change was forwarded exactly once.
+    expect(sent.filter(m => m.type === 'set_model').map(m => m.model))
+      .toEqual(['pi/glm-5.3-flash', 'pi/unlisted-model', 'pi/deepseek-chat']);
+  });
+
+  it('POO-354 regression shape: native ↔ off ↔ native still re-registers only load_tools (use_tool never appears outside dispatcher)', () => {
+    const agent = makeAutoAgent('pi/deepseek-chat');
+    (agent as unknown as { subprocess: unknown }).subprocess = {} as never;
+    const sent = sendLog(agent);
+    const gates = agent as unknown as { isOnDemandContextActive: () => boolean; isUseToolDispatcherActive: () => boolean };
+
+    (agent as unknown as { sendSessionToolRegistration: () => void }).sendSessionToolRegistration();
+    // deepseek → unlisted (off): one flip registration.
+    agent.setModel('pi/unlisted-model');
+    expect(gates.isOnDemandContextActive()).toBe(false);
+    // back to deepseek: one flip registration.
+    agent.setModel('pi/deepseek-chat');
+    expect(gates.isOnDemandContextActive()).toBe(true);
+    expect(gates.isUseToolDispatcherActive()).toBe(false);
+
+    const registrations = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(registrations).toHaveLength(3); // baseline + the two flips
+    for (const msg of registrations) {
+      const names = registrationNames(msg);
+      expect(names).not.toContain(USE_TOOL);
+    }
+    expect(registrationNames(registrations[0]!)).toContain(LOAD_TOOLS);
+    expect(registrationNames(registrations[1]!)).not.toContain(LOAD_TOOLS);
+    expect(registrationNames(registrations[2]!)).toContain(LOAD_TOOLS);
   });
 });
 
@@ -745,6 +1141,44 @@ describe('fullSystemPrompt assembly order (review item 3)', () => {
     expect(assembly).not.toContain('onDemandActiveToolsHint');
     expect(assembly).not.toContain('active_tools');
   });
+
+  it('POO-357 Step 3b: <dispatcher_instructions> rides the stable prefix BEFORE the volatile parts; <preloaded_tool_schemas> never does', () => {
+    const start = PI_AGENT_SOURCE.indexOf('const fullSystemPrompt = [');
+    const end = PI_AGENT_SOURCE.indexOf('].filter(Boolean).join', start);
+    const assembly = PI_AGENT_SOURCE.slice(start, end);
+    // Same spike order as the GO_V1 arm: instructions BEFORE the catalog,
+    // both ahead of the skill catalog and the volatile contextParts.
+    const instructionsIndex = assembly.indexOf('onDemandDispatcherInstructionsBlock,');
+    expect(instructionsIndex).toBeGreaterThan(assembly.indexOf('systemPrompt,'));
+    expect(instructionsIndex).toBeLessThan(assembly.indexOf('onDemandCatalogBlock,'));
+    // The per-turn <preloaded_tool_schemas> block is VOLATILE (its contents
+    // change as schemas are delivered / compacted) — it rides the user
+    // message only, never this stable-prefix assembly.
+    expect(assembly).not.toContain('onDemandPreloadedSchemasBlock');
+    // And the chatImpl hand-off puts the block AFTER the hint (trailing part).
+    expect(PI_AGENT_SOURCE.indexOf('buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint, onDemandPreloadedSchemasBlock)')).toBeGreaterThan(0);
+  });
+
+  it('POO-357 Step 3b source wiring: dispatcher catalog mode, mention routing, delivery mode and compaction hook', () => {
+    // The <tool_catalog> block gains the dispatcher wording only in dispatcher mode.
+    expect(PI_AGENT_SOURCE).toContain("this.isUseToolDispatcherActive() ? { mode: 'dispatcher' } : undefined");
+    // The per-turn <preloaded_tool_schemas> block is only assembled in dispatcher mode.
+    expect(PI_AGENT_SOURCE).toContain('this.buildTurnPreloadedSchemasBlock(catalogBareNames, eligibleDefs)');
+    // The interceptor delivery mode follows the dispatcher gate.
+    expect(PI_AGENT_SOURCE).toContain("deliveryMode: this.isUseToolDispatcherActive() ? 'inline-schema' : 'header'");
+    // The compaction hook has exactly the two production call sites: the
+    // manual /compact RPC result and the adapter's auto-compaction info.
+    expect(PI_AGENT_SOURCE.match(/this\.handleContextCompacted\(\);/g)).toHaveLength(2);
+    expect(PI_AGENT_SOURCE).toContain('private handleContextCompacted(): void');
+    // The emitted set resets ONLY via length (never reassigned), and the
+    // delivered set is never wholesale cleared anywhere.
+    expect(PI_AGENT_SOURCE).toContain('this._inlineSchemaEmittedSinceCompact.length = 0;');
+    expect(PI_AGENT_SOURCE.match(/_inlineSchemaEmittedSinceCompact\s*=\s*\[/g)).toBeNull();
+    expect(PI_AGENT_SOURCE.match(/_inlineSchemaDeliveredTools\.length\s*=\s*0/g)).toBeNull();
+    // markSchemaDelivered writes BOTH sets (delivery survives compaction,
+    // emitted tracks the current context).
+    expect(PI_AGENT_SOURCE).toContain('this._inlineSchemaEmittedSinceCompact.includes(canonical)');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -772,6 +1206,7 @@ describe('mention preload scanning (review item 2)', () => {
       '<native_skill_discovery>[{"alias":"polo-create-app","description":"cards (render_ui) and apps (generate_app)"}]</native_skill_discovery>',
       '<skill_catalog>render_ui lives here</skill_catalog>',
       formatActiveToolsHint([`${PREFIX}render_ui`, `${PREFIX}generate_app`]),
+      '<preloaded_tool_schemas>### render_ui\nDescription: render cards\nInput JSON Schema:\n```json\n{}\n```</preloaded_tool_schemas>',
       '<conversation_recovery>[Assistant]: generate_app was built</conversation_recovery>',
       '<session_recovery_context>render_ui again</session_recovery_context>',
       '你好',
@@ -779,6 +1214,26 @@ describe('mention preload scanning (review item 2)', () => {
     expect(stripped).not.toContain('render_ui');
     expect(stripped).not.toContain('generate_app');
     expect(stripped).toContain('你好');
+  });
+
+  it('POO-357 Step 3b: a replayed turn carrying <preloaded_tool_schemas> never re-triggers a mention preload', () => {
+    const replayed = [
+      '你好',
+      '<preloaded_tool_schemas>',
+      'Tool schemas preloaded for this turn (call via mcp__session__use_tool({ name: "<name>", arguments: { ... } }) without calling load_tools again):',
+      '',
+      '### render_ui',
+      'Description: Render an inline generative UI card.',
+      '</preloaded_tool_schemas>',
+    ].join('\n\n');
+    // Proof the raw text WOULD match: the block names render_ui.
+    expect(extractMentionedSessionTools([replayed], ['render_ui'])).toEqual([`${PREFIX}render_ui`]);
+    // Stripped: no preload.
+    expect(extractMentionedSessionTools([extractPreloadScannableText(replayed)], ['render_ui'])).toEqual([]);
+    // A genuine mention alongside a stale block still preloads exactly once.
+    const mixed = `${replayed}\n\n用 generate_app 画卡片`;
+    expect(extractMentionedSessionTools([extractPreloadScannableText(mixed)], ['render_ui', 'generate_app']))
+      .toEqual([`${PREFIX}generate_app`]);
   });
 
   it('a discovery block advertising render_ui/generate_app never preloads on "你好" — explicit user text still does', () => {
@@ -852,5 +1307,183 @@ describe('mention preload scanning (review item 2)', () => {
       else setBundledAssetsRoot(savedAssetsRoot);
       await rm(workspaceRoot, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. POO-357 Step 3b — dispatcher turn assembly & schema bookkeeping
+// ---------------------------------------------------------------------------
+
+describe('POO-357 dispatcher turn assembly & preloaded schema bookkeeping', () => {
+  function stubGates(agent: PiAgentType, onDemand: boolean, dispatcher: boolean): void {
+    (agent as unknown as { isOnDemandContextActive: () => boolean }).isOnDemandContextActive = () => onDemand;
+    (agent as unknown as { isUseToolDispatcherActive: () => boolean }).isUseToolDispatcherActive = () => dispatcher;
+  }
+
+  function getInlineDelivered(agent: PiAgentType): string[] {
+    return (agent as unknown as { _inlineSchemaDeliveredTools: string[] })._inlineSchemaDeliveredTools;
+  }
+
+  function getEmittedSinceCompact(agent: PiAgentType): string[] {
+    return (agent as unknown as { _inlineSchemaEmittedSinceCompact: string[] })._inlineSchemaEmittedSinceCompact;
+  }
+
+  function computeActive(agent: PiAgentType, eligible: ReadonlySet<string>, rui: boolean): string[] {
+    return (agent as unknown as {
+      computeTurnActiveSessionTools: (e: ReadonlySet<string>, rui: boolean) => string[];
+    }).computeTurnActiveSessionTools(eligible, rui);
+  }
+
+  function computeHint(agent: PiAgentType, active: readonly string[] | undefined): string {
+    return (agent as unknown as {
+      computeTurnActiveToolsHint: (active: readonly string[] | undefined) => string;
+    }).computeTurnActiveToolsHint(active);
+  }
+
+  it("dispatcher mode: prompt.activeSessionTools is ALWAYS the frozen resident set — _loadedSessionTools never leaks into it", () => {
+    const agent = makeAgent(true);
+    stubGates(agent, true, true);
+    (agent as unknown as { allowRequestUserInput: boolean }).allowRequestUserInput = true;
+    setLoaded(agent, [`${PREFIX}transform_data`, `${PREFIX}render_ui`, `${PREFIX}call_llm`]);
+
+    const ELIGIBLE = new Set([LOAD_TOOLS, USE_TOOL, REQUEST_USER_INPUT, `${PREFIX}transform_data`, `${PREFIX}render_ui`, `${PREFIX}call_llm`]);
+    // Deterministic order: load_tools, use_tool, then the eligible resident
+    // request_user_input. Loaded tools NEVER appear.
+    expect(computeActive(agent, ELIGIBLE, true)).toEqual([LOAD_TOOLS, USE_TOOL, REQUEST_USER_INPUT]);
+    // request_user_input loses its capability bit → dropped, order preserved.
+    expect(computeActive(agent, new Set([LOAD_TOOLS, USE_TOOL, `${PREFIX}render_ui`]), true)).toEqual([LOAD_TOOLS, USE_TOOL]);
+    // The loaded set itself is untouched (it just is not consulted here).
+    expect(getLoaded(agent)).toEqual([`${PREFIX}transform_data`, `${PREFIX}render_ui`, `${PREFIX}call_llm`]);
+
+    // Native mode on the same state keeps the POO-349 shape for contrast.
+    stubGates(agent, true, false);
+    expect(computeActive(agent, ELIGIBLE, true)).toEqual([LOAD_TOOLS, REQUEST_USER_INPUT, `${PREFIX}transform_data`, `${PREFIX}render_ui`, `${PREFIX}call_llm`]);
+  });
+
+  it('dispatcher mode never emits the <active_tools> hint; native mode still does', () => {
+    const agent = makeAgent(true);
+    stubGates(agent, true, true);
+    expect(computeHint(agent, [LOAD_TOOLS, `${PREFIX}render_ui`])).toBe('');
+    expect(computeHint(agent, undefined)).toBe('');
+    stubGates(agent, true, false);
+    expect(computeHint(agent, [LOAD_TOOLS, `${PREFIX}render_ui`])).toContain('<active_tools>');
+    expect(computeHint(agent, undefined)).toBe('');
+  });
+
+  it('mention hits route by mode: dispatcher records inline schema delivery, native grows the loaded set', () => {
+    const dispatcherAgent = makeAgent(true);
+    stubGates(dispatcherAgent, true, true);
+    (dispatcherAgent as unknown as {
+      recordMentionedSessionToolHit: (canonical: string) => void;
+    }).recordMentionedSessionToolHit(`${PREFIX}render_ui`);
+    expect(getInlineDelivered(dispatcherAgent)).toEqual([`${PREFIX}render_ui`]);
+    expect(getLoaded(dispatcherAgent)).toEqual([]);
+
+    const nativeAgent = makeAgent(true);
+    stubGates(nativeAgent, true, false);
+    (nativeAgent as unknown as {
+      recordMentionedSessionToolHit: (canonical: string) => void;
+    }).recordMentionedSessionToolHit(`${PREFIX}render_ui`);
+    expect(getLoaded(nativeAgent)).toEqual([`${PREFIX}render_ui`]);
+    expect(getInlineDelivered(nativeAgent)).toEqual([]);
+  });
+
+  it('markSchemaDelivered records BOTH the delivered set and the emitted-since-compact set; deliveryMode follows the dispatcher gate', () => {
+    const dispatcherAgent = makeAgent(true);
+    stubGates(dispatcherAgent, true, true);
+    const ctx = { sessionId: 's', workspacePath: '/w', sourcesPath: '', skillsPath: '' };
+    (dispatcherAgent as unknown as { _sessionToolContext: unknown })._sessionToolContext = ctx;
+    const wrapped = (dispatcherAgent as unknown as {
+      wrapContextForOnDemand: (base: unknown, collector: undefined) => { onDemandTools: { deliveryMode?: string; markSchemaDelivered?: (b: readonly string[]) => void } };
+    }).wrapContextForOnDemand(ctx, undefined);
+    expect(wrapped.onDemandTools.deliveryMode).toBe('inline-schema');
+    wrapped.onDemandTools.markSchemaDelivered!(['render_ui', 'generate_app']);
+    expect(getInlineDelivered(dispatcherAgent)).toEqual([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+    expect(getEmittedSinceCompact(dispatcherAgent)).toEqual([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+
+    const nativeAgent = makeAgent(true);
+    stubGates(nativeAgent, true, false);
+    (nativeAgent as unknown as { _sessionToolContext: unknown })._sessionToolContext = ctx;
+    const wrappedNative = (nativeAgent as unknown as {
+      wrapContextForOnDemand: (base: unknown, collector: undefined) => { onDemandTools: { deliveryMode?: string } };
+    }).wrapContextForOnDemand(ctx, undefined);
+    expect(wrappedNative.onDemandTools.deliveryMode).toBe('header');
+  });
+
+  it('<preloaded_tool_schemas>: emitted once per compaction cycle in stable catalog order, re-emitted after compaction (delivered set survives)', () => {
+    const agent = makeAgent(true);
+    stubGates(agent, true, true);
+    (agent as unknown as { allowRenderUi: boolean }).allowRenderUi = true;
+    (agent as unknown as { allowGenerateApp: boolean }).allowGenerateApp = true;
+    const helper = agent as unknown as {
+      buildSessionToolDefs: () => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+      buildTurnPreloadedSchemasBlock: (catalog: readonly string[], defs: ReadonlyArray<{ name: string }>) => string;
+      recordInlineSchemaDelivered: (canonical: string) => void;
+      handleContextCompacted: () => void;
+    };
+    const eligibleDefs = helper.buildSessionToolDefs();
+    const catalogBareNames = eligibleDefs
+      .filter(def => !['load_tools', 'request_user_input', 'use_tool'].includes(def.name.slice(PREFIX.length)))
+      .map(def => def.name.slice(PREFIX.length))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    // Nothing delivered → zero bytes.
+    expect(helper.buildTurnPreloadedSchemasBlock(catalogBareNames, eligibleDefs)).toBe('');
+
+    // Simulate a mention preload of render_ui + an earlier load_tools of
+    // generate_app (delivered in that order).
+    helper.recordInlineSchemaDelivered(`${PREFIX}render_ui`);
+    helper.recordInlineSchemaDelivered(`${PREFIX}generate_app`);
+
+    const block1 = helper.buildTurnPreloadedSchemasBlock(catalogBareNames, eligibleDefs);
+    expect(block1.startsWith('<preloaded_tool_schemas>\n')).toBe(true);
+    expect(block1.endsWith('\n</preloaded_tool_schemas>')).toBe(true);
+    expect(block1).toContain('call via mcp__session__use_tool({ name: "<name>", arguments: { ... } }) without calling load_tools again');
+    // Stable catalog order (generate_app < render_ui code-point-wise), NOT
+    // delivery order; each entry is the exact spike schema block.
+    expect(block1.indexOf('### generate_app')).toBeGreaterThan(-1);
+    expect(block1.indexOf('### generate_app')).toBeLessThan(block1.indexOf('### render_ui'));
+    expect(block1).toContain('```json');
+    expect(block1).not.toContain('<active_tools>');
+    expect(block1).not.toContain('<preloaded_tools>');
+
+    // Same turn again: NOT duplicated (both are now emitted-since-compact).
+    // The emitted set records EMISSION order (stable catalog order), while
+    // the delivered set keeps delivery order — both are order-preserving.
+    expect(helper.buildTurnPreloadedSchemasBlock(catalogBareNames, eligibleDefs)).toBe('');
+    expect(getEmittedSinceCompact(agent)).toEqual([`${PREFIX}generate_app`, `${PREFIX}render_ui`]);
+
+    // Compaction: emitted set clears, delivered set SURVIVES.
+    helper.handleContextCompacted();
+    expect(getEmittedSinceCompact(agent)).toEqual([]);
+    expect(getInlineDelivered(agent)).toEqual([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+
+    // Post-compaction turn: both schemas re-emitted (spike compactReemit path).
+    const block2 = helper.buildTurnPreloadedSchemasBlock(catalogBareNames, eligibleDefs);
+    expect(block2).toContain('### generate_app');
+    expect(block2).toContain('### render_ui');
+    // A second compaction with no new deliveries re-emits the whole set again
+    // (the delivered set is what drives the re-emission, and it survived).
+    helper.handleContextCompacted();
+    expect(getInlineDelivered(agent)).toEqual([`${PREFIX}render_ui`, `${PREFIX}generate_app`]);
+    expect(getEmittedSinceCompact(agent)).toEqual([]);
+  });
+
+  it('an eligibility-revoked delivered tool is never re-emitted with a stale schema', () => {
+    const agent = makeAgent(true);
+    stubGates(agent, true, true);
+    (agent as unknown as { allowRenderUi: boolean }).allowRenderUi = true;
+    const helper = agent as unknown as {
+      buildSessionToolDefs: () => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+      buildTurnPreloadedSchemasBlock: (catalog: readonly string[], defs: ReadonlyArray<{ name: string }>) => string;
+      recordInlineSchemaDelivered: (canonical: string) => void;
+    };
+    const eligibleDefs = helper.buildSessionToolDefs();
+    const catalogBareNames = eligibleDefs.map(def => def.name.slice(PREFIX.length)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    helper.recordInlineSchemaDelivered(`${PREFIX}render_ui`);
+    // render_ui is in the defs now; drop it from the catalog (capability
+    // revoked mid-session) — the block must not render its stale schema.
+    const withoutRenderUi = catalogBareNames.filter(bare => bare !== 'render_ui');
+    expect(helper.buildTurnPreloadedSchemasBlock(withoutRenderUi, eligibleDefs.filter(def => def.name !== `${PREFIX}render_ui`))).toBe('');
   });
 });

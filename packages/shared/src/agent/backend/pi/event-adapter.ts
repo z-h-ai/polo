@@ -22,6 +22,14 @@ import { BaseEventAdapter } from '../base-event-adapter.ts';
 import { PI_TOOL_NAME_MAP } from './constants.ts';
 import { toolMetadataStore } from '../../../interceptor-common.ts';
 import { parseError } from '../../errors.ts';
+// POO-356 Plan A Step 3a: unwrap a use_tool dispatch so the UI sees the REAL
+// inner tool, exactly like a native call.
+import {
+  SESSION_TOOL_NAMES,
+  SESSION_TOOL_NAME_PREFIX,
+  USE_TOOL_TOOL_NAME_PREFIXED,
+  unwrapUseToolInvocation,
+} from '@polo-ai/session-tools-core';
 
 /**
  * Pi SDK auto-compaction race signature — the AbortController crash described
@@ -479,12 +487,28 @@ export class PiEventAdapter extends BaseEventAdapter {
 
       case 'tool_execution_start': {
         const toolCallId = event.toolCallId;
-        const toolName = this.resolveToolName(event.toolName);
+        let toolName = this.resolveToolName(event.toolName);
+
+        // POO-356 Plan A Step 3a: a use_tool dispatch surfaces its INNER tool
+        // name + arguments to the UI (toolNames map → matching end event,
+        // normalizeToolInput, titles) so Turn Cards render identically to a
+        // native call of that tool. If the envelope cannot be unwrapped
+        // (malformed / unknown inner name), keep showing use_tool as-is — the
+        // executor reports the rejection separately.
+        let rawArgs = (event.args ?? {}) as Record<string, unknown>;
+        if (toolName === USE_TOOL_TOOL_NAME_PREFIXED) {
+          const unwrapped = unwrapUseToolInvocation(rawArgs, bare => SESSION_TOOL_NAMES.has(bare));
+          if (unwrapped.ok) {
+            toolName = `${SESSION_TOOL_NAME_PREFIX}${unwrapped.bareName}`;
+            rawArgs = unwrapped.args;
+          }
+        }
+
         this.toolNames.set(toolCallId, toolName);
 
         // Normalize Pi field names to Claude Code format for UI compatibility
         // (diff stats, diff overlay, document routing all expect Claude Code format)
-        const args = this.normalizeToolInput(toolName, (event.args ?? {}) as Record<string, unknown>);
+        const args = this.normalizeToolInput(toolName, rawArgs);
 
         // For call_llm, fill in the default display model when the caller didn't
         // specify one — Pi's call_llm defaults to miniModel. We only fill the gap;
