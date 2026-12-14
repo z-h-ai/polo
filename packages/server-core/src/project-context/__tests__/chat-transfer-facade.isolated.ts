@@ -531,6 +531,44 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(createdGrants).toHaveLength(0)
   })
 
+  it('PFU-14 (P2-7d/ancestral): a symlinked ancestor INSIDE data/ pointing OUTSIDE confirms', async () => {
+    // The link directory lives in data/ but its TARGET is elsewhere: the
+    // uploaded file's REAL path resolves through the ancestor link and is
+    // NOT inside data/ → confirm card (the escape does not inherit the
+    // exemption from the link's spelling).
+    const dataDir = join(sessionDir, 'data')
+    mkdirSync(dataDir, { recursive: true })
+    const escapeTarget = join(fixtureRoot, 'escape-out')
+    mkdirSync(escapeTarget, { recursive: true })
+    writeFileSync(join(escapeTarget, 'x.md'), 'bytes outside data')
+    await symlinkSync(escapeTarget, join(dataDir, 'linkdir'))
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [join(dataDir, 'linkdir', 'x.md')] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected the ancestral escape to confirm')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('PFU-14 (P2-7d/ancestral): a symlinked ancestor pointing INTO data/ uploads directly', async () => {
+    // The mirror case: the file is reached through an outer link, but its
+    // REAL path resolves INSIDE sessionDir/data — the bytes genuinely live
+    // in the Agent's artifact area → direct upload (real-path authority,
+    // not the requested spelling).
+    const dataDir = join(sessionDir, 'data')
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(join(dataDir, '真身.md'), 'bytes inside data')
+    const outerDir = join(fixtureRoot, 'outer-linkdir')
+    mkdirSync(outerDir, { recursive: true })
+    await symlinkSync(dataDir, join(outerDir, 'into-data'))
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [join(outerDir, 'into-data', '真身.md')] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected the into-data real path to be exempt')
+    expect(createdGrants.map(grant => grant.name)).toEqual(['真身.md'])
+    expect('transferId' in result).toBe(false)
+  })
+
   it('PFU-14 (P2-7d): a SYMLINK argument (escape or not) never rides the exemption — fail closed', async () => {
     // lstat does not follow links, so a symlink ARGUMENT is neither a
     // directory nor a file: the item FAILS outright — it can never reach the
