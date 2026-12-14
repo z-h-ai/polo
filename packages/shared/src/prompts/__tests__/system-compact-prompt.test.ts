@@ -74,6 +74,7 @@ function sectionOf(text: string, heading: string): string {
 }
 
 const INVARIANT_SECTIONS = [
+  '## Finding files',
   '## Web Search',
   '## Code Diffs and Visualization',
   '## Structured Data (Tables & Spreadsheets)',

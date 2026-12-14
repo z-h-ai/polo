@@ -552,6 +552,8 @@
   "chat.permission.alwaysAllow": "常に許可",
   "chat.permission.deny": "拒否",
   "chat.permission.rememberForSession": "「{{action}}」でこのコマンドをセッション中記憶します",
+  "chat.permission.folderAccess": "フォルダにアクセス：{{folders}}",
+  "chat.permission.rememberFolderForSession": "「常に許可」でこのフォルダをセッション中記憶します",
   "chat.permissionRequired": "権限が必要です",
   "chat.plusButton": "追加",
   "chat.plusMenu.createPrompt": "新規プロンプト…",

@@ -33,6 +33,11 @@ export function PermissionRequest({ request, onResponse, unstyled = false }: Per
   // mismatched legacy targets) hide it without any placeholder or extra copy.
   const canRememberForSession = request.canRememberForSession === true
 
+  // POO-365: folder access cards swap the description and the session-remember
+  // tip for folder-specific copy; structure, buttons and the command preview
+  // (which carries the actual command for this type) stay unchanged.
+  const isFolderAccess = request.type === 'local_folder_access'
+
   const handleAllow = () => {
     onResponse({ type: 'permission', allowed: true, alwaysAllow: false })
   }
@@ -65,7 +70,9 @@ export function PermissionRequest({ request, onResponse, unstyled = false }: Per
           <div className="text-xs leading-[18px] text-muted-foreground">
             <span className="font-medium text-foreground">{t('table.tool')}:</span> {request.toolName}
             <br />
-            {request.description}
+            {isFolderAccess
+              ? t('chat.permission.folderAccess', { folders: request.folderPaths?.join('、') ?? '' })
+              : request.description}
           </div>
         </div>
 
@@ -113,7 +120,9 @@ export function PermissionRequest({ request, onResponse, unstyled = false }: Per
         {/* Tip text */}
         {canRememberForSession && (
           <span className="min-w-0 flex-1 basis-full text-[14px] text-muted-foreground sm:basis-auto sm:text-right">
-            {t('chat.permission.rememberForSession', { action: t('chat.permission.alwaysAllow') })}
+            {isFolderAccess
+              ? t('chat.permission.rememberFolderForSession')
+              : t('chat.permission.rememberForSession', { action: t('chat.permission.alwaysAllow') })}
           </span>
         )}
       </div>
