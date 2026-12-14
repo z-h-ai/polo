@@ -77,6 +77,9 @@ export interface TabInstance {
     instructions?: string
     organizationEnterpriseId?: string
     organizationProductSpaceId: string
+    /** POL-379 (POO-358): the r3 file edit policy when the last read spoke
+     * r3; `null`/absent = unknown (r1 answer / personal project). */
+    fileEditPolicy?: import('@polo-ai/shared/protocol').ProjectFileEditPolicy | null
     myRole: 'owner' | 'manager' | 'member'
   }
   runtimeError?: string

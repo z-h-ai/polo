@@ -111,7 +111,9 @@ export const updateProjectTabSnapshotAtom = atom(
     if (!existing) return false
     if (existing.title === project.name
       && existing.project?.purpose === project.purpose
-      && existing.project?.instructions === project.instructions) return false
+      && existing.project?.instructions === project.instructions
+      // POL-379 (POO-358): a policy-only change still refreshes the tab.
+      && existing.project?.fileEditPolicy === project.fileEditPolicy) return false
     set(openTabsAtom, tabs.map(tab => (
       tab.id === tabId ? { ...tab, title: project.name, project } : tab
     )))

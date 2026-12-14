@@ -544,6 +544,11 @@ function ProjectDirectoryTabSyncBridge({ scope }: { scope: { accountId: string; 
         ...(fresh.organizationEnterpriseId !== undefined
           ? { organizationEnterpriseId: fresh.organizationEnterpriseId }
           : {}),
+        // POL-379 (POO-358): a settings save that changed ONLY the file edit
+        // policy must still refresh the tab snapshot and the active ref.
+        ...(fresh.fileEditPolicy !== undefined
+          ? { fileEditPolicy: fresh.fileEditPolicy }
+          : {}),
         organizationProductSpaceId: fresh.organizationProductSpaceId,
         myRole: fresh.myRole,
       })

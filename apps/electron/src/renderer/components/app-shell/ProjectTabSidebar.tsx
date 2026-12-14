@@ -10,6 +10,7 @@ import {
 } from '@/components/ui/client-workbench'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
 import { ProjectSettingsView } from '@/components/projects/ProjectSettingsView'
+import type { ProjectFileEditPolicy } from '@polo-ai/shared/protocol'
 import type { WireProjectSummary } from '@/components/projects/projects-api'
 import type { ActiveProjectRef } from '@/components/projects/projects-bus'
 import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
@@ -105,7 +106,7 @@ export interface ProjectTabSidebarProps {
   project: ActiveProjectRef
   /** A settings save landed: the caller refreshes the active tab's project
    * payload (which re-publishes the bus and re-renders this header). */
-  onProjectSaved?: (fresh: { name: string; purpose?: string; instructions?: string; myRole: ActiveProjectRef['myRole'] }) => void
+  onProjectSaved?: (fresh: { name: string; purpose?: string; instructions?: string; fileEditPolicy?: ProjectFileEditPolicy | null; myRole: ActiveProjectRef['myRole'] }) => void
   /**
    * POO-249 PROJ-UI-01: true when this sidebar is the frameless desktop
    * project tab's LEFTMOST visible column — it then clears the macOS traffic
@@ -146,7 +147,7 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
   const viewerRole = projectTabViewerRole(project, roster.viewerRole)
   const canManage = viewerRole === 'owner' || viewerRole === 'manager'
 
-  const handleSaved = useCallback((fresh: { name: string; purpose?: string; instructions?: string; myRole: ActiveProjectRef['myRole'] }) => {
+  const handleSaved = useCallback((fresh: { name: string; purpose?: string; instructions?: string; fileEditPolicy?: ProjectFileEditPolicy | null; myRole: ActiveProjectRef['myRole'] }) => {
     setSettingsOpen(false)
     onProjectSaved?.(fresh)
   }, [onProjectSaved])
@@ -176,6 +177,10 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
         name: project.name,
         ...(project.purpose !== undefined ? { purpose: project.purpose } : {}),
         ...(project.instructions !== undefined ? { instructions: project.instructions } : {}),
+        // POL-379 (POO-358): the r3 policy rides along when the last read
+        // spoke r3; unknown (null) stays ABSENT so the summary stays a
+        // faithful wire shape and the settings field stays hidden.
+        ...(project.fileEditPolicy ? { fileEditPolicy: project.fileEditPolicy } : {}),
         myRole: project.myRole,
         memberCount: roster.totalActiveMembers ?? 1,
         createdByAccountId: project.accountId,
