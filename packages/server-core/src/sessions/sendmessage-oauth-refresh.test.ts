@@ -192,6 +192,9 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
       allowRenderUi: false,
       allowGenerateApp: false,
       allowGoalUpdate: false,
+      // POO-365 seam (release test alignment): the real agent records the
+      // per-turn invocation source; doubles only need to accept the call.
+      setCurrentTurnInvocationSource(_source: unknown) {},
       allowProjectContext: false,
       supportsBranching: true,
       getModel: () => 'fake-model',

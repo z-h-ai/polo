@@ -482,6 +482,13 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
         updateProjectContext: (ctx: { name: string } | undefined) => { capturedContexts.push(ctx) },
         redirect: () => false,
         isProcessing: () => false,
+        // POO-365 seam: the sendMessage pre-chat surface — real agents
+        // implement these on base-agent; this double only records context.
+        setSessionTurnGeneration: (_generation: number) => {},
+        setCurrentTurnInvocationSource: (_source: unknown) => {},
+        setAllSources: (_sources: unknown) => {},
+        getSummarizeCallback: () => null,
+        setSourceServers: async () => ({ errors: [] }),
       }
     }
 
@@ -603,7 +610,17 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
       // A mock agent: the real backend preflight needs provider credentials
       // this harness must not depend on.
       ;(sm as unknown as { getOrCreateAgent: (m: ManagedRecord) => Promise<unknown> }).getOrCreateAgent = async (m) => {
-        ;(m as unknown as { agent: unknown }).agent = { ensureBranchReady: async () => {}, supportsBranching: true }
+        ;(m as unknown as { agent: unknown }).agent = {
+          ensureBranchReady: async () => {},
+          supportsBranching: true,
+          // POO-365 seam: the sendMessage pre-chat surface these tests ride
+          // through — real agents implement all of these on base-agent.
+          setSessionTurnGeneration: (_generation: number) => {},
+          setCurrentTurnInvocationSource: (_source: unknown) => {},
+          setAllSources: (_sources: unknown) => {},
+          getSummarizeCallback: () => null,
+          setSourceServers: async () => ({ errors: [] }),
+        }
         return (m as unknown as { agent: unknown }).agent
       }
       writeSourceJsonl({
