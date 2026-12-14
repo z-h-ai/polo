@@ -78,6 +78,57 @@ describe('POO-365 local file access scope guidance', () => {
   })
 })
 
+describe('POO-367 save-to-project-files routing guidance', () => {
+  const SAVING_HEADING = '### Saving plans and files into the project library'
+  const UPLOAD_TOOL = 'upload_project_files'
+  const NO_RECONFIRM_SENTENCE =
+    'Files this session just generated can be uploaded directly — no extra confirmation is needed.'
+  const LOCAL_FALLBACK_SENTENCE =
+    'If the user only says "save to a file" / "存一下" WITHOUT any project/team/knowledge-base wording, keep the file in the session\'s local folder and mention in the reply that it can be uploaded to the project files.'
+
+  function defaultPrompt(): string {
+    return getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+  }
+
+  it('default prompt routes 保存到项目文件 to upload_project_files with the no-reconfirm and local-fallback rules', () => {
+    const prompt = defaultPrompt()
+
+    expect(prompt).toContain(SAVING_HEADING)
+    expect(prompt).toContain('the project files, team files, or the project knowledge base')
+    expect(prompt).toContain(UPLOAD_TOOL)
+    expect(prompt).toContain(NO_RECONFIRM_SENTENCE)
+    expect(prompt).toContain('Uploads record the session as their provenance source automatically')
+    expect(prompt).toContain(LOCAL_FALLBACK_SENTENCE)
+    // The Finding files section carries the same routing pointer.
+    expect(prompt).toContain('saving a plan or file with explicit project/team wording')
+  })
+
+  it('compact variant carries the same saving guidance (shared section, byte-identical rule)', () => {
+    const compact = getSystemPrompt(
+      undefined,
+      undefined,
+      '/tmp/workspace',
+      '/tmp/workspace',
+      undefined,
+      undefined,
+      undefined,
+      { compact: true }
+    )
+
+    expect(compact).toContain(SAVING_HEADING)
+    expect(compact).toContain(UPLOAD_TOOL)
+    expect(compact).toContain(NO_RECONFIRM_SENTENCE)
+    expect(compact).toContain(LOCAL_FALLBACK_SENTENCE)
+  })
+
+  it('mini preset stays free of the saving guidance', () => {
+    const mini = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', 'mini')
+
+    expect(mini).not.toContain(SAVING_HEADING)
+    expect(mini).not.toContain(UPLOAD_TOOL)
+  })
+})
+
 describe('includeCoAuthoredBy handling', () => {
   beforeEach(() => {
     mockIncludeCoAuthoredBy = true
