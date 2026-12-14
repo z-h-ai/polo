@@ -10,6 +10,7 @@ import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { useAppShellContext } from '@/context/AppShellContext'
 import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
+import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useTheme } from '@/hooks/useTheme'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
@@ -169,6 +170,11 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     refreshTrash,
     upsertTrashAsset,
     removeTrashAsset,
+    // POO-368 U4 contract (rule 13): the SWR防跳变 fields the list face wires.
+    isDegraded,
+    isValidating,
+    validatingSince,
+    staleError,
   } = library
 
   const [busyAssetId, setBusyAssetId] = React.useState<string | null>(null)
@@ -780,6 +786,92 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     closeDetail()
   }, [displayMode, closeDetail])
 
+  /* ── POO-368 rule 09/11: the right-pane mirror ─────────────────────────── */
+
+  // The conversation's browser-area mirror drives BOTH the file rows'
+  // activation outline (rule 09: the outline marks the file whose tab the
+  // EXPANDED pane really shows) and the detail-column mutex (rule 11). The
+  // AppShell-resident sync owns the subscription; these reads are pure.
+  const mirrors = useAtomValue(browserAreaMirrorsAtom)
+  const areaMirror = React.useMemo(
+    () => (sessionId ? resolveSessionArea(mirrors, sessionId, scope.workspaceId, null) : null),
+    [mirrors, sessionId, scope.workspaceId],
+  )
+  const activePaneAssetId = React.useMemo(() => {
+    if (!areaMirror) return null
+    // A collapsed pane and a carried-away popout show nothing (rule 05: while
+    // the popout hosts the tabs the pane never lights a row).
+    if (areaMirror.info.collapsed || areaMirror.info.popout !== null) return null
+    const activeTab = areaMirror.info.tabs.find((tab) => tab.id === areaMirror.info.activeTabId) ?? null
+    return activeTab?.file?.state === 'project' ? activeTab.file.assetId : null
+  }, [areaMirror])
+
+  // POO-368 rule 11 (Q9-A): UNCONDITIONAL mutual exclusion — the wide fact
+  // detail column and the right pane are never visible together. ONE effect
+  // executes both directions by the most recent action: opening the detail
+  // collapses the pane; the pane (re-)appearing under an open detail closes
+  // the detail; the detail closing by ANY means (×, Esc, filter change,
+  // displayMode switch) restores the pane if — and only if — THIS mutex was
+  // what collapsed it. A popped-out area is exempt (rule 05) and the compact
+  // overlay form never participates.
+  const mutexCollapsedPaneRef = React.useRef(false)
+  const pendingPaneCollapseRef = React.useRef(false)
+  const prevDetailOpenRef = React.useRef(false)
+  React.useEffect(() => {
+    const justOpened = detailOpen && !prevDetailOpenRef.current
+    const justClosed = !detailOpen && prevDetailOpenRef.current
+    prevDetailOpenRef.current = detailOpen
+    if (!sessionId) return
+    const paneCollapsed = areaMirror?.info.collapsed
+    const popoutOpen = (areaMirror?.info.popout ?? null) !== null
+    if (paneCollapsed === true) pendingPaneCollapseRef.current = false
+    // The detail closed: undo OUR collapse — but only when the pane really
+    // still is collapsed (a user re-expand already did the work).
+    if (justClosed) {
+      if (mutexCollapsedPaneRef.current) {
+        mutexCollapsedPaneRef.current = false
+        if (paneCollapsed === true) {
+          void window.electronAPI?.browserArea?.setCollapsed?.({ sessionId, collapsed: false })?.catch(() => {})
+        }
+      }
+      return
+    }
+    if (isCompactMode || popoutOpen) return
+    if (justOpened && paneCollapsed === false) {
+      mutexCollapsedPaneRef.current = true
+      pendingPaneCollapseRef.current = true
+      void window.electronAPI?.browserArea?.setCollapsed?.({ sessionId, collapsed: true })?.catch(() => {})
+      return
+    }
+    // The pane (re-)expanded under an OPEN detail without this mutex having
+    // a collapse in flight — the pane is the most recent action, so the
+    // detail yields (永不同现). Our own collapse's broadcast race is shielded
+    // by pendingPaneCollapseRef.
+    if (detailOpen && paneCollapsed === false && !pendingPaneCollapseRef.current) {
+      closeDetail()
+    }
+  }, [detailOpen, isCompactMode, sessionId, areaMirror, closeDetail])
+
+  /* ── POO-368 U4 contract wiring (rule 13④⑤⑦, rule 17⑥) ─────────────────── */
+
+  // The 2px revalidation line appears only when the revalidation outlives the
+  // threshold (rule 13④: 300ms; a degraded miss shows it sooner, rule 13⑤:
+  // 150ms). The threshold is a plain timer deciding VISIBILITY — the sweep
+  // itself is the only animation, a CSS keyframe the global reduced-motion
+  // rule stops into a static highlight bar (rule 17⑥).
+  const listValidating = isValidating || (factsWanted && facts.isValidating)
+  const listValidatingSince = isValidating ? validatingSince : facts.isValidating ? facts.validatingSince : null
+  const listDegraded = isDegraded || facts.isDegraded
+  const [progressLineVisible, setProgressLineVisible] = React.useState(false)
+  React.useEffect(() => {
+    if (!listValidating || listValidatingSince == null) {
+      setProgressLineVisible(false)
+      return
+    }
+    const timer = window.setTimeout(() => setProgressLineVisible(true), listDegraded ? 150 : 300)
+    return () => window.clearTimeout(timer)
+  }, [listValidating, listValidatingSince, listDegraded])
+
   const factsRefresh = React.useCallback(() => {
     void facts.refresh()
   }, [facts])
@@ -888,7 +980,10 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   React.useEffect(() => {
     if (!pendingEntryRequest || !factsWanted) return
     if (awaitFactsSettleRef.current) {
-      if (facts.loading) awaitFactsSettleRef.current = false
+      // POO-368 U4 handoff (verified 15/15): the SWR cache-hit path settles
+      // WITHOUT ever entering `loading` — `isValidating` alone marks the
+      // silent revalidation, so the settle gate must clear on either.
+      if (facts.loading || facts.isValidating) awaitFactsSettleRef.current = false
       return
     }
     const hit = entryItems.find((item) => item.entry.id === pendingEntryRequest.id)
@@ -916,7 +1011,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       setPendingEntryRequest(null)
       toast.error(t(factsErrorKey(error)))
     })
-  }, [pendingEntryRequest, factsWanted, facts.loading, entryItems, t])
+  }, [pendingEntryRequest, factsWanted, facts.loading, facts.isValidating, entryItems, t])
 
   /* ── faces ─────────────────────────────────────────────────────────────── */
 
@@ -941,6 +1036,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       key={asset.id}
       asset={asset}
       highlight={highlightedAssetId === asset.id}
+      // POO-368 rule 09: the activation outline, derived from the pane mirror
+      // (the file whose tab the expanded pane shows).
+      activeInPane={activePaneAssetId === asset.id}
       busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
       canManage={canManage}
       // POO-261 D4: replace and per-file retry are member actions now
@@ -1150,6 +1248,45 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
               </div>
             )}
 
+            {/* POO-368 rule 13④⑤ + rule 17⑥: the 2px SWR revalidation line —
+                visible only while the revalidation outlives the threshold
+                (300ms; a degraded miss 150ms); the sweep stops into a static
+                highlight bar under reduced motion. */}
+            {progressLineVisible && (
+              <div
+                aria-hidden="true"
+                className="h-0.5 w-full shrink-0 overflow-hidden rounded-full bg-foreground/10"
+                data-testid="pc-list-progress-line"
+              >
+                <div className="animate-pc-list-progress-sweep h-full w-1/3 rounded-full bg-accent" />
+              </div>
+            )}
+
+            {/* POO-368 rule 13⑦: the revalidation failed but the kept data
+                stays — the inline staleness bar with the retry. (文案注记:
+                「列表可能不是最新」/「重试」的 i18n key 归 U1 补——此处按派工单
+                先写死中文。) */}
+            {(staleError || facts.staleError) && (
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600"
+                role="status"
+                data-testid="pc-stale-banner"
+              >
+                <span className="flex-1">列表可能不是最新 ·</span>
+                <Button
+                  variant="ghost"
+                  className="h-6 px-2 text-[12px] text-amber-600"
+                  data-testid="pc-stale-retry"
+                  onClick={() => {
+                    staleError?.retry()
+                    facts.staleError?.retry()
+                  }}
+                >
+                  重试
+                </Button>
+              </div>
+            )}
+
             {/* Loading / empty / list — the three required faces. */}
             {pendingLoad && visibleRowCount === 0 && (
               <p className="py-6 text-center text-[13px] text-muted-foreground" role="status" data-testid="pc-loading">
@@ -1206,7 +1343,11 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             )}
 
             {visibleRowCount > 0 && (
-              <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pb-2" data-testid="pc-list">
+              <div
+                className={`flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pb-2${listDegraded ? ' pointer-events-none select-none opacity-60' : ''}`}
+                data-testid="pc-list"
+                aria-busy={listDegraded ? 'true' : undefined}
+              >
                 {displayMode === 'merged' && mergedPage.rows.map((row) =>
                   row.kind === 'asset' ? renderAssetRow(row.asset) : renderFactRow(row.fact))}
                 {displayMode === 'files-only' && visibleAssets.map((asset) => renderAssetRow(asset))}

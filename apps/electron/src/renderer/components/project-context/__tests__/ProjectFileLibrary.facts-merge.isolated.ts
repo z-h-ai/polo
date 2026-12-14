@@ -85,6 +85,11 @@ const { createElement } = await import('react')
 const { AppShellProvider } = await import('@/context/AppShellContext')
 const { DismissibleLayerProvider } = await import('@/context/DismissibleLayerContext')
 const { TooltipProvider } = await import('@polo-ai/ui')
+// POO-368 U4 handoff: the SWR caches are MODULE-level and deliberately live
+// across unmounts — every suite must start from a clean cache or rows from a
+// previous test bleed into the next (the 8-fail baseline this fixed).
+const { __resetProjectListCachesForTests } = await import('../useProjectAssets')
+const { __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
 const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
 
 const SCOPE = { workspaceId: 'ws-merge', productSpaceId: 'ps-1', projectId: 'pj-1' }
@@ -337,6 +342,8 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 beforeEach(async () => {
   toastCalls.length = 0
+  __resetProjectListCachesForTests()
+  __resetProjectFactsCacheForTests()
   await i18n.changeLanguage('zh-Hans')
 })
 afterEach(cleanup)
@@ -363,7 +370,7 @@ describe('ProjectFileLibrary × 类型筛选落请求（POO-328 D3 矩阵）', (
     ])
   })
 
-  it('文件：事实 hook 停用（不再发请求）；事实源文件：文件请求带 factSource=true', async () => {
+  it('文件：事实 hook 停用（不再发请求）；「仅看事实源」开关：开=factSource=true、关=回原 kind（POO-368 规则 07）', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-f-new')
@@ -379,12 +386,51 @@ describe('ProjectFileLibrary × 类型筛选落请求（POO-328 D3 矩阵）', (
     expect(harness.listFactsCalls.length).toBe(callsAfterFiles)
     expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
 
-    fireEvent.click(screen.getByTestId('pc-kind-filter-factsource'))
+    // POO-368 rule 07: the retired 事实源文件 chip is gone; the second-level
+    // toggle rides the SAME wire param. aria-label = the visible copy, the
+    // long hint lives in the Tooltip (never a title attribute).
+    expect(screen.queryByTestId('pc-kind-filter-factsource')).toBeNull()
+    const toggle = screen.getByTestId('pc-filter-factsonly')
+    expect(toggle.getAttribute('aria-label')).toBe(i18n.t('projectContext.library.factSourceOnly'))
+    expect(toggle.getAttribute('title')).toBeNull()
+    expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(document.body.textContent).toContain(i18n.t('projectContext.library.factSourceOnlyHint'))
+
+    fireEvent.click(screen.getByTestId('pc-filter-factsonly'))
     await waitFor(() => expect(harness.listAssetsCalls.at(-1)).toMatchObject({ factSource: 'true' }))
+    expect((screen.getByTestId('pc-filter-factsonly') as HTMLButtonElement).getAttribute('aria-pressed')).toBe('true')
     // The fixture has no confirmed files — the files-only face is the filtered empty one.
     await waitFor(() => expect(screen.getByTestId('pc-empty-filtered')).toBeTruthy())
     expect(harness.listFactsCalls.length).toBe(callsAfterFiles)
     expect(factsCallsAtAll).toBeGreaterThan(0)
+
+    // OFF returns to the kind chosen BEFORE the toggle went on (文件 here) —
+    // the factSource wire param clears and the plain files view returns.
+    fireEvent.click(screen.getByTestId('pc-filter-factsonly'))
+    await waitFor(() => expect(harness.listAssetsCalls.at(-1)?.factSource).toBeUndefined())
+    expect((screen.getByTestId('pc-filter-factsonly') as HTMLButtonElement).getAttribute('aria-pressed')).toBe('false')
+    expect(screen.getByTestId('pc-kind-filter-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.queryByTestId('pc-fact-row-entry-e-new')).toBeNull()
+  })
+
+  it('「仅看事实源」开关在事实视图与已归档视图隐藏（POO-368 规则 07）', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness)
+    await screen.findByTestId('pc-fact-row-entry-e-new')
+    expect(screen.getByTestId('pc-filter-factsonly')).toBeTruthy()
+
+    // 事实 view: the toggle (and the status chips) disappear.
+    fireEvent.click(screen.getByTestId('pc-kind-filter-facts'))
+    await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-new')).toBeTruthy())
+    expect(screen.queryByTestId('pc-filter-factsonly')).toBeNull()
+    expect(screen.queryByTestId('pc-status-filter-available')).toBeNull()
+
+    // Back to 全部, then the archived view hides the whole filter row.
+    fireEvent.click(screen.getByTestId('pc-kind-filter-all'))
+    await screen.findByTestId('pc-filter-factsonly')
+    fireEvent.click(screen.getByTestId('pc-facts-view-archived'))
+    await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-arch')).toBeTruthy())
+    expect(screen.queryByTestId('pc-filter-factsonly')).toBeNull()
   })
 
   it('事实：只发事实请求；状态筛选只进文件请求，选了状态时「全部」下没有条目', async () => {

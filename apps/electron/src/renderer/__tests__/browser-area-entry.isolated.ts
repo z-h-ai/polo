@@ -110,6 +110,11 @@ mock.module('@polo-ai/ui', () => {
     OfficePreview: passthrough('div'),
     OfficeTextVersion: passthrough('div'),
     classifyFile: () => ({ canPreview: true, type: 'text' }),
+    // POO-368 rule 10: FileTabContent's project-file interception imports the
+    // POO-304 type table from the same barrel — link-time stub only (no test
+    // here exercises the unpreviewable path), the same shape as the office
+    // passthroughs above.
+    isPreviewableFileName: () => true,
     usePlatform: platformCtx.usePlatform,
     PlatformProvider: platformCtx.PlatformProvider,
   }

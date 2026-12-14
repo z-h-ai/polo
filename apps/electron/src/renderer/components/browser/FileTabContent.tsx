@@ -36,7 +36,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { Code } from 'lucide-react'
-import { CodeBlock, classifyFile, usePlatform } from '@polo-ai/ui'
+import { toast } from 'sonner'
+import { CodeBlock, classifyFile, isPreviewableFileName, usePlatform } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
@@ -47,6 +48,7 @@ import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
 import { FileOsActionButtons } from './FileOsActionButtons'
+import { UnsupportedFileNotice } from './UnsupportedFileNotice'
 import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
 import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
 import { ProjectFileTabContent } from './ProjectFileTabContent'
@@ -89,7 +91,14 @@ export function FileTabContent({
   // POO-304 (U3): the project / entry sub-states render the full content
   // components (the download choreography / the entry read) — the U2 spinner
   // face remains only as the defensive face for a bare `polo-ref://` marker.
+  // POO-368 rule 10 (Q8 子状态②, ahead of that dispatch): a PROJECT file the
+  // POO-304 type table cannot preview opens the unified explanation page
+  // DIRECTLY — downloading the copy first only to say 「无法预览」 would be
+  // the exact 「点了没反应」 shape rule 10 kills. The page's exits are real:
+  // open-external rides the bound path, 「下载到本机」 rides the same
+  // pcFetchProjectFile fetch the row menu uses.
   const fileState = tab.file?.state
+  const unpreviewableProjectFile = fileState === 'project' && !isPreviewableFileName(tab.title)
   return (
     <div
       data-testid="browser-area-content-file"
@@ -109,21 +118,76 @@ export function FileTabContent({
       className="relative flex min-h-0 flex-1 flex-col bg-background"
     >
       <div className="min-h-0 flex-1 overflow-hidden" data-testid="browser-area-file-viewer">
-        {fileState === 'missing'
-          ? <MissingFileFace tab={tab} sessionId={sessionId} />
-          : fileState === 'source-only'
-            ? <SourceOnlyFace tab={tab} />
-            : fileState === 'project'
-              ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
-              : fileState === 'entry'
-                ? <FactEntryTabContent tab={tab} workspaceId={workspaceId} />
-                : isFileTabUnboundReference(tab.url)
-                  ? <ReferencePendingFace tab={tab} />
-                  : tab.url.startsWith('polo-file://')
-                    ? <FileDocSlot tab={tab} />
-                    : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
+        {unpreviewableProjectFile
+          ? <UnsupportedProjectPreviewFace tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+          : fileState === 'missing'
+            ? <MissingFileFace tab={tab} sessionId={sessionId} />
+            : fileState === 'source-only'
+              ? <SourceOnlyFace tab={tab} />
+              : fileState === 'project'
+                ? <ProjectFileTabContent tab={tab} sessionId={sessionId} workspaceId={workspaceId} />
+                : fileState === 'entry'
+                  ? <FactEntryTabContent tab={tab} workspaceId={workspaceId} />
+                  : isFileTabUnboundReference(tab.url)
+                    ? <ReferencePendingFace tab={tab} />
+                    : tab.url.startsWith('polo-file://')
+                      ? <FileDocSlot tab={tab} />
+                      : <FileViewerWithStatusSlot tab={tab} sessionId={sessionId} />}
       </div>
     </div>
+  )
+}
+
+/**
+ * POO-368 rule 10: the not-previewable PROJECT file's explanation page — the
+ * unified face (UnsupportedFileNotice) with the project tab's REAL exits.
+ * 「用默认应用打开」 opens the bound local copy when the tab carries one (an
+ * unbound `polo-ref://` marker cannot open — the download exit binds it
+ * instead); 「下载到本机」 is the production pcFetchProjectFile call (the
+ * same RPC the row menu runs, with the explicit click as the size
+ * confirmation), answered by the fetched-to-local toast.
+ */
+function UnsupportedProjectPreviewFace({ tab, sessionId, workspaceId }: {
+  tab: BrowserAreaTabInfo
+  sessionId?: string
+  workspaceId?: string | null
+}) {
+  const { t } = useTranslation()
+  const file = tab.file?.state === 'project' ? tab.file : null
+  const fetchToLocal = useCallback(() => {
+    if (!workspaceId || !file?.productSpaceId || !file.projectId) return
+    void window.electronAPI?.pcFetchProjectFile?.({
+      workspaceId,
+      productSpaceId: file.productSpaceId,
+      projectId: file.projectId,
+      ...(sessionId ? { sessionId } : {}),
+      assetId: file.assetId,
+      // The explicit 「下载到本机」 click IS the size confirmation (the row
+      // menu's D5 semantics — no dialog on top of the click).
+      largeFileConfirmed: true,
+    })?.then((result) => {
+      if (!('needsConfirm' in result)) {
+        toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
+          action: {
+            label: t('projectContext.toast.reveal'),
+            onClick: () => void window.electronAPI.showInFolder(result.path),
+          },
+        })
+      }
+    }).catch((error: unknown) => {
+      // The row menu's shared pc_* copy — no new face for the failure.
+      toast.error(t('projectContext.errors.localFileFailed'))
+      console.error('Fetch-to-local from the explanation page failed:', error)
+    })
+  }, [workspaceId, file, sessionId, t])
+
+  return (
+    <UnsupportedFileNotice
+      path={tab.url}
+      onDownload={file ? fetchToLocal : undefined}
+      testId="browser-area-file-unsupported-preview"
+      testIdPrefix="browser-area-file-unsupported"
+    />
   )
 }
 
@@ -426,16 +490,15 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
   }, [sessionId, tab.id])
 
   if (unpreviewable) {
+    // POO-368 rule 10 (D): the unified 「无法预览」 face — the legacy single
+    // line + OS actions pair is gone; the copy is already local here, so the
+    // reveal exit stays the second action (no download channel to name).
     return (
-      <div
-        data-testid="browser-area-file-no-preview"
-        className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
-      >
-        <p className="text-[13px] text-muted-foreground">{t('browserArea.file.noPreview')}</p>
-        {/* P3 review dead-code cleanup: the shared OS actions (same handlers,
-            now with the standard assertion hooks). */}
-        <FileOsActionButtons path={path} testIdPrefix="browser-area-file-no-preview" />
-      </div>
+      <UnsupportedFileNotice
+        path={path}
+        testId="browser-area-file-no-preview"
+        testIdPrefix="browser-area-file-no-preview"
+      />
     )
   }
   if (imageUnsupported) {

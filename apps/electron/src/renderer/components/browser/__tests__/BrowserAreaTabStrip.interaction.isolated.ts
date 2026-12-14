@@ -132,7 +132,12 @@ mock.module('@polo-ai/ui', () => {
   // covered by the REALDOC/OFFICE harness; here only the import must resolve.
   const OfficePreview = ({ children }: any) => createElement('div', null, children ?? null)
   const OfficeTextVersion = ({ children }: any) => createElement('div', null, children ?? null)
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, usePlatform }
+  // POO-368 rule 10: FileTabContent's project-file interception imports the
+  // POO-304 type table from the same barrel — link-time stub only (the local
+  // .zip tab here still rides the classifier's own answer; no project file
+  // tab is mounted in this suite).
+  const isPreviewableFileName = () => true
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, usePlatform }
 })
 
 const toastCalls: Record<string, string | undefined> = {}

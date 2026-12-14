@@ -4,6 +4,9 @@ import { I18nextProvider } from 'react-i18next'
 import type { ReactNode } from 'react'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
+import type { BrowserAreaInfo } from '../../../../shared/types'
+// Type-only import — erased at runtime, so it cannot bypass the mocks below.
+import type { BrowserAreaMirror } from '@/atoms/browser-area'
 import { fileURLToPath } from 'node:url'
 
 /**
@@ -101,11 +104,19 @@ const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@test
 const { createElement } = await import('react')
 const { getDefaultStore } = await import('jotai')
 const { committedSpaceKindAtom } = await import('@/atoms/tab-browser')
+// POO-368 rules 09/11: the activation outline and the detail↔pane mutex read
+// the browser-area mirror — tests preset the atom directly (pure reads, the
+// AppShell-resident sync is not mounted here).
+const { browserAreaMirrorsAtom, areaKey } = await import('@/atoms/browser-area')
 // POO-328: the merged library reads the shell's compact flag and registers
 // its compact detail layer — both need their providers (same wrapping the
 // deleted facts-pane harness used).
 const { AppShellProvider } = await import('@/context/AppShellContext')
 const { DismissibleLayerProvider } = await import('@/context/DismissibleLayerContext')
+// POO-368 U4 handoff: module-level SWR caches survive unmounts by design —
+// reset them per test (the facts-merge suite's fix, mirrored here).
+const { __resetProjectListCachesForTests } = await import('../useProjectAssets')
+const { __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
 const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
 
 const SCOPE = { workspaceId: 'ws-pc', productSpaceId: 'ps-1' }
@@ -151,6 +162,15 @@ interface Harness {
   trashFailuresLeft: number
   indexRetryCalls: Array<Record<string, unknown>>
   indexRetryFailuresLeft: number
+  /** POO-368 U4 wiring tests: failures for the ACTIVE list revalidation. */
+  listFailuresLeft: number
+  /** POO-368 U4 wiring tests: artificial latency for the ACTIVE list read. */
+  listDelayMs: number
+  /** POO-368 rules 09/11: the browserArea calls the library rides. */
+  openFileCalls: Array<Record<string, unknown>>
+  setCollapsedCalls: Array<Record<string, unknown>>
+  /** POO-368 rule 11: one fact entry so the detail column can open. */
+  factEntries: Array<Record<string, unknown>>
 }
 
 function makeHarness(overrides: Partial<Harness> = {}): Harness {
@@ -163,6 +183,11 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
     trashFailuresLeft: 0,
     indexRetryCalls: [],
     indexRetryFailuresLeft: 0,
+    listFailuresLeft: 0,
+    listDelayMs: 0,
+    openFileCalls: [],
+    setCollapsedCalls: [],
+    factEntries: [],
     ...overrides,
   }
   Object.defineProperty(window, 'electronAPI', {
@@ -170,6 +195,7 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
     value: {
       pcListCapabilities: async () => harness.capabilities,
       pcListAssets: async (input: Record<string, unknown>) => {
+        if (harness.listDelayMs > 0) await sleep(harness.listDelayMs)
         harness.listCalls.push(input)
         if (input.view === 'trash') {
           if (harness.trashFailuresLeft > 0) {
@@ -177,6 +203,10 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
             throw Object.assign(new Error('down'), { code: 'pc_service_unavailable' })
           }
           return { assets: harness.trashAssets.map((row) => ({ ...row })), canManage: false }
+        }
+        if (harness.listFailuresLeft > 0) {
+          harness.listFailuresLeft -= 1
+          throw Object.assign(new Error('down'), { code: 'pc_service_unavailable' })
         }
         return { assets: harness.activeAssets.map((row) => ({ ...row })), canManage: false }
       },
@@ -193,18 +223,50 @@ function makeHarness(overrides: Partial<Harness> = {}): Harness {
         }
         return { jobId: `job-${harness.indexRetryCalls.length}` }
       },
+      // POO-368 rules 09/11: the session-link preview and the mutex's pane
+      // collapse ride these channels — recorded for the assertions below.
+      browserArea: {
+        openFile: async (input: Record<string, unknown>) => {
+          harness.openFileCalls.push(input)
+          return { status: 'opened' }
+        },
+        setCollapsed: async (input: Record<string, unknown>) => {
+          harness.setCollapsedCalls.push(input)
+          // Simulate Main's broadcast so the mirror reflects the collapse —
+          // the mutex's restore branch keys on the mirrored truth.
+          const store = getDefaultStore()
+          const mirrors = store.get(browserAreaMirrorsAtom)
+          const key = areaKey(SCOPE.workspaceId, String(input.sessionId))
+          const entry = mirrors.get(key)
+          if (entry) {
+            const next = new Map(mirrors)
+            next.set(key, { ...entry, info: { ...entry.info, collapsed: input.collapsed === true } })
+            store.set(browserAreaMirrorsAtom, next)
+          }
+          return null
+        },
+      },
+      pcSetConfirmed: async (input: Record<string, unknown>) => {
+        const confirmed = (input.input as { confirmed: boolean }).confirmed
+        return {
+          asset: asset({ id: String(input.assetId), current: { version: 1, sizeBytes: 10, mime: 'text/markdown', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'indexed', confirmedAt: confirmed ? '2026-01-05T00:00:00.000Z' : null, confirmedByUserId: confirmed ? 'user-a' : null } as PcAssetDto['current'] }),
+        }
+      },
       // POO-328: the merged page mounts the facts hook too (idle under the
       // 文件/事实源文件 type filters, entries-only otherwise). Entries are
       // inert here — the facts-side behavior is covered by
       // ProjectFileLibrary.facts-merge.isolated.ts.
-      pcListFacts: async () => ({ items: [] }),
+      pcListFacts: async () => ({
+        items: harness.factEntries.map((entry) => ({ kind: 'entry', entry })),
+      }),
       pcGetEntry: async (input: Record<string, unknown>) => ({ entry: { id: String(input.entryId), title: 'x', bodyPreview: '', source: null, sourceNotice: null, status: 'active', revision: 1, version: 1, createdById: 'u', createdByName: null, createdAt: '', lastEditedById: null, lastEditedByName: null, lastEditedAt: '', archivedAt: null, archivedById: null, archivedByName: null, trashedAt: null, trashExpiresAt: null, deletedById: null, deletedByName: null, body: '' } }),
+      pcRelatedEntries: async () => ({ related: [] }),
     },
   })
   return harness
 }
 
-function renderLibrary(harness: Harness, currentUserId: string | null = 'user-a') {
+function renderLibrary(harness: Harness, currentUserId: string | null = 'user-a', options: { sessionId?: string } = {}) {
   const AppProvider = AppShellProvider as unknown as (props: { children?: React.ReactNode; value?: unknown }) => React.ReactElement
   const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement
   return render(createElement(
@@ -219,6 +281,7 @@ function renderLibrary(harness: Harness, currentUserId: string | null = 'user-a'
         createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
           scope: SCOPE,
           currentUserId,
+          ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         }),
       ),
     ),
@@ -227,11 +290,73 @@ function renderLibrary(harness: Harness, currentUserId: string | null = 'user-a'
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** Preset the browser-area mirror the library reads (rules 09/11). */
+function setAreaMirror(sessionId: string, patch: { collapsed?: boolean; popout?: BrowserAreaInfo['popout'] } = {}) {
+  const info: BrowserAreaInfo = {
+    workspaceId: SCOPE.workspaceId,
+    remoteWorkspaceId: null,
+    sessionId,
+    tabs: [{
+      id: 'tab-1',
+      kind: 'file-html',
+      role: 'user',
+      title: 'File a-1',
+      url: '/tmp/project-folder/File a-1.md',
+      file: { state: 'project', assetId: 'a-1', productSpaceId: SCOPE.productSpaceId, projectId: 'pj-1', version: 1, refVersion: 1 },
+    }],
+    activeTabId: 'tab-1',
+    collapsed: false,
+    popout: null,
+    recentlyClosed: [],
+    ...patch,
+  }
+  const mirror: BrowserAreaMirror = {
+    info,
+    agentControl: { active: false, mode: 'none', supported: false },
+    areaFocus: false,
+    localTabOrder: null,
+    draggingTabId: null,
+    flashingTabIds: [],
+  }
+  getDefaultStore().set(browserAreaMirrorsAtom, new Map([[areaKey(SCOPE.workspaceId, sessionId), mirror]]))
+}
+
+const FACT_ENTRY = {
+  id: 'e-1',
+  title: '定价口径',
+  body: '统一沿用 2025 年 12 月的定价。',
+  bodyPreview: '统一沿用 2025 年 12 月的定价。',
+  source: null,
+  sourceNotice: null,
+  status: 'active',
+  revision: 1,
+  version: 1,
+  createdById: 'user-a',
+  createdByName: 'Alice',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  lastEditedById: 'user-a',
+  lastEditedByName: 'Alice',
+  lastEditedAt: '2026-01-02T00:00:00.000Z',
+  archivedAt: null,
+  archivedById: null,
+  archivedByName: null,
+  trashedAt: null,
+  trashExpiresAt: null,
+  deletedById: null,
+  deletedByName: null,
+}
+
 beforeEach(async () => {
   toastCalls.length = 0
+  __resetProjectListCachesForTests()
+  __resetProjectFactsCacheForTests()
+  getDefaultStore().set(browserAreaMirrorsAtom, new Map())
   await i18n.changeLanguage('en')
 })
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  getDefaultStore().set(browserAreaMirrorsAtom, new Map())
+})
 
 describe('ProjectFileLibrary interaction (POO-196)', () => {
   it('renders the list face with capability gating: no canShare means no upload entry', async () => {
@@ -316,7 +441,7 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(error.textContent).toContain('unreachable')
   })
 
-  it('a disabled capability replaces the pane with neutral guidance and never fires a list call', async () => {
+  it('a disabled capability replaces the pane with neutral guidance; the parallel list request fires but lands NO data (SX-15)', async () => {
     const harness = makeHarness({
       capabilities: { featureEnabled: false, disabledReason: 'storage_unavailable', role: 'member', canManage: false, canShare: false, library: { status: 'none' }, limits: { maxUploadBytes: 100, downloadUrlTtlSeconds: 60 } },
     })
@@ -327,8 +452,13 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(screen.getByTestId('pc-capability-title').textContent).toContain('storage')
     expect(screen.queryByTestId('pc-asset-row-a-1')).toBeNull()
     expect(screen.queryByTestId('pc-upload-button')).toBeNull()
-    // S-08+E-3: a disabled feature must not issue a doomed list call.
-    expect(harness.listCalls).toHaveLength(0)
+    // POO-368 U4 / SX-15 (有意变化): capabilities and the list now fire in
+    // PARALLEL, and the gate — judged once BOTH answer — discards the list:
+    // the request still went out (1 call), but no row ever lands and no
+    // cache entry is written.
+    await act(async () => { await sleep(80) })
+    expect(harness.listCalls).toHaveLength(1)
+    expect(screen.queryByTestId('pc-asset-row-a-1')).toBeNull()
   })
 
   it('the available status filter rides the wire as processing=available and keeps usable rows only', async () => {
@@ -513,5 +643,266 @@ describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => 
     expect(screen.queryByTestId('pc-empty-upload')).toBeNull()
     // The enterprise hint (team phrasing) is untouched (POO-328 merged copy).
     expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMerged'))
+  })
+})
+
+describe('POO-368 rule 09: 点行即右栏预览（Q8）', () => {
+  it('clicking the name opens the pane preview tab via the session link; row-end controls never do', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    // The name button IS the row entry — its click rides the SAME openFile
+    // ref the conversation clicks use (collapsed pane auto-expands and tab
+    // reuse live in Main; nothing else happens here).
+    fireEvent.click(screen.getByTestId('pc-asset-name-a-1'))
+    await waitFor(() => expect(harness.openFileCalls).toHaveLength(1))
+    expect(harness.openFileCalls[0]).toMatchObject({
+      sessionId: 'sess-9',
+      title: 'File a-1',
+      ref: { type: 'project-file', id: 'a-1', productSpaceId: 'ps-1' },
+    })
+
+    // The row-end bookmark toggles the fact source — never the row preview.
+    fireEvent.click(screen.getByTestId('pc-asset-bookmark-a-1'))
+    await act(async () => { await sleep(40) })
+    expect(harness.openFileCalls).toHaveLength(1)
+  })
+
+  it('a drag-select (mousedown→mouseup displacement) does not fire the row preview', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+    const name = screen.getByTestId('pc-asset-name-a-1')
+
+    // Word-selection drag: the press and the (pseudo-element covered) release
+    // land far apart — the displacement guard skips the activation.
+    fireEvent.mouseDown(name, { clientX: 10, clientY: 10 })
+    fireEvent.click(name, { clientX: 90, clientY: 14 })
+    await act(async () => { await sleep(40) })
+    expect(harness.openFileCalls).toHaveLength(0)
+
+    // A clean click still activates.
+    fireEvent.mouseDown(name, { clientX: 10, clientY: 10 })
+    fireEvent.click(name, { clientX: 11, clientY: 10 })
+    await waitFor(() => expect(harness.openFileCalls).toHaveLength(1))
+  })
+
+  it('a live text selection suppresses the click activation (selection guard)', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+    const name = screen.getByTestId('pc-asset-name-a-1')
+
+    const original = window.getSelection
+    window.getSelection = () => ({ toString: () => 'selected words' }) as Selection
+    try {
+      fireEvent.mouseDown(name, { clientX: 10, clientY: 10 })
+      fireEvent.click(name, { clientX: 11, clientY: 10 })
+      await act(async () => { await sleep(40) })
+      expect(harness.openFileCalls).toHaveLength(0)
+    } finally {
+      window.getSelection = original
+    }
+  })
+
+  it('回收站行不可点：trash rows render the bare name, no click entry', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-trash-button'))
+    await screen.findByTestId('pc-asset-row-t-1')
+    expect(screen.queryByTestId('pc-asset-name-t-1')).toBeNull()
+    expect(screen.getByTestId('pc-asset-restore-t-1')).toBeTruthy()
+  })
+
+  it('rules 08+13⑧: the 「事实源」 badge rides the confirmed version and clears with the bookmark', async () => {
+    const harness = makeHarness({
+      activeAssets: [
+        asset({ id: 'a-marked', current: { version: 1, sizeBytes: 10, mime: 'text/markdown', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'indexed', confirmedAt: '2026-01-05T00:00:00.000Z', confirmedByUserId: 'user-a' } as PcAssetDto['current'] }),
+        asset({ id: 'a-plain' }),
+      ],
+    })
+    renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-marked')
+
+    // The light badge beside the name: Bookmark icon + text, NO title (it
+    // must not borrow the row-end bookmark's action copy).
+    const badge = screen.getByTestId('pc-asset-factsource-a-marked')
+    expect(badge.getAttribute('title')).toBeNull()
+    expect(badge.textContent).toContain(i18n.t('projectContext.badges.factSource'))
+    expect(screen.queryByTestId('pc-asset-factsource-a-plain')).toBeNull()
+
+    // Unmarking is a local-first write — the badge disappears immediately.
+    fireEvent.click(screen.getByTestId('pc-asset-bookmark-a-marked'))
+    await waitFor(() => expect(screen.queryByTestId('pc-asset-factsource-a-marked')).toBeNull())
+  })
+})
+
+describe('POO-368 rule 09: 激活描边派生自右栏镜像', () => {
+  it('the outline marks the row whose file tab is ACTIVE in an EXPANDED pane; collapse/popout/tab-switch clear it', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness()
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBe('true')
+    expect(screen.getByTestId('pc-asset-row-a-2').getAttribute('data-active-in-pane')).toBeNull()
+
+    // Pane collapsed → the pane shows nothing.
+    setAreaMirror('sess-9', { collapsed: true })
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+
+    // Popout carries the tabs → never lights a row (rule 05).
+    setAreaMirror('sess-9', { popout: { windowId: 9, manual: true, bounds: null } })
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+
+    // The active tab moved off the file → gone (close/switch clears it).
+    setAreaMirror('sess-9')
+    const store = getDefaultStore()
+    const mirrors = store.get(browserAreaMirrorsAtom)
+    const key = areaKey(SCOPE.workspaceId, 'sess-9')
+    const entry = mirrors.get(key)!
+    const next = new Map(mirrors)
+    next.set(key, { ...entry, info: { ...entry.info, activeTabId: null } })
+    store.set(browserAreaMirrorsAtom, next)
+    await waitFor(() => expect(screen.getByTestId('pc-asset-row-a-1').getAttribute('data-active-in-pane')).toBeNull())
+  })
+})
+
+describe('POO-368 rule 11: 详情列与右栏无条件互斥（Q9-A）', () => {
+  it('opening the wide detail collapses the pane; closing it by any means restores (most recent action wins)', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+    expect(harness.setCollapsedCalls).toHaveLength(0)
+
+    // Detail opens → the pane collapses (the detail is the latest action).
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([
+      { sessionId: 'sess-9', collapsed: true },
+    ]))
+
+    // ANY close (the × here) restores the pane — the mutex's own collapse is
+    // what gets undone.
+    fireEvent.click(screen.getByTestId('pc-fact-detail-close'))
+    await waitFor(() => expect(screen.queryByTestId('pc-facts-detail-column')).toBeNull())
+    await waitFor(() => expect(harness.setCollapsedCalls).toEqual([
+      { sessionId: 'sess-9', collapsed: true },
+      { sessionId: 'sess-9', collapsed: false },
+    ]))
+  })
+
+  it('a filter change closing the detail restores the pane as well', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(harness.setCollapsedCalls.some((call) => call.collapsed === true)).toBe(true))
+
+    // Switching to 文件 re-targets the list → the detail closes → restore.
+    fireEvent.click(screen.getByTestId('pc-kind-filter-files'))
+    await waitFor(() => expect(screen.queryByTestId('pc-facts-detail-column')).toBeNull())
+    await waitFor(() => expect(harness.setCollapsedCalls.some((call) => call.collapsed === false)).toBe(true))
+  })
+
+  it('a popped-out area never triggers the mutex (rule 05)', async () => {
+    setAreaMirror('sess-9', { popout: { windowId: 9, manual: true, bounds: null } })
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+    await act(async () => { await sleep(40) })
+    expect(harness.setCollapsedCalls).toHaveLength(0)
+  })
+
+  it('compact keeps the overlay form — the mutex never participates', async () => {
+    setAreaMirror('sess-9')
+    const harness = makeHarness({ factEntries: [FACT_ENTRY] })
+    const AppProvider = AppShellProvider as unknown as (props: { children?: React.ReactNode; value?: unknown }) => React.ReactElement
+    const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement
+    render(createElement(
+      AppProvider,
+      { value: { isCompactMode: true } },
+      createElement(
+        LayerProvider,
+        {},
+        createElement(
+          I18nextProvider,
+          { i18n },
+          createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
+            scope: SCOPE,
+            sessionId: 'sess-9',
+          }),
+        ),
+      ),
+    ))
+    await screen.findByTestId('pc-fact-row-entry-e-1')
+
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-overlay')).toBeTruthy())
+    await act(async () => { await sleep(40) })
+    expect(harness.setCollapsedCalls).toHaveLength(0)
+  })
+})
+
+describe('POO-368 U4 wiring: 降权 / 进度线 / stale 条（rule 13④⑤⑦ + rule 17⑥）', () => {
+  it('a slow revalidation shows the 2px line past the threshold; the result swaps it out', async () => {
+    const harness = makeHarness({ listDelayMs: 450 })
+    renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-1')
+    // The first (parallel) load validated too fast to ever owe a line.
+    expect(screen.queryByTestId('pc-list-progress-line')).toBeNull()
+
+    // The debounced search revalidates a NEW key: the fetch outlives 300ms →
+    // the line appears, then the answer replaces it.
+    fireEvent.change(screen.getByTestId('pc-search'), { target: { value: 'spec' } })
+    await screen.findByTestId('pc-list-progress-line', {}, { timeout: 3000 })
+    await waitFor(() => expect(screen.queryByTestId('pc-list-progress-line')).toBeNull(), { timeout: 3000 })
+    expect(harness.listCalls.at(-1)).toMatchObject({ q: 'spec' })
+  })
+
+  it('a cache miss borrows the previous rows DEGRADED (half-transparent, inert) until the truth lands', async () => {
+    const harness = makeHarness({ listDelayMs: 450 })
+    renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-status-filter-failed'))
+    // The miss borrows the previous key's rows — visible but degraded.
+    const degradedList = await screen.findByTestId('pc-list')
+    await waitFor(() => expect(degradedList.className).toContain('opacity-60'))
+    expect(degradedList.className).toContain('pointer-events-none')
+    expect(degradedList.getAttribute('aria-busy')).toBe('true')
+    // The answer swaps the borrow out — normal weight returns.
+    await waitFor(() => expect(screen.getByTestId('pc-list').className).not.toContain('opacity-60'), { timeout: 3000 })
+    expect(screen.getByTestId('pc-asset-row-a-2')).toBeTruthy()
+    expect(screen.queryByTestId('pc-asset-row-a-1')).toBeNull()
+  })
+
+  it('a failed revalidation keeps the rows and shows the stale bar; 重试 re-syncs (rule 13⑦)', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-1')
+    // Only the REVALIDATION fails — the first (seed) load succeeded, so the
+    // kept rows + stale pill path is the one under test (not the no-cache
+    // error face).
+    harness.listFailuresLeft = 1
+
+    fireEvent.click(screen.getByTestId('pc-status-filter-failed'))
+    // The revalidation failed over kept data — the inline staleness bar.
+    await screen.findByTestId('pc-stale-banner', {}, { timeout: 3000 })
+    expect(screen.getByTestId('pc-asset-row-a-1')).toBeTruthy()
+    // 重试 re-runs the revalidation (the failure budget is spent) — the bar
+    // clears with the fresh answer.
+    fireEvent.click(screen.getByTestId('pc-stale-retry'))
+    await waitFor(() => expect(screen.queryByTestId('pc-stale-banner')).toBeNull(), { timeout: 3000 })
+    expect(harness.listCalls.filter((call) => call.processing === 'failed').length).toBeGreaterThanOrEqual(2)
   })
 })

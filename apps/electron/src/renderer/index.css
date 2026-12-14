@@ -1189,6 +1189,19 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   animation: shimmer-loading 1.2s linear infinite;
 }
 
+/* POO-368 rule 17⑥ (rule 13④⑤): the library list's 2px SWR revalidation
+   line — a 1s LINEAR loop (a plain threshold timer decides visibility; the
+   sweep itself is the only animation). Under prefers-reduced-motion the
+   global rule above stops the loop, leaving the static highlight bar. */
+@keyframes pc-list-progress-sweep {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.animate-pc-list-progress-sweep {
+  animation: pc-list-progress-sweep 1s linear infinite;
+}
+
 /* Text shimmer - subtle opacity pulse for inline text (title regeneration, etc.) */
 .animate-shimmer-text {
   animation: shimmer-text 1.2s ease-in-out infinite;

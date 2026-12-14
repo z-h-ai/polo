@@ -16,6 +16,7 @@
 
 import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { fileURLToPath } from 'node:url'
 
 if (typeof window === 'undefined') GlobalRegistrator.register()
 
@@ -38,8 +39,11 @@ const officeEvents: { renderedPreview: string[]; renderedText: string[]; preview
   renderedText: [],
   previewProps: [],
 }
-mock.module('@polo-ai/ui', () => {
+mock.module('@polo-ai/ui', async () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
+  // POO-368 rule 10: FileTabContent's project-file interception imports the
+  // POO-304 type table — the REAL pure module (no react-pdf in its graph).
+  const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
     // The real FilePreviewPane (unmocked) also imports these from '@polo-ai/ui'.
     CodeBlock: passthrough('pre'),
@@ -50,6 +54,7 @@ mock.module('@polo-ai/ui', () => {
     PDFPreviewOverlay: passthrough('div'),
     Markdown: passthrough('div'),
     classifyFile: () => ({ canPreview: true, type: 'text' }),
+    isPreviewableFileName: real.isPreviewableFileName,
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
     OfficePreview: (props: any) => {
       officeEvents.previewProps.push(props)
