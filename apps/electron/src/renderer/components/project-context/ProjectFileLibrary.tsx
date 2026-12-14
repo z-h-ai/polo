@@ -30,7 +30,9 @@ import { ProjectLibraryFilterBar, PROJECT_LIBRARY_CHIP_IDLE, PROJECT_LIBRARY_CHI
 import { mergeLibraryRows, type FactEntryItem } from './merge-library-rows'
 import { factsErrorKey, useProjectFacts, type FactItem } from './useProjectFacts'
 import {
+  invalidateProjectCapabilities,
   isPcCapabilityBlocked,
+  isPcError,
   projectContextErrorKey,
   useProjectAssets,
   type PcFilters,
@@ -59,6 +61,15 @@ export interface ProjectFileLibraryProps {
   scope: PcScope
   /** False pauses refresh + the processing poll while the pane is hidden. */
   active?: boolean
+  /**
+   * POO-358 (POL-379): the project's file edit policy from the r3 summary
+   * (the host reads it off the active-project ref). `null`/undefined =
+   * unknown (old backend / personal project) — the everyone-editable
+   * posture, no read-only notice. The policy feeds the member read-only
+   * NOTICE only; every write entry's master gate stays the server's
+   * `canShare` capability bit.
+   */
+  fileEditPolicy?: import('@polo-ai/shared/protocol').ProjectFileEditPolicy | null
   /**
    * UB4 (U5): one-shot open request for the EXISTING upload dialog — the
    * project empty-state「上传」action card switches to this tab and raises
@@ -133,7 +144,7 @@ type LibraryDisplayMode =
   | 'facts-only'  // 事实
   | 'archived'    // the 已归档 toggle
 
-export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed, initialEntryId, onInitialEntryConsumed }: ProjectFileLibraryProps) {
+export function ProjectFileLibrary({ scope, active = true, fileEditPolicy = null, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed, initialEntryId, onInitialEntryConsumed }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -160,6 +171,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     trashHasMore,
     trashLoadingMore,
     refresh,
+    refetchCapabilities,
     loadMore,
     loadMoreTrash,
     timedOutIds,
@@ -240,9 +252,54 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   // enterprise gate keeps `libraryReady`; an un-hydrated kind keeps it too.
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isPersonalSpace = committedSpaceKind === 'personal'
+  // POO-358 (POL-379 rule 14): the member read-only face. The NOTICE shows
+  // only for the precise verdict (policy = managers AND my project role is
+  // member) — the enterprise-wide read-only keeps its own copy and the old
+  // backend (policy unknown) keeps the everyone-editable posture. Every
+  // write entry below ALSO gates on `canShare` (the server's own bit).
+  const managersOnlyForMe = fileEditPolicy === 'managers'
+    && !isPersonalSpace
+    && capabilities?.role === 'member'
+    && !isPcCapabilityBlocked(capabilityState)
+  // The write-failure convergence face (PFC-09): a pc_forbidden WRITE while
+  // the policy is managers-only means the switch landed under us — say the
+  // precise reason and force a fresh capability read so the read-only face
+  // takes over without a reload.
+  const managersOnlyProject = fileEditPolicy === 'managers' && !isPersonalSpace
 
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
+  // POO-358: the managers-only verdict read LIVE inside the write-failure
+  // classifier (a stable callback that never goes stale).
+  const managersOnlyProjectRef = React.useRef(managersOnlyProject)
+  managersOnlyProjectRef.current = managersOnlyProject
+
+  /**
+   * POO-358 (PFC-09): the copy key + convergence for the confirm-dialog
+   * write handlers (delete / restore throw the KEY into the dialog's error
+   * face). A `pc_forbidden` write under a managers-only policy is the
+   * policy switch landing under us: invalidate + refetch capabilities so
+   * the read-only face takes over, and answer the precise reason (rule 18).
+   */
+  const pcForbiddenWriteKey = React.useCallback((error: unknown): string => {
+    if (managersOnlyProjectRef.current && isPcError(error, 'pc_forbidden')) {
+      invalidateProjectCapabilities(scopeRef.current)
+      void refetchCapabilities()
+      return 'projectContext.errors.fileEditPolicyForbidden'
+    }
+    return projectContextErrorKey(error)
+  }, [refetchCapabilities])
+
+  /** Same classifier for the FACTS-side writes (quick archive/delete) whose
+   * shared table is `factsErrorKey`. */
+  const factsWriteErrorCopy = React.useCallback((error: unknown): string => {
+    if (managersOnlyProjectRef.current && isPcError(error, 'pc_forbidden')) {
+      invalidateProjectCapabilities(scopeRef.current)
+      void refetchCapabilities()
+      return 'projectContext.errors.fileEditPolicyForbidden'
+    }
+    return factsErrorKey(error)
+  }, [refetchCapabilities])
 
   // UB4 (U5): consume the empty-state upload card's one-shot request — the
   // dialog opens only through the existing `setUploadOpen` once the REAL
@@ -263,6 +320,23 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     onUploadSignalConsumedRef.current?.()
   }, [uploadSignal, canShare])
 
+  /**
+   * POO-358 (PFC-09): one write-failure classifier for the whole page. A
+   * `pc_forbidden` on a WRITE while the policy is managers-only is the
+   * policy switch landing under us: toast the precise reason (rule 18) and
+   * force a fresh capability read — the read-only face takes over from the
+   * new answer without a reload. Every other failure keeps its shared copy.
+   */
+  const handleWriteFailure = React.useCallback((error: unknown) => {
+    if (managersOnlyProjectRef.current && isPcError(error, 'pc_forbidden')) {
+      toast.error(t('projectContext.errors.fileEditPolicyForbidden'))
+      invalidateProjectCapabilities(scopeRef.current)
+      void refetchCapabilities()
+      return
+    }
+    toast.error(t(projectContextErrorKey(error)))
+  }, [refetchCapabilities, t])
+
   const withBusy = async (assetId: string, write: () => Promise<PcAssetDto | null>): Promise<boolean> => {
     setBusyAssetId(assetId)
     try {
@@ -270,7 +344,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       if (updated) upsertAsset(updated)
       return true
     } catch (error) {
-      toast.error(t(projectContextErrorKey(error)))
+      handleWriteFailure(error)
       return false
     } finally {
       setBusyAssetId(null)
@@ -324,7 +398,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           upsertTrashAsset(result.asset)
           toast.success(t('projectContext.toast.trashed'))
         } catch (error) {
-          throw new Error(t(projectContextErrorKey(error)))
+          throw new Error(t(pcForbiddenWriteKey(error)))
         }
       },
     })
@@ -390,7 +464,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           : t('projectContext.toast.indexRetryRequestedSlow'))
         void refresh()
       } catch (error) {
-        toast.error(t(projectContextErrorKey(error)))
+        handleWriteFailure(error)
       } finally {
         setBusyAssetId(null)
       }
@@ -798,7 +872,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       toast.success(t('projectContext.toast.entryArchived'))
       factsRefresh()
     }).catch((error: unknown) => {
-      toast.error(t(factsErrorKey(error)))
+      toast.error(t(factsWriteErrorCopy(error)))
     })
   }
 
@@ -822,7 +896,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           toast.success(t('projectContext.toast.trashed'))
           factsRefresh()
         } catch (error) {
-          throw new Error(t(factsErrorKey(error)))
+          throw new Error(t(factsWriteErrorCopy(error)))
         }
       },
     })
@@ -943,20 +1017,22 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       highlight={highlightedAssetId === asset.id}
       busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
       canManage={canManage}
-      // POO-261 D4: replace and per-file retry are member actions now
-      // — the uploader/manager presentation gates are gone (the admin
-      // re-checks authoritatively); canShare still guards replace.
+      // POO-261 D4: replace and per-file retry are member actions under the
+      // everyone policy — the admin re-checks authoritatively. POO-358
+      // (rules 08/14): under 仅管理员可编辑 the per-file retry travels WITH
+      // the write permission (canShare), replace too; the space-wide rebuild
+      // stays canManage in both tiers.
       canReplace={canShare}
-      canIndexRetry
+      canIndexRetry={canShare}
       prepTimedOut={timedOutIds.has(asset.id)}
       onRecheck={(target) => recheckAsset(target.id)}
       onPreview={handlePreview}
       onDownload={(target) => void handleDownload(target)}
       onFetchToLocal={(target) => void handleFetchToLocal(target)}
       onReplace={handleReplace}
-      onSetConfirmed={handleSetConfirmed}
+      onSetConfirmed={canShare ? handleSetConfirmed : undefined}
       onShowVersions={handleShowVersions}
-      onDelete={handleDelete}
+      onDelete={canShare ? handleDelete : undefined}
       onRebuild={handleRebuild}
       onIndexRetry={handleIndexRetry}
     />
@@ -973,8 +1049,10 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         setCreating(false)
         setSelected(next)
       }}
-      onArchive={displayMode === 'archived' ? undefined : handleQuickArchive}
-      onDelete={displayMode === 'archived' ? undefined : handleQuickDelete}
+      // POO-358 (rule 15): a read-only member's rows lose the quick
+      // archive/trash menu with the rest of the write affordances.
+      onArchive={displayMode === 'archived' || !canShare ? undefined : handleQuickArchive}
+      onDelete={displayMode === 'archived' || !canShare ? undefined : handleQuickDelete}
     />
   )
 
@@ -983,6 +1061,10 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       scope={scope}
       selection={selected}
       createMode={creating}
+      // POO-358 (rule 15): the read-only member gets the pure READING face —
+      // no edit/archive/trash/restore buttons in the detail.
+      canWrite={canShare}
+      onWriteForbidden={pcForbiddenWriteKey}
       onBack={variant === 'compact' ? closeDetail : undefined}
       onClose={variant === 'wide' ? closeDetail : undefined}
       onChanged={factsRefresh}
@@ -1083,26 +1165,34 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             {t('projectContext.library.upload')}
           </Button>
         )}
-        <Button
-          className="h-8 gap-1.5 px-3 text-[12px]"
-          onClick={() => {
-            closeDetail()
-            setCreating(true)
-          }}
-          data-testid="pc-facts-new"
-        >
-          <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          {t('projectContext.facts.newEntry')}
-        </Button>
-        <Button
-          variant="ghost"
-          className="h-8 gap-1.5 px-2 text-[12px] text-muted-foreground"
-          onClick={() => setView('trash')}
-          data-testid="pc-trash-button"
-        >
-          <Icons.Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-          {t('projectContext.library.trash')}
-        </Button>
+        {/* POO-358 (POL-379 rules 14/15): 新建事实 and the 回收站 entry are
+            WRITE affordances — hidden when the server says this viewer can
+            no longer share (the trash LIST answers 403 for a member under
+            managers-only, so the entry goes with it). */}
+        {canShare && (
+          <Button
+            className="h-8 gap-1.5 px-3 text-[12px]"
+            onClick={() => {
+              closeDetail()
+              setCreating(true)
+            }}
+            data-testid="pc-facts-new"
+          >
+            <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('projectContext.facts.newEntry')}
+          </Button>
+        )}
+        {canShare && (
+          <Button
+            variant="ghost"
+            className="h-8 gap-1.5 px-2 text-[12px] text-muted-foreground"
+            onClick={() => setView('trash')}
+            data-testid="pc-trash-button"
+          >
+            <Icons.Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('projectContext.library.trash')}
+          </Button>
+        )}
       </div>
 
       <ProjectLibraryFilterBar
@@ -1124,6 +1214,21 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           {/* D9: the list column MUST be shrinkable (min-w-0) — a long entry
               preview must never push the 380px detail column off screen. */}
           <div className="flex min-h-0 flex-1 flex-col min-w-0">
+            {/* POO-358 (rules 14/18): the ONE light notice for a member of a
+                managers-only project — the settings read-only bar's exact
+                color/size language, non-blocking, above the list. The
+                enterprise-wide read-only keeps its own copy (rule 18 边界):
+                this shows ONLY on the precise manager-only-for-me verdict. */}
+            {managersOnlyForMe && (
+              <p
+                role="note"
+                data-testid="pc-readonly-notice"
+                className="m-0 mb-1 flex shrink-0 items-start gap-[8px] rounded-[10px] bg-foreground-5 px-[12px] py-[10px] text-[12px] leading-[1.55] text-muted-foreground"
+              >
+                <Icons.Info className="mt-[2px] h-[14px] w-[14px] shrink-0" aria-hidden="true" />
+                <span>{t('projectContext.readOnlyNotice')}</span>
+              </p>
+            )}
             {errorKey && (
               <div
                 className="flex flex-wrap items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive"
@@ -1197,10 +1302,12 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                       {t('projectContext.library.upload')}
                     </Button>
                   )}
-                  <Button className="h-8 gap-1.5 px-3 text-[12px]" onClick={() => setCreating(true)} data-testid="pc-empty-new-fact">
-                    <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    {t('projectContext.facts.newEntry')}
-                  </Button>
+                  {canShare && (
+                    <Button className="h-8 gap-1.5 px-3 text-[12px]" onClick={() => setCreating(true)} data-testid="pc-empty-new-fact">
+                      <Icons.Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t('projectContext.facts.newEntry')}
+                    </Button>
+                  )}
                 </div>
               )
             )}

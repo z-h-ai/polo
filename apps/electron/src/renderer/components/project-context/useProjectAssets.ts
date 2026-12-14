@@ -128,6 +128,169 @@ export interface PcScope {
   projectId: string
 }
 
+/* ------------------------------------------------------------------ */
+/* POO-358: the ONE shared capability read (workspace x space x project) */
+/* ------------------------------------------------------------------ */
+
+/** The shared capability cache TTL (POO-358): the file page and the
+ * conversation share one answer per project for this long; a policy switch
+ * lands on the next TTL expiry, the next explicit refetch, or the next
+ * invalidation — never a per-keystroke refetch. */
+export const PC_CAPABILITIES_CACHE_TTL_MS = 60_000
+
+interface SharedCapabilitiesEntry {
+  caps: PcCapabilitiesCompat
+  expiresAt: number
+}
+
+const capabilitiesCache = new Map<string, SharedCapabilitiesEntry>()
+const capabilitiesListeners = new Map<string, Set<() => void>>()
+const capabilitiesInflight = new Map<string, Promise<PcCapabilitiesCompat>>()
+
+function capabilitiesKeyOf(scope: PcScope): string {
+  return `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}`
+}
+
+function cachedCapabilities(scope: PcScope): PcCapabilitiesCompat | null {
+  const entry = capabilitiesCache.get(capabilitiesKeyOf(scope))
+  if (!entry) return null
+  if (Date.now() >= entry.expiresAt) {
+    // Stale: drop it (failure semantics below decide the next face).
+    capabilitiesCache.delete(capabilitiesKeyOf(scope))
+    return null
+  }
+  return entry.caps
+}
+
+/** POO-358: drop the shared capability answer for ONE project and poke every
+ * mounted reader to refetch now. This is the PFC-09/PFC-10 convergence
+ * path — a pc_forbidden write failure (the policy switched under us) or any
+ * other freshness need calls this instead of waiting out the TTL. */
+export function invalidateProjectCapabilities(scope: PcScope): void {
+  const key = capabilitiesKeyOf(scope)
+  capabilitiesCache.delete(key)
+  for (const listener of capabilitiesListeners.get(key) ?? []) listener()
+}
+
+/** Test seam: clear the whole shared cache (per-file isolation). */
+export function resetProjectCapabilitiesCacheForTests(): void {
+  capabilitiesCache.clear()
+  capabilitiesInflight.clear()
+}
+
+async function fetchSharedCapabilities(scope: PcScope): Promise<PcCapabilitiesCompat> {
+  const key = capabilitiesKeyOf(scope)
+  // Single-flight: concurrent readers (file page + conversation) share one
+  // wire call.
+  const inflight = capabilitiesInflight.get(key)
+  if (inflight) return inflight
+  const request = window.electronAPI.pcListCapabilities({
+    workspaceId: scope.workspaceId,
+    productSpaceId: scope.productSpaceId,
+    projectId: scope.projectId,
+  }).then((caps) => {
+    // ONLY a success is cached — a failed read must not pin a stale verdict.
+    capabilitiesCache.set(key, { caps, expiresAt: Date.now() + PC_CAPABILITIES_CACHE_TTL_MS })
+    return caps
+  }).finally(() => {
+    capabilitiesInflight.delete(key)
+  })
+  capabilitiesInflight.set(key, request)
+  return request
+}
+
+export interface UseProjectCapabilitiesResult {
+  capabilities: PcCapabilitiesCompat | null
+  capabilityState: PcCapabilityState
+  capabilitiesErrorKey: string | null
+  /** Force a fresh wire read (bypasses the cache, writes through it). */
+  refetchCapabilities: () => Promise<boolean>
+}
+
+/**
+ * POO-358: the project capability read, SHARED per (workspace, space,
+ * project). The file page, the conversation page and any future reader all
+ * consume this one hook: a fresh cached answer is adopted without a wire
+ * call and without the loading face, a stale/missing one rides a
+ * single-flight fetch, failures are never cached, and
+ * `invalidateProjectCapabilities` pokes every mounted instance.
+ */
+export function useProjectCapabilities(input: {
+  scope: PcScope | null
+  /** False keeps the hook idle (no wire call, no state). */
+  enabled: boolean
+}): UseProjectCapabilitiesResult {
+  const { scope, enabled } = input
+  const scopeKey = scope ? capabilitiesKeyOf(scope) : null
+  const [capabilities, setCapabilities] = React.useState<PcCapabilitiesCompat | null>(null)
+  const [capabilityState, setCapabilityState] = React.useState<PcCapabilityState>('idle')
+  const [capabilitiesErrorKey, setCapabilitiesErrorKey] = React.useState<string | null>(null)
+  const seqRef = React.useRef(0)
+  const scopeRef = React.useRef(scope)
+  scopeRef.current = scope
+
+  const runFetch = React.useCallback(async (mode: 'adopt-or-fetch' | 'force'): Promise<boolean> => {
+    const currentScope = scopeRef.current
+    if (!currentScope || !enabled) return false
+    const seq = ++seqRef.current
+    if (mode === 'adopt-or-fetch') {
+      const cached = cachedCapabilities(currentScope)
+      if (cached) {
+        if (seq !== seqRef.current) return false
+        setCapabilities(cached)
+        setCapabilityState(capabilityStateOf(cached, null))
+        setCapabilitiesErrorKey(null)
+        return capabilityStateOf(cached, null) === 'ok'
+      }
+    }
+    setCapabilityState((previous) => (previous === 'ok' && mode !== 'force' ? previous : 'loading'))
+    try {
+      const caps = await fetchSharedCapabilities(currentScope)
+      if (seq !== seqRef.current || scopeRef.current !== currentScope) return false
+      const next = capabilityStateOf(caps, null)
+      setCapabilities(caps)
+      setCapabilityState(next)
+      setCapabilitiesErrorKey(null)
+      return next === 'ok'
+    } catch (error) {
+      if (seq !== seqRef.current || scopeRef.current !== currentScope) return false
+      setCapabilities(null)
+      setCapabilityState(capabilityStateOf(null, error))
+      setCapabilitiesErrorKey(projectContextErrorKey(error))
+      return false
+    }
+  }, [enabled])
+
+  React.useEffect(() => {
+    if (!scope || !enabled) {
+      seqRef.current += 1
+      setCapabilities(null)
+      setCapabilityState('idle')
+      setCapabilitiesErrorKey(null)
+      return
+    }
+    void runFetch('adopt-or-fetch')
+    // POO-358: an invalidation (a pc_forbidden write failure elsewhere)
+    // pokes THIS instance to refetch immediately.
+    const key = capabilitiesKeyOf(scope)
+    let listeners = capabilitiesListeners.get(key)
+    if (!listeners) {
+      listeners = new Set()
+      capabilitiesListeners.set(key, listeners)
+    }
+    const listener = () => { void runFetch('adopt-or-fetch') }
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+      if (listeners.size === 0) capabilitiesListeners.delete(key)
+    }
+  }, [scopeKey, enabled, runFetch]) // eslint-disable-line react-hooks/exhaustive-deps -- scope identity churn is keyed by scopeKey
+
+  const refetchCapabilities = React.useCallback(() => runFetch('force'), [runFetch])
+
+  return { capabilities, capabilityState, capabilitiesErrorKey, refetchCapabilities }
+}
+
 export interface PcFilters {
   /** Raw search text; the debounced value is what reaches the wire. */
   q: string
@@ -151,6 +314,9 @@ export interface UseProjectAssetsResult {
   capabilityState: PcCapabilityState
   /** i18n key describing why capabilities could not load, when they could not. */
   capabilitiesErrorKey: string | null
+  /** POO-358: force a fresh capability read (bypasses the shared cache).
+   * The PFC-09 path pairs this with invalidateProjectCapabilities. */
+  refetchCapabilities: () => Promise<boolean>
   assets: PcAssetDto[]
   /** Every loaded page's rows (pre-filter) — the source for chip collections. */
   loadedAssets: PcAssetDto[]
@@ -237,9 +403,11 @@ export function capabilityStateOf(caps: PcCapabilitiesCompat | null, error: unkn
 }
 
 export function useProjectAssets({ scope, enabled, active = true }: UseProjectAssetsOptions): UseProjectAssetsResult {
-  const [capabilities, setCapabilities] = React.useState<PcCapabilitiesCompat | null>(null)
-  const [capabilityState, setCapabilityState] = React.useState<PcCapabilityState>('idle')
-  const [capabilitiesErrorKey, setCapabilitiesErrorKey] = React.useState<string | null>(null)
+  // POO-358: capabilities ride the SHARED per-project hook (60s cache,
+  // failures not cached, invalidation-aware) — the file page and the
+  // conversation read the same answer instead of racing two fetchers.
+  const sharedCapabilities = useProjectCapabilities({ scope, enabled })
+  const { capabilities, capabilityState, capabilitiesErrorKey } = sharedCapabilities
   const [page, setPage] = React.useState<PcAssetListResponse | null>(null)
   const [loading, setLoading] = React.useState(false)
   const [errorKey, setErrorKey] = React.useState<string | null>(null)
@@ -255,7 +423,6 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   const scopeKey = scope ? `${scope.workspaceId}::${scope.productSpaceId}` : null
   const isActive = Boolean(scope) && enabled && active
   const requestSeq = React.useRef(0)
-  const capsSeq = React.useRef(0)
   // Per-asset run tokens (review R-2): a single hook-wide counter made N
   // concurrently polling rows cancel EACH OTHER — the first response to land
   // was always judged stale by the second run's increment, so only the last
@@ -446,31 +613,8 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   /* ---------------- fetch chains ---------------- */
 
-  const refreshCapabilities = React.useCallback(async (): Promise<boolean> => {
-    const currentScope = scopeRef.current
-    if (!currentScope) return false
-    const seq = ++capsSeq.current
-    setCapabilityState('loading')
-    try {
-      const caps = await window.electronAPI.pcListCapabilities({
-        workspaceId: currentScope.workspaceId,
-        productSpaceId: currentScope.productSpaceId,
-        projectId: currentScope.projectId,
-      })
-      if (seq !== capsSeq.current || scopeRef.current !== currentScope) return false
-      const next = capabilityStateOf(caps, null)
-      setCapabilities(caps)
-      setCapabilityState(next)
-      setCapabilitiesErrorKey(null)
-      return next === 'ok'
-    } catch (error) {
-      if (seq !== capsSeq.current || scopeRef.current !== currentScope) return false
-      setCapabilities(null)
-      setCapabilityState(capabilityStateOf(null, error))
-      setCapabilitiesErrorKey(projectContextErrorKey(error))
-      return false
-    }
-  }, [])
+  const refreshCapabilities = sharedCapabilities.refetchCapabilities
+  const refetchCapabilities = sharedCapabilities.refetchCapabilities
 
   const refreshList = React.useCallback(async () => {
     const currentScope = scopeRef.current
@@ -651,9 +795,10 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   const trashAssets = React.useMemo(() => trash?.assets ?? [], [trash?.assets])
 
   return {
-    capabilities,
-    capabilityState,
-    capabilitiesErrorKey,
+    capabilities: sharedCapabilities.capabilities,
+    capabilityState: sharedCapabilities.capabilityState,
+    capabilitiesErrorKey: sharedCapabilities.capabilitiesErrorKey,
+    refetchCapabilities,
     assets,
     loadedAssets: page?.assets ?? [],
     loading,

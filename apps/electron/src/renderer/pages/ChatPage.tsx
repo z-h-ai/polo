@@ -44,6 +44,7 @@ import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibr
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
+import { useProjectCapabilities } from '@/components/project-context/useProjectAssets'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
@@ -422,6 +423,13 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       : null
   ), [isProjectSession, activeWorkspaceId, sessionProductSpaceId, sessionProjectId])
   const showProjectTabs = isProjectSession && projectScope !== null
+  // POO-358 (POL-379 rule 11): `canShare` is「我现在可以写项目文件与事实」
+  // and now gates the CONVERSATION's write entries too. The read rides the
+  // SAME shared per-project capability hook the file page uses (60s cache,
+  // one wire call); while it has not spoken yet the share entry stays hidden
+  // (the honest face — the same rule the upload button already applies).
+  const projectCapabilities = useProjectCapabilities({ scope: projectScope, enabled: showProjectTabs })
+  const projectCanShare = projectCapabilities.capabilities?.canShare ?? false
   // POO-196 R3 (P8/D8): the members PANEL is project-level and shared by BOTH
   // ChatPage branches (with-messages and skeleton). The host hook owns the
   // open state, the push/drawer form factor (lane measurement + tool-pane
@@ -1421,7 +1429,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   inputStatusBanner={inputStatusBanner}
                   compactMode={!!isCompactMode}
                   projectComposer={showProjectTabs}
-                  projectShareEnabled={showProjectTabs}
+                  projectShareEnabled={showProjectTabs && projectCanShare}
                   onShareToProject={handleShareToProject}
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
@@ -1444,6 +1452,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       key={projectPaneKey}
                       scope={projectScope}
                       active={projectPaneVisible && projectTab === 'files'}
+                      fileEditPolicy={activeProject?.fileEditPolicy ?? null}
                       sessionId={sessionId}
                       highlightAssetId={pcRefHighlightAssetId}
                       onHighlightConsumed={handlePcRefHighlightConsumed}
@@ -1557,7 +1566,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               inputStatusBanner={inputStatusBanner}
               compactMode={!!isCompactMode}
               projectComposer={showProjectTabs}
-              projectShareEnabled={showProjectTabs}
+              projectShareEnabled={showProjectTabs && projectCanShare}
               onShareToProject={handleShareToProject}
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
@@ -1580,6 +1589,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   key={projectPaneKey}
                   scope={projectScope}
                   active={projectPaneVisible && projectTab === 'files'}
+                  fileEditPolicy={activeProject?.fileEditPolicy ?? null}
                   sessionId={sessionId}
                   highlightAssetId={pcRefHighlightAssetId}
                   onHighlightConsumed={handlePcRefHighlightConsumed}

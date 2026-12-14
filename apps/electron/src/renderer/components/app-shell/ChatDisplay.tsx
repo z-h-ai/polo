@@ -2246,6 +2246,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         usedSkills={turn.usedSkills}
                         onOpenSkill={handleOpenUsedSkill}
                         onDistillConfirm={onDistillConfirm}
+                        // POO-358 (rule 16): a viewer that can no longer
+                        // write project facts sees the historical distill
+                        // card with its write affordances disabled + reason.
+                        distillWriteDisabled={!projectShareEnabled}
                         onLoadRelated={onLoadRelated}
                         onLoadRelatedEntry={onLoadRelatedEntry}
                         // POO-304 (U3/D12): the row's item is a ProjectRefItem —

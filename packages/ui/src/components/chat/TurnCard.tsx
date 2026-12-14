@@ -388,6 +388,9 @@ export interface TurnCardProps {
    * host renderer). Absent (non-project surface) → the card renders without
    * the confirm action instead of promising an unkeepable one. */
   onDistillConfirm?: (entries: Array<{ id: string; title: string; body: string }>) => Promise<DistillEntryResult[]>
+  /** POO-358: the viewer cannot write project facts — the historical distill
+   * card renders with its write affordances disabled (rule 16). */
+  distillWriteDisabled?: boolean
   /** POO-261 C5: the card's open-time precheck — near existing facts per
    * suggestion. Absent → the card renders without the badges. */
   onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
@@ -2826,6 +2829,7 @@ export const TurnCard = React.memo(function TurnCard({
   todos,
   renderActionsMenu,
   onDistillConfirm,
+  distillWriteDisabled,
   onLoadRelated,
   onLoadRelatedEntry,
   onOpenProjectAsset,
@@ -3335,6 +3339,7 @@ export const TurnCard = React.memo(function TurnCard({
           key={group.key}
           suggestions={group.suggestions}
           onConfirm={onDistillConfirm}
+          writeDisabled={distillWriteDisabled}
           onLoadRelated={onLoadRelated}
           onLoadRelatedEntry={onLoadRelatedEntry}
         />

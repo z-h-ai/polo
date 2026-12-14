@@ -1,0 +1,413 @@
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { I18nextProvider } from 'react-i18next'
+import type { ReactElement } from 'react'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import type { PcAssetDto, PcEntryDto } from '@polo-ai/shared/protocol'
+import { fileURLToPath } from 'node:url'
+
+/**
+ * POO-358 — the read-only FILE PAGE face for a member of a 仅管理员可编辑
+ * project (isolated happy-dom render):
+ *
+ * - PFC-05: every write entry hides (upload / batch / 新建事实 / replace /
+ *   fact-source bookmark / retry / trash / delete), the light notice shows,
+ *   and browse/search/preview/download stay;
+ * - PFC-06: no trash entry, the 已归档 filter keeps working, and the fact
+ *   detail is the pure reading face (history readable, no restore buttons);
+ * - PFC-09: a `pc_forbidden` write under the managers-only policy says the
+ *   precise reason and flips the page to the read-only face without a
+ *   reload (shared-capability invalidation + refetch);
+ * - PFC-10: the reverse convergence — a policy back to everyone restores
+ *   the write entries on the SAME mounted page once the capabilities are
+ *   invalidated and refetched.
+ */
+
+GlobalRegistrator.register()
+setupI18n()
+
+const toastCalls: Array<{ type: 'success' | 'error'; message: string }> = []
+mock.module('sonner', () => {
+  const push = (type: 'success' | 'error') => (message: string) => {
+    toastCalls.push({ type, message })
+    return message
+  }
+  const toast = Object.assign((message: string) => {
+    toastCalls.push({ type: 'success', message })
+    return message
+  }, { success: push('success'), error: push('error') })
+  return { toast, Toaster: () => null }
+})
+mock.module('@/hooks/useTheme', () => ({
+  useTheme: () => ({ isDark: false }),
+}))
+mock.module('@/lib/client-workbench-style', () => ({
+  useClientWorkbenchStyle: () => ({}),
+  useClientMaterialScope: () => ({}),
+}))
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
+mock.module('@polo-ai/ui', async () => {
+  const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
+  return {
+    Tooltip: ({ children }: { children?: React.ReactNode }) => createElement('div', null, children),
+    TooltipTrigger: ({ children, ...props }: { children?: React.ReactNode } & Record<string, unknown>) => createElement('div', props, children),
+    TooltipContent: ({ children }: { children?: React.ReactNode }) => createElement('div', null, children),
+    TooltipProvider: ({ children }: { children?: React.ReactNode }) => createElement('div', null, children),
+    CodeBlock: () => null,
+    FullscreenOverlayBaseHeader: () => null,
+    CodePreviewOverlay: () => null,
+    ImagePreviewOverlay: () => null,
+    JSONPreviewOverlay: () => null,
+    PDFPreviewOverlay: () => null,
+    Markdown: () => null,
+    classifyFile: real.classifyFile,
+    isPreviewableFileName: real.isPreviewableFileName,
+    OfficePreview: () => null,
+    OfficeTextVersion: () => null,
+    usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
+  }
+})
+mock.module('@/components/ui/dropdown-menu', () => ({
+  DropdownMenu: ({ children }: { children?: React.ReactNode }) => createElement('div', null, children),
+  DropdownMenuTrigger: ({ children, ...props }: { children?: React.ReactNode } & Record<string, unknown>) => createElement('div', props, children),
+}))
+mock.module('@/components/ui/styled-dropdown', () => ({
+  StyledDropdownMenuContent: ({ children, ...props }: { children?: React.ReactNode } & Record<string, unknown>) => createElement('div', props, children),
+  StyledDropdownMenuItem: ({ children, ...props }: { children?: React.ReactNode } & Record<string, unknown>) =>
+    createElement('button', { type: 'button', ...props }, children),
+  StyledDropdownMenuSeparator: () => createElement('hr'),
+}))
+
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { createElement } = await import('react')
+const { AppShellProvider } = await import('@/context/AppShellContext')
+const { DismissibleLayerProvider } = await import('@/context/DismissibleLayerContext')
+const { TooltipProvider } = await import('@polo-ai/ui')
+const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
+const { invalidateProjectCapabilities, resetProjectCapabilitiesCacheForTests } = await import('../useProjectAssets')
+
+const SCOPE = { workspaceId: 'ws-readonly', productSpaceId: 'ps-1', projectId: 'pj-1' }
+
+const T0 = Date.parse('2026-12-01T00:00:00.000Z')
+const HOUR = 3_600_000
+const at = (hoursAgo: number) => new Date(T0 - hoursAgo * HOUR).toISOString()
+
+function assetFixture(partial: Partial<PcAssetDto> & { id: string }): PcAssetDto {
+  return {
+    name: `File ${partial.id}`,
+    tags: [],
+    uploaderUserId: 'user-a',
+    uploaderDisplayName: 'Alice',
+    source: { kind: 'file', note: null },
+    status: 'active',
+    currentVersion: 1,
+    revision: 1,
+    pinned: false,
+    pinnedAt: null,
+    createdAt: at(10),
+    updatedAt: at(2),
+    trashedAt: null,
+    trashExpiresAt: null,
+    deletedById: null,
+    current: {
+      version: 1,
+      sizeBytes: 10,
+      mime: 'text/markdown',
+      checksumSha256: null,
+      createdAt: at(10),
+      createdById: 'user-a',
+      processing: 'indexed',
+      confirmedAt: null,
+      confirmedByUserId: null,
+    },
+    ...partial,
+  } as PcAssetDto
+}
+
+function entryFixture(overrides: Record<string, unknown> = {}): PcEntryDto {
+  return {
+    id: 'e-1',
+    title: '定价口径',
+    body: '统一沿用 2025 年 12 月的定价。',
+    bodyPreview: '统一沿用 2025 年 12 月的定价。',
+    source: null,
+    sourceNotice: null,
+    status: 'active',
+    revision: 2,
+    version: 2,
+    createdById: 'user-a',
+    createdByName: 'Alice',
+    createdAt: at(3),
+    lastEditedById: 'user-a',
+    lastEditedByName: 'Alice',
+    lastEditedAt: at(1),
+    archivedAt: null,
+    archivedById: null,
+    archivedByName: null,
+    trashedAt: null,
+    trashExpiresAt: null,
+    deletedById: null,
+    deletedByName: null,
+    ...overrides,
+  } as PcEntryDto
+}
+
+interface ReadOnlyHarness {
+  /** The CURRENT capabilities answer; tests flip it to converge the face. */
+  caps: { featureEnabled: boolean; role: string; canManage: boolean; canShare: boolean; library: { status: string }; limits: { maxUploadBytes: number; downloadUrlTtlSeconds: number } }
+  assets: PcAssetDto[]
+  entries: PcEntryDto[]
+  entryVersions: Array<{ version: number; kind: string; createdByName: string | null; createdAt: string; restoredFromVersion: number | null }>
+  currentEntryVersion: number
+  trashCalls: Array<Record<string, unknown>>
+  trashFailuresLeft: number
+  listCapabilitiesCalls: number
+}
+
+function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness {
+  const harness: ReadOnlyHarness = {
+    caps: { featureEnabled: true, role: 'member', canManage: false, canShare: false, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
+    assets: [assetFixture({ id: 'f-1' })],
+    entries: [entryFixture()],
+    entryVersions: [
+      { version: 1, kind: 'create', createdByName: 'Alice', createdAt: at(9), restoredFromVersion: null },
+      { version: 2, kind: 'edit', createdByName: 'Alice', createdAt: at(1), restoredFromVersion: null },
+    ],
+    currentEntryVersion: 2,
+    trashCalls: [],
+    trashFailuresLeft: 0,
+    listCapabilitiesCalls: 0,
+    ...overrides,
+  }
+  const entryById = (id: unknown) => harness.entries.find((candidate) => candidate.id === id)
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      pcListCapabilities: async () => {
+        harness.listCapabilitiesCalls += 1
+        return { ...harness.caps }
+      },
+      pcListAssets: async (input: Record<string, unknown>) => {
+        if (input.view === 'trash') return { assets: [], canManage: false }
+        return { assets: harness.assets.map((row) => ({ ...row })), nextCursor: undefined, canManage: false }
+      },
+      pcListFacts: async (input: Record<string, unknown>) => {
+        const view = (input.view as 'active' | 'archived' | 'trash') ?? 'active'
+        if (view !== 'active') return { items: [], nextCursor: undefined }
+        return { items: harness.entries.map((entry) => ({ kind: 'entry', entry })), nextCursor: undefined }
+      },
+      pcGetEntry: async (input: Record<string, unknown>) => {
+        const entry = entryById(input.entryId)
+        if (!entry) throw Object.assign(new Error('gone'), { code: 'pc_not_found' })
+        return { entry }
+      },
+      pcGetEntryVersion: async (input: Record<string, unknown>) => {
+        const entry = entryById(input.entryId)
+        if (!entry) throw Object.assign(new Error('gone'), { code: 'pc_not_found' })
+        const version = typeof input.version === 'number' ? input.version : entry.version
+        return { entry: { ...entry, version, body: `v${version} ${entry.body}` } }
+      },
+      pcListEntryVersions: async (input: Record<string, unknown>) => {
+        const entry = entryById(input.entryId)
+        if (!entry) throw Object.assign(new Error('gone'), { code: 'pc_not_found' })
+        return { currentVersion: harness.currentEntryVersion, versions: harness.entryVersions.map((row) => ({ ...row })) }
+      },
+      pcGetAsset: async (input: Record<string, unknown>) => {
+        return { asset: harness.assets.find((candidate) => candidate.id === input.assetId) ?? assetFixture({ id: String(input.assetId) }) }
+      },
+      pcTrashAsset: async (input: Record<string, unknown>) => {
+        harness.trashCalls.push(input)
+        if (harness.trashFailuresLeft > 0) {
+          harness.trashFailuresLeft -= 1
+          // The policy switch landed admin-side: the same read that follows
+          // the refusal answers the NEW verdict (member can no longer write).
+          harness.caps = { ...harness.caps, canShare: false }
+          throw Object.assign(new Error('denied'), { code: 'pc_forbidden' })
+        }
+        return { asset: assetFixture({ id: String(input.assetId), status: 'trashed', trashedAt: at(0) }) }
+      },
+      pcSetConfirmed: async (input: Record<string, unknown>) => {
+        return { asset: assetFixture({ id: String(input.assetId) }) }
+      },
+      pcRelatedEntries: async () => ({ related: [] }),
+    },
+  })
+  return harness
+}
+
+const AppProvider = AppShellProvider as unknown as (props: { children?: ReactElement; value?: unknown }) => ReactElement
+const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: ReactElement }) => ReactElement
+const TooltipWrapper = TooltipProvider as unknown as (props: { children?: ReactElement }) => ReactElement
+
+function renderLibrary(harness: ReadOnlyHarness, options: { fileEditPolicy?: 'everyone' | 'managers' | null } = {}) {
+  return render(createElement(
+    AppProvider,
+    { value: { isCompactMode: false } },
+    createElement(
+      LayerProvider,
+      {},
+      createElement(
+        TooltipWrapper,
+        {},
+        createElement(
+          I18nextProvider,
+          { i18n },
+          createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
+            scope: SCOPE,
+            active: true,
+            fileEditPolicy: options.fileEditPolicy ?? null,
+          }),
+        ),
+      ),
+    ),
+  ))
+}
+
+/** The menu content renders inline under the inert dropdown stand-ins; this
+ * helper just opens the row menu and waits for a READ item (download — the
+ * preview item needs a previewable file name). */
+async function openRowMenu(assetId: string) {
+  fireEvent.click(screen.getByTestId(`pc-asset-menu-${assetId}`))
+  await waitFor(() => expect(screen.getByTestId(`pc-asset-action-download-${assetId}`)).toBeTruthy())
+}
+
+beforeEach(async () => {
+  toastCalls.length = 0
+  resetProjectCapabilitiesCacheForTests()
+  await i18n.changeLanguage('zh-Hans')
+})
+afterEach(cleanup)
+
+describe('ProjectFileLibrary read-only face (POO-358 / PFC-05)', () => {
+  it('a member of a managers-only project sees the light notice and NO write entries; browse/search/download stay', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness, { fileEditPolicy: 'managers' })
+    await waitFor(() => expect(screen.getByTestId('pc-list')).toBeTruthy())
+
+    // The notice: the settings read-only bar's exact color/size language.
+    expect(screen.getByTestId('pc-readonly-notice').textContent).toContain(i18n.t('projectContext.readOnlyNotice'))
+
+    // Toolbar: search stays; upload / 新建事实 / 回收站 all hide.
+    expect(screen.getByTestId('pc-search')).toBeTruthy()
+    expect(screen.queryByTestId('pc-upload-button')).toBeNull()
+    expect(screen.queryByTestId('pc-facts-new')).toBeNull()
+    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
+
+    // Row menu: preview/download/versions/fetch-local stay; replace /
+    // fact-source confirm / delete hide; the bookmark hides.
+    await openRowMenu('f-1')
+    expect(screen.getByTestId(`pc-asset-action-download-f-1`)).toBeTruthy()
+    expect(screen.getByTestId(`pc-asset-action-fetch-local-f-1`)).toBeTruthy()
+    expect(screen.getByTestId(`pc-asset-action-versions-f-1`)).toBeTruthy()
+    expect(screen.queryByTestId(`pc-asset-action-replace-f-1`)).toBeNull()
+    expect(screen.queryByTestId(`pc-asset-action-confirm-f-1`)).toBeNull()
+    expect(screen.queryByTestId(`pc-asset-action-delete-f-1`)).toBeNull()
+    expect(screen.queryByTestId('pc-asset-bookmark-f-1')).toBeNull()
+
+    // A failed version's per-file retry rides the write permission: the
+    // fixture row is `indexed`, so no retry entry exists to leak anyway —
+    // assert the structural gate directly on the bookmark + delete above.
+  })
+
+  it('PFC-04 regression on the same mount: an everyone-editable member keeps the full write face', async () => {
+    const harness = makeHarness()
+    harness.caps = { ...harness.caps, canShare: true }
+    renderLibrary(harness, { fileEditPolicy: 'everyone' })
+    await waitFor(() => expect(screen.getByTestId('pc-list')).toBeTruthy())
+
+    expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
+    expect(screen.getByTestId('pc-upload-button')).toBeTruthy()
+    expect(screen.getByTestId('pc-facts-new')).toBeTruthy()
+    expect(screen.getByTestId('pc-trash-button')).toBeTruthy()
+    expect(screen.getByTestId('pc-asset-bookmark-f-1')).toBeTruthy()
+    await openRowMenu('f-1')
+    expect(screen.getByTestId(`pc-asset-action-replace-f-1`)).toBeTruthy()
+    expect(screen.getByTestId(`pc-asset-action-confirm-f-1`)).toBeTruthy()
+    expect(screen.getByTestId(`pc-asset-action-delete-f-1`)).toBeTruthy()
+  })
+})
+
+describe('ProjectFileLibrary read-only face (POO-358 / PFC-06)', () => {
+  it('no trash entry, the archived filter keeps working, and the fact detail is the pure reading face', async () => {
+    const harness = makeHarness()
+    renderLibrary(harness, { fileEditPolicy: 'managers' })
+    await waitFor(() => expect(screen.getByTestId('pc-fact-row-entry-e-1')).toBeTruthy())
+
+    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
+    // The 已归档 filter stays.
+    expect(screen.getByTestId('pc-facts-view-archived')).toBeTruthy()
+
+    // The fact row's quick menu is gone (archive/delete were its items).
+    expect(screen.queryByTestId('pc-fact-menu-e-1')).toBeNull()
+
+    // The detail: pure reading — history opens, edit/archive/delete hide.
+    fireEvent.click(screen.getByTestId('pc-fact-row-entry-e-1'))
+    await waitFor(() => expect(screen.getByTestId('pc-fact-detail')).toBeTruthy())
+    expect(screen.getByTestId('pc-fact-detail-title').textContent).toContain('定价口径')
+    await waitFor(() => expect(screen.getByTestId('pc-fact-detail-body')).toBeTruthy())
+    expect(screen.queryByTestId('pc-fact-detail-edit')).toBeNull()
+    expect(screen.queryByTestId('pc-fact-detail-archive')).toBeNull()
+    expect(screen.queryByTestId('pc-fact-detail-delete')).toBeNull()
+    expect(screen.getByTestId('pc-fact-detail-history')).toBeTruthy()
+
+    // History reads fine and carries NO restore buttons.
+    fireEvent.click(screen.getByTestId('pc-fact-detail-history'))
+    await waitFor(() => expect(screen.getByTestId('pc-entry-history-overlay')).toBeTruthy())
+    expect(screen.getByTestId('pc-entry-history-popover').textContent).toContain(i18n.t('projectContext.entry.historyTitle'))
+    expect(screen.queryByTestId('pc-entry-history-restore-1')).toBeNull()
+  })
+})
+
+describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', () => {
+  it('PFC-09: a pc_forbidden write says the precise reason and flips the page read-only without a reload', async () => {
+    const harness = makeHarness()
+    // The mid-switch state: the host already knows the new policy (the
+    // settings save broadcast), but this page's capability snapshot is still
+    // the stale everyone-editable answer.
+    harness.caps = { ...harness.caps, canShare: true }
+    harness.trashFailuresLeft = 1
+    renderLibrary(harness, { fileEditPolicy: 'managers' })
+    await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
+    const capabilitiesBeforeDelete = harness.listCapabilitiesCalls
+
+    // The member clicks delete: the confirm opens (the stale canShare still
+    // offers the entry), the server answers pc_forbidden.
+    fireEvent.click(screen.getByTestId('pc-asset-menu-f-1'))
+    fireEvent.click(screen.getByTestId('pc-asset-action-delete-f-1'))
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+
+    // Rule 18: the refusal names the POLICY, not a generic failure. The
+    // confirm-dialog write throws the copy INTO the dialog's error face
+    // (the dialog machinery, not a toast).
+    await waitFor(() => {
+      expect(screen.getByTestId('confirm-dialog-error').textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden'))
+    })
+    // PFC-09 convergence: the invalidation forced a FRESH capability read,
+    // and its canShare=false answer took the write entries away — no
+    // remount, no reload.
+    await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
+    expect(harness.listCapabilitiesCalls).toBeGreaterThan(capabilitiesBeforeDelete)
+  })
+
+  it('PFC-10: invalidation + refetch on the SAME mount restores the write entries when the policy returns to everyone', async () => {
+    const harness = makeHarness()
+    // The stale verdict: policy everyone, but the cached snapshot still says
+    // canShare=false (the managers-only window just ended).
+    harness.caps = { ...harness.caps, canShare: false }
+    renderLibrary(harness, { fileEditPolicy: 'everyone' })
+    await waitFor(() => expect(screen.getByTestId('pc-list')).toBeTruthy())
+    expect(screen.queryByTestId('pc-upload-button')).toBeNull()
+
+    // The admin switched the policy back; the next capability read says so.
+    harness.caps = { ...harness.caps, canShare: true }
+    act(() => {
+      invalidateProjectCapabilities(SCOPE)
+    })
+    await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
+    expect(screen.queryByTestId('pc-readonly-notice')).toBeNull()
+    expect(screen.getByTestId('pc-asset-bookmark-f-1')).toBeTruthy()
+  })
+})
