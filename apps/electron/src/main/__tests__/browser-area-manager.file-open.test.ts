@@ -699,6 +699,114 @@ describe('POO-265 U8: recently closed + restore re-validation', () => {
   })
 })
 
+describe('POO-366: openFile — percent-encoded spellings, decode-first with raw fallback', () => {
+  it('DEC-01: an ENCODED Chinese/space path opens the on-disk 中文 file (decode-first)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const doc = join(scope.sessionDir, 'data', 'md_1219_策划.md')
+    mkdirSync(dirname(doc), { recursive: true })
+    writeFileSync(doc, '# 策划')
+    // The react-markdown href form: `/` survives, the Chinese name is %XX.
+    const result = h.manager.openFile({
+      workspaceId: 'ws-a',
+      sessionId: 'sess-a',
+      path: join(scope.sessionDir, 'data/md_1219_%E7%AD%96%E5%88%92.md'),
+    })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.title).toBe('md_1219_策划.md')
+    // A .md file opens as a viewer tab pinned to the REAL path.
+    expect(tab.url).toBe(realpathSync(doc))
+  })
+
+  it('DEC-03: an encoded literal % (%25) decodes ONCE to the disk name 50%off.md', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const doc = join(scope.sessionDir, '50%off.md')
+    writeFileSync(doc, '# sale')
+    const result = h.manager.openFile({
+      workspaceId: 'ws-a',
+      sessionId: 'sess-a',
+      path: join(scope.sessionDir, '50%25off.md'),
+    })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.title).toBe('50%off.md')
+    expect(tab.url).toBe(realpathSync(doc))
+  })
+
+  it('DEC-03: a name that really contains %XX text falls back to the RAW spelling when the decode misses', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    // The disk name literally contains `%20`; the decode-first attempt asks
+    // for `a b.md` (absent), the raw retry asks for `a%20b.md` (present).
+    const doc = join(scope.sessionDir, 'a%20b.md')
+    writeFileSync(doc, '# raw')
+    const result = h.manager.openFile({
+      workspaceId: 'ws-a',
+      sessionId: 'sess-a',
+      path: join(scope.sessionDir, 'a%20b.md'),
+    })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.title).toBe('a%20b.md')
+    expect(tab.url).toBe(realpathSync(doc))
+    expect(result.area.tabs).toHaveLength(1)
+  })
+
+  it('DEC-05: D3 same-name recovery walks the DECODED basename (中文 moved file)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    // The file moved from data/ to the session root; the clicked spelling is
+    // still the encoded old path.
+    const moved = join(scope.sessionDir, 'md_1219_策划.md')
+    writeFileSync(moved, '# 策划')
+    const goneEncoded = join(scope.sessionDir, 'data', 'md_1219_%E7%AD%96%E5%88%92.md')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: goneEncoded })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.file?.state).toBe('recovered')
+    expect(tab.title).toBe('md_1219_策划.md')
+    expect(tab.url).toBe(realpathSync(moved))
+  })
+
+  it('DEC-05: D3 recovery falls back to the RAW basename when the decoded name finds nothing', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    // The moved file's REAL name contains `%20` text; the decoded basename
+    // (`a b.md`) matches nothing, the raw one (`a%20b.md`) does.
+    const moved = join(scope.sessionDir, 'a%20b.md')
+    writeFileSync(moved, '# raw')
+    const gone = join(scope.sessionDir, 'data', 'a%20b.md')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: gone })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.file?.state).toBe('recovered')
+    expect(tab.title).toBe('a%20b.md')
+    expect(tab.url).toBe(realpathSync(moved))
+  })
+
+  it('regression: a genuinely absent 中文 file still opens the 「找不到文件」 missing tab', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    h.manager.setOpenFileSessionDirResolver(() => scope.sessionDir)
+    const ghost = join(scope.sessionDir, 'data', '不存在的_%E7%AD%96%E5%88%92.md')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: ghost })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.file?.state).toBe('missing')
+    expect(tab.file).toMatchObject({ state: 'missing', requestedPath: ghost })
+  })
+})
+
 describe('POO-265 U8: trusted-click seams (openUrlForTab / openFileForTab)', () => {
   it('openUrlForTab opens a WEB tab in the file tab\'s area and switches to it', () => {
     const scope = makeTempWorkspace()

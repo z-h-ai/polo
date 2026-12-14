@@ -70,6 +70,7 @@ import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import { resolveWorkspaceIds } from './workspace-id-lookup'
 import { buildPoloFileUrl, isBrowserRenderablePath, isFileTabSensitivePath } from './browser-file-protocol'
 import { findFileCandidates } from './file-candidates'
+import { decodeFileLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
 import type { BrowserPaneManager } from './browser-pane-manager'
 
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
@@ -767,9 +768,22 @@ export class BrowserAreaManager {
     }
 
     const requestedPath = typeof input.path === 'string' ? input.path : ''
-    const effectivePath = this.resolveRelativeToSession(requestedPath, input.relativeToSession === true, sessionId, area)
+    // POO-366: the spelling on disk may differ from the one we received in
+    // EITHER direction — a caller may still hand us the percent-encoded form
+    // react-markdown produced (pre-classifier entry points, stored messages),
+    // or a decoded spelling whose name really contains `%XX` text. The
+    // decoded form is tried FIRST (the common fix), and when it is missing on
+    // disk AND differs from the raw spelling, the raw spelling gets one retry
+    // before the missing flow runs.
+    const decodedPath = decodeFileLinkTarget(requestedPath)
+    const effectivePath = this.resolveRelativeToSession(decodedPath, input.relativeToSession === true, sessionId, area)
 
-    const resolution = this.resolvePreviewablePath(effectivePath, sessionId, area)
+    let resolution = this.resolvePreviewablePath(effectivePath, sessionId, area)
+    if (!resolution.ok && resolution.reason === 'missing' && decodedPath !== requestedPath) {
+      const rawEffective = this.resolveRelativeToSession(requestedPath, input.relativeToSession === true, sessionId, area)
+      const rawResolution = this.resolvePreviewablePath(rawEffective, sessionId, area)
+      if (rawResolution.ok) resolution = rawResolution
+    }
     if (!resolution.ok) {
       // D3: a missing path with a resolvable session dir runs the same-name
       // lookup — never a bare fallback while a candidate may exist.
@@ -1081,7 +1095,17 @@ export class BrowserAreaManager {
     const sessionDir = resolver ? resolver({ sessionId, workspaceId: area.workspaceId }) : null
     if (!sessionDir || !requestedPath.trim()) return null
 
-    const candidates = findFileCandidates(sessionDir, basename(effectivePath))
+    // POO-366: the lookup keys on the DECODED basename first — react-markdown
+    // hid the on-disk name behind %XX, so the same-name walk must ask for the
+    // original characters. When the decoded name finds nothing AND the raw
+    // caller spelling's basename differs, the raw spelling gets one retry
+    // (a name that really contains `%XX` text, or an already-decoded input).
+    const decodedBase = decodeFileLinkTarget(basename(effectivePath))
+    const rawBase = basename(requestedPath)
+    let candidates = findFileCandidates(sessionDir, decodedBase)
+    if (candidates.length === 0 && rawBase !== decodedBase) {
+      candidates = findFileCandidates(sessionDir, rawBase)
+    }
     if (candidates.length === 1) {
       const rawFound = candidates[0]!
       // The recovered tab joins the SAME dedup key space as openFile — the
