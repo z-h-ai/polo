@@ -12,11 +12,14 @@ import type {
   ListPersonalProjectsResponse,
   ListProjectMembersResponse,
   ListProjectsResponse,
+  ListProjectsResponseNegotiated,
   PmProductSpacesListR3Response,
   PersonalProjectMutationResponse,
   ProjectMutationResponse,
+  ProjectMutationResponseNegotiated,
   RemoveProjectMemberResponse,
   UpdateProjectInput,
+  UpdateProjectInputR3,
   UpdateProjectMemberInput,
   UpdateProjectMemberResponse,
 } from '@polo-ai/shared/protocol'
@@ -62,12 +65,17 @@ const PM_REQUEST_TIMEOUT_MS = 15_000
 export const PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE = 'pm_personal_projects_unsupported'
 
 export interface ProjectMembersAdmin {
-  /** GET /api/client/organizations/{orgId}/projects — the caller's projects. */
-  listProjects(organizationEnterpriseId: string): Promise<ListProjectsResponse>
+  /** GET /api/client/organizations/{orgId}/projects — the caller's projects.
+   * POL-379: `contract: 'r3'` negotiates the r3 shapes (fileEditPolicy on
+   * every summary); an old backend ignores the parameter and answers the
+   * frozen r1 shape — the negotiated union covers both. */
+  listProjects(organizationEnterpriseId: string, contract?: 'r1' | 'r3'): Promise<ListProjectsResponseNegotiated>
   /** POST /api/client/organizations/{orgId}/projects — lightweight create. */
-  createProject(organizationEnterpriseId: string, input: CreateProjectInput): Promise<ProjectMutationResponse>
-  /** PATCH /api/client/organizations/{orgId}/projects/{projectId} — name/purpose/instructions. */
-  updateProject(organizationEnterpriseId: string, projectId: string, input: UpdateProjectInput): Promise<ProjectMutationResponse>
+  createProject(organizationEnterpriseId: string, input: CreateProjectInput, contract?: 'r1' | 'r3'): Promise<ProjectMutationResponseNegotiated>
+  /** PATCH /api/client/organizations/{orgId}/projects/{projectId} —
+   * name/purpose/instructions/fileEditPolicy (POL-379; the policy key is
+   * optional, absent = unchanged). */
+  updateProject(organizationEnterpriseId: string, projectId: string, input: UpdateProjectInputR3, contract?: 'r1' | 'r3'): Promise<ProjectMutationResponseNegotiated>
   /** GET .../projects/{projectId}/members. */
   listProjectMembers(organizationEnterpriseId: string, projectId: string): Promise<ListProjectMembersResponse>
   /** POST .../projects/{projectId}/members — bulk pick from the organization roster. */
@@ -162,12 +170,12 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
 /** The live adapter used by the RPC handlers. */
 export function getProjectMembersAdmin(): ProjectMembersAdmin {
   return {
-    listProjects: organizationEnterpriseId =>
-      withAdmin((client, token) => client.listProjects(token, organizationEnterpriseId)),
-    createProject: (organizationEnterpriseId, input) =>
-      withAdmin((client, token) => client.createProject(token, organizationEnterpriseId, input)),
-    updateProject: (organizationEnterpriseId, projectId, input) =>
-      withAdmin((client, token) => client.updateProject(token, organizationEnterpriseId, projectId, input)),
+    listProjects: (organizationEnterpriseId, contract) =>
+      withAdmin((client, token) => client.listProjects(token, organizationEnterpriseId, contract)),
+    createProject: (organizationEnterpriseId, input, contract) =>
+      withAdmin((client, token) => client.createProject(token, organizationEnterpriseId, input, contract)),
+    updateProject: (organizationEnterpriseId, projectId, input, contract) =>
+      withAdmin((client, token) => client.updateProject(token, organizationEnterpriseId, projectId, input, contract)),
     listProjectMembers: (organizationEnterpriseId, projectId) =>
       withAdmin((client, token) => client.listProjectMembers(token, organizationEnterpriseId, projectId)),
     addProjectMembers: (organizationEnterpriseId, projectId, input) =>
