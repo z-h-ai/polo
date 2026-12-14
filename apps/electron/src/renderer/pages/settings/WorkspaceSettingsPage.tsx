@@ -32,7 +32,7 @@ import type {
 } from '../../../shared/types'
 import { useDirectoryPicker } from '@/hooks/useDirectoryPicker'
 import { ServerDirectoryBrowser } from '@/components/ServerDirectoryBrowser'
-import { PERMISSION_MODE_CONFIG } from '@polo-ai/shared/agent/mode-types'
+import { PERMISSION_MODE_CONFIG, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '@polo-ai/shared/agent/mode-types'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import { SourceAvatar } from '@/components/ui/source-avatar'
 import {
@@ -86,7 +86,9 @@ export default function WorkspaceSettingsPage() {
   const [renameDialogOpen, setRenameDialogOpen] = useState(false)
   const [wsIconUrl, setWsIconUrl] = useState<string | null>(null)
   const [isUploadingIcon, setIsUploadingIcon] = useState(false)
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask')
+  // POO-363 规则 02: before anything loads, the settings page shows the shared
+  // default mode (完全访问).
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(DEFAULT_PERMISSION_MODE)
   const [workingDirectory, setWorkingDirectory] = useState('')
   const [localMcpEnabled, setLocalMcpEnabled] = useState(true)
   const [isLoadingWorkspace, setIsLoadingWorkspace] = useState(true)
@@ -98,7 +100,8 @@ export default function WorkspaceSettingsPage() {
   const [enabledSourceSlugs, setEnabledSourceSlugs] = useState<string[]>([])
 
   // Mode cycling state
-  const [enabledModes, setEnabledModes] = useState<PermissionMode[]>(['safe', 'ask', 'allow-all'])
+  // POO-363 规则 01: pre-settings state mirrors the shared two-mode default.
+  const [enabledModes, setEnabledModes] = useState<PermissionMode[]>([...DEFAULT_CYCLABLE_PERMISSION_MODES])
   const [modeCyclingError, setModeCyclingError] = useState<string | null>(null)
 
   // Load workspace settings when active workspace changes
@@ -115,7 +118,7 @@ export default function WorkspaceSettingsPage() {
         if (settings) {
           setWsName(settings.name || '')
           setWsNameEditing(settings.name || '')
-          setPermissionMode(settings.permissionMode || 'ask')
+          setPermissionMode(settings.permissionMode || DEFAULT_PERMISSION_MODE)
           setWorkingDirectory(settings.workingDirectory || '')
           setLocalMcpEnabled(settings.localMcpEnabled ?? true)
           // Load cyclable permission modes from workspace settings

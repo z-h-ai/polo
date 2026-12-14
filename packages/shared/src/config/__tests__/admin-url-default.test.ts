@@ -55,8 +55,10 @@ function setupConfigDir(configAdminUrl?: string) {
       },
       workspaceDefaults: {
         thinkingLevel: 'medium',
-        permissionMode: 'ask',
-        cyclablePermissionModes: ['safe', 'ask', 'allow-all'],
+        // POO-363 规则 01: fixture mirrors the bundled config-defaults.json
+        // (default allow-all, two-mode cycle).
+        permissionMode: 'allow-all',
+        cyclablePermissionModes: ['safe', 'allow-all'],
         localMcpServers: { enabled: true },
       },
     }, null, 2),

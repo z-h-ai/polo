@@ -50,6 +50,8 @@ import {
   PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
   SAFE_MODE_CONFIG,
+  DEFAULT_PERMISSION_MODE,
+  DEFAULT_CYCLABLE_PERMISSION_MODES,
   type PermissionModeCanonical,
   toCanonicalPermissionMode,
   parsePermissionMode,
@@ -71,6 +73,8 @@ export {
   PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
   SAFE_MODE_CONFIG,
+  DEFAULT_PERMISSION_MODE,
+  DEFAULT_CYCLABLE_PERMISSION_MODES,
   toCanonicalPermissionMode,
   parsePermissionMode,
 };
@@ -263,7 +267,7 @@ class ModeManager {
     if (!state) {
       state = {
         sessionId,
-        permissionMode: 'ask', // Default to 'ask' until initialized
+        permissionMode: DEFAULT_PERMISSION_MODE, // POO-363 规则 01: shared default until initialized
         modeVersion: 0,
         lastChangedAt: new Date().toISOString(),
         lastChangedBy: 'system',
@@ -414,7 +418,7 @@ export function consumeUserModeSignal(sessionId: string): void {
 /**
  * Cycle to the next permission mode (for SHIFT+TAB)
  * @param sessionId - The session to cycle mode for
- * @param enabledModes - Optional list of enabled modes to cycle through (defaults to all 3)
+ * @param enabledModes - Optional list of enabled modes to cycle through (defaults to the two-mode default cycle)
  * Returns the new mode
  */
 export function cyclePermissionMode(
@@ -422,13 +426,14 @@ export function cyclePermissionMode(
   enabledModes?: PermissionMode[]
 ): PermissionMode {
   const currentMode = getPermissionMode(sessionId);
-  // Use provided modes or default to all modes
-  const modes = enabledModes && enabledModes.length >= 2 ? enabledModes : PERMISSION_MODE_ORDER;
+  // POO-363 规则 01: with no explicit enabled list, cycle the two-mode default
+  // (计划模式 ↔ 完全访问), mirroring the bundled config-defaults.json.
+  const modes = enabledModes && enabledModes.length >= 2 ? enabledModes : DEFAULT_CYCLABLE_PERMISSION_MODES;
   const currentIndex = modes.indexOf(currentMode);
 
   // If current mode not in enabled list, jump to first enabled mode
   if (currentIndex === -1) {
-    const nextMode = modes[0] ?? 'ask';
+    const nextMode = modes[0] ?? DEFAULT_PERMISSION_MODE;
     setPermissionMode(sessionId, nextMode, { changedBy: 'user' });
     return nextMode;
   }

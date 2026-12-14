@@ -23,7 +23,7 @@ import { atomicWriteFileSync, readJsonFileSync } from '../utils/files.ts';
 import { getDefaultStatusConfig, saveStatusConfig, ensureDefaultIconFiles } from '../statuses/storage.ts';
 import { getDefaultLabelConfig, saveLabelConfig } from '../labels/storage.ts';
 import { loadConfigDefaults } from '../config/storage.ts';
-import { parsePermissionMode, PERMISSION_MODE_ORDER } from '../agent/mode-types.ts';
+import { parsePermissionMode, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
 import { normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import type {
   WorkspaceConfig,
@@ -123,7 +123,8 @@ export function loadWorkspaceConfig(rootPath: string): WorkspaceConfig | null {
 
       config.defaults.cyclablePermissionModes = normalized.length >= 2
         ? normalized
-        : [...PERMISSION_MODE_ORDER];
+        // POO-363 规则 01: fall back to the shared two-mode default cycle.
+        : [...DEFAULT_CYCLABLE_PERMISSION_MODES];
     }
 
     if (config.defaults && 'thinkingLevel' in config.defaults) {
