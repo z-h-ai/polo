@@ -46,7 +46,8 @@ describe('mode transition session_state context', () => {
       plansFolderPath: '/tmp/plans',
     });
 
-    expect(stateBlock).toContain('permissionMode: ask');
+    // POO-363: the pre-init fallback is the shared default 'allow-all' (execute).
+    expect(stateBlock).toContain('permissionMode: execute');
     expect(stateBlock).not.toContain('modeTransition:');
     expect(stateBlock).toContain('modeVersion: 0');
     expect(stateBlock).toContain('modeChangeSummary: Last mode change by');
@@ -77,6 +78,11 @@ describe('mode transition session_state context', () => {
   it('restores modeTransition after rehydrating persisted previous mode', () => {
     const sessionId = `mode-rehydrate-${Date.now()}`;
 
+    // POO-363: the pre-init fallback is now 'allow-all', so restoring
+    // 'allow-all' directly would be an unchanged-mode no-op. Initialize a real
+    // previous mode first (persisted current mode differs from the default) so
+    // the restore below performs an actual transition with changedBy 'restore'.
+    initializeModeState(sessionId, 'safe');
     // Simulate restored current mode after app restart.
     setPermissionMode(sessionId, 'allow-all', { changedBy: 'restore' });
     hydratePreviousPermissionMode(sessionId, 'safe');
