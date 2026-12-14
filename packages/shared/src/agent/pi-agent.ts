@@ -142,8 +142,13 @@ import {
   GOAL_UPDATE_TOOL_NAME,
   PROJECT_CONTEXT_TOOL_NAME_SET,
   LOAD_TOOLS_TOOL_NAME,
+  USE_TOOL_TOOL_NAME,
+  USE_TOOL_TOOL_NAME_PREFIXED,
   SESSION_TOOL_NAME_PREFIX,
   ON_DEMAND_RESIDENT_TOOL_NAMES,
+  isOnDemandResidentBareName,
+  formatInlineToolSchemaEntry,
+  unwrapUseToolInvocation,
   buildToolCatalog,
   type ToolResult as SessionToolResult,
   type OnDemandToolsContext,
@@ -466,6 +471,11 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'call_llm',
   'spawn_session',
   'browser_tool',
+  // POO-356 Plan A Step 3a: the use_tool dispatcher entry — executed host-side
+  // by unwrapping { name, arguments } and re-routing into the inner tool's own
+  // execution path (handleToolExecuteRequest). The canonical registry declares
+  // it as a backend tool, so the parity guard requires the name here.
+  USE_TOOL_TOOL_NAME,
   // POO-286: main-assistant host tools — desktop-executed via
   // executeAssistantHostTool (see executeSessionTool). The canonical registry
   // declares them as backend tools, so the parity guard requires these names
@@ -736,6 +746,14 @@ export class PiAgent extends BaseAgent {
   // toggles or the model moves between an interceptor-supported API and an
   // unsupported one (Google/Bedrock ↔ supported) while the subprocess lives.
   private _lastRegisteredIncludeLoadTools: boolean = false;
+
+  // POO-356 Plan A Step 3a: bare session tools whose schema has been delivered
+  // INLINE (load_tools deliveryMode 'inline-schema'), canonical
+  // `mcp__session__<name>` names, order-preserving. Inline schemas live in
+  // conversation messages that /compact removes — unlike header tools, whose
+  // registration survives compaction — so the host records them here so a
+  // later turn (Step 3b's dispatcher mode) can re-emit them after compaction.
+  private _inlineSchemaDeliveredTools: string[] = [];
 
   // POO-349 U2b: session tools the model has LOADED this session (canonical
   // `mcp__session__<name>` names, order-preserving). Grows via load_tools,
@@ -1095,6 +1113,13 @@ export class PiAgent extends BaseAgent {
       // context-on-demand flow is active for the current model. Participates
       // in drift detection below (switch toggle / model change re-registers).
       includeLoadTools: this.isOnDemandContextActive(),
+      // POO-356 Plan A Step 3a: the use_tool dispatcher entry rides the SAME
+      // flow state (registered alongside load_tools so the registration-drift
+      // sync covers it; visibility in the request header is decided by the
+      // per-turn activeSessionTools set, which Step 3b's dispatcher mode
+      // will flip — until then use_tool is registered but header-filtered
+      // out, so no existing on-demand session's body.tools changes).
+      includeUseTool: this.isOnDemandContextActive(),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1875,18 +1900,51 @@ export class PiAgent extends BaseAgent {
       return;
     }
     const originalTurnId = req.canonicalTurnId ?? null;
+
+    // POO-356 Plan A Step 3a — unwrap a use_tool dispatch FIRST so every
+    // permission surface below (canonical-skill admission, PreToolUse
+    // automation event, permission-mode checks, Ask-mode prompt) evaluates the
+    // REAL inner tool with the inner arguments: the Ask dialog shows the inner
+    // tool name + input, and a blocked inner tool blocks the whole dispatch.
+    // Invalid unwraps (bad envelope, unknown/non-session names, stringified
+    // arguments, recursive dispatch) are denied outright. Termination is
+    // guaranteed by the unwrap's recursion guard (the inner name can never be
+    // use_tool again).
+    let effectiveToolName = toolName;
+    let effectiveInput = input;
+    let dispatchedBareName: string | null = null;
+    if (toolName === USE_TOOL_TOOL_NAME_PREFIXED) {
+      const unwrapped = unwrapUseToolInvocation(input, bare => SESSION_TOOL_NAMES.has(bare));
+      if (!unwrapped.ok) {
+        this.send({ type: 'pre_tool_use_response', requestId, action: 'block', reason: unwrapped.message });
+        return;
+      }
+      dispatchedBareName = unwrapped.bareName;
+      effectiveToolName = `${SESSION_TOOL_NAME_PREFIX}${unwrapped.bareName}`;
+      effectiveInput = unwrapped.args;
+    }
+    // A modified inner input (mode-check rewrite or Ask-approval rewrite) must
+    // travel back to the subprocess in the use_tool envelope it arrived in.
+    const rewrapDispatchedInput = (modified: Record<string, unknown>): Record<string, unknown> =>
+      dispatchedBareName !== null ? { name: dispatchedBareName, arguments: modified } : modified;
+
     const respond = async (response: Record<string, unknown>) => {
       if (response.action === 'allow' || response.action === 'modify') {
-        const denied = await this.checkCanonicalSkillUse(toolName, (response.input as Record<string, unknown> | undefined) ?? input, originalTurnId);
+        const denied = await this.checkCanonicalSkillUse(effectiveToolName, (response.input as Record<string, unknown> | undefined) ?? effectiveInput, originalTurnId);
         if (denied) { this.send({ type: 'pre_tool_use_response', requestId, action: 'block', reason: denied }); return; }
       }
       try { this.config.assertExecutionCurrent?.(); } catch {
         this.send({ type: 'pre_tool_use_response', requestId, action: 'block', reason: 'CLI_EXECUTION_OWNER_REVOKED' });
         return;
       }
+      // POO-356: re-wrap a rewritten INNER input into the use_tool envelope
+      // before it goes back to the subprocess (no-op for direct tool calls).
+      if (response.action === 'modify' && typeof response.input === 'object' && response.input !== null) {
+        response = { ...response, input: rewrapDispatchedInput(response.input as Record<string, unknown>) };
+      }
       this.send(response);
     };
-    const admissionDenied = await this.checkCanonicalSkillUse(toolName, input, originalTurnId);
+    const admissionDenied = await this.checkCanonicalSkillUse(effectiveToolName, effectiveInput, originalTurnId);
     if (admissionDenied) { await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: admissionDenied }); return; }
     const debugSessionId = this.config.session?.id || this._sessionId;
     this.debug(`PreToolUse request from subprocess: ${toolName} (${requestId}, sessionId=${debugSessionId})`);
@@ -1904,11 +1962,13 @@ export class PiAgent extends BaseAgent {
       this.debug(`Captured pre-tool metadata for ${toolName} (${toolCallId}, sessionId=${debugSessionId}): intent=${!!preIntent}, displayName=${!!preDisplayName}`);
     }
 
-    // Fire PreToolUse automation event — await so automations run before tool executes
+    // Fire PreToolUse automation event — await so automations run before tool
+    // executes. POO-356: automations observe the REAL inner tool for a use_tool
+    // dispatch, exactly like every other permission surface.
     await this.emitAutomationEvent('PreToolUse', {
       hook_event_name: 'PreToolUse',
-      tool_name: toolName,
-      tool_input: input,
+      tool_name: effectiveToolName,
+      tool_input: effectiveInput,
     });
 
     const rootPath = this.config.workspace.rootPath ?? this.workingDirectory;
@@ -1934,14 +1994,14 @@ export class PiAgent extends BaseAgent {
       ? { enabled: true, path: getRtkPath(), exclude: [] }
       : undefined;
 
-    const canonicalDenied = await this.checkCanonicalSkillUse(toolName, input, originalTurnId);
+    const canonicalDenied = await this.checkCanonicalSkillUse(effectiveToolName, effectiveInput, originalTurnId);
     if (canonicalDenied) {
       await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: canonicalDenied });
       return;
     }
     const checkResult = runPreToolUseChecks({
-      toolName,
-      input,
+      toolName: effectiveToolName,
+      input: effectiveInput,
       sessionId,
       permissionMode: this.permissionManager.getPermissionMode(),
       workspaceRootPath: rootPath,
@@ -1996,7 +2056,7 @@ export class PiAgent extends BaseAgent {
               await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason });
               return;
             }
-            const originalAfterActivation = await this.checkCanonicalSkillUse(toolName, input, originalTurnId);
+            const originalAfterActivation = await this.checkCanonicalSkillUse(effectiveToolName, effectiveInput, originalTurnId);
             if (originalAfterActivation) { await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: originalAfterActivation }); return; }
             this.debug(`PreToolUse(sessionId=${sessionId}): Source "${sourceSlug}" activated successfully`);
             this.eventQueue.enqueue({
@@ -2013,15 +2073,15 @@ export class PiAgent extends BaseAgent {
           }
         }
 
-        const canonicalAfterActivation = await this.checkCanonicalSkillUse(toolName, input, originalTurnId);
+        const canonicalAfterActivation = await this.checkCanonicalSkillUse(effectiveToolName, effectiveInput, originalTurnId);
         if (canonicalAfterActivation) {
           await respond({ type: 'pre_tool_use_response', requestId, action: 'block', reason: canonicalAfterActivation });
           return;
         }
         // Re-run pipeline after activation
         const postResult = runPreToolUseChecks({
-          toolName,
-          input,
+          toolName: effectiveToolName,
+          input: effectiveInput,
           sessionId,
           permissionMode: this.permissionManager.getPermissionMode(),
           workspaceRootPath: rootPath,
@@ -2066,19 +2126,21 @@ export class PiAgent extends BaseAgent {
         }
 
         const permRequestId = `pi-perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        this.debug(`PreToolUse(sessionId=${sessionId}): Prompting user for ${toolName} - ${checkResult.description}`);
+        this.debug(`PreToolUse(sessionId=${sessionId}): Prompting user for ${effectiveToolName} - ${checkResult.description}`);
 
         // Wait for user response via pendingPermissions
         const permissionPromise = new Promise<boolean>((resolve) => {
           this.pendingPermissions.set(permRequestId, {
             resolve,
-            toolName,
+            toolName: effectiveToolName,
           });
         });
 
+        // POO-356: the Ask dialog shows the REAL inner tool name + input for a
+        // use_tool dispatch — the user must approve what actually executes.
         this.onPermissionRequest({
           requestId: permRequestId,
-          toolName,
+          toolName: effectiveToolName,
           command: checkResult.command,
           description: checkResult.description,
           type: checkResult.promptType,
@@ -2130,6 +2192,15 @@ export class PiAgent extends BaseAgent {
       this.send({ type: 'tool_execute_response', requestId: request.requestId, result: { content: MANAGED_TOOL_UNSUPPORTED, isError: true } });
       return;
     }
+    // POO-356 Plan A Step 3a — use_tool dispatcher entry: unwrap the envelope
+    // and dispatch into the INNER tool's own execution path. Handled in its
+    // own branch because the dispatcher NEVER mutates the request header: the
+    // response must not carry activeSessionTools and the inner tool must not
+    // be promoted into the loaded set (both differ from the direct-call path).
+    if (request.toolName === USE_TOOL_TOOL_NAME_PREFIXED) {
+      await this.handleUseToolExecuteRequest(request);
+      return;
+    }
     const denied = await this.checkCanonicalSkillUse(request.toolName, request.args, request.canonicalTurnId ?? null);
     if (denied) { this.send({ type: 'tool_execute_response', requestId: request.requestId, result: { content: denied, isError: true } }); return; }
     // Prerequisite check: block source tools until guide.md is read
@@ -2171,6 +2242,112 @@ export class PiAgent extends BaseAgent {
         content: error instanceof Error ? error.message : String(error),
         isError: true,
       }));
+    }
+  }
+
+  /**
+   * POO-356 Plan A Step 3a — execute a `mcp__session__use_tool` dispatch.
+   *
+   * Gate: Step 3b will introduce the explicit 'dispatcher' on-demand mode;
+   * until then the entry is armed exactly when the on-demand flow is active
+   * AND the current registration source (`buildSessionToolDefs()` — the same
+   * list `sendSessionToolRegistration` sends) advertises use_tool. Both
+   * conditions read LIVE state, so a mid-session flip that re-registers also
+   * disarms this path (fail closed).
+   *
+   * Pipeline: unwrap ({ name, arguments }) → re-check canonical-skill use and
+   * prerequisites against the INNER tool → Zod-validate the inner args
+   * (failure returns the self-healing retry text with the compact JSON schema
+   * and does NOT execute) → route into the existing `executeSessionTool(bare,
+   * args)` path so every capability gate (allowRenderUi / allowGenerateApp /
+   * allowProjectContext / browser toggle / host availability) and backend
+   * branch (call_llm / spawn_session / browser / host / registry handler) is
+   * reused verbatim — with self-heal header promotion suppressed, because a
+   * dispatched call must never rewrite the header.
+   *
+   * The tool_execute_response NEVER carries `activeSessionTools`: dispatcher
+   * mode does not mutate the header.
+   */
+  private async handleUseToolExecuteRequest(request: {
+    requestId: string;
+    canonicalTurnId?: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }): Promise<void> {
+    const respond = (result: { content: string; isError: boolean }): void => {
+      this.send({
+        type: 'tool_execute_response',
+        requestId: request.requestId,
+        result,
+        // Deliberately NO activeSessionTools field — the dispatcher never
+        // mutates the request header.
+      });
+    };
+
+    const useToolArmed = this.isOnDemandContextActive()
+      && this.buildSessionToolDefs().some(def => def.name === USE_TOOL_TOOL_NAME_PREFIXED);
+    if (!useToolArmed) {
+      respond({
+        content: '[ERROR] mcp__session__use_tool is not available in this session: the tool dispatcher is not active. Use the tools already listed in your toolset instead.',
+        isError: true,
+      });
+      return;
+    }
+
+    const unwrapped = unwrapUseToolInvocation(request.args, bare => SESSION_TOOL_NAMES.has(bare));
+    if (!unwrapped.ok) {
+      respond({ content: `[ERROR] ${unwrapped.message}`, isError: true });
+      return;
+    }
+
+    const innerBareName = unwrapped.bareName;
+    const innerCanonicalName = `${SESSION_TOOL_NAME_PREFIX}${innerBareName}`;
+
+    // Re-check the INNER tool's authorization (the outer envelope passed the
+    // subprocess-side pre-tool-use pipeline; the substituted inner name was
+    // checked there too when it went through handlePreToolUseRequest — this
+    // host-side re-check is the same defense-in-depth the direct path has).
+    const denied = await this.checkCanonicalSkillUse(innerCanonicalName, unwrapped.args, request.canonicalTurnId ?? null);
+    if (denied) { respond({ content: denied, isError: true }); return; }
+    const prereqResult = this.prerequisiteManager.checkPrerequisites(innerCanonicalName);
+    if (!prereqResult.allowed) {
+      respond({ content: prereqResult.blockReason!, isError: true });
+      return;
+    }
+
+    // Zod self-healing gate: validate the inner args against the canonical
+    // schema BEFORE executing, and on failure return the retry hint with the
+    // tool's compact JSON schema (spike format) WITHOUT executing anything.
+    const registryDef = SESSION_TOOL_REGISTRY.get(innerBareName);
+    if (registryDef && registryDef.inputSchema) {
+      const check = registryDef.inputSchema.safeParse(unwrapped.args);
+      if (!check.success) {
+        const zodMessage = check.error.issues.map(i => i.message).join('; ');
+        const proxyDef = this.buildSessionToolDefs().find(def => def.name === innerCanonicalName);
+        const schemaBlock = proxyDef
+          ? formatInlineToolSchemaEntry(innerBareName, proxyDef.description, proxyDef.inputSchema)
+          : `Invoke again via mcp__session__use_tool with corrected arguments for "${innerBareName}".`;
+        respond({
+          content: `[ERROR] Schema validation failed for ${innerBareName}: ${zodMessage}\n\nRetry with mcp__session__use_tool({"name":"${innerBareName}","arguments":{...}}) matching this schema:\n\n${schemaBlock}`,
+          isError: true,
+        });
+        return;
+      }
+    }
+
+    try {
+      // Route into the EXISTING session-tool execution path so every
+      // capability gate and backend branch is reused verbatim. Header
+      // promotion is suppressed: a dispatched call is one-shot — it must not
+      // add the tool to the loaded set (the header is the dispatcher's to
+      // mutate, never a use_tool call's).
+      const result = await this.executeSessionTool(innerBareName, unwrapped.args, undefined, { suppressSelfHealPromotion: true });
+      respond(result);
+    } catch (error) {
+      respond({
+        content: error instanceof Error ? error.message : String(error),
+        isError: true,
+      });
     }
   }
 
@@ -2281,11 +2458,17 @@ export class PiAgent extends BaseAgent {
   /**
    * Execute a session-scoped tool by name.
    * Uses the canonical registry from @polo-ai/session-tools-core.
+   *
+   * `options.suppressSelfHealPromotion` (POO-356 Step 3a): set by the use_tool
+   * dispatcher path — a DISPATCHED call must never promote the inner tool into
+   * the loaded header set (the dispatcher keeps `body.tools` fixed; only the
+   * model's DIRECT calls self-heal into the header).
    */
   private async executeSessionTool(
     toolName: string,
     args: Record<string, unknown>,
     onDemandCollector?: OnDemandActivationCollector,
+    options?: { suppressSelfHealPromotion?: boolean },
   ): Promise<{ content: string; isError: boolean }> {
     try {
       // Server-side capability re-check (defense in depth): the subprocess
@@ -2349,8 +2532,14 @@ export class PiAgent extends BaseAgent {
       // SAME CTX-05 self-healing helper as registry tools, instead of
       // early-returning around it. The capability-gate early rejects above
       // are deliberately excluded: an ineligible tool never promotes.
+      // POO-356 Step 3a: a use_tool DISPATCH passes
+      // suppressSelfHealPromotion — eligibleNames stays null so the promotion
+      // helper below is a guaranteed no-op (a dispatched call never rewrites
+      // the header).
       const onDemandActive = this.isOnDemandContextActive();
-      const eligibleNames = onDemandActive ? this.currentEligibleSessionToolNames() : null;
+      const eligibleNames = onDemandActive && !options?.suppressSelfHealPromotion
+        ? this.currentEligibleSessionToolNames()
+        : null;
 
       // call_llm uses the shared pre-execution pipeline from BaseAgent
       if (toolName === 'call_llm') {
@@ -2930,7 +3119,10 @@ export class PiAgent extends BaseAgent {
    */
   private getOnDemandCatalogTools(): Array<{ name: string; description: string }> {
     return this.buildSessionToolDefs()
-      .filter(def => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
+      // POO-356 Step 3a: the FULL resident set (load_tools, request_user_input
+      // AND the use_tool dispatcher entry) is never loadable — the dispatcher
+      // itself must never appear in the catalog or be delivered by load_tools.
+      .filter(def => !isOnDemandResidentBareName(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
       .map(def => ({
         name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length),
         description: def.description,
@@ -2974,6 +3166,10 @@ export class PiAgent extends BaseAgent {
     onDemandCollector: OnDemandActivationCollector | undefined,
   ): void {
     if (!eligibleNames || result.isError) return;
+    // POO-356 Step 3a: the dispatcher entry itself is never bookkept into the
+    // loaded set (defensive — dispatched calls route through
+    // suppressSelfHealPromotion and never reach the promotion helper).
+    if (toolName === USE_TOOL_TOOL_NAME) return;
     if (ON_DEMAND_RESIDENT_TOOL_NAMES.has(toolName)) return;
     if (!eligibleNames.has(`${SESSION_TOOL_NAME_PREFIX}${toolName}`)) return;
     if (this.addLoadedSessionTool(`${SESSION_TOOL_NAME_PREFIX}${toolName}`)) {
@@ -3012,7 +3208,9 @@ export class PiAgent extends BaseAgent {
    */
   private computeTurnActiveToolsHint(promptActiveSessionTools: readonly string[] | undefined): string {
     return formatActiveToolsHint((promptActiveSessionTools ?? []).filter(
-      name => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(name.slice(SESSION_TOOL_NAME_PREFIX.length)),
+      // POO-356 Step 3a: the full resident set (incl. use_tool) never appears —
+      // it is always invocable and never something the model needs to load.
+      name => !isOnDemandResidentBareName(name.slice(SESSION_TOOL_NAME_PREFIX.length)),
     ));
   }
 
@@ -3040,11 +3238,12 @@ export class PiAgent extends BaseAgent {
           // activated (and never echoed back as activated).
           if (!eligible.has(canonical)) continue;
           // POO-349 review item 5: a RESIDENT tool that is eligible this turn
-          // (request_user_input when the capability bit allows it, load_tools)
-          // is always active — acknowledge it as already active (friendly
-          // "no change" reply) but never write it into _loadedSessionTools and
-          // never report it as newly activated / collector / activeSessionTools.
-          if (ON_DEMAND_RESIDENT_TOOL_NAMES.has(bareName)) {
+          // (request_user_input when the capability bit allows it, load_tools,
+          // and — POO-356 Step 3a — the use_tool dispatcher entry) is always
+          // active — acknowledge it as already active (friendly "no change"
+          // reply) but never write it into _loadedSessionTools and never
+          // report it as newly activated / collector / activeSessionTools.
+          if (isOnDemandResidentBareName(bareName)) {
             alreadyActive.push(bareName);
             continue;
           }
@@ -3088,6 +3287,26 @@ export class PiAgent extends BaseAgent {
           });
         }
         return { found, missing };
+      },
+      // POO-356 Plan A Step 3a — inline-schema (dispatcher) delivery hooks.
+      // They are mounted unconditionally (the load_tools handler only consults
+      // them when deliveryMode is 'inline-schema', which Step 3b introduces):
+      // the full model-facing definition comes from the CURRENT registration
+      // source (buildSessionToolDefs — supplemented descriptions and wire JSON
+      // Schemas, exactly what the header would carry), and delivered schemas
+      // are recorded so they can be re-emitted after /compact.
+      getInlineToolSchema: (bareName: string): { description: string; inputSchema: Record<string, unknown> } | undefined => {
+        const def = this.buildSessionToolDefs().find(d => d.name === `${SESSION_TOOL_NAME_PREFIX}${bareName}`);
+        if (!def) return undefined;
+        return { description: def.description, inputSchema: def.inputSchema };
+      },
+      markSchemaDelivered: (bareNames: readonly string[]): void => {
+        for (const bareName of bareNames) {
+          const canonical = `${SESSION_TOOL_NAME_PREFIX}${bareName}`;
+          if (!this._inlineSchemaDeliveredTools.includes(canonical)) {
+            this._inlineSchemaDeliveredTools.push(canonical);
+          }
+        }
       },
     };
     return { ...baseCtx, onDemandTools: requestOnDemand };
@@ -3290,7 +3509,10 @@ export class PiAgent extends BaseAgent {
           .map(text => extractPreloadScannableText(text))
           .filter(text => text.length > 0);
         const catalogBareNames = eligibleDefs
-          .filter(def => !ON_DEMAND_RESIDENT_TOOL_NAMES.has(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
+          // POO-356 Step 3a: the full resident set (incl. use_tool) is never
+          // scannable for mention preloading — mentioning "use_tool" must not
+          // preload anything.
+          .filter(def => !isOnDemandResidentBareName(def.name.slice(SESSION_TOOL_NAME_PREFIX.length)))
           .map(def => def.name.slice(SESSION_TOOL_NAME_PREFIX.length))
           .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
         for (const canonical of extractMentionedSessionTools(scanTexts, catalogBareNames)) {

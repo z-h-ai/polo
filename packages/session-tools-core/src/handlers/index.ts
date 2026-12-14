@@ -49,6 +49,9 @@ export { handleRequestUserInput } from './request-user-input.ts';
 // Load Tools (POO-349 U2b on-demand session-tool loading entry)
 export { handleLoadTools, canonicalLoadToolsName, summarizeDescription, rankToolsByQuery, LOAD_TOOLS_TOOL_NAME, LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT, SESSION_TOOL_NAME_PREFIX, LoadToolsArgsSchema } from './load-tools.ts';
 export type { LoadToolsArgs } from './load-tools.ts';
+// POO-356 Plan A Step 3a: use_tool dispatcher entry names + resident
+// bare-name predicate + inline-schema delivery formatting
+export { USE_TOOL_TOOL_NAME, USE_TOOL_TOOL_NAME_PREFIXED, isOnDemandResidentBareName, formatInlineToolSchemaEntry } from './load-tools.ts';
 
 // Goal Update (POO-134 structured goal reporting)
 export { handleGoalUpdate } from './goal-update.ts';

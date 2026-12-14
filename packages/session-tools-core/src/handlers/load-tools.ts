@@ -14,6 +14,12 @@
  * skills never alter `activeSessionTools` or `body.tools`. Reading the
  * returned SKILL.md stays on the existing read-first authorization path.
  *
+ * POO-356 Plan A Step 3a adds the `deliveryMode: 'inline-schema'` dispatcher
+ * variant: instead of activating into the header, the result text carries the
+ * full description + input JSON Schema of each requested tool (exact spike
+ * format) and the model invokes via `mcp__session__use_tool` — activateTools
+ * never runs in this mode and the header stays byte-frozen.
+ *
  * Strictly catalog-scoped: names/slugs outside the current turn's eligible
  * lists are reported as unavailable and never leaked beyond echoing the
  * model's own input back.
@@ -26,8 +32,20 @@ import { errorResponse, successResponse } from '../response.ts';
 /** Canonical load_tools tool name (bare, no `mcp__session__` prefix). */
 export const LOAD_TOOLS_TOOL_NAME = 'load_tools';
 
+/**
+ * POO-356 Plan A Step 3a: canonical use_tool dispatcher entry name (bare, no
+ * `mcp__session__` prefix). Defined HERE beside LOAD_TOOLS_TOOL_NAME — this
+ * module is the leaf of the tool-defs ↔ load-tools import graph (tool-defs
+ * imports it, never the reverse), so both the resident predicate below and
+ * tool-defs can share one definition without an initialization cycle.
+ */
+export const USE_TOOL_TOOL_NAME = 'use_tool';
+
 /** Session-scope name prefix used by the Pi proxy registration. */
 export const SESSION_TOOL_NAME_PREFIX = 'mcp__session__';
+
+/** POO-356 Plan A Step 3a: the prefixed use_tool name the Pi proxy registers. */
+export const USE_TOOL_TOOL_NAME_PREFIXED = `mcp__session__${USE_TOOL_TOOL_NAME}`;
 
 /** Keyword search auto-activates at most this many tools per call. */
 export const LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT = 5;
@@ -85,6 +103,56 @@ export function summarizeDescription(description: string, maxChars = SUMMARY_MAX
   const base = (firstSentence.trim() || firstNonEmptyLine.trim()).replace(/\s+/g, ' ');
   if (base.length <= maxChars) return base;
   return `${base.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+// ============================================================
+// POO-356 Plan A Step 3a — inline-schema delivery (dispatcher)
+// ============================================================
+
+/**
+ * POO-356 Plan A Step 3a: the full resident bare-name predicate of the
+ * on-demand flow — the two ON_DEMAND_RESIDENT_TOOL_NAMES members (load_tools,
+ * request_user_input) plus the use_tool dispatcher entry. Resident tools are
+ * always invocable by name, must NEVER be listed in `<tool_catalog>`, never
+ * delivered by load_tools (neither activated into the header nor delivered
+ * inline), and never counted into the loaded/header set.
+ *
+ * Deliberately a HELPER instead of a new ON_DEMAND_RESIDENT_TOOL_NAMES member
+ * so every existing consumer of that constant (header resident-core assembly,
+ * promotion bookkeeping, tests that pin its contents) keeps its exact previous
+ * behavior. Lives here beside summarizeDescription (the shared pure-helper home
+ * used by both the tool-defs catalog builder and this handler) and reads the
+ * names from local definitions — importing ON_DEMAND_RESIDENT_TOOL_NAMES back
+ * from tool-defs would create an initialization cycle. tool-defs
+ * (ON_DEMAND_RESIDENT_TOOL_NAMES) and this predicate must stay in sync; the
+ * session-tools-core tests pin the containment.
+ */
+export function isOnDemandResidentBareName(bare: string): boolean {
+  return bare === LOAD_TOOLS_TOOL_NAME || bare === 'request_user_input' || bare === USE_TOOL_TOOL_NAME;
+}
+
+/**
+ * One inline-schema entry — byte-identical to the POO-355 dispatcher spike's
+ * `formatSchemaEntry` (`glm-dispatcher-spike.ts`), the validated model-facing
+ * format: `### <bare>` / `Description: <full description>` / `Input JSON
+ * Schema:` + a fenced ```json block carrying the SINGLE-LINE compact
+ * `JSON.stringify(schema)`. Shared by the load_tools inline result and the
+ * use_tool Zod self-healing error so both surfaces render one tool the same
+ * way.
+ */
+export function formatInlineToolSchemaEntry(
+  bare: string,
+  description: string,
+  schema: Record<string, unknown>,
+): string {
+  return [
+    `### ${bare}`,
+    `Description: ${description}`,
+    'Input JSON Schema:',
+    '```json',
+    JSON.stringify(schema),
+    '```',
+  ].join('\n');
 }
 
 /** Lowercase-insensitive tokens of a query (letters/digits/CJK runs). */
@@ -159,7 +227,18 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
     );
   }
 
+  // POO-356 Plan A Step 3a: 'inline-schema' = dispatcher delivery. The full
+  // description + input JSON Schema ride the RESULT TEXT and the model invokes
+  // via mcp__session__use_tool — the header (body.tools) NEVER changes, so
+  // activateTools must NOT run in this mode. 'header' / undefined keeps the
+  // byte-identical activation behavior below.
+  const inlineMode = onDemand.deliveryMode === 'inline-schema';
+
   const lines: string[] = [];
+  // Skills render into their own bucket so the inline (dispatcher) mode can
+  // keep the spike's section order — tool schemas FIRST, skill text AFTER —
+  // while the header mode preserves the historical skills-first order.
+  const skillLines: string[] = [];
 
   // POO-350 U3: skill detail lookups. Strictly catalog-scoped like tools: the
   // host resolves slugs against THIS turn's available skill snapshot; slugs
@@ -175,29 +254,105 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
           'Loading skills via load_tools is not available in this session. Load the tools you need with `tools` or `query`, and read skill instructions from their files directly.'
         );
       }
-      lines.push('Note: skill slugs were ignored — skill loading is not available in this session.');
+      skillLines.push('Note: skill slugs were ignored — skill loading is not available in this session.');
     } else {
       const { found, missing } = onDemand.loadSkills(requestedSkills);
       if (found.length > 0) {
-        lines.push(`Skill details for ${found.length} skill(s). Read each SKILL.md with the Read tool BEFORE using the skill and follow its instructions (the read is turn-authorized):`);
+        skillLines.push(`Skill details for ${found.length} skill(s). Read each SKILL.md with the Read tool BEFORE using the skill and follow its instructions (the read is turn-authorized):`);
         for (const skill of found) {
           const label = skill.name && skill.name !== skill.slug ? `${skill.slug} (${skill.name})` : skill.slug;
-          lines.push(`- ${label}: ${skill.description}`);
+          skillLines.push(`- ${label}: ${skill.description}`);
           if (skill.globs?.length) {
-            lines.push(`  Matching globs: ${skill.globs.join(', ')}`);
+            skillLines.push(`  Matching globs: ${skill.globs.join(', ')}`);
           }
-          lines.push(`  SKILL.md: ${skill.readPath}`);
+          skillLines.push(`  SKILL.md: ${skill.readPath}`);
         }
       }
       if (missing.length > 0) {
-        lines.push(
+        skillLines.push(
           `Skill(s) not loaded — the following slug(s) do not exist or are not available this turn: ${missing.join(', ')}. Check the exact slugs in the <skill_catalog> block.`
         );
       }
       if (found.length === 0 && missing.length === 0) {
-        lines.push('No resolvable skill slugs were provided.');
+        skillLines.push('No resolvable skill slugs were provided.');
       }
     }
+  }
+  if (!inlineMode) {
+    // Header mode: keep the historical text order byte-for-byte.
+    lines.push(...skillLines);
+  }
+
+  if (inlineMode) {
+    // ── Dispatcher delivery: schemas in the result text, header untouched ──
+    const hasToolsRequest = requestedTools.length > 0 || query !== '';
+    const toolLines: string[] = [];
+    let toolsError = false;
+    if (hasToolsRequest) {
+      /** A bare name is deliverable only when catalog-eligible AND the host can supply its full inline definition. */
+      const deliverable = (bare: string): boolean =>
+        !isOnDemandResidentBareName(bare)
+        && eligibleByName.has(bare)
+        && onDemand.getInlineToolSchema?.(bare) !== undefined;
+
+      // 1. Exact-name matches (bare or mcp__session__-prefixed), catalog-scoped.
+      const loaded: string[] = [];
+      const unavailable: string[] = [];
+      const seen = new Set<string>();
+      for (const rawName of requestedTools) {
+        const bare = canonicalLoadToolsName(rawName);
+        if (deliverable(bare)) {
+          if (!seen.has(bare)) {
+            seen.add(bare);
+            loaded.push(bare);
+          }
+        } else {
+          // Echo only the model's own input back — never any catalog name.
+          if (!unavailable.includes(rawName)) unavailable.push(rawName);
+        }
+      }
+
+      // 2. Keyword matches over the catalog — same ranking, same
+      //    auto-delivery cap as the header mode.
+      let queryOverflowCount = 0;
+      if (query !== '') {
+        const ranked = rankToolsByQuery(eligibleTools, query).filter(cand => deliverable(cand.name));
+        for (const cand of ranked.slice(0, LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT)) {
+          if (!seen.has(cand.name)) {
+            seen.add(cand.name);
+            loaded.push(cand.name);
+          }
+        }
+        queryOverflowCount = ranked.slice(LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT).length;
+      }
+
+      if (loaded.length > 0) {
+        // Exact spike format (glm-dispatcher-spike.ts): header line, then one
+        // contiguous `### <bare>` block per tool with the single-line compact
+        // JSON schema.
+        toolLines.push(`Loaded ${loaded.length} tool schema(s). Invoke via mcp__session__use_tool({ name: "<name>", arguments: { ... } }):`);
+        for (const bare of loaded) {
+          const inline = onDemand.getInlineToolSchema?.(bare);
+          if (!inline) continue; // unreachable — deliverable() checked the schema exists
+          toolLines.push(formatInlineToolSchemaEntry(bare, inline.description, inline.inputSchema));
+        }
+        // Record "known schema" bookkeeping so the host can re-emit the
+        // schemas after /compact (they live in conversation messages that
+        // compaction removes). NEVER an activation: the header stays frozen.
+        onDemand.markSchemaDelivered?.(loaded);
+        if (queryOverflowCount > 0) {
+          toolLines.push(`(${queryOverflowCount} further catalog match(es) beyond the auto-load limit were not loaded; call load_tools again if you need one of them.)`);
+        }
+      } else {
+        toolsError = true;
+        toolLines.push('[ERROR] No matching loadable tool for this request. Check the exact names in the <tool_catalog> block.');
+      }
+      if (unavailable.length > 0) {
+        toolLines.push(`Not loaded — the following requested name(s) do not exist or are not available this turn: ${unavailable.join(', ')}.`);
+      }
+    }
+    const text = [...toolLines, ...skillLines].filter(part => part.length > 0).join('\n');
+    return { content: [{ type: 'text', text }], structuredContent: {}, isError: toolsError };
   }
 
   // 1. Exact-name matches (bare or mcp__session__-prefixed), catalog-scoped.

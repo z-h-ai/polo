@@ -247,6 +247,33 @@ export interface OnDemandToolsContext {
    * skill snapshot. Hosts that omit this callback degrade gracefully.
    */
   loadSkills?(slugs: readonly string[]): { found: OnDemandSkillDetail[]; missing: string[] };
+  /**
+   * POO-356 Plan A Step 3a: HOW a loaded tool definition reaches the model.
+   * - 'header' (default, undefined included): activation — the host puts the
+   *   definition into the next request's `body.tools` header.
+   * - 'inline-schema': dispatcher — the load_tools RESULT TEXT carries the
+   *   full description + input JSON Schema, and the model invokes the tool
+   *   via `mcp__session__use_tool`; the header never changes.
+   * Hosts that never set it keep the byte-identical header behavior.
+   */
+  deliveryMode?: 'header' | 'inline-schema';
+  /**
+   * POO-356 Plan A Step 3a: the full model-facing definition of ONE eligible
+   * on-demand tool (bare name) for `deliveryMode: 'inline-schema'` — the
+   * complete description (host supplements included) plus its JSON Schema as
+   * converted for the wire. Returning undefined treats the name as
+   * unavailable this turn (fail closed, same non-leaking echo as unknown
+   * names). Only consulted when `deliveryMode` is 'inline-schema'.
+   */
+  getInlineToolSchema?(bareName: string): { description: string; inputSchema: Record<string, unknown> } | undefined;
+  /**
+   * POO-356 Plan A Step 3a: records the bare names whose schemas were just
+   * delivered inline, so the host can RE-EMIT them after `/compact` (inline
+   * schemas live in conversation messages that compaction removes — unlike
+   * header tools, whose registration survives compaction). Optional: hosts
+   * that do not need compaction re-emission omit it.
+   */
+  markSchemaDelivered?(bareNames: readonly string[]): void;
 }
 
 // ============================================================

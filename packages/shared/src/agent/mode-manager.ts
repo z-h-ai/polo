@@ -17,7 +17,12 @@ import { existsSync, realpathSync } from 'fs';
 import { debug } from '../utils/debug.ts';
 import { i18n } from '../i18n';
 import { dirname, isAbsolute, relative, resolve } from 'path';
-import { getSessionSafeAllowedToolNames } from '@polo-ai/session-tools-core';
+import {
+  getSessionSafeAllowedToolNames,
+  SESSION_TOOL_NAMES,
+  USE_TOOL_TOOL_NAME_PREFIXED,
+  unwrapUseToolInvocation,
+} from '@polo-ai/session-tools-core';
 import { FEATURE_FLAGS } from '../feature-flags.ts';
 import { isBrowserToolNameOrAlias } from './browser-tool-names.ts';
 import type { PermissionsContext, MergedPermissionsConfig } from './permissions-config.ts';
@@ -2012,6 +2017,28 @@ export function shouldAllowToolInMode(
 
     // Handle session-scoped tools - derive safe-mode behavior from canonical session-tools-core metadata
     if (toolName.startsWith('mcp__session__')) {
+      // POO-356 Plan A Step 3a — permission parity for the use_tool dispatcher
+      // entry: the dispatcher itself is fail-closed ('block' in the canonical
+      // registry, so it can never ride the blanket safe-allow set below).
+      // Instead of classifying the envelope, UNWRAP it and re-classify the
+      // REAL inner tool with the inner args through this same mode logic —
+      // Explore mode allows `use_tool({name: get_session_info})` exactly when
+      // it would allow `mcp__session__get_session_info` directly, and blocks
+      // `use_tool({name: set_session_labels})` exactly when it would block
+      // the direct call. Unwrap failures (bad input, unknown/non-session
+      // names, stringified arguments, recursive dispatch) deny outright.
+      // Termination: unwrap rejects `use_tool`/`load_tools` as inner names,
+      // so the recursion below cannot re-enter this branch on use_tool again.
+      if (toolName === USE_TOOL_TOOL_NAME_PREFIXED) {
+        const unwrapped = unwrapUseToolInvocation(toolInput, bare => SESSION_TOOL_NAMES.has(bare));
+        if (!unwrapped.ok) {
+          debug(`[Mode] Blocking use_tool dispatch (${unwrapped.reason})`);
+          return { allowed: false, reason: unwrapped.message };
+        }
+        debug(`[Mode] use_tool dispatch → re-classifying inner tool ${unwrapped.bareName}`);
+        return shouldAllowToolInMode(`mcp__session__${unwrapped.bareName}`, unwrapped.args, mode, options);
+      }
+
       // SAFE-MODE CLASSIFICATION IS PERMISSION, NOT VISIBILITY: the lookup
       // must classify the CANONICAL allow set (allowRequestUserInput: true).
       // Whether request_user_input is VISIBLE on this turn is already
