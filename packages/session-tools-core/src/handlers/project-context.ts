@@ -14,6 +14,8 @@
 import type { SessionToolContext } from '../context.ts';
 import type { ToolResult } from '../types.ts';
 import { errorResponse, successResponse } from '../response.ts';
+// POO-361: tolerant arg parsing shared by every registry tool (see arg-parse.ts).
+import { parseSessionToolArgs, sessionToolDeclaredKeys, type SessionToolArgsSchema } from '../arg-parse.ts';
 // Import from the leaf protocol module — never from tool-defs.ts — so this
 // handler stays outside the tool-defs ↔ handlers module cycle.
 import {
@@ -21,6 +23,7 @@ import {
   // The refined derived schema carries the exactly-one-of(assetId, entryId)
   // rule — the registry's plain ZodObject must stay refine-free (see
   // project-context-types.ts).
+  ProjectContextReadArgsSchema,
   ProjectContextReadArgsRefinedSchema,
   ProjectContextSuggestArgsSchema,
   ProposeProjectSkillArgsSchema,
@@ -125,12 +128,29 @@ function formatSearchTitleLine(hit: ProjectContextSearchHit): string {
   return `［${layerLabel}｜文件 v${hit.version}］${link}`;
 }
 
-function parseArgs<T>(schema: { safeParse(input: unknown): { success: boolean; data?: T } }, args: unknown): { ok: true; data: T } | { ok: false; error: string } {
-  const parsed = schema.safeParse(args ?? {});
-  if (!parsed.success || parsed.data === undefined) {
-    return { ok: false, error: 'invalid arguments' };
+/**
+ * POO-361: shared parse + failure path for every handler in this file.
+ * Strips undeclared UI-metadata keys (both spellings) before the strict
+ * schema, reports the rejection to the host's observability callback, and
+ * returns the readable [ERROR] the model can correct from — never a bare
+ * `invalid arguments` (FB-RQZB-Y2D7: an opaque rejection made the model
+ * retry identical arguments in a tight loop).
+ */
+function parseToolArgs<T>(ctx: SessionToolContext, toolName: string, schema: SessionToolArgsSchema<T>, args: unknown, opts?: { declaredKeys?: readonly string[] }): { ok: true; data: T } | { ok: false; response: ToolResult } {
+  const parsed = parseSessionToolArgs<T>(schema, args, opts);
+  if (parsed.ok) return parsed;
+  try {
+    ctx.onArgsRejected?.({
+      toolName,
+      kind: parsed.kind,
+      unknownKeys: parsed.unknownKeys,
+      issues: parsed.issues,
+      strippedMetadataKeys: parsed.strippedMetadataKeys,
+    });
+  } catch {
+    // Observability must never break the tool result.
   }
-  return { ok: true, data: parsed.data };
+  return { ok: false, response: errorResponse(`Invalid ${toolName} arguments: ${parsed.message}`) };
 }
 
 /** Compact byte size for the inspect listing (B/KB/MB granularity). */
@@ -146,9 +166,9 @@ export async function handleProjectContextSearch(ctx: SessionToolContext, args: 
     return errorResponse(PROJECT_CONTEXT_TOOLS_UNAVAILABLE);
   }
 
-  const parsed = parseArgs(ProjectContextSearchArgsSchema, args);
+  const parsed = parseToolArgs(ctx, 'project_context_search', ProjectContextSearchArgsSchema, args);
   if (!parsed.ok) {
-    return errorResponse(`Invalid project_context_search arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   let result: Awaited<ReturnType<typeof facade.search>>;
@@ -232,9 +252,10 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
     return errorResponse(PROJECT_CONTEXT_TOOLS_UNAVAILABLE);
   }
 
-  const parsed = parseArgs(ProjectContextReadArgsRefinedSchema, args);
+  const parsed = parseToolArgs(ctx, 'project_context_read', ProjectContextReadArgsRefinedSchema, args,
+    { declaredKeys: sessionToolDeclaredKeys(ProjectContextReadArgsSchema) });
   if (!parsed.ok) {
-    return errorResponse(`Invalid project_context_read arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   let result: Awaited<ReturnType<typeof facade.read>>;
@@ -316,9 +337,9 @@ export async function handleProjectContextSuggest(ctx: SessionToolContext, args:
     return errorResponse(PROJECT_CONTEXT_TOOLS_UNAVAILABLE);
   }
 
-  const parsed = parseArgs(ProjectContextSuggestArgsSchema, args);
+  const parsed = parseToolArgs(ctx, 'project_context_suggest', ProjectContextSuggestArgsSchema, args);
   if (!parsed.ok) {
-    return errorResponse(`Invalid project_context_suggest arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   try {
@@ -361,9 +382,9 @@ export async function handleProposeProjectSkill(ctx: SessionToolContext, args: u
     return errorResponse('当前会话不在项目技能范围内，无法发起项目技能草稿');
   }
 
-  const parsed = parseArgs(ProposeProjectSkillArgsSchema, args);
+  const parsed = parseToolArgs(ctx, 'propose_project_skill', ProposeProjectSkillArgsSchema, args);
   if (!parsed.ok) {
-    return errorResponse(`Invalid propose_project_skill arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   let emitResult: Awaited<ReturnType<NonNullable<typeof facade.stageSkillDraft>>>;
@@ -403,9 +424,9 @@ export async function handleInspectProjectSkill(ctx: SessionToolContext, args: u
     return errorResponse('当前会话不在项目技能范围内，无法检查本地技能包');
   }
 
-  const parsed = parseArgs(InspectProjectSkillArgsSchema, args);
+  const parsed = parseToolArgs(ctx, 'inspect_project_skill', InspectProjectSkillArgsSchema, args);
   if (!parsed.ok) {
-    return errorResponse(`Invalid inspect_project_skill arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   let result: Awaited<ReturnType<NonNullable<typeof facade.inspectProjectSkillPackage>>>;
@@ -462,9 +483,9 @@ export async function handleInstallProjectSkill(ctx: SessionToolContext, args: u
     return errorResponse('当前会话不在项目技能范围内，无法安装技能');
   }
 
-  const parsed = parseArgs(InstallProjectSkillArgsSchema, args);
+  const parsed = parseToolArgs(ctx, 'install_project_skill', InstallProjectSkillArgsSchema, args);
   if (!parsed.ok) {
-    return errorResponse(`Invalid install_project_skill arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   let result: Awaited<ReturnType<NonNullable<typeof facade.installProjectSkill>>>;
@@ -559,9 +580,9 @@ export async function handleUploadProjectFiles(ctx: SessionToolContext, args: un
     return errorResponse('当前会话不在项目文件库范围内，无法上传文件');
   }
 
-  const parsed = parseArgs(UploadProjectFilesArgsSchema, args);
+  const parsed = parseToolArgs(ctx, 'upload_project_files', UploadProjectFilesArgsSchema, args);
   if (!parsed.ok) {
-    return errorResponse(`Invalid upload_project_files arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   let result: Awaited<ReturnType<NonNullable<typeof facade.uploadProjectFiles>>>;
@@ -624,9 +645,9 @@ export async function handleProposeProjectPrompt(ctx: SessionToolContext, args: 
     return errorResponse('当前会话不在项目常用提示词范围内，无法发起常用提示词草稿');
   }
 
-  const parsed = parseArgs(ProposeProjectPromptArgsSchema, args);
+  const parsed = parseToolArgs(ctx, 'propose_project_prompt', ProposeProjectPromptArgsSchema, args);
   if (!parsed.ok) {
-    return errorResponse(`Invalid propose_project_prompt arguments: ${parsed.error}`);
+    return parsed.response;
   }
 
   let emitResult: Awaited<ReturnType<NonNullable<typeof facade.proposePrompt>>>;

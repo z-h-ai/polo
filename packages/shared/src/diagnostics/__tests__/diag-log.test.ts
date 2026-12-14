@@ -1771,4 +1771,130 @@ describe('client-error mirror and logged-error families (POO-343)', () => {
     expect(closures).toHaveLength(1);
     expect(closures[0]!.suppressedCount).toBe(2);
   });
+
+  it('coalesces session_tool_args_rejected by (toolName, kind) — a retry loop folds into one closure (POO-361)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // FB-RQZB-Y2D7 shape: the model retries the SAME rejected call in a tight
+    // loop — same tool, same failure category, the unknown-key names may
+    // differ but they are not part of the signature.
+    for (let index = 0; index < 6; index += 1) {
+      writeDiagEvent({
+        event: 'session_tool_args_rejected',
+        toolName: 'project_context_search',
+        kind: 'unknown_keys',
+        unknownKeys: index % 2 === 0 ? ['displayName', 'intent'] : ['intent'],
+        issues: ['args: Unrecognized key(s) in object: \'intent\''],
+        model: 'deepseek-chat',
+      } as never);
+    }
+    // A different tool keeps its own bucket, and so does a different failure
+    // category of the SAME tool.
+    writeDiagEvent({ event: 'session_tool_args_rejected', toolName: 'request_user_input', kind: 'unknown_keys', unknownKeys: ['meta'], issues: ['args: bad'] } as never);
+    writeDiagEvent({ event: 'session_tool_args_rejected', toolName: 'project_context_search', kind: 'invalid', issues: ['args.scope: required'] } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines.filter(line => line.toolName === 'project_context_search' && line.kind === 'unknown_keys')).toHaveLength(3);
+    expect(lines.filter(line => line.toolName === 'request_user_input')).toHaveLength(1);
+    expect(lines.filter(line => line.kind === 'invalid')).toHaveLength(1);
+    expect(getDiagCoalesceStatsForTests()).toEqual({
+      buckets: 3,
+      suppressed: 3,
+      budgetUsed: 5,
+      budgetUsedByEvent: { session_tool_args_rejected: 5 },
+    });
+
+    flushCoalescedDiagEvents();
+    const flushed = readAllLines(filePath);
+    expect(flushed).toHaveLength(6);
+    // One closure for the retry loop: the latest representative (array
+    // fields included) plus the count of folded records.
+    const closure = flushed.find(line => line.toolName === 'project_context_search' && typeof line.suppressedCount === 'number');
+    expect(closure).toEqual({
+      ts: expect.any(String),
+      event: 'session_tool_args_rejected',
+      toolName: 'project_context_search',
+      kind: 'unknown_keys',
+      unknownKeys: ['intent'],
+      issues: ['args: Unrecognized key(s) in object: \'intent\''],
+      model: 'deepseek-chat',
+      suppressedCount: 3,
+    });
+  });
+});
+
+describe('session_tool_args_rejected field whitelist (POO-361 rule 05)', () => {
+  it('lands with its names-only fields, truncates arrays and scrubs field values', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'session_tool_args_rejected',
+      toolName: 'project_context_search',
+      kind: 'unknown_keys',
+      // 25 unknown keys: the writer caps arrays at 20 items.
+      unknownKeys: Array.from({ length: 25 }, (_, index) => `key_${String(index).padStart(2, '0')}`),
+      // One issue over the string cap (a CJK filler the run-based redaction
+      // rules leave alone, so truncation is what actually gets asserted):
+      // scrubbed to 200 chars + ellipsis; one credential-shaped issue: scrubbed.
+      issues: [
+        `args: ${'字段'.repeat(200)}`,
+        'args: password=CorrectHorseBattery! is not a string',
+      ],
+      model: 'glm-5.3-flash',
+      // Not whitelisted: the model's actual arguments never enter the log.
+      args: { query: 'Build Hour 活动卡', displayName: 'Search Documents' },
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    const record = lines[0]!;
+    expect(record.event).toBe('session_tool_args_rejected');
+    expect(record.toolName).toBe('project_context_search');
+    expect(record.kind).toBe('unknown_keys');
+    expect(record.model).toBe('glm-5.3-flash');
+    // The array arrived whole at the API boundary and is capped at 20 items.
+    const unknownKeys = record.unknownKeys as string[];
+    expect(unknownKeys).toHaveLength(20);
+    expect(unknownKeys[0]).toBe('key_00');
+    expect(unknownKeys[19]).toBe('key_19');
+    const issues = record.issues as string[];
+    expect(issues).toHaveLength(2);
+    expect(issues[0]!.length).toBeLessThanOrEqual(201);
+    expect(issues[0]!.endsWith('…')).toBe(true);
+    expect(issues[1]).toContain('[REDACTED]');
+    // The non-whitelisted `args` field (the model's actual parameter values)
+    // was dropped by the field whitelist, not just scrubbed.
+    expect(record.args).toBeUndefined();
+    expect(JSON.stringify(record)).not.toContain('Build Hour');
+    expect(JSON.stringify(record)).not.toContain('CorrectHorseBattery!');
+  });
+
+  it('is a pass-through record for subscribers (error mirror) exactly as written', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const notified: Array<Record<string, unknown>> = [];
+    onDiagEvent(record => notified.push(record as unknown as Record<string, unknown>));
+    writeDiagEvent({
+      event: 'session_tool_args_rejected',
+      toolName: 'project_context_read',
+      kind: 'invalid',
+      unknownKeys: [],
+      issues: ['args.scope: Required'],
+    } as never);
+    // First record of a fresh signature lands verbatim and reaches the
+    // forwarding listener (forwardDiagRecord) in the same shape. An empty
+    // array field is kept as an empty array; an omitted field (model here)
+    // is dropped.
+    expect(notified).toHaveLength(1);
+    expect(notified[0]).toEqual({
+      ts: expect.any(String),
+      event: 'session_tool_args_rejected',
+      toolName: 'project_context_read',
+      kind: 'invalid',
+      unknownKeys: [],
+      issues: ['args.scope: Required'],
+    });
+    expect(notified[0]!.model).toBeUndefined();
+    expect(readAllLines(filePath)).toHaveLength(1);
+  });
 });

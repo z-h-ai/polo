@@ -25,6 +25,30 @@ import type { AppDecisionRequest } from './chat-transfer-types.ts';
 import type { ProjectContextFacade } from './project-context-types.ts';
 
 // ============================================================
+// Tool Argument Rejections (POO-361)
+// ============================================================
+
+/**
+ * One session-tool argument rejection, after UI-metadata stripping and
+ * strict validation. Observability payload only: the handler returns the
+ * readable error to the model on its own; hosts forward this to the
+ * diagnostic log / error mirror. Carries field NAMES and reason categories,
+ * never argument values.
+ */
+export interface SessionToolArgsRejectedInfo {
+  /** Canonical bare tool name (no `mcp__session__` prefix). */
+  toolName: string;
+  /** `unknown_keys` = at least one unrecognized key; `invalid` = everything else. */
+  kind: 'unknown_keys' | 'invalid';
+  /** Unrecognized key names (when kind is `unknown_keys`). */
+  unknownKeys: string[];
+  /** Every validation issue, formatted `path: message`. */
+  issues: string[];
+  /** UI-metadata keys that were stripped before validation. */
+  strippedMetadataKeys: string[];
+}
+
+// ============================================================
 // Source Credential Types
 // ============================================================
 
@@ -313,6 +337,15 @@ export interface SessionToolContext {
    * that left the project fence mid-turn stops resolving immediately.
    */
   getProjectContext?: () => ProjectContextFacade | null;
+
+  /**
+   * POO-361: invoked when a session tool rejects its arguments (strict
+   * validation after UI-metadata stripping). Observability only — the
+   * handler still returns the readable error to the model itself, and a
+   * throwing implementation is ignored by the callers. Optional: hosts
+   * without diagnostic wiring simply omit it.
+   */
+  onArgsRejected?: (info: SessionToolArgsRejectedInfo) => void;
 
   /** Path to sources folder within workspace */
   get sourcesPath(): string;

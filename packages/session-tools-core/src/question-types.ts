@@ -11,6 +11,10 @@
  */
 
 import { z } from 'zod';
+// POO-361: the same tolerant arg parsing every registry tool uses — strip
+// undeclared UI-metadata keys (both spellings) before validation and
+// aggregate EVERY issue into the failure message.
+import { parseSessionToolArgs } from './arg-parse.ts';
 
 /** Reserved option id the UI auto-fills for free-text "Other" answers. Models must never declare it. */
 export const REQUEST_USER_INPUT_OTHER_OPTION_ID = '__other__';
@@ -130,15 +134,21 @@ export function validateRequestUserInputArgs(args: RequestUserInputArgs): Valida
 export function parseRequestUserInputArgs(args: unknown):
   | { ok: true; data: RequestUserInputArgs }
   | { ok: false; error: string } {
-  const parsed = RequestUserInputArgsSchema.safeParse(args ?? {});
-  if (!parsed.success) {
-    const first = parsed.error.issues[0];
-    return { ok: false, error: first ? `${first.path.map(String).join('.') || 'args'}: ${first.message}` : 'Invalid arguments' };
+  // POO-361: same tolerance as every other registry tool — undeclared
+  // UI-metadata keys (both spellings) are stripped before validation, and the
+  // failure message carries EVERY issue (never just the first, rule 04).
+  const parsed = parseSessionToolArgs<RequestUserInputArgs>(RequestUserInputArgsSchema, args ?? {});
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.message };
   }
-  const issues = validateRequestUserInputArgs(parsed.data);
-  if (issues.length > 0) {
-    const first = issues[0];
-    return { ok: false, error: first ? `${first.path}: ${first.message}` : 'Invalid arguments' };
+  // Cross-field rules stay exactly as before. They only run once the schema
+  // passed, so they form a separate failure branch — the two issue kinds
+  // never appear in the same message (the aggregate carries one or the
+  // other, each complete).
+  const crossFieldIssues = validateRequestUserInputArgs(parsed.data)
+    .map(issue => `${issue.path}: ${issue.message}`);
+  if (crossFieldIssues.length > 0) {
+    return { ok: false, error: crossFieldIssues.join('; ') };
   }
   return { ok: true, data: parsed.data };
 }

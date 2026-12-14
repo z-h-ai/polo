@@ -274,6 +274,43 @@ describe('parseRequestUserInputArgs', () => {
       expect(dup.error).toContain('duplicate question id');
     }
   });
+
+  // POO-361: the same metadata-key tolerance as every registry tool — plain
+  // spellings are stripped before validation and never reach the questions.
+  it('tolerates plain-spelling UI metadata keys (stripped before validation)', () => {
+    const result = parseRequestUserInputArgs({
+      questions: [makeQuestion({ header: '  Data  ' })],
+      displayName: 'Ask about data',
+      intent: 'clarify data handling',
+      _displayName: 'canonical',
+      _intent: 'canonical',
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data.questions).toHaveLength(1);
+      expect(Object.keys(result.data)).toEqual(['questions']);
+    }
+  });
+
+  it('aggregates EVERY issue into the error (never just the first, rule 04)', () => {
+    const many = parseRequestUserInputArgs({
+      questions: [
+        { id: '', header: '', question: '', options: [] },
+        { id: '', header: 'Ok', question: 'Ok?', options: [] },
+      ],
+    });
+    expect(many.ok).toBe(false);
+    if (!many.ok) {
+      // Both questions' issues plus the option-count issues ride together
+      // (paths are dot-joined: questions.0.id / questions.1.options …).
+      expect(many.error).toContain('questions.0.id');
+      expect(many.error).toContain('questions.0.header');
+      expect(many.error).toContain('questions.1.id');
+      expect(many.error).toContain('questions.1.options');
+      // Aggregated as `path: message` items separated by '; '.
+      expect(many.error).toContain('; ');
+    }
+  });
 });
 
 describe('request_user_input registry entry + filtering', () => {

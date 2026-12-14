@@ -859,6 +859,21 @@ function makeErrorResult(message: string): AgentToolResult<any> {
 
 function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any> {
   const originalExecute = tool.execute;
+  // POO-361: the tool's OWN root property names, read BEFORE the widening
+  // adds the Polo AI metadata keys. Passed to stripPoloAiMetadata as
+  // declaredKeys so a third-party Pi tool that legitimately declares
+  // `intent`/`displayName` keeps receiving it (declared keys win, rule 02);
+  // built-in Pi tools declare none, so all four spellings are stripped.
+  const toolProperties = (tool.parameters as Record<string, unknown> | undefined)?.properties;
+  const toolDeclaredKeys: readonly string[] | undefined =
+    toolProperties && typeof toolProperties === 'object' && !Array.isArray(toolProperties)
+      ? Object.keys(toolProperties as Record<string, unknown>)
+      : undefined;
+  // undefined = the schema shape is unreadable (allOf / no properties). We
+  // cannot tell declared keys from metadata there, so stripping is SKIPPED
+  // for such tools — a third-party tool that really declares `intent`
+  // keeps receiving it; metadata keys it failed to declare will be (wrongly)
+  // validated upstream instead of silently eaten. Review finding, 2026-12-14.
   const parameters = allowPoloAiMetadataProperties(tool.parameters);
 
   const wrappedExecute: ToolDefinition<any, any>['execute'] = async (
@@ -897,7 +912,11 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     // Metadata is for Polo AI UI only. Keep a final defensive strip here so the
     // upstream Pi tool implementation always receives clean executable args,
     // even if a future pre-tool-use path returns `allow` without modification.
-    inputObj = stripPoloAiMetadata(inputObj);
+    // Declared keys win: the tool's own `intent`/`displayName` is business
+    // data and survives the strip (POO-361 rule 02).
+    if (toolDeclaredKeys !== undefined) {
+      inputObj = stripPoloAiMetadata(inputObj, toolDeclaredKeys);
+    }
 
     // Execute original tool with (potentially modified) input
     promptTurns.assert(originalTurn, signal);

@@ -130,6 +130,19 @@ export type {
   RequestUserInputArgs,
 } from './question-types.ts';
 
+// POO-361: tolerant session-tool argument parsing (metadata-key stripping +
+// complete rejection reasons) — the public surface shared by both backends.
+export {
+  POLO_AI_METADATA_KEYS,
+  sessionToolDeclaredKeys,
+  stripUndeclaredPoloAiMetadata,
+  parseSessionToolArgs,
+} from './arg-parse.ts';
+export type {
+  SessionToolArgsSchema,
+  ParsedSessionToolArgs,
+} from './arg-parse.ts';
+
 // Goal update protocol (goal_update) — POO-134
 export {
   GOAL_UPDATE_TOOL_NAME,
@@ -272,6 +285,9 @@ export type { SessionMcpSpawnOptions } from './spawn-spec.ts';
 export type {
   SessionToolContext,
   SessionToolCallbacks,
+  // POO-361: one session-tool argument rejection (observability payload for
+  // the hosts' diagnostic wiring, carried by SessionToolContext.onArgsRejected).
+  SessionToolArgsRejectedInfo,
   FileSystemInterface,
   CredentialManagerInterface,
   ValidatorInterface,

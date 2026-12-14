@@ -446,7 +446,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
   const appUrl = `file:///x/genui-apps/${APPS.local}/index.html?poloSession=${SESSION_ID}`
   const mainUrl = 'file:///app/renderer/index.html'
   const runtimeUrl = 'http://127.0.0.1:5173/index.html'
-  const t = (type: string, url: string, id: string) => ({ type, url, target_id: id })
+  const mkTarget = (type: string, url: string, id: string) => ({ type, url, target_id: id })
   const topTabOf = (over: Partial<{ strip_readable: boolean; app_ids_readable: boolean; matched_tab_ids: string[]; active_matched_count: number; identity_ambiguous: boolean }> = {}): AppOpenTopTabFact => ({
     strip_readable: true,
     app_ids_readable: true,
@@ -465,10 +465,10 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
     visible_webview_hit: false,
     ...rest,
   })
-  const cleanTargets = (): AppOpenTargetFact[] => [t('page', mainUrl, 'main')]
+  const cleanTargets = (): AppOpenTargetFact[] => [mkTarget('page', mainUrl, 'main')]
 
   test('(a) gen-ui 成立：本机应用页签（data-tab-id=gen-ui-app-<appId>）当前且激活 + 应用 URL 目标在 → passed via top_tab', () => {
-    const after = [...cleanTargets(), t('webview', appUrl, 'guest-new')]
+    const after = [...cleanTargets(), mkTarget('webview', appUrl, 'guest-new')]
     const dom = domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 1 })
     const judgment = judgeAppOpen(cleanTargets(), after, APP, dom, [])
     expect(judgment.passed).toBe(true)
@@ -480,7 +480,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
   })
 
   test('(a) gen-ui 语义新目标：页签激活、URL 不带 /genui-apps/、新目标 guest 标题命中 → passed', () => {
-    const after = [...cleanTargets(), t('webview', runtimeUrl, 'rt-new')]
+    const after = [...cleanTargets(), mkTarget('webview', runtimeUrl, 'rt-new')]
     const dom = domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 1 })
     const hit = judgeAppOpen(cleanTargets(), after, APP, dom, [], { target_id: 'rt-new', title_seen: true })
     expect(hit.passed).toBe(true)
@@ -488,17 +488,17 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
     const miss = judgeAppOpen(cleanTargets(), after, APP, dom, [], { target_id: 'rt-new', title_seen: false })
     expect(miss.passed).toBe(false)
     // 点击前就在的目标：标题命中也不算「新的 webview 目标」。
-    const before = [...cleanTargets(), t('webview', runtimeUrl, 'rt-old')]
+    const before = [...cleanTargets(), mkTarget('webview', runtimeUrl, 'rt-old')]
     const stale = judgeAppOpen(before, before, APP, dom, [], { target_id: 'rt-old', title_seen: true })
     expect(stale.passed).toBe(false)
     // guest 附着的目标不是 webview/page 类型（如 service_worker）→ 不算目标证据。
-    const svc = [...cleanTargets(), t('service_worker', runtimeUrl, 'svc-new')]
+    const svc = [...cleanTargets(), mkTarget('service_worker', runtimeUrl, 'svc-new')]
     const nonAppType = judgeAppOpen(cleanTargets(), svc, APP, dom, [], { target_id: 'svc-new', title_seen: true })
     expect(nonAppType.passed).toBe(false)
   })
 
   test('(a) 空间保存行成立：product-space-app- 前缀 + webapp 页签激活 + 新运行时 http 目标 → passed', () => {
-    const after = [...cleanTargets(), t('webview', runtimeUrl, 'rt-new')]
+    const after = [...cleanTargets(), mkTarget('webview', runtimeUrl, 'rt-new')]
     const dom = domOf({ matched_tab_ids: ['product-space-app-abc123'], active_matched_count: 1 })
     const fresh = judgeAppOpen(cleanTargets(), after, SPACE_APP, dom, [])
     expect(fresh.passed).toBe(true)
@@ -511,7 +511,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
 
   test('(a) 空间保存行复用已有页签：无新目标，页签点击后 data-active=true + guest 标题命中 → passed；标题没命中 → failed', () => {
     const dom = domOf({ matched_tab_ids: ['product-space-app-reused'], active_matched_count: 1 })
-    const before = [...cleanTargets(), t('webview', runtimeUrl, 'rt-old')]
+    const before = [...cleanTargets(), mkTarget('webview', runtimeUrl, 'rt-old')]
     const reused = judgeAppOpen(before, before, SPACE_APP, dom, [], { target_id: 'rt-old', title_seen: true })
     expect(reused.passed).toBe(true)
     expect(reused.via).toBe('top_tab')
@@ -586,7 +586,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
   })
 
   test('点击前就有同应用 guest、页签没激活、右栏不成立 → 不过（旧 guest 不抵通过条件）', () => {
-    const before = [...cleanTargets(), t('webview', appUrl, 'guest-old')]
+    const before = [...cleanTargets(), mkTarget('webview', appUrl, 'guest-old')]
     const judgment = judgeAppOpen(before, before, APP, domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 0 }), [])
     expect(judgment.passed).toBe(false)
     expect(judgment.target_seen).toBe(true)
@@ -594,7 +594,7 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
   })
 
   test('错误 toast（data-type=error 或错误文案）→ 不过；良性 toast 不影响', () => {
-    const after = [...cleanTargets(), t('webview', appUrl, 'guest-new')]
+    const after = [...cleanTargets(), mkTarget('webview', appUrl, 'guest-new')]
     const dom = domOf({ matched_tab_ids: [`gen-ui-app-${APPS.local}`], active_matched_count: 1 })
     const byType = judgeAppOpen(cleanTargets(), after, APP, dom, [{ type: 'error', text: '打开失败' }])
     expect(byType.passed).toBe(false)
@@ -609,27 +609,27 @@ describe('「打开」判定（judgeAppOpen 共用规则）：顶层页签 (a) /
 
 describe('guest 附着对象挑选（pickAppOpenGuestFact，按身份两套兜底）', () => {
   const mainUrl = 'file:///app/renderer/index.html'
-  const t = (type: string, url: string, id: string) => ({ type, url, target_id: id })
+  const mkTarget = (type: string, url: string, id: string) => ({ type, url, target_id: id })
   const genUi = { kind: 'gen-ui-app' as const, appId: APPS.local }
   const space = { kind: 'product-space-app' as const, title: APPS.spaceTitle }
 
   test('gen-ui 模式：新应用 URL 目标优先 → 任一应用 URL 目标 → 新 webview → null', () => {
     const appUrl = `file:///x/genui-apps/${APPS.local}/index.html`
-    const main = t('page', mainUrl, 'main')
-    const both = [main, t('webview', appUrl, 'guest-old'), t('webview', appUrl, 'guest-new')]
-    expect(pickAppOpenGuestFact([main, t('webview', appUrl, 'guest-old')], both, APPS.local, genUi)?.target_id).toBe('guest-new')
-    const oldOnly = [main, t('webview', appUrl, 'guest-old')]
+    const main = mkTarget('page', mainUrl, 'main')
+    const both = [main, mkTarget('webview', appUrl, 'guest-old'), mkTarget('webview', appUrl, 'guest-new')]
+    expect(pickAppOpenGuestFact([main, mkTarget('webview', appUrl, 'guest-old')], both, APPS.local, genUi)?.target_id).toBe('guest-new')
+    const oldOnly = [main, mkTarget('webview', appUrl, 'guest-old')]
     expect(pickAppOpenGuestFact(oldOnly, oldOnly, APPS.local, genUi)?.target_id).toBe('guest-old')
     expect(pickAppOpenGuestFact([main], [main], APPS.local, genUi)).toBeNull()
   })
 
   test('space 模式：新目标（任意 URL）优先；复用已有页签时没有新目标 → 附着本机运行时 http://127.0.0.1: 目标', () => {
-    const main = t('page', mainUrl, 'main')
+    const main = mkTarget('page', mainUrl, 'main')
     // fresh：新出现的 http 运行时目标。
-    const fresh = [main, t('webview', 'http://127.0.0.1:5173/', 'rt-new')]
+    const fresh = [main, mkTarget('webview', 'http://127.0.0.1:5173/', 'rt-new')]
     expect(pickAppOpenGuestFact([main], fresh, APPS.space, space)?.target_id).toBe('rt-new')
     // 复用：没有新目标 → 附着任一 http://127.0.0.1: 目标（guest 标题另查裁决）。
-    const reused = [main, t('webview', 'http://127.0.0.1:5173/', 'rt-old')]
+    const reused = [main, mkTarget('webview', 'http://127.0.0.1:5173/', 'rt-old')]
     expect(pickAppOpenGuestFact(reused, reused, APPS.space, space)?.target_id).toBe('rt-old')
     // 什么都没有 → null。
     expect(pickAppOpenGuestFact([main], [main], APPS.space, space)).toBeNull()

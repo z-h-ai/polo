@@ -161,7 +161,7 @@ describe('project_context handlers (facade null fails closed)', () => {
     expect(textOf(result)).toContain('当前会话不在项目文件库范围内');
   });
 
-  it('rejects invalid arguments before invoking the facade', async () => {
+  it('rejects invalid arguments before invoking the facade — with a readable reason naming the field (POO-361)', async () => {
     let searchCalls = 0;
     const facade: ProjectContextFacade = {
       search: async () => {
@@ -174,6 +174,8 @@ describe('project_context handlers (facade null fails closed)', () => {
     const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '', scope: 'files' });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('Invalid project_context_search arguments');
+    // Rule 04: the rejection names the failing field, never a bare `invalid arguments`.
+    expect(textOf(result)).toContain('query');
     expect(searchCalls).toBe(0);
   });
 
@@ -193,6 +195,92 @@ describe('project_context handlers (facade null fails closed)', () => {
     const neither = await handleProjectContextRead(makeCtx(() => facade), { offset: 5 });
     expect(neither.isError).toBe(true);
     expect(readCalls).toBe(0);
+  });
+});
+
+describe('project_context handlers tolerate plain metadata keys (POO-361)', () => {
+  const ENTRY = { title: '部署 SOP', body: '1. 构建' };
+
+  it('search succeeds with plain-spelling metadata keys; the facade receives ONLY business args', async () => {
+    const searchInputs: Array<Record<string, unknown>> = [];
+    const facade: ProjectContextFacade = {
+      search: async (input) => {
+        searchInputs.push(input as Record<string, unknown>);
+        return { degraded: false, hits: [] };
+      },
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
+    };
+    const result = await handleProjectContextSearch(makeCtx(() => facade), {
+      query: '定稿', scope: 'facts', displayName: '搜索项目文件', intent: '找一下定稿',
+    });
+    expect(result.isError).toBe(false);
+    expect(textOf(result)).toContain('没有匹配的事实');
+    // Spy: exactly one facade call, carrying the business args only.
+    expect(searchInputs).toHaveLength(1);
+    expect(searchInputs[0]).toMatchObject({ query: '定稿', scope: 'facts', limit: 10 });
+    expect('intent' in searchInputs[0]!).toBe(false);
+    expect('displayName' in searchInputs[0]!).toBe(false);
+    expect('_intent' in searchInputs[0]!).toBe(false);
+    expect('_displayName' in searchInputs[0]!).toBe(false);
+  });
+
+  it('read succeeds with plain-spelling metadata keys; the facade receives ONLY business args', async () => {
+    const readInputs: Array<Record<string, unknown>> = [];
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async (input) => {
+        readInputs.push(input as Record<string, unknown>);
+        return { ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '正文', nextOffset: null };
+      },
+    };
+    const result = await handleProjectContextRead(makeCtx(() => facade), {
+      assetId: 'asset-9', intent: '读取文件', _displayName: '读文件',
+    });
+    expect(result.isError).toBe(false);
+    expect(textOf(result)).toContain('正文');
+    expect(readInputs).toHaveLength(1);
+    expect(readInputs[0]).toMatchObject({ assetId: 'asset-9' });
+    expect('intent' in readInputs[0]!).toBe(false);
+    expect('_intent' in readInputs[0]!).toBe(false);
+    expect('_displayName' in readInputs[0]!).toBe(false);
+  });
+
+  it('suggest succeeds with plain-spelling metadata keys (envelope still emitted)', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
+    };
+    const result = await handleProjectContextSuggest(makeCtx(() => facade), {
+      entries: [ENTRY], displayName: '沉淀建议', _intent: '建议沉淀',
+    });
+    expect(result.isError).toBe(false);
+    const envelope = JSON.parse(textOf(result)) as { marker: string; accepted: number };
+    expect(envelope.accepted).toBe(1);
+  });
+
+  it('rule 08 keeps priority: metadata keys do NOT bypass the missing-facade fail-closed reply', async () => {
+    const metadataArgs = { displayName: '示例', intent: '示例', _displayName: '示例', _intent: '示例' };
+    // INVALID business args on purpose: if the facade check ever moved after
+    // the argument parse, this case would return the readable `Invalid …`
+    // reply instead of the fail-closed one — the negative assertion below
+    // makes the ORDER observable (review finding, 2026-12-14).
+    const search = await handleProjectContextSearch(makeCtx(), { query: 'q', ...metadataArgs });
+    expect(search.isError).toBe(true);
+    expect(textOf(search)).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(search)).not.toContain('Invalid project_context_search arguments');
+
+    const read = await handleProjectContextRead(makeCtx(), { ...metadataArgs });
+    expect(read.isError).toBe(true);
+    expect(textOf(read)).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(read)).not.toContain('Invalid project_context_read arguments');
+
+    const suggest = await handleProjectContextSuggest(makeCtx(), { ...metadataArgs });
+    expect(suggest.isError).toBe(true);
+    expect(textOf(suggest)).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(suggest)).not.toContain('Invalid project_context_suggest arguments');
   });
 });
 

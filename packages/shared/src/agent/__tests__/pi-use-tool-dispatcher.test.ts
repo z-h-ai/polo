@@ -347,6 +347,40 @@ describe('use_tool execute path (dispatcher entry)', () => {
     agent.destroy();
   });
 
+  // POO-361: a dispatched call carrying the PLAIN metadata spellings still
+  // reaches the tool — the keys are stripped at the Zod gate (both spellings,
+  // undeclared ones) and the CLEANED args are what execute down the line.
+  it('plain-spelling metadata keys survive the dispatch and are stripped before execution', async () => {
+    const agent = makeAgent('poo361-dispatch-metadata', true);
+    const sent = sendLog(agent);
+    const executeCalls: Array<[string, Record<string, unknown>]> = [];
+    (agent as unknown as { executeSessionTool: (...a: unknown[]) => Promise<{ content: string; isError: boolean }> })
+      .executeSessionTool = async (name: unknown, args: unknown) => {
+        executeCalls.push([name as string, args as Record<string, unknown>]);
+        return { content: '{"status":"ok"}', isError: false };
+      };
+
+    await makeExecute(agent)({
+      requestId: 'meta1',
+      toolName: USE_TOOL,
+      args: {
+        name: 'get_session_info',
+        arguments: { sessionId: 's1', displayName: '会话详情', intent: '查一下', _intent: 'canonical' },
+      },
+    });
+
+    // The Zod gate did NOT reject the call…
+    const msg = sent.find(m => m.requestId === 'meta1');
+    const result = msg!.result as { content: string; isError: boolean };
+    expect(result.isError).toBe(false);
+    expect(result.content).toBe('{"status":"ok"}');
+    // …and the executor received the business args ONLY (spy).
+    expect(executeCalls).toHaveLength(1);
+    expect(executeCalls[0]![0]).toBe('get_session_info');
+    expect(executeCalls[0]![1]).toEqual({ sessionId: 's1' });
+    agent.destroy();
+  });
+
   it('real path: suppression holds through the genuine executeSessionTool (get_session_info succeeds, loaded set stays empty)', async () => {
     const agent = makeAgent('poo356-real-path', true);
     const sent = sendLog(agent);

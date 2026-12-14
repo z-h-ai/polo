@@ -23,6 +23,8 @@ import {
 import { DOC_REFS } from '../docs/index.ts';
 import { createClaudeContext } from './claude-context.ts';
 import { basename } from 'node:path';
+// POO-361 (rule 05): session-tool argument rejections land in the diagnostic log.
+import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts';
 
 // Import from session-tools-core: registry + schemas + base descriptions
 import {
@@ -32,6 +34,8 @@ import {
   getSessionToolDefs,
   TOOL_DESCRIPTIONS as BASE_DESCRIPTIONS,
   buildRenderUiToolDescription,
+  // POO-361: metadata-key tolerance shared by both backends.
+  stripUndeclaredPoloAiMetadata,
   // Types
   type ToolResult,
   type AuthRequest,
@@ -373,6 +377,11 @@ export function getSessionScopedTools(
         const callbacks = getSessionScopedToolCallbacks(sessionId);
         return callbacks?.onGoalUpdateReport?.(report, generationAtRequest);
       },
+      // POO-361 (rule 05): a rejected session-tool call lands in the
+      // diagnostic log, the same bridge the Pi backend uses. No model
+      // accessor exists on this path (the callback registry carries none), so
+      // the event goes without the model field.
+      onArgsRejected: (info) => reportSessionToolArgsRejected(info),
     });
 
     // Attach session self-management bindings (lazy getters from callback registry)
@@ -390,8 +399,18 @@ export function getSessionScopedTools(
       const description = name === 'render_ui'
         ? buildRenderUiToolDescription(BASE_DESCRIPTIONS.render_ui, renderUiCatalog)
         : TOOL_DESCRIPTIONS[name] || def.description;
+      // POO-361: the SDK validates tool() arguments against the zod object it
+      // builds from this raw shape in STRIP mode — unknown root keys (both
+      // metadata spellings, and everything else undeclared) are silently
+      // dropped before this callback runs, so the canonical handler already
+      // only ever sees schema-known keys. The strip below is defense in
+      // depth: it keeps the "handler never sees UI metadata" contract true
+      // even if the SDK's unknown-key behavior ever changes, and it also
+      // covers direct handler invocations that bypass the SDK validation.
+      const declaredKeys = Object.keys(schema) as readonly string[];
       return tool(name, description, schema, async (args: any) => {
-        const result = await def.handler!(ctx, args);
+        const cleanArgs = stripUndeclaredPoloAiMetadata(args ?? {}, declaredKeys);
+        const result = await def.handler!(ctx, cleanArgs);
         return convertResult(result);
       }, def.readOnly ? { annotations: { readOnlyHint: true } } : undefined);
     }
