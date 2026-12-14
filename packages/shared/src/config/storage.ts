@@ -120,12 +120,17 @@ export interface StoredConfig {
   // Prompt caching & context
   extendedPromptCache?: boolean;  // Use 1h prompt cache TTL instead of 5m (default: false)
   enable1MContext?: boolean;  // Enable 1M context window for supported models (default: false — opt-in; requires Anthropic Tier 4+)
-  // Context slimming (POO-346 / POO-351 / POO-354). `contextStablePrefix`
+  // Context slimming (POO-346 / POO-351 / POO-354 / POO-357). `contextStablePrefix`
   // ships enabled by default since v0.61.0. `contextOnDemand` shipped opt-in
   // (false) in v0.61.0 per the POO-346 per-scenario cache gate; since v0.62.0
-  // the bundled default is the tri-state 'auto' (provider-aware routing:
-  // verified DeepSeek on, GLM/unverified fail-closed). A user-written
-  // true/false/'auto' overrides the bundled config-defaults.json value; a
+  // the bundled default is the tri-state 'auto' with provider-aware execution
+  // routing: verified DeepSeek models use the native header-tail on-demand
+  // flow, GLM-family models use the fixed-header `use_tool` dispatcher
+  // (body.tools[] frozen to load_tools / use_tool / request_user_input — no
+  // mid-turn header mutation), and every unverified provider/model fails
+  // closed to false. A user-written true/false/'auto' overrides the bundled
+  // config-defaults.json value (an explicit `true` routes GLM to the
+  // dispatcher too, never the cache-regressing native header expansion); a
   // corrupt value fails closed via getContextOnDemandSetting().
   contextStablePrefix?: boolean;  // Pi: keep prompt prefix byte-stable across user turns (default: true)
   contextOnDemand?: ContextOnDemandSetting;  // Pi: on-demand session tools/skills — true|false|'auto' (default 'auto', see getContextOnDemandSetting)

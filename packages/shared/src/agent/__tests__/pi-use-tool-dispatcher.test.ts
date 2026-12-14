@@ -86,6 +86,16 @@ function getLoaded(agent: PiAgentType): string[] {
   return (agent as unknown as { _loadedSessionTools: string[] })._loadedSessionTools;
 }
 
+/** POO-357 Step 3b: canonical names whose inline schema was delivered this session. */
+function getInlineDelivered(agent: PiAgentType): string[] {
+  return (agent as unknown as { _inlineSchemaDeliveredTools: string[] })._inlineSchemaDeliveredTools;
+}
+
+/** POO-357 Step 3b: canonical names whose inline schema is still in the current context. */
+function getEmittedSinceCompact(agent: PiAgentType): string[] {
+  return (agent as unknown as { _inlineSchemaEmittedSinceCompact: string[] })._inlineSchemaEmittedSinceCompact;
+}
+
 function makeExecute(agent: PiAgentType) {
   return (agent as unknown as {
     handleToolExecuteRequest: (r: { requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<void>;
@@ -406,6 +416,71 @@ describe('use_tool execute path (dispatcher entry)', () => {
     // None of the rejected dispatches reached the executor.
     expect(executeCalls).toEqual([]);
     agent.destroy();
+  });
+
+  // ── POO-357 Plan A Step 3b: dispatcher mode freezes the request header ──
+
+  it('POO-357: in dispatcher mode even a DIRECT successful session tool call never carries activeSessionTools and never promotes', async () => {
+    const agent = makeAgent('poo357-direct-frozen', true);
+    const sent = sendLog(agent);
+    (agent as unknown as { _sessionToolContext: unknown })._sessionToolContext = {
+      getSessionInfo: () => ({ id: 's', name: 'n', labels: [], status: 'active', permissionMode: 'ask', createdAt: 0, isActive: true }),
+    };
+
+    // A stale registration leads the model to call mcp__session__get_session_info
+    // DIRECTLY (not via use_tool): the call executes cleanly, but the response
+    // carries NO activeSessionTools and the loaded set stays empty.
+    await makeExecute(agent)({ requestId: 'fz1', toolName: `${PREFIX}get_session_info`, args: {} });
+    const msg = sent.find(m => m.requestId === 'fz1');
+    expect((msg!.result as { isError: boolean }).isError).toBe(false);
+    expect(msg!.activeSessionTools).toBeUndefined();
+    expect(getLoaded(agent)).toEqual([]);
+    agent.destroy();
+  });
+
+  it('POO-357: load_tools in dispatcher mode delivers inline schemas and the response NEVER carries activeSessionTools (delivered sets updated)', async () => {
+    const agent = makeAgent('poo357-load-inline', true);
+    (agent as unknown as { allowRenderUi: boolean }).allowRenderUi = true;
+    const sent = sendLog(agent);
+    (agent as unknown as { _sessionToolContext: unknown })._sessionToolContext = {
+      sessionId: 's', workspacePath: '/w', sourcesPath: '', skillsPath: '',
+    };
+
+    await makeExecute(agent)({ requestId: 'lt1', toolName: `${PREFIX}load_tools`, args: { tools: ['render_ui'] } });
+    const msg = sent.find(m => m.requestId === 'lt1');
+    const result = msg!.result as { content: string; isError: boolean };
+    expect(result.isError).toBe(false);
+    // Spike format: the header line + the full inline schema entry.
+    expect(result.content).toContain('Invoke via mcp__session__use_tool({ name: "<name>", arguments: { ... } }):');
+    expect(result.content).toContain('### render_ui');
+    expect(result.content).toContain('```json');
+    // The dispatcher never mutates the header — no activeSessionTools field.
+    expect(msg!.activeSessionTools).toBeUndefined();
+    // The schema delivery is recorded in BOTH bookkeeping sets.
+    expect(getInlineDelivered(agent)).toEqual([`${PREFIX}render_ui`]);
+    expect(getEmittedSinceCompact(agent)).toEqual([`${PREFIX}render_ui`]);
+    // And the loaded header set stays empty.
+    expect(getLoaded(agent)).toEqual([]);
+    agent.destroy();
+  });
+
+  it('POO-357: wrapContextForOnDemand deliveryMode follows the dispatcher gate (inline-schema vs header)', () => {
+    const ctx = { sessionId: 's', workspacePath: '/w', sourcesPath: '', skillsPath: '' };
+    const dispatcherAgent = makeAgent('poo357-delivery-inline', true);
+    (dispatcherAgent as unknown as { _sessionToolContext: unknown })._sessionToolContext = ctx;
+    const inline = (dispatcherAgent as unknown as {
+      wrapContextForOnDemand: (base: unknown, collector: undefined) => { onDemandTools: { deliveryMode?: string } };
+    }).wrapContextForOnDemand(ctx, undefined);
+    expect(inline.onDemandTools.deliveryMode).toBe('inline-schema');
+    dispatcherAgent.destroy();
+
+    const nativeAgent = makeAgent('poo357-delivery-header', true, false);
+    (nativeAgent as unknown as { _sessionToolContext: unknown })._sessionToolContext = ctx;
+    const header = (nativeAgent as unknown as {
+      wrapContextForOnDemand: (base: unknown, collector: undefined) => { onDemandTools: { deliveryMode?: string } };
+    }).wrapContextForOnDemand(ctx, undefined);
+    expect(header.onDemandTools.deliveryMode).toBe('header');
+    nativeAgent.destroy();
   });
 });
 
