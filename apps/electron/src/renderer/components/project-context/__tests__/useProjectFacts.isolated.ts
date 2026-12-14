@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, jest } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import * as React from 'react'
 
@@ -7,13 +7,15 @@ import * as React from 'react'
  * debounced search, segment/view switches, cursor pagination (加载更多),
  * the manual refresh, and the active-view light poll (archived/trash stay
  * quiet; the poll gives up after repeated failures).
+ * POO-368 U4: the module-level SWR cache survives unmounts by design, so
+ * every case resets it first (each case below assumes a cold cache).
  */
 
 GlobalRegistrator.register()
 
 const { cleanup, render, act, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
-const { useProjectFacts, PC_FACTS_POLL_MS } = await import('../useProjectFacts')
+const { useProjectFacts, PC_FACTS_POLL_MS, __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
 
 const SCOPE = { workspaceId: 'ws-facts', productSpaceId: 'ps-1', projectId: 'pj-1' }
 
@@ -107,6 +109,10 @@ function mountFactsHarness(options: Partial<FactsHarness> = {}, hookOverrides: P
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+beforeEach(() => {
+  __resetProjectFactsCacheForTests()
+})
 
 afterEach(cleanup)
 

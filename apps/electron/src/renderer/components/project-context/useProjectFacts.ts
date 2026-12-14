@@ -2,7 +2,19 @@ import * as React from 'react'
 import type { PcFactsResponse } from '@polo-ai/shared/protocol'
 import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
-import { PC_SEARCH_DEBOUNCE_MS, projectContextErrorKey, type PcScope } from './useProjectAssets'
+import {
+  createProjectListCache,
+  dedupListRequest,
+  listFingerprint,
+  observeListCacheScope,
+  projectContextErrorKey,
+  stableMergedRows,
+  writeListCacheEntry,
+  PC_SEARCH_DEBOUNCE_MS,
+  type PcScope,
+  type ProjectListCacheEntry,
+  type ProjectListOutcome,
+} from './useProjectAssets'
 
 export type { PcScope }
 
@@ -19,6 +31,12 @@ export type { PcScope }
  * Error codes surface as i18n keys — `factsErrorKey` below layers the
  * ENTRY-specific copy (revision conflict, trash expiry, vanished entry) on
  * top of the shared pc_* table in useProjectAssets.
+ *
+ * POO-368 U4 (rule 13): view × kind × debounced q combinations are served
+ * through the same module-level SWR cache engine as the files hook — a hit
+ * adopts the cached page in the same frame and revalidates quietly; a miss
+ * borrows the previous rows as a degraded display. Contracts ①…⑫ are marked
+ * at their implementation points (shared helpers live in useProjectAssets).
  */
 
 /** Light active-view refresh cadence (POO-261 D13: 轻轮询, not the per-asset
@@ -83,11 +101,37 @@ export interface UseProjectFactsResult {
   /** Re-fetch page 1 of the CURRENT view/segment/query (post-mutation re-sync). */
   refresh: () => Promise<void>
   loadMore: () => Promise<void>
+  /** POO-368 U4 contract ⑤: the committed key has no cache entry and the rows
+   * on screen are the PREVIOUS key's, borrowed until the real answer lands. */
+  isDegraded: boolean
+  /** POO-368 U4 contract ④: a background reconciliation is in flight. */
+  isValidating: boolean
+  /** POO-368 U4 contract ④: epoch ms when the in-flight reconciliation started
+   * (the >300ms/150ms progress-line decisions belong to the component). */
+  validatingSince: number | null
+  /** POO-368 U4 contract ⑦: the last reconciliation failed but rows are on
+   * screen — 「列表可能不是最新 · 重试」 copy is the component's. */
+  staleError: { retry: () => void } | null
 }
 
 interface FactsPage {
   items: FactItem[]
   nextCursor: string | null
+}
+
+/* ── the module-level SWR cache for the facts family (same engine as the
+ * files hook; keys are scoped per project and cleared on ws/ps switches) ── */
+
+const FACTS_LIST_CACHE = createProjectListCache<FactsPage>()
+const FACTS_LIST_INFLIGHT = new Map<string, Promise<ProjectListOutcome<FactsPage>>>()
+const factItemIdOf = (item: FactItem) => (item.kind === 'entry' ? item.entry.id : item.asset.id)
+
+/** Test seam: the module-level cache survives React unmounts by design; the
+ * isolated tests reset it between cases. */
+export function __resetProjectFactsCacheForTests(): void {
+  FACTS_LIST_CACHE.entries.clear()
+  FACTS_LIST_CACHE.scopePrefix = null
+  FACTS_LIST_INFLIGHT.clear()
 }
 
 export function useProjectFacts({ scope, enabled, active = true, initialView = 'active', initialKind = 'all' }: UseProjectFactsOptions): UseProjectFactsResult {
@@ -99,6 +143,10 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   const [kind, setKind] = React.useState<FactKind>(initialKind)
   const [q, setQ] = React.useState('')
   const [debouncedQ, setDebouncedQ] = React.useState('')
+  // POO-368 U4 contract ④/⑦ — the exposed SWR status of the current slot.
+  const [isValidating, setIsValidating] = React.useState(false)
+  const [validatingSince, setValidatingSince] = React.useState<number | null>(null)
+  const [staleError, setStaleError] = React.useState<{ retry: () => void } | null>(null)
 
   const scopeKey = scope ? `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}` : null
   const isActive = Boolean(scope) && enabled && active
@@ -114,6 +162,8 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
 
   // Latest-value holders: the fetch chain stays stable per scope and reads
   // the live values through refs instead of re-binding on every keystroke.
+  // The page mirror is written eagerly on every commit so the poll tick and
+  // a user action can never chain onto stale rows.
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
   const activeRef = React.useRef(isActive)
@@ -124,6 +174,45 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   kindRef.current = kind
   const debouncedQRef = React.useRef(debouncedQ)
   debouncedQRef.current = debouncedQ
+  const pageRef = React.useRef<FactsPage | null>(page)
+  pageRef.current = page
+
+  const commitPage = React.useCallback((next: FactsPage | null) => {
+    pageRef.current = next
+    setPage(next)
+  }, [])
+
+  // The committed cache key: workspace × project × view × kind × debounced q
+  // (the segment filter only applies to the active view, mirroring the wire).
+  const listKey = scope
+    ? `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}::facts::${view}::${view === 'active' ? kind : '-'}::${debouncedQ}`
+    : null
+  const currentKeyRef = React.useRef<string | null>(listKey)
+  currentKeyRef.current = listKey
+  /** Which key the `page` state currently represents. */
+  const displayedKeyRef = React.useRef<string | null>(null)
+  /** Contract ⑤: the key whose answer is pending while the previous rows are
+   * borrowed for display. */
+  const degradedKeyRef = React.useRef<string | null>(null)
+
+  // Property holder breaking the apply → retry → revalidate → apply cycle.
+  const revalidateRef = React.useRef<{ run: (key: string) => void }>({ run: () => {} })
+
+  const retryStaleList = React.useCallback(() => {
+    const key = currentKeyRef.current
+    if (!key || !activeRef.current) return
+    revalidateRef.current.run(key)
+  }, [])
+
+  const clearValidating = React.useCallback(() => {
+    setIsValidating(false)
+    setValidatingSince(null)
+  }, [])
+
+  // Contract ⑪: a workspace / product-space switch wipes the whole cache.
+  React.useLayoutEffect(() => {
+    observeListCacheScope(FACTS_LIST_CACHE, scope ? `${scope.workspaceId}::${scope.productSpaceId}` : null)
+  }, [scopeKey, scope])
 
   // Debounce the query (300ms, shared constant with the files page) before it
   // reaches the wire.
@@ -132,61 +221,151 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     return () => clearTimeout(timer)
   }, [q])
 
-  const fetchFirstPage = React.useCallback(async (options?: { quiet?: boolean }): Promise<void> => {
+  /** Contract ⑫: page-1 requests for the same key share one in-flight promise. */
+  const requestFactsList = React.useCallback((key: string, currentScope: PcScope) => {
+    const viewAtCall = viewRef.current
+    const kindAtCall = viewAtCall === 'active' ? kindRef.current : undefined
+    return dedupListRequest<FactsPage>(FACTS_LIST_INFLIGHT, `${key}#p1`, async () => {
+      const list = await window.electronAPI.pcListFacts({
+        workspaceId: currentScope.workspaceId,
+        productSpaceId: currentScope.productSpaceId,
+        projectId: currentScope.projectId,
+        view: viewAtCall,
+        kind: kindAtCall,
+        q: debouncedQRef.current || undefined,
+        limit: PC_LIST_LIMIT_DEFAULT,
+      })
+      return { items: list.items, nextCursor: list.nextCursor ?? null }
+    }, currentScope)
+  }, [])
+
+  /**
+   * Applies a settled wire outcome for `key` to the cache and, when `key` is
+   * still the committed key, to the displayed state. `mode` distinguishes the
+   * loading-state face (foreground), quiet reconciliations (background: SWR
+   * hit revalidate / borrow fetch / mutation re-sync) and the light poll's
+   * quiet tick (poll: failures surface through the poll budget, not the pill).
+   * `seqAtStart` is the foreground seq that owns the loading flag.
+   */
+  const applyFactsOutcome = React.useCallback((key: string, outcome: ProjectListOutcome<FactsPage>, mode: 'foreground' | 'background' | 'poll', seqAtStart: number | null, allowTruncate: boolean) => {
+    if (scopeRef.current !== outcome.scope || !activeRef.current) return
+    const isCurrent = currentKeyRef.current === key
+    if (outcome.ok) {
+      if (mode === 'foreground' && (seqAtStart === null || seqAtStart !== requestSeq.current)) return
+      if (mode === 'foreground') setLoading(false)
+      const items = outcome.response.items
+      const cursor = outcome.response.nextCursor ?? null
+      const fingerprint = listFingerprint(items, cursor)
+      const prevEntry = FACTS_LIST_CACHE.entries.get(key)
+      // ① 相同不替换: identical fingerprint — drop the response, no setState.
+      if (prevEntry && prevEntry.fingerprint === fingerprint) {
+        prevEntry.storedAt = Date.now()
+        if (isCurrent) {
+          degradedKeyRef.current = null
+          if (mode !== 'poll') setStaleError(null)
+          clearValidating()
+          pagesLoadedRef.current = prevEntry.pagesLoaded
+        }
+        return
+      }
+      // F9 (POO-261): a page-1 re-read never truncates pages the user loaded
+      // explicitly via 加载更多 — EXCEPT a deliberate refresh, which reloads
+      // everything on purpose (that is its contract).
+      if (prevEntry && prevEntry.pagesLoaded > 1 && !allowTruncate) {
+        if (isCurrent) {
+          if (mode !== 'poll') setStaleError(null)
+          clearValidating()
+        }
+        return
+      }
+      // ② 不同才替换 + ⑨ 引用稳定: instant whole-list swap, unchanged rows
+      // keep their references (contract ③'s hook-side half).
+      const merged = stableMergedRows(prevEntry?.page.items, items, factItemIdOf)
+      const nextEntry: ProjectListCacheEntry<FactsPage> = {
+        page: { items: merged, nextCursor: cursor },
+        fingerprint,
+        pagesLoaded: 1,
+        storedAt: Date.now(),
+      }
+      // ⑥ 空结果页也进缓存 (即时空态).
+      FACTS_LIST_CACHE.entries.set(key, nextEntry)
+      if (isCurrent) {
+        displayedKeyRef.current = key
+        degradedKeyRef.current = null
+        pagesLoadedRef.current = 1
+        if (mode !== 'poll') setStaleError(null)
+        clearValidating()
+        commitPage(nextEntry.page)
+      }
+      return
+    }
+    if (mode === 'foreground') {
+      if (seqAtStart === null || seqAtStart !== requestSeq.current) return
+      clearValidating()
+      if (isCurrent) {
+        degradedKeyRef.current = null
+        pagesLoadedRef.current = 1
+        // ⑦ 无缓存: the existing error face (rows dropped, banner shows).
+        commitPage(null)
+        setErrorKey(projectContextErrorKey(outcome.error))
+      }
+      setLoading(false)
+      return
+    }
+    clearValidating()
+    if (!isCurrent || mode === 'poll') return
+    // ⑦ 命中缓存（或借用中）: keep every row on screen, surface the pill with
+    // its retry exit instead of the blank error face.
+    const entry = FACTS_LIST_CACHE.entries.get(key)
+    if (entry || pageRef.current !== null) {
+      setStaleError({ retry: retryStaleList })
+    } else {
+      setErrorKey(projectContextErrorKey(outcome.error))
+    }
+  }, [clearValidating, commitPage, retryStaleList])
+
+  /**
+   * Runs one wire round for `key`. `foreground` owns the loading face and the
+   * seq chain (existing discipline); `background` is a quiet reconciliation;
+   * `poll` is the light poll's quiet tick — it never rides the foreground seq
+   * chain (synchronous back-to-back ticks would each judge every other stale)
+   * and reports its outcome for the consecutive-failure budget. Resolves with
+   * the outcome (or null when a guard bailed) — it never rejects.
+   */
+  const fetchKey = React.useCallback(async (key: string, opts: { mode: 'foreground' | 'background' | 'poll', allowTruncate?: boolean }): Promise<ProjectListOutcome<FactsPage> | null> => {
     const currentScope = scopeRef.current
-    if (!currentScope || !activeRef.current) return
-    const currentView = viewRef.current
-    const wireCall = () => window.electronAPI.pcListFacts({
-      workspaceId: currentScope.workspaceId,
-      productSpaceId: currentScope.productSpaceId,
-      projectId: currentScope.projectId,
-      view: currentView,
-      // The segment filter only applies to the active view — archived and
-      // trash are entries-only server-side.
-      kind: currentView === 'active' ? kindRef.current : undefined,
-      q: debouncedQRef.current || undefined,
-      limit: PC_LIST_LIMIT_DEFAULT,
-    })
-    if (!options?.quiet) {
-      // Foreground fetch: owns the seq chain — a newer foreground call (or a
-      // scope switch) invalidates an older response wholesale.
+    if (!currentScope || !activeRef.current) return null
+    if (opts.mode === 'foreground') {
       const seq = ++requestSeq.current
       fetchInFlightRef.current = true
       setLoading(true)
       setErrorKey(null)
-      try {
-        const list = await wireCall()
-        if (seq !== requestSeq.current || scopeRef.current !== currentScope) return
-        pagesLoadedRef.current = 1
-        setPage({ items: list.items, nextCursor: list.nextCursor ?? null })
-      } catch (error) {
-        if (seq !== requestSeq.current || scopeRef.current !== currentScope) return
-        pagesLoadedRef.current = 1
-        setPage(null)
-        setErrorKey(projectContextErrorKey(error))
-      } finally {
-        if (seq === requestSeq.current) {
-          fetchInFlightRef.current = false
-          setLoading(false)
-        }
-      }
-      return
+      setStaleError(null)
+      const outcome = await requestFactsList(key, currentScope)
+      applyFactsOutcome(key, outcome, 'foreground', seq, true)
+      if (seq === requestSeq.current) fetchInFlightRef.current = false
+      return outcome
     }
-    // Quiet poll tick: NEVER rides the foreground seq chain (synchronous
-    // back-to-back ticks would each judge every other stale and swallow their
-    // own failures). A tick discards itself only when a FOREGROUND fetch or a
-    // scope switch started after it fired.
+    setIsValidating(true)
+    setValidatingSince(Date.now())
+    if (opts.mode === 'background') {
+      const outcome = await requestFactsList(key, currentScope)
+      applyFactsOutcome(key, outcome, 'background', null, opts.allowTruncate ?? false)
+      return outcome
+    }
     const seqAtTick = requestSeq.current
-    try {
-      const list = await wireCall()
-      if (requestSeq.current !== seqAtTick || scopeRef.current !== currentScope || !activeRef.current) return
-      pagesLoadedRef.current = 1
-      setPage({ items: list.items, nextCursor: list.nextCursor ?? null })
-    } catch (error) {
-      if (requestSeq.current !== seqAtTick || scopeRef.current !== currentScope || !activeRef.current) return
-      throw error
+    const outcome = await requestFactsList(key, currentScope)
+    // A tick discards itself only when a FOREGROUND fetch or a scope switch
+    // started after it fired.
+    if (requestSeq.current !== seqAtTick || scopeRef.current !== currentScope || !activeRef.current) {
+      clearValidating()
+      return null
     }
-  }, [])
+    applyFactsOutcome(key, outcome, 'poll', null, false)
+    return outcome
+  }, [requestFactsList, applyFactsOutcome, clearValidating])
+
+  revalidateRef.current.run = (key) => { void fetchKey(key, { mode: 'background' }) }
 
   const refresh = React.useCallback(async (): Promise<void> => {
     // POO-261 review fix (F11-5): a manual/mutation refresh also RE-ARMS the
@@ -194,8 +373,27 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     // the stall banner.
     pollFailuresRef.current = 0
     setPollEpoch((epoch) => epoch + 1)
-    await fetchFirstPage()
-  }, [fetchFirstPage])
+    const key = currentKeyRef.current
+    if (!key) return
+    setErrorKey(null)
+    setStaleError(null)
+    let hasRows = displayedKeyRef.current === key && pageRef.current !== null
+    if (!hasRows) {
+      // Remount with a cached page: adopt it the same frame, revalidate quiet.
+      const cached = FACTS_LIST_CACHE.entries.get(key)
+      if (cached) {
+        displayedKeyRef.current = key
+        degradedKeyRef.current = null
+        pagesLoadedRef.current = cached.pagesLoaded
+        commitPage(cached.page)
+        hasRows = true
+      }
+    }
+    // Contract ⑧: with rows on screen a write-op refresh reconciles in the
+    // background — it never enters the loading state. A deliberate refresh
+    // reloads page 1 wholesale (F9's documented exception), hence truncate.
+    await fetchKey(key, { mode: hasRows ? 'background' : 'foreground', allowTruncate: true })
+  }, [fetchKey, commitPage])
 
   /* ---------------- light active-view poll ---------------- */
 
@@ -211,8 +409,8 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   // stall (the poll gave up after its consecutive-failure budget; the next
   // manual refresh restarts it).
   const [pollEpoch, setPollEpoch] = React.useState(0)
-  const quietRefreshRef = React.useRef(fetchFirstPage)
-  quietRefreshRef.current = fetchFirstPage
+  const pollTickRef = React.useRef(fetchKey)
+  pollTickRef.current = fetchKey
 
   React.useEffect(() => {
     if (!isActive || view !== 'active') return
@@ -221,22 +419,20 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       if (pollSeq !== pollSeqRef.current) return
       if (fetchInFlightRef.current) return // a foreground fetch is in flight
       if (multiPageLoadedRef.current) return // F9: page>1 loaded — skip the truncating tick
-      void quietRefreshRef.current({ quiet: true })
-        .then(() => {
-          // A clean tick resets the consecutive-failure budget.
-          pollFailuresRef.current = 0
-        })
-        .catch(() => {
+      void pollTickRef.current(currentKeyRef.current ?? '', { mode: 'poll' })
+        .then((outcome) => {
+          if (outcome === null) return // a guard bailed — not a poll verdict
+          // A clean tick resets the consecutive-failure budget; a failed one
+          // spends it (three in a row stop the silent polling and surface
+          // the banner — the visible rows stay whatever the last good page
+          // held, and 重试 (refresh) clears it and re-arms the poll).
+          if (outcome.ok) {
+            pollFailuresRef.current = 0
+            return
+          }
           pollFailuresRef.current += 1
           if (pollFailuresRef.current >= PC_FACTS_POLL_MAX_CONSECUTIVE_FAILURES) {
-            // Budget spent without a clean tick: stop the silent polling —
-            // the stall is SURFACED (banner + 重试 = the refresh that re-arms
-            // the poll), and the visible rows stay whatever the last good
-            // page held.
             pollSeqRef.current += 1
-            // The stall's honest copy: the light poll could not reach the
-            // service three ticks in a row. 重试 (refresh) clears it and
-            // re-arms the poll.
             setErrorKey('projectContext.errors.serviceUnavailable')
           }
         })
@@ -248,46 +444,95 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     pollFailuresRef.current = 0
   }, [scopeKey, view, kind, debouncedQ])
 
-  /* ---------------- fetch chains ---------------- */
+  /* ---------------- committed-key changes (cache-first) ---------------- */
 
-  // Scope / activation / view / segment / committed-query changes re-read
-  // authoritative state; a pane becoming visible again re-syncs on return (X6).
-  React.useEffect(() => {
+  // Contract ⑪ observed above; this effect replaces the old always-refetch
+  // effect: scope / activation / view / segment / committed-query changes go
+  // through the cache FIRST — a hit adopts the cached page pre-paint (same
+  // frame) and revalidates quietly; a miss borrows the previous rows as
+  // degraded (⑤) within the SAME project, else runs the foreground loading
+  // fetch. A pane becoming visible again re-syncs on return (X6).
+  React.useLayoutEffect(() => {
     if (!isActive) return
-    void fetchFirstPage()
-  }, [scopeKey, isActive, view, kind, debouncedQ, fetchFirstPage])
+    const key = currentKeyRef.current
+    if (!key) return
+    if (displayedKeyRef.current === key) {
+      // X6 re-activation (e.g. the merged library re-enables entries): the
+      // rows already belong to the committed key — revalidate quietly instead
+      // of the old full foreground refetch.
+      if (pageRef.current !== null) revalidateRef.current.run(key)
+      else void fetchKey(key, { mode: 'foreground' })
+      return
+    }
+    const previousKey = displayedKeyRef.current
+    displayedKeyRef.current = key
+    setStaleError(null)
+    const entry = FACTS_LIST_CACHE.entries.get(key)
+    if (entry) {
+      degradedKeyRef.current = null
+      pagesLoadedRef.current = entry.pagesLoaded
+      commitPage(entry.page)
+      revalidateRef.current.run(key)
+      return
+    }
+    const sameProject = Boolean(previousKey
+      && previousKey.split('::').slice(0, 3).join('::') === key.split('::').slice(0, 3).join('::'))
+    if (pageRef.current !== null && sameProject) {
+      // ⑤ 未命中降权借用：keep the previous rows on screen until the real
+      // answer replaces them.
+      degradedKeyRef.current = key
+      revalidateRef.current.run(key)
+      return
+    }
+    degradedKeyRef.current = null
+    void fetchKey(key, { mode: 'foreground' })
+  }, [scopeKey, isActive, view, kind, debouncedQ, fetchKey, commitPage])
 
   const loadMore = React.useCallback(async (): Promise<void> => {
     const currentScope = scopeRef.current
-    if (!currentScope || !activeRef.current || loadingMore || !page?.nextCursor) return
+    const key = currentKeyRef.current
+    const current = pageRef.current
+    if (!currentScope || !activeRef.current || loadingMore || !current?.nextCursor || !key) return
     const currentView = viewRef.current
     setLoadingMore(true)
     try {
-      const next = await window.electronAPI.pcListFacts({
-        workspaceId: currentScope.workspaceId,
-        productSpaceId: currentScope.productSpaceId,
-        projectId: currentScope.projectId,
-        view: currentView,
-        kind: currentView === 'active' ? kindRef.current : undefined,
-        q: debouncedQRef.current || undefined,
-        limit: PC_LIST_LIMIT_DEFAULT,
-        cursor: page.nextCursor,
-      })
-      setPage((prev) => (prev
-        ? { items: [...prev.items, ...next.items], nextCursor: next.nextCursor ?? null }
-        : { items: [...next.items], nextCursor: next.nextCursor ?? null }))
+      const cursor = current.nextCursor
+      const next = await dedupListRequest<FactsPage>(FACTS_LIST_INFLIGHT, `${key}#c:${cursor}`, async () => {
+        const list = await window.electronAPI.pcListFacts({
+          workspaceId: currentScope.workspaceId,
+          productSpaceId: currentScope.productSpaceId,
+          projectId: currentScope.projectId,
+          view: currentView,
+          kind: currentView === 'active' ? kindRef.current : undefined,
+          q: debouncedQRef.current || undefined,
+          limit: PC_LIST_LIMIT_DEFAULT,
+          cursor,
+        })
+        return { items: list.items, nextCursor: list.nextCursor ?? null }
+      }, currentScope)
+      if (scopeRef.current !== currentScope) return
+      if (!next.ok) {
+        // Page-level failure: keep the loaded rows, surface the retry banner.
+        setErrorKey(projectContextErrorKey(next.error))
+        return
+      }
+      const merged = [...current.items, ...next.response.items]
+      const newPage: FactsPage = { items: merged, nextCursor: next.response.nextCursor ?? null }
+      commitPage(newPage)
       pagesLoadedRef.current += 1
-    } catch (error) {
-      // Page-level failure: keep the loaded rows, surface the retry banner.
-      setErrorKey(projectContextErrorKey(error))
+      writeListCacheEntry(FACTS_LIST_CACHE, key, newPage, (p) => p.items, true)
     } finally {
       setLoadingMore(false)
     }
-  }, [loadingMore, page?.nextCursor])
+  }, [loadingMore, commitPage])
 
   const setView = React.useCallback((next: FactView) => {
     setViewState(next)
   }, [])
+
+  // ⑤ read during render: the borrow flag always flips alongside the
+  // validating/page setStates that accompany it, so no extra state is needed.
+  const isDegraded = degradedKeyRef.current !== null && degradedKeyRef.current === listKey
 
   return {
     items: page?.items ?? [],
@@ -304,5 +549,9 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     debouncedQ,
     refresh,
     loadMore,
+    isDegraded,
+    isValidating,
+    validatingSince,
+    staleError,
   }
 }

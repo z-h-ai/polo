@@ -16,6 +16,13 @@ import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
  * upsert/remove so a mutation never needs a full refetch to look right.
  * Error codes surface as i18n keys — the mapping below is the ONE place that
  * knows the `pc_*` → copy mapping.
+ *
+ * POO-368 U4 (rule 13): the filter dimension combinations (view × factSource
+ * × processing × debounced q) are served through a module-level SWR cache —
+ * a committed-key change that hits the cache adopts the cached page in the
+ * same frame and revalidates quietly; a miss borrows the previous rows as a
+ * degraded display instead of blanking the list. The twelve rule-13
+ * contracts are marked ①…⑫ at their implementation points below.
  */
 
 /** Search debounce (Apple HIG: instant feel without request storms). */
@@ -42,10 +49,11 @@ export type PcViewMode = 'active' | 'trash'
 
 /**
  * Capability gate (consensus S-08+E-3): resolved independently of the lists so
- * a list failure can never erase a feature-disabled state, and a disabled
- * feature never issues a doomed list call. A blocked state replaces the whole
- * pane with neutral guidance copy (no engine vocabulary, R8a) — each state has
- * its own i18n key pair under `projectContext.capability.*`.
+ * a list failure can never erase a feature-disabled state. A blocked state
+ * replaces the whole pane with neutral guidance copy (no engine vocabulary,
+ * R8a) — each state has its own i18n key pair under `projectContext.capability.*`.
+ * Since POO-368 SX-15 the FIRST list call fires in parallel with capabilities;
+ * a gate that did not pass still never lets that response through (⑩ below).
  */
 export type PcCapabilityState =
   | 'idle'
@@ -74,6 +82,106 @@ export function isPcCapabilityBlocked(state: PcCapabilityState): boolean {
 /** True when the wire accepts this filter as the `processing` query param. */
 function wireProcessingFilter(status: PcStatusFilter): PcListProcessingFilter | undefined {
   return status === 'all' ? undefined : status
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-368 U4 / rule 13 — the SWR list-cache engine (shared verbatim with
+ * useProjectFacts, which imports these helpers).
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+/** One cached list page: the page object + its fingerprint + bookkeeping. */
+export interface ProjectListCacheEntry<P> {
+  page: P
+  /** Canonical fingerprint of (rows, cursor) — contract ① compares this. */
+  fingerprint: string
+  /** How many pages were folded into `page` (page 1 + N× 加载更多). A page-1
+   * revalidation never truncates an entry the user paged into (F9). */
+  pagesLoaded: number
+  storedAt: number
+}
+
+/** The module-level SWR cache for one list family (assets / facts / trash). */
+export interface ProjectListCache<P> {
+  entries: Map<string, ProjectListCacheEntry<P>>
+  /** The `ws::ps` prefix whose entries currently own the map (contract ⑪). */
+  scopePrefix: string | null
+}
+
+export function createProjectListCache<P>(): ProjectListCache<P> {
+  return { entries: new Map(), scopePrefix: null }
+}
+
+/** Contract ⑪: a workspace / product-space (or account) switch wipes the
+ * WHOLE cache. Each hook observes its scope prefix; the first render that
+ * sees a different prefix clears the map once. */
+export function observeListCacheScope<P>(cache: ProjectListCache<P>, prefix: string | null): void {
+  if (cache.scopePrefix === prefix) return
+  cache.entries.clear()
+  cache.scopePrefix = prefix
+}
+
+/** Contract ① fingerprint: content-equality of (rows, cursor), independent of
+ * object identity — the wire hands back fresh DTOs every call. */
+export function listFingerprint(rows: ReadonlyArray<unknown>, cursor: string | null | undefined): string {
+  return `${JSON.stringify(rows)}#${cursor ?? ''}`
+}
+
+/** Contract ⑨: on replace, rows whose content did not change keep their
+ * previous object reference — unchanged rows never re-render, and the row
+ * identity the viewport needs stays continuous (contract ③'s hook-side half;
+ * scroll handling itself belongs to the component). */
+export function stableMergedRows<R>(oldRows: ReadonlyArray<R> | undefined, newRows: ReadonlyArray<R>, idOf: (row: R) => string): R[] {
+  if (!oldRows || oldRows.length === 0) return [...newRows]
+  const oldById = new Map(oldRows.map((row) => [idOf(row), row]))
+  return newRows.map((row) => {
+    const old = oldById.get(idOf(row))
+    return old !== undefined && JSON.stringify(old) === JSON.stringify(row) ? old : row
+  })
+}
+
+/** The outcome of one wire call — rejections are mapped to values so a shared
+ * in-flight promise (contract ⑫) can be awaited by several callers safely. */
+export type ProjectListOutcome<P> =
+  | { scope: PcScope; ok: true; response: P }
+  | { scope: PcScope; ok: false; error: unknown }
+
+/** Contract ⑫: same-key in-flight requests share ONE promise. Rapid filter
+ * toggling can never stack duplicate wire calls for the same combination. */
+export function dedupListRequest<P>(
+  inflight: Map<string, Promise<ProjectListOutcome<P>>>,
+  inflightKey: string,
+  call: () => Promise<P>,
+  scope: PcScope,
+): Promise<ProjectListOutcome<P>> {
+  const existing = inflight.get(inflightKey)
+  if (existing) return existing
+  const promise = call().then(
+    (response): ProjectListOutcome<P> => ({ scope, ok: true, response }),
+    (error): ProjectListOutcome<P> => ({ scope, ok: false, error }),
+  )
+  inflight.set(inflightKey, promise)
+  void promise.then(() => {
+    if (inflight.get(inflightKey) === promise) inflight.delete(inflightKey)
+  })
+  return promise
+}
+
+/** Writes a page into the cache entry for `key`, preserving pagination depth
+ * (and bumping it when the caller just folded in a 加载更多 page). */
+export function writeListCacheEntry<P extends { nextCursor?: string | null }>(
+  cache: ProjectListCache<P>,
+  key: string,
+  page: P,
+  rowsOf: (page: P) => ReadonlyArray<unknown>,
+  bumpPages = false,
+): void {
+  const prev = cache.entries.get(key)
+  cache.entries.set(key, {
+    page,
+    fingerprint: listFingerprint(rowsOf(page), page.nextCursor ?? null),
+    pagesLoaded: (prev?.pagesLoaded ?? 1) + (bumpPages ? 1 : 0),
+    storedAt: Date.now(),
+  })
 }
 
 /** Every `pc_*` error code the surface can produce, mapped to its i18n key. */
@@ -171,8 +279,10 @@ export interface UseProjectAssetsResult {
   trashLoadingMore: boolean
   refresh: () => Promise<void>
   loadMore: () => Promise<void>
-  /** Replace/add one asset in the local list (mutation responses carry the DTO). */
-  upsertAsset: (asset: PcAssetDto) => void
+  /** Replace/add one asset in the local list (mutation responses carry the
+   * DTO). `fromPoll` marks the bounded poll's write-back: it updates the
+   * local rows + cache without scheduling an extra whole-list revalidate. */
+  upsertAsset: (asset: PcAssetDto, opts?: { fromPoll?: boolean }) => void
   /** Drop one asset from the local active list. */
   removeAsset: (assetId: string) => void
   /**
@@ -187,6 +297,17 @@ export interface UseProjectAssetsResult {
   loadMoreTrash: () => Promise<void>
   upsertTrashAsset: (asset: PcAssetDto) => void
   removeTrashAsset: (assetId: string) => void
+  /** POO-368 U4 contract ⑤: the committed key has no cache entry and the rows
+   * on screen are the PREVIOUS key's, borrowed until the real answer lands. */
+  isDegraded: boolean
+  /** POO-368 U4 contract ④: a background reconciliation is in flight. */
+  isValidating: boolean
+  /** POO-368 U4 contract ④: epoch ms when the in-flight reconciliation started
+   * (the >300ms progress-line decision belongs to the component). */
+  validatingSince: number | null
+  /** POO-368 U4 contract ⑦: the last reconciliation failed but rows are on
+   * screen — 「列表可能不是最新 · 重试」 copy is the component's. */
+  staleError: { retry: () => void } | null
 }
 
 function applyStatusFilter(assets: PcAssetDto[], status: PcStatusFilter): PcAssetDto[] {
@@ -236,6 +357,21 @@ export function capabilityStateOf(caps: PcCapabilitiesCompat | null, error: unkn
   return 'service_unavailable'
 }
 
+/* ── the module-level caches (one map for the whole assets family — active
+ * and trash keys coexist; the facts hook owns its own instance) ── */
+
+const ASSET_LIST_CACHE = createProjectListCache<PcAssetListResponse>()
+const ASSET_LIST_INFLIGHT = new Map<string, Promise<ProjectListOutcome<PcAssetListResponse>>>()
+const assetIdOf = (row: PcAssetDto) => row.id
+
+/** Test seam: the module-level cache survives React unmounts by design (SWR
+ * across pane remounts); isolated tests reset it between cases. */
+export function __resetProjectListCachesForTests(): void {
+  ASSET_LIST_CACHE.entries.clear()
+  ASSET_LIST_CACHE.scopePrefix = null
+  ASSET_LIST_INFLIGHT.clear()
+}
+
 export function useProjectAssets({ scope, enabled, active = true }: UseProjectAssetsOptions): UseProjectAssetsResult {
   const [capabilities, setCapabilities] = React.useState<PcCapabilitiesCompat | null>(null)
   const [capabilityState, setCapabilityState] = React.useState<PcCapabilityState>('idle')
@@ -251,6 +387,11 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   const [trashLoading, setTrashLoading] = React.useState(false)
   const [trashErrorKey, setTrashErrorKey] = React.useState<string | null>(null)
   const [trashLoadingMore, setTrashLoadingMore] = React.useState(false)
+  // POO-368 U4 contract ④/⑦ — the exposed SWR status of the ACTIVE slot (the
+  // trash slot keeps its own legacy loading/error flags).
+  const [isValidating, setIsValidating] = React.useState(false)
+  const [validatingSince, setValidatingSince] = React.useState<number | null>(null)
+  const [staleError, setStaleError] = React.useState<{ retry: () => void } | null>(null)
 
   const scopeKey = scope ? `${scope.workspaceId}::${scope.productSpaceId}` : null
   const isActive = Boolean(scope) && enabled && active
@@ -285,7 +426,9 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   // Latest-value holders: the poll chain and list calls stay stable per scope
   // and read the live values through refs instead of re-binding on every state
-  // change (which would re-fire the mount effect on every keystroke).
+  // change (which would re-fire the mount effect on every keystroke). The
+  // page/trash mirrors are written eagerly on every commit so a burst of
+  // same-tick write ops (contract ⑧) chains onto the freshest rows.
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
   const activeRef = React.useRef(isActive)
@@ -294,6 +437,41 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   filtersRef.current = filters
   const debouncedQRef = React.useRef(debouncedQ)
   debouncedQRef.current = debouncedQ
+  const pageRef = React.useRef<PcAssetListResponse | null>(page)
+  pageRef.current = page
+  const trashRef = React.useRef<PcAssetListResponse | null>(trash)
+  trashRef.current = trash
+
+  const commitPage = React.useCallback((next: PcAssetListResponse | null) => {
+    pageRef.current = next
+    setPage(next)
+  }, [])
+  const commitTrash = React.useCallback((next: PcAssetListResponse | null) => {
+    trashRef.current = next
+    setTrash(next)
+  }, [])
+
+  // The committed cache key of the ACTIVE slot: workspace × project × view ×
+  // factSource × processing × debounced q (rule 13's composite key). Trash is
+  // a dim-less key of the same cache family.
+  const activeListKey = scope
+    ? `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}::assets::active::${filters.factSource ?? '-'}::${filters.status}::${debouncedQ}`
+    : null
+  const trashListKey = scope
+    ? `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}::assets::trash::-::all::`
+    : null
+  const currentKeyRef = React.useRef<string | null>(activeListKey)
+  currentKeyRef.current = activeListKey
+  /** Which key the `page` state currently represents. */
+  const displayedKeyRef = React.useRef<string | null>(null)
+  /** Contract ⑤: the key whose answer is pending while the previous rows are
+   * borrowed for display. */
+  const degradedKeyRef = React.useRef<string | null>(null)
+
+  const clearValidating = React.useCallback(() => {
+    setIsValidating(false)
+    setValidatingSince(null)
+  }, [])
 
   // Debounce the query (300ms) before it reaches the wire.
   React.useEffect(() => {
@@ -301,28 +479,13 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     return () => clearTimeout(timer)
   }, [filters.q])
 
-  const listPage = React.useCallback(async (options: {
-    q?: string
-    factSource: 'true' | null
-    status: PcStatusFilter
-    cursor?: string
-  }): Promise<PcAssetListResponse> => {
-    const currentScope = scopeRef.current
-    if (!currentScope) throw new Error('project context scope is unavailable')
-    return window.electronAPI.pcListAssets({
-      workspaceId: currentScope.workspaceId,
-      productSpaceId: currentScope.productSpaceId,
-      projectId: currentScope.projectId,
-      view: 'active',
-      q: options.q || undefined,
-      factSource: options.factSource ?? undefined,
-      // Pushed to the admin list so filtering happens BEFORE pagination
-      // (consensus X10); the local filter below stays as the safety net for
-      // rows inserted locally after the fetch.
-      processing: wireProcessingFilter(options.status),
-      limit: PC_LIST_LIMIT_DEFAULT,
-      cursor: options.cursor,
-    })
+  // Property holder breaking the apply → retry → revalidate → apply cycle.
+  const revalidateActiveRef = React.useRef<{ run: (key: string) => void }>({ run: () => {} })
+
+  const retryStaleList = React.useCallback(() => {
+    const key = currentKeyRef.current
+    if (!key || !activeRef.current) return
+    revalidateActiveRef.current.run(key)
   }, [])
 
   /* ---------------- processing poll (consensus E-2) ---------------- */
@@ -360,9 +523,201 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     pollersRef.current.set(assetId, { timer, attempts, startedAt })
   }, [stopPolling])
 
-  const upsertAsset = React.useCallback((asset: PcAssetDto) => {
-    setPage((prev) => {
-      if (!prev) return prev
+  /** Starts polls for every still-processing row that has none yet. */
+  const ensurePolling = React.useCallback((assets: readonly PcAssetDto[]) => {
+    if (!activeRef.current || !scopeRef.current) return
+    for (const asset of assets) {
+      if (asset.current.processing !== 'processing') continue
+      if (pollersRef.current.has(asset.id)) continue
+      schedulePoll(asset.id, PC_POLL_BASE_MS, 0, Date.now())
+    }
+  }, [schedulePoll])
+
+  /* ---------------- fetch chains ---------------- */
+
+  const listPage = React.useCallback(async (options: {
+    q?: string
+    factSource: 'true' | null
+    status: PcStatusFilter
+    cursor?: string
+  }): Promise<PcAssetListResponse> => {
+    const currentScope = scopeRef.current
+    if (!currentScope) throw new Error('project context scope is unavailable')
+    return window.electronAPI.pcListAssets({
+      workspaceId: currentScope.workspaceId,
+      productSpaceId: currentScope.productSpaceId,
+      projectId: currentScope.projectId,
+      view: 'active',
+      q: options.q || undefined,
+      factSource: options.factSource ?? undefined,
+      // Pushed to the admin list so filtering happens BEFORE pagination
+      // (consensus X10); the local filter below stays as the safety net for
+      // rows inserted locally after the fetch.
+      processing: wireProcessingFilter(options.status),
+      limit: PC_LIST_LIMIT_DEFAULT,
+      cursor: options.cursor,
+    })
+  }, [])
+
+  /** Contract ⑫: page-1 requests for the same key share one in-flight promise. */
+  const requestActiveList = React.useCallback((key: string, currentScope: PcScope) => {
+    const factSource = filtersRef.current.factSource
+    const status = filtersRef.current.status
+    return dedupListRequest(ASSET_LIST_INFLIGHT, `${key}#p1`, () => listPage({
+      q: debouncedQRef.current,
+      factSource,
+      status,
+    }), currentScope)
+  }, [listPage])
+
+  /**
+   * Applies a settled wire outcome for `key` to the cache and, when `key` is
+   * still the committed key, to the displayed state. Contracts ①②⑥⑦⑨ live
+   * here. `mode` distinguishes the loading-state face (foreground) from quiet
+   * reconciliations (background: SWR hit revalidate / borrow fetch / mutation
+   * re-sync). `seqAtStart` is the foreground seq that owns the loading flag.
+   */
+  const applyActiveOutcome = React.useCallback((key: string, outcome: ProjectListOutcome<PcAssetListResponse>, mode: 'foreground' | 'background', seqAtStart: number | null, allowTruncate: boolean) => {
+    if (scopeRef.current !== outcome.scope) return
+    const isCurrent = currentKeyRef.current === key
+    if (outcome.ok) {
+      // Foreground sequencing: a newer foreground fetch owns the loading flag.
+      if (mode === 'foreground' && (seqAtStart === null || seqAtStart !== requestSeq.current)) return
+      if (mode === 'foreground') setLoading(false)
+      const rows = outcome.response.assets
+      const cursor = outcome.response.nextCursor ?? null
+      const fingerprint = listFingerprint(rows, cursor)
+      const prevEntry = ASSET_LIST_CACHE.entries.get(key)
+      // ① 相同不替换: identical fingerprint — drop the response, no setState.
+      if (prevEntry && prevEntry.fingerprint === fingerprint) {
+        prevEntry.storedAt = Date.now()
+        if (isCurrent) {
+          degradedKeyRef.current = null
+          setStaleError(null)
+          clearValidating()
+          listReadyRef.current = true
+          // The authoritative page landed (byte-identical): every processing
+          // row re-arms with a fresh budget and timeout faces clear.
+          setTimedOutIds(() => new Set())
+          ensurePolling(prevEntry.page.assets)
+        }
+        return
+      }
+      // F9 (POO-261): a page-1 re-read never truncates pages the user loaded
+      // explicitly via 加载更多 — EXCEPT a deliberate refresh, which reloads
+      // everything on purpose (that is its contract).
+      if (prevEntry && prevEntry.pagesLoaded > 1 && !allowTruncate) {
+        if (isCurrent) {
+          setStaleError(null)
+          clearValidating()
+        }
+        return
+      }
+      // ② 不同才替换 + ⑨ 引用稳定: instant whole-list swap, unchanged rows
+      // keep their references (contract ③'s hook-side half: the row identity
+      // the viewport needs stays continuous — scroll itself is the component's).
+      const merged = stableMergedRows(prevEntry?.page.assets, rows, assetIdOf)
+      const nextEntry: ProjectListCacheEntry<PcAssetListResponse> = {
+        page: { ...outcome.response, assets: merged },
+        fingerprint,
+        pagesLoaded: 1,
+        storedAt: Date.now(),
+      }
+      // ⑥ 空结果页也进缓存: an empty page caches exactly like a full one.
+      ASSET_LIST_CACHE.entries.set(key, nextEntry)
+      if (isCurrent) {
+        displayedKeyRef.current = key
+        degradedKeyRef.current = null
+        setStaleError(null)
+        clearValidating()
+        commitPage(nextEntry.page)
+        setTimedOutIds(() => new Set())
+        ensurePolling(merged)
+        listReadyRef.current = true
+      }
+      return
+    }
+    if (mode === 'foreground') {
+      if (seqAtStart === null || seqAtStart !== requestSeq.current) return
+      clearValidating()
+      if (isCurrent) {
+        degradedKeyRef.current = null
+        // ⑦ 无缓存: the existing error face (rows dropped, banner shows).
+        commitPage(null)
+        setErrorKey(projectContextErrorKey(outcome.error))
+      }
+      setLoading(false)
+      return
+    }
+    clearValidating()
+    if (!isCurrent) return
+    // ⑦ 命中缓存（或借用中）: keep every row on screen, surface the pill with
+    // its retry exit instead of the blank error face.
+    const entry = ASSET_LIST_CACHE.entries.get(key)
+    if (entry || pageRef.current !== null) {
+      setStaleError({ retry: retryStaleList })
+    } else {
+      setErrorKey(projectContextErrorKey(outcome.error))
+    }
+  }, [clearValidating, commitPage, ensurePolling, retryStaleList])
+
+  const runActiveFetch = React.useCallback(async (key: string, opts: { foreground: boolean, allowTruncate?: boolean }) => {
+    const currentScope = scopeRef.current
+    if (!currentScope || !activeRef.current) return
+    if (opts.foreground) {
+      const seq = ++requestSeq.current
+      setLoading(true)
+      setErrorKey(null)
+      setStaleError(null)
+      const outcome = await requestActiveList(key, currentScope)
+      applyActiveOutcome(key, outcome, 'foreground', seq, true)
+      return
+    }
+    // ④ 校对窗口对外暴露: the >300ms progress-line gating is the component's.
+    setIsValidating(true)
+    setValidatingSince(Date.now())
+    const outcome = await requestActiveList(key, currentScope)
+    applyActiveOutcome(key, outcome, 'background', null, opts.allowTruncate ?? false)
+  }, [requestActiveList, applyActiveOutcome])
+
+  revalidateActiveRef.current.run = (key) => { void runActiveFetch(key, { foreground: false }) }
+
+  /* ---------------- contract ⑧: write ops → local first + quiet revalidate ---------------- */
+
+  const mutationTimerRef = React.useRef<number | null>(null)
+  /** Coalesces same-tick write bursts (uploads, deletes, fact-source flips)
+   * into ONE background revalidation of the CURRENT key. Never enters a
+   * loading state — ⑧'s 失效只触发后台校对. Other keys (trash included) are
+   * covered by their next cache hit, which always revalidates quietly. */
+  const scheduleMutationRevalidate = React.useCallback(() => {
+    if (mutationTimerRef.current !== null) return
+    mutationTimerRef.current = window.setTimeout(() => {
+      mutationTimerRef.current = null
+      const key = currentKeyRef.current
+      if (key && activeRef.current) revalidateActiveRef.current.run(key)
+    }, 0)
+  }, [])
+
+  /** Contract ⑧ local-first: fold one asset into BOTH the displayed page and
+   * the current key's cache entry (fingerprint re-stamped), so the next SWR
+   * comparison judges against the locally-mutated truth. Write ops also
+   * schedule the coalesced background revalidate — poll write-backs skip it:
+   * the per-asset poll GET IS their fresh server read, and piling a whole-list
+   * reconciliation onto every poll tick only adds wire noise (the other keys
+   * reconcile on their next cache hit anyway). */
+  const mutateLocalAsset = React.useCallback((mutate: (page: PcAssetListResponse) => PcAssetListResponse | null, opts?: { scheduleRevalidate?: boolean }) => {
+    const prev = pageRef.current
+    if (!prev) return
+    const next = mutate(prev)
+    if (!next) return
+    commitPage(next)
+    const key = currentKeyRef.current
+    if (key) writeListCacheEntry(ASSET_LIST_CACHE, key, next, (p) => p.assets)
+    if (opts?.scheduleRevalidate !== false) scheduleMutationRevalidate()
+  }, [commitPage, scheduleMutationRevalidate])
+
+  const upsertAsset = React.useCallback((asset: PcAssetDto, opts?: { fromPoll?: boolean }) => {
+    mutateLocalAsset((prev) => {
       const exists = prev.assets.some((candidate) => candidate.id === asset.id)
       return {
         ...prev,
@@ -370,14 +725,14 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
           ? prev.assets.map((candidate) => (candidate.id === asset.id ? asset : candidate))
           : [asset, ...prev.assets],
       }
-    })
+    }, { scheduleRevalidate: opts?.fromPoll !== true })
     // A row that left processing (any terminal state) is no longer timed out —
     // whether the answer came from a poll, a recheck or a fresh list.
     if (asset.current.processing !== 'processing') clearTimedOut(asset.id)
     if (asset.current.processing === 'processing' && !pollersRef.current.has(asset.id)) {
       schedulePoll(asset.id, PC_POLL_BASE_MS, 0, Date.now())
     }
-  }, [schedulePoll, clearTimedOut])
+  }, [mutateLocalAsset, schedulePoll, clearTimedOut])
 
   pollRunRef.current.run = async (assetId, attempts, startedAt) => {
     const currentScope = scopeRef.current
@@ -411,7 +766,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
       stopPolling(assetId)
       return
     }
-    if (next) upsertAsset(next)
+    if (next) upsertAsset(next, { fromPoll: true })
     if (next && PC_POLL_TERMINAL_STATES.has(next.current.processing)) {
       stopPolling(assetId)
       return
@@ -433,18 +788,6 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     clearTimedOut(assetId)
     schedulePoll(assetId, 0, 0, Date.now())
   }, [clearTimedOut, schedulePoll])
-
-  /** Starts polls for every still-processing row that has none yet. */
-  const ensurePolling = React.useCallback((assets: readonly PcAssetDto[]) => {
-    if (!activeRef.current || !scopeRef.current) return
-    for (const asset of assets) {
-      if (asset.current.processing !== 'processing') continue
-      if (pollersRef.current.has(asset.id)) continue
-      schedulePoll(asset.id, PC_POLL_BASE_MS, 0, Date.now())
-    }
-  }, [schedulePoll])
-
-  /* ---------------- fetch chains ---------------- */
 
   const refreshCapabilities = React.useCallback(async (): Promise<boolean> => {
     const currentScope = scopeRef.current
@@ -472,45 +815,59 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     }
   }, [])
 
-  const refreshList = React.useCallback(async () => {
-    const currentScope = scopeRef.current
-    if (!currentScope || !activeRef.current) return
-    const currentFilters = filtersRef.current
-    const seq = ++requestSeq.current
-    setLoading(true)
-    setErrorKey(null)
-    try {
-      const list = await listPage({
-        q: debouncedQRef.current,
-        factSource: currentFilters.factSource,
-        status: currentFilters.status,
-      })
-      if (seq !== requestSeq.current || scopeRef.current !== currentScope) return
-      setPage(list)
-      ensurePolling(list.assets)
-      // The authoritative page landed: every processing row gets a fresh poll
-      // budget (ensurePolling re-arms the budgeted-out ones), so no row stays
-      // marked timed out from before the refresh.
-      setTimedOutIds(() => new Set())
-      // Later filter changes may re-fetch the list alone (capabilities stay put).
-      listReadyRef.current = true
-    } catch (error) {
-      if (seq !== requestSeq.current || scopeRef.current !== currentScope) return
-      setPage(null)
-      setErrorKey(projectContextErrorKey(error))
-    } finally {
-      if (seq === requestSeq.current) setLoading(false)
-    }
-  }, [listPage, ensurePolling])
-
-  /** Full re-sync: capabilities first (a blocked gate must not fire a doomed
-   * list call), then the list. Capabilities survive list failures (#7). */
+  /**
+   * Full re-sync. SX-15: capabilities and the list now fire in PARALLEL — the
+   * gate verdict is applied only when BOTH have settled, and a gate that did
+   * not pass discards the list response WITHOUT caching it (contract ⑩; the
+   * old :506-513 semantics survive, minus the serial wait). A blocked or
+   * failed capabilities read therefore still replaces the pane with its own
+   * face while the list result is thrown away. With rows already on screen
+   * the list leg re-syncs in the background — a write-op refresh never enters
+   * the loading state (contract ⑧); without rows the loading face runs.
+   */
   const refresh = React.useCallback(async () => {
     if (!activeRef.current) return
-    const ok = await refreshCapabilities()
-    if (!ok) return
-    await refreshList()
-  }, [refreshCapabilities, refreshList])
+    const currentScope = scopeRef.current
+    const key = currentKeyRef.current
+    if (!currentScope || !key) return
+    let hasRows = displayedKeyRef.current === key && (pageRef.current?.assets.length ?? 0) > 0
+    if (!hasRows) {
+      // Pane remount (or re-activation) with a cached page: adopt it the same
+      // frame and let the parallel legs below revalidate it quietly.
+      const cached = ASSET_LIST_CACHE.entries.get(key)
+      if (cached) {
+        displayedKeyRef.current = key
+        degradedKeyRef.current = null
+        commitPage(cached.page)
+        ensurePolling(cached.page.assets)
+        listReadyRef.current = true
+        hasRows = true
+      }
+    }
+    let seq: number | null = null
+    if (hasRows) {
+      setErrorKey(null)
+      setStaleError(null)
+      setIsValidating(true)
+      setValidatingSince(Date.now())
+    } else {
+      seq = ++requestSeq.current
+      setLoading(true)
+      setErrorKey(null)
+      setStaleError(null)
+    }
+    const listPromise = requestActiveList(key, currentScope)
+    const capsPromise = refreshCapabilities()
+    const [outcome, capsOk] = await Promise.all([listPromise, capsPromise])
+    if (scopeRef.current !== currentScope) return
+    if (!capsOk) {
+      // ⑩ 门控不过：丢弃已返回列表、不落缓存（门控脸已由 capabilities 落位）。
+      clearValidating()
+      if (seq !== null && seq === requestSeq.current) setLoading(false)
+      return
+    }
+    applyActiveOutcome(key, outcome, hasRows ? 'background' : 'foreground', seq, true)
+  }, [requestActiveList, refreshCapabilities, applyActiveOutcome, clearValidating, commitPage, ensurePolling])
 
   const listReadyRef = React.useRef(false)
   // Scope / activation changes re-read authoritative state; a pane becoming
@@ -521,6 +878,8 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
       return
     }
     listReadyRef.current = false
+    displayedKeyRef.current = null
+    degradedKeyRef.current = null
     void refresh()
   }, [scopeKey, isActive, refresh, stopAllPolling])
 
@@ -532,82 +891,175 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   React.useEffect(() => () => {
     stopAllPolling()
+    if (mutationTimerRef.current !== null) window.clearTimeout(mutationTimerRef.current)
   }, [stopAllPolling])
 
-  // Committed filter changes re-fetch the list only — capabilities are stable
-  // per scope and a list failure must not reset them (#7).
-  React.useEffect(() => {
-    if (!isActive || !listReadyRef.current) return
-    void refreshList()
-  }, [debouncedQ, filters.factSource, filters.status, isActive, refreshList])
+  // Contract ⑪: a workspace / product-space switch wipes the whole cache.
+  React.useLayoutEffect(() => {
+    observeListCacheScope(ASSET_LIST_CACHE, scopeKey)
+  }, [scopeKey])
+
+  /**
+   * POO-368 U4: committed-key changes go through the cache FIRST — a hit
+   * adopts the cached page pre-paint (same-frame rows, contracts ①③) and
+   * revalidates quietly; a miss borrows the previous rows as degraded (⑤)
+   * when this project has rows to borrow, else falls back to the foreground
+   * loading fetch. Replaces the old always-refetch filter effect. The 300ms
+   * debounce and the wire shapes are unchanged.
+   */
+  React.useLayoutEffect(() => {
+    if (!isActive || !activeListKey || !listReadyRef.current) return
+    if (displayedKeyRef.current === activeListKey) return
+    const previousKey = displayedKeyRef.current
+    const entry = ASSET_LIST_CACHE.entries.get(activeListKey)
+    displayedKeyRef.current = activeListKey
+    setStaleError(null)
+    if (entry) {
+      degradedKeyRef.current = null
+      commitPage(entry.page)
+      ensurePolling(entry.page.assets)
+      revalidateActiveRef.current.run(activeListKey)
+      return
+    }
+    const sameProject = Boolean(previousKey
+      && previousKey.split('::').slice(0, 3).join('::') === activeListKey.split('::').slice(0, 3).join('::'))
+    if (pageRef.current !== null && sameProject) {
+      // ⑤ 未命中降权借用：keep the previous rows on screen (degraded, per the
+      // component) until the real answer replaces them.
+      degradedKeyRef.current = activeListKey
+      revalidateActiveRef.current.run(activeListKey)
+      return
+    }
+    degradedKeyRef.current = null
+    void runActiveFetch(activeListKey, { foreground: true })
+  }, [activeListKey, isActive, runActiveFetch, commitPage, ensurePolling])
 
   const loadMore = React.useCallback(async () => {
     const currentScope = scopeRef.current
-    if (!currentScope || !activeRef.current || loadingMore || !page?.nextCursor) return
+    const key = currentKeyRef.current
+    const current = pageRef.current
+    if (!currentScope || !activeRef.current || loadingMore || !current?.nextCursor || !key) return
     setLoadingMore(true)
     try {
-      const next = await listPage({
+      const factSource = filtersRef.current.factSource
+      const status = filtersRef.current.status
+      const cursor = current.nextCursor
+      const next = await dedupListRequest(ASSET_LIST_INFLIGHT, `${key}#c:${cursor}`, () => listPage({
         q: debouncedQRef.current,
-        factSource: filtersRef.current.factSource,
-        status: filtersRef.current.status,
-        cursor: page.nextCursor,
-      })
-      setPage((prev) => (prev
-        ? { ...next, assets: [...prev.assets, ...next.assets] }
-        : next))
-      ensurePolling(next.assets)
-    } catch (error) {
-      setErrorKey(projectContextErrorKey(error))
+        factSource,
+        status,
+        cursor,
+      }), currentScope)
+      if (scopeRef.current !== currentScope) return
+      if (!next.ok) {
+        setErrorKey(projectContextErrorKey(next.error))
+        return
+      }
+      const merged = [...current.assets, ...next.response.assets]
+      const newPage: PcAssetListResponse = { ...next.response, assets: merged }
+      commitPage(newPage)
+      writeListCacheEntry(ASSET_LIST_CACHE, key, newPage, (p) => p.assets, true)
+      ensurePolling(next.response.assets)
     } finally {
       setLoadingMore(false)
     }
-  }, [loadingMore, page?.nextCursor, listPage, ensurePolling])
+  }, [loadingMore, listPage, commitPage, ensurePolling])
+
+  /* ---------------- trash (same cache family, dim-less key) ---------------- */
+
+  const requestTrashList = React.useCallback((key: string, currentScope: PcScope) => {
+    return dedupListRequest(ASSET_LIST_INFLIGHT, `${key}#p1`, () => window.electronAPI.pcListAssets({
+      workspaceId: currentScope.workspaceId,
+      productSpaceId: currentScope.productSpaceId,
+      projectId: currentScope.projectId,
+      view: 'trash',
+      limit: PC_LIST_LIMIT_DEFAULT,
+    }), currentScope)
+  }, [])
+
+  const applyTrashOutcome = React.useCallback((key: string, outcome: ProjectListOutcome<PcAssetListResponse>) => {
+    if (scopeRef.current !== outcome.scope) return
+    if (outcome.ok) {
+      const fingerprint = listFingerprint(outcome.response.assets, outcome.response.nextCursor ?? null)
+      const prevEntry = ASSET_LIST_CACHE.entries.get(key)
+      if (prevEntry && prevEntry.fingerprint === fingerprint) {
+        prevEntry.storedAt = Date.now()
+        return
+      }
+      // F9: never truncate a trash list the user paged into.
+      if (prevEntry && prevEntry.pagesLoaded > 1) return
+      const merged = stableMergedRows(prevEntry?.page.assets, outcome.response.assets, assetIdOf)
+      const nextEntry: ProjectListCacheEntry<PcAssetListResponse> = {
+        page: { ...outcome.response, assets: merged },
+        fingerprint,
+        pagesLoaded: prevEntry?.pagesLoaded ?? 1,
+        storedAt: Date.now(),
+      }
+      ASSET_LIST_CACHE.entries.set(key, nextEntry)
+      commitTrash(nextEntry.page)
+      return
+    }
+    // ⑦ for the trash slot: rows on screen keep through a failure — the banner
+    // (trashErrorKey) says so instead of the blank face.
+    setTrashErrorKey(projectContextErrorKey(outcome.error))
+    if (!ASSET_LIST_CACHE.entries.get(key) && trashRef.current === null) commitTrash(null)
+  }, [commitTrash])
 
   const refreshTrash = React.useCallback(async () => {
     const currentScope = scopeRef.current
-    if (!currentScope || !activeRef.current) return
+    const key = trashListKey
+    if (!currentScope || !key || !activeRef.current) return
+    const entry = ASSET_LIST_CACHE.entries.get(key)
+    const hadRows = trashRef.current !== null
+    if (entry || hadRows) {
+      // Cached trash re-enters instantly and revalidates quietly (⑥ covers
+      // an empty trash page too).
+      if (entry) commitTrash(entry.page)
+      setTrashErrorKey(null)
+      const outcome = await requestTrashList(key, currentScope)
+      applyTrashOutcome(key, outcome)
+      return
+    }
     setTrashLoading(true)
     setTrashErrorKey(null)
     try {
-      const list = await window.electronAPI.pcListAssets({
-        workspaceId: currentScope.workspaceId,
-        productSpaceId: currentScope.productSpaceId,
-        projectId: currentScope.projectId,
-        view: 'trash',
-        limit: PC_LIST_LIMIT_DEFAULT,
-      })
-      setTrash(list)
-    } catch (error) {
-      setTrash(null)
-      setTrashErrorKey(projectContextErrorKey(error))
+      const outcome = await requestTrashList(key, currentScope)
+      applyTrashOutcome(key, outcome)
     } finally {
       setTrashLoading(false)
     }
-  }, [activeRef])
+  }, [trashListKey, requestTrashList, applyTrashOutcome, commitTrash])
 
   const loadMoreTrash = React.useCallback(async () => {
     const currentScope = scopeRef.current
-    if (!currentScope || !activeRef.current || trashLoadingMore || !trash?.nextCursor) return
+    const key = trashListKey
+    const current = trashRef.current
+    if (!currentScope || !activeRef.current || trashLoadingMore || !current?.nextCursor || !key) return
     setTrashLoadingMore(true)
     try {
-      const next = await window.electronAPI.pcListAssets({
+      const cursor = current.nextCursor
+      const next = await dedupListRequest(ASSET_LIST_INFLIGHT, `${key}#c:${cursor}`, () => window.electronAPI.pcListAssets({
         workspaceId: currentScope.workspaceId,
         productSpaceId: currentScope.productSpaceId,
         projectId: currentScope.projectId,
         view: 'trash',
         limit: PC_LIST_LIMIT_DEFAULT,
-        cursor: trash.nextCursor,
-      })
-      setTrash((prev) => (prev
-        ? { ...next, assets: [...prev.assets, ...next.assets] }
-        : next))
-    } catch (error) {
-      // Page-level failure: keep the loaded rows, surface the retry banner.
-      setTrashErrorKey(projectContextErrorKey(error))
+        cursor,
+      }), currentScope)
+      if (scopeRef.current !== currentScope) return
+      if (!next.ok) {
+        // Page-level failure: keep the loaded rows, surface the retry banner.
+        setTrashErrorKey(projectContextErrorKey(next.error))
+        return
+      }
+      const merged = [...current.assets, ...next.response.assets]
+      const newPage: PcAssetListResponse = { ...next.response, assets: merged }
+      commitTrash(newPage)
+      writeListCacheEntry(ASSET_LIST_CACHE, key, newPage, (p) => p.assets, true)
     } finally {
       setTrashLoadingMore(false)
     }
-  }, [trashLoadingMore, trash?.nextCursor, activeRef])
+  }, [trashLoadingMore, trashListKey, commitTrash])
 
   // Trash data loads lazily on first entry and on re-entry after a change.
   React.useEffect(() => {
@@ -620,14 +1072,25 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   const removeAsset = React.useCallback((assetId: string) => {
     stopPolling(assetId)
-    setPage((prev) => prev
-      ? { ...prev, assets: prev.assets.filter((candidate) => candidate.id !== assetId) }
-      : prev)
-  }, [stopPolling])
+    mutateLocalAsset((prev) => ({
+      ...prev,
+      assets: prev.assets.filter((candidate) => candidate.id !== assetId),
+    }))
+  }, [stopPolling, mutateLocalAsset])
+
+  const mutateLocalTrashAsset = React.useCallback((mutate: (page: PcAssetListResponse) => PcAssetListResponse | null) => {
+    const prev = trashRef.current
+    if (!prev) return
+    const next = mutate(prev)
+    if (!next) return
+    commitTrash(next)
+    const key = trashListKey
+    if (key) writeListCacheEntry(ASSET_LIST_CACHE, key, next, (p) => p.assets)
+    scheduleMutationRevalidate()
+  }, [trashListKey, commitTrash, scheduleMutationRevalidate])
 
   const upsertTrashAsset = React.useCallback((asset: PcAssetDto) => {
-    setTrash((prev) => {
-      if (!prev) return prev
+    mutateLocalTrashAsset((prev) => {
       const exists = prev.assets.some((candidate) => candidate.id === asset.id)
       return {
         ...prev,
@@ -636,17 +1099,27 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
           : [asset, ...prev.assets],
       }
     })
-  }, [])
+  }, [mutateLocalTrashAsset])
 
   const removeTrashAsset = React.useCallback((assetId: string) => {
-    setTrash((prev) => prev
-      ? { ...prev, assets: prev.assets.filter((candidate) => candidate.id !== assetId) }
-      : prev)
-  }, [])
+    mutateLocalTrashAsset((prev) => ({
+      ...prev,
+      assets: prev.assets.filter((candidate) => candidate.id !== assetId),
+    }))
+  }, [mutateLocalTrashAsset])
 
+  // ⑤ read during render: the borrow flag always flips alongside the
+  // validating/page setStates that accompany it, so no extra state is needed.
+  const isDegraded = degradedKeyRef.current !== null && degradedKeyRef.current === activeListKey
+
+  // The local status filter is the safety net for rows inserted locally after
+  // the fetch — it only makes sense against rows belonging to the committed
+  // key. While the previous key's rows are borrowed (⑤ degraded), filtering
+  // them would blank the borrow, so they display raw until the real answer
+  // lands (the wire pre-filters before pagination, consensus X10).
   const assets = React.useMemo(
-    () => applyStatusFilter(page?.assets ?? [], filters.status),
-    [page?.assets, filters.status],
+    () => (isDegraded ? (page?.assets ?? []) : applyStatusFilter(page?.assets ?? [], filters.status)),
+    [isDegraded, page?.assets, filters.status],
   )
   const trashAssets = React.useMemo(() => trash?.assets ?? [], [trash?.assets])
 
@@ -680,5 +1153,9 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     loadMoreTrash,
     upsertTrashAsset,
     removeTrashAsset,
+    isDegraded,
+    isValidating,
+    validatingSince,
+    staleError,
   }
 }
