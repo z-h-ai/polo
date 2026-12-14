@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from 'bun:test'
+import { afterAll, describe, expect, it, beforeEach, afterEach } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -36,7 +36,7 @@ const writeDataFile = (dir: string, rel: string, content: string): void => {
 }
 
 describe('copySessionContentDirsForBranch', () => {
-  it('copies the five content dirs with Chinese names, nested dirs and empty dirs (BRF-01)', () => {
+  it('copies the five content dirs with Chinese names, nested dirs and empty dirs (BRF-01)', async () => {
     const source = sessionDir('source')
     const branch = sessionDir('branch')
     writeDataFile(source, 'data/md_1219_策划.md', '# 策划')
@@ -48,7 +48,7 @@ describe('copySessionContentDirsForBranch', () => {
     writeDataFile(source, 'long_responses/long.txt', 'x'.repeat(100))
     writeDataFile(source, 'downloads/doc.pdf', 'pdf')
 
-    const stats = copySessionContentDirsForBranch(source, branch)
+    const stats = await copySessionContentDirsForBranch(source, branch)
 
     expect(stats.copiedFiles).toBe(6)
     expect(stats.skippedFiles).toBe(0)
@@ -62,7 +62,7 @@ describe('copySessionContentDirsForBranch', () => {
     expect(readFileSync(join(branch, 'downloads/doc.pdf'), 'utf-8')).toBe('pdf')
   })
 
-  it('never copies internal runtime files or dirs outside the five content dirs (BRF-02)', () => {
+  it('never copies internal runtime files or dirs outside the five content dirs (BRF-02)', async () => {
     const source = sessionDir('source')
     const branch = sessionDir('branch')
     writeDataFile(source, 'data/keep.md', 'keep')
@@ -75,7 +75,7 @@ describe('copySessionContentDirsForBranch', () => {
     mkdirSync(join(source, 'meta'))
     writeFileSync(join(source, 'meta/pi-turn-anchors.json'), '{}')
 
-    copySessionContentDirsForBranch(source, branch)
+    await copySessionContentDirsForBranch(source, branch)
 
     expect(existsSync(join(branch, 'data/keep.md'))).toBe(true)
     expect(existsSync(join(branch, 'session.jsonl'))).toBe(false)
@@ -87,7 +87,7 @@ describe('copySessionContentDirsForBranch', () => {
     expect(existsSync(join(branch, 'meta'))).toBe(false)
   })
 
-  it('skips file and directory symlinks without following them (BRF-03)', () => {
+  it('skips file and directory symlinks without following them (BRF-03)', async () => {
     const source = sessionDir('source')
     const branch = sessionDir('branch')
     const outside = sessionDir('outside-secret')
@@ -97,7 +97,7 @@ describe('copySessionContentDirsForBranch', () => {
     symlinkSync(outside, join(source, 'data/link-dir'))
     symlinkSync(join(outside, 'nope.txt'), join(source, 'data/dangling.md'))
 
-    const stats = copySessionContentDirsForBranch(source, branch)
+    const stats = await copySessionContentDirsForBranch(source, branch)
 
     expect(stats.skippedFiles).toBe(3)
     expect(existsSync(join(branch, 'data/real.md'))).toBe(true)
@@ -106,16 +106,18 @@ describe('copySessionContentDirsForBranch', () => {
     expect(existsSync(join(branch, 'data/dangling.md'))).toBe(false)
   })
 
-  it('stops at the size cap keeping what was copied, without throwing (BRF-04)', () => {
+  it('skips an over-budget file and keeps the two that fit, without throwing (BRF-04)', async () => {
     const source = sessionDir('source')
     const branch = sessionDir('branch')
     // Three 10-byte files with a 25-byte cap: exactly two fit whichever order
-    // readdir returns — the third would exceed and truncates the copy.
+    // readdir returns — the third busts the remaining budget and is SKIPPED
+    // (fix 2: skip-and-continue), which still marks truncated: the budget
+    // actually refused a file.
     writeDataFile(source, 'data/a.txt', 'a'.repeat(10))
     writeDataFile(source, 'data/b.txt', 'b'.repeat(10))
     writeDataFile(source, 'data/c.txt', 'c'.repeat(10))
 
-    const stats = copySessionContentDirsForBranch(source, branch, { maxBytes: 25 })
+    const stats = await copySessionContentDirsForBranch(source, branch, { maxBytes: 25 })
 
     expect(stats.copiedFiles).toBe(2)
     expect(stats.truncated).toBe(true)
@@ -123,7 +125,40 @@ describe('copySessionContentDirsForBranch', () => {
     expect(copied).toHaveLength(2)
   })
 
-  it('skips a failing file and keeps copying the rest (BRF-04)', () => {
+  it('an over-budget file in data/ does not stop later content dirs from copying (BRF-04, fix 2)', async () => {
+    const source = sessionDir('source')
+    const branch = sessionDir('branch')
+    // The FIRST data/ file busts the whole budget — the old stop-at-first-cap
+    // semantics abandoned everything after it; fix 2 (Q4-A 原意) skips it and
+    // still copies the remaining (small) entries in data/ AND later dirs.
+    writeDataFile(source, 'data/huge.bin', 'H'.repeat(100))
+    writeDataFile(source, 'data/small.md', 'small')
+    writeDataFile(source, 'plans/plan.md', 'plan')
+
+    const stats = await copySessionContentDirsForBranch(source, branch, { maxBytes: 50 })
+
+    expect(stats.truncated).toBe(true) // huge.bin was refused
+    expect(existsSync(join(branch, 'data/huge.bin'))).toBe(false)
+    expect(existsSync(join(branch, 'data/small.md'))).toBe(true)
+    expect(readFileSync(join(branch, 'plans/plan.md'), 'utf-8')).toBe('plan')
+    expect(stats.copiedFiles).toBe(2)
+    expect(stats.totalBytes).toBe('small'.length + 'plan'.length)
+  })
+
+  it('marks truncated=false when every file fits the budget exactly (fix 2 edge)', async () => {
+    const source = sessionDir('source')
+    const branch = sessionDir('branch')
+    writeDataFile(source, 'data/a.txt', 'a'.repeat(10))
+    writeDataFile(source, 'data/b.txt', 'b'.repeat(15))
+
+    const stats = await copySessionContentDirsForBranch(source, branch, { maxBytes: 25 })
+
+    expect(stats.copiedFiles).toBe(2)
+    expect(stats.truncated).toBe(false)
+    expect(stats.totalBytes).toBe(25)
+  })
+
+  it('skips a failing file and keeps copying the rest (BRF-04)', async () => {
     if (process.platform === 'win32' || typeof process.getuid === 'function' && process.getuid() === 0) {
       return // permission-based failure simulation needs a non-root POSIX user
     }
@@ -134,7 +169,7 @@ describe('copySessionContentDirsForBranch', () => {
     chmodSync(join(source, 'data/locked.txt'), 0o000)
 
     try {
-      const stats = copySessionContentDirsForBranch(source, branch)
+      const stats = await copySessionContentDirsForBranch(source, branch)
       expect(stats.skippedFiles).toBe(1)
       expect(existsSync(join(branch, 'data/after.txt'))).toBe(true)
       expect(existsSync(join(branch, 'data/locked.txt'))).toBe(false)
@@ -143,12 +178,12 @@ describe('copySessionContentDirsForBranch', () => {
     }
   })
 
-  it('copies an independent snapshot: mutating the branch never touches the source (BRF-07)', () => {
+  it('copies an independent snapshot: mutating the branch never touches the source (BRF-07)', async () => {
     const source = sessionDir('source')
     const branch = sessionDir('branch')
     writeDataFile(source, 'data/plan.md', 'v1')
 
-    copySessionContentDirsForBranch(source, branch)
+    await copySessionContentDirsForBranch(source, branch)
     writeFileSync(join(branch, 'data/plan.md'), 'v2-branch')
 
     expect(readFileSync(join(source, 'data/plan.md'), 'utf-8')).toBe('v1')
@@ -218,17 +253,36 @@ describe('resolveBranchSessionFileFallback', () => {
     expect(resolveBranchSessionFileFallback(join(tmpRoot, 'ghost-session/data/a.md'), [tmpRoot])).toBeNull()
   })
 
-  it('returns null at a chain end (no branchFromSessionPath) and on loops (BRF-06)', () => {
+  it('returns null at a chain end (no branchFromSessionPath); loops are terminated by the 10-hop cap (BRF-06)', () => {
     const s0 = sessionDir('s0')
     writeHeader(s0, { id: 's0' })
     writeDataFile(s0, 'data/a.md', 'root')
     const b1 = sessionDir('b1')
     const b2 = sessionDir('b2')
     writeHeader(b1, { id: 'b1', branchFromSessionPath: b2 })
-    writeHeader(b2, { id: 'b2', branchFromSessionPath: b1 }) // loop
+    writeHeader(b2, { id: 'b2', branchFromSessionPath: b1 }) // loop — termination is guaranteed by the 10-hop cap (and the visited set)
 
     expect(resolveBranchSessionFileFallback(join(b1, 'data/a.md'), [tmpRoot])).toBeNull()
     expect(resolveBranchSessionFileFallback(join(b2, 'data/a.md'), [tmpRoot])).toBeNull()
+  })
+
+  it('pins the 10-hop cap: the file 10 ancestors up hits, 11 up is null (fix 7a)', () => {
+    // b0 ← b1 ← … ← b11: each header points one generation up. From b11 the
+    // root's file sits 11 ancestors deep — beyond the hop cap; from b10 it is
+    // exactly 10 — the last hop the cap allows.
+    const dirs: string[] = []
+    for (let i = 0; i <= 11; i++) {
+      const dir = sessionDir(`gen-${i}`)
+      writeHeader(dir, { id: `gen-${i}`, branchFromSessionPath: i > 0 ? dirs[i - 1] : undefined })
+      dirs.push(dir)
+    }
+    writeDataFile(dirs[0]!, 'data/deep.md', 'root-of-chain')
+
+    // 10 ancestors up (b10 → b0): within the cap → hit.
+    expect(resolveBranchSessionFileFallback(join(dirs[10]!, 'data/deep.md'), [tmpRoot]))
+      .toBe(realpathSync.native(join(dirs[0]!, 'data/deep.md')))
+    // 11 ancestors up (b11 → b0): the cap stops the walk before the root → null.
+    expect(resolveBranchSessionFileFallback(join(dirs[11]!, 'data/deep.md'), [tmpRoot])).toBeNull()
   })
 
   it('refuses an ancestor outside the allowed dirs (BRF-06)', () => {
@@ -241,16 +295,86 @@ describe('resolveBranchSessionFileFallback', () => {
     expect(resolveBranchSessionFileFallback(join(b1, 'data/a.md'), [tmpRoot])).toBeNull()
   })
 
+  it('refuses a REAL ancestor outside home∪tmp∪allowedDirs and accepts the same shape inside (fix 7b)', () => {
+    if (process.platform === 'win32') return // /Users/Shared is the POSIX fixture location
+    // A fixture dir OUTSIDE home ∪ temp ∪ tmpRoot: /Users/Shared is outside
+    // every allowed dir on macOS and group-writable. If the machine cannot
+    // host it, the out-of-tree half of the case is skipped (the in-tree
+    // positive control still runs).
+    const outsideRoot = join('/Users/Shared', `poo359-out-test-${process.pid}`)
+    let outsideReady = false
+    try {
+      mkdirSync(join(outsideRoot, 'sessions', 's0', 'data'), { recursive: true })
+      outsideReady = true
+    } catch {
+      return // no writable out-of-home location on this machine
+    }
+    try {
+      const outS0 = join(outsideRoot, 'sessions', 's0')
+      writeFileSync(join(outS0, 'session.jsonl'), `${JSON.stringify({ id: 's0' })}\n`)
+      writeFileSync(join(outS0, 'data/a.md'), 'outside-root')
+      const b1 = sessionDir('b1-out')
+      // The header names a REAL ancestor outside every allowed dir.
+      writeHeader(b1, { id: 'b1', branchFromSessionPath: outS0 })
+      expect(resolveBranchSessionFileFallback(join(b1, 'data/a.md'), [tmpRoot])).toBeNull()
+
+      // Positive control: the SAME structure inside tmpRoot resolves.
+      const inS0 = sessionDir('s0-in')
+      writeHeader(inS0, { id: 's0-in' })
+      writeDataFile(inS0, 'data/a.md', 'inside-root')
+      const b2 = sessionDir('b1-in')
+      writeHeader(b2, { id: 'b2', branchFromSessionPath: inS0 })
+      expect(resolveBranchSessionFileFallback(join(b2, 'data/a.md'), [tmpRoot]))
+        .toBe(realpathSync.native(join(inS0, 'data/a.md')))
+    } finally {
+      if (outsideReady) rmSync(outsideRoot, { recursive: true, force: true })
+    }
+  })
+
   it('refuses sensitive, directory and symlink candidates', () => {
     const s0 = sessionDir('s0')
     const s1 = sessionDir('s1')
     writeHeader(s1, { id: 's1', branchFromSessionPath: s0 })
     writeDataFile(s0, 'data/.env', 'SECRET=1')
     writeDataFile(s0, 'data/adir/x.md', 'x')
-    symlinkSync(join(s0, 'data/.env'), join(s0, 'data/link.env'))
+    // fix 7c: the symlink candidate points at an ancestor file that is
+    // perfectly readable — the refusal is because a symlink is never a valid
+    // fallback target, not because of the sensitive list.
+    writeDataFile(s0, 'data/real.md', 'readable ancestor file')
+    symlinkSync(join(s0, 'data/real.md'), join(s0, 'data/link.md'))
 
     expect(resolveBranchSessionFileFallback(join(s1, 'data/.env'), [tmpRoot])).toBeNull()
     expect(resolveBranchSessionFileFallback(join(s1, 'data/adir'), [tmpRoot])).toBeNull()
-    expect(resolveBranchSessionFileFallback(join(s1, 'data/link.env'), [tmpRoot])).toBeNull()
+    expect(resolveBranchSessionFileFallback(join(s1, 'data/link.md'), [tmpRoot])).toBeNull()
+  })
+
+  it('rejects a .. traversal spelling inside the content dir (fix 4)', () => {
+    const s0 = sessionDir('s0')
+    const s1 = sessionDir('s1')
+    writeHeader(s1, { id: 's1', branchFromSessionPath: s0 })
+    writeHeader(s0, { id: 's0' })
+    writeDataFile(s0, 'data/a.md', 'root')
+
+    // Slash-spelled traversal: normalize() already collapsed the `..`s at the
+    // fallback entry, so the shape no longer matches the branch session — null.
+    expect(resolveBranchSessionFileFallback(join(s1, 'data/../../' + 'outside/x.md'), [tmpRoot])).toBeNull()
+    // POSIX: the backslash spelling survives normalize as ONE literal
+    // filename; on Windows it splits into `..` segments. Both must refuse.
+    expect(resolveBranchSessionFileFallback(join(s1, 'data/x\\..\\..\\..\\outside\\outside.txt'), [tmpRoot])).toBeNull()
+  })
+
+  it('treats a backslash filename as ONE POSIX file and hits it on the ancestor (fix 4)', () => {
+    if (process.platform === 'win32') return // on Windows `a\b.md` IS a path, not a filename
+    const s0 = sessionDir('s0')
+    const s1 = sessionDir('s1')
+    writeHeader(s1, { id: 's1', branchFromSessionPath: s0 })
+    writeHeader(s0, { id: 's0' })
+    // A file literally NAMED `a\b.md` (backslash in the filename — legal POSIX).
+    writeDataFile(s0, 'data/a\\b.md', 'backslash-name')
+
+    // macOS `realpathSync.native` ENOENTs on backslash spellings — the
+    // fallback keeps the walked spelling in that case (its own try/catch).
+    expect(resolveBranchSessionFileFallback(join(s1, 'data/a\\b.md'), [tmpRoot]))
+      .toBe(join(s0, 'data/a\\b.md'))
   })
 })

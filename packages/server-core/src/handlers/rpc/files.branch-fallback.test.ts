@@ -15,7 +15,7 @@
  */
 
 import { afterAll, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
@@ -43,6 +43,13 @@ const fixtureRoot = join(realpathSync.native(homedir()), `poo359-test-read-${pro
 const parentSessionDir = join(fixtureRoot, 'sessions', 'sess-parent')
 const branchSessionDir = join(fixtureRoot, 'sessions', 'sess-branch')
 
+// Fix 8a fixture: an OUT-of-scope ancestor behind an in-scope symlink. The
+// fallback's raw-spelling containment sees `<fixtureRoot>/link-out` (inside
+// home ∪ temp) and follows it; the final gate must reject the REAL target
+// outside home ∪ temp. /Users/Shared is outside both on macOS.
+const externalGateRoot = join('/Users/Shared', `poo359-gate-${process.pid}`)
+const externalAncestorDir = join(externalGateRoot, 'sessions', 's0')
+
 beforeEach(() => {
   mkdirSync(join(branchSessionDir, 'data'), { recursive: true })
   writeFileSync(join(branchSessionDir, 'session.jsonl'), `${JSON.stringify({ id: 'sess-branch', branchFromSessionPath: parentSessionDir })}\n`)
@@ -52,6 +59,9 @@ beforeEach(() => {
 
 afterAll(() => {
   rmSync(fixtureRoot, { recursive: true, force: true })
+  // Fix 8a cleanup: the out-of-scope fixture lives OUTSIDE the home fixture
+  // root and needs its own removal.
+  if (process.platform !== 'win32') rmSync(externalGateRoot, { recursive: true, force: true })
 })
 
 describe('file:read legacy-branch fallback (POO-359)', () => {
@@ -78,5 +88,26 @@ describe('file:read legacy-branch fallback (POO-359)', () => {
     // and exactly the "sensitive never falls back" boundary).
     await expect(read(join(branchSessionDir, 'data/.env')))
       .rejects.toThrow('Failed to read file: Access denied: cannot read sensitive files')
+  })
+
+  it('the real-path gate rejects a fallback candidate reached through an in-scope symlink (fix 8a)', async () => {
+    if (process.platform === 'win32') return // /Users/Shared is the POSIX fixture location
+    // Ancestor OUTSIDE home ∪ temp, reached through a symlink that IS inside
+    // the allowed dirs: the fallback pre-check passes on the raw spelling,
+    // then validateFilePath re-runs on the candidate's REAL path and must
+    // refuse — the fallback widens what resolves, never what is authorized.
+    try {
+      mkdirSync(join(externalAncestorDir, 'data'), { recursive: true })
+    } catch {
+      return // no writable out-of-home location on this machine
+    }
+    writeFileSync(join(externalAncestorDir, 'session.jsonl'), `${JSON.stringify({ id: 's0' })}\n`)
+    writeFileSync(join(externalAncestorDir, 'data/a.md'), 'outside gate')
+    const linkOut = join(fixtureRoot, 'link-out')
+    symlinkSync(externalAncestorDir, linkOut)
+    writeFileSync(join(branchSessionDir, 'session.jsonl'), `${JSON.stringify({ id: 'sess-branch', branchFromSessionPath: linkOut })}\n`)
+
+    await expect(read(join(branchSessionDir, 'data/a.md')))
+      .rejects.toThrow('Access denied')
   })
 })

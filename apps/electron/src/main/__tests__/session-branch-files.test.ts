@@ -16,7 +16,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -24,6 +24,13 @@ const createdWindows: Array<any & { _opts?: any }> = []
 const createdViews: any[] = []
 const tempRoots: string[] = []
 const sessionStubs = new Map<string, any>()
+
+// Fix 8b fixture: an OUT-of-scope ancestor behind an in-scope symlink — the
+// fallback's raw-spelling containment accepts `<tmpRoot>/link-out`, but the
+// re-run preview decision must reject the REAL target outside home ∪ temp
+// (/Users/Shared on macOS), so the open degrades to the missing tab.
+const externalGateRoot = join('/Users/Shared', `poo359-gate-${process.pid}`)
+const externalAncestorDir = join(externalGateRoot, 'sessions', 's0')
 
 function createSessionStub(partition: string) {
   const stub: any = {
@@ -227,6 +234,8 @@ beforeEach(() => {
 
 afterAll(() => {
   for (const root of tempRoots) rmSync(root, { recursive: true, force: true })
+  // Fix 8b cleanup: the out-of-scope fixture lives outside every temp root.
+  if (process.platform !== 'win32') rmSync(externalGateRoot, { recursive: true, force: true })
 })
 
 describe('POO-359: openFile legacy-branch fallback', () => {
@@ -284,6 +293,34 @@ describe('POO-359: openFile legacy-branch fallback', () => {
     expect(result.status).toBe('opened')
     if (result.status !== 'opened') return
     const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.file?.state).toBe('missing')
+  })
+
+  it('the real-path preview gate rejects a fallback candidate reached through an in-scope symlink — missing face stays (fix 8b)', () => {
+    if (process.platform === 'win32') return // /Users/Shared is the POSIX fixture location
+    const scope = makeBranchWorkspace()
+    // Ancestor OUTSIDE home ∪ temp behind a symlink INSIDE the workspace root:
+    // the fallback pre-check passes on the raw spelling, then the re-run
+    // preview decision must refuse the candidate's REAL path.
+    try {
+      mkdirSync(join(externalAncestorDir, 'data'), { recursive: true })
+    } catch {
+      return // no writable out-of-home location on this machine
+    }
+    writeFileSync(join(externalAncestorDir, 'session.jsonl'), `${JSON.stringify({ id: 's0' })}\n`)
+    writeFileSync(join(externalAncestorDir, 'data/a.md'), 'outside gate')
+    const linkOut = join(scope.root, 'link-out')
+    symlinkSync(externalAncestorDir, linkOut)
+    writeFileSync(join(scope.branchSessionDir, 'session.jsonl'), `${JSON.stringify({ id: 'sess-branch', branchFromSessionPath: linkOut })}\n`)
+
+    const h = createHarness({ sessionDir: scope.branchSessionDir, workspaceDir: scope.root })
+    const requested = join(scope.branchSessionDir, 'data/a.md')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-branch', path: requested })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    // The open degrades to the missing face — no tab ever points at the
+    // out-of-scope real file.
     expect(tab.file?.state).toBe('missing')
   })
 })
