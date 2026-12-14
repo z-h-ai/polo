@@ -4,8 +4,10 @@
  * One row of tabs (type icon + title + ×; the assistant tab carries the
  * 「助手」 badge button opening the take-over/hand-back/stop menu while the
  * assistant HOLDS the tab this round — see `agentControlEngaged`), a 「＋」
- * new-tab button, and the row-end 「弹出」/「收起」 actions (popout wiring is
- * U6 — the button and its callback exist from day one).
+ * new-tab button, and the host-conditional row-end actions (POO-368 rule 02):
+ * the sidebar keeps 「弹出」/「收起」, while the popout carrier renders ONLY
+ * 「放回主窗口」 (PanelLeftClose, the `browser-area-return-to-sidebar` testid
+ * that moved here from the nav row's trailing slot) next to the ＋.
  *
  * Width behavior (U4a r1 M5 + r2 R4/R5/R6 — measured, not budgeted): the
  * rendered widths of the tabs and of the row CONTAINER decide everything, in
@@ -47,7 +49,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useSetAtom } from 'jotai'
 import { useTranslation } from 'react-i18next'
-import { Bookmark, ChevronDown, ExternalLink, FileText, Globe, Layout, PanelRightClose, Plus, X } from 'lucide-react'
+import { Bookmark, ChevronDown, ExternalLink, FileText, Globe, Layout, PanelLeftClose, PanelRightClose, Plus, X } from 'lucide-react'
 import { SimpleDropdown, SimpleDropdownItem } from '@polo-ai/ui'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } from './browser-area-row-geometry'
@@ -218,9 +220,21 @@ export interface BrowserAreaTabStripProps {
   /** Assistant tabs confirm in Main; this just sends the request. */
   onCloseTab: (tabId: string) => void
   onOpenNewTab: () => void
-  /** U6 wires the standalone-window hand-off; rendered + invoked from day one. */
-  onPopOut: () => void
-  onCollapse: () => void
+  /**
+   * Sidebar-only row-end action (POO-368 rule 02: the popout strip renders no
+   * 「弹出」 — the area IS in its standalone window). Optional so the popout
+   * host passes nothing instead of a dead handler.
+   */
+  onPopOut?: () => void
+  /** Sidebar-only row-end action (the popout returns through 「放回主窗口」). */
+  onCollapse?: () => void
+  /**
+   * POO-368 rule 02 (Q2 + B): popout-only row-end action — 「放回主窗口」
+   * (PanelLeftClose) replaces the old pop-out / collapse pair and the nav
+   * row's trailing slot; same `browser-area-return-to-sidebar` testid,
+   * returnToSidebar only (no setCollapsed — same as the window close).
+   */
+  onReturnToSidebar?: () => void
   /**
    * Drop handler — the optimistic local order is already applied. MAY return a
    * promise: a `null` resolution (rejected move, U4a r1 m1) rolls the local
@@ -255,6 +269,7 @@ export function BrowserAreaTabStrip({
   onOpenNewTab,
   onPopOut,
   onCollapse,
+  onReturnToSidebar,
   onMoveTab,
   onTakeOver,
   onHandBack,
@@ -685,20 +700,41 @@ export function BrowserAreaTabStrip({
         onClick={onOpenNewTab}
         className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
       />
-      <HeaderIconButton
-        icon={<ExternalLink className="size-3.5" aria-hidden="true" />}
-        tooltip={t('browserArea.tabStrip.popOut')}
-        aria-label={t('browserArea.tabStrip.popOut')}
-        onClick={onPopOut}
-        className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
-      />
-      <HeaderIconButton
-        icon={<PanelRightClose className="size-4" aria-hidden="true" />}
-        tooltip={t('browserArea.tabStrip.collapse')}
-        aria-label={t('browserArea.tabStrip.collapse')}
-        onClick={onCollapse}
-        className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
-      />
+      {/* POO-368 rule 02 (Q2+B): host-conditional row-end actions. The sidebar
+          keeps the ＋ / 弹出 / 收起 trio; the popout window renders ONLY ＋ +
+          「放回主窗口」 (returnToSidebar — no pop-out of an already standalone
+          area, no in-window collapse) and carries the
+          `browser-area-return-to-sidebar` testid that moved here from the nav
+          row's trailing slot. */}
+      {host === 'popout' ? (
+        onReturnToSidebar ? (
+          <HeaderIconButton
+            icon={<PanelLeftClose className="size-4" aria-hidden="true" />}
+            tooltip={t('browserArea.window.return')}
+            aria-label={t('browserArea.window.return')}
+            data-testid="browser-area-return-to-sidebar"
+            onClick={onReturnToSidebar}
+            className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+          />
+        ) : null
+      ) : (
+        <>
+          <HeaderIconButton
+            icon={<ExternalLink className="size-3.5" aria-hidden="true" />}
+            tooltip={t('browserArea.tabStrip.popOut')}
+            aria-label={t('browserArea.tabStrip.popOut')}
+            onClick={onPopOut}
+            className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+          />
+          <HeaderIconButton
+            icon={<PanelRightClose className="size-4" aria-hidden="true" />}
+            tooltip={t('browserArea.tabStrip.collapse')}
+            aria-label={t('browserArea.tabStrip.collapse')}
+            onClick={onCollapse}
+            className={BROWSER_AREA_TRAILING_ICON_CLASSNAME}
+          />
+        </>
+      )}
     </div>
   )
 }

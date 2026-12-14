@@ -7,12 +7,9 @@
  */
 
 import { useCallback, useMemo, type Ref } from 'react'
-import { useTranslation } from 'react-i18next'
-import { PanelLeftClose } from 'lucide-react'
 import { BrowserAreaTabStrip, type BrowserAreaTabStripHost } from './BrowserAreaTabStrip'
 import { BrowserAreaNavRow, type BrowserAreaNavRowHandle, type BrowserAreaNavRowHost } from './BrowserAreaNavRow'
 import { agentControlOperating, type BrowserAreaAgentControl } from '@/atoms/browser-area'
-import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 export type BrowserAreaChromeHost = BrowserAreaTabStripHost | BrowserAreaNavRowHost
@@ -45,8 +42,10 @@ export interface BrowserAreaChromeProps {
   onActivateTab: (tabId: string) => void
   onCloseTab: (tabId: string) => void
   onOpenNewTab: () => void
-  onPopOut: () => void
-  onCollapse: () => void
+  /** Sidebar-only (POO-368 rule 02): the popout strip renders no 「弹出」. */
+  onPopOut?: () => void
+  /** Sidebar-only (POO-368 rule 02): the popout strip renders no 「收起」. */
+  onCollapse?: () => void
   onMoveTab: (tabId: string, toIndex: number) => void
   // assistant control (sessions:browserControl via the sync hook)
   onTakeOver: (sessionId: string) => void
@@ -60,9 +59,12 @@ export interface BrowserAreaChromeProps {
   onNavigate?: (tab: BrowserAreaTabInfo, url: string) => Promise<void> | void
   onPickElement?: (tab: BrowserAreaTabInfo) => void
   /**
-   * U6 (Spec D6): the standalone window's 「收回右栏」 button, rendered at the
-   * nav row's right end. Only the carrier passes it — the sidebar keeps the
-   * area inside itself and renders nothing here.
+   * POO-368 rule 02 (Q2 + B): the standalone window's 「放回主窗口」 button,
+   * rendered at the TAB STRIP's Row 1 end (PanelLeftClose, testid
+   * `browser-area-return-to-sidebar` preserved) — it replaced the old pop-out
+   * / collapse pair and the nav row's trailing slot. Fires returnToSidebar
+   * ONLY (no setCollapsed — same as the window close). Only the carrier
+   * passes it; the sidebar keeps the area inside itself and renders nothing.
    */
   onReturnToSidebar?: () => void
   /** POO-341 menu 「保存到本机」: the save-to-device audit+install flow. */
@@ -107,7 +109,6 @@ export function BrowserAreaChrome({
   onRefreshCanvas,
   onSaveCanvasToSpace,
 }: BrowserAreaChromeProps) {
-  const { t } = useTranslation()
   const activeTabResolved = activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null
   // Spec D8 graying (U4a r1 M3): the nav row grays only while the assistant is
   // OPERATING and the ACTIVE tab is the assistant's own tab — a user's web /
@@ -134,24 +135,6 @@ export function BrowserAreaChrome({
   // confirmation — and the inline card becomes the host again.
   const handleBackToChat = useCallback((tab: BrowserAreaTabInfo) => onCloseTab(tab.id), [onCloseTab])
 
-  const returnToSidebarSlot = onReturnToSidebar ? (
-    <button
-      type="button"
-      aria-label={t('browserArea.window.return')}
-      title={t('browserArea.window.return')}
-      data-testid="browser-area-return-to-sidebar"
-      onClick={onReturnToSidebar}
-      className={cn(
-        'ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px]',
-        'text-muted-foreground transition-colors',
-        'hover:bg-foreground/[0.04] hover:text-foreground',
-        'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-      )}
-    >
-      <PanelLeftClose className="size-4" aria-hidden="true" />
-    </button>
-  ) : undefined
-
   return (
     <div data-testid="browser-area-chrome" data-host={host}>
       <BrowserAreaTabStrip
@@ -167,6 +150,9 @@ export function BrowserAreaChrome({
         onOpenNewTab={onOpenNewTab}
         onPopOut={onPopOut}
         onCollapse={onCollapse}
+        // POO-368 rule 02: the popout Row 1 end = ＋ + 「放回主窗口」 (the
+        // return button moved here from the nav row's trailing slot).
+        onReturnToSidebar={onReturnToSidebar}
         onMoveTab={onMoveTab}
         onTakeOver={onTakeOver}
         onHandBack={onHandBack}
@@ -188,7 +174,6 @@ export function BrowserAreaChrome({
         onStopLoading={onStopLoading ? handleStopLoading : undefined}
         onNavigate={onNavigate ? handleNavigate : undefined}
         onPickElement={onPickElement ? handlePickElement : undefined}
-        trailingSlot={returnToSidebarSlot}
         onPinCanvas={onPinCanvas ? handlePinCanvas : undefined}
         onRefreshCanvas={onRefreshCanvas ? handleRefreshCanvas : undefined}
         onSaveCanvasToSpace={onSaveCanvasToSpace ? handleSaveCanvasToSpace : undefined}

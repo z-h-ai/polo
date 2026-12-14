@@ -13,9 +13,10 @@
  * the IPC sender — the carrier. Moving an area in or out of this window is the
  * existing detach/embed machinery on the SAME WebContents (Spec D6).
  *
- * The 「收回右栏」 button (top right) returns the area to the pane; the
- * carrier window's own close button lands on the same Main path (Spec D6:
- * closing = the browser returns to the right pane). Menu accelerators that
+ * The 「放回主窗口」 button (the tab strip's Row 1 end, POO-368 rule 02)
+ * returns the area to the pane; the carrier window's own close button lands
+ * on the same Main path (Spec D6: closing = the browser returns to the right
+ * pane). Menu accelerators that
  * belong to the MAIN window (⌘N / ⌘, / ⌘/) are forwarded by Main — the carrier
  * never answers them itself (Plan decision G).
  *
@@ -254,17 +255,11 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
         onActivateTab={(tabId) => void sync.activateTab(sessionId, tabId)}
         onCloseTab={(tabId) => void sync.closeTab(sessionId, tabId)}
         onOpenNewTab={() => void sync.openNewTab(sessionId)}
-        // Already carried: the strip's 「弹出」 is inert in the carrier (the
-        // return path is the dedicated 「收回右栏」 button and the window close).
-        onPopOut={() => { /* the area is already in its standalone window */ }}
-        // r1 (review M2): the carrier's 「收起」 = RETURN + collapse — the
-        // window goes away AND the sidebar lands collapsed (tabs kept, entry
-        // chip). The old in-place setCollapsed had no visible effect here:
-        // the carrier does not render the pane, so nothing changed on screen.
-        onCollapse={() => {
-          void sync.returnToSidebar(sessionId)
-          void sync.setCollapsed(sessionId, true)
-        }}
+        // POO-368 rule 02: the popout strip's Row 1 end renders ONLY ＋ +
+        // 「放回主窗口」 — the return below replaces the old dead onPopOut
+        // and the return+collapse 「收起」 wiring (returnToSidebar ONLY, no
+        // setCollapsed — same as the window close).
+        onReturnToSidebar={() => void sync.returnToSidebar(sessionId)}
         // U4a r1: return the request promise — the strip rolls the optimistic
         // order back when it resolves to null.
         onMoveTab={(tabId, toIndex) => sync.moveTab(sessionId, tabId, toIndex)}
@@ -272,7 +267,6 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
         onHandBack={(sid) => void sync.handBack(sid)}
         onStopAgent={(sid) => void sync.stop(sid)}
         onPickElement={(tab) => pickElement(tab.id)}
-        onReturnToSidebar={() => void sync.returnToSidebar(sessionId)}
         navRowHandleRef={navRowHandleRef}
       />
       <div className="relative flex min-h-0 flex-1 flex-col">

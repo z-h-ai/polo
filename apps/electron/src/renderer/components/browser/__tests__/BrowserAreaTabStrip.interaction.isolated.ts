@@ -1165,6 +1165,39 @@ describe('POO-323: the tab strip row shares one geometry with the nav row (brows
   })
 })
 
+describe('POO-368 rule 02: host-conditional row-end actions', () => {
+  it('popout: Row 1 renders ＋ + 「放回主窗口」 only — no 「弹出」/「收起」, the return testid moved here from the nav row', () => {
+    const calls: string[] = []
+    mountStrip(createStore(), {
+      host: 'popout',
+      onReturnToSidebar: () => calls.push('return'),
+    })
+
+    const returnBtn = screen.getByTestId('browser-area-return-to-sidebar')
+    expect(returnBtn.getAttribute('aria-label')).toBe('browserArea.window.return')
+    expect(returnBtn.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.popOut' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.collapse' })).toBeNull()
+
+    fireEvent.click(returnBtn)
+    expect(calls).toEqual(['return'])
+  })
+
+  it('popout without onReturnToSidebar renders no return button either', () => {
+    mountStrip(createStore(), { host: 'popout' })
+    expect(screen.queryByTestId('browser-area-return-to-sidebar')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.popOut' })).toBeNull()
+  })
+
+  it('sidebar: the ＋ / 弹出 / 收起 trio stays and no return button renders', () => {
+    mountStrip(createStore(), { onReturnToSidebar: () => {} })
+    for (const label of ['browserArea.tabStrip.newTab', 'browserArea.tabStrip.popOut', 'browserArea.tabStrip.collapse']) {
+      expect(screen.getByRole('button', { name: label })).toBeTruthy()
+    }
+    expect(screen.queryByTestId('browser-area-return-to-sidebar')).toBeNull()
+  })
+})
+
 describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
   const entryProps = (overrides: Record<string, unknown> = {}) => ({
     hasArea: true,
@@ -1290,6 +1323,22 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(toastCalls.error).toBeUndefined()
   })
 
+  it('POO-368 rule 01: the pick entry is a PURE icon in the row-end geometry — no text label, idle tooltip/aria stays 「选择网页元素」', () => {
+    render(createElement(BrowserAreaNavRow, navProps() as any))
+    const pick = screen.getByTestId('browser-area-pick-element')
+    // HeaderIconButton geometry: the same h-7 w-6 box + rounded-[4px] as the
+    // strip's row-end icons (one right edge), armed tint swapped in below.
+    expect(pick.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
+    expect(pick.className).toContain('rounded-[4px]')
+    expect(pick.className).not.toContain('rounded-[6px]')
+    // the label lives in the tooltip/aria only — the button shows the icon
+    expect(pick.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
+    expect(pick.getAttribute('title')).toBeNull()
+    expect(pick.textContent).not.toContain('browserPane.sidebar.pickElement')
+    expect(pick.getAttribute('aria-pressed')).toBe('false')
+    expect(pick.className).not.toContain('bg-primary/10')
+  })
+
   it('「选择网页元素」 is wired: the default path arms the picker with the target session and clicking again disarms (r1 M2)', async () => {
     const store = createStore()
     render(createElement(Provider, { store }, createElement(BrowserAreaNavRow, navProps({ sessionId: 'sess-1' }) as any)))
@@ -1303,6 +1352,11 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(armed?.instanceId).toBe('t1')
     expect(armed?.targetSessionId).toBe('sess-1')
     expect(pickButton.getAttribute('aria-pressed')).toBe('true')
+    // POO-368 rule 01: armed keeps the primary tint and switches the
+    // tooltip/aria to the picking-active prompt (the previously unused key)
+    expect(pickButton.className).toContain('bg-primary/10')
+    expect(pickButton.className).toContain('text-primary')
+    expect(pickButton.getAttribute('aria-label')).toBe('browserPane.sidebar.pickingActive')
 
     // second click cancels
     fireEvent.click(pickButton)
@@ -1312,6 +1366,9 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
       { name: 'setElementPicking', args: ['t1', false, undefined] },
     ])
     expect(store.get(activeElementPickingAtom)).toBeNull()
+    // disarmed → the idle label and the plain look return
+    expect(pickButton.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
+    expect(pickButton.className).not.toContain('bg-primary/10')
   })
 
   it('「选择网页元素」 defers to onPickElement when the caller provides it', () => {

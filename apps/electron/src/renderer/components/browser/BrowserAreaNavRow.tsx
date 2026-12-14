@@ -33,11 +33,16 @@
  * trigger no longer stopPropagation()s — SimpleDropdown's wrapper owns the
  * toggle).
  *
- * Element picking (Spec D1 / U4a r1 M2): the button is wired. With
- * `onPickElement` the caller owns the toggle; the DEFAULT path mirrors the
- * RightSidebarPane precedent — arm via `browserPane.setElementPicking(tab.id,
- * true, { targetSessionId })` and the `activeElementPickingAtom` (again on the
- * button disarms), with the area's conversation as the pick target.
+ * Element picking (Spec D1 / U4a r1 M2; POO-368 rule 01): the row-end entry
+ * is a PURE icon button in the HeaderIconButton geometry (h-7 w-6 +
+ * rounded-[4px]) — the text label moved into the tooltip/aria (idle =
+ * 「选择网页元素」). With `onPickElement` the caller owns the toggle; the
+ * DEFAULT path mirrors the RightSidebarPane precedent — arm via
+ * `browserPane.setElementPicking(tab.id, true, { targetSessionId })` and the
+ * `activeElementPickingAtom` (again on the button disarms), with the area's
+ * conversation as the pick target. While armed the button keeps the primary
+ * tint and its tooltip/aria switch to the picking-active prompt
+ * (`browserPane.sidebar.pickingActive`).
  *
  * Spec D8 graying (U4a r1 M3 semantics): `agentControlActive` means "the
  * assistant is operating ON THIS TAB" (callers pass the role-checked
@@ -150,12 +155,6 @@ export interface BrowserAreaNavRowProps {
    * true, { targetSessionId: sessionId })`; clicking again disarms.
    */
   onPickElement?: (tab: BrowserAreaTabInfo) => void
-  /**
-   * Extra control rendered at the row's right end (after the address bar and
-   * the pick-element entry). The U6 standalone window puts its 「收回右栏」
-   * button here; the sidebar passes nothing.
-   */
-  trailingSlot?: React.ReactNode
   /** POO-341 menu 「保存到本机」: the save-to-device audit+install flow. */
   onPinCanvas?: (tab: BrowserAreaTabInfo) => void
   /** POO-341 menu 「刷新」: reload this app's carrier page (guest to initial state). */
@@ -187,7 +186,6 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     onStopLoading,
     onNavigate,
     onPickElement,
-    trailingSlot,
     onPinCanvas,
     onRefreshCanvas,
     onSaveCanvasToSpace,
@@ -292,6 +290,9 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     // button reflects the armed picker without waiting for a caller prop.
     const armedPicker = useAtomValue(activeElementPickingAtom)
     const armedHere = elementPicking || (tab != null && armedPicker?.instanceId === tab.id)
+    // POO-368 rule 01: the idle label stays 「选择网页元素」; while armed the
+    // SAME button switches its tooltip/aria to the cancel prompt.
+    const pickLabel = t(armedHere ? 'browserPane.sidebar.pickingActive' : 'browserPane.sidebar.pickElement')
 
     const pickElement = useCallback(() => guard(() => {
       if (!tab) return
@@ -384,25 +385,25 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
             className="h-auto min-w-0 flex-1 border-0 bg-transparent px-0 py-0"
             urlBarClassName="min-w-0"
             trailingContent={
-              <button
-                type="button"
-                aria-label={t('browserPane.sidebar.pickElement')}
+              // POO-368 rule 01 (Q1): the entry is a PURE icon button in the
+              // row-end HeaderIconButton geometry (h-7 w-6 + rounded-[4px] —
+              // the same box as the tab strip's row-end icons, one right
+              // edge); the armed state keeps the primary tint and the
+              // tooltip/aria switch to the picking-active prompt (the
+              // previously unused `browserPane.sidebar.pickingActive`).
+              <HeaderIconButton
+                icon={<MousePointerClick className="size-3.5" aria-hidden="true" />}
+                tooltip={pickLabel}
+                aria-label={pickLabel}
                 aria-pressed={armedHere}
                 disabled={agentControlActive}
                 onClick={pickElement}
                 data-testid="browser-area-pick-element"
                 className={cn(
-                  'flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5',
-                  'text-[12px] text-muted-foreground transition-colors',
-                  'hover:bg-foreground/[0.04] hover:text-foreground',
-                  'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                  'disabled:pointer-events-none disabled:opacity-40',
-                  elementPicking && 'bg-primary/10 text-primary',
+                  BROWSER_AREA_TRAILING_ICON_CLASSNAME,
+                  armedHere && 'bg-primary/10 text-primary',
                 )}
-              >
-                <MousePointerClick className="size-3.5" aria-hidden="true" />
-                <span>{t('browserPane.sidebar.pickElement')}</span>
-              </button>
+              />
             }
           />
         ) : tab ? (
@@ -460,7 +461,6 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
         ) : (
           <div className="h-7 flex-1" data-testid="browser-area-nav-empty" />
         )}
-        {trailingSlot}
       </div>
     )
   },
