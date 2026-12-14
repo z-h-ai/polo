@@ -2472,6 +2472,7 @@
   "projectContext.library.emptyHint": "上传第一个文件，让团队在这里找到它。",
   "projectContext.library.emptyHintMerged": "上传第一个文件，或在对话里沉淀事实，让团队在这里找到它们。",
   "projectContext.library.emptyHintMergedPersonal": "上传第一个文件，或在对话里沉淀事实，把资料放进项目。",
+  "projectContext.library.emptyHintMergedReadOnly": "项目文件与事实由管理员维护，上传与沉淀请找管理员。",
   "projectContext.library.emptyHintPersonal": "上传第一个文件，把资料放进项目。",
   "projectContext.library.emptyTitle": "还没有项目文件",
   "projectContext.library.emptyTitleMerged": "还没有文件和事实",

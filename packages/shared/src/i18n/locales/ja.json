@@ -2472,6 +2472,7 @@
   "projectContext.library.emptyHint": "最初のファイルをアップロードして、チーム全員がここで見つけられるようにしましょう。",
   "projectContext.library.emptyHintMerged": "最初のファイルをアップロードしたり、会話からファクトを保存すると、チーム全員がここで見つけられます。",
   "projectContext.library.emptyHintMergedPersonal": "最初のファイルをアップロードしたり、会話からファクトを保存したりして、資料をプロジェクトに入れましょう。",
+  "projectContext.library.emptyHintMergedReadOnly": "このプロジェクトのファイルとファクトは管理者が管理しています。アップロードや保存は管理者に依頼してください。",
   "projectContext.library.emptyHintPersonal": "最初のファイルをアップロードして、資料をプロジェクトに入れましょう。",
   "projectContext.library.emptyTitle": "プロジェクトファイルはまだありません",
   "projectContext.library.emptyTitleMerged": "ファイルとファクトはまだありません",

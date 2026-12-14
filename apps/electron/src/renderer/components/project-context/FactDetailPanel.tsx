@@ -301,6 +301,11 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
             // POO-261 review fix (F11): compact mode passes only onBack — the
             // cancel exit must not be a dead button there.
             onCancel={() => (onClose ?? onBack)?.()}
+            // POO-358 review round 4 (缺陷 1+2): the CREATE save rides the
+            // same refreshed-answer classifier as every other write — a
+            // policy-refused save shows the judged copy here and the page
+            // behind flips read-only via the store's write-through.
+            onWriteForbidden={onWriteForbidden}
           />
         </div>
         {confirmElement}

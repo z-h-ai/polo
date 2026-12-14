@@ -2472,6 +2472,7 @@
   "projectContext.library.emptyHint": "Lade die erste Datei hoch, damit das Team sie hier findet.",
   "projectContext.library.emptyHintMerged": "Lade die erste Datei hoch oder destilliere Fakten aus Gesprächen, damit das Team sie hier findet.",
   "projectContext.library.emptyHintMergedPersonal": "Lade die erste Datei hoch oder destilliere Fakten aus Gesprächen, um deine Materialien ins Projekt zu legen.",
+  "projectContext.library.emptyHintMergedReadOnly": "Dateien und Fakten in diesem Projekt pflegen die Projektmanager — bitte einen Projektmanager zum Hochladen oder Ablegen.",
   "projectContext.library.emptyHintPersonal": "Lade die erste Datei hoch, um deine Materialien ins Projekt zu legen.",
   "projectContext.library.emptyTitle": "Noch keine Projektdateien",
   "projectContext.library.emptyTitleMerged": "Noch keine Dateien oder Fakten",

@@ -1342,8 +1342,17 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                 <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
                   <Icons.FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
                   <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitleMerged')}</p>
+                  {/* POO-358 review round 4 (缺陷 5): a viewer WITHOUT the
+                      write permission gets the neutral read-only hint — the
+                      upload/distill guidance would steer an impossible
+                      action. The write-guidance buttons below stay
+                      canShare-gated (never render here). */}
                   <p className="text-[12px] text-muted-foreground">
-                    {isPersonalSpace ? t('projectContext.library.emptyHintMergedPersonal') : t('projectContext.library.emptyHintMerged')}
+                    {!canShare
+                      ? t('projectContext.library.emptyHintMergedReadOnly')
+                      : isPersonalSpace
+                        ? t('projectContext.library.emptyHintMergedPersonal')
+                        : t('projectContext.library.emptyHintMerged')}
                   </p>
                   {canShare && (isPersonalSpace || libraryReady) && (
                     <Button className="mt-1 h-8 gap-1.5 px-3 text-[12px]" onClick={() => setUploadOpen(true)} data-testid="pc-empty-upload">

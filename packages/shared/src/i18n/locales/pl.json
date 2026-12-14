@@ -2478,6 +2478,7 @@
   "projectContext.library.emptyHint": "Wgraj pierwszy plik, aby cały zespół mógł go tu znaleźć.",
   "projectContext.library.emptyHintMerged": "Wgraj pierwszy plik lub zachowaj fakty z rozmów, aby cały zespół mógł je tu znaleźć.",
   "projectContext.library.emptyHintMergedPersonal": "Wgraj pierwszy plik lub zachowaj fakty z rozmów, aby umieścić swoje materiały w projekcie.",
+  "projectContext.library.emptyHintMergedReadOnly": "Pliki i fakty w tym projekcie prowadzą menedżerowie — poproś menedżera o przesłanie lub zapisanie.",
   "projectContext.library.emptyHintPersonal": "Wgraj pierwszy plik, aby umieścić swoje materiały w projekcie.",
   "projectContext.library.emptyTitle": "Nie ma jeszcze plików projektu",
   "projectContext.library.emptyTitleMerged": "Nie ma jeszcze plików ani faktów",

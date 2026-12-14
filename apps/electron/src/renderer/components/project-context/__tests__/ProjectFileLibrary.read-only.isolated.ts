@@ -175,6 +175,8 @@ interface ReadOnlyHarness {
   uploadFailuresLeft: number
   dialogPaths: string[][]
   fileBodies: Record<string, Uint8Array>
+  createEntryCalls: number
+  createEntryFailuresLeft: number
 }
 
 function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness {
@@ -194,6 +196,8 @@ function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness 
     uploadFailuresLeft: 0,
     dialogPaths: [],
     fileBodies: {},
+    createEntryCalls: 0,
+    createEntryFailuresLeft: 0,
     ...overrides,
   }
   const entryById = (id: unknown) => harness.entries.find((candidate) => candidate.id === id)
@@ -265,6 +269,18 @@ function makeHarness(overrides: Partial<ReadOnlyHarness> = {}): ReadOnlyHarness 
         return { asset: assetFixture({ id: String(input.assetId) }) }
       },
       pcRelatedEntries: async () => ({ related: [] }),
+      pcCreateEntry: async (input: Record<string, unknown>) => {
+        harness.createEntryCalls += 1
+        void input
+        if (harness.createEntryFailuresLeft > 0) {
+          harness.createEntryFailuresLeft -= 1
+          // The policy switch landed admin-side: the fresh capability read
+          // that follows the refusal answers the NEW verdict.
+          harness.caps = { ...harness.caps, canShare: false }
+          throw Object.assign(new Error('policy refuses'), { code: 'pc_forbidden' })
+        }
+        return { entry: entryFixture({ id: 'e-new', revision: 1, version: 1 }) }
+      },
     },
   })
   return harness
@@ -558,6 +574,63 @@ describe('ProjectFileLibrary policy convergence (POO-358 / PFC-09 + PFC-10)', ()
     await waitFor(() => expect(dialogError.textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden')))
     await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
     expect(screen.getByTestId('pc-readonly-notice')).toBeTruthy()
+  })
+
+  // Review round 4 (缺陷 1+2): the CREATE-FACT save path — the last write
+  // path off the classifier. A stale-everyone member opens 新建事实, saves,
+  // and the pc_forbidden shows the PRECISE policy copy in the drawer while
+  // the page behind flips read-only.
+  it('a refused CREATE-FACT save shows the precise policy copy in the editor and flips the page read-only', async () => {
+    const harness = makeHarness()
+    harness.caps = { ...harness.caps, canShare: true }
+    harness.createEntryFailuresLeft = 1
+    renderLibrary(harness)
+    await waitFor(() => expect(screen.getByTestId('pc-upload-button')).toBeTruthy())
+
+    // Open the 新建事实 editor and fill title + body.
+    fireEvent.click(screen.getByTestId('pc-facts-new'))
+    await waitFor(() => expect(screen.getByTestId('pc-entry-editor')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('pc-entry-title-input'), { target: { value: '新事实' } })
+    fireEvent.change(screen.getByTestId('pc-entry-body-input'), { target: { value: '内容正文' } })
+
+    const capabilitiesBeforeSave = harness.listCapabilitiesCalls
+    fireEvent.click(screen.getByTestId('pc-entry-save'))
+
+    // The editor's error face names the POLICY, never the generic
+    // no-permission facts copy.
+    const editorError = await screen.findByTestId('pc-entry-error')
+    await waitFor(() => expect(editorError.textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden')))
+    expect(editorError.textContent).not.toContain(i18n.t('projectContext.errors.forbidden'))
+    // The refusal forced a FRESH capability read, and its canShare=false
+    // answer flipped the page behind the editor — no reload.
+    expect(harness.createEntryCalls).toBe(1)
+    expect(harness.listCapabilitiesCalls).toBeGreaterThan(capabilitiesBeforeSave)
+    await waitFor(() => expect(screen.queryByTestId('pc-upload-button')).toBeNull())
+    expect(screen.getByTestId('pc-readonly-notice')).toBeTruthy()
+  })
+
+  // Review round 4 (缺陷 5): the EMPTY state for a viewer without the write
+  // permission is neutral — no upload/distill guidance, no write controls.
+  it('the read-only empty state carries the neutral hint and NO write-guidance controls', async () => {
+    const harness = makeHarness({ assets: [], entries: [] })
+    renderLibrary(harness)
+    await waitFor(() => expect(screen.getByTestId('pc-empty')).toBeTruthy())
+
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMergedReadOnly'))
+    expect(screen.getByTestId('pc-empty').textContent).not.toContain(i18n.t('projectContext.library.emptyHintMerged'))
+    expect(screen.queryByTestId('pc-empty-upload')).toBeNull()
+    expect(screen.queryByTestId('pc-empty-new-fact')).toBeNull()
+    cleanup()
+
+    // Writable regression guard: the same empty library for a canShare
+    // viewer keeps the upload/distill guidance and its two entry buttons.
+    const writable = makeHarness({ assets: [], entries: [] })
+    writable.caps = { ...writable.caps, canShare: true }
+    renderLibrary(writable)
+    await waitFor(() => expect(screen.getByTestId('pc-empty')).toBeTruthy())
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintMerged'))
+    expect(screen.getByTestId('pc-empty-upload')).toBeTruthy()
+    expect(screen.getByTestId('pc-empty-new-fact')).toBeTruthy()
   })
 
   it('PFC-10: invalidation + refetch on the SAME mount restores the write entries when the policy returns to everyone', async () => {

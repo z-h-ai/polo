@@ -2472,6 +2472,7 @@
   "projectContext.library.emptyHint": "Sube el primer archivo para que todo el equipo lo encuentre aquí.",
   "projectContext.library.emptyHintMerged": "Sube el primer archivo o destila hechos de las conversaciones para que todo el equipo los encuentre aquí.",
   "projectContext.library.emptyHintMergedPersonal": "Sube el primer archivo o destila hechos de las conversaciones para guardar tus materiales en el proyecto.",
+  "projectContext.library.emptyHintMergedReadOnly": "Los gestores del proyecto mantienen los archivos y hechos de este proyecto; pídele a uno que suba o guarde.",
   "projectContext.library.emptyHintPersonal": "Sube el primer archivo para guardar tus materiales en el proyecto.",
   "projectContext.library.emptyTitle": "Aún no hay archivos de proyecto",
   "projectContext.library.emptyTitleMerged": "Aún no hay archivos ni hechos",

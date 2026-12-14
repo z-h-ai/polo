@@ -2472,6 +2472,7 @@
   "projectContext.library.emptyHint": "Töltsd fel az első fájlt, hogy a csapat itt megtalálja.",
   "projectContext.library.emptyHintMerged": "Töltsd fel az első fájlt, vagy vonj ki tényeket a beszélgetésekből, hogy a csapat itt megtalálja őket.",
   "projectContext.library.emptyHintMergedPersonal": "Töltsd fel az első fájlt, vagy vonj ki tényeket a beszélgetésekből, hogy az anyagok a projektbe kerüljenek.",
+  "projectContext.library.emptyHintMergedReadOnly": "A projekt fájljait és tényeit a projektmenedzserek kezelik — feltöltéshez vagy mentéshez kérj egy projektmenedzsert.",
   "projectContext.library.emptyHintPersonal": "Töltsd fel az első fájlt, hogy az anyagok a projektbe kerüljenek.",
   "projectContext.library.emptyTitle": "Még nincsenek projektfájlok",
   "projectContext.library.emptyTitleMerged": "Még nincsenek fájlok vagy tények",

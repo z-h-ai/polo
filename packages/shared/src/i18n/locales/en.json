@@ -2472,6 +2472,7 @@
   "projectContext.library.emptyHint": "Upload the first file so the whole team can find it here.",
   "projectContext.library.emptyHintMerged": "Upload the first file or distill facts from conversations so the whole team can find them here.",
   "projectContext.library.emptyHintMergedPersonal": "Upload the first file or distill facts from conversations to put your materials in the project.",
+  "projectContext.library.emptyHintMergedReadOnly": "Files and facts in this project are maintained by project managers — ask one to upload or deposit them.",
   "projectContext.library.emptyHintPersonal": "Upload the first file to put your materials in the project.",
   "projectContext.library.emptyTitle": "No project files yet",
   "projectContext.library.emptyTitleMerged": "No files or facts yet",
