@@ -11499,7 +11499,7 @@ export class SessionManager implements ISessionManager {
       // meaningful on a project turn; everything else keeps the writable
       // default so non-project consumers never change.
       const projectFilesWritableNow = allowProjectContextNow && managed.productSpaceId && managed.projectId
-        ? await probeProjectFilesWritable(managed.productSpaceId, managed.projectId)
+        ? await probeProjectFilesWritable(managed.productSpaceId, managed.projectId, managed.accountId)
         : true
       if (agent.projectFilesWritable !== projectFilesWritableNow) {
         agent.projectFilesWritable = projectFilesWritableNow

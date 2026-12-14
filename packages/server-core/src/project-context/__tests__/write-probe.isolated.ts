@@ -5,6 +5,7 @@ import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import {
   chatTransferUploadOneFile,
   invalidateProjectFilesWritable,
+  PC_WRITE_PROBE_FAILURE_TTL_MS,
   probeProjectFilesWritable,
   resetProjectContextActiveProductSpaceReaderForTests,
   resetProjectContextAdminForTests,
@@ -133,7 +134,7 @@ describe('probeProjectFilesWritable (POO-358 rule 17)', () => {
     expect(calls).toBe(3)
   })
 
-  it('a probe FAILURE answers WRITABLE and is never cached', async () => {
+  it('a probe FAILURE answers WRITABLE with a SHORT negative cache (review fix m3); recovery lands the real verdict', async () => {
     let fail = true
     let calls = 0
     setProjectContextAdminForTests({
@@ -144,16 +145,56 @@ describe('probeProjectFilesWritable (POO-358 rule 17)', () => {
       },
     } as never)
 
-    // Fail-open at the visibility layer: the admin re-judges every call.
-    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
-    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
-    expect(calls).toBe(2)
+    // Time shim for the negative-cache TTL arithmetic (restored below).
+    const realNow = Date.now
+    let clockSkewMs = 0
+    Date.now = () => realNow() + clockSkewMs
 
-    // Recovery lands the real verdict (the failures were never cached).
-    fail = false
-    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
-    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
-    expect(calls).toBe(3)
+    try {
+      // Fail-open at the visibility layer: the admin re-judges every call.
+      expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+      // Review fix (m3): within the SHORT failure TTL the fail-open verdict
+      // is shared — a burst of sends while the admin is down pays ONE
+      // timeout, not one per turn.
+      expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+      expect(calls).toBe(1)
+
+      // Past the failure TTL the negative cache is gone: the outage answer
+      // never hardened into a long-lived verdict, the wire is re-asked (and
+      // still fails → still writable, re-cached for another short TTL).
+      clockSkewMs = PC_WRITE_PROBE_FAILURE_TTL_MS + 1
+      expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+      expect(calls).toBe(2)
+
+      // Recovery lands the real verdict.
+      fail = false
+      clockSkewMs = 2 * (PC_WRITE_PROBE_FAILURE_TTL_MS + 1)
+      expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+      expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+      expect(calls).toBe(3)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  // POO-358 review fix (m1): the probe cache partitions per account — a
+  // second account in the same trusted process never adopts the first one's
+  // still-fresh verdict.
+  it('the cache is keyed per ACCOUNT: another account re-reads', async () => {
+    let calls = 0
+    setProjectContextAdminForTests({
+      capabilities: async () => {
+        calls += 1
+        return { ...CAPS_BASE, canShare: false }
+      },
+    } as never)
+
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID, ACCOUNT_ID)).toBe(false)
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID, ACCOUNT_ID)).toBe(false)
+    expect(calls).toBe(1)
+    // A different account is a different key: one fresh wire read.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID, 'account-other')).toBe(false)
+    expect(calls).toBe(2)
   })
 })
 
@@ -172,8 +213,10 @@ describe('chatTransferUploadOneFile policy refusal (POO-358 rule 18)', () => {
       },
     } as never)
 
-    // Warm the probe with the STALE everyone-editable verdict...
-    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    // Warm the probe with the STALE everyone-editable verdict — under the
+    // trusted account's key, exactly like the per-turn production probe
+    // (review fix m1).
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID, ACCOUNT_ID)).toBe(true)
     canShare = false
     // ...the upload is refused with the precise reason...
     const result = await chatTransferUploadOneFile(makeDeps(), ctx(), {
@@ -191,7 +234,7 @@ describe('chatTransferUploadOneFile policy refusal (POO-358 rule 18)', () => {
       expect(result.reason).toBe('no_write_permission')
     }
     // ...and the stale verdict is gone: the next probe reads the NEW policy.
-    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID, ACCOUNT_ID)).toBe(false)
   })
 
   it('a pc_validation_error refusal keeps the generic service_unavailable mapping', async () => {
