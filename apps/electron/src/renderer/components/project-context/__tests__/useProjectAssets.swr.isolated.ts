@@ -862,6 +862,87 @@ describe('useProjectAssets FIX7 regressions (定点复核 F-B a/b/c, F-C, F-D, F
     expect(trashCalls).toBe(1)
   })
 
+  // FIX9 (POO-368 修复批九): the U6 harness reported a "write → immediately
+  // enter trash strands the trash view" regression. Hook-level, that order is
+  // provably safe — a bookmark write bumps ONLY the active key's epoch (F-A),
+  // the trash read's stamp is untouched, and refreshTrash clears its loading
+  // face in a finally on EVERY apply path. These two cases pin the exact
+  // reported order (写→立刻切 trash, with and without the write's coalesced
+  // reconcile still in flight) so a future epoch/compensation change cannot
+  // silently break it. (The real-app symptom was attributed to the harness
+  // resolving testids against an INACTIVE kept-alive library copy — see the
+  // FIX9 report; the hook never stalls.)
+  it('FIX9: a write followed IMMEDIATELY by entering trash still lands the trash first load (no stranded loading face)', async () => {
+    const trashGate = deferred<Record<string, unknown>>()
+    let trashCalls = 0
+    const { handles } = mountSwrHarness({
+      list: (input) => {
+        if (input.view === 'trash') {
+          trashCalls += 1
+          if (trashCalls === 1) return trashGate.promise
+          return listResponse([assetRow('t-2')])
+        }
+        return listResponse([assetRow('a-1'), assetRow('a-2')])
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // The bookmark write lands, then the user enters trash in the SAME
+    // window — the write's coalesced mutation revalidate is still armed when
+    // the trash first load goes out.
+    act(() => { handles.result?.upsertAsset(assetRow('a-1-ok') as never) })
+    await act(async () => { handles.result?.setView('trash') })
+
+    // The trash wire answers ok with one row; the slot must render it and
+    // clear its loading face.
+    trashGate.resolve(listResponse([assetRow('t-1')]))
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.trashAssets.map((row) => row.id)).toEqual(['t-1'])
+    expect(handles.result?.trashLoading).toBe(false)
+    expect(trashCalls).toBe(1)
+  })
+
+  it('FIX9 b: the write→trash flip while the write reconcile is STILL IN FLIGHT', async () => {
+    const reconcileGate = deferred<Record<string, unknown>>()
+    const trashGate = deferred<Record<string, unknown>>()
+    let trashCalls = 0
+    let hangNextActive = false
+    const { handles, listCalls } = mountSwrHarness({
+      list: (input) => {
+        if (input.view === 'trash') {
+          trashCalls += 1
+          if (trashCalls === 1) return trashGate.promise
+          return listResponse([assetRow('t-2')])
+        }
+        if (hangNextActive) {
+          hangNextActive = false
+          return reconcileGate.promise
+        }
+        return listResponse([assetRow('a-1'), assetRow('a-2')])
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    act(() => { handles.result?.upsertAsset(assetRow('a-1-ok') as never) })
+    // The write's coalesced revalidate fires (0ms timer) and HANGS on the
+    // wire; the user enters trash while it flies.
+    hangNextActive = true
+    await act(async () => { await sleep(20) })
+    expect(listCalls.filter((c) => c.view !== 'trash').length).toBe(2)
+    expect(listCalls.some((c) => c.view === 'trash')).toBe(false)
+    await act(async () => { handles.result?.setView('trash') })
+    expect(handles.result?.trashLoading).toBe(true)
+
+    // The reconcile lands FIRST, then the trash wire answers ok.
+    reconcileGate.resolve(listResponse([assetRow('a-1-ok'), assetRow('a-2')]))
+    await act(async () => {})
+    trashGate.resolve(listResponse([assetRow('t-1')]))
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.trashAssets.map((row) => row.id)).toEqual(['t-1'])
+    expect(handles.result?.trashLoading).toBe(false)
+    expect(trashCalls).toBe(1)
+  })
+
   it('F-B: a trash first-load discarded by the account reset compensates with one refreshTrash (no rows, no cache)', async () => {
     const trashGate = deferred<Record<string, unknown>>()
     const trashGate2 = deferred<Record<string, unknown>>()
