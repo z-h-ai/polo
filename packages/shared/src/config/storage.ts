@@ -26,8 +26,12 @@ import type { PermissionMode } from '../agent/mode-manager.ts';
 import type { ThinkingLevel } from '../agent/thinking-levels.ts';
 import { isValidThinkingLevel, normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import { parsePermissionMode, PERMISSION_MODE_ORDER } from '../agent/mode-types.ts';
-import { type ConfigDefaults } from './config-defaults-schema.ts';
+import { type ConfigDefaults, type ContextOnDemandSetting } from './config-defaults-schema.ts';
 import { isValidThemeFile } from './validators.ts';
+
+// POO-354: the tri-state on-demand setting flows to consumers through this
+// module (config/index.ts re-exports storage with `export *`).
+export type { ContextOnDemandSetting };
 
 // Re-export CONFIG_DIR for convenience (centralized in paths.ts)
 export { CONFIG_DIR } from './paths.ts';
@@ -116,12 +120,15 @@ export interface StoredConfig {
   // Prompt caching & context
   extendedPromptCache?: boolean;  // Use 1h prompt cache TTL instead of 5m (default: false)
   enable1MContext?: boolean;  // Enable 1M context window for supported models (default: false — opt-in; requires Anthropic Tier 4+)
-  // Context slimming (POO-346 / POO-351). In v0.61.0, `contextStablePrefix`
-  // ships enabled by default; `contextOnDemand` ships opt-in (default false)
-  // per the POO-346 per-scenario cache gate across cache-reporting providers.
-  // User config overrides the bundled config-defaults.json values.
+  // Context slimming (POO-346 / POO-351 / POO-354). `contextStablePrefix`
+  // ships enabled by default since v0.61.0. `contextOnDemand` shipped opt-in
+  // (false) in v0.61.0 per the POO-346 per-scenario cache gate; since v0.62.0
+  // the bundled default is the tri-state 'auto' (provider-aware routing:
+  // verified DeepSeek on, GLM/unverified fail-closed). A user-written
+  // true/false/'auto' overrides the bundled config-defaults.json value; a
+  // corrupt value fails closed via getContextOnDemandSetting().
   contextStablePrefix?: boolean;  // Pi: keep prompt prefix byte-stable across user turns (default: true)
-  contextOnDemand?: boolean;  // Pi: load session tool schemas and skill catalogs on demand (default: false — opt-in)
+  contextOnDemand?: ContextOnDemandSetting;  // Pi: on-demand session tools/skills — true|false|'auto' (default 'auto', see getContextOnDemandSetting)
   // Token optimization
   rtkEnabled?: boolean;  // Route Bash commands through rtk to compress tool output (default: false). https://github.com/rtk-ai/rtk
   // Network proxy
@@ -207,10 +214,12 @@ const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     keepAwakeWhileRunning: false,
     richToolDescriptions: true,
     extendedPromptCache: false,
-    // POO-346 / POO-351: v0.61.0 defaults — stable prefix enabled by default;
-    // on-demand loading ships opt-in per the POO-346 per-scenario cache gate.
+    // POO-346 / POO-351 / POO-354: stable prefix enabled by default since
+    // v0.61.0; on-demand loading shipped opt-in in v0.61.0 and defaults to the
+    // tri-state 'auto' (verified DeepSeek on, GLM/unverified fail-closed)
+    // since v0.62.0. Mirrors the bundled config-defaults.json.
     contextStablePrefix: true,
-    contextOnDemand: false,
+    contextOnDemand: 'auto',
     browserToolEnabled: true,
     adminUrl: 'https://polo-admin.z-h-ai.com/',
     allowRemoteEvaluate: true,
@@ -762,17 +771,63 @@ export function getContextStablePrefixEnabled(): boolean {
 }
 
 /**
- * Get whether on-demand context loading (POO-349 / POO-350) is enabled.
- * Bundled default is false (opt-in) in v0.61.0 per the POO-346 release gate;
- * user config overrides the bundled config-defaults.json value.
+ * Parse a raw config value into the POO-354 tri-state on-demand setting (pure).
+ *
+ * Only the exact valid values pass through: `true`, `false`, `'auto'`.
+ * Everything else — legacy/coerced shapes like `"true"`, `"false"`, `"AUTO"`,
+ * `1`, `0`, `null`, objects — returns `undefined` so callers can fail closed
+ * instead of silently enabling a provider-unsafe default.
  */
-export function getContextOnDemandEnabled(): boolean {
+export function parseContextOnDemandSetting(raw: unknown): ContextOnDemandSetting | undefined {
+  if (raw === true || raw === false || raw === 'auto') return raw;
+  return undefined;
+}
+
+/**
+ * Get the POO-354 tri-state on-demand context setting.
+ *
+ * Resolution order:
+ * 1. A user-written `contextOnDemand` in `~/.polo-ai/config.json` that parses
+ *    as a valid tri-state (`true` / `false` / `'auto'`) wins outright.
+ * 2. A user-written value that does NOT parse (corrupt/hand-edited config)
+ *    fails CLOSED to `false` — it never falls through to the bundled default,
+ *    so a typo can never silently enable on-demand loading on GLM.
+ * 3. Otherwise the bundled config-defaults.json value applies (v0.62.0:
+ *    `'auto'` — provider-aware routing, see
+ *    `resolveContextOnDemandForModel` in pi-agent.ts; DeepSeek verified
+ *    auto-on, GLM/unverified fail-closed). An unparseable bundled value also
+ *    fails closed to `false`.
+ */
+export function getContextOnDemandSetting(): ContextOnDemandSetting {
   const config = loadStoredConfig();
-  if (config?.contextOnDemand !== undefined) {
-    return config.contextOnDemand;
+  if (
+    config !== null && config !== undefined
+    && Object.hasOwn(config, 'contextOnDemand')
+    && config.contextOnDemand !== undefined
+  ) {
+    const parsed = parseContextOnDemandSetting(config.contextOnDemand);
+    if (parsed !== undefined) return parsed;
+    // Fail closed on corrupt user values — NEVER fall through to 'auto'.
+    debug(
+      '[config] Invalid contextOnDemand value in config.json, failing closed to false:',
+      config.contextOnDemand,
+    );
+    return false;
   }
   const defaults = loadConfigDefaults();
-  return defaults.defaults.contextOnDemand === true;
+  return parseContextOnDemandSetting(defaults.defaults.contextOnDemand) ?? false;
+}
+
+/**
+ * Get whether on-demand context loading (POO-349 / POO-350) is enabled.
+ *
+ * @deprecated POO-354 replaced the boolean switch with the tri-state
+ * `getContextOnDemandSetting()` — `'auto'` is provider-aware routing and this
+ * boolean view fails closed to `false` for it. Use
+ * `getContextOnDemandSetting()` + `resolveContextOnDemandForModel()` instead.
+ */
+export function getContextOnDemandEnabled(): boolean {
+  return getContextOnDemandSetting() === true;
 }
 
 /**

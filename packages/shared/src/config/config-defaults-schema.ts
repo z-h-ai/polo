@@ -8,6 +8,18 @@
 import type { PermissionMode } from '../agent/mode-manager.ts';
 import type { ThinkingLevel } from '../agent/thinking-levels.ts';
 
+/**
+ * POO-354: tri-state for on-demand context loading.
+ *
+ * - `true` / `false`: explicit user override — applied regardless of the
+ *   model/provider (subject only to the interceptor-API safety gate).
+ * - `'auto'` (bundled default since v0.62.0): provider-aware routing — only
+ *   verified first-party DeepSeek models on APIs the request interceptor
+ *   handles enable on-demand loading; everything else (GLM family, distilled
+ *   variants, Google/Bedrock, ...) fails closed to `false`.
+ */
+export type ContextOnDemandSetting = boolean | 'auto';
+
 export interface ConfigDefaults {
   version: string;
   description: string;
@@ -27,13 +39,17 @@ export interface ConfigDefaults {
      */
     contextStablePrefix?: boolean;
     /**
-     * POO-349 / POO-350: Pi loads session tool schemas and skill catalogs on
-     * demand (`load_tools`, stable `<skill_catalog>`). Ships opt-in (default
-     * false) in v0.61.0 per the POO-346 release gate (DeepSeek passes every
-     * per-scenario cache gate; GLM invalidates prompt cache on mid-turn tool
-     * expansion); user config overrides this.
+     * POO-349 / POO-350 / POO-354: Pi loads session tool schemas and skill
+     * catalogs on demand (`load_tools`, stable `<skill_catalog>`). v0.61.0
+     * shipped opt-in (false) per the POO-346 release gate (DeepSeek passes
+     * every per-scenario cache gate; GLM invalidates the prompt cache on
+     * mid-turn tool expansion). Since v0.62.0 the bundled default is `'auto'`:
+     * DeepSeek (verified auto-on) routes on, GLM and every unverified
+     * provider/model fail closed to `false`. A user-written `true`/`false`/
+     * `'auto'` overrides this; corrupt values fail closed via
+     * `getContextOnDemandSetting()`.
      */
-    contextOnDemand?: boolean;
+    contextOnDemand?: ContextOnDemandSetting;
     browserToolEnabled: boolean;
     generativeUiInlineEnabled: boolean;
     generativeUiCanvasEnabled: boolean;
