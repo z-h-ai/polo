@@ -136,7 +136,7 @@ import {
 } from '../protocol/project-context.ts';
 import {
   PROJECT_CONTRACT_VERSION,
-  PROJECT_CONTRACT_R3_QUERY_PARAM,
+  PROJECT_CONTRACT_R3_QUERY_VALUE,
   PROJECT_ERROR_CODES,
   AddProjectMembersInputSchema,
   CreateMyAppInputSchema,
@@ -826,7 +826,7 @@ function isTemporaryAdminWireFailure(error: unknown): boolean {
  */
 function contractQuerySuffix(contract?: 'r1' | 'r3'): string {
   return contract === 'r3'
-    ? `?clientProjectContract=${PROJECT_CONTRACT_R3_QUERY_PARAM}`
+    ? `?clientProjectContract=${PROJECT_CONTRACT_R3_QUERY_VALUE}`
     : '';
 }
 

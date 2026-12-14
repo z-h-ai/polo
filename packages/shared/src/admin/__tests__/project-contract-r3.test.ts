@@ -3,7 +3,7 @@ import {
   ListProjectsResponseNegotiatedSchema,
   ListProjectsResponseR3Schema,
   ListProjectsResponseSchema,
-  PROJECT_CONTRACT_R3_QUERY_PARAM,
+  PROJECT_CONTRACT_R3_QUERY_VALUE,
   PROJECT_CONTRACT_VERSION,
   PROJECT_CONTRACT_VERSION_R3,
   PROJECT_FILE_EDIT_POLICIES,
@@ -48,11 +48,11 @@ function r1Summary() {
 describe('poo205-contract-r3 constants', () => {
   it('pins the negotiation literal, the version literal and the policy vocabulary', () => {
     expect(PROJECT_CONTRACT_VERSION_R3).toBe('poo205-contract-r3')
-    expect(PROJECT_CONTRACT_R3_QUERY_PARAM).toBe('poo205-contract-r3')
+    expect(PROJECT_CONTRACT_R3_QUERY_VALUE).toBe('poo205-contract-r3')
     // The negotiated version literal IS the query parameter value — the admin
     // matches the parameter byte-for-byte (projectContractNegotiationOf only
     // answers r3 on the exact literal).
-    expect(PROJECT_CONTRACT_VERSION_R3).toBe(PROJECT_CONTRACT_R3_QUERY_PARAM)
+    expect(PROJECT_CONTRACT_VERSION_R3).toBe(PROJECT_CONTRACT_R3_QUERY_VALUE)
     expect([...PROJECT_FILE_EDIT_POLICIES]).toEqual(['everyone', 'managers'])
     // r1 zone untouched: the frozen version and the three-value role
     // vocabulary stay verbatim.

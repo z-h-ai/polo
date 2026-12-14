@@ -363,7 +363,7 @@ export const PROJECT_FILE_EDIT_POLICIES = ['everyone', 'managers'] as const
 export type ProjectFileEditPolicy = (typeof PROJECT_FILE_EDIT_POLICIES)[number]
 /** 客户端协商 r3 应答时发送的查询参数值（逐字匹配才协商；admin 端
  * `projectContractNegotiationOf` 只认这个字面量）。 */
-export const PROJECT_CONTRACT_R3_QUERY_PARAM = 'poo205-contract-r3'
+export const PROJECT_CONTRACT_R3_QUERY_VALUE = 'poo205-contract-r3'
 
 /** POL-379：项目成员命令可授予/设置的角色。两级化后 `owner` 退役并入
  * `manager`，不再可授予；词表保持三值（企业同事名册镜像企业角色，
