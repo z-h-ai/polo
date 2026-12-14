@@ -407,6 +407,50 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         }),
       ).toBe(false);
     });
+
+    // ----------------------------------------------------------
+    // POO-365: the folder card is always session-remember eligible — its
+    // "Always Allow" writes the FOLDER KEYS into the per-session folder
+    // memory, which the guard consults on the next call. Folder memory never
+    // touches the legacy command/domain whitelists.
+    // ----------------------------------------------------------
+    it('POO-365: local_folder_access is always session-remember eligible', () => {
+      expect(
+        permissionManager.canRememberForSession({
+          promptType: 'local_folder_access',
+          toolName: 'Read',
+          command: '~/Downloads/x.md',
+          baseCommand: permissionManager.getBaseCommand('~/Downloads/x.md'),
+        }),
+      ).toBe(true);
+      // Eligibility holds even with degenerate command metadata — the branch
+      // answers before the legacy target resolution is ever consulted.
+      expect(
+        permissionManager.canRememberForSession({
+          promptType: 'local_folder_access',
+          toolName: 'Bash',
+          command: '',
+          baseCommand: '',
+        }),
+      ).toBe(true);
+    });
+
+    it('POO-365: rememberFolder/isFolderRemembered round-trip and clear with the whitelists', () => {
+      expect(permissionManager.isFolderRemembered('~/Downloads')).toBe(false);
+      permissionManager.rememberFolder('~/Downloads');
+      expect(permissionManager.isFolderRemembered('~/Downloads')).toBe(true);
+      // Case-folded, normalized comparison (rule 05) — same folder, other spelling.
+      expect(permissionManager.isFolderRemembered('~/downloads')).toBe(true);
+
+      // Rule 05/LAS-05: another personal folder stays unconfirmed.
+      expect(permissionManager.isFolderRemembered('~/Documents')).toBe(false);
+
+      permissionManager.clearWhitelists();
+      expect(permissionManager.isFolderRemembered('~/Downloads')).toBe(false);
+      // …and the legacy whitelists behave as before.
+      expect(permissionManager.getWhitelistedCommands().size).toBe(0);
+      expect(permissionManager.getWhitelistedDomains().size).toBe(0);
+    });
   });
 
   // ----------------------------------------------------------
@@ -513,6 +557,106 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
   });
 
   // ----------------------------------------------------------
+  // POO-365: real Claude folder-card origin — "Always Allow" remembers the
+  // FOLDER keys, never the legacy command whitelist; the second identical
+  // call is auto-allowed by the folder memory.
+  // ----------------------------------------------------------
+  describe('POO-365 real Claude folder card', () => {
+    it('publishes type + folderKeys + eligible=true, remembers folders on alwaysAllow, and whitelists nothing', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo365-claude-folder-'));
+      const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
+      const agent = new ClaudeAgent({
+        ...createMockBackendConfig({
+          workspace: createMockWorkspace({ rootPath: root }),
+          session: createMockSession({ id: `${TEST_SESSION_ID}-folder`, workspaceRootPath: root, workingDirectory: root }),
+          canonicalSkills: authority,
+        }),
+        sessionCallbackOwnerToken: 'poo365-claude-folder-owner',
+      });
+      try {
+        // SessionManager sets this for desktop / non-hidden / non-mini sessions.
+        (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          // The card's "Always Allow" path.
+          agent.respondToPermission(request.requestId, true, true);
+        };
+
+        duringQuery = async (options) => {
+          const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
+          expect(hook).toBeDefined();
+
+          // First touch of ~/Downloads → folder card.
+          const first = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo365-t1', tool_input: { file_path: '~/Downloads/report.pdf' } }, 'poo365-t1', {})) as { continue: boolean };
+          expect(first.continue).toBe(true);
+
+          // Second identical call → auto-allowed by the folder memory, no card.
+          const before = requests.length;
+          const second = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo365-t2', tool_input: { file_path: '~/Downloads/report.pdf' } }, 'poo365-t2', {})) as { continue: boolean };
+          expect(second.continue).toBe(true);
+          expect(requests.length).toBe(before);
+        };
+
+        await drain(agent.chat('folder card probe'));
+        expect(requests).toHaveLength(1);
+        expect(requests[0]!.type).toBe('local_folder_access');
+        expect(requests[0]!.canRememberForSession).toBe(true);
+        expect((requests[0] as unknown as { folderKeys?: string[] }).folderKeys).toEqual(['~/Downloads']);
+
+        // The legacy whitelists were never touched by the folder approval…
+        const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
+        expect(pm.getWhitelistedCommands().size).toBe(0);
+        expect(pm.getWhitelistedDomains().size).toBe(0);
+        // …the FOLDER memory was.
+        expect(pm.isFolderRemembered('~/Downloads')).toBe(true);
+      } finally {
+        duringQuery = undefined;
+        agent.destroy();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('denies a folder card without firing the callback when the capability bit is false (rule 11)', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'poo365-claude-unattended-'));
+      const authority = { load: async () => [], authorize: async () => {}, finish: async () => {} };
+      const agent = new ClaudeAgent({
+        ...createMockBackendConfig({
+          workspace: createMockWorkspace({ rootPath: root }),
+          session: createMockSession({ id: `${TEST_SESSION_ID}-unattended`, workspaceRootPath: root, workingDirectory: root }),
+          canonicalSkills: authority,
+        }),
+        sessionCallbackOwnerToken: 'poo365-claude-unattended-owner',
+      });
+      try {
+        // Default: allowLocalFolderAsking = false (automation / headless / mini …)
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          agent.respondToPermission(request.requestId, true, true);
+        };
+
+        duringQuery = async (options) => {
+          const hook = options.hooks?.PreToolUse?.[0]?.hooks[0];
+          const result = (await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'poo365-u1', tool_input: { file_path: '~/Downloads/report.pdf' } }, 'poo365-u1', {})) as { continue: boolean; decision?: string; reason?: string };
+          expect(result.continue).toBe(false);
+          expect(result.decision).toBe('block');
+          expect(result.reason).toContain('Unattended session');
+          expect(result.reason).toContain('Downloads');
+        };
+
+        await drain(agent.chat('unattended folder probe'));
+        expect(requests).toHaveLength(0);
+      } finally {
+        duringQuery = undefined;
+        agent.destroy();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  });
+
+  // ----------------------------------------------------------
   // Real Pi prompt origin: origin metadata false, alwaysAllow ignored
   // ----------------------------------------------------------
   describe('real Pi prompt origin', () => {
@@ -554,6 +698,81 @@ describe('POO-179 permission presentation metadata (shared/agent side)', () => {
         const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
         expect(pm.getWhitelistedCommands().size).toBe(0);
         expect(pm.getWhitelistedDomains().size).toBe(0);
+      } finally {
+        agent.destroy();
+      }
+    });
+
+    it('POO-365: Pi folder card states eligible=true + folderKeys, and its respond honors alwaysAllow for FOLDER memory only', async () => {
+      const agent = new PiAgent({
+        provider: 'pi',
+        workspace: { id: 'ws-poo365', name: 'Poo365', rootPath: '/tmp/poo365-pi' } as never,
+        session: {
+          id: `${TEST_SESSION_ID}-pi-folder`,
+          workspaceRootPath: '/tmp/poo365-pi',
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        } as never,
+        isHeadless: true,
+      });
+      try {
+        // SessionManager sets this for desktop / non-hidden / non-mini sessions.
+        (agent as unknown as { allowLocalFolderAsking: boolean }).allowLocalFolderAsking = true;
+
+        const requests: PermissionRequestPayload[] = [];
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          requests.push(request);
+          // The card's "Always Allow" path.
+          agent.respondToPermission(request.requestId, true, true);
+        };
+        const sent: Array<Record<string, unknown>> = [];
+        (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => sent.push(msg);
+
+        const handler = (agent as unknown as {
+          handlePreToolUseRequest: (req: { requestId: string; toolName: string; input: Record<string, unknown> }) => Promise<void>;
+        });
+
+        await handler.handlePreToolUseRequest({
+          requestId: 'pi-perm-poo365-1',
+          toolName: 'Read',
+          input: { file_path: '~/Downloads/report.pdf' },
+        });
+
+        expect(requests).toHaveLength(1);
+        expect(requests[0]!.type).toBe('local_folder_access');
+        expect(requests[0]!.canRememberForSession).toBe(true);
+        expect((requests[0] as unknown as { folderKeys?: string[] }).folderKeys).toEqual(['~/Downloads']);
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-1', action: 'modify' });
+
+        const pm = (agent as unknown as { permissionManager: PermissionManager }).permissionManager;
+        // FOLDER memory written, legacy whitelists untouched.
+        expect(pm.isFolderRemembered('~/Downloads')).toBe(true);
+        expect(pm.getWhitelistedCommands().size).toBe(0);
+        expect(pm.getWhitelistedDomains().size).toBe(0);
+
+        // Second identical call → auto-allowed by the folder memory (no card).
+        const before = requests.length;
+        await handler.handlePreToolUseRequest({
+          requestId: 'pi-perm-poo365-2',
+          toolName: 'Read',
+          input: { file_path: '~/Downloads/report.pdf' },
+        });
+        expect(requests.length).toBe(before);
+        expect(sent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-2', action: 'modify' });
+
+        // Deny → the model gets the folder-specific guidance (rule 07).
+        const deniedSent: Array<Record<string, unknown>> = [];
+        (agent as unknown as { send: (msg: Record<string, unknown>) => void }).send = (msg) => deniedSent.push(msg);
+        agent.onPermissionRequest = (request: PermissionRequestPayload) => {
+          agent.respondToPermission(request.requestId, false);
+        };
+        await handler.handlePreToolUseRequest({
+          requestId: 'pi-perm-poo365-3',
+          toolName: 'Read',
+          input: { file_path: '~/Documents/notes.md' },
+        });
+        expect(deniedSent.at(-1)).toMatchObject({ type: 'pre_tool_use_response', requestId: 'pi-perm-poo365-3', action: 'block' });
+        expect(String((deniedSent.at(-1) as { reason?: string }).reason)).toContain('User denied access to ~/Documents');
       } finally {
         agent.destroy();
       }

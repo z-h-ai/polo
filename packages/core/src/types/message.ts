@@ -615,7 +615,7 @@ export interface TypedError {
 /**
  * Permission request type categories
  */
-export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action';
+export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
 
 /**
  * Permission request from agent (e.g., bash command approval)
@@ -627,6 +627,14 @@ export interface PermissionRequest {
   command?: string;  // Optional: bash commands have it, MCP tools may not
   description: string;
   type?: PermissionRequestType;  // Type of permission request
+  /**
+   * POO-365, type 'local_folder_access' only: the personal folders this call
+   * touches as memory keys (`~/Downloads`) — "Always Allow" remembers these
+   * for the session.
+   */
+  folderKeys?: string[];
+  /** POO-365, 'local_folder_access' only: display paths for the card. */
+  folderPaths?: string[];
   /** Friendly app/package label for admin approval prompts */
   appName?: string;
   /** Plain-language reason shown in admin approval prompt */
@@ -695,6 +703,9 @@ export type AgentEvent =
       rememberForMinutes?: number;
       commandHash?: string;
       approvalTtlSeconds?: number;
+      /** POO-365: 'local_folder_access' memory keys + display paths. */
+      folderKeys?: string[];
+      folderPaths?: string[];
     }
   | { type: 'error'; message: string }
   | { type: 'typed_error'; error: TypedError }

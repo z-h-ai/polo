@@ -54,10 +54,16 @@ mock.module('../../../utils/paths.ts', () => ({
   expandPath: (p: string) => p.replace(/^~/, '/Users/test'),
 }));
 
-// Mock filesystem for config validation and skill qualification
+// Mock filesystem for config validation and skill qualification.
+// POO-365: the local-access classifier also reads this module — it probes
+// volume mount points (metadata only), so the mock keeps those probes inert
+// (no /Volumes entries, realpath = identity).
 mock.module('node:fs', () => ({
   existsSync: (_path: string) => false,
   readFileSync: (_path: string) => '',
+  realpathSync: (path: string) => path,
+  readdirSync: (_path: string) => [] as string[],
+  statSync: (_path: string) => ({ dev: 1, isFile: () => false, isDirectory: () => true }),
 }));
 
 // Mock config validators (used by validateConfigWrite + CLI redirect)
@@ -105,7 +111,9 @@ import {
   type PreToolUseInput,
   type PermissionManagerLike,
   type PrerequisiteManagerLike,
+  type LocalAccessGuardInput,
 } from '../pre-tool-use.ts';
+import { LOCAL_ACCESS_GUIDANCE } from '../local-access-scope.ts';
 
 // ============================================================
 // Test helpers
@@ -909,6 +917,212 @@ describe('runPreToolUseChecks', () => {
 
       expect(debugMessages.some(m => m.includes('linear'))).toBe(true);
     });
+  });
+});
+
+// ============================================================
+// POO-365: local file access scope guard (pipeline step 1.5)
+// ============================================================
+
+describe('POO-365 local file access scope guard', () => {
+  beforeEach(() => {
+    mockEffectivePermissionMode = 'allow-all';
+    mockShouldAllowToolInMode.mockReset();
+    mockShouldAllowToolInMode.mockImplementation(() => ({ allowed: true, reason: '' }));
+    mockIsReadOnlyBashCommandWithConfig.mockReset();
+    mockIsReadOnlyBashCommandWithConfig.mockImplementation(() => false);
+  });
+
+  /** Minimal scope context — no designations, no memory, no asking gate. */
+  function scopeContext(overrides?: Partial<LocalAccessGuardInput>): LocalAccessGuardInput {
+    return { allowAskingUser: true, ...overrides };
+  }
+
+  it('allow-all mode: a blanket home scan is blocked with the guidance reason', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~ -iname "*host*"' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('block');
+    if (result.type === 'block') {
+      expect(result.reason).toBe(LOCAL_ACCESS_GUIDANCE.blanketScan);
+    }
+  });
+
+  it('app-data containers are silently blocked (rule 02: recursive = blanket guidance)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~/Library/CloudStorage -name x' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('block');
+    if (result.type === 'block') {
+      expect(result.reason).toBe(LOCAL_ACCESS_GUIDANCE.blanketScan);
+    }
+  });
+
+  it('a non-recursive read inside app data is blocked with the app-data guidance', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'cat ~/Library/Containers/com.example.app/Data/file' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('block');
+    if (result.type === 'block') {
+      expect(result.reason).toContain('another app or a cloud drive container');
+    }
+  });
+
+  it('first touch of a personal folder returns a local_folder_access prompt with folderKeys', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Downloads/report.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Downloads']);
+      expect(result.folderPaths).toEqual(['~/Downloads']);
+      // Rule 06/design point 6: the prompt carries the ~-expanded input (the
+      // pipeline's own step-5a expansion has not run at the guard's position).
+      expect(result.modifiedInput).toBeDefined();
+      expect(result.modifiedInput!.file_path).toBe('/Users/test/Downloads/report.pdf');
+    }
+  });
+
+  it('a folder remembered for the session is allowed without a prompt', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~/Downloads -name x' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ rememberedFolders: ['~/Downloads'] }),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('an explicitly designated path bypasses the confirm (rule 01)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Downloads/report.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ designatedPaths: ['~/Downloads'] }),
+    }));
+
+    // The guard allowed the call, so the pipeline continues into step 5a and
+    // returns the ~-expanded input as a modify — never a folder prompt.
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
+    }
+  });
+
+  it('path-shaped words of the current human message become designations via the store sink', () => {
+    const added: string[][] = [];
+    const designated = new Set<string>();
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Downloads/report.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '请看这个文件 ~/Downloads/report.pdf 或者 /Users/someone/Downloads/other.txt',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) designated.add(p);
+        },
+        designatedPaths: {
+          has: (p: string) => designated.has(p),
+        },
+      }),
+    }));
+
+    // Designated → guard allow → pipeline continues with the ~ expansion.
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
+    }
+    expect(added.length).toBeGreaterThan(0);
+    expect(added.flat().some(p => p.toLowerCase().endsWith('/downloads/report.pdf'))).toBe(true);
+    expect(added.flat().some(p => p.toLowerCase().endsWith('/downloads/other.txt'))).toBe(true);
+  });
+
+  it('call_llm attachments under ~/Downloads are prompted — the guard precedes the step-4 early return', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'mcp__session__call_llm',
+      input: { model: 'haiku', prompt: 'summarize', attachments: [{ path: '~/Downloads/x.pdf' }] },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    // NOT call_llm_intercept — the folder card is the call's one card (rule 09).
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Downloads']);
+    }
+  });
+
+  it('capability bit false: the pipeline still returns the prompt — the AGENT owns the unattended deny', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('rule 09: in ask mode the guard prompt wins — no second bash card for the same call', () => {
+    mockEffectivePermissionMode = 'ask';
+
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'cat ~/Documents/notes.md > /tmp/out.md' },
+      permissionMode: 'ask',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('everyday paths stay untouched: workspace files and non-protected home dirs allow', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'ls ~/Library/Developer && cat ~/project/file.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('no localAccess input: legacy behavior — the guard does not run', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'find ~ -iname "*x*"' },
+      permissionMode: 'allow-all',
+    }));
+
+    expect(result.type).toBe('allow');
   });
 });
 

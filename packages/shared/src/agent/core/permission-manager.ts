@@ -27,6 +27,7 @@ import { createLogger } from '../../utils/debug.ts';
 import { permissionsConfigCache, type PermissionsContext } from '../permissions-config.ts';
 import type { PermissionMode } from '../mode-types.ts';
 import type { PermissionManagerConfig, ToolPermissionResult } from './types.ts';
+import { FolderMemory } from './local-access-scope.ts';
 
 const log = createLogger('permissions');
 
@@ -85,6 +86,14 @@ export class PermissionManager {
   private alwaysAllowedCommands: Set<string> = new Set();
   private alwaysAllowedDomains: Set<string> = new Set();
 
+  /**
+   * POO-365 (rule 08): per-session memory of confirmed personal folders.
+   * Owns a Unit 1 `FolderMemory` by default; the host can attach a
+   * session-lived instance (`attachFolderMemory`) so the memory survives
+   * mid-session agent rebuilds. Cleared together with the whitelists.
+   */
+  private folderMemory: FolderMemory = new FolderMemory();
+
   constructor(config: PermissionManagerConfig) {
     this.config = config;
     // Build permissions context for loading custom permissions
@@ -92,6 +101,33 @@ export class PermissionManager {
     this.permissionsContext = {
       workspaceRootPath: config.workingDirectory ?? '',
     };
+  }
+
+  /**
+   * POO-365: attach the session-lived folder memory (rule 08 — the memory
+   * hangs on the SESSION, survives agent rebuilds, dies with the session).
+   * Called by the host right after agent creation.
+   */
+  attachFolderMemory(memory: FolderMemory): void {
+    this.folderMemory = memory;
+  }
+
+  /**
+   * POO-365 (rule 08): whether this personal folder is already remembered
+   * for the session (`~/Downloads`, `/Volumes/Backup` — the classifier's
+   * folder display keys).
+   */
+  isFolderRemembered(folderKey: string): boolean {
+    return this.folderMemory.has(folderKey);
+  }
+
+  /**
+   * POO-365 (rules 07/08): remember a personal folder for the remainder of
+   * the session ("Always Allow" on a folder card). Folders only — this never
+   * enters the command/domain whitelists.
+   */
+  rememberFolder(folderKey: string): void {
+    this.folderMemory.add(folderKey);
   }
 
   // ============================================================
@@ -358,11 +394,18 @@ export class PermissionManager {
    * @returns true only when the legacy target matches the canonical lookup key
    */
   canRememberForSession(input: {
-    promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | string;
+    promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access' | string;
     toolName: string;
     command: string;
     baseCommand: string;
   }): boolean {
+    // POO-365: the folder card always remembers — its "Always Allow" writes
+    // the folder keys into the per-session folder memory (rule 08), and the
+    // guard consults exactly that memory on the next call, so a second
+    // identical request really is auto-allowed. Deliberately BEFORE the
+    // legacy target resolution: folder memory must never touch the command
+    // whitelist resolution.
+    if (input.promptType === 'local_folder_access') return true;
     // Admin approval has its own session+commandHash remember window and the
     // browser_action branch has none; the normal card must not promise either.
     if (input.promptType !== 'bash' && input.promptType !== 'file_write' && input.promptType !== 'mcp_mutation' && input.promptType !== 'api_mutation') {
@@ -461,6 +504,10 @@ export class PermissionManager {
   clearWhitelists(): void {
     this.alwaysAllowedCommands.clear();
     this.alwaysAllowedDomains.clear();
+    // POO-365: the folder memory is session-scoped the same way — when the
+    // host clears the session's whitelists (session clear/dispose), the
+    // remembered folders go with them.
+    this.folderMemory.clear();
   }
 
   /**

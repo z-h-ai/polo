@@ -552,6 +552,8 @@
   "chat.permission.alwaysAllow": "Mindig engedélyezés",
   "chat.permission.deny": "Elutasítás",
   "chat.permission.rememberForSession": "A(z) „{{action}}” megjegyzi ezt a parancsot a munkamenetre",
+  "chat.permission.folderAccess": "Mappa elérése: {{folders}}",
+  "chat.permission.rememberFolderForSession": "A „Mindig engedélyezés” megjegyzi ezt a mappát a munkamenetre",
   "chat.permissionRequired": "Engedély szükséges",
   "chat.plusButton": "Hozzáadás",
   "chat.plusMenu.createPrompt": "Új prompt…",

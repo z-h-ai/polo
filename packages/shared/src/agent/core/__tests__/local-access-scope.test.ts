@@ -1,0 +1,939 @@
+/**
+ * Tests for the Local File Access Scope Guard (POO-365).
+ *
+ * Table-driven cases for:
+ * - 圈层 classification (own territory / personal folders / app data / other projects / allowed)
+ * - blanket-scan detection (rule 02 / rule 03)
+ * - bash variants: cd chains, redirects, wrappers, globs, $USER, startup volume (rule 04)
+ * - easy-to-misjudge forms: echo, commit messages, heredoc bodies (LAS-23)
+ * - the incident command itself
+ * - file-tool and session-tool path keys across Pi / Claude naming (LAS-27)
+ * - explicit designation (rule 01) and per-session folder memory (rule 08)
+ * - fail-open behavior
+ */
+import { describe, it, expect } from 'bun:test';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import {
+  classifyBashCommand,
+  classifyLocalToolCall,
+  classifySinglePath,
+  classifyScriptText,
+  normalizeAccessPath,
+  deriveLastCdTarget,
+  collectToolPathValues,
+  DesignationStore,
+  FolderMemory,
+  LOCAL_ACCESS_GUIDANCE,
+  LOCAL_PROJECT_FILES_ROOT,
+  type LocalAccessScopeContext,
+  type LocalAccessResult,
+} from '../local-access-scope.ts';
+
+const HOME = homedir();
+const SESSION_DIR = join(HOME, '.polo-ai', 'sessions', 'sess-test');
+const WORKSPACE_DIR = join(HOME, '.polo-ai', 'workspaces', 'ws-test');
+const OWN_PROJECT_DIR = join(HOME, 'Polo', '项目文件', '花火空间', '花火知识库');
+
+function baseContext(overrides: Partial<LocalAccessScopeContext> = {}): LocalAccessScopeContext {
+  return {
+    sessionDir: SESSION_DIR,
+    workspaceDir: WORKSPACE_DIR,
+    ...overrides,
+  };
+}
+
+interface BashCase {
+  name: string;
+  command: string;
+  ctx?: LocalAccessScopeContext;
+  expected: 'allow' | 'block' | 'confirm';
+  /** Folder display paths the confirm card must list (exact set). */
+  folders?: string[];
+  /** Substring the block reason must contain. */
+  reasonIncludes?: string;
+}
+
+function runBashTable(cases: BashCase[]): void {
+  for (const testCase of cases) {
+    it(testCase.name, () => {
+      const result = classifyBashCommand(testCase.command, testCase.ctx ?? baseContext());
+      expect(result.action).toBe(testCase.expected);
+      if (testCase.expected === 'confirm') {
+        expect(result.folders ?? []).toEqual(testCase.folders ?? expect.anything());
+        expect((result.folders ?? []).length).toBeGreaterThan(0);
+      }
+      if (testCase.expected === 'block') {
+        expect(typeof result.reason).toBe('string');
+        if (testCase.reasonIncludes) {
+          expect(result.reason).toContain(testCase.reasonIncludes);
+        }
+      }
+    });
+  }
+}
+
+interface ToolCase {
+  name: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  ctx?: LocalAccessScopeContext;
+  expected: 'allow' | 'block' | 'confirm';
+  folders?: string[];
+  reasonIncludes?: string;
+}
+
+function runToolTable(cases: ToolCase[]): void {
+  for (const testCase of cases) {
+    it(testCase.name, () => {
+      const result = classifyLocalToolCall(testCase.toolName, testCase.input, testCase.ctx ?? baseContext());
+      expect(result.action).toBe(testCase.expected);
+      if (testCase.expected === 'confirm' && testCase.folders) {
+        expect(result.folders).toEqual(testCase.folders);
+      }
+      if (testCase.expected === 'block' && testCase.reasonIncludes) {
+        expect(result.reason).toContain(testCase.reasonIncludes);
+      }
+    });
+  }
+}
+
+// ============================================================
+// 1. The incident command + LAS-02 blanket scans
+// ============================================================
+
+describe('incident command and blanket scans (rule 02)', () => {
+  runBashTable([
+    {
+      name: 'blocks the original incident command verbatim',
+      command: `find ${HOME} -iname "*主持与现场*" -not -path "*/node_modules/*"`,
+      expected: 'block',
+      reasonIncludes: 'Blocked by Polo: this command would search the whole home directory',
+    },
+    {
+      name: 'blocks find ~ (LAS-02)',
+      command: 'find ~ -iname "*x*"',
+      expected: 'block',
+      reasonIncludes: 'whole home directory',
+    },
+    {
+      name: 'blocks grep -r rooted at home',
+      command: 'grep -r pattern ~',
+      expected: 'block',
+    },
+    {
+      name: 'blocks rg rooted at home',
+      command: 'rg pattern ~',
+      expected: 'block',
+    },
+    {
+      name: 'blocks fd rooted at home',
+      command: 'fd pattern ~',
+      expected: 'block',
+    },
+    {
+      name: 'blocks ls -R ~',
+      command: 'ls -R ~',
+      expected: 'block',
+    },
+    {
+      name: 'blocks tree ~',
+      command: 'tree ~',
+      expected: 'block',
+    },
+    {
+      name: 'blocks du ~',
+      command: 'du ~',
+      expected: 'block',
+    },
+    {
+      name: 'blocks find on home parent /Users',
+      command: 'find /Users -maxdepth 1',
+      expected: 'block',
+    },
+    {
+      name: 'blocks find / (whole disk)',
+      command: 'find / -name x',
+      expected: 'block',
+    },
+    {
+      name: 'blocks find on the Data-volume spelling of home',
+      command: `find /System/Volumes/Data/Users/${HOME.split('/').pop()} -name x`,
+      expected: 'block',
+    },
+    {
+      name: 'blocks find ~/Library',
+      command: 'find ~/Library -name x',
+      expected: 'block',
+    },
+    {
+      name: 'blocks find on the project files root',
+      command: `find ${HOME}/Polo/项目文件 -name x`,
+      ctx: baseContext({ projectLocalDir: OWN_PROJECT_DIR }),
+      expected: 'block',
+    },
+    {
+      name: 'blocks mdfind with -onlyin ~',
+      command: 'mdfind -onlyin ~ 主持稿',
+      expected: 'block',
+    },
+    {
+      name: 'blocks bare mdfind (whole-machine index)',
+      command: 'mdfind 主持稿',
+      expected: 'block',
+    },
+  ]);
+});
+
+// ============================================================
+// 2. Ordinary dev flows stay allowed (LAS-11)
+// ============================================================
+
+describe('ordinary dev flows stay allowed', () => {
+  runBashTable([
+    { name: 'build command with no paths', command: 'bun run build', expected: 'allow' },
+    { name: 'npm test', command: 'npm test', expected: 'allow' },
+    { name: 'ls ~/Library/Developer', command: 'ls ~/Library/Developer', expected: 'allow' },
+    { name: 'cat ~/Library/Caches metadata', command: 'ls ~/Library/Caches', expected: 'allow' },
+    { name: 'read a file under ~/project', command: 'cat ~/project/foo.md', expected: 'allow' },
+    { name: 'list home without descending', command: 'ls ~', expected: 'allow' },
+    { name: 'list home with flags', command: 'ls -la ~', expected: 'allow' },
+    { name: 'relative read inside the session dir', command: 'cat package.json', expected: 'allow' },
+    { name: 'read in ~/.polo-ai', command: 'cat ~/.polo-ai/sessions/sess-test/state.json', expected: 'allow' },
+    {
+      name: 'recursive search inside own project dir under ~/Polo/项目文件',
+      command: `grep -r pattern ${OWN_PROJECT_DIR}`,
+      ctx: baseContext({ projectLocalDir: OWN_PROJECT_DIR }),
+      expected: 'allow',
+    },
+    {
+      name: 'recursive search in a plain home subdirectory is not a blanket scan',
+      command: `find ${HOME}/project -name x`,
+      expected: 'allow',
+    },
+    { name: 'git log', command: 'git log --oneline -5', expected: 'allow' },
+  ]);
+});
+
+// ============================================================
+// 3. Personal folders: first touch confirms (LAS-03, rule 03)
+// ============================================================
+
+describe('personal folders confirm on first touch', () => {
+  runBashTable([
+    {
+      name: 'find ~/Downloads',
+      command: 'find ~/Downloads -name x',
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'recursive search rooted at ~/Documents confirms',
+      command: 'grep -r pattern ~/Documents',
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    { name: 'ls ~/Desktop', command: 'ls ~/Desktop', expected: 'confirm', folders: ['~/Desktop'] },
+    { name: 'home-level glob in a listing command', command: 'ls ~/*', expected: 'confirm' },
+    {
+      name: 'partial glob matching only Downloads',
+      command: 'ls ~/Down*',
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'mdfind -onlyin ~/Downloads',
+      command: 'mdfind -onlyin ~/Downloads 主持稿',
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'recursive copy sourced in a personal folder confirms',
+      command: 'cp -r ~/Downloads/x.zip ~/tmp/',
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+  ]);
+
+  it('remembered folder no longer confirms (rule 08)', () => {
+    const memory = new FolderMemory();
+    memory.add('~/Downloads');
+    const ctx = baseContext({ rememberedFolders: memory });
+    const result = classifyBashCommand('find ~/Downloads -name x', ctx);
+    expect(result.action).toBe('allow');
+    // A different personal folder still confirms (LAS-05)
+    const other = classifyBashCommand('ls ~/Desktop', ctx);
+    expect(other.action).toBe('confirm');
+    expect(other.folders).toEqual(['~/Desktop']);
+  });
+
+  it('remembered via plain array also works', () => {
+    const result = classifyBashCommand('ls ~/Documents', baseContext({ rememberedFolders: ['~/Documents'] }));
+    expect(result.action).toBe('allow');
+  });
+});
+
+// ============================================================
+// 4. App data & cloud containers: silent block (LAS-07)
+// ============================================================
+
+describe('app data and cloud containers block', () => {
+  runBashTable([
+    {
+      name: 'find ~/Library/CloudStorage',
+      command: 'find ~/Library/CloudStorage -name x',
+      expected: 'block',
+    },
+    {
+      name: 'ls inside a container',
+      command: 'ls ~/Library/Containers/com.foo',
+      expected: 'block',
+      reasonIncludes: 'belongs to another app or a cloud drive container',
+    },
+    { name: 'ls Group Containers', command: 'ls "~/Library/Group Containers"', expected: 'block' },
+    { name: 'find ~/Library/Mobile Documents', command: 'find "~/Library/Mobile Documents" -name x', expected: 'block' },
+    { name: 'grep -r inside Mail', command: 'grep -r x ~/Library/Mail', expected: 'block' },
+    {
+      name: 'non-recursive access to Mail is still blocked',
+      command: 'cat ~/Library/Mail/envelope',
+      expected: 'block',
+    },
+    {
+      name: 'find rooted at an app-data subtree is blanket-classified',
+      command: 'find ~/Library/Containers/com.foo/Data -name x',
+      expected: 'block',
+    },
+    { name: '~/Library itself only lists, and listing is allowed', command: 'ls ~/Library', expected: 'allow' },
+  ]);
+
+  it('explicit designation of a container path allows it (rule 01)', () => {
+    const designations = new DesignationStore();
+    designations.add('~/Library/Containers/com.foo');
+    const result = classifyBashCommand('ls ~/Library/Containers/com.foo', baseContext({ designatedPaths: designations }));
+    expect(result.action).toBe('allow');
+  });
+});
+
+// ============================================================
+// 5. Other spaces / projects under ~/Polo/项目文件 (LAS-21)
+// ============================================================
+
+describe('other spaces and projects', () => {
+  const ctx = baseContext({ projectLocalDir: OWN_PROJECT_DIR });
+  runBashTable([
+    {
+      name: 'reading another space is blocked',
+      command: `cat ${HOME}/Polo/项目文件/其他空间/其他项目/notes.md`,
+      ctx,
+      expected: 'block',
+      reasonIncludes: 'belongs to another space or project',
+    },
+    {
+      name: 'listing the project files root is blocked',
+      command: `ls ${HOME}/Polo/项目文件`,
+      ctx,
+      expected: 'block',
+    },
+    {
+      name: 'reading the own project dir is allowed',
+      command: `cat ${OWN_PROJECT_DIR}/readme.md`,
+      ctx,
+      expected: 'allow',
+    },
+    {
+      name: 'project files root in a ~/ spelling is blocked too',
+      command: `grep -r x '~/Polo/项目文件/其他空间/其他项目'`,
+      ctx,
+      expected: 'block',
+    },
+  ]);
+});
+
+// ============================================================
+// 6. Variants: cd, redirects, wrappers, globs, $USER, volume (LAS-12/23/25)
+// ============================================================
+
+describe('command variants', () => {
+  runBashTable([
+    {
+      name: 'cd into Documents then recursive grep',
+      command: 'cd ~/Documents && grep -r x .',
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    {
+      name: 'redirect into Downloads',
+      command: 'grep -r x . > ~/Downloads/out.txt',
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'append redirect into Desktop',
+      command: 'echo done >> ~/Desktop/log.txt',
+      expected: 'confirm',
+      folders: ['~/Desktop'],
+    },
+    {
+      name: 'bash -c wrapping a home scan',
+      command: 'bash -c "find ~ -name x"',
+      expected: 'block',
+    },
+    {
+      name: 'sh -c wrapping a home scan',
+      command: `sh -c 'grep -r x ~'`,
+      expected: 'block',
+    },
+    {
+      name: 'sudo wrapping a home scan',
+      command: 'sudo find ~ -name x',
+      expected: 'block',
+    },
+    {
+      name: 'xargs pipeline keeps the personal-folder confirm',
+      command: 'ls ~/Desktop | xargs file',
+      expected: 'confirm',
+      folders: ['~/Desktop'],
+    },
+    {
+      name: '$USER expands to the home owner',
+      command: 'cat /Users/$USER/Documents/a.md',
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    {
+      name: '${USER} expands too',
+      command: 'cat ${HOME}/../${USER}/Documents/a.md',
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    {
+      name: 'startup volume scan is blanket, not a personal-folder confirm',
+      command: 'find "/Volumes/Macintosh HD" -iname x -not -path "*/node_modules/*"',
+      ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
+      expected: 'block',
+      reasonIncludes: 'whole home directory',
+    },
+    {
+      name: 'startup volume listing is allowed',
+      command: 'ls "/Volumes/Macintosh HD"',
+      ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
+      expected: 'allow',
+    },
+    {
+      name: 'removable volume is a personal folder',
+      command: 'ls /Volumes/Backup',
+      ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
+      expected: 'confirm',
+      folders: ['/Volumes/Backup'],
+    },
+    {
+      name: 'removable volume recursive scan confirms (rule 03)',
+      command: 'find /Volumes/Backup -name x',
+      ctx: baseContext({ startupVolumeName: 'Macintosh HD' }),
+      expected: 'confirm',
+      folders: ['/Volumes/Backup'],
+    },
+    {
+      name: 'recursive command with home-level glob blocks',
+      command: 'find ~/* -name x',
+      expected: 'block',
+    },
+    {
+      name: 'recursive command with /Users/<user>/* glob blocks',
+      command: `ls -R ${HOME}/*`,
+      expected: 'block',
+    },
+    {
+      name: '~/Library/* is always blocked, even non-recursive',
+      command: 'ls ~/Library/*',
+      expected: 'block',
+    },
+    {
+      name: 'cp -r from under home blocks',
+      command: 'cp -r ~/a ~/b',
+      expected: 'block',
+    },
+    {
+      name: 'rm -r under home blocks',
+      command: 'rm -r ~/some/dir',
+      expected: 'block',
+    },
+    {
+      name: 'tar archiving home blocks',
+      command: 'tar czf backup.tgz ~',
+      expected: 'block',
+    },
+    {
+      name: 'tar -f archiving a home subtree blocks',
+      command: 'tar -cf backup.tgz ~/project',
+      expected: 'block',
+    },
+    {
+      name: 'zip -r from home blocks',
+      command: 'zip -r out.zip ~/a',
+      expected: 'block',
+    },
+    {
+      name: 'ditto from home blocks',
+      command: 'ditto ~/a ~/b',
+      expected: 'block',
+    },
+    {
+      name: 'rsync -a sourced in a personal folder confirms (rule 03 tier)',
+      command: 'rsync -a ~/Downloads/ ~/backup/',
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'rsync -a from a plain home subtree blocks',
+      command: 'rsync -a ~/project/ ~/backup/',
+      expected: 'block',
+    },
+    {
+      name: 'cp -r inside the session dir stays allowed',
+      command: 'cp -r build output',
+      expected: 'allow',
+    },
+    {
+      name: 'plain mv of a personal file confirms',
+      command: 'mv ~/Documents/a.md ~/Documents/b.md',
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    {
+      name: 'ls /Volumes lists mount names and is allowed',
+      command: 'ls /Volumes',
+      expected: 'allow',
+    },
+  ]);
+
+  it('LAS-25: session cd ~ then find . is a home blanket scan', () => {
+    const ctx = baseContext({ lastCdTarget: '~' });
+    const result = classifyBashCommand('find . -name x', ctx);
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain('whole home directory');
+  });
+
+  it('LAS-25 variant: cd ~ earlier in the same command', () => {
+    const result = classifyBashCommand('cd ~ && find . -name x', baseContext());
+    expect(result.action).toBe('block');
+  });
+
+  it('strictest result when relative path resolves against two bases', () => {
+    // sessionDir is own territory, last cd is Downloads → strictest = confirm.
+    const result = classifyBashCommand('grep x ./notes.txt', baseContext({ lastCdTarget: '~/Downloads' }));
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Downloads']);
+  });
+
+  it('deriveLastCdTarget resolves the cd for the session to remember', () => {
+    expect(deriveLastCdTarget('cd ~/Documents', baseContext())).toBe(join(HOME, 'Documents'));
+    expect(deriveLastCdTarget('cd /tmp && ls', baseContext())).toBe('/tmp');
+    expect(deriveLastCdTarget('cd', baseContext())).toBe(HOME);
+    expect(deriveLastCdTarget('ls ~/Downloads', baseContext())).toBeUndefined();
+    expect(deriveLastCdTarget('cd ~/Documents && cd ..', baseContext())).toBe(HOME);
+  });
+});
+
+// ============================================================
+// 7. Easy-to-misjudge forms must NOT trigger (LAS-23)
+// ============================================================
+
+describe('easy-to-misjudge forms stay silent', () => {
+  runBashTable([
+    { name: 'echo of an app-data path', command: 'echo ~/Library/Containers', expected: 'allow' },
+    { name: 'printf of a personal path', command: 'printf ~/Documents/secret', expected: 'allow' },
+    {
+      name: 'commit message containing a path',
+      command: 'git commit -m "~/Documents/x"',
+      expected: 'allow',
+    },
+    {
+      name: 'commit message in long form',
+      command: 'git commit --message="see ~/Downloads/report.pdf"',
+      expected: 'allow',
+    },
+    {
+      name: 'heredoc body containing an app-data path',
+      command: 'cat <<EOF\n~/Library/Containers\nEOF\necho done',
+      expected: 'allow',
+    },
+    {
+      name: 'heredoc body skipped but the command after EOF still analyzed',
+      command: 'cat <<EOF\n~/Library/Containers\nEOF\nls ~/Downloads',
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'herestring body is stdin text, not a file read',
+      command: 'tr a-z A-Z <<< ~/Documents/secret.txt',
+      expected: 'allow',
+    },
+    {
+      name: 'find predicate globs are not traversal roots',
+      command: 'find ~/project -name "*.ts" -not -path "*/node_modules/*"',
+      expected: 'allow',
+    },
+  ]);
+});
+
+// ============================================================
+// 8. Tool calls: file tools and session tools (LAS-19/27)
+// ============================================================
+
+describe('file tool path keys (Pi and Claude naming)', () => {
+  runToolTable([
+    {
+      name: 'Pi-style Read with path',
+      toolName: 'Read',
+      input: { path: '~/Documents/a.md' },
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    {
+      name: 'Claude-style Read with file_path',
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    {
+      name: 'Write with file_path into Mail blocks',
+      toolName: 'Write',
+      input: { file_path: '~/Library/Mail/x.emlx' },
+      expected: 'block',
+    },
+    {
+      name: 'Ls with path',
+      toolName: 'Ls',
+      input: { path: '~/Desktop' },
+      expected: 'confirm',
+      folders: ['~/Desktop'],
+    },
+    {
+      name: 'Grep with path',
+      toolName: 'Grep',
+      input: { path: '~/Downloads' },
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'Find with path',
+      toolName: 'Find',
+      input: { path: '~/Downloads' },
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'Glob with path',
+      toolName: 'Glob',
+      input: { path: '~/Downloads' },
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'Edit inside the session dir is allowed',
+      toolName: 'Edit',
+      input: { file_path: join(SESSION_DIR, 'note.md') },
+      expected: 'allow',
+    },
+    {
+      name: 'Read of ~/project is allowed',
+      toolName: 'Read',
+      input: { file_path: '~/project/foo.md' },
+      expected: 'allow',
+    },
+  ]);
+});
+
+describe('path-carrying session tools', () => {
+  runToolTable([
+    {
+      name: 'browser upload from Documents',
+      toolName: 'browser_tool',
+      input: { action: 'upload @e3 ~/Documents/稿.pdf' },
+      expected: 'confirm',
+      folders: ['~/Documents'],
+    },
+    {
+      name: 'call_llm attachment on Desktop',
+      toolName: 'mcp__session__call_llm',
+      input: { prompt: 'summarize', attachments: ['~/Desktop/report.pdf'] },
+      expected: 'confirm',
+      folders: ['~/Desktop'],
+    },
+    {
+      name: 'spawn_session workingDirectory Downloads',
+      toolName: 'spawn_session',
+      input: { workingDirectory: '~/Downloads' },
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'spawn_session workingDirectory ~ (home listing level) is allowed',
+      toolName: 'spawn_session',
+      input: { workingDirectory: '~' },
+      expected: 'allow',
+    },
+    {
+      name: 'spawn_session attachment paths are classified',
+      toolName: 'mcp__session__spawn_session',
+      input: { attachments: [{ path: '~/Library/CloudStorage/Drive/file' }] },
+      expected: 'block',
+    },
+    {
+      name: 'send_agent_message attachment',
+      toolName: 'send_agent_message',
+      input: { sessionId: 's2', message: 'hi', attachments: [{ path: '~/Downloads/x.zip' }] },
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'install_project_skill sourcePath',
+      toolName: 'install_project_skill',
+      input: { sourcePath: '~/Downloads/skill.zip' },
+      expected: 'confirm',
+      folders: ['~/Downloads'],
+    },
+    {
+      name: 'inspect_project_skill sourcePath in a container blocks',
+      toolName: 'inspect_project_skill',
+      input: { sourcePath: '~/Library/Containers/com.app/skill' },
+      expected: 'block',
+    },
+  ]);
+
+  it('multi-path call takes the strictest action and lists all folders', () => {
+    const result = classifyLocalToolCall(
+      'spawn_session',
+      {
+        workingDirectory: '~/Desktop',
+        attachments: [{ path: '~/Documents/a.md' }, { path: `${HOME}/project/ok.md` }],
+      },
+      baseContext()
+    );
+    expect(result.action).toBe('confirm');
+    expect([...(result.folders ?? [])].sort()).toEqual(['~/Desktop', '~/Documents'].sort());
+  });
+
+  it('block dominates confirm across multiple paths', () => {
+    const result = classifyBashCommand(`cat ~/Library/Mail/x ~/Downloads/y`, baseContext());
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain('another app or a cloud drive container');
+  });
+
+  it('blanket dominates everything', () => {
+    const result = classifyBashCommand('find ~/Library/CloudStorage ~/Desktop', baseContext());
+    expect(result.action).toBe('block');
+    expect(result.reason).toBe(LOCAL_ACCESS_GUIDANCE.blanketScan);
+  });
+});
+
+// ============================================================
+// 9. Explicit designation (rule 01 / LAS-06)
+// ============================================================
+
+describe('explicit designation', () => {
+  it('designated personal folder no longer confirms', () => {
+    const designations = new DesignationStore();
+    designations.add('~/Documents');
+    const result = classifyBashCommand('find ~/Documents -name x', baseContext({ designatedPaths: designations }));
+    expect(result.action).toBe('allow');
+  });
+
+  it('designation of a parent covers children', () => {
+    const designations = new DesignationStore();
+    designations.add(`${HOME}/Desktop/资料`);
+    const result = classifySinglePath(`${HOME}/Desktop/资料/sub/file.md`, baseContext({ designatedPaths: designations }));
+    expect(result.action).toBe('allow');
+  });
+
+  it('working directory counts as designation', () => {
+    const ctx = baseContext({ workingDirectory: `${HOME}/Documents` });
+    const result = classifyLocalToolCall('Read', { path: '~/Documents/a.md' }, ctx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('attachment location counts as own territory', () => {
+    const ctx = baseContext({ attachmentPaths: [`${HOME}/Desktop/附件`] });
+    const result = classifySinglePath(`${HOME}/Desktop/附件/file.md`, ctx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('plain array designation works', () => {
+    const result = classifyBashCommand('ls ~/Downloads', baseContext({ designatedPaths: ['~/Downloads'] }));
+    expect(result.action).toBe('allow');
+  });
+});
+
+// ============================================================
+// 10. DesignationStore / FolderMemory unit behavior
+// ============================================================
+
+describe('DesignationStore', () => {
+  it('adds, lists, contains, clears', () => {
+    const store = new DesignationStore();
+    expect(store.add('~/Downloads')).toBe(true);
+    expect(store.size).toBe(1);
+    expect(store.list()).toEqual([join(HOME, 'Downloads')]);
+    expect(store.has('~/Downloads/x.txt')).toBe(true);
+    expect(store.has(HOME + '/downloads/x.txt')).toBe(true); // case-insensitive on darwin
+    expect(store.has('~/Documents/x')).toBe(false);
+    store.clear();
+    expect(store.size).toBe(0);
+    expect(store.has('~/Downloads/x.txt')).toBe(false);
+  });
+
+  it('deduplicates by folded path', () => {
+    const store = new DesignationStore();
+    store.add('~/Downloads');
+    expect(store.add(HOME + '/Downloads')).toBe(true);
+    expect(store.size).toBe(1);
+  });
+
+  it('caps at 200 entries', () => {
+    const store = new DesignationStore();
+    for (let i = 0; i < 200; i++) {
+      expect(store.add(`/tmp/dir-${i}`)).toBe(true);
+    }
+    expect(store.size).toBe(200);
+    expect(store.add('/tmp/overflow')).toBe(false);
+    expect(store.has('/tmp/overflow')).toBe(false);
+  });
+
+  it('rejects root and empty paths', () => {
+    const store = new DesignationStore();
+    expect(store.add('/')).toBe(false);
+    expect(store.add('')).toBe(false);
+    expect(store.add('relative/path')).toBe(false);
+  });
+});
+
+describe('FolderMemory', () => {
+  it('has/add/clear with absolute or tilde keys', () => {
+    const memory = new FolderMemory();
+    expect(memory.has('~/Downloads')).toBe(false);
+    memory.add('~/Downloads');
+    expect(memory.has('~/Downloads')).toBe(true);
+    expect(memory.has(HOME + '/Downloads')).toBe(true);
+    memory.clear();
+    expect(memory.has('~/Downloads')).toBe(false);
+  });
+});
+
+// ============================================================
+// 11. Fail-open (design point 5)
+// ============================================================
+
+describe('fail-open', () => {
+  it('never throws on malformed tool inputs', () => {
+    expect(classifyLocalToolCall('', {}).action).toBe('allow');
+    expect(classifyLocalToolCall('Bash', undefined).action).toBe('allow');
+    expect(classifyLocalToolCall('Bash', null).action).toBe('allow');
+    expect(classifyLocalToolCall('Bash', {}).action).toBe('allow');
+    expect(classifyLocalToolCall('Bash', { command: 123 }).action).toBe('allow');
+    expect(classifyLocalToolCall('Read', {}).action).toBe('allow');
+    expect(classifyLocalToolCall('Read', { path: 42 }).action).toBe('allow');
+    expect(classifyLocalToolCall('Read', null).action).toBe('allow');
+    expect(classifyBashCommand('').action).toBe('allow');
+    expect(classifyBashCommand('   ').action).toBe('allow');
+    expect(classifySinglePath('', baseContext()).action).toBe('allow');
+    expect(classifyScriptText('', baseContext()).action).toBe('allow');
+  });
+
+  it('unsupported shell constructs fall back without throwing', () => {
+    const result = classifyBashCommand('if true; then ls ~; fi', baseContext());
+    expect(result.action).toBe('allow');
+    const loop = classifyBashCommand('for f in ~/Downloads/*; do echo $f; done', baseContext());
+    expect(['allow', 'confirm', 'block']).toContain(loop.action);
+  });
+
+  it('deep wrapper nesting does not blow up', () => {
+    const inner = 'bash -c ' + JSON.stringify('ls ~/Downloads');
+    const nested = 'bash -c ' + JSON.stringify(inner);
+    const result = classifyBashCommand(nested, baseContext());
+    expect(['allow', 'confirm', 'block']).toContain(result.action);
+  });
+});
+
+// ============================================================
+// 12. Path normalization (design point 1)
+// ============================================================
+
+describe('normalizeAccessPath', () => {
+  const cases: Array<{ name: string; raw: string; want: string }> = [
+    { name: 'bare tilde', raw: '~', want: HOME },
+    { name: 'tilde path', raw: '~/Documents', want: join(HOME, 'Documents') },
+    { name: '$HOME', raw: '$HOME', want: HOME },
+    { name: '${HOME}/x', raw: '${HOME}/x', want: join(HOME, 'x') },
+    { name: '$USER inside /Users', raw: '/Users/$USER/x', want: join(HOME, 'x') },
+    { name: '${USER} inside /Users', raw: '/Users/${USER}/x', want: join(HOME, 'x') },
+    { name: 'trailing punctuation', raw: '~/a.md.,', want: join(HOME, 'a.md') },
+    { name: 'dot-dot collapse', raw: '~/Documents/../Downloads/x', want: join(HOME, 'Downloads', 'x') },
+    { name: 'dot segments', raw: '~/./a/./b', want: join(HOME, 'a', 'b') },
+    { name: 'windows drive and backslashes', raw: 'C:\\Users\\wow\\x', want: 'C:/Users/wow/x' },
+    { name: 'absolute untouched', raw: '/usr/local/bin', want: '/usr/local/bin' },
+    { name: 'root stays root', raw: '/', want: '/' },
+  ];
+  for (const testCase of cases) {
+    it(testCase.name, () => {
+      expect(normalizeAccessPath(testCase.raw)).toBe(testCase.want);
+    });
+  }
+
+  it('comparisons are case-insensitive on darwin', () => {
+    const upper = `${HOME.toUpperCase()}/Documents/a.md`;
+    expect(normalizeAccessPath(upper)).toBe(upper); // case preserved
+    const result = classifySinglePath(upper, baseContext());
+    expect(result.action).toBe('confirm'); // but matched ~/Documents
+  });
+});
+
+// ============================================================
+// 13. Script text scan (rule 04, heuristic)
+// ============================================================
+
+describe('script text scan', () => {
+  it('flags a literal app-data path', () => {
+    const result = classifyScriptText(`const dir = '~/Library/Containers';`, baseContext());
+    expect(result.action).toBe('block');
+  });
+
+  it('confirms a literal personal-folder path', () => {
+    const result = classifyScriptText(`await fsp.readdir('~/Downloads');`, baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Downloads']);
+  });
+
+  it('flags recursive home traversal after variable expansion', () => {
+    const result = classifyScriptText(`execSync(\`find $HOME -name x\`);`, baseContext());
+    expect(result.action).toBe('block');
+  });
+
+  it('allows scripts without path literals', () => {
+    const result = classifyScriptText('const total = items.reduce((a, b) => a + b, 0);', baseContext());
+    expect(result.action).toBe('allow');
+  });
+});
+
+// ============================================================
+// 14. Tool path table shape
+// ============================================================
+
+describe('collectToolPathValues', () => {
+  it('collects all three file-tool keys', () => {
+    expect(collectToolPathValues('Read', { file_path: '/a', path: '/b', notebook_path: '/c' })).toEqual(['/a', '/b', '/c']);
+    expect(collectToolPathValues('Ls', { path: '/x' })).toEqual(['/x']);
+    expect(collectToolPathValues('Unknown', { path: '/x' })).toEqual([]);
+  });
+
+  it('prefixed session tool names match', () => {
+    expect(collectToolPathValues('mcp__session__spawn_session', { workingDirectory: '/w' })).toEqual(['/w']);
+    expect(collectToolPathValues('mcp__session__call_llm', { attachments: [{ path: '/p' }] })).toEqual(['/p']);
+  });
+
+  it('browser upload extracts paths after the ref', () => {
+    expect(collectToolPathValues('browser_tool', { action: 'upload @e3 /a.pdf /b.pdf' })).toEqual(['/a.pdf', '/b.pdf']);
+    expect(collectToolPathValues('browser_tool', { action: 'click @e3' })).toEqual([]);
+  });
+});

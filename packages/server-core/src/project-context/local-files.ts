@@ -5,6 +5,9 @@ import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
 
 import { CONFIG_DIR } from '@polo-ai/shared/config'
+// POO-365: the project-files root literal lives in the shared access-scope
+// classifier so the guard and the fetch flow can never drift apart.
+import { LOCAL_PROJECT_FILES_ROOT } from '@polo-ai/shared/agent/core/local-access-scope'
 
 /**
  * POO-261 C6 / D10 — the on-device project folder, maintained entirely on the
@@ -51,13 +54,40 @@ export function setProjectContextRegistryDirForTests(dir: string | null): void {
 }
 
 async function projectFilesRoot(): Promise<string> {
-  const requested = localRootOverride ?? path.join(homedir(), 'Polo', '项目文件')
+  // POO-365: single source of truth — `~/Polo/项目文件` is spelled in the
+  // shared access-scope classifier (LOCAL_PROJECT_FILES_ROOT); the `~/`
+  // prefix is stripped here because this side wants the absolute form.
+  const requested = localRootOverride ?? path.join(homedir(), LOCAL_PROJECT_FILES_ROOT.replace(/^~\/?/, ''))
   // P3 review: NO mkdir here — the >50 MB gate must be able to answer
   // needs-confirm without leaving ANY trace (the root directory included).
   // The publish step's recursive mkdir creates root/space/project in one go;
   // the loose realpath keeps the containment spelling consistent for a root
   // that does not exist yet.
   return realpathLoose(requested)
+}
+
+/**
+ * POO-365: resolve the LOCAL directory of ONE session's own project —
+ * `<root>/<spaceFolder>/<projectFolder>` from that space's registry.
+ *
+ * Used by the SessionManager to hand the session's own project dir to the
+ * agent's access-scope guard as OWN TERRITORY. Isolation is decided HERE and
+ * only here: a session sees its own (productSpaceId, projectId) pair — never
+ * another space's or another project's directory. Returns null when the
+ * session is not a project session, or the registry has no folders assigned
+ * yet (nothing was ever fetched for it — the guard then falls back to the
+ * root-level rules, and the first fetch will create the directories).
+ */
+export async function resolveSessionProjectLocalDir(
+  productSpaceId: string | undefined,
+  projectId: string | undefined,
+): Promise<string | null> {
+  if (!productSpaceId || !projectId) return null
+  const registry = await readRegistry(productSpaceId)
+  const project = registry.projects[projectId]
+  if (!registry.spaceFolder || !project?.folder) return null
+  const root = await projectFilesRoot()
+  return realpathLoose(path.join(root, registry.spaceFolder, project.folder))
 }
 
 function registryDir(): string {

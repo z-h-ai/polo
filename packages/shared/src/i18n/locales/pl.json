@@ -556,6 +556,8 @@
   "chat.permission.alwaysAllow": "Zawsze zezwalaj",
   "chat.permission.deny": "Odmów",
   "chat.permission.rememberForSession": "„{{action}}” zapamiętuje to polecenie na czas sesji",
+  "chat.permission.folderAccess": "Dostęp do folderu: {{folders}}",
+  "chat.permission.rememberFolderForSession": "„Zawsze zezwalaj” zapamiętuje ten folder na czas sesji",
   "chat.permissionRequired": "Wymagane uprawnienie",
   "chat.plusButton": "Dodaj",
   "chat.plusMenu.createPrompt": "Nowy prompt…",

@@ -49,6 +49,12 @@ import {
 import { permissionsConfigCache, type PermissionsContext } from '../permissions-config.ts';
 import type { PrerequisiteCheckResult } from './prerequisite-manager.ts';
 import { rewriteBashWithRtk } from './rtk-rewrite.ts';
+import {
+  classifyLocalToolCall,
+  extractDesignatedPathTokens,
+  type DesignatedPathStore,
+  type RememberedFolderStore,
+} from './local-access-scope.ts';
 
 // ============================================================
 // TYPES
@@ -583,7 +589,7 @@ export type PreToolUseCheckResult =
   | { type: 'block'; reason: string; source?: 'prerequisite' }
   | {
       type: 'prompt';
-      promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval';
+      promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access';
       description: string;
       command?: string;
       modifiedInput?: Record<string, unknown>;
@@ -594,6 +600,15 @@ export type PreToolUseCheckResult =
       rememberForMinutes?: number;
       commandHash?: string;
       approvalTtlSeconds?: number;
+      /**
+       * POO-365, promptType 'local_folder_access' only: the display keys of the
+       * personal folders this call touches (`~/Downloads`, `/Volumes/Backup`).
+       * These are the keys the per-session folder memory is written with on
+       * "Always Allow" — never command whitelists.
+       */
+      folderKeys?: string[];
+      /** POO-365, 'local_folder_access' only: display paths for the card. */
+      folderPaths?: string[];
     }
   | { type: 'source_activation_needed'; sourceSlug: string; sourceExists: boolean }
   | { type: 'call_llm_intercept'; input: Record<string, unknown> }
@@ -636,8 +651,52 @@ export interface PreToolUseInput {
   backendMetadata?: { intent?: string; displayName?: string };
   /** RTK Bash-rewrite context (undefined when toggle is off or rtk binary missing) */
   rtkContext?: import('./rtk-rewrite.ts').RtkContext;
+  /**
+   * POO-365 local file access scope context. Absent (= legacy callers and
+   * tests) → the guard does not run and the pipeline behaves exactly as
+   * before. Present → the guard runs for EVERY tool call between step 1
+   * (mode check) and step 2 (source blocking), so it also covers the
+   * `call_llm` / `spawn_session` calls that return early at step 4.
+   */
+  localAccess?: LocalAccessGuardInput;
   /** Debug callback */
   onDebug?: (message: string) => void;
+}
+
+/**
+ * POO-365: per-session scope context supplied by the calling agent. Everything
+ * optional — classification still works with an empty context.
+ */
+export interface LocalAccessGuardInput {
+  /** Session directory (own territory). */
+  sessionDir?: string;
+  /** The session's OWN project dir under ~/Polo/项目文件 (own territory). */
+  projectLocalDir?: string;
+  /** Explicitly user-designated paths — the session's DesignationStore. */
+  designatedPaths?: DesignatedPathStore | readonly string[];
+  /** Personal folders remembered for this session (rule 08) — store handle. */
+  rememberedFolders?: RememberedFolderStore | readonly string[];
+  /** Attachment locations of the current HUMAN turn (own territory). */
+  attachmentPaths?: readonly string[];
+  /** Resolved target of the session's last `cd` (rule 04, LAS-25). */
+  lastCdTarget?: string;
+  /**
+   * The CURRENT turn's human-written user message. When provided together
+   * with `addDesignatedPaths`, path-shaped words are registered as explicit
+   * designations (rule 01) before classification. Agents only set it on
+   * human-authored turns (desktop / messaging / automation) — internal and
+   * spawn_session-originated turns must not add designations.
+   */
+  currentTurnUserMessage?: string;
+  /** Sink that registers newly designated paths into the session store. */
+  addDesignatedPaths?: (paths: string[]) => void;
+  /**
+   * Capability bit (rule 11): may this session show the in-app confirm card?
+   * The PIPELINE still returns the `local_folder_access` prompt either way —
+   * classification stays in one place; the AGENT turns a false bit into the
+   * unattended deny before any card is created.
+   */
+  allowAskingUser?: boolean;
 }
 
 /**
@@ -695,6 +754,86 @@ function withPermissionModeContext(reason: string, sessionId: string, effectiveM
   ].join('\n');
 }
 
+/**
+ * POO-365: run the local-access classifier for one tool call.
+ *
+ * Returns `null` when the call may proceed (allow, or no scope context /
+ * classifier failure — the guard fails open by contract), otherwise a
+ * `block` (blanket scan / app data / other project, with the guidance text)
+ * or a `local_folder_access` prompt (first touch of a personal folder not
+ * yet remembered for the session).
+ *
+ * Design point 6: this runs BEFORE the pipeline's own step-5a `~` expansion,
+ * so a confirm result must carry the expansion itself — `modifiedInput` on
+ * the prompt is the expanded input and is applied by the agent on approval.
+ */
+function evaluateLocalAccessScope(
+  localAccess: LocalAccessGuardInput,
+  toolName: string,
+  input: Record<string, unknown>,
+  ctx: PreToolUseInput,
+  onDebug?: (message: string) => void
+): PreToolUseCheckResult | null {
+  try {
+    // Rule 01: path-shaped words of the CURRENT human turn's message become
+    // explicit designations before classification. The agent gates this on
+    // the turn source — internal / spawn_session turns never set
+    // `currentTurnUserMessage`.
+    if (localAccess.currentTurnUserMessage && localAccess.addDesignatedPaths) {
+      const tokens = extractDesignatedPathTokens(localAccess.currentTurnUserMessage);
+      if (tokens.length > 0) {
+        localAccess.addDesignatedPaths(tokens);
+        onDebug?.(`Local access guard: registered ${tokens.length} designated path(s) from the current message`);
+      }
+    }
+
+    const scopeContext = {
+      sessionDir: localAccess.sessionDir,
+      workspaceDir: ctx.workspaceRootPath,
+      projectLocalDir: localAccess.projectLocalDir ?? undefined,
+      workingDirectory: ctx.workingDirectory,
+      attachmentPaths: localAccess.attachmentPaths,
+      designatedPaths: localAccess.designatedPaths,
+      rememberedFolders: localAccess.rememberedFolders,
+      lastCdTarget: localAccess.lastCdTarget,
+      onDebug: onDebug ? (message: string) => onDebug(`[LocalAccessScope] ${message}`) : undefined,
+    };
+
+    const result = classifyLocalToolCall(toolName, input, scopeContext);
+    if (result.action === 'allow') return null;
+
+    if (result.action === 'block') {
+      const reason = result.reason ?? 'Blocked by Polo: this location is outside this session\'s allowed scope.';
+      onDebug?.(`Local access guard: blocking ${toolName} — ${result.targets?.join(', ') ?? ''}`);
+      return { type: 'block', reason };
+    }
+
+    // confirm — first touch of a personal folder not remembered this session.
+    const folders = result.folders ?? [];
+    if (folders.length === 0) return null;
+    const folderKeys = [...folders];
+    const command = typeof input.command === 'string' ? input.command : undefined;
+    // The pipeline's own `~` expansion (step 5a) has not run yet — expand for
+    // the prompt path here so an approved call executes with expanded paths.
+    const pathExpansion = expandToolPaths(toolName, input, onDebug);
+    const modifiedInput = pathExpansion.modified ? pathExpansion.input : undefined;
+    onDebug?.(`Local access guard: confirming ${toolName} — folders: ${folderKeys.join(', ')}`);
+    return {
+      type: 'prompt',
+      promptType: 'local_folder_access',
+      description: `Access folder: ${folderKeys.join(', ')}`,
+      command: command ?? folderKeys.join(', '),
+      modifiedInput,
+      folderKeys,
+      folderPaths: folderKeys,
+    };
+  } catch (error) {
+    // Design point 5: a broken guard must never break the pipeline — fail open.
+    onDebug?.(`Local access guard fail-open: ${String(error)}`);
+    return null;
+  }
+}
+
 export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult {
   const {
     toolName,
@@ -747,6 +886,24 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
     const reasonWithContext = withPermissionModeContext(modeResult.reason, sessionId, effectivePermissionMode);
     onDebug?.(`Permission mode ${effectivePermissionMode}: blocking ${toolName} — ${reasonWithContext}`);
     return { type: 'block', reason: reasonWithContext };
+  }
+
+  // ============================================================
+  // 1.5 LOCAL FILE ACCESS SCOPE GUARD (POO-365)
+  //
+  // Fixed position (design point 6): AFTER the mode check — all three modes
+  // pass through here; plan mode writes were already intercepted by step 1 —
+  // and BEFORE source blocking, so the guard also covers the path-carrying
+  // session tools (`call_llm`, `spawn_session`) whose early returns at step 4
+  // would otherwise bypass classification entirely.
+  //
+  // Rule 09 (one card per call): this step returns the guard's prompt
+  // immediately, so the ask-mode "confirm before change" card at step 6 is
+  // never reached for the same call — the guard prompt IS the call's card.
+  // ============================================================
+  if (ctx.localAccess) {
+    const accessResult = evaluateLocalAccessScope(ctx.localAccess, toolName, input, ctx, onDebug);
+    if (accessResult) return accessResult;
   }
 
   // ============================================================
@@ -922,7 +1079,7 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
 // ============================================================
 
 interface PromptInfo {
-  promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval';
+  promptType: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'local_folder_access';
   description: string;
   command?: string;
   appName?: string;
@@ -932,6 +1089,9 @@ interface PromptInfo {
   rememberForMinutes?: number;
   commandHash?: string;
   approvalTtlSeconds?: number;
+  /** POO-365: 'local_folder_access' only — see PreToolUseCheckResult. */
+  folderKeys?: string[];
+  folderPaths?: string[];
 }
 
 function hashCommand(command: string): string {
