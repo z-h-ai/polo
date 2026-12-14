@@ -91,10 +91,12 @@ mock.module('@polo-ai/ui', () => {
   const { createElement } = require('react')
   // U1 review P1-1: the pick button's armed/idle copy is asserted through the
   // REAL radix tooltip (role="tooltip") — load the trio by path like
-  // BrowserControls above (the barrel itself still evaluates a Vite-only pdfjs
-  // import bun cannot load). Each Root auto-wraps a Provider so the bare
-  // HeaderIconButtons mounted elsewhere in this file keep working; an explicit
-  // <TooltipProvider delayDuration={0}> in a test wins (nearest Provider).
+  // BrowserControls above (the barrel itself still evaluates a Vite-only
+  // pdfjs import bun cannot load). The bare HeaderIconButtons mounted
+  // elsewhere in this file keep working because each Root auto-wraps its own
+  // Provider — and that auto-wrapped Provider sits INSIDE the Root, i.e.
+  // always NEAREST to the tooltip: an explicit <TooltipProvider> around a
+  // test's tree never overrides the auto-wrap's delayDuration={0}.
   const uiComponentsRoot = uiRoot.replace(/ui\/$/, '')
   const realTooltip = require(`${uiComponentsRoot}tooltip.tsx`)
   const TooltipProvider = realTooltip.TooltipProvider
@@ -1402,6 +1404,15 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
       })
     }
 
+    // P2-6 (FIX4): read the tooltip through THIS trigger's aria-describedby
+    // id — a global [role="tooltip"] query matches ANY tooltip node left in
+    // the document, not necessarily this button's.
+    const pickTooltipText = () => {
+      const describedBy = pickButton.getAttribute('aria-describedby')
+      expect(describedBy).toBeTruthy()
+      return document.getElementById(describedBy!)?.textContent ?? null
+    }
+
     fireEvent.click(pickButton)
     await Promise.resolve()
     expect(paneCalls).toEqual([{ name: 'setElementPicking', args: ['t1', true, { targetSessionId: 'sess-1' }] }])
@@ -1417,7 +1428,7 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     // tooltip carries the picking-active copy instead.
     expect(pickButton.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
     await openTooltip()
-    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe('browserPane.sidebar.pickingActive')
+    expect(pickTooltipText()).toBe('browserPane.sidebar.pickingActive')
     // leave the trigger so the hover latch resets for the next opening
     fireEvent.pointerLeave(pickButton)
 
@@ -1433,7 +1444,7 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(pickButton.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
     expect(pickButton.className).not.toContain('bg-primary/10')
     await openTooltip()
-    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe('browserPane.sidebar.pickElement')
+    expect(pickTooltipText()).toBe('browserPane.sidebar.pickElement')
   })
 
   it('「选择网页元素」 defers to onPickElement when the caller provides it', () => {
