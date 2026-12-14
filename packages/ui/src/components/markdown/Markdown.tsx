@@ -119,7 +119,7 @@ export interface MarkdownProps {
    * the POO-304 classifier resolved as session-relative (step ③ `./`/`../`
    * and the step ④ catch-all) — the host needs it to resolve the path.
    */
-  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean; rawPath?: string }) => void
   /**
    * POO-304 (D1): callback when a `polo-file://project/<id>` reference link
    * is clicked. `version` is the referenced version, null when absent.
@@ -185,7 +185,7 @@ function stableHash(input: string): string {
 function createComponents(
   mode: RenderMode,
   onUrlClick?: (url: string) => void,
-  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void,
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean; rawPath?: string }) => void,
   collapsibleContext?: CollapsibleContext | null,
   firstMermaidCodeRef?: React.RefObject<string | null>,
   hideFirstMermaidExpand: boolean = true,
@@ -331,7 +331,12 @@ function createComponents(
         e.preventDefault()
 
         if (linkTarget.kind === 'file' && onFileClick) {
-          onFileClick(linkTarget.path, { relativeToSession: linkTarget.relativeToSession })
+          // POO-366: `rawPath` carries the UNDECODED href spelling (steps ③④)
+          // so Main can retry it when the decoded path is missing on disk.
+          onFileClick(linkTarget.path, {
+            relativeToSession: linkTarget.relativeToSession,
+            ...(linkTarget.raw ? { rawPath: linkTarget.raw } : {}),
+          })
         } else if (linkTarget.kind === 'project-file' && onProjectFileClick) {
           onProjectFileClick(linkTarget.assetId, linkTarget.version, linkTitle)
         } else if (linkTarget.kind === 'fact-entry' && onFactEntryClick) {

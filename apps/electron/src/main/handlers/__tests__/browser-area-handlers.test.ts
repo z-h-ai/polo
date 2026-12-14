@@ -774,6 +774,28 @@ describe('POO-265 U8 — browserArea.openFile handler + file-fallback broadcast'
     expect(manager.openFile).not.toHaveBeenCalled()
   })
 
+  it('POO-366: rawPath wire guard — non-string / over-long refused, legal value forwarded, absent omitted', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)!
+    // Non-string and over-long rawPath fail CODED (same cap as `path`).
+    await expect(handler!(CTX, { sessionId: 's1', path: '/tmp/x.md', rawPath: 42 })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', path: '/tmp/x.md', rawPath: `/tmp/${'a'.repeat(4200)}` })).rejects.toThrow(/at most 4096/)
+    expect(manager.openFile).not.toHaveBeenCalled()
+    // A legal rawPath forwards verbatim.
+    await handler!(CTX, { sessionId: 's1', path: '/tmp/策划.md', rawPath: '/tmp/%E7%AD%96%E5%88%92.md' })
+    expect(manager.openFile).toHaveBeenLastCalledWith(expect.objectContaining({
+      path: '/tmp/策划.md',
+      rawPath: '/tmp/%E7%AD%96%E5%88%92.md',
+    }))
+    // Backward compatible: an absent rawPath adds nothing to the wire.
+    await handler!(CTX, { sessionId: 's1', path: '/tmp/x.md' })
+    const lastCall = manager.openFile.mock.calls.at(-1)?.[0] as Record<string, unknown>
+    expect(lastCall).not.toHaveProperty('rawPath')
+  })
+
   it('the FILE_FALLBACK broadcast goes to { to: "all" } (in-page trusted clicks have no RPC caller)', async () => {
     const recorder = makeServer()
     const manager = makeManagerStub()

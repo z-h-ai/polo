@@ -64,7 +64,7 @@ export interface MarkdownDocBlockProps {
   code: string
   className?: string
   onUrlClick?: (url: string) => void
-  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean; rawPath?: string }) => void
   /** POO-304 (D1): `polo-file://` reference routing for nested content. */
   onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
   onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void

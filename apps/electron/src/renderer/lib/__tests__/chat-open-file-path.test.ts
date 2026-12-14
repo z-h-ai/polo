@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, it } from 'bun:test'
-import { resolveChatOpenFilePath } from '../chat-open-file-path'
+import { createChatOpenFileHandler, resolveChatOpenFilePath } from '../chat-open-file-path'
 
 const BASE = { workingDirectory: '/Users/me/project', workspaceRoot: '/Users/me/ws' }
 
@@ -58,5 +58,93 @@ describe('resolveChatOpenFilePath — bare relative targets resolve (D2 base)', 
   it('without any base the path is returned unchanged', () => {
     expect(resolveChatOpenFilePath('notes/a.md', {})).toBe('notes/a.md')
     expect(resolveChatOpenFilePath('notes/a.md', { workingDirectory: null, workspaceRoot: null })).toBe('notes/a.md')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-366 — the click handler: rawPath rides the SAME base as the path.
+// ---------------------------------------------------------------------------
+
+describe('createChatOpenFileHandler — rawPath rebasing (POO-366 review P2)', () => {
+  function makeHandler(overrides: Partial<Parameters<typeof createChatOpenFileHandler>[0]> = {}, searchFiles?: Parameters<typeof createChatOpenFileHandler>[0]['searchFiles']) {
+    const opened: Array<{ path: string; opts?: { rawPath?: string } }> = []
+    const closestMatches: string[] = []
+    const handler = createChatOpenFileHandler({
+      workingDirectory: '/Users/me/project',
+      workspaceRoot: null,
+      onOpenFile: (path, opts) => opened.push({ path, opts }),
+      searchFiles: searchFiles ?? (async () => []),
+      onOpenClosestMatch: (relativePath) => closestMatches.push(relativePath),
+      ...overrides,
+    })
+    return { handler, opened, closestMatches }
+  }
+
+  it('a RELATIVE rawPath resolves onto the SAME base as the path before forwarding', async () => {
+    // href `data/a%20b.md` → path `data/a b.md`, rawPath `data/a%20b.md`.
+    // Forwarding the raw relative spelling would make Main join it against
+    // the SESSION dir — a different base than this page's working directory.
+    const { handler, opened } = makeHandler()
+    await handler('data/a b.md', { relativeToSession: true, rawPath: 'data/a%20b.md' })
+    expect(opened).toEqual([
+      {
+        path: '/Users/me/project/data/a b.md',
+        opts: { rawPath: '/Users/me/project/data/a%20b.md' },
+      },
+    ])
+  })
+
+  it('an ABSOLUTE encoded rawPath passes through verbatim (no second decode)', async () => {
+    const { handler, opened } = makeHandler()
+    await handler('/Users/me/project/报告 v2.md', { rawPath: '/Users/me/project/%E6%8A%A5%E5%91%8A%20v2.md' })
+    expect(opened).toEqual([
+      {
+        path: '/Users/me/project/报告 v2.md',
+        opts: { rawPath: '/Users/me/project/%E6%8A%A5%E5%91%8A%20v2.md' },
+      },
+    ])
+  })
+
+  it('a click WITHOUT rawPath keeps the legacy single-arg shape (opts absent)', async () => {
+    const { handler, opened } = makeHandler()
+    await handler('notes/a.md')
+    expect(opened).toHaveLength(1)
+    expect(opened[0]!.path).toBe('/Users/me/project/notes/a.md')
+    expect(opened[0]!.opts).toBeUndefined()
+  })
+
+  it('an exact search hit keeps rawPath — both spellings already absolute', async () => {
+    const { handler, opened } = makeHandler({}, async () => [
+      { type: 'file', name: 'a b.md', path: '/Users/me/project/data/a b.md', relativePath: 'data/a b.md' },
+    ])
+    await handler('/Users/me/project/data/a b.md', { rawPath: 'data/a%20b.md' })
+    expect(opened).toEqual([
+      {
+        path: '/Users/me/project/data/a b.md',
+        opts: { rawPath: '/Users/me/project/data/a%20b.md' },
+      },
+    ])
+  })
+
+  it('a CLOSEST-MATCH open drops rawPath — the match is a different spelling of the target', async () => {
+    const { handler, opened, closestMatches } = makeHandler({}, async () => [
+      { type: 'file', name: 'a b.md', path: '/Users/me/project/deep/a b.md', relativePath: 'deep/a b.md' },
+    ])
+    await handler('/Users/me/project/data/a b.md', { rawPath: '/Users/me/project/data/a%20b.md' })
+    expect(opened).toEqual([{ path: '/Users/me/project/deep/a b.md', opts: undefined }])
+    expect(closestMatches).toEqual(['deep/a b.md'])
+  })
+
+  it('a search bridge failure proceeds with the resolved path + rebased rawPath', async () => {
+    const { handler, opened } = makeHandler({}, async () => {
+      throw new Error('bridge down')
+    })
+    await handler('data/a b.md', { rawPath: 'data/a%20b.md' })
+    expect(opened).toEqual([
+      {
+        path: '/Users/me/project/data/a b.md',
+        opts: { rawPath: '/Users/me/project/data/a%20b.md' },
+      },
+    ])
   })
 })
