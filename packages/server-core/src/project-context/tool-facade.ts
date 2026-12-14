@@ -76,6 +76,7 @@ import {
   uploadResultFirstLine,
 } from './chat-transfer-upload'
 import { scanFolderBatch } from './batch-source'
+import { isPathInsideSessionDirectory } from './session-dir-containment'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -597,6 +598,8 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       const userAttachmentIndex = sessionPath
         ? collectUserAttachmentIndex(join(sessionPath, 'session.jsonl'))
         : { files: new Map(), folders: new Map() }
+      // PFU-14: the confirm-exemption boundary — the session's own directory.
+      const sessionDirectory: string | null = sessionPath ?? null
       const sessionTitle = current?.name
       const sourceNote = `来自对话${sessionTitle ? `：${sessionTitle}` : ''}`
 
@@ -778,8 +781,15 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         signal,
         onProgress,
       })
-      const directItems = pendingItems.filter(item => item.isUserAttachment && item.replaceAssetId === undefined)
-      const confirmItems = pendingItems.filter(item => !item.isUserAttachment && item.replaceAssetId === undefined)
+      // POO-367 (PFU-14, 业务规则 4): files the Agent generated INSIDE the
+      // session directory (incl. its data/ subdirectory) are its own working
+      // area — they ride the direct chain without the confirm card; anything
+      // outside still asks. Same-name conflicts keep their own question in
+      // every case.
+      const isSessionGeneratedFile = (item: ChatTransferItem): boolean =>
+        sessionDirectory !== null && isPathInsideSessionDirectory(item.sourcePath, sessionDirectory)
+      const directItems = pendingItems.filter(item => (item.isUserAttachment || isSessionGeneratedFile(item)) && item.replaceAssetId === undefined)
+      const confirmItems = pendingItems.filter(item => !item.isUserAttachment && !isSessionGeneratedFile(item) && item.replaceAssetId === undefined)
       const conflictItems = conflicts.map(({ item }) => item)
       const questionItems = [...confirmItems, ...conflictItems]
 

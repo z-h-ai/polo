@@ -490,4 +490,73 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     if (result.ok) throw new Error('expected refusal')
     expect(result.error).toBe('popover_session_unsupported')
   })
+
+  // ---------------------------------------------------------------------------
+  // POO-367 (PFU-14, 业务规则 4): the session-directory confirm exemption —
+  // Agent-generated files inside the session directory (incl. data/) skip the
+  // confirm card; anything outside still asks; conflicts always ask.
+  // ---------------------------------------------------------------------------
+
+  it('PFU-14: a session-dir generated file uploads DIRECTLY without a confirm card', async () => {
+    // Lives inside the session directory (getSessionPath) but has NO
+    // attachment position — the old rule confirmed it, the exemption uploads it.
+    const generated = join(sessionDir, '方案.md')
+    writeFileSync(generated, 'agent generated in session')
+    const sha = createHash('sha256').update('agent generated in session').digest('hex')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [generated] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected direct upload')
+    expect(result.payload).toMatchObject({ total: 1, done: 1, failed: 0, skipped: 0 })
+    expect(createdGrants).toHaveLength(1)
+    expect(createdGrants[0]).toMatchObject({ mode: 'create', name: '方案.md', checksumSha256: sha })
+    // No decision token exists — nothing went to the question path.
+    expect('transferId' in result).toBe(false)
+  })
+
+  it('PFU-14: the data/ subdirectory of the session dir is exempt too', async () => {
+    const dataDir = join(sessionDir, 'data')
+    mkdirSync(dataDir, { recursive: true })
+    const artifact = join(dataDir, 'agent-output.json')
+    writeFileSync(artifact, '{"result": "ok"}')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [artifact] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected direct upload')
+    expect(createdGrants.map(grant => grant.name)).toEqual(['agent-output.json'])
+  })
+
+  it('PFU-14 mixed: the session-dir file uploads in-turn, the FOREIGN file still waits at upload_confirm', async () => {
+    const inSession = join(sessionDir, '本轮方案.md')
+    const foreign = join(fixtureRoot, '外部.md')
+    writeFileSync(inSession, 'inside the session dir')
+    writeFileSync(foreign, 'outside the session dir')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [inSession, foreign] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for the foreign file')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    // The exempt item already uploaded; only the foreign item is decided.
+    expect(createdGrants.map(grant => grant.name)).toEqual(['本轮方案.md'])
+    expect(result.payload.rows?.find(row => row.n === '本轮方案.md')).toMatchObject({ t: 'done' })
+    expect(result.payload.rows?.find(row => row.n === '外部.md')).toMatchObject({ t: 'pending' })
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.kind).toBe('upload_confirm')
+    expect(token?.manifest.map(item => item.name)).toEqual(['外部.md'])
+  })
+
+  it('PFU-14: a session-dir file CLASHING with an existing asset still asks file_conflict', async () => {
+    const clashing = join(sessionDir, '已有.md')
+    writeFileSync(clashing, 'clashing bytes')
+    seededAssets = [{ id: 'as-clash', name: '已有.md', revision: 7 }]
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [clashing] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected the conflict question')
+    expect(result.payload.decisionKind).toBe('file_conflict')
+    expect(createdGrants).toHaveLength(0)
+    expect(result.payload.fileConflicts).toEqual([{ name: '已有.md', assetId: 'as-clash', revision: 7 }])
+  })
 })
