@@ -54,6 +54,28 @@ describe('Polo AI metadata schema compatibility for Pi tools', () => {
     expect(widenedSchema.required ?? []).not.toContain('_intent');
   });
 
+  // POO-361: the model sometimes emits the metadata WITHOUT the leading
+  // underscore — both spellings must be allowed through the strict schema.
+  it('widens all FOUR metadata keys (plain spellings included)', () => {
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        path: { type: 'string' },
+      },
+      required: ['path'],
+    };
+
+    const widened = allowPoloAiMetadataProperties(schema) as {
+      properties: Record<string, unknown>;
+    };
+
+    expect(widened.properties._displayName).toBeDefined();
+    expect(widened.properties._intent).toBeDefined();
+    expect(widened.properties.displayName).toBeDefined();
+    expect(widened.properties.intent).toBeDefined();
+  });
+
   it('preserves upstream metadata properties if Pi defines them later', () => {
     const upstreamDisplayName = { type: 'string', description: 'upstream display name' };
     const upstreamIntent = { type: 'string', description: 'upstream intent' };
@@ -100,6 +122,28 @@ describe('Polo AI metadata schema compatibility for Pi tools', () => {
     expect(clean).not.toHaveProperty('_intent');
     expect(input).toHaveProperty('_displayName', 'Edit Lines');
     expect(input).toHaveProperty('_intent', 'Add punctuation');
+  });
+
+  // POO-361: plain spellings are stripped too — and non-string values as
+  // well (metadata is display-only, never validated).
+  it('strips all FOUR metadata keys regardless of the value type', () => {
+    const clean = stripPoloAiMetadata({
+      displayName: 'Plain',
+      intent: 42,
+      nestedIntent: 'not-metadata',
+      path: 'random',
+    });
+
+    expect(clean).toEqual({ nestedIntent: 'not-metadata', path: 'random' });
+  });
+
+  it('declaredKeys win: a tool that declares `intent` keeps it, the rest are stripped', () => {
+    const clean = stripPoloAiMetadata(
+      { intent: 'real-argument', _intent: 'metadata', displayName: 'metadata', path: 'random' },
+      ['path', 'intent'],
+    );
+
+    expect(clean).toEqual({ intent: 'real-argument', path: 'random' });
   });
 
   it('returns the same input object when no metadata is present', () => {

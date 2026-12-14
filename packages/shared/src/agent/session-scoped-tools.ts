@@ -32,6 +32,10 @@ import {
   getSessionToolDefs,
   TOOL_DESCRIPTIONS as BASE_DESCRIPTIONS,
   buildRenderUiToolDescription,
+  // POO-361: metadata-key tolerance shared by both backends.
+  POLO_AI_METADATA_KEYS,
+  POLO_AI_METADATA_SHAPE_ENTRIES,
+  stripUndeclaredPoloAiMetadata,
   // Types
   type ToolResult,
   type AuthRequest,
@@ -390,8 +394,29 @@ export function getSessionScopedTools(
       const description = name === 'render_ui'
         ? buildRenderUiToolDescription(BASE_DESCRIPTIONS.render_ui, renderUiCatalog)
         : TOOL_DESCRIPTIONS[name] || def.description;
-      return tool(name, description, schema, async (args: any) => {
-        const result = await def.handler!(ctx, args);
+      // POO-361: the Claude backend validates arguments INSIDE the SDK's
+      // tool() with this zod schema — on a failure the handler below is never
+      // invoked, so a plain-spelling metadata key (`displayName`) would kill
+      // the whole call there and no handler-level stripping could ever run.
+      // The tolerance therefore MUST happen at the schema level: widen the
+      // raw shape (the SDK takes a ZodRawShape, not a ZodObject — there is no
+      // .extend() here) with the undeclared metadata keys as optional
+      // strings, once per tool. The entries come from session-tools-core so
+      // the shape never mixes zod installs (the SDK rejects mixed versions).
+      // Declared keys keep their meaning (rule 02).
+      const declaredKeys = Object.keys(schema) as readonly string[];
+      const widenedShape = { ...schema };
+      for (const key of POLO_AI_METADATA_KEYS) {
+        if (!(key in widenedShape)) {
+          widenedShape[key] = POLO_AI_METADATA_SHAPE_ENTRIES[key];
+        }
+      }
+      return tool(name, description, widenedShape, async (args: any) => {
+        // The widening above is schema-level only (the SDK must accept the
+        // call); the canonical handler still never sees UI metadata — strip
+        // the undeclared keys before it runs.
+        const cleanArgs = stripUndeclaredPoloAiMetadata(args ?? {}, declaredKeys);
+        const result = await def.handler!(ctx, cleanArgs);
         return convertResult(result);
       }, def.readOnly ? { annotations: { readOnlyHint: true } } : undefined);
     }
