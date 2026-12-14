@@ -290,6 +290,7 @@
   "browserArea.window.return": "メインウィンドウに戻す",
   "browserArea.window.returnedGo": "移動",
   "browserArea.window.returnedToast": "「{{project}}」の右サイドバーを戻しました",
+  "browserArea.window.returnedToastFallback": "右サイドバーを戻しました",
   "browserAuthorization.allowOnce": "今回の操作を許可",
   "browserAuthorization.close": "閉じる",
   "browserAuthorization.deny": "拒否",

@@ -290,6 +290,7 @@
   "browserArea.window.return": "Return to main window",
   "browserArea.window.returnedGo": "Go there",
   "browserArea.window.returnedToast": "Sidebar of \"{{project}}\" returned",
+  "browserArea.window.returnedToastFallback": "Sidebar returned",
   "browserAuthorization.allowOnce": "Allow this action",
   "browserAuthorization.close": "Close",
   "browserAuthorization.deny": "Deny",

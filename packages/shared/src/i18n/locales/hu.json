@@ -290,6 +290,7 @@
   "browserArea.window.return": "Vissza a főablakba",
   "browserArea.window.returnedGo": "Ugrás oda",
   "browserArea.window.returnedToast": "„{{project}}” jobb oldalsávja visszakerült",
+  "browserArea.window.returnedToastFallback": "A jobb oldalsáv visszakerült",
   "browserAuthorization.allowOnce": "Művelet engedélyezése",
   "browserAuthorization.close": "Bezárás",
   "browserAuthorization.deny": "Elutasítás",

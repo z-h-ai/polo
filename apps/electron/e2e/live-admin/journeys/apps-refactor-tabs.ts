@@ -1119,7 +1119,7 @@ async function cmdRestore(argv: string[]): Promise<void> {
     let expandedBefore = true
     if (collapsedFirst) {
       expandedBefore = false
-      await clickSelector(main, '[data-testid="browser-area-tab-strip"] [aria-label="收起浏览器"]', 15_000)
+      await clickSelector(main, '[data-testid="browser-area-tab-strip"] [aria-label="收起右侧栏"]', 15_000)
       await waitAreaStable(main, { predicate: (s) => s.entry.present && s.entry.pressed === 'false', label: '右栏收起', timeoutMs: 10_000 })
     } else {
       widthOriginal = await readSashNow(main)

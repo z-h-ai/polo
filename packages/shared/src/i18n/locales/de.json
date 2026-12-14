@@ -290,6 +290,7 @@
   "browserArea.window.return": "Zurück ins Hauptfenster",
   "browserArea.window.returnedGo": "Dorthin wechseln",
   "browserArea.window.returnedToast": "Seitenleiste von „{{project}}“ wurde zurückgeholt",
+  "browserArea.window.returnedToastFallback": "Seitenleiste wurde zurückgeholt",
   "browserAuthorization.allowOnce": "Diese Aktion erlauben",
   "browserAuthorization.close": "Schließen",
   "browserAuthorization.deny": "Ablehnen",
