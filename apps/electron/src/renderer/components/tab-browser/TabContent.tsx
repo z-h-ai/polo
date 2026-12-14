@@ -1,8 +1,11 @@
+import { useEffect } from 'react'
 import type { ReactNode } from 'react'
+import { useStore } from 'jotai'
 import { ClientHomeRouter } from '@/components/circles/ClientHomeRouter'
 import { useOptionalMemberCatalog } from '@/context/MemberCatalogContext'
 import { MemberCircleResourceProvider } from '@/context/MemberCircleResourceContext'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
+import { rightPaneSurfaceHiddenSuspendAtom } from '@/atoms/right-pane-suspension'
 import { WebAppView } from './WebAppView'
 import { PaymentCenterView } from './PaymentCenterView'
 import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
@@ -80,6 +83,24 @@ export function TabContent({ renderPolo, onReauthenticateRequest }: TabContentPr
   const catalog = useOptionalMemberCatalog()
   const activeType = activeTab.type
 
+  // POO-368 U2 (rule 04), suspension source B: this SAME surface fact — the
+  // exact expression of the hidden class below — is what the right pane's
+  // suspension channel reads. While a non polo/project surface is active
+  // (home / webapp / admin tab) the right pane suspends: the native hosts
+  // withdraw (unembed → park) and the pane folds instantly, so returning
+  // home or opening a webapp tab can never leave native content composited
+  // over a hidden surface (the 残留 bug). The write rides this component —
+  // the one place the visible truth lives — and the ambient provider store
+  // (the same discipline as TabShellProvider's atom bridge).
+  const store = useStore()
+  const poloSurfaceActive = activeType === 'polo' || activeType === 'project'
+  useEffect(() => {
+    store.set(rightPaneSurfaceHiddenSuspendAtom, !poloSurfaceActive)
+    return () => {
+      store.set(rightPaneSurfaceHiddenSuspendAtom, false)
+    }
+  }, [poloSurfaceActive, store])
+
   return (
     <MemberCircleResourceProvider catalog={catalog}>
       {/* The tab surfaces keep their h-full sizing inside the flex-1
@@ -92,7 +113,7 @@ export function TabContent({ renderPolo, onReauthenticateRequest }: TabContentPr
           {/* POO-205 §10: a project tab IS the assistant workspace for that
           project — the same singleton polo surface, rebound by the App-level
           active-tab effect to the tab's project. */}
-          <div className={activeType === 'polo' || activeType === 'project' ? 'flex h-full min-h-0 flex-col' : 'hidden'}>
+          <div className={poloSurfaceActive ? 'flex h-full min-h-0 flex-col' : 'hidden'}>
             {renderPolo()}
           </div>
 

@@ -92,7 +92,7 @@ import { useSetAtom } from "jotai"
 import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter, AutomationFilter } from "../../../shared/types"
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
-import { committedSpaceKindAtom } from "@/atoms/tab-browser"
+import { activateTabAtom, committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isProjectTabLayout } from "./ProjectTabSidebar"
 import { ProjectTabHomeButton, resolveProjectCornerHomeHost } from "./project-corner-home"
 import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
@@ -188,7 +188,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { PanelHeader } from "./PanelHeader"
 import { FabNewChat } from "./FabNewChat"
 import { SendToWorkspaceDialog } from "./SendToWorkspaceDialog"
-import { RightSidebarPane } from "./RightSidebarPane"
+import { RightSidebarPane, useRightPaneReturnVisibility } from "./RightSidebarPane"
+import { rightPaneProjectOverlaySuspendAtom } from "@/atoms/right-pane-suspension"
 import { rightPaneLayoutKey } from "@/atoms/canvas-pane"
 import { useBrowserAreaSync } from "@/hooks/use-browser-area-sync"
 import { useBrowserAreaNarrowLayout } from "@/hooks/use-browser-area-narrow-layout"
@@ -1872,6 +1873,19 @@ function AppShellContent({
     if (!session.selected) return
     void browserArea.setActiveSession(session.selected)
   }, [browserArea, session.selected])
+  // POO-368 U2 (rule 02 C): the popout RETURN visibility — owning surface
+  // keeps the existing presentation; a return initiated on a foreign surface
+  // (首页 / 别的项目 / 空间应用) lands silently (the suspension channel keeps
+  // the tabs parked) with a toast + 「前往」 action. Mounted HERE because the
+  // pane itself is unmounted while its area is carried.
+  useRightPaneReturnVisibility({
+    currentSessionId: session.selected ?? null,
+    activeWorkspaceId: activeWorkspaceId ?? null,
+    remoteWorkspaceId: remoteWorkspaceId ?? null,
+    navigateToSession,
+    activateProjectTab: (tabId) => store.set(activateTabAtom, tabId),
+    expandArea: (sessionId) => { void browserArea.setCollapsed(sessionId, false) },
+  })
   // POO-265 U6 / Spec D7 (decision H): the narrow layout carries the current
   // conversation's browser area in its standalone window (AUTO pop-out, never
   // stealing focus); widening returns AUTO carriers; switching conversations
@@ -2176,6 +2190,25 @@ function AppShellContent({
     setProjectPromptsCreateOpen(false)
   }, [])
   usePromptsViewClosedWhileSkillsViewOpen(projectSkillsViewOpen, closeProjectPromptsViewForSkills)
+
+  // POO-368 U2 (rule 04/06), suspension source C: while a project sub-view
+  // overlay is up (skills view, prompts view, or the settings route) the
+  // right pane suspends and folds instantly — the overlay is the surface the
+  // user is looking at, and a live native view beside it is the same 残留
+  // class of bug as the hidden-surface one. The flags are AppShell component
+  // state (not atoms), so this bridge writes the suspension atom; the
+  // unmount cleanup resets it. Left mounted, the pane reacts through
+  // rightPaneSurfaceFoldedAtom / rightPaneSuspendedAtom.
+  const rightPaneProjectOverlayOpen =
+    projectSkillsViewOpen
+    || projectPromptsViewOpen
+    || isSettingsNavigation(navState)
+  React.useEffect(() => {
+    store.set(rightPaneProjectOverlaySuspendAtom, rightPaneProjectOverlayOpen)
+    return () => {
+      store.set(rightPaneProjectOverlaySuspendAtom, false)
+    }
+  }, [rightPaneProjectOverlayOpen, store])
 
   // D7: the pending-proposal count rides the view being open (and refreshes
   // after every decision). Non-reviewers get a forbidden answer → 0.

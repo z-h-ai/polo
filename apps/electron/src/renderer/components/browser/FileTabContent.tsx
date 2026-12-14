@@ -220,6 +220,11 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
   // the slot legitimately measures width-0/height-full). While the source
   // overlay is up the native view withdraws (unembed) — DOM would lose to it
   // (POO-198 layering) — and the toggle-off re-runs this effect (re-embed).
+  // POO-368 U2 (rule 04): right-pane SUSPENSION (members drawer, hidden
+  // surface, project overlay) reaches this slot through the pane's
+  // `{!suspended && <BrowserAreaContent/>}` unmount — the cleanup's unembed
+  // of an area tab PARKS it in Main (nothing destroyed), and the resume
+  // remount re-embeds at the same bounds. No separate hide channel needed.
   useEffect(() => {
     const slot = slotRef.current
     const api = window.electronAPI?.browserPane
