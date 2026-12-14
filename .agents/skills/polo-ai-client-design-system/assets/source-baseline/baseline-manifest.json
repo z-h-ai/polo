@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "80df545ce384ebbe79f01c54bf24596618e034433cf0c961a04334ebcdfad8ed",
+  "input_fingerprint": "8e3588cbaa7444dba04564637cd75103968c27be92ee9b8c4d8d22b9db9f093e",
   "inputs": {
     "lockfiles": {
       "bun.lock": "9abfa8c148a36e214327c6af6035cc3c5c6b479bd7e4ed00f2a581dd2537f44b",
@@ -451,7 +451,7 @@
       "apps/electron/src/renderer/components/app-shell/BatchSessionMenu.tsx": "5e42aa8273bc6fc6b778ff1b64c3a909489ccb86ec861a7c2ab2cacefe9a1d3f",
       "apps/electron/src/renderer/components/app-shell/CanvasPane.tsx": "f702b8ce861f4cc2591a62d18ea494170f2ba934eff9647418ff95921439d6c2",
       "apps/electron/src/renderer/components/app-shell/ChatDisplay.follow-ups.ts": "79b1e058fbadd0c031fc61491287651970935edaaa5573acd1415577220b8fb1",
-      "apps/electron/src/renderer/components/app-shell/ChatDisplay.tsx": "1610bf37d3da530c92d5baab59e630e441d42914ecffd66dc3c5c80a6843a645",
+      "apps/electron/src/renderer/components/app-shell/ChatDisplay.tsx": "e14e1e1c9ef5497082a051646c798cbde1bb1ba5ac04ea6b429b7b6aea999f97",
       "apps/electron/src/renderer/components/app-shell/CompactPanelTransition.tsx": "dde028d62ba4d5ee4e75c6ff5a5cc9849ddfdcdb84dece84dabeb85666efb22a",
       "apps/electron/src/renderer/components/app-shell/CompactSessionListFilter.tsx": "626b029b4c0ba7a0375c6a315b99492d4a94b3484ccb7d60a633301b8289ddda",
       "apps/electron/src/renderer/components/app-shell/CompactSessionMenu.tsx": "d5d95390dc5c843e74385572f9b32ff1e151eead731672caa4efde2d84d22105",
@@ -812,7 +812,7 @@
       "apps/electron/src/renderer/components/project-context/__tests__/useCollaborationRoster.isolated.ts": "af0fa3dce0b35e92758dd2ce93f033206ffadb73bd75ff1e27b61a8724cd4045",
       "apps/electron/src/renderer/components/project-context/__tests__/useDistillEntries.isolated.ts": "63514ba2055c9c07d5485a1b4583f1adf3ef75fa05a78f908c13156e30906dbd",
       "apps/electron/src/renderer/components/project-context/__tests__/useProjectAssets.poll.isolated.ts": "d09ae9fa842aeaa2e446b044865ca954cea5cbcfc080dc402207b8afb2b8b588",
-      "apps/electron/src/renderer/components/project-context/__tests__/useProjectCapabilities.store.isolated.ts": "e195736a5745e7a5f7c771a7e46bcbf8cdc9a8f4ac39f2b7486b6c2c564fa131",
+      "apps/electron/src/renderer/components/project-context/__tests__/useProjectCapabilities.store.isolated.ts": "4e26d652f6357f008bff70ba32f6f53c7c32e799a6bd66f2080342c036d7727d",
       "apps/electron/src/renderer/components/project-context/__tests__/useProjectColleagues.isolated.ts": "c9172df3fe0daff40151459b720b147441a605aedd2949949232b2dcf1543fa5",
       "apps/electron/src/renderer/components/project-context/__tests__/useProjectFacts.isolated.ts": "228d3c306d8d51404cd94d191ac01d17302cb36bda2fd0721fc26516c7aacf67",
       "apps/electron/src/renderer/components/project-context/__tests__/useProjectFileUpload.isolated.ts": "4f05802f61cddebedd7252845894de90d38336f6b13139ca94ff78f13b788727",
@@ -1217,7 +1217,7 @@
       "apps/electron/src/renderer/lib/timezone.ts": "87aea6dede46e949385029edc51fc1b988293980bbe333c24857099a4a60cdba",
       "apps/electron/src/renderer/lib/utils.ts": "51bbf14cd1f84f49aab2e0dbee420137015d56b6677bb439e83a908cd292cce1",
       "apps/electron/src/renderer/main.tsx": "a60f47599bbb72ca47474b437ef29d03c5b63875a0e40b5a5fa5d2e367964d90",
-      "apps/electron/src/renderer/pages/ChatPage.tsx": "c1cfb51e15fb1e69444a028ec38cd4593a531e411cc64ed664a7a0aaa5326a99",
+      "apps/electron/src/renderer/pages/ChatPage.tsx": "96461c73ad0eb9987e87f32061cc812f2b0298e13c067c925de9685a164c35e0",
       "apps/electron/src/renderer/pages/ShortcutsPage.tsx": "5d32de35ceddbf07b9ffcf9b6cdfa956838abb956743701338e231d50502e54c",
       "apps/electron/src/renderer/pages/SkillInfoPage.tsx": "e28fa5ef86941814daa356e77b75495d2072891d16af26093ff255019a727e2d",
       "apps/electron/src/renderer/pages/SourceInfoPage.tsx": "5ddd7972e8b251a0cd679c28acdf3525da48ae511bb35eedbc598ee593be79d0",
@@ -1829,7 +1829,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "ea803015348174f7e9fad1a1d4ba18601bcfc756",
+    "head": "ac34bdba9bc6c98ac719415733c1da39b02b2256",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
