@@ -44,7 +44,7 @@ import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibr
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { SaveToProjectDialogs } from '@/components/project-context/SaveToProjectDialogs'
 import { useProjectFileUpload, setSaveToProjectBridge, subscribeUploadStatus, getUploadStatusVersion } from '@/components/project-context/useProjectFileUpload'
-import { createSaveToProjectEntryActions } from '@/components/project-context/save-to-project-entry-actions'
+import { createSaveToProjectEntryActions, resolveSaveToProjectUploadPath } from '@/components/project-context/save-to-project-entry-actions'
 import { useProjectShareCapability } from '@/components/project-context/useProjectShareCapability'
 import { SaveToProjectProvider } from '@polo-ai/ui'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
@@ -1042,16 +1042,18 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
           beginTextSave: saveToProjectControllerBeginTextSave,
           statusOf: saveToProjectControllerStatusOf,
           onViewAsset: handleOpenProjectAsset,
-          // PFU-05: display-layer link paths may be session-relative; the
-          // upload needs absolute paths, resolved on the SAME baseline as
-          // the open-file chain. originKey keeps the original spelling.
-          resolvePath: (path: string) => resolveChatOpenFilePath(path, {
+          // PFU-05 (review P2-1): display-layer link paths may be session-
+          // relative (DEC-02 ④: `data/方案.md`); resolve against the SESSION
+          // FOLDER first, then workingDirectory → workspaceRoot. originKey
+          // keeps the original spelling.
+          resolvePath: (path: string) => resolveSaveToProjectUploadPath(path, {
+            sessionFolderPath: session?.sessionFolderPath ?? null,
             workingDirectory,
             workspaceRoot: activeWorkspace?.rootPath,
           }),
         })
       : null
-  ), [showProjectTabs, projectScope, saveToProjectShareAllowed, saveToProjectControllerUploadFile, saveToProjectControllerBeginTextSave, saveToProjectControllerStatusOf, handleOpenProjectAsset, workingDirectory, activeWorkspace?.rootPath])
+  ), [showProjectTabs, projectScope, saveToProjectShareAllowed, saveToProjectControllerUploadFile, saveToProjectControllerBeginTextSave, saveToProjectControllerStatusOf, handleOpenProjectAsset, workingDirectory, session?.sessionFolderPath, activeWorkspace?.rootPath])
   // The right-pane browser area mounts OUTSIDE this subtree (AppShell
   // sibling), so the tab's ⋯ menu reads the controller through the module
   // bridge instead of the context (its paths arrive decoded-absolute from

@@ -89,7 +89,6 @@ function makeController(script: ControllerScript): import('../useProjectFileUplo
     },
     statusOf: () => null,
     statusVersion: 0,
-    retryLast: () => {},
   }
 }
 

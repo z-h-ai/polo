@@ -120,30 +120,47 @@ export function findExistingAsset(assets: readonly PcAssetDto[], name: string): 
 
 const KEEP_BOTH_START = 2
 const KEEP_BOTH_MAX = 99
-/** A stem that already ends in a keep-both suffix (`-2`, `-3`, …). */
+/** A stem ending in a keep-both suffix THIS flow produced (`-2`, `-3`, …). */
 const KEEP_BOTH_SUFFIX_RE = /-(\d+)$/
 
 /**
- * 「保留两份」 naming: `-2` inserted before the extension; a taken candidate
- * increments (`-3`, `-4`, …). A name that ALREADY carries a numeric suffix
- * (`方案-2.md` retaken) bumps the number (`方案-3.md`) instead of nesting
- * (`方案-2-2.md`). Always returns a name NOT in `takenNames` (a hard cap
- * falls back to a timestamped name so the loop cannot spin).
+ * 「保留两份」 naming for the user's ORIGINAL name: `-2` inserted before the
+ * extension (`纪要-1214.md` → `纪要-1214-2.md`; `数据-11.md` → `数据-11-2.md`
+ * — a trailing -N in the ORIGINAL name is just part of the name, never
+ * bumped). Search upward (`-3`, `-4`, …) when a candidate is taken; a hard
+ * cap falls back to a timestamped name so the loop cannot spin.
  */
-export function keepBothName(name: string, takenNames: ReadonlySet<string>): string {
+export function keepBothName(originalName: string, takenNames: ReadonlySet<string>): string {
   // The caller only lands here on a clash, but stay honest: a name that is
   // not taken IS the answer.
-  if (!takenNames.has(name)) return name
-  const dot = name.lastIndexOf('.')
-  const stem = dot > 0 ? name.slice(0, dot) : name
-  const ext = dot > 0 ? name.slice(dot) : ''
-  // A clashing -N suffixed name continues from N+1 (the previous keep-both
-  // result hit the wire between the scan and this call).
+  if (!takenNames.has(originalName)) return originalName
+  const dot = originalName.lastIndexOf('.')
+  const stem = dot > 0 ? originalName.slice(0, dot) : originalName
+  const ext = dot > 0 ? originalName.slice(dot) : ''
+  for (let n = KEEP_BOTH_START; n <= KEEP_BOTH_MAX; n++) {
+    const candidate = `${stem}-${n}${ext}`
+    if (!takenNames.has(candidate)) return candidate
+  }
+  return `${stem}-${Date.now()}${ext}`
+}
+
+/**
+ * 「保留两份」 re-check for a name THIS flow produced (the previous round's
+ * `-N` candidate lost the race between the scan and the upload): bump the
+ * NUMERIC suffix we appended (`方案-2.md` taken → `方案-3.md`), never
+ * nesting (`方案-2-2.md`). A name without our suffix shape is returned as-is
+ * when free.
+ */
+export function bumpKeepBothSuffix(suffixedName: string, takenNames: ReadonlySet<string>): string {
+  if (!takenNames.has(suffixedName)) return suffixedName
+  const dot = suffixedName.lastIndexOf('.')
+  const stem = dot > 0 ? suffixedName.slice(0, dot) : suffixedName
+  const ext = dot > 0 ? suffixedName.slice(dot) : ''
   const existingSuffix = KEEP_BOTH_SUFFIX_RE.exec(stem)
+  const baseStem = existingSuffix ? stem.slice(0, stem.length - existingSuffix[0].length) : stem
   const start = existingSuffix
     ? Math.max(KEEP_BOTH_START, Number(existingSuffix[1]) + 1)
     : KEEP_BOTH_START
-  const baseStem = existingSuffix ? stem.slice(0, stem.length - existingSuffix[0].length) : stem
   for (let n = start; n <= KEEP_BOTH_MAX; n++) {
     const candidate = `${baseStem}-${n}${ext}`
     if (!takenNames.has(candidate)) return candidate
@@ -215,20 +232,20 @@ async function sweepAssetNames(
 }
 
 /**
- * Session-level full-roster cache (P2-2): when a sweep truncates without an
- * exact hit, the no-q fallback sweeps the WHOLE roster — expensive on a big
- * library, so each project's roster is remembered for the window session
- * (the same posture as the unit-1 status store) and later scans merge it
- * before resorting to another full pull.
- */
-const rosterCache = new Map<string, AssetNameScan>()
-
-/**
  * Same-name dedupe against the CURRENT library (view:'active' — the same
  * trash-excluding posture as the files page), mirroring the facade's D5
  * posture: `q` narrows first; when the q sweep truncates without an exact
  * match, the FULL roster (no q) is swept as the fallback so a server-side q
  * quirk can never silently hide a same-name file.
+ *
+ * P2-4 (final review round): NO client-side roster cache — caching a
+ * mutable library snapshot risks stale absence answers; the fallback sweep
+ * is the whole correctness story. When even the full sweep truncates
+ * (>5000 assets, the extreme library), the upload is NOT blocked: it
+ * proceeds with the exact hit unset and a console.warn notes the residual
+ * risk. Closing that hole for real needs a server-side exact-same-name
+ * lookup (an admin API that filters `name = $1` server-side) — registered
+ * as a follow-up on the card.
  */
 export async function scanProjectAssetNames(
   scope: PcScope,
@@ -238,29 +255,19 @@ export async function scanProjectAssetNames(
   const sweep = await sweepAssetNames(scope, name, name, listAssets)
   if (sweep.exact || !sweep.truncated) return sweep
 
-  const cacheKey = `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}`
-  const cached = rosterCache.get(cacheKey)
-  if (cached && !cached.truncated && !cached.names.includes(name)) {
-    // A COMPLETE cached roster that lacks the name proves absence — no
-    // second sweep needed; the merged names still feed keep-both.
-    return { exact: null, names: [...new Set([...sweep.names, ...cached.names])], truncated: true }
-  }
-  // Fallback: the full no-q roster sweep (the facade's D5 posture). A
-  // complete sweep refreshes the session cache.
+  // Fallback: the full no-q roster sweep (the facade's D5 posture).
   const full = await sweepAssetNames(scope, undefined, name, listAssets)
-  if (!full.truncated) {
-    rosterCache.set(cacheKey, full)
+  if (full.truncated) {
+    // >5000-asset library: even the full sweep hit the cap. Not blocking —
+    // a same-name file below the cut line could be missed (duplicate create).
+    // Real closure: a server-side exact-name lookup; follow-up registered.
+    console.warn(`[saveToProject] same-name scan truncated after ${SAVE_TO_PROJECT_SCAN_MAX_PAGES} pages for "${name}" — an older same-name asset may have been missed`)
   }
   return {
     exact: full.exact,
     names: [...new Set([...sweep.names, ...full.names])],
     truncated: full.truncated,
   }
-}
-
-/** Test seam: forget the session roster cache. */
-export function resetScanProjectAssetNamesCacheForTests(): void {
-  rosterCache.clear()
 }
 
 /* ------------------------------------------------------------------ */
@@ -388,6 +395,9 @@ export type UploadOutcome =
   | { status: 'failed'; errorKey: string }
   /** No project scope — the caller's gate failed; nothing was attempted. */
   | { status: 'unavailable' }
+  /** P2-3: the same originKey is already uploading — the duplicate call was
+   * ignored (idempotent re-entry, e.g. a double click). */
+  | { status: 'in_flight' }
 
 export type ConflictChoice = 'replace' | 'keep-both' | 'cancel'
 
@@ -434,8 +444,6 @@ export interface UseProjectFileUploadResult {
   statusOf(originKey: string): UploadStatusRecord | null
   /** Version counter of the status store (reactive re-render support). */
   statusVersion: number
-  /** Re-runs the last failed attempt (toast 重试). */
-  retryLast(): void
 }
 
 interface ConflictGate {
@@ -478,9 +486,11 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
   // the same frame (before the submitting state re-renders) must not queue a
   // duplicate upload. Cleared when the flow settles.
   const textSubmitGuardRef = React.useRef(false)
-  // Forward-declared so the failure toast (inside runFlow below) can reach
-  // the retry without a circular hook dependency.
-  const retryLastRef = React.useRef(() => {})
+  // P2-3: SYNCHRONOUS in-flight keys. enqueue defers runFlow to a microtask,
+  // so a rapid second click would queue behind the first and pass the
+  // (done-by-then) status-store guard — the claim/deadline here closes that
+  // window at call time. Project-scoped exactly like the status store.
+  const inFlightKeysRef = React.useRef(new Set<string>())
 
   // Unmount with a dialog open must not strand the chain: the pending gate
   // resolves as 取消 and every dialog state dies with the component.
@@ -539,6 +549,12 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
     if (!flowScope) return { status: 'unavailable' }
     const projectId = flowScope.projectId
     const originKey = request.originKey ?? defaultOriginKey(request, name)
+    // P2-3: same-originKey idempotence — a re-entry while THIS key is still
+    // uploading is ignored outright (a queued duplicate would otherwise
+    // start after the first completes and walk into a conflict dialog).
+    if (getUploadStatus(projectId, originKey)?.phase === 'uploading') {
+      return { status: 'in_flight' }
+    }
     lastRunRef.current = { request, name }
     beginUploadStatus(projectId, originKey, name)
     textSubmitGuardRef.current = true
@@ -576,7 +592,8 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
           for (let recheck = 0; recheck < 5; recheck++) {
             const suffixedScan = await scanProjectAssetNames(flowScope, effectiveName)
             if (!suffixedScan.exact) break
-            effectiveName = keepBothName(effectiveName, new Set(suffixedScan.names))
+            // Our own -N candidate lost the race — bump OUR suffix (P2-2).
+            effectiveName = bumpKeepBothSuffix(effectiveName, new Set(suffixedScan.names))
           }
         }
       }
@@ -645,16 +662,19 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
     }
   }, [prepareRequestFile, enqueue])
 
-  const retryLast = React.useCallback(() => {
-    const last = lastRunRef.current
-    if (!last) return
-    void enqueue(() => runFlow(last.request, last.name))
-  }, [enqueue, runFlow])
-  retryLastRef.current = retryLast
-
   const uploadFile = React.useCallback((input: { filePath: string; originKey?: string }): Promise<UploadOutcome> => {
     const name = basenameOfPath(input.filePath)
+    const projectId = scopeRef.current?.projectId ?? null
+    const originKey = input.originKey ?? defaultOriginKey({ kind: 'file', filePath: input.filePath }, name)
+    const claimKey = projectId !== null ? `${projectId}::${originKey}` : null
+    if (claimKey !== null && inFlightKeysRef.current.has(claimKey)) {
+      return Promise.resolve({ status: 'in_flight' })
+    }
+    if (claimKey !== null) inFlightKeysRef.current.add(claimKey)
     return enqueue(() => runFlow({ kind: 'file', filePath: input.filePath, originKey: input.originKey }, name))
+      .finally(() => {
+        if (claimKey !== null) inFlightKeysRef.current.delete(claimKey)
+      })
   }, [enqueue, runFlow])
 
   const beginTextSave = React.useCallback((input: { textContent: string; suggestedName?: string; originKey?: string }): void => {
@@ -682,7 +702,15 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
       textContent: current.textContent,
       originKey: current.originKey ?? undefined,
     }
-    void enqueue(() => runFlow(request, name))
+    const projectId = scopeRef.current?.projectId ?? null
+    const claimKey = projectId !== null
+      ? `${projectId}::${current.originKey ?? defaultOriginKey(request, name)}`
+      : null
+    if (claimKey !== null && inFlightKeysRef.current.has(claimKey)) return
+    if (claimKey !== null) inFlightKeysRef.current.add(claimKey)
+    void enqueue(() => runFlow(request, name)).finally(() => {
+      if (claimKey !== null) inFlightKeysRef.current.delete(claimKey)
+    })
   }, [enqueue, runFlow])
 
   const cancelTextSave = React.useCallback((): void => {
@@ -703,6 +731,5 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
     resolveConflict,
     statusOf,
     statusVersion,
-    retryLast,
   }
 }

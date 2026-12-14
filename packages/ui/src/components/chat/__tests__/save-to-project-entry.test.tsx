@@ -281,4 +281,43 @@ describe('SaveToProjectTurnButton — gating, wiring, green migration (POO-367 Q
     })
     expect(controller.uploads).toEqual([])
   })
+
+  it('P2-3: a row in flight swallows rapid re-clicks — one upload, no conflict walk', async () => {
+    const controller = makeMockController()
+    // The mock controller marks the key uploading the way the real one does
+    // (synchronously at flow start).
+    let uploadsStarted = 0
+    controller.actions.uploadFile = async (filePath: string, originKey?: string) => {
+      uploadsStarted += 1
+      controller.uploads.push({ filePath, originKey })
+      controller.setStatus(originKey ?? '', { phase: 'uploading', name: filePath, assetId: null, mode: null })
+      return { status: 'uploaded' }
+    }
+    await renderButton(['/tmp/连点.md', '/tmp/另一个.md'], '正文', controller, 'msg-8')
+    const entry = screen.getByTestId('save-to-project-turn-entry')
+    await act(async () => {
+      fireEvent.pointerDown(entry, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(entry, { button: 0, pointerId: 1 })
+      fireEvent.click(entry)
+    })
+    const rows = await act(async () => screen.getAllByTestId('save-to-project-turn-file-row'))
+    expect(rows).toHaveLength(2)
+    await act(async () => { fireEvent.click(rows[0]!) })
+    await act(async () => { await Promise.resolve() })
+    // In flight now — the rapid second click on the SAME row is swallowed
+    // (the row handler guards before the status store flips to done).
+    await act(async () => { fireEvent.click(rows[0]!) })
+    expect(uploadsStarted).toBe(1)
+    expect(controller.uploads).toHaveLength(1)
+    // A DIFFERENT row still uploads normally (the radix menu closed on the
+    // first select — reopen it like a user would).
+    await act(async () => {
+      fireEvent.pointerDown(entry, { button: 0, pointerId: 1 })
+      fireEvent.pointerUp(entry, { button: 0, pointerId: 1 })
+      fireEvent.click(entry)
+    })
+    const reopened = await act(async () => screen.getAllByTestId('save-to-project-turn-file-row'))
+    await act(async () => { fireEvent.click(reopened[1]!) })
+    expect(uploadsStarted).toBe(2)
+  })
 })

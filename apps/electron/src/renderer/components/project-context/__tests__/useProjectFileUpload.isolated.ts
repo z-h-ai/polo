@@ -58,9 +58,9 @@ const {
   withMarkdownExtension,
   suggestedNameFromText,
   keepBothName,
+  bumpKeepBothSuffix,
   findExistingAsset,
   scanProjectAssetNames,
-  resetScanProjectAssetNamesCacheForTests,
   SAVE_TO_PROJECT_SCAN_MAX_PAGES,
   defaultOriginKey,
   getUploadStatus,
@@ -326,43 +326,24 @@ describe('scanProjectAssetNames (POO-367 exact same-name dedupe)', () => {
     }
   })
 
-  it('a COMPLETE cached roster proves absence without a second full sweep (P2-2 session cache)', async () => {
-    resetScanProjectAssetNamesCacheForTests()
-    const scope = { workspaceId: 'ws-cache', productSpaceId: 'ps-cache', projectId: 'pj-cache' }
-    const calls: Array<Record<string, unknown>> = []
-    const listAssets = async (input: Record<string, unknown>) => {
-      calls.push(input)
-      if (typeof input.q === 'string') {
-        return { assets: [asset('unrelated.md')], nextCursor: 'more' } as never
-      }
-      return { assets: [asset('roster-a.md'), asset('roster-b.md')], nextCursor: undefined } as never
-    }
-    const first = await scanProjectAssetNames(scope, 'absent.md', listAssets)
-    // First scan: capped q sweep + the full fallback (which fills the cache).
-    expect(first.exact).toBeNull()
-    expect(calls.filter((call) => typeof call.q === 'string')).toHaveLength(SAVE_TO_PROJECT_SCAN_MAX_PAGES)
-    expect(calls.filter((call) => call.q === undefined)).toHaveLength(1)
-    const afterFirst = calls.length
-    const second = await scanProjectAssetNames(scope, 'absent.md', listAssets)
-    // Second scan: the cached COMPLETE roster proves absence — only the q
-    // sweep runs again (best-effort freshness), never the full pull.
-    expect(second.exact).toBeNull()
-    expect(calls.length - afterFirst).toBe(SAVE_TO_PROJECT_SCAN_MAX_PAGES)
-    expect(second.names).toContain('roster-a.md')
-    // A DIFFERENT project has its own cache — the full fallback runs there.
-    const other = await scanProjectAssetNames({ workspaceId: 'ws-cache', productSpaceId: 'ps-cache', projectId: 'pj-other' }, 'absent.md', listAssets)
-    expect(calls.filter((call) => call.q === undefined).length).toBe(2)
-    expect(other.exact).toBeNull()
-  })
-
-  it('keepBothName bumps an existing numeric suffix instead of nesting (P3)', () => {
-    expect(keepBothName('方案-2.md', new Set(['方案-2.md']))).toBe('方案-3.md')
-    expect(keepBothName('方案-3.md', new Set(['方案-3.md', '方案-4.md']))).toBe('方案-5.md')
-    expect(keepBothName('report-1.md', new Set(['report-1.md']))).toBe('report-2.md')
+  it('keepBothName: ORIGINAL names always start from -2 — a trailing -N is part of the name (review P2-2)', () => {
+    expect(keepBothName('纪要-1214.md', new Set(['纪要-1214.md']))).toBe('纪要-1214-2.md')
+    expect(keepBothName('数据-11.md', new Set(['数据-11.md']))).toBe('数据-11-2.md')
+    expect(keepBothName('report-1.md', new Set(['report-1.md']))).toBe('report-1-2.md')
+    // Taken -2 climbs upward from the ORIGINAL name.
+    expect(keepBothName('纪要-1214.md', new Set(['纪要-1214.md', '纪要-1214-2.md']))).toBe('纪要-1214-3.md')
     // A name that is not taken IS the answer.
     expect(keepBothName('fresh.md', new Set<string>())).toBe('fresh.md')
-    // Names that merely END in digits without a dash suffix are not bumped.
     expect(keepBothName('v2.md', new Set(['v2.md']))).toBe('v2-2.md')
+  })
+
+  it('bumpKeepBothSuffix: OUR OWN -N candidate that lost the race climbs from N+1 (review P2-2)', () => {
+    expect(bumpKeepBothSuffix('方案-2.md', new Set(['方案-2.md']))).toBe('方案-3.md')
+    expect(bumpKeepBothSuffix('方案-3.md', new Set(['方案-3.md', '方案-4.md']))).toBe('方案-5.md')
+    expect(bumpKeepBothSuffix('纪要-1214-2.md', new Set(['纪要-1214-2.md']))).toBe('纪要-1214-3.md')
+    // Free candidate returned as-is; a name without our suffix shape is untouched when free.
+    expect(bumpKeepBothSuffix('方案-7.md', new Set<string>())).toBe('方案-7.md')
+    expect(bumpKeepBothSuffix('其他.md', new Set(['其他.md']))).toBe('其他-2.md')
   })
 })
 
@@ -373,7 +354,6 @@ describe('scanProjectAssetNames (POO-367 exact same-name dedupe)', () => {
 describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
   afterEach(() => {
     cleanup()
-    resetScanProjectAssetNamesCacheForTests()
     toastCalls.length = 0
   })
 
@@ -472,9 +452,26 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
     expect((first as { errorKey: string }).errorKey).toBe('projectContext.errors.serviceUnavailable')
     expect(harness.uploads).toHaveLength(1)
     expect(getUploadStatus('pj-flow-retry', 'file:/tmp/断网文件.md')).toBeNull()
-    harness.controller.retryLast()
+    // The retry lives ONLY on the failure toast (P3: retryLast deleted).
+    const errorToast = toastCalls.find((call) => call.method === 'error')
+    expect(errorToast?.action).toBeTruthy()
+    await act(async () => { errorToast?.action?.onClick() })
     await until(() => harness.uploads.length === 2)
     await until(() => getUploadStatus('pj-flow-retry', 'file:/tmp/断网文件.md')?.phase === 'done')
+  })
+
+  it('P2-3: a same-originKey re-entry while uploading is IGNORED (idempotent)', async () => {
+    const harness = mountHarness({ projectId: 'pj-idempotent' })
+    // Fire twice WITHOUT awaiting the first: the second enters the queue and
+    // would otherwise start after the first lands and re-upload into a
+    // conflict dialog. The controller guard kills it at entry.
+    const first = harness.controller.uploadFile({ filePath: '/tmp/连点.md' })
+    const second = await harness.controller.uploadFile({ filePath: '/tmp/连点.md' })
+    expect(second).toEqual({ status: 'in_flight' })
+    const outcome = await first
+    expect(outcome.status).toBe('uploaded')
+    expect(harness.uploads).toHaveLength(1)
+    expect(getUploadStatus('pj-idempotent', 'file:/tmp/连点.md')?.phase).toBe('done')
   })
 
   it('text saves open the naming dialog with the heading default and upload as .md', async () => {

@@ -164,6 +164,10 @@ export function SaveToProjectTurnButton({ files, text, messageId }: {
               <StyledDropdownMenuItem
                 key={filePath}
                 onClick={() => {
+                  // P2-3: an in-flight row swallows re-clicks (the
+                  // controller's idempotence is the backstop; this is the
+                  // UI face of the same contract).
+                  if (record?.phase === 'uploading') return
                   if (rowDone && record?.assetId) actions.onViewAsset(record.assetId)
                   else handleUpload(filePath)
                 }}

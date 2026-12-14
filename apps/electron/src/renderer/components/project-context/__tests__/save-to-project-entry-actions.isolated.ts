@@ -1,17 +1,22 @@
-import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, afterEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { setupI18n } from '@polo-ai/shared/i18n'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { SaveToProjectEntryActions } from '@polo-ai/ui'
 
 /**
- * POO-367 review round (P1-2) — the ChatPage entry-actions adapter:
- * `createSaveToProjectEntryActions`. Pinned here because this is where the
- * PFU-05 bug lived: FileLinkContextMenu hands over the classify layer's
- * DISPLAY path, which may be session-RELATIVE, and the file-reading layer
- * only accepts absolute paths. The adapter resolves through the host's
- * session baseline BEFORE the controller while the originKey keeps the
- * ORIGINAL spelling (the per-turn green state must not depend on how the
- * path got spelled).
+ * POO-367 review round (P1-2 → P2-1) — the ChatPage entry-actions adapter:
+ * `createSaveToProjectEntryActions` + `resolveSaveToProjectUploadPath`.
+ * Pinned here because this is where the PFU-05 bug lived (relative display
+ * paths handed to a file-reading layer that only accepts absolute paths).
+ *
+ * This round uses the REAL resolver (resolveChatOpenFilePath) against a REAL
+ * directory layout — session folder with a `data/` artifact, workspace root,
+ * working directory — so the baseline order (session folder → working
+ * directory → workspace root) is pinned against actual disk behavior, not a
+ * mock that would rubber-stamp whichever baseline we assumed.
  * Run per-file: `bun test ./apps/electron/src/renderer/components/project-context/__tests__/save-to-project-entry-actions.isolated.ts`
  */
 
@@ -29,11 +34,31 @@ mock.module('@/lib/client-workbench-style', () => ({
   useClientMaterialScope: () => ({}),
 }))
 
-const { createSaveToProjectEntryActions } = await import('../save-to-project-entry-actions')
+const { createSaveToProjectEntryActions, resolveSaveToProjectUploadPath } = await import('../save-to-project-entry-actions')
 const { subscribeUploadStatus, getUploadStatusVersion, setSaveToProjectBridge, getSaveToProjectBridge } = await import('../useProjectFileUpload')
+const { basenameOfPath } = await import('../asset-upload-prep')
+
+// macOS tmp is symlinked (/var → /private/var) — put the layout under HOME
+// like the server-core fixtures do, so real-path judgments hold.
+const ROOT = mkdtempSync(join(homedir(), '.polo-poo367-adapter-'))
+const SESSION_DIR = mkdtempSync(join(ROOT, 'sess-'))
+const DATA_DIR = join(SESSION_DIR, 'data')
+mkdirSync(DATA_DIR, { recursive: true })
+const WORK_DIR = mkdtempSync(join(ROOT, 'work-'))
+const WORKSPACE_DIR = mkdtempSync(join(ROOT, 'ws-'))
+const ARTIFACT = join(DATA_DIR, '方案.md')
+writeFileSync(ARTIFACT, '# 方案\n正文')
 
 afterEach(() => {
   setSaveToProjectBridge(null)
+})
+
+afterAll(() => {
+  try {
+    rmSync(ROOT, { recursive: true, force: true })
+  } catch {
+    // best-effort
+  }
 })
 
 function makeRecords(): { uploads: Array<{ filePath: string; originKey?: string }>; textSaves: Array<{ textContent: string; originKey?: string }>; viewed: string[] } {
@@ -44,6 +69,10 @@ function makeInput(records: ReturnType<typeof makeRecords>) {
   return {
     uploadFile: async (input: { filePath: string; originKey?: string }) => {
       records.uploads.push(input)
+      // Simulate the real read layer: the file must EXIST at the handed path.
+      if (!existsSync(input.filePath)) {
+        throw new Error(`no such file: ${input.filePath}`)
+      }
       return { status: 'uploaded' as const, asset: { id: 'up-1' } as never, mode: 'create' as const }
     },
     beginTextSave: (input: { textContent: string; suggestedName?: string; originKey?: string }) => {
@@ -53,39 +82,75 @@ function makeInput(records: ReturnType<typeof makeRecords>) {
     onViewAsset: (assetId: string) => {
       records.viewed.push(assetId)
     },
-    // Mirrors the REAL resolveChatOpenFilePath join (it never folds ../ —
-    // the filesystem layer does that at read time).
-    resolvePath: (path: string) => (path.startsWith('/') ? path : `/sessions/s1/${path}`),
+    resolvePath: (path: string) => resolveSaveToProjectUploadPath(path, {
+      sessionFolderPath: SESSION_DIR,
+      workingDirectory: WORK_DIR,
+      workspaceRoot: WORKSPACE_DIR,
+    }),
   }
 }
 
+describe('resolveSaveToProjectUploadPath (POO-367 review P2-1: session folder first)', () => {
+  it('resolves the DEC-02 ④ form (data/方案.md) against the SESSION folder, hitting a REAL file', () => {
+    const resolved = resolveSaveToProjectUploadPath('data/方案.md', {
+      sessionFolderPath: SESSION_DIR,
+      workingDirectory: WORK_DIR,
+      workspaceRoot: WORKSPACE_DIR,
+    })
+    expect(resolved).toBe(ARTIFACT)
+    expect(existsSync(resolved)).toBe(true)
+    expect(readFileSync(resolved, 'utf8')).toContain('方案')
+  })
+
+  it('without a session folder it falls back to workingDirectory, then workspaceRoot', () => {
+    expect(resolveSaveToProjectUploadPath('notes.md', {
+      sessionFolderPath: null,
+      workingDirectory: WORK_DIR,
+      workspaceRoot: WORKSPACE_DIR,
+    })).toBe(join(WORK_DIR, 'notes.md'))
+    expect(resolveSaveToProjectUploadPath('notes.md', {
+      sessionFolderPath: null,
+      workingDirectory: null,
+      workspaceRoot: WORKSPACE_DIR,
+    })).toBe(join(WORKSPACE_DIR, 'notes.md'))
+    // No baseline at all → the path passes through untouched (the read layer
+    // will honestly fail on it).
+    expect(resolveSaveToProjectUploadPath('notes.md', {})).toBe('notes.md')
+  })
+
+  it('absolute forms pass through untouched (the resolver contract)', () => {
+    expect(resolveSaveToProjectUploadPath(ARTIFACT, {
+      sessionFolderPath: SESSION_DIR, workingDirectory: WORK_DIR, workspaceRoot: WORKSPACE_DIR,
+    })).toBe(ARTIFACT)
+  })
+})
+
 describe('createSaveToProjectEntryActions (POO-367 review P1-2)', () => {
-  it('resolves a RELATIVE display path against the session baseline before the controller', async () => {
+  it('resolves a relative display path against the session folder so the REAL read layer finds the file', async () => {
     const records = makeRecords()
     const actions: SaveToProjectEntryActions = createSaveToProjectEntryActions(makeInput(records))
-    await actions.uploadFile('docs/方案.md')
+    await actions.uploadFile('data/方案.md')
     expect(records.uploads).toEqual([
-      { filePath: '/sessions/s1/docs/方案.md', originKey: 'file:docs/方案.md' },
+      { filePath: ARTIFACT, originKey: 'file:data/方案.md' },
     ])
   })
 
-  it('keeps the ORIGINAL spelling in the originKey while uploading the resolved path', async () => {
+  it('keeps the ORIGINAL spelling in the originKey (green state independent of resolution)', async () => {
     const records = makeRecords()
     const actions = createSaveToProjectEntryActions(makeInput(records))
-    await actions.uploadFile('../outside/泄漏.md')
-    // The resolver joins without folding (the real baseline's semantics —
-    // the filesystem resolves .. at read time); the originKey stays the
-    // caller's spelling either way.
-    expect(records.uploads[0]?.filePath).toBe('/sessions/s1/../outside/泄漏.md')
-    expect(records.uploads[0]?.originKey).toBe('file:../outside/泄漏.md')
+    await actions.uploadFile('data/方案.md')
+    expect(records.uploads[0]?.originKey).toBe('file:data/方案.md')
+    // And the basename the controller derives from the resolved path matches
+    // the file on disk.
+    expect(basenameOfPath(records.uploads[0]?.filePath ?? '')).toBe('方案.md')
   })
 
-  it('respects an EXPLICIT originKey (the footer calls turn-scoped) and absolute paths pass through', async () => {
+  it('respects an EXPLICIT originKey (the footer calls turn-scoped)', async () => {
     const records = makeRecords()
     const actions = createSaveToProjectEntryActions(makeInput(records))
-    await actions.uploadFile('/tmp/方案.md', 'turn:m1:file:/tmp/方案.md')
+    await actions.uploadFile(ARTIFACT, 'turn:m1:file:/tmp/方案.md')
     expect(records.uploads).toEqual([
-      { filePath: '/tmp/方案.md', originKey: 'turn:m1:file:/tmp/方案.md' },
+      { filePath: ARTIFACT, originKey: 'turn:m1:file:/tmp/方案.md' },
     ])
   })
 

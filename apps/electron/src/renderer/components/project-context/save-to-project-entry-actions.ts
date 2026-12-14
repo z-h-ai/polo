@@ -1,4 +1,5 @@
 import type { SaveToProjectEntryActions } from '@polo-ai/ui'
+import { resolveChatOpenFilePath } from '@/lib/chat-open-file-path'
 import { subscribeUploadStatus, getUploadStatusVersion, type UseProjectFileUploadResult } from './useProjectFileUpload'
 
 /**
@@ -31,6 +32,32 @@ export interface CreateSaveToProjectEntryActionsInput {
   onViewAsset: (assetId: string) => void
   /** The host's session-baseline path resolver (PFU-05). */
   resolvePath: (path: string) => string
+}
+
+export interface SaveToProjectPathBaseline {
+  /** The session folder (sessionFolderPath) — the FIRST baseline: the
+   * session-relative shapes the reply itself uses (`data/方案.md`, DEC-02)
+   * live here. */
+  sessionFolderPath?: string | null
+  /** The session working directory — the previous baseline, now second. */
+  workingDirectory?: string | null
+  /** The active workspace root — the last fallback. */
+  workspaceRoot?: string | null
+}
+
+/**
+ * PFU-05 (review P2-1): resolve an upload path against the SESSION FOLDER
+ * first (the session-relative `data/xxx.md` shape — a real user case — is
+ * the DEC-02 ④ form and must land without a confirm-less misread), falling
+ * back to the previous baseline (workingDirectory → workspaceRoot) when no
+ * session folder exists. Absolute forms pass through untouched
+ * (resolveChatOpenFilePath's contract).
+ */
+export function resolveSaveToProjectUploadPath(path: string, baseline: SaveToProjectPathBaseline): string {
+  return resolveChatOpenFilePath(path, {
+    workingDirectory: baseline.sessionFolderPath || baseline.workingDirectory,
+    workspaceRoot: baseline.workspaceRoot,
+  })
 }
 
 export function createSaveToProjectEntryActions(input: CreateSaveToProjectEntryActionsInput): SaveToProjectEntryActions {
