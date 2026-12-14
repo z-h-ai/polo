@@ -31,7 +31,7 @@ import { classifyExternalUrl } from './url-safety.ts'
 
 /** The classified target of one markdown link. */
 export type MarkdownLinkTarget =
-  | { kind: 'file'; path: string; relativeToSession: boolean }
+  | { kind: 'file'; path: string; relativeToSession: boolean; raw?: string }
   | { kind: 'project-file'; assetId: string; version: string | null }
   | { kind: 'fact-entry'; entryId: string; version: string | null }
   | { kind: 'url'; url: string }
@@ -278,13 +278,18 @@ export function classifyMarkdownLinkTarget(target: string): MarkdownLinkTarget {
   const startsWithUnc = trimmed.startsWith('\\\\')
   const startsWithExplicitRelative = RELATIVE_PREFIX_RE.test(trimmed)
   if (startsWithSlash || startsWithHome || startsWithDrive || startsWithUnc || startsWithExplicitRelative) {
+    // POO-366: the fragment cut runs on the RAW spelling first — a `%23`
+    // decodes only afterwards, so it can never be mistaken for a fragment —
+    // then the percent-encoded segments (non-ASCII, spaces, `%`) decode. The
+    // undecoded spelling rides along as `raw` so the open chain can retry it
+    // when the decoded name is missing on disk (a name that really contains
+    // `%XX` text).
+    const rawPath = stripFileFragment(trimmed)
     return {
       kind: 'file',
-      // POO-366: the fragment cut runs on the RAW spelling first — a `%23`
-      // decodes only afterwards, so it can never be mistaken for a fragment —
-      // then the percent-encoded segments (non-ASCII, spaces, `%`) decode.
-      path: decodeFileLinkTarget(stripFileFragment(trimmed)),
+      path: decodeFileLinkTarget(rawPath),
       relativeToSession: startsWithExplicitRelative,
+      raw: rawPath,
     }
   }
 
@@ -294,10 +299,12 @@ export function classifyMarkdownLinkTarget(target: string): MarkdownLinkTarget {
   // ④ No scheme header → a session-relative file path (catch-all for legacy
   //    messages and off-contract output, e.g. `docs/brief.docx`).
   if (!SCHEME_RE.test(trimmed)) {
-    // POO-366: same decode as step ③ — the encoded spelling reacts-markdown
+    // POO-366: same decode as step ③ — the encoded spelling react-markdown
     // hands over (`data/md_1219_%E7%AD%96%E5%88%92.md`) must reach the
-    // filesystem as the original name.
-    return { kind: 'file', path: decodeFileLinkTarget(stripFileFragment(trimmed)), relativeToSession: true }
+    // filesystem as the original name; `raw` carries the undecoded spelling
+    // for the Main-side retry (see step ③).
+    const rawPath = stripFileFragment(trimmed)
+    return { kind: 'file', path: decodeFileLinkTarget(rawPath), relativeToSession: true, raw: rawPath }
   }
 
   // ⑤ http(s)://

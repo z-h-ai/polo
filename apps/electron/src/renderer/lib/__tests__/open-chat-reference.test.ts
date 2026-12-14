@@ -125,6 +125,19 @@ describe('file targets', () => {
     expect(calls.openUrl).toEqual([])
   })
 
+  it('POO-366: the classifier\'s raw href spelling rides as rawPath (Main\'s missing-name retry)', async () => {
+    const { opener, calls } = makeOpener()
+
+    await opener({ kind: 'file', path: 'data/a b.md', relativeToSession: true, raw: 'data/a%20b.md' })
+
+    expect(calls.openFile).toEqual([{
+      sessionId: 'sess-1',
+      path: 'data/a b.md',
+      relativeToSession: true,
+      rawPath: 'data/a%20b.md',
+    }])
+  })
+
   it('a forward-slash drive path also goes through openFile', async () => {
     const { opener, calls } = makeOpener()
 

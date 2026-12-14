@@ -3625,14 +3625,16 @@ export default function App() {
   // in-app overlay / external app. webui has no browserArea, so the old
   // overlay stays its ONLY preview surface (Spec D14); the decision lives in
   // the shared lib/chat-link-routing (routeChatFileLink).
-  const handleOpenFileRouted = useCallback((path: string) => {
+  const handleOpenFileRouted = useCallback((path: string, click?: { relativeToSession?: boolean; rawPath?: string }) => {
     // U8 r2: the opened-ends / preview-keeps-the-sandbox-viewer combination
     // now lives in the shared opener (lib/chat-link-routing onPreview).
+    // POO-366: the classifier's raw href spelling (`rawPath`) and the
+    // step-④ session-relative flag ride through to Main.
     const openInArea = createChatFileLinkOpener({
       getSessionId: () => sessionSelection.selected ?? null,
       onPreview: handleOpenFile,
     })
-    void openInArea(path)
+    void openInArea(path, click)
   }, [sessionSelection.selected, handleOpenFile])
 
   // POO-265 U8 r2 (review B-M3): the FILE_FALLBACK broadcast finally has its

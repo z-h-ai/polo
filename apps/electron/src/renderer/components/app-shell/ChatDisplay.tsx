@@ -173,7 +173,8 @@ function getTurnKey(turn: Turn): string {
 interface ChatDisplayProps {
   session: Session | null
   onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => void
-  onOpenFile: (path: string) => void
+  /** POO-366: the click opts (`relativeToSession` / `rawPath`) ride through to the area opener. */
+  onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => void
   onOpenUrl: (url: string) => void
   /** POO-172: dedicated channel for assistant-markdown citation sources
    *  (built-in browser). Business URLs (error cards, user messages) keep
@@ -2727,7 +2728,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
  */
 interface MessageBubbleProps {
   message: Message
-  onOpenFile: (path: string) => void
+  onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => void
   onOpenUrl: (url: string) => void
   /** POO-172: citation-source channel for the assistant branch only. */
   onOpenSourceUrl?: (url: string) => void
