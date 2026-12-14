@@ -1705,10 +1705,15 @@ export function HomePage({ onEnterProject }: {
                           <div className="mt-auto flex flex-wrap items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
                             {/* POO-269 UI-2b (D12): the personal project cards
                             carry NO role badge and NO member count — the two
-                            chips render for enterprise spaces only. */}
+                            chips render for enterprise spaces only.
+                            POO-358 (POL-379): the badge reads the PROJECT
+                            word list (projectMembers.role.*) — the old
+                            productSpace.role.* chips showed an enterprise
+                            owner as 「所有者」, a name the project surface
+                            never uses. */}
                             {spaceKind !== 'personal' && (
                               <span className="inline-flex items-center whitespace-nowrap rounded-full bg-foreground-5 px-[7px] py-[1px] leading-[1.6]">
-                                {t(`productSpace.role.${entry.role}`)}
+                                {t(`projectMembers.role.${entry.role}`)}
                               </span>
                             )}
                             {/* P4: member count shows only when the data

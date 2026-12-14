@@ -22,7 +22,7 @@ import {
 } from '@/components/ui/client-workbench'
 import { productSpaceAvatarGlyph } from '@/lib/space-initial'
 import { cn } from '@/lib/utils'
-import type { ProjectRole } from '@polo-ai/shared/protocol'
+import type { ProjectAssignableRole } from '@polo-ai/shared/protocol'
 import {
   drawerWidthFor,
   PROJECT_MEMBERS_PANEL_WIDTH,
@@ -86,26 +86,20 @@ export interface ProjectMembersPanelProps {
 
 type PanelPage = 'overview' | 'directory'
 
-/** R11 role tiers (admin wire A1: only an OWNER may act on an owner). The
- * options a viewer may grant (role menus + the batch select): an owner sees
- * the full ladder; a manager never sees the owner option. */
-function assignableRoles(viewerRole: ProjectRole): ProjectRole[] {
-  return viewerRole === 'owner' ? ['member', 'manager', 'owner'] : ['member', 'manager']
-}
-
-/** Whether the viewer may manage AT ALL on this row (menu / remove button).
- * An owner acts on any non-self row; a manager is blocked on owner rows —
- * the panel simply never offers the affordance the wire would 403. */
-function canManageRow(viewerRole: ProjectRole, memberRole: ProjectRole): boolean {
-  return viewerRole === 'owner' ? true : memberRole !== 'owner'
+/** POL-379 two-tier roles (POO-358): the options a manager may grant (role
+ * menus + the batch select) are exactly 管理员/成员 — the project `owner`
+ * tier is retired (merged into `manager` server-side) and the personal
+ * `myRole:'owner'` literal never reaches this enterprise-only panel. */
+function assignableRoles(): ProjectAssignableRole[] {
+  return ['manager', 'member']
 }
 
 const LOST_ACCESS_KEY = 'projectMembers.error.lostAccess'
 
-function roleBadgeClass(role: ProjectRole): string {
-  return role === 'owner'
-    ? 'bg-[var(--accent-soft)] text-accent'
-    : 'bg-foreground-5 text-foreground-60'
+function roleBadgeClass(): string {
+  // POL-379: no per-role accent styling anymore — the owner row's special
+  // badge retired with the tier; every badge reads as the neutral chip.
+  return 'bg-foreground-5 text-foreground-60'
 }
 
 function AvatarGlyph({ name }: { name: string | null }) {
@@ -138,7 +132,7 @@ export function ProjectMembersPanel({
 
   const [page, setPage] = useState<PanelPage>('overview')
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
-  const [selectedRole, setSelectedRole] = useState<ProjectRole>('member')
+  const [selectedRole, setSelectedRole] = useState<ProjectAssignableRole>('member')
   /** Per-command error surface (add / role / remove) inside the panel. */
   const [actionErrorKey, setActionErrorKey] = useState<string | null>(null)
   /** The member row whose role menu is open (one at a time). */
@@ -374,7 +368,7 @@ export function ProjectMembersPanel({
     }
   }, [members, onMembersChanged, scope, selectedIds, selectedRole])
 
-  const confirmRoleChange = useCallback(async (targetAccountId: string, role: ProjectRole) => {
+  const confirmRoleChange = useCallback(async (targetAccountId: string, role: ProjectAssignableRole) => {
     setRoleMenuFor(null)
     const result = await members.updateMemberRole(targetAccountId, role)
     if (result.ok) onMembersChanged?.()
@@ -517,12 +511,10 @@ export function ProjectMembersPanel({
               {visibleRows.map(member => {
                 const isSelf = member.accountId === scope?.accountId
                 const roleMenuOpen = roleMenuFor === member.accountId
-                // R11: a manager gets NO affordance on an owner row (the wire
-                // would 403 `prj_forbidden` — the panel never offers it).
-                const rowManageable = canManage
-                  && members.viewerRole != null
-                  && !isSelf
-                  && canManageRow(members.viewerRole, member.role)
+                // POL-379 two-tier: a manager acts on any other row — the
+                // owner-row special case retired with the tier (self is
+                // excluded above; the wire re-checks authoritatively).
+                const rowManageable = canManage && members.viewerRole != null && !isSelf
                 return (
                   <li
                     key={member.accountId}
@@ -544,7 +536,7 @@ export function ProjectMembersPanel({
                           {t('projectMembers.roster.me')}
                         </span>
                       ) : null}
-                      <span className={cn('shrink-0 rounded-full px-[7px] py-[1px] text-[11px] leading-[1.6]', roleBadgeClass(member.role))}>
+                      <span className={cn('shrink-0 rounded-full px-[7px] py-[1px] text-[11px] leading-[1.6]', roleBadgeClass())}>
                         {t(`projectMembers.role.${member.role}`)}
                       </span>
                       {rowManageable ? (
@@ -569,7 +561,7 @@ export function ProjectMembersPanel({
                         data-account-id={member.accountId}
                         className="flex flex-col gap-[2px] border-t border-border bg-foreground-5 px-[11px] py-[8px]"
                       >
-                        {(members.viewerRole ? assignableRoles(members.viewerRole) : []).map(role => (
+                        {assignableRoles().map(role => (
                           <button
                             key={role}
                             type="button"
@@ -732,10 +724,10 @@ export function ProjectMembersPanel({
                   data-focus-key="colleagues-role"
                   value={selectedRole}
                   disabled={members.mutating}
-                  onChange={event => setSelectedRole(event.target.value as ProjectRole)}
+                  onChange={event => setSelectedRole(event.target.value as ProjectAssignableRole)}
                   className="h-8 min-w-0 flex-1 rounded-[8px] border border-border bg-surface px-[8px] text-[12px] text-foreground outline-none focus-visible:border-accent"
                 >
-                  {(members.viewerRole ? assignableRoles(members.viewerRole) : []).map(role => (
+                  {assignableRoles().map(role => (
                     <option key={role} value={role}>{t(`projectMembers.role.${role}`)}</option>
                   ))}
                 </select>
