@@ -792,3 +792,300 @@ describe('useProjectAssets FIX4 regressions (POO-368 U4 review P0-1…P2-4)', ()
     expect(idsOf(second.handles.result)).toEqual(['a-1', 'a-2'])
   })
 })
+
+
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-368 FIX7 — 定点复核 F-A..F-H 回归（hooks 专属第二轮）。F-A 把族级
+ * mutation epoch 改为按 key 记账 + 族级 generation；F-B 补「写后丢弃」的
+ * 兜底自愈并叫停 poll 写回的 bump；F-C 给页 2 合并补代数守卫；F-D 修首载
+ * 在途切键的假空态；F-G 借用窗内本地写不记缓存；F-H 清 validating 加归属。
+ * 每条用例在修复前的实现上按场景复现红（见各自注释）。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+describe('useProjectAssets FIX7 regressions (定点复核 F-B a/b/c, F-C, F-D, F-G, F-H)', () => {
+  it('F-B a: a poll write-back during a borrow read no longer invalidates it — the read lands and degradation clears', async () => {
+    const borrowGate = deferred<Record<string, unknown>>()
+    const { handles } = mountSwrHarness({
+      list: (input) => (input.q === 'b' ? borrowGate.promise : listResponse([assetRow('a-1', 'processing')])),
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1']))
+
+    // Borrow window on B (its read hangs; q rides the 300ms debounce).
+    await act(async () => { handles.result?.setFilters({ q: 'b', factSource: null, status: 'all' }) })
+    await act(async () => { await sleep(400) })
+    expect(handles.result?.isDegraded).toBe(true)
+    expect(handles.result?.isValidating).toBe(true)
+
+    // A poll tick's write-back folds its fresh per-asset answer (fromPoll).
+    act(() => { handles.result?.upsertAsset(assetRow('a-1', 'indexed') as never, { fromPoll: true }) })
+    expect((handles.result?.assets[0]?.current as Record<string, unknown>).processing).toBe('indexed')
+
+    // The borrowed read lands: it applies (a poll write-back never bumps
+    // anymore) — degradation clears and the progress line settles.
+    borrowGate.resolve(listResponse([assetRow('b-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['b-1'])
+    expect(handles.result?.isDegraded).toBe(false)
+    expect(handles.result?.isValidating).toBe(false)
+    expect(handles.result?.validatingSince).toBeNull()
+  })
+
+  it('F-B b: a write racing the trash FIRST load no longer strands the trash slot empty', async () => {
+    const trashGate = deferred<Record<string, unknown>>()
+    let trashCalls = 0
+    const { handles } = mountSwrHarness({
+      list: (input) => {
+        if (input.view === 'trash') {
+          trashCalls += 1
+          if (trashCalls === 1) return trashGate.promise
+          return listResponse([assetRow('t-1')])
+        }
+        return listResponse([assetRow('a-1'), assetRow('a-2')])
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // Enter trash: its first load hangs in flight.
+    await act(async () => { handles.result?.setView('trash') })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.trashLoading).toBe(true)
+
+    // A local write lands while the trash read flies. Post-fix it bumps ONLY
+    // its own (active) key — the trash read is untouched and applies.
+    act(() => { handles.result?.upsertAsset(assetRow('new-1') as never) })
+    trashGate.resolve(listResponse([assetRow('t-1')]))
+    await act(async () => {})
+    expect(handles.result?.trashAssets.map((row) => row.id)).toEqual(['t-1'])
+    expect(handles.result?.trashLoading).toBe(false)
+    expect(trashCalls).toBe(1)
+  })
+
+  it('F-B: a trash first-load discarded by the account reset compensates with one refreshTrash (no rows, no cache)', async () => {
+    const trashGate = deferred<Record<string, unknown>>()
+    const trashGate2 = deferred<Record<string, unknown>>()
+    let trashCalls = 0
+    const { handles } = mountSwrHarness({
+      list: (input) => {
+        if (input.view === 'trash') {
+          trashCalls += 1
+          if (trashCalls === 1) return trashGate.promise
+          return trashGate2.promise
+        }
+        return listResponse([assetRow('a-1')])
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1']))
+    await act(async () => { handles.result?.setView('trash') })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.trashLoading).toBe(true)
+
+    // The account exits while the first trash read is in flight: the reset
+    // alienates it (generation) and the slot is left with nothing on screen
+    // and no cache entry — the discard self-heals with ONE compensated read.
+    act(() => { resetProjectContextListCaches() })
+    trashGate.resolve(listResponse([assetRow('t-stale')]))
+    await act(async () => { await sleep(20) })
+    expect(trashCalls).toBe(2)
+    trashGate2.resolve(listResponse([assetRow('t-1')]))
+    await act(async () => {})
+    expect(handles.result?.trashAssets.map((row) => row.id)).toEqual(['t-1'])
+    expect(handles.result?.trashLoading).toBe(false)
+  })
+
+  it('F-B c: a stale page replacing a poll-touched cache entry schedules exactly one compensating revalidate', async () => {
+    const revalGate = deferred<Record<string, unknown>>()
+    const compGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    const { handles, listCalls } = mountSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return listResponse([assetRow('a-1', 'processing'), assetRow('a-2')])
+        if (calls === 2) return revalGate.promise
+        return compGate.promise
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // A cache-hit revalidate hangs; a poll tick's write-back lands its fresh
+    // per-asset verdict (terminal — the poll chain stops) without a bump.
+    await act(async () => { void handles.result?.refresh() })
+    expect(listCalls.length).toBe(2)
+    act(() => { handles.result?.upsertAsset(assetRow('a-1', 'indexed') as never, { fromPoll: true }) })
+    expect((handles.result?.assets[0]?.current as Record<string, unknown>).processing).toBe('indexed')
+
+    // The pre-poll page lands and replaces the entry (its snapshot predates
+    // the poll GET): the verdict would be lost — exactly ONE compensated
+    // re-read re-confirms it.
+    revalGate.resolve(listResponse([assetRow('a-1', 'processing'), assetRow('a-2')]))
+    await act(async () => { await sleep(20) })
+    expect(listCalls.length).toBe(3)
+    compGate.resolve(listResponse([assetRow('a-1', 'indexed'), assetRow('a-2')]))
+    await act(async () => {})
+    expect((handles.result?.assets[0]?.current as Record<string, unknown>).processing).toBe('indexed')
+    expect(handles.result?.isValidating).toBe(false)
+  })
+
+  it('F-C: a load-more in flight across removeAsset never ghosts the deleted row back', async () => {
+    const cursorGate = deferred<Record<string, unknown>>()
+    const { handles } = mountSwrHarness({
+      list: (input) => (input.cursor ? cursorGate.promise : listResponse([assetRow('a-1'), assetRow('a-2')], 'cursor-1')),
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    await act(async () => { void handles.result?.loadMore() })
+    expect(handles.result?.loadingMore).toBe(true)
+    act(() => { handles.result?.removeAsset('a-1') })
+    expect(idsOf(handles.result)).toEqual(['a-2'])
+
+    // The page-2 snapshot (taken before the delete) lands: dropped wholesale —
+    // stale rows never merge into the post-delete page.
+    cursorGate.resolve(listResponse([assetRow('a-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['a-2'])
+    expect(handles.result?.loadingMore).toBe(false)
+  })
+
+  it('F-D: a first load in flight across a committed-key switch arms the gate and adopts the new key on landing (no false empty)', async () => {
+    const aGate = deferred<Record<string, unknown>>()
+    const bGate = deferred<Record<string, unknown>>()
+    const { handles, listCalls } = mountSwrHarness({
+      list: (input) => (input.q === 'b' ? bGate.promise : aGate.promise),
+    })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.loading).toBe(true)
+    expect(listCalls.length).toBe(1)
+
+    // The committed key moves while the FIRST flight is still pending (the
+    // rule-13 layout effect is gated by listReadyRef and skips).
+    await act(async () => { handles.result?.setFilters({ q: 'b', factSource: null, status: 'all' }) })
+    await act(async () => { await sleep(400) })
+
+    // A's answer lands for a key that is no longer committed: it flips
+    // listReadyRef and adopts B directly (B's fetch goes out).
+    aGate.resolve(listResponse([assetRow('a-1')]))
+    await act(async () => { await sleep(20) })
+    expect(listCalls.some((input) => input.q === 'b')).toBe(true)
+    expect(handles.result?.loading).toBe(true)
+
+    bGate.resolve(listResponse([assetRow('b-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['b-1'])
+    expect(handles.result?.loading).toBe(false)
+    expect(handles.result?.errorKey).toBeNull()
+  })
+
+  it('F-G: a local write inside the borrow window never records a cache entry (the revisit after two failed reads borrows, never hits ghosts)', async () => {
+    const borrowGate = rejectableDeferred<Record<string, unknown>>()
+    const revisitGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    const { handles } = mountSwrHarness({
+      list: (input) => {
+        if (input.q !== 'b') return listResponse([assetRow('a-1')])
+        calls += 1
+        if (calls === 1) return borrowGate.promise
+        if (calls === 2) return Promise.reject(Object.assign(new Error('down'), { code: 'pc_service_unavailable' }))
+        return revisitGate.promise
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1']))
+
+    // Borrow window on B (q rides the 300ms debounce).
+    await act(async () => { handles.result?.setFilters({ q: 'b', factSource: null, status: 'all' }) })
+    await act(async () => { await sleep(400) })
+    expect(handles.result?.isDegraded).toBe(true)
+
+    // A write lands INSIDE the borrow window (display-only post-fix).
+    act(() => { handles.result?.upsertAsset(assetRow('new-1') as never) })
+    expect(idsOf(handles.result)).toEqual(['new-1', 'a-1'])
+
+    // Both of B's reads fail (the borrow read + the write's reconcile).
+    borrowGate.reject(Object.assign(new Error('down'), { code: 'pc_service_unavailable' }))
+    await act(async () => { await sleep(20) })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.staleError).not.toBeNull()
+
+    // Away and back: post-fix B has NO cache entry — the visit BORROWS again
+    // (degraded) and re-reads. Pre-fix it cache-HIT the dirty ghost entry.
+    await act(async () => { handles.result?.setFilters({ q: '', factSource: null, status: 'all' }) })
+    await act(async () => { await sleep(400) })
+    await act(async () => { handles.result?.setFilters({ q: 'b', factSource: null, status: 'all' }) })
+    await act(async () => { await sleep(400) })
+    expect(handles.result?.isDegraded).toBe(true)
+
+    revisitGate.resolve(listResponse([assetRow('b-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['b-1'])
+    expect(handles.result?.isDegraded).toBe(false)
+  })
+
+  it('F-E: loadMoreTrash still pages while the active slot borrows (the misimported degradedKeyRef guard is gone)', async () => {
+    const failedGate = deferred<Record<string, unknown>>()
+    const trashCursorGate = deferred<Record<string, unknown>>()
+    const { handles, listCalls } = mountSwrHarness({
+      list: (input) => {
+        if (input.view === 'trash') return input.cursor ? trashCursorGate.promise : listResponse([assetRow('t-1')], 'cursor-t')
+        if (input.processing === 'failed') return failedGate.promise
+        return listResponse([assetRow('a-1'), assetRow('a-2')])
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // Load the trash slot (first page + cursor), then put the ACTIVE slot
+    // into its borrow window (the failed key's read hangs).
+    await act(async () => { handles.result?.setView('trash') })
+    await act(async () => {})
+    expect(handles.result?.trashAssets.map((row) => row.id)).toEqual(['t-1'])
+    await act(async () => { handles.result?.setView('active') })
+    await act(async () => {})
+    await act(async () => { handles.result?.setFilters({ q: '', factSource: null, status: 'failed' }) })
+    expect(handles.result?.isDegraded).toBe(true)
+    const trashCallsBefore = listCalls.filter((input) => input.view === 'trash').length
+
+    // Paging the trash is independent of the active slot's borrow — the
+    // cursor call goes out and the page merges.
+    await act(async () => { void handles.result?.loadMoreTrash() })
+    trashCursorGate.resolve(listResponse([assetRow('t-2')]))
+    await act(async () => {})
+    expect(listCalls.filter((input) => input.view === 'trash').length).toBe(trashCallsBefore + 1)
+    expect(handles.result?.trashAssets.map((row) => row.id)).toEqual(['t-1', 't-2'])
+    expect(handles.result?.trashLoadingMore).toBe(false)
+  })
+
+  it('F-H: a superseded read landing does not switch off the newer read\'s progress line (owned clears)', async () => {
+    const staleGate = deferred<Record<string, unknown>>()
+    const freshGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    const { handles, listCalls } = mountSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return listResponse([assetRow('a-1'), assetRow('a-2')])
+        if (calls === 2) return staleGate.promise
+        return freshGate.promise
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['a-1', 'a-2']))
+
+    // A background reconcile goes out and hangs…
+    await act(async () => { void handles.result?.refresh() })
+    expect(listCalls.length).toBe(2)
+    // …then a local write supersedes it: the coalesced reconcile is a NEW
+    // read, and THE FACE NOW BELONGS TO IT.
+    act(() => { handles.result?.upsertAsset(assetRow('new-1') as never) })
+    await act(async () => { await sleep(20) })
+    expect(handles.result?.isValidating).toBe(true)
+    const since2 = handles.result?.validatingSince
+    expect(typeof since2).toBe('number')
+
+    // The superseded read lands: its discard must NOT clear the newer face.
+    staleGate.resolve(listResponse([assetRow('a-1'), assetRow('a-2')]))
+    await act(async () => {})
+    expect(handles.result?.isValidating).toBe(true)
+    expect(handles.result?.validatingSince).toBe(since2)
+
+    // The owning read lands: the face clears.
+    freshGate.resolve(listResponse([assetRow('a-1'), assetRow('a-2'), assetRow('new-1')]))
+    await act(async () => {})
+    expect(handles.result?.isValidating).toBe(false)
+    expect(handles.result?.validatingSince).toBeNull()
+  })
+})

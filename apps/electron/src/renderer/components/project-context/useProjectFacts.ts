@@ -3,12 +3,15 @@ import type { PcFactsResponse } from '@polo-ai/shared/protocol'
 import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import {
+  bumpListKeyEpoch,
   createProjectListCache,
   dedupListRequest,
   listFingerprint,
+  listKeyEpoch,
   observeListCacheScope,
   pcScopeKey,
   projectContextErrorKey,
+  readStampExpired,
   resetProjectAssetListCaches,
   stableMergedRows,
   writeListCacheEntry,
@@ -129,28 +132,31 @@ const FACTS_LIST_INFLIGHT = new Map<string, Promise<ProjectListOutcome<FactsPage
 const factItemIdOf = (item: FactItem) => (item.kind === 'entry' ? item.entry.id : item.asset.id)
 
 /** Test seam: the module-level cache survives React unmounts by design; the
- * isolated tests reset it between cases (cold cache — mutation epoch
- * included). */
+ * isolated tests reset it between cases (cold cache — generation and key
+ * epochs included). */
 export function __resetProjectFactsCacheForTests(): void {
   FACTS_LIST_CACHE.entries.clear()
   FACTS_LIST_CACHE.scopePrefix = null
-  FACTS_LIST_CACHE.mutationEpoch = 0
+  FACTS_LIST_CACHE.generation = 0
+  FACTS_LIST_CACHE.keyEpochs.clear()
   FACTS_LIST_INFLIGHT.clear()
 }
 
-/** P1-1 (FIX4): the ONE production entry point for account-scoped cache
- * teardown — wipes BOTH list families (files/trash + facts), drops their
- * in-flight requests and BUMPS both mutation epochs. Contract ⑪'s account
- * dimension: a same-`ws::ps` account switch must not flash the previous
- * account's rows, and a response already in flight for the leaving account
- * must never write into the fresh session's cache (the epoch discards it at
- * apply time). `App.resetAccountScopedClientState` calls this on every
- * account exit (auth failure / logout / reset). */
+/** P1-1 (FIX4) + F-A (FIX7): the ONE production entry point for account-
+ * scoped cache teardown — wipes BOTH list families (files/trash + facts),
+ * drops their in-flight requests and BUMPS both families' GENERATION.
+ * Contract ⑪'s account dimension: a same-`ws::ps` account switch must not
+ * flash the previous account's rows, and a response already in flight for
+ * the leaving account must never write into the fresh session's cache (the
+ * generation guard discards it at apply time — whatever its key).
+ * `App.resetAccountScopedClientState` calls this on every account exit
+ * (auth failure / logout / reset). */
 export function resetProjectContextListCaches(): void {
   resetProjectAssetListCaches()
   FACTS_LIST_CACHE.entries.clear()
   FACTS_LIST_INFLIGHT.clear()
-  FACTS_LIST_CACHE.mutationEpoch += 1
+  FACTS_LIST_CACHE.generation += 1
+  FACTS_LIST_CACHE.keyEpochs.clear()
 }
 
 export function useProjectFacts({ scope, enabled, active = true, initialView = 'active', initialKind = 'all' }: UseProjectFactsOptions): UseProjectFactsResult {
@@ -223,10 +229,28 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     revalidateRef.current.run(key)
   }, [])
 
+  // F-H (FIX7): the validating face has an OWNER — the background read that
+  // started it. A landing read clears the face only when it still owns it
+  // (superseded reads — including their discards — never switch off a newer
+  // read's progress line; the light poll owns no face at all, P2-1).
+  const validatingTokenRef = React.useRef(0)
+  const validatingOwnerRef = React.useRef<number | null>(null)
+  const beginValidating = React.useCallback(() => {
+    validatingTokenRef.current += 1
+    validatingOwnerRef.current = validatingTokenRef.current
+    setIsValidating(true)
+    setValidatingSince(Date.now())
+    return validatingTokenRef.current
+  }, [])
   const clearValidating = React.useCallback(() => {
+    validatingOwnerRef.current = null
     setIsValidating(false)
     setValidatingSince(null)
   }, [])
+  const clearValidatingOwned = React.useCallback((token: number | null) => {
+    if (token === null || validatingOwnerRef.current !== token) return
+    clearValidating()
+  }, [clearValidating])
 
   // Contract ⑪: a workspace / product-space switch wipes the whole cache.
   React.useLayoutEffect(() => {
@@ -241,8 +265,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   }, [q])
 
   /** Contract ⑫: page-1 requests for the same key share one in-flight promise
-   * (per mutation epoch — a post-write refresh never joins a pre-write read,
-   * P0-1/FIX4). */
+   * (per F-A stamp — a post-write refresh never joins a superseded read). */
   const requestFactsList = React.useCallback((key: string, currentScope: PcScope) => {
     const viewAtCall = viewRef.current
     const kindAtCall = viewAtCall === 'active' ? kindRef.current : undefined
@@ -257,7 +280,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
         limit: PC_LIST_LIMIT_DEFAULT,
       })
       return { items: list.items, nextCursor: list.nextCursor ?? null }
-    }, currentScope, FACTS_LIST_CACHE.mutationEpoch)
+    }, currentScope, { generation: FACTS_LIST_CACHE.generation, keyEpoch: listKeyEpoch(FACTS_LIST_CACHE, key) })
   }, [])
 
   /**
@@ -268,7 +291,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
    * quiet tick (poll: failures surface through the poll budget, not the pill).
    * `seqAtStart` is the foreground seq that owns the loading flag.
    */
-  const applyFactsOutcome = React.useCallback((key: string, outcome: ProjectListOutcome<FactsPage>, mode: 'foreground' | 'background' | 'poll', seqAtStart: number | null, allowTruncate: boolean) => {
+  const applyFactsOutcome = React.useCallback((key: string, outcome: ProjectListOutcome<FactsPage>, mode: 'foreground' | 'background' | 'poll', seqAtStart: number | null, allowTruncate: boolean, validatingToken: number | null = null) => {
     // P1-2 (FIX4): the guard compares the scope BY VALUE; an abandoned
     // response still clears the faces it owns so loading/validating never
     // latch past a scope switch. (The poll owns no faces — P2-1 below.)
@@ -277,18 +300,21 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
         if (seqAtStart !== null && seqAtStart === requestSeq.current) setLoading(false)
         return
       }
-      if (mode === 'background') clearValidating()
+      if (mode === 'background') clearValidatingOwned(validatingToken)
       return
     }
-    // P0-1 (FIX4) mutation algebra: this read started BEFORE the cache's last
-    // mutation (a write-op refresh bumped the epoch, or a later refresh
-    // superseded this one) — its page is stale; discard it wholesale.
-    if (outcome.epoch < FACTS_LIST_CACHE.mutationEpoch) {
+    // P0-1 (FIX4) mutation algebra, per key since F-A (FIX7): this read's
+    // stamp is behind its key's current truth (a write-op refresh bumped the
+    // KEY's epoch, or a later refresh superseded this one) or alienated by an
+    // account reset (generation) — its page is stale; discard it wholesale.
+    // The bumping refresh always issues its own newer read for the key, so
+    // the discard needs no extra compensation here (unlike the assets slot).
+    if (readStampExpired(FACTS_LIST_CACHE, key, outcome.stamp)) {
       if (mode === 'foreground') {
         if (seqAtStart !== null && seqAtStart === requestSeq.current) setLoading(false)
         return
       }
-      if (mode === 'background') clearValidating()
+      if (mode === 'background') clearValidatingOwned(validatingToken)
       return
     }
     const isCurrent = currentKeyRef.current === key
@@ -300,14 +326,15 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       const fingerprint = listFingerprint(items, cursor)
       const prevEntry = FACTS_LIST_CACHE.entries.get(key)
       // ① 相同不替换: identical fingerprint — drop the response, no setState.
-      // (P2-1: the poll owns no validating face — it never sets, never clears.)
+      // (P2-1: the poll owns no validating face — it never sets, never clears.
+      // F-H: the background read only clears the face it still owns.)
       if (prevEntry && prevEntry.fingerprint === fingerprint) {
         prevEntry.storedAt = Date.now()
         if (isCurrent) {
           degradedKeyRef.current = null
           if (mode !== 'poll') {
             setStaleError(null)
-            clearValidating()
+            clearValidatingOwned(validatingToken)
           }
           pagesLoadedRef.current = prevEntry.pagesLoaded
         }
@@ -319,7 +346,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       if (prevEntry && prevEntry.pagesLoaded > 1 && !allowTruncate) {
         if (isCurrent && mode !== 'poll') {
           setStaleError(null)
-          clearValidating()
+          clearValidatingOwned(validatingToken)
         }
         return
       }
@@ -340,7 +367,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
         pagesLoadedRef.current = 1
         if (mode !== 'poll') {
           setStaleError(null)
-          clearValidating()
+          clearValidatingOwned(validatingToken)
         }
         commitPage(nextEntry.page)
       }
@@ -348,7 +375,6 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     }
     if (mode === 'foreground') {
       if (seqAtStart === null || seqAtStart !== requestSeq.current) return
-      clearValidating()
       if (isCurrent) {
         degradedKeyRef.current = null
         pagesLoadedRef.current = 1
@@ -359,7 +385,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       setLoading(false)
       return
     }
-    if (mode !== 'poll') clearValidating()
+    if (mode === 'background') clearValidatingOwned(validatingToken)
     if (!isCurrent || mode === 'poll') return
     // ⑦ 命中缓存（或借用中）: keep every row on screen, surface the pill with
     // its retry exit instead of the blank error face.
@@ -369,7 +395,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     } else {
       setErrorKey(projectContextErrorKey(outcome.error))
     }
-  }, [clearValidating, commitPage, retryStaleList])
+  }, [clearValidatingOwned, commitPage, retryStaleList])
 
   /**
    * Runs one wire round for `key`. `foreground` owns the loading face and the
@@ -398,10 +424,9 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     // every 15s — it never sets the flag, and (owning no flag) it never
     // clears one either.
     if (opts.mode === 'background') {
-      setIsValidating(true)
-      setValidatingSince(Date.now())
+      const validatingToken = beginValidating()
       const outcome = await requestFactsList(key, currentScope)
-      applyFactsOutcome(key, outcome, 'background', null, opts.allowTruncate ?? false)
+      applyFactsOutcome(key, outcome, 'background', null, opts.allowTruncate ?? false, validatingToken)
       return outcome
     }
     const seqAtTick = requestSeq.current
@@ -415,7 +440,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     }
     applyFactsOutcome(key, outcome, 'poll', null, false)
     return outcome
-  }, [requestFactsList, applyFactsOutcome])
+  }, [requestFactsList, applyFactsOutcome, beginValidating])
 
   revalidateRef.current.run = (key) => { void fetchKey(key, { mode: 'background' }) }
 
@@ -442,15 +467,19 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       }
     }
     if (hasRows) {
-      // P0-1 (FIX4): the facts family re-syncs its writes THROUGH refresh
-      // (archive/delete/edit have no local fold) — with rows on screen this
-      // is the write-op re-sync, so bump the mutation epoch: the refresh's
-      // answer is its OWN wire read, a second write-op refresh never joins
-      // (and gets reverted by) the first one's in-flight answer, and a
-      // pre-write page already in flight is discarded at apply time. The
-      // no-rows path must NOT bump: it rides the same dedup window as the
-      // committed-key layout effect's foreground fetch (⑫).
-      FACTS_LIST_CACHE.mutationEpoch += 1
+      // P0-1 (FIX4) + F-A (FIX7): the facts family re-syncs its writes
+      // THROUGH refresh (archive/delete/edit have no local fold) — with rows
+      // on screen this is the write-op re-sync, so bump the KEY's own epoch
+      // (the family generation only moves on account resets): the refresh's
+      // answer is its OWN wire read, a second write-op refresh of the same
+      // key never joins (nor gets reverted by) the first one's in-flight
+      // answer, a pre-write page already in flight is discarded at apply
+      // time, and another instance refreshing a DIFFERENT key (the trash
+      // section chain) can no longer invalidate this read — that cross-key
+      // family bump was F-A. The no-rows path must NOT bump: it rides the
+      // same dedup window as the committed-key layout effect's foreground
+      // fetch (⑫).
+      bumpListKeyEpoch(FACTS_LIST_CACHE, key)
       // P1-2 (FIX4): rows are on screen — release any loading face latched by
       // an abandoned foreground fetch; this re-sync reconciles quietly.
       setLoading(false)
@@ -537,6 +566,9 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     // foreground branch below re-arms it when a fresh fetch really starts.
     setLoading(false)
     setStaleError(null)
+    // F-H (FIX7): the progress line belongs to the previous key's read — the
+    // move hands it over; the new key's read re-owns it if it reconciles.
+    clearValidating()
     const entry = FACTS_LIST_CACHE.entries.get(key)
     if (entry) {
       degradedKeyRef.current = null
@@ -556,7 +588,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     }
     degradedKeyRef.current = null
     void fetchKey(key, { mode: 'foreground' })
-  }, [scopeKey, isActive, view, kind, debouncedQ, fetchKey, commitPage])
+  }, [scopeKey, isActive, view, kind, debouncedQ, fetchKey, commitPage, clearValidating])
 
   const loadMore = React.useCallback(async (): Promise<void> => {
     const currentScope = scopeRef.current
@@ -583,12 +615,16 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
           cursor,
         })
         return { items: list.items, nextCursor: list.nextCursor ?? null }
-      }, currentScope, FACTS_LIST_CACHE.mutationEpoch)
+      }, currentScope, { generation: FACTS_LIST_CACHE.generation, keyEpoch: listKeyEpoch(FACTS_LIST_CACHE, key) })
       if (pcScopeKey(scopeRef.current) !== pcScopeKey(currentScope)) return
       // P1-3 (FIX4): page ownership — the user left THIS key while the page
       // was in flight; the answer belongs to the abandoned view and never
       // merges into (or pollutes the cache of) the key that replaced it.
       if (currentKeyRef.current !== key || displayedKeyRef.current !== key) return
+      // F-C (FIX7): the page-2 read raced a same-key write-op refresh (or an
+      // account reset) — folding it in would resurrect rows the refresh just
+      // dropped. Drop the merge; the refresh's own answer is authoritative.
+      if (readStampExpired(FACTS_LIST_CACHE, key, next.stamp)) return
       if (!next.ok) {
         // Page-level failure: keep the loaded rows, surface the retry banner.
         setErrorKey(projectContextErrorKey(next.error))

@@ -336,3 +336,133 @@ describe('useProjectFacts FIX4 regressions (POO-368 U4 review P0-1 / P1-3)', () 
     expect(handles.result?.loadingMore).toBe(false)
   })
 })
+
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-368 FIX7 — 定点复核 F-A / F-C / F-H 回归（facts 侧）。F-A 把族级
+ * mutation epoch 改为按 key 记账 + 族级 generation：跨实例（不同 key）的
+ * refresh 互不再作废对方的读；F-C 给 facts loadMore 的合并补代数守卫；
+ * F-H 清 validating 加归属校验。每条用例在修复前的实现上按场景复现红。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+describe('useProjectFacts FIX7 regressions (定点复核 F-A / F-C / F-H)', () => {
+  it('F-A: two hook instances refreshing back-to-back never invalidate each other (per-key epochs)', async () => {
+    const activeGate2 = deferred<Record<string, unknown>>()
+    const trashGate2 = deferred<Record<string, unknown>>()
+    let activeCalls = 0
+    let trashCalls = 0
+    const handles: { a: ReturnType<typeof useProjectFacts> | null; b: ReturnType<typeof useProjectFacts> | null } = { a: null, b: null }
+    function DualFactsHarness() {
+      // The ProjectFactsTrashSection chain: the main facts instance (active
+      // view) plus a second instance seeded straight into the trash view.
+      handles.a = useProjectFacts({ scope: SCOPE, enabled: true, active: true })
+      handles.b = useProjectFacts({ scope: SCOPE, enabled: true, active: true, initialView: 'trash' })
+      return null
+    }
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pcListFacts: async (input: Record<string, unknown>) => {
+          if (input.view === 'trash') {
+            trashCalls += 1
+            if (trashCalls === 1) return factsResponse([entryItem('t-1')])
+            return trashGate2.promise
+          }
+          activeCalls += 1
+          if (activeCalls === 1) return factsResponse([entryItem('e-1')])
+          return activeGate2.promise
+        },
+      },
+    })
+    render(createElement(DualFactsHarness))
+    await waitFor(() => expect(idsOf(handles.a)).toEqual(['e-1']))
+    await waitFor(() => expect(idsOf(handles.b)).toEqual(['t-1']))
+
+    // Back-to-back refreshes from the two instances (the restore/refresh
+    // chain): each bumps ONLY its own key's epoch post-fix.
+    await act(async () => { void handles.a?.refresh() })
+    await act(async () => { void handles.b?.refresh() })
+    await act(async () => { await sleep(10) })
+
+    // Instance A's read lands first: pre-fix the family-level bump of B's
+    // refresh discarded it wholesale (the second refresh blanked the first's
+    // read). It must apply.
+    activeGate2.resolve(factsResponse([entryItem('e-1'), entryItem('e-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.a)).toEqual(['e-1', 'e-2'])
+
+    // And the second instance's read lands as well — neither falls through.
+    trashGate2.resolve(factsResponse([entryItem('t-1'), entryItem('t-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.b)).toEqual(['t-1', 't-2'])
+    expect(activeCalls).toBe(2)
+    expect(trashCalls).toBe(2)
+  })
+
+  it('F-C: a load-more in flight across a refresh never resurrects the rows the refresh dropped', async () => {
+    const cursorGate = deferred<Record<string, unknown>>()
+    const refreshGate = deferred<Record<string, unknown>>()
+    let refreshArmed = false
+    const { handles } = mountFactsSwrHarness({
+      list: (input) => {
+        if (input.cursor) return cursorGate.promise
+        if (refreshArmed) return refreshGate.promise
+        return factsResponse([entryItem('e-1'), entryItem('e-2')], 'cursor-1')
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['e-1', 'e-2']))
+
+    await act(async () => { void handles.result?.loadMore() })
+    expect(handles.result?.loadingMore).toBe(true)
+    // A deliberate refresh (the archive re-sync) goes out and truncates page
+    // 1: e-2 is archived away.
+    refreshArmed = true
+    await act(async () => { void handles.result?.refresh() })
+    refreshGate.resolve(factsResponse([entryItem('e-1')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['e-1'])
+
+    // The stale page-2 snapshot lands: dropped (older key epoch) — e-2 stays
+    // gone instead of being resurrected by the merge.
+    cursorGate.resolve(factsResponse([entryItem('e-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.result)).toEqual(['e-1'])
+    expect(handles.result?.loadingMore).toBe(false)
+  })
+
+  it('F-H: a superseded refresh landing keeps the newer read\'s progress line (owned clears)', async () => {
+    const firstGate = deferred<Record<string, unknown>>()
+    const secondGate = deferred<Record<string, unknown>>()
+    let calls = 0
+    const { handles } = mountFactsSwrHarness({
+      list: () => {
+        calls += 1
+        if (calls === 1) return factsResponse([entryItem('e-1'), entryItem('e-2')])
+        if (calls === 2) return firstGate.promise
+        return secondGate.promise
+      },
+    })
+    await waitFor(() => expect(idsOf(handles.result)).toEqual(['e-1', 'e-2']))
+
+    // Two write-op refreshes back-to-back: the face belongs to the SECOND
+    // read (each refresh bumps its key's epoch, each read is its own).
+    await act(async () => { void handles.result?.refresh() })
+    await act(async () => { void handles.result?.refresh() })
+    await act(async () => { await sleep(10) })
+    expect(handles.result?.isValidating).toBe(true)
+    const since = handles.result?.validatingSince
+    expect(typeof since).toBe('number')
+
+    // The superseded first read lands: discarded (older epoch) and it must
+    // NOT clear the newer read's face.
+    firstGate.resolve(factsResponse([entryItem('e-1'), entryItem('e-2', { title: 'Entry e-2 (v1)' })]))
+    await act(async () => {})
+    expect(handles.result?.isValidating).toBe(true)
+    expect(handles.result?.validatingSince).toBe(since)
+
+    // The owning read lands: the face clears.
+    secondGate.resolve(factsResponse([entryItem('e-1'), entryItem('e-2', { title: 'Entry e-2 (v2)' })]))
+    await act(async () => {})
+    expect(handles.result?.isValidating).toBe(false)
+    expect(handles.result?.validatingSince).toBeNull()
+  })
+})
