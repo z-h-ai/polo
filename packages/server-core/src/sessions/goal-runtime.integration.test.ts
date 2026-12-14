@@ -510,6 +510,9 @@ describe('a correct candidate completes through the independent query (its own f
       allowRequestUserInput: false,
       allowRenderUi: false,
       allowGenerateApp: false,
+      // POO-365 seam (release test alignment): real agents record the per-turn
+      // invocation source; doubles only need to accept the call.
+      setCurrentTurnInvocationSource(_source: unknown) {},
       sessionTurnGeneration: 0,
       onGoalUpdateReport: null as ((report: unknown, generationAtRequest: number) => void) | null,
       setSessionTurnGeneration: (generation: number) => { agent.sessionTurnGeneration = generation },
@@ -1070,6 +1073,9 @@ describe('review F3: a legal goal start during processing is its own turn, never
       allowRequestUserInput: false,
       allowRenderUi: false,
       allowGenerateApp: false,
+      // POO-365 seam (release test alignment): real agents record the per-turn
+      // invocation source; doubles only need to accept the call.
+      setCurrentTurnInvocationSource(_source: unknown) {},
       sessionTurnGeneration: 0,
       onGoalUpdateReport: null as ((report: unknown, generationAtRequest: number) => void) | null,
       setSessionTurnGeneration: (generation: number) => { agent.sessionTurnGeneration = generation },

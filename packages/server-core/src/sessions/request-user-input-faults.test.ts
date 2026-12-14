@@ -239,6 +239,9 @@ describe('request_user_input fault injection + stop lifecycle', () => {
     let stampedGeneration = 0
     return {
       allowRequestUserInput: false,
+      // POO-365 seam (release test alignment): real agents record the per-turn
+      // invocation source; doubles only need to accept the call.
+      setCurrentTurnInvocationSource(_source: unknown) {},
       chat: async function* () { yield { type: 'complete' as const } },
       getModel: () => 'fake-model',
       getSessionId: () => null,

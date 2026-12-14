@@ -303,6 +303,13 @@ describe('session project-context membership re-proof (POO-205 C7a)', () => {
         updateProjectContext: (ctx: { name: string } | undefined) => { capturedContexts.push(ctx) },
         redirect: () => false,
         isProcessing: () => false,
+        // POO-365 seam: the sendMessage pre-chat surface — real agents
+        // implement these on base-agent; this double only records context.
+        setSessionTurnGeneration: (_generation: number) => {},
+        setCurrentTurnInvocationSource: (_source: unknown) => {},
+        setAllSources: (_sources: unknown) => {},
+        getSummarizeCallback: () => null,
+        setSourceServers: async () => ({ errors: [] }),
       }
     }
 
