@@ -291,7 +291,7 @@
   "browserArea.window.return": "Przywróć do okna głównego",
   "browserArea.window.returnedGo": "Przejdź",
   "browserArea.window.returnedToast": "Prawy panel projektu „{{project}}” został przywrócony",
-  "browserArea.window.returnedToastFallback": "Panel boczny został przywrócony",
+  "browserArea.window.returnedToastFallback": "Prawy panel został przywrócony",
   "browserAuthorization.allowOnce": "Zezwól na to działanie",
   "browserAuthorization.close": "Zamknij",
   "browserAuthorization.deny": "Odrzuć",
