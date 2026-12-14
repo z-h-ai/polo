@@ -6082,7 +6082,12 @@ export class SessionManager implements ISessionManager {
 
           await rollbackFailedBranchCreation({
             managed,
-            workspaceRootPath,
+            // POO-359 fix-batch: the branch dir was created under
+            // createStoreRoot — for a PROJECT session that is the project
+            // store, not the workspace root. Deleting via the legacy root
+            // would silently no-op and leave the orphan branch dir (plus any
+            // content copies) behind in the project store.
+            workspaceRootPath: createStoreRoot,
             sessionId: storedSession.id,
             deleteFromRuntimeSessions: (id) => {
               const m = this.sessions.get(id)

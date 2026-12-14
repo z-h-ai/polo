@@ -353,4 +353,28 @@ describe('branch content copy wiring (POO-359 fix 6)', () => {
     expect(readdirSync(sessionsDir).sort()).toEqual(entriesBefore)
     expect(existsSync(join(sourceDirFor({ id: 'src-d' }), markdownRel))).toBe(true)
   })
+
+  it('e. project-session preflight failure leaves NO orphan in the project store (rollback targets the project root)', async () => {
+    // POO-359 fix-batch regression: the rollback used to delete via the
+    // workspace root, which cannot see `project-sessions/<id>/sessions/` — a
+    // failed project branch left its dir (content copies included) behind.
+    seedEnterpriseFence()
+    writeSourceJsonl({ id: 'src-e', projectId: 'proj-a', projectContext: { name: 'Project A' }, sdkSessionId: 'sdk-src-e' })
+    seedManaged({ id: 'src-e', projectId: 'proj-a', sdkSessionId: 'sdk-src-e' })
+    seedContentFiles(sourceDirFor({ projectId: 'proj-a', id: 'src-e' }))
+    stubAgentPreflight('boom-project')
+    const projectSessionsDir = join(projectSessionStoreRoot(tmpRoot, 'proj-a'), 'sessions')
+    const entriesBefore = readdirSync(projectSessionsDir).sort()
+
+    let caught: unknown = null
+    await sm.createSession(workspaceId, {
+      name: 'project-rollback-branch',
+      branchFromSessionId: 'src-e',
+      branchFromMessageId: 'm2',
+    }).catch(error => { caught = error })
+
+    expect((caught as Error).message).toContain('Could not create branch')
+    // The PROJECT store is back to exactly its pre-create contents.
+    expect(readdirSync(projectSessionsDir).sort()).toEqual(entriesBefore)
+  })
 })
