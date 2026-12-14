@@ -11,6 +11,9 @@ import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredA
 import type { WebElementReference } from '@polo-ai/core/types'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
+// POO-368 FIX4 P1-1: the project-context list caches (files/trash + facts)
+// are account-scoped surfaces — torn down with the rest of the account exit.
+import { resetProjectContextListCaches } from '@/components/project-context/useProjectFacts'
 import { openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-browser'
 import { useAdminEntries } from './hooks/useAdminEntries'
 import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
@@ -796,6 +799,13 @@ export default function App() {
     // A stale committed-switch record of the previous account must never
     // drive the next account's rollback window.
     lastCommittedSwitchRef.current = null
+    // POO-368 FIX4 P1-1 (contract ⑪'s account dimension): the project-context
+    // list caches (files/trash + facts) die with the account — entries and
+    // in-flight requests are dropped and the mutation epochs bump, so a
+    // same-`ws::ps` account switch never flashes the previous account's rows
+    // and a pre-switch in-flight list response is discarded at apply time
+    // instead of publishing into the next account's cache.
+    resetProjectContextListCaches()
     // U12 (product-closure 2026-10-27): embedded browser panes are account-
     // scoped surfaces — a pane kept alive across a logout/account switch would
     // carry the previous account's pages into the next one. The IPC method is
