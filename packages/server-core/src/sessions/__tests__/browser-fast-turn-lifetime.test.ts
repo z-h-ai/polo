@@ -23,7 +23,10 @@ test('user stop aborts host browser requests before awaited durable cleanup', as
   // A question handoff may already be idle; outstanding host requests must
   // still stop before the idle early-return, even when persistence is slow.
   const controller = new AbortController()
-  const managed = { id: 'stopped-browser', isProcessing: false, browserFastAbortController: controller }
+  // POO-362 review (P0): the idle early-return now emits the bare
+  // `interrupted` answer on the non-silent stop, which reads
+  // `managed.workspace.id` — the mock must carry the non-optional field.
+  const managed = { id: 'stopped-browser', isProcessing: false, browserFastAbortController: controller, workspace: { id: 'ws_test' } }
   manager.sessions.set(managed.id, managed)
   let release!: () => void
   const barrier = new Promise<void>(r => { release = r })
