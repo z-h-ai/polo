@@ -43,6 +43,8 @@ import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab }
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
+import { SaveToProjectDialogs } from '@/components/project-context/SaveToProjectDialogs'
+import { useProjectFileUpload } from '@/components/project-context/useProjectFileUpload'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
@@ -1030,6 +1032,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       console.error('Failed to open the fact entry preview tab:', error)
     })
   }, [sessionId, projectScope])
+  // POO-367 unit 1/3: the「保存到项目文件」upload controller — one instance
+  // per chat page. It owns the dedupe/conflict/upload flow, the Q4-A + Q5-A
+  // dialog states (rendered by SaveToProjectDialogs below, next to
+  // ShareToProjectDialog) and the Q6-B toasts. The entry points themselves
+  // (turn footer / preview card header / context menu / tab menu) are wired
+  // in a later unit — they will receive `saveToProjectController`'s methods.
+  const saveToProjectController = useProjectFileUpload({
+    scope: projectScope,
+    sessionId,
+    // Q6-B 「去文件页查看」: reuse the POO-215 「参考了」 jump (opens the
+    // files view with the row highlighted); the conversation stays put.
+    onViewAsset: handleOpenProjectAsset,
+  })
   // POO-304 (D11): the tab-menu jumps (「在文件页中显示」 / 「在事实页
   // 打开」) arrive as one-shot revealRequests on the area broadcast — Main
   // stamps them for BOTH hosts (sidebar + popout window), and THIS resident
@@ -1614,6 +1629,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
           onShared={handleSharedToProject}
         />
       )}
+      {/* POO-367 unit 1/3: 命名框 + 同名冲突弹窗宿主 — mounted at page level
+          (same shelf as ShareToProjectDialog) and rendered only while the
+          controller raises a dialog; entry wiring lands in a later unit. */}
+      {projectScope && <SaveToProjectDialogs controller={saveToProjectController} />}
     </>
   )
 })
