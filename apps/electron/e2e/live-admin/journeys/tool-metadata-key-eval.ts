@@ -264,6 +264,8 @@ type ModelCallResult = {
   /** 要拼回第二轮 messages 的助手侧原文（openai: choice.message；anthropic: content 块数组）。 */
   assistantMessage?: unknown;
   toolCall?: { id: string; name: string; rawArgs?: string };
+  /** 第一轮全部 tool_call 的 id（回放臂逐个应答，漏一个 → 上游 400）。 */
+  allToolCallIds?: string[];
   finishReason?: string;
 };
 
@@ -301,12 +303,15 @@ async function callModel(model: string, system: string, messages: unknown[]): Pr
     if (apiKind === 'anthropic-messages') {
       const content = (json.content ?? []) as Array<Record<string, unknown>>;
       const tc = content.find((c) => c.type === 'tool_use');
+      // 回放臂要应答每一个 tool_use 块（多块时漏一个会被上游 400）。
+      const allToolCallIds = content.filter((c) => c.type === 'tool_use').map((c) => String(c.id ?? ''));
       return {
         httpStatus: res.status,
         latencyMs,
         finishReason: json.stop_reason as string | undefined,
         assistantMessage: content,
         toolCall: tc ? { id: String(tc.id ?? ''), name: String(tc.name ?? ''), rawArgs: JSON.stringify(tc.input ?? {}) } : undefined,
+        allToolCallIds,
       };
     }
     const choice = ((json.choices ?? []) as Array<Record<string, unknown>>)[0] ?? {};
@@ -325,6 +330,9 @@ async function callModel(model: string, system: string, messages: unknown[]): Pr
             rawArgs: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
           }
         : undefined,
+      // deepseek 一次会回多个 tool_calls；回放臂必须逐个应答（2026-12-14
+      // 实证：只答第一个时上游 400 insufficient tool messages）。
+      allToolCallIds: tcs.map((t) => String(t.id ?? '')),
     };
   } catch (err) {
     return {
@@ -417,18 +425,22 @@ try {
                 row.replayed = false;
               } else {
                 row.replayed = true;
+                // 每一个 tool_call 都要一条应答（漏一个 → 上游 400）。模拟
+                // 拒绝文案对所有调用相同——重放目的是看模型读完可读拒绝后
+                // 会不会改正，不是精确复刻多工具结果。
+                const replayIds = round1.allToolCallIds?.length ? round1.allToolCallIds : [tc.id];
                 let round2Messages: unknown[];
                 if (apiKind === 'anthropic-messages') {
                   round2Messages = [
                     ...baseMessages,
                     { role: 'assistant', content: round1.assistantMessage },
-                    { role: 'user', content: [{ type: 'tool_result', tool_use_id: tc.id, content: SIMULATED_REJECTION }] },
+                    { role: 'user', content: replayIds.map((id) => ({ type: 'tool_result', tool_use_id: id, content: SIMULATED_REJECTION })) },
                   ];
                 } else {
                   round2Messages = [
                     ...baseMessages,
                     round1.assistantMessage,
-                    { role: 'tool', tool_call_id: tc.id, content: SIMULATED_REJECTION },
+                    ...replayIds.map((id) => ({ role: 'tool', tool_call_id: id, content: SIMULATED_REJECTION })),
                   ];
                 }
                 const round2 = await callModel(model, arm.system, round2Messages);
