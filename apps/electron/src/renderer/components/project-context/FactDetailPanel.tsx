@@ -43,9 +43,19 @@ export interface FactDetailPanelProps {
    * (the asset face's own file, the entry's asset source), so the host can
    * highlight that row. */
   onOpenInFiles: (assetId?: string) => void
+  /** POO-358 (POL-379 rule 15): false renders the PURE READING face — the
+   * edit / archive / trash / restore / version-restore buttons all hide.
+   * Default true (hostless usages keep the old behavior). */
+  canWrite?: boolean
+  /** POO-358 (PFC-09, review round 2 必改 2): classifies a write failure for
+   * the host — a `pc_forbidden` invalidates the host's shared capability
+   * store and AWAITS the refreshed answer: the precise policy copy key when
+   * the new verdict says member+!canShare on a writable space, else the
+   * caller's shared table copy. */
+  onWriteForbidden?: (error: unknown) => Promise<string>
 }
 
-export function FactDetailPanel({ scope, selection, createMode = false, onBack, onClose, onChanged, onCreated, onOpenInFiles }: FactDetailPanelProps) {
+export function FactDetailPanel({ scope, selection, createMode = false, onBack, onClose, onChanged, onCreated, onOpenInFiles, canWrite = true, onWriteForbidden }: FactDetailPanelProps) {
   const { t } = useTranslation()
   const { requestConfirm, confirmElement } = useConfirmDialog()
 
@@ -119,6 +129,15 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
     return () => { cancelled = true }
   }, [entry, scope.workspaceId, scope.productSpaceId, scope.projectId])
 
+  /** POO-358: the failure copy for THIS panel's writes — the host's
+   * refreshed-answer classifier (precise manager-only copy + capability
+   * refresh) when wired, else the shared facts table. The 409 exit keeps its
+   * dedicated flow. */
+  const writeErrorCopy = async (error: unknown): Promise<string> => {
+    if (onWriteForbidden) return onWriteForbidden(error)
+    return factsErrorKey(error)
+  }
+
   /** Shared write wrapper: busy flag, refreshed detail, re-synced list, and
    * the 409 exit (re-pull the truth instead of overwriting anyone). */
   const withWrite = async (write: () => Promise<PcEntryDto>): Promise<boolean> => {
@@ -135,7 +154,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
         toast.error(t('projectContext.errors.entryRevisionConflict'))
         if (entryId) void loadEntry(entryId)
       } else {
-        toast.error(t(factsErrorKey(error)))
+        toast.error(t(await writeErrorCopy(error)))
       }
       return false
     } finally {
@@ -192,7 +211,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
           onChanged()
           toast.success(t('projectContext.toast.trashed'))
         } catch (error) {
-          throw new Error(t(factsErrorKey(error)))
+          throw new Error(t(await writeErrorCopy(error)))
         }
       },
     })
@@ -222,7 +241,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
           onChanged()
           toast.success(t('projectContext.toast.restored', { name: current.title }))
         } catch (error) {
-          throw new Error(t(factsErrorKey(error)))
+          throw new Error(t(await writeErrorCopy(error)))
         }
       },
     })
@@ -282,6 +301,11 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
             // POO-261 review fix (F11): compact mode passes only onBack — the
             // cancel exit must not be a dead button there.
             onCancel={() => (onClose ?? onBack)?.()}
+            // POO-358 review round 4 (缺陷 1+2): the CREATE save rides the
+            // same refreshed-answer classifier as every other write — a
+            // policy-refused save shows the judged copy here and the page
+            // behind flips read-only via the store's write-through.
+            onWriteForbidden={onWriteForbidden}
           />
         </div>
         {confirmElement}
@@ -466,9 +490,12 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
             )}
           </div>
 
-          {/* Action area. */}
+          {/* Action area. POO-358 (rule 15): a read-only member keeps ONLY
+              the history reader — edit/archive/unarchive/delete/restore all
+              hide; the version history stays browsable without its restore
+              buttons (canWrite into EntryHistoryPopover). */}
           <div className="flex flex-wrap items-center gap-2 pb-1">
-            {current.status === 'active' && entry && (
+            {canWrite && current.status === 'active' && entry && (
               <>
                 <Button
                   variant="outline"
@@ -502,7 +529,19 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 </Button>
               </>
             )}
-            {current.status === 'archived' && (
+            {!canWrite && current.status === 'active' && entry && (
+              <Button
+                variant="outline"
+                className="h-8 gap-1.5 px-3 text-[12px]"
+                onClick={() => setHistoryOpen(true)}
+                disabled={busy}
+                data-testid="pc-fact-detail-history"
+              >
+                <Icons.History className="h-3.5 w-3.5" aria-hidden="true" />
+                {t('projectContext.entry.history')}
+              </Button>
+            )}
+            {canWrite && current.status === 'archived' && (
               <>
                 <Button
                   variant="outline"
@@ -516,7 +555,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 </Button>
               </>
             )}
-            {(current.status === 'active' || current.status === 'archived') && (
+            {canWrite && (current.status === 'active' || current.status === 'archived') && (
               <Button
                 variant="outline"
                 className="h-8 gap-1.5 px-3 text-[12px] text-destructive hover:text-destructive"
@@ -528,7 +567,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
                 {t('projectContext.actions.delete')}
               </Button>
             )}
-            {current.status === 'trashed' && (
+            {canWrite && current.status === 'trashed' && (
               <Button
                 variant="outline"
                 className="h-8 gap-1.5 px-3 text-[12px]"
@@ -548,6 +587,7 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
         <EntryHistoryPopover
           scope={scope}
           entry={entry}
+          canWrite={canWrite}
           onClose={() => setHistoryOpen(false)}
           onRestored={(updated) => {
             setEntry(updated)

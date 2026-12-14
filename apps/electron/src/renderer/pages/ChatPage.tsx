@@ -29,7 +29,7 @@ import { coerceInputText } from '@/lib/input-text'
 import { deriveSessionMessagesLoadState, formatSessionLoadFailure, isSessionSendBlockedByLoadState } from '@/lib/session-load'
 import { decideChatAccessBanner } from '@/lib/chat-access-banner'
 import { createCitationSourceOpener, type CitationSourceScope } from '@/lib/open-citation-source'
-import { resolveChatOpenFilePath } from '@/lib/chat-open-file-path'
+import { createChatOpenFileHandler } from '@/lib/chat-open-file-path'
 import { formatQuotaResetTime } from '@/lib/quota-reset-time'
 import { useAdminPaymentHandoff } from '@/hooks/useAdminPaymentHandoff'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
@@ -42,8 +42,13 @@ import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
-import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
+import { SaveToProjectDialogs } from '@/components/project-context/SaveToProjectDialogs'
+import { useProjectFileUpload, setSaveToProjectBridge, subscribeUploadStatus, getUploadStatusVersion } from '@/components/project-context/useProjectFileUpload'
+import { createSaveToProjectEntryActions, resolveSaveToProjectUploadPath } from '@/components/project-context/save-to-project-entry-actions'
+import { useProjectShareCapability } from '@/components/project-context/useProjectShareCapability'
+import { SaveToProjectProvider } from '@polo-ai/ui'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
+import { convergeProjectCapabilities, isPcError, refetchProjectCapabilities, useProjectCapabilities } from '@/components/project-context/useProjectAssets'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
@@ -418,10 +423,50 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     && (activeProductSpace?.kind === 'enterprise' || activeProductSpace?.kind === 'personal')
   const projectScope = React.useMemo(() => (
     isProjectSession && activeWorkspaceId && sessionProductSpaceId && sessionProjectId
-      ? { workspaceId: activeWorkspaceId, productSpaceId: sessionProductSpaceId, projectId: sessionProjectId }
+      ? {
+        workspaceId: activeWorkspaceId,
+        productSpaceId: sessionProductSpaceId,
+        projectId: sessionProjectId,
+        // POO-358 review fix (m1): the account id partitions the shared
+        // capability store — an account switch never adopts the previous
+        // account's still-fresh verdict.
+        accountId: productSpace?.accountId,
+      }
       : null
-  ), [isProjectSession, activeWorkspaceId, sessionProductSpaceId, sessionProjectId])
+  ), [isProjectSession, activeWorkspaceId, sessionProductSpaceId, sessionProjectId, productSpace?.accountId])
   const showProjectTabs = isProjectSession && projectScope !== null
+  // POO-358 (POL-379 rule 11): `canShare` is「我现在可以写项目文件与事实」
+  // and now gates the CONVERSATION's write entries too. The read rides the
+  // SAME shared per-project capability store the file page uses (one wire
+  // call; a completion — here or on the file page — is written through to
+  // every mounted instance of the same project, so the two surfaces converge
+  // without timers).
+  // POO-358 review note (M1, PFC-10, round 2): the project pane activating
+  // never forces a refresh; a session SEND only CONVERGES (converge
+  // ProjectCapabilities at the send site below): a TTL-fresh answer costs no
+  // wire call, a stale/invalidated one re-reads — that is exactly rule 20's
+  // 「发送下一条消息即按新策略呈现」. Otherwise the freshness paths are the
+  // 60s TTL, an explicit refetch and the invalidation triggers (a
+  // pc_forbidden write anywhere on the surface, or the settings save
+  // broadcast): a policy flip lands on this page through the store's
+  // write-through notification instead of a per-activation wire read.
+  const projectCapabilities = useProjectCapabilities({ scope: projectScope, enabled: showProjectTabs })
+  const projectCanShare = projectCapabilities.capabilities?.canShare ?? false
+  // POO-358 review fix (M2): the historical distill card's writeDisabled face
+  // is decided ONLY by an explicit capability verdict — enterprise space +
+  // loaded answer + role member + the server's own !canShare. Loading,
+  // failure, a personal space and the everyone policy all keep the card
+  // writable (the old share-ENTRY flag face disabled it while the
+  // capabilities were still loading or had failed).
+  // Round 2 (N1): a READ-ONLY enterprise space is excluded — its members
+  // keep the space-wide 只读 copy; labeling them 仅管理员可编辑 would name
+  // the wrong remedy.
+  const projectDistillWriteDisabled = showProjectTabs
+    && activeProductSpace?.kind === 'enterprise'
+    && activeProductSpace?.accessMode !== 'read_only'
+    && projectCapabilities.capabilityState === 'ok'
+    && projectCapabilities.capabilities?.role === 'member'
+    && projectCapabilities.capabilities?.canShare === false
   // POO-196 R3 (P8/D8): the members PANEL is project-level and shared by BOTH
   // ChatPage branches (with-messages and skeleton). The host hook owns the
   // open state, the push/drawer form factor (lane measurement + tool-pane
@@ -628,10 +673,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // across scopes.
   const projectPaneKey = `${activeWorkspaceId ?? ''}::${sessionProductSpaceId ?? ''}`
 
-  // S-01: the message staged for "share to project". Non-null opens the
-  // dialog; a successful share lands the files and flips to the Files tab.
-  const [shareTarget, setShareTarget] = React.useState<ShareToProjectTarget | null>(null)
-
   // Journey #8: a failed local send leaves a session-scoped prompt (not a
   // message). The explicit action restores the preserved draft into the
   // composer and focuses it — re-sending stays a deliberate user act, so a
@@ -779,48 +820,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }, [session])
 
   const handleOpenFile = React.useCallback(
-    async (path: string) => {
-      // POO-304 修复批 P1-3: absolute path forms (unix, home, Windows drive
-      // letter, UNC) pass through UNTOUCHED; only bare relative targets
-      // resolve against the session working directory (workspace root as
-      // fallback). The pure decision lives in lib/chat-open-file-path —
-      // its unit tests own the drive-letter/UNC matrix.
-      const resolved = resolveChatOpenFilePath(path, {
-        workingDirectory,
-        workspaceRoot: activeWorkspace?.rootPath,
-      })
-
-      // Smart fallback for missing files in AI output:
-      // if the exact path doesn't exist, search nearby for same basename
-      // (e.g. markdown/linkify.test.ts -> markdown/__tests__/linkify.test.ts).
-      if (resolved.startsWith('/')) {
-        const lastSlash = resolved.lastIndexOf('/')
-        if (lastSlash > 0 && lastSlash < resolved.length - 1) {
-          const parentDir = resolved.slice(0, lastSlash)
-          const fileName = resolved.slice(lastSlash + 1)
-          try {
-            const matches = await window.electronAPI.searchFiles(parentDir, fileName)
-            const files = matches.filter((m) => m.type === 'file' && m.name === fileName)
-            const exact = files.find((m) => m.path === resolved)
-            if (exact) {
-              onOpenFile(exact.path)
-              return
-            }
-
-            if (files.length === 1) {
-              onOpenFile(files[0].path)
-              toast.info(t('chat.openedClosestMatch', { path: files[0].relativePath }))
-              return
-            }
-          } catch {
-            // Search fallback is best-effort; proceed with original resolved path.
-          }
-        }
-      }
-
-      onOpenFile(resolved)
-    },
-    [onOpenFile, workingDirectory, activeWorkspace?.rootPath]
+    // POO-366: the handler body lives in lib/chat-open-file-path (unit-owned)
+    // — it resolves BOTH the clicked path and the classifier's rawPath onto
+    // the SAME base (working directory → workspace root) before forwarding,
+    // so Main never sees a relative rawPath it would join against the
+    // session dir (review P2), and it never decodes a second time.
+    createChatOpenFileHandler({
+      workingDirectory,
+      workspaceRoot: activeWorkspace?.rootPath,
+      onOpenFile,
+      searchFiles: (basePath, query) => window.electronAPI.searchFiles(basePath, query),
+      onOpenClosestMatch: (relativePath) => toast.info(t('chat.openedClosestMatch', { path: relativePath })),
+    }),
+    [onOpenFile, workingDirectory, activeWorkspace?.rootPath, t]
   )
 
   const handleOpenUrl = React.useCallback(
@@ -945,27 +957,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     />
   ) : null
 
-  // S-01: staging a share snapshots {text, attachments, sessionTitle} at
-  // share-click time instead of keeping the live message. ChatPage re-renders
-  // on session streaming and metadata updates; a target rebuilt per render
-  // would hand the dialog a fresh reference, re-run its init effect, and
-  // silently wipe whatever the user had already typed there (name, tags,
-  // source note). The stable snapshot keeps the dialog's edits intact.
-  const handleShareToProject = React.useCallback((message: import('../../shared/types').Message) => {
-    setShareTarget({
-      text: message.content,
-      attachments: message.attachments ?? [],
-      sessionTitle: displayTitle,
-    })
-  }, [displayTitle])
-  // POO-327: a full success keeps the user in the CONVERSATION — the toast is
-  // the confirmation and the header's 文件 icon is the visible door to the
-  // files view. (Pre-327 this flipped projectTab to 'files' and dragged the
-  // user off the chat.) Partial failures stay inside the dialog for retry.
-  const handleSharedToProject = React.useCallback((shared: import('@polo-ai/shared/protocol').PcAssetDto[]) => {
-    setShareTarget(null)
-    toast.success(t('projectContext.toast.shared', { count: shared.length }))
-  }, [t])
+  // POO-367 PFU-16: the old S-01 share staging (target state + staging/success
+  // handlers) died with the hover entry and the S-01 dialog; the new entries
+  // toast through the unit-1 upload controller.
 
   // POO-261 C7/D12 「参考了」host jumps: a referenced file lands on the files
   // view with its row highlighted; a referenced fact entry lands on the facts
@@ -1030,6 +1024,102 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       console.error('Failed to open the fact entry preview tab:', error)
     })
   }, [sessionId, projectScope])
+  // POO-358 × POO-367 semantic integration: the conversation upload entries'
+  // write-refusal classifier — the SAME judgment the files page applies to
+  // its own upload/batch/replace refusals (PFC-09): a `pc_forbidden` WRITE
+  // invalidates the shared capability store unconditionally and AWAITS the
+  // refreshed answer; the copy names the 仅管理员可编辑 policy ONLY when the
+  // NEW verdict says member+!canShare on a writable (non-personal,
+  // non-read-only) space; everything else keeps the caller's fallback. The
+  // awaited refetch's write-through also flips the entries themselves (the
+  // gate hook above rides the same store) — one refusal re-judges the whole
+  // surface.
+  const saveToProjectScopeRef = React.useRef(projectScope)
+  saveToProjectScopeRef.current = projectScope
+  const saveToProjectIsPersonalRef = React.useRef(activeProductSpace?.kind === 'personal')
+  saveToProjectIsPersonalRef.current = activeProductSpace?.kind === 'personal'
+  const saveToProjectAccessModeRef = React.useRef(activeProductSpace?.accessMode ?? null)
+  saveToProjectAccessModeRef.current = activeProductSpace?.accessMode ?? null
+  const saveToProjectWriteRefusalCopyKey = React.useCallback(async (error: unknown, fallbackKey: string): Promise<string> => {
+    if (!isPcError(error, 'pc_forbidden')) return fallbackKey
+    const scopeNow = saveToProjectScopeRef.current
+    // No scope → no project to re-judge against; the refusal keeps the
+    // caller's fallback copy.
+    if (!scopeNow) return fallbackKey
+    const refreshed = await refetchProjectCapabilities(scopeNow)
+    if (!saveToProjectIsPersonalRef.current
+      && saveToProjectAccessModeRef.current !== 'read_only'
+      && refreshed?.role === 'member'
+      && refreshed?.canShare === false) {
+      return 'projectContext.errors.fileEditPolicyForbidden'
+    }
+    return fallbackKey
+  }, [])
+  // POO-367 unit 1/3: the「保存到项目文件」upload controller — one instance
+  // per chat page. It owns the dedupe/conflict/upload flow, the Q4-A + Q5-A
+  // dialog states (rendered by SaveToProjectDialogs at the page level) and
+  // the Q6-B toasts. The four entries are wired in unit 2 through
+  // SaveToProjectProvider / the module bridge.
+  const saveToProjectController = useProjectFileUpload({
+    scope: projectScope,
+    sessionId,
+    // Q6-B 「去文件页查看」: reuse the POO-215 「参考了」 jump (opens the
+    // files view with the row highlighted); the conversation stays put.
+    onViewAsset: handleOpenProjectAsset,
+    // POO-358 × POO-367: upload refusals get the files page's judged policy
+    // copy + the shared-store invalidation (see the classifier below).
+    onWriteForbidden: saveToProjectWriteRefusalCopyKey,
+  })
+  // POO-367 unit 2/3: the provider-side gate is decided ONCE here — project
+  // session (`showProjectTabs`) AND write capability (`canShare`) — and the
+  // leaf entries render whatever comes through the context, null = hidden.
+  const saveToProjectShareAllowed = useProjectShareCapability(projectScope)
+  // P2-4: only the controller's STABLE method identities go into the memo —
+  // the hook object itself is a fresh literal every render, and keying on it
+  // would rebuild the context value per streaming frame (leaf re-render
+  // storm + bridge effect churn).
+  const saveToProjectControllerUploadFile = saveToProjectController.uploadFile
+  const saveToProjectControllerBeginTextSave = saveToProjectController.beginTextSave
+  const saveToProjectControllerStatusOf = saveToProjectController.statusOf
+  const saveToProjectEntryActions = React.useMemo(() => (
+    showProjectTabs && projectScope && saveToProjectShareAllowed
+      ? createSaveToProjectEntryActions({
+          uploadFile: saveToProjectControllerUploadFile,
+          beginTextSave: saveToProjectControllerBeginTextSave,
+          statusOf: saveToProjectControllerStatusOf,
+          onViewAsset: handleOpenProjectAsset,
+          // PFU-05 (review P2-1): display-layer link paths may be session-
+          // relative (DEC-02 ④: `data/方案.md`); resolve against the SESSION
+          // FOLDER first, then workingDirectory → workspaceRoot. originKey
+          // keeps the original spelling.
+          resolvePath: (path: string) => resolveSaveToProjectUploadPath(path, {
+            sessionFolderPath: session?.sessionFolderPath ?? null,
+            workingDirectory,
+            workspaceRoot: activeWorkspace?.rootPath,
+          }),
+        })
+      : null
+  ), [showProjectTabs, projectScope, saveToProjectShareAllowed, saveToProjectControllerUploadFile, saveToProjectControllerBeginTextSave, saveToProjectControllerStatusOf, handleOpenProjectAsset, workingDirectory, session?.sessionFolderPath, activeWorkspace?.rootPath])
+  // The right-pane browser area mounts OUTSIDE this subtree (AppShell
+  // sibling), so the tab's ⋯ menu reads the controller through the module
+  // bridge instead of the context (its paths arrive decoded-absolute from
+  // fileTabPathFromUrl, so no display-path resolution here). Cleared on
+  // gate loss / unmount.
+  React.useEffect(() => {
+    if (!saveToProjectEntryActions) {
+      setSaveToProjectBridge(null)
+      return
+    }
+    setSaveToProjectBridge({
+      uploadFile: (filePath: string) => saveToProjectControllerUploadFile({ filePath }),
+      statusOf: saveToProjectControllerStatusOf,
+      subscribe: subscribeUploadStatus,
+      getVersion: getUploadStatusVersion,
+    })
+    return () => {
+      setSaveToProjectBridge(null)
+    }
+  }, [saveToProjectEntryActions, saveToProjectControllerUploadFile, saveToProjectControllerStatusOf])
   // POO-304 (D11): the tab-menu jumps (「在文件页中显示」 / 「在事实页
   // 打开」) arrive as one-shot revealRequests on the area broadcast — Main
   // stamps them for BOTH hosts (sidebar + popout window), and THIS resident
@@ -1421,8 +1511,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   inputStatusBanner={inputStatusBanner}
                   compactMode={!!isCompactMode}
                   projectComposer={showProjectTabs}
-                  projectShareEnabled={showProjectTabs}
-                  onShareToProject={handleShareToProject}
+                  distillWriteDisabled={projectDistillWriteDisabled}
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
@@ -1482,7 +1571,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   }
 
   return (
-    <>
+    // POO-367 unit 2/3: the entries' action channel — null while the gate
+    // fails (project session × canShare), so TurnCard / MarkdownDocBlock /
+    // FileLinkContextMenu hide their entries without re-deriving permissions.
+    <SaveToProjectProvider value={saveToProjectEntryActions}>
       {/* The chat lane (D8 measurement node) — see the skeleton branch. */}
       <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
         <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1508,6 +1600,13 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   // U11: an ACCEPTED send consumes this conversation's
                   // blocked-send notice marker — the guidance did its job.
                   clearSendNotice(session.id)
+                  // POO-358 review round 2 (M1 残留, rule 20): converge the
+                  // project's capability answer at the turn boundary —
+                  // fire-and-forget, and only a STALE/invalidated answer
+                  // re-reads (a TTL-fresh one costs no wire call), so
+                  // 「发送下一条消息即按新策略呈现」 without a forced
+                  // per-send refresh.
+                  if (projectScope) void convergeProjectCapabilities(projectScope)
                   onSendMessage(session.id, message, attachments, skillSlugs, undefined, elementReferences, projectAssetRefs)
                 }
               }}
@@ -1557,8 +1656,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               inputStatusBanner={inputStatusBanner}
               compactMode={!!isCompactMode}
               projectComposer={showProjectTabs}
-              projectShareEnabled={showProjectTabs}
-              onShareToProject={handleShareToProject}
+              distillWriteDisabled={projectDistillWriteDisabled}
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
@@ -1604,17 +1702,12 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       {/* Share-confirm dialog (first create of a public link) — lives at page
           level so it survives the header dropdown / compact drawer closing. */}
       {shareConfirmElement}
-      {projectScope && (
-        <ShareToProjectDialog
-          open={shareTarget !== null}
-          scope={projectScope}
-          sessionId={sessionId}
-          target={shareTarget}
-          onClose={() => setShareTarget(null)}
-          onShared={handleSharedToProject}
-        />
-      )}
-    </>
+      {/* POO-367 unit 1/3: 命名框 + 同名冲突弹窗宿主 — mounted at page level
+          (the old S-01 share dialog died in PFU-16) and rendered only
+          while the controller raises a dialog; the four entries wired in
+          unit 2 talk to it through SaveToProjectProvider / the module bridge. */}
+      {projectScope && <SaveToProjectDialogs controller={saveToProjectController} />}
+    </SaveToProjectProvider>
   )
 })
 

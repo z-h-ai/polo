@@ -49,6 +49,8 @@ export const CHAT_TRANSFER_FAILURE_REASONS = [
   'invalid_package',
   'payload_too_large',
   'not_authorized',
+  // POO-358 twin: the policy refused the write (see chat-transfer-types.ts).
+  'no_write_permission',
   'manifest_changed',
   'slug_conflict',
   'service_unavailable',

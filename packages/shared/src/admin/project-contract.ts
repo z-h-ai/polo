@@ -350,3 +350,66 @@ export const PersonalProjectMutationResponseSchema = z.object({
   project: PersonalProjectSummarySchema,
 }).strict()
 export type PersonalProjectMutationResponse = z.output<typeof PersonalProjectMutationResponseSchema>
+
+// ===== 追加区起点（POL-379，契约 poo205-contract-r3）。上方 r1/r2 常量与
+// 全部 schema 一字不动。=====
+
+/** r3：企业项目的文件协作策略。`everyone` 保持 POO-261 A6 姿态（任何项目
+ * 成员都可写文件与事实）；`managers` 把写收拢到项目管理员（普通成员保留
+ * 读取，回收站不可见）。逐请求经 `clientProjectContract=poo205-contract-r3`
+ * 协商——不带该参数的请求得到冻结的 r1 形状，没有新键。 */
+export const PROJECT_CONTRACT_VERSION_R3 = 'poo205-contract-r3'
+export const PROJECT_FILE_EDIT_POLICIES = ['everyone', 'managers'] as const
+export type ProjectFileEditPolicy = (typeof PROJECT_FILE_EDIT_POLICIES)[number]
+/** 客户端协商 r3 应答时发送的查询参数值（逐字匹配才协商；admin 端
+ * `projectContractNegotiationOf` 只认这个字面量）。 */
+export const PROJECT_CONTRACT_R3_QUERY_VALUE = 'poo205-contract-r3'
+
+/** POL-379：项目成员命令可授予/设置的角色。两级化后 `owner` 退役并入
+ * `manager`，不再可授予；词表保持三值（企业同事名册镜像企业角色，
+ * 个人 r2 摘要钉死 `myRole:'owner'`），入参枚举单独收窄到这里。 */
+export const PROJECT_ASSIGNABLE_ROLES = ['manager', 'member'] as const
+export type ProjectAssignableRole = (typeof PROJECT_ASSIGNABLE_ROLES)[number]
+
+/** r3 项目摘要 = r1 摘要 + 项目的文件编辑策略。其余（strict、界限、键集）
+ * 全部继承。 */
+export const ProjectSummaryR3Schema = ProjectSummarySchema.extend({
+  fileEditPolicy: z.enum(PROJECT_FILE_EDIT_POLICIES),
+}).strict()
+export type ProjectSummaryR3 = z.output<typeof ProjectSummaryR3Schema>
+
+export const ListProjectsResponseR3Schema = ListProjectsResponseSchema.extend({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R3),
+  projects: z.array(ProjectSummaryR3Schema).max(PROJECT_LIST_LIMIT_MAX),
+}).strict()
+export type ListProjectsResponseR3 = z.output<typeof ListProjectsResponseR3Schema>
+
+export const ProjectMutationResponseR3Schema = ProjectMutationResponseSchema.extend({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R3),
+  project: ProjectSummaryR3Schema,
+}).strict()
+export type ProjectMutationResponseR3 = z.output<typeof ProjectMutationResponseR3Schema>
+
+/** POL-379：PATCH 入参的可选 `fileEditPolicy`（缺省不改；仅项目管理员可写）。
+ * 客户端的 r1 区冻结，入参扩展落在追加区；个人路由不吃该键（admin 端以
+ * 校验错误拒绝），渲染层只在企业分支发送。 */
+export const UpdateProjectInputR3Schema = UpdateProjectInputSchema.extend({
+  fileEditPolicy: z.enum(PROJECT_FILE_EDIT_POLICIES).optional(),
+}).strict()
+export type UpdateProjectInputR3 = z.output<typeof UpdateProjectInputR3Schema>
+
+/** r1/r3 协商应答的联合解析。两个成员互斥：一个 r3 体带策略键，r1 的
+ * `.strict()` 拒收；一个 r1 体缺策略键，r3 也拒收——解析结果无歧义。
+ * 旧后台（不认识协商参数）答 r1 体，从这里原样落下，调用方以
+ * `fileEditPolicy` 键的有无读出「未知」。 */
+export const ListProjectsResponseNegotiatedSchema = z.union([
+  ListProjectsResponseR3Schema,
+  ListProjectsResponseSchema,
+])
+export type ListProjectsResponseNegotiated = z.output<typeof ListProjectsResponseNegotiatedSchema>
+
+export const ProjectMutationResponseNegotiatedSchema = z.union([
+  ProjectMutationResponseR3Schema,
+  ProjectMutationResponseSchema,
+])
+export type ProjectMutationResponseNegotiated = z.output<typeof ProjectMutationResponseNegotiatedSchema>

@@ -369,7 +369,7 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     fireEvent.click(screen.getByTestId('project-members-remove-confirm-action'))
 
     await waitFor(() => expect(screen.getByTestId('project-members-action-error')).toBeTruthy())
-    expect(screen.getByTestId('project-members-action-error').textContent).toContain('最后一位负责人')
+    expect(screen.getByTestId('project-members-action-error').textContent).toContain('最后一位管理员')
     // The member stayed: no re-read was needed and none happened beyond the first.
     expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(2)
   })
@@ -393,23 +393,24 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(2)
   })
 
-  it('a manager gets no owner option anywhere and no affordance on an owner row (R11/A1)', async () => {
+  it('two-tier roles (POL-379/POO-358): a manager gets every non-self row and only manager/member options anywhere', async () => {
     renderPanel({
       viewerRole: 'manager',
       members: [
         member(SCOPE.accountId, '李明', 'manager'),
-        member('owner-1', '王芳', 'owner'),
+        member('manager-2', '王芳', 'manager'),
         member('member-1', '张三', 'member'),
       ],
     })
     await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(3))
 
-    // The owner row carries NO manage button; the member row does.
+    // NO row is affordance-excluded anymore — the owner tier merged into
+    // manager, so every OTHER row carries the manage button.
     const manageButtons = screen.getAllByTestId('project-members-row-manage')
-    expect(manageButtons).toHaveLength(1)
-    expect(manageButtons[0]!.getAttribute('data-account-id')).toBe('member-1')
+    expect(manageButtons).toHaveLength(2)
+    expect(manageButtons.map(button => button.getAttribute('data-account-id')).sort()).toEqual(['manager-2', 'member-1'])
 
-    // The member row's role menu offers member/manager only — never owner.
+    // The role menu offers member/manager only — never owner.
     fireEvent.click(manageButtons[0]!)
     const menu = await screen.findByTestId('project-members-role-menu')
     expect(menu.querySelector('[data-role="owner"]')).toBeNull()
@@ -420,7 +421,7 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     fireEvent.click(screen.getByTestId('project-members-invite-action'))
     await waitFor(() => expect(screen.getByTestId('project-colleagues-page')).toBeTruthy())
     const options = Array.from(screen.getByTestId('project-colleagues-role-select').querySelectorAll('option'))
-    expect(options.map(option => option.getAttribute('value'))).toEqual(['member', 'manager'])
+    expect(options.map(option => option.getAttribute('value'))).toEqual(['manager', 'member'])
   })
 
   it('search really filters the rendered list; the count stays the roster size (C10)', async () => {

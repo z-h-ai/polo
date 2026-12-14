@@ -45,6 +45,7 @@ const {
   resolveFileLinkMenuAvailability,
 } = await import('../FileLinkContextMenu')
 const { PlatformProvider } = await import('../../../context/PlatformContext')
+const { SaveToProjectProvider } = await import('../../../context/SaveToProjectContext')
 const { resolveMarkdownLinkTarget } = await import('../link-target')
 
 afterEach(cleanup)
@@ -58,12 +59,17 @@ interface Harness {
   revealed: string[]
   copied: string[]
   fileClicked: string[]
+  /** POO-366: the FULL click payload (path + opts) for wire-shape assertions. */
+  fileClickPayloads: Array<{ path: string; opts?: { relativeToSession?: boolean; rawPath?: string } }>
   urlClicked: string[]
 }
 
 interface HarnessOverrides {
   /** PlatformActions overrides (undefined values hide the capability). */
   actions?: Record<string, unknown>
+  /** POO-367: when provided, the doc renders inside a SaveToProjectProvider
+   *  with these entry actions (the「上传到项目文件」first item). */
+  saveActions?: Record<string, unknown> | null
 }
 
 async function renderMarkdownDoc(markdown: string, overrides: HarnessOverrides = {}) {
@@ -72,6 +78,7 @@ async function renderMarkdownDoc(markdown: string, overrides: HarnessOverrides =
     revealed: [],
     copied: [],
     fileClicked: [],
+    fileClickPayloads: [],
     urlClicked: [],
   }
 
@@ -85,22 +92,25 @@ async function renderMarkdownDoc(markdown: string, overrides: HarnessOverrides =
       fileManagerName: 'Finder',
       ...(overrides.actions ?? {}),
     }
+    const markdownElement = React.createElement(
+      Markdown,
+      {
+        mode: 'minimal',
+        onFileClick: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => {
+          harness.fileClicked.push(path)
+          harness.fileClickPayloads.push({ path, opts })
+        },
+        onUrlClick: (url: string) => harness.urlClicked.push(url),
+      },
+      markdown,
+    )
+    const platformElement = React.createElement(PlatformProvider, { actions }, markdownElement)
     render(React.createElement(
       I18nextProvider,
       { i18n: harness.i18n },
-      React.createElement(
-        PlatformProvider,
-        { actions },
-        React.createElement(
-          Markdown,
-          {
-            mode: 'minimal',
-            onFileClick: (path: string) => harness.fileClicked.push(path),
-            onUrlClick: (url: string) => harness.urlClicked.push(url),
-          },
-          markdown,
-        ),
-      ),
+      overrides.saveActions !== undefined
+        ? React.createElement(SaveToProjectProvider, { value: overrides.saveActions as never }, platformElement)
+        : platformElement,
     ))
   }
 
@@ -118,6 +128,7 @@ async function makeI18n() {
           'sessionMenu.showInFileManager': '在 {{fileManager}} 中显示',
           'sessionMenu.copyPath': '复制路径',
           'toast.copyFailed': '复制失败',
+          'projectContext.saveToProject.entryMenu': '上传到项目文件',
         },
       },
     },
@@ -263,6 +274,51 @@ describe('native context menu is preserved for non-file targets (FILELINK-02)', 
     harness.fileClicked.length = 0
     fireEvent.keyDown(link, { key: 'Enter' })
     expect(harness.fileClicked).toEqual(['/Users/tester/report.pdf'])
+  })
+})
+
+// ============================================================================
+// POO-366: the REAL click payload — decoded path + rawPath + relativeToSession
+// ============================================================================
+
+describe('POO-366 file-link click payload (decoded path + rawPath + relativeToSession)', () => {
+  it('an encoded 中文/空格 absolute link dispatches the decoded path with rawPath', async () => {
+    const harness = await renderMarkdownDoc(
+      '[策划 v2](/Users/me/%E6%96%87%E6%A1%A3/%E7%AD%96%E5%88%92%20v2.md)'
+    )
+    fireEvent.click(screen.getByText('策划 v2'))
+    expect(harness.fileClickPayloads).toEqual([
+      {
+        path: '/Users/me/文档/策划 v2.md',
+        opts: {
+          relativeToSession: false,
+          rawPath: '/Users/me/%E6%96%87%E6%A1%A3/%E7%AD%96%E5%88%92%20v2.md',
+        },
+      },
+    ])
+  })
+
+  it('an encoded session-relative link carries relativeToSession: true plus rawPath', async () => {
+    const harness = await renderMarkdownDoc('[策划](data/md_1219_%E7%AD%96%E5%88%92.md)')
+    fireEvent.click(screen.getByText('策划'))
+    expect(harness.fileClickPayloads).toEqual([
+      {
+        path: 'data/md_1219_策划.md',
+        opts: {
+          relativeToSession: true,
+          rawPath: 'data/md_1219_%E7%AD%96%E5%88%92.md',
+        },
+      },
+    ])
+  })
+
+  it('a file:// link (step ②) carries NO rawPath — its own decode is the contract', async () => {
+    const harness = await renderMarkdownDoc('[报告](file:///Users/tester/%E6%8A%A5%E5%91%8A.pdf)')
+    fireEvent.click(screen.getByText('报告'))
+    expect(harness.fileClickPayloads).toHaveLength(1)
+    expect(harness.fileClickPayloads[0]!.path).toBe('/Users/tester/报告.pdf')
+    expect(harness.fileClickPayloads[0]!.opts).toEqual({ relativeToSession: false })
+    expect(harness.fileClickPayloads[0]!.opts?.rawPath).toBeUndefined()
   })
 })
 
@@ -457,10 +513,12 @@ describe('static markdown structure', () => {
     // The old extension/charset whitelist rejected `%`; the deterministic
     // classifier has no whitelist — any no-scheme target is a session
     // -relative file and gets the context-menu wrap like any other file link.
+    // POO-366: the returned path is now DECODED (step ④ decodes before
+    // returning), so the menu actions see the real on-disk name.
     await withNavigatorClipboard(undefined, () => {
       expect(resolveMarkdownLinkTarget('apps/notes/read%20me.md')).toEqual({
         kind: 'file',
-        path: 'apps/notes/read%20me.md',
+        path: 'apps/notes/read me.md',
       })
       const html = staticRender('[相对](apps/notes/read%20me.md)', {
         onRevealInFinder: () => {},
@@ -524,5 +582,70 @@ describe('static markdown structure', () => {
       expect(html).toContain('/tmp/report.md')
       expect(html).toContain('data-state="closed"')
     })
+  })
+})
+
+// ============================================================================
+// POO-367 (PFU-05): the「上传到项目文件」FIRST item on filesystem targets
+// ============================================================================
+
+describe('save-to-project first item (POO-367 PFU-05)', () => {
+  const FILE_DOC = '[报告](file:///Users/tester/report.pdf)'
+  const UPLOAD_LABEL = '上传到项目文件' // projectContext.saveToProject.entryMenu
+
+  function saveHarness() {
+    const uploads: Array<{ filePath?: string; originKey?: string }> = []
+    return {
+      uploads,
+      actions: {
+        uploadFile: async (filePath?: string, originKey?: string) => {
+          uploads.push({ filePath, originKey })
+          return { status: 'uploaded' }
+        },
+        beginTextSave: () => {},
+        statusOf: () => null,
+        subscribeStatus: () => () => {},
+        getStatusVersion: () => 0,
+        onViewAsset: () => {},
+      },
+    }
+  }
+
+  it('with a live controller the file menu shows the upload item FIRST, above a separator', async () => {
+    const save = saveHarness()
+    await renderMarkdownDoc(FILE_DOC, { saveActions: save.actions })
+
+    await openMenuOn('报告')
+    // The first menuitem is the upload entry; the separator sits between it
+    // and the reveal/copy pair.
+    const menu = screen.getByRole('menu')
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+    expect(items).toHaveLength(3)
+    expect(items[0]!.textContent).toContain(UPLOAD_LABEL)
+    expect(items[1]!.textContent).toContain(REVEAL_LABEL)
+    expect(menu.querySelector('[role="menuitem"] ~ [role="separator"], [role="separator"]')).not.toBeNull()
+    expect(screen.queryByText(REVEAL_LABEL)?.previousElementSibling?.getAttribute('role')).toBe('separator')
+  })
+
+  it('clicking the upload item hands the resolved file:-stripped path to the controller', async () => {
+    const save = saveHarness()
+    await renderMarkdownDoc(FILE_DOC, { saveActions: save.actions })
+
+    await openMenuOn('报告')
+    fireEvent.click(screen.getByText(UPLOAD_LABEL))
+    expect(save.uploads).toEqual([{ filePath: '/Users/tester/report.pdf', originKey: undefined }])
+    // Left-click routing is untouched by the menu item.
+  })
+
+  it('without a controller the menu keeps its old two-item face (no upload item, no separator)', async () => {
+    await renderMarkdownDoc(FILE_DOC)
+
+    await openMenuOn('报告')
+    const menu = screen.getByRole('menu')
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+    expect(items).toHaveLength(2)
+    expect(items[0]!.textContent).toContain(REVEAL_LABEL)
+    expect(menu.textContent).not.toContain(UPLOAD_LABEL)
+    expect(menu.querySelector('[role="separator"]')).toBeNull()
   })
 })

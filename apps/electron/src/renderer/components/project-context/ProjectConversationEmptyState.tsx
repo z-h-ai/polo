@@ -655,7 +655,9 @@ export function ProjectConversationEmptyState({
           <div className={projectTab === 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
             <ProjectFileLibrary
               key={projectPaneKey}
-              scope={{ workspaceId, productSpaceId, projectId: projectScope!.projectId }}
+              // POO-358 review fix (m1): the account id rides the scope so
+              // the shared capability store partitions per account.
+              scope={{ accountId, workspaceId, productSpaceId, projectId: projectScope!.projectId }}
               active={projectTab === 'files'}
             />
           </div>

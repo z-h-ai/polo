@@ -92,13 +92,22 @@ export interface AssetUploadDialogProps {
   onBatchSettled?: (totals: BatchUploadTotals) => void
 }
 
-/** Upload-write failures map through the shared pc_* table; prep failures get their own copy. */
+/**
+ * Upload-write failures map through the shared pc_* table; prep failures
+ * get their own copy. POO-358 review round 3 (R1): a policy-refused write
+ * arrives with the host's judged copy key riding the error
+ * (`pcErrorCopyKey` — the classifier awaited the REFRESHED capability
+ * answer before choosing); the mapper recognizes that key first so the
+ * precise policy copy reaches the dialog face intact.
+ */
 export function projectContextUploadErrorKey(error: unknown): string {
   if (error instanceof AssetUploadPrepError) {
     return error.failure === 'too_large'
       ? 'projectContext.errors.uploadTooLarge'
       : 'projectContext.upload.readFailed'
   }
+  const judgedKey = (error as { pcErrorCopyKey?: unknown } | null)?.pcErrorCopyKey
+  if (typeof judgedKey === 'string' && judgedKey.length > 0) return judgedKey
   return projectContextErrorKey(error)
 }
 

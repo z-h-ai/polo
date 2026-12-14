@@ -2101,9 +2101,9 @@ export function readThreadExpression(): string {
     }))
     const banners = Array.from(document.querySelectorAll('[data-testid]')).filter((el) => /banner|error|notice|rate|limit/i.test(el.getAttribute('data-testid') || '')).map((el) => (el.getAttribute('data-testid') || '') + '=' + text(el).slice(0, 80))
     const tables = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.datatableBlock)})).map((el) => ({ block_path: String(el.getAttribute('data-ca-block-path') || ''), preview: text(el).slice(0, 200) }))
-    // DOM 事实（POO-339 探针实测）：用户气泡带 pc-share-message-<消息id> 的分享入口，
-    // 助手气泡是 div.flex.justify-start.group 下的内容块。
-    const userBubbles = Array.from(document.querySelectorAll('[data-testid^="pc-share-message-"]')).map((el) => {
+    // DOM 事实（POO-339 探针实测；POO-367 PFU-16 起分享入口已删，group/msg
+    // 就是用户气泡本身的容器类名）：助手气泡是 div.flex.justify-start.group 下的内容块。
+    const userBubbles = Array.from(document.querySelectorAll('[class*="group/msg"]')).map((el) => {
       const bubble = el.closest('[class*="group/msg"]') || el.parentElement
       return text(bubble).slice(0, 120)
     })
@@ -2230,9 +2230,10 @@ export function readCanvasWordFactsExpression(): string {
     try {
       const mainPane = chatPane()
       const clone = mainPane.cloneNode(true)
-      for (const el of Array.from(clone.querySelectorAll('[data-testid^="pc-share-message-"]'))) {
-        const bubble = el.closest('[class*="group/msg"]') || el.parentElement
-        if (bubble) bubble.remove()
+      // POO-367 PFU-16: the user bubble IS the group/msg container now —
+      // remove those nodes directly.
+      for (const el of Array.from(clone.querySelectorAll('[class*="group/msg"]'))) {
+        el.remove()
       }
       const parts = [(clone.textContent || '')]
       for (const el of mainPane.querySelectorAll('[aria-label], [title], [placeholder]')) {
@@ -2310,7 +2311,7 @@ export interface CardButtonsReading {
 export function findButtonsByTextsExpression(texts: readonly string[]): string {
   return `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
+    const inUserBubble = (b) => Boolean(b.closest('[class*="group/msg"]'))
     ${chatPaneSnippet()}
     const wanted = ${JSON.stringify(texts)}
     try {
@@ -2415,7 +2416,7 @@ export function requestUserInputFacts(raw: RequestUserInputRawReading): RequestU
 export function findRequestUserInputCardExpression(): string {
   return `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
+    const inUserBubble = (b) => Boolean(b.closest('[class*="group/msg"]'))
     ${chatPaneSnippet()}
     const skipRe = new RegExp(${JSON.stringify(REQUEST_USER_INPUT_SKIP_SOURCE)})
     try {
@@ -2676,7 +2677,7 @@ export async function currentSessionId(main: CdpSession): Promise<string | null>
 export function clickTextButtonFinderExpression(regexSource: string, scopedSelector = ''): string {
   return `(() => {
     const text = (el) => ((el && el.textContent) || '').replace(/\\s+/g, ' ').trim()
-    const inUserBubble = (b) => Boolean(b.closest('[data-testid^="pc-share-message-"]') || b.closest('[class*="group/msg"]'))
+    const inUserBubble = (b) => Boolean(b.closest('[class*="group/msg"]'))
     // N1 双保险：侧栏会话行的后代永不算文字按钮候选（行标题可能包含请求词/选项词）。
     const inSessionRow = (b) => Boolean(b.closest && b.closest(${JSON.stringify(SESSION_ROW_SELECTOR)}))
     const scope = ${JSON.stringify(scopedSelector)} ? document.querySelector(${JSON.stringify(scopedSelector)}) : document

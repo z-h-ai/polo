@@ -53,7 +53,8 @@ import {
   parseGenUiAppInput,
   parseGenUiAppResult,
 } from './GenUiAppCard'
-import { computeLastChildSet, groupActivitiesByParent, isActivityGroup, formatDuration, formatTokens, deriveTurnPhase, shouldShowThinkingIndicator, type ActivityGroup, type AssistantTurn, type UsedSkill } from './turn-utils'
+import { computeLastChildSet, groupActivitiesByParent, isActivityGroup, formatDuration, formatTokens, deriveTurnPhase, shouldShowThinkingIndicator, turnSaveToProjectFiles, type ActivityGroup, type AssistantTurn, type UsedSkill } from './turn-utils'
+import { SaveToProjectTurnButton } from './SaveToProjectTurnButton'
 import { UsedSkillsRow } from './UsedSkillsRow'
 import { extractAnnotationSelectedText } from './follow-up-helpers'
 import {
@@ -388,6 +389,9 @@ export interface TurnCardProps {
    * host renderer). Absent (non-project surface) → the card renders without
    * the confirm action instead of promising an unkeepable one. */
   onDistillConfirm?: (entries: Array<{ id: string; title: string; body: string }>) => Promise<DistillEntryResult[]>
+  /** POO-358: the viewer cannot write project facts — the historical distill
+   * card renders with its write affordances disabled (rule 16). */
+  distillWriteDisabled?: boolean
   /** POO-261 C5: the card's open-time precheck — near existing facts per
    * suggestion. Absent → the card renders without the badges. */
   onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
@@ -1500,6 +1504,9 @@ export interface ResponseCardProps {
   isLastResponse?: boolean
   /** Whether to show the Accept Plan button (default: true) */
   showAcceptPlan?: boolean
+  /** POO-367 Q1-A: the turn's uploadable files for the footer's「保存到项目
+   *  文件」entry (turnSaveToProjectFiles). Undefined → no entry. */
+  saveToProjectFiles?: string[]
   /** Compact-footer layout. Hides Copy / Markdown / Branch in the response footer;
    *  keeps the Accept Plan dropdown when a plan is the last response. */
   compactMode?: boolean
@@ -1752,6 +1759,7 @@ export function ResponseCard({
   onAcceptWithCompact,
   isLastResponse = true,
   showAcceptPlan = true,
+  saveToProjectFiles,
   compactMode = false,
   onBranch,
   onAddAnnotation,
@@ -2592,6 +2600,15 @@ export function ResponseCard({
                     <span>Markdown</span>
                   </button>
                 )}
+                {/* POO-367 Q1-A: 保存到项目文件 — gated by the host-mounted
+                    SaveToProjectContext (renders nothing without it). */}
+                {saveToProjectFiles && (
+                  <SaveToProjectTurnButton
+                    files={saveToProjectFiles}
+                    text={text}
+                    messageId={messageId}
+                  />
+                )}
               </div>
 
               {/* Right side */}
@@ -2826,6 +2843,7 @@ export const TurnCard = React.memo(function TurnCard({
   todos,
   renderActionsMenu,
   onDistillConfirm,
+  distillWriteDisabled,
   onLoadRelated,
   onLoadRelatedEntry,
   onOpenProjectAsset,
@@ -2949,6 +2967,15 @@ export const TurnCard = React.memo(function TurnCard({
   const sortedActivities = useMemo(
     () => allSortedActivities.filter(a => a.type !== 'plan'),
     [allSortedActivities]
+  )
+
+  // POO-367 Q1-A: the turn's uploadable files — completed Write/Edit tool
+  // results plus the reply's markdown-preview block sources (pure derivation;
+  // the footer entry itself renders only when the host mounted the
+  // SaveToProjectContext).
+  const saveToProjectFiles = useMemo(
+    () => turnSaveToProjectFiles(allSortedActivities, response?.text),
+    [allSortedActivities, response?.text]
   )
 
   // Check if we have any Task subagents - if so, use grouped view
@@ -3335,6 +3362,7 @@ export const TurnCard = React.memo(function TurnCard({
           key={group.key}
           suggestions={group.suggestions}
           onConfirm={onDistillConfirm}
+          writeDisabled={distillWriteDisabled}
           onLoadRelated={onLoadRelated}
           onLoadRelatedEntry={onLoadRelatedEntry}
         />
@@ -3448,6 +3476,7 @@ export const TurnCard = React.memo(function TurnCard({
             onAccept={onAcceptPlan}
             onAcceptWithCompact={onAcceptPlanWithCompact}
             isLastResponse={isLastResponse}
+            saveToProjectFiles={saveToProjectFiles}
             compactMode={compactMode}
             onBranch={onBranch && response.messageId ? (options?: { newPanel?: boolean }) => onBranch(response.messageId!, options) : undefined}
             sendMessageKey={sendMessageKey}

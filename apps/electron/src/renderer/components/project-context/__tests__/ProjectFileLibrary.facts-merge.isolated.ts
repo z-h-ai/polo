@@ -204,7 +204,11 @@ function makeHarness(overrides: Partial<MergeHarness> = {}): MergeHarness {
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
     value: {
-      pcListCapabilities: async () => ({ featureEnabled: true, role: 'member', canManage: false, canShare: false, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } }),
+      // POO-358: this suite drives the WRITE flows (create/archive/trash/
+      // restore) — it runs as a member of an everyone-editable project
+      // (canShare true). The read-only member face has its own suite
+      // (ProjectFileLibrary.read-only.isolated.ts).
+      pcListCapabilities: async () => ({ featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } }),
       pcListAssets: async (input: Record<string, unknown>) => {
         harness.listAssetsCalls.push(input)
         if (input.view === 'trash') return { assets: [], canManage: false }

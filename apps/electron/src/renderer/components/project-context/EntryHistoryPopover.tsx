@@ -29,9 +29,13 @@ export interface EntryHistoryPopoverProps {
   onClose: () => void
   /** Called with the refreshed entry after a successful restore. */
   onRestored: (entry: PcEntryDto) => void
+  /** POO-358 (POL-379 rule 15): false hides the per-version 「恢复到此版本」
+   * write buttons — the read-only member keeps the pure reading history.
+   * Default true (every existing caller without the prop is writable). */
+  canWrite?: boolean
 }
 
-export function EntryHistoryPopover({ scope, entry, onClose, onRestored }: EntryHistoryPopoverProps) {
+export function EntryHistoryPopover({ scope, entry, onClose, onRestored, canWrite = true }: EntryHistoryPopoverProps) {
   const { t } = useTranslation()
   const [loading, setLoading] = React.useState(false)
   const [errorKey, setErrorKey] = React.useState<string | null>(null)
@@ -247,7 +251,7 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored }: Entry
                           </p>
                         </>
                       )}
-                      {row.version !== currentVersion && entry.status === 'active' && (
+                      {canWrite && row.version !== currentVersion && entry.status === 'active' && (
                         <button
                           type="button"
                           disabled={restoringVersion !== null}

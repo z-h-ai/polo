@@ -1315,6 +1315,13 @@ export interface BrowserAreaOpenFileRequest {
   sessionId: string
   /** Absolute file path as offered in the conversation; REQUIRED unless `ref` is given. */
   path?: string
+  /**
+   * POO-366: the UNDECODED href spelling (classifier steps ③④) that `path`
+   * was decoded from. Optional and backward compatible — Main retries it
+   * ONLY when `path` is missing on disk (a name that really contains `%XX`
+   * text), through the same preview-scope gate.
+   */
+  rawPath?: string
   /** `'active'` (default) activates the tab; `'background'` only appends it. */
   activation?: 'active' | 'background'
   /** POO-304 (D4): the reference target when this open is by id, not by path. */

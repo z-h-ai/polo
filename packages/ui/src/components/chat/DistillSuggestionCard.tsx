@@ -81,9 +81,14 @@ interface DistillSuggestionCardProps {
   onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
   /** Full text of one near fact, fetched when its comparison row expands. */
   onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
+  /** POO-358 (POL-379 rule 16): the viewer can no longer write project
+   * facts (仅管理员可编辑). The card STAYS VISIBLE (history is not rewritten)
+   * but every write affordance disables and a note names the reason — the
+   * honest dead card instead of a click-then-fail. */
+  writeDisabled?: boolean
 }
 
-export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, onLoadRelatedEntry }: DistillSuggestionCardProps) {
+export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, onLoadRelatedEntry, writeDisabled = false }: DistillSuggestionCardProps) {
   const { t } = useTranslation()
   const [selected, setSelected] = React.useState<Set<string>>(
     () => new Set(suggestions.map(suggestion => suggestion.id)),
@@ -151,7 +156,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
     return () => { cancelled = true }
   }, [precheckAvailable, suggestionsSignature])
 
-  const checkable = (id: string) => !!onConfirm && !confirming && results.get(id)?.status !== 'success'
+  const checkable = (id: string) => !!onConfirm && !confirming && !writeDisabled && results.get(id)?.status !== 'success'
 
   const toggleEntry = (id: string) => {
     if (!checkable(id)) return
@@ -167,7 +172,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
   }
 
   const toggleAll = (select: boolean) => {
-    if (confirming) return
+    if (confirming || writeDisabled) return
     setSelected(new Set(select ? suggestions.map(suggestion => suggestion.id) : []))
   }
 
@@ -214,7 +219,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
   }
 
   const submitEntries = async (pending: DistillSuggestion[]) => {
-    if (!onConfirm || confirming || pending.length === 0) return
+    if (!onConfirm || confirming || writeDisabled || pending.length === 0) return
     setConfirming(true)
     try {
       const outcomes = await onConfirm(pending)
@@ -255,13 +260,18 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
       <p className="mt-1 text-xs text-muted-foreground" data-testid="pc-distill-description">
         {t('projectContext.distill.factsDescription')}
       </p>
+      {writeDisabled && (
+        <p className="mt-1 text-xs text-muted-foreground" data-testid="pc-distill-write-disabled">
+          {t('projectContext.distill.writeDisabled')}
+        </p>
+      )}
 
       <div className="mt-2 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={() => toggleAll(true)}
-            disabled={confirming || allSelected}
+            disabled={confirming || writeDisabled || allSelected}
             className="text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 disabled:hover:text-muted-foreground"
             data-testid="pc-distill-select-all"
           >
@@ -270,7 +280,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
           <button
             type="button"
             onClick={() => toggleAll(false)}
-            disabled={confirming || selected.size === 0}
+            disabled={confirming || writeDisabled || selected.size === 0}
             className="text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 disabled:hover:text-muted-foreground"
             data-testid="pc-distill-select-none"
           >
@@ -432,7 +442,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
             : t('projectContext.distill.selectedCount', { count: confirmCount })}
         </span>
         <div className="flex items-center gap-2">
-          {settled && failedIds.length > 0 && onConfirm && (
+          {settled && failedIds.length > 0 && onConfirm && !writeDisabled && (
             <button
               type="button"
               onClick={() => { void retryFailed() }}
@@ -446,7 +456,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
             <button
               type="button"
               onClick={() => { void confirm() }}
-              disabled={confirming || confirmCount === 0}
+              disabled={confirming || writeDisabled || confirmCount === 0}
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-sm font-medium',
                 'bg-accent text-[var(--on-accent,#fff)] hover:opacity-90',

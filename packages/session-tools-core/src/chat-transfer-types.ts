@@ -79,6 +79,9 @@ export const CHAT_TRANSFER_FAILURE_REASONS = [
   'invalid_package',
   'payload_too_large',
   'not_authorized',
+  // POO-358 (POL-379): the project's file edit policy refused the write
+  // (仅管理员可编辑 + a plain member). Vocabulary is append-only.
+  'no_write_permission',
   'manifest_changed',
   'slug_conflict',
   'service_unavailable',

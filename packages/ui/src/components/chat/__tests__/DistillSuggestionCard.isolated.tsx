@@ -42,7 +42,7 @@ interface CardHandlers {
   onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
 }
 
-function card(handlers: CardHandlers = {}) {
+function card(handlers: CardHandlers = {}, writeDisabled = false) {
   return createElement(
     I18nextProvider,
     { i18n },
@@ -51,6 +51,9 @@ function card(handlers: CardHandlers = {}) {
       onConfirm: handlers.onConfirm,
       onLoadRelated: handlers.onLoadRelated,
       onLoadRelatedEntry: handlers.onLoadRelatedEntry,
+      // POO-358 (rule 16): the historical card on a managers-only member's
+      // view renders inert with the reason line.
+      writeDisabled,
     }),
   )
 }
@@ -230,6 +233,42 @@ describe('DistillSuggestionCard (POO-215 U1/U3, POO-261 C5)', () => {
     // The rows are listed (the model's work is still visible) but checkable
     // rows keep their default selection and nothing can submit.
     expect(screen.getByTestId('pc-distill-entry-s1')).toBeTruthy()
+  })
+})
+
+// POO-358 (POL-379 rule 16): a viewer that can no longer write project
+// facts sees the HISTORICAL card kept but inert — every write affordance
+// disabled and a note naming the reason.
+describe('DistillSuggestionCard writeDisabled (POO-358 / PFC-07)', () => {
+  it('keeps the card visible with the reason note and disables every write affordance', async () => {
+    const confirmCalls: unknown[][] = []
+    render(card({ onConfirm: async (entries) => {
+      confirmCalls.push(entries)
+      return []
+    } }, true))
+
+    // The card itself stays (history is not rewritten) with the note.
+    expect(screen.getByTestId('pc-distill-card')).toBeTruthy()
+    expect(screen.getByTestId('pc-distill-write-disabled')).toBeTruthy()
+
+    // Checkboxes and the select-all/select-none row are inert.
+    for (const id of ['s1', 's2', 's3']) {
+      expect((screen.getByTestId(`pc-distill-entry-check-${id}`) as HTMLInputElement).disabled).toBe(true)
+    }
+    expect((screen.getByTestId('pc-distill-select-all')).disabled).toBe(true)
+    expect((screen.getByTestId('pc-distill-select-none')).disabled).toBe(true)
+
+    // The confirm button is disabled — clicking it does nothing.
+    const confirm = screen.getByTestId('pc-distill-confirm')
+    expect((confirm as HTMLButtonElement).disabled).toBe(true)
+    await settle(() => fireEvent.click(confirm))
+    expect(confirmCalls).toHaveLength(0)
+  })
+
+  it('a writable viewer renders without the note and everything stays enabled', () => {
+    render(card({ onConfirm: async () => [] }))
+    expect(screen.queryByTestId('pc-distill-write-disabled')).toBeNull()
+    expect((screen.getByTestId('pc-distill-confirm') as HTMLButtonElement).disabled).toBe(false)
   })
 })
 

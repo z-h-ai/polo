@@ -52,9 +52,9 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
 mock.module('@sentry/electron/renderer', () => new Proxy({}, {
   get: () => () => {},
 }))
-// POO-327: capture toasts — the share-success test asserts the success
-// message fires while the view STAYS on messages. A Proxy so any toast.*
-// method reached elsewhere in the graph stays callable.
+// Capture toasts (the POO-327 share-success test was removed with the old
+// dialog in POO-367 PFU-16; the Proxy stays so any toast.* reached in the
+// graph stays callable).
 const toastCalls: Array<{ method: string; message: string }> = []
 mock.module('sonner', () => ({
   toast: new Proxy({}, {
@@ -178,19 +178,6 @@ mock.module('@/components/ui/styled-dropdown', () => ({
 // applies).
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
   ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library-stub' }),
-}))
-// POO-327: the share dialog's own behavior belongs to
-// ShareToProjectDialog.isolated — here a structural stub exposes the onShared
-// callback as a button so the post-success navigation test can fire it
-// deterministically (the real dialog calls onShared only when EVERY item
-// succeeded).
-mock.module('@/components/project-context/ShareToProjectDialog', () => ({
-  ShareToProjectDialog: (props: { onShared?: (shared: Array<{ id: string }>) => void }) =>
-    createElement('button', {
-      type: 'button',
-      'data-testid': 'share-dialog-stub-shared',
-      onClick: () => props.onShared?.([{ id: 'asset-1' }]),
-    }),
 }))
 // POO-327: the corner 返回首页 button only renders in the corner form
 // (projectCornerHomeHost='panel'); the real one pulls the TabShell context —
@@ -735,23 +722,5 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
 
     fireEvent.click(screen.getByTestId('pc-tab-files'))
     expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
-  })
-
-  it('POO-327: 沉淀成功回调后仍停留在消息视图（文件页不出现），并弹成功提示', () => {
-    renderChatPage(PROJECT_SESSION.id)
-
-    // The stub dialog fires onShared directly (real dialog: only after EVERY
-    // item succeeded).
-    fireEvent.click(screen.getByTestId('share-dialog-stub-shared'))
-
-    // Still on messages: the 文件 icon stays unpressed, the files pane
-    // wrapper stays hidden, and no arrow exists (not a project content view).
-    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('false')
-    expect((screen.getByTestId('pc-library-stub').parentElement as HTMLElement).className).toContain('hidden')
-    expect(screen.queryByTestId('pc-back-to-chat')).toBeNull()
-
-    // The success toast is the user-visible confirmation (copy unchanged).
-    const message = String(i18n.t('projectContext.toast.shared', { count: 1 }))
-    expect(toastCalls.some(entry => entry.method === 'success' && entry.message === message)).toBe(true)
   })
 })

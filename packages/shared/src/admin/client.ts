@@ -136,6 +136,7 @@ import {
 } from '../protocol/project-context.ts';
 import {
   PROJECT_CONTRACT_VERSION,
+  PROJECT_CONTRACT_R3_QUERY_VALUE,
   PROJECT_ERROR_CODES,
   AddProjectMembersInputSchema,
   CreateMyAppInputSchema,
@@ -145,12 +146,15 @@ import {
   ListOrganizationColleaguesResponseSchema,
   ListPersonalProjectsResponseSchema,
   ListProjectMembersResponseSchema,
+  ListProjectsResponseNegotiatedSchema,
   ListProjectsResponseSchema,
   PersonalProjectMutationResponseSchema,
+  ProjectMutationResponseNegotiatedSchema,
   ProjectMutationResponseSchema,
   PublishMyAppResponseSchema,
   ProjectMigrationMappingResponseSchema,
   RemoveProjectMemberResponseSchema,
+  UpdateProjectInputR3Schema,
   UpdateProjectInputSchema,
   UpdateProjectMemberInputSchema,
   UpdateProjectMemberResponseSchema,
@@ -166,12 +170,15 @@ import {
   type ListPersonalProjectsResponse,
   type ListProjectMembersResponse,
   type ListProjectsResponse,
+  type ListProjectsResponseNegotiated,
   type PersonalProjectMutationResponse,
   type ProjectMigrationMappingResponse,
   type ProjectMutationResponse,
+  type ProjectMutationResponseNegotiated,
   type PublishMyAppResponse,
   type RemoveProjectMemberResponse,
   type UpdateProjectInput,
+  type UpdateProjectInputR3,
   type UpdateProjectMemberInput,
   type UpdateProjectMemberResponse,
   type WithdrawMyAppResponse,
@@ -808,6 +815,19 @@ function isTemporaryAdminWireFailure(error: unknown): boolean {
     || errorCode === 'rate_limited'
     || (typeof error.status === 'number' && (error.status >= 500 || error.status === 429))
   );
+}
+
+/**
+ * POL-379 (poo205-contract-r3): the negotiation suffix for the enterprise
+ * project routes. `'r3'` appends `?clientProjectContract=poo205-contract-r3`
+ * (the exact literal the admin's projectContractNegotiationOf matches);
+ * `'r1'`/undefined append nothing — an old backend and an un-negotiated
+ * request get the identical frozen r1 wire.
+ */
+function contractQuerySuffix(contract?: 'r1' | 'r3'): string {
+  return contract === 'r3'
+    ? `?clientProjectContract=${PROJECT_CONTRACT_R3_QUERY_VALUE}`
+    : '';
 }
 
 interface AdminRequestOptions {
@@ -2711,13 +2731,28 @@ export class AdminClient {
     return `/api/client/organizations/${encodeURIComponent(organizationEnterpriseId)}${suffix}`;
   }
 
+  /**
+   * POL-379 (poo205-contract-r3 negotiation): the enterprise project routes
+   * take an optional `contract` argument. `'r3'` appends the frozen
+   * negotiation query parameter to the request; the trusted process passes it
+   * for every committed-organization call. An OLD backend ignores the
+   * parameter and answers the frozen r1 shape — the negotiated response
+   * unions below parse BOTH, so the caller reads the summary's
+   * `fileEditPolicy` key (present = r3; absent = unknown / old backend) and
+   * degrades per POL-379 rule 20.
+   */
+
   /** GET /api/client/organizations/{orgId}/projects — projects the caller can see. */
-  async listProjects(accessToken: string, organizationEnterpriseId: string): Promise<ListProjectsResponse> {
+  async listProjects(
+    accessToken: string,
+    organizationEnterpriseId: string,
+    contract?: 'r1' | 'r3',
+  ): Promise<ListProjectsResponseNegotiated> {
     const response = await this.request<unknown>(
-      this.organizationProjectsPath(organizationEnterpriseId, '/projects'),
+      `${this.organizationProjectsPath(organizationEnterpriseId, '/projects')}${contractQuerySuffix(contract)}`,
       { method: 'GET', accessToken },
     );
-    return this.readSuccessResponse(response, ListProjectsResponseSchema);
+    return this.readSuccessResponse(response, ListProjectsResponseNegotiatedSchema);
   }
 
   /** POST /api/client/organizations/{orgId}/projects — lightweight create. */
@@ -2725,26 +2760,28 @@ export class AdminClient {
     accessToken: string,
     organizationEnterpriseId: string,
     input: CreateProjectInput,
-  ): Promise<ProjectMutationResponse> {
+    contract?: 'r1' | 'r3',
+  ): Promise<ProjectMutationResponseNegotiated> {
     const response = await this.request<unknown>(
-      this.organizationProjectsPath(organizationEnterpriseId, '/projects'),
+      `${this.organizationProjectsPath(organizationEnterpriseId, '/projects')}${contractQuerySuffix(contract)}`,
       { method: 'POST', accessToken, body: CreateProjectInputSchema.parse(input) },
     );
-    return this.readSuccessResponse(response, ProjectMutationResponseSchema);
+    return this.readSuccessResponse(response, ProjectMutationResponseNegotiatedSchema);
   }
 
-  /** PATCH /api/client/organizations/{orgId}/projects/{projectId} — rename/purpose/instructions. */
+  /** PATCH /api/client/organizations/{orgId}/projects/{projectId} — rename/purpose/instructions/fileEditPolicy. */
   async updateProject(
     accessToken: string,
     organizationEnterpriseId: string,
     projectId: string,
-    input: UpdateProjectInput,
-  ): Promise<ProjectMutationResponse> {
+    input: UpdateProjectInputR3,
+    contract?: 'r1' | 'r3',
+  ): Promise<ProjectMutationResponseNegotiated> {
     const response = await this.request<unknown>(
-      this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}`),
-      { method: 'PATCH', accessToken, body: UpdateProjectInputSchema.parse(input) },
+      `${this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}`)}${contractQuerySuffix(contract)}`,
+      { method: 'PATCH', accessToken, body: UpdateProjectInputR3Schema.parse(input) },
     );
-    return this.readSuccessResponse(response, ProjectMutationResponseSchema);
+    return this.readSuccessResponse(response, ProjectMutationResponseNegotiatedSchema);
   }
 
   // -------------------------------------------------------------------------

@@ -339,7 +339,7 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
 
   it('P2: pm:listProjects summaries render as cards with the caller role and member count, carrying the PROJECT id and owning org space', async () => {
     installProjectDirectory([
-      projectSummary('pj-a', '华东区资料库', { myRole: 'owner', purpose: '区域销售资料', memberCount: 5 }),
+      projectSummary('pj-a', '华东区资料库', { myRole: 'manager', purpose: '区域销售资料', memberCount: 5 }),
       projectSummary('pj-b', '安控项目'),
     ])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
@@ -348,9 +348,10 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     const cardA = card('pj-a')
     expect(cardA.getAttribute('data-product-space-id')).toBe('pj-a')
     expect(cardA.textContent).toContain('华东区资料库')
-    // Role badge from the real productSpace.role.* keys, member count only
-    // when the source knows it (P4).
-    expect(cardA.textContent).toContain('所有者')
+    // POO-358: the badge reads the PROJECT word list (projectMembers.role.*),
+    // member count only when the source knows it (P4).
+    expect(cardA.textContent).toContain('管理员')
+    expect(cardA.textContent).not.toContain('所有者')
     expect(cardA.textContent).toContain('5 位成员')
     expect(card('pj-b').textContent).toContain('成员')
     // The badge marks the ENTERED project (active-project bus) — none yet.
@@ -527,15 +528,16 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
 describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
   // POO-205 C8 (R8): the ONE settings entry is the project tab sidebar's
   // gear — the home card keeps a SINGLE action (enter), even for an owner.
-  it('R8: an owner project card has NO settings button — the card actions are role badge, count and the「进入项目」label only', async () => {
+  it('R8: a manager project card has NO settings button — the card actions are role badge, count and the「进入项目」label only', async () => {
     installProjectDirectory([
-      projectSummary('pj-owner', '华东区资料库', { myRole: 'owner' }),
+      projectSummary('pj-owner', '华东区资料库', { myRole: 'manager' }),
     ])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
     expect(screen.queryByTestId('home-project-settings')).toBeNull()
     expect(screen.queryByTestId('home-project-settings-dialog')).toBeNull()
-    expect(card('pj-owner').textContent).toContain('所有者')
+    expect(card('pj-owner').textContent).toContain('管理员')
+    expect(card('pj-owner').textContent).not.toContain('所有者')
     expect(card('pj-owner').textContent).toContain('进入项目')
   })
 
@@ -1649,12 +1651,13 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     cleanup()
 
     // 企业同夹具对照（目录换回企业夹具）。
-    installProjectDirectory([projectSummary('pj-e1', '华东区销售资料库', { myRole: 'owner' })])
+    installProjectDirectory([projectSummary('pj-e1', '华东区销售资料库', { myRole: 'manager' })])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(card('pj-e1').textContent).toContain('华东区销售资料库'))
     expect(screen.getByTestId('home-projects').textContent).toContain('我们的项目')
     expect(screen.getByTestId('home-projects').textContent).toContain('和同事一起看资料、聊工作。')
-    expect(card('pj-e1').textContent).toContain('所有者')
+    expect(card('pj-e1').textContent).toContain('管理员')
+    expect(card('pj-e1').textContent).not.toContain('所有者')
     expect(card('pj-e1').textContent).toContain('2 位成员')
   })
 })
