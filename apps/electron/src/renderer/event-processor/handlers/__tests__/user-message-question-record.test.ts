@@ -90,6 +90,44 @@ describe('handleUserMessage questionResolution settlement record (POO-362)', () 
     expect(next.state.session.messages).toHaveLength(2)
   })
 
+  it('still lights up isProcessing for an ANSWER record (questionResponse, no questionResolution)', () => {
+    // Review P2: the answer path stamps `questionResponse` (SessionManager
+    // answer commit), only the SKIP path stamps `questionResolution`. If the
+    // guard ever widened to both fields, an answered question's resume turn
+    // would stay dark (no user_message fires again until the turn ends).
+    const event: UserMessageEvent = {
+      type: 'user_message',
+      sessionId: 'session-1',
+      status: 'accepted',
+      message: {
+        id: 'srv-answer-1',
+        role: 'user',
+        content: '选方案 A',
+        timestamp: 105,
+        questionResponse: { requestId: 'q-1', answers: [] },
+      } as Message,
+    }
+
+    const next = handleUserMessage(makeState([], false), event)
+    expect(next.state.session.isProcessing).toBe(true)
+  })
+
+  it('keeps idle idle when the record MERGES into an existing message (both branches share the guard)', () => {
+    // Review P3: exercise the merge branch (existingIndex >= 0) — another
+    // window already appended the record, so this event matches by id.
+    const existing: Message = {
+      id: 'srv-skip-1',
+      role: 'user',
+      content: '已跳过助手的问题，未作回答。',
+      timestamp: 105,
+    }
+    const next = handleUserMessage(makeState([existing], false), makeSkipRecordEvent())
+
+    expect(next.state.session.isProcessing).toBe(false)
+    expect(next.state.session.messages).toHaveLength(1)
+    expect(next.state.session.messages[0]!.isPending).toBe(false)
+  })
+
   it('full skip sequence stays idle: record → question_resolved → bare interrupted', () => {
     // The production event chain for「skip while idle」: the settlement record
     // (user_message/accepted + questionResolution), then question_resolved,

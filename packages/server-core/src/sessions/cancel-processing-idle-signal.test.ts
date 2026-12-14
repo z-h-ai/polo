@@ -130,7 +130,13 @@ describe('cancelProcessing idle signal (POO-362)', () => {
 
   it('a non-silent stop on an idle session answers with exactly one bare interrupted and mutates nothing', async () => {
     seedSession('idle-sig-1', { isProcessing: false, messages: [{ id: 'u-1', role: 'user', content: 'hi', timestamp: Date.now() }] })
+    // Review P3: messages are lazy-loaded — force the load so the
+    // length assertion below actually observes the seeded row (1 → 1),
+    // not two empty arrays.
+    await (sm as unknown as { ensureMessagesLoaded: (m: unknown) => Promise<void> })
+      .ensureMessagesLoaded(getManagedRaw('idle-sig-1'))
     const before = getManagedRaw('idle-sig-1')
+    expect(before.messages).toHaveLength(1)
 
     await sm.cancelProcessing('idle-sig-1', false)
 
