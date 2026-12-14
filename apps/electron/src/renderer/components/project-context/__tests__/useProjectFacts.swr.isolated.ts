@@ -466,3 +466,63 @@ describe('useProjectFacts FIX7 regressions (定点复核 F-A / F-C / F-H)', () =
     expect(handles.result?.validatingSince).toBeNull()
   })
 })
+
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-368 FIX8 — P2-7 收口：真实恢复链路的顺序变体。ProjectFactsTrashSection
+ * 挂自己的 trash 实例（initialView 'trash'），其 refresh 先跑自身实例、再经
+ * onEntryMutated 触发宿主合并列表的重同步 —— trash 实例先、host 后，与上方
+ * F-A 用例的顺序相反。钉住恢复后两个列表都同步更新（hook 层；组件层真实链
+ * 路归 U6/真机）。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+describe('useProjectFacts FIX8 regressions (P2-7: trash 实例先、host 后的恢复顺序)', () => {
+  it('P2-7: the trash-first restore order (section refresh, then the host) updates BOTH lists', async () => {
+    const activeGate2 = deferred<Record<string, unknown>>()
+    const trashGate2 = deferred<Record<string, unknown>>()
+    let activeCalls = 0
+    let trashCalls = 0
+    const handles: { a: ReturnType<typeof useProjectFacts> | null; b: ReturnType<typeof useProjectFacts> | null } = { a: null, b: null }
+    function DualFactsHarness() {
+      // The ProjectFactsTrashSection chain: the HOST's merged-list instance
+      // (active view) plus the section's own instance seeded into trash.
+      handles.a = useProjectFacts({ scope: SCOPE, enabled: true, active: true })
+      handles.b = useProjectFacts({ scope: SCOPE, enabled: true, active: true, initialView: 'trash' })
+      return null
+    }
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pcListFacts: async (input: Record<string, unknown>) => {
+          if (input.view === 'trash') {
+            trashCalls += 1
+            if (trashCalls === 1) return factsResponse([entryItem('t-1')])
+            return trashGate2.promise
+          }
+          activeCalls += 1
+          if (activeCalls === 1) return factsResponse([entryItem('e-1')])
+          return activeGate2.promise
+        },
+      },
+    })
+    render(createElement(DualFactsHarness))
+    await waitFor(() => expect(idsOf(handles.a)).toEqual(['e-1']))
+    await waitFor(() => expect(idsOf(handles.b)).toEqual(['t-1']))
+
+    // The restore chain in REAL order: the SECTION's refresh first (its own
+    // trash key bump + read), THEN the host's re-sync (its active key) — the
+    // reverse of F-A's order. Per-key epochs keep the two independent.
+    await act(async () => { void handles.b?.refresh() })
+    await act(async () => { void handles.a?.refresh() })
+    await act(async () => { await sleep(10) })
+
+    // Both answers land — neither can revert nor blank the other.
+    trashGate2.resolve(factsResponse([entryItem('t-1'), entryItem('t-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.b)).toEqual(['t-1', 't-2'])
+    activeGate2.resolve(factsResponse([entryItem('e-1'), entryItem('e-2')]))
+    await act(async () => {})
+    expect(idsOf(handles.a)).toEqual(['e-1', 'e-2'])
+    expect(trashCalls).toBe(2)
+    expect(activeCalls).toBe(2)
+  })
+})

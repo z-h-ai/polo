@@ -163,10 +163,14 @@ export function readStampExpired<P>(cache: ProjectListCache<P>, key: string, sta
 
 /** Contract ⑪: a workspace / product-space (or account) switch wipes the
  * WHOLE cache. Each hook observes its scope prefix; the first render that
- * sees a different prefix clears the map once. */
+ * sees a different prefix clears the map once. P2-6 (FIX8): the per-key
+ * mutation epochs die with the scope too — they belonged to the wiped keys,
+ * and keeping them would let a stale epoch leak into a revisited key across
+ * the switch instead of restarting clean with the fresh scope. */
 export function observeListCacheScope<P>(cache: ProjectListCache<P>, prefix: string | null): void {
   if (cache.scopePrefix === prefix) return
   cache.entries.clear()
+  cache.keyEpochs.clear()
   cache.scopePrefix = prefix
 }
 
@@ -434,6 +438,11 @@ export function capabilityStateOf(caps: PcCapabilitiesCompat | null, error: unkn
 
 const ASSET_LIST_CACHE = createProjectListCache<PcAssetListResponse>()
 const ASSET_LIST_INFLIGHT = new Map<string, Promise<ProjectListOutcome<PcAssetListResponse>>>()
+/** P2-1 (FIX8): the filter dims each key's page-1 read last went out with.
+ * The abandoned-key poll compensation re-reads the LANDED key and must
+ * replay ITS dims — the live filter refs already hold the dims of the key
+ * that replaced it. Recorded by requestActiveList on every launch. */
+const ASSET_LIST_KEY_DIMS = new Map<string, { q: string; factSource: 'true' | null; status: PcStatusFilter }>()
 const assetIdOf = (row: PcAssetDto) => row.id
 
 /** Test seam: the module-level cache survives React unmounts by design (SWR
@@ -446,6 +455,7 @@ export function __resetProjectListCachesForTests(): void {
   ASSET_LIST_CACHE.generation = 0
   ASSET_LIST_CACHE.keyEpochs.clear()
   ASSET_LIST_INFLIGHT.clear()
+  ASSET_LIST_KEY_DIMS.clear()
 }
 
 /** P1-1 (FIX4, contract ⑪'s account dimension) + F-A (FIX7): the production
@@ -460,6 +470,7 @@ export function resetProjectAssetListCaches(): void {
   ASSET_LIST_INFLIGHT.clear()
   ASSET_LIST_CACHE.generation += 1
   ASSET_LIST_CACHE.keyEpochs.clear()
+  ASSET_LIST_KEY_DIMS.clear()
 }
 
 export function useProjectAssets({ scope, enabled, active = true }: UseProjectAssetsOptions): UseProjectAssetsResult {
@@ -572,9 +583,15 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   const validatingOwnerRef = React.useRef<number | null>(null)
   const beginValidating = React.useCallback(() => {
     validatingTokenRef.current += 1
+    // P2-4 (FIX8): a compensation/refresh that JOINS an in-flight read (same
+    // stamp → the dedup hands back the shared promise) re-owns the face but
+    // must NOT reset its clock — validatingSince drives the >300ms
+    // progress-line decision, and a reset here strobe-restarts a line the
+    // user has already been watching for one continuous read.
+    const continuing = validatingOwnerRef.current !== null
     validatingOwnerRef.current = validatingTokenRef.current
     setIsValidating(true)
-    setValidatingSince(Date.now())
+    if (!continuing) setValidatingSince(Date.now())
     return validatingTokenRef.current
   }, [])
   const clearValidating = React.useCallback(() => {
@@ -597,6 +614,10 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   // Property holder breaking the apply → retry → revalidate → apply cycle.
   const revalidateActiveRef = React.useRef<{ run: (key: string) => void }>({ run: () => {} })
+  // P2-1 (FIX8): holder for the ABANDONED-key poll compensation — it needs
+  // the fetch chains below, so the holder breaks the circular useCallback
+  // dependency the same way revalidateActiveRef does.
+  const pollCompensateRef = React.useRef<{ run: (key: string) => void }>({ run: () => {} })
 
   const retryStaleList = React.useCallback(() => {
     const key = currentKeyRef.current
@@ -607,6 +628,10 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   /* ---------------- contract ⑧: write ops → local first + quiet revalidate ---------------- */
 
   const mutationTimerRef = React.useRef<number | null>(null)
+  /** P2-3 (FIX8): compensation work (the discard self-heal, the poll-touched
+   * re-read) can be scheduled by a read that lands AFTER unmount — a dead
+   * component issues no wire and re-arms no polls. */
+  const mountedRef = React.useRef(true)
   /** Coalesces same-tick write bursts (uploads, deletes, fact-source flips)
    * into ONE background revalidation of the CURRENT key. Never enters a
    * loading state — ⑧'s 失效只触发后台校对. Other keys (trash included) are
@@ -618,6 +643,9 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     if (mutationTimerRef.current !== null) return
     mutationTimerRef.current = window.setTimeout(() => {
       mutationTimerRef.current = null
+      // P2-3 (FIX8): a discard landing after unmount re-armed this timer —
+      // dead components issue no wire.
+      if (!mountedRef.current) return
       const key = currentKeyRef.current
       if (key && activeRef.current) revalidateActiveRef.current.run(key)
     }, 0)
@@ -695,12 +723,16 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   }, [])
 
   /** Contract ⑫: page-1 requests for the same key share one in-flight promise
-   * (per F-A stamp — a post-write reconcile never shares a superseded read). */
-  const requestActiveList = React.useCallback((key: string, currentScope: PcScope) => {
-    const factSource = filtersRef.current.factSource
-    const status = filtersRef.current.status
+   * (per F-A stamp — a post-write reconcile never shares a superseded read).
+   * P2-1 (FIX8): `dimsOverride` lets the abandoned-key poll compensation
+   * replay the LANDED key's own dims; the launch is recorded either way. */
+  const requestActiveList = React.useCallback((key: string, currentScope: PcScope, dimsOverride?: { q: string; factSource: 'true' | null; status: PcStatusFilter }) => {
+    const factSource = dimsOverride?.factSource ?? filtersRef.current.factSource
+    const status = dimsOverride?.status ?? filtersRef.current.status
+    const dims = { q: dimsOverride?.q ?? debouncedQRef.current, factSource, status }
+    ASSET_LIST_KEY_DIMS.set(key, dims)
     return dedupListRequest(ASSET_LIST_INFLIGHT, `${key}#p1`, () => listPage({
-      q: debouncedQRef.current,
+      q: dims.q,
       factSource,
       status,
     }), currentScope, { generation: ASSET_LIST_CACHE.generation, keyEpoch: listKeyEpoch(ASSET_LIST_CACHE, key) })
@@ -766,6 +798,9 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
         prevEntry.pollTouched = false
         if (isCurrent) {
           degradedKeyRef.current = null
+          // P2-2 (FIX8): a success for the current key retires any error
+          // banner left behind by an earlier failed read of it.
+          setErrorKey(null)
           setStaleError(null)
           clearValidatingOwned(validatingToken)
           listReadyRef.current = true
@@ -783,6 +818,8 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
       // everything on purpose (that is its contract).
       if (prevEntry && prevEntry.pagesLoaded > 1 && !allowTruncate) {
         if (isCurrent) {
+          // P2-2 (FIX8): the read SUCCEEDED — retire a stale error banner.
+          setErrorKey(null)
           setStaleError(null)
           clearValidatingOwned(validatingToken)
         }
@@ -802,13 +839,21 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
       // touched. If the page's snapshot predates the poll GET, applying it
       // would silently drop the poll's verdict — schedule ONE compensating
       // re-read (the fresh read's apply clears the flag, so it never loops).
+      // P2-1 (FIX8): the compensation targets the LANDED key — the current-
+      // key timer would miss an abandoned key's dropped verdict (and merely
+      // re-read the key that replaced it instead).
       const needsPollCompensation = Boolean(prevEntry?.pollTouched)
       // ⑥ 空结果页也进缓存: an empty page caches exactly like a full one.
       ASSET_LIST_CACHE.entries.set(key, nextEntry)
-      if (needsPollCompensation) scheduleMutationRevalidate()
+      if (needsPollCompensation) {
+        if (isCurrent) scheduleMutationRevalidate()
+        else pollCompensateRef.current.run(key)
+      }
       if (isCurrent) {
         displayedKeyRef.current = key
         degradedKeyRef.current = null
+        // P2-2 (FIX8): a success retires any stale error banner.
+        setErrorKey(null)
         setStaleError(null)
         clearValidatingOwned(validatingToken)
         commitPage(nextEntry.page)
@@ -828,8 +873,13 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
         commitPage(null)
         setErrorKey(projectContextErrorKey(outcome.error))
       }
-      landReady()
+      // P1-1 (FIX8): release the loading face BEFORE landReady() — the
+      // adoption a non-current landing triggers may start the NEXT key's
+      // foreground fetch (setLoading(true)), and a release running after it
+      // would blank that face mid-flight (the 切键+首载失败 fake-empty
+      // window). Same order as the success branch above.
       setLoading(false)
+      landReady()
       return
     }
     clearValidatingOwned(validatingToken)
@@ -865,6 +915,23 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   revalidateActiveRef.current.run = (key) => { void runActiveFetch(key, { foreground: false }) }
 
+  // P2-1 (FIX8): the ABANDONED-key poll compensation — a quiet, face-free
+  // re-read of the LANDED key. scheduleMutationRevalidate re-reads the
+  // CURRENT key and would miss the dropped verdict after a committed-key
+  // switch. The key's OWN recorded dims are replayed (the live refs already
+  // hold the dims of the key that replaced it), the read owns no validating
+  // face (token null — a non-committed key's compensation is invisible), and
+  // P2-3 (FIX8) gates it on mount.
+  pollCompensateRef.current.run = (key) => {
+    if (!mountedRef.current) return
+    const currentScope = scopeRef.current
+    const dims = ASSET_LIST_KEY_DIMS.get(key)
+    if (!currentScope || !activeRef.current || !dims) return
+    void requestActiveList(key, currentScope, dims).then((outcome) => {
+      applyActiveOutcome(key, outcome, 'background', null, false, null)
+    })
+  }
+
   /**
    * F-D (FIX7): the committed-key adoption — the rule-13 layout effect's
    * body, callable directly. A first-page result landing for a NON-committed
@@ -888,6 +955,9 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     const entry = ASSET_LIST_CACHE.entries.get(key)
     if (entry) {
       degradedKeyRef.current = null
+      // P2-2 (FIX8): the key move retires the PREVIOUS key's error banner —
+      // the adopted page is the new key's cached truth.
+      setErrorKey(null)
       commitPage(entry.page)
       ensurePolling(entry.page.assets)
       revalidateActiveRef.current.run(key)
@@ -1140,6 +1210,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   }, [scopeKey, stopAllPolling])
 
   React.useEffect(() => () => {
+    mountedRef.current = false
     stopAllPolling()
     if (mutationTimerRef.current !== null) window.clearTimeout(mutationTimerRef.current)
   }, [stopAllPolling])
@@ -1235,7 +1306,9 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     // window), the slot has no other exit — compensate with one refreshTrash.
     // With rows on screen the next trash cache hit revalidates quietly.
     if (readStampExpired(ASSET_LIST_CACHE, key, outcome.stamp)) {
-      if (!ASSET_LIST_CACHE.entries.get(key) && trashRef.current === null) refreshTrashRef.current.run()
+      // P2-3 (FIX8): the first-load compensation is gated on mount — an
+      // unmounted pane issues no wire (and re-arms nothing).
+      if (!ASSET_LIST_CACHE.entries.get(key) && trashRef.current === null && mountedRef.current) refreshTrashRef.current.run()
       return
     }
     if (outcome.ok) {

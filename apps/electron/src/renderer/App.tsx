@@ -801,7 +801,8 @@ export default function App() {
     lastCommittedSwitchRef.current = null
     // POO-368 FIX4 P1-1 (contract ⑪'s account dimension): the project-context
     // list caches (files/trash + facts) die with the account — entries and
-    // in-flight requests are dropped and the mutation epochs bump, so a
+    // in-flight requests are dropped and the family GENERATION bumps (FIX7
+    // F-A: the mutation epochs are per-key and die with the wipe), so a
     // same-`ws::ps` account switch never flashes the previous account's rows
     // and a pre-switch in-flight list response is discarded at apply time
     // instead of publishing into the next account's cache.

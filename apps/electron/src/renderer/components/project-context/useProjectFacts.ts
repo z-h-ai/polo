@@ -237,9 +237,15 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   const validatingOwnerRef = React.useRef<number | null>(null)
   const beginValidating = React.useCallback(() => {
     validatingTokenRef.current += 1
+    // P2-4 (FIX8): a refresh/retry that JOINS an in-flight read (same stamp
+    // → the dedup hands back the shared promise) re-owns the face but must
+    // NOT reset its clock — validatingSince drives the progress-line
+    // decision, and a reset here strobe-restarts a line the user has already
+    // been watching for one continuous read.
+    const continuing = validatingOwnerRef.current !== null
     validatingOwnerRef.current = validatingTokenRef.current
     setIsValidating(true)
-    setValidatingSince(Date.now())
+    if (!continuing) setValidatingSince(Date.now())
     return validatingTokenRef.current
   }, [])
   const clearValidating = React.useCallback(() => {
@@ -333,6 +339,8 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
         if (isCurrent) {
           degradedKeyRef.current = null
           if (mode !== 'poll') {
+            // P2-2 (FIX8): a success retires any stale error banner.
+            setErrorKey(null)
             setStaleError(null)
             clearValidatingOwned(validatingToken)
           }
@@ -345,6 +353,8 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       // everything on purpose (that is its contract).
       if (prevEntry && prevEntry.pagesLoaded > 1 && !allowTruncate) {
         if (isCurrent && mode !== 'poll') {
+          // P2-2 (FIX8): the read SUCCEEDED — retire a stale error banner.
+          setErrorKey(null)
           setStaleError(null)
           clearValidatingOwned(validatingToken)
         }
@@ -366,6 +376,8 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
         degradedKeyRef.current = null
         pagesLoadedRef.current = 1
         if (mode !== 'poll') {
+          // P2-2 (FIX8): a success retires any stale error banner.
+          setErrorKey(null)
           setStaleError(null)
           clearValidatingOwned(validatingToken)
         }
@@ -572,6 +584,9 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     const entry = FACTS_LIST_CACHE.entries.get(key)
     if (entry) {
       degradedKeyRef.current = null
+      // P2-2 (FIX8): the key move retires the PREVIOUS key's error banner —
+      // the adopted page is the new key's cached truth.
+      setErrorKey(null)
       pagesLoadedRef.current = entry.pagesLoaded
       commitPage(entry.page)
       revalidateRef.current.run(key)
