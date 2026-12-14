@@ -13,10 +13,13 @@ import type { ThinkingLevel } from '../agent/thinking-levels.ts';
  *
  * - `true` / `false`: explicit user override — applied regardless of the
  *   model/provider (subject only to the interceptor-API safety gate).
- * - `'auto'` (bundled default since v0.62.0): provider-aware routing — only
- *   verified first-party DeepSeek models on APIs the request interceptor
- *   handles enable on-demand loading; everything else (GLM family, distilled
- *   variants, Google/Bedrock, ...) fails closed to `false`.
+ * - `'auto'` (bundled default since v0.62.0): provider-aware routing that
+ *   picks the execution shape per model family (POO-357 Plan A Step 3b) —
+ *   verified first-party DeepSeek models use the native header-tail
+ *   on-demand flow (`'native'`), GLM-family models use the fixed-header
+ *   `use_tool` dispatcher (`'dispatcher'`: `body.tools[]` frozen to the
+ *   load_tools / use_tool / request_user_input resident set), and every
+ *   unverified provider/model fails closed to `false` (`'off'`).
  */
 export type ContextOnDemandSetting = boolean | 'auto';
 
@@ -39,15 +42,20 @@ export interface ConfigDefaults {
      */
     contextStablePrefix?: boolean;
     /**
-     * POO-349 / POO-350 / POO-354: Pi loads session tool schemas and skill
-     * catalogs on demand (`load_tools`, stable `<skill_catalog>`). v0.61.0
-     * shipped opt-in (false) per the POO-346 release gate (DeepSeek passes
-     * every per-scenario cache gate; GLM invalidates the prompt cache on
-     * mid-turn tool expansion). Since v0.62.0 the bundled default is `'auto'`:
-     * DeepSeek (verified auto-on) routes on, GLM and every unverified
-     * provider/model fail closed to `false`. A user-written `true`/`false`/
-     * `'auto'` overrides this; corrupt values fail closed via
-     * `getContextOnDemandSetting()`.
+     * POO-349 / POO-350 / POO-354 / POO-357: Pi loads session tool schemas
+     * and skill catalogs on demand (`load_tools`, stable `<skill_catalog>`).
+     * v0.61.0 shipped opt-in (false) per the POO-346 release gate (DeepSeek
+     * passes every per-scenario cache gate; GLM invalidates the prompt cache
+     * on mid-turn tool expansion). Since v0.62.0 the bundled default is
+     * `'auto'` with provider-aware routing: verified DeepSeek models use the
+     * native header-tail on-demand flow, GLM-family models use the
+     * fixed-header `use_tool` dispatcher (`body.tools[]` frozen to the
+     * load_tools / use_tool / request_user_input resident set — no mid-turn
+     * header mutation), and every unverified provider/model fails closed to
+     * `false`. A user-written `true`/`false`/`'auto'` overrides this (an
+     * explicit `true` routes GLM to the dispatcher too, never the
+     * cache-regressing native header expansion); corrupt values fail closed
+     * via `getContextOnDemandSetting()`.
      */
     contextOnDemand?: ContextOnDemandSetting;
     browserToolEnabled: boolean;

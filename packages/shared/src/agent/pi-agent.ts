@@ -269,8 +269,25 @@ export interface ResolveContextOnDemandInput {
 }
 
 /**
- * Decide whether the on-demand context flow (load_tools, stable
- * `<skill_catalog>`) is active for THIS setting + runtime + model (POO-354).
+ * HOW the on-demand context flow executes for a model (POO-357 Plan A Step 3b).
+ *
+ * - `'off'` — the flow is inactive entirely (no load_tools, default prompt).
+ * - `'native'` — POO-354 header-tail on-demand: loaded tools expand
+ *   `body.tools[]` mid-session (safe on tail-append cache providers).
+ * - `'dispatcher'` — the GO_V1 fixed-header full dispatcher validated by the
+ *   POO-355 spike on `glm-5.3-flash` (12/12 behavior, 10/10 first-try Zod,
+ *   2.47× cold-start reduction, −56.3% replay miss): `body.tools[]` is frozen
+ *   to the resident set (load_tools / use_tool / request_user_input), loaded
+ *   tool schemas ride the load_tools result text and per-turn
+ *   `<preloaded_tool_schemas>`, and every non-resident invocation goes through
+ *   `mcp__session__use_tool`.
+ */
+export type PiOnDemandMode = 'off' | 'native' | 'dispatcher';
+
+/**
+ * Decide the on-demand context EXECUTION MODE for THIS setting + runtime +
+ * model (POO-354 router, extended by POO-357 Plan A Step 3b with the GLM
+ * dispatcher route from the POO-355 spike's GO_V1 verdict).
  *
  * Precedence, top to bottom (first match wins):
  *
@@ -281,65 +298,110 @@ export interface ResolveContextOnDemandInput {
  *    (anthropic-messages / openai-completions / openai-responses family).
  *    Google/Bedrock models and unresolvable APIs fail closed: their requests
  *    are not intercepted, so unloaded tools would be silently uncallable.
- * 3. Explicit `true` — the user takes over routing for every interceptor-
- *    supported model (GLM included); `'auto'` restrictions do not apply.
- * 4. `'auto'` model normalization — strip the `pi/` prefix, lowercase, split
- *    on `/`; empty segments (e.g. `deepseek//chat`) are malformed → false.
- * 5. `'auto'` explicit denylist (beats every provider hint): the GLM family
- *    by leaf name (`glm…` / `chatglm…`) or vendor prefix (`z-ai`, `zai`,
- *    `zhipu`, `zhipuai`), and distilled non-first-party variants
- *    (`…distill…`) — GLM invalidates the prompt cache on mid-turn tool
- *    expansion (POO-346), distills are not first-party DeepSeek models.
- * 6. `'auto'` verified allowlist — verified first-party DeepSeek only
+ * 3. Model normalization — strip the `pi/` prefix, lowercase, split on `/`.
+ *    Empty segments (e.g. `deepseek//chat`) are malformed: under `'auto'`
+ *    that fails closed; under explicit `true` the id is not GLM-shaped, so
+ *    the POO-354 behavior is preserved (the user's explicit override still
+ *    activates every interceptor-supported model — as `'native'`).
+ * 4. GLM family (leaf `glm…` / `chatglm…`, or vendor prefix `z-ai` / `zai` /
+ *    `zhipu` / `zhipuai` — the Z.ai gateway may serve any family member, so
+ *    its vendor path routes like GLM too) → `'dispatcher'` under BOTH
+ *    `'auto'` and explicit `true`: GLM invalidates the prompt cache on
+ *    mid-turn tool expansion (POO-346), so the only safe native shape is the
+ *    frozen `body.tools[]` the dispatcher provides (spike GO_V1).
+ *    - Custom/managed endpoint (`customEndpoint.api` set — polo-space-* and
+ *      `pi_compat`): always routes GLM to the dispatcher.
+ *    - Standard Pi: only the first-party GLM gateway providers (`zai`,
+ *      `zhipu`); third-party GLM listings (e.g. `openrouter` + `z-ai/glm-5`)
+ *      stay `'off'` under `'auto'` — unverified relays are not trusted with
+ *      the on-demand flow. Explicit `true` overrides this to `'dispatcher'`
+ *      (explicit opt-in must never fall back into the cache-regressing
+ *      native header expansion).
+ * 5. Explicit `true` (non-GLM) — the user takes over routing for every
+ *    interceptor-supported model → `'native'` (POO-354 behavior unchanged).
+ * 6. `'auto'` non-GLM denylist — distilled variants (`…distill…`) are not
+ *    first-party DeepSeek models → `'off'`.
+ * 7. `'auto'` verified allowlist — verified first-party DeepSeek only
  *    (`deepseek[-_.\d…]` leaf, ≤ 2 path segments, vendor prefix `deepseek`
- *    or none):
+ *    or none) → `'native'`:
  *    - Branch A, custom/managed endpoint (`customEndpoint.api` set — covers
  *      polo-space-* managed connections and `pi_compat` admin connections;
  *      mirrors resolvePiModelApi's strict `customEndpoint?.api` check):
  *      the endpoint IS the routing answer, so `piAuthProvider`/`baseUrl` are
- *      ignored → on iff the model is verified DeepSeek.
+ *      ignored.
  *    - Branch B, standard Pi connection: requires BOTH the `deepseek` auth
  *      provider AND a verified DeepSeek model — Anthropic, OpenAI,
  *      OpenRouter, Fireworks, Groq, Kimi, MiniMax, Xiaomi, Z.ai, Copilot,
- *      … all fail closed to `false`.
+ *      … all fail closed.
+ *    Everything else (gpt-5, Claude via Pi, MiniMax, unlisted ids, …) stays
+ *    `'off'` under `'auto'`.
  */
-export function resolveContextOnDemandForModel(input: ResolveContextOnDemandInput): boolean {
+export function resolveContextOnDemandMode(input: ResolveContextOnDemandInput): PiOnDemandMode {
   // 1. Setting gate.
-  if (input.setting !== true && input.setting !== 'auto') return false;
+  if (input.setting !== true && input.setting !== 'auto') return 'off';
 
   // 2. Interceptor-API gate (both `true` and `'auto'`).
   const api = resolvePiModelApi(input.runtime, input.modelId);
-  if (!isPiApiSupportedByInterceptor(api)) return false;
+  if (!isPiApiSupportedByInterceptor(api)) return 'off';
 
-  // 3. Explicit user override: every interceptor-supported model is on.
-  if (input.setting === true) return true;
-
-  // 4. 'auto' model normalization.
+  // 3. Model normalization (GLM detection must run under explicit `true`
+  //    too — `true` on a GLM model has to land on the dispatcher, not on the
+  //    cache-regressing native header expansion).
   const bare = input.modelId.trim().replace(/^pi\//i, '');
-  if (!bare) return false;
   const normalized = bare.toLowerCase();
   const rawSegments = normalized.split('/');
-  if (rawSegments.some(s => !s)) return false; // malformed (`deepseek//chat`, leading/trailing '/')
+  const hasEmptySegment = rawSegments.some(s => !s);
   const leaf = rawSegments[rawSegments.length - 1]!;
   const vendorPrefix = rawSegments.length >= 2 ? rawSegments[0] : undefined;
+  const isGlmModel = !hasEmptySegment
+    && (ON_DEMAND_GLM_LEAF_PATTERN.test(leaf)
+      || (vendorPrefix !== undefined && ON_DEMAND_GLM_VENDOR_PREFIXES.includes(vendorPrefix)));
 
-  // 5. 'auto' explicit denylist — GLM family and distilled variants.
-  if (ON_DEMAND_GLM_LEAF_PATTERN.test(leaf)) return false;
-  if (vendorPrefix !== undefined && ON_DEMAND_GLM_VENDOR_PREFIXES.includes(vendorPrefix)) return false;
-  if (leaf.includes('distill')) return false;
+  // 4. GLM family → the fixed-header full dispatcher (spike GO_V1).
+  if (isGlmModel) {
+    // Explicit `true` routes ANY interceptor-supported GLM (zai standard Pi,
+    // openrouter listings, …) to the dispatcher: `true` must never re-enable
+    // GLM's native mid-turn header mutation.
+    if (input.setting === true) return 'dispatcher';
+    // Branch A: custom/managed endpoint — the endpoint decides the API, so
+    // the auth provider and baseUrl are noise (polo-space-* routes DeepSeek
+    // and GLM alike through `piAuthProvider: 'openai'` on 127.0.0.1). The
+    // check mirrors resolvePiModelApi exactly (`customEndpoint.api` — an
+    // api-less endpoint there falls through to the provider catalog, so
+    // Branch A must too).
+    if (Boolean(input.runtime?.customEndpoint?.api)) return 'dispatcher';
+    // Branch B: standard Pi — only the first-party GLM gateway providers.
+    return input.runtime?.piAuthProvider === 'zai' || input.runtime?.piAuthProvider === 'zhipu'
+      ? 'dispatcher'
+      : 'off';
+  }
 
-  // 6. 'auto' verified allowlist — first-party DeepSeek only.
+  // 5. Explicit user override (non-GLM): every interceptor-supported model is
+  //    on, in the POO-354 native header-tail shape.
+  if (input.setting === true) return 'native';
+
+  // 6. 'auto' non-GLM denylist — distilled variants.
+  if (leaf.includes('distill')) return 'off';
+
+  // 7. 'auto' verified allowlist — first-party DeepSeek only.
   const isVerifiedDeepSeek = rawSegments.length <= 2
     && ON_DEMAND_DEEPSEEK_LEAF_PATTERN.test(leaf)
     && (vendorPrefix === undefined || vendorPrefix === 'deepseek');
-  // Branch A: custom/managed endpoint — the endpoint decides the API, so the
-  // auth provider and baseUrl are noise (polo-space-* routes DeepSeek and GLM
-  // alike through `piAuthProvider: 'openai'` on 127.0.0.1). The check mirrors
-  // resolvePiModelApi exactly (`customEndpoint.api` — an api-less endpoint
-  // there falls through to the provider catalog, so Branch A must too).
-  if (Boolean(input.runtime?.customEndpoint?.api)) return isVerifiedDeepSeek;
+  // Branch A: custom/managed endpoint (see step 4 for why provider/baseUrl
+  // are noise here).
+  if (Boolean(input.runtime?.customEndpoint?.api)) return isVerifiedDeepSeek ? 'native' : 'off';
   // Branch B: standard Pi connection — provider must be DeepSeek too.
-  return input.runtime?.piAuthProvider === 'deepseek' && isVerifiedDeepSeek;
+  return input.runtime?.piAuthProvider === 'deepseek' && isVerifiedDeepSeek ? 'native' : 'off';
+}
+
+/**
+ * POO-354 boolean view of {@link resolveContextOnDemandMode}, kept for
+ * backward compatibility (POO-357 Step 3b): the flow is active in BOTH
+ * execution shapes — `'native'` (DeepSeek header-tail) and `'dispatcher'`
+ * (GLM fixed-header `use_tool`) — and inactive only on `'off'`.
+ */
+export function resolveContextOnDemandForModel(input: ResolveContextOnDemandInput): boolean {
+  return resolveContextOnDemandMode(input) !== 'off';
 }
 
 /**
@@ -395,6 +457,9 @@ export function extractMentionedSessionTools(
  * - `<active_tools>` (POO-349 CTX-04 follow-up) is appended AFTER scanning
  *   and only ever names tools that are already active, so it can never add a
  *   preload — stripped here so a replayed turn carrying one stays a no-op.
+ * - `<preloaded_tool_schemas>` (POO-357 Step 3b, dispatcher mode) carries the
+ *   schemas the host preloaded for PREVIOUS turns — its tool names must never
+ *   re-trigger a mention preload on a replayed/branched message.
  * - `<branch_seed_context>` / `<session_transfer_summary>` /
  *   `<conversation_recovery>` / `<session_recovery_context>` replay past
  *   transcript that no longer reflects THIS turn's intent.
@@ -405,6 +470,7 @@ export function extractPreloadScannableText(rawMessage: string): string {
     .replace(/<skill_catalog>[\s\S]*?<\/skill_catalog>/g, ' ')
     .replace(/<skill_hints>[\s\S]*?<\/skill_hints>/g, ' ')
     .replace(/<active_tools>[\s\S]*?<\/active_tools>/g, ' ')
+    .replace(/<preloaded_tool_schemas>[\s\S]*?<\/preloaded_tool_schemas>/g, ' ')
     .replace(/<branch_seed_context>[\s\S]*?<\/branch_seed_context>/g, ' ')
     .replace(/<session_transfer_summary>[\s\S]*?<\/session_transfer_summary>/g, ' ')
     .replace(/<conversation_recovery>[\s\S]*?<\/conversation_recovery>/g, ' ')
@@ -445,16 +511,19 @@ export function formatActiveToolsHint(activeOnDemandNames: readonly string[]): s
 /**
  * The model-facing user message of ONE turn (POO-349 CTX-04 follow-up,
  * extracted for unit tests): attachments, then the message, then the
- * <active_tools> hint LAST. An empty hint contributes no bytes at all — no
- * separator, no trailing newline — so a turn without loaded on-demand tools
- * (and every turn while the flow is off) is byte-identical to before.
+ * <active_tools> hint, then — POO-357 Step 3b, dispatcher mode only — the
+ * <preloaded_tool_schemas> block LAST. An empty hint or block contributes no
+ * bytes at all — no separator, no trailing newline — so a turn without loaded
+ * on-demand tools (and every turn while the flow is off) is byte-identical to
+ * before.
  */
 export function buildTurnUserMessage(
   attachmentParts: readonly string[],
   message: string,
   activeToolsHint: string,
+  preloadedSchemasBlock: string = '',
 ): string {
-  return [...attachmentParts, message, activeToolsHint].filter(Boolean).join('\n\n');
+  return [...attachmentParts, message, activeToolsHint, preloadedSchemasBlock].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -768,6 +837,16 @@ export class PiAgent extends BaseAgent {
   // registration survives compaction — so the host records them here so a
   // later turn (Step 3b's dispatcher mode) can re-emit them after compaction.
   private _inlineSchemaDeliveredTools: string[] = [];
+
+  // POO-357 Plan A Step 3b: canonical `mcp__session__<name>` names whose
+  // inline schema is STILL PRESENT in the current context (delivered via a
+  // load_tools result or a per-turn `<preloaded_tool_schemas>` block).
+  // Compaction removes those messages, so this set resets on every completed
+  // compaction (manual /compact RPC success or auto-compaction) while
+  // `_inlineSchemaDeliveredTools` survives — the delta between the two sets is
+  // exactly what the next dispatcher turn re-emits. Exact mirror of the
+  // POO-355 spike's `emittedSinceCompact` set.
+  private _inlineSchemaEmittedSinceCompact: string[] = [];
 
   // POO-349 U2b: session tools the model has LOADED this session (canonical
   // `mcp__session__<name>` names, order-preserving). Grows via load_tools,
@@ -1869,6 +1948,11 @@ export class PiAgent extends BaseAgent {
       // Reset prerequisite state on compaction (LLM loses guide content)
       if (agentEvent.type === 'info' && typeof agentEvent.message === 'string' && agentEvent.message.startsWith('Compacted')) {
         this.resetPrerequisiteState();
+        // POO-357 Step 3b: auto-compaction completed (the adapter emits this
+        // "Compacted…" info on compaction_end success) — same emitted-set reset
+        // as the manual /compact RPC path, so post-compact dispatcher turns
+        // re-emit the delivered inline schemas.
+        this.handleContextCompacted();
       }
 
       // Fire PostToolUse / PostToolUseFailure hook events (fire-and-forget)
@@ -2250,10 +2334,15 @@ export class PiAgent extends BaseAgent {
     // POO-349 U2b: per-request on-demand activation collector. Two parallel
     // tool_execute_requests each get their own collector, so each
     // tool_execute_response atomically carries ITS OWN newly-activated tools.
+    // POO-357 Step 3b: dispatcher mode NEVER mutates the request header — no
+    // collector is mounted, so `tool_execute_response` never carries
+    // `activeSessionTools` (neither for load_tools — whose inline delivery
+    // never activates anyway — nor for any direct call).
     const onDemandActive = this.isOnDemandContextActive();
-    const onDemandCollector: OnDemandActivationCollector | undefined = onDemandActive
-      ? { newlyActivated: [] }
-      : undefined;
+    const onDemandCollector: OnDemandActivationCollector | undefined =
+      onDemandActive && !this.isUseToolDispatcherActive()
+        ? { newlyActivated: [] }
+        : undefined;
 
     const buildResponse = (result: { content: string; isError: boolean }) => ({
       type: 'tool_execute_response' as const,
@@ -2605,8 +2694,13 @@ export class PiAgent extends BaseAgent {
       // suppressSelfHealPromotion — eligibleNames stays null so the promotion
       // helper below is a guaranteed no-op (a dispatched call never rewrites
       // the header).
+      // POO-357 Step 3b: dispatcher mode never promotes either — the header is
+      // the dispatcher's to keep frozen, so even a DIRECT successful call
+      // (stale registration) must not grow the loaded set.
       const onDemandActive = this.isOnDemandContextActive();
-      const eligibleNames = onDemandActive && !options?.suppressSelfHealPromotion
+      const eligibleNames = onDemandActive
+        && !this.isUseToolDispatcherActive()
+        && !options?.suppressSelfHealPromotion
         ? this.currentEligibleSessionToolNames()
         : null;
 
@@ -2819,6 +2913,13 @@ export class PiAgent extends BaseAgent {
       pending.reject(new Error(String(msg.errorMessage || 'Compaction failed')));
       return;
     }
+
+    // POO-357 Step 3b: a manual /compact just succeeded — inline tool schemas
+    // that rode the now-compacted messages are gone from the context, so the
+    // emitted set resets (the delivered set survives and re-emits them on the
+    // next dispatcher turn). Idempotent: the adapter's auto-compaction "Compacted"
+    // info can clear the same set again.
+    this.handleContextCompacted();
 
     const raw = msg.result as Record<string, unknown> | undefined;
     if (!raw) {
@@ -3153,18 +3254,21 @@ export class PiAgent extends BaseAgent {
   // ============================================================
 
   /**
-   * The context-on-demand flow follows the POO-354 provider-aware router: the
-   * tri-state setting (`getContextOnDemandSetting()`) plus the CURRENT
-   * runtime/model. `false` is off outright; `true` covers every interceptor-
-   * supported model; `'auto'` routes per model — verified DeepSeek on, GLM /
-   * distilled variants / unverified providers (Google/Bedrock and endpoints
-   * without an interceptor-supported API never activate it) fail closed —
-   * their requests are not intercepted, so the unloaded tools would be
-   * silently uncallable. Mid-session model switches re-evaluate through the
-   * same registration-drift sync as before.
+   * POO-357 Plan A Step 3b — the tri-state EXECUTION MODE for the current
+   * turn, straight from the provider-aware router: the tri-state setting
+   * (`getContextOnDemandSetting()`) plus the CURRENT runtime/model.
+   *
+   * `'off'` — flow inactive outright. `'native'` — POO-354 header-tail
+   * on-demand (verified DeepSeek, and every interceptor-supported model under
+   * explicit `true` except GLM). `'dispatcher'` — the spike-validated GLM
+   * fixed-header full dispatcher (custom/managed endpoints under `'auto'`,
+   * first-party `zai`/`zhipu` standard Pi under `'auto'`, and ANY
+   * interceptor-supported GLM under explicit `true`). Mid-session model
+   * switches re-evaluate through the same registration-drift sync as before
+   * (both derived gates below participate in it).
    */
-  protected isOnDemandContextActive(): boolean {
-    return resolveContextOnDemandForModel({
+  protected resolveCurrentOnDemandMode(): PiOnDemandMode {
+    return resolveContextOnDemandMode({
       setting: getContextOnDemandSetting(),
       runtime: getBackendRuntime(this.config),
       modelId: this.getModel(),
@@ -3172,19 +3276,32 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
+   * The context-on-demand flow is active in BOTH execution shapes —
+   * `'native'` (DeepSeek header-tail on-demand) and `'dispatcher'` (GLM
+   * fixed-header `use_tool` dispatcher) — and inactive only on `'off'`
+   * (unverified providers/models under `'auto'`: Google/Bedrock and endpoints
+   * without an interceptor-supported API never activate it — their requests
+   * are not intercepted, so the unloaded tools would be silently uncallable).
+   */
+  protected isOnDemandContextActive(): boolean {
+    return this.resolveCurrentOnDemandMode() !== 'off';
+  }
+
+  /**
    * POO-356 review — the use_tool dispatcher entry's OWN fail-closed gate,
    * deliberately independent from {@link isOnDemandContextActive}.
    *
-   * The on-demand flow can be active without a dispatcher (Step 3a state, and
-   * permanently for native on-demand models like DeepSeek once Step 3b wires
-   * the 'dispatcher' delivery mode for GLM only): such sessions keep
-   * `load_tools` but must never register — or accept — `use_tool`. The base
-   * implementation therefore returns false until a subclass/Step 3b wires the
-   * explicit dispatcher mode, which keeps every use_tool surface
-   * (registration, execute path, pre-tool-use pipeline) fail-closed.
+   * Step 3b wiring: the gate is true exactly when the router picks
+   * `'dispatcher'` — GLM models on custom/managed endpoints (and first-party
+   * `zai`/`zhipu` standard Pi) under `'auto'`, plus ANY interceptor-supported
+   * GLM under explicit `true`. Native on-demand models (verified DeepSeek)
+   * and every `'off'` model keep it false: such sessions register `load_tools`
+   * but must never register — or accept — `use_tool`, so every use_tool
+   * surface (registration, execute path, pre-tool-use pipeline) stays
+   * fail-closed outside dispatcher mode.
    */
   protected isUseToolDispatcherActive(): boolean {
-    return false;
+    return this.resolveCurrentOnDemandMode() === 'dispatcher';
   }
 
   protected override supportsOnDemandContext(): boolean {
@@ -3271,17 +3388,38 @@ export class PiAgent extends BaseAgent {
 
   /**
    * Assemble the `activeSessionTools` set a turn sends to the subprocess
-   * (POO-349 U2b, extracted for unit tests): the resident core (load_tools,
-   * plus request_user_input when this turn's capability bit allows it)
-   * followed by the session's loaded tools INTERSECTED with the current
-   * turn's eligible names — eligibility revoked mid-session (desktop →
-   * messaging switch, capability flip) drops a tool out at send time even
-   * though it stays in `_loadedSessionTools` for later turns.
+   * (POO-349 U2b, extracted for unit tests).
+   *
+   * `'dispatcher'` mode (POO-357 Step 3b): the header is FROZEN to the fixed
+   * resident set that is currently eligible — load_tools, use_tool, plus
+   * request_user_input when this turn's capability bit allows it — in that
+   * deterministic order. `_loadedSessionTools` is NEVER consulted: loaded
+   * schemas ride the load_tools result text and per-turn
+   * `<preloaded_tool_schemas>` blocks instead, so `body.tools[]` stays
+   * byte-identical across turns (spike gate G1) and GLM's prompt cache keeps
+   * hitting.
+   *
+   * `'native'` mode: the resident core (load_tools, plus request_user_input
+   * when this turn's capability bit allows it) followed by the session's
+   * loaded tools INTERSECTED with the current turn's eligible names —
+   * eligibility revoked mid-session (desktop → messaging switch, capability
+   * flip) drops a tool out at send time even though it stays in
+   * `_loadedSessionTools` for later turns.
    */
   private computeTurnActiveSessionTools(
     eligibleNameSet: ReadonlySet<string>,
     allowRequestUserInput: boolean,
   ): string[] {
+    if (this.isUseToolDispatcherActive()) {
+      const resident: string[] = [
+        `${SESSION_TOOL_NAME_PREFIX}${LOAD_TOOLS_TOOL_NAME}`,
+        USE_TOOL_TOOL_NAME_PREFIXED,
+      ];
+      if (allowRequestUserInput && eligibleNameSet.has(`${SESSION_TOOL_NAME_PREFIX}request_user_input`)) {
+        resident.push(`${SESSION_TOOL_NAME_PREFIX}request_user_input`);
+      }
+      return resident;
+    }
     const residentCore = [`${SESSION_TOOL_NAME_PREFIX}${LOAD_TOOLS_TOOL_NAME}`];
     if (allowRequestUserInput) {
       residentCore.push(`${SESSION_TOOL_NAME_PREFIX}request_user_input`);
@@ -3297,13 +3435,135 @@ export class PiAgent extends BaseAgent {
    * for the on-demand tools ALREADY in `promptActiveSessionTools`. The
    * resident core never appears — it is always in the header and is never
    * something the model needs to load.
+   *
+   * POO-357 Step 3b: dispatcher mode NEVER emits `<active_tools>` — its text
+   * says the definitions sit in the tool list and to "call these directly by
+   * name", which is only true in the native header-tail shape. In dispatcher
+   * mode loaded schemas ride `<preloaded_tool_schemas>` instead (which carries
+   * its own use_tool call instructions), so the hint is always empty there.
    */
   private computeTurnActiveToolsHint(promptActiveSessionTools: readonly string[] | undefined): string {
+    if (this.isUseToolDispatcherActive()) return '';
     return formatActiveToolsHint((promptActiveSessionTools ?? []).filter(
       // POO-356 Step 3a: the full resident set (incl. use_tool) never appears —
       // it is always invocable and never something the model needs to load.
       name => !isOnDemandResidentBareName(name.slice(SESSION_TOOL_NAME_PREFIX.length)),
     ));
+  }
+
+  /**
+   * POO-357 Step 3b — the stable-prefix `<dispatcher_instructions>` block,
+   * byte-identical in wording to the GO_V1 arm of the POO-355 spike
+   * (`glm-dispatcher-spike.ts` `buildDispatcherInstructions`) that scored
+   * 12/12 behavior / 10/10 first-try Zod on `glm-5.3-flash`. It rides the
+   * system prompt right beside `<tool_catalog>`, BEFORE the volatile
+   * contextParts, so the prefix stays byte-stable across turns. The resident
+   * list mirrors the FROZEN header of {@link computeTurnActiveSessionTools}
+   * (request_user_input only when this turn's capability bit allows it).
+   */
+  private buildDispatcherInstructionsBlock(eligibleNameSet: ReadonlySet<string>): string {
+    const residents: string[] = [];
+    if (eligibleNameSet.has(`${SESSION_TOOL_NAME_PREFIX}request_user_input`)) {
+      residents.push(`${SESSION_TOOL_NAME_PREFIX}request_user_input`);
+    }
+    residents.push(`${SESSION_TOOL_NAME_PREFIX}${LOAD_TOOLS_TOOL_NAME}`, USE_TOOL_TOOL_NAME_PREFIXED);
+    return [
+      '<dispatcher_instructions>',
+      'Tool loading protocol for this session:',
+      `- The ONLY session tools in your top-level tool list are: ${residents.join(', ')}. The tools listed in <tool_catalog> are NOT in your tool list.`,
+      '- To use a <tool_catalog> tool: call mcp__session__load_tools first ({"tools":["<name>"]} or {"query":"<keywords>"}) — its result returns the tool\'s full description and input JSON Schema — then invoke it via mcp__session__use_tool({"name":"<tool_name>","arguments":{...}}).',
+      '- If a tool\'s input JSON Schema already appeared earlier in this conversation (load_tools result or <preloaded_tool_schemas>), call mcp__session__use_tool directly WITHOUT calling load_tools again.',
+      '- mcp__session__use_tool "arguments" must be a JSON OBJECT matching the target tool schema — never a JSON string.',
+      '</dispatcher_instructions>',
+    ].join('\n');
+  }
+
+  /**
+   * POO-357 Step 3b — record a mention-preloaded tool's canonical name in the
+   * inline delivered set. Dispatcher mode never writes `_loadedSessionTools`
+   * (the header is frozen); the delivered set drives the per-turn
+   * `<preloaded_tool_schemas>` emission instead.
+   */
+  private recordInlineSchemaDelivered(canonical: string): void {
+    if (!this._inlineSchemaDeliveredTools.includes(canonical)) {
+      this._inlineSchemaDeliveredTools.push(canonical);
+    }
+  }
+
+  /**
+   * POO-357 Step 3b — bookkeep ONE mention hit by execution mode: dispatcher
+   * mode records the tool's inline schema delivery (the header never changes,
+   * the delivered set drives `<preloaded_tool_schemas>`); native mode appends
+   * the tool to the session's loaded header set (POO-349 U2b behavior).
+   */
+  private recordMentionedSessionToolHit(canonical: string): void {
+    if (this.isUseToolDispatcherActive()) {
+      this.recordInlineSchemaDelivered(canonical);
+    } else {
+      this.addLoadedSessionTool(canonical);
+    }
+  }
+
+  /**
+   * POO-357 Step 3b — assemble THIS turn's `<preloaded_tool_schemas>` block
+   * (append-only user-message block, NEVER the system prompt or
+   * `body.tools[]`): every catalog-eligible tool whose inline schema has been
+   * delivered this session (mention preload or an earlier load_tools result)
+   * but is NOT still present in the current context (not emitted since the
+   * last compaction). Entries render in the same stable catalog order as
+   * `<tool_catalog>`; each emitted name joins `_inlineSchemaEmittedSinceCompact`
+   * so the block is emitted at most once per tool per compaction cycle — the
+   * exact mirror of the POO-355 spike's mention-preload + post-compact
+   * re-emission. Returns '' (zero bytes) when nothing needs (re)emitting.
+   */
+  private buildTurnPreloadedSchemasBlock(
+    catalogBareNames: readonly string[],
+    eligibleDefs: ReadonlyArray<SessionToolProxyDef>,
+  ): string {
+    const emittedSinceCompact = new Set(
+      this._inlineSchemaEmittedSinceCompact.map(name => name.slice(SESSION_TOOL_NAME_PREFIX.length)),
+    );
+    const delivered = new Set(
+      this._inlineSchemaDeliveredTools.map(name => name.slice(SESSION_TOOL_NAME_PREFIX.length)),
+    );
+    const schemasToPreload = catalogBareNames.filter(
+      bare => delivered.has(bare) && !emittedSinceCompact.has(bare),
+    );
+    if (schemasToPreload.length === 0) return '';
+    const defsByBare = new Map(
+      eligibleDefs.map(def => [def.name.slice(SESSION_TOOL_NAME_PREFIX.length), def]),
+    );
+    const entries: string[] = [];
+    for (const bare of schemasToPreload) {
+      const def = defsByBare.get(bare);
+      // Eligibility revoked mid-session — never leak a stale schema.
+      if (!def) continue;
+      entries.push(formatInlineToolSchemaEntry(bare, def.description, def.inputSchema));
+      const canonical = `${SESSION_TOOL_NAME_PREFIX}${bare}`;
+      if (!this._inlineSchemaEmittedSinceCompact.includes(canonical)) {
+        this._inlineSchemaEmittedSinceCompact.push(canonical);
+      }
+    }
+    if (entries.length === 0) return '';
+    return [
+      '<preloaded_tool_schemas>',
+      'Tool schemas preloaded for this turn (call via mcp__session__use_tool({ name: "<name>", arguments: { ... } }) without calling load_tools again):',
+      '',
+      entries.join('\n\n'),
+      '</preloaded_tool_schemas>',
+    ].join('\n');
+  }
+
+  /**
+   * POO-357 Step 3b — a compaction just completed (manual /compact RPC
+   * success or adapter-reported auto-compaction). The inline schemas lived in
+   * conversation messages the compaction removed, so the "still in context"
+   * set resets; `_inlineSchemaDeliveredTools` survives (it is what knows the
+   * schemas are legitimate) and drives the re-emission on the next dispatcher
+   * turn — exactly the spike's `emittedSinceCompact.clear()` behavior.
+   */
+  private handleContextCompacted(): void {
+    this._inlineSchemaEmittedSinceCompact.length = 0;
   }
 
   /**
@@ -3386,11 +3646,12 @@ export class PiAgent extends BaseAgent {
       },
       // POO-356 Plan A Step 3a — inline-schema (dispatcher) delivery hooks.
       // They are mounted unconditionally (the load_tools handler only consults
-      // them when deliveryMode is 'inline-schema', which Step 3b introduces):
-      // the full model-facing definition comes from the CURRENT registration
-      // source (buildSessionToolDefs — supplemented descriptions and wire JSON
-      // Schemas, exactly what the header would carry), and delivered schemas
-      // are recorded so they can be re-emitted after /compact.
+      // them when deliveryMode is 'inline-schema', which Step 3b wires to the
+      // dispatcher gate): the full model-facing definition comes from the
+      // CURRENT registration source (buildSessionToolDefs — supplemented
+      // descriptions and wire JSON Schemas, exactly what the header would
+      // carry), and delivered schemas are recorded so they can be re-emitted
+      // after /compact.
       // POO-356 review: buildSessionToolDefs assembles the whole proxy list
       // (supplements, description patches), so the eligible defs are built
       // ONCE — lazily, on the first lookup — and every later lookup in this
@@ -3403,11 +3664,23 @@ export class PiAgent extends BaseAgent {
         if (!def) return undefined;
         return { description: def.description, inputSchema: def.inputSchema };
       },
+      // POO-357 Step 3b: the delivery mode rides the dispatcher gate —
+      // 'inline-schema' keeps body.tools[] frozen (schemas in the result
+      // text, invocation via mcp__session__use_tool); 'header' keeps the
+      // byte-identical POO-354 activation behavior for native on-demand.
+      deliveryMode: this.isUseToolDispatcherActive() ? 'inline-schema' : 'header',
       markSchemaDelivered: (bareNames: readonly string[]): void => {
         for (const bareName of bareNames) {
           const canonical = `${SESSION_TOOL_NAME_PREFIX}${bareName}`;
           if (!this._inlineSchemaDeliveredTools.includes(canonical)) {
             this._inlineSchemaDeliveredTools.push(canonical);
+          }
+          // POO-357 Step 3b: a load_tools result JUST entered the current
+          // context, so the schema is "emitted" until the next compaction
+          // removes it (the set clears on compaction; the delivered set
+          // survives and drives the re-emission).
+          if (!this._inlineSchemaEmittedSinceCompact.includes(canonical)) {
+            this._inlineSchemaEmittedSinceCompact.push(canonical);
           }
         }
       },
@@ -3583,8 +3856,17 @@ export class PiAgent extends BaseAgent {
       // inactive, `activeSessionTools` stays undefined (absent key on the
       // prompt message → subprocess clears the registry to unset) and no
       // catalog is injected — the request path stays byte-for-byte as before.
+      // POO-357 Step 3b: dispatcher mode (`isUseToolDispatcherActive`) swaps
+      // the bookkeeping INSIDE this same gate — the header freezes to the
+      // resident set, mention hits record schema delivery instead of header
+      // activation, the catalog gets the dispatcher wording plus the stable
+      // <dispatcher_instructions> (spike GO_V1), and delivered schemas ride a
+      // per-turn <preloaded_tool_schemas> user-message block instead of the
+      // <active_tools> hint.
       let onDemandCatalogBlock = '';
+      let onDemandDispatcherInstructionsBlock = '';
       let onDemandSkillCatalogBlock = '';
+      let onDemandPreloadedSchemasBlock = '';
       let promptActiveSessionTools: string[] | undefined;
       let onDemandActiveToolsHint = '';
       if (onDemandActive) {
@@ -3600,11 +3882,13 @@ export class PiAgent extends BaseAgent {
         const eligibleDefs = this.buildSessionToolDefs();
         const eligibleNameSet = new Set(eligibleDefs.map(def => def.name));
         // 2. Mention preload: scan the scannable turn texts for catalog tool
-        //    names and append new hits to the session's loaded set (order
-        //    preserving). catalogBareNames is sorted in the same stable
-        //    code-point order as buildToolCatalog (review item 8) so hits
-        //    return in catalog order regardless of the defs' registration
-        //    order.
+        //    names. catalogBareNames is sorted in the same stable code-point
+        //    order as buildToolCatalog (review item 8) so hits return in
+        //    catalog order regardless of the defs' registration order.
+        //    POO-357 Step 3b: in dispatcher mode a mention records the tool's
+        //    inline schema delivery (the header never changes); in native mode
+        //    it appends the tool to the session's loaded header set (order
+        //    preserving).
         const rawScanTexts: readonly string[] = options?.mentionScanTexts?.length
           ? [...options.mentionScanTexts]
           : [message];
@@ -3619,18 +3903,33 @@ export class PiAgent extends BaseAgent {
           .map(def => def.name.slice(SESSION_TOOL_NAME_PREFIX.length))
           .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
         for (const canonical of extractMentionedSessionTools(scanTexts, catalogBareNames)) {
-          this.addLoadedSessionTool(canonical);
+          this.recordMentionedSessionToolHit(canonical);
         }
-        // 3. This turn's header set: resident core + everything loaded that
-        //    is STILL eligible this turn (revoked capabilities drop out at
-        //    send time; the loaded set itself is kept for later turns).
+        // 3. This turn's header set: dispatcher mode returns ONLY the frozen
+        //    resident set; native mode returns resident core + everything
+        //    loaded that is STILL eligible this turn (revoked capabilities
+        //    drop out at send time; the loaded set itself is kept for later
+        //    turns).
         promptActiveSessionTools = this.computeTurnActiveSessionTools(eligibleNameSet, this.allowRequestUserInput);
-        // 4. The <tool_catalog> index block rides the system prompt.
+        // 4. The <tool_catalog> index block rides the system prompt — with
+        //    the dispatcher wording plus the stable <dispatcher_instructions>
+        //    beside it when the fixed-header dispatcher is active (both sit
+        //    BEFORE the volatile contextParts below).
         onDemandCatalogBlock = buildToolCatalog(
           eligibleDefs.map(def => ({ name: def.name.slice(SESSION_TOOL_NAME_PREFIX.length), description: def.description })),
+          this.isUseToolDispatcherActive() ? { mode: 'dispatcher' } : undefined,
         );
+        onDemandDispatcherInstructionsBlock = this.isUseToolDispatcherActive()
+          ? this.buildDispatcherInstructionsBlock(eligibleNameSet)
+          : '';
+        onDemandPreloadedSchemasBlock = this.isUseToolDispatcherActive()
+          ? this.buildTurnPreloadedSchemasBlock(catalogBareNames, eligibleDefs)
+          : '';
         // 5. POO-349 CTX-04 follow-up: name, per turn, the on-demand tools
         //    that are ALREADY in this turn's header (see formatActiveToolsHint).
+        //    Dispatcher mode never emits this hint (computeTurnActiveToolsHint
+        //    returns '' there — <preloaded_tool_schemas> carries the call
+        //    instructions instead).
         onDemandActiveToolsHint = this.computeTurnActiveToolsHint(promptActiveSessionTools);
       } else {
         // POO-350 U3: the flow turned off — no skill snapshot is kept, so a
@@ -3688,8 +3987,13 @@ export class PiAgent extends BaseAgent {
       // region (after <tool_catalog>, still before the volatile parts); it is
       // slug-sorted and byte-stable across turns while the skill set is
       // unchanged. Inactive turns carry no block at all.
+      // POO-357 Step 3b: dispatcher mode adds the stable
+      // <dispatcher_instructions> right beside the catalog (same order as the
+      // spike's validated assembly: instructions BEFORE the catalog, both in
+      // the stable prefix). Never emitted outside dispatcher mode.
       const fullSystemPrompt = [
         systemPrompt,
+        onDemandDispatcherInstructionsBlock,
         onDemandCatalogBlock,
         onDemandSkillCatalogBlock,
         ...contextParts,
@@ -3700,7 +4004,10 @@ export class PiAgent extends BaseAgent {
       // POO-349 CTX-04 follow-up: the <active_tools> hint rides LAST — it is
       // this turn's new bytes only, so the stable prefix and every earlier
       // message keep their cache.
-      const userMessage = buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint);
+      // POO-357 Step 3b: dispatcher mode appends the per-turn
+      // <preloaded_tool_schemas> block at the very END instead (the hint stays
+      // empty there); both trailing parts contribute zero bytes when empty.
+      const userMessage = buildTurnUserMessage(attachmentParts, message, onDemandActiveToolsHint, onDemandPreloadedSchemasBlock);
 
       // Send prompt to subprocess
       const turnId = `turn-${++this.rpcIdCounter}`;

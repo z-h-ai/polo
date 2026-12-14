@@ -1826,12 +1826,20 @@ export const ON_DEMAND_RESIDENT_TOOL_NAMES: ReadonlySet<string> = new Set([
  *   stays byte-stable across turns regardless of input order.
  * - Returns '' when nothing remains after filtering (no on-demand tools this
  *   turn — callers must not emit an empty catalog block).
+ * - `mode` (POO-357 Plan A Step 3b): 'native' (default — byte-identical to
+ *   every pre-3b caller) explains header-tail activation ("call it directly
+ *   by its name" once loaded); 'dispatcher' uses the GO_V1 spike wording —
+ *   catalog tools are NOT in the top-level tool list, load with
+ *   `mcp__session__load_tools`, invoke via `mcp__session__use_tool`, details
+ *   in `<dispatcher_instructions>` — so the header stays frozen and the call
+ *   style is unambiguous.
  */
 export function buildToolCatalog(
   defs: ReadonlyArray<{ name: string; description: string }>,
-  options?: { excludeNames?: readonly string[] },
+  options?: { excludeNames?: readonly string[]; mode?: 'native' | 'dispatcher' },
 ): string {
   const excludeNames = options?.excludeNames ?? [];
+  const mode = options?.mode ?? 'native';
   const entries = defs
     .filter(def => !isOnDemandResidentBareName(def.name) && !excludeNames.includes(def.name))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -1841,6 +1849,15 @@ export function buildToolCatalog(
     const summary = summarizeDescription(def.description);
     return `- ${def.name}: ${summary}`;
   });
+
+  if (mode === 'dispatcher') {
+    return [
+      '<tool_catalog>',
+      'The session tools below are NOT in your top-level tool list (only name + one-line purpose). Load the ones you need with mcp__session__load_tools, then invoke them via mcp__session__use_tool — see <dispatcher_instructions>.',
+      ...lines,
+      '</tool_catalog>',
+    ].join('\n');
+  }
 
   return [
     '<tool_catalog>',

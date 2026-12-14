@@ -388,4 +388,31 @@ describe('buildToolCatalog', () => {
     expect(catalog).not.toContain('Second sentence');
     expect(catalog).toContain('ALREADY present in your available function/tool list, call it directly without calling load_tools');
   });
+
+  it('POO-357: mode "native" is the default and is byte-identical to the pre-3b block', () => {
+    // Existing callers/tests stay byte-identical: omitting mode === 'native'.
+    expect(buildToolCatalog([...CATALOG])).toBe(buildToolCatalog([...CATALOG], { mode: 'native' }));
+    expect(buildToolCatalog([...CATALOG], {})).toBe(buildToolCatalog([...CATALOG], { mode: 'native' }));
+    expect(buildToolCatalog([...CATALOG], { mode: 'native' })).toContain('loaded on demand');
+    // excludeNames keeps working in both modes.
+    expect(buildToolCatalog([...CATALOG], { excludeNames: ['render_ui'], mode: 'dispatcher' }))
+      .not.toContain('- render_ui:');
+  });
+
+  it('POO-357: mode "dispatcher" swaps the header wording for the fixed-header dispatcher protocol', () => {
+    const catalog = buildToolCatalog([...CATALOG], { mode: 'dispatcher' });
+    expect(catalog.startsWith('<tool_catalog>\n')).toBe(true);
+    expect(catalog.endsWith('\n</tool_catalog>')).toBe(true);
+    expect(catalog).toContain('The session tools below are NOT in your top-level tool list');
+    expect(catalog).toContain('mcp__session__use_tool — see <dispatcher_instructions>.');
+    expect(catalog).not.toContain('loaded on demand');
+    expect(catalog).not.toContain('ALREADY present in your available function/tool list');
+    // Entry lines are unchanged — only the wording around them differs.
+    const native = buildToolCatalog([...CATALOG]);
+    expect(catalog.split('\n').filter(line => line.startsWith('- ')))
+      .toEqual(native.split('\n').filter(line => line.startsWith('- ')));
+    // Sorting / residency filtering are shared with the native mode.
+    const reversed = buildToolCatalog([...CATALOG].reverse(), { mode: 'dispatcher' });
+    expect(reversed).toBe(catalog);
+  });
 });

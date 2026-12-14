@@ -174,6 +174,32 @@ describe('resident bare-name handling (isOnDemandResidentBareName)', () => {
     expect(catalog).toContain('- get_session_info:');
     expect(catalog).toContain('- render_ui:');
   });
+
+  it('POO-357: buildToolCatalog mode "dispatcher" keeps the resident exclusion and the spike wording', () => {
+    const defs = [
+      { name: LOAD_TOOLS_TOOL_NAME, description: 'resident loader' },
+      { name: USE_TOOL_TOOL_NAME, description: 'dispatcher entry' },
+      ...CATALOG,
+    ];
+    const catalog = buildToolCatalog(defs, { mode: 'dispatcher' });
+    expect(catalog.startsWith('<tool_catalog>\n')).toBe(true);
+    expect(catalog.endsWith('\n</tool_catalog>')).toBe(true);
+    // GO_V1 spike header wording: catalog tools are NOT in the top-level tool
+    // list — load, then invoke via use_tool; details in <dispatcher_instructions>.
+    expect(catalog).toContain('The session tools below are NOT in your top-level tool list');
+    expect(catalog).toContain('Load the ones you need with mcp__session__load_tools, then invoke them via mcp__session__use_tool — see <dispatcher_instructions>.');
+    // NOT the native "call it directly by its name" wording.
+    expect(catalog).not.toContain('ALREADY present in your available function/tool list');
+    // Residents are still filtered in dispatcher mode.
+    expect(catalog).not.toContain('- load_tools:');
+    expect(catalog).not.toContain('- use_tool:');
+    // Same entry lines (name + summary) as the native block.
+    const native = buildToolCatalog(defs);
+    const entryLines = (block: string) => block.split('\n').filter(line => line.startsWith('- '));
+    expect(entryLines(catalog)).toEqual(entryLines(native));
+    // Empty after filtering → '' in dispatcher mode too (never an empty block).
+    expect(buildToolCatalog([{ name: USE_TOOL_TOOL_NAME, description: 'x' }], { mode: 'dispatcher' })).toBe('');
+  });
 });
 
 // ---------------------------------------------------------------------------
