@@ -629,6 +629,13 @@ export function handleUserMessage(
     updatedMessages = [...session.messages, newMessage]
   }
 
+  // POO-362: a user_message carrying `questionResolution` is the server's
+  // retroactive record of a settled question (e.g. the skip note), broadcast
+  // as 'accepted' while the server is actually idle — no turn follows. It
+  // must not flip isProcessing: lighting it up on an idle session turns the
+  // Stop button and double-Esc into no-ops until the watchdog fires.
+  const isQuestionSettlementRecord = !!message.questionResolution
+
   return {
     state: {
       session: {
@@ -637,7 +644,9 @@ export function handleUserMessage(
         lastMessageAt: Date.now(),
         lastMessageRole: 'user',  // Clear plan badge when user responds
         // Set isProcessing when message is accepted/processing (enables multi-window sync)
-        isProcessing: status === 'accepted' || status === 'processing',
+        isProcessing: isQuestionSettlementRecord
+          ? session.isProcessing
+          : status === 'accepted' || status === 'processing',
       },
       streaming,
     },
