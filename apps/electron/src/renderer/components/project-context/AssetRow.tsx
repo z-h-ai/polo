@@ -121,11 +121,18 @@ export interface AssetRowProps extends AssetRowActionHandlers {
    * POO-368 rule 09 (Q8): the ACTIVATION highlight, derived by the caller
    * from the right-pane mirror — true only while THIS file's preview tab is
    * the area's active tab AND the pane is expanded (a tab close/switch or a
-   * pane collapse clears it from the caller side). FIX3 复查 (P2-9): it is a
-   * `ring` (box-shadow) so it can coexist VISIBLY with the 「参考了」 info
+   * pane collapse clears it from the caller side). FIX3 复查 (P2-9) chose a
+   * `ring` (box-shadow) so it could coexist VISIBLY with the 「参考了」 info
    * highlight's `outline` — the two used to fight over the one outline
-   * property and only the later class survived. Inset accent ring, instant
-   * (rule 17 ④: it rides no transition).
+   * property and only the later class survived. FIX10 (真机走查 FAIL#1): the
+   * packaged build's legacy utilities layer still ships `.ring-1,.ring-2,…`
+   * rules whose values lean on a bare fallback-less `var(--tw-ring-inset)`
+   * (the @property has no initial-value) — they override TW4's `.ring-2` and
+   * the ring computes to box-shadow:none, so the highlight now dyes the
+   * row's OWN border (`border-accent`) plus a self-contained 1px inset
+   * shadow (color baked into the arbitrary value, no ring/shadow variable
+   * chain): 2px accent stroke, and the outline stays reserved for the info
+   * highlight.
    */
   activeInPane?: boolean
   /**
@@ -212,11 +219,16 @@ export function AssetRow({
         'relative flex items-center gap-3 rounded-[10px] border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
         busy && 'opacity-60',
         highlight && 'outline outline-2 outline-info outline-offset-2',
-        // POO-368 rule 09/17④ + FIX3 复查 (P2-9): the activation highlight
-        // is an INSET ACCENT ring (box-shadow) — the 「参考了」 info outline
-        // keeps the outline property, so when both ride the same row each
-        // stays visible instead of the later class winning.
-        activeInPane && 'ring-2 ring-accent',
+        // POO-368 rule 09 + FIX3 复查 (P2-9) → FIX10 (真机走查 FAIL#1): the
+        // activation highlight is the row's OWN BORDER dyed accent, doubled
+        // to the old ring-2 weight by a 1px arbitrary-value inset shadow.
+        // Both declarations are self-contained (border-color + a literal
+        // box-shadow with the color baked in as var(--accent) — the packaged
+        // CSS defines it, same style as the skills panel's inset marker
+        // shadow): the legacy `.ring-*` utilities that kill the ring chain
+        // never match here, and the 「参考了」 info outline keeps the outline
+        // property, so when both ride the same row each stays visible.
+        activeInPane && 'border-accent shadow-[inset_0_0_0_1px_var(--accent)]',
       )}
       data-testid={`pc-asset-row-${asset.id}`}
       data-highlighted={highlight ? 'true' : undefined}

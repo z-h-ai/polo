@@ -16,8 +16,12 @@ import { fileURLToPath } from 'node:url'
  *   logic assertions are the headless-runnable probe).
  * - P2-8: a KEYBOARD activation (click with `detail === 0`) passes straight
  *   through the drag guards.
- * - P2-9: the activation highlight is an accent RING so it coexists with the
- *   「参考了」 info outline (the two used to fight over `outline`).
+ * - P2-9: the activation highlight keeps its own property so it coexists
+ *   with the 「参考了」 info outline (the two used to fight over `outline`).
+ *   FIX10 (真机走查 FAIL#1): it now dyes the ROW BORDER (border-accent + a
+ *   self-contained 1px inset shadow) — the packaged build's legacy
+ *   `.ring-*` utilities compute to box-shadow:none, so the ring chain is
+ *   unusable here.
  *
  * Run per-file: `bun test ./apps/electron/src/renderer/components/project-context/__tests__/AssetRow.interaction.isolated.ts`
  */
@@ -166,30 +170,35 @@ describe('FIX3 复查 (P2-8): keyboard activation passes the drag guards', () =>
   })
 })
 
-describe('FIX3 复查 (P2-9): the activation highlight is a ring, not a second outline', () => {
-  it('activeInPane rides ring-2 ring-accent (the outline stays reserved for the info highlight)', () => {
+describe('FIX10 (真机走查 FAIL#1): the activation highlight dyes the row border, off the (packaged-broken) ring chain', () => {
+  it('activeInPane rides border-accent + a self-contained 1px inset shadow (the outline stays reserved for the info highlight)', () => {
     renderRow({ asset: asset({ id: 'a-1' }), activeInPane: true, onPreview: () => {} })
     const row = screen.getByTestId('pc-asset-row-a-1')
     expect(row.getAttribute('data-active-in-pane')).toBe('true')
-    expect(row.className).toContain('ring-2')
-    expect(row.className).toContain('ring-accent')
+    expect(row.className).toContain('border-accent')
+    // The inset shadow's color is baked into the arbitrary value — no ring
+    // or shadow-color variable chain the packaged legacy CSS can break.
+    expect(row.className).toContain('shadow-[inset_0_0_0_1px_var(--accent)]')
+    // The legacy `.ring-*` utilities override TW4's ring into
+    // box-shadow:none — the activation stroke must not lean on it at all.
+    expect(row.className).not.toContain('ring-')
     expect(row.className).not.toContain('outline-accent')
   })
 
-  it('「参考了」 highlight and activation coexist: info outline AND accent ring both present', () => {
+  it('「参考了」 highlight and activation coexist: info outline AND accent border both present', () => {
     renderRow({ asset: asset({ id: 'a-1' }), highlight: true, activeInPane: true, onPreview: () => {} })
     const row = screen.getByTestId('pc-asset-row-a-1')
     expect(row.className).toContain('outline-info')
-    expect(row.className).toContain('ring-accent')
+    expect(row.className).toContain('border-accent')
     // Each highlight keeps its own property — no later-class-wins clobber.
     expect(row.className).toContain('outline')
-    expect(row.className).toContain('ring-2')
+    expect(row.className).toContain('shadow-[inset_0_0_0_1px')
   })
 
   it('neither highlight renders when the row is plain', () => {
     renderRow({ asset: asset({ id: 'a-1' }), onPreview: () => {} })
     const row = screen.getByTestId('pc-asset-row-a-1')
-    expect(row.className).not.toContain('ring-accent')
+    expect(row.className).not.toContain('border-accent')
     expect(row.className).not.toContain('outline-info')
   })
 })
