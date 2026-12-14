@@ -3,6 +3,7 @@ import {BrowserActionAuthorization,BrowserActionNotDispatched,type BrowserAction
 import {readBrowserPolicy} from '../runtime/browser-policy'
 import { MANAGED_TOOL_UNSUPPORTED } from '../../../shared/src/agent/tool-execution-policy'
 import { CliExecutionAuthority } from './cli-execution-authority'
+import { copySessionContentDirsForBranch } from './branch-session-files'
 import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
 import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
@@ -6049,6 +6050,38 @@ export class SessionManager implements ISessionManager {
       }
       await this.sessionStorage.save(branchedStored)
 
+      // POO-359: the path remap above repoints message-embedded references at
+      // the branch dir — the content itself must follow or every embedded file
+      // (markdown/HTML doc blocks, datatable/spreadsheet blocks, attachments,
+      // plans, downloads) ENOENTs on first read in the branch. Best effort by
+      // decision (Q4-A): copy trouble warns and never blocks the branch.
+      if (sourceDir !== branchDir) {
+        try {
+          // Fix-1: the walk is async and yields to the event loop — a big
+          // source tree no longer stalls branch creation. Per-item skip
+          // detail rides the debug channel; `log` stays warn-only (summary +
+          // truncated), so the copy stays best effort (Q4-A): trouble below
+          // NEVER blocks the branch.
+          const copyStats = await copySessionContentDirsForBranch(sourceDir, branchDir, {
+            log: (message, meta) => sessionLog.warn(message, { sessionId: storedSession.id, sourceSessionId: validatedBranch.sourceSessionId, ...meta }),
+            debug: (message, meta) => sessionLog.debug(message, { sessionId: storedSession.id, sourceSessionId: validatedBranch.sourceSessionId, ...meta }),
+          })
+          if (copyStats.skippedFiles > 0 || copyStats.truncated) {
+            sessionLog.warn('Branch content copy skipped some files', {
+              sessionId: storedSession.id,
+              sourceSessionId: validatedBranch.sourceSessionId,
+              ...copyStats,
+            })
+          }
+        } catch (err) {
+          sessionLog.warn('Failed to copy session content dirs to branch', {
+            err,
+            sessionId: storedSession.id,
+            sourceSessionId: validatedBranch.sourceSessionId,
+          })
+        }
+      }
+
       // Propagate the Pi turn-anchor sidecar into the branch so a downstream
       // branch can still resolve anchors for messages copied here from the
       // source. Without this step, branch-of-branch silently falls back to
@@ -6130,7 +6163,12 @@ export class SessionManager implements ISessionManager {
 
           await rollbackFailedBranchCreation({
             managed,
-            workspaceRootPath,
+            // POO-359 fix-batch: the branch dir was created under
+            // createStoreRoot — for a PROJECT session that is the project
+            // store, not the workspace root. Deleting via the legacy root
+            // would silently no-op and leave the orphan branch dir (plus any
+            // content copies) behind in the project store.
+            workspaceRootPath: createStoreRoot,
             sessionId: storedSession.id,
             deleteFromRuntimeSessions: (id) => {
               const m = this.sessions.get(id)

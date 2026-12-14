@@ -173,11 +173,16 @@ export function isPathWithinDirs(candidate: string, dirs: readonly string[]): bo
  * check that BOTH entries must answer IDENTICALLY — {@link validateFilePath}
  * (the read IPC) and {@link resolvePreviewableFilePath} (the tab-open
  * boundary). One literal for the base-dir set (home ∪ temp ∪ caller dirs,
- * falsy entries filtered) and the boundary test, so the two consumers share
+ * falsy entries filtered) and the boundary test, so the consumers share
  * one definition instead of duplicating it (review P2-C, 方案 b: same
  * comparison, same verdict, no drift).
+ *
+ * POO-359 起三处共用: the legacy-branch fallback
+ * (`resolveBranchSessionFileFallback`) judges its header-chain ancestors with
+ * this same helper, so a session dir the read IPC would refuse can never
+ * become a fallback source.
  */
-function isRealPathWithinAllowedDirs(realFilePath: string, extraDirs: readonly string[]): boolean {
+export function isRealPathWithinAllowedDirs(realFilePath: string, extraDirs: readonly string[]): boolean {
   const allowedDirs = [homedir(), tmpdir(), ...extraDirs].filter(Boolean)
   return isPathWithinDirs(realFilePath, allowedDirs)
 }
