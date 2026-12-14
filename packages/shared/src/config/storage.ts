@@ -460,6 +460,27 @@ export function saveConfig(config: StoredConfig): void {
   });
 }
 
+/**
+ * Record a one-shot migration marker in the global config's
+ * `migrationsApplied` list (POO-363 规则 04: one marker per workspace, written
+ * by migrateWorkspacePermissionModeDefaults). Synchronous and callable from
+ * server-core startup paths; runs under the same cross-process config lock as
+ * every other config mutation.
+ *
+ * Returns true when the marker is now recorded, false when there is no
+ * readable global config to attach it to (fresh install before config.json
+ * exists) or it was already present — callers treat false as "not recorded,
+ * retry next boot".
+ */
+export function recordMigrationApplied(marker: string): boolean {
+  const result = updateStoredConfig(config => {
+    if (config.migrationsApplied?.includes(marker)) return false;
+    config.migrationsApplied = [...(config.migrationsApplied ?? []), marker];
+    return true;
+  });
+  return result ?? false;
+}
+
 export function initializeStoredConfigIfMissing(initial: StoredConfig): boolean {
   ensureConfigDir();
   return withCrossProcessFileLockSync(CONFIG_TRANSACTION_LOCK, () => {

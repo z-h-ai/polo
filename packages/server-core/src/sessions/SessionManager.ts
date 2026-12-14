@@ -160,7 +160,7 @@ import {
   type WorkspaceInfo,
 } from '@polo-ai/shared/config'
 import type { ActiveSessionInfo, SessionProcessingStatus } from '@polo-ai/core/types'
-import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
+import { loadWorkspaceConfig, migrateWorkspacePermissionModeDefaults } from '@polo-ai/shared/workspaces'
 import {
   // Session persistence functions
   updateSessionMetadata,
@@ -3974,6 +3974,24 @@ export class SessionManager implements ISessionManager {
         migrateLegacyLlmConnectionsConfig()
         migrateOrphanedDefaultConnections()
         await migrateLegacyCredentials()
+
+        // POO-363 规则 04: one-time per-workspace migration of old permission
+        // mode defaults (safe/ask + 3-mode cycle → allow-all + 2-mode cycle).
+        // Must run before workspaces are consumed below (config watchers,
+        // session restore, automations). Best-effort: workspaces that cannot
+        // be migrated are skipped without a marker and retried next boot
+        // (PMD-08/PMD-12); a failure here must never block startup.
+        try {
+          const modeDefaultsMigration = migrateWorkspacePermissionModeDefaults()
+          if (modeDefaultsMigration.migrated.length > 0) {
+            sessionLog.info(`[POO-363] Migrated permission-mode defaults for ${modeDefaultsMigration.migrated.length} workspace(s)`)
+          }
+          if (modeDefaultsMigration.failed.length > 0) {
+            sessionLog.warn(`[POO-363] Permission-mode default migration failed for ${modeDefaultsMigration.failed.length} workspace(s); will retry next boot`)
+          }
+        } catch (error) {
+          sessionLog.warn('[POO-363] Workspace permission-mode default migration errored; continuing startup:', error)
+        }
       }
 
       // Desktop preserves its legacy process-wide auth initialization. A CLI
