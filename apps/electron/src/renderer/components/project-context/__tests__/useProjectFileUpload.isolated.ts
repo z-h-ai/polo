@@ -29,10 +29,17 @@ setupI18n()
 // which drags the workbench-style/ThemeContext chain (Vite-only
 // import.meta.glob) and sonner into the module graph — the same two mocks the
 // sibling dialog tests install before the component import.
+/** Every toast call with its action button (the P2-1 retry-target test
+ * drives the captured `action.onClick` directly). */
+const toastCalls: Array<{ method: string; message: string; action?: { label: string; onClick: () => void } }> = []
 mock.module('sonner', () => ({
   toast: Object.assign((message: string) => message, {
-    success: (message: string) => message,
-    error: (message: string) => message,
+    success: (message: string, options?: { action?: { label: string; onClick: () => void } }) => {
+      toastCalls.push({ method: 'success', message, action: options?.action })
+    },
+    error: (message: string, options?: { action?: { label: string; onClick: () => void } }) => {
+      toastCalls.push({ method: 'error', message, action: options?.action })
+    },
   }),
   Toaster: () => null,
 }))
@@ -41,7 +48,7 @@ mock.module('@/lib/client-workbench-style', () => ({
   useClientMaterialScope: () => ({}),
 }))
 
-const { cleanup, render } = await import('@testing-library/react')
+const { act, cleanup, render } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { I18nextProvider } = await import('react-i18next')
 const { i18n } = await import('@polo-ai/shared/i18n')
@@ -53,6 +60,8 @@ const {
   keepBothName,
   findExistingAsset,
   scanProjectAssetNames,
+  resetScanProjectAssetNamesCacheForTests,
+  SAVE_TO_PROJECT_SCAN_MAX_PAGES,
   defaultOriginKey,
   getUploadStatus,
   beginUploadStatus,
@@ -95,8 +104,12 @@ interface Harness {
   uploadScripts: Array<'ok' | Error>
   /** Every pcListAssets call, in order. */
   listCalls: Array<Record<string, unknown>>
-  /** Names the (single-page) list answer carries. */
+  /** Names the (single-page) list answer carries (q-filtered by the mock). */
   listedNames: string[]
+  /** Cursor the default list answer advertises (undefined = complete). */
+  listNextCursor?: string
+  /** Scripted list pages, consumed FIFO; the last one repeats. */
+  listQueue: Array<Record<string, unknown>>
   /** Every storeAttachment call (text path). */
   stored: Array<Record<string, unknown>>
   /** Asset ids handed to onViewAsset (the「去文件页查看」wiring). */
@@ -113,6 +126,7 @@ function mountHarness(input: { projectId: string; scope?: { workspaceId: string;
     uploadScripts: [],
     listCalls: [],
     listedNames: [],
+    listQueue: [],
     stored: [],
     viewedAssetIds: [],
   }
@@ -132,9 +146,19 @@ function mountHarness(input: { projectId: string; scope?: { workspaceId: string;
       pcListCapabilities: async () => ({ featureEnabled: true, limits: { maxUploadBytes: 10 * 1024 * 1024 } }),
       pcListAssets: async (rpc: Record<string, unknown>) => {
         harness.listCalls.push(rpc)
+        // P2-7b: scripted pages (each consumed once; the last repeats) take
+        // precedence — used by the truncation/fallback scenarios.
+        if (harness.listQueue.length > 0) {
+          const page = harness.listQueue.shift() ?? harness.listQueue[harness.listQueue.length - 1]
+          if (page) return page
+        }
+        // P2-7b: the mock RESPECTS q (substring match) so a q-blind scan
+        // cannot pass unnoticed.
+        const q = typeof rpc.q === 'string' ? rpc.q : undefined
+        const matched = harness.listedNames.filter((name) => q === undefined || name.includes(q))
         return {
-          assets: harness.listedNames.map((name) => asset(name)),
-          nextCursor: undefined,
+          assets: matched.map((name) => asset(name)),
+          nextCursor: harness.listNextCursor,
         }
       },
       pcUploadFile: async (rpc: Record<string, unknown>) => {
@@ -153,6 +177,12 @@ function mountHarness(input: { projectId: string; scope?: { workspaceId: string;
         return { id: 'att-1', storedPath: `/sessions/${sessionId}/attachments/att-1`, name: attachment.name }
       },
       readFileBinary: async (filePath: string) => {
+        // P2-7b: the REAL bridge only accepts absolute paths — the mock must
+        // be at least as strict so a display-relative path can never sneak
+        // through a test (the P1-2 regression guard).
+        if (!filePath.startsWith('/') && !filePath.startsWith('~/')) {
+          throw new Error(`readFileBinary requires an absolute path, got: ${filePath}`)
+        }
         // The content only has to be non-empty; the digest is computed
         // renderer-side over whatever lands here.
         return UTF8.encode(`content of ${filePath}`)
@@ -270,23 +300,69 @@ describe('scanProjectAssetNames (POO-367 exact same-name dedupe)', () => {
     expect(calls[1]).toMatchObject({ cursor: 'c2' })
   })
 
-  it('gives up exact=null after the page bound and passes the scope through', async () => {
-    let calls = 0
-    const seen: Array<Record<string, unknown>> = []
+  it('falls back to the no-q full sweep when the q sweep truncates without a hit (P2-2)', async () => {
+    const calls: Array<Record<string, unknown>> = []
     const scan = await scanProjectAssetNames(
       { workspaceId: 'ws-x', productSpaceId: 'ps-x', projectId: 'pj-x' },
       'missing.md',
       async (input) => {
-        calls += 1
-        seen.push(input)
-        return { assets: [asset('other.md')], nextCursor: `c${calls}` } as never
+        calls.push(input)
+        if (typeof input.q === 'string') {
+          // The q sweep NEVER completes — always another page.
+          return { assets: [asset('other.md')], nextCursor: `q-${calls.length}` } as never
+        }
+        // The full roster sweep completes and holds the answer.
+        return { assets: [asset('missing.md')], nextCursor: undefined } as never
       },
     )
-    expect(scan.exact).toBeNull()
-    expect(calls).toBe(5)
-    for (const call of seen) {
-      expect(call).toMatchObject({ workspaceId: 'ws-x', productSpaceId: 'ps-x', projectId: 'pj-x', view: 'active' })
+    expect(scan.exact?.name).toBe('missing.md')
+    expect(scan.truncated).toBe(false)
+    const qCalls = calls.filter((call) => typeof call.q === 'string')
+    const fullCalls = calls.filter((call) => call.q === undefined)
+    expect(qCalls).toHaveLength(SAVE_TO_PROJECT_SCAN_MAX_PAGES)
+    expect(fullCalls).toHaveLength(1)
+    for (const call of qCalls) {
+      expect(call).toMatchObject({ workspaceId: 'ws-x', productSpaceId: 'ps-x', projectId: 'pj-x', view: 'active', q: 'missing.md' })
     }
+  })
+
+  it('a COMPLETE cached roster proves absence without a second full sweep (P2-2 session cache)', async () => {
+    resetScanProjectAssetNamesCacheForTests()
+    const scope = { workspaceId: 'ws-cache', productSpaceId: 'ps-cache', projectId: 'pj-cache' }
+    const calls: Array<Record<string, unknown>> = []
+    const listAssets = async (input: Record<string, unknown>) => {
+      calls.push(input)
+      if (typeof input.q === 'string') {
+        return { assets: [asset('unrelated.md')], nextCursor: 'more' } as never
+      }
+      return { assets: [asset('roster-a.md'), asset('roster-b.md')], nextCursor: undefined } as never
+    }
+    const first = await scanProjectAssetNames(scope, 'absent.md', listAssets)
+    // First scan: capped q sweep + the full fallback (which fills the cache).
+    expect(first.exact).toBeNull()
+    expect(calls.filter((call) => typeof call.q === 'string')).toHaveLength(SAVE_TO_PROJECT_SCAN_MAX_PAGES)
+    expect(calls.filter((call) => call.q === undefined)).toHaveLength(1)
+    const afterFirst = calls.length
+    const second = await scanProjectAssetNames(scope, 'absent.md', listAssets)
+    // Second scan: the cached COMPLETE roster proves absence — only the q
+    // sweep runs again (best-effort freshness), never the full pull.
+    expect(second.exact).toBeNull()
+    expect(calls.length - afterFirst).toBe(SAVE_TO_PROJECT_SCAN_MAX_PAGES)
+    expect(second.names).toContain('roster-a.md')
+    // A DIFFERENT project has its own cache — the full fallback runs there.
+    const other = await scanProjectAssetNames({ workspaceId: 'ws-cache', productSpaceId: 'ps-cache', projectId: 'pj-other' }, 'absent.md', listAssets)
+    expect(calls.filter((call) => call.q === undefined).length).toBe(2)
+    expect(other.exact).toBeNull()
+  })
+
+  it('keepBothName bumps an existing numeric suffix instead of nesting (P3)', () => {
+    expect(keepBothName('方案-2.md', new Set(['方案-2.md']))).toBe('方案-3.md')
+    expect(keepBothName('方案-3.md', new Set(['方案-3.md', '方案-4.md']))).toBe('方案-5.md')
+    expect(keepBothName('report-1.md', new Set(['report-1.md']))).toBe('report-2.md')
+    // A name that is not taken IS the answer.
+    expect(keepBothName('fresh.md', new Set<string>())).toBe('fresh.md')
+    // Names that merely END in digits without a dash suffix are not bumped.
+    expect(keepBothName('v2.md', new Set(['v2.md']))).toBe('v2-2.md')
   })
 })
 
@@ -295,7 +371,11 @@ describe('scanProjectAssetNames (POO-367 exact same-name dedupe)', () => {
 /* ------------------------------------------------------------------ */
 
 describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
-  afterEach(cleanup)
+  afterEach(() => {
+    cleanup()
+    resetScanProjectAssetNamesCacheForTests()
+    toastCalls.length = 0
+  })
 
   it('uploads a local file straight through when there is no name conflict', async () => {
     const harness = mountHarness({ projectId: 'pj-flow-create' })
@@ -451,5 +531,59 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
   it('basenameOfPath keeps the direct upload name aligned with the file on disk', () => {
     expect(basenameOfPath('/tmp/a/b/方案 v1.md')).toBe('方案 v1.md')
     expect(basenameOfPath('C:\\tmp\\plan.md')).toBe('plan.md')
+  })
+
+  it('P2-1: the failure toast retry re-runs THE FAILED attempt (A fails → B ok → A retry runs A)', async () => {
+    const harness = mountHarness({ projectId: 'pj-retry-target' })
+    harness.uploadScripts = [Object.assign(new Error('wire'), { code: 'pc_service_unavailable' }), 'ok', 'ok']
+    const first = await harness.controller.uploadFile({ filePath: '/tmp/a.md' })
+    expect(first.status).toBe('failed')
+    // B uploads fine meanwhile (lastRunRef now points at B).
+    const second = await harness.controller.uploadFile({ filePath: '/tmp/b.md' })
+    expect(second.status).toBe('uploaded')
+    // The A failure toast captured its OWN run — invoking it must upload a.md
+    // again, NOT b.md.
+    const errorToast = toastCalls.find((call) => call.method === 'error' && call.message.includes('a.md'))
+    expect(errorToast?.action).toBeTruthy()
+    await act(async () => { errorToast?.action?.onClick() })
+    await until(() => harness.uploads.length === 3)
+    expect(harness.uploads.map((upload) => upload.filePath)).toEqual(['/tmp/a.md', '/tmp/b.md', '/tmp/a.md'])
+    expect(getUploadStatus('pj-retry-target', 'file:/tmp/a.md')?.phase).toBe('done')
+  })
+
+  it('CAS expiry: pc_revision_conflict names itself and the retry re-walks the conflict dialog (P2-7c)', async () => {
+    const harness = mountHarness({ projectId: 'pj-cas' })
+    harness.listedNames = ['方案.md']
+    harness.uploadScripts = [Object.assign(new Error('stale'), { code: 'pc_revision_conflict' }), 'ok']
+    const promise = harness.controller.uploadFile({ filePath: '/tmp/方案.md' })
+    await until(() => harness.controller.conflict !== null)
+    harness.controller.resolveConflict('replace')
+    const outcome = await promise
+    expect(outcome.status).toBe('failed')
+    expect((outcome as { errorKey: string }).errorKey).toBe('projectContext.errors.revisionConflict')
+    // The retry action from the CAS failure toast re-enters the flow: the
+    // fresh scan finds the same-name file again → the conflict dialog opens.
+    const errorToast = toastCalls.find((call) => call.method === 'error')
+    expect(errorToast?.message).toContain(String(i18n.t('projectContext.errors.revisionConflict')))
+    await act(async () => { errorToast?.action?.onClick() })
+    await until(() => harness.controller.conflict !== null)
+    expect(harness.controller.conflict?.existing.name).toBe('方案.md')
+    harness.controller.resolveConflict('replace')
+    await until(() => getUploadStatus('pj-cas', 'file:/tmp/方案.md')?.phase === 'done')
+  })
+
+  it('a local READ failure reports the entry-appropriate copy (P3), not 请重新选择', async () => {
+    const harness = mountHarness({ projectId: 'pj-readfail' })
+    // The strict mock rejects relative paths — drive the read failure through it.
+    const outcome = await harness.controller.uploadFile({ filePath: 'relative/方案.md' })
+    expect(outcome.status).toBe('failed')
+    expect((outcome as { errorKey: string }).errorKey).toBe('projectContext.saveToProject.readFailed')
+    const errorToast = toastCalls.find((call) => call.method === 'error')
+    // NOT the old 请重新选择 copy (this entry has no re-pick), and not the
+    // uploadTooLarge family — the readFailed key resolved.
+    expect(errorToast?.message).not.toContain(String(i18n.t('projectContext.upload.readFailed')))
+    expect(errorToast?.message).toContain(String(i18n.t('projectContext.saveToProject.readFailed')))
+    // No half state.
+    expect(getUploadStatus('pj-readfail', 'file:relative/方案.md')).toBeNull()
   })
 })

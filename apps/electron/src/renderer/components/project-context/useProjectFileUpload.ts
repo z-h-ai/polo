@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import type { PcAssetDto, PcAssetListResponse } from '@polo-ai/shared/protocol'
 import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
 import type { FileAttachment } from '../../../shared/types'
-import { basenameOfPath, prepareAssetUploadFile } from './asset-upload-prep'
+import { AssetUploadPrepError, basenameOfPath, prepareAssetUploadFile } from './asset-upload-prep'
 import { projectContextUploadErrorKey } from './AssetUploadDialog'
 import { type PcScope } from './useProjectAssets'
 
@@ -44,8 +44,8 @@ import { type PcScope } from './useProjectAssets'
 /* Pure helpers (exported for the unit tests)                          */
 /* ------------------------------------------------------------------ */
 
-/** Characters every desktop filesystem rejects in a file name, plus the
- * Windows-reserved set; control characters are stripped separately. */
+/** Characters the desktop filesystems reject in a file name. Control
+ * characters are stripped separately by the sanitizer. */
 const ILLEGAL_NAME_CHARS = /[/\\:*?"<>|]/g
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g
 
@@ -120,37 +120,53 @@ export function findExistingAsset(assets: readonly PcAssetDto[], name: string): 
 
 const KEEP_BOTH_START = 2
 const KEEP_BOTH_MAX = 99
+/** A stem that already ends in a keep-both suffix (`-2`, `-3`, …). */
+const KEEP_BOTH_SUFFIX_RE = /-(\d+)$/
 
 /**
  * 「保留两份」 naming: `-2` inserted before the extension; a taken candidate
- * increments (`-3`, `-4`, …). Always returns a name NOT in `takenNames`
- * (a hard cap falls back to a timestamped name so the loop cannot spin).
+ * increments (`-3`, `-4`, …). A name that ALREADY carries a numeric suffix
+ * (`方案-2.md` retaken) bumps the number (`方案-3.md`) instead of nesting
+ * (`方案-2-2.md`). Always returns a name NOT in `takenNames` (a hard cap
+ * falls back to a timestamped name so the loop cannot spin).
  */
 export function keepBothName(name: string, takenNames: ReadonlySet<string>): string {
+  // The caller only lands here on a clash, but stay honest: a name that is
+  // not taken IS the answer.
+  if (!takenNames.has(name)) return name
   const dot = name.lastIndexOf('.')
   const stem = dot > 0 ? name.slice(0, dot) : name
   const ext = dot > 0 ? name.slice(dot) : ''
-  for (let n = KEEP_BOTH_START; n <= KEEP_BOTH_MAX; n++) {
-    const candidate = `${stem}-${n}${ext}`
+  // A clashing -N suffixed name continues from N+1 (the previous keep-both
+  // result hit the wire between the scan and this call).
+  const existingSuffix = KEEP_BOTH_SUFFIX_RE.exec(stem)
+  const start = existingSuffix
+    ? Math.max(KEEP_BOTH_START, Number(existingSuffix[1]) + 1)
+    : KEEP_BOTH_START
+  const baseStem = existingSuffix ? stem.slice(0, stem.length - existingSuffix[0].length) : stem
+  for (let n = start; n <= KEEP_BOTH_MAX; n++) {
+    const candidate = `${baseStem}-${n}${ext}`
     if (!takenNames.has(candidate)) return candidate
   }
-  return `${stem}-${Date.now()}${ext}`
+  return `${baseStem}-${Date.now()}${ext}`
 }
 
 /* ------------------------------------------------------------------ */
 /* Exact-name scan over the current library                            */
 /* ------------------------------------------------------------------ */
 
-/** The exact-dedupe scan follows the q-narrowed list pages; this bounds it
- * (5 × PC_LIST_LIMIT_DEFAULT rows) so a huge library cannot turn one click
- * into a runaway scan. */
-export const SAVE_TO_PROJECT_SCAN_MAX_PAGES = 5
+/** The exact-dedupe walk follows list pages; this bounds it
+ * (100 × PC_LIST_LIMIT_DEFAULT rows per sweep) so a pathological library
+ * cannot turn one click into an endless scan. */
+export const SAVE_TO_PROJECT_SCAN_MAX_PAGES = 100
 
 export interface AssetNameScan {
   /** The asset whose name equals the candidate exactly, when present. */
   exact: PcAssetDto | null
   /** Every name seen on the scanned pages — the taken set for keep-both. */
   names: string[]
+  /** True when a sweep hit the page cap with more pages left. */
+  truncated: boolean
 }
 
 type ListAssetsFn = (input: {
@@ -164,15 +180,16 @@ type ListAssetsFn = (input: {
 }) => Promise<PcAssetListResponse>
 
 /**
- * Same-name dedupe against the CURRENT library (view:'active' — the same
- * trash-excluding posture as the files page). `q` narrows server-side,
- * the EXACT comparison is client-side (the one authoritative check), and
- * the cursor walk keeps the exact match findable beyond one page.
+ * One paged sweep of the active list. `q` narrows the WIRE call when given;
+ * `exactName` drives the CLIENT-side exact comparison (the one authoritative
+ * check) and is kept separate so the no-q full-roster fallback still knows
+ * which name it is hunting.
  */
-export async function scanProjectAssetNames(
+async function sweepAssetNames(
   scope: PcScope,
-  name: string,
-  listAssets: ListAssetsFn = (input) => window.electronAPI.pcListAssets(input),
+  q: string | undefined,
+  exactName: string | undefined,
+  listAssets: ListAssetsFn,
 ): Promise<AssetNameScan> {
   const names = new Set<string>()
   let exact: PcAssetDto | null = null
@@ -183,18 +200,67 @@ export async function scanProjectAssetNames(
       productSpaceId: scope.productSpaceId,
       projectId: scope.projectId,
       view: 'active',
-      q: name,
+      ...(q !== undefined ? { q } : {}),
       limit: PC_LIST_LIMIT_DEFAULT,
       cursor,
     })
     for (const asset of response.assets) {
       names.add(asset.name)
-      if (!exact && asset.name === name) exact = asset
+      if (!exact && asset.name === exactName) exact = asset
     }
     cursor = response.nextCursor
-    if (!cursor) break
+    if (!cursor) return { exact, names: [...names], truncated: false }
   }
-  return { exact, names: [...names] }
+  return { exact, names: [...names], truncated: true }
+}
+
+/**
+ * Session-level full-roster cache (P2-2): when a sweep truncates without an
+ * exact hit, the no-q fallback sweeps the WHOLE roster — expensive on a big
+ * library, so each project's roster is remembered for the window session
+ * (the same posture as the unit-1 status store) and later scans merge it
+ * before resorting to another full pull.
+ */
+const rosterCache = new Map<string, AssetNameScan>()
+
+/**
+ * Same-name dedupe against the CURRENT library (view:'active' — the same
+ * trash-excluding posture as the files page), mirroring the facade's D5
+ * posture: `q` narrows first; when the q sweep truncates without an exact
+ * match, the FULL roster (no q) is swept as the fallback so a server-side q
+ * quirk can never silently hide a same-name file.
+ */
+export async function scanProjectAssetNames(
+  scope: PcScope,
+  name: string,
+  listAssets: ListAssetsFn = (input) => window.electronAPI.pcListAssets(input),
+): Promise<AssetNameScan> {
+  const sweep = await sweepAssetNames(scope, name, name, listAssets)
+  if (sweep.exact || !sweep.truncated) return sweep
+
+  const cacheKey = `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}`
+  const cached = rosterCache.get(cacheKey)
+  if (cached && !cached.truncated && !cached.names.includes(name)) {
+    // A COMPLETE cached roster that lacks the name proves absence — no
+    // second sweep needed; the merged names still feed keep-both.
+    return { exact: null, names: [...new Set([...sweep.names, ...cached.names])], truncated: true }
+  }
+  // Fallback: the full no-q roster sweep (the facade's D5 posture). A
+  // complete sweep refreshes the session cache.
+  const full = await sweepAssetNames(scope, undefined, name, listAssets)
+  if (!full.truncated) {
+    rosterCache.set(cacheKey, full)
+  }
+  return {
+    exact: full.exact,
+    names: [...new Set([...sweep.names, ...full.names])],
+    truncated: full.truncated,
+  }
+}
+
+/** Test seam: forget the session roster cache. */
+export function resetScanProjectAssetNamesCacheForTests(): void {
+  rosterCache.clear()
 }
 
 /* ------------------------------------------------------------------ */
@@ -476,6 +542,11 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
     lastRunRef.current = { request, name }
     beginUploadStatus(projectId, originKey, name)
     textSubmitGuardRef.current = true
+    // P2-1: THIS run's identity, captured in the closure so the failure
+    // toast's 重试 always re-runs exactly the attempt that failed — never a
+    // newer run that happened to start while the user was reading the toast
+    // (A fails → B succeeds → A's retry must run A again).
+    const thisRun = { request, name }
     try {
       // 1. exact same-name dedupe (view:'active' — trash excluded).
       const scan = await scanProjectAssetNames(flowScope, name)
@@ -493,10 +564,13 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
           failUploadStatus(projectId, originKey)
           return { status: 'cancelled' }
         }
+        // Both decided paths lock the dialog with the busy face while the
+        // upload (or the keep-both re-check sweep) is in flight.
+        setConflict((previous) => (previous ? { ...previous, busy: true } : previous))
         if (choice === 'keep-both') {
           // 「保留两份」: `-2` before the extension. The suffixed name could
-          // itself be taken (raced or long history) — re-check and increment
-          // until the name is free (bounded).
+          // itself be taken (raced or long history) — re-check and bump the
+          // NUMERIC suffix until the name is free (bounded).
           replaceTarget = null
           effectiveName = keepBothName(name, new Set(scan.names))
           for (let recheck = 0; recheck < 5; recheck++) {
@@ -504,8 +578,6 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
             if (!suffixedScan.exact) break
             effectiveName = keepBothName(effectiveName, new Set(suffixedScan.names))
           }
-        } else {
-          setConflict((previous) => (previous ? { ...previous, busy: true } : previous))
         }
       }
 
@@ -548,7 +620,11 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
       // No half state: the status record is removed so the entry is idle and
       // clickable again, and the toast offers the retry.
       failUploadStatus(projectId, originKey)
-      const errorKey = projectContextUploadErrorKey(error)
+      // P3: a local read failure has no「重新选择」exit on this entry — the
+      // honest copy points at the file still existing + the retry action.
+      const errorKey = error instanceof AssetUploadPrepError && error.failure === 'read_failed'
+        ? 'projectContext.saveToProject.readFailed'
+        : projectContextUploadErrorKey(error)
       const currentT = tRef.current
       toast.error(currentT('projectContext.saveToProject.toast.failed', {
         name,
@@ -556,7 +632,8 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
       }), {
         action: {
           label: currentT('projectContext.saveToProject.toast.retry'),
-          onClick: () => retryLastRef.current(),
+          // P2-1: re-runs THIS failed attempt, not whatever started last.
+          onClick: () => void enqueue(() => runFlow(thisRun.request, thisRun.name)),
         },
       })
       return { status: 'failed', errorKey }
@@ -566,7 +643,7 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
       setConflict(null)
       setNaming(null)
     }
-  }, [prepareRequestFile])
+  }, [prepareRequestFile, enqueue])
 
   const retryLast = React.useCallback(() => {
     const last = lastRunRef.current
