@@ -11,10 +11,14 @@
  *     for byte: `getDateTimeContext()` minute-level format, and
  *     `formatSourceState()` rounds 1 & 2 golden outputs (round 2 losing the
  *     introduction list is the existing behavior, preserved as-is).
- *  3. The two config switches (`contextStablePrefix`, `contextOnDemand`)
- *     default to false and resolve user-config overrides over bundled
- *     config-defaults.json — read in a subprocess against a temp
- *     POLO_AI_CONFIG_DIR, never the real ~/.polo-ai.
+ *  3. The two config switches: `contextStablePrefix` is boolean and defaults
+ *     to true; `contextOnDemand` is the POO-354 tri-state
+ *     (`true | false | 'auto'`) defaulting to 'auto'. User-config overrides
+ *     win over bundled config-defaults.json, corrupt user values fail closed
+ *     to false (never falling through to the bundled 'auto'), and the
+ *     deprecated boolean view `getContextOnDemandEnabled()` reads false for
+ *     'auto' — read in a subprocess against a temp POLO_AI_CONFIG_DIR, never
+ *     the real ~/.polo-ai.
  */
 import { describe, it, expect, mock, beforeEach, afterAll, setSystemTime } from 'bun:test'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
@@ -42,6 +46,7 @@ mock.module('../../config/preferences.ts', () => ({
 }))
 
 import { getDateTimeContext, getSystemPrompt } from '../system.ts'
+import { parseContextOnDemandSetting } from '../../config/storage.ts'
 import { PromptBuilder } from '../../agent/core/prompt-builder.ts'
 import { SourceManager } from '../../agent/core/source-manager.ts'
 import type { PromptBuilderConfig } from '../../agent/core/types.ts'
@@ -458,8 +463,8 @@ function runSwitchProbe(configDir: string): string {
   const run = Bun.spawnSync([
     process.execPath,
     '--eval',
-    `import { getContextStablePrefixEnabled, getContextOnDemandEnabled } from '${STORAGE_MODULE_PATH}'; ` +
-      `console.log(String(getContextStablePrefixEnabled()) + ',' + String(getContextOnDemandEnabled()))`,
+    `import { getContextStablePrefixEnabled, getContextOnDemandEnabled, getContextOnDemandSetting } from '${STORAGE_MODULE_PATH}'; ` +
+      `console.log(String(getContextStablePrefixEnabled()) + ',' + String(getContextOnDemandEnabled()) + ',' + String(getContextOnDemandSetting()))`,
   ], {
     env: { ...process.env, POLO_AI_CONFIG_DIR: configDir },
     stdout: 'pipe',
@@ -471,54 +476,111 @@ function runSwitchProbe(configDir: string): string {
   return run.stdout.toString().trim()
 }
 
-describe('config switches: contextStablePrefix / contextOnDemand', () => {
+describe('parseContextOnDemandSetting (pure tri-state parser)', () => {
+  it('passes through exactly true / false / "auto"', () => {
+    expect(parseContextOnDemandSetting(true)).toBe(true)
+    expect(parseContextOnDemandSetting(false)).toBe(false)
+    expect(parseContextOnDemandSetting('auto')).toBe('auto')
+  })
+
+  it('rejects coerced/legacy/corrupt shapes with undefined', () => {
+    expect(parseContextOnDemandSetting('true')).toBeUndefined()
+    expect(parseContextOnDemandSetting('false')).toBeUndefined()
+    expect(parseContextOnDemandSetting('AUTO')).toBeUndefined()
+    expect(parseContextOnDemandSetting(1)).toBeUndefined()
+    expect(parseContextOnDemandSetting(0)).toBeUndefined()
+    expect(parseContextOnDemandSetting(null)).toBeUndefined()
+    expect(parseContextOnDemandSetting({})).toBeUndefined()
+    expect(parseContextOnDemandSetting(undefined)).toBeUndefined()
+  })
+})
+
+// Probe output columns: getContextStablePrefixEnabled(),getContextOnDemandEnabled(),getContextOnDemandSetting()
+describe('config switches: contextStablePrefix / contextOnDemand (POO-354 tri-state)', () => {
   beforeEach(() => {
     // Each fixture gets a fresh temp POLO_AI_CONFIG_DIR; the real ~/.polo-ai
     // is never touched.
   })
 
-  it('both default to false when neither user config nor defaults mention them', () => {
+  it('all fail closed to false when neither user config nor defaults mention them', () => {
     const { configDir } = setupSwitchFixture()
-    expect(runSwitchProbe(configDir)).toBe('false,false')
+    expect(runSwitchProbe(configDir)).toBe('false,false,false')
   })
 
   it('bundled defaults can enable contextStablePrefix without touching contextOnDemand', () => {
     const { configDir } = setupSwitchFixture({ defaultsOverrides: { contextStablePrefix: true } })
-    expect(runSwitchProbe(configDir)).toBe('true,false')
+    expect(runSwitchProbe(configDir)).toBe('true,false,false')
   })
 
-  it('bundled defaults can enable contextOnDemand without touching contextStablePrefix', () => {
+  it('bundled "auto" resolves the setting to "auto" while the boolean view fails closed to false', () => {
+    const { configDir } = setupSwitchFixture({ defaultsOverrides: { contextOnDemand: 'auto' } })
+    expect(runSwitchProbe(configDir)).toBe('false,false,auto')
+  })
+
+  it('bundled true enables both views (legacy defaults shape still works)', () => {
     const { configDir } = setupSwitchFixture({ defaultsOverrides: { contextOnDemand: true } })
-    expect(runSwitchProbe(configDir)).toBe('false,true')
+    expect(runSwitchProbe(configDir)).toBe('false,true,true')
   })
 
   it('user config.json overrides a defaults-file true back to false', () => {
     const { configDir } = setupSwitchFixture({
-      defaultsOverrides: { contextStablePrefix: true, contextOnDemand: true },
+      defaultsOverrides: { contextStablePrefix: true },
       userOverrides: { contextStablePrefix: false },
     })
-    expect(runSwitchProbe(configDir)).toBe('false,true')
+    expect(runSwitchProbe(configDir)).toBe('false,false,false')
   })
 
   it('user config.json can enable a switch whose default is false', () => {
     const { configDir } = setupSwitchFixture({
       userOverrides: { contextStablePrefix: true },
     })
-    expect(runSwitchProbe(configDir)).toBe('true,false')
+    expect(runSwitchProbe(configDir)).toBe('true,false,false')
   })
 
   it('the two switches are independent (both can be on together)', () => {
     const { configDir } = setupSwitchFixture({
       userOverrides: { contextStablePrefix: true, contextOnDemand: true },
     })
-    expect(runSwitchProbe(configDir)).toBe('true,true')
+    expect(runSwitchProbe(configDir)).toBe('true,true,true')
   })
 
-  it('bundled apps/electron/resources/config-defaults.json enables contextStablePrefix and keeps contextOnDemand opt-in for v0.61.0', () => {
+  it('user explicit false/true/"auto" each override the bundled "auto" default', () => {
+    const base = { defaultsOverrides: { contextStablePrefix: true, contextOnDemand: 'auto' as const } }
+    const userFalse = setupSwitchFixture({ ...base, userOverrides: { contextOnDemand: false } })
+    expect(runSwitchProbe(userFalse.configDir)).toBe('true,false,false')
+    const userTrue = setupSwitchFixture({ ...base, userOverrides: { contextOnDemand: true } })
+    expect(runSwitchProbe(userTrue.configDir)).toBe('true,true,true')
+    const userAuto = setupSwitchFixture({ ...base, userOverrides: { contextOnDemand: 'auto' } })
+    expect(runSwitchProbe(userAuto.configDir)).toBe('true,false,auto')
+  })
+
+  it('corrupt user values fail closed to false and never fall through to the bundled "auto"', () => {
+    for (const corrupt of ['AUTO', 'true', 1, null, {}]) {
+      const { configDir } = setupSwitchFixture({
+        defaultsOverrides: { contextOnDemand: 'auto' },
+        userOverrides: { contextOnDemand: corrupt },
+      })
+      expect(runSwitchProbe(configDir)).toBe('false,false,false')
+    }
+  })
+
+  it('a corrupt bundled default fails closed to false when user config omits the key', () => {
+    // Step 3 of getContextOnDemandSetting: an unparseable config-defaults.json
+    // value (hand-edited or stale bundled file) also fails closed — never
+    // coerced ("AUTO" ≠ 'auto', 123 ≠ true).
+    for (const corrupt of ['AUTO', 123]) {
+      const { configDir } = setupSwitchFixture({
+        defaultsOverrides: { contextOnDemand: corrupt },
+      })
+      expect(runSwitchProbe(configDir)).toBe('false,false,false')
+    }
+  })
+
+  it('bundled apps/electron/resources/config-defaults.json keeps contextStablePrefix on and ships the "auto" tri-state default for v0.62.0', () => {
     const bundledPath = join(import.meta.dir, '..', '..', '..', '..', '..', 'apps', 'electron', 'resources', 'config-defaults.json')
     const bundled = JSON.parse(readFileSync(bundledPath, 'utf-8')) as { defaults: Record<string, unknown> }
     expect(bundled.defaults.contextStablePrefix).toBe(true)
-    expect(bundled.defaults.contextOnDemand).toBe(false)
+    expect(bundled.defaults.contextOnDemand).toBe('auto')
   })
 })
 

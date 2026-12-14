@@ -63,12 +63,48 @@ function parseBool(v: string | undefined, name: string): boolean {
   throw new Error(`${name} must be true or false (got ${String(v)})`)
 }
 
+/** POO-354: `--on-demand` carries the app's tri-state (`true | false | 'auto'`). */
+type OnDemandSetting = boolean | 'auto'
+
+function isOnDemandSetting(v: unknown): v is OnDemandSetting {
+  return v === true || v === false || v === 'auto'
+}
+
+function parseOnDemandFlag(v: string | undefined, name: string): OnDemandSetting {
+  if (v === 'true') return true
+  if (v === 'false') return false
+  if (v === 'auto') return 'auto'
+  throw new Error(`${name} must be true, false or auto (got ${String(v)})`)
+}
+
+/**
+ * POO-354: read the tri-state contextOnDemand actually in effect for the
+ * instance (same resolution as getContextOnDemandSetting):
+ * 1. a user-written value that is present wins outright — a valid tri-state
+ *    passes through, a CORRUPT one fails CLOSED to false (never falls through
+ *    to the bundled default, so a typo cannot silently enable 'auto');
+ * 2. otherwise the bundled config-defaults.json value, else undefined.
+ * NEVER Boolean() coercion: `Boolean('auto')` would report the provider-aware
+ * 'auto' mode as plain on.
+ */
+function readOnDemandSetting(
+  userConfig: Record<string, unknown>,
+  bundledDefaults: Record<string, unknown>,
+): OnDemandSetting | undefined {
+  if (Object.hasOwn(userConfig, 'contextOnDemand') && userConfig.contextOnDemand !== undefined) {
+    return isOnDemandSetting(userConfig.contextOnDemand) ? userConfig.contextOnDemand : false
+  }
+  const bundled = bundledDefaults.defaults as Record<string, unknown> | undefined
+  if (bundled && isOnDemandSetting(bundled.contextOnDemand)) return bundled.contextOnDemand as OnDemandSetting
+  return undefined
+}
+
 async function cmdSetFlags(argv: string[]): Promise<void> {
   const repoRoot = resolve(argValue(argv, '--repo-root') ?? defaultRepoRoot())
   const instance = Number(argValue(argv, '--instance') ?? '1')
   const instanceRoot = argValue(argv, '--instance-root')
   const stablePrefix = parseBool(argValue(argv, '--stable-prefix'), '--stable-prefix')
-  const onDemand = parseBool(argValue(argv, '--on-demand'), '--on-demand')
+  const onDemand = parseOnDemandFlag(argValue(argv, '--on-demand'), '--on-demand')
 
   const instanceDir = resolveInstanceDir(repoRoot, instance, instanceRoot)
   assertOutsideRepo(instanceDir, repoRoot, '实例目录')
@@ -240,12 +276,18 @@ async function cmdConverse(argv: string[]): Promise<void> {
   const runDir = join(evidenceDir, `electron-${label}`)
   ensureDir(runDir)
 
-  // Read flags actually present in instance config
+  // Read flags actually present in instance config (POO-354: preserve the
+  // contextOnDemand tri-state instead of Boolean() coercion, falling back to
+  // the synced config-defaults.json when the user config omits the key).
   const cfgPath = join(instanceDir, 'config', 'config.json')
   const cfg = existsSync(cfgPath) ? (JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>) : {}
+  const defaultsPath = join(instanceDir, 'config', 'config-defaults.json')
+  const bundledDefaults = existsSync(defaultsPath)
+    ? (JSON.parse(readFileSync(defaultsPath, 'utf8')) as Record<string, unknown>)
+    : {}
   const flags = {
     contextStablePrefix: Boolean(cfg.contextStablePrefix),
-    contextOnDemand: Boolean(cfg.contextOnDemand),
+    contextOnDemand: readOnDemandSetting(cfg, bundledDefaults),
   }
 
   const { cdp, main } = await connectMain(sessionInfo)

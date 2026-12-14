@@ -11,7 +11,7 @@
     "richToolDescriptions": true,
     "extendedPromptCache": false,
     "contextStablePrefix": true,
-    "contextOnDemand": false,
+    "contextOnDemand": "auto",
     "browserToolEnabled": true,
     "generativeUiInlineEnabled": true,
     "adminUrl": "https://polo-admin.z-h-ai.com/",

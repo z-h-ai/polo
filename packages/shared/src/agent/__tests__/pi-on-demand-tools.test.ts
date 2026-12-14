@@ -57,8 +57,10 @@ import { shouldPromptInAskMode } from '../core/pre-tool-use.ts';
 import { PermissionManager } from '../core/permission-manager.ts';
 import { getModels } from '@mariozechner/pi-ai';
 
-const { PiAgent, resolvePiModelApi, extractMentionedSessionTools, extractPreloadScannableText, formatActiveToolsHint, buildTurnUserMessage } = await import('../pi-agent.ts');
+const { PiAgent, resolvePiModelApi, resolveContextOnDemandForModel, extractMentionedSessionTools, extractPreloadScannableText, formatActiveToolsHint, buildTurnUserMessage } = await import('../pi-agent.ts');
 type PiAgentType = import('../pi-agent.ts').PiAgent;
+type PiRuntimeModelApiHint = import('../pi-agent.ts').PiRuntimeModelApiHint;
+type ContextOnDemandSetting = import('../../config/storage.ts').ContextOnDemandSetting;
 
 const PI_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'pi-agent.ts'), 'utf-8');
 const BASE_AGENT_SOURCE = readFileSync(join(import.meta.dir, '..', 'base-agent.ts'), 'utf-8');
@@ -275,13 +277,230 @@ describe('resolvePiModelApi + isPiApiSupportedByInterceptor', () => {
     expect(isPiApiSupportedByInterceptor(undefined)).toBe(false);
   });
 
-  it('the instance gate combines switch + supported API', () => {
+  it('the instance gate routes the tri-state through resolveContextOnDemandForModel (POO-354)', () => {
     // makeAgent patches isOnDemandContextActive itself; the real wiring is
-    // covered by the composition: getContextOnDemandEnabled() &&
-    // isPiApiSupportedByInterceptor(resolveCurrentPiModelApi()). Assert the
-    // source keeps both conjuncts wired.
-    expect(PI_AGENT_SOURCE).toContain('getContextOnDemandEnabled()');
-    expect(PI_AGENT_SOURCE).toMatch(/isOnDemandContextActive\(\): boolean \{\s*\n\s*return getContextOnDemandEnabled\(\)\s*\n\s*&& isPiApiSupportedByInterceptor\(this\.resolveCurrentPiModelApi\(\)\);/);
+    // covered by the POO-354 composition: the resolved tri-state setting plus
+    // the current runtime/model feed the pure provider-aware router.
+    expect(PI_AGENT_SOURCE).toContain('setting: getContextOnDemandSetting(),');
+    expect(PI_AGENT_SOURCE).toMatch(/isOnDemandContextActive\(\): boolean \{\s*\n\s*return resolveContextOnDemandForModel\(\{\s*\n\s*setting: getContextOnDemandSetting\(\),\s*\n\s*runtime: getBackendRuntime\(this\.config\),\s*\n\s*modelId: this\.getModel\(\),\s*\n\s*\}\);/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. POO-354 — provider-aware tri-state routing (pure unit tests)
+// ---------------------------------------------------------------------------
+
+describe('resolveContextOnDemandForModel (POO-354 provider-aware routing)', () => {
+  /** polo-space-style managed runtime: one custom endpoint, openai auth provider. */
+  const managed = (api = 'openai-completions'): PiRuntimeModelApiHint => ({
+    customEndpoint: { api },
+    piAuthProvider: 'openai',
+    baseUrl: 'http://127.0.0.1:12345/v1',
+  });
+
+  it('setting gate: only true / "auto" may proceed', () => {
+    expect(resolveContextOnDemandForModel({ setting: false, runtime: managed(), modelId: 'deepseek-chat' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: false, runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-v4-pro' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: null as unknown as ContextOnDemandSetting, runtime: managed(), modelId: 'deepseek-chat' })).toBe(false);
+  });
+
+  it('interceptor-API gate applies to BOTH true and "auto" (google / bedrock never activate)', () => {
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'google' }, modelId: 'pi/gemini-2.5-pro' })).toBe(false);
+    // A REAL catalog-resolvable bedrock model (so the gate — not an
+    // unresolvable id — is what rejects it): every amazon-bedrock model speaks
+    // bedrock-converse-stream, which the interceptor does not support.
+    const bedrockModel = getModels('amazon-bedrock')[0]!.id;
+    expect(resolvePiModelApi({ piAuthProvider: 'amazon-bedrock' }, `pi/${bedrockModel}`)).toBe('bedrock-converse-stream');
+    expect(isPiApiSupportedByInterceptor('bedrock-converse-stream')).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'amazon-bedrock' }, modelId: `pi/${bedrockModel}` })).toBe(false);
+  });
+
+  it('polo-space-* managed connection: verified DeepSeek leaves are on under "auto"', () => {
+    for (const model of ['deepseek-chat', 'deepseek-flash', 'deepseek-reasoner', 'deepseek-v4-pro']) {
+      expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: model })).toBe(true);
+    }
+  });
+
+  it('polo-space-* managed connection: GLM family, unlisted ids and distilled variants fail closed', () => {
+    for (const model of [
+      'glm-5.3-flash',
+      'glm-5.3-flashx',
+      'glm-5.3',
+      'chatglm-6b',
+      'unlisted-model',
+      'gpt-5',
+      'claude-sonnet-4-5',
+      'deepseek-r1-distill-llama-70b',
+    ]) {
+      expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: model })).toBe(false);
+    }
+  });
+
+  it('pi_compat custom endpoint: deepseek/deepseek-chat is on for both endpoint APIs', () => {
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'deepseek/deepseek-chat' })).toBe(true);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('openai-completions'), modelId: 'deepseek/deepseek-chat' })).toBe(true);
+  });
+
+  it('pi_compat custom endpoint: GLM vendor paths, multi-segment unverified ids, MiniMax and Claude fail closed', () => {
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'z-ai/glm-5.3-flash' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('openai-completions'), modelId: 'accounts/fireworks/models/deepseek-v3' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'MiniMax-M2.7' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed('anthropic-messages'), modelId: 'claude-sonnet-4-5' })).toBe(false);
+  });
+
+  it('standard Pi connection: deepseek auth provider + a catalog-resolvable verified DeepSeek model is on', () => {
+    // pi/deepseek-v4-pro / deepseek-v4-flash resolve to openai-completions via
+    // the SDK catalog — the real catalog-backed DeepSeek models.
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-v4-pro' })).toBe(true);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'deepseek' }, modelId: 'deepseek-v4-flash' })).toBe(true);
+  });
+
+  it('standard Pi connection: a DeepSeek leaf the SDK catalog cannot resolve fails closed at the interceptor gate', () => {
+    // 'deepseek-chat' is NOT in the @mariozechner/pi-ai catalog for provider
+    // 'deepseek' (only deepseek-v4-pro / deepseek-v4-flash), so the Pi API is
+    // unresolvable and the interceptor gate — which applies to both true and
+    // 'auto' — fails closed, even though the leaf name itself looks verified.
+    expect(resolvePiModelApi({ piAuthProvider: 'deepseek' }, 'pi/deepseek-chat')).toBeUndefined();
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'deepseek' }, modelId: 'pi/deepseek-chat' })).toBe(false);
+  });
+
+  it('standard Pi connection: anthropic / openrouter / zai providers fail closed', () => {
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'anthropic' }, modelId: 'pi/claude-sonnet-4-5' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'openrouter' }, modelId: 'pi/deepseek/deepseek-chat' })).toBe(false);
+    // glm-5.1 DOES resolve to openai-completions in the zai catalog, so this
+    // fails closed via the Step-5 GLM denylist, not an unresolvable API.
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1' })).toBe(false);
+  });
+
+  it('Branch A aligns strictly with resolvePiModelApi: a customEndpoint without an api falls through to Branch B', () => {
+    // resolvePiModelApi only honors customEndpoint when `api` is set; here the
+    // openrouter catalog resolves the model (gate passes), so Branch B — not
+    // Branch A — must decide: provider 'openrouter' is not 'deepseek' → off.
+    expect(resolvePiModelApi({ customEndpoint: { api: undefined }, piAuthProvider: 'openrouter' }, 'deepseek/deepseek-chat')).toBe('openai-completions');
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: { customEndpoint: { api: undefined }, piAuthProvider: 'openrouter' }, modelId: 'deepseek/deepseek-chat' })).toBe(false);
+  });
+
+  it('explicit true overrides the GLM denylist on an interceptor-supported API', () => {
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: managed(), modelId: 'glm-5.3-flash' })).toBe(true);
+    // pi/glm-5.1 resolves via the zai catalog (glm-4.5 itself is not in it,
+    // so `pi/glm-4.5` fails closed at the interceptor gate even with true).
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-5.1' })).toBe(true);
+    expect(resolveContextOnDemandForModel({ setting: true, runtime: { piAuthProvider: 'zai' }, modelId: 'pi/glm-4.5' })).toBe(false);
+  });
+
+  it('malformed model ids fail closed under "auto"', () => {
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: '' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: 'deepseek//chat' })).toBe(false);
+    expect(resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId: 'pi/' })).toBe(false);
+  });
+
+  it('model-id normalization boundaries (customEndpoint under "auto")', () => {
+    // Branch A (custom endpoint) answers after the interceptor gate, so these
+    // expectations are pure Steps 4-6 (normalization / denylist / allowlist).
+    const route = (modelId: string) =>
+      resolveContextOnDemandForModel({ setting: 'auto', runtime: managed(), modelId });
+
+    // On: case-insensitive `pi/` strip + lowercase normalization, 2 segments.
+    expect(route('PI/DeepSeek/DeepSeek-Chat')).toBe(true);
+    // On: digit boundary of the DeepSeek leaf pattern (`deepseek` + digit).
+    expect(route('deepseek2')).toBe(true);
+
+    // Off: only ONE `pi/` transport prefix is stripped — the second `pi`
+    // segment is an unverified vendor, not part of the prefix.
+    expect(route('pi/pi/deepseek')).toBe(false);
+    // Off: empty segments are malformed.
+    expect(route('deepseek-chat/')).toBe(false);
+    expect(route('/deepseek-chat')).toBe(false);
+    // Off: GLM leaf inside an otherwise DeepSeek-shaped path — denylist wins.
+    expect(route('deepseek/glm-5')).toBe(false);
+    // Off: GLM vendor prefix beats a DeepSeek leaf (denylist before allowlist).
+    expect(route('z-ai/deepseek')).toBe(false);
+    expect(route('zhipu/deepseek-chat')).toBe(false);
+    expect(route('zhipuai/deepseek-chat')).toBe(false);
+    // Off: GLM leaf digit boundary (`glm` + digit).
+    expect(route('glm5')).toBe(false);
+    // Off: the DeepSeek leaf must START the leaf segment.
+    expect(route('my-deepseek')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2c. POO-354 — mid-session GLM ↔ DeepSeek switching on one PiAgent instance
+// ---------------------------------------------------------------------------
+
+describe('mid-session model switching under setting "auto" (POO-354)', () => {
+  /** polo-space-style managed runtime: DeepSeek and GLM share one endpoint. */
+  const AUTO_RUNTIME: PiRuntimeModelApiHint = {
+    customEndpoint: { api: 'openai-completions' },
+    piAuthProvider: 'openai',
+    baseUrl: 'http://127.0.0.1:12345/v1',
+  };
+
+  function makeAutoAgent(model: string): PiAgentType {
+    const config = createMockBackendConfig({
+      provider: 'pi' as any,
+      model,
+      isHeadless: true,
+      workspace: createMockWorkspace({ rootPath: '/tmp/pi-on-demand-auto-switch' }),
+    });
+    const agent = new PiAgent(config) as PiAgentType;
+    // Same stubbing contract as makeAgent, but the instance gate runs the REAL
+    // POO-354 router with the setting pinned to 'auto' against the agent's
+    // live model id — only the config READ is pinned (the storage resolution
+    // of 'auto' is covered by the subprocess probes in
+    // system-stable-prefix.test.ts).
+    (agent as unknown as { isOnDemandContextActive: () => boolean }).isOnDemandContextActive = () =>
+      resolveContextOnDemandForModel({ setting: 'auto', runtime: AUTO_RUNTIME, modelId: agent.getModel() });
+    return agent;
+  }
+
+  it('deepseek → glm re-registers without load_tools (header drops), glm → deepseek re-registers with load_tools and keeps the loaded set', () => {
+    const agent = makeAutoAgent('pi/deepseek-chat');
+    // Pretend the subprocess is up so setModel forwards + syncs exactly like
+    // production; send() itself is stubbed by sendLog.
+    (agent as unknown as { subprocess: unknown }).subprocess = {} as never;
+    const sent = sendLog(agent);
+    const gate = agent as unknown as { isOnDemandContextActive: () => boolean };
+
+    // The constructor's cold-start registration ran BEFORE the gate patch, so
+    // its includeLoadTools snapshot reflects a real config read, not our
+    // pinned 'auto'. Establish the DeepSeek-phase baseline explicitly: this
+    // registers WITH load_tools and updates the drift snapshot.
+    (agent as unknown as { sendSessionToolRegistration: () => void }).sendSessionToolRegistration();
+
+    // Tools loaded during the DeepSeek phase (load_tools / mention preload).
+    const deepseekPhaseTools = [`${PREFIX}render_ui`, `${PREFIX}transform_data`];
+    setLoaded(agent, deepseekPhaseTools);
+    expect(gate.isOnDemandContextActive()).toBe(true);
+    const registrationsBaseline = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(registrationsBaseline).toHaveLength(1);
+    expect((registrationsBaseline[0]!.tools as Array<{ name: string }>).map(t => t.name)).toContain(LOAD_TOOLS);
+
+    // Switch to GLM: drift → exactly one re-registration WITHOUT load_tools.
+    agent.setModel('pi/glm-5.3-flash');
+    expect(gate.isOnDemandContextActive()).toBe(false);
+    const registrationsAfterGlm = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(registrationsAfterGlm).toHaveLength(2);
+    const glmNames = (registrationsAfterGlm[1]!.tools as Array<{ name: string }>).map(t => t.name);
+    expect(glmNames).not.toContain(LOAD_TOOLS);
+    // With the gate off, the turn header source (buildSessionToolDefs) drops
+    // load_tools too — chatImpl leaves prompt.activeSessionTools undefined,
+    // so the next prompt carries no activeSessionTools key at all.
+    expect((agent as unknown as { buildSessionToolDefs: () => Array<{ name: string }> }).buildSessionToolDefs().map(d => d.name))
+      .not.toContain(LOAD_TOOLS);
+
+    // Switch back to DeepSeek: drift → exactly one more re-registration WITH
+    // load_tools; the previously loaded session tools survive the GLM gap
+    // (_loadedSessionTools is never wholesale-cleared).
+    agent.setModel('pi/deepseek-chat');
+    expect(gate.isOnDemandContextActive()).toBe(true);
+    const registrations = sent.filter(m => m.type === 'register_tools' && m.scope === 'session');
+    expect(registrations).toHaveLength(3); // baseline + the two flips — no stale extra registrations
+    expect((registrations[2]!.tools as Array<{ name: string }>).map(t => t.name)).toContain(LOAD_TOOLS);
+    expect(getLoaded(agent)).toEqual(deepseekPhaseTools);
+    // Both model changes were forwarded exactly once.
+    expect(sent.filter(m => m.type === 'set_model').map(m => m.model)).toEqual(['pi/glm-5.3-flash', 'pi/deepseek-chat']);
   });
 });
 

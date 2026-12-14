@@ -175,7 +175,7 @@ import { isSessionWorkerExitText, parseError, sessionWorkerExitedError, type Age
 // Centralized PreToolUse pipeline
 import { runPreToolUseChecks, type PreToolUseCheckResult } from './core/pre-tool-use.ts';
 import { getRtkPath } from './core/rtk-detector.ts';
-import { getRtkEnabled, getBrowserToolEnabled, getContextStablePrefixEnabled, getContextOnDemandEnabled } from '../config/storage.ts';
+import { getRtkEnabled, getBrowserToolEnabled, getContextStablePrefixEnabled, getContextOnDemandSetting, type ContextOnDemandSetting } from '../config/storage.ts';
 import type { RtkContext } from './core/rtk-rewrite.ts';
 
 // Workspace slug extraction for skill qualification
@@ -199,6 +199,13 @@ import type { KnownProvider } from '@mariozechner/pi-ai';
 export interface PiRuntimeModelApiHint {
   customEndpoint?: { api?: string } | undefined;
   piAuthProvider?: string | undefined;
+  /**
+   * POO-354: mirrors `BackendRuntimePayload.baseUrl` (managed polo-space
+   * endpoints, pi_compat admin connections). Declared for structural
+   * compatibility; the on-demand router deliberately does NOT consult it —
+   * a custom/managed endpoint is identified by `customEndpoint` alone.
+   */
+  baseUrl?: string | undefined;
 }
 
 /**
@@ -228,6 +235,102 @@ export function resolvePiModelApi(
     // Provider unknown to the SDK catalog — treat as unresolved.
     return undefined;
   }
+}
+
+// ============================================================
+// POO-354 — provider-aware on-demand routing (pure, for unit tests)
+// ============================================================
+
+/** GLM family leaf names: `glm…`, `chatglm…` followed by end/separator/digit
+ * (so `glm-5.3`, `glm5`, `chatglm-6b` match; `glmu` does not). */
+const ON_DEMAND_GLM_LEAF_PATTERN = /^(?:glm|chatglm)(?:$|[-_.\d])/;
+/** Verified-first-party DeepSeek leaf names (`deepseek`, `deepseek-v4-pro`,
+ * `deepseek-reasoner` — but NOT `deepseek-r1-distill-…`, denied separately). */
+const ON_DEMAND_DEEPSEEK_LEAF_PATTERN = /^deepseek(?:$|[-_.\d])/;
+/** Vendor path prefixes that identify the GLM family upstream. */
+const ON_DEMAND_GLM_VENDOR_PREFIXES = ['z-ai', 'zai', 'zhipu', 'zhipuai'];
+
+export interface ResolveContextOnDemandInput {
+  /** The resolved tri-state config value (see getContextOnDemandSetting). */
+  setting: ContextOnDemandSetting;
+  /** Structural slice of the backend runtime payload (null = unknown). */
+  runtime: PiRuntimeModelApiHint | null | undefined;
+  /** The current model id, with or without the `pi/` prefix. */
+  modelId: string;
+}
+
+/**
+ * Decide whether the on-demand context flow (load_tools, stable
+ * `<skill_catalog>`) is active for THIS setting + runtime + model (POO-354).
+ *
+ * Precedence, top to bottom (first match wins):
+ *
+ * 1. Setting gate — `false` disables outright; only `true` / `'auto'` may
+ *    proceed.
+ * 2. Interceptor-API gate (applies to BOTH `true` and `'auto'`) — the model's
+ *    Pi API must be one the request-header filter handles
+ *    (anthropic-messages / openai-completions / openai-responses family).
+ *    Google/Bedrock models and unresolvable APIs fail closed: their requests
+ *    are not intercepted, so unloaded tools would be silently uncallable.
+ * 3. Explicit `true` — the user takes over routing for every interceptor-
+ *    supported model (GLM included); `'auto'` restrictions do not apply.
+ * 4. `'auto'` model normalization — strip the `pi/` prefix, lowercase, split
+ *    on `/`; empty segments (e.g. `deepseek//chat`) are malformed → false.
+ * 5. `'auto'` explicit denylist (beats every provider hint): the GLM family
+ *    by leaf name (`glm…` / `chatglm…`) or vendor prefix (`z-ai`, `zai`,
+ *    `zhipu`, `zhipuai`), and distilled non-first-party variants
+ *    (`…distill…`) — GLM invalidates the prompt cache on mid-turn tool
+ *    expansion (POO-346), distills are not first-party DeepSeek models.
+ * 6. `'auto'` verified allowlist — verified first-party DeepSeek only
+ *    (`deepseek[-_.\d…]` leaf, ≤ 2 path segments, vendor prefix `deepseek`
+ *    or none):
+ *    - Branch A, custom/managed endpoint (`customEndpoint.api` set — covers
+ *      polo-space-* managed connections and `pi_compat` admin connections;
+ *      mirrors resolvePiModelApi's strict `customEndpoint?.api` check):
+ *      the endpoint IS the routing answer, so `piAuthProvider`/`baseUrl` are
+ *      ignored → on iff the model is verified DeepSeek.
+ *    - Branch B, standard Pi connection: requires BOTH the `deepseek` auth
+ *      provider AND a verified DeepSeek model — Anthropic, OpenAI,
+ *      OpenRouter, Fireworks, Groq, Kimi, MiniMax, Xiaomi, Z.ai, Copilot,
+ *      … all fail closed to `false`.
+ */
+export function resolveContextOnDemandForModel(input: ResolveContextOnDemandInput): boolean {
+  // 1. Setting gate.
+  if (input.setting !== true && input.setting !== 'auto') return false;
+
+  // 2. Interceptor-API gate (both `true` and `'auto'`).
+  const api = resolvePiModelApi(input.runtime, input.modelId);
+  if (!isPiApiSupportedByInterceptor(api)) return false;
+
+  // 3. Explicit user override: every interceptor-supported model is on.
+  if (input.setting === true) return true;
+
+  // 4. 'auto' model normalization.
+  const bare = input.modelId.trim().replace(/^pi\//i, '');
+  if (!bare) return false;
+  const normalized = bare.toLowerCase();
+  const rawSegments = normalized.split('/');
+  if (rawSegments.some(s => !s)) return false; // malformed (`deepseek//chat`, leading/trailing '/')
+  const leaf = rawSegments[rawSegments.length - 1]!;
+  const vendorPrefix = rawSegments.length >= 2 ? rawSegments[0] : undefined;
+
+  // 5. 'auto' explicit denylist — GLM family and distilled variants.
+  if (ON_DEMAND_GLM_LEAF_PATTERN.test(leaf)) return false;
+  if (vendorPrefix !== undefined && ON_DEMAND_GLM_VENDOR_PREFIXES.includes(vendorPrefix)) return false;
+  if (leaf.includes('distill')) return false;
+
+  // 6. 'auto' verified allowlist — first-party DeepSeek only.
+  const isVerifiedDeepSeek = rawSegments.length <= 2
+    && ON_DEMAND_DEEPSEEK_LEAF_PATTERN.test(leaf)
+    && (vendorPrefix === undefined || vendorPrefix === 'deepseek');
+  // Branch A: custom/managed endpoint — the endpoint decides the API, so the
+  // auth provider and baseUrl are noise (polo-space-* routes DeepSeek and GLM
+  // alike through `piAuthProvider: 'openai'` on 127.0.0.1). The check mirrors
+  // resolvePiModelApi exactly (`customEndpoint.api` — an api-less endpoint
+  // there falls through to the provider catalog, so Branch A must too).
+  if (Boolean(input.runtime?.customEndpoint?.api)) return isVerifiedDeepSeek;
+  // Branch B: standard Pi connection — provider must be DeepSeek too.
+  return input.runtime?.piAuthProvider === 'deepseek' && isVerifiedDeepSeek;
 }
 
 /**
@@ -2785,24 +2888,22 @@ export class PiAgent extends BaseAgent {
   // ============================================================
 
   /**
-   * Resolve the Pi API of the CURRENT model (customEndpoint first, then the
-   * Pi SDK catalog via the auth provider). Undefined = unresolvable.
-   */
-  private resolveCurrentPiModelApi(): string | undefined {
-    return resolvePiModelApi(getBackendRuntime(this.config), this.getModel());
-  }
-
-  /**
-   * The context-on-demand flow is active only when BOTH the switch is on and
-   * the current model's Pi API is one the request-header filter handles
-   * (anthropic-messages / openai-completions / openai-responses family).
-   * Google/Bedrock models and custom endpoints without an API never activate
-   * it — their requests are not intercepted, so the unloaded tools would be
-   * silently uncallable.
+   * The context-on-demand flow follows the POO-354 provider-aware router: the
+   * tri-state setting (`getContextOnDemandSetting()`) plus the CURRENT
+   * runtime/model. `false` is off outright; `true` covers every interceptor-
+   * supported model; `'auto'` routes per model — verified DeepSeek on, GLM /
+   * distilled variants / unverified providers (Google/Bedrock and endpoints
+   * without an interceptor-supported API never activate it) fail closed —
+   * their requests are not intercepted, so the unloaded tools would be
+   * silently uncallable. Mid-session model switches re-evaluate through the
+   * same registration-drift sync as before.
    */
   protected isOnDemandContextActive(): boolean {
-    return getContextOnDemandEnabled()
-      && isPiApiSupportedByInterceptor(this.resolveCurrentPiModelApi());
+    return resolveContextOnDemandForModel({
+      setting: getContextOnDemandSetting(),
+      runtime: getBackendRuntime(this.config),
+      modelId: this.getModel(),
+    });
   }
 
   protected override supportsOnDemandContext(): boolean {
