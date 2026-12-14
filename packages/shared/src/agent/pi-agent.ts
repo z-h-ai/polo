@@ -150,12 +150,17 @@ import {
   formatInlineToolSchemaEntry,
   unwrapUseToolInvocation,
   buildToolCatalog,
+  // POO-361: metadata-key tolerance for use_tool-dispatched arguments.
+  sessionToolDeclaredKeys,
+  stripUndeclaredPoloAiMetadata,
   type ToolResult as SessionToolResult,
   type OnDemandToolsContext,
   type OnDemandSkillDetail,
 } from '@polo-ai/session-tools-core';
 import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
+// POO-361 (rule 05): session-tool argument rejections land in the diagnostic log.
+import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts';
 import { getPermissionModeDiagnostics } from './mode-manager.ts';
 
 // POO-349 U2b: context-on-demand gating. The interceptor-support predicate
@@ -2463,11 +2468,22 @@ export class PiAgent extends BaseAgent {
     // Zod self-healing gate: validate the inner args against the canonical
     // schema BEFORE executing, and on failure return the retry hint with the
     // tool's compact JSON schema (spike format) WITHOUT executing anything.
+    // POO-361: undeclared Polo AI UI-metadata keys (both spellings) are
+    // stripped from the ROOT level first — the dispatched call goes through
+    // the same tolerance as the direct path; a declared key is business data
+    // and survives (rule 02). Execution below uses the CLEANED args so the
+    // metadata never reaches the tool handler.
     const registryDef = SESSION_TOOL_REGISTRY.get(innerBareName);
+    const dispatchedArgs = registryDef && registryDef.inputSchema
+      ? stripUndeclaredPoloAiMetadata(
+          unwrapped.args ?? {},
+          sessionToolDeclaredKeys(registryDef.inputSchema),
+        )
+      : unwrapped.args;
     if (registryDef && registryDef.inputSchema) {
-      const check = registryDef.inputSchema.safeParse(unwrapped.args);
+      const check = registryDef.inputSchema.safeParse(dispatchedArgs);
       if (!check.success) {
-        const zodMessage = check.error.issues.map(i => i.message).join('; ');
+        const zodMessage = check.error.issues.map(i => `${i.path.map(String).join('.') || 'args'}: ${i.message}`).join('; ');
         // Same live snapshot as the eligibility gate above — the tool passed
         // it, so the def (description + wire schema) is present here.
         const proxyDef = eligibleDefs.find(def => def.name === innerCanonicalName);
@@ -2488,7 +2504,7 @@ export class PiAgent extends BaseAgent {
       // promotion is suppressed: a dispatched call is one-shot — it must not
       // add the tool to the loaded set (the header is the dispatcher's to
       // mutate, never a use_tool call's).
-      const result = await this.executeSessionTool(innerBareName, unwrapped.args, undefined, { suppressSelfHealPromotion: true });
+      const result = await this.executeSessionTool(innerBareName, dispatchedArgs, undefined, { suppressSelfHealPromotion: true });
       respond(result);
     } catch (error) {
       respond({
@@ -2571,6 +2587,12 @@ export class PiAgent extends BaseAgent {
       // the ctx, so a session that leaves the project fence stops resolving
       // immediately. Null factory = the handlers fail closed.
       getProjectContext: () => this.getProjectContext?.() ?? null,
+      // POO-361 (rule 05): a rejected session-tool call lands in the
+      // diagnostic log (and from there in the feedback diag-tail and the
+      // polo-admin client-error mirror). `this._model` is the RUNTIME model —
+      // BaseAgent keeps it current across model-change events — not the
+      // constructor snapshot (`config.model` was only the initial value).
+      onArgsRejected: (info) => reportSessionToolArgsRejected(info, { model: this._model }),
       onPlanSubmitted: (planPath: string) => {
         setLastPlanFilePath(sessionId, planPath);
         this.onPlanSubmitted?.(planPath);
