@@ -40,7 +40,7 @@ import { RequestUserInputArgsSchema, REQUEST_USER_INPUT_OTHER_OPTION_ID } from '
 // POO-349 U2b on-demand loading entry — schema + handler live beside the other
 // handlers; the registry entry below is filtered out by default (see
 // SessionToolFilterOptions.includeLoadTools).
-import { handleLoadTools, LoadToolsArgsSchema, LOAD_TOOLS_TOOL_NAME, summarizeDescription } from './handlers/load-tools.ts';
+import { handleLoadTools, LoadToolsArgsSchema, LOAD_TOOLS_TOOL_NAME, summarizeDescription, isOnDemandResidentBareName, USE_TOOL_TOOL_NAME, USE_TOOL_TOOL_NAME_PREFIXED } from './handlers/load-tools.ts';
 import { handleGoalUpdate } from './handlers/goal-update.ts';
 import { GOAL_UPDATE_TOOL_NAME, GoalUpdateArgsSchema } from './goal-types.ts';
 import { handleUpdatePreferences } from './handlers/update-preferences.ts';
@@ -122,6 +122,35 @@ export { RequestUserInputArgsSchema } from './question-types.ts';
 // POO-349 U2b: re-export the load_tools schema + canonical name so consumers
 // can import everything tool-related from this module too.
 export { LoadToolsArgsSchema, LOAD_TOOLS_TOOL_NAME } from './handlers/load-tools.ts';
+
+// ============================================================
+// use_tool — fixed-header dispatcher entry (POO-356 Plan A Step 3a)
+// ============================================================
+
+// The canonical use_tool names live in handlers/load-tools.ts beside
+// LOAD_TOOLS_TOOL_NAME (this module imports that file; the reverse import
+// would be an initialization cycle) and are re-exported here so tool-related
+// imports resolve from this module too — same pattern as the LoadToolsArgsSchema
+// re-export above.
+export { USE_TOOL_TOOL_NAME, USE_TOOL_TOOL_NAME_PREFIXED } from './handlers/load-tools.ts';
+
+/**
+ * Canonical use_tool input schema. Field descriptions are byte-identical to
+ * the POO-355 dispatcher spike (`glm-dispatcher-spike.ts` USE_TOOL_DEF), which
+ * is the validated model-facing contract this entry productionizes.
+ */
+export const UseToolSchema = z.object({
+  name: z
+    .string()
+    .min(1)
+    .describe(
+      'Exact session tool name from <tool_catalog> (bare like "mermaid_validate" or prefixed like "mcp__session__mermaid_validate").'
+    ),
+  arguments: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe('JSON object matching the target tool inputSchema returned by load_tools.'),
+});
 
 export const CallLlmSchema = z.object({
   prompt: z.string().describe('Instructions for the LLM'),
@@ -921,6 +950,10 @@ Call this when the tool you need is listed in <tool_catalog> but missing from yo
 - \`query\`: keyword search over this turn's catalog; at most 5 matching tools are activated automatically, extra matches are listed for a precise \`tools\` follow-up.
 - If you expect to need several catalog tools this turn, batch them into ONE load_tools call BEFORE reading large files.`,
 
+  // POO-356 Plan A Step 3a — byte-identical to the POO-355 dispatcher spike's
+  // USE_TOOL_DEF.description (the validated model-facing contract).
+  use_tool: `Invoke any session tool listed in <tool_catalog> by name. Call mcp__session__load_tools first if you have not seen its input JSON Schema in this session.`,
+
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.
 
 **When to call it:**
@@ -1415,6 +1448,27 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // library (grant → streaming PUT → complete per file). Gated by
   // allowProjectContext and blocked in safe mode like install_project_skill.
   { name: UPLOAD_PROJECT_FILES_TOOL_NAME, description: TOOL_DESCRIPTIONS.upload_project_files, inputSchema: UploadProjectFilesArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleUploadProjectFiles },
+  // POO-356 Plan A Step 3a: the use_tool dispatcher entry — the ONE invocation
+  // gate for on-demand tools delivered without a header mutation. Registered
+  // ONLY when the caller passes includeUseTool: true (wired in the Pi host to
+  // the on-demand flow; every other consumer — the Claude adapter first among
+  // them — keeps the default false so its tool set is byte-for-byte
+  // unchanged). Handler is null: the host unwraps { name, arguments } and
+  // re-routes into the inner tool's own execution path, so every capability
+  // gate and backend branch stays in exactly one place. safeMode 'block' is
+  // FAIL-CLOSED: the dispatcher itself must never be blanket-allowed by a
+  // safe-mode allowlist — permission parity is enforced by unwrapping and
+  // re-classifying the INNER tool (see shouldAllowToolInMode), so a blanket
+  // 'allow' here would bypass the inner tool's real classification.
+  {
+    name: USE_TOOL_TOOL_NAME,
+    description: TOOL_DESCRIPTIONS.use_tool,
+    inputSchema: UseToolSchema,
+    executionMode: 'backend',
+    safeMode: 'block',
+    readOnly: false,
+    handler: null,
+  },
 ];
 
 export interface SessionToolFilterOptions {
@@ -1491,6 +1545,16 @@ export interface SessionToolFilterOptions {
    * Pi side (switching the toggle or the model re-registers the toolset).
    */
   includeLoadTools?: boolean;
+  /**
+   * POO-356 Plan A Step 3a: register the use_tool dispatcher entry — the
+   * invocation gate for on-demand tools that are delivered WITHOUT mutating
+   * the request header. Same discipline as includeLoadTools: ONLY hosts that
+   * arm the dispatcher set this; the default false keeps every existing
+   * consumer's tool set byte-for-byte unchanged (the Claude adapter never
+   * passes it). Rides the same registration-drift detection as
+   * includeLoadTools on the Pi side.
+   */
+  includeUseTool?: boolean;
 }
 
 /**
@@ -1508,6 +1572,7 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowProjectContext = options?.allowProjectContext ?? false;
   const allowHostTools = options?.allowHostTools ?? false;
   const includeLoadTools = options?.includeLoadTools ?? false;
+  const includeUseTool = options?.includeUseTool ?? false;
 
   return SESSION_TOOL_DEFS.filter(def => {
     if (!includeDeveloperFeedback && def.name === 'send_developer_feedback') {
@@ -1516,6 +1581,11 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     // POO-349 U2b: the load_tools entry stays hidden unless the caller
     // explicitly opted into context-on-demand loading.
     if (!includeLoadTools && def.name === LOAD_TOOLS_TOOL_NAME) {
+      return false;
+    }
+    // POO-356 Step 3a: the use_tool dispatcher entry stays hidden unless the
+    // caller explicitly armed it — same fail-closed default as load_tools.
+    if (!includeUseTool && def.name === USE_TOOL_TOOL_NAME) {
       return false;
     }
     if (!allowRequestUserInput && def.name === 'request_user_input') {
@@ -1674,6 +1744,7 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowProjectContext?: boolean;
   allowHostTools?: boolean;
   includeLoadTools?: boolean;
+  includeUseTool?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -1686,6 +1757,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowProjectContext: opts?.allowProjectContext,
     allowHostTools: opts?.allowHostTools,
     includeLoadTools: opts?.includeLoadTools,
+    includeUseTool: opts?.includeUseTool,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 
@@ -1710,11 +1782,35 @@ export function getToolDefsAsJsonSchema(opts?: {
 // On-Demand Tool Catalog (POO-349 U2b)
 // ============================================================
 
-/** Resident tools that never appear in the on-demand catalog (always active). */
+/**
+ * Resident tools that never appear in the on-demand catalog (always active).
+ * POO-356 Step 3a: the FULL resident set (this pair PLUS the use_tool
+ * dispatcher entry) is `isOnDemandResidentBareName` in handlers/load-tools.ts —
+ * keep the two in sync (tests pin the containment); this constant is kept at
+ * its historical two members so header resident-core assembly and promotion
+ * bookkeeping behave exactly as before.
+ */
 export const ON_DEMAND_RESIDENT_TOOL_NAMES: ReadonlySet<string> = new Set([
   LOAD_TOOLS_TOOL_NAME,
   'request_user_input',
 ]);
+
+/**
+ * POO-356 Plan A Step 3a: the FULL resident bare-name predicate of the
+ * on-demand flow — the two ON_DEMAND_RESIDENT_TOOL_NAMES members plus the
+ * use_tool dispatcher entry. use_tool is resident in the dispatcher sense: it
+ * is always invocable by name once the dispatcher is armed, it must never be
+ * listed in `<tool_catalog>`, never delivered by load_tools, and never
+ * counted into the loaded/header set. Deliberately a HELPER instead of a new
+ * ON_DEMAND_RESIDENT_TOOL_NAMES member so every existing consumer of that
+ * constant (header resident-core assembly, promotion bookkeeping, tests that
+ * pin its contents) keeps its exact previous behavior.
+ *
+ * Lives in handlers/load-tools.ts (not here) beside summarizeDescription: this
+ * module already imports that file, and a back-import would create an
+ * initialization cycle (ON_DEMAND_RESIDENT_TOOL_NAMES reads LOAD_TOOLS_TOOL_NAME
+ * at module-evaluation time).
+ */
 
 /**
  * Build the `<tool_catalog>` index block appended to the system prompt of a
@@ -1723,8 +1819,9 @@ export const ON_DEMAND_RESIDENT_TOOL_NAMES: ReadonlySet<string> = new Set([
  * - One stable line per tool: `- <name>: <first-sentence description>` (the
  *   description is truncated to a one-liner; the full schema only reaches the
  *   model after an explicit load_tools call).
- * - Resident tools (`load_tools`, `request_user_input`) and `excludeNames`
- *   are filtered out — they are always active, never loadable.
+ * - Resident tools (`load_tools`, `request_user_input` and — POO-356 Step 3a —
+ *   the `use_tool` dispatcher entry) and `excludeNames` are filtered out —
+ *   they are always active, never loadable.
  * - Sorted by tool name in locale-independent code-point order so the block
  *   stays byte-stable across turns regardless of input order.
  * - Returns '' when nothing remains after filtering (no on-demand tools this
@@ -1734,9 +1831,9 @@ export function buildToolCatalog(
   defs: ReadonlyArray<{ name: string; description: string }>,
   options?: { excludeNames?: readonly string[] },
 ): string {
-  const exclude = new Set([...ON_DEMAND_RESIDENT_TOOL_NAMES, ...(options?.excludeNames ?? [])]);
+  const excludeNames = options?.excludeNames ?? [];
   const entries = defs
-    .filter(def => !exclude.has(def.name))
+    .filter(def => !isOnDemandResidentBareName(def.name) && !excludeNames.includes(def.name))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   if (entries.length === 0) return '';
 

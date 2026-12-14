@@ -338,6 +338,11 @@ export {
   LOAD_TOOLS_QUERY_AUTO_ACTIVATE_LIMIT,
   SESSION_TOOL_NAME_PREFIX,
   LoadToolsArgsSchema,
+  // POO-356 Plan A Step 3a: resident bare-name predicate + inline-schema
+  // delivery formatting (dispatcher mode). The use_tool canonical names are
+  // exported from the tool-defs block below (re-exported there).
+  isOnDemandResidentBareName,
+  formatInlineToolSchemaEntry,
   // Goal Update (POO-134 structured goal reporting)
   handleGoalUpdate,
   // Project Context (POO-196 shared project file area; POO-215 distillation)
@@ -377,6 +382,10 @@ export type {
   SendDeveloperFeedbackArgs,
   LoadToolsArgs,
 } from './handlers/index.ts';
+
+// use_tool dispatcher entry unwrapping (POO-356 Plan A Step 3a)
+export { unwrapUseToolInvocation } from './use-tool.ts';
+export type { UseToolUnwrapResult } from './use-tool.ts';
 
 // Tool definitions — single source of truth
 export {
@@ -436,6 +445,10 @@ export {
   // POO-349 U2b on-demand tool catalog
   buildToolCatalog,
   ON_DEMAND_RESIDENT_TOOL_NAMES,
+  // POO-356 Plan A Step 3a: use_tool dispatcher entry
+  USE_TOOL_TOOL_NAME,
+  USE_TOOL_TOOL_NAME_PREFIXED,
+  UseToolSchema,
 } from './tool-defs.ts';
 
 // POO-104 GenUI component catalog seam (§5.7): model-side index, dynamic
