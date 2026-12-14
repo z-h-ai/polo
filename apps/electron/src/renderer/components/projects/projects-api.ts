@@ -6,7 +6,7 @@ import type {
   PmPersonalScopeInput,
   PmUpdateProjectInput,
   PmUpdateProjectInputR2,
-  ProjectSummary,
+  ProjectSummaryWithOptionalPolicy,
 } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import type { LightweightProjectInput } from './projects-bus'
@@ -107,9 +107,10 @@ export function personalScope(accountId: string, productSpaceId: string): PmPers
  * explicitly (never a blind spread of the union). */
 export type PmProjectCommandScope = PmOrganizationScopeInput | PmPersonalScopeInput
 
-/** A wire project row of either shape (POO-269 U7a): the r1 enterprise
- * summary or the r2 personal summary. */
-export type WireProjectSummary = ProjectSummary | PersonalProjectSummary
+/** A wire project row of either shape (POO-269 U7a): the r1/r3 enterprise
+ * summary (POL-379: `fileEditPolicy` present on an r3 answer, absent on an
+ * old backend's r1) or the r2 personal summary. */
+export type WireProjectSummary = ProjectSummaryWithOptionalPolicy | PersonalProjectSummary
 
 /**
  * POO-269 D11 — the ONE normalization a wire project row passes through on
@@ -129,6 +130,13 @@ export function toLightweightProjectInput(project: WireProjectSummary, productSp
     ...(project.instructions ? { instructions: project.instructions } : {}),
     ...('organizationEnterpriseId' in project && project.organizationEnterpriseId
       ? { organizationEnterpriseId: project.organizationEnterpriseId }
+      : {}),
+    // POL-379 (POO-358): an r3 answer carries the project's file edit
+    // policy; an r1 answer (old backend) has no key — normalized to `null`
+    // so consumers read one honest "unknown" value instead of `undefined`
+    // ambiguity with the personal rows (which never carry the key at all).
+    ...('fileEditPolicy' in project
+      ? { fileEditPolicy: project.fileEditPolicy ?? null }
       : {}),
     myRole: project.myRole,
   }

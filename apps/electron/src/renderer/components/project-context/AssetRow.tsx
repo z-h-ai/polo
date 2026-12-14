@@ -327,8 +327,13 @@ export function AssetRow({
             )}
             {/* POO-215 U5: the per-file retry behind a failed version — the
                 admin re-queues exactly this asset's CURRENT version (every
-                member now may, D4; re-checked server-side). */}
-            {onIndexRetry && asset.current.processing === 'failed' && (
+                member now may, D4; re-checked server-side).
+                POO-358 review fix (B2): the entry rides the WRITE permission
+                like every other mutation affordance — `canIndexRetry` gates
+                it (the library passes canShare), so a read-only viewer's
+                failed row offers re-check/versions only, never a retry that
+                can only answer pc_forbidden. */}
+            {onIndexRetry && canIndexRetry && asset.current.processing === 'failed' && (
               <StyledDropdownMenuItem onClick={() => onIndexRetry(asset)} data-testid={`pc-asset-action-index-retry-${asset.id}`}>
                 <Icons.RotateCcw className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.indexRetry')}</span>

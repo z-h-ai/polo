@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { PmProjectScopeInput, ProjectMember, ProjectRole } from '@polo-ai/shared/protocol'
+import type { PmProjectScopeInput, ProjectAssignableRole, ProjectMember, ProjectRole } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { memberActionErrorKey } from '../projects/projects-api'
 
@@ -99,6 +99,10 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
     return state.errorKey ? null : (viewerRoleHint ?? null)
   }, [scope, viewerRoleHint, state.errorKey, state.items])
 
+  // POL-379 two-tier (POO-358): management authority is the manager tier.
+  // The `owner` comparison stays as belt-and-braces for a legacy literal that
+  // could still ride an old cached wire answer; the DISPLAYED vocabulary is
+  // manager/member only (the panel's word list).
   const canManage = viewerRole === 'owner' || viewerRole === 'manager'
   const lostAccess = state.errorKey === 'projectMembers.error.forbidden'
 
@@ -129,8 +133,9 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
 
   /** pm:addProjectMembers — bulk pick from the organization roster. The
    * response is the fresh member list; on success it REPLACES the state (no
-   * optimistic merge, no client-side membership arithmetic). */
-  const addMembers = useCallback(async (accountIds: readonly string[], role: ProjectRole): Promise<MemberMutationOutcome> => {
+   * optimistic merge, no client-side membership arithmetic). POL-379: the
+   * granted role is the two-tier vocabulary (manager|member) only. */
+  const addMembers = useCallback(async (accountIds: readonly string[], role: ProjectAssignableRole): Promise<MemberMutationOutcome> => {
     if (!scope || accountIds.length === 0) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
     setState(previous => ({ ...previous, mutating: true }))
@@ -149,8 +154,9 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
     }
   }, [scope])
 
-  /** pm:updateProjectMember — a role change answers the fresh member row. */
-  const updateMemberRole = useCallback(async (targetAccountId: string, role: ProjectRole): Promise<MemberMutationOutcome> => {
+  /** pm:updateProjectMember — a role change answers the fresh member row
+   * (POL-379: the target role is manager|member only). */
+  const updateMemberRole = useCallback(async (targetAccountId: string, role: ProjectAssignableRole): Promise<MemberMutationOutcome> => {
     if (!scope) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
     setState(previous => ({ ...previous, mutating: true }))

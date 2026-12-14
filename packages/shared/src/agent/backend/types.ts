@@ -869,6 +869,14 @@ export interface AgentBackend {
   attachSessionFolderMemory(memory: import('../core/local-access-scope.ts').FolderMemory): void;
 
   /**
+   * POO-358 (POL-379): per-turn capability flag — whether this turn may WRITE
+   * the project's files & facts. Gates ONLY `upload_project_files` and
+   * `project_context_suggest` visibility; search/read/inspect stay. The
+   * probe-failure path answers true (the admin re-judges every call).
+   */
+  projectFilesWritable: boolean;
+
+  /**
    * Agent-native LLM query (also the call_llm transport). POO-134 uses it with
    * `isolation: 'no-tools'` for the independent completion verification — a
    * bare completion with no tools, MCP servers or settings.

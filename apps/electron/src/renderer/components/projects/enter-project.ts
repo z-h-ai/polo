@@ -346,6 +346,11 @@ export async function enterProjectLightweight(accountId: string, project: Lightw
     ...(project.organizationEnterpriseId !== undefined
       ? { organizationEnterpriseId: project.organizationEnterpriseId }
       : {}),
+    // POL-379 (POO-358): the policy rides the tab payload (可空) — an r1 row's
+    // `null` stays null (explicitly unknown), an absent key stays absent.
+    ...(project.fileEditPolicy !== undefined
+      ? { fileEditPolicy: project.fileEditPolicy }
+      : {}),
     organizationProductSpaceId: project.organizationProductSpaceId,
     myRole: project.myRole,
   })

@@ -84,6 +84,51 @@ describe('project_context tool gating (fail closed)', () => {
     }
   });
 
+  // POO-358 (POL-379 rule 17): the project WRITE tools (upload_project_files
+  // / project_context_suggest) hide on a restricted turn; search/read stay;
+  // the default (flag absent) keeps every consumer's tool set unchanged.
+  it('projectFilesWritable:false hides ONLY upload_project_files and project_context_suggest', () => {
+    const writable = getSessionToolNames({ allowProjectContext: true });
+    const restricted = getSessionToolNames({ allowProjectContext: true, projectFilesWritable: false });
+    expect(restricted.has('upload_project_files')).toBe(false);
+    expect(restricted.has('project_context_suggest')).toBe(false);
+    // Reading tools (and the rest of the project surface) stay.
+    expect(restricted.has('project_context_search')).toBe(true);
+    expect(restricted.has('project_context_read')).toBe(true);
+    expect(restricted.has('inspect_project_skill')).toBe(true);
+    // Out of scope by adjudication: the skill/prompt proposals are NOT
+    // gated by the write flag this round.
+    expect(restricted.has('propose_project_skill')).toBe(true);
+    expect(restricted.has('propose_project_prompt')).toBe(true);
+    expect(restricted.has('install_project_skill')).toBe(true);
+    // Exactly the two write tools left.
+    const removed = [...writable].filter(name => !restricted.has(name));
+    expect(removed.sort()).toEqual(['project_context_suggest', 'upload_project_files']);
+  });
+
+  it('projectFilesWritable defaults to true (absent flag keeps the previous tool set)', () => {
+    const withFlag = getSessionToolNames({ allowProjectContext: true, projectFilesWritable: true });
+    const withoutFlag = getSessionToolNames({ allowProjectContext: true });
+    expect(withFlag.has('upload_project_files')).toBe(true);
+    expect(withoutFlag.has('upload_project_files')).toBe(true);
+    expect([...withFlag].sort()).toEqual([...withoutFlag].sort());
+  });
+
+  it('the write gate never resurrects tools on a non-project turn', () => {
+    const restricted = getSessionToolNames({ allowProjectContext: false, projectFilesWritable: false });
+    expect(restricted.has('upload_project_files')).toBe(false);
+    expect(restricted.has('project_context_suggest')).toBe(false);
+    expect(restricted.has('project_context_search')).toBe(false);
+  });
+
+  it('json schema conversion respects the projectFilesWritable filter (proxy mirror)', () => {
+    const defs = getToolDefsAsJsonSchema({ prefix: 'mcp__session__', allowProjectContext: true, projectFilesWritable: false });
+    const names = defs.map(def => def.name);
+    expect(names).not.toContain('mcp__session__upload_project_files');
+    expect(names).not.toContain('mcp__session__project_context_suggest');
+    expect(names).toContain('mcp__session__project_context_search');
+  });
+
   it('both tools exist in the canonical registry with metadata', () => {
     for (const name of ['project_context_search', 'project_context_read']) {
       const def = SESSION_TOOL_DEFS.find(d => d.name === name);

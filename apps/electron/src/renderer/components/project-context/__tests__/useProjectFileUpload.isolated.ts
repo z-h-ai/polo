@@ -70,6 +70,9 @@ const {
   getUploadStatusVersion,
 } = await import('../useProjectFileUpload')
 const { basenameOfPath } = await import('../asset-upload-prep')
+// POO-358 × POO-367 integration test imports: the classifier hand-off and
+// the shared capability store the refetch writes through.
+const { isPcError, refetchProjectCapabilities, resetProjectCapabilitiesCacheForTests } = await import('../useProjectAssets')
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 async function until(predicate: () => boolean, maxTicks = 400): Promise<void> {
@@ -116,7 +119,11 @@ interface Harness {
   viewedAssetIds: string[]
 }
 
-function mountHarness(input: { projectId: string; scope?: { workspaceId: string; productSpaceId: string; projectId: string } | null } = { projectId: 'pj-t' }): Harness {
+function mountHarness(input: {
+  projectId: string
+  scope?: { workspaceId: string; productSpaceId: string; projectId: string } | null
+  onWriteForbidden?: (error: unknown, fallbackKey: string) => Promise<string>
+} = { projectId: 'pj-t' }): Harness {
   const scope = input.scope === undefined
     ? { workspaceId: 'ws-pc', productSpaceId: 'ps-1', projectId: input.projectId }
     : input.scope
@@ -137,6 +144,7 @@ function mountHarness(input: { projectId: string; scope?: { workspaceId: string;
       onViewAsset: (assetId: string) => {
         harness.viewedAssetIds.push(assetId)
       },
+      onWriteForbidden: input.onWriteForbidden,
     })
     return null
   }
@@ -582,5 +590,48 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
     expect(errorToast?.message).toContain(String(i18n.t('projectContext.saveToProject.readFailed')))
     // No half state.
     expect(getUploadStatus('pj-readfail', 'file:relative/方案.md')).toBeNull()
+  })
+
+  it('POO-358 × POO-367: a pc_forbidden upload rides the host classifier — judged policy copy + capability refetch (翻面)', async () => {
+    // The inline stand-in for ChatPage's classifier: the same judgment shape
+    // (pc_forbidden → invalidate + await the refreshed verdict → the precise
+    // policy key for member+!canShare), the plumbing under test being the
+    // hook's hand-over and the judged key reaching the toast.
+    const harness = mountHarness({
+      projectId: 'pj-refusal',
+      onWriteForbidden: async (error, fallbackKey) => {
+        if (!isPcError(error, 'pc_forbidden')) return fallbackKey
+        const refreshed = await refetchProjectCapabilities({ workspaceId: 'ws-pc', productSpaceId: 'ps-1', projectId: 'pj-refusal' })
+        if (refreshed?.role === 'member' && refreshed?.canShare === false) {
+          return 'projectContext.errors.fileEditPolicyForbidden'
+        }
+        return fallbackKey
+      },
+    })
+    // Count the capabilities reads: the flow's own prepare call (#1) plus the
+    // classifier's post-refusal refetch (#2 — the shared-store write-through
+    // that flips the entries via the gate hook in production).
+    let capabilitiesReads = 0
+    Object.defineProperty(window.electronAPI, 'pcListCapabilities', {
+      configurable: true,
+      value: async () => {
+        capabilitiesReads += 1
+        return { featureEnabled: true, limits: { maxUploadBytes: 10 * 1024 * 1024 }, role: 'member', canShare: false }
+      },
+    })
+    harness.uploadScripts = [Object.assign(new Error('policy refuses'), { code: 'pc_forbidden' })]
+    const outcome = await harness.controller.uploadFile({ filePath: '/tmp/被拒文件.md' })
+    expect(outcome.status).toBe('failed')
+    expect((outcome as { errorKey: string }).errorKey).toBe('projectContext.errors.fileEditPolicyForbidden')
+    // The failure toast carries the JUDGED copy (仅管理员可编辑), not the
+    // generic forbidden table.
+    const errorToast = toastCalls.find((call) => call.method === 'error')
+    expect(errorToast?.message).toContain(String(i18n.t('projectContext.errors.fileEditPolicyForbidden')))
+    expect(errorToast?.message).not.toContain(String(i18n.t('projectContext.errors.forbidden')))
+    // The refusal refetched the capability answer (invalidate + await)…
+    expect(capabilitiesReads).toBe(2)
+    // …and no half state survives.
+    expect(getUploadStatus('pj-refusal', 'file:/tmp/被拒文件.md')).toBeNull()
+    resetProjectCapabilitiesCacheForTests()
   })
 })

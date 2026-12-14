@@ -424,6 +424,18 @@ export interface UseProjectFileUploadOptions {
   sessionId: string
   /** 「去文件页查看」navigation: opens the files view highlighting the asset. */
   onViewAsset?: (assetId: string) => void
+  /**
+   * POO-358 × POO-367 merge integration: the host's write-refusal classifier
+   * (the same judgment the files page applies to its own upload/replace
+   * writes). A `pc_forbidden` WRITE failure is handed over with the caller's
+   * fallback key; the classifier invalidates the shared capability store
+   * unconditionally, AWAITS the refreshed answer (the write-through flips
+   * these very entries via the gate hook), and returns the judged copy key —
+   * the precise 仅管理员可编辑 text only for member+!canShare on a writable
+   * space, else the fallback. Absent/omitted → the fallback key is used
+   * unchanged (the pre-integration posture).
+   */
+  onWriteForbidden?: (error: unknown, fallbackKey: string) => Promise<string>
 }
 
 export interface UseProjectFileUploadResult {
@@ -450,7 +462,7 @@ interface ConflictGate {
   resolve: (choice: ConflictChoice) => void
 }
 
-export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProjectFileUploadOptions): UseProjectFileUploadResult {
+export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteForbidden }: UseProjectFileUploadOptions): UseProjectFileUploadResult {
   const { t } = useTranslation()
   const [naming, setNaming] = React.useState<NamingDialogState | null>(null)
   const [conflict, setConflict] = React.useState<ConflictDialogState | null>(null)
@@ -463,6 +475,8 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
   sessionIdRef.current = sessionId
   const onViewAssetRef = React.useRef(onViewAsset)
   onViewAssetRef.current = onViewAsset
+  const onWriteForbiddenRef = React.useRef(onWriteForbidden)
+  onWriteForbiddenRef.current = onWriteForbidden
   const tRef = React.useRef(t)
   tRef.current = t
   const namingRef = React.useRef(naming)
@@ -639,9 +653,16 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset }: UseProje
       failUploadStatus(projectId, originKey)
       // P3: a local read failure has no「重新选择」exit on this entry — the
       // honest copy points at the file still existing + the retry action.
-      const errorKey = error instanceof AssetUploadPrepError && error.failure === 'read_failed'
+      // POO-358 × POO-367: a pc_forbidden write rides the host's classifier
+      // (invalidate + await the refreshed verdict; the judged policy copy for
+      // member+!canShare on a writable space) — the same precise copy + 翻面
+      // treatment as the files page's own upload/replace refusals.
+      const fallbackKey = error instanceof AssetUploadPrepError && error.failure === 'read_failed'
         ? 'projectContext.saveToProject.readFailed'
         : projectContextUploadErrorKey(error)
+      const errorKey = onWriteForbiddenRef.current
+        ? await onWriteForbiddenRef.current(error, fallbackKey)
+        : fallbackKey
       const currentT = tRef.current
       toast.error(currentT('projectContext.saveToProject.toast.failed', {
         name,

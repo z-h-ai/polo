@@ -48,6 +48,7 @@ import { createSaveToProjectEntryActions, resolveSaveToProjectUploadPath } from 
 import { useProjectShareCapability } from '@/components/project-context/useProjectShareCapability'
 import { SaveToProjectProvider } from '@polo-ai/ui'
 import { useDistillEntries } from '@/components/project-context/useDistillEntries'
+import { convergeProjectCapabilities, isPcError, refetchProjectCapabilities, useProjectCapabilities } from '@/components/project-context/useProjectAssets'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
@@ -422,10 +423,50 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     && (activeProductSpace?.kind === 'enterprise' || activeProductSpace?.kind === 'personal')
   const projectScope = React.useMemo(() => (
     isProjectSession && activeWorkspaceId && sessionProductSpaceId && sessionProjectId
-      ? { workspaceId: activeWorkspaceId, productSpaceId: sessionProductSpaceId, projectId: sessionProjectId }
+      ? {
+        workspaceId: activeWorkspaceId,
+        productSpaceId: sessionProductSpaceId,
+        projectId: sessionProjectId,
+        // POO-358 review fix (m1): the account id partitions the shared
+        // capability store — an account switch never adopts the previous
+        // account's still-fresh verdict.
+        accountId: productSpace?.accountId,
+      }
       : null
-  ), [isProjectSession, activeWorkspaceId, sessionProductSpaceId, sessionProjectId])
+  ), [isProjectSession, activeWorkspaceId, sessionProductSpaceId, sessionProjectId, productSpace?.accountId])
   const showProjectTabs = isProjectSession && projectScope !== null
+  // POO-358 (POL-379 rule 11): `canShare` is「我现在可以写项目文件与事实」
+  // and now gates the CONVERSATION's write entries too. The read rides the
+  // SAME shared per-project capability store the file page uses (one wire
+  // call; a completion — here or on the file page — is written through to
+  // every mounted instance of the same project, so the two surfaces converge
+  // without timers).
+  // POO-358 review note (M1, PFC-10, round 2): the project pane activating
+  // never forces a refresh; a session SEND only CONVERGES (converge
+  // ProjectCapabilities at the send site below): a TTL-fresh answer costs no
+  // wire call, a stale/invalidated one re-reads — that is exactly rule 20's
+  // 「发送下一条消息即按新策略呈现」. Otherwise the freshness paths are the
+  // 60s TTL, an explicit refetch and the invalidation triggers (a
+  // pc_forbidden write anywhere on the surface, or the settings save
+  // broadcast): a policy flip lands on this page through the store's
+  // write-through notification instead of a per-activation wire read.
+  const projectCapabilities = useProjectCapabilities({ scope: projectScope, enabled: showProjectTabs })
+  const projectCanShare = projectCapabilities.capabilities?.canShare ?? false
+  // POO-358 review fix (M2): the historical distill card's writeDisabled face
+  // is decided ONLY by an explicit capability verdict — enterprise space +
+  // loaded answer + role member + the server's own !canShare. Loading,
+  // failure, a personal space and the everyone policy all keep the card
+  // writable (the old `!projectShareEnabled` face disabled it while the
+  // capabilities were still loading or had failed).
+  // Round 2 (N1): a READ-ONLY enterprise space is excluded — its members
+  // keep the space-wide 只读 copy; labeling them 仅管理员可编辑 would name
+  // the wrong remedy.
+  const projectDistillWriteDisabled = showProjectTabs
+    && activeProductSpace?.kind === 'enterprise'
+    && activeProductSpace?.accessMode !== 'read_only'
+    && projectCapabilities.capabilityState === 'ok'
+    && projectCapabilities.capabilities?.role === 'member'
+    && projectCapabilities.capabilities?.canShare === false
   // POO-196 R3 (P8/D8): the members PANEL is project-level and shared by BOTH
   // ChatPage branches (with-messages and skeleton). The host hook owns the
   // open state, the push/drawer form factor (lane measurement + tool-pane
@@ -983,6 +1024,33 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       console.error('Failed to open the fact entry preview tab:', error)
     })
   }, [sessionId, projectScope])
+  // POO-358 × POO-367 semantic integration: the conversation upload entries'
+  // write-refusal classifier — the SAME judgment the files page applies to
+  // its own upload/batch/replace refusals (PFC-09): a `pc_forbidden` WRITE
+  // invalidates the shared capability store unconditionally and AWAITS the
+  // refreshed answer; the copy names the 仅管理员可编辑 policy ONLY when the
+  // NEW verdict says member+!canShare on a writable (non-personal,
+  // non-read-only) space; everything else keeps the caller's fallback. The
+  // awaited refetch's write-through also flips the entries themselves (the
+  // gate hook above rides the same store) — one refusal re-judges the whole
+  // surface.
+  const saveToProjectScopeRef = React.useRef(projectScope)
+  saveToProjectScopeRef.current = projectScope
+  const saveToProjectIsPersonalRef = React.useRef(activeProductSpace?.kind === 'personal')
+  saveToProjectIsPersonalRef.current = activeProductSpace?.kind === 'personal'
+  const saveToProjectAccessModeRef = React.useRef(activeProductSpace?.accessMode ?? null)
+  saveToProjectAccessModeRef.current = activeProductSpace?.accessMode ?? null
+  const saveToProjectWriteRefusalCopyKey = React.useCallback(async (error: unknown, fallbackKey: string): Promise<string> => {
+    if (!isPcError(error, 'pc_forbidden')) return fallbackKey
+    const refreshed = await refetchProjectCapabilities(saveToProjectScopeRef.current)
+    if (!saveToProjectIsPersonalRef.current
+      && saveToProjectAccessModeRef.current !== 'read_only'
+      && refreshed?.role === 'member'
+      && refreshed?.canShare === false) {
+      return 'projectContext.errors.fileEditPolicyForbidden'
+    }
+    return fallbackKey
+  }, [])
   // POO-367 unit 1/3: the「保存到项目文件」upload controller — one instance
   // per chat page. It owns the dedupe/conflict/upload flow, the Q4-A + Q5-A
   // dialog states (rendered by SaveToProjectDialogs at the page level) and
@@ -994,6 +1062,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     // Q6-B 「去文件页查看」: reuse the POO-215 「参考了」 jump (opens the
     // files view with the row highlighted); the conversation stays put.
     onViewAsset: handleOpenProjectAsset,
+    // POO-358 × POO-367: upload refusals get the files page's judged policy
+    // copy + the shared-store invalidation (see the classifier below).
+    onWriteForbidden: saveToProjectWriteRefusalCopyKey,
   })
   // POO-367 unit 2/3: the provider-side gate is decided ONCE here — project
   // session (`showProjectTabs`) AND write capability (`canShare`) — and the
@@ -1436,6 +1507,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   inputStatusBanner={inputStatusBanner}
                   compactMode={!!isCompactMode}
                   projectComposer={showProjectTabs}
+                  distillWriteDisabled={projectDistillWriteDisabled}
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
@@ -1524,6 +1596,13 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   // U11: an ACCEPTED send consumes this conversation's
                   // blocked-send notice marker — the guidance did its job.
                   clearSendNotice(session.id)
+                  // POO-358 review round 2 (M1 残留, rule 20): converge the
+                  // project's capability answer at the turn boundary —
+                  // fire-and-forget, and only a STALE/invalidated answer
+                  // re-reads (a TTL-fresh one costs no wire call), so
+                  // 「发送下一条消息即按新策略呈现」 without a forced
+                  // per-send refresh.
+                  if (projectScope) void convergeProjectCapabilities(projectScope)
                   onSendMessage(session.id, message, attachments, skillSlugs, undefined, elementReferences, projectAssetRefs)
                 }
               }}
@@ -1573,6 +1652,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               inputStatusBanner={inputStatusBanner}
               compactMode={!!isCompactMode}
               projectComposer={showProjectTabs}
+              distillWriteDisabled={projectDistillWriteDisabled}
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}

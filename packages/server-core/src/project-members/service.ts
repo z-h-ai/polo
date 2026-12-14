@@ -17,7 +17,7 @@ import type {
   ListOrganizationColleaguesResponse,
   ListPersonalProjectsResponse,
   ListProjectMembersResponse,
-  ListProjectsResponse,
+  ListProjectsResponseNegotiated,
   PmAddProjectMembersInput,
   PmCreateProjectInputR2,
   PmEnsureDefaultProjectInput,
@@ -36,6 +36,7 @@ import type {
   PersonalProjectMutationResponse,
   PersonalProjectSummary,
   ProjectMutationResponse,
+  ProjectMutationResponseNegotiated,
   ProjectSummary,
   RemoveProjectMemberResponse,
   UpdateProjectMemberResponse,
@@ -412,14 +413,17 @@ function assertPersonalScopeCurrent(scope: ProjectMembersPersonalScope): void {
 /** pm:listProjects — the committed organization's projects for this caller, or
  * (personal R2 branch, POO-269 D7) the account's own projects in the committed
  * personal space. The union is discriminated by the presence of
- * `organizationEnterpriseId`; personal responses carry the r2 contract version. */
+ * `organizationEnterpriseId`; personal responses carry the r2 contract version.
+ * POL-379: the enterprise branch ALWAYS negotiates r3 — an old backend ignores
+ * the parameter and answers r1, so the summary's `fileEditPolicy` key is
+ * optional in the caller's hands (`?? null` = unknown / old backend). */
 export async function pmListProjects(
   input: PmListProjectsInputR2,
-): Promise<ListProjectsResponse | ListPersonalProjectsResponse> {
+): Promise<ListProjectsResponseNegotiated | ListPersonalProjectsResponse> {
   if ('organizationEnterpriseId' in input) {
     const scope = await requireOrganizationScope(input)
     try {
-      const result = await theAdmin().listProjects(scope.organizationEnterpriseId)
+      const result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r3')
       assertOrganizationScopeCurrent(scope)
       return result
     } catch (error) {
@@ -437,14 +441,15 @@ export async function pmListProjects(
 }
 
 /** pm:createProject — lightweight create; billing stays on the organization
- * (enterprise branch) or on the account (personal R2 branch, POO-269 D7). */
+ * (enterprise branch) or on the account (personal R2 branch, POO-269 D7).
+ * POL-379: the enterprise branch negotiates r3 like the list read. */
 export async function pmCreateProject(
   input: PmCreateProjectInputR2,
-): Promise<ProjectMutationResponse | PersonalProjectMutationResponse> {
+): Promise<ProjectMutationResponseNegotiated | PersonalProjectMutationResponse> {
   if ('organizationEnterpriseId' in input) {
     const scope = await requireOrganizationScope(input)
     try {
-      const result = await theAdmin().createProject(scope.organizationEnterpriseId, input.command)
+      const result = await theAdmin().createProject(scope.organizationEnterpriseId, input.command, 'r3')
       assertOrganizationScopeCurrent(scope)
       return result
     } catch (error) {
@@ -468,14 +473,15 @@ export async function pmCreateProject(
 
 /** pm:updateProject — PATCH semantics (absent fields stay unchanged), on the
  * committed organization's project or (POO-269 D7) the account's personal
- * project. */
+ * project. POL-379: the enterprise branch negotiates r3 and may carry the
+ * optional `fileEditPolicy` (absent = unchanged). */
 export async function pmUpdateProject(
   input: PmUpdateProjectInputR2,
-): Promise<ProjectMutationResponse | PersonalProjectMutationResponse> {
+): Promise<ProjectMutationResponseNegotiated | PersonalProjectMutationResponse> {
   if ('organizationEnterpriseId' in input) {
     const scope = await requireOrganizationScope(input)
     try {
-      const result = await theAdmin().updateProject(scope.organizationEnterpriseId, input.projectId, input.command)
+      const result = await theAdmin().updateProject(scope.organizationEnterpriseId, input.projectId, input.command, 'r3')
       assertOrganizationScopeCurrent(scope)
       // POO-205 C7a: a successful name/purpose/instructions PATCH must be
       // visible to the next SEND's membership re-proof — drop this
@@ -719,7 +725,7 @@ async function runEnterpriseEnsure(
 
   switch (decision.action) {
     case 'create': {
-      let created: ProjectMutationResponse
+      let created: ProjectMutationResponseNegotiated
       try {
         created = await theAdmin().createProject(provenScope.organizationEnterpriseId, { name })
       } catch (error) {

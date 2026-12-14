@@ -243,8 +243,9 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(screen.getByTestId('pc-asset-row-a-2')).toBeTruthy()
     // canShare=false in capabilities → the upload entry stays hidden.
     expect(screen.queryByTestId('pc-upload-button')).toBeNull()
-    // The trash entry is always available.
-    expect(screen.getByTestId('pc-trash-button')).toBeTruthy()
+    // POO-358 (rule 15): the trash entry is a WRITE-side affordance too —
+    // a viewer who cannot share never sees it (the trash list answers 403).
+    expect(screen.queryByTestId('pc-trash-button')).toBeNull()
     // Every pc call names the workspace scope.
     expect(harness.listCalls[0]).toMatchObject({ workspaceId: 'ws-pc', productSpaceId: 'ps-1' })
   })
@@ -284,7 +285,11 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
   })
 
   it('the trash view lists trashed files with retention copy and restores via the wire CAS input', async () => {
-    const harness = makeHarness()
+    // POO-358: the trash entry (and its view) belongs to viewers who can
+    // write — run this flow as an everyone-editable member.
+    const harness = makeHarness({
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
+    })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
@@ -307,7 +312,11 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
   })
 
   it('a failing trash load surfaces the mapped pc_* copy instead of a blank pane', async () => {
-    const harness = makeHarness({ trashFailuresLeft: 1 })
+    // POO-358: same write-side entry gate as the trash view test above.
+    const harness = makeHarness({
+      trashFailuresLeft: 1,
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
+    })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
@@ -372,6 +381,9 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5, POO-261 D4)', 
   it('a member sees an enabled retry entry on a failed row only; the click reaches the wire with scope + assetId and re-syncs', async () => {
     const harness = makeHarness({
       activeAssets: [asset({ id: 'a-1' }), failedRow('a-2', 'user-a')],
+      // POO-358 review fix (B2): the retry rides the WRITE permission — a
+      // writable (everyone-policy) member is the caller here.
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-2')
@@ -399,6 +411,8 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5, POO-261 D4)', 
   it('POO-261 D4: a member who is neither the uploader nor a manager sees an ENABLED entry on someone else\'s failed row', async () => {
     const harness = makeHarness({
       activeAssets: [failedRow('a-2', 'user-b')],
+      // POO-358 review fix (B2): the retry rides the WRITE permission.
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-2')
@@ -446,6 +460,8 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5, POO-261 D4)', 
     const harness = makeHarness({
       activeAssets: [failedRow('a-2', 'user-a')],
       indexRetryFailuresLeft: 1,
+      // POO-358 review fix (B2): the retry rides the WRITE permission.
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-2')

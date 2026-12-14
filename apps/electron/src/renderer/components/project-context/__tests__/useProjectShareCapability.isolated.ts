@@ -33,6 +33,10 @@ const { I18nextProvider } = await import('react-i18next')
 const { i18n } = await import('@polo-ai/shared/i18n')
 const { useProjectShareCapability } = await import('../useProjectShareCapability')
 const { getSaveToProjectBridge, setSaveToProjectBridge } = await import('../useProjectFileUpload')
+// POO-358 × POO-367 merge integration: the gate reads the SHARED capability
+// store now — each scenario needs an empty store so a previous answer never
+// short-circuits the wire read under test.
+const { resetProjectCapabilitiesCacheForTests } = await import('../useProjectAssets')
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 async function until(predicate: () => boolean, maxTicks = 200): Promise<void> {
@@ -66,6 +70,7 @@ afterEach(() => {
   capabilitiesAnswer = { canShare: true }
   capabilityCalls.length = 0
   setSaveToProjectBridge(null)
+  resetProjectCapabilitiesCacheForTests()
 })
 
 describe('useProjectShareCapability (POO-367 review P2-7f)', () => {
@@ -93,6 +98,9 @@ describe('useProjectShareCapability (POO-367 review P2-7f)', () => {
     await until(() => state.value === false)
 
     cleanup()
+    // The shared store cached the canShare=false SUCCESS above; clearing it
+    // is what lets the failure scenario issue its own wire read.
+    resetProjectCapabilitiesCacheForTests()
     capabilityCalls.length = 0
     capabilitiesAnswer = new Error('network down')
     const state2: { value: boolean } = { value: false }

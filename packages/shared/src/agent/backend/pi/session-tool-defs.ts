@@ -26,6 +26,9 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     allowRenderUi: options?.allowRenderUi,
     allowGenerateApp: options?.allowGenerateApp,
     allowProjectContext: options?.allowProjectContext,
+    // POO-358: the project WRITE tools (upload_project_files /
+    // project_context_suggest) ride their own per-turn gate (default true).
+    projectFilesWritable: options?.projectFilesWritable,
     // POO-286: main-assistant host tools (polo_image_generate /
     // polo_image_batch / polo_publish_airdrop) — pass-through of the
     // process-level visibility flag (default false, fail closed).

@@ -824,6 +824,11 @@ export class PiAgent extends BaseAgent {
   // turns only).
   private _lastRegisteredAllowProjectContext: boolean = false;
 
+  // POO-358: last projectFilesWritable value sent to the subprocess — drift
+  // detection for the two project WRITE tools (upload_project_files /
+  // project_context_suggest). Default true matches the base agent.
+  private _lastRegisteredProjectFilesWritable: boolean = true;
+
   // POO-349 U2b: last includeLoadTools value sent to the subprocess — drift
   // detection for the load_tools entry. Flips when the contextOnDemand switch
   // toggles or the model moves between an interceptor-supported API and an
@@ -1209,6 +1214,9 @@ export class PiAgent extends BaseAgent {
       allowGenerateApp: this.allowGenerateApp,
       allowGoalUpdate: this.allowGoalUpdate,
       allowProjectContext: this.allowProjectContext,
+      // POO-358: the two project WRITE tools ride their own per-turn gate
+      // (the shared capability probe; probe failure answers true).
+      projectFilesWritable: this.projectFilesWritable,
       // POO-286: process-level static — deliberately NOT a per-turn flag, so
       // it stays out of syncSessionToolRegistration's drift detection.
       allowHostTools: assistantHostToolsAvailable(),
@@ -1279,6 +1287,7 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowGenerateApp = this.allowGenerateApp;
     this._lastRegisteredAllowGoalUpdate = this.allowGoalUpdate;
     this._lastRegisteredAllowProjectContext = this.allowProjectContext;
+    this._lastRegisteredProjectFilesWritable = this.projectFilesWritable;
     this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
     this._lastRegisteredIncludeUseTool = this.isUseToolDispatcherActive();
     this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool})`);
@@ -1295,6 +1304,7 @@ export class PiAgent extends BaseAgent {
     const gapDrifted = this._lastRegisteredAllowGenerateApp !== this.allowGenerateApp;
     const goalDrifted = this._lastRegisteredAllowGoalUpdate !== this.allowGoalUpdate;
     const pctxDrifted = this._lastRegisteredAllowProjectContext !== this.allowProjectContext;
+    const pfwDrifted = this._lastRegisteredProjectFilesWritable !== this.projectFilesWritable;
     // POO-349 U2b: the load_tools entry flips with the contextOnDemand switch
     // or with the current model's interceptor support (Google/Bedrock ↔
     // supported API) while the subprocess stays alive — a drift must
@@ -1303,7 +1313,7 @@ export class PiAgent extends BaseAgent {
     // switch (isUseToolDispatcherActive) — drift on EITHER entry re-registers.
     const includeLoadToolsDrifted = this._lastRegisteredIncludeLoadTools !== this.isOnDemandContextActive();
     const includeUseToolDrifted = this._lastRegisteredIncludeUseTool !== this.isUseToolDispatcherActive();
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted) {
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !pfwDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted) {
       return;
     }
     this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}) — re-registering session tools`);

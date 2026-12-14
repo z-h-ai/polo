@@ -306,6 +306,16 @@ interface ChatDisplayProps {
   // POO-367 PFU-16: the user-message hover「沉淀到项目文件」entry (POO-196
   // S-01) was removed — saving to project files goes through the new
   // conversation entries wired by SaveToProjectProvider instead.
+  /**
+   * POO-358 review fix (M2): the historical distill card's writeDisabled
+   * face. TRUE only on an EXPLICIT capability verdict (enterprise space,
+   * answer loaded, role member, !canShare) — loading, failure, a personal
+   * space and the everyone policy keep the card writable. Deliberately NOT
+   * derived from `projectShareEnabled`: that flag is false while the
+   * capabilities are still loading (the honest hidden-entry face), which
+   * must not read as "this viewer lost the write permission".
+   */
+  distillWriteDisabled?: boolean
   /** POO-215 U1, POO-261 C5: deposit round-trip behind the distillation
    * checklist card (one pcCreateEntry per confirmed suggestion).
    * Present only in an enterprise project session; absent → the card renders
@@ -607,6 +617,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   inputStatusBanner,
   submitGate,
   gateNotice,
+  distillWriteDisabled = false,
   onDistillConfirm,
   onLoadRelated,
   onLoadRelatedEntry,
@@ -2241,6 +2252,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         usedSkills={turn.usedSkills}
                         onOpenSkill={handleOpenUsedSkill}
                         onDistillConfirm={onDistillConfirm}
+                        // POO-358 (rule 16): a viewer that can no longer
+                        // write project facts sees the historical distill
+                        // card with its write affordances disabled + reason.
+                        // M2: the verdict is the refreshed capability
+                        // answer's (see the prop contract above) — never the
+                        // share-entry flag's loading-time false.
+                        distillWriteDisabled={distillWriteDisabled}
                         onLoadRelated={onLoadRelated}
                         onLoadRelatedEntry={onLoadRelatedEntry}
                         // POO-304 (U3/D12): the row's item is a ProjectRefItem —
