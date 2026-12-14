@@ -182,7 +182,7 @@ describe('branch content copy wiring (POO-359 fix 6)', () => {
 
   /** The preflight seam: a mock agent so the real backend (provider
    * credentials) is never needed — same recipe as session-project-guard. */
-  function stubAgentPreflight(mode: 'ok' | 'boom'): void {
+  function stubAgentPreflight(mode: 'ok' | 'boom' | (string & {})): void {
     ;(sm as unknown as { getOrCreateAgent: (m: ManagedRecord) => Promise<unknown> }).getOrCreateAgent = mode === 'ok'
       ? async (m) => {
           ;(m as unknown as { agent: unknown }).agent = { ensureBranchReady: async () => {}, supportsBranching: true }
