@@ -207,7 +207,10 @@ export function RightSidebarPane({
   // Rule 04: the fold is INSTANT (0ms, no spring) and the resume frame
   // re-expands WITHOUT an animation — a spring on either edge would read as
   // the 残留/折叠残影 the rule exists to kill. `instantFold` covers the
-  // fold frames AND the one resume render; the ref flips after commit so
+  // fold frames AND the resume render(s); the ref flips after commit, so the
+  // marker LINGERS until the next arbitrary re-render (NOT strictly a single
+  // frame — an animation edge in between would still be instant). Behavior
+  // is unaffected either way (U2 验收 only asserts the marker's presence);
   // later width changes (sash drag, collapse) animate as before.
   const foldedRef = useRef(folded)
   const instantFold = folded || foldedRef.current
@@ -623,7 +626,14 @@ export interface RightPaneReturnVisibilityOptions {
  * The project name resolves through the area conversation's project context
  * (session meta projectId → the open project tab's payload). Unresolvable,
  * the toast falls back to the generic copy key
- * `browserArea.window.returnedToastFallback` (i18n keys land with U1).
+ * `browserArea.window.returnedToastFallback` (i18n keys landed in 33734e3e1).
+ *
+ * Two returns NEVER toast: an AUTO carrier's return (manual:false — the
+ * narrow-window pop-out rides the session switch, so the flip fires on every
+ * 会话切换 while narrow and must stay silent) and a return under a project
+ * sub-view overlay (source C — the overlay is a view INSIDE the owning
+ * project's surface, not a foreign one; the pane stays folded by source C
+ * until the overlay closes, then the Q6 resume restores it).
  */
 export function useRightPaneReturnVisibility(options: RightPaneReturnVisibilityOptions): void {
   const { t } = useTranslation()
@@ -634,28 +644,36 @@ export function useRightPaneReturnVisibility(options: RightPaneReturnVisibilityO
   const optionsRef = useRef(options)
   optionsRef.current = options
 
-  // Last seen popout state per area key. The FIRST sighting of an area is
+  // Last seen popout state per area key — `{ poppedOut, manual }` from the
+  // PRE-flip mirror (the manual fact is gone once the carrier is torn down,
+  // so it must be captured BEFORE the flip). The FIRST sighting of an area is
   // baseline only (a shell mount mid-popout must not toast for a return that
   // happened before it existed).
-  const prevPopoutByAreaRef = useRef<Map<string, boolean>>(new Map())
+  const prevPopoutByAreaRef = useRef<Map<string, { poppedOut: boolean; manual: boolean }>>(new Map())
 
   useEffect(() => {
     const prev = prevPopoutByAreaRef.current
-    const next = new Map<string, boolean>()
+    const next = new Map<string, { poppedOut: boolean; manual: boolean }>()
     for (const [key, mirror] of mirrors) {
-      const poppedOut = mirror.info.popout !== null
-      next.set(key, poppedOut)
-      const prevPoppedOut = prev.get(key)
-      if (prevPoppedOut === undefined) continue
-      if (!(prevPoppedOut && !poppedOut)) continue
+      const popout = mirror.info.popout
+      const poppedOut = popout !== null
+      next.set(key, { poppedOut, manual: popout?.manual ?? false })
+      const prevState = prev.get(key)
+      if (prevState === undefined) continue
+      if (!(prevState.poppedOut && !poppedOut)) continue
       // An area emptied by its own teardown (session destroyed → carrier
       // died with it) is not a 「收回」 — nothing remains to travel to.
       if (mirror.info.tabs.length === 0) continue
+      // P1 (U2 复查): only a MANUAL pop-out's return may toast. An AUTO
+      // carrier (narrow window) is returned automatically with the session
+      // switch — its flip fires on every 会话切换 while narrow and must stay
+      // silent, or the user gets 「已收回」 toasts for windows they never
+      // popped out.
+      if (!prevState.manual) continue
       const areaSessionId = mirror.info.sessionId
       const decision = resolveRightPaneReturnVisibility({
-        poloSurfaceVisible:
-          !store.get(rightPaneSurfaceHiddenSuspendAtom)
-          && !store.get(rightPaneProjectOverlaySuspendAtom),
+        poloSurfaceVisible: !store.get(rightPaneSurfaceHiddenSuspendAtom),
+        projectOverlayOpen: store.get(rightPaneProjectOverlaySuspendAtom),
         selectedSessionId: optionsRef.current.currentSessionId,
         areaSessionId,
       })
@@ -675,8 +693,8 @@ export function useRightPaneReturnVisibility(options: RightPaneReturnVisibilityO
       toast.info(
         projectName
           ? t('browserArea.window.returnedToast', { project: projectName })
-          : // Fallback key lands with U1's i18n batch (reported to the
-            // coordinator): generic copy without a project name.
+          : // Fallback key landed with U1's i18n batch (33734e3e1): generic
+            // copy without a project name.
             t('browserArea.window.returnedToastFallback'),
         { action: { label: t('browserArea.window.returnedGo'), onClick: go } },
       )

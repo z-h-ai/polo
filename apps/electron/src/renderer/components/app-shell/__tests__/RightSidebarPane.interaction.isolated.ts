@@ -55,14 +55,20 @@ mock.module('react-i18next', () => ({
 }))
 
 // motion.div → plain div (animation props dropped), reduced motion always on;
-// the animated width is exposed via data-motion-width (happy-dom never runs
-// the real animation).
+// the animated width is exposed via data-motion-width and the transition
+// channel via data-motion-transition (JSON) — happy-dom never runs the real
+// animation, so the instant-fold's `{duration: 0}` frames are pinned through
+// this attribute (POO-368 U2 复查: rule 04 covers fold AND resume frames).
 const motionTags = new Map<string, any>()
 const motionProxy: any = new Proxy({}, {
   get: (_target, tag: string) => {
     if (!motionTags.has(tag)) motionTags.set(tag, (props: Record<string, unknown>) => {
       const { initial: _i, animate: _a, transition: _t, exit: _e, whileHover: _h, whileTap: _p, ...rest } = props
-      return (createElement as any)(tag, { ...rest, 'data-motion-width': (_a as { width?: string } | undefined)?.width })
+      return (createElement as any)(tag, {
+        ...rest,
+        'data-motion-width': (_a as { width?: string } | undefined)?.width,
+        'data-motion-transition': _t === undefined ? undefined : JSON.stringify(_t),
+      })
     })
     return motionTags.get(tag)
   },
@@ -102,6 +108,10 @@ mock.module('@polo-ai/ui', () => {
   const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
   const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
   const classifyFile = () => ({ canPreview: true, type: 'text' })
+  // U3's FileTabContent imports this from the same barrel — link-time stub
+  // only (same pattern as the office passthroughs; no test here exercises
+  // the unpreviewable path).
+  const isPreviewableFileName = () => true
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
     CodeBlock: passthrough('pre'),
@@ -119,6 +129,7 @@ mock.module('@polo-ai/ui', () => {
     OfficePreview: passthrough('div'),
     OfficeTextVersion: passthrough('div'),
     classifyFile,
+    isPreviewableFileName,
     usePlatform,
   }
 })
@@ -915,8 +926,9 @@ describe('POO-368 U2 — suspension channel', () => {
     const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
     expect(pane.getAttribute('data-motion-width')).toBe('0%')
     // The fold is the INSTANT channel (no 270ms spring) — asserted via the
-    // pane's instant-fold marker (the motion mock drops transition props).
+    // pane's instant-fold marker AND the exposed 0ms transition.
     expect(pane.getAttribute('data-right-sidebar-instant-fold')).toBe('true')
+    expect(pane.getAttribute('data-motion-transition')).toBe(JSON.stringify({ duration: 0 }))
     // The suspension path is the EXPLICIT park channel, not a bounds report.
     expect(paneCalls.unembed).toContainEqual(['t1'])
     expect(paneCalls.setEmbedBounds).toEqual([])
@@ -935,22 +947,31 @@ describe('POO-368 U2 — suspension channel', () => {
     store.set(rightPaneSurfaceHiddenSuspendAtom, false)
     await act(async () => {})
 
-    // Resume frame: full width again AND still flagged instant (no spring).
+    // Resume frame: full width again AND still flagged instant (no spring) —
+    // the resume render rides the SAME 0ms channel as the fold.
     const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
     expect(pane.getAttribute('data-motion-width')).toBe('45%')
     expect(pane.getAttribute('data-right-sidebar-instant-fold')).toBe('true')
+    expect(pane.getAttribute('data-motion-transition')).toBe(JSON.stringify({ duration: 0 }))
     // The content slot remounted and re-issued the embed.
     expect(view.getByTestId('browser-area-content-web')).toBeTruthy()
     const embedCount = paneCalls.embed.filter((args) => args[0] === 't1').length
     expect(embedCount).toBeGreaterThanOrEqual(2)
-    view.unmount()
 
-    // A later render (post-resume) leaves the instant channel.
-    const view2 = mountPane(store)
+    // A LATER render of the SAME instance (the ref flips after commit, so the
+    // marker lingers until the next re-render) leaves the instant channel:
+    // the animation restores to the reduced-motion tween (the harness pins
+    // useReducedMotion → true; the spring path is the same non-0ms channel).
+    store.set(rightPaneNativeSuspendAtom, true)
     await act(async () => {})
-    const pane2 = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
-    expect(pane2.getAttribute('data-right-sidebar-instant-fold')).toBeNull()
-    view2.unmount()
+    store.set(rightPaneNativeSuspendAtom, false)
+    await act(async () => {})
+    const paneAfter = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(paneAfter.getAttribute('data-right-sidebar-instant-fold')).toBeNull()
+    expect(paneAfter.getAttribute('data-motion-transition')).toBe(
+      JSON.stringify({ type: 'tween', duration: 0.12 }),
+    )
+    view.unmount()
   })
 
   it('project overlay (C) folds the pane the same instant way', async () => {

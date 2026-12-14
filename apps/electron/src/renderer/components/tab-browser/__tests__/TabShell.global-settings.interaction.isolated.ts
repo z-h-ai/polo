@@ -35,6 +35,7 @@ const { TabShellProvider } = await import('@/context/TabShellContext')
 const { AppShellProvider } = await import('@/context/AppShellContext')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { openGlobalSettings, GLOBAL_SETTINGS_EVENT, navigate } = await import('@/lib/navigate')
+const { rightPaneProjectOverlaySuspendAtom } = await import('@/atoms/right-pane-suspension')
 const { render, screen, cleanup, waitFor, act } = await import('@testing-library/react')
 const userEvent = (await import('@testing-library/user-event')).default
 
@@ -105,6 +106,24 @@ it('POO-125: 返回 closes the surface and the previous surface is unchanged', a
 
   await waitFor(() => expect(screen.queryByTestId('global-settings-surface')).toBeNull())
   expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+})
+
+it('POO-368 U2 复查 (P2-4): the global settings face lifts suspension source C while open and resets it on 返回', async () => {
+  render(createElement(I18nextProvider, { i18n, children: createElement(Host) }))
+  await screen.findByTestId('app-topbar')
+  expect(getDefaultStore().get(rightPaneProjectOverlaySuspendAtom)).toBe(false)
+
+  await openMenuEvent('app')
+  await screen.findByTestId('global-settings-surface')
+  // The face covers the tab content like any project sub-view overlay — the
+  // right pane must suspend (and fold) through source C for as long as it is
+  // up (TabShell writes the same raw atom AppShell's bridge writes).
+  expect(getDefaultStore().get(rightPaneProjectOverlaySuspendAtom)).toBe(true)
+
+  const user = userEvent.setup()
+  await user.click(screen.getByTestId('global-settings-back'))
+  await waitFor(() => expect(screen.queryByTestId('global-settings-surface')).toBeNull())
+  expect(getDefaultStore().get(rightPaneProjectOverlaySuspendAtom)).toBe(false)
 })
 
 it('POO-125: selecting another Polo-scope row switches the subpage inside the surface', async () => {

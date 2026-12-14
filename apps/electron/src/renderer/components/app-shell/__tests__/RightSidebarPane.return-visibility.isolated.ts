@@ -8,6 +8,12 @@
  *   and a 「前往」 action whose click activates the project tab, selects the
  *   conversation and expands the pane (user-initiated only);
  * - owning surface: the flip raises NOTHING (the existing presentation runs);
+ * - an AUTO carrier's return (popout manual:false — the narrow-window
+ *   pop-out that rides the session switch) raises NOTHING (U2 复查 P1: the
+ *   pre-fix code toasted it);
+ * - a return under a project sub-view overlay (source C) takes the owning
+ *   branch — ZERO toast, no 「前往」 (U2 复查 P2: an overlay is a view
+ *   inside the owning surface, never foreign);
  * - a flip for an EMPTY area (session torn down with its carrier) raises
  *   nothing — there is nothing left to travel to;
  * - an area already unpopped at mount is baseline, not a return.
@@ -111,6 +117,10 @@ mock.module('@polo-ai/ui', () => {
     OfficePreview: passthrough('div'),
     OfficeTextVersion: passthrough('div'),
     classifyFile: () => ({ canPreview: true, type: 'text' }),
+    // U3's FileTabContent imports this from the same barrel — link-time stub
+    // only (same pattern as the office passthroughs; no test here exercises
+    // the unpreviewable path).
+    isPreviewableFileName: () => true,
     usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
   }
 })
@@ -156,7 +166,7 @@ const { render, cleanup, act } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { areaKey, browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
-const { rightPaneSurfaceHiddenSuspendAtom } = await import('@/atoms/right-pane-suspension')
+const { rightPaneProjectOverlaySuspendAtom, rightPaneSurfaceHiddenSuspendAtom } = await import('@/atoms/right-pane-suspension')
 const { sessionMetaMapAtom } = await import('@/atoms/sessions')
 const { openTabsAtom } = await import('@/atoms/tab-browser')
 const { projectTabId } = await import('../../../../shared/tab-browser-types')
@@ -267,6 +277,53 @@ describe('POO-368 U2 — popout return visibility (rule 02 C)', () => {
     expect(navCalls.activate).toEqual([[PROJECT_TAB_ID]])
     expect(navCalls.navigate).toEqual([[SESSION]])
     expect(navCalls.expand).toEqual([[SESSION]])
+    view.unmount()
+  })
+
+  it('AUTO carrier return (manual:false, same foreign surface as above): ZERO toast — the narrow-window return rides the session switch silently', async () => {
+    // P1 (U2 复查): the exact foreign input of the manual case above, but the
+    // pop-out was the narrow-layout AUTO carrier. Its return fires on every
+    // 会话切换 while narrow — toasting it would spam 「已收回」 for windows
+    // the user never popped out. The pre-fix code toasted here.
+    const store = createStore()
+    store.set(openTabsAtom, [PROJECT_TAB])
+    store.set(sessionMetaMapAtom, new Map([[SESSION, { id: SESSION, workspaceId: WS, projectId: PROJECT_ID }]]) as never)
+    seedArea(store, { popout: { windowId: 99, manual: false, bounds: null } })
+    const view = mount(store, 'sess-other')
+    await act(async () => {})
+    expect(toastInfo).not.toHaveBeenCalled()
+
+    await returnArea(store)
+
+    expect(toastInfo).not.toHaveBeenCalled()
+    expect(navCalls.activate).toEqual([])
+    expect(navCalls.navigate).toEqual([])
+    expect(navCalls.expand).toEqual([])
+    view.unmount()
+  })
+
+  it('project overlay (source C) is NOT foreign: the return under an open overlay raises nothing and goes nowhere', async () => {
+    // P2 (U2 复查): an overlay is a view INSIDE the owning project's surface
+    // (skills / prompts / settings route) — the spec's foreign set is 首页 /
+    // 别的项目 / 空间应用 only. The pre-fix code folded the overlay into
+    // `poloSurfaceVisible=false` and toasted here; now the owning branch
+    // runs (the main window is already in front, the pane stays folded by
+    // source C until the overlay closes, then the Q6 resume restores it).
+    const store = createStore()
+    store.set(openTabsAtom, [PROJECT_TAB])
+    store.set(sessionMetaMapAtom, new Map([[SESSION, { id: SESSION, workspaceId: WS, projectId: PROJECT_ID }]]) as never)
+    seedArea(store, { popout: { windowId: 99, manual: true, bounds: null } })
+    const view = mount(store, 'sess-other')
+    await act(async () => {})
+    store.set(rightPaneProjectOverlaySuspendAtom, true)
+    await act(async () => {})
+
+    await returnArea(store)
+
+    expect(toastInfo).not.toHaveBeenCalled()
+    expect(navCalls.activate).toEqual([])
+    expect(navCalls.navigate).toEqual([])
+    expect(navCalls.expand).toEqual([])
     view.unmount()
   })
 

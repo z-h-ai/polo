@@ -93,21 +93,34 @@ export const rightPaneSurfaceFoldedAtom = atom((get) =>
 // it knows BOTH facts — whether the polo/project surface is visible and
 // whether the area's conversation is the one on screen. Owning → the existing
 // presentation (pane re-embeds); foreign → silent (the suspension channel
-// keeps the views parked) + a toast with a 「前往」 action. Pure function so
-// both branches are pinned by tests.
+// keeps the views parked) + a toast with a 「前往」 action.
+//
+// P2 (U2 复查): foreign is STRICTLY the spec's surfaces — 首页 / 别的项目 /
+// 空间应用, the ones that HIDE the polo/project surface (source B). A project
+// sub-view overlay (source C: skills / prompts / settings route) is a view
+// INSIDE the owning project's surface — a return under it takes the owning
+// branch (no toast, no 「前往」): the main window is already in front, the
+// pane stays folded by source C until the overlay closes, then the Q6 resume
+// restores it. Pure function so all three branches are pinned by tests.
 // ---------------------------------------------------------------------------
 
 export type RightPaneReturnVisibility = 'owning' | 'foreign'
 
 export function resolveRightPaneReturnVisibility(input: {
-  /** The polo/project surface is visible (no surface/overlay suspension). */
+  /** The polo/project surface is visible (source B down). */
   poloSurfaceVisible: boolean
+  /** A project sub-view overlay is up (source C) — owning-branch treatment. */
+  projectOverlayOpen: boolean
   /** The conversation currently selected in the shell (null on no selection). */
   selectedSessionId: string | null
   /** The conversation the returned area belongs to. */
   areaSessionId: string
 }): RightPaneReturnVisibility {
   if (!input.poloSurfaceVisible) return 'foreign'
+  // Overlay = a view inside the owning project's surface — never foreign
+  // (checked BEFORE the session match: the surface under the overlay is the
+  // area's home view regardless of which conversation is selected).
+  if (input.projectOverlayOpen) return 'owning'
   if (input.selectedSessionId !== input.areaSessionId) return 'foreign'
   return 'owning'
 }

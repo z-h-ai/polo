@@ -2199,6 +2199,11 @@ function AppShellContent({
   // state (not atoms), so this bridge writes the suspension atom; the
   // unmount cleanup resets it. Left mounted, the pane reacts through
   // rightPaneSurfaceFoldedAtom / rightPaneSuspendedAtom.
+  // POO-368 U2 复查 (P2-4): the FOURTH overlay surface — the TabShell-level
+  // global settings face (账户菜单 / ⌘, / 原生菜单 entry) — also lifts this
+  // source. Its flag lives in TabShell (above every tab), so TabShell writes
+  // this same atom from its own effect; each writer only asserts its own
+  // fact and resets on its own unmount.
   const rightPaneProjectOverlayOpen =
     projectSkillsViewOpen
     || projectPromptsViewOpen
@@ -5075,7 +5080,11 @@ function AppShellContent({
           // below). Focus mode (D9) suppresses the pane through it, but the
           // right-pane auto-hide (the `effective` var) must NOT feed it, or
           // the rounding would flip with every auto-hide cycle.
-          isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden}
+          // POO-368 U2 复查 (P2-3): while a project sub-view overlay is up the
+          // pane is FOLDED (source C) — feed that fact in too, or PanelSlot's
+          // right-edge rounding and the auto-hide width math would still
+          // reserve pane space that is visually collapsed.
+          isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden && !rightPaneProjectOverlayOpen}
           isCompact={isAutoCompact}
           isFramelessCompact={isFramelessProjectTab}
           isResizing={!!isResizing}

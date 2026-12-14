@@ -7,7 +7,8 @@
  *   the SURFACE sources only — the members drawer is a modal overlay over an
  *   unchanged layout and deliberately does NOT fold the pane (现状);
  * - the return-visibility decision (rule 02 C) branches owning vs foreign on
- *   the two facts the renderer holds at the popout→null flip.
+ *   the facts the renderer holds at the popout→null flip (surface visible,
+ *   project overlay up, selected conversation).
  *
  * Pure atoms on a fresh jotai store per test — no DOM, no electronAPI.
  */
@@ -75,7 +76,11 @@ describe('rightPaneSurfaceFoldedAtom — the instant fold tracks the surface sou
 })
 
 describe('resolveRightPaneReturnVisibility — rule 02 C branches', () => {
-  const base = { selectedSessionId: 'sess-1' as string | null, areaSessionId: 'sess-1' }
+  const base = {
+    projectOverlayOpen: false,
+    selectedSessionId: 'sess-1' as string | null,
+    areaSessionId: 'sess-1',
+  }
 
   it('owning: polo surface visible AND the area conversation is the selected one', () => {
     expect(resolveRightPaneReturnVisibility({ ...base, poloSurfaceVisible: true })).toBe('owning')
@@ -85,15 +90,23 @@ describe('resolveRightPaneReturnVisibility — rule 02 C branches', () => {
     expect(resolveRightPaneReturnVisibility({ ...base, poloSurfaceVisible: false })).toBe('foreign')
   })
 
-  it('foreign: a project overlay is up even when the session matches', () => {
-    // The overlay read rides the same poloSurfaceVisible fact AppShell derives
-    // (hidden surface OR overlay ⇒ the polo surface is not the visible one).
-    expect(resolveRightPaneReturnVisibility({ ...base, poloSurfaceVisible: false })).toBe('foreign')
+  it('owning: a project overlay is up even when the session matches — overlay is a view INSIDE the owning surface (P2 复查: no toast, no 「前往」)', () => {
+    expect(resolveRightPaneReturnVisibility({ ...base, poloSurfaceVisible: true, projectOverlayOpen: true })).toBe('owning')
+  })
+
+  it('owning: a project overlay is up even for ANOTHER selected conversation — overlay precedence over the session match', () => {
+    expect(resolveRightPaneReturnVisibility({
+      poloSurfaceVisible: true,
+      projectOverlayOpen: true,
+      selectedSessionId: 'sess-2',
+      areaSessionId: 'sess-1',
+    })).toBe('owning')
   })
 
   it('foreign: another conversation is selected (别的项目)', () => {
     expect(resolveRightPaneReturnVisibility({
       poloSurfaceVisible: true,
+      projectOverlayOpen: false,
       selectedSessionId: 'sess-2',
       areaSessionId: 'sess-1',
     })).toBe('foreign')
@@ -102,6 +115,7 @@ describe('resolveRightPaneReturnVisibility — rule 02 C branches', () => {
   it('foreign: nothing is selected (null) — never treats the area as owning', () => {
     expect(resolveRightPaneReturnVisibility({
       poloSurfaceVisible: true,
+      projectOverlayOpen: false,
       selectedSessionId: null,
       areaSessionId: 'sess-1',
     })).toBe('foreign')

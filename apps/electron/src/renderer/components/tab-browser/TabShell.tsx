@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { useAtomValue } from 'jotai'
+import { useAtomValue, useStore } from 'jotai'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { TabContent } from './TabContent'
 import { TopBar } from '@/components/app-shell/TopBar'
 import { GlobalSettingsSurface } from '@/components/app-shell/GlobalSettingsSurface'
+import { rightPaneProjectOverlaySuspendAtom } from '@/atoms/right-pane-suspension'
 import { useTabShell } from '@/context/TabShellContext'
 import { useNarrowViewport, WindowWidthGuard } from '@/components/product-space/WindowWidthGuard'
 import { useClientMaterialScope } from '@/lib/client-workbench-style'
@@ -103,6 +104,23 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   useEffect(() => {
     setGlobalSettingsSubpage(null)
   }, [activeTabId])
+
+  // POO-368 U2 复查 (P2-4): the shell-level global settings face is the
+  // FOURTH project sub-view overlay — while it is up (账户菜单 / ⌘, / 原生
+  // 菜单 entry) the right pane must suspend and fold instantly through
+  // suspension source C, exactly like the skills / prompts / settings-route
+  // overlays do (a live native view beside the settings face is the same
+  // 残留 bug class). The flag lives HERE (above every tab), so TabShell
+  // writes the same raw atom AppShell's bridge writes: each writer only
+  // asserts its own fact, and every write's cleanup resets it.
+  const store = useStore()
+  const globalSettingsSurfaceOpen = globalSettingsSubpage !== null
+  useEffect(() => {
+    store.set(rightPaneProjectOverlaySuspendAtom, globalSettingsSurfaceOpen)
+    return () => {
+      store.set(rightPaneProjectOverlaySuspendAtom, false)
+    }
+  }, [globalSettingsSurfaceOpen, store])
 
   useEffect(() => {
     const root = document.documentElement
