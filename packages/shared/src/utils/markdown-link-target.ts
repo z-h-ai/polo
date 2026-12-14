@@ -203,6 +203,46 @@ const DRIVE_LETTER_RE = /^[A-Za-z]:[/\\]/
 const RELATIVE_PREFIX_RE = /^\.\.?(?:[/\\]|$)/
 
 /**
+ * Decode one path segment. A segment whose percent sequences are all legal
+ * decodes (`%20` → space, `%E7…` → the UTF-8 character); a segment that throws
+ * `URIError` (an illegal sequence like `100%.md`) is kept as-is — POO-366.
+ */
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+/**
+ * POO-366 — percent-decode a FILE link target one pass.
+ *
+ * react-markdown (remark-rehype) percent-encodes non-ASCII characters, spaces
+ * and `%` inside `<a href>`, so steps ③④ receive an ENCODED spelling and must
+ * decode it before the path reaches the filesystem. The decode walks `/` and
+ * `\` segment by segment — a `URIError` in one segment (an illegal `%`
+ * sequence, e.g. a literal `100%.md`) leaves THAT segment untouched and never
+ * poisons the rest of the path. The whole string decodes exactly once, never
+ * recursively (`%25E7` → `%E7`, not `策`) — a name that really contains `%XX`
+ * text stays reachable, and steps ①② keep their own existing single decode.
+ */
+export function decodeFileLinkTarget(raw: string): string {
+  let out = ''
+  let segmentStart = 0
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (ch === '/' || ch === '\\') {
+      if (i > segmentStart) out += decodePathSegment(raw.slice(segmentStart, i))
+      out += ch
+      segmentStart = i + 1
+    }
+  }
+  if (segmentStart < raw.length) out += decodePathSegment(raw.slice(segmentStart))
+  return out
+}
+
+/**
  * Classify one markdown link target (the seven-step D1 order). Input is
  * trimmed and unwrapped from angle brackets first; whitespace inside the
  * target is preserved (a `[text](/a b/c.md)` link keeps its spaces).
@@ -240,7 +280,10 @@ export function classifyMarkdownLinkTarget(target: string): MarkdownLinkTarget {
   if (startsWithSlash || startsWithHome || startsWithDrive || startsWithUnc || startsWithExplicitRelative) {
     return {
       kind: 'file',
-      path: stripFileFragment(trimmed),
+      // POO-366: the fragment cut runs on the RAW spelling first — a `%23`
+      // decodes only afterwards, so it can never be mistaken for a fragment —
+      // then the percent-encoded segments (non-ASCII, spaces, `%`) decode.
+      path: decodeFileLinkTarget(stripFileFragment(trimmed)),
       relativeToSession: startsWithExplicitRelative,
     }
   }
@@ -251,7 +294,10 @@ export function classifyMarkdownLinkTarget(target: string): MarkdownLinkTarget {
   // ④ No scheme header → a session-relative file path (catch-all for legacy
   //    messages and off-contract output, e.g. `docs/brief.docx`).
   if (!SCHEME_RE.test(trimmed)) {
-    return { kind: 'file', path: stripFileFragment(trimmed), relativeToSession: true }
+    // POO-366: same decode as step ③ — the encoded spelling reacts-markdown
+    // hands over (`data/md_1219_%E7%AD%96%E5%88%92.md`) must reach the
+    // filesystem as the original name.
+    return { kind: 'file', path: decodeFileLinkTarget(stripFileFragment(trimmed)), relativeToSession: true }
   }
 
   // ⑤ http(s)://

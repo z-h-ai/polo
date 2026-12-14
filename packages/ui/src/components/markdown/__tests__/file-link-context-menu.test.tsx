@@ -457,10 +457,12 @@ describe('static markdown structure', () => {
     // The old extension/charset whitelist rejected `%`; the deterministic
     // classifier has no whitelist — any no-scheme target is a session
     // -relative file and gets the context-menu wrap like any other file link.
+    // POO-366: the returned path is now DECODED (step ④ decodes before
+    // returning), so the menu actions see the real on-disk name.
     await withNavigatorClipboard(undefined, () => {
       expect(resolveMarkdownLinkTarget('apps/notes/read%20me.md')).toEqual({
         kind: 'file',
-        path: 'apps/notes/read%20me.md',
+        path: 'apps/notes/read me.md',
       })
       const html = staticRender('[相对](apps/notes/read%20me.md)', {
         onRevealInFinder: () => {},

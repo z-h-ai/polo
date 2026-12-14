@@ -11,6 +11,7 @@ import { describe, it, expect } from 'bun:test'
 import {
   buildPoloFileLink,
   classifyMarkdownLinkTarget,
+  decodeFileLinkTarget,
   parsePoloFileLink,
   resolveFileUrlPath,
 } from '../markdown-link-target.ts'
@@ -318,5 +319,188 @@ describe('resolveFileUrlPath (moved from ui/link-target)', () => {
 
   it('resolves file URLs with a hostname to UNC-style paths', () => {
     expect(resolveFileUrlPath('file://server/share/doc.md')).toBe('//server/share/doc.md')
+  })
+})
+
+describe('decodeFileLinkTarget — POO-366 percent-decoding matrix', () => {
+  it('decodes a Chinese file name in an absolute path', () => {
+    expect(decodeFileLinkTarget('/Users/%E4%BC%9A%E8%AF%9D/md_1219_%E7%AD%96%E5%88%92.md')).toBe(
+      '/Users/会话/md_1219_策划.md'
+    )
+  })
+
+  it('decodes spaces (%20) back to literal spaces', () => {
+    expect(decodeFileLinkTarget('/Users/me/%E6%96%87%E6%A1%A3/%E9%9C%80%E6%B1%82%20v2.md')).toBe(
+      '/Users/me/文档/需求 v2.md'
+    )
+  })
+
+  it('decodes a literal % once (%25 → %), never recursively', () => {
+    expect(decodeFileLinkTarget('/tmp/50%25off.md')).toBe('/tmp/50%off.md')
+    // `%25E7` → `%E7` (one pass), NOT `策` (two passes).
+    expect(decodeFileLinkTarget('/tmp/%25E7%25AD%2596.md')).toBe('/tmp/%E7%AD%96.md')
+  })
+
+  it('decodes mixed Chinese/Latin names in nested subdirectories', () => {
+    expect(decodeFileLinkTarget('/Users/me/docs/%E8%A7%84%E5%88%92%20v2/POO-366%20%E8%AE%A1%E5%88%92.md')).toBe(
+      '/Users/me/docs/规划 v2/POO-366 计划.md'
+    )
+  })
+
+  it('decodes Windows drive paths whose backslashes arrive encoded (%5C)', () => {
+    expect(decodeFileLinkTarget('C:%5CUsers%5C%E6%88%91%5C%E6%96%87%E6%A1%A3%5C%E9%9C%80%E6%B1%82%20v2.docx')).toBe(
+      'C:\\Users\\我\\文档\\需求 v2.docx'
+    )
+  })
+
+  it('decodes per segment: a backslash separator survives, an illegal % sequence stays raw in ITS segment only', () => {
+    // `100%.md` has an illegal `%` sequence — the segment keeps its raw text
+    // while the sibling segments still decode.
+    expect(decodeFileLinkTarget('/tmp/%E4%BC%9A%E8%AF%9D/100%.md')).toBe('/tmp/会话/100%.md')
+    expect(decodeFileLinkTarget('/tmp/a%ZZ b/%E7%AD%96%E5%88%92.md')).toBe('/tmp/a%ZZ b/策划.md')
+    // A dangling `%` at the end of the string is illegal too.
+    expect(decodeFileLinkTarget('/tmp/report%.md')).toBe('/tmp/report%.md')
+    expect(decodeFileLinkTarget('/tmp/a%2.md')).toBe('/tmp/a%2.md')
+  })
+
+  it('passes an already-decoded string through unchanged (no second decode)', () => {
+    expect(decodeFileLinkTarget('/Users/会话/md_1219_策划.md')).toBe('/Users/会话/md_1219_策划.md')
+    expect(decodeFileLinkTarget('/Users/me/docs/规划 v2/POO-366 计划.md')).toBe(
+      '/Users/me/docs/规划 v2/POO-366 计划.md'
+    )
+    // `+` is a literal plus in a path (decodeURIComponent never maps it to a space).
+    expect(decodeFileLinkTarget('/tmp/a+b.md')).toBe('/tmp/a+b.md')
+  })
+
+  it('decodes ONE pass only: a name whose text really contains %XX decodes once and stops', () => {
+    // One pass: `%2520` → `%20` (the literal text), never a space.
+    expect(decodeFileLinkTarget('/tmp/a%2520b.md')).toBe('/tmp/a%20b.md')
+    // A name that really contains `%20` text is itself a legal sequence, so a
+    // single decode DOES turn it into a space — the main process recovers that
+    // disk spelling via its raw-spelling retry (POO-366 DEC-03), not by
+    // re-decoding here.
+    expect(decodeFileLinkTarget('/tmp/a%20b.md')).toBe('/tmp/a b.md')
+  })
+
+  it('preserves empty segments and separator style (UNC, trailing slash)', () => {
+    expect(decodeFileLinkTarget('\\\\server%5Cshare%5C%E6%8A%A5%E5%91%8A.docx')).toBe(
+      '\\\\server\\share\\报告.docx'
+    )
+    expect(decodeFileLinkTarget('/tmp/%E7%AD%96%E5%88%92/')).toBe('/tmp/策划/')
+    expect(decodeFileLinkTarget('')).toBe('')
+  })
+})
+
+describe('classifyMarkdownLinkTarget — POO-366 steps ③④ decode percent-encoded targets', () => {
+  it('step ③ decodes a Chinese/space absolute path (DEC-01)', () => {
+    expect(
+      classifyMarkdownLinkTarget('/Users/%E4%BC%9A%E8%AF%9D/data/md_1219_%E7%AD%96%E5%88%92.md')
+    ).toEqual({
+      kind: 'file',
+      path: '/Users/会话/data/md_1219_策划.md',
+      relativeToSession: false,
+    })
+    expect(classifyMarkdownLinkTarget('/Users/me/%E6%96%87%E6%A1%A3/%E9%9C%80%E6%B1%82%20v2.md')).toEqual({
+      kind: 'file',
+      path: '/Users/me/文档/需求 v2.md',
+      relativeToSession: false,
+    })
+  })
+
+  it('step ③ decodes a `~/` home path (DEC-01); raw drive paths keep working', () => {
+    expect(classifyMarkdownLinkTarget('~/Docs/%E9%9C%80%E6%B1%82%20v2.md')).toEqual({
+      kind: 'file',
+      path: '~/Docs/需求 v2.md',
+      relativeToSession: false,
+    })
+    // A RAW Windows drive path (both slash styles) is untouched by the decode —
+    // the existing contract holds.
+    expect(classifyMarkdownLinkTarget('C:\\Users\\我\\文档\\需求 v2.docx')).toEqual({
+      kind: 'file',
+      path: 'C:\\Users\\我\\文档\\需求 v2.docx',
+      relativeToSession: false,
+    })
+  })
+
+  it('POO-366 known boundary: an ENCODED Windows drive href (C:%5C…) still hits the scheme branch (none)', () => {
+    // react-markdown encodes `\` as `%5C`, so the raw spelling `C:%5CUsers…`
+    // matches SCHEME_RE before step ③'s drive detection runs. The Plan decodes
+    // at steps ③④ RETURNS only (step matching stays on the raw spelling), so
+    // this stays plain text — pinned here as the documented boundary, not a
+    // regression (it behaved the same before the card).
+    expect(classifyMarkdownLinkTarget('C:%5CUsers%5C%E6%88%91%5C%E6%96%87%E6%A1%A3%5C%E9%9C%80%E6%B1%82%20v2.docx').kind).toBe('none')
+  })
+
+  it('step ④ decodes a schemeless session-relative path (DEC-02)', () => {
+    expect(classifyMarkdownLinkTarget('data/md_1219_%E7%AD%96%E5%88%92.md')).toEqual({
+      kind: 'file',
+      path: 'data/md_1219_策划.md',
+      relativeToSession: true,
+    })
+    expect(classifyMarkdownLinkTarget('%E7%AD%96%E5%88%92.md')).toEqual({
+      kind: 'file',
+      path: '策划.md',
+      relativeToSession: true,
+    })
+  })
+
+  it('steps ③④ decode a literal % once and never twice (%25, DEC-03/06)', () => {
+    expect(classifyMarkdownLinkTarget('/tmp/50%25off.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/50%off.md',
+      relativeToSession: false,
+    })
+    // `%2520` → `%20` (one pass), NOT a space (two passes).
+    expect(classifyMarkdownLinkTarget('/tmp/a%2520b.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/a%20b.md',
+      relativeToSession: false,
+    })
+  })
+
+  it('steps ③④ keep an illegal % sequence as-is (DEC-06)', () => {
+    expect(classifyMarkdownLinkTarget('/tmp/%E4%BC%9A%E8%AF%9D/100%.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/会话/100%.md',
+      relativeToSession: false,
+    })
+    expect(classifyMarkdownLinkTarget('100%.md')).toEqual({
+      kind: 'file',
+      path: '100%.md',
+      relativeToSession: true,
+    })
+  })
+
+  it('step ③ cuts the fragment on the RAW spelling — an encoded %23 is a name character, not a fragment', () => {
+    expect(classifyMarkdownLinkTarget('/tmp/%E7%AD%96%E5%88%92.md#page=2')).toEqual({
+      kind: 'file',
+      path: '/tmp/策划.md',
+      relativeToSession: false,
+    })
+    expect(classifyMarkdownLinkTarget('/tmp/a%23b.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/a#b.md',
+      relativeToSession: false,
+    })
+  })
+
+  it('steps ①② stay single-decode — polo-file:// and file:// regress nothing (DEC-04)', () => {
+    // ① polo-file:// keeps its existing one-shot id decode.
+    expect(classifyMarkdownLinkTarget('polo-file://project/%E9%9C%80%E6%B1%82id')).toEqual({
+      kind: 'project-file',
+      assetId: '需求id',
+      version: null,
+    })
+    // ② file:// keeps its existing one-shot pathname decode: `%2520` → `%20`.
+    expect(classifyMarkdownLinkTarget('file:///tmp/a%2520b.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/a%20b.md',
+      relativeToSession: false,
+    })
+    expect(classifyMarkdownLinkTarget('file:///tmp/%E7%AD%96%E5%88%92.md')).toEqual({
+      kind: 'file',
+      path: '/tmp/策划.md',
+      relativeToSession: false,
+    })
   })
 })
