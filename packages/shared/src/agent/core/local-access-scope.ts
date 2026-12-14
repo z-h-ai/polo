@@ -79,6 +79,16 @@ export const LOCAL_ACCESS_GUIDANCE = {
   otherProject: (path: string) =>
     `Blocked by Polo: "${path}" belongs to another space or project. ` +
     "Use that project's own tools instead. Do not work around this.",
+  // POO-365 unit 2: the two deny outcomes of the confirm card (rules 07, 11).
+  // Both are agent-side decisions (user clicked Deny, or the session is
+  // unattended) — the classifier never produces them itself, so they ride on
+  // the same guidance object to keep every model-facing string in one place.
+  denied: (folder: string) =>
+    `User denied access to ${folder}. Do not access it again in this conversation. ` +
+    'Continue with what you have, or ask the user for the file.',
+  unattended: (folders: string) =>
+    `Unattended session: access to ${folders} needs the user's approval and nobody can answer. ` +
+    'Do not retry. Continue without these files. Tell the user how to allow it: put the full path in the automation prompt, or set the workspace\'s default working directory.',
 } as const;
 
 /** Commands whose arguments are text, never path operands (rule 04). */
@@ -1917,5 +1927,36 @@ export function deriveLastCdTarget(command: string, ctx?: LocalAccessScopeContex
   } catch (error) {
     debug('[LocalAccessScope] deriveLastCdTarget failed:', error);
     return undefined;
+  }
+}
+
+/**
+ * POO-365 unit 2: extract the path-shaped words of a HUMAN-WRITTEN message
+ * (rule 01 — "在人写的消息里贴出它的完整路径"). Purely lexical; the caller
+ * feeds the result into a session {@link DesignationStore}. Only strict path
+ * spellings count (`/…`, `~/…`, `$HOME/…`, `$USER/…`, `%USERPROFILE%…`,
+ * drive letters) — natural-language mentions of a folder never match.
+ */
+export function extractDesignatedPathTokens(text: string): string[] {
+  try {
+    if (!text || typeof text !== 'string') return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const rawToken of text.split(/\s+/)) {
+      // Trailing delimiters (ASCII and fullwidth) ride along when a message
+      // glues punctuation onto the path; the path itself ends before them.
+      const token = stripSurroundingQuotes(rawToken).replace(/[.,;:!?)\]}'"，。；！？、：）】」』》]+$/u, '');
+      if (!token || !isPathLikeToken(token)) continue;
+      const norm = normalizeAccessPath(token);
+      if (!norm || !isAbsoluteLike(norm) || norm === '/') continue;
+      const key = foldPath(norm);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(norm);
+    }
+    return out;
+  } catch (error) {
+    debug('[LocalAccessScope] extractDesignatedPathTokens failed:', error);
+    return [];
   }
 }

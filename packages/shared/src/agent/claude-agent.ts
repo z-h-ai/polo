@@ -75,6 +75,7 @@ import {
   type PreToolUseCheckResult,
   BUILT_IN_TOOLS,
 } from './core/pre-tool-use.ts';
+import { LOCAL_ACCESS_GUIDANCE } from './core/local-access-scope.ts';
 import { getRtkPath } from './core/rtk-detector.ts';
 import { getRtkEnabled } from '../config/storage.ts';
 import type { RtkContext } from './core/rtk-rewrite.ts';
@@ -254,7 +255,13 @@ interface PendingPermission {
   toolName: string;
   command: string;
   baseCommand: string;
-  type?: 'bash' | 'safe_mode';  // Type of permission request
+  type?: 'bash' | 'safe_mode' | 'local_folder_access';  // Type of permission request
+  /**
+   * POO-365: 'local_folder_access' only — the personal folder keys ("Always
+   * Allow" writes these into the per-session folder memory; the legacy
+   * command whitelist resolution is never invoked for this type).
+   */
+  folderKeys?: string[];
 }
 
 // Dangerous commands that should always require permission (never auto-allow)
@@ -635,6 +642,13 @@ export class ClaudeAgent extends BaseAgent {
      * remember this request for the session. Not an authorization credential.
      */
     canRememberForSession?: boolean;
+    /**
+     * POO-365, type 'local_folder_access' only: the personal folders this
+     * call touches as the session folder-memory keys.
+     */
+    folderKeys?: string[];
+    /** POO-365, 'local_folder_access' only: display paths for the card. */
+    folderPaths?: string[];
   }) => void) | null = null;
 
   // Debug callback for status messages
@@ -1172,8 +1186,19 @@ export class ClaudeAgent extends BaseAgent {
     if (pending) {
       this.debug(`Resolving permission promise for ${requestId}`);
 
-      // If "always allow" was selected, remember it (with special handling for curl/wget)
-      if (alwaysAllow && allowed) {
+      if (pending.type === 'local_folder_access') {
+        // POO-365 (rules 07/08): "Always Allow" on a folder card remembers the
+        // FOLDER KEYS in the per-session folder memory — it must NOT reach the
+        // legacy command/domain whitelist resolution (no command is ever
+        // whitelisted by a folder approval).
+        if (alwaysAllow && allowed) {
+          for (const key of pending.folderKeys ?? []) {
+            this.permissionManager.rememberFolder(key);
+            this.debug(`Scope guard: folder "${key}" remembered for this session`);
+          }
+        }
+      } else if (alwaysAllow && allowed) {
+        // If "always allow" was selected, remember it (with special handling for curl/wget)
         // POO-179: the write target comes from the single legacy resolution
         // source; this is a mechanical reuse of the historical branch and does
         // NOT filter the response by presentation eligibility. Mismatched
@@ -1604,6 +1629,7 @@ export class ClaudeAgent extends BaseAgent {
                 permissionManager: this.permissionManager,
                 prerequisiteManager: this.prerequisiteManager,
                 rtkContext,
+                localAccess: this.buildLocalAccessGuardInput(),
                 onDebug: (msg) => this.onDebug?.(msg),
               });
 
@@ -1618,6 +1644,11 @@ export class ClaudeAgent extends BaseAgent {
               switch (checkResult.type) {
                 case 'allow':
                   {
+                    // POO-365 (rule 04): a Bash call that will execute feeds the
+                    // session's last-cd base (LAS-25 cross-call `cd` tracking).
+                    if (input.tool_name === 'Bash' && typeof toolInput.command === 'string') {
+                      this.noteBashCommandForScopeGuard(toolInput.command);
+                    }
                     const sanitizedInput = sanitizeToolInput(toolInput);
                     const inputChanged = sanitizedInput !== toolInput;
                     if (!steerMsg && !inputChanged) return { continue: true };
@@ -1634,14 +1665,19 @@ export class ClaudeAgent extends BaseAgent {
                   }
 
                 case 'modify':
-                  return {
-                    continue: true,
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      updatedInput: sanitizeToolInput(checkResult.input),
-                      ...(steerMsg ? { additionalContext: `The user just sent a new message while you were working. Stop what you are currently doing and address their message instead:\n\n${steerMsg}` } : {}),
-                    },
-                  };
+                  {
+                    if (input.tool_name === 'Bash' && typeof toolInput.command === 'string') {
+                      this.noteBashCommandForScopeGuard(toolInput.command);
+                    }
+                    return {
+                      continue: true,
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        updatedInput: sanitizeToolInput(checkResult.input),
+                        ...(steerMsg ? { additionalContext: `The user just sent a new message while you were working. Stop what you are currently doing and address their message instead:\n\n${steerMsg}` } : {}),
+                      },
+                    };
+                  }
 
                 case 'block': {
                   const diagnostics = getPermissionModeDiagnostics(sessionId);
@@ -1708,8 +1744,33 @@ export class ClaudeAgent extends BaseAgent {
                   const requestId = `perm-${input.tool_use_id}`;
                   const command = checkResult.command || '';
                   const baseCommand = this.permissionManager.getBaseCommand(command);
+                  // POO-365 (rules 07/08/11): the folder card is its own flow —
+                  // "Always Allow" remembers FOLDER KEYS, and an unattended
+                  // session (capability bit false) or a missing handler is
+                  // denied with the unattended guidance BEFORE any card is
+                  // created (the legacy "no handler → block with generic
+                  // reason" path is replaced for this type by the guidance).
+                  const isFolderAccess = checkResult.promptType === 'local_folder_access';
+                  const folderList = (checkResult.folderKeys ?? []).join(', ');
 
                   debug(`[PreToolUse] Requesting permission for ${input.tool_name}: ${command}`);
+
+                  if (!this.onPermissionRequest || (isFolderAccess && !this.allowLocalFolderAsking)) {
+                    this.pendingPermissions.delete(requestId);
+                    if (isFolderAccess) {
+                      this.onDebug?.(`Scope guard: local folder access denied without card (canAsk=${this.allowLocalFolderAsking}, hasHandler=${!!this.onPermissionRequest}): ${folderList}`);
+                      return {
+                        continue: false,
+                        decision: 'block' as const,
+                        reason: LOCAL_ACCESS_GUIDANCE.unattended(folderList),
+                      };
+                    }
+                    return {
+                      continue: false,
+                      decision: 'block' as const,
+                      reason: 'No permission handler available',
+                    };
+                  }
 
                   const permissionPromise = new Promise<boolean>((resolve) => {
                     this.pendingPermissions.set(requestId, {
@@ -1717,6 +1778,8 @@ export class ClaudeAgent extends BaseAgent {
                       toolName: input.tool_name,
                       command,
                       baseCommand,
+                      type: isFolderAccess ? 'local_folder_access' : undefined,
+                      folderKeys: checkResult.folderKeys,
                     });
                   });
 
@@ -1724,12 +1787,17 @@ export class ClaudeAgent extends BaseAgent {
                     // POO-179: read-only presentation metadata resolved at the
                     // prompt origin from the ORIGINAL pending base/command —
                     // never from catalog, model name or requestId.
-                    const canRememberForSession = this.permissionManager.canRememberForSession({
-                      promptType: checkResult.promptType,
-                      toolName: input.tool_name,
-                      command,
-                      baseCommand,
-                    });
+                    // POO-365: a folder card always states true — its "Always
+                    // Allow" writes the folder keys into the per-session
+                    // folder memory, which the guard consults on the next call.
+                    const canRememberForSession = isFolderAccess
+                      ? true
+                      : this.permissionManager.canRememberForSession({
+                          promptType: checkResult.promptType,
+                          toolName: input.tool_name,
+                          command,
+                          baseCommand,
+                        });
                     this.onPermissionRequest({
                       requestId,
                       toolName: input.tool_name,
@@ -1744,14 +1812,9 @@ export class ClaudeAgent extends BaseAgent {
                       commandHash: checkResult.commandHash,
                       approvalTtlSeconds: checkResult.approvalTtlSeconds,
                       canRememberForSession,
+                      folderKeys: checkResult.folderKeys,
+                      folderPaths: checkResult.folderPaths,
                     });
-                  } else {
-                    this.pendingPermissions.delete(requestId);
-                    return {
-                      continue: false,
-                      decision: 'block' as const,
-                      reason: 'No permission handler available',
-                    };
                   }
 
                   const allowed = await permissionPromise;
@@ -1759,8 +1822,18 @@ export class ClaudeAgent extends BaseAgent {
                     return {
                       continue: false,
                       decision: 'block' as const,
-                      reason: 'User denied permission',
+                      // POO-365 (rule 07): the model gets the folder-specific
+                      // denial guidance instead of the generic message.
+                      reason: isFolderAccess
+                        ? LOCAL_ACCESS_GUIDANCE.denied(folderList)
+                        : 'User denied permission',
                     };
+                  }
+
+                  // POO-365 (rule 04): the approved Bash call feeds the
+                  // session's last-cd base (LAS-25).
+                  if (input.tool_name === 'Bash' && command) {
+                    this.noteBashCommandForScopeGuard(command);
                   }
 
                   // User approved — return with modified input if transforms were applied

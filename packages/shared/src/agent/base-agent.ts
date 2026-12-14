@@ -58,6 +58,14 @@ import { PromptBuilder } from './core/prompt-builder.ts';
 import { PathProcessor } from './core/path-processor.ts';
 import { ConfigWatcherManager, type ConfigWatcherManagerCallbacks } from './core/config-watcher-manager.ts';
 import { UsageTracker, type UsageUpdate } from './core/usage-tracker.ts';
+import {
+  DesignationStore,
+  FolderMemory,
+  deriveLastCdTarget,
+  extractDesignatedPathTokens,
+} from './core/local-access-scope.ts';
+import type { InvocationSource } from '../protocol/dto.ts';
+import type { LocalAccessGuardInput } from './core/pre-tool-use.ts';
 import { PrerequisiteManager } from './core/prerequisite-manager.ts';
 
 // Automation system for agent events
@@ -343,6 +351,36 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowProjectContext = false;
   /**
+   * POO-365 (rule 11): per-turn capability flag: whether the in-app local
+   * folder confirm card may be shown. Set by the SessionManager before each
+   * turn — desktop sources on non-hidden, non-mini sessions ONLY, WITHOUT
+   * the edit-popover exception of allowRequestUserInput. When false, a
+   * `local_folder_access` prompt is denied with the unattended guidance
+   * before any card is created.
+   */
+  allowLocalFolderAsking = false;
+  /**
+   * POO-365 (rule 01): the session's accumulated explicitly designated paths.
+   * Fed ONLY from human-authored turns (desktop / messaging / automation) —
+   * the chat() message's path-shaped words, attachment original/copy
+   * locations (a folder attachment is the whole folder), and the session's
+   * selected working directory. Internal and spawn_session-originated turns
+   * never write here.
+   */
+  protected readonly designatedPaths = new DesignationStore();
+  /**
+   * POO-365: the invocation source bound to the turn that is actually
+   * starting. `null` (= never set — bare test constructions) is treated as
+   * internal: no designation collection, no folder card.
+   */
+  protected currentTurnInvocationSource: InvocationSource | null = null;
+  /** POO-365: attachment locations of the current HUMAN turn (own territory). */
+  protected currentTurnAttachmentPaths: string[] = [];
+  /** POO-365: resolved target of the session's last executed `cd` (rule 04). */
+  protected sessionLastCdTarget: string | undefined;
+  /** POO-365: the session's OWN project dir under ~/Polo/项目文件 (own territory). */
+  private localAccessProjectDir: string | null = null;
+  /**
    * POO-196: host-injected per-call re-authorized project context facade
    * factory (from {@link BackendConfig.getProjectContext}). server-core owns
    * the HandlerDeps; shared backends only see this factory and never import
@@ -362,6 +400,111 @@ export abstract class BaseAgent implements AgentBackend {
   /** Called by the SessionManager when a turn claims a new generation. */
   setSessionTurnGeneration(generation: number): void {
     this.sessionTurnGeneration = generation;
+  }
+
+  // ============================================================
+  // POO-365 local file access scope guard (agent-side state)
+  // ============================================================
+
+  /**
+   * POO-365: bind the invocation source of the turn that is actually
+   * starting. Called by the SessionManager at every turn-source application
+   * (and after agent creation). `null` restores the fail-closed default.
+   */
+  setCurrentTurnInvocationSource(source: InvocationSource | null): void {
+    this.currentTurnInvocationSource = source;
+  }
+
+  /**
+   * POO-365: inject the session's own project dir under `~/Polo/项目文件`.
+   * Resolved by the main process; `null` clears it.
+   */
+  setLocalAccessProjectDir(path: string | null): void {
+    this.localAccessProjectDir = path;
+  }
+
+  /**
+   * POO-365 (rule 08): attach the session-lived folder memory so "Always
+   * Allow" on a folder card survives mid-session agent rebuilds.
+   */
+  attachSessionFolderMemory(memory: FolderMemory): void {
+    this.permissionManager.attachFolderMemory(memory);
+  }
+
+  /**
+   * POO-365 (rule 01): whether the CURRENT turn is human-authored
+   * (desktop / messaging / automation — automation prompts are human-written).
+   * Internal and spawn_session-originated turns are not.
+   */
+  protected isHumanAuthoredTurn(): boolean {
+    return (
+      this.currentTurnInvocationSource === 'desktop'
+      || this.currentTurnInvocationSource === 'messaging'
+      || this.currentTurnInvocationSource === 'automation'
+    );
+  }
+
+  /**
+   * POO-365 (rule 01): register a human turn's explicit designations — the
+   * chat() message's path-shaped words and the attachments' original and
+   * session-copy locations (a folder attachment designates the whole
+   * folder). Never called for internal / spawn_session turns.
+   */
+  protected collectTurnDesignations(message: string, attachments?: FileAttachment[]): void {
+    for (const token of extractDesignatedPathTokens(message)) {
+      this.designatedPaths.add(token);
+    }
+    for (const attachment of attachments ?? []) {
+      const candidates = [attachment.path, attachment.storedPath];
+      for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim()) {
+          this.designatedPaths.add(candidate);
+        }
+      }
+    }
+  }
+
+  /**
+   * POO-365 (rule 04 / LAS-25): feed a Bash command that is about to (or was
+   * approved to) execute through the classifier's cd-derivation so the
+   * session's last-`cd` base carries across calls. In-command `cd` chaining
+   * is tracked inside one classifyBashCommand pass; only the FINAL target
+   * crosses calls.
+   */
+  protected noteBashCommandForScopeGuard(command: string): void {
+    if (!command || typeof command !== 'string') return;
+    const target = deriveLastCdTarget(command, {
+      sessionDir: this.resolveSessionDir(),
+      workingDirectory: this.workingDirectory,
+    });
+    if (target) {
+      this.sessionLastCdTarget = target;
+      this.debug(`Scope guard: session last-cd target → ${target}`);
+    }
+  }
+
+  /**
+   * POO-365: assemble the pipeline's scope context. `currentTurnUserMessage`
+   * is set only on HUMAN turns — the pipeline registers its path tokens as
+   * designations via the store sink before classifying.
+   */
+  protected buildLocalAccessGuardInput(): LocalAccessGuardInput {
+    const humanTurn = this.isHumanAuthoredTurn();
+    return {
+      sessionDir: this.resolveSessionDir(),
+      projectLocalDir: this.localAccessProjectDir ?? undefined,
+      designatedPaths: this.designatedPaths,
+      rememberedFolders: {
+        has: (folderKey: string) => this.permissionManager.isFolderRemembered(folderKey),
+      },
+      attachmentPaths: humanTurn ? this.currentTurnAttachmentPaths : [],
+      lastCdTarget: this.sessionLastCdTarget,
+      currentTurnUserMessage: humanTurn ? (this.getCurrentTurnUserMessage() ?? undefined) : undefined,
+      addDesignatedPaths: (paths: string[]) => {
+        for (const p of paths) this.designatedPaths.add(p);
+      },
+      allowAskingUser: this.allowLocalFolderAsking,
+    };
   }
 
   /**
@@ -1231,6 +1374,20 @@ ${formattedMessages}
     const turnId = randomUUID();
     this.canonicalTurnId = turnId;
     try {
+    // POO-365 (rule 01): only HUMAN turns designate. The raw `message`
+    // argument (never the system-assembled effectiveMessage with branch
+    // seeds / migration summaries) and the attachments' original + session
+    // copy locations (a folder attachment is the whole folder) join the
+    // session's designation store; the guard reads it at tool-call time.
+    // Internal / spawn_session turns leave both untouched.
+    if (this.isHumanAuthoredTurn()) {
+      this.currentTurnAttachmentPaths = (attachments ?? [])
+        .flatMap(a => [a.path, a.storedPath])
+        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+      this.collectTurnDesignations(message, attachments);
+    } else {
+      this.currentTurnAttachmentPaths = [];
+    }
     const canonical = await this.config.canonicalSkills?.load(turnId).catch(() => []) ?? [];
     this.canonicalSkillPaths = canonical.filter(skill => !skill.projectSkill).map(skill => join(skill.path, 'SKILL.md'));
     this.projectSkillPaths = canonical.filter(skill => Boolean(skill.projectSkill)).map(skill => join(skill.path, 'SKILL.md'));
@@ -1361,6 +1518,7 @@ ${formattedMessages}
       yield* this.chatImpl(effectiveMessage, attachments, { ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal });
     } finally {
       this.setCurrentTurnUserMessage(null);
+      this.currentTurnAttachmentPaths = [];
     }
     } finally {
       try { await this.config.canonicalSkills?.finish(turnId); }
