@@ -11,6 +11,7 @@ import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolv
 import { createAssistantBillingHooks } from '../runtime/assistant-billing'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
+import { inferToolResultError } from './tool-result-error'
 import { retryWhileBrowserPageStarting } from './browser-page-startup'
 import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
@@ -2734,7 +2735,9 @@ export class SessionManager implements ISessionManager {
    *
    * Everything session-scoped resolves AT CALL TIME through the injected
    * closures (trusted scope, billing, ProductSpace connection, live working
-   * directory, per-turn abort signal); the first-publish confirmation gate
+   * directory, session store directory — the POO-379 fallback root when the
+   * working directory is empty, per-turn abort signal); the first-publish
+   * confirmation gate
    * reuses the `permission_request` pipeline with a `publish_confirm` marker
    * in `pendingPermissionRequests` (plan D11). Kept as ONE method so the
    * POO-265 merge of this file stays a one-method / one-branch conflict.
@@ -2795,6 +2798,10 @@ export class SessionManager implements ISessionManager {
         return connection ? { slug: connection.slug, managedBy: connection.managedBy } : null
       },
       workingDirectory: () => managed.workingDirectory,
+      // POO-379: when the working directory is empty (project/enterprise
+      // sessions keep it empty by design), the host tools fall back to the
+      // session's own store directory (`sessionDirFor`) as their root.
+      sessionStoreDirectory: () => this.sessionDirFor(managed),
       signal: () => managed.browserFastAbortController?.signal,
       confirmPublish,
     })
@@ -16979,8 +16986,9 @@ export class SessionManager implements ISessionManager {
             `\n\n[Truncated for storage: ${rawResult.length.toLocaleString()} chars total]`
           : rawResult
 
-        // Some backends omit explicit isError but still prefix with [ERROR].
-        const inferredError = event.isError === true || /^\s*(\[ERROR\]|Error:|error:)/.test(storedResult)
+        // Some backends omit explicit isError but still prefix with [ERROR];
+        // POO-379 also infers the compact host-tool failure JSON shape.
+        const inferredError = inferToolResultError(event.isError, storedResult)
 
         // Update existing tool message (created on tool_start) instead of creating new one
         const existingToolMsg = managed.messages.find(m => m.toolUseId === event.toolUseId)

@@ -33,6 +33,7 @@ import type {
   AssistantImageFile,
   AssistantImageItemResult,
 } from '@polo-ai/shared/agent/assistant-host-tools'
+import { PublishFileReadError, publishFileReadFailureDetail } from '@polo-ai/shared/agent/assistant-host-tools'
 import { SessionWorkdirError, readSessionWorkdirFile, writeSessionWorkdirFile, type SessionWorkdir, type SessionWorkdirErrorCode } from '@polo-ai/shared/agent/session-workdir'
 import type { ManagedBillingHooks } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { PoloErrorCode, ImageBatchResult, ImageGenerateWireInput, ImageResult } from '../../../../../packages/sdk/src/protocol'
@@ -294,7 +295,11 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
           const bound = await (await publish()).bind(accountId)
           return { ok: true, account: bound.account }
         } catch (error) {
-          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code }
+          // POO-379: carry the AppSdkPublishError reason (e.g.
+          // "publish_bind_failed: ticket: FORBIDDEN" — never a token) so the
+          // model-facing failure names the cause. A foreign error keeps the
+          // bare code; its message is never leaked.
+          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code, detail: error.message }
           return { ok: false, code: 'publish_bind_failed' }
         }
       },
@@ -313,7 +318,17 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
             ...(deployed.verifyStatus !== undefined ? { verifyStatus: deployed.verifyStatus } : {}),
           }
         } catch (error) {
-          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code }
+          // POO-379: same detail passthrough as `bind`; foreign errors stay bare.
+          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code, detail: error.message }
+          // POO-379 review round 2 (P2-2): a deploy-time read failure of an
+          // approved file (digest mismatch / unreadable) used to surface as
+          // the bare `publish_failed` with no explanation. Map the typed,
+          // content-free error to its static detail so the model learns what
+          // happened and that a retry re-reads the current files. The
+          // canonical text lives in shared, next to the error class.
+          if (error instanceof PublishFileReadError) {
+            return { ok: false, code: 'publish_failed', detail: publishFileReadFailureDetail(error.reason) }
+          }
           return { ok: false, code: 'publish_failed' }
         }
       },

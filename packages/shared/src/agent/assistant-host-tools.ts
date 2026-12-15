@@ -153,7 +153,54 @@ export type AssistantHostToolDeployResult =
       verified?: boolean;
       verifyStatus?: number;
     }
-  | { ok: false; code: string };
+  | { ok: false; code: string; detail?: string };
+
+// ============================================================
+// Deploy-time read failure (POO-379 review round 2, P2-2)
+// ============================================================
+
+/**
+ * Why the deploy-time read of one approved publish file failed. Thrown by the
+ * orchestration's lazy `read()` closures, mapped by the desktop executor's
+ * `deployFiles` catch into a static, content-free `detail` on the
+ * `publish_failed` result — before this error the model only ever saw the
+ * bare code and could not tell a changed project from a host failure.
+ */
+export type PublishFileReadErrorReason =
+  | 'changed_after_prepare'
+  | 'unreadable';
+
+/**
+ * The canonical model-facing detail per reason. Static and CONTENT-FREE by
+ * contract: no path (relative or absolute) and no file content ever enters —
+ * it is interpolated into `AirDrop deploy failed: publish_failed (<detail>)`.
+ * Wording fits both the first publish (after a confirmation) and the update
+ * path (no confirmation).
+ */
+export function publishFileReadFailureDetail(reason: PublishFileReadErrorReason): string {
+  return reason === 'changed_after_prepare'
+    ? 'the project files changed while the publish was being prepared; nothing was published - call polo_publish_airdrop again'
+    : 'an approved project file could no longer be read; nothing was published - call polo_publish_airdrop again';
+}
+
+/**
+ * Thrown by a publish deploy file's lazy `read()` when the file can no longer
+ * be delivered as proven at collection time: the sha256 digest no longer
+ * matches (`changed_after_prepare`) or the read itself failed — file replaced
+ * or removed, unreadable (`unreadable`). Lives here so BOTH the orchestration
+ * (server-core) and the desktop executor (electron main) import the same
+ * class from the shared host-tool surface, with no new dependency edge.
+ */
+export class PublishFileReadError extends Error {
+  readonly reason: PublishFileReadErrorReason;
+
+  constructor(reason: PublishFileReadErrorReason) {
+    // The message IS the canonical detail: content-free by contract.
+    super(publishFileReadFailureDetail(reason));
+    this.name = 'PublishFileReadError';
+    this.reason = reason;
+  }
+}
 
 /**
  * The desktop-host executor port. Installed once per process (U5); the
@@ -165,7 +212,7 @@ export interface AssistantHostToolExecutor {
   image(input: AssistantHostToolImageInput): Promise<AssistantImageItemResult[]>;
   airdrop: {
     status(accountId: string): Promise<{ bound: boolean; account?: { id: string; name: string } }>;
-    bind(accountId: string): Promise<{ ok: true; account: { id: string; name: string } } | { ok: false; code: string }>;
+    bind(accountId: string): Promise<{ ok: true; account: { id: string; name: string } } | { ok: false; code: string; detail?: string }>;
     deployFiles(
       accountId: string,
       input: AssistantHostToolDeployInput,
