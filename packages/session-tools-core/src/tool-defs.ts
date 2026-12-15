@@ -1280,13 +1280,13 @@ Only files whose content is indexed can be read as text; when the content is not
   // part of the model-side contract — keep them in the descriptions.
   polo_image_generate: `Generate a single image (or a reference-guided revision) into the session working directory and return its workdir-relative path and metadata. Each call is metered.
 
-**Path rules:** referenceImagePaths and outputDir are relative to the session working directory, or absolute paths located inside it; at most 8 path segments each (deeper paths and anything outside the working directory are rejected).
+**Path rules:** referenceImagePaths and outputDir are relative to the session working directory, or absolute paths located inside it; at most 8 path segments each (deeper paths and anything outside the working directory are rejected). Sessions without a working directory (for example project sessions) use the session's own folder as the root; path errors state that folder.
 
 **Failure rules:** calls are NEVER retried automatically. If a call fails, report the failure honestly to the user (the result includes the exact error) — do not silently retry, and do not claim images exist that were not returned.`,
 
   polo_image_batch: `Batch-generate 1..20 images into the session working directory in one call with per-item fault isolation: each item succeeds or fails independently and its result carries the exact error. Each item is metered.
 
-**Path rules:** referenceImagePaths and outputDir follow the same rules as polo_image_generate — relative to the session working directory or absolute inside it, at most 8 path segments.
+**Path rules:** referenceImagePaths and outputDir follow the same rules as polo_image_generate — relative to the session working directory or absolute inside it, at most 8 path segments. Sessions without a working directory (for example project sessions) use the session's own folder as the root; path errors state that folder.
 
 **Failure rules:** the batch is NEVER retried automatically. Report every failed item honestly to the user with its index and error; never retry behind the user's back and never claim images exist that were not returned.`,
 
@@ -1294,7 +1294,7 @@ Only files whose content is indexed can be read as text; when the content is not
 
 **Confirmation:** publishing a NEW project first asks the user for confirmation (denying it publishes nothing); passing an existing projectId updates that project in place WITHOUT asking again.
 
-**Path rules:** projectDir and includeDirs refer to the session working directory; the publish path grammar allows deeper export trees than the 8-segment image paths.
+**Path rules:** projectDir and includeDirs refer to the session working directory; the publish path grammar allows deeper export trees than the 8-segment image paths. Sessions without a working directory (for example project sessions) use the session's own folder as the root; path errors state that folder. There the publish MUST name a projectDir subdirectory that holds only the site files - the session folder also contains conversation records and attachments, which are never published.
 
 **Failure rules:** deployment is NEVER retried automatically — after a deploy starts, a failure is final. Report the failure honestly to the user with the exact error; do not re-call the tool on your own and do not claim a URL exists that was not returned.`,
 
