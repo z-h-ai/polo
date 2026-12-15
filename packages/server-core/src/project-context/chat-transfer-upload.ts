@@ -131,6 +131,58 @@ export function terminalStatusOf(job: ChatTransferJob): 'done' | 'partial' | 'fa
   return 'done'
 }
 
+/**
+ * POO-373 F2: the terminal status a job lands with when the executor is NOT
+ * the one finishing it — the question was cancelled and its undecided items
+ * were marked out-of-band (any already-uploaded P5 direct item makes the
+ * settled job partial, otherwise it is simply cancelled). Deliberately NOT
+ * {@link terminalStatusOf}: that one answers `done` for a pass with no
+ * failures, which a CANCELLED question never is.
+ */
+export function settledJobTerminalStatus(job: ChatTransferJob): 'partial' | 'cancelled' {
+  return job.items.some(item => item.status === 'done') ? 'partial' : 'cancelled'
+}
+
+/**
+ * POO-373 (追加3) — the low-level settle: flips the job terminal with the
+ * GIVEN status. Callers own the semantics (the facade's empty-manifest
+ * branch uses the snapshot's own {@link terminalStatusOf}; abandonment uses
+ * {@link settledJobTerminalStatus}). No events, no item changes.
+ */
+export function settleChatTransferJob(job: ChatTransferJob, status: 'done' | 'partial' | 'failed' | 'cancelled'): void {
+  job.state = 'terminal'
+  job.terminalStatus = status
+}
+
+/**
+ * POO-373 (追加3) — the job's holder exits WITHOUT an executor pass: nobody
+ * will ever settle the in-flight items or land the terminal state, and the
+ * job would hold the per-session upload mutex until its 24h registry TTL
+ * (release-verify F2, second trigger: a failed upload locks the session the
+ * same way). Aborts the controller and cancels every UNSETTLED item —
+ * `pending` AND `uploading`, because there is no executor left to finish an
+ * in-flight item — then lands the job terminal via
+ * {@link settledJobTerminalStatus} (any already-uploaded item → partial,
+ * else cancelled). Synchronous, idempotent, emits nothing: an
+ * already-terminal job is returned untouched. Deliberately different from
+ * `cancelUndecidedUploadItems` (the "question was cancelled" semantics,
+ * which leaves in-flight items to their executor): this is the "holder
+ * gave up" semantics.
+ */
+export function abandonChatTransferJob(job: ChatTransferJob): void {
+  if (job.state === 'terminal') return
+  job.cancelRequested = true
+  job.controller.abort()
+  for (const item of job.items) {
+    if (item.status === 'pending' || item.status === 'uploading') {
+      item.status = 'cancelled'
+      item.reason = undefined
+      item.sentBytes = undefined
+    }
+  }
+  settleChatTransferJob(job, settledJobTerminalStatus(job))
+}
+
 /** Builds the terminal CHAT_TRANSFER_RESULT_V1 payload for a job. */
 export function buildUploadResultPayload(
   job: ChatTransferJob,
@@ -203,68 +255,88 @@ export async function runChatTransferJob(job: ChatTransferJob, hooks: ChatTransf
   // records the hook-supplied toolUseId on the job (empty until the app-
   // question landing wires the real id through).
   if (hooks.toolUseId) job.toolUseId = hooks.toolUseId
-  hooks.emitProgress(progressEventOf(job, 'executing', false))
   const inPass = (item: ChatTransferItem): boolean =>
     !hooks.onlyItemIds || hooks.onlyItemIds.has(item.id)
-  for (const item of job.items) {
-    if (job.cancelRequested) break
-    if (item.status !== 'pending') continue
-    // P5 mixed batches: items awaiting their question are OUT of this pass —
-    // they keep `pending` and ride the awaiting snapshot untouched.
-    if (!inPass(item)) continue
-    item.status = 'uploading'
-    item.sentBytes = 0
+  // POO-373 (增量复审 P3-2): true when the try body reached its own closing
+  // sequence — the finally can then tell a NORMAL exit (keep the existing
+  // terminalStatusOf wording) from an EXCEPTION exit (no executor left
+  // behind, so the honest wording is settledJobTerminalStatus: any
+  // already-uploaded item makes it partial, otherwise cancelled).
+  let completed = false
+  try {
     hooks.emitProgress(progressEventOf(job, 'executing', false))
-    try {
-      if (!item.sha256) {
-        const hashed = await streamFileSizeAndSha256(item.sourcePath, { signal: job.controller.signal })
-        item.sha256 = hashed.sha256
-        item.sizeBytes = hashed.size
+    for (const item of job.items) {
+      if (job.cancelRequested) break
+      if (item.status !== 'pending') continue
+      // P5 mixed batches: items awaiting their question are OUT of this pass —
+      // they keep `pending` and ride the awaiting snapshot untouched.
+      if (!inPass(item)) continue
+      item.status = 'uploading'
+      item.sentBytes = 0
+      hooks.emitProgress(progressEventOf(job, 'executing', false))
+      try {
+        if (!item.sha256) {
+          const hashed = await streamFileSizeAndSha256(item.sourcePath, { signal: job.controller.signal })
+          item.sha256 = hashed.sha256
+          item.sizeBytes = hashed.size
+        }
+        const result = await hooks.uploadOne(item, job.controller.signal, (sent) => {
+          // Byte ticks ride the ≥300 ms throttle (D5); transitions stay forced.
+          item.sentBytes = sent
+          throttle.maybeEmit(false)
+        })
+        if (result.ok) {
+          item.status = 'done'
+          item.assetId = result.assetId
+          item.version = result.version
+          item.sentBytes = undefined
+        } else if (result.cancelled || job.cancelRequested) {
+          item.status = 'cancelled'
+          item.sentBytes = undefined
+        } else {
+          item.status = 'failed'
+          item.reason = reasonOf(result, job.cancelRequested) ?? 'unknown'
+          item.sentBytes = undefined
+        }
+      } catch (error) {
+        const code = (error as { code?: unknown }).code
+        if (code === 'aborted' || job.cancelRequested) {
+          item.status = 'cancelled'
+          item.sentBytes = undefined
+        } else {
+          item.status = 'failed'
+          item.reason = 'service_unavailable'
+          item.sentBytes = undefined
+        }
       }
-      const result = await hooks.uploadOne(item, job.controller.signal, (sent) => {
-        // Byte ticks ride the ≥300 ms throttle (D5); transitions stay forced.
-        item.sentBytes = sent
-        throttle.maybeEmit(false)
-      })
-      if (result.ok) {
-        item.status = 'done'
-        item.assetId = result.assetId
-        item.version = result.version
-        item.sentBytes = undefined
-      } else if (result.cancelled || job.cancelRequested) {
+      hooks.emitProgress(progressEventOf(job, job.cancelRequested ? 'cancelled' : 'executing', false))
+    }
+    // Normal exit: the closing sequence below keeps the terminalStatusOf
+    // wording (an EXCEPTION exit reads settledJobTerminalStatus instead).
+    completed = true
+  } finally {
+    // POO-373 (追加3, executor fallback + 增量复审 P3-2): the closing
+    // section MUST run under ANY exception — an early exit (e.g. a throwing
+    // progress observer) used to leave the job `running` forever, holding
+    // the per-session upload mutex until the 24h TTL. The completed flag
+    // tells a NORMAL exit (keep the existing terminalStatusOf wording: a
+    // fully skipped pass reads `done`, matching its payload) from an
+    // EXCEPTION exit (no executor is left behind, so the honest wording is
+    // settledJobTerminalStatus — the old shape answered `done` with every
+    // row cancelled and pushed an isTerminal done:0 frame).
+    // Cancellation finalizes everything THIS pass took on that never ran —
+    // out-of-scope (awaiting-question) items are left exactly as they were.
+    for (const item of job.items) {
+      if (!inPass(item)) continue
+      if (item.status === 'pending' || item.status === 'uploading') {
         item.status = 'cancelled'
-        item.sentBytes = undefined
-      } else {
-        item.status = 'failed'
-        item.reason = reasonOf(result, job.cancelRequested) ?? 'unknown'
-        item.sentBytes = undefined
-      }
-    } catch (error) {
-      const code = (error as { code?: unknown }).code
-      if (code === 'aborted' || job.cancelRequested) {
-        item.status = 'cancelled'
-        item.sentBytes = undefined
-      } else {
-        item.status = 'failed'
-        item.reason = 'service_unavailable'
+        item.reason = undefined
         item.sentBytes = undefined
       }
     }
-    hooks.emitProgress(progressEventOf(job, job.cancelRequested ? 'cancelled' : 'executing', false))
+    const terminal = completed ? terminalStatusOf(job) : settledJobTerminalStatus(job)
+    settleChatTransferJob(job, terminal)
+    hooks.emitProgress(progressEventOf(job, terminal === 'cancelled' ? 'cancelled' : terminal, true))
   }
-  // Cancellation finalizes everything THIS pass took on that never ran —
-  // out-of-scope (awaiting-question) items are left exactly as they were.
-  for (const item of job.items) {
-    if (!inPass(item)) continue
-    if (item.status === 'pending' || item.status === 'uploading') {
-      item.status = 'cancelled'
-      item.reason = undefined
-      item.sentBytes = undefined
-    }
-  }
-  const terminal = terminalStatusOf(job)
-  job.state = 'terminal'
-  job.terminalStatus = terminal
-  hooks.emitProgress(progressEventOf(job, terminal === 'cancelled' ? 'cancelled' : terminal, true))
-  return terminal
+  return job.terminalStatus as 'done' | 'partial' | 'failed' | 'cancelled'
 }

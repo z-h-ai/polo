@@ -1,4 +1,5 @@
 import { IncrementalSha256 } from '../../../shared/sha256'
+import { mimeFromName } from '@polo-ai/shared/protocol'
 
 /**
  * Local file preparation for the project-context upload RPC (POO-196).
@@ -7,6 +8,11 @@ import { IncrementalSha256 } from '../../../shared/sha256'
  * trusted side streams the bytes). Before the RPC can fire, this module:
  * reads the file once, measures it, derives a display mime from the
  * extension and computes the SHA-256 integrity digest the contract requires.
+ *
+ * POO-373: the extension→mime table now lives in shared protocol
+ * (`@polo-ai/shared/protocol`) as the single source — the chat-transfer tool
+ * path derives the same mime server-side. `mimeFromName` is re-exported
+ * here unchanged so UI callers keep their import shape.
  *
  * Implementation note (chunking): the renderer-facing electronAPI exposes
  * only a whole-file `readFileBinary` — there is no chunked read RPC — so the
@@ -33,40 +39,12 @@ export class AssetUploadPrepError extends Error {
 
 const SHA256_CHUNK_BYTES = 1024 * 1024
 
-const MIME_BY_EXTENSION: Record<string, string> = {
-  html: 'text/html',
-  htm: 'text/html',
-  md: 'text/markdown',
-  markdown: 'text/markdown',
-  txt: 'text/plain',
-  csv: 'text/csv',
-  json: 'application/json',
-  pdf: 'application/pdf',
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  svg: 'image/svg+xml',
-  zip: 'application/zip',
-  doc: 'application/msword',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xls: 'application/vnd.ms-excel',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  ppt: 'application/vnd.ms-powerpoint',
-  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-}
+export { mimeFromName }
 
 export function basenameOfPath(filePath: string): string {
   const normalized = filePath.replace(/[\\/]+$/, '')
   const lastSlash = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'))
   return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized
-}
-
-export function mimeFromName(name: string): string {
-  const dot = name.lastIndexOf('.')
-  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : ''
-  return MIME_BY_EXTENSION[ext] ?? 'application/octet-stream'
 }
 
 export interface PreparedAssetUpload {

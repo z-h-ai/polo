@@ -14,7 +14,7 @@
 //   awaiting/executing markers land terminal (expired / interrupted); a live token keeps its row.
 // - lifecycle: stop clears the decision, drops the token, lands the row cancelled.
 // - follow-up text: rename ≤256 required; overwrite note ≤500 required for non-direct editors.
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -655,15 +655,29 @@ describe('POO-331 S3: answer routing on the persisted appDecision', () => {
 
   it('expired token → stale + row landed expired', async () => {
     const sessionId = 'guard-expired-1'
-    const { requestId, toolMsg, decision } = await seedLanded(sessionId, {}, { expiresAt: Date.now() + 1 })
-    // Force expiry: the registry sweeps on access.
-    await new Promise(resolve => setTimeout(resolve, 5))
-
-    const result = await sm.respondToQuestion(sessionId, answerOf(requestId, 'overwrite', 'fix typo'))
-    expect(result).toEqual({ status: 'stale' })
-    expect(sm.getPendingQuestion(sessionId)).toBeNull()
-    expect(markerStatusOf(toolMsg.toolResult)).toBe('expired')
-    expect(toolMsg.toolResult).toContain(decision.transferId)
+    // POO-373 test-only determinism fix: the OLD shape (`expiresAt:
+    // Date.now() + 1` + a 5 ms sleep) raced the landing's own token guard —
+    // when the landing took longer than 1 ms the registry swept the token
+    // BEFORE the question ever landed and the landing threw instead
+    // (~7-10% single-shot flake, reproduced at the 330d5dc19 baseline; not a
+    // product race). Now: land with a far-future expiry, pin the landing
+    // success explicitly, then freeze the process clock just past the
+    // expiry — the registry sweep reads Date.now(), so no real waiting and
+    // no millisecond margin is involved. setSystemTime is process-wide; the
+    // finally restores it.
+    const expiresAt = Date.now() + 60_000
+    const { requestId, toolMsg, decision } = await seedLanded(sessionId, {}, { expiresAt })
+    expect(sm.getPendingQuestion(sessionId)?.requestId).toBe(requestId)
+    setSystemTime(expiresAt + 1)
+    try {
+      const result = await sm.respondToQuestion(sessionId, answerOf(requestId, 'overwrite', 'fix typo'))
+      expect(result).toEqual({ status: 'stale' })
+      expect(sm.getPendingQuestion(sessionId)).toBeNull()
+      expect(markerStatusOf(toolMsg.toolResult)).toBe('expired')
+      expect(toolMsg.toolResult).toContain(decision.transferId)
+    } finally {
+      setSystemTime()
+    }
   })
 
   it('rename slug STILL taken → refused before consumption; the question stays pending', async () => {
