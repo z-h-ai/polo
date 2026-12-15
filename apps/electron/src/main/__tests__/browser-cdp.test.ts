@@ -24,6 +24,17 @@ mock.module('../logger', () => {
 
 const { BrowserCDP } = await import('../browser-cdp')
 
+/** Type-safe rejection helper: `Promise<unknown>.catch(...)` stays `unknown`,
+ *  so narrow through this instead of untyped catch results. */
+async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise
+  } catch (e) {
+    return e as Error
+  }
+  throw new Error('Expected the expression to reject')
+}
+
 // ============================================================================
 // Mock Helpers
 // ============================================================================
@@ -42,6 +53,7 @@ function createMockWebContents(sendCommandImpl?: (method: string, params?: any) 
     },
     getURL: mock(() => 'https://example.com'),
     getTitle: mock(() => 'Example Page'),
+    getZoomFactor: mock(() => 1),
     _debuggerListeners: listeners,
     _triggerDetach: () => {
       for (const cb of listeners['detach'] || []) cb()
@@ -482,6 +494,245 @@ describe('BrowserCDP', () => {
 
       // Should not throw
       expect(() => cdp.detach()).not.toThrow()
+    })
+  })
+
+  describe('evaluateExpression', () => {
+    it('returns by-value results', async () => {
+      const wc = createMockWebContents(async (_method, params) => {
+        if (params?.expression === '1 + 1') return { result: { type: 'number', value: 2 } }
+        return { result: { type: 'undefined' } }
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      await expect(cdp.evaluateExpression('1 + 1')).resolves.toBe(2)
+
+      // POO-378 rule 14: the runtime settles promises and serializes by value,
+      // mirroring the old executeJavaScript semantics.
+      expect(wc.debugger.sendCommand).toHaveBeenCalledWith('Runtime.evaluate', expect.objectContaining({
+        expression: '1 + 1',
+        awaitPromise: true,
+        returnByValue: true,
+      }))
+    })
+
+    it('awaits promises', async () => {
+      const wc = createMockWebContents(async (_method, params) => {
+        if (params?.expression === 'Promise.resolve(7)') return { result: { type: 'number', value: 7 } }
+        return { result: { type: 'undefined' } }
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      await expect(cdp.evaluateExpression('Promise.resolve(7)')).resolves.toBe(7)
+    })
+
+    it('maps unserializable values (NaN, Infinity, -0)', async () => {
+      // With returnByValue the protocol answers without a `value` for results
+      // JSON serialization cannot carry — today's executeJavaScript mapped
+      // those to null, and this keeps that behavior.
+      const wc = createMockWebContents(async (_method, params) => {
+        switch (params?.expression) {
+          case 'NaN': return { result: { type: 'number', description: 'NaN', unserializableValue: 'NaN' } }
+          case 'Infinity': return { result: { type: 'number', description: 'Infinity', unserializableValue: 'Infinity' } }
+          case '-0': return { result: { type: 'number', description: '-0', unserializableValue: '-0' } }
+          // Some protocol shapes report the serialization failure as an
+          // error-subtype RemoteObject instead of a value — still null.
+          case 'window': return { result: { type: 'object', subtype: 'error', className: 'TypeError', description: 'Object could not be serialized' } }
+          default: return { result: { type: 'undefined' } }
+        }
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      await expect(cdp.evaluateExpression('NaN')).resolves.toBeNull()
+      await expect(cdp.evaluateExpression('Infinity')).resolves.toBeNull()
+      await expect(cdp.evaluateExpression('-0')).resolves.toBeNull()
+      await expect(cdp.evaluateExpression('window')).resolves.toBeNull()
+    })
+
+    it('surfaces a thrown Error with the page description', async () => {
+      const wc = createMockWebContents(async () => ({
+        exceptionDetails: {
+          text: 'Uncaught ReferenceError: boom is not defined',
+          lineNumber: 0,
+          columnNumber: 6,
+          exception: {
+            type: 'object',
+            subtype: 'error',
+            className: 'ReferenceError',
+            description: 'ReferenceError: boom is not defined\n    at <anonymous>:1:7',
+          },
+        },
+      }))
+      const cdp = new BrowserCDP(wc as any)
+
+      const err = await rejectionOf(cdp.evaluateExpression('boom()'))
+      expect(err).toBeInstanceOf(Error)
+      expect(err.message.startsWith('[BROWSER_PAGE_ERROR] ')).toBe(true)
+      expect(err.message).toContain('ReferenceError: boom is not defined')
+      // The exception's own description wins over the protocol text.
+      expect(err.message).not.toContain('Uncaught')
+    })
+
+    it('clamps page error text to 2000 characters', async () => {
+      const wc = createMockWebContents(async () => ({
+        exceptionDetails: {
+          text: 'Uncaught Error: long',
+          exception: { type: 'object', subtype: 'error', className: 'Error', description: 'x'.repeat(3000) },
+        },
+      }))
+      const cdp = new BrowserCDP(wc as any)
+
+      const err = await rejectionOf(cdp.evaluateExpression('throw new Error("long")'))
+      expect(err.message.length).toBe('[BROWSER_PAGE_ERROR] '.length + 2000)
+    })
+
+    it('surfaces a thrown non-Error and a syntax error', async () => {
+      const wc = createMockWebContents(async (_method, params) => {
+        if (params?.expression === 'throw "boom"') {
+          return { exceptionDetails: { text: 'Uncaught boom', exception: { type: 'string', value: 'boom' } } }
+        }
+        return { exceptionDetails: { text: "SyntaxError: Unexpected token ')'", lineNumber: 2, columnNumber: 7 } }
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      // Non-Error values render as "className: value" (className falls back to
+      // the RemoteObject type for primitives).
+      const nonError = await rejectionOf(cdp.evaluateExpression('throw "boom"'))
+      expect(nonError.message).toBe('[BROWSER_PAGE_ERROR] string: boom')
+
+      // Syntax errors only exist as the protocol-level text plus a location.
+      const syntax = await rejectionOf(cdp.evaluateExpression("unexpected )"))
+      expect(syntax.message.startsWith('[BROWSER_PAGE_ERROR] SyntaxError: Unexpected token')).toBe(true)
+      expect(syntax.message).toContain('at line 3, column 8')
+    })
+
+    it('rethrows a CDP failure without the page-error marker', async () => {
+      const wc = createMockWebContents(async () => {
+        throw new Error('Debugger is not attached to this target')
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      const err = await rejectionOf(cdp.evaluateExpression('1'))
+      // Transport failures are not page errors — verbatim, no marker, so the
+      // host classifies them as a plain failure instead of script_error.
+      expect(err).toBeInstanceOf(Error)
+      expect(err.message).toBe('Debugger is not attached to this target')
+      expect(err.message).not.toContain('[BROWSER_PAGE_ERROR]')
+    })
+  })
+
+  describe('inspectAction display facts', () => {
+    /** CDP mock covering the full inspectAction flow for a non-ref command
+     *  (objectId comes from document.activeElement). The display probes are
+     *  addressed by expression ('document.title') and by the label probe's
+     *  functionDeclaration containing 'aria-labelledby'. */
+    function createInspectMock(overrides?: {
+      titleResult?: () => any
+      labelResult?: () => any
+    }) {
+      const coreFacts = {
+        connected: true,
+        frameUrl: 'http://127.0.0.1:3000/app',
+        tag: 'input',
+        role: '',
+        name: 'Name',
+        href: '',
+        inputType: 'text',
+        formText: '',
+        fields: {},
+        incomplete: false,
+        hasInlineMutation: false,
+      }
+      const wc = createMockWebContents(async (method, params) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { url: 'http://127.0.0.1:3000/app', id: 'frame-1', loaderId: 'load-1' } } }
+        }
+        if (method === 'Runtime.evaluate') {
+          if (params?.expression === 'document.activeElement || document.body') {
+            return { result: { type: 'object', objectId: 'obj-target' } }
+          }
+          if (params?.expression === 'document.title') {
+            return overrides?.titleResult ? overrides.titleResult() : { result: { type: 'string', value: 'Wish Wall' } }
+          }
+          return {}
+        }
+        if (method === 'DOM.describeNode') {
+          return { node: { backendNodeId: 7 } }
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes('aria-labelledby')) {
+            return overrides?.labelResult ? overrides.labelResult() : { result: { type: 'string', value: '姓名' } }
+          }
+          return { result: { value: coreFacts } }
+        }
+        return {}
+      })
+      return { wc, coreFacts }
+    }
+
+    it('reads the top-level title and the control label', async () => {
+      const { wc, coreFacts } = createInspectMock()
+      const cdp = new BrowserCDP(wc as any)
+
+      const facts = await cdp.inspectAction(['key', 'Enter'])
+
+      // Core authorization facts are unchanged…
+      expect(facts.name).toBe('Name')
+      expect(facts.tag).toBe('input')
+      expect(facts.url).toBe('http://127.0.0.1:3000/app')
+      expect(facts.documentId).toBe('frame-1:load-1')
+      expect(facts.targetId).toBe('7')
+      // …and the display probes ride along as a separate optional block.
+      expect(facts.display).toEqual({ pageTitle: 'Wish Wall', targetLabel: '姓名' })
+    })
+
+    it('a failed title read yields an empty title, never a failed probe', async () => {
+      // Both probes fail (transport error): inspectAction must still resolve
+      // with the core facts, empty display strings, and NO incomplete flag.
+      const { wc, coreFacts } = createInspectMock({
+        titleResult: () => { throw new Error('Debugger is not attached to this target') },
+        labelResult: () => { throw new Error('Debugger is not attached to this target') },
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      const facts = await cdp.inspectAction(['key', 'Enter'])
+
+      expect(facts.name).toBe('Name')
+      expect(facts.tag).toBe('input')
+      expect(facts.display).toEqual({ pageTitle: '', targetLabel: '' })
+      expect(facts.incomplete).toBe(false)
+    })
+
+    it('a non-string or exceptional title result records an empty title', async () => {
+      const { wc } = createInspectMock({
+        titleResult: () => ({
+          exceptionDetails: { text: 'Uncaught Error: title getter exploded', exception: { type: 'object', subtype: 'error', className: 'Error', description: 'Error: title getter exploded' } },
+        }),
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      const facts = await cdp.inspectAction(['key', 'Enter'])
+      expect(facts.display).toEqual({ pageTitle: '', targetLabel: '姓名' })
+    })
+
+    it('display facts are bounded to 500 characters like the core name (review P3-A)', async () => {
+      // A hostile or enormous page title/label must not stream unbounded into
+      // the card — both display probes truncate at the same 500-char bound
+      // inspectAction applies to `name`.
+      const longTitle = 'T'.repeat(800)
+      const longLabel = 'L'.repeat(800)
+      const { wc } = createInspectMock({
+        titleResult: () => ({ result: { type: 'string', value: longTitle } }),
+        labelResult: () => ({ result: { type: 'string', value: longLabel } }),
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      const facts = await cdp.inspectAction(['key', 'Enter'])
+
+      expect(facts.display?.pageTitle).toBe(longTitle.slice(0, 500))
+      expect(facts.display?.pageTitle).toHaveLength(500)
+      expect(facts.display?.targetLabel).toBe(longLabel.slice(0, 500))
+      expect(facts.display?.targetLabel).toHaveLength(500)
     })
   })
 })

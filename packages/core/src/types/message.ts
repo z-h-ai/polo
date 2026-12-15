@@ -618,10 +618,48 @@ export interface TypedError {
 export type PermissionRequestType = 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'local_folder_access';
 
 /**
+ * POO-378: structured main sentence of a browser action confirmation card.
+ * The HOST derives it from the command and the page's real target — the model
+ * and the page cannot rewrite it. The renderer renders it via i18n.
+ */
+export type BrowserActionMain =
+  | { key: 'click'; target: string }            // rule 6: click / click-at whose target has text
+  | { key: 'clickPosition' }                    // no text or canvas
+  | { key: 'fill'; target: string; value: string }
+  | { key: 'fillUnnamed'; value: string }
+  | { key: 'type'; value: string }
+  | { key: 'select'; target: string; value: string }
+  | { key: 'paste' }
+  | { key: 'key'; value: string; modifiers?: string[] }
+  | { key: 'evaluate' }
+  | { key: 'pay'; amount: string; currency: string }
+  | { key: 'send'; recipient: string }
+  | { key: 'delete'; object: string }
+  | { key: 'save'; object: string };
+
+/**
+ * POO-378: structured browser action confirmation card (one-sentence main +
+ * fact rows + collapsed details). Additive to the legacy `fields` rendering,
+ * which stays byte-identical for old renderers.
+ */
+export interface BrowserActionCard {
+  variant: 'local' | 'business';
+  main: BrowserActionMain;
+  /** Fact rows; when `label` is omitted the renderer shows only `value`. */
+  facts: Array<{ key: string; label?: string; value: string }>;
+  /** The raw command, never truncated (rule 9). */
+  command: string;
+  /** Business card "technical details": the target element's display label. */
+  targetLabel?: string;
+  /** Which buttons the card offers (rules 10/12/19). */
+  scope: 'turnAndSession' | 'alwaysAsk' | 'once';
+}
+
+/**
  * Permission request from agent (e.g., bash command approval)
  */
 export interface PermissionRequest {
-  browserAction?: { phase: 'awaiting_authorization' | 'invalidated_before_dispatch' | 'dispatched_outcome_unknown'; fields: Array<[string,string]>; actionDigest: string };
+  browserAction?: { phase: 'awaiting_authorization' | 'invalidated_before_dispatch' | 'dispatched_outcome_unknown'; fields: Array<[string,string]>; actionDigest: string; /** POO-378 structured card; absent from old servers. */ card?: BrowserActionCard };
   requestId: string;
   toolName: string;
   command?: string;  // Optional: bash commands have it, MCP tools may not

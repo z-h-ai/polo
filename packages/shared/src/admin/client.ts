@@ -674,7 +674,53 @@ export function getSafeAdminErrorMessage(
 
 export interface AdminClientTokenStore {
   getRefreshToken(): string | null | Promise<string | null>;
+  /**
+   * POO-382: the access token the store holds RIGHT NOW, when the store can
+   * read it cheaply. The 401 branch consults it BEFORE reaching for the
+   * refresh endpoint: a concurrent channel's single-flight refresh may have
+   * already rotated the token while this request was in flight, and one retry
+   * with the fresh token costs nothing. A raw 401 escalates to a refresh only
+   * when the store still holds the very token this request used.
+   */
+  getAccessToken?(): Promise<string | null | undefined>;
   onTokensRefreshed?(tokens: AdminRefreshResponse): void | Promise<void>;
+}
+
+/**
+ * POO-382: process-wide single-flight for admin token refreshes, keyed by
+ * `${adminUrl}\n${refreshToken}`. Every AdminClient instance shares one map:
+ * when opening a project fans out across the pc / pm / my-apps adapters and
+ * several channels hit an expired access token together, the FIRST caller
+ * puts the refresh token on the wire and every later caller with the same
+ * token joins its promise. The server rotates refresh tokens, so a second
+ * concurrent refresh with the same token is answered 401 token_revoked — the
+ * single flight is what keeps one expired token from logging the whole
+ * desktop out.
+ *
+ * POO-382 review F1: the flight INITIATOR owns the tokenStore write-back —
+ * it starts in the same continuation that settles the wire, so a waiter
+ * whose deadline expires can no longer lose the rotation (the server has
+ * already consumed the old refresh token; the persistence now lands no
+ * matter who is still awaiting). The map entry is removed only once BOTH
+ * the wire and the write-back have settled: a late 401 arriving in that
+ * window joins the flight and adopts the fresh token instead of replaying
+ * the already-consumed refresh token. A FAILED refresh is never cached —
+ * the wire rejects, nothing is written back, and the next caller starts a
+ * fresh attempt.
+ */
+interface SharedAdminRefreshFlight {
+  /** The server's answer, resolved the moment it parsed. Never waits for
+   * the write-back, so joiners keep the exact wire semantics. */
+  wire: Promise<AdminRefreshResponse>;
+  /** Always fulfills; settles once the initiator's write-back landed or was
+   * observed failing. Purely the key-removal gate. */
+  persistence: Promise<void>;
+}
+const adminRefreshInFlight = new Map<string, SharedAdminRefreshFlight>();
+
+/** POO-382: clear the single-flight registry between tests. */
+export function resetAdminRefreshSingleFlightForTests(): void {
+  adminRefreshInFlight.clear();
 }
 
 /**
@@ -818,6 +864,89 @@ function isTemporaryAdminWireFailure(error: unknown): boolean {
 }
 
 /**
+ * POO-382: transport codes that PROVE the request was never sent — the
+ * connection itself could not be established, so a retry cannot duplicate a
+ * server-side effect. The first `code`-bearing object on the cause chain
+ * decides (fetch implementations wrap as `TypeError: fetch failed` with the
+ * real code on `cause`). ECONNRESET / UND_ERR_SOCKET / EPIPE are deliberately
+ * ABSENT: the request may have reached the server before the socket died, and
+ * replaying a write would double-apply it. So are the TLS/protocol family
+ * (EPROTO, ERR_TLS_* — review F3): those failures also occur on an
+ * ESTABLISHED socket's read/write path, where the request may already be on
+ * the wire; connect-stage certificate codes stay (see below).
+ */
+const DEFINITELY_NOT_SENT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'NET_UNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  // Certificate-validation codes stay: they fire during CONNECT-stage trust
+  // checks, before any request bytes are written — unlike EPROTO/ERR_TLS_*
+  // (removed per review F3), which also occur on an established socket.
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+]);
+
+function isDefinitelyNotSentCause(error: unknown): boolean {
+  let current: unknown = error;
+  // The chain is caller-constructed; bound the walk defensively.
+  for (let depth = 0; current instanceof Error && depth < 10; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string') {
+      // `ETIMEDOUT` alone is ambiguous — a connect-stage timeout proves the
+      // request never left, a mid-request one does not; undici spells the
+      // connect stage "connect ETIMEDOUT …".
+      if (code === 'ETIMEDOUT') return current.message.startsWith('connect ETIMEDOUT');
+      return DEFINITELY_NOT_SENT_ERROR_CODES.has(code);
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
+/**
+ * POO-382: whether a failed attempt inside the opt-in retry budget may be
+ * followed by another attempt. GET reads retry on the transient transport
+ * classes AND any 5xx by status (review F4: a 503 whose body carries a
+ * machine code lands on that code, not the status-derived SERVER_ERROR
+ * fallback, and must still retry); writes (every non-GET) retry ONLY on
+ * `definitelyNotSent` proof that the request never left the client. Never
+ * retried: an already-aborted caller signal, a streaming `readResponse`
+ * body, the refresh endpoint itself, and any 4xx except 429.
+ */
+function isRetryableAdminAttempt(
+  error: unknown,
+  options: AdminRequestOptions,
+  path: string,
+): boolean {
+  if (options.signal?.aborted) return false;
+  if (options.readResponse) return false;
+  if (path === '/api/auth/refresh') return false;
+  if (!(error instanceof AdminError)) return false;
+  if (options.method !== 'GET' && error.definitelyNotSent !== true) return false;
+  if (options.method === 'GET') {
+    // Review F4: 5xx is retryable by STATUS — `SERVER_ERROR` is only the
+    // fallback for a body-less 5xx, while a body-coded one (503
+    // pc_library_not_ready) carries its own errorCode.
+    return (
+      error.errorCode === 'TIMEOUT'
+      || error.errorCode === 'NETWORK_ERROR'
+      || error.status === 429
+      || (typeof error.status === 'number' && error.status >= 500)
+    );
+  }
+  return (
+    error.errorCode === 'TIMEOUT'
+    || error.errorCode === 'NETWORK_ERROR'
+    || error.errorCode === 'SERVER_ERROR'
+    || error.status === 429
+  );
+}
+
+/**
  * POL-379 (poo205-contract-r3): the negotiation suffix for the enterprise
  * project routes. `'r3'` appends `?clientProjectContract=poo205-contract-r3`
  * (the exact literal the admin's projectContractNegotiationOf matches);
@@ -856,10 +985,15 @@ export class AdminClient {
   private readonly adminUrl: string;
   private readonly tokenStore?: AdminClientTokenStore;
   private readonly requestTimeoutMs: number;
+  /** POO-382: total wall-clock budget the read-retry wrapper may spend across
+   * attempts. `undefined` (the default) keeps the single-attempt behavior —
+   * every instance that does not opt in is wire-identical to before. */
+  private readonly retryBudgetMs?: number;
 
   constructor(adminUrl: string, options?: {
     tokenStore?: AdminClientTokenStore;
     requestTimeoutMs?: number;
+    retryBudgetMs?: number;
   }) {
     const normalized = adminUrl.trim().replace(/\/+$/, '');
     if (!normalized) {
@@ -876,9 +1010,20 @@ export class AdminClient {
         'VALIDATION_ERROR',
       );
     }
+    const retryBudgetMs = options?.retryBudgetMs;
+    if (
+      retryBudgetMs !== undefined
+      && (!Number.isSafeInteger(retryBudgetMs) || retryBudgetMs <= 0)
+    ) {
+      throw new AdminError(
+        'Admin retry budget is invalid',
+        'VALIDATION_ERROR',
+      );
+    }
     this.adminUrl = normalized;
     this.tokenStore = options?.tokenStore;
     this.requestTimeoutMs = requestTimeoutMs;
+    this.retryBudgetMs = retryBudgetMs;
   }
 
   async login(identifier: string, password: string): Promise<AdminLoginResponse> {
@@ -1002,16 +1147,82 @@ export class AdminClient {
   async refresh(refreshToken: string, requestContext?: {
     deadlineAt: number; signal?: AbortSignal; redirect: 'manual';
   }): Promise<AdminRefreshResponse> {
-    const response = await this.request<unknown>('/api/auth/refresh', {
+    // POO-382: every refresh in the process shares one promise per
+    // (adminUrl, refreshToken). Concurrent 401s from different channels fan in
+    // here; only the first caller puts the refresh token on the wire, so the
+    // server-side rotation is never raced against itself (a replayed refresh
+    // is answered 401 token_revoked and every joined channel loses its
+    // session). The `requestContext` argument is kept for signature
+    // compatibility but is deliberately NOT inherited: a shared refresh runs
+    // on the canonical context below, so one caller's abort or deadline can
+    // never kill the refresh the other joiners are waiting on.
+    const key = `${this.adminUrl}\n${refreshToken}`;
+    const inFlight = adminRefreshInFlight.get(key);
+    if (inFlight) return inFlight.wire;
+    const shared = this.beginSharedRefresh(refreshToken);
+    adminRefreshInFlight.set(key, shared);
+    // Removed once the wire AND the initiator's write-back have settled —
+    // a failed refresh is never cached (the wire rejects, the persistence
+    // gate settles immediately, nothing was written back). The cleanup
+    // chain mirrors the wire rejection with `catch(() => {})`: the
+    // rejection itself belongs to the JOINERS, and leaving it unobserved
+    // here would surface as an unhandled one.
+    const removeFlight = () => {
+      if (adminRefreshInFlight.get(key) === shared) adminRefreshInFlight.delete(key);
+    };
+    void shared.wire.catch(() => {}).then(() => shared.persistence).then(removeFlight);
+    return shared.wire;
+  }
+
+  /**
+   * POO-382 review F1: assembles the shared flight — the wire promise every
+   * joiner awaits, plus the initiator-owned tokenStore write-back. The
+   * write-back starts in the same continuation that settles the wire, so it
+   * runs even when every waiter has given up (deadline expired). A write-back
+   * failure is OBSERVED but never changes the wire result: requesters keep
+   * their original semantics (own 401 / shared temporary error) while the
+   * persistence loss is logged and the map key outlives the wire until the
+   * write-back settles.
+   */
+  private beginSharedRefresh(refreshToken: string): SharedAdminRefreshFlight {
+    let settlePersistence: () => void = () => {};
+    const persistence = new Promise<void>(resolve => { settlePersistence = resolve; });
+    const wire = this.requestSharedRefresh(refreshToken);
+    void wire
+      .then(async refreshed => {
+        try {
+          const writeBack = this.tokenStore?.onTokensRefreshed?.(refreshed);
+          if (writeBack) await Promise.resolve(writeBack);
+          settlePersistence();
+        } catch (error) {
+          // Lowest-key observation (one line): the wire answer is untouched,
+          // but the rotated tokens did not land — the next 401 will find the
+          // stale stored token and must be diagnosable.
+          console.error('[admin-client] token refresh write-back failed; rotated tokens were not persisted', error);
+          settlePersistence();
+        }
+      })
+      .catch(() => settlePersistence());
+    return { wire, persistence };
+  }
+
+  /**
+   * POO-382: the one wire call a single-flight refresh makes. Canonical
+   * deadline `now + requestTimeoutMs`, never the initiator's signal or
+   * deadline; still routed through `this.request()` so the trace-id
+   * discipline (POO-224) and the failure observer stay intact.
+   */
+  private requestSharedRefresh(refreshToken: string): Promise<AdminRefreshResponse> {
+    return this.request<unknown>('/api/auth/refresh', {
       method: 'POST',
       // POO-314: the refresh boundary declares the same device identity as the
       // login that minted the tokens.
       headers: buildAdminDeviceIdentityHeaders(),
       body: { refreshToken },
-      ...requestContext,
-      ...(requestContext ? { readResponse: this.readBoundedSupportJson } : {}),
-    });
-    return this.readSuccessResponse(response, AdminRefreshResponseSchema);
+      deadlineAt: Date.now() + this.requestTimeoutMs,
+      redirect: 'manual',
+      readResponse: this.readBoundedSupportJson,
+    }).then(response => this.readSuccessResponse(response, AdminRefreshResponseSchema));
   }
 
   async validate(accessToken: string): Promise<AdminValidateResponse> {
@@ -3792,7 +4003,9 @@ export class AdminClient {
     return parseMemberCheckoutResultResponse(response);
   }
 
-  /** Fixed authenticated origin/path, one deadline for metadata, refresh and bytes. */
+  /** Fixed authenticated origin/path. Metadata and bytes share one absolute
+   * deadline; since POO-382 the embedded refresh's WIRE runs on the shared
+   * flight's own canonical timeout — only its wait rides this deadline. */
   async getSupportConfiguration(accessToken: string): Promise<SupportConfigurationReceipt> {
     let origin: URL;
     try { origin = new URL(this.adminUrl); } catch { throw new MemberCircleInvalidResponseError(); }
@@ -3892,10 +4105,65 @@ export class AdminClient {
     const traceId = newAdminTraceId();
     const tracedOptions: AdminRequestOptions = { ...options, traceId };
     try {
-      return await this.requestInner<T>(path, tracedOptions);
+      if (this.retryBudgetMs === undefined) {
+        return await this.requestInner<T>(path, tracedOptions);
+      }
+      return await this.requestWithRetry<T>(path, tracedOptions, startedAt, this.retryBudgetMs);
     } catch (error) {
-      this.observeRequestFailure(error, tracedOptions.method, path, startedAt, traceId);
+      // With the retry wrapper active it owns the observations (one per
+      // failed attempt); without it, keep the single final observation.
+      if (this.retryBudgetMs === undefined) {
+        this.observeRequestFailure(error, tracedOptions.method, path, startedAt, traceId);
+      }
       throw error;
+    }
+  }
+
+  /**
+   * POO-382: the opt-in retry loop (`retryBudgetMs`). The returned promise
+   * stays PENDING across attempts — intermediate failures never reject to the
+   * caller — every failed attempt is observed for the diagnostic log, and all
+   * attempts reuse the trace id of the logical request.
+   *
+   * Budget: `deadline_total = options.deadlineAt ?? start + budget` with
+   * `budget = min(retryBudgetMs, requestTimeoutMs*2 + 3500)` — for the
+   * shipped adapters min(24_000, 2*15_000+3_500) = 24_000, i.e. the RPC 30s
+   * budget minus a 6s headroom. Each attempt is capped at
+   * `min(deadline_total, now + requestTimeoutMs)` — EXCEPT the first attempt
+   * of a non-GET (POO-382 review F2): it keeps the instance's full
+   * single-attempt timeout, still bounded by an explicit caller
+   * `options.deadlineAt`, so the budget never shortens a slow upload POST.
+   * The backoff schedule is 500/1000/2000ms and another attempt is issued
+   * only while `deadline_total - now - backoff > 1000` still leaves room to
+   * matter.
+   */
+  private async requestWithRetry<T>(
+    path: string,
+    options: AdminRequestOptions,
+    startedAt: number,
+    retryBudgetMs: number,
+  ): Promise<T> {
+    const budgetMs = Math.min(retryBudgetMs, this.requestTimeoutMs * 2 + 3_500);
+    const deadlineTotal = options.deadlineAt ?? startedAt + budgetMs;
+    const backoffMs = [500, 1_000, 2_000];
+    for (let attempt = 0; ; attempt += 1) {
+      const attemptDeadline =
+        attempt === 0 && options.method !== 'GET'
+          // Review F2: the budget cap does not shorten the FIRST attempt of a
+          // write — min(60s single-attempt timeout, explicit caller deadline).
+          ? Math.min(options.deadlineAt ?? Number.POSITIVE_INFINITY, Date.now() + this.requestTimeoutMs)
+          : Math.min(deadlineTotal, Date.now() + this.requestTimeoutMs);
+      try {
+        return await this.requestInner<T>(path, { ...options, deadlineAt: attemptDeadline });
+      } catch (error) {
+        this.observeRequestFailure(error, options.method, path, startedAt, options.traceId ?? '');
+        if (!isRetryableAdminAttempt(error, options, path)) throw error;
+        const backoff = backoffMs[Math.min(attempt, backoffMs.length - 1)]!;
+        // Another attempt is only worth issuing while the budget still leaves
+        // it room to matter; otherwise the failure surfaces now.
+        if (deadlineTotal - Date.now() - backoff <= 1_000) throw error;
+        await new Promise<void>(resolve => setTimeout(resolve, backoff));
+      }
     }
   }
 
@@ -4001,7 +4269,14 @@ export class AdminClient {
       } else {
         if (timedOut || error === timeoutError || callerSignal?.aborted && callerTimedOut()) throw timeoutError;
         if (error instanceof MemberCircleInvalidResponseError) throw error;
-        throw new AdminError('Failed to reach admin server', 'NETWORK_ERROR', { cause: error });
+        // POO-382: proof that the request never left the client (the
+        // connection-refused family on the cause chain) is what makes a write
+        // retry safe; a caller abort is never proof of anything.
+        const definitelyNotSent = callerSignal?.aborted ? false : isDefinitelyNotSentCause(error);
+        throw new AdminError('Failed to reach admin server', 'NETWORK_ERROR', {
+          cause: error,
+          ...(definitelyNotSent ? { definitelyNotSent } : {}),
+        });
       }
     } finally {
       if (timeout) clearTimeout(timeout);
@@ -4026,12 +4301,31 @@ export class AdminClient {
     ) {
       const originalAuthenticationError = this.createError(response, data);
       try {
+        // POO-382: a concurrent channel's single-flight refresh may have
+        // already rotated the token while THIS request was in flight. When
+        // the store now holds a different access token, retry once directly
+        // with it — no refresh call at all (the refresh that minted it
+        // already happened on someone else's flight).
+        const currentAccessToken = this.tokenStore.getAccessToken
+          ? await this.withRequestDeadline(Promise.resolve(this.tokenStore.getAccessToken()), options.deadlineAt)
+          : undefined;
+        if (currentAccessToken && currentAccessToken !== options.accessToken) {
+          options.onAccessTokenRefreshed?.(currentAccessToken);
+          return this.requestInner<T>(path, { ...options, accessToken: currentAccessToken, retryingAfterRefresh: true });
+        }
         const refreshToken = await this.withRequestDeadline(Promise.resolve(this.tokenStore.getRefreshToken()), options.deadlineAt);
         if (refreshToken) {
-          const refreshed = await this.refresh(refreshToken, options.deadlineAt !== undefined ? {
-            deadlineAt: options.deadlineAt, signal: options.signal, redirect: 'manual',
-          } : undefined);
-          await this.withRequestDeadline(Promise.resolve(this.tokenStore.onTokensRefreshed?.(refreshed)), options.deadlineAt);
+          // POO-382: join the process-wide single-flight refresh. This
+          // caller's remaining deadline bounds only the WAIT (via
+          // withRequestDeadline); the shared refresh itself runs on its
+          // canonical context and survives this caller being timed out.
+          const refreshed = await this.withRequestDeadline(this.refresh(refreshToken), options.deadlineAt);
+          // POO-382 review F1: the tokenStore write-back is the flight
+          // INITIATOR's job — it runs in the wire-settling continuation and
+          // survives waiters giving up (a timed-out waiter used to drop the
+          // rotation entirely). This caller only adopts the rotated access
+          // token; calling onTokensRefreshed here too would double-persist
+          // and re-anchor the store mid-rotation.
           options.onAccessTokenRefreshed?.(refreshed.accessToken);
           return this.requestInner<T>(path, { ...options, accessToken: refreshed.accessToken, retryingAfterRefresh: true });
         }

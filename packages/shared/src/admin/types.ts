@@ -835,12 +835,21 @@ export class AdminError extends Error {
    * authoritative.
    */
   readonly codeFromStatus?: boolean;
+  /**
+   * POO-382: set on transport-level NETWORK_ERROR wrappers whose cause chain
+   * proves the request never left the client (connection-refused / DNS /
+   * connect-stage timeout / connect-stage certificate family). The opt-in
+   * read-retry budget uses it to retry a non-GET safely; absent means "not
+   * proven", and writes are never replayed on an unproven failure.
+   */
+  readonly definitelyNotSent?: boolean;
 
   constructor(message: string, errorCode: AdminErrorCode, options?: {
     status?: number;
     details?: AdminErrorDetails;
     cause?: unknown;
     codeFromStatus?: boolean;
+    definitelyNotSent?: boolean;
   }) {
     super(message, { cause: options?.cause });
     this.name = 'AdminError';
@@ -848,6 +857,7 @@ export class AdminError extends Error {
     this.status = options?.status;
     this.details = options?.details;
     this.codeFromStatus = options?.codeFromStatus;
+    this.definitelyNotSent = options?.definitelyNotSent;
   }
 }
 

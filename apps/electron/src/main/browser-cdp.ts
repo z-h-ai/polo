@@ -89,6 +89,55 @@ function summarizeTopCounts(map: Map<string, number>, maxEntries = 8): string {
     .join(', ')
 }
 
+// POO-378 rule 14: page-thrown errors are re-raised with this marker so the
+// host classifies the failure as script_error and surfaces the ORIGINAL page
+// error text (shared classifies on this exact literal).
+const PAGE_ERROR_MARKER = '[BROWSER_PAGE_ERROR]'
+// Page error text handed back to the assistant is bounded, mirroring the
+// other model-facing caps in the authorization path.
+const PAGE_ERROR_TEXT_MAX = 2000
+
+function clampPageErrorText(text: string): string {
+  return text.length > PAGE_ERROR_TEXT_MAX ? text.slice(0, PAGE_ERROR_TEXT_MAX) : text
+}
+
+function safeJsonValue(value: unknown): string {
+  try {
+    const json = JSON.stringify(value)
+    return json === undefined ? String(value) : json
+  } catch {
+    return String(value)
+  }
+}
+
+/** CDP exception locations are 0-based; return '' when unavailable. */
+function exceptionLocation(details: any): string {
+  const line = Number(details?.lineNumber)
+  const column = Number(details?.columnNumber)
+  if (!Number.isFinite(line) || !Number.isFinite(column)) return ''
+  return `at line ${line + 1}, column ${column + 1}`
+}
+
+/** Human-readable text for a CDP Runtime.evaluate exceptionDetails, in the
+ *  priority the authorization failure path needs: a thrown Error's own
+ *  description (message + stack), then a non-Error value as "className: value",
+ *  then the protocol-level text (syntax errors, uncaught rejections). */
+function describePageException(details: any): string {
+  const exception = details?.exception
+  const description = typeof exception?.description === 'string' ? exception.description.trim() : ''
+  if (exception?.subtype === 'error' && description) return clampPageErrorText(description)
+  if (exception !== undefined && exception !== null && exception.value !== undefined) {
+    const label = typeof exception.className === 'string' && exception.className ? exception.className : String(exception.type ?? 'value')
+    const value = exception.value
+    return clampPageErrorText(`${label}: ${typeof value === 'string' ? value : safeJsonValue(value)}`)
+  }
+  if (description) return clampPageErrorText(description)
+  const text = typeof details?.text === 'string' ? details.text.trim() : ''
+  const where = exceptionLocation(details)
+  const message = text || 'The page script failed without an error description'
+  return clampPageErrorText(where ? `${message} (${where})` : message)
+}
+
 const CDP_IDLE_DETACH_MS = 5_000
 
 export class BrowserCDP {
@@ -801,6 +850,26 @@ export class BrowserCDP {
     return (result as any).result?.value ?? ''
   }
 
+  /** POO-378 rule 14: evaluate a page script via CDP Runtime.evaluate so a
+   *  page-thrown error surfaces with its ORIGINAL text under the
+   *  [BROWSER_PAGE_ERROR] marker instead of Electron's generic "Script failed
+   *  to execute" message. Serialization matches webContents.executeJavaScript
+   *  (JSON by value): results the protocol cannot serialize by value (NaN,
+   *  Infinity, -0, functions, DOM handles) resolve to null. A CDP transport
+   *  failure (detached debugger, closed target) propagates verbatim — it is
+   *  NOT a page error, so it never gains the marker. */
+  async evaluateExpression(expression: string): Promise<unknown> {
+    const result: any = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    if (result?.exceptionDetails) {
+      throw new Error(`${PAGE_ERROR_MARKER} ${describePageException(result.exceptionDetails)}`)
+    }
+    return result?.result?.value ?? null
+  }
+
   async clickElement(ref: string): Promise<ElementGeometry> {
     const backendNodeId = this.refMap.get(ref)
     if (!backendNodeId) {
@@ -887,7 +956,54 @@ export class BrowserCDP {
       }
       await this.send('Runtime.releaseObject',{objectId:ancestors.result.objectId});
     }
-    return { ...read.result.value, hasInlineMutation:hasInputListeners,targetId,zoomFactor:this.webContents.getZoomFactor(),url: frame.url, documentId: frame.id + ':' + frame.loaderId };
+    // POO-378 rule 7: display-only probes for the confirmation card. Both are
+    // best-effort — a failing read records '' and NEVER fails the inspection
+    // or marks facts incomplete. digestFacts strips `display` from the action
+    // digest and classification never reads it.
+    let display: { pageTitle?: string; targetLabel?: string } = { pageTitle: '', targetLabel: '' };
+    try {
+      const title = await this.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true });
+      // Review P3-A: display facts are bounded like `name` (:942) — a hostile
+      // or enormous page title must not stream unbounded into the card.
+      if (typeof title?.result?.value === 'string') display.pageTitle = title.result.value.trim().slice(0,500);
+    } catch { /* keep the empty title */ }
+    if (objectId) {
+      try {
+        const label = await this.send('Runtime.callFunctionOn', { objectId, returnByValue: true, functionDeclaration: `function() {
+          const target = this.nodeType === 1 ? this : document.body;
+          if (target === document.body || target === document.documentElement) return '';
+          const trim = (v) => String(v ?? '').trim();
+          const aria = trim(target.getAttribute('aria-label'));
+          if (aria) return aria;
+          const labelledBy = trim(target.getAttribute('aria-labelledby'));
+          if (labelledBy) {
+            const parts = labelledBy.split(/\s+/).map(id => { const el = document.getElementById(id); return el ? trim(el.textContent) : ''; }).filter(Boolean);
+            if (parts.length > 0) return parts.join(' ');
+          }
+          let labelText = '';
+          if (target.labels && typeof target.labels[Symbol.iterator] === 'function') {
+            for (const l of target.labels) { const t = trim(l.textContent); if (t) { labelText = t; break; } }
+          }
+          if (!labelText) {
+            const id = trim(target.getAttribute('id'));
+            if (id) {
+              for (const l of document.querySelectorAll('label[for]')) {
+                if (trim(l.getAttribute('for')) === id) { labelText = trim(l.textContent); break; }
+              }
+            }
+          }
+          if (labelText) return labelText;
+          const placeholder = trim(target.getAttribute('placeholder'));
+          if (placeholder) return placeholder;
+          const title = trim(target.getAttribute('title'));
+          if (title) return title;
+          return '';
+        }` });
+        // Review P3-A: same 500-char bound as `name`/pageTitle.
+        if (!label.exceptionDetails && typeof label?.result?.value === 'string') display.targetLabel = label.result.value.slice(0,500);
+      } catch { /* keep the empty label */ }
+    }
+    return { ...read.result.value, hasInlineMutation:hasInputListeners,targetId,zoomFactor:this.webContents.getZoomFactor(),url: frame.url, documentId: frame.id + ':' + frame.loaderId, display };
   }
 
   private async nodeAtViewportPoint(x:number,y:number):Promise<{backendNodeId:number}>{
