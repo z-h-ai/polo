@@ -25,7 +25,9 @@ import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
 // POO-365: the session's own local project dir resolver (own territory for
 // the access-scope guard) and the session-lived folder memory type.
-import { resolveSessionProjectLocalDir } from '../project-context/local-files'
+// POO-375 (D2): the first-assignment notifier backfills RUNNING agents whose
+// creation-time resolve saw an unassigned registry.
+import { resolveSessionProjectLocalDir, setProjectFolderAssignedNotifier } from '../project-context/local-files'
 import { FolderMemory } from '@polo-ai/shared/agent/core/local-access-scope'
 // POO-331 S3 / D6: the app-decision token registry (main-process memory only)
 // and the chat-side install orchestration the user's choice executes through.
@@ -2926,6 +2928,45 @@ export class SessionManager implements ISessionManager {
     this.cliAuthority = options?.cliAuthority
     this.runtimeWorkspace = options?.workspace
     this.sessionStorage = options?.sessionStorage ?? new WorkspaceSessionStorage()
+    // POO-375 (D2): the project-files fetch flow notifies its FIRST space/
+    // project folder assignment per pair — backfill every running agent of
+    // that pair (agents created before the first fetch hold a `null` project
+    // local dir). POO-375 (P3 review): the fetch flow AWAITS this callback,
+    // so the promise is returned — a fetch returning implies the backfill
+    // already ran (or failed best-effort), never still being in flight.
+    // Best-effort inside; failures are swallowed on both sides.
+    setProjectFolderAssignedNotifier((productSpaceId, projectId) => {
+      return this.backfillProjectLocalDir(productSpaceId, projectId)
+    })
+  }
+
+  /**
+   * POO-375 (D2): after a fetch FIRST assigns the on-disk space/project
+   * folders for a (productSpaceId, projectId) pair, re-resolve the project
+   * local dir from the registry and push it into every running agent of that
+   * pair, so the next tool call classifies the session's own project dir as
+   * OWN TERRITORY (a stale `null` made it fall through to the root-level
+   * other-project rules). Best-effort: any failure only warns — the next
+   * agent (re)creation resolves it the usual way, and the classifier itself
+   * stays synchronous and disk-free.
+   */
+  private async backfillProjectLocalDir(productSpaceId: string, projectId: string): Promise<void> {
+    try {
+      const projectLocalDir = await resolveSessionProjectLocalDir(productSpaceId, projectId)
+      if (!projectLocalDir) return
+      for (const managed of this.sessions.values()) {
+        if (managed.productSpaceId !== productSpaceId || managed.projectId !== projectId) continue
+        if (!managed.agent) continue
+        try {
+          managed.agent.setLocalAccessProjectDir(projectLocalDir)
+          sessionLog.info(`Scope guard: backfilled session ${managed.id} own project dir → ${projectLocalDir}`)
+        } catch (error) {
+          sessionLog.warn(`Scope guard: failed to backfill project local dir for session ${managed.id}:`, error)
+        }
+      }
+    } catch (error) {
+      sessionLog.warn(`Scope guard: failed to backfill project local dir for space ${productSpaceId} project ${projectId}:`, error)
+    }
   }
 
   /** Shared execution policy for CLI RPCs, callbacks, events and provider selection. */
@@ -7967,8 +8008,13 @@ export class SessionManager implements ISessionManager {
       }
       try {
         const projectLocalDir = await resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId)
-        createdAgent.setLocalAccessProjectDir(projectLocalDir)
+        // POO-375 (P3 review): while we awaited the resolver, a concurrent
+        // first-assignment backfill may already have pushed the project dir
+        // into this agent (managed.agent was assigned above). A null resolve
+        // must never overwrite it — a fresh agent defaults to `null`, so only
+        // a non-null value needs pushing (semantics unchanged).
         if (projectLocalDir) {
+          createdAgent.setLocalAccessProjectDir(projectLocalDir)
           sessionLog.info(`Scope guard: session ${managed.id} own project dir → ${projectLocalDir}`)
         }
       } catch (error) {
@@ -18228,6 +18274,12 @@ export class SessionManager implements ISessionManager {
     for (const sessionId of this.sessions.keys()) {
       unregisterSessionScopedToolCallbacks(sessionId)
     }
+
+    // POO-375 (P3 review): release the module-level notifier seam. Without
+    // this, the singleton in local-files keeps closing over THIS cleaned-up
+    // instance — first-assignment notifications would keep reaching a dead
+    // manager after shutdown. The seam accepts null (unregister).
+    setProjectFolderAssignedNotifier(null)
 
     sessionLog.info('Cleanup complete')
   }

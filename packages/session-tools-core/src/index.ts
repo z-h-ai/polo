@@ -197,12 +197,25 @@ export {
   // POO-332 T3: the chat-to-project upload tool
   UPLOAD_PROJECT_FILES_TOOL_NAME,
   UploadProjectFilesArgsSchema,
+  // POO-376: line-level grep + line-range read tools
+  PROJECT_CONTEXT_GREP_TOOL_NAME,
+  PROJECT_CONTEXT_READ_LINES_TOOL_NAME,
+  ProjectContextGrepArgsSchema,
+  ProjectContextReadLinesArgsSchema,
+  PROJECT_CONTEXT_GREP_MAX_QUERY_CHARS,
+  PROJECT_CONTEXT_GREP_MAX_CONTEXT_LINES,
+  PROJECT_CONTEXT_GREP_MAX_HITS,
+  PROJECT_CONTEXT_READ_LINES_MAX_LINES,
   PROJECT_CONTEXT_TOOL_NAMES,
   PROJECT_CONTEXT_TOOL_NAME_SET,
 } from './project-context-types.ts';
 
 export type {
   ProjectContextSearchHit,
+  ProjectContextLineFileRef,
+  ProjectContextGrepHit,
+  ProjectContextGrepResult,
+  ProjectContextReadLinesResult,
   ProjectContextReadResult,
   ProjectContextRefItem,
   ProjectContextFacade,
@@ -365,6 +378,9 @@ export {
   handleProjectContextSearch,
   handleProjectContextRead,
   handleProjectContextSuggest,
+  // POO-376: line-level grep + line-range read handlers
+  handleProjectContextGrep,
+  handleProjectContextReadLines,
   // Update Preferences
   handleUpdatePreferences,
   // Transform Data

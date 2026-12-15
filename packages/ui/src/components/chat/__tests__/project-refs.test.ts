@@ -14,6 +14,12 @@ const READ_LINE
   = 'PC_REFS_V1 {"items":[{"kind":"asset","id":"a-1","version":3,"name":"需求说明.md","layer":"fact","via":"read"}]}'
 const MATERIAL_LINE
   = 'PC_REFS_V1 {"items":[{"kind":"asset","id":"a-2","version":1,"name":"会议记录.docx","layer":"material","via":"search"}]}'
+// POO-376 review P1-2 — the line tools' twins: a grep hit rides via 'search'
+// (truthful), a read_lines read rides via 'read'.
+const GREP_LINE
+  = 'PC_REFS_V1 {"items":[{"kind":"asset","id":"a-3","version":7,"name":"外科药学教材.docx","layer":"material","via":"search"}]}'
+const READ_LINES_LINE
+  = 'PC_REFS_V1 {"items":[{"kind":"asset","id":"a-3","version":7,"name":"外科药学教材.docx","layer":"material","via":"read"}]}'
 
 function toolMessage(content: string, patch: Partial<ProjectRefSourceMessage> = {}): ProjectRefSourceMessage {
   return { type: 'tool', status: 'completed', toolName: 'project_context_search', content, ...patch }
@@ -123,7 +129,7 @@ describe('parseProjectRefs — fixture-pinned parsing (POO-261 C7)', () => {
 })
 
 describe('isProjectRefsToolName', () => {
-  it('accepts the bare and MCP-prefixed search/read names only', () => {
+  it('accepts the bare and MCP-prefixed search/read names', () => {
     expect(isProjectRefsToolName('project_context_search')).toBe(true)
     expect(isProjectRefsToolName('project_context_read')).toBe(true)
     expect(isProjectRefsToolName('mcp__session__project_context_search')).toBe(true)
@@ -131,5 +137,62 @@ describe('isProjectRefsToolName', () => {
     expect(isProjectRefsToolName('project_context_suggest')).toBe(false)
     expect(isProjectRefsToolName('Bash')).toBe(false)
     expect(isProjectRefsToolName(undefined)).toBe(false)
+  })
+
+  it('accepts the POO-376 line tools too (bare and MCP-prefixed, review P1-2)', () => {
+    expect(isProjectRefsToolName('project_context_grep')).toBe(true)
+    expect(isProjectRefsToolName('project_context_read_lines')).toBe(true)
+    expect(isProjectRefsToolName('mcp__session__project_context_grep')).toBe(true)
+    expect(isProjectRefsToolName('mcp__session__project_context_read_lines')).toBe(true)
+    expect(isProjectRefsToolName('mcp__session__upload_project_files')).toBe(false)
+  })
+})
+
+describe('POO-376 line tools reach the「参考了」set (review P1-2)', () => {
+  it('a completed project_context_grep message produces reference entries', () => {
+    const result = parseProjectRefs([
+      toolMessage(`［资料｜文件 v7］[外科药学教材.docx](polo-file://project/a-3?v=7) 行 11-13：\n行12｜抗胆碱药慎用于前列腺增生患者\n${GREP_LINE}`, { toolName: 'project_context_grep' }),
+    ])
+    expect(result.count).toBe(1)
+    expect(result.items[0]).toEqual({
+      kind: 'asset', id: 'a-3', version: 7, name: '外科药学教材.docx', layer: 'material', via: 'search',
+    })
+  })
+
+  it('a completed project_context_read_lines message produces reference entries (via read)', () => {
+    const result = parseProjectRefs([
+      toolMessage(`行11｜术前用药需要评估\n${READ_LINES_LINE}`, { toolName: 'project_context_read_lines' }),
+    ])
+    expect(result.count).toBe(1)
+    expect(result.items[0].via).toBe('read')
+  })
+
+  it('both line tools answer under the MCP-prefixed names too', () => {
+    const result = parseProjectRefs([
+      toolMessage(`命中\n${GREP_LINE}`, { toolName: 'mcp__session__project_context_grep' }),
+      toolMessage(`行11｜正文\n${READ_LINES_LINE}`, { toolName: 'mcp__session__project_context_read_lines' }),
+    ])
+    expect(result.count).toBe(1)
+    expect(result.items[0].via).toBe('read') // the read_lines read upgrades the clash
+  })
+
+  it('grep hits merge into the same「参考了」set as search/read results', () => {
+    const result = parseProjectRefs([
+      toolMessage(`检索\n${SEARCH_LINE}`),
+      toolMessage(`行级命中\n${GREP_LINE}`, { toolName: 'project_context_grep' }),
+      toolMessage(`读取\n${READ_LINE}`, { toolName: 'project_context_read' }),
+    ])
+    expect(result.count).toBe(3)
+    expect(result.items.find(item => item.id === 'a-3')).toEqual({
+      kind: 'asset', id: 'a-3', version: 7, name: '外科药学教材.docx', layer: 'material', via: 'search',
+    })
+    expect(result.items.find(item => item.id === 'a-1')?.via).toBe('read')
+  })
+
+  it('a running (not completed) grep message contributes nothing', () => {
+    const result = parseProjectRefs([
+      toolMessage(`命中\n${GREP_LINE}`, { toolName: 'project_context_grep', status: 'running' }),
+    ])
+    expect(result.count).toBe(0)
   })
 })

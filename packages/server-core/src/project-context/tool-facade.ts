@@ -6,6 +6,10 @@ import type {
   ChatTransferProgressEvent,
   ChatTransferResultPayload,
   ProjectContextFacade,
+  ProjectContextGrepHit,
+  ProjectContextGrepResult,
+  ProjectContextLineFileRef,
+  ProjectContextReadLinesResult,
   ProjectContextReadResult,
   ProjectContextSearchHit,
   ProposeProjectSkillDraftInput,
@@ -16,12 +20,14 @@ import type {
   ProjectSkillInstallResult,
   UploadProjectFilesResult,
 } from '@polo-ai/session-tools-core'
+import { PROJECT_CONTEXT_READ_LINES_MAX_LINES } from '@polo-ai/session-tools-core'
 import type {
   PcAssetListResponse,
   PcEntryMutationResponse,
   PcReadPageResponse,
   PcScopedSearchResponse,
 } from '@polo-ai/shared/admin/project-context-contract'
+import { PC_LIST_LIMIT_MAX } from '@polo-ai/shared/admin/project-context-contract'
 import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
 import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES, deriveProjectPromptDescription } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
@@ -80,6 +86,7 @@ import {
 } from './chat-transfer-upload'
 import { scanFolderBatch } from './batch-source'
 import { isSessionLocalArtifact } from './session-dir-containment'
+import { getProjectFileLineText } from './line-text'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -98,6 +105,41 @@ import { isSessionLocalArtifact } from './session-dir-containment'
 
 /** The stable pc_* codes a read failure may report — nothing else escapes. */
 type PcReadErrorCode = 'pc_not_found' | 'pc_content_not_indexed' | 'pc_service_unavailable' | 'pc_signin_required' | 'pc_local_file_failed'
+
+/**
+ * POO-376 line-tool bounds. A no-assetId grep examines at most this many
+ * files (conversions ride the shared worker pipeline, so the bound keeps the
+ * worst-case call finite); hit collection stops at this many so a query
+ * matching thousands of lines cannot balloon memory — the handler reports the
+ * true total and its own output cap on top.
+ *
+ * Review P1-1 (coverage honesty): the bound is now REPORTED, not silent — the
+ * facade pages the whole asset list to count it (`filesTotal`) and answers
+ * `hasMore` whenever list files went unexamined, so the handler can state
+ * 「已检索 X / 共 Y 个文件」 instead of implying every file was searched.
+ */
+const PC_LINE_TOOLS_MAX_FILES = 20
+const PC_LINE_TOOLS_MAX_COLLECTED_HITS = 500
+/**
+ * Review P2 (r2) — the whole-list COUNT rides pages of PC_LIST_LIMIT_MAX and
+ * stops for real at this page cap (20 pages = 2000 entries): a project big
+ * enough to fill it answers its count as an honest floor「N+」.
+ */
+const PC_LINE_TOOLS_LIST_PAGE_CAP = 20
+
+/**
+ * Review P2-3 (r2 裁决·方案一) — the ONLY per-file failure that stays
+ * isolated is `pc_not_found`: the file was deleted from the library between
+ * the listing and its fetch (the one sane single-file outcome). EVERYTHING
+ * else — admin-wide transport failures the service boundary collapses to
+ * pc_local_file_failed / pc_service_unavailable, the scope/authorization
+ * classes, ordinary Errors — fails the WHOLE call with the honest pc_* code,
+ * exactly like read_lines answers the same outage; an admin-wide failure must
+ * not burn through every candidate with a doomed request each.
+ */
+function isLineToolFileGoneError(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'pc_not_found'
+}
 
 function stableReadErrorCode(error: unknown): PcReadErrorCode {
   const code = (error as { code?: unknown } | null)?.code
@@ -401,6 +443,245 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       } catch (error) {
         deps.platform.logger?.warn(
           `PC_TOOL_READ: ${error instanceof Error ? error.message : String(error)}`,
+        )
+        return { ok: false, error: stableReadErrorCode(error) }
+      }
+    },
+
+    // ------------------------------------------------------------------
+    // POO-376 — line-level grep + exact line-range read over the project's
+    // file texts. The SAME per-call re-authorization as search/read: the
+    // session's CURRENT bindings are re-read, the full trusted-scope gate
+    // re-runs inside every pcFetchProjectFile/pcListAssets call, and the
+    // scope CAS re-checks after each admin answer. The plain-text view comes
+    // from line-text.ts (conversion + (path,version)-keyed cache fully
+    // behind the facade — nothing about either ever reaches a tool result).
+    // Read-only: no write of any kind, on any path.
+    // ------------------------------------------------------------------
+
+    async grepLines({ query, assetId, contextLines, limit }): Promise<ProjectContextGrepResult> {
+      try {
+        const current = deps.sessionManager
+          .getSessions()
+          .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+        const productSpaceId = current?.productSpaceId
+        const projectId = current?.projectId
+        if (!productSpaceId || !projectId) return { ok: false, error: 'pc_service_unavailable' }
+        const ctx = facadeRequestContext(workspaceId)
+
+        // The file set: ONE file, or (review P1-1) a paged pull of the
+        // project's file list — the FIRST PC_LINE_TOOLS_MAX_FILES entries in
+        // list order are the candidates, the whole list is counted so the
+        // answer can state its own coverage honestly. Listing is cheap
+        // metadata; only the candidates are ever fetched/converted.
+        let candidateIds: string[]
+        let filesTotal: number
+        let filesTotalCapped: boolean
+        if (assetId) {
+          candidateIds = [assetId]
+          filesTotal = 1
+          filesTotalCapped = false
+        } else {
+          candidateIds = []
+          filesTotal = 0
+          // Review P2 (r2): pages of PC_LIST_LIMIT_MAX, a hard page cap, an
+          // empty/repeated cursor and a mid-count admin failure all just stop
+          // the COUNT — the call proceeds on the candidates counted so far,
+          // with `filesTotalCapped` marking the count as an honest floor.
+          let cursor: string | undefined
+          let inventoryFloor = false
+          for (let page = 0; page < PC_LINE_TOOLS_LIST_PAGE_CAP; page += 1) {
+            let listed: PcAssetListResponse
+            try {
+              listed = await pcListAssets(deps, ctx, {
+                workspaceId,
+                productSpaceId,
+                projectId,
+                limit: PC_LIST_LIMIT_MAX,
+                ...(cursor !== undefined ? { cursor } : {}),
+              }) as PcAssetListResponse
+            } catch (error) {
+              // Review P1 (r3): a FIRST-page count failure is the common
+              // admin-down shape (the list is the first admin call the grep
+              // makes) — it must answer the honest pc_* code exactly like
+              // read_lines does for the same outage, never an empty「0+ 个
+              // 文件」grep. Only a LATER-page failure degrades to the floor.
+              if (page === 0) throw error
+              inventoryFloor = true
+              deps.platform.logger?.warn(
+                `PC_TOOL_GREP_LINES: asset-list count stopped early: ${error instanceof Error ? error.message : String(error)}`,
+              )
+              break
+            }
+            for (const asset of listed.assets) {
+              if (candidateIds.length < PC_LINE_TOOLS_MAX_FILES) candidateIds.push(asset.id)
+              filesTotal += 1
+            }
+            const next = listed.nextCursor
+            if (next === undefined || next === '') break
+            // Review P3 (r3 顺手): a REPEATED cursor means the server's
+            // pagination is broken — stop counting and do NOT present the
+            // count as exact.
+            if (next === cursor) {
+              inventoryFloor = true
+              break
+            }
+            cursor = next
+            if (page === PC_LINE_TOOLS_LIST_PAGE_CAP - 1) inventoryFloor = true
+          }
+          filesTotalCapped = inventoryFloor
+        }
+
+        const needle = query.toLowerCase()
+        const before = Math.max(0, Math.min(contextLines ?? 1, 5))
+        const fileRefs = new Map<string, ProjectContextLineFileRef>()
+        const hits: ProjectContextGrepHit[] = []
+        let totalMatches = 0
+        let filesSearched = 0
+        let filesSkipped = 0
+        // Review 附加 (no silent auto-confirm): oversized files are NOT
+        // downloaded for a grep — the >50 MB needs-confirm answer counts as
+        // skipped (too large, pending the user's explicit download) and the
+        // handler's coverage note reports it.
+        let filesTooLarge = 0
+        for (const candidateId of candidateIds) {
+          if (hits.length >= PC_LINE_TOOLS_MAX_COLLECTED_HITS) break
+          // Review P2-3 (r2 方案一): per-file isolation is ONLY the deleted-
+          // since-listing case — see isLineToolFileGoneError above.
+          try {
+            const fetched = await pcFetchProjectFile(deps, ctx, {
+              workspaceId,
+              productSpaceId,
+              projectId,
+              sessionId,
+              assetId: candidateId,
+            })
+            if ('needsConfirm' in fetched) {
+              filesSkipped += 1
+              filesTooLarge += 1
+              continue
+            }
+            const lineText = await getProjectFileLineText({
+              path: fetched.path,
+              version: fetched.version,
+              logger: deps.platform.logger,
+            })
+            if (!lineText) {
+              // Unreadable text — skipped and counted, never fabricated (PFL-03:
+              // no path, no conversion detail rides out).
+              filesSkipped += 1
+              continue
+            }
+            filesSearched += 1
+            const fileRef: ProjectContextLineFileRef = {
+              assetId: candidateId,
+              version: fetched.version,
+              name: fetched.name,
+              layer: fetched.layer,
+            }
+            fileRefs.set(candidateId, fileRef)
+            for (let index = 0; index < lineText.lines.length; index += 1) {
+              if (!(lineText.lines[index] as string).toLowerCase().includes(needle)) continue
+              totalMatches += 1
+              if (hits.length < PC_LINE_TOOLS_MAX_COLLECTED_HITS) {
+                const start = Math.max(0, index - before)
+                const end = Math.min(lineText.lines.length, index + before + 1)
+                hits.push({
+                  line: index + 1,
+                  snippet: lineText.lines.slice(start, end).join('\n'),
+                  file: fileRef,
+                })
+              }
+            }
+          } catch (error) {
+            if (!isLineToolFileGoneError(error)) throw error
+            deps.platform.logger?.warn(
+              `PC_TOOL_GREP_LINES: file deleted since the listing, skipped: ${candidateId}`,
+            )
+            filesSkipped += 1
+          }
+        }
+        const requestedLimit = Math.max(1, Math.min(limit ?? 20, 100))
+        const examined = filesSearched + filesSkipped
+        return {
+          ok: true,
+          hits: hits.slice(0, requestedLimit),
+          totalMatches,
+          returned: Math.min(hits.length, requestedLimit),
+          filesSearched,
+          filesSkipped,
+          filesTotal,
+          filesTotalCapped,
+          // A floored count means there are definitely unexamined files.
+          hasMore: examined < filesTotal || filesTotalCapped,
+          filesTooLarge,
+        }
+      } catch (error) {
+        deps.platform.logger?.warn(
+          `PC_TOOL_GREP_LINES: ${error instanceof Error ? error.message : String(error)}`,
+        )
+        return { ok: false, error: stableReadErrorCode(error) }
+      }
+    },
+
+    async readLines({ assetId, start, limit }): Promise<ProjectContextReadLinesResult> {
+      try {
+        const current = deps.sessionManager
+          .getSessions()
+          .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+        const productSpaceId = current?.productSpaceId
+        const projectId = current?.projectId
+        if (!productSpaceId || !projectId) return { ok: false, error: 'pc_service_unavailable' }
+        const ctx = facadeRequestContext(workspaceId)
+
+        const fetched = await pcFetchProjectFile(deps, ctx, {
+          workspaceId,
+          productSpaceId,
+          projectId,
+          sessionId,
+          assetId,
+        })
+        // Review 附加 (no silent auto-confirm): an oversized file is NOT
+        // downloaded for a line read — the explicit too-large answer tells the
+        // model to let the user download it from the file page first.
+        if ('needsConfirm' in fetched) return { ok: false, error: 'pc_file_too_large' }
+        const lineText = await getProjectFileLineText({
+          path: fetched.path,
+          version: fetched.version,
+          logger: deps.platform.logger,
+        })
+        if (!lineText) return { ok: false, error: 'pc_content_not_indexed' }
+
+        const totalLines = lineText.totalLines
+        const requestedStart = Math.max(1, start ?? 1)
+        if (requestedStart > totalLines) {
+          // Beyond EOF: empty answer with the file's TRUE total — the handler
+          // turns this into the honest re-anchor message (never an error).
+          return {
+            ok: true,
+            file: { assetId, version: fetched.version, name: fetched.name, layer: fetched.layer },
+            startLine: requestedStart,
+            lines: [],
+            totalLines,
+            truncated: false,
+            bodyTruncated: lineText.truncated,
+          }
+        }
+        const cap = Math.max(1, Math.min(limit ?? 200, PROJECT_CONTEXT_READ_LINES_MAX_LINES))
+        const lines = lineText.lines.slice(requestedStart - 1, requestedStart - 1 + cap)
+        const truncated = requestedStart - 1 + lines.length < totalLines
+        return {
+          ok: true,
+          file: { assetId, version: fetched.version, name: fetched.name, layer: fetched.layer },
+          startLine: requestedStart,
+          lines,
+          totalLines,
+          truncated,
+          bodyTruncated: lineText.truncated,
+        }
+      } catch (error) {
+        deps.platform.logger?.warn(
+          `PC_TOOL_READ_LINES: ${error instanceof Error ? error.message : String(error)}`,
         )
         return { ok: false, error: stableReadErrorCode(error) }
       }
