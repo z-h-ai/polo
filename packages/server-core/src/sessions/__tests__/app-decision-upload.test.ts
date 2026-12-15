@@ -19,9 +19,9 @@
 //   phases; stop/archive/delete terminate it; awaiting/executing never track;
 //   a hydrated orphan marker is never re-armed after a restart.
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   getSessionFilePath,
   type StoredSession,
@@ -1237,6 +1237,9 @@ describe('POO-373 F2: cancelling the upload question releases the session mutex'
       expect(secondJob.state).toBe('running')
       expect(getRunningChatTransferJobForSession(SESSION_ID)).not.toBeNull()
       expect(sm.getPendingQuestion(SESSION_ID)?.appDecision?.transferId).toBe(secondDecision.transferId)
+      // 增量复审 P3-1: the delivered set only ever holds ids whose handoff is
+      // still in flight — a settled (failed) handoff leaves it EMPTY.
+      expect((sm as unknown as { appDecisionDeliveredTransferIds: Set<string> }).appDecisionDeliveredTransferIds.size).toBe(0)
     } finally {
       ;(sm as unknown as { handoffAfterQuestionCommitted: unknown }).handoffAfterQuestionCommitted = realHandoff
     }
@@ -1400,5 +1403,85 @@ describe('POO-373 F2: cancelling the upload question releases the session mutex'
     } finally {
       delete smAny.consumeAnyAppDecisionToken
     }
+  })
+  // ---------------------------------------------------------------------------
+  // 增量复审 P2 — the hydration sweep's abandonment is bound to the
+  // hydrating session. Branch creation copies the source session's messages
+  // up to the branch point (including a still-awaiting upload marker) and
+  // hydrates them on load; the token stays bound to the SOURCE session, so
+  // the sweep's scope check always fails THERE. Without the session binding
+  // the unbound lookup abandoned the SOURCE session's live upload job —
+  // its confirm card and token kept hanging while the job was already
+  // terminal, and answering「上传」uploaded 0 files and landed cancelled.
+  // ---------------------------------------------------------------------------
+
+  it('追加3 增量 P2: branching off a pending-upload row does NOT abandon the SOURCE session job; the source answer still uploads', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, toolMsg, requestId, managed } = await seedConfirm([decided])
+    const sourceJob = getChatTransferJobByTransferId(decision.transferId)!
+    expect(sourceJob.state).toBe('running')
+
+    // Create the branch's on-disk session as a COPY of the source's
+    // persisted messages (what createSession's branch copy produces): it
+    // carries the still-awaiting upload marker.
+    const storeRoot = join(tmpRoot, 'project-sessions', PROJECT_ID)
+    const branchId = 'sess-branch-of-upload'
+    mkdirSync(dirname(getSessionFilePath(storeRoot, branchId)), { recursive: true })
+    const { copyFileSync } = await import('node:fs')
+    copyFileSync(getSessionFilePath(storeRoot, SESSION_ID), getSessionFilePath(storeRoot, branchId))
+    const branchManaged = createManagedSession(
+      { id: branchId, name: 'branch of upload session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    // createSession seeds branches with messagesLoaded=false — the load
+    // (and its sweep) happens lazily on the first messages access.
+    expect(branchManaged.messagesLoaded).toBe(false)
+
+    // The production path: ensureMessagesLoaded → loadMessagesFromDisk →
+    // the orphaned-marker sweep.
+    await (sm as unknown as {
+      ensureMessagesLoaded: (m: unknown) => Promise<void>
+    }).ensureMessagesLoaded(branchManaged)
+
+    // P2: the sweep expired the BRANCH's copied marker, but the SOURCE
+    // session's live job must be untouched (same transferId, OTHER session).
+    expect(sourceJob.state).toBe('running')
+    expect(decided.status).toBe('pending')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).not.toBeNull()
+
+    // And the source session's answer STILL uploads: stub the executor pass
+    // (the marker row lands done with 1 upload)…
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' } as never
+    const uploaded: string[] = []
+    ;(sm as unknown as {
+      runTokenBoundUploadPass: (
+        deps: unknown,
+        job: unknown,
+        onlyIds: ReadonlySet<string>,
+        mode: 'create' | 'replace',
+        emitProgress: (e: unknown) => void,
+      ) => Promise<'done' | 'partial' | 'failed' | 'cancelled'>
+    }).runTokenBoundUploadPass = async (_deps, jobArg, onlyIds, _mode, _emitProgress) => {
+      const typedJob = jobArg as ChatTransferJob
+      for (const item of typedJob.items) {
+        if (onlyIds.has(item.id)) {
+          uploaded.push(item.name)
+          item.status = 'done'
+          item.assetId = `as-${item.name}`
+          item.version = 1
+        }
+      }
+      return 'done'
+    }
+
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'upload'))
+    expect(result).toEqual({ status: 'accepted' })
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+
+    // …one file uploaded, the row done, the job released.
+    expect(uploaded).toEqual(['报告.md'])
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('done')
+    expect(decided.status).toBe('done')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
   })
 })

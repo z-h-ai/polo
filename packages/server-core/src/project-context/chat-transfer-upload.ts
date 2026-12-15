@@ -257,6 +257,12 @@ export async function runChatTransferJob(job: ChatTransferJob, hooks: ChatTransf
   if (hooks.toolUseId) job.toolUseId = hooks.toolUseId
   const inPass = (item: ChatTransferItem): boolean =>
     !hooks.onlyItemIds || hooks.onlyItemIds.has(item.id)
+  // POO-373 (增量复审 P3-2): true when the try body reached its own closing
+  // sequence — the finally can then tell a NORMAL exit (keep the existing
+  // terminalStatusOf wording) from an EXCEPTION exit (no executor left
+  // behind, so the honest wording is settledJobTerminalStatus: any
+  // already-uploaded item makes it partial, otherwise cancelled).
+  let completed = false
   try {
     hooks.emitProgress(progressEventOf(job, 'executing', false))
     for (const item of job.items) {
@@ -305,12 +311,19 @@ export async function runChatTransferJob(job: ChatTransferJob, hooks: ChatTransf
       }
       hooks.emitProgress(progressEventOf(job, job.cancelRequested ? 'cancelled' : 'executing', false))
     }
+    // Normal exit: the closing sequence below keeps the terminalStatusOf
+    // wording (an EXCEPTION exit reads settledJobTerminalStatus instead).
+    completed = true
   } finally {
-    // POO-373 (追加3, executor fallback): the closing section MUST run under
-    // ANY exception — an early exit (e.g. a throwing progress observer)
-    // used to leave the job `running` forever, holding the per-session
-    // upload mutex until the 24h TTL. Normal-path behavior is unchanged:
-    // on success this is exactly the sequence that always ran.
+    // POO-373 (追加3, executor fallback + 增量复审 P3-2): the closing
+    // section MUST run under ANY exception — an early exit (e.g. a throwing
+    // progress observer) used to leave the job `running` forever, holding
+    // the per-session upload mutex until the 24h TTL. The completed flag
+    // tells a NORMAL exit (keep the existing terminalStatusOf wording: a
+    // fully skipped pass reads `done`, matching its payload) from an
+    // EXCEPTION exit (no executor is left behind, so the honest wording is
+    // settledJobTerminalStatus — the old shape answered `done` with every
+    // row cancelled and pushed an isTerminal done:0 frame).
     // Cancellation finalizes everything THIS pass took on that never ran —
     // out-of-scope (awaiting-question) items are left exactly as they were.
     for (const item of job.items) {
@@ -321,9 +334,9 @@ export async function runChatTransferJob(job: ChatTransferJob, hooks: ChatTransf
         item.sentBytes = undefined
       }
     }
-    const terminal = terminalStatusOf(job)
+    const terminal = completed ? terminalStatusOf(job) : settledJobTerminalStatus(job)
     settleChatTransferJob(job, terminal)
     hooks.emitProgress(progressEventOf(job, terminal === 'cancelled' ? 'cancelled' : terminal, true))
   }
-  return terminalStatusOf(job)
+  return job.terminalStatus as 'done' | 'partial' | 'failed' | 'cancelled'
 }

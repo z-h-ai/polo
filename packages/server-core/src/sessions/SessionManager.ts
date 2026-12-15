@@ -13565,17 +13565,15 @@ export class SessionManager implements ISessionManager {
       try {
         await guarded(decision, generationAtRequest)
       } catch (error) {
-        this.abandonUploadJobForUndeliveredDecision(decision.transferId)
+        // POO-373 (增量复审 P3-1): REMOVE the id while deciding — the set
+        // must only ever hold ids whose handoff is still in flight. A
+        // committed question's post-commit failure leaves the set EMPTY and
+        // keeps the job; only a truly undelivered one gets abandoned.
+        const delivered = this.appDecisionDeliveredTransferIds.delete(decision.transferId)
+        if (!delivered) this.abandonUploadJobForDecision(decision.transferId)
         throw error
       }
     }
-  }
-
-  /** POO-373 (追加3, leak B2): abandon the decision's job unless the
-   * question already committed (delivered). */
-  private abandonUploadJobForUndeliveredDecision(transferId: string): void {
-    if (this.appDecisionDeliveredTransferIds.has(transferId)) return
-    this.abandonUploadJobForDecision(transferId)
   }
 
   /** POO-373 (追加3, leak B2): abandon the upload job registered for a
@@ -14896,15 +14894,22 @@ export class SessionManager implements ISessionManager {
       const isUpload = marker.kind === 'upload'
       if (marker.status === 'awaiting_user') {
         if (this.resolveAppDecisionToken(marker.transferId, scope)) continue
-        // POO-373 (追加3, audit (a)): reachable in-process — a session
-        // evicted from the runtime map (close → reopen, workspace switch,
-        // branch cleanup) is re-hydrated through here while the registry
-        // still holds its question's upload job; the marker expiry below
-        // must release that job too. After a real process restart the
-        // registry is empty and this is a silent no-op.
+        // POO-373 (追加3, audit (a) + 增量复审 P2): the ONLY in-process way
+        // a live registry job is visible to THIS sweep is branch creation —
+        // the branch copies the source session's messages up to the branch
+        // point (including a still-awaiting upload marker) and hydrates them
+        // here, while the token stays bound to the SOURCE session (this
+        // session's scope can never resolve it). For THIS session's own job
+        // the check is a no-op in-process: the registry is cleared or the
+        // session is terminal everywhere `this.sessions` loses a session
+        // (branch pre-check rollback, floating-pane rollback, deletion), and
+        // `messagesLoaded` never resets to false; a real process restart
+        // empties the registry entirely. So the abandonment MUST stay bound
+        // to this session — an unbound lookup would abandon the SOURCE
+        // session's live upload job and strand its pending confirm card.
         if (isUpload) {
           const stranded = getChatTransferJobByTransferId(marker.transferId)
-          if (stranded) abandonChatTransferJob(stranded)
+          if (stranded && stranded.sessionId === managed.id) abandonChatTransferJob(stranded)
         }
         this.rewriteChatTransferToolMessage(
           managed,
