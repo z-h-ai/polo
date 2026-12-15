@@ -195,20 +195,24 @@ async function writeRegistryAtomic(productSpaceId: string, registry: SpaceRegist
  * Sessions whose agents were created before that first fetch resolved their
  * project local dir as `null` (own-territory for the local project dir was
  * never effective for them); the listener (SessionManager) uses this to
- * backfill those agents. Fire-and-forget and best-effort — a throwing
- * listener is swallowed here and must also survive on its own.
+ * backfill those agents. POO-375 (P3 review): the listener may be async and
+ * the fetch flow AWAITS it — a fetch returning must imply the backfill
+ * already ran (or failed best-effort), never still being in flight. Sync
+ * listeners keep working; a throwing/rejecting listener is swallowed here
+ * (the backfill is a guard upgrade, never a fetch failure) and must also
+ * survive on its own.
  */
-let projectFolderAssignedNotifier: ((productSpaceId: string, projectId: string) => void) | null = null
+type ProjectFolderAssignedNotifier = (productSpaceId: string, projectId: string) => void | Promise<void>
 
-export function setProjectFolderAssignedNotifier(
-  notifier: ((productSpaceId: string, projectId: string) => void) | null,
-): void {
+let projectFolderAssignedNotifier: ProjectFolderAssignedNotifier | null = null
+
+export function setProjectFolderAssignedNotifier(notifier: ProjectFolderAssignedNotifier | null): void {
   projectFolderAssignedNotifier = notifier
 }
 
-function notifyProjectFolderAssigned(productSpaceId: string, projectId: string): void {
+async function notifyProjectFolderAssigned(productSpaceId: string, projectId: string): Promise<void> {
   try {
-    projectFolderAssignedNotifier?.(productSpaceId, projectId)
+    await projectFolderAssignedNotifier?.(productSpaceId, projectId)
   } catch (error) {
     // The backfill is a guard upgrade — never a fetch failure.
     console.warn('[project-context] project folder assigned notifier failed:', error)
@@ -491,8 +495,10 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
     delete project.files[input.assetId]
     await writeRegistryAtomic(input.productSpaceId, registry)
     // The project folder assignment itself persisted — first-timers notify.
+    // Awaited (P3 review) so the backfill cannot still be in flight when the
+    // rejection surfaces; failures are swallowed inside (best-effort).
     if (!hadSpaceFolder || !hadProjectFolder) {
-      notifyProjectFolderAssigned(input.productSpaceId, input.projectId)
+      await notifyProjectFolderAssigned(input.productSpaceId, input.projectId)
     }
     throw new Error('The project file destination escaped the project folder')
   }
@@ -566,9 +572,11 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
   // POO-375 (D2): the first fetch that assigns this pair's on-disk folders
   // notifies the listener so RUNNING agents get their project local dir
   // backfilled (they resolved `null` at creation). Later fetches skip — any
-  // agent created after a prior fetch already holds the assignment.
+  // agent created after a prior fetch already holds the assignment. Awaited
+  // (P3 review): when this fetch returns, the backfill has already run or
+  // failed best-effort — never still in flight.
   if (!hadSpaceFolder || !hadProjectFolder) {
-    notifyProjectFolderAssigned(input.productSpaceId, input.projectId)
+    await notifyProjectFolderAssigned(input.productSpaceId, input.projectId)
   }
   return { status: 'saved', path: resolvedTarget, reused: false }
 }

@@ -2931,9 +2931,12 @@ export class SessionManager implements ISessionManager {
     // POO-375 (D2): the project-files fetch flow notifies its FIRST space/
     // project folder assignment per pair — backfill every running agent of
     // that pair (agents created before the first fetch hold a `null` project
-    // local dir). Fire-and-forget, best-effort inside.
+    // local dir). POO-375 (P3 review): the fetch flow AWAITS this callback,
+    // so the promise is returned — a fetch returning implies the backfill
+    // already ran (or failed best-effort), never still being in flight.
+    // Best-effort inside; failures are swallowed on both sides.
     setProjectFolderAssignedNotifier((productSpaceId, projectId) => {
-      void this.backfillProjectLocalDir(productSpaceId, projectId)
+      return this.backfillProjectLocalDir(productSpaceId, projectId)
     })
   }
 
@@ -8005,8 +8008,13 @@ export class SessionManager implements ISessionManager {
       }
       try {
         const projectLocalDir = await resolveSessionProjectLocalDir(managed.productSpaceId, managed.projectId)
-        createdAgent.setLocalAccessProjectDir(projectLocalDir)
+        // POO-375 (P3 review): while we awaited the resolver, a concurrent
+        // first-assignment backfill may already have pushed the project dir
+        // into this agent (managed.agent was assigned above). A null resolve
+        // must never overwrite it — a fresh agent defaults to `null`, so only
+        // a non-null value needs pushing (semantics unchanged).
         if (projectLocalDir) {
+          createdAgent.setLocalAccessProjectDir(projectLocalDir)
           sessionLog.info(`Scope guard: session ${managed.id} own project dir → ${projectLocalDir}`)
         }
       } catch (error) {
@@ -18266,6 +18274,12 @@ export class SessionManager implements ISessionManager {
     for (const sessionId of this.sessions.keys()) {
       unregisterSessionScopedToolCallbacks(sessionId)
     }
+
+    // POO-375 (P3 review): release the module-level notifier seam. Without
+    // this, the singleton in local-files keeps closing over THIS cleaned-up
+    // instance — first-assignment notifications would keep reaching a dead
+    // manager after shutdown. The seam accepts null (unregister).
+    setProjectFolderAssignedNotifier(null)
 
     sessionLog.info('Cleanup complete')
   }

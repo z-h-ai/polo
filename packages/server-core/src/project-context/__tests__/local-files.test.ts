@@ -448,6 +448,61 @@ describe('first-assignment notification (POO-375 D2)', () => {
     await expect(readFile(path.join(tempRegistry, `${SPACE_ID}.json`), 'utf8')).rejects.toThrow()
     expect(received).toEqual([])
   })
+
+  // ---- POO-375 (P3 review): notification ordering under poison ----
+
+  it('the fetch AWAITS the notifier: the backfill is never in flight when the fetch returns', async () => {
+    const events: Array<{ space: string; project: string }> = []
+    setProjectFolderAssignedNotifier(async (space, project) => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      events.push({ space, project })
+    })
+    await fetchSaved(baseInput())
+    // No sleep: if the notifier's promise were not awaited, this would run
+    // before the deferred push and fail.
+    expect(events).toEqual([{ space: SPACE_ID, project: PROJECT_ID }])
+  })
+
+  it('a poisoned FILE record still notifies when the folder assignment itself persisted (first-timer)', async () => {
+    const received = captureNotifications()
+    // Seed a registry whose SPACE folder is not yet assigned (first-timer)
+    // but whose project record already carries a poisoned FILE path.
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(
+      path.join(tempRegistry, `${SPACE_ID}.json`),
+      JSON.stringify({
+        spaceFolder: '',
+        projects: { [PROJECT_ID]: { folder: PROJECT_NAME, files: { 'asset-1': { path: path.join(await realRoot(), '..', 'escaped.txt'), version: 1, fetchedAt: '' } } } },
+      }),
+      'utf8',
+    )
+    stubBytes('never lands')
+    await expect(fetchSaved(baseInput())).rejects.toThrow('escaped the project folder')
+    // The FILE record was dropped fail-closed, but the SAME registry write
+    // persisted the space/project folder assignment — running agents of the
+    // pair must still be backfilled. (Deleting the notify here makes this
+    // test red.)
+    expect(received).toEqual([{ space: SPACE_ID, project: PROJECT_ID }])
+  })
+
+  it('a poisoned PROJECT folder wipes the record and notifies NOBODY', async () => {
+    const received = captureNotifications()
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(
+      path.join(tempRegistry, `${SPACE_ID}.json`),
+      JSON.stringify({
+        spaceFolder: SPACE_NAME,
+        projects: { [PROJECT_ID]: { folder: path.join('..', '..', 'escaped-outside'), files: {} } },
+      }),
+      'utf8',
+    )
+    stubBytes('never lands')
+    await expect(fetchSaved(baseInput())).rejects.toThrow('escaped the local project files root')
+    // The project record was fail-closed cleared: the pair has NO persisted
+    // folder assignment, so there is nothing to backfill. (Adding a notify to
+    // that branch makes this test red.)
+    expect(received).toEqual([])
+  })
 })
 
 describe('lookupProjectFileLocal (POO-304 P3 review)', () => {

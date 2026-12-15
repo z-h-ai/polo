@@ -1034,6 +1034,45 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
     expect(result.action).toBe('block');
     expect(result.reason).toContain("(triggered by operand: 'file.txt')");
   });
+
+  // ---- POO-375 review P1: sed `-i` is no longer a value flag ----
+  // Letting `-i` consume the next word fail-opened (script swallowed → no
+  // operands → confirm became allow) and fail-closed (`-i -e` ate the flag →
+  // the script became an operand again).
+
+  it('POO-375 P1 (review): sed -i GNU form keeps the personal-folder confirm', () => {
+    const result = classifyBashCommand("sed -i 's/a/b/' ~/Desktop/x.txt", ownProjectCtx);
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Desktop']);
+  });
+
+  it('POO-375 P1 (review): sed -i.bak attached-suffix form confirms too', () => {
+    const result = classifyBashCommand("sed -i.bak 's/a/b/' ~/Desktop/x.txt", ownProjectCtx);
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Desktop']);
+  });
+
+  it('POO-375 P1 (review): sed -i against another project still blocks', () => {
+    const result = classifyBashCommand("sed -i 's/a/b/' ~/Polo/项目文件/其他空间/其他项目/x.md", ownProjectCtx);
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain('belongs to another space or project');
+  });
+
+  it('POO-375 P1 (review): sed -i -e script form leaves the /tmp operand alone → allow', () => {
+    // `-i` must not swallow `-e`: otherwise the script text becomes a bare
+    // operand and joins the non-own cd base into a fake path (block).
+    const result = classifyBashCommand("sed -i -e 's/x/y/' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
+    expect(result.action).toBe('allow');
+  });
+
+  // ---- POO-375 review P2: awk `-F` consumes only the separated form ----
+
+  it('POO-375 P2 (review): awk -F , separated form keeps the /tmp operand → allow', () => {
+    // Before the fix the stray bare `,` read as the script and the program
+    // text became an operand that joined the non-own cd base (block).
+    const result = classifyBashCommand("awk -F , '{print $1}' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
+    expect(result.action).toBe('allow');
+  });
 });
 
 describe('POO-375: own-territory precedence and raw-token reasons', () => {
@@ -1049,6 +1088,14 @@ describe('POO-375: own-territory precedence and raw-token reasons', () => {
 
   it('POO-375 LAS-04: reading another project still blocks (isolation intact)', () => {
     const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/其他空间/其他项目/x.md`, ownProjectCtx);
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain('belongs to another space or project');
+  });
+
+  it('POO-375 LAS-04 (review): a sibling project in the tree still blocks against the own project dir', () => {
+    // Isolation is per-PROJECT, not per-space-root: with the session's own
+    // project dir assigned, another project's files stay other-territory.
+    const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/智回科技/另一个项目/x.md`, baseContext({ projectLocalDir: OWN_PROJECT_DIR }));
     expect(result.action).toBe('block');
     expect(result.reason).toContain('belongs to another space or project');
   });

@@ -1225,6 +1225,16 @@ interface CommandProfile {
   valueFlags?: ReadonlySet<string>;
   /** Flags that consume a value which IS a path operand (grep -f, du -X…). */
   targetValueFlags?: ReadonlySet<string>;
+  /**
+   * Flags (stored as FULL flag tokens, e.g. `-i`) that consume the next word
+   * ONLY when that word is the EMPTY STRING token — sed's BSD separated
+   * in-place suffix (`sed -i '' -e 's/x/y/' f`). GNU `-i` is unary and the
+   * attached `-i.bak` spelling carries its suffix inside the token, so either
+   * form must not swallow what follows: consuming the script leaves the
+   * command operand-less (fail-open), consuming `-e` re-creates the
+   * script-as-operand misfire POO-375 fixes (fail-closed).
+   */
+  emptySuffixValueFlags?: ReadonlySet<string>;
 }
 
 const GREP_VALUE_FLAGS = new Set(['A', 'B', 'C', 'm', 'e', '--include', '--exclude', '--exclude-dir', '--color', '--context', '--before-context', '--after-context', '--max-count']);
@@ -1232,15 +1242,18 @@ const RG_VALUE_FLAGS = new Set(['A', 'B', 'C', 'm', 'e', 't', 'g', 'M', '--type'
 const FD_VALUE_FLAGS = new Set(['e', 't', 'd', 'E', 'c', '--extension', '--type', '--depth', '--exclude', '--color']);
 
 /** Shared by awk/gawk (POO-375): program-text-first operand selection. `-F`
- * stays a unary flag ON PURPOSE: the dominant spelling is the ATTACHED
- * `-F,`/`-F:` (a value inside the flag token), and a value-flag entry would
- * over-consume the following program text — the engine treats bundled/attached
- * values as consuming the next word (same as `head -n5`). The rare separated
- * `-F ,` form leaves a stray bare `,` that then reads as the script; accepted
- * residual (fail-open lives on the other side of this trade). */
+ * consumes its separator ONLY when spelled as the exact token `-F` /
+ * `--field-separator` (POO-375 P2): the dominant ATTACHED spellings
+ * (`-F,`/`-F:`) are self-contained, and a letter-based entry would
+ * over-consume the following program text into a flag value (same as
+ * `head -n5`). `-F` is therefore stored as a FULL flag token, which the
+ * engine matches exact-token only. `-l` (library) is an ordinary value flag;
+ * before the P2 fix the separated `-F ,` form left a stray bare `,` that read
+ * as the script and turned the program text into an operand — which joined
+ * onto the cd base as a fake path and misfired a fail-closed block. */
 const AWK_PROFILE: CommandProfile = {
   mode: 'script-first',
-  valueFlags: new Set(['v', 'e', 'W', '--assign', '--source']),
+  valueFlags: new Set(['v', 'e', 'W', 'l', '-F', '--field-separator', '--assign', '--source']),
   targetValueFlags: new Set(['f', 'i', '--file', '--include']),
 };
 
@@ -1303,11 +1316,17 @@ const COMMAND_PROFILES: Record<string, CommandProfile> = {
   // POO-375 (D1): sed's first bare word is the SCRIPT (e.g. '10487,10510p'),
   // never a path operand — under `all-bare` it joined the session's last-cd
   // base into a fake path inside ~/Polo/项目文件 and misfired the
-  // other-project block. `-e`/`-i` consume their value (script text / BSD
-  // in-place suffix), `-f` consumes a script FILE path (still an operand).
-  // Attached-suffix spellings (`-i.bak`) over-consume the next word like any
-  // bundled value flag — the fail-open direction, same as `head -n5`.
-  sed: { mode: 'script-first', valueFlags: new Set(['e', 'i']), targetValueFlags: new Set(['f']) },
+  // other-project block. `-e` consumes its value (script text), `-f`
+  // consumes a script FILE path (still an operand).
+  // POO-375 (P1): `-i` is NOT an ordinary value flag. It consumes the next
+  // word ONLY when that word is the empty string — the BSD separated
+  // in-place suffix (`sed -i '' -e 's/x/y/' f`); see emptySuffixValueFlags.
+  // GNU `-i` is unary and attached `-i.bak` carries its suffix inside the
+  // token; letting `-i` swallow anything else both fail-opened (`-i` eating
+  // the script → the command has no operands at all) and re-created the
+  // script-as-operand misfire (`-i` eating `-e` → the script joined onto the
+  // cd base as a fake path and blocked).
+  sed: { mode: 'script-first', valueFlags: new Set(['e']), emptySuffixValueFlags: new Set(['-i']), targetValueFlags: new Set(['f']) },
   // POO-375 (D1): awk/gawk share sed's shape — first bare word is the
   // program text (`/x/ {print}` starts with `/` and would read as an
   // absolute path). `-v`/`-e`/`-W` consume values, `-f`/`-i` consume
@@ -1365,6 +1384,7 @@ function splitBareArgs(args: string[], profile: CommandProfile | undefined): { b
       if (a.includes('=')) continue; // --flag=value self-contained
       const valueFlags = profile?.valueFlags;
       const targetFlags = profile?.targetValueFlags;
+      const emptySuffixFlags = profile?.emptySuffixValueFlags;
       const shortLetters = a.startsWith('--') ? [] : [...a.slice(1)];
       const isValueFlag = valueFlags?.has(a) || (!a.startsWith('--') && (shortLetters.some((ch) => valueFlags?.has(ch)) ?? false));
       const isTargetFlag = targetFlags?.has(a) || (!a.startsWith('--') && (shortLetters.some((ch) => targetFlags?.has(ch)) ?? false));
@@ -1375,6 +1395,16 @@ function splitBareArgs(args: string[], profile: CommandProfile | undefined): { b
         continue;
       }
       if (isValueFlag && i + 1 < args.length) {
+        i++;
+        continue;
+      }
+      // POO-375 (P1): a flag in emptySuffixValueFlags (sed's `-i`) consumes
+      // the next word ONLY when that word is the empty string — the BSD
+      // separated in-place suffix (`sed -i '' -e 's/x/y/' f`). Both parse
+      // paths agree: bash-parser strips the quotes into an empty token, and
+      // the fallback tokenizer drops empty tokens entirely, which classifies
+      // identically to consuming. GNU `-i` and attached `-i.bak` are unary.
+      if (emptySuffixFlags?.has(a) && nextArg === '') {
         i++;
         continue;
       }

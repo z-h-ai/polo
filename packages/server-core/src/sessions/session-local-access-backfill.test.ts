@@ -22,6 +22,17 @@ import { createManagedSession, SessionManager } from './SessionManager.ts'
  * constructor; the local-files side owns when it fires (covered in
  * project-context/__tests__/local-files.test.ts). Everything here runs on
  * throwaway temp roots/registries via the module's test seams.
+ *
+ * POO-375 (review, LAS-06) — what these tests pin is the agent-wiring
+ * CONTRACT "a session's agent holds the non-null project local dir resolved
+ * from the registry" (LAS-06: the wiring-gap regression where the dir was
+ * resolved but never reached the agent). The fetch→backfill call site
+ * exercises the SAME seam the agent-creation path uses
+ * (SessionManager.constructAgentUnlocked resolves the registry and calls the
+ * agent setter — POO-375 P3 review keeps a null resolve from overwriting a
+ * concurrently backfilled value). The creation call site itself is NOT
+ * directly exercised here: driving it needs the full backend construction
+ * harness, which is out of scope for this card.
  */
 
 const SPACE_ID = 'space-bf'
@@ -30,6 +41,16 @@ const SPACE_NAME = '回填空间'
 const PROJECT_NAME = '回填项目'
 
 type ManagedRecord = ReturnType<typeof createManagedSession>
+
+/** POO-375 (P3 review): poll an assertion condition instead of a fixed sleep
+ * — the fetch AWAITS the notifier now, so the condition holds by the time the
+ * fetch resolves; the 200 ms budget only absorbs scheduler jitter. */
+async function waitFor(condition: () => boolean, budgetMs = 200, stepMs = 10): Promise<void> {
+  const deadline = Date.now() + budgetMs
+  while (!condition() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, stepMs))
+  }
+}
 
 /** Deterministic in-memory byte transport (same seam pattern as the
  * local-files download tests). */
@@ -131,8 +152,9 @@ describe('POO-375 D2: first fetch backfills running agents (SessionManager)', ()
       fetchDownload: async () => ({ url: 'grant-url' }),
     })
     expect(result.status).toBe('saved')
-    // The backfill resolves asynchronously after the fetch — give it a beat.
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    // The fetch awaits the notifier (P3 review) — poll the condition instead
+    // of sleeping a fixed beat.
+    await waitFor(() => matching.length > 0)
 
     const expected = await resolveSessionProjectLocalDir(SPACE_ID, PROJECT_ID)
     expect(expected).toBeTruthy()
@@ -158,7 +180,7 @@ describe('POO-375 D2: first fetch backfills running agents (SessionManager)', ()
       checksumSha256: null,
       fetchDownload: async () => ({ url: 'grant-url' }),
     })
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await waitFor(() => matching.length === 1)
     expect(matching.length).toBe(1)
 
     stubBytes('BYTES v2')
@@ -173,7 +195,8 @@ describe('POO-375 D2: first fetch backfills running agents (SessionManager)', ()
       checksumSha256: null,
       fetchDownload: async () => ({ url: 'grant-url' }),
     })
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    // The notifier is awaited: when the fetch resolves, any (re-)notification
+    // has settled — assert directly, no sleep.
     expect(matching.length).toBe(1)
   })
 
@@ -194,8 +217,89 @@ describe('POO-375 D2: first fetch backfills running agents (SessionManager)', ()
       fetchDownload: async () => ({ url: 'grant-url' }),
     })
     expect(result.status).toBe('saved')
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await waitFor(() => matching.length === 1)
     // Only the agent-bearing session of the pair received the dir.
     expect(matching.length).toBe(1)
+  })
+
+  // ---- POO-375 (P3 review): best-effort boundaries ----
+
+  it('a throwing agent setter does not break the other agents of the pair', async () => {
+    const doomed: Array<string | null> = []
+    const healthy: Array<string | null> = []
+    const throwing = seedManaged('s-throws', { productSpaceId: SPACE_ID, projectId: PROJECT_ID }, doomed)
+    throwing.agent = {
+      setLocalAccessProjectDir() {
+        throw new Error('setter exploded')
+      },
+    } as never
+    seedManaged('s-healthy', { productSpaceId: SPACE_ID, projectId: PROJECT_ID }, healthy)
+
+    const result = await fetchProjectFileToLocal({
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      spaceName: SPACE_NAME,
+      projectName: PROJECT_NAME,
+      assetId: 'asset-1',
+      version: 1,
+      fileName: '说明.md',
+      checksumSha256: null,
+      fetchDownload: async () => ({ url: 'grant-url' }),
+    })
+    // The per-agent failure is swallowed (warn) — the fetch still saves and
+    // the remaining agent of the pair still receives the backfill.
+    expect(result.status).toBe('saved')
+    await waitFor(() => healthy.length === 1)
+    expect(healthy.length).toBe(1)
+    expect(doomed).toEqual([])
+  })
+
+  it('a null resolve pushes nothing into any agent', async () => {
+    const received: Array<string | null> = []
+    seedManaged('s-null', { productSpaceId: 'space-none', projectId: 'proj-none' }, received)
+    // Precondition: nothing was ever fetched for this pair — the resolver has
+    // no folder assignment to hand out.
+    expect(await resolveSessionProjectLocalDir('space-none', 'proj-none')).toBeNull()
+    // Fire the backfill the same way the notifier does (private, same seam as
+    // the sessions-map cast above).
+    await (sm as unknown as { backfillProjectLocalDir: (space: string, project: string) => Promise<void> })
+      .backfillProjectLocalDir('space-none', 'proj-none')
+    expect(received).toEqual([])
+  })
+
+  it('a rejecting notifier listener does not fail the fetch', async () => {
+    // Replace the manager's listener with one that rejects asynchronously —
+    // the awaited notification must swallow the rejection (best-effort) and
+    // never turn it into a fetch failure, for sync throws and async
+    // rejections alike.
+    setProjectFolderAssignedNotifier((space, project) => {
+      if (project === 'proj-sync-throw') throw new Error('sync listener exploded')
+      return Promise.reject(new Error('async listener exploded'))
+    })
+    const saved = await fetchProjectFileToLocal({
+      productSpaceId: SPACE_ID,
+      projectId: 'proj-sync-throw',
+      spaceName: SPACE_NAME,
+      projectName: PROJECT_NAME,
+      assetId: 'asset-1',
+      version: 1,
+      fileName: '说明.md',
+      checksumSha256: null,
+      fetchDownload: async () => ({ url: 'grant-url' }),
+    })
+    expect(saved.status).toBe('saved')
+    stubBytes('BYTES p2')
+    const saved2 = await fetchProjectFileToLocal({
+      productSpaceId: SPACE_ID,
+      projectId: 'proj-async-reject',
+      spaceName: SPACE_NAME,
+      projectName: PROJECT_NAME,
+      assetId: 'asset-2',
+      version: 1,
+      fileName: '说明.md',
+      checksumSha256: null,
+      fetchDownload: async () => ({ url: 'grant-url' }),
+    })
+    expect(saved2.status).toBe('saved')
   })
 })
