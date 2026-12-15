@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, it, setSystemTime } from 'bun:test'
 import { dirname, join } from 'path'
 import { PiAgent } from '../pi-agent.ts'
 import type { BackendConfig } from '../backend/types.ts'
@@ -111,6 +111,27 @@ function stripChangedRegions(prompt: string): string {
     .replace(/^dataFolderPath: .*$/m, 'dataFolderPath: <poo380>')
     .replace(/<working_directory>[^<]*<\/working_directory>/, '<working_directory><poo380></working_directory>')
 }
+
+// POO-380 review follow-up: the whole-prompt toBe assertions below compare two
+// prompts built back-to-back, and the prompt embeds a minute-resolution
+// real-clock line (getDateTimeContext() → `new Date()` in
+// prompts/system.ts, called from prompt-builder) — built across a minute
+// boundary the two sides differ and the assertion flakes. Freeze the clock for
+// the whole file (bun:test's setSystemTime mocks Date globally, which is
+// exactly what drives getDateTimeContext()), mirroring
+// prompts/__tests__/system-stable-prefix.test.ts.
+beforeAll(() => {
+  setSystemTime(new Date('2026-12-15T10:00:00'))
+})
+
+afterAll(() => {
+  // Restore real time so a shared-process `bun test` run is not left mocked.
+  try {
+    setSystemTime()
+  } catch {
+    // older bun: reset unsupported — process isolation still bounds the leak
+  }
+})
 
 describe('<session_state> folder paths follow the session store dir (POO-380)', () => {
   it('Pi: with a host-sent sessionDir both paths are <sessionDir>/plans and <sessionDir>/data', async () => {
@@ -323,10 +344,24 @@ describe('<working_directory> follows the session store dir (POO-380 rule 04)', 
 
     expect(systemPrompt).toContain(`<working_directory>${userDir}</working_directory>`)
     expect(systemPrompt).not.toContain(`<working_directory>${storeDir}</working_directory>`)
+    // POO-380 review follow-up: pin the user-selected wording — a session with
+    // workingDirectory set must NOT be described as the session root
+    // (isSessionRoot forced true would drop this sentence).
+    expect(systemPrompt).toContain('The user explicitly selected this as the working directory for this session.')
     // Same user working directory on both sides → the <working_directory>
     // value and its context wording are identical; outside the two POO-380
     // regions the prompts must be byte-equal.
     expect(stripChangedRegions(systemPrompt)).toBe(stripChangedRegions(promptLegacy))
+  })
+
+  it('Pi: project store session (no user-selected working directory) does NOT carry the user-selected wording', async () => {
+    const sessionId = 'poo380-pi-workdir-store-nosel'
+    const storeDir = join(PROJECT_STORE_DIR, sessionId)
+    const systemPrompt = await capturePiSystemPrompt(createPiConfig(sessionId, { sessionDir: storeDir }))
+
+    expect(systemPrompt).toContain(`<working_directory>${storeDir}</working_directory>`)
+    expect(systemPrompt).toContain("This is the session's root folder (default).")
+    expect(systemPrompt).not.toContain('The user explicitly selected this as the working directory for this session.')
   })
 
   it('Pi: empty-string sessionDir counts as absent → <working_directory> falls back to the legacy composition', async () => {
@@ -336,7 +371,12 @@ describe('<working_directory> follows the session store dir (POO-380 rule 04)', 
     // getWorkingDirectoryContext() drops a falsy dir, so before the fix the
     // whole block vanished instead of showing the legacy composition.
     expect(systemPrompt).toContain(`<working_directory>${join(WORKSPACE, 'sessions', sessionId)}</working_directory>`)
-    expect(systemPrompt).not.toContain('<working_directory></working_directory>')
+    // POO-380 review follow-up: pin the fallback as "identical to
+    // no-sessionDir" for the WHOLE prompt (the file's own convention) — the
+    // previous not.toContain('<working_directory></working_directory>') was
+    // vacuous, since the whole block is absent on base anyway.
+    const promptWithoutSessionDir = await capturePiSystemPrompt(createPiConfig(sessionId))
+    expect(systemPrompt).toBe(promptWithoutSessionDir)
   })
 
   it('Pi: host without sessionDir (old layout) → <working_directory> still the legacy composition', async () => {
