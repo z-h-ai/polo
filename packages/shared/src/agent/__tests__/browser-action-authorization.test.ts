@@ -826,6 +826,18 @@ describe('structured card model',()=>{
 		expect(card.facts.some(r=>r.key==='target')).toBe(false)
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
+	test('a click-at resolved to the page body shows site and title and never the body text',async()=>{
+		// Rule 7 (review adjudication): a page-level target (body/html) has no
+		// element text — the body stays out of the fact rows, site/title remain.
+		const f=fixture();makeLocal(f);f.facts.tag='body';f.facts.name='整页正文保存提交支付删除'.repeat(6);f.facts.display={pageTitle:'圣诞树配置'}
+		const run=f.auth.perform(['click-at','10','10'],f.dispatch)
+		const req=await pending(f)
+		const card=req.browserAction.card!
+		expect(card.main).toEqual({key:'clickPosition'})
+		expect(card.facts).toEqual([{key:'site',value:'127.0.0.1:5173'},{key:'title',value:'圣诞树配置'}])
+		expect(JSON.stringify(card.facts)).not.toContain('整页正文')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
 	test('the target label joins the fact row only when the main sentence omits it',async()=>{
 		// type omits the target: the label becomes a fact row
 		const f=fixture();makeLocal(f);f.facts.name='';f.facts.display={targetLabel:'姓名'}

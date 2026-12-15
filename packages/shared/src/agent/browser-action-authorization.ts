@@ -312,8 +312,12 @@ function cardFactRows(kind: Kind, facts: BrowserActionFacts, main: BrowserAction
             rows.push({ key: 'title', value: facts.display.pageTitle });
         // Page-level (evaluate) and focus/position-level actions (type, key,
         // paste, clickPosition) do not name the target in their main sentence —
-        // the label joins the fact row when it is known.
-        if (main.key === 'type' || main.key === 'key' || main.key === 'paste' || main.key === 'clickPosition') {
+        // the label joins the fact row when it is known. A PAGE-LEVEL target
+        // (no focus: inspectAction fell back to document.body) has no element
+        // text, only the page body — rule 7 keeps the body out of the fact
+        // rows too (review adjudication).
+        const pageLevelTarget = facts.tag === 'body' || facts.tag === 'html';
+        if (!pageLevelTarget && (main.key === 'type' || main.key === 'key' || main.key === 'paste' || main.key === 'clickPosition')) {
             const target = facts.display?.targetLabel || facts.name;
             if (target)
                 rows.push({ key: 'target', value: target });
