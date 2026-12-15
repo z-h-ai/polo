@@ -5453,6 +5453,30 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-373 F1: every directory the Agent may write SESSION ARTIFACTS into.
+   * Two real layouts exist side by side:
+   * - the PROJECT STORAGE directory (`sessionDirFor` — session.jsonl,
+   *   attachments/, downloads/ and friends live here);
+   * - the LEGACY layout root `{workspaceRoot}/sessions/{id}` — when the
+   *   backend never learns the storage dir, its dataFolderPath/
+   *   plansFolderPath fall back THERE (and the Agent then writes its data/
+   *   and plans/ in that directory).
+   * The upload tool's confirm-exemption boundary (POO-373) must cover BOTH —
+   * judging only the storage directory misses every artifact the backend
+   * routed to the legacy layout. Deduped (a legacy session has both entries
+   * identical); empty for an unknown session.
+   */
+  getSessionArtifactRoots(sessionId: string): string[] {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return []
+    const roots = [
+      this.sessionDirFor(managed),
+      this.sessionStorage.getSessionPath(managed.workspace.rootPath, managed.id),
+    ]
+    return [...new Set(roots)]
+  }
+
+  /**
    * The store root a managed session's directory lives under (POO-205 G4):
    * `{workspaceRoot}/project-sessions/{projectId}/` for a project session,
    * the workspace root itself for a legacy one. Storage path helpers must be

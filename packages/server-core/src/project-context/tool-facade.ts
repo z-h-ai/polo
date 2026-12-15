@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { lstat, realpath } from 'node:fs/promises'
 import type {
   AppDecisionRequest,
@@ -598,14 +598,27 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       const userAttachmentIndex = sessionPath
         ? collectUserAttachmentIndex(join(sessionPath, 'session.jsonl'))
         : { files: new Map(), folders: new Map() }
-      // PFU-14: the confirm-exemption boundary — the session's own directory,
-      // judged on its REAL path (POO-373 review P2-1): when the session (or
-      // workspace root above it) is reached THROUGH a symlink, the raw
-      // spelling would never lexically contain the items' real paths and the
-      // whole exemption would silently die (every in-session artifact asks).
-      const sessionDirectory: string | null = sessionPath
-        ? await realpath(sessionPath).catch(() => sessionPath)
-        : null
+      // PFU-14: the confirm-exemption boundary — EVERY directory the Agent
+      // may write artifacts into (POO-373 F1): the session's project STORAGE
+      // directory AND the legacy `{workspaceRoot}/sessions/{id}` layout the
+      // backend falls back to when it never learns the storage dir. Each
+      // root is judged on its REAL path (POO-373 review P2-1): when a root
+      // (or the workspace above it) is reached THROUGH a symlink, the raw
+      // spelling would never lexically contain the items' real paths and
+      // the exemption would silently die. An absent seam (stale test
+      // doubles) contributes no roots — everything fail-closed confirms.
+      const artifactRoots: string[] = []
+      for (const root of deps.sessionManager.getSessionArtifactRoots?.(sessionId) ?? []) {
+        // Canonicalize ANCESTOR links only (POO-373 review P2-1): the parent
+        // chain is realpath'd so a symlinked workspace above the root keeps
+        // the exemption alive. The root's OWN final segment stays as
+        // spelled — a root whose last segment is itself a symlink to
+        // somewhere else must NOT import that elsewhere into the exemption
+        // (fail closed, F1: the escape keeps confirming).
+        const parent = dirname(root)
+        const realParent = await realpath(parent).catch(() => parent)
+        artifactRoots.push(join(realParent, basename(root)))
+      }
       const sessionTitle = current?.name
       const sourceNote = `来自对话${sessionTitle ? `：${sessionTitle}` : ''}`
 
@@ -794,16 +807,17 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         onProgress,
       })
       // POO-373 (restores the PFU-14 业务规则 4 posture POO-367's review had
-      // narrowed to data/): the WHOLE session directory is the Agent's
-      // scratch area — root-level generated files (e.g. 方案R1.md) upload
-      // without the confirm card again. Runtime INTERNAL files never do:
-      // session.jsonl (+ sidecars), api-error.json, tool-metadata.json,
-      // meta/ and hidden segments stay behind the question. item.sourcePath
-      // is the tool boundary's REAL path, so a symlink parked inside the
-      // session dir that points outside confirms like any other escape.
-      // Same-name conflicts keep their own question in every case.
+      // narrowed to data/): EVERY artifact root is the Agent's scratch area
+      // (F1: storage dir + legacy layout dir) — root-level generated files
+      // (e.g. 方案R1.md) upload without the confirm card again. Runtime
+      // INTERNAL files never do: session.jsonl (+ sidecars), api-error.json,
+      // tool-metadata.json, notes.md/audit files, the host-owned subtrees
+      // and hidden segments stay behind the question. item.sourcePath is the
+      // tool boundary's REAL path, so a symlink parked inside an artifact
+      // root that points outside confirms like any other escape. Same-name
+      // conflicts keep their own question in every case.
       const isSessionGeneratedFile = (item: ChatTransferItem): boolean =>
-        sessionDirectory !== null && isSessionLocalArtifact(item.sourcePath, sessionDirectory)
+        artifactRoots.some(root => isSessionLocalArtifact(item.sourcePath, root))
       const directItems = pendingItems.filter(item => (item.isUserAttachment || isSessionGeneratedFile(item)) && item.replaceAssetId === undefined)
       const confirmItems = pendingItems.filter(item => !item.isUserAttachment && !isSessionGeneratedFile(item) && item.replaceAssetId === undefined)
       const conflictItems = conflicts.map(({ item }) => item)

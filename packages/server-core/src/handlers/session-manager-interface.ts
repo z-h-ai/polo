@@ -261,6 +261,16 @@ export interface ISessionManager {
 
   getSessionPath(sessionId: string): string | null
   /**
+   * POO-373 F1: every directory the Agent may write session artifacts into —
+   * the project STORAGE directory (where session.jsonl / attachments /
+   * downloads live) plus the legacy `{workspaceRoot}/sessions/{id}` layout
+   * the backend falls back to when it never learns the storage dir. Deduped;
+   * empty for an unknown session. Consumed by the upload tool's
+   * confirm-exemption boundary. Optional: hosts older than POO-373 F1 do
+   * not wire it.
+   */
+  getSessionArtifactRoots?(sessionId: string): string[]
+  /**
    * POO-205 (G4): the physical store root a managed session lives under —
    * `{workspaceRoot}/project-sessions/{projectId}/` for a project session,
    * or the workspace root itself for a legacy session. Pass this root as the

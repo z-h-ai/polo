@@ -22,7 +22,7 @@ import {
   setProjectContextAdminForTests,
 } from '../service'
 import { createProjectContextToolFacade } from '../tool-facade'
-import { resetChatTransferRegistryForTests, consumeUploadDecisionToken } from '../chat-transfer-registry'
+import { registerChatTransferJob, resetChatTransferRegistryForTests, consumeUploadDecisionToken } from '../chat-transfer-registry'
 import { APP_DECISION_UPLOAD_CONFIRM_OPTIONS } from '@polo-ai/session-tools-core'
 import type { ChatTransferProgressEvent } from '@polo-ai/session-tools-core'
 
@@ -141,9 +141,11 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
   let progressEvents: ChatTransferProgressEvent[]
 
   beforeEach(() => {
-    workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-ct-facade-ws-'))
-    // Fixture + session dir under HOME — the real path boundary accepts home ∪
-    // tmp, but macOS tmp spellings reject their own realpaths (POO-331 lesson).
+    // Fixture + session dir + workspace root under HOME — the real path
+    // boundary accepts home ∪ tmp, but macOS tmp spellings reject their own
+    // realpaths (POO-331 lesson), so every boundary-crossing path (incl. the
+    // F1 legacy layout root under the workspace) lives under the home dir.
+    workspaceRoot = mkdtempSync(join(homedir(), '.polo-poo373-ws-'))
     fixtureRoot = mkdtempSync(join(homedir(), '.polo-poo332-files-'))
     sessionDir = mkdtempSync(join(homedir(), '.polo-poo332-ct-sess-'))
     seededAssets = []
@@ -185,6 +187,9 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
         getSessions: () => sessions,
         getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
         getSessionPath: (candidate: string) => (candidate === SESSION_ID ? sessionDir : null),
+        // POO-373 F1: the storage dir + the legacy layout dir, as the real
+        // SessionManager reports them.
+        getSessionArtifactRoots: () => [sessionDir, join(workspaceRoot, 'sessions', SESSION_ID)],
       },
       platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
     } as unknown as HandlerDeps<ISessionManager>
@@ -691,16 +696,23 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(token?.manifest.map(item => item.name)).toEqual(['y.md'])
   })
 
-  it('POO-373 (P2-1): the session path reached THROUGH a symlink still exempts in-session artifacts', async () => {
-    // When the workspace root (above the session dir) is itself a symlink,
-    // the raw getSessionPath spelling never lexically contains the items'
-    // real paths — the exemption would silently die. The facade realpaths
-    // the session directory, so the artifact uploads directly.
-    const linkRoot = mkdtempSync(join(homedir(), '.polo-poo373-linkroot-'))
+  it('POO-373 (P2-1): the session path behind a SYMLINKED WORKSPACE ancestor still exempts in-session artifacts', async () => {
+    // The real P2-1 shape: the WORKSPACE root above the session dir is
+    // itself a symlink, so the raw getSessionPath / artifact-roots spelling
+    // never lexically contains the items' REAL paths (which fold the
+    // ancestor) — the exemption would silently die. The facade folds
+    // ANCESTOR links of each root (the root's own final segment stays
+    // spelled — see the F1 symlink case), so the artifact uploads directly.
+    const realWsRoot = mkdtempSync(join(homedir(), '.polo-poo373-wsreal-'))
+    const linkRoot = mkdtempSync(join(homedir(), '.polo-poo373-wslink-'))
     try {
-      const linkSpelling = join(linkRoot, 'session-link')
-      await symlinkSync(sessionDir, linkSpelling)
-      writeFileSync(join(linkSpelling, '方案R1.md'), 'plan through the link')
+      const wsLink = join(linkRoot, 'ws-link')
+      await symlinkSync(realWsRoot, wsLink)
+      // The storage layout spelled THROUGH the link (the session dir itself
+      // is a REAL directory at the end of the ancestor chain).
+      const storageRootSpelling = join(wsLink, 'project-sessions', PROJECT_ID, 'sessions', SESSION_ID)
+      mkdirSync(storageRootSpelling, { recursive: true })
+      writeFileSync(join(storageRootSpelling, '方案R1.md'), 'plan behind the linked workspace')
 
       const linkedDeps = {
         sessionManager: {
@@ -708,7 +720,8 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
             { id: SESSION_ID, name: SESSION_TITLE, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID },
           ],
           getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
-          getSessionPath: (candidate: string) => (candidate === SESSION_ID ? linkSpelling : null),
+          getSessionPath: (candidate: string) => (candidate === SESSION_ID ? storageRootSpelling : null),
+          getSessionArtifactRoots: () => [storageRootSpelling],
         },
         platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
       } as unknown as HandlerDeps<ISessionManager>
@@ -720,12 +733,13 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
       })
       expect(facade).not.toBeNull()
 
-      const result = await facade!.uploadProjectFiles!({ paths: [join(linkSpelling, '方案R1.md')] })
+      const result = await facade!.uploadProjectFiles!({ paths: [join(storageRootSpelling, '方案R1.md')] })
       expect(result.ok).toBe(true)
-      if (!result.ok || result.status !== 'uploaded') throw new Error('expected the symlinked session spelling to keep the exemption alive')
+      if (!result.ok || result.status !== 'uploaded') throw new Error('expected the linked-workspace spelling to keep the exemption alive')
       expect(createdGrants.map(grant => grant.name)).toEqual(['方案R1.md'])
       expect('transferId' in result).toBe(false)
     } finally {
+      rmSync(realWsRoot, { recursive: true, force: true })
       rmSync(linkRoot, { recursive: true, force: true })
     }
   })
@@ -831,5 +845,159 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(result.payload.decisionKind).toBe('file_conflict')
     expect(createdGrants).toHaveLength(0)
     expect(result.payload.fileConflicts).toEqual([{ name: '已有.md', assetId: 'as-clash', revision: 7 }])
+  })
+  // ---------------------------------------------------------------------------
+  // POO-373 F1 — the exemption judges EVERY artifact root. Release evidence:
+  // the Agent writes into the LEGACY layout dir `{workspaceRoot}/sessions/
+  // {id}` (the backend's dataFolderPath/plansFolderPath fallback) while
+  // session.jsonl / attachments / downloads live in the project STORAGE dir
+  // (`getSessionPath`). makeDeps reports both roots like the real
+  // SessionManager now does.
+  // ---------------------------------------------------------------------------
+
+  it('POO-373 (F1): files under the LEGACY layout dir upload DIRECTLY (root / data / plans)', async () => {
+    const legacyRoot = join(workspaceRoot, 'sessions', SESSION_ID)
+    mkdirSync(legacyRoot, { recursive: true })
+    writeFileSync(join(legacyRoot, '方案R1.md'), 'plan at the legacy root')
+    mkdirSync(join(legacyRoot, 'data'), { recursive: true })
+    writeFileSync(join(legacyRoot, 'data', 'agent.json'), '{"agent":1}')
+    mkdirSync(join(legacyRoot, 'plans'), { recursive: true })
+    writeFileSync(join(legacyRoot, 'plans', 'step.md'), 'plan step')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [
+      join(legacyRoot, '方案R1.md'),
+      join(legacyRoot, 'data', 'agent.json'),
+      join(legacyRoot, 'plans', 'step.md'),
+    ] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected the legacy-layout artifacts to upload directly')
+    expect(result.payload).toMatchObject({ total: 3, done: 3, failed: 0, skipped: 0 })
+    expect(createdGrants.map(grant => grant.name).sort()).toEqual(['agent.json', 'step.md', '方案R1.md'])
+    expect('transferId' in result).toBe(false)
+  })
+
+  it('POO-373 (F1): the STORAGE dir keeps exempting its data/ artifacts', async () => {
+    mkdirSync(join(sessionDir, 'data'), { recursive: true })
+    const stored = join(sessionDir, 'data', 'storage-artifact.md')
+    writeFileSync(stored, 'artifact in the storage layout')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [stored] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected the storage-layout artifact to upload directly')
+    expect(createdGrants.map(grant => grant.name)).toEqual(['storage-artifact.md'])
+    expect('transferId' in result).toBe(false)
+  })
+
+  it('POO-373 (F1): runtime internals under EITHER root walk the confirm card', async () => {
+    const legacyRoot = join(workspaceRoot, 'sessions', SESSION_ID)
+    mkdirSync(legacyRoot, { recursive: true })
+    writeFileSync(join(legacyRoot, 'session.jsonl'), '{"id":"header","type":"header"}\n')
+    mkdirSync(join(sessionDir, 'attachments'), { recursive: true })
+    writeFileSync(join(sessionDir, 'attachments', 'copy.docx'), 'attachment copy bytes')
+    mkdirSync(join(legacyRoot, 'downloads'), { recursive: true })
+    writeFileSync(join(legacyRoot, 'downloads', 'page.html'), '<html></html>')
+    mkdirSync(join(sessionDir, '.pi-agent'), { recursive: true })
+    writeFileSync(join(sessionDir, '.pi-agent', 'state.json'), '{"state":1}')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [
+      join(legacyRoot, 'session.jsonl'),
+      join(sessionDir, 'attachments', 'copy.docx'),
+      join(legacyRoot, 'downloads', 'page.html'),
+      join(sessionDir, '.pi-agent', 'state.json'),
+    ] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for internals under either root')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.manifest.map(item => item.name).sort()).toEqual(['copy.docx', 'page.html', 'session.jsonl', 'state.json'])
+  })
+
+  it('POO-373 (F1): files OUTSIDE both roots walk the confirm card', async () => {
+    const foreign = join(fixtureRoot, '外部.md')
+    writeFileSync(foreign, 'outside both artifact roots')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [foreign] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user outside both roots')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('POO-373 (F1): the LEGACY dir itself a SYMLINK outside — its files confirm', async () => {
+    const escapeTarget = join(fixtureRoot, 'legacy-escape')
+    mkdirSync(escapeTarget, { recursive: true })
+    writeFileSync(join(escapeTarget, '外逃.md'), 'bytes parked behind the legacy link')
+    // Replace the legacy-layout dir spelling with a symlink to the outside.
+    const legacyRoot = join(workspaceRoot, 'sessions', SESSION_ID)
+    mkdirSync(join(workspaceRoot, 'sessions'), { recursive: true })
+    await symlinkSync(escapeTarget, legacyRoot)
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [join(legacyRoot, '外逃.md')] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user — the legacy link must not import the exemption')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  // ---------------------------------------------------------------------------
+  // POO-373 F2 — a CANCELLED confirm card must not hold the per-session
+  // upload mutex. The old cancel left the job `running` with every item
+  // cancelled until the registry TTL (~24h), so the next upload refused with
+  // transfer_already_running; the fixed cancel lands the job terminal.
+  // ---------------------------------------------------------------------------
+
+  it('POO-373 (F2): the post-cancel job shape does NOT hold the upload mutex; the old stuck shape still refuses', async () => {
+    const attached = join(fixtureRoot, '重传.md')
+    writeFileSync(attached, 'retry after cancel')
+    const sha = createHash('sha256').update('retry after cancel').digest('hex')
+    seedAttachment({ id: 'a1', type: 'document', name: '重传.md', mimeType: 'text/markdown', size: 18, storedPath: attached, contentSha256: sha })
+
+    // The OLD stuck shape — exactly what the pre-F2 cancel left behind: a
+    // RUNNING job whose items are all cancelled. The facade refuses the
+    // session's next upload with transfer_already_running (the pinned,
+    // user-visible bug surface this card removes).
+    const now = Date.now()
+    const stuckItems = [{ id: 'it-1', sourcePath: attached, name: '重传.md', sizeBytes: 18, status: 'cancelled' as const, isUserAttachment: false }]
+    registerChatTransferJob({
+      jobId: 'ct-stuck-cancel',
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      items: stuckItems,
+      controller: new AbortController(),
+      createdAt: now,
+      expiresAt: now + 60_000,
+      state: 'running',
+    })
+    const stuck = await makeFacade().uploadProjectFiles!({ paths: [attached] })
+    expect(stuck.ok).toBe(false)
+    if (stuck.ok) throw new Error('expected the stuck shape to refuse')
+    expect(stuck.error).toBe('transfer_already_running')
+
+    // The POST-cancel shape — what the fixed cancel leaves: the SAME job
+    // landed terminal. The mutex is free and the identical upload proceeds.
+    resetChatTransferRegistryForTests()
+    registerChatTransferJob({
+      jobId: 'ct-settled-cancel',
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      items: stuckItems,
+      controller: new AbortController(),
+      createdAt: now,
+      expiresAt: now + 60_000,
+      state: 'terminal',
+      terminalStatus: 'cancelled',
+    })
+    const after = await makeFacade().uploadProjectFiles!({ paths: [attached] })
+    expect(after.ok).toBe(true)
+    if (!after.ok || after.status !== 'uploaded') throw new Error('expected the user attachment to upload after the mutex was released')
+    expect(after.payload).toMatchObject({ total: 1, done: 1 })
+    expect(createdGrants.map(grant => grant.name)).toEqual(['重传.md'])
   })
 })
