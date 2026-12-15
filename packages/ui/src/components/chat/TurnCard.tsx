@@ -38,7 +38,8 @@ import { Tooltip, TooltipTrigger, TooltipContent } from '../tooltip'
 import { parseDiffFromFile, type FileContents } from '@pierre/diffs'
 import { getDiffStats, getUnifiedDiffStats } from '../code-viewer'
 import { TurnCardActionsMenu } from './TurnCardActionsMenu'
-import { GenUICard, mergeGenUiComponents, parseGenUiComponents } from './GenUICard'
+import { GenUICard } from './GenUICard'
+import { splitGenUiByReply } from './genui-placement'
 import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { ProjectReferencesRow } from './ProjectReferencesRow'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
@@ -2998,18 +2999,17 @@ export const TurnCard = React.memo(function TurnCard({
     [sortedActivities, hasTaskSubagents]
   )
 
-  // Declarative inline cards (render_ui): merge same-id components across all
-  // completed calls in the turn. Failed calls are skipped — the model retries
-  // and only the successful payload should render.
-  const genUiComponents = useMemo(
-    () => mergeGenUiComponents(
-      sortedActivities
-        .filter(a => a.type === 'tool' && isRenderUiActivityToolName(a.toolName) && a.status === 'completed')
-        .map(a => parseGenUiComponents(a.toolInput))
-        .filter(group => group.length > 0)
-    ),
+  // POO-372: declarative inline cards (render_ui) split around the final
+  // reply — display components go above it, action components (`action-buttons`,
+  // `form`) and any call marked `placement` go below it (see splitGenUiByReply).
+  // Same participation rule as before: failed calls are skipped — the model
+  // retries and only the successful payload should render.
+  const genUiSplits = useMemo(
+    () => splitGenUiByReply(sortedActivities),
     [sortedActivities]
   )
+  const genUiAbove = genUiSplits.above
+  const genUiBelow = genUiSplits.below
 
   // P0-2 skeleton streaming: while a render_ui call is IN FLIGHT, preview its
   // components as skeleton cards (type + title only — never business data)
@@ -3313,60 +3313,13 @@ export const TurnCard = React.memo(function TurnCard({
           skills (the grouping omits `usedSkills` then). */}
       <UsedSkillsRow skills={usedSkills} onOpenSkill={onOpenSkill} />
 
-      {/* Declarative inline cards (render_ui) - visible without expanding activities */}
-      {genUiComponents.length > 0 && (
-        <GenUICard components={genUiComponents} sessionId={sessionId} className="mt-2" />
+      {/* POO-372: declarative inline cards (render_ui) that belong ABOVE the
+          reply — the display side of the split (data cards, or a call placed
+          'before-reply'). The action side and the other card kinds render
+          after the reply, in the card area below it. */}
+      {genUiAbove.length > 0 && (
+        <GenUICard components={genUiAbove} sessionId={sessionId} className="mt-2" />
       )}
-
-      {/* P0-2 render_ui skeleton previews - in-flight calls only (type+title, no data) */}
-      {genUiSkeletons.length > 0 && (
-        <div className="mt-2 flex flex-col gap-2" data-testid="genui-skeletons" data-search-exclude="true">
-          {genUiSkeletons.map(skeleton => (
-            <div
-              key={skeleton.key}
-              className="rounded-[8px] border bg-muted/10 px-3 py-2.5 flex items-center gap-2"
-            >
-              <Spinner className="w-3.5 h-3.5 shrink-0 text-muted-foreground" />
-              <span className="text-[14px] text-muted-foreground truncate">
-                {skeleton.title
-                  ? i18n.t('genui.skeleton.buildingNamed', {
-                      name: skeletonTypeDisplayName(skeleton.type),
-                      title: skeleton.title,
-                    })
-                  : i18n.t('genui.skeleton.building', { name: skeletonTypeDisplayName(skeleton.type) })}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Canvas app cards (generate_app) - sandboxed webview per generated app */}
-      {genUiAppCalls.length > 0 && genUiAppCalls.map(call => (
-        <GenUiAppCard
-          key={call.appId}
-          appId={call.appId}
-          title={call.title}
-          html={call.html}
-          indexPath={call.indexPath}
-          version={call.version}
-          sessionId={call.sessionId}
-          className="mt-2"
-        />
-      ))}
-
-      {/* POO-215 U1: distillation checklist cards - visible without expanding
-          activities; the deposit round-trip rides onDistillConfirm, the
-          open-time related precheck rides onLoadRelated/onLoadRelatedEntry. */}
-      {distillSuggestionGroups.map(group => (
-        <DistillSuggestionCard
-          key={group.key}
-          suggestions={group.suggestions}
-          onConfirm={onDistillConfirm}
-          writeDisabled={distillWriteDisabled}
-          onLoadRelated={onLoadRelated}
-          onLoadRelatedEntry={onLoadRelatedEntry}
-        />
-      ))}
 
       {/* Standalone thinking indicator - when no activities but still working */}
       {!hasActivities && isThinking && !animateResponse && (
@@ -3486,6 +3439,65 @@ export const TurnCard = React.memo(function TurnCard({
           />
         </div>
       )}
+
+      {/* POO-372: the after-reply card area — everything that reads as
+          "act on this once you've read the answer" sits below the response,
+          in the same order the cards used to sit above it: render_ui cards
+          (the action side of the split) → generation skeletons → canvas app
+          cards → distillation suggestion cards. */}
+      {genUiBelow.length > 0 && (
+        <GenUICard components={genUiBelow} sessionId={sessionId} className="mt-2" />
+      )}
+
+      {/* P0-2 render_ui skeleton previews - in-flight calls only (type+title, no data) */}
+      {genUiSkeletons.length > 0 && (
+        <div className="mt-2 flex flex-col gap-2" data-testid="genui-skeletons" data-search-exclude="true">
+          {genUiSkeletons.map(skeleton => (
+            <div
+              key={skeleton.key}
+              className="rounded-[8px] border bg-muted/10 px-3 py-2.5 flex items-center gap-2"
+            >
+              <Spinner className="w-3.5 h-3.5 shrink-0 text-muted-foreground" />
+              <span className="text-[14px] text-muted-foreground truncate">
+                {skeleton.title
+                  ? i18n.t('genui.skeleton.buildingNamed', {
+                      name: skeletonTypeDisplayName(skeleton.type),
+                      title: skeleton.title,
+                    })
+                  : i18n.t('genui.skeleton.building', { name: skeletonTypeDisplayName(skeleton.type) })}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Canvas app cards (generate_app) - sandboxed webview per generated app */}
+      {genUiAppCalls.length > 0 && genUiAppCalls.map(call => (
+        <GenUiAppCard
+          key={call.appId}
+          appId={call.appId}
+          title={call.title}
+          html={call.html}
+          indexPath={call.indexPath}
+          version={call.version}
+          sessionId={call.sessionId}
+          className="mt-2"
+        />
+      ))}
+
+      {/* POO-215 U1: distillation checklist cards - visible without expanding
+          activities; the deposit round-trip rides onDistillConfirm, the
+          open-time related precheck rides onLoadRelated/onLoadRelatedEntry. */}
+      {distillSuggestionGroups.map(group => (
+        <DistillSuggestionCard
+          key={group.key}
+          suggestions={group.suggestions}
+          onConfirm={onDistillConfirm}
+          writeDisabled={distillWriteDisabled}
+          onLoadRelated={onLoadRelated}
+          onLoadRelatedEntry={onLoadRelatedEntry}
+        />
+      ))}
 
       {/* POO-261 C7/D12: 「参考了 N 项」 — collapsed by default, rides the
           answer; POO-304 U3 (D12): the host callbacks PREVIEW in the sidebar
