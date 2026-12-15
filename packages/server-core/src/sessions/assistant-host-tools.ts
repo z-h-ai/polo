@@ -353,9 +353,40 @@ async function openHostToolRoot(deps: AssistantHostToolCallbackDeps): Promise<Ho
   }
   const sessionStoreDirectory = deps.sessionStoreDirectory?.()
   if (typeof sessionStoreDirectory === 'string' && sessionStoreDirectory.trim() !== '') {
-    return { workdir: await openSessionWorkdir(sessionStoreDirectory), isSessionStoreRoot: true }
+    try {
+      return { workdir: await openSessionWorkdir(sessionStoreDirectory), isSessionStoreRoot: true }
+    } catch (error) {
+      // POO-379 review: name the ACTUAL folder that is missing in the
+      // fallback branch — "working directory" would mislead the model. The
+      // working-directory branch above keeps its original text untouched.
+      if (error instanceof SessionWorkdirError && error.code === 'working_directory_unavailable') {
+        const missing = /working directory is missing \(([^)]+)\)/.exec(error.message)
+        if (missing) {
+          throw new SessionWorkdirError('working_directory_unavailable', `session folder is missing (${missing[1]}): ${sessionStoreDirectory}`)
+        }
+        if (error.message.includes('working directory path is not a directory')) {
+          throw new SessionWorkdirError('working_directory_unavailable', `session folder path is not a directory: ${sessionStoreDirectory}`)
+        }
+      }
+      throw error
+    }
   }
   throw new SessionWorkdirError('working_directory_unavailable', 'session has no working directory')
+}
+
+/**
+ * POO-379 review: refuse a WRITE whose RESOLVED path lands on a reserved
+ * session-store entry (conversation records, attachments, host scratch).
+ * Resolution goes through the strict boundary first, so symlinks pointing at
+ * reserved entries, absolute paths, trailing slashes and case variants all
+ * normalize to the stored spelling before the first-segment judgment.
+ * Writing the root itself is refused by the write layer.
+ */
+async function assertNotReservedSessionStorePath(workdir: SessionWorkdir, rawPath: string): Promise<void> {
+  const resolved = await resolveSessionWorkdirPath(workdir, rawPath, { mustExist: false, kind: 'file' })
+  if (isReservedSessionStorePath(resolved.relativePath)) {
+    throw new SessionWorkdirError('path_outside_working_directory', `refusing to write a reserved session-store entry: ${resolved.relativePath}`)
+  }
 }
 
 /** The `Session folder: <root>` line appended to fallback-root failure texts (POO-379 rule 05). */
@@ -419,6 +450,7 @@ interface PrevalidatedImageItem {
 async function prevalidateImageItem(
   workdir: SessionWorkdir,
   rawItem: { prompt: string; model?: string; size?: string; n?: number; referenceImagePaths?: string[]; outputDir?: string },
+  isSessionStoreRoot: boolean,
 ): Promise<{ ok: true; item: PrevalidatedImageItem } | { ok: false; code: string; message: string }> {
   const outputDirRaw = typeof rawItem.outputDir === 'string' && rawItem.outputDir.trim() !== '' ? rawItem.outputDir : 'assets'
   const rejection = (code: string, detail?: string): { ok: false; code: string; message: string } =>
@@ -427,6 +459,12 @@ async function prevalidateImageItem(
     const outputDirResolved = await resolveSessionWorkdirPath(workdir, outputDirRaw, { mustExist: false, kind: 'dir' })
     if (!validAssistantImagePath(outputDirResolved.relativePath)) {
       return rejection('image_invalid_input', `outputDir "${outputDirRaw}" is not a valid output path`)
+    }
+    // POO-379 review: under a session-store root the outputDir is a WRITE,
+    // so it must never land on a reserved entry (conversation records,
+    // attachments, host scratch). Reference-image reads are not affected.
+    if (isSessionStoreRoot && isReservedSessionStorePath(outputDirResolved.relativePath)) {
+      return rejection('image_invalid_input', `outputDir "${outputDirRaw}" resolves to a reserved session-store entry (${outputDirResolved.relativePath})`)
     }
     // Cheap local prevalidation (review P3): an outputDir that already exists
     // as a regular file can never receive images — reject BEFORE any paid
@@ -553,7 +591,7 @@ async function executeImageTool(
         ...rawItem,
         ...(batch && !rawItem.model && batchModel ? { model: batchModel } : {}),
       }
-      const outcome = await prevalidateImageItem(workdir, candidate)
+      const outcome = await prevalidateImageItem(workdir, candidate, isSessionStoreRoot)
       if (outcome.ok) {
         validated.push({ index, item: outcome.item })
       } else if (batch) {
@@ -721,6 +759,7 @@ function buildSessionStoreRootPublishRefusal(workdir: SessionWorkdir, subdirecto
   return [
     'Nothing was deployed: this session has no working directory, so the publish root is the session folder, which also holds conversation records and attachments and cannot be published as a whole.',
     'Put the site files in one subdirectory of the session folder, then call polo_publish_airdrop again with projectDir set to it.',
+    'If no subdirectory holds the site files yet, create a new one that contains only the site files.',
     `Subdirectories available: ${available}`,
     sessionFolderLine(workdir),
   ].join('\n')
@@ -950,6 +989,17 @@ async function executePublishTool(
       let rechecked: PublishCollection
       try {
         const recheckScanRoot = await resolveSessionWorkdirPath(workdir, projectDir, { mustExist: true, kind: 'dir' })
+        // POO-379 review: replay the session-store guards — the scan root can
+        // CHANGE while the user reads the card (e.g. `site/` replaced by a
+        // symlink pointing at the folder root), and approval was given for
+        // the directory that was scanned BEFORE the wait.
+        if (isSessionStoreRoot && recheckScanRoot.relativePath === '') {
+          return toolFailure('publish_project_dir_required',
+            buildSessionStoreRootPublishRefusal(workdir, await listPublishableSessionSubdirectories(workdir.root)))
+        }
+        if (isSessionStoreRoot && isReservedSessionStorePath(recheckScanRoot.relativePath)) {
+          return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir))
+        }
         rechecked = await collectPublishFiles(workdir, recheckScanRoot.relativePath, includeDirs, isSessionStoreRoot)
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
@@ -966,12 +1016,28 @@ async function executePublishTool(
       deployed = await executor.airdrop.deployFiles(
         scope.accountId,
         { name, ...(projectId ? { projectId } : {}), verifyUrl },
-        collection.files.map(file => ({
-          // Deploy path relative to the SCAN ROOT (review P0-1); reads keep
-          // using the workdir-relative path through the session boundary.
-          path: file.deployPath,
-          read: async () => (await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)).data,
-        })),
+      collection.files.map(file => ({
+        // Deploy path relative to the SCAN ROOT (review P0-1); reads keep
+        // using the workdir-relative path through the session boundary.
+        path: file.deployPath,
+        read: async () => {
+          // POO-379 review (defense in depth): collection already excluded
+          // reserved entries — a read must never ship one even if the set
+          // shifted between collect and deploy under a session-store root.
+          if (isSessionStoreRoot && isReservedSessionStorePath(file.relativePath)) {
+            throw new Error(`refusing to deploy a reserved session-store entry: ${file.relativePath}`)
+          }
+          const content = await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)
+          // The digest was proven at (re-)collection time; this lazy read is
+          // the LAST gate. A file swapped between the recheck and the actual
+          // upload — e.g. replaced by a symlink — must never reach deploy.
+          const digest = createHash('sha256').update(content.data).digest('hex')
+          if (digest !== file.contentDigest) {
+            throw new Error(`published file changed after confirmation: ${file.relativePath}`)
+          }
+          return content.data
+        },
+      })),
       )
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
@@ -1028,7 +1094,15 @@ export function createAssistantHostToolCallbacks(deps: AssistantHostToolCallback
     },
     saveSessionFile: async (rawPath, bytes, options) => {
       try {
-        const { workdir } = await openHostToolRoot(deps)
+        const { workdir, isSessionStoreRoot } = await openHostToolRoot(deps)
+        // POO-379 review: under a session-store root a save is a WRITE into
+        // the folder that holds the conversation records and attachments —
+        // a resolved path landing on a reserved entry is refused outright
+        // (otherwise `screenshot --save session.jsonl` could overwrite the
+        // transcript). Sessions with a working directory are unaffected.
+        if (isSessionStoreRoot) {
+          await assertNotReservedSessionStorePath(workdir, rawPath)
+        }
         const written = await writeSessionWorkdirFile(workdir, rawPath, bytes, { maxBytes: options?.maxBytes })
         return { ok: true, path: written.relativePath, absolutePath: written.absolutePath, bytes: written.bytes }
       } catch (error) {
@@ -1043,7 +1117,13 @@ export function createAssistantHostToolCallbacks(deps: AssistantHostToolCallback
     // path fails up front (`SessionWorkdirError` propagates verbatim) instead
     // of after a wasted screenshot.
     resolveSavePath: async rawPath => {
-      const { workdir } = await openHostToolRoot(deps)
+      const { workdir, isSessionStoreRoot } = await openHostToolRoot(deps)
+      // Same write-guard as `saveSessionFile` (POO-379 review): the screenshot
+      // --save prevalidation must refuse reserved entries up front, with the
+      // verbatim SessionWorkdirError.
+      if (isSessionStoreRoot) {
+        await assertNotReservedSessionStorePath(workdir, rawPath)
+      }
       return resolveSessionWorkdirPath(workdir, rawPath, { mustExist: false, kind: 'file' })
     },
   }
