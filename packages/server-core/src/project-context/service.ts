@@ -10,6 +10,7 @@ import type {
   PcStagedZipBatchResponse,
   ProjectAssetReference,
 } from '@polo-ai/shared/protocol'
+import { mimeFromName } from '@polo-ai/shared/protocol'
 import type { PcDigestResponse } from '@polo-ai/shared/admin/project-context-contract'
 import {
   PcCreateAssetInputSchema,
@@ -692,7 +693,11 @@ export async function chatTransferUploadOneFile(
     }
     return { ok: false, reason: 'service_unavailable' }
   }
-  const mime = input.mime ?? 'application/octet-stream'
+  // POO-373: the tool path's callers (facade, RPC retry, app-decision
+  // upload) pass no mime — infer it from the name with the SAME table the
+  // UI entry points use, so the backend classifies the import instead of
+  // filing it「仅存储」. An explicit mime still wins.
+  const mime = input.mime ?? mimeFromName(input.name)
   const source: { kind: 'file' | 'url' | 'session'; note?: string } = {
     kind: 'session',
     ...(input.sourceNote ? { note: input.sourceNote.slice(0, 512) } : {}),
