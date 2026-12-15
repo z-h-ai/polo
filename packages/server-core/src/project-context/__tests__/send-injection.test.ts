@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import {
   resolveSessionProjectContext,
   buildProjectHeaderLines,
@@ -11,6 +14,14 @@ import {
   setProjectContextSendResolveTimeoutForTests,
   resetProjectContextSendResolveTimeoutForTests,
 } from '../service'
+import {
+  setProjectContextLocalRootForTests,
+  setProjectContextRegistryDirForTests,
+} from '../local-files'
+import {
+  resetProjectContextLineTextCacheForTests,
+  setProjectContextLineTextConverterForTests,
+} from '../line-text'
 import {
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
@@ -490,5 +501,78 @@ describe('resolveSessionProjectContext — personal committed space (POO-269 U2 
     expect(resolved).toBeUndefined()
     expect(calls.summary).toBe(0)
     expect(calls.getRead).toBe(0)
+  })
+})
+
+describe('resolveSessionProjectContext — @ reference local-first copy (POO-385 review F6 / F9)', () => {
+  let seededDirs: Array<{ root: string; registry: string }>
+
+  /** Seeds a registry + on-disk copy for one asset at the given version. */
+  async function seedLocalCopy(assetId: string, fileName: string, bytes: string, version: number): Promise<void> {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), 'pc-ref-root-'))
+    const tempRegistry = await mkdtemp(path.join(tmpdir(), 'pc-ref-registry-'))
+    setProjectContextLocalRootForTests(tempRoot)
+    setProjectContextRegistryDirForTests(tempRegistry)
+    seededDirs.push({ root: tempRoot, registry: tempRegistry })
+    const projectDir = path.join(await realpath(tempRoot), 'Test Project', '示例项目')
+    await mkdir(projectDir, { recursive: true })
+    const filePath = path.join(projectDir, fileName)
+    await writeFile(filePath, bytes, 'utf8')
+    await writeFile(path.join(tempRegistry, `${SPACE_ID}.json`), JSON.stringify({
+      spaceFolder: 'Test Project',
+      projects: { [PROJECT_ID]: { folder: '示例项目', files: { [assetId]: { path: filePath, version, fetchedAt: '' } } } },
+    }), 'utf8')
+  }
+
+  beforeEach(() => {
+    seededDirs = []
+    commitProjectFence()
+  })
+
+  afterEach(async () => {
+    resetProjectContextLineTextCacheForTests()
+    setProjectContextLineTextConverterForTests(null)
+    setProjectContextLocalRootForTests(null)
+    setProjectContextRegistryDirForTests(null)
+    for (const seeded of seededDirs.splice(0)) {
+      await rm(seeded.root, { recursive: true, force: true }).catch(() => {})
+      await rm(seeded.registry, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+
+  it('a pure-text local copy at the SAME version answers locally with ZERO admin content reads (F9)', async () => {
+    await seedLocalCopy('asset-1', 'spec.md', '本地正文第一行\n本地正文第二行', 2)
+    const calls = installAdmin()
+    const resolved = await resolveSessionProjectContext(makeDeps(LATER_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
+    expect(resolved).toBeDefined()
+    // The local UTF-8 direct read answered: no admin content read, no
+    // converter queue — the 4s send budget is untouched.
+    expect(calls.getRead).toBe(0)
+    expect(resolved?.references).toHaveLength(1)
+    expect(resolved?.references[0]?.status).toBe('ok')
+    // The snippet (content.slice(0, 200)) carries the whole small body.
+    expect(resolved?.references[0]?.snippet).toContain('本地正文第一行')
+    expect(resolved?.modelContext?.block).toContain('本地正文第二行')
+  })
+
+  it('a BINARY local copy (docx) keeps the admin read and NEVER queues a conversion (review F6)', async () => {
+    await seedLocalCopy('asset-1', '会议记录.docx', '%DOCX-not-really', 2)
+    const calls = installAdmin()
+    let converterRuns = 0
+    setProjectContextLineTextConverterForTests(async () => {
+      converterRuns += 1
+      return { text: 'SHOULD NOT BE USED', truncated: false }
+    })
+    const resolved = await resolveSessionProjectContext(makeDeps(LATER_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
+    expect(resolved).toBeDefined()
+    // The worker conversion never starts inside the send budget: binary
+    // formats keep the admin read (converted server-side, cached).
+    expect(converterRuns).toBe(0)
+    expect(calls.getRead).toBe(1)
+    expect(resolved?.references[0]?.status).toBe('ok')
+    // The admin read's content rides the snippet (the returned references
+    // strip the raw `content` field — the body lives in the model context).
+    expect(resolved?.references[0]?.snippet).toBe('引用正文')
+    expect(resolved?.modelContext?.block).toContain('引用正文')
   })
 })

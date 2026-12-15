@@ -48,6 +48,7 @@ import {
   isProjectSessionAuthorizedNow,
   pcCapabilities,
   pcFetchProjectFile,
+  pcGetAsset,
   pcGetEntry,
   pcListAssets,
   pcReadAsset,
@@ -87,6 +88,15 @@ import {
 import { scanFolderBatch } from './batch-source'
 import { isSessionLocalArtifact } from './session-dir-containment'
 import { getProjectFileLineText } from './line-text'
+import { lookupProjectFileLocal } from './local-files'
+
+/**
+ * POO-385: the local-copy text page size, in characters — the SAME page
+ * budget the admin text read serves (`PC_BLOCK_TOTAL_BYTES`), so a paged
+ * local read and a paged admin read feel identical to the model. Offsets
+ * are JS string code units on both paths.
+ */
+const PC_LOCAL_READ_PAGE_CHARS = 16_000
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -532,6 +542,73 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           }
         }
         if (original) return await fetchOriginal(false)
+
+        // POO-385 (本机副本优先): a registered LOCAL copy at the requested
+        // version answers the text directly from this machine — no admin
+        // read, no download, offline-capable (判别 = 登记表 + the requested
+        // version, no feature flag: works against old and new backends).
+        // An EMPTY view (conversion failure/unsupported) falls through to
+        // the admin read below, and its pc_content_not_indexed fallback
+        // fetches the original — the chain is unchanged past this point.
+        if (assetId) {
+          const local = await lookupProjectFileLocal(productSpaceId, projectId, assetId).catch(() => null)
+          // POO-385 review F5: an OMITTED version asks for the LATEST
+          // (「Omit for the latest」) — a registered copy may be stale
+          // (someone published v2 while this machine holds v1). One
+          // lightweight `pcGetAsset` probe (a GET, no content read) proves
+          // the registered version IS the remote current version before the
+          // local bytes answer; a mismatch (or an unreachable probe) falls
+          // through to the authoritative admin read, whose behavior is
+          // unchanged. An EXPLICIT version keeps the strict equality.
+          let versionMatches = false
+          if (local) {
+            if (version !== undefined) {
+              versionMatches = local.version === version
+            } else {
+              const current = await pcGetAsset(deps, ctx, {
+                workspaceId,
+                productSpaceId,
+                projectId,
+                assetId,
+              }).then(result => (result as { asset?: { currentVersion?: unknown } } | null)?.asset?.currentVersion).catch(() => null)
+              versionMatches = current === local.version
+            }
+          }
+          if (local && versionMatches) {
+            const lineText = await getProjectFileLineText({
+              path: local.path,
+              version: local.version,
+              logger: deps.platform.logger,
+            }).catch(() => null)
+            // POO-385 review F4: a `truncated` local view (POO-376 caps the
+            // line text at 2_000_000 chars) is NOT the file — a local answer
+            // would silently clip the page chain. Fall through to the admin
+            // read (index text or the original-file fallback), which can
+            // honestly continue past the cap.
+            if (lineText && lineText.lines.length > 0 && !lineText.truncated) {
+              // Character paging over the joined line view — the SAME
+              // offset semantics the admin text pages use (code units; a
+              // page ends on the 16_000th character, `nextOffset: null`
+              // closes the file).
+              const text = lineText.lines.join('\n')
+              const start = Math.max(0, Math.min(offset ?? 0, text.length))
+              const end = start + PC_LOCAL_READ_PAGE_CHARS
+              return {
+                ok: true,
+                kind: 'text',
+                version: local.version,
+                // POO-385 review F7: the registry record now carries the
+                // ASSET's name and the version's layer — the same metadata
+                // the admin read would answer (pre-F7 records keep the
+                // basename / 'material' stand-ins inside the lookup).
+                name: local.name,
+                layer: local.layer,
+                content: text.slice(start, end),
+                nextOffset: end < text.length ? end : null,
+              }
+            }
+          }
+        }
 
         try {
           // ALWAYS page (offset defaults to 0): the paged response carries the

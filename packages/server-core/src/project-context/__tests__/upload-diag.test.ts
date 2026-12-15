@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -28,6 +29,10 @@ import {
   setSyncTrustedProductSpaceAccountId,
   setTrustedProductSpaceAccountProvider,
 } from '../../handlers/rpc/trusted-product-space-account'
+import {
+  setProjectContextLocalRootForTests,
+  setProjectContextRegistryDirForTests,
+} from '../local-files'
 
 /**
  * POO-255: local-read and direct-PUT failures of `pcUploadFile` land in the
@@ -127,6 +132,8 @@ afterEach(async () => {
   setTrustedProductSpaceAccountProvider(async () => null)
   globalThis.fetch = REAL_FETCH
   disableDiagLog()
+  setProjectContextLocalRootForTests(null)
+  setProjectContextRegistryDirForTests(null)
   await Promise.all(
     tempDirs.splice(0).map(path => rm(path, { recursive: true, force: true })),
   )
@@ -312,5 +319,122 @@ describe('pcUploadFile failure code by phase (POO-383 review F3)', () => {
     pinAdmin(makeGrant(Buffer.byteLength(payload)))
     globalThis.fetch = (async () => new Response('forbidden', { status: 403 })) as unknown as typeof fetch
     await expect(failingUploadCode(filePath, Buffer.byteLength(payload))).resolves.toBe('pc_validation_error')
+  })
+})
+
+describe('pcUploadFile → local copy registration (POO-385 review F9-1)', () => {
+  /** Deps whose session manager carries a trusted project name. */
+  function makeDepsWithProjectName(): HandlerDeps {
+    return {
+      sessionManager: {
+        getSessions: () => [
+          { id: 'sess-1', productSpaceId: SPACE_ID, projectId: PROJECT_ID, projectContext: { name: '示例项目' } },
+        ],
+        getWorkspaces: () => [{ id: WORKSPACE_ID }],
+      },
+      platform: {
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+      },
+    } as unknown as HandlerDeps
+  }
+
+  it('a successful upload registers the copy: registry record + bytes on disk', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'pc-up-reg-root-'))
+    const tempRegistry = await mkdtemp(join(tmpdir(), 'pc-up-reg-registry-'))
+    tempDirs.push(tempRoot, tempRegistry)
+    setProjectContextLocalRootForTests(tempRoot)
+    setProjectContextRegistryDirForTests(tempRegistry)
+
+    const dir = await mkdtemp(join(tmpdir(), 'pc-up-reg-src-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'meeting-notes.md')
+    const payload = '周会纪要：登记用例正文\n'
+    await writeFile(filePath, payload, 'utf8')
+    const digest = createHash('sha256').update(payload, 'utf8').digest('hex')
+    const grant = makeGrant(Buffer.byteLength(payload))
+    setProjectContextAdminForTests({
+      createAsset: async () => grant,
+      completeUpload: async () => ({
+        asset: { id: 'asset-up-9', name: 'meeting-notes.md', currentVersion: 1, current: { confirmedAt: '2026-12-15T00:00:00.000Z' } },
+      }) as unknown as PcCompleteUploadResponse,
+    } as unknown as ProjectContextAdmin)
+    globalThis.fetch = (async () => new Response('ok', { status: 200 })) as unknown as typeof fetch
+
+    const result = await pcUploadFile(makeDepsWithProjectName(), makeCtx(), {
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      mode: 'create',
+      filePath,
+      name: 'meeting-notes.md',
+      tags: [],
+      source: { kind: 'file' },
+      sizeBytes: Buffer.byteLength(payload),
+      checksumSha256: digest,
+    })
+    expect(result).toBeDefined()
+
+    // The registry holds the published asset under the project folder…
+    const registryRaw = readFileSync(join(tempRegistry, `${SPACE_ID}.json`), 'utf8')
+    const registry = JSON.parse(registryRaw) as {
+      projects: Record<string, { files: Record<string, { path: string; version: number; name?: string; layer?: string }> }>
+    }
+    const record = registry.projects[PROJECT_ID]?.files['asset-up-9']
+    expect(record).toBeDefined()
+    expect(record!.version).toBe(1)
+    // POO-385 review F7: the record carries the ASSET name and the layer
+    // derived from the published version's confirmation state (fact here).
+    expect(record!.name).toBe('meeting-notes.md')
+    expect(record!.layer).toBe('fact')
+    // …and the bytes really are on disk at the registered path (same content,
+    // inside the pinned local root).
+    const realRoot = await realpath(tempRoot)
+    expect(record!.path.startsWith(realRoot)).toBe(true)
+    expect(readFileSync(record!.path!, 'utf8')).toBe(payload)
+  })
+
+  it('a registration SKIP (no trusted project name) never fails the upload', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'pc-up-skip-root-'))
+    const tempRegistry = await mkdtemp(join(tmpdir(), 'pc-up-skip-registry-'))
+    tempDirs.push(tempRoot, tempRegistry)
+    setProjectContextLocalRootForTests(tempRoot)
+    setProjectContextRegistryDirForTests(tempRegistry)
+
+    const dir = await mkdtemp(join(tmpdir(), 'pc-up-skip-src-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'notes.md')
+    const payload = '正文\n'
+    await writeFile(filePath, payload, 'utf8')
+    const digest = createHash('sha256').update(payload, 'utf8').digest('hex')
+    const grant = makeGrant(Buffer.byteLength(payload))
+    setProjectContextAdminForTests({
+      createAsset: async () => grant,
+      completeUpload: async () => ({
+        asset: { id: 'asset-up-10', name: 'notes.md', currentVersion: 1, current: { confirmedAt: null } },
+      }) as unknown as PcCompleteUploadResponse,
+    } as unknown as ProjectContextAdmin)
+    globalThis.fetch = (async () => new Response('ok', { status: 200 })) as unknown as typeof fetch
+
+    // No session carries a project name and the folder was never assigned →
+    // the registration skips (防呆) — but the upload itself MUST succeed.
+    const depsNoSessions = {
+      sessionManager: { getWorkspaces: () => [{ id: WORKSPACE_ID }] },
+      platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+    } as unknown as HandlerDeps
+    const result = await pcUploadFile(depsNoSessions, makeCtx(), {
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      mode: 'create',
+      filePath,
+      name: 'notes.md',
+      tags: [],
+      source: { kind: 'file' },
+      sizeBytes: Buffer.byteLength(payload),
+      checksumSha256: digest,
+    })
+    expect(result).toBeDefined()
+    // Nothing was registered and no registry file was ever written.
+    expect(existsSync(join(tempRegistry, `${SPACE_ID}.json`))).toBe(false)
   })
 })

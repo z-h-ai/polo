@@ -523,12 +523,13 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
 
   /** Prepares what the upload RPC needs from a request: a PATH (local file
    * rides the existing main-process direct stream; text lands through the
-   * attachment store first), size, mime and integrity digest. */
+   * attachment store first), size, mime, integrity digest — and the POO-385
+   * control token (progress + cancel) when the engine registered one. */
   const prepareRequestFile = React.useCallback(async (
     flowScope: PcScope,
     request: SaveToProjectRequest,
     name: string,
-  ): Promise<{ filePath: string; sizeBytes: number; mime: string; digestSha256: string }> => {
+  ): Promise<{ filePath: string; sizeBytes: number; mime: string; digestSha256: string; uploadToken?: string }> => {
     const capabilities = await window.electronAPI.pcListCapabilities({
       workspaceId: flowScope.workspaceId,
       productSpaceId: flowScope.productSpaceId,
@@ -556,6 +557,7 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
       sizeBytes: prepared.sizeBytes,
       mime: prepared.mime,
       digestSha256: prepared.digestSha256,
+      uploadToken: prepared.uploadToken,
     }
   }, [])
 
@@ -628,6 +630,9 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
         sizeBytes: prepared.sizeBytes,
         mime: prepared.mime,
         checksumSha256: prepared.digestSha256,
+        // POO-385: the prep-registered control token — progress events and
+        // cancel ride it (absent when an older main process answered).
+        ...(prepared.uploadToken ? { uploadToken: prepared.uploadToken } : {}),
         ...(replaceTarget ? { assetId: replaceTarget.id, expectedRevision: replaceTarget.revision } : {}),
       })
       const mode: 'create' | 'replace' = replaceTarget ? 'replace' : 'create'

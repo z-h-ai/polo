@@ -1663,6 +1663,13 @@ export interface ElectronAPI {
   pcListAssets(input: import('@polo-ai/shared/protocol').PcListAssetsInput): Promise<import('@polo-ai/shared/protocol').PcAssetListResponse>
   pcGetAsset(input: import('@polo-ai/shared/protocol').PcGetAssetInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
   pcUploadFile(input: import('@polo-ai/shared/protocol').PcUploadFileInput): Promise<import('@polo-ai/shared/protocol').PcCompleteUploadResponse>
+  // POO-385: the upload engine — ONE streamed size+sha256 pass in the MAIN
+  // process (the renderer never whole-reads a file to hash it), a cancel for
+  // the in-flight byte stream, and the throttled progress event stream keyed
+  // by the renderer-chosen upload token.
+  pcPrepareUpload(input: import('@polo-ai/shared/protocol').PcPrepareUploadInput): Promise<import('@polo-ai/shared/protocol').PcPrepareUploadResponse>
+  pcCancelUpload(input: import('@polo-ai/shared/protocol').PcCancelUploadInput): Promise<import('@polo-ai/shared/protocol').PcCancelUploadResponse>
+  onPcUploadProgress(callback: (event: import('@polo-ai/shared/protocol').PcUploadProgressEvent) => void): () => void
   pcUpdateAsset(input: import('@polo-ai/shared/protocol').PcUpdateAssetIpcInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
   pcSetConfirmed(input: import('@polo-ai/shared/protocol').PcSetConfirmedIpcInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
   pcSetPinned(input: import('@polo-ai/shared/protocol').PcSetPinnedIpcInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
