@@ -755,3 +755,51 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
     expect(textOf(result)).not.toContain(PC_DISTILL_RESULT_MARKER);
   });
 });
+
+describe('project_context_search unindexed notice (POO-384 U6b)', () => {
+  const emptyFacade = (searchResult: { degraded: boolean; hits: never[]; unindexedCount?: number }): ProjectContextFacade => ({
+    search: async () => searchResult,
+    suggest: async () => ({ ok: true as const }),
+    read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
+  });
+
+  it('appends the 未纳入内容检索 line with the count after the degraded line', async () => {
+    const facade = emptyFacade({ degraded: true, hits: [], unindexedCount: 3 });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: 'x', scope: 'files' });
+    expect(result.isError).toBe(false);
+    const lines = textOf(result).split('\n');
+    expect(lines[0]).toBe('索引暂不可达，以下按名称匹配，结果可能不全');
+    expect(lines[1]).toBe('有 3 个文件未纳入内容检索（格式暂不支持或仍在处理），只能按文件名匹配');
+  });
+
+  it('renders the line without the degraded notice when the index is healthy', async () => {
+    const facade = emptyFacade({ degraded: false, hits: [], unindexedCount: 12 });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: 'x', scope: 'files' });
+    expect(result.isError).toBe(false);
+    const lines = textOf(result).split('\n');
+    expect(lines[0]).toBe('有 12 个文件未纳入内容检索（格式暂不支持或仍在处理），只能按文件名匹配');
+    expect(textOf(result)).not.toContain('索引暂不可达');
+  });
+
+  it('collapses >500 to the 「500+」 label (the facade sentinel)', async () => {
+    const facade = emptyFacade({ degraded: false, hits: [], unindexedCount: 501 });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: 'x', scope: 'files' });
+    expect(result.isError).toBe(false);
+    expect(textOf(result)).toContain('有 500+ 个文件未纳入内容检索（格式暂不支持或仍在处理），只能按文件名匹配');
+  });
+
+  it('omits the line entirely when the count is absent (best-effort failure)', async () => {
+    const facade = emptyFacade({ degraded: false, hits: [] });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: 'x', scope: 'files' });
+    expect(result.isError).toBe(false);
+    expect(textOf(result)).not.toContain('未纳入内容检索');
+    expect(textOf(result)).toContain('没有匹配的项目文件');
+  });
+
+  it('omits the line when the count is zero (everything is indexed)', async () => {
+    const facade = emptyFacade({ degraded: false, hits: [], unindexedCount: 0 });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: 'x', scope: 'files' });
+    expect(result.isError).toBe(false);
+    expect(textOf(result)).not.toContain('未纳入内容检索');
+  });
+});

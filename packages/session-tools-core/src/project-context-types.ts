@@ -99,8 +99,13 @@ export type ProjectContextReadResult =
  */
 export interface ProjectContextFacade {
   /** POO-261 C6: `scope` is REQUIRED — "files" searches the project's file
-   * area, "facts" searches fact entries plus fact-source files. */
-  search(input: { query: string; scope: 'files' | 'facts'; limit?: number }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[] }>;
+   * area, "facts" searches fact entries plus fact-source files.
+   * POO-384 U6 (U9-adjacent): `unindexedCount` — the best-effort number of
+   * active files whose CURRENT version is not `indexed` (still processing or
+   * stored-only), capped at 501 meaning "500+". OPTIONAL: a count that could
+   * not be taken (any failure) is simply absent — it never degrades the
+   * search itself. */
+  search(input: { query: string; scope: 'files' | 'facts'; limit?: number }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[]; unindexedCount?: number }>;
   read(input: {
     assetId?: string;
     entryId?: string;

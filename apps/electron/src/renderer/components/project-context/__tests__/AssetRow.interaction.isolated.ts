@@ -202,3 +202,137 @@ describe('FIX10 (真机走查 FAIL#1): the activation highlight dyes the row bor
     expect(row.className).not.toContain('outline-info')
   })
 })
+
+describe('POO-384 U6a: the per-asset 处理中 badge faces', () => {
+  it('≤120s remaining quotes SECONDS (status.processing, {{seconds}} filled — never the raw {{ }})', () => {
+    // Deadline = createdAt + 100s budget + 15s grace ≈ 115s away → seconds tier.
+    const createdAt = new Date(Date.now() - 1_000).toISOString()
+    renderRow({
+      asset: asset({ id: 'a-sec', current: { ...asset({ id: 'a-sec' }).current, processing: 'processing', createdAt } }),
+      expectedParsingSeconds: 100,
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-sec')
+    expect(badge.textContent).toMatch(/^Processing, about \d+ seconds? remaining$/)
+    expect(badge.textContent).not.toContain('{{')
+  })
+
+  it('>120s remaining quotes MINUTES (status.processingMinutes, {{minutes}} filled)', () => {
+    // Deadline = createdAt + 600s budget + 15s grace ≈ 614s away → minutes tier.
+    const createdAt = new Date(Date.now() - 1_000).toISOString()
+    renderRow({
+      asset: asset({ id: 'a-min', current: { ...asset({ id: 'a-min' }).current, processing: 'processing', createdAt } }),
+      expectedParsingSeconds: 600,
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-min')
+    expect(badge.textContent).toMatch(/^Processing, about \d+ minutes? remaining$/)
+    expect(badge.textContent).not.toContain('{{')
+  })
+
+  it('no parsing block in capabilities → the 「可能需要几分钟」 face (processingUnknown)', () => {
+    renderRow({
+      asset: asset({ id: 'a-unk', current: { ...asset({ id: 'a-unk' }).current, processing: 'processing' } }),
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-unk')
+    expect(badge.textContent).toBe('Processing — large files can take a few minutes')
+  })
+
+  it('prepTimedOut is reachable WITHOUT capabilities parsing (F3: the timeout face never hides behind processingUnknown)', () => {
+    // The hook marked the row timed out while no parsing block was available:
+    // the deadline quotes the 300s default budget → ~10 minutes old row is
+    // minutes OVER it. Before the F3 fix the unknown-early-return hid this
+    // face and the recheck exit was unreachable.
+    const createdAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    renderRow({
+      asset: asset({ id: 'a-out-noparse', current: { ...asset({ id: 'a-out-noparse' }).current, processing: 'processing', createdAt } }),
+      prepTimedOut: true,
+      onRecheck: () => {},
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-out-noparse')
+    expect(badge.textContent).toMatch(/^Processing is past the expected \d+ minute\(s\) — click to retry$/)
+    expect(badge.textContent).not.toContain('{{')
+    // The recheck exit rides the timeout face.
+    expect(badge.getAttribute('data-recheckable')).toBe('true')
+  })
+
+  it('the first-seen deadline floor (deadlineFloorAt) lifts the countdown (F4: no expired countdown on a fast clock)', () => {
+    // A row first tracked NOW with a 300s budget: its floor deadline is a
+    // full budget+grace away even though the server-stamped createdAt reads
+    // long past — the countdown must show minutes remaining, not an expired
+    // face.
+    const createdAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    renderRow({
+      asset: asset({ id: 'a-floor', current: { ...asset({ id: 'a-floor' }).current, processing: 'processing', createdAt } }),
+      expectedParsingSeconds: 300,
+      deadlineFloorAt: Date.now() + 300_000 + 15_000,
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-floor')
+    expect(badge.textContent).toMatch(/^Processing, about \d+ minutes? remaining$/)
+    expect(badge.textContent).not.toContain('{{')
+  })
+
+  it('past the deadline (prepTimedOut) quotes the minutes OVER it, and the badge becomes the recheck exit', async () => {
+    // Deadline = createdAt + 300s default + 15s grace → ~285s ago → 5 minutes over.
+    const createdAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    const rechecks: string[] = []
+    renderRow({
+      asset: asset({ id: 'a-out', current: { ...asset({ id: 'a-out' }).current, processing: 'processing', createdAt } }),
+      expectedParsingSeconds: 300,
+      prepTimedOut: true,
+      onRecheck: (target: PcAssetDto) => rechecks.push(target.id),
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-out')
+    expect(badge.textContent).toMatch(/^Processing is past the expected \d+ minute\(s\) — click to retry$/)
+    expect(badge.textContent).not.toContain('{{')
+    // The timed-out badge is a BUTTON with the recheck exit.
+    expect(badge.getAttribute('data-recheckable')).toBe('true')
+  })
+
+  it('a failed version shows the retryable copy (failedRetryable) with its own recheck exit', () => {
+    const rechecks: string[] = []
+    renderRow({
+      asset: asset({ id: 'a-fail', current: { ...asset({ id: 'a-fail' }).current, processing: 'failed' } }),
+      onRecheck: (target: PcAssetDto) => rechecks.push(target.id),
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-fail')
+    expect(badge.textContent).toBe('Content parsing failed — click to retry')
+    expect(badge.getAttribute('data-recheckable')).toBe('true')
+  })
+})
+
+describe('POO-384 U6b: the 仅存储 badge condition', () => {
+  it('a TEXT-CLASS file never shows 仅存储 — even when the server mislabels it unsupported', () => {
+    renderRow({
+      asset: asset({ id: 'a-txt', name: 'notes.txt', current: { ...asset({ id: 'a-txt' }).current, processing: 'unsupported' } }),
+      storeOnlyFormats: ['zip'],
+      onPreview: () => {},
+    })
+    expect(screen.queryByTestId('pc-asset-status-a-txt')).toBeNull()
+  })
+
+  it('a non-text unsupported format shows 仅存储, and a KNOWN extension names itself in the hover hint', () => {
+    renderRow({
+      asset: asset({ id: 'a-zip', name: 'archive.zip', current: { ...asset({ id: 'a-zip' }).current, processing: 'unsupported', mime: 'application/zip' } }),
+      storeOnlyFormats: ['zip'],
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-zip')
+    expect(badge.textContent).toBe('Stored only')
+    expect(badge.getAttribute('title')).toBe("zip files aren't parsed for content, so they can't be searched; the file can still be downloaded and opened")
+  })
+
+  it('an extension NOT on capabilities.parsing.storeOnly degrades to storeOnlyHintUnknown', () => {
+    renderRow({
+      asset: asset({ id: 'a-odd', name: 'artifact.weird', current: { ...asset({ id: 'a-odd' }).current, processing: 'unsupported', mime: 'application/octet-stream' } }),
+      storeOnlyFormats: ['zip'],
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-odd')
+    expect(badge.textContent).toBe('Stored only')
+    expect(badge.getAttribute('title')).toBe("This format's content isn't parsed, so it can't be searched; the file can be downloaded and opened")
+  })
+})
