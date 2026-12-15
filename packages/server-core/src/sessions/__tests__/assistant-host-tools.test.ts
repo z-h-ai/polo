@@ -22,7 +22,9 @@ import { getSessionScopedToolCallbacks, unregisterSessionScopedToolCallbacks } f
 import {
   buildPublishConfirmationText,
   createAssistantHostToolCallbacks,
+  isReservedSessionStorePath,
   PublishConfirmationUnavailableError,
+  SESSION_STORE_RESERVED_ENTRIES,
   type AssistantHostToolCallbackDeps,
   type AssistantHostToolScope,
 } from '../assistant-host-tools'
@@ -48,12 +50,34 @@ function makeWorkdir(): string {
   return dir
 }
 
+/**
+ * A temp SESSION STORE directory (POO-379): what a real session folder holds —
+ * conversation record, tool metadata, and the reserved attachments/ directory
+ * — so the fallback-root tests exercise real reserved entries.
+ */
+function makeSessionStore(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'polo-u4-session-store-')))
+  writeFileSync(join(dir, 'session.jsonl'), '{"record":1}\n', 'utf-8')
+  writeFileSync(join(dir, 'tool-metadata.json'), '{}', 'utf-8')
+  mkdirSync(join(dir, 'attachments'), { recursive: true })
+  writeFileSync(join(dir, 'attachments', 'user-file.txt'), 'user upload', 'utf-8')
+  return dir
+}
+
 /** Trivial holder so injected deps read the CURRENT workdir; cleaned in afterEach. */
 const workdirHolder: { dir: string | null } = { dir: null }
+
+/** Holder for the fallback-root session store directory; cleaned in afterEach. */
+const storeHolder: { dir: string | null } = { dir: null }
 
 function ensureWorkdir(): string {
   if (!workdirHolder.dir) workdirHolder.dir = makeWorkdir()
   return workdirHolder.dir
+}
+
+function ensureStore(): string {
+  if (!storeHolder.dir) storeHolder.dir = makeSessionStore()
+  return storeHolder.dir
 }
 
 /** Base deps with all session sources injected; tests override per case. */
@@ -74,6 +98,8 @@ interface FakeExecutorState {
   bindCalls: string[]
   statusCalls: string[]
   deployCalls: Array<{ accountId: string; input: Record<string, unknown>; files: Array<{ path: string }> }>
+  /** Decoded bytes the deploy actually read through the session boundary (POO-379 root proof). */
+  deployReadChunks: string[]
   bound: boolean
   imageResults: Array<Record<string, unknown>> | null
   deployResult: Record<string, unknown> | null
@@ -87,6 +113,7 @@ function installFakeExecutor(overrides: Partial<FakeExecutorState> = {}): FakeEx
     bindCalls: [],
     statusCalls: [],
     deployCalls: [],
+    deployReadChunks: [],
     bound: true,
     imageResults: null,
     deployResult: null,
@@ -94,15 +121,27 @@ function installFakeExecutor(overrides: Partial<FakeExecutorState> = {}): FakeEx
     ...overrides,
   }
   const executor = {
-    image: async (input: { items: Array<{ outputDir: string }> }) => {
+    image: async (input: { items: Array<{ outputDir: string }>; workdir: { root: string } }) => {
       state.imageInputs.push(input as unknown as Record<string, unknown>)
       if (state.imageResults) return state.imageResults as never
-      return input.items.map((item, index) => ({
-        ok: true,
-        requestId: `req-${index}`,
-        settlement: 'confirmed',
-        files: [{ path: `${item.outputDir}/img-${index}.png`, absolutePath: '/abs/img.png', mimeType: 'image/png', bytes: 11, width: 8, height: 8 }],
-      }))
+      return input.items.map((item, index) => {
+        // Mirror the desktop executor: the generated file materializes under
+        // the WORKDIR root it was handed (POO-379: proves the fallback root
+        // receives the bytes).
+        const absolutePath = join(input.workdir.root, item.outputDir, `img-${index}.png`)
+        try {
+          mkdirSync(join(input.workdir.root, item.outputDir), { recursive: true })
+          writeFileSync(absolutePath, 'png-bytes')
+        } catch {
+          // A read-only workdir stays a valid fake; only the root-proof tests rely on the file.
+        }
+        return {
+          ok: true,
+          requestId: `req-${index}`,
+          settlement: 'confirmed',
+          files: [{ path: `${item.outputDir}/img-${index}.png`, absolutePath: '/abs/img.png', mimeType: 'image/png', bytes: 11, width: 8, height: 8 }],
+        }
+      })
     },
     airdrop: {
       status: async (accountId: string) => {
@@ -117,7 +156,7 @@ function installFakeExecutor(overrides: Partial<FakeExecutorState> = {}): FakeEx
       },
       deployFiles: async (accountId: string, input: Record<string, unknown>, files: Array<{ path: string; read: () => Promise<Uint8Array> }>) => {
         state.deployCalls.push({ accountId, input, files: files.map(file => ({ path: file.path })) })
-        for (const file of files) await file.read()
+        for (const file of files) state.deployReadChunks.push(Buffer.from(await file.read()).toString('utf-8'))
         if (state.deployResult) return state.deployResult as never
         return {
           ok: true as const,
@@ -190,6 +229,10 @@ afterEach(() => {
   if (workdirHolder.dir) {
     rmSync(workdirHolder.dir, { recursive: true, force: true })
     workdirHolder.dir = null
+  }
+  if (storeHolder.dir) {
+    rmSync(storeHolder.dir, { recursive: true, force: true })
+    storeHolder.dir = null
   }
 })
 
@@ -880,6 +923,198 @@ describe('HOST-PUB-03 confirmation denials (deploy never called)', () => {
 })
 
 // ============================================================
+// POO-379 — session store fallback (no working directory)
+// ============================================================
+
+describe('会话存储目录回退 / session store fallback', () => {
+  /** Deps with an EMPTY working directory and a real session store as fallback root. */
+  function makeStoreDeps(overrides: Partial<AssistantHostToolCallbackDeps> = {}): AssistantHostToolCallbackDeps {
+    return makeDeps({
+      workingDirectory: () => null,
+      sessionStoreDirectory: () => ensureStore(),
+      ...overrides,
+    })
+  }
+
+  test('reserved entries: exported set and first-segment judgment', () => {
+    expect(SESSION_STORE_RESERVED_ENTRIES).toEqual(new Set(['attachments', 'downloads', 'long_responses', 'session.jsonl', 'tool-metadata.json']))
+    for (const reserved of ['attachments', 'attachments/u.txt', 'attachments/sub/deep.html', 'downloads', 'downloads/d.png', 'long_responses', 'long_responses/r.md', 'session.jsonl', 'tool-metadata.json']) {
+      expect(isReservedSessionStorePath(reserved)).toBe(true)
+    }
+    for (const publishable of ['', 'site', 'site/index.html', 'sessions.jsonl', 'tool-metadata.json.bak', 'data/notes.md', 'plans/draft.md']) {
+      expect(isReservedSessionStorePath(publishable)).toBe(false)
+    }
+  })
+
+  test('fallback root publish with projectDir succeeds and reads the bytes from the session store directory', async () => {
+    const store = ensureStore()
+    mkdirSync(join(store, 'site'), { recursive: true })
+    writeFileSync(join(store, 'site', 'index.html'), 'site-bytes-from-store', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
+    expect(result.isError).toBe(false)
+    expect((parseToolText(result.content) as Record<string, unknown>).url).toBe('https://airdrop.example.test/proj-1')
+    // Deploy paths stay scan-root-relative and the BYTES come from the session store.
+    expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
+    expect(state.deployReadChunks).toEqual(['site-bytes-from-store'])
+    // Reserved entries never ride along.
+    expect(state.deployCalls[0]!.files.every(file => !file.path.startsWith('attachments/'))).toBe(true)
+    expect(result.content).not.toContain('user-file.txt')
+  })
+
+  test('fallback root publish without projectDir is refused before binding, confirmation or deploy', async () => {
+    const store = ensureStore()
+    mkdirSync(join(store, 'site'), { recursive: true })
+    mkdirSync(join(store, '.hidden'), { recursive: true })
+    writeFileSync(join(store, 'site', 'index.html'), '<html></html>', 'utf-8')
+    const state = installFakeExecutor()
+    let confirmCalls = 0
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps({
+      confirmPublish: async () => {
+        confirmCalls++
+        return true
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    const parsed = parseToolText(result.content)
+    expect(parsed.error).toBe('publish_project_dir_required')
+    const message = parsed.message as string
+    expect(message).toContain('Nothing was deployed')
+    expect(message).toContain('Subdirectories available:')
+    // Real publishable subdirectories are listed; reserved and dot entries are not.
+    expect(message).toContain('site/')
+    expect(message).not.toContain('attachments/')
+    expect(message).not.toContain('.hidden')
+    expect(message).toContain(`Session folder: ${store}`)
+    // Nothing was contacted or deployed.
+    expect(state.statusCalls.length).toBe(0)
+    expect(state.bindCalls.length).toBe(0)
+    expect(state.deployCalls.length).toBe(0)
+    expect(confirmCalls).toBe(0)
+  })
+
+  test('fallback root: resolved-root projectDir spellings are refused too, and an empty store lists no subdirectories', async () => {
+    const store = ensureStore()
+    // A plain FILE so the `x/..` spelling lexically resolves to the root
+    // while the listing stays free of publishable directories.
+    writeFileSync(join(store, 'x'), 'a file, not a directory', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    for (const projectDir of ['.', './', 'x/..']) {
+      const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir })
+      expect(result.isError).toBe(true)
+      expect((parseToolText(result.content) as Record<string, unknown>).error).toBe('publish_project_dir_required')
+      // Only session.jsonl / attachments exist here — no publishable directory.
+      expect((parseToolText(result.content).message as string)).toContain('Subdirectories available: (none yet) - create one first.')
+      expect(state.deployCalls.length).toBe(0)
+    }
+    expect(state.statusCalls.length).toBe(0)
+  })
+
+  test('fallback root: projectDir inside reserved entries is refused, nothing deployed', async () => {
+    const store = ensureStore()
+    mkdirSync(join(store, 'attachments', 'sub'), { recursive: true })
+    writeFileSync(join(store, 'attachments', 'sub', 'page.html'), '<html></html>', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    for (const projectDir of ['attachments', 'attachments/sub']) {
+      const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir })
+      expect(result.isError).toBe(true)
+      const parsed = parseToolText(result.content)
+      expect(parsed.error).toBe('publish_invalid_input')
+      const message = parsed.message as string
+      expect(message).toContain('attachments')
+      expect(message).toContain('downloads')
+      expect(message).toContain('long_responses')
+      expect(message).toContain('never published')
+      expect(message).toContain(`Session folder: ${store}`)
+      expect(state.deployCalls.length).toBe(0)
+    }
+    expect(state.statusCalls.length).toBe(0)
+    expect(state.bindCalls.length).toBe(0)
+  })
+
+  test('fallback root image generation succeeds and the file lands inside the session store directory', async () => {
+    const store = ensureStore()
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'a cat' })
+    expect(result.isError).toBe(false)
+    const parsed = parseToolText(result.content)
+    expect(parsed.path).toBe('assets/img-0.png')
+    // The executor was handed the session store as its root…
+    const input = state.imageInputs[0] as unknown as { workdir: { root: string } }
+    expect(input.workdir.root).toBe(store)
+    // …and the generated file materialized inside it.
+    expect(readFileSync(join(store, 'assets', 'img-0.png'), 'utf-8')).toBe('png-bytes')
+  })
+
+  test('neither working directory nor session store: verbatim working_directory_unavailable', async () => {
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      workingDirectory: () => undefined,
+      sessionStoreDirectory: () => undefined,
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
+    expect(result.isError).toBe(true)
+    const parsed = parseToolText(result.content)
+    expect(parsed.error).toBe('working_directory_unavailable')
+    expect(parsed.message).toBe('[working_directory_unavailable] session has no working directory')
+    expect(result.content).not.toContain('Session folder:')
+    expect(state.deployCalls.length).toBe(0)
+  })
+
+  test('working directory present: sessionStoreDirectory is never read and no Session folder line appears', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    let storeReads = 0
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      sessionStoreDirectory: () => {
+        storeReads++
+        throw new Error('session store must not be read when a working directory exists')
+      },
+      confirmPublish: async () => true,
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(false)
+    expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
+    expect(result.content).not.toContain('Session folder:')
+    const image = await callbacks.executeHostTool('polo_image_generate', { prompt: 'a cat' })
+    expect(image.isError).toBe(false)
+    expect(image.content).not.toContain('Session folder:')
+    expect(storeReads).toBe(0)
+  })
+
+  test('fallback root hints: missing projectDir and image path_not_found name the folder; path-unrelated failures do not', async () => {
+    const store = ensureStore()
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    // Missing projectDir under the fallback root.
+    const publish = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'missing-dir' })
+    expect(publish.isError).toBe(true)
+    const publishParsed = parseToolText(publish.content)
+    expect(publishParsed.error).toBe('publish_invalid_input')
+    expect(publishParsed.message as string).toContain(`Session folder: ${store}`)
+    expect(state.deployCalls.length).toBe(0)
+    // Single image call: a missing reference image IS the top-level failure.
+    const image = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', referenceImagePaths: ['missing.png'] })
+    expect(image.isError).toBe(true)
+    const imageParsed = parseToolText(image.content)
+    expect(imageParsed.error).toBe('path_not_found')
+    expect(imageParsed.message as string).toContain('path does not exist: missing.png')
+    expect(imageParsed.message as string).toContain(`Session folder: ${store}`)
+    // host_auth_failed is path-unrelated and never names the folder.
+    const auth = await createAssistantHostToolCallbacks(makeStoreDeps({ scope: () => null }))
+      .executeHostTool('polo_image_generate', { prompt: 'x' })
+    expect(parseToolText(auth.content).error).toBe('host_auth_failed')
+    expect(auth.content).not.toContain('Session folder:')
+    expect(state.imageInputs.length).toBe(0)
+  })
+})
+
+// ============================================================
 // saveSessionFile
 // ============================================================
 
@@ -1192,6 +1427,55 @@ describe('SessionManager wiring', () => {
     } finally {
       manager.clearPendingPermissionRequestsForSession(SID)
       unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('POO-379 real wiring: a project session (empty working directory) publishes via its session store directory', async () => {
+    // A real workspace root so `sessionDirFor` lands on an existing disk path.
+    const workspaceRoot = realpathSync(mkdtempSync(join(tmpdir(), 'polo-u4-project-ws-')))
+    const manager = new SessionManager() as unknown as Record<string, any>
+    // A PROJECT session: projectId stamps the store root, the working
+    // directory stays empty by design (POO-205 C7b).
+    const managed: Record<string, any> = {
+      id: SID,
+      accountId: SCOPE.accountId,
+      productSpaceId: SCOPE.productSpaceId,
+      workspace: { id: SCOPE.workspaceId, rootPath: workspaceRoot },
+      projectId: 'proj-abc',
+      agent: { name: 'fake-agent' },
+      workingDirectory: undefined,
+      activeTurnSource: 'desktop',
+      hidden: false,
+      isProcessing: true,
+      stopRequested: false,
+      browserFastAbortController: new AbortController(),
+    }
+    armTrustedScope()
+    manager.sessions.set(SID, managed)
+    manager.setEventSink((...args: unknown[]) => { void args })
+    manager.attachAssistantHostTools(managed)
+    const state = installFakeExecutor()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)!
+      // The injected fallback root is the project session's OWN store directory.
+      const storeDir = manager.sessionDirFor(managed) as string
+      expect(storeDir).toContain(join('project-sessions', 'proj-abc'))
+      mkdirSync(join(storeDir, 'site'), { recursive: true })
+      writeFileSync(join(storeDir, 'site', 'index.html'), '<html>wired</html>', 'utf-8')
+      const pending = callbacks.executeHostTool!('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
+      await waitFor(() => findPublishConfirmRequestId(manager) !== null)
+      expect(manager.respondToPermission(SID, findPublishConfirmRequestId(manager)!, true, false)).toBe(true)
+      const result = await pending
+      expect(result.isError).toBe(false)
+      expect(state.deployCalls.length).toBe(1)
+      expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
+      // The deploy read the bytes through the session store directory.
+      expect(state.deployReadChunks).toEqual(['<html>wired</html>'])
+      expect(result.content).not.toContain('Session folder:')
+    } finally {
+      manager.clearPendingPermissionRequestsForSession(SID)
+      unregisterSessionScopedToolCallbacks(SID)
+      rmSync(workspaceRoot, { recursive: true, force: true })
     }
   })
 })

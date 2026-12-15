@@ -11,10 +11,13 @@
  *
  * 1. `scope()` — the managed trusted scope, resolved at call time; null fails
  *    closed (`host_auth_failed`).
- * 2. `openSessionWorkdir(deps.workingDirectory())` — the strict working
- *    directory boundary (plan D7). No working directory fails with
- *    `working_directory_unavailable`; there is deliberately NO fallback to the
- *    workspace root, session dir, home or tmp, and `validateFilePath` (which
+ * 2. `openHostToolRoot(deps)` — the strict root boundary (plan D7, POO-379).
+ *    A non-empty working directory is used as-is (a MISSING one still fails
+ *    with `working_directory_unavailable` — no fallback); an EMPTY one falls
+ *    back to the session's own STORE directory (POO-379 rule 01: project and
+ *    enterprise sessions have no working directory by design). There is still
+ *    deliberately NO fallback to the workspace root, anything outside the
+ *    session's own directories, home or tmp, and `validateFilePath` (which
  *    allows the whole home directory and /tmp) is never used.
  * 3. Local per-item prevalidation — paths are grammar-checked (SDK storage
  *    grammar, 8 segments / 512 chars) and contained inside the workdir. In a
@@ -94,6 +97,30 @@ const PUBLISH_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 export const PUBLISH_TOP_LEVEL_SKIP_DIRS: ReadonlySet<string> = new Set(['design', 'verify', 'node_modules'])
 
 /**
+ * POO-379 (rule 03): entries of a session STORE directory that are never
+ * publishable — the conversation record, tool metadata, and the internal
+ * directories holding user uploads, browser downloads and long-response
+ * staging. Consulted when the publish root fell back to the session store
+ * directory (no working directory): reserved entries are refused as a
+ * `projectDir` and skipped defensively during collection.
+ */
+export const SESSION_STORE_RESERVED_ENTRIES: ReadonlySet<string> = new Set([
+  'attachments',
+  'downloads',
+  'long_responses',
+  'session.jsonl',
+  'tool-metadata.json',
+])
+
+/**
+ * True when the FIRST `/`-separated segment of `relativePath` is a reserved
+ * session-store entry (POO-379).
+ */
+export function isReservedSessionStorePath(relativePath: string): boolean {
+  return SESSION_STORE_RESERVED_ENTRIES.has(relativePath.split('/')[0] ?? '')
+}
+
+/**
  * Sensitive-file NAME patterns (basename, case-insensitive) that a root
  * publish must not ride along (review P2-5): key/certificate material and
  * credential/secret conventions.
@@ -143,6 +170,14 @@ export interface AssistantHostToolCallbackDeps {
   resolveSpaceConnection: (scope: AssistantHostToolScope) => Promise<AssistantSpaceConnection | null>
   /** Live session working directory — read per call, never cached (plan D7). */
   workingDirectory: () => string | null | undefined
+  /**
+   * POO-379: the session's STORE directory (where `session.jsonl`,
+   * `attachments/`, … live) — read per call, never cached. Consulted ONLY when
+   * the working directory is empty (project/enterprise sessions) so the host
+   * tools keep a session-scoped root. Optional for older hosts and test
+   * doubles.
+   */
+  sessionStoreDirectory?: () => string | null | undefined
   /** Per-turn abort signal getter; undefined means "no abort source". */
   signal: () => AbortSignal | undefined
   /**
@@ -290,15 +325,62 @@ function collectFenceFiles(row: Record<string, unknown>, into: Array<{ path: str
   }
 }
 
-/** Open the session workdir or fail with the exact SessionWorkdirError code. */
-async function openWorkdirOrThrow(deps: AssistantHostToolCallbackDeps): Promise<SessionWorkdir> {
-  return openSessionWorkdir(deps.workingDirectory())
+/** The host-tool root plus whether it fell back to the session store directory. */
+interface HostToolRoot {
+  workdir: SessionWorkdir
+  /** True only when the root IS the session store directory (POO-379 rule 03). */
+  isSessionStoreRoot: boolean
 }
 
+/**
+ * Open the host-tool root (POO-379, rule 01): the session working directory
+ * when one exists (a MISSING one still fails with the original error — no
+ * fallback), otherwise the session's own store directory, otherwise the
+ * verbatim `working_directory_unavailable` failure. The caller learns whether
+ * the root IS the session store so publish can guard conversation records and
+ * attachments (rule 03) and failures can point at the folder (rule 05).
+ */
+async function openHostToolRoot(deps: AssistantHostToolCallbackDeps): Promise<HostToolRoot> {
+  const workingDirectory = deps.workingDirectory()
+  if (typeof workingDirectory === 'string' && workingDirectory.trim() !== '') {
+    return { workdir: await openSessionWorkdir(workingDirectory), isSessionStoreRoot: false }
+  }
+  const sessionStoreDirectory = deps.sessionStoreDirectory?.()
+  if (typeof sessionStoreDirectory === 'string' && sessionStoreDirectory.trim() !== '') {
+    return { workdir: await openSessionWorkdir(sessionStoreDirectory), isSessionStoreRoot: true }
+  }
+  throw new SessionWorkdirError('working_directory_unavailable', 'session has no working directory')
+}
+
+/** The `Session folder: <root>` line appended to fallback-root failure texts (POO-379 rule 05). */
+function sessionFolderLine(workdir: SessionWorkdir): string {
+  return `Session folder: ${workdir.root}`
+}
+
+/** Append the session-folder hint line when present; the message otherwise stays byte-identical. */
+function appendSessionFolderHint(message: string, hint: string | undefined): string {
+  return hint === undefined ? message : `${message}\n${hint}`
+}
+
+/**
+ * Path error codes whose TOP-LEVEL failure text carries the session-folder
+ * hint (POO-379 rule 05). Failures unrelated to paths —
+ * `working_directory_unavailable`, `host_auth_failed`, … — never get it.
+ */
+const SESSION_FOLDER_HINT_ERROR_CODES: ReadonlySet<string> = new Set(['path_not_found', 'path_outside_working_directory'])
+
 /** Map an orchestration error to a tool failure text. */
-function orchestrationFailure(error: unknown, fallbackCode: string, fallbackMessage: string): HostToolText {
+function orchestrationFailure(
+  error: unknown,
+  fallbackCode: string,
+  fallbackMessage: string,
+  sessionFolderHint?: string,
+): HostToolText {
   if (error instanceof SessionWorkdirError) {
-    return toolFailure(error.code, error.message)
+    const message = sessionFolderHint !== undefined && SESSION_FOLDER_HINT_ERROR_CODES.has(error.code)
+      ? appendSessionFolderHint(error.message, sessionFolderHint)
+      : error.message
+    return toolFailure(error.code, message)
   }
   if (error instanceof Error && error.name === 'PublishConfirmationUnavailableError') {
     return toolFailure('publish_confirmation_unavailable', error.message)
@@ -429,8 +511,15 @@ async function executeImageTool(
   if (!scope) {
     return toolFailure('host_auth_failed', 'The assistant session scope is unavailable or stale; sign in and retry.')
   }
+  // POO-379 rule 05: when the root fell back to the session store directory,
+  // TOP-LEVEL path failures name that folder so the model knows where to
+  // place files. Undefined until the root opens — `working_directory_unavailable`
+  // and other path-unrelated failures keep their text unchanged. Per-item
+  // prevalidation rows stay unchanged.
+  let sessionFolderHint: string | undefined
   try {
-    const workdir = await openWorkdirOrThrow(deps)
+    const { workdir, isSessionStoreRoot } = await openHostToolRoot(deps)
+    if (isSessionStoreRoot) sessionFolderHint = sessionFolderLine(workdir)
     const formatIssues = (error: { issues: Array<{ path: PropertyKey[]; message: string }> }): string =>
       error.issues.map(issue => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('; ')
     // Local per-item prevalidation (plan U4). A batch item that is out of
@@ -464,9 +553,14 @@ async function executeImageTool(
       } else if (batch) {
         failed.push({ index, ok: false, code: outcome.code, message: outcome.message })
       } else {
-        return toolFailure(outcome.code === 'image_invalid_input'
-          ? 'image_invalid_input'
-          : outcome.code, outcome.message)
+        // Single call: the item's failure IS the top-level failure text, so a
+        // path failure under a session-store root names the folder (POO-379
+        // rule 05); non-path codes and batch rows stay unchanged.
+        const code = outcome.code === 'image_invalid_input' ? 'image_invalid_input' : outcome.code
+        return toolFailure(code, appendSessionFolderHint(
+          outcome.message,
+          SESSION_FOLDER_HINT_ERROR_CODES.has(code) ? sessionFolderHint : undefined,
+        ))
       }
     }
 
@@ -563,7 +657,7 @@ async function executeImageTool(
       isError: false,
     }
   } catch (error) {
-    return orchestrationFailure(error, 'image_failed', 'Image generation failed')
+    return orchestrationFailure(error, 'image_failed', 'Image generation failed', sessionFolderHint)
   }
 }
 
@@ -588,14 +682,69 @@ interface PublishCollection {
   digest: string
 }
 
+/** At most this many publishable subdirectories are listed on the projectDir-required refusal. */
+const PUBLISH_MAX_LISTED_SESSION_SUBDIRECTORIES = 20
+
+/**
+ * POO-379 (rule 03): the publishable top-level subdirectories of the session
+ * store root for the refusal text — reserved entries and dot entries
+ * excluded, sorted by name, capped, each with a trailing `/`. Best effort:
+ * a failing listing counts as empty (same as the confirmation card).
+ */
+async function listPublishableSessionSubdirectories(root: string): Promise<string[]> {
+  try {
+    return (await readdir(root, { withFileTypes: true }))
+      .filter(entry => entry.isDirectory()
+        && !entry.name.startsWith('.')
+        && !SESSION_STORE_RESERVED_ENTRIES.has(entry.name))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .slice(0, PUBLISH_MAX_LISTED_SESSION_SUBDIRECTORIES)
+      .map(entry => `${entry.name}/`)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Refusal text for a whole-root publish against a session STORE directory
+ * (POO-379 rule 03): the session folder also holds conversation records and
+ * attachments, so it can never be published as a whole.
+ */
+function buildSessionStoreRootPublishRefusal(workdir: SessionWorkdir, subdirectories: ReadonlyArray<string>): string {
+  const available = subdirectories.length > 0 ? subdirectories.join(', ') : '(none yet) - create one first.'
+  return [
+    'Nothing was deployed: this session has no working directory, so the publish root is the session folder, which also holds conversation records and attachments and cannot be published as a whole.',
+    'Put the site files in one subdirectory of the session folder, then call polo_publish_airdrop again with projectDir set to it.',
+    `Subdirectories available: ${available}`,
+    sessionFolderLine(workdir),
+  ].join('\n')
+}
+
+/**
+ * Refusal text for a projectDir inside a reserved session-store entry
+ * (POO-379 rule 03): attachments / downloads / long_responses are internal
+ * session directories and are never published.
+ */
+function buildReservedSessionStorePathRefusal(workdir: SessionWorkdir): string {
+  return [
+    'Nothing was deployed: attachments, downloads and long_responses are internal session directories (user uploads, browser downloads and long-response staging), not site files, and are never published.',
+    'Pick a different subdirectory of the session folder that holds only the site files, then call polo_publish_airdrop again with projectDir set to it.',
+    sessionFolderLine(workdir),
+  ].join('\n')
+}
+
 async function collectPublishFiles(
   workdir: SessionWorkdir,
   scanRootRelative: string,
   includeDirs: ReadonlySet<string>,
+  excludeReservedEntries: boolean,
 ): Promise<PublishCollection> {
   const collected = await collectSessionWorkdirFiles(workdir, scanRootRelative, {
     includeDir: (relativeDir, isTopLevel) => {
       if (!isTopLevel || relativeDir === '') return true
+      // POO-379 (rule 03, defensive): reserved session-store entries are
+      // never descended into when the guard is on.
+      if (excludeReservedEntries && isReservedSessionStorePath(relativeDir)) return false
       // Only top-level names are consulted (plan D12).
       if (PUBLISH_TOP_LEVEL_SKIP_DIRS.has(relativeDir) && !includeDirs.has(relativeDir)) return false
       return true
@@ -611,6 +760,11 @@ async function collectPublishFiles(
   const rootPrefix = scanRootRelative === '' ? '' : `${scanRootRelative}/`
   const files: PublishCollectedFile[] = []
   for (const file of collected.files) {
+    // POO-379 (rule 03, defensive): files under reserved session-store
+    // entries (session.jsonl, tool-metadata.json, attachments/…) never
+    // reach the deploy set. The scan-root guards already keep the root
+    // outside the reserved entries — this is the second layer.
+    if (excludeReservedEntries && isReservedSessionStorePath(file.relativePath)) continue
     const deployPath = file.relativePath.startsWith(rootPrefix)
       ? file.relativePath.slice(rootPrefix.length)
       : file.relativePath
@@ -641,7 +795,9 @@ async function executePublishTool(
     return toolFailure('host_auth_failed', 'The assistant session scope is unavailable or stale; sign in and retry.')
   }
   try {
-    const workdir = await openWorkdirOrThrow(deps)
+    const { workdir, isSessionStoreRoot } = await openHostToolRoot(deps)
+    // POO-379 rule 05: failures under a session-store root name the folder.
+    const sessionFolderHint = isSessionStoreRoot ? sessionFolderLine(workdir) : undefined
     const parsed = AssistantPublishAirdropSchema.safeParse(rawArgs)
     if (!parsed.success) {
       return toolFailure('publish_invalid_input', `Invalid publish arguments: ${parsed.error.issues.map(issue => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('; ')}`)
@@ -669,11 +825,28 @@ async function executePublishTool(
     let scanRoot: ResolvedSessionWorkdirPath
     try {
       scanRoot = await resolveSessionWorkdirPath(workdir, projectDir, { mustExist: true, kind: 'dir' })
-      collection = await collectPublishFiles(workdir, scanRoot.relativePath, includeDirs)
+      // POO-379 (rule 03): when the root IS the session store directory, a
+      // whole-root publish would ship conversation records and user
+      // attachments — refuse it BEFORE any collection, binding, confirmation
+      // or deploy, and likewise a projectDir inside a reserved entry.
+      // Sessions WITH a working directory are untouched by these guards.
+      if (isSessionStoreRoot && scanRoot.relativePath === '') {
+        return toolFailure('publish_project_dir_required',
+          buildSessionStoreRootPublishRefusal(workdir, await listPublishableSessionSubdirectories(workdir.root)))
+      }
+      if (isSessionStoreRoot && isReservedSessionStorePath(scanRoot.relativePath)) {
+        return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir))
+      }
+      collection = await collectPublishFiles(workdir, scanRoot.relativePath, includeDirs, isSessionStoreRoot)
     } catch (error) {
       if (error instanceof SessionWorkdirError
         && (error.code === 'path_outside_working_directory' || error.code === 'path_not_found')) {
-        return toolFailure('publish_invalid_input', `projectDir must be an existing subdirectory of the session working directory: ${error.message}`)
+        // POO-379 rule 05: under a session-store root the failure names the
+        // folder so the model knows where to place the projectDir.
+        return toolFailure('publish_invalid_input', appendSessionFolderHint(
+          `projectDir must be an existing subdirectory of the session working directory: ${error.message}`,
+          sessionFolderHint,
+        ))
       }
       if (error instanceof SessionWorkdirError && error.code === 'path_too_large') {
         return toolFailure('publish_invalid_input', error.message)
@@ -768,7 +941,7 @@ async function executePublishTool(
       let rechecked: PublishCollection
       try {
         const recheckScanRoot = await resolveSessionWorkdirPath(workdir, projectDir, { mustExist: true, kind: 'dir' })
-        rechecked = await collectPublishFiles(workdir, recheckScanRoot.relativePath, includeDirs)
+        rechecked = await collectPublishFiles(workdir, recheckScanRoot.relativePath, includeDirs, isSessionStoreRoot)
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         return toolFailure('publish_failed', `The project could not be re-read after confirmation; nothing was published. Retry polo_publish_airdrop. (${reason})`)
@@ -846,7 +1019,7 @@ export function createAssistantHostToolCallbacks(deps: AssistantHostToolCallback
     },
     saveSessionFile: async (rawPath, bytes, options) => {
       try {
-        const workdir = await openWorkdirOrThrow(deps)
+        const { workdir } = await openHostToolRoot(deps)
         const written = await writeSessionWorkdirFile(workdir, rawPath, bytes, { maxBytes: options?.maxBytes })
         return { ok: true, path: written.relativePath, absolutePath: written.absolutePath, bytes: written.bytes }
       } catch (error) {
@@ -861,7 +1034,7 @@ export function createAssistantHostToolCallbacks(deps: AssistantHostToolCallback
     // path fails up front (`SessionWorkdirError` propagates verbatim) instead
     // of after a wasted screenshot.
     resolveSavePath: async rawPath => {
-      const workdir = await openWorkdirOrThrow(deps)
+      const { workdir } = await openHostToolRoot(deps)
       return resolveSessionWorkdirPath(workdir, rawPath, { mustExist: false, kind: 'file' })
     },
   }
