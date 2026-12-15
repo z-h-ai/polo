@@ -999,9 +999,53 @@ describe('会话存储目录回退 / session store fallback', () => {
       'data/meta/x.json', 'data/notes.md', 'plans/draft.md', 'shot.png', 'shots/a.png',
       // Near-miss names are NOT host entries (POO-373 prefix/exact semantics).
       'sessions.jsonl', 'audit.jsonl.bak', 'notes.md.bak', 'browser-action-audit.jsonl.bak',
+      // First-segment rule (review round 2 P2-1): a HIDDEN segment DEEPER
+      // down is the model's own artifact, never runtime state — publishable.
+      'site/.vitepress/dist', 'site/.vitepress/dist/index.html', 'site/.well-known',
+      'hwd01-site/.gitignore', 'hwd01-site/img/.thumb.png', 'data/.cache.json',
+      'shots/.tmp.png', 'site/meta/x', 'site/tmp/a.jpg',
     ]) {
       expect(isReservedSessionStorePath(root, publishable)).toBe(false)
     }
+    // A `..` fold that LANDS on a reserved first segment still refuses
+    // (lexical fold first, then the first-segment judgment).
+    expect(isReservedSessionStorePath(root, 'site/../.pi-sessions')).toBe(true)
+    expect(isReservedSessionStorePath(root, 'site/../.pi-agent/settings.json')).toBe(true)
+    // An ESCAPE (outside the store root) fails closed to reserved.
+    expect(isReservedSessionStorePath(root, '../outside')).toBe(true)
+    // An EMPTY store root fails closed to reserved for any real entry.
+    expect(isReservedSessionStorePath('', 'x')).toBe(true)
+    expect(isReservedSessionStorePath('', 'site/.vitepress/dist')).toBe(true)
+  })
+
+  test('fallback root: the model\'s OWN hidden artifacts under a self-made directory publish and save (first-segment rule end to end)', async () => {
+    const store = ensureStore()
+    // A site build tree with hidden build-tool directories — refused by the
+    // pre-P2-1 any-depth rule, publishable under the first-segment rule.
+    mkdirSync(join(store, 'site', '.vitepress', 'dist'), { recursive: true })
+    writeFileSync(join(store, 'site', '.vitepress', 'dist', 'index.html'), '<html>vitepress</html>', 'utf-8')
+    writeFileSync(join(store, 'site', '.vitepress', 'config.mjs'), 'export default {}', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site/.vitepress/dist' })
+    expect(result.isError).toBe(false)
+    expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
+    expect(state.deployReadChunks).toEqual(['<html>vitepress</html>'])
+    // The same rule for WRITES: dotfiles inside the model's own directories…
+    const gitignore = await callbacks.saveSessionFile('hwd01-site/.gitignore', new Uint8Array([1]))
+    expect(gitignore.ok).toBe(true)
+    const cache = await callbacks.saveSessionFile('data/.cache.json', new Uint8Array([2]))
+    expect(cache.ok).toBe(true)
+    const thumb = await callbacks.saveSessionFile('shots/.tmp.png', new Uint8Array([3]))
+    expect(thumb.ok).toBe(true)
+    // …while the runtime's OWN store-root hidden entries stay refused —
+    // including through a `..` fold that lands on one.
+    const runtime = await callbacks.saveSessionFile('.pi-agent/settings.json', new Uint8Array([9]))
+    expect(runtime.ok).toBe(false)
+    const folded = await callbacks.saveSessionFile('site/../.pi-sessions/escape.png', new Uint8Array([9]))
+    expect(folded.ok).toBe(false)
+    // The transcript was never touched.
+    expect(readFileSync(join(store, '.pi-sessions', 'transcript.jsonl'), 'utf-8')).toBe('{"turn":1}\n')
   })
 
   test('fallback root publish with projectDir succeeds and reads the bytes from the session store directory', async () => {
@@ -1040,6 +1084,9 @@ describe('会话存储目录回退 / session store fallback', () => {
     expect(parsed.error).toBe('publish_project_dir_required')
     const message = parsed.message as string
     expect(message).toContain('Nothing was deployed')
+    // P3-3: the "create one" hint line is pinned — it is the escape hatch
+    // the model needs when no subdirectory holds the site files yet.
+    expect(message).toContain('create a new one that contains only the site files')
     expect(message).toContain('Subdirectories available:')
     // The listing line names ONLY publishable directories — no reserved entry
     // (POO-379 review: including tmp/ and meta/) and no dot entry appears.
@@ -1085,16 +1132,14 @@ describe('会话存储目录回退 / session store fallback', () => {
       const parsed = parseToolText(result.content)
       expect(parsed.error).toBe('publish_invalid_input')
       const message = parsed.message as string
-      // The refusal names EVERY reserved entry (POO-379 review: including
-      // tmp/, meta/ and the two record files).
-      expect(message).toContain('attachments')
-      expect(message).toContain('downloads')
-      expect(message).toContain('long_responses')
-      expect(message).toContain('tmp')
-      expect(message).toContain('meta')
-      expect(message).toContain('session.jsonl')
-      expect(message).toContain('tool-metadata.json')
-      expect(message).toContain('ever published')
+      // The refusal NAMES the refused store-root-relative path and describes
+      // the CATEGORY (review round 2 P3-1) — it deliberately does NOT
+      // enumerate the internal entries (that list lives only in
+      // session-dir-containment.ts; a second copy here would drift).
+      expect(message).toContain(`\`${projectDir}\` is an internal or hidden entry of the session folder`)
+      expect(message).toContain("the conversation's own records, user uploads, host state or the agent runtime's files")
+      expect(message).toContain('never site files and are never published')
+      expect(message).toContain('Pick a different subdirectory of the session folder that holds only the site files')
       expect(message).toContain(`Session folder: ${store}`)
       expect(state.deployCalls.length).toBe(0)
     }
@@ -1249,7 +1294,8 @@ describe('会话存储目录回退 / session store fallback', () => {
     expect(single.isError).toBe(true)
     const singleParsed = parseToolText(single.content)
     expect(singleParsed.error).toBe('image_invalid_input')
-    expect(singleParsed.message as string).toContain('reserved session-store entry')
+    // P3-4: the wording matches the publish refusal (category, named path).
+    expect(singleParsed.message as string).toContain('is an internal or hidden entry of the session folder (attachments)')
     expect(state.imageInputs.length).toBe(0)
     // Batch: the reserved item fails ALONE; the other item still runs.
     const batch = await callbacks.executeHostTool('polo_image_batch', {
@@ -1269,7 +1315,7 @@ describe('会话存储目录回退 / session store fallback', () => {
     expect(widened.isError).toBe(true)
     const widenedParsed = parseToolText(widened.content)
     expect(widenedParsed.error).toBe('image_invalid_input')
-    expect(widenedParsed.message as string).toContain('reserved session-store entry')
+    expect(widenedParsed.message as string).toContain('is an internal or hidden entry of the session folder (audit.jsonl)')
     // Hidden entries are grammar-invalid image paths before the reservation
     // judgment even runs — they can never be output dirs at all.
     const hidden = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: '.pi-agent' })
@@ -1289,12 +1335,11 @@ describe('会话存储目录回退 / session store fallback', () => {
       const parsed = parseToolText(result.content)
       expect(parsed.error).toBe('publish_invalid_input')
       const message = parsed.message as string
-      // The refusal explains the widened rule: hidden entries hold the agent
-      // runtime state and are never published.
-      expect(message).toContain('hidden')
-      expect(message).toContain('.pi-sessions')
-      expect(message).toContain('.pi-agent')
-      expect(message).toContain('ever published')
+      // The refusal names the REFUSED hidden entry itself (review round 2
+      // P3-1: category text, no enumeration of the other internal entries).
+      expect(message).toContain(`\`${projectDir}\` is an internal or hidden entry of the session folder`)
+      expect(message).toContain('the agent runtime\'s files')
+      expect(message).toContain('never published')
       expect(message).toContain(`Session folder: ${store}`)
       expect(state.deployCalls.length).toBe(0)
       expect(result.content).not.toContain('{"turn":1}')
@@ -1395,6 +1440,19 @@ describe('会话存储目录回退 / session store fallback', () => {
     expect(state.imageInputs.length).toBe(1)
     const imageInput = state.imageInputs[0] as unknown as { items: Array<{ outputDir: string }> }
     expect(imageInput.items[0]!.outputDir).toBe('attachments')
+    // First-segment rule regression guard (review round 2 P2-1): a session
+    // WITH a working directory never had any of these guards, so its own
+    // hidden build artifacts must stay publishable and writable there too.
+    mkdirSync(join(workdir, 'site', '.vitepress', 'dist'), { recursive: true })
+    writeFileSync(join(workdir, 'site', '.vitepress', 'dist', 'index.html'), '<html>wd</html>', 'utf-8')
+    const vitepressPublish = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site/.vitepress/dist' })
+    expect(vitepressPublish.isError).toBe(false)
+    expect(state.deployCalls.at(-1)!.files.map(file => file.path)).toEqual(['index.html'])
+    const piSessionsPublish = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: '.pi-sessions' })
+    expect(piSessionsPublish.isError).toBe(false)
+    expect(state.deployCalls.at(-1)!.files.map(file => file.path)).toEqual(['transcript.jsonl'])
+    const dotfileSave = await callbacks.saveSessionFile('site/.gitignore', new Uint8Array([5]))
+    expect(dotfileSave.ok).toBe(true)
   })
 
   test('fallback root open failures name the session folder; the working-directory branch text is unchanged', async () => {
@@ -1624,7 +1682,13 @@ describe('会话存储目录回退 / session store fallback', () => {
     const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
     expect(result.isError).toBe(true)
     expect(parseToolText(result.content).error).toBe('publish_failed')
-    expect(result.content).toContain('changed after confirmation')
+    // P2-2: the read-time digest failure carries the canonical content-free
+    // text (through a FAKE executor it rides the orchestration catch; the
+    // production text through the REAL executor is pinned in
+    // assistant-host-tool-executor.test.ts).
+    expect(result.content).toContain('the project files changed while the publish was being prepared')
+    expect(result.content).toContain('call polo_publish_airdrop again')
+    expect(result.content).not.toContain('<html>tampered</html>')
     expect(result.content).not.toContain('https://airdrop.example.test')
   })
 })
