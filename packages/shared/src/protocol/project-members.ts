@@ -79,6 +79,10 @@ export const PM_LOCAL_ERROR_CODES = [
   'pm_signin_required',
   'pm_scope_changed',
   'pm_personal_projects_unsupported',
+  // POO-383 U5: a genuine transport loss (AdminError NETWORK_ERROR / TIMEOUT
+  // reaching mapAdminFailure) — distinct from `pm_service_unavailable`, so a
+  // dead network and a server-side 5xx never share one sentence (PFR-49).
+  'pm_network_unreachable',
 ] as const
 export type PmLocalErrorCode = (typeof PM_LOCAL_ERROR_CODES)[number]
 

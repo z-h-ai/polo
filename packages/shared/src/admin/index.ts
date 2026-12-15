@@ -3,6 +3,7 @@ export * from './schemas.ts';
 export * from './semver.ts';
 export * from './context-key.ts';
 export * from './authorization-failure.ts';
+export * from './failure-class.ts';
 export * from './creator-app-publishing.ts';
 export * from './product-spaces.ts';
 export * from './member-circles.ts';

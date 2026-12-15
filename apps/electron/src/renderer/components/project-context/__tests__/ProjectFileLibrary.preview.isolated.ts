@@ -191,6 +191,7 @@ Object.defineProperty(window, 'electronAPI', {
       if (queued) return queued
       throw Object.assign(new Error('no fetch queued'), { code: 'pc_service_unavailable' })
     },
+    showInFolder: async () => {},
     pcGetPreviewUrl: async () => { throw Object.assign(new Error('no grant'), { code: 'pc_service_unavailable' }) },
     pcReadAsset: async () => { throw Object.assign(new Error('no read'), { code: 'pc_service_unavailable' }) },
     browserArea: {
@@ -425,5 +426,21 @@ describe('POO-304 清理批: the overlay render gate at 100 MB decimal (rule 15)
     expect(view.queryByTestId('pc-preview-too-large')).toBeNull()
     await waitFor(() => expect(readFileCalls.length).toBeGreaterThan(0))
     expect(readFileCalls.every((called) => called === '/tmp/project-folder/边界副本.md')).toBe(true)
+  })
+})
+
+// POO-383 review F2: the file-family failure copy carries {{name}} — the
+// 「下载到本机」 failure toast renders it with the REAL asset name, never the
+// raw placeholder on screen.
+describe('POO-383 review F2: the fetch-to-local failure toast interpolates the file name', () => {
+  it('a failed 「下载到本机」 toast names the asset and never shows a {{…}} placeholder', async () => {
+    fetchQueue = [Object.assign(new Error('the file could not be saved to the project folder'), { code: 'pc_local_file_failed' })]
+    const view = await openRowMenu(asset({ id: 'a-local', name: '季度报告.md' }))
+    fireEvent.click(view.getByTestId('pc-asset-action-fetch-local-a-local'))
+    await waitFor(() => expect(toastCalls.some((call) => call.type === 'error')).toBe(true))
+    const failure = toastCalls.find((call) => call.type === 'error')
+    expect(failure?.message).toContain('季度报告.md')
+    expect(failure?.message).not.toContain('{{name}}')
+    expect(failure?.message).not.toContain('{{')
   })
 })

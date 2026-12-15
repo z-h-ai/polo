@@ -182,7 +182,14 @@ describe('POO-304 U3: the entry failure faces are the closed set with 重试', (
     expect((await waitFor(() => view.getByTestId('browser-area-file-entry-failure'))).getAttribute('data-failure-reason')).toBe('forbidden')
     cleanup()
 
+    // POO-383 (PFR-49): a server-side outage has its OWN face now — only a
+    // genuine transport loss reads offline.
     getEntryQueue = [codedError('pc_service_unavailable')]
+    const serviceView = render(createElement(FactEntryTabContent, { tab: entryTab() as never, workspaceId: 'ws-1' }))
+    expect((await waitFor(() => serviceView.getByTestId('browser-area-file-entry-failure'))).getAttribute('data-failure-reason')).toBe('serviceUnavailable')
+    cleanup()
+
+    getEntryQueue = [codedError('pc_network_unreachable')]
     const offlineView = render(createElement(FactEntryTabContent, { tab: entryTab() as never, workspaceId: 'ws-1' }))
     expect((await waitFor(() => offlineView.getByTestId('browser-area-file-entry-failure'))).getAttribute('data-failure-reason')).toBe('offline')
     cleanup()

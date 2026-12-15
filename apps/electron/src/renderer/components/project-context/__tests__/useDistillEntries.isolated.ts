@@ -126,7 +126,8 @@ describe('useDistillEntries (POO-261 C5)', () => {
       { id: 's2', title: '结论', body: '采用 B 计划' },
     ])
     expect(firstRound).toEqual([
-      { id: 's1', status: 'failed', errorKey: 'projectContext.errors.serviceUnavailable', errorDetail: 'wire' },
+      // POO-383 U5: pc_service_unavailable rides the class copy now.
+      { id: 's1', status: 'failed', errorKey: 'projectContext.failure.serviceUnavailable.message', errorDetail: 'wire' },
       { id: 's2', status: 'success' },
     ])
     // The failure never re-ordered the queue — 结论 created exactly once.
@@ -143,10 +144,10 @@ describe('useDistillEntries (POO-261 C5)', () => {
     const harness = mountHarness()
     harness.createScripts['部署 SOP'] = [Object.assign(new Error('wire'), { code: 'pc_validation_failed' })]
     const outcomes = await harness.controller.confirm([{ ...ENTRY_BASE }])
-    // Not in the entry-specific layer → the shared pc_* table decides
-    // (pc_validation_failed has no row → generic retryable copy).
+    // Not in the entry-specific layer → the converged classifier decides
+    // (pc_validation_failed matches no rule → the unknown-class copy).
     expect(outcomes[0]?.status).toBe('failed')
-    expect(outcomes[0]?.errorKey).toBe('projectContext.errors.generic')
+    expect(outcomes[0]?.errorKey).toBe('projectContext.failure.unknown.message')
   })
 
   it('sends a null source title when the session has no title', async () => {

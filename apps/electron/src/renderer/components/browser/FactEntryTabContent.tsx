@@ -103,14 +103,17 @@ export function FactEntryTabContent({ tab, workspaceId }: FactEntryTabContentPro
   const disposedRef = useRef(false)
 
   /** The closed-set failure mapping for the entry family — no permission,
-   * deleted, offline, sign-in required (P3 review: split from offline; the
-   * copy rides the existing `projectContext.errors.signinRequired` key), no
+   * deleted, offline, sign-in required (P3 review: split from offline; since
+   * POO-383 the copy rides the first-class `failure.signinRequired` group), no
    * project context; everything else is unknown. */
   const mapFailure = useCallback((error: unknown): ReferenceFailureReason => {
     const code = readRpcErrorCode(error)
     if (code === 'pc_not_found') return 'notFound'
     if (code === 'pc_forbidden') return 'forbidden'
-    if (code === 'pc_service_unavailable') return 'offline'
+    // POO-383 (PFR-49): transport loss (offline) vs server outage
+    // (serviceUnavailable) split faces.
+    if (code === 'pc_network_unreachable') return 'offline'
+    if (code === 'pc_service_unavailable') return 'serviceUnavailable'
     if (code === 'pc_signin_required') return 'signin'
     if (code === 'PRODUCT_SPACE_CONTEXT_REQUIRED') return 'noProject'
     return 'unknown'

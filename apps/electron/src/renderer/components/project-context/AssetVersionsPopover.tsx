@@ -7,6 +7,7 @@ import { ViewportPortal } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
 import { basenameOfPath, formatAssetBytes } from './asset-upload-prep'
 import { formatAssetDate } from './AssetRow'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { projectContextErrorKey, type PcScope } from './useProjectAssets'
 
 /**
@@ -51,7 +52,9 @@ async function downloadVersion(scope: PcScope, asset: PcAssetDto, version: numbe
       },
     })
   } catch (error) {
-    toast.error(t(projectContextErrorKey(error)))
+    // POO-383 review F2: pc_download_failed keeps its dedicated Downloads copy
+    // (the code override); other classified keys render with the asset name.
+    toast.error(t(projectContextErrorKey(error), fileCopyInterpolation(asset.name)))
   }
 }
 
@@ -152,7 +155,10 @@ export function AssetVersionsPopover({ scope, asset, onClose }: AssetVersionsPop
           )}
           {errorKey && (
             <p className="m-0 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-versions-error">
-              {t(errorKey)}
+              {/* POO-383 review F2: the overlay has the asset in hand — the
+                  file-family copy renders with the real name, never the raw
+                  `{{name}}` placeholder. */}
+              {t(errorKey, fileCopyInterpolation(asset.name))}
             </p>
           )}
 

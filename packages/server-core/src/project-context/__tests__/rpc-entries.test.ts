@@ -391,4 +391,15 @@ describe('POO-261 C2 error mapping — pc_* codes ride through verbatim', () => 
     await pcGetDigest(DEPS, CTX, SCOPE).catch((error) => { code = (error as { code?: unknown }).code })
     expect(code).toBe('pc_service_unavailable')
   })
+
+  it('a transport loss (NETWORK_ERROR / TIMEOUT) folds onto pc_network_unreachable, NOT the outage copy (PFR-49, POO-383 review F4)', async () => {
+    for (const errorCode of ['NETWORK_ERROR', 'TIMEOUT'] as AdminErrorCode[]) {
+      const admin = recordingAdmin({})
+      admin.getDigest = () => Promise.reject(new AdminError('connection lost', errorCode))
+      setProjectContextAdminForTests(admin)
+      let code: unknown
+      await pcGetDigest(DEPS, CTX, SCOPE).catch((error) => { code = (error as { code?: unknown }).code })
+      expect(code).toBe('pc_network_unreachable')
+    }
+  })
 })

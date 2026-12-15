@@ -63,8 +63,11 @@ export interface ProjectMembersPanelProps {
   open: boolean
   mode: ProjectMembersMode
   /** The committed-organization PROJECT scope (accountId, org space, org
-   * enterprise and the project itself). */
-  scope: { accountId: string; productSpaceId: string; organizationEnterpriseId: string; projectId: string } | null
+   * enterprise and the project itself). `workspaceId` is optional and
+   * renderer-only: the shared members store keys on the capabilities form
+   * acct::workspace::space::project (review F6) and never sends it to the
+   * strict pm wire. */
+  scope: { accountId: string; workspaceId?: string; productSpaceId: string; organizationEnterpriseId: string; projectId: string } | null
   projectName: string
   /** The shared collaboration-roster controller (owned by the host so the
    * header entry and the panel read ONE projection, not two fetchers). */
@@ -145,6 +148,8 @@ export function ProjectMembersPanel({
   // second argument — it must never leak into the strict pm wire scope.
   const members = useProjectMembers(scope ? {
     accountId: scope.accountId,
+    // POO-383 review F6: ride the unified store key form (never on the wire).
+    workspaceId: scope.workspaceId,
     productSpaceId: scope.productSpaceId,
     organizationEnterpriseId: scope.organizationEnterpriseId,
     projectId: scope.projectId,

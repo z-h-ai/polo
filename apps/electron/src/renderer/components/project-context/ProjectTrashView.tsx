@@ -3,6 +3,7 @@ import * as Icons from 'lucide-react'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { AssetRow, formatAssetDate } from './AssetRow'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { cn } from '@/lib/utils'
 
 /**
@@ -58,7 +59,7 @@ export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, hasMo
 
       {errorKey && (
         <p className="rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12px] text-destructive" role="alert" data-testid="pc-trash-error">
-          {t(errorKey)}
+          {t(errorKey, fileCopyInterpolation(''))}
         </p>
       )}
 

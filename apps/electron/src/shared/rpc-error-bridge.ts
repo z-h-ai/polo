@@ -54,14 +54,51 @@ export function stripRpcErrorCodeFromMessage(message: unknown): string {
 }
 
 /**
+ * POO-383 U5: the transport raises codeless plain Errors whose MESSAGE is the
+ * only carrier — `Not connected (channel: …)` (transport/client.ts) and
+ * `Request timeout: …` / `Request timeout (…)`. The bridge marker never
+ * attaches to them (no code property to encode), so without this fallback
+ * every channel drop degraded to the generic 操作失败 copy. The two mapped
+ * codes are already in the transport whitelist, so no transport change.
+ *
+ * POO-383 review F8: the connection lifecycle messages are covered too —
+ * `Connection lost (…)` / `Connection lost before handshake (…)` /
+ * `Connection timeout after …s` / `Connection closed (…)` all describe a
+ * dropped or never-established channel, so they map onto
+ * CLIENT_DISCONNECTED (the classifier's offline family), NOT the timeout
+ * request code — a lost CONNECTION is not a timed-out REQUEST.
+ */
+const RPC_MESSAGE_CODE_PREFIXES: ReadonlyArray<{ prefix: string; code: string }> = [
+  { prefix: 'Not connected (', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection lost before handshake', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection lost', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection timeout after', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection closed (', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Request timeout (', code: 'CLIENT_REQUEST_TIMEOUT' },
+  { prefix: 'Request timeout:', code: 'CLIENT_REQUEST_TIMEOUT' },
+]
+
+/** Recovers a transport code from a codeless error's message prefix. */
+function codeFromMessagePrefix(message: unknown): string | null {
+  if (typeof message !== 'string') return null
+  for (const entry of RPC_MESSAGE_CODE_PREFIXES) {
+    if (message.startsWith(entry.prefix)) return entry.code
+  }
+  return null
+}
+
+/**
  * The ONE error-code reader the renderer-side KB surface uses: a live `code`
  * property (direct WsRpc/WebUI path) wins; otherwise the bridge marker inside
- * the message is decoded (context-bridge path).
+ * the message is decoded (context-bridge path); otherwise the codeless
+ * transport message prefixes map onto their whitelist codes (POO-383).
  */
 export function readRpcErrorCode(error: unknown): string | null {
   const direct = (error as { code?: unknown } | null)?.code
   if (typeof direct === 'string' && direct.length > 0) return direct
-  return decodeRpcErrorCodeFromMessage((error as { message?: unknown } | null)?.message)
+  const decoded = decodeRpcErrorCodeFromMessage((error as { message?: unknown } | null)?.message)
+  if (decoded) return decoded
+  return codeFromMessagePrefix((error as { message?: unknown } | null)?.message)
 }
 
 /**

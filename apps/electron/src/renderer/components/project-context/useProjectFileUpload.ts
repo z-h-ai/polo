@@ -5,7 +5,8 @@ import type { PcAssetDto, PcAssetListResponse } from '@polo-ai/shared/protocol'
 import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
 import type { FileAttachment } from '../../../shared/types'
 import { AssetUploadPrepError, basenameOfPath, prepareAssetUploadFile } from './asset-upload-prep'
-import { projectContextUploadErrorKey } from './AssetUploadDialog'
+import { projectContextUploadErrorKey, uploadCopyInterpolation } from './AssetUploadDialog'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { type PcScope } from './useProjectAssets'
 
 /**
@@ -664,9 +665,18 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
         ? await onWriteForbiddenRef.current(error, fallbackKey)
         : fallbackKey
       const currentT = tRef.current
+      // POO-383 (PFR-51): the oversized copy interpolates the numeric limit
+      // the prep refusal was judged against (`limitBytes` on the error).
+      const limitBytes = (error as { limitBytes?: unknown } | null)?.limitBytes
+      const limitParams = typeof limitBytes === 'number' && limitBytes > 0
+        ? uploadCopyInterpolation(currentT, limitBytes)
+        : undefined
+      // POO-383: the file-family class copy names the file — the run's own
+      // name is in scope, so {{name}}/{{format}} ride alongside the limit.
+      const errorParams = { ...(limitParams ?? {}), ...fileCopyInterpolation(name) }
       toast.error(currentT('projectContext.saveToProject.toast.failed', {
         name,
-        reason: currentT(errorKey),
+        reason: currentT(errorKey, errorParams),
       }), {
         action: {
           label: currentT('projectContext.saveToProject.toast.retry'),

@@ -243,6 +243,8 @@ export function ProjectConversationEmptyState({
   const membersScope = projectScope && projectScope.organizationEnterpriseId
     ? {
       accountId: projectScope.accountId,
+      // POO-383 review F6: the unified store key form acct::workspace::space::project.
+      workspaceId,
       productSpaceId: projectScope.productSpaceId,
       organizationEnterpriseId: projectScope.organizationEnterpriseId,
       projectId: projectScope.projectId,

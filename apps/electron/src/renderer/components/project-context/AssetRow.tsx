@@ -14,6 +14,7 @@ import {
   StyledDropdownMenuSeparator,
 } from '@/components/ui/styled-dropdown'
 import { cn } from '@/lib/utils'
+import { PC_POLL_BUDGET_MS } from './useProjectAssets'
 
 /**
  * One project-asset row (POO-196, POO-261 D13): the main line is the file
@@ -34,21 +35,58 @@ export interface AssetStatusBadgeInfo {
   className: string
   /** Optional hover copy for the badge (the 仅存储 state explains itself). */
   hintKey?: string
+  /** POO-383: interpolation for the hint copy (the {{format}} of 仅存储). */
+  hintParams?: Record<string, unknown>
+}
+
+/**
+ * POO-383: the options behind the staged 处理中 copy — the server-advertised
+ * parse budget (`capabilities.parsing.expectedParsingSeconds`, POO-215) is
+ * what 「预计还需约 …」 quotes: seconds under a minute, minutes above, and the
+ * 「可能需要几分钟」 face when the parsing block is absent.
+ */
+export interface AssetStatusBadgeOptions {
+  expectedParsingSeconds?: number | null
+}
+
+/** The bare lowercased extension of a file name, or '' when it has none. */
+function storeOnlyFormatOf(name: string): string {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : ''
 }
 
 /** POO-261: only the states that need attention render a badge — 处理中 /
  * 失败可重试 / 仅存储 (hover for the hint). `indexed` is the healthy default
  * and shows nothing. */
-export function assetStatusBadge(asset: PcAssetDto, t: (key: string) => string): AssetStatusBadgeInfo | null {
+export function assetStatusBadge(asset: PcAssetDto, t: (key: string, options?: Record<string, unknown>) => string, options?: AssetStatusBadgeOptions): AssetStatusBadgeInfo | null {
   switch (asset.current.processing) {
-    case 'processing':
-      return { label: t('projectContext.status.processing'), className: 'bg-info/12 text-info-text' }
+    case 'processing': {
+      const className = 'bg-info/12 text-info-text'
+      const seconds = options?.expectedParsingSeconds
+      if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+        if (seconds < 60) {
+          return { label: t('projectContext.status.processing', { seconds: Math.round(seconds) }), className }
+        }
+        return { label: t('projectContext.status.processingMinutes', { minutes: Math.ceil(seconds / 60) }), className }
+      }
+      return { label: t('projectContext.status.processingUnknown'), className }
+    }
     case 'failed':
       return { label: t('projectContext.status.failedRetryable'), className: 'bg-destructive/10 text-destructive' }
-    case 'unsupported':
+    case 'unsupported': {
       // Stored and downloadable, never full-text searchable — the hover hint
-      // says exactly that (D13 视觉定案).
-      return { label: t('projectContext.row.storeOnly'), className: 'bg-foreground/8 text-foreground-70', hintKey: 'projectContext.row.storeOnlyHint' }
+      // says exactly that (D13 视觉定案). POO-383: the hint names the format
+      // when the extension says it, and degrades to the format-less copy
+      // (`storeOnlyHintUnknown`) when the name carries no extension.
+      const format = storeOnlyFormatOf(asset.name)
+      return {
+        label: t('projectContext.row.storeOnly'),
+        className: 'bg-foreground/8 text-foreground-70',
+        ...(format
+          ? { hintKey: 'projectContext.row.storeOnlyHint', hintParams: { format } }
+          : { hintKey: 'projectContext.row.storeOnlyHintUnknown' }),
+      }
+    }
     default:
       return null
   }
@@ -107,6 +145,13 @@ export interface AssetRowProps extends AssetRowActionHandlers {
    */
   prepTimedOut?: boolean
   /**
+   * POO-383: the server-advertised parse budget the staged 处理中 copy
+   * quotes (「预计还需约 {{seconds}}/{{minutes}} …」); absent → the
+   * 「可能需要几分钟」 face. Wire it from `capabilities.parsing` where the
+   * caller has it; the trash view (no capabilities in hand) omits it.
+   */
+  expectedParsingSeconds?: number | null
+  /**
    * Row-level recheck exit (re-fetch this one asset). Also makes a FAILED
    * badge clickable — the same 「re-pull the truth」 semantics for the failure
    * terminal state (e.g. someone else's rebuild landed).
@@ -156,6 +201,7 @@ export function AssetRow({
   canDownload = true,
   busy = false,
   prepTimedOut = false,
+  expectedParsingSeconds = null,
   highlight = false,
   activeInPane = false,
   degraded = false,
@@ -172,7 +218,7 @@ export function AssetRow({
   onIndexRetry,
 }: AssetRowProps) {
   const { t } = useTranslation()
-  const status = assetStatusBadge(asset, t)
+  const status = assetStatusBadge(asset, t, { expectedParsingSeconds })
   // POO-304 (D10 / FP-17): the preview ITEM is offered for every previewable
   // type (image / markdown / code+HTML / text / JSON / PDF / new Office) —
   // name-based, decided BEFORE anything is fetched; archives, audio/video,
@@ -327,14 +373,14 @@ export function AssetRow({
           data-recheckable="true"
         >
           {asset.current.processing === 'processing'
-            ? t('projectContext.status.prepTimedOut')
+            ? t('projectContext.status.prepTimedOut', { minutes: Math.max(1, Math.ceil(PC_POLL_BUDGET_MS / 60_000)) })
             : status?.label}
         </button>
       ) : status && (
         <span
           className={cn('relative shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', status.className)}
           data-testid={`pc-asset-status-${asset.id}`}
-          title={status.hintKey ? t(status.hintKey) : undefined}
+          title={status.hintKey ? t(status.hintKey, status.hintParams) : undefined}
         >
           {status.label}
         </span>

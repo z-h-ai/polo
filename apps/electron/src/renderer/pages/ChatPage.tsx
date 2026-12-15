@@ -482,6 +482,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   const membersRoster = useCollaborationRoster(showProjectTabs && productSpace && projectScope && activeProductSpace?.kind === 'enterprise'
     ? {
       accountId: productSpace.accountId,
+      // POO-383 review F6: the store key rides the capabilities form
+      // acct::workspace::space::project — the same project's capabilities and
+      // members verdicts mark and clear under ONE key.
+      workspaceId: projectScope.workspaceId,
       productSpaceId: projectScope.productSpaceId,
       organizationEnterpriseId: activeProductSpace.enterpriseId,
       projectId: projectScope.projectId,
@@ -632,6 +636,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
         mode={membersPanelHost.mode}
         scope={{
           accountId: productSpace.accountId,
+          // POO-383 review F6: same unified store key as the roster above.
+          workspaceId: projectScope.workspaceId,
           productSpaceId: projectScope.productSpaceId,
           organizationEnterpriseId: activeProductSpace.enterpriseId,
           projectId: projectScope.projectId,

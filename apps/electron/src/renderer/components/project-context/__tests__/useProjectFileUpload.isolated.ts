@@ -457,7 +457,8 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
     harness.uploadScripts = [Object.assign(new Error('wire'), { code: 'pc_service_unavailable' }), 'ok']
     const first = await harness.controller.uploadFile({ filePath: '/tmp/断网文件.md' })
     expect(first.status).toBe('failed')
-    expect((first as { errorKey: string }).errorKey).toBe('projectContext.errors.serviceUnavailable')
+    // POO-383 U5: pc_service_unavailable rides the class copy (the converged model).
+    expect((first as { errorKey: string }).errorKey).toBe('projectContext.failure.serviceUnavailable.message')
     expect(harness.uploads).toHaveLength(1)
     expect(getUploadStatus('pj-flow-retry', 'file:/tmp/断网文件.md')).toBeNull()
     // The retry lives ONLY on the failure toast (P3: retryLast deleted).
@@ -565,6 +566,9 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
     harness.controller.resolveConflict('replace')
     const outcome = await promise
     expect(outcome.status).toBe('failed')
+    // POO-383 copy-owner ruling: pc_revision_conflict keeps its established
+    // business key (never converged into the class copy; the conflict DIALOG
+    // still drives the actual recovery flow).
     expect((outcome as { errorKey: string }).errorKey).toBe('projectContext.errors.revisionConflict')
     // The retry action from the CAS failure toast re-enters the flow: the
     // fresh scan finds the same-name file again → the conflict dialog opens.

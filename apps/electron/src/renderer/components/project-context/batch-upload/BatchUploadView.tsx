@@ -6,7 +6,8 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
 import { formatAssetBytes } from '../asset-upload-prep'
-import { formatElapsedSeconds, useElapsedSeconds } from '../AssetUploadDialog'
+import { formatElapsedSeconds, uploadCopyInterpolation, useElapsedSeconds } from '../AssetUploadDialog'
+import { fileCopyInterpolation } from '../project-failure-copy'
 import type { BatchUploadController, BatchUploadEntry } from './useBatchUpload'
 
 /**
@@ -64,9 +65,11 @@ interface BatchUploadViewProps {
   controller: BatchUploadController
   onBack: () => void
   onClose: () => void
+  /** POO-383 (PFR-51): the ceiling the oversized copy interpolates. */
+  maxUploadBytes: number
 }
 
-export function BatchUploadView({ controller, onBack, onClose }: BatchUploadViewProps) {
+export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }: BatchUploadViewProps) {
   const { t } = useTranslation()
   const {
     phase, sourceKind, sourceLabel, entries, truncated, defaultedDown, scanning,
@@ -206,7 +209,7 @@ export function BatchUploadView({ controller, onBack, onClose }: BatchUploadView
                 )}
                 {entry.status === 'failed' && entry.errorKey && (
                   <span className="text-[11px] text-destructive" data-testid="pc-batch-entry-error">
-                    {t(entry.errorKey)}
+                    {t(entry.errorKey, { ...uploadCopyInterpolation(t, maxUploadBytes), ...fileCopyInterpolation(entry.displayName) })}
                   </span>
                 )}
                 {entry.status === 'cancelled' && (

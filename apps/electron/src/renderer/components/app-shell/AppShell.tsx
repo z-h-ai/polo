@@ -2044,11 +2044,13 @@ function AppShellContent({
     if (!isProjectTab || !activeProject || activeProject.organizationEnterpriseId === undefined) return null
     return {
       accountId: activeProject.accountId,
+      // POO-383 review F6: the unified store key form acct::workspace::space::project.
+      workspaceId: activeWorkspaceId ?? undefined,
       productSpaceId: activeProject.organizationProductSpaceId,
       organizationEnterpriseId: activeProject.organizationEnterpriseId,
       projectId: activeProject.projectId,
     }
-  }, [isProjectTab, activeProject])
+  }, [isProjectTab, activeProject, activeWorkspaceId])
   const projectSkillsRoster = useCollaborationRoster(projectSkillsRosterScope)
   const projectSkillsViewerRole = activeProject
     ? projectTabViewerRole(activeProject, projectSkillsRoster.viewerRole)

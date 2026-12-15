@@ -146,6 +146,8 @@ describe('AssetUploadDialog (POO-196)', () => {
     fireEvent.click(screen.getByTestId('pc-upload-pick'))
     const error = await screen.findByTestId('pc-upload-error')
     expect(error.textContent).toContain('too large')
+    // POO-383 (PFR-51): the copy carries the NUMERIC ceiling.
+    expect(error.textContent).toContain('100 MB')
     expect(screen.queryByTestId('pc-upload-file-summary')).toBeNull()
 
     // The submit stays disabled without a prepared file.
@@ -182,7 +184,7 @@ describe('AssetUploadDialog (POO-196)', () => {
     expect(screen.queryByTestId('pc-upload-error')).toBeNull()
   })
 
-  it('an unkeyed wire failure keeps the generic pc_* mapping (the mapper fallback)', async () => {
+  it('a pc_validation_error wire failure reads its DEDICATED validation copy (review F9)', async () => {
     const harness = renderDialog()
     harness.dialogPaths.push(['/tmp/spec.md'])
     harness.fileBodies['/tmp/spec.md'] = utf8('# spec')
@@ -193,6 +195,8 @@ describe('AssetUploadDialog (POO-196)', () => {
     fireEvent.click(screen.getByTestId('pc-upload-submit'))
 
     const error = await screen.findByTestId('pc-upload-error')
+    // POO-383 review F9: the dedicated recovery sentence beats the generic
+    // unknown-class copy for this produced code.
     expect(error.textContent).toContain(i18n.t('projectContext.errors.validation'))
     expect(harness.submissions).toHaveLength(0)
   })

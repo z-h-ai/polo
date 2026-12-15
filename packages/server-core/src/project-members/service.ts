@@ -210,6 +210,13 @@ function mapAdminFailure(error: unknown): Error {
     const mapped = LEGACY_CODE_TO_CONTRACT[error.errorCode]
     if (mapped) return pmError(mapped)
   }
+  // POO-383 U5 (PFR-49): a genuine transport loss is NOT a server outage —
+  // 断网 says 「连不上服务器」 (`pm_network_unreachable`), a server-side 5xx
+  // (AdminError SERVER_ERROR or a status) keeps the `pm_service_unavailable`
+  // fallback below. Same split as the pc mapper.
+  if (error instanceof AdminError && (error.errorCode === 'NETWORK_ERROR' || error.errorCode === 'TIMEOUT')) {
+    return pmError('pm_network_unreachable')
+  }
   return pmError('pm_service_unavailable', error instanceof Error ? error.message : undefined)
 }
 
