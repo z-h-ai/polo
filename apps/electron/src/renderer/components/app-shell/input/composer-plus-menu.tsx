@@ -103,7 +103,9 @@ const ROW_ICON = 'h-4 w-4 shrink-0 text-muted-foreground'
 // POO-397 规则 01: the layer width is the composer container's live width
 // clamped to [420, viewport − 2×FLOAT_VIEWPORT_MARGIN] — computed per host
 // via clampComposerPanelWidth (safe default 480 when the width is unknown).
-const LAYER_MAX_HEIGHT = 320
+// 复查 F1: 320 cut the tabbed big panel off — the single source now feeds
+// BOTH the layer box and the inner PickerBigPanel's maxHeight.
+const LAYER_MAX_HEIGHT = 440
 
 // ============================================================================
 // Desktop two-level float
@@ -235,6 +237,11 @@ export function ComposerPlusMenu({
 
   // Second-layer placement: right of the first layer, top-aligned; shifted
   // up when it would exit below, flipped left when it would exit right (D1).
+  // 复查 F1: the fallback is LAYER_MAX_HEIGHT — the first frame runs BEFORE
+  // the layer mounts (it renders only once a position exists), so there is
+  // no measured height yet and the estimate must err on the TALLER side;
+  // clamping with a smaller guess let a 440px layer hang past the window
+  // bottom. The re-clamp effect below measures the real box once it exists.
   React.useLayoutEffect(() => {
     if (!open || layer === 'none') {
       setLayerPosition(null)
@@ -243,7 +250,7 @@ export function ComposerPlusMenu({
     const menuRect = menuRef.current?.getBoundingClientRect()
     if (!menuRect) return
     const margin = FLOAT_VIEWPORT_MARGIN
-    const height = layerRef.current?.offsetHeight ?? 297
+    const height = layerRef.current?.offsetHeight ?? LAYER_MAX_HEIGHT
     let left = menuRect.right + 8
     if (left + layerWidth > window.innerWidth - margin) {
       left = Math.max(margin, menuRect.left - layerWidth - 8)
@@ -254,6 +261,21 @@ export function ComposerPlusMenu({
     }
     setLayerPosition({ left, top })
   }, [open, layer, search, filteredSkills.length, filteredPrompts.length, skillsLoadFailed, layerWidth])
+
+  // 复查 F1: once the layer IS in the DOM, re-measure its real offsetHeight
+  // and re-clamp `top` when the first-frame estimate missed. A shorter-than-
+  // estimated layer settles back down toward the viewport bottom; a taller
+  // one can never — the clamp keeps it inside the window either way.
+  React.useLayoutEffect(() => {
+    if (!open || layer === 'none' || !layerPosition) return
+    const realHeight = layerRef.current?.offsetHeight
+    if (!realHeight) return
+    const margin = FLOAT_VIEWPORT_MARGIN
+    const clampedTop = Math.max(margin, window.innerHeight - realHeight - margin)
+    if (layerPosition.top !== clampedTop) {
+      setLayerPosition(prev => (prev ? { ...prev, top: clampedTop } : prev))
+    }
+  }, [open, layer, layerPosition])
 
   const collapseLayer = React.useCallback(() => {
     expandedRef.current = false
@@ -592,6 +614,9 @@ export function ComposerPlusMenu({
             searchValue={search}
             onSearchValueChange={setSearch}
             searchInputRef={searchInputRef}
+            // 复查 F1: single height source — the layer box and the panel
+            // inside it share LAYER_MAX_HEIGHT.
+            maxHeight={LAYER_MAX_HEIGHT}
           />
         </div>
       )}

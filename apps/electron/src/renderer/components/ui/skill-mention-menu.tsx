@@ -148,6 +148,13 @@ export interface UseInlineSkillMentionReturn {
   /** Replaces the trigger + filter with the mention; returns the new value
    * and the caret position right after the inserted badge text. */
   handleSelect: (skill: ProjectCallableSkill) => { value: string; cursorPosition: number }
+  /** 复查 F2 — splices the ACTIVE trigger..caret range out of the hook's
+   * STORED value+caret snapshot (never reads the live DOM): the prompt pick's
+   * strip path uses this so a program-moved caret cannot re-scope the removal.
+   * `start` is the trigger index in the ORIGINAL value; `cursorPosition` is
+   * the caret position in the RETURNED value (the removal point). Null when
+   * no trigger is active — the caller must NOT strip anything then. */
+  stripActiveTrigger: () => { value: string; cursorPosition: number; start: number } | null
 }
 
 export function useInlineSkillMention({
@@ -222,6 +229,23 @@ export function useInlineSkillMention({
     setTriggerStart(-1)
   }, [])
 
+  // 复查 F2 — the stored-snapshot strip for the PROMPT pick (mirror of the
+  // slash hook's slashStart strip, slash-command-menu.tsx). Every path that
+  // closes the hook resets triggerStart to −1, so `triggerStart < 0` is
+  // exactly "no active trigger"; stripping then would cut the draft before
+  // the caret (帮我整理 $周报 → 「帮我整理 」丢失). The range comes from the
+  // snapshot `currentInputRef` — NOT a live DOM re-match, which a
+  // program-moved caret turns into the wrong interval.
+  const stripActiveTrigger = React.useCallback((): { value: string; cursorPosition: number; start: number } | null => {
+    if (triggerStart < 0) return null
+    const { value, cursorPosition } = currentInputRef.current
+    return {
+      value: `${value.slice(0, triggerStart)}${value.slice(cursorPosition)}`,
+      cursorPosition: triggerStart,
+      start: triggerStart,
+    }
+  }, [triggerStart])
+
   return {
     isOpen,
     filter,
@@ -230,6 +254,7 @@ export function useInlineSkillMention({
     handleInputChange,
     close,
     handleSelect,
+    stripActiveTrigger,
   }
 }
 

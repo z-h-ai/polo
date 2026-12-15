@@ -32,7 +32,6 @@ import {
   useInlineSkillMention,
   composerSkillAsLoadedSkill,
   composerSkillMentionItem,
-  matchSkillTrigger,
   type SkillMentionInputElement,
 } from '@/components/ui/skill-mention-menu'
 import { refreshProjectCallableSkills } from '@/atoms/projectCallableSkills'
@@ -2020,19 +2019,20 @@ export function FreeFormInput({
   // POO-397 U4: the `$` panel's PROMPT pick — POO-305 D3 semantics over the
   // `$` trigger family. This is deliberately NOT
   // handleInlineSlashPromptSelect: that path strips a `/` token, which would
-  // strip the wrong range here. The strip target is the `$` trigger the
-  // caret sits on (matchSkillTrigger over the live text); with no live match
-  // the whole segment before the caret is the typed token and comes out.
-  // Final body = `/名称 ` + remainder (去首空白), caret right after the
-  // invocation — the same close-out shape as handleInlineSkillSelect.
+  // strip the wrong range here. 复查 F2: the strip range comes from the
+  // HOOK's stored trigger/caret snapshot (stripActiveTrigger — the same
+  // discipline as the `/` path's slashStart strip): re-matching the LIVE
+  // caret turned "no hit" into "strip everything before the caret" and ate
+  // the draft (帮我整理 $周报 → 「帮我整理 」丢失). With no active trigger
+  // NOTHING is stripped — the remainder is the whole current body. F5: the
+  // remainder is trim()ed (the `/` path's semantics; a trailing newline
+  // going with it is accepted). Final body = `/名称 ` + remainder, caret
+  // right after the invocation — the same close-out shape as
+  // handleInlineSkillSelect.
   const handleInlineSkillPromptSelect = React.useCallback((name: string) => {
-    const element = richInputRef.current
-    const currentValue = element?.value ?? input
-    const cursorPosition = element ? element.selectionStart : currentValue.length
-    const beforeCaret = currentValue.slice(0, cursorPosition)
-    const trigger = matchSkillTrigger(beforeCaret)
-    const tokenStart = trigger ? trigger.triggerStart : 0
-    const remainder = `${currentValue.slice(0, tokenStart)}${currentValue.slice(cursorPosition)}`.replace(/^\s+/, '')
+    const stripped = inlineSkill.stripActiveTrigger()
+    const currentBody = richInputRef.current?.value ?? input
+    const remainder = (stripped ? stripped.value : currentBody).trim()
     const invocation = formatPromptInvocation(name)
     const nextValue = `${invocation}${remainder}`
     setInput(nextValue)
@@ -2042,7 +2042,7 @@ export function FreeFormInput({
       richInputRef.current?.focus()
       richInputRef.current?.setSelectionRange(caret, caret)
     }, 0)
-  }, [input, syncToParent, richInputRef])
+  }, [inlineSkill, input, syncToParent, richInputRef])
 
   // Handle inline slash folder selection (inserts a directory badge)
   const handleInlineSlashFolderSelect = React.useCallback((path: string) => {
@@ -2234,10 +2234,16 @@ export function FreeFormInput({
           filter={inlineSkill.filter}
           position={inlineSkill.position}
           onSelect={handleInlineSkillSelect}
-          onOpenProjectSkills={onOpenProjectSkills}
+          // 复查 F4: the panel's own footer rows do NOT close it — the host
+          // closes the `$` panel BEFORE acting, the same beat the 「+」 host
+          // uses (otherwise the project-skills page / create flow opens
+          // under a still-floating panel).
+          onOpenProjectSkills={() => { inlineSkill.close(); onOpenProjectSkills?.() }}
           promptTemplates={plusPromptTemplates}
           onPickPromptName={handleInlineSkillPromptSelect}
-          onCreatePrompt={onCreatePrompt ? () => onCreatePrompt?.() : undefined}
+          onCreatePrompt={onCreatePrompt
+            ? () => { inlineSkill.close(); onCreatePrompt?.() }
+            : undefined}
           composerWidth={composerWidth}
         />
 

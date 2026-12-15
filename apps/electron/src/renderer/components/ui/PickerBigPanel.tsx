@@ -141,6 +141,12 @@ export function PickerBigPanel({
       data-testid={`picker-tab-${m}`}
       aria-selected={mode === m}
       onClick={() => onModeChange(m)}
+      // 复查 F3: Chromium focuses a button on pointer-down. A tab click that
+      // moves focus off the composer body reads as "focus left the input" to
+      // the host's outside-click close logic — the `$` panel died under the
+      // mouse mid-flow. preventDefault keeps focus where it is; the click
+      // still fires the mode change.
+      onMouseDown={(e) => e.preventDefault()}
       className={cn(
         PANEL_TAB_ROW,
         mode === m ? 'bg-foreground/5 font-medium' : 'text-muted-foreground hover:bg-foreground/5',
