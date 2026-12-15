@@ -328,6 +328,7 @@
   "browserAuthorization.main.pay": "{{amount}} összegű rendelés kifizetése",
   "browserAuthorization.main.save": "„{{object}}” mentése vagy elküldése",
   "browserAuthorization.main.select": "„{{value}}” kiválasztása itt: „{{target}}”",
+  "browserAuthorization.main.selectUnnamed": "„{{value}}” kiválasztása a lap egyik listájából",
   "browserAuthorization.main.send": "Üzenet küldése ide: „{{recipient}}”",
   "browserAuthorization.main.type": "„{{value}}” begépelése az aktuális beviteli helyre",
   "browserAuthorization.newTitle.business": "Az asszisztens egy érzékeny műveletet fejez be; a te megerősítésed szükséges",

@@ -328,6 +328,7 @@
   "browserAuthorization.main.pay": "支付订单 {{amount}}",
   "browserAuthorization.main.save": "保存或提交「{{object}}」",
   "browserAuthorization.main.select": "在「{{target}}」里选择「{{value}}」",
+  "browserAuthorization.main.selectUnnamed": "在页面上的一个列表里选择「{{value}}」",
   "browserAuthorization.main.send": "发送消息给「{{recipient}}」",
   "browserAuthorization.main.type": "在当前输入位置输入「{{value}}」",
   "browserAuthorization.newTitle.business": "助手要完成一个敏感操作，等你确认",

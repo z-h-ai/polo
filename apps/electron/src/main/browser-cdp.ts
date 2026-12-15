@@ -963,7 +963,9 @@ export class BrowserCDP {
     let display: { pageTitle?: string; targetLabel?: string } = { pageTitle: '', targetLabel: '' };
     try {
       const title = await this.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true });
-      if (typeof title?.result?.value === 'string') display.pageTitle = title.result.value;
+      // Review P3-A: display facts are bounded like `name` (:942) — a hostile
+      // or enormous page title must not stream unbounded into the card.
+      if (typeof title?.result?.value === 'string') display.pageTitle = title.result.value.trim().slice(0,500);
     } catch { /* keep the empty title */ }
     if (objectId) {
       try {
@@ -997,7 +999,8 @@ export class BrowserCDP {
           if (title) return title;
           return '';
         }` });
-        if (!label.exceptionDetails && typeof label?.result?.value === 'string') display.targetLabel = label.result.value;
+        // Review P3-A: same 500-char bound as `name`/pageTitle.
+        if (!label.exceptionDetails && typeof label?.result?.value === 'string') display.targetLabel = label.result.value.slice(0,500);
       } catch { /* keep the empty label */ }
     }
     return { ...read.result.value, hasInlineMutation:hasInputListeners,targetId,zoomFactor:this.webContents.getZoomFactor(),url: frame.url, documentId: frame.id + ':' + frame.loaderId, display };

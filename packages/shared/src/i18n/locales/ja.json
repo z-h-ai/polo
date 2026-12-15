@@ -328,6 +328,7 @@
   "browserAuthorization.main.pay": "注文 {{amount}} を支払う",
   "browserAuthorization.main.save": "「{{object}}」を保存または送信",
   "browserAuthorization.main.select": "「{{target}}」で「{{value}}」を選択",
+  "browserAuthorization.main.selectUnnamed": "ページ上のリストで「{{value}}」を選択",
   "browserAuthorization.main.send": "「{{recipient}}」にメッセージを送信",
   "browserAuthorization.main.type": "現在の入力位置に「{{value}}」を入力",
   "browserAuthorization.newTitle.business": "アシスタントが機微な操作を完了しようとしています。確認が必要です",

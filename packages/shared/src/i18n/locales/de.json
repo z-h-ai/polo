@@ -328,6 +328,7 @@
   "browserAuthorization.main.pay": "Bestellung über {{amount}} bezahlen",
   "browserAuthorization.main.save": "„{{object}}“ speichern oder absenden",
   "browserAuthorization.main.select": "„{{value}}“ in „{{target}}“ auswählen",
+  "browserAuthorization.main.selectUnnamed": "„{{value}}“ aus einer Liste auf der Seite auswählen",
   "browserAuthorization.main.send": "Nachricht an „{{recipient}}“ senden",
   "browserAuthorization.main.type": "„{{value}}“ an der aktuellen Eingabeposition tippen",
   "browserAuthorization.newTitle.business": "Der Assistent ist dabei, eine heikle Aktion abzuschließen; deine Bestätigung ist erforderlich",

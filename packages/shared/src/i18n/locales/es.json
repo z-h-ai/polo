@@ -328,6 +328,7 @@
   "browserAuthorization.main.pay": "Pagar el pedido {{amount}}",
   "browserAuthorization.main.save": "Guardar o enviar «{{object}}»",
   "browserAuthorization.main.select": "Elegir «{{value}}» en «{{target}}»",
+  "browserAuthorization.main.selectUnnamed": "Elegir «{{value}}» de una lista de la página",
   "browserAuthorization.main.send": "Enviar un mensaje a «{{recipient}}»",
   "browserAuthorization.main.type": "Teclear «{{value}}» en la posición de entrada actual",
   "browserAuthorization.newTitle.business": "El asistente va a completar una acción sensible; necesita tu confirmación",

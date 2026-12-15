@@ -328,6 +328,7 @@
   "browserAuthorization.main.pay": "Pay order {{amount}}",
   "browserAuthorization.main.save": "Save or submit “{{object}}”",
   "browserAuthorization.main.select": "Select “{{value}}” in “{{target}}”",
+  "browserAuthorization.main.selectUnnamed": "Select “{{value}}” from a list on the page",
   "browserAuthorization.main.send": "Send a message to “{{recipient}}”",
   "browserAuthorization.main.type": "Type “{{value}}” at the current input position",
   "browserAuthorization.newTitle.business": "The assistant is about to complete a sensitive action; your confirmation is required",

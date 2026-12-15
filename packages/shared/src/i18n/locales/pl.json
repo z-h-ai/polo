@@ -328,6 +328,7 @@
   "browserAuthorization.main.pay": "Zapłać zamówienie {{amount}}",
   "browserAuthorization.main.save": "Zapisz lub wyślij „{{object}}”",
   "browserAuthorization.main.select": "Wybierz „{{value}}” w „{{target}}”",
+  "browserAuthorization.main.selectUnnamed": "Wybierz „{{value}}” z listy na stronie",
   "browserAuthorization.main.send": "Wyślij wiadomość do „{{recipient}}”",
   "browserAuthorization.main.type": "Wpisz „{{value}}” w bieżącym miejscu wprowadzania",
   "browserAuthorization.newTitle.business": "Asystent ma zakończyć wrażliwą operację; wymagane jest Twoje potwierdzenie",
