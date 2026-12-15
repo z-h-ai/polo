@@ -6,6 +6,7 @@ import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
 import type { FileAttachment } from '../../../shared/types'
 import { AssetUploadPrepError, basenameOfPath, prepareAssetUploadFile } from './asset-upload-prep'
 import { projectContextUploadErrorKey, uploadCopyInterpolation } from './AssetUploadDialog'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { type PcScope } from './useProjectAssets'
 
 /**
@@ -670,9 +671,12 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
       const limitParams = typeof limitBytes === 'number' && limitBytes > 0
         ? uploadCopyInterpolation(currentT, limitBytes)
         : undefined
+      // POO-383: the file-family class copy names the file — the run's own
+      // name is in scope, so {{name}}/{{format}} ride alongside the limit.
+      const errorParams = { ...(limitParams ?? {}), ...fileCopyInterpolation(name) }
       toast.error(currentT('projectContext.saveToProject.toast.failed', {
         name,
-        reason: currentT(errorKey, limitParams),
+        reason: currentT(errorKey, errorParams),
       }), {
         action: {
           label: currentT('projectContext.saveToProject.toast.retry'),

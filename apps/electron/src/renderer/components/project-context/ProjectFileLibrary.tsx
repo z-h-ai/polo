@@ -20,6 +20,7 @@ import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { AssetRow } from './AssetRow'
 import { basenameOfPath } from './asset-upload-prep'
 import { AssetUploadDialog, type AssetUploadInput } from './AssetUploadDialog'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { AssetReplaceDialog } from './AssetReplaceDialog'
 import { AssetVersionsPopover } from './AssetVersionsPopover'
 import { ProjectAssetPreviewOverlay } from './ProjectAssetPreviewOverlay'
@@ -1245,6 +1246,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       canReplace={canShare}
       canIndexRetry={canShare}
       prepTimedOut={timedOutIds.has(asset.id)}
+      // POO-383: the staged 处理中 badge quotes the server-advertised parse
+      // budget; the parsing block is optional on older admins.
+      expectedParsingSeconds={capabilities?.parsing?.expectedParsingSeconds ?? null}
       onRecheck={(target) => recheckAsset(target.id)}
       onPreview={handlePreview}
       onDownload={(target) => void handleDownload(target)}
@@ -1455,7 +1459,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                 role="alert"
                 data-testid="pc-error"
               >
-                <span className="flex-1">{t(errorKey)}</span>
+                <span className="flex-1">{t(errorKey, fileCopyInterpolation(''))}</span>
                 <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={() => void refresh()} data-testid="pc-error-retry">
                   {t('projectContext.library.retry')}
                 </Button>
@@ -1468,7 +1472,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                 role="alert"
                 data-testid="pc-facts-error"
               >
-                <span className="flex-1">{t(facts.errorKey)}</span>
+                <span className="flex-1">{t(facts.errorKey, fileCopyInterpolation(''))}</span>
                 <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={factsRefresh} data-testid="pc-facts-error-retry">
                   {t('projectContext.library.retry')}
                 </Button>

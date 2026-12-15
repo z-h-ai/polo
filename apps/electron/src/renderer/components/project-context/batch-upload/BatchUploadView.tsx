@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
 import { formatAssetBytes } from '../asset-upload-prep'
 import { formatElapsedSeconds, uploadCopyInterpolation, useElapsedSeconds } from '../AssetUploadDialog'
+import { fileCopyInterpolation } from '../project-failure-copy'
 import type { BatchUploadController, BatchUploadEntry } from './useBatchUpload'
 
 /**
@@ -208,7 +209,7 @@ export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }:
                 )}
                 {entry.status === 'failed' && entry.errorKey && (
                   <span className="text-[11px] text-destructive" data-testid="pc-batch-entry-error">
-                    {t(entry.errorKey, uploadCopyInterpolation(t, maxUploadBytes))}
+                    {t(entry.errorKey, { ...uploadCopyInterpolation(t, maxUploadBytes), ...fileCopyInterpolation(entry.displayName) })}
                   </span>
                 )}
                 {entry.status === 'cancelled' && (

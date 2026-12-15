@@ -27,12 +27,14 @@ import {
 import { cn } from '@/lib/utils'
 import {
   AssetUploadPrepError,
+  basenameOfPath,
   formatAssetBytes,
   prepareAssetUploadFile,
   type AssetUploadPrepPhase,
   type PreparedAssetUpload,
 } from './asset-upload-prep'
 import { projectContextErrorKey, type PcScope } from './useProjectAssets'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { useBatchUpload, type BatchUploadController, type BatchUploadTotals } from './batch-upload/useBatchUpload'
 import { BatchUploadView } from './batch-upload/BatchUploadView'
 
@@ -202,6 +204,9 @@ export function AssetUploadForm({
   const [prepPhase, setPrepPhase] = React.useState<AssetUploadPrepPhase>('reading')
   const [submitting, setSubmitting] = React.useState(false)
   const [errorKey, setErrorKey] = React.useState<string | null>(null)
+  /** POO-383: the failed file's name — the class copy's {{name}}/{{format}}
+   * come from it (ingest failures derive it from the picked path). */
+  const [errorName, setErrorName] = React.useState('')
   const [name, setName] = React.useState(initialName ?? '')
   const [sourceNote, setSourceNote] = React.useState('')
   // The integrity digest is noise for a beginner: folded to a preview until
@@ -228,6 +233,7 @@ export function AssetUploadForm({
     setPreparing(true)
     setPrepPhase('reading')
     setErrorKey(null)
+    setErrorName('')
     setDigestRevealed(false)
     setDigestCopied(false)
     try {
@@ -242,6 +248,7 @@ export function AssetUploadForm({
       if (controller.signal.aborted) return
       setPicked(null)
       setErrorKey(projectContextUploadErrorKey(error))
+      setErrorName(basenameOfPath(filePath))
     } finally {
       if (!controller.signal.aborted) setPreparing(false)
       if (prepAbortRef.current === controller) prepAbortRef.current = null
@@ -287,6 +294,7 @@ export function AssetUploadForm({
     submittingRef.current = true
     setSubmitting(true)
     setErrorKey(null)
+    setErrorName('')
     try {
       await onSubmit({
         filePath: picked.filePath,
@@ -300,6 +308,7 @@ export function AssetUploadForm({
       })
     } catch (error) {
       setErrorKey(projectContextUploadErrorKey(error))
+      setErrorName(name.trim() || picked.name)
     } finally {
       submittingRef.current = false
       setSubmitting(false)
@@ -422,7 +431,7 @@ export function AssetUploadForm({
 
       {errorKey && (
         <p className="text-[12px] text-destructive" role="alert" data-testid={`${testIdPrefix}-error`}>
-          {t(errorKey, uploadCopyInterpolation(t, maxUploadBytes))}
+          {t(errorKey, { ...uploadCopyInterpolation(t, maxUploadBytes), ...fileCopyInterpolation(errorName) })}
         </p>
       )}
       {submitting && (

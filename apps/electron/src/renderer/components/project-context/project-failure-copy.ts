@@ -85,6 +85,19 @@ export function projectFailureMessageKey(domain: ProjectFailureDomain, failureCl
 }
 
 /**
+ * POO-383: the per-file interpolation params for the file-family class copy —
+ * `{{name}}` is the file name and `{{format}}` the lowercased extension (the
+ * literal 该 when the name carries none, per the copy owner's ruling). Call
+ * sites with the file in hand pass the real name; banner-level faces without
+ * a single-file context pass the empty name (`fileCopyInterpolation('')`).
+ */
+export function fileCopyInterpolation(name: string): { name: string; format: string } {
+  const dot = name.lastIndexOf('.')
+  const format = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : '该'
+  return { name, format }
+}
+
+/**
  * POO-383: code-specific copy overrides — codes whose recovery sentence is
  * more specific than their class's generic one. Checked by the wrappers
  * AFTER the business rules and BEFORE the class copy. This is what turns the

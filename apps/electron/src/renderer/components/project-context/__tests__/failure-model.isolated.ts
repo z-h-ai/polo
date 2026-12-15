@@ -145,6 +145,12 @@ describe('the converged wrappers keep the business-rule keys', () => {
       .toBe('projectContext.errors.forbidden')
     expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_unavailable_in_personal' })))
       .toBe('projectContext.errors.unavailableInPersonal')
+    // POO-383 copy-owner ruling: the CAS / trash-retention codes stay on
+    // their business keys — never converged into the class copy.
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_revision_conflict' })))
+      .toBe('projectContext.errors.revisionConflict')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_trash_expired' })))
+      .toBe('projectContext.errors.trashExpired')
     // The five pc_stage_* sentences are alive again (POO-210 keys, POO-383).
     expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_stage_zip_too_large' })))
       .toBe('projectContext.errors.stageZipTooLarge')

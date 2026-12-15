@@ -290,6 +290,11 @@ export function projectContextErrorKey(error: unknown): string {
   // forbidden family (the class keeps the established no-permission copy).
   if (code === 'pc_unavailable_in_personal') return 'projectContext.errors.unavailableInPersonal'
   if (code === 'pc_forbidden') return 'projectContext.errors.forbidden'
+  // POO-383 copy-owner ruling: the CAS / trash-retention codes keep their
+  // established business keys — never converged into the class copy (the
+  // classifier deliberately has no conflict/trash class for them).
+  if (code === 'pc_revision_conflict') return 'projectContext.errors.revisionConflict'
+  if (code === 'pc_trash_expired') return 'projectContext.errors.trashExpired'
   // Code-specific recovery sentences (the five pc_stage_* keys, now alive).
   const override = projectFailureCodeCopyOverride(code)
   if (override) return override

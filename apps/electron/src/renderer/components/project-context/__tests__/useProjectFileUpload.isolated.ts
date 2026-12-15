@@ -566,14 +566,14 @@ describe('useProjectFileUpload flow (POO-367 unit 1/3)', () => {
     harness.controller.resolveConflict('replace')
     const outcome = await promise
     expect(outcome.status).toBe('failed')
-    // POO-383 U5: the class list has no conflict class — pc_revision_conflict
-    // lands on the unknown-class copy (the conflict DIALOG still drives the
-    // actual recovery flow; only the toast sentence collapsed).
-    expect((outcome as { errorKey: string }).errorKey).toBe('projectContext.failure.unknown.message')
+    // POO-383 copy-owner ruling: pc_revision_conflict keeps its established
+    // business key (never converged into the class copy; the conflict DIALOG
+    // still drives the actual recovery flow).
+    expect((outcome as { errorKey: string }).errorKey).toBe('projectContext.errors.revisionConflict')
     // The retry action from the CAS failure toast re-enters the flow: the
     // fresh scan finds the same-name file again → the conflict dialog opens.
     const errorToast = toastCalls.find((call) => call.method === 'error')
-    expect(errorToast?.message).toContain(String(i18n.t('projectContext.failure.unknown.message')))
+    expect(errorToast?.message).toContain(String(i18n.t('projectContext.errors.revisionConflict')))
     await act(async () => { errorToast?.action?.onClick() })
     await until(() => harness.controller.conflict !== null)
     expect(harness.controller.conflict?.existing.name).toBe('方案.md')
