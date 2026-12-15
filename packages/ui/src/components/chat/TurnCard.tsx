@@ -3001,7 +3001,8 @@ export const TurnCard = React.memo(function TurnCard({
 
   // POO-372: declarative inline cards (render_ui) split around the final
   // reply — display components go above it, action components (`action-buttons`,
-  // `form`) and any call marked `placement` go below it (see splitGenUiByReply).
+  // `form`) below it; a call's explicit `placement` moves the whole call to
+  // that side (see splitGenUiByReply).
   // Same participation rule as before: failed calls are skipped — the model
   // retries and only the successful payload should render.
   const genUiSplits = useMemo(

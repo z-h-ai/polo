@@ -2,6 +2,7 @@ import { describe, it, expect } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { zodToJsonSchema } from 'zod-to-json-schema';
 import type { SessionToolContext } from './context.ts';
 import { handleRenderUi } from './handlers/render-ui.ts';
 import {
@@ -30,10 +31,33 @@ describe('RenderUiSchema placement field', () => {
     expect(RenderUiSchema.safeParse({ components: [STAT_CARD] }).success).toBe(true);
   });
 
-  it('rejects values outside the enum (including unknown keys)', () => {
-    expect(RenderUiSchema.safeParse({ components: [STAT_CARD], placement: 'beside' }).success).toBe(false);
-    expect(RenderUiSchema.safeParse({ components: [STAT_CARD], placement: '' }).success).toBe(false);
-    expect(RenderUiSchema.safeParse({ components: [STAT_CARD], placement: 1 }).success).toBe(false);
+  it('falls back to the default on values outside the enum (invalid → undefined, components intact)', () => {
+    // POO-372 review fix: the contract is "omitted OR invalid → the
+    // renderer's type-based default", so any non-enum value must parse
+    // successfully into `placement: undefined` — never a whole-call rejection.
+    const invalidValues = ['below', 'AFTER-REPLY', true, null, ''];
+    for (const schema of [RenderUiSchema, buildRenderUiSchemaForComponentTypes(['stat-card'])!]) {
+      for (const value of invalidValues) {
+        const parsed = schema.safeParse({ components: [STAT_CARD], placement: value });
+        expect(parsed.success).toBe(true);
+        if (parsed.success) {
+          expect(parsed.data.placement).toBeUndefined();
+          // The components payload itself is preserved (schema defaults aside).
+          expect(parsed.data.components).toHaveLength(1);
+          expect(parsed.data.components[0].id).toBe(STAT_CARD.id);
+          expect(parsed.data.components[0].type).toBe('stat-card');
+        }
+      }
+    }
+  });
+
+  it('strips unknown top-level keys instead of rejecting the call', () => {
+    const parsed = RenderUiSchema.safeParse({ components: [STAT_CARD], placement: 'after-reply', someUnknownKey: 1 });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.placement).toBe('after-reply');
+      expect((parsed.data as Record<string, unknown>).someUnknownKey).toBeUndefined();
+    }
   });
 
   it('survives parsing into the same placement value (not stripped)', () => {
@@ -41,18 +65,26 @@ describe('RenderUiSchema placement field', () => {
     expect(parsed.placement).toBe('after-reply');
   });
 
-  it('GenUIPlacementSchema alone is optional and enum-bound', () => {
+  it('GenUIPlacementSchema alone is optional and falls back to undefined on invalid values', () => {
     expect(GenUIPlacementSchema.safeParse('before-reply').success).toBe(true);
     expect(GenUIPlacementSchema.safeParse(undefined).success).toBe(true);
-    expect(GenUIPlacementSchema.safeParse('above').success).toBe(false);
+    const invalid = GenUIPlacementSchema.safeParse('above');
+    expect(invalid.success).toBe(true);
+    if (invalid.success) {
+      expect(invalid.data).toBeUndefined();
+    }
   });
 });
 
 describe('dynamic component-subset schemas carry placement too', () => {
-  it('buildRenderUiSchemaForComponentTypes accepts placement', () => {
+  it('buildRenderUiSchemaForComponentTypes accepts placement and falls back on invalid values', () => {
     const schema = buildRenderUiSchemaForComponentTypes(['stat-card'])!;
     expect(schema.safeParse({ components: [STAT_CARD], placement: 'after-reply' }).success).toBe(true);
-    expect(schema.safeParse({ components: [STAT_CARD], placement: 'nope' }).success).toBe(false);
+    const invalid = schema.safeParse({ components: [STAT_CARD], placement: 'nope' });
+    expect(invalid.success).toBe(true);
+    if (invalid.success) {
+      expect(invalid.data.placement).toBeUndefined();
+    }
   });
 
   it('buildRenderUiJsonSchemaForComponentTypes exposes the enum', () => {
@@ -60,6 +92,39 @@ describe('dynamic component-subset schemas carry placement too', () => {
     const placement = (jsonSchema as { properties?: Record<string, { enum?: string[] }> }).properties?.placement;
     expect(placement).toBeDefined();
     expect(placement!.enum).toEqual(['before-reply', 'after-reply']);
+  });
+});
+
+describe('model-facing JSON Schema shape (zodToJsonSchema $refStrategy none)', () => {
+  // POO-372 review fix: `.catch(undefined)` must be invisible to the model —
+  // the JSON Schema the provider sees must stay `type: 'string'` +
+  // `enum: ['before-reply','after-reply']` with placement NOT required,
+  // for BOTH the static canonical schema and the dynamic per-component subsets.
+  it('static RenderUiSchema converts with the same enum shape and placement not required', () => {
+    // Same `as never` rationale as genui-schema.ts: the union schema's deep
+    // generic chains blow up TS instantiation depth in zodToJsonSchema's call.
+    const jsonSchema = zodToJsonSchema(RenderUiSchema as never, { $refStrategy: 'none' }) as {
+      properties?: Record<string, { type?: string; enum?: string[] }>;
+      required?: string[];
+    };
+    const placement = jsonSchema.properties?.placement;
+    expect(placement).toBeDefined();
+    expect(placement!.type).toBe('string');
+    expect(placement!.enum).toEqual(['before-reply', 'after-reply']);
+    expect(jsonSchema.required ?? []).not.toContain('placement');
+    expect(jsonSchema.required).toContain('components');
+  });
+
+  it('dynamic buildRenderUiSchemaForComponentTypes converts with the same enum shape and placement not required', () => {
+    const jsonSchema = zodToJsonSchema(buildRenderUiSchemaForComponentTypes(['stat-card']) as never, { $refStrategy: 'none' }) as {
+      properties?: Record<string, { type?: string; enum?: string[] }>;
+      required?: string[];
+    };
+    const placement = jsonSchema.properties?.placement;
+    expect(placement).toBeDefined();
+    expect(placement!.type).toBe('string');
+    expect(placement!.enum).toEqual(['before-reply', 'after-reply']);
+    expect(jsonSchema.required ?? []).not.toContain('placement');
   });
 });
 
@@ -133,6 +198,29 @@ describe('handleRenderUi with placement', () => {
       // Placement is a renderer-side hint: the ack text must not grow.
       expect(text).not.toContain('placement');
       expect(text).toContain('Reusing a component id in a later render_ui call updates that card in place.');
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('renders the cards when placement is invalid (fallback, not an isError)', async () => {
+    // POO-372 review fix: an invalid placement value must degrade to the
+    // default position at the handler level too — cards go out, no
+    // `[genui:invalid-type]` whole-call rejection.
+    mkRoot();
+    try {
+      for (const placement of ['below', 'AFTER-REPLY', true, null, '']) {
+        const result = await handleRenderUi(ctx(), {
+          components: [{ id: 'chart', type: 'stat-card', label: 'Total', value: 42 }],
+          placement,
+        } as Parameters<typeof handleRenderUi>[1]);
+
+        expect(result.isError).toBe(false);
+        const text = result.content[0]?.text ?? '';
+        expect(text).toContain('Rendered 1 UI card component(s):');
+        expect(text).toContain('stat-card "chart"');
+        expect(text).not.toContain('[genui:invalid-type]');
+      }
     } finally {
       rmSync(rootDir, { recursive: true, force: true });
     }

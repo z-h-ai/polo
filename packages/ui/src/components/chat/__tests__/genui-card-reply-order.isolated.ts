@@ -68,6 +68,7 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: 'data:a
 
 const { TurnCard } = await import('../TurnCard')
 const { PlatformProvider } = await import('../../../context/PlatformContext')
+const { appendGenUiToolInputDelta, clearGenUiToolInputDelta } = await import('../genuiToolInputDeltas')
 
 import type { ActivityItem } from '../TurnCard'
 
@@ -158,5 +159,165 @@ describe('POO-372 card placement around the reply (real TurnCard)', () => {
     expect(card!.textContent).toContain('Revenue')
     expect(comesBefore(card!, reply!)).toBe(true)
     expect(comesBefore(reply!, card!)).toBe(false)
+  })
+})
+
+describe('POO-372 review additions: placement variants and the below-reply area', () => {
+  /**
+   * Content-based lookup: the innermost element carrying `text`. Unlike the
+   * first-match `cardNode`, this survives a turn that renders TWO GenUICard
+   * groups (one above the reply, one below) — cases here must not depend on
+   * which group happens to be first in the DOM.
+   */
+  const textNode = (container: HTMLElement, text: string): Element | null =>
+    (Array.from(container.querySelectorAll('*')) as Element[])
+      .find(el => el.children.length === 0 && (el.textContent ?? '').includes(text)) ?? null
+  const skeletonArea = (container: HTMLElement) =>
+    container.querySelector('[data-testid="genui-skeletons"]')
+  const distillCardNode = (container: HTMLElement) =>
+    container.querySelector('[data-testid="pc-distill-card"]')
+
+  it('one mixed call splits around the reply: stat above, buttons below (two card groups)', () => {
+    const { container } = mountTurn({
+      activities: [
+        activity({ id: 'a-ui', toolName: 'mcp__session__render_ui', toolInput: { components: [STAT, BUTTONS] }, timestamp: 1 }),
+      ],
+      responseText: 'The numbers first, then act.',
+    })
+    const reply = replyNode(container)
+    const stat = textNode(container, 'Revenue')
+    const buttons = textNode(container, 'Go deeper')
+    expect(reply).not.toBeNull()
+    expect(stat).not.toBeNull()
+    expect(buttons).not.toBeNull()
+    expect(comesBefore(stat!, reply!)).toBe(true)
+    expect(comesBefore(reply!, buttons!)).toBe(true)
+  })
+
+  it("explicit placement 'after-reply' moves a display card below the reply", () => {
+    const { container } = mountTurn({
+      activities: [
+        activity({ id: 'a-ui', toolName: 'mcp__session__render_ui', toolInput: { components: [STAT], placement: 'after-reply' }, timestamp: 1 }),
+      ],
+      responseText: 'Read me first, the chart sits below.',
+    })
+    const reply = replyNode(container)
+    const stat = textNode(container, 'Revenue')
+    expect(reply).not.toBeNull()
+    expect(stat).not.toBeNull()
+    expect(comesBefore(reply!, stat!)).toBe(true)
+  })
+
+  it("explicit placement 'before-reply' moves an action card above the reply", () => {
+    const { container } = mountTurn({
+      activities: [
+        activity({ id: 'a-ui', toolName: 'mcp__session__render_ui', toolInput: { components: [BUTTONS], placement: 'before-reply' }, timestamp: 1 }),
+      ],
+      responseText: 'And here is why.',
+    })
+    const reply = replyNode(container)
+    const buttons = textNode(container, 'Go deeper')
+    expect(reply).not.toBeNull()
+    expect(buttons).not.toBeNull()
+    expect(comesBefore(buttons!, reply!)).toBe(true)
+    expect(comesBefore(reply!, buttons!)).toBe(false)
+  })
+
+  it("an invalid placement value ('below') falls back to the default: stat above the reply", () => {
+    // Historical persisted inputs can carry any placement value — the renderer
+    // treats everything outside the enum as "no placement".
+    const { container } = mountTurn({
+      activities: [
+        activity({ id: 'a-ui', toolName: 'mcp__session__render_ui', toolInput: { components: [STAT], placement: 'below' }, timestamp: 1 }),
+      ],
+      responseText: 'Default rule applies.',
+    })
+    const reply = replyNode(container)
+    const stat = textNode(container, 'Revenue')
+    expect(reply).not.toBeNull()
+    expect(stat).not.toBeNull()
+    expect(comesBefore(stat!, reply!)).toBe(true)
+    expect(comesBefore(reply!, stat!)).toBe(false)
+  })
+
+  it('an in-flight render_ui call renders its skeleton BELOW the reply with no completed card above', () => {
+    const TOOL_USE_ID = 'tu-reply-order-skeleton'
+    // Feed the ephemeral partial the host app would accumulate from
+    // tool_input_delta events; a truncated JSON tail is the streaming norm.
+    appendGenUiToolInputDelta(SESSION, TOOL_USE_ID, '{"components":[{"id":"x","type":"stat-card","title":"Pending stat"}', 1)
+    try {
+      const { container } = mountTurn({
+        activities: [
+          activity({
+            id: 'a-skel',
+            toolName: 'mcp__session__render_ui',
+            status: 'running',
+            toolUseId: TOOL_USE_ID,
+            toolInput: {},
+            timestamp: 1,
+          }),
+        ],
+        responseText: 'Building the card…',
+      })
+      const reply = replyNode(container)
+      const skeletons = skeletonArea(container)
+      expect(reply).not.toBeNull()
+      expect(skeletons).not.toBeNull()
+      // Exactly one preview row — the one extracted from OUR partial (the
+      // row's friendly label goes through i18n, whose stub returns bare keys,
+      // so the row is pinned by count, not text).
+      expect(skeletons!.children.length).toBe(1)
+      expect(comesBefore(reply!, skeletons!)).toBe(true)
+      // No completed call in this turn → no GenUICard group anywhere.
+      expect(container.querySelector('.space-y-2[data-search-exclude="true"]')).toBeNull()
+    } finally {
+      clearGenUiToolInputDelta(SESSION, TOOL_USE_ID)
+    }
+  })
+
+  it('canvas app cards (generate_app) render below the reply', () => {
+    const { container } = mountTurn({
+      activities: [
+        activity({
+          id: 'a-app',
+          toolName: 'mcp__session__generate_app',
+          status: 'completed',
+          toolInput: { title: 'Tip calculator', html: '<p>tip</p>' },
+          content: '',
+          timestamp: 2,
+        }),
+      ],
+      responseText: 'Here is the app.',
+    })
+    const reply = replyNode(container)
+    const appCard = textNode(container, 'Tip calculator')
+    expect(reply).not.toBeNull()
+    expect(appCard).not.toBeNull()
+    expect(comesBefore(reply!, appCard!)).toBe(true)
+    expect(comesBefore(appCard!, reply!)).toBe(false)
+  })
+
+  it('distill suggestion cards (project_context_suggest) render below the reply', () => {
+    const { container } = mountTurn({
+      activities: [
+        activity({
+          id: 'a-distill',
+          toolName: 'mcp__session__project_context_suggest',
+          status: 'completed',
+          content: JSON.stringify({
+            marker: 'PC_DISTILL_SUGGESTIONS_V1',
+            suggestions: [{ id: 'd1', title: 'Key finding', body: 'The answer is 42.' }],
+          }),
+          timestamp: 3,
+        }),
+      ],
+      responseText: 'Conclusions above.',
+    })
+    const reply = replyNode(container)
+    const distill = distillCardNode(container)
+    expect(reply).not.toBeNull()
+    expect(distill).not.toBeNull()
+    expect(distill!.textContent).toContain('Key finding')
+    expect(comesBefore(reply!, distill!)).toBe(true)
   })
 })

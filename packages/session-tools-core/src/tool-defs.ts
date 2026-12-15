@@ -595,6 +595,7 @@ const GenUIComponentsArraySchema = buildGenUiComponentsArraySchema(GenUIComponen
 export const GenUIPlacementSchema = z
   .enum(['before-reply', 'after-reply'])
   .optional()
+  .catch(undefined)
   .describe('Position of this whole render_ui call relative to your final reply; omit it to use the default (data cards above the reply, action cards below).');
 
 export const RenderUiSchema = z.object({

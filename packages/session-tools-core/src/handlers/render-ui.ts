@@ -38,6 +38,8 @@ import {
  */
 export interface RenderUiArgs {
   components: GenUIComponentInput[];
+  /** POO-372: optional whole-call position relative to the final reply; invalid values fall back to the default. */
+  placement?: 'before-reply' | 'after-reply';
 }
 
 // ============================================================

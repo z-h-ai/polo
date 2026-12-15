@@ -125,6 +125,20 @@ describe('splitGenUiByReply — explicit placement moves the whole call', () => 
     expect(above.map(c => c.id)).toEqual(['s1'])
     expect(below.map(c => c.id)).toEqual(['b1'])
   })
+
+  it('any non-enum placement value (including non-strings) falls back to the default split', () => {
+    // POO-372 review fix: the schema degrades invalid placements to undefined,
+    // but historical persisted inputs can still carry any value — the renderer
+    // must treat everything that is not 'before-reply'/'after-reply' as
+    // "use the per-type default", never as a side of its own.
+    for (const placement of ['below', 'AFTER-REPLY', true, null, '']) {
+      const { above, below } = splitGenUiByReply([
+        renderUiActivity('a1', { components: [STAT, BUTTONS], placement }),
+      ])
+      expect(above.map(c => c.id)).toEqual(['s1'])
+      expect(below.map(c => c.id)).toEqual(['b1'])
+    }
+  })
 })
 
 describe('splitGenUiByReply — update semantics across calls (mergeGenUiComponents parity)', () => {
