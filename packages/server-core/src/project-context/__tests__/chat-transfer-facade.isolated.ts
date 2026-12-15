@@ -22,7 +22,7 @@ import {
   setProjectContextAdminForTests,
 } from '../service'
 import { createProjectContextToolFacade } from '../tool-facade'
-import { registerChatTransferJob, resetChatTransferRegistryForTests, consumeUploadDecisionToken } from '../chat-transfer-registry'
+import { getChatTransferJob, getRunningChatTransferJobForSession, registerChatTransferJob, resetChatTransferRegistryForTests, consumeUploadDecisionToken } from '../chat-transfer-registry'
 import { APP_DECISION_UPLOAD_CONFIRM_OPTIONS } from '@polo-ai/session-tools-core'
 import type { ChatTransferProgressEvent } from '@polo-ai/session-tools-core'
 
@@ -1000,4 +1000,53 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(after.payload).toMatchObject({ total: 1, done: 1 })
     expect(createdGrants.map(grant => grant.name)).toEqual(['重传.md'])
   })
+
+  // ---------------------------------------------------------------------------
+  // POO-373 (追加3) — the no-executor leak surfaces. Each registered the job
+  // `running` and then exited WITHOUT an executor pass: the snapshot branch
+  // (A) and a post-registration throw on the question path (B3; B2 lives at
+  // the SessionManager boundary). Each would hold the session's upload
+  // mutex until the 24h registry TTL.
+  // ---------------------------------------------------------------------------
+
+  it('POO-373 (追加3 A): an all-failed manifest lands the job terminal and releases the session mutex', async () => {
+    // Neither path exists — both items fail at the boundary (source_unreadable).
+    const missingOne = join(fixtureRoot, 'missing-a.md')
+    const missingTwo = join(fixtureRoot, 'missing-b.md')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [missingOne, missingTwo] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected the failed snapshot')
+    expect(result.payload).toMatchObject({ total: 2, failed: 2, done: 0 })
+    // The snapshot's status and the job's terminal status AGREE.
+    expect(result.payload.status).toBe('failed')
+    const job = getChatTransferJob(result.jobId)
+    expect(job?.state).toBe('terminal')
+    expect(job?.terminalStatus).toBe('failed')
+    // The mutex is released — a second upload in the SAME session proceeds
+    // instead of refusing transfer_already_running.
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    const second = await makeFacade().uploadProjectFiles!({ paths: [missingOne] })
+    expect(second.ok).toBe(true)
+    if (!second.ok) throw new Error(`expected the second call to proceed, got ${(second as { error?: string }).error}`)
+  })
+
+  it('POO-373 (追加3 A): an all-skipped batch (only hidden files) releases the session mutex too', async () => {
+    const folder = join(fixtureRoot, 'hidden-only')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, '.hidden.md'), 'h')
+    writeFileSync(join(folder, '.DS_Store'), 'x')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [folder] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected the skipped snapshot')
+    expect(result.payload).toMatchObject({ total: 2, skipped: 2, done: 0, failed: 0 })
+    // The snapshot's status and the job's terminal status AGREE (the
+    // existing no-failures wording of terminalStatusOf).
+    const job = getChatTransferJob(result.jobId)
+    expect(job?.state).toBe('terminal')
+    expect(job?.terminalStatus).toBe('done')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+  })
+
 })

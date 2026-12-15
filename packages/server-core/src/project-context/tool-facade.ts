@@ -73,6 +73,8 @@ import {
   buildUploadResultPayload,
   progressEventOf,
   runChatTransferJob,
+  settleChatTransferJob,
+  terminalStatusOf,
   uploadResultFirstLine,
 } from './chat-transfer-upload'
 import { scanFolderBatch } from './batch-source'
@@ -745,6 +747,16 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       if (pendingItems.length === 0) {
         // Nothing valid to upload — honest terminal snapshot with only skips/failures.
         const job = buildUploadJob({ items, sessionId, workspaceId, productSpaceId, projectId, sessionTitle })
+        // POO-373 (追加3, leak A): the job registers as `running` but NO
+        // executor pass will ever run for it — without settling here the
+        // snapshot's own rows (all failed/skipped) would still hold the
+        // per-session upload mutex until the 24h registry TTL, refusing
+        // every later upload in the session (release-verify F2's second
+        // trigger). The status MUST be the snapshot's own
+        // terminalStatusOf(job) so it agrees with the payload's counts —
+        // settledJobTerminalStatus would answer `cancelled` and contradict
+        // an all-failed snapshot (which is `failed`).
+        settleChatTransferJob(job, terminalStatusOf(job))
         const payload = buildUploadResultPayload(job)
         return { ok: true, status: 'uploaded', jobId: job.jobId, payload, firstLine: uploadResultFirstLine(payload) }
       }

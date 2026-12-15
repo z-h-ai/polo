@@ -143,6 +143,17 @@ export function settledJobTerminalStatus(job: ChatTransferJob): 'partial' | 'can
   return job.items.some(item => item.status === 'done') ? 'partial' : 'cancelled'
 }
 
+/**
+ * POO-373 (追加3) — the low-level settle: flips the job terminal with the
+ * GIVEN status. Callers own the semantics (the facade's empty-manifest
+ * branch uses the snapshot's own terminalStatusOf; abandonment uses
+ * settledJobTerminalStatus). No events, no item changes.
+ */
+export function settleChatTransferJob(job: ChatTransferJob, status: 'done' | 'partial' | 'failed' | 'cancelled'): void {
+  job.state = 'terminal'
+  job.terminalStatus = status
+}
+
 /** Builds the terminal CHAT_TRANSFER_RESULT_V1 payload for a job. */
 export function buildUploadResultPayload(
   job: ChatTransferJob,
