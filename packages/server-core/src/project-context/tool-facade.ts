@@ -501,6 +501,12 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
                 ...(cursor !== undefined ? { cursor } : {}),
               }) as PcAssetListResponse
             } catch (error) {
+              // Review P1 (r3): a FIRST-page count failure is the common
+              // admin-down shape (the list is the first admin call the grep
+              // makes) — it must answer the honest pc_* code exactly like
+              // read_lines does for the same outage, never an empty「0+ 个
+              // 文件」grep. Only a LATER-page failure degrades to the floor.
+              if (page === 0) throw error
               inventoryFloor = true
               deps.platform.logger?.warn(
                 `PC_TOOL_GREP_LINES: asset-list count stopped early: ${error instanceof Error ? error.message : String(error)}`,
@@ -512,8 +518,14 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
               filesTotal += 1
             }
             const next = listed.nextCursor
-            // Empty or repeated cursor: a looping server — stop counting.
-            if (next === undefined || next === '' || next === cursor) break
+            if (next === undefined || next === '') break
+            // Review P3 (r3 顺手): a REPEATED cursor means the server's
+            // pagination is broken — stop counting and do NOT present the
+            // count as exact.
+            if (next === cursor) {
+              inventoryFloor = true
+              break
+            }
             cursor = next
             if (page === PC_LINE_TOOLS_LIST_PAGE_CAP - 1) inventoryFloor = true
           }

@@ -437,8 +437,51 @@ describe('POO-376 facade grepLines / readLines', () => {
     if (result.ok) {
       expect(result.filesTotal).toBe(10)
       expect(result.filesSearched).toBe(10)
-      expect(result.hasMore).toBe(false)
+      // Review P3 (r3): a repeated cursor means broken pagination — the
+      // count is a floor, never presented as exact.
+      expect(result.filesTotalCapped).toBe(true)
+      expect(result.hasMore).toBe(true)
     }
+  })
+
+  it('a FIRST-page count failure fails the whole grep with the honest code — the SAME code read_lines answers (r3 P1)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => ({ text: '命中正文' }))
+    let listCalls = 0
+    let getAssetCalls = 0
+    setProjectContextAdminForTests({
+      // The admin is already down when the grep starts (the common outage
+      // shape: the list is the grep's FIRST admin call).
+      listAssets: async () => {
+        listCalls += 1
+        throw new ProjectContextAdminUnavailableError('pc_signed_out', 'admin session gone')
+      },
+      getAsset: async (_s: string, _p: string, assetId: string) => {
+        getAssetCalls += 1
+        // The admin session is gone for EVERY call (readLines included) —
+        // that is what makes the two tools comparable.
+        throw new ProjectContextAdminUnavailableError('pc_signed_out', 'admin session gone')
+      },
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    // NOT an empty「0+ 个文件」grep: the whole call fails with the honest code.
+    const grep = await facade!.grepLines!({ query: '命中' })
+    expect(grep.ok).toBe(false)
+    if (!grep.ok) expect(grep.error).toBe('pc_signin_required')
+    expect(listCalls).toBe(1)
+    // And read_lines, under the same outage, answers the SAME honest code —
+    // the two tools keep agreeing (one record attempt, no retries).
+    const read = await facade!.readLines!({ assetId: 'asset-a' })
+    expect(read.ok).toBe(false)
+    if (!read.ok) expect(read.error).toBe('pc_signin_required')
+    expect(getAssetCalls).toBe(1)
   })
 
   it('a mid-count admin failure degrades: the call proceeds on the counted floor (review P2 r2)', async () => {
