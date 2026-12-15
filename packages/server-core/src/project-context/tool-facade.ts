@@ -598,8 +598,14 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       const userAttachmentIndex = sessionPath
         ? collectUserAttachmentIndex(join(sessionPath, 'session.jsonl'))
         : { files: new Map(), folders: new Map() }
-      // PFU-14: the confirm-exemption boundary — the session's own directory.
-      const sessionDirectory: string | null = sessionPath ?? null
+      // PFU-14: the confirm-exemption boundary — the session's own directory,
+      // judged on its REAL path (POO-373 review P2-1): when the session (or
+      // workspace root above it) is reached THROUGH a symlink, the raw
+      // spelling would never lexically contain the items' real paths and the
+      // whole exemption would silently die (every in-session artifact asks).
+      const sessionDirectory: string | null = sessionPath
+        ? await realpath(sessionPath).catch(() => sessionPath)
+        : null
       const sessionTitle = current?.name
       const sourceNote = `来自对话${sessionTitle ? `：${sessionTitle}` : ''}`
 
@@ -654,14 +660,20 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           }
           // Top-level folder path still passes the shared path boundary —
           // a folder OUTSIDE the allowed dirs (or sensitive) is refused even
-          // when it matched a position (fail closed).
+          // when it matched a position (fail closed). POO-373 review P1-1:
+          // the boundary's RETURN (the REAL path) is the scan root — the
+          // model's raw spelling may traverse a symlink (`<sessionDir>/link/`
+          // with a trailing slash lstats as a directory); scanning the
+          // spelling would join entries LEXICALLY under the session dir and
+          // hand outside files the exemption.
+          let realRoot: string
           try {
-            await validateFilePath(requestedPath, toolPathAllowedDirs())
+            realRoot = await validateFilePath(requestedPath, toolPathAllowedDirs())
           } catch (error) {
             makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'skipped', reason: skipReasonOfValidationError(error), isUserAttachment: folderIsUserAttachment })
             continue
           }
-          const scan = await scanFolderBatch(requestedPath, { maxEntryBytes: maxUploadBytes ?? Number.MAX_SAFE_INTEGER })
+          const scan = await scanFolderBatch(realRoot, { maxEntryBytes: maxUploadBytes ?? Number.MAX_SAFE_INTEGER })
           if (!scan.ok) {
             makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'failed', reason: 'source_unreadable', isUserAttachment: folderIsUserAttachment })
             continue

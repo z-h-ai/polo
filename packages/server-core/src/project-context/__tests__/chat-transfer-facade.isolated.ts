@@ -646,6 +646,90 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect(result.payload.rows?.find(row => row.n === 'session.jsonl')).toMatchObject({ t: 'skipped', r: 'binary_format' })
   })
 
+  // ---------------------------------------------------------------------------
+  // Review round 2, P1-1: the folder branch must scan the boundary's REAL
+  // path. A symlink INSIDE the session dir whose TARGET is outside (spelled
+  // with a trailing slash, so lstat follows the link and the folder branch
+  // runs) used to be scanned at the RAW spelling — entries were joined
+  // LEXICALLY under the session dir and outside files rode the exemption.
+  // ---------------------------------------------------------------------------
+
+  it('POO-373 (P1-1): a symlinked directory spelled WITH a trailing slash scans its REAL (outside) root — entries confirm', async () => {
+    const escapeTarget = join(fixtureRoot, 'escape-slash')
+    mkdirSync(escapeTarget, { recursive: true })
+    writeFileSync(join(escapeTarget, 'x.md'), 'bytes outside the session')
+    await symlinkSync(escapeTarget, join(sessionDir, 'linkdir'))
+
+    // The trailing slash forces lstat onto the TARGET — the folder branch.
+    const result = await makeFacade().uploadProjectFiles!({ paths: [`${join(sessionDir, 'linkdir')}/`] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user — the escape must not ride the exemption')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.kind).toBe('upload_confirm')
+    expect(token?.manifest.map(item => item.name)).toEqual(['x.md'])
+  })
+
+  it('POO-373 (P1-1): a SUBDIRECTORY reached through the symlink scans the real outside root — entries confirm', async () => {
+    const escapeTarget = join(fixtureRoot, 'escape-sub')
+    mkdirSync(join(escapeTarget, 'sub'), { recursive: true })
+    writeFileSync(join(escapeTarget, 'sub', 'y.md'), 'deeper outside bytes')
+    await symlinkSync(escapeTarget, join(sessionDir, 'linkdir2'))
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [join(sessionDir, 'linkdir2', 'sub')] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user — the nested escape must confirm')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+    const token = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    expect(token?.kind).toBe('upload_confirm')
+    expect(token?.manifest.map(item => item.name)).toEqual(['y.md'])
+  })
+
+  it('POO-373 (P2-1): the session path reached THROUGH a symlink still exempts in-session artifacts', async () => {
+    // When the workspace root (above the session dir) is itself a symlink,
+    // the raw getSessionPath spelling never lexically contains the items'
+    // real paths — the exemption would silently die. The facade realpaths
+    // the session directory, so the artifact uploads directly.
+    const linkRoot = mkdtempSync(join(homedir(), '.polo-poo373-linkroot-'))
+    try {
+      const linkSpelling = join(linkRoot, 'session-link')
+      await symlinkSync(sessionDir, linkSpelling)
+      writeFileSync(join(linkSpelling, '方案R1.md'), 'plan through the link')
+
+      const linkedDeps = {
+        sessionManager: {
+          getSessions: () => [
+            { id: SESSION_ID, name: SESSION_TITLE, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID },
+          ],
+          getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
+          getSessionPath: (candidate: string) => (candidate === SESSION_ID ? linkSpelling : null),
+        },
+        platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+      } as unknown as HandlerDeps<ISessionManager>
+      const facade = createProjectContextToolFacade({
+        deps: linkedDeps,
+        sessionId: SESSION_ID,
+        workspaceId: WORKSPACE_ID,
+        emitChatTransferProgress: event => progressEvents.push(event),
+      })
+      expect(facade).not.toBeNull()
+
+      const result = await facade!.uploadProjectFiles!({ paths: [join(linkSpelling, '方案R1.md')] })
+      expect(result.ok).toBe(true)
+      if (!result.ok || result.status !== 'uploaded') throw new Error('expected the symlinked session spelling to keep the exemption alive')
+      expect(createdGrants.map(grant => grant.name)).toEqual(['方案R1.md'])
+      expect('transferId' in result).toBe(false)
+    } finally {
+      rmSync(linkRoot, { recursive: true, force: true })
+    }
+  })
+
   it('PFU-14 (P2-7d/ancestral): a symlinked ancestor INSIDE data/ pointing OUTSIDE confirms', async () => {
     // The link directory lives in data/ but its TARGET is elsewhere: the
     // uploaded file's REAL path resolves through the ancestor link and is
