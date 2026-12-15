@@ -49,7 +49,7 @@ import {
   CHAT_TRANSFER_REGISTRATION_TTL_MS,
   type UploadDecisionToken,
 } from '../project-context/chat-transfer-registry'
-import { runChatTransferJob, type ChatTransferRunHooks } from '../project-context/chat-transfer-upload'
+import { abandonChatTransferJob, runChatTransferJob, settleChatTransferJob, settledJobTerminalStatus, type ChatTransferRunHooks } from '../project-context/chat-transfer-upload'
 // POO-332 T6: the processing-status follow-up module (D7 #9 / P17) + the SAME
 // pc:getAsset service call the files page's poll rides (never a copy).
 import {
@@ -5453,6 +5453,30 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-373 F1: every directory the Agent may write SESSION ARTIFACTS into.
+   * Two real layouts exist side by side:
+   * - the PROJECT STORAGE directory (`sessionDirFor` — session.jsonl,
+   *   attachments/, downloads/ and friends live here);
+   * - the LEGACY layout root `{workspaceRoot}/sessions/{id}` — when the
+   *   backend never learns the storage dir, its dataFolderPath/
+   *   plansFolderPath fall back THERE (and the Agent then writes its data/
+   *   and plans/ in that directory).
+   * The upload tool's confirm-exemption boundary (POO-373) must cover BOTH —
+   * judging only the storage directory misses every artifact the backend
+   * routed to the legacy layout. Deduped (a legacy session has both entries
+   * identical); empty for an unknown session.
+   */
+  getSessionArtifactRoots(sessionId: string): string[] {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return []
+    const roots = [
+      this.sessionDirFor(managed),
+      this.sessionStorage.getSessionPath(managed.workspace.rootPath, managed.id),
+    ]
+    return [...new Set(roots)]
+  }
+
+  /**
    * The store root a managed session's directory lives under (POO-205 G4):
    * `{workspaceRoot}/project-sessions/{projectId}/` for a project session,
    * the workspace root itself for a legacy one. Storage path helpers must be
@@ -8552,10 +8576,7 @@ export class SessionManager implements ISessionManager {
       // conflict). Same owner/channel-per-engine discipline and generation
       // binding as onQuestionRequested — the decision DATA rides in, identity
       // is stamped main-process side by the locked landing below.
-      managed.agent.onAppDecisionRequested = this.guardManagedCallback(managed, 'agent.onAppDecisionRequested', (decision, generationAtRequest) => {
-        if (this.cliAuthority) throw new Error('CLI_INTERACTIVE_REQUEST_UNSUPPORTED')
-        return this.routeAgentAppDecisionRequested(managed, decision, generationAtRequest)
-      })
+      managed.agent.onAppDecisionRequested = this.buildAppDecisionRequestedCallback(managed)
 
       // POO-134: goal_update report channel. The report is NOT authority — it
       // is staged by the controller after the closure snapshot (this turn's
@@ -13516,6 +13537,53 @@ export class SessionManager implements ISessionManager {
     return this.handleAppDecisionRequested(managed, decision, generationAtRequest)
   }
 
+  /** POO-373 (追加3, leak B2): transferIds whose question COMMITTED (the
+   * pending question + marker are persisted). A committed question belongs
+   * to the answer chain — the abandonment wrapper must leave its job alone
+   * even when the post-commit handoff throws. Ids are unique per decision
+   * (`dt-…`); entries are dropped when the handoff completes. */
+  private readonly appDecisionDeliveredTransferIds = new Set<string>()
+
+  /**
+   * POO-373 (追加3, leak B2): THE app-decision channel the agent engine
+   * calls. Any rejection at this boundary — the scope guard inside
+   * `guardManagedCallback`, the CLI-authority refusal, or a landing that
+   * failed BEFORE its durable commit (stale generation, tombstone, another
+   * question pending, invalid payload, missing token, persist rollback) —
+   * abandons the upload job the facade registered for the question:
+   * otherwise the job sits `running` until its 24h registry TTL holding
+   * the per-session upload mutex (release-verify F2). A COMMITTED
+   * question's post-commit handoff error does NOT abandon (see the
+   * delivered set) — the question is already in front of the user.
+   */
+  private buildAppDecisionRequestedCallback(managed: ManagedSession): (decision: AppDecisionRequest, generationAtRequest: number) => Promise<void> {
+    const guarded = this.guardManagedCallback(managed, 'agent.onAppDecisionRequested', (decision: AppDecisionRequest, generationAtRequest: number) => {
+      if (this.cliAuthority) throw new Error('CLI_INTERACTIVE_REQUEST_UNSUPPORTED')
+      return this.routeAgentAppDecisionRequested(managed, decision, generationAtRequest)
+    })
+    return async (decision: AppDecisionRequest, generationAtRequest: number): Promise<void> => {
+      try {
+        await guarded(decision, generationAtRequest)
+      } catch (error) {
+        // POO-373 (增量复审 P3-1): REMOVE the id while deciding — the set
+        // must only ever hold ids whose handoff is still in flight. A
+        // committed question's post-commit failure leaves the set EMPTY and
+        // keeps the job; only a truly undelivered one gets abandoned.
+        const delivered = this.appDecisionDeliveredTransferIds.delete(decision.transferId)
+        if (!delivered) this.abandonUploadJobForDecision(decision.transferId)
+        throw error
+      }
+    }
+  }
+
+  /** POO-373 (追加3, leak B2): abandon the upload job registered for a
+   * decision transferId; silent when no job matches. */
+  private abandonUploadJobForDecision(transferId: string): void {
+    const job = getChatTransferJobByTransferId(transferId)
+    if (!job) return
+    abandonChatTransferJob(job)
+  }
+
   private handleAppDecisionRequested(
     managed: ManagedSession,
     decision: AppDecisionRequest,
@@ -13628,6 +13696,11 @@ export class SessionManager implements ISessionManager {
       )
     }
 
+    // POO-373 (追加3, leak B2): the question IS committed and in front of
+    // the user — from here on a failure belongs to the answer chain; the
+    // boundary must not abandon the job.
+    this.appDecisionDeliveredTransferIds.add(appDecision.transferId)
+
     // POO-332 T4 (D7 #5): the transferId↔toolUseId mapping — the landing's
     // tool message IS the invoking upload call, so the progress events of the
     // later execution / cancel / retry pass carry its id (the renderer keys
@@ -13652,6 +13725,9 @@ export class SessionManager implements ISessionManager {
         }
         : undefined,
     )
+    // The handoff completed — the boundary may forget the id (kept on a
+    // handoff failure so a post-commit error never abandons the job).
+    this.appDecisionDeliveredTransferIds.delete(appDecision.transferId)
   }
 
   /** The token scope bound to a managed session's CURRENT bindings (D6). */
@@ -14034,9 +14110,28 @@ export class SessionManager implements ISessionManager {
       this.emitChatTransferToolResultEvent(managed, toolMsg)
     }
 
-    if (!consumed || cancelNow) {
+    if (!consumed) {
+      if (!cancelNow) {
+        // POO-373 (追加3): a NON-cancel answer whose token vanished between
+        // the commit and the consume leaves the marker stuck `executing` and
+        // the job `running` (mutex until the TTL) — nothing will ever land
+        // the row. The question slot is already free and the marker reads
+        // `executing`, which is exactly the shape
+        // `expireOrphanedAppDecisionLocked` handles: rewrite the row
+        // `expired`, drop the token remnant, persist, publish. The job is
+        // released by the leak-C settle inside it.
+        sessionLog.warn(`App decision ${appDecision.transferId} for session ${sessionId} lost its token between commit and consume — landing expired`)
+        await this.expireOrphanedAppDecisionLocked(managed, appDecision.transferId)
+      }
       // Nothing to execute (or the token vanished in the interim): the row is
       // already terminal and the project was never touched.
+      return { result: { status: 'accepted' }, resume: false }
+    }
+    if (cancelNow) {
+      // The cancel answer already landed its row terminal INSIDE the commit
+      // (cancelUndecidedUploadItems + the cancelled marker, POO-373 F2) —
+      // nothing to execute. (Preserves the pre-追加3 early return: a cancel
+      // must never fall through to the execution dispatch below.)
       return { result: { status: 'accepted' }, resume: false }
     }
 
@@ -14079,17 +14174,30 @@ export class SessionManager implements ISessionManager {
    * `cancelled` inside the SAME commit as the marker rewrite — the direct
    * (P5) items already settled during the facade's in-turn pass, so every
    * still-`pending` item in the job is exactly a question item that will
-   * never run.
+   * never run. Items still `uploading` are NOT touched: an executor owns
+   * them, and POO-373 F2 below leaves the job to that executor when one is.
+   *
+   * POO-373 F2: with nothing left in flight (no `pending`/`uploading` item),
+   * the job is finished right here — it would otherwise sit `running` until
+   * its registry TTL and hold the per-session upload mutex (~24h), making
+   * every later upload in the session refuse with `transfer_already_running`.
+   * The terminal status mirrors the executor's cancel landing via
+   * {@link settledJobTerminalStatus}: an already-uploaded direct item makes
+   * it `partial`, otherwise `cancelled`.
    */
   private cancelUndecidedUploadItems(transferId: string): void {
     const job = getChatTransferJobByTransferId(transferId)
     if (!job) return
     for (const item of job.items) {
-      if (item.status === 'pending' || item.status === 'uploading') {
+      if (item.status === 'pending') {
         item.status = 'cancelled'
         item.reason = undefined
         item.sentBytes = undefined
       }
+    }
+    if (!job.items.some(item => item.status === 'pending' || item.status === 'uploading')) {
+      job.state = 'terminal'
+      job.terminalStatus = settledJobTerminalStatus(job)
     }
   }
 
@@ -14104,6 +14212,15 @@ export class SessionManager implements ISessionManager {
     const marker = toolMsg ? parseChatTransferResultMarker(toolMsg.toolResult) : undefined
     const isUpload = marker?.kind === 'upload'
       || marker?.decisionKind === 'upload_confirm' || marker?.decisionKind === 'file_conflict'
+    if (isUpload) {
+      // POO-373 (追加3, leak C): the question lands EXPIRED — its undecided
+      // items will never run. Cancel them (releasing the job when nothing
+      // is in flight) BEFORE the snapshot rewrite so the landed counts
+      // reflect the cancellation; otherwise the job sat `running` with
+      // still-`pending` items holding the session's upload mutex until the
+      // 24h TTL (release-verify F2's second trigger family).
+      this.cancelUndecidedUploadItems(transferId)
+    }
     if (toolMsg) {
       this.rewriteChatTransferToolMessage(
         managed,
@@ -14554,6 +14671,22 @@ export class SessionManager implements ISessionManager {
     token: AppDecisionToken | UploadDecisionToken,
     outcome: { status: 'done' | 'partial' | 'failed' | 'cancelled'; choice?: string; installed?: { name: string; fileCount: number }; reason?: string },
   ): Promise<void> {
+    // POO-373 (追加3 F/G/H): any answer branch that lands the row terminal
+    // WITHOUT running the executor (ignore choice, chained-conflict landing
+    // failure, executor_unavailable, an empty decided set) leaves the job
+    // `running` — only runChatTransferJob used to settle it, so the session
+    // mutex held until the 24h TTL. Settle HERE, EARLY (before the payload
+    // is built from the job's live items) so the marker counts match the
+    // settled job: a running job with NO in-flight item goes terminal with
+    // exactly the outcome's status (the types align one-to-one). The
+    // executor path is an idempotent no-op (the job is already terminal);
+    // skill-install tokens have no job and stay untouched.
+    if (this.isUploadDecisionToken(token)) {
+      const job = getChatTransferJobByTransferId(token.transferId)
+      if (job && job.state === 'running' && !job.items.some(item => item.status === 'uploading')) {
+        settleChatTransferJob(job, outcome.status)
+      }
+    }
     const toolMsg = this.findChatTransferToolMessageByTransferId(managed, token.transferId)
     if (!toolMsg) {
       sessionLog.warn(`No transfer tool message found for ${token.transferId} in session ${managed.id}; terminal outcome not written`)
@@ -14761,6 +14894,23 @@ export class SessionManager implements ISessionManager {
       const isUpload = marker.kind === 'upload'
       if (marker.status === 'awaiting_user') {
         if (this.resolveAppDecisionToken(marker.transferId, scope)) continue
+        // POO-373 (追加3, audit (a) + 增量复审 P2): the ONLY in-process way
+        // a live registry job is visible to THIS sweep is branch creation —
+        // the branch copies the source session's messages up to the branch
+        // point (including a still-awaiting upload marker) and hydrates them
+        // here, while the token stays bound to the SOURCE session (this
+        // session's scope can never resolve it). For THIS session's own job
+        // the check is a no-op in-process: the registry is cleared or the
+        // session is terminal everywhere `this.sessions` loses a session
+        // (branch pre-check rollback, floating-pane rollback, deletion), and
+        // `messagesLoaded` never resets to false; a real process restart
+        // empties the registry entirely. So the abandonment MUST stay bound
+        // to this session — an unbound lookup would abandon the SOURCE
+        // session's live upload job and strand its pending confirm card.
+        if (isUpload) {
+          const stranded = getChatTransferJobByTransferId(marker.transferId)
+          if (stranded && stranded.sessionId === managed.id) abandonChatTransferJob(stranded)
+        }
         this.rewriteChatTransferToolMessage(
           managed,
           msg,

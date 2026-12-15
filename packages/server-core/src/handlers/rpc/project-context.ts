@@ -484,7 +484,15 @@ export function registerProjectContextHandlers(
         signal,
         onProgress,
       }),
-    }).catch(() => {})
+    }).catch((error: unknown) => {
+      // POO-373 (追加3): the executor's own finally lands the job terminal —
+      // a rejected retry pass only means the EVENT surface failed; never
+      // leave the rejection unhandled.
+      deps.platform.logger.error(
+        `chat-transfer retry pass for session ${retryJob.sessionId} failed:`,
+        error instanceof Error ? error.message : error,
+      )
+    })
     return { status: 'started' }
   })
 

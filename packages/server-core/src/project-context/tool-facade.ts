@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { lstat, realpath } from 'node:fs/promises'
 import type {
   AppDecisionRequest,
@@ -70,13 +70,16 @@ import {
   type ChatTransferScope,
 } from './chat-transfer-registry'
 import {
+  abandonChatTransferJob,
   buildUploadResultPayload,
   progressEventOf,
   runChatTransferJob,
+  settleChatTransferJob,
+  terminalStatusOf,
   uploadResultFirstLine,
 } from './chat-transfer-upload'
 import { scanFolderBatch } from './batch-source'
-import { isPathInsideSessionDataDirectory } from './session-dir-containment'
+import { isSessionLocalArtifact } from './session-dir-containment'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -598,8 +601,27 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       const userAttachmentIndex = sessionPath
         ? collectUserAttachmentIndex(join(sessionPath, 'session.jsonl'))
         : { files: new Map(), folders: new Map() }
-      // PFU-14: the confirm-exemption boundary — the session's own directory.
-      const sessionDirectory: string | null = sessionPath ?? null
+      // PFU-14: the confirm-exemption boundary — EVERY directory the Agent
+      // may write artifacts into (POO-373 F1): the session's project STORAGE
+      // directory AND the legacy `{workspaceRoot}/sessions/{id}` layout the
+      // backend falls back to when it never learns the storage dir. Each
+      // root is judged on its REAL path (POO-373 review P2-1): when a root
+      // (or the workspace above it) is reached THROUGH a symlink, the raw
+      // spelling would never lexically contain the items' real paths and
+      // the exemption would silently die. An absent seam (stale test
+      // doubles) contributes no roots — everything fail-closed confirms.
+      const artifactRoots: string[] = []
+      for (const root of deps.sessionManager.getSessionArtifactRoots?.(sessionId) ?? []) {
+        // Canonicalize ANCESTOR links only (POO-373 review P2-1): the parent
+        // chain is realpath'd so a symlinked workspace above the root keeps
+        // the exemption alive. The root's OWN final segment stays as
+        // spelled — a root whose last segment is itself a symlink to
+        // somewhere else must NOT import that elsewhere into the exemption
+        // (fail closed, F1: the escape keeps confirming).
+        const parent = dirname(root)
+        const realParent = await realpath(parent).catch(() => parent)
+        artifactRoots.push(join(realParent, basename(root)))
+      }
       const sessionTitle = current?.name
       const sourceNote = `来自对话${sessionTitle ? `：${sessionTitle}` : ''}`
 
@@ -654,14 +676,20 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           }
           // Top-level folder path still passes the shared path boundary —
           // a folder OUTSIDE the allowed dirs (or sensitive) is refused even
-          // when it matched a position (fail closed).
+          // when it matched a position (fail closed). POO-373 review P1-1:
+          // the boundary's RETURN (the REAL path) is the scan root — the
+          // model's raw spelling may traverse a symlink (`<sessionDir>/link/`
+          // with a trailing slash lstats as a directory); scanning the
+          // spelling would join entries LEXICALLY under the session dir and
+          // hand outside files the exemption.
+          let realRoot: string
           try {
-            await validateFilePath(requestedPath, toolPathAllowedDirs())
+            realRoot = await validateFilePath(requestedPath, toolPathAllowedDirs())
           } catch (error) {
             makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'skipped', reason: skipReasonOfValidationError(error), isUserAttachment: folderIsUserAttachment })
             continue
           }
-          const scan = await scanFolderBatch(requestedPath, { maxEntryBytes: maxUploadBytes ?? Number.MAX_SAFE_INTEGER })
+          const scan = await scanFolderBatch(realRoot, { maxEntryBytes: maxUploadBytes ?? Number.MAX_SAFE_INTEGER })
           if (!scan.ok) {
             makeItem({ name: basename(requestedPath), sourcePath: requestedPath, status: 'failed', reason: 'source_unreadable', isUserAttachment: folderIsUserAttachment })
             continue
@@ -720,6 +748,16 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       if (pendingItems.length === 0) {
         // Nothing valid to upload — honest terminal snapshot with only skips/failures.
         const job = buildUploadJob({ items, sessionId, workspaceId, productSpaceId, projectId, sessionTitle })
+        // POO-373 (追加3, leak A): the job registers as `running` but NO
+        // executor pass will ever run for it — without settling here the
+        // snapshot's own rows (all failed/skipped) would still hold the
+        // per-session upload mutex until the 24h registry TTL, refusing
+        // every later upload in the session (release-verify F2's second
+        // trigger). The status MUST be the snapshot's own
+        // terminalStatusOf(job) so it agrees with the payload's counts —
+        // settledJobTerminalStatus would answer `cancelled` and contradict
+        // an all-failed snapshot (which is `failed`).
+        settleChatTransferJob(job, terminalStatusOf(job))
         const payload = buildUploadResultPayload(job)
         return { ok: true, status: 'uploaded', jobId: job.jobId, payload, firstLine: uploadResultFirstLine(payload) }
       }
@@ -781,15 +819,23 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         signal,
         onProgress,
       })
-      // POO-367 (PFU-14, 业务规则 4; review P2-6 narrows to the POO-325
-      // posture): only the session directory's data/ subdirectory — the
-      // Agent's artifact area — rides the direct chain without the confirm
-      // card. The session root, attachments/ and everything else still ask.
-      // item.sourcePath is the tool boundary's REAL path, so a symlink
-      // parked in data/ that points outside confirms like any other escape.
-      // Same-name conflicts keep their own question in every case.
+      // POO-373 (restores the PFU-14 业务规则 4 posture POO-367's review had
+      // narrowed to data/): EVERY artifact root is the Agent's scratch area
+      // (F1: storage dir + legacy layout dir) — root-level generated files
+      // (e.g. 方案R1.md) upload without the confirm card again. Runtime
+      // INTERNAL positions never do (the authoritative list is the module
+      // header of session-dir-containment.ts, and the registry test is the
+      // registration point for new writers): top-level session.jsonl* /
+      // api-error.json* / tool-metadata.json* prefixes (atomic-write temps
+      // included), the exact host files notes.md / audit.jsonl /
+      // browser-action-audit.jsonl, the host-owned subtrees meta//
+      // attachments//long_responses//downloads//tmp/, and any hidden
+      // (dot-prefixed) segment. item.sourcePath is the tool boundary's REAL
+      // path, so a symlink parked inside an artifact root that points
+      // outside confirms like any other escape. Same-name conflicts keep
+      // their own question in every case.
       const isSessionGeneratedFile = (item: ChatTransferItem): boolean =>
-        sessionDirectory !== null && isPathInsideSessionDataDirectory(item.sourcePath, sessionDirectory)
+        artifactRoots.some(root => isSessionLocalArtifact(item.sourcePath, root))
       const directItems = pendingItems.filter(item => (item.isUserAttachment || isSessionGeneratedFile(item)) && item.replaceAssetId === undefined)
       const confirmItems = pendingItems.filter(item => !item.isUserAttachment && !isSessionGeneratedFile(item) && item.replaceAssetId === undefined)
       const conflictItems = conflicts.map(({ item }) => item)
@@ -850,65 +896,75 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         sessionTitle,
         transferId,
       })
-      if (directItems.length > 0) {
-        // P5: 免确认 items upload NOW — the question landing must not
-        // interrupt them (D5 混合批次). The pass is scoped to exactly these
-        // ids; the awaiting items keep `pending`.
-        const directIds = new Set(directItems.map(item => item.id))
-        await runChatTransferJob(job, {
-          toolUseId: '',
-          onlyItemIds: directIds,
-          emitProgress: (event) => {
-            if (typeof input.emitChatTransferProgress === 'function') input.emitChatTransferProgress(event)
+      try {
+        if (directItems.length > 0) {
+          // P5: 免确认 items upload NOW — the question landing must not
+          // interrupt them (D5 混合批次). The pass is scoped to exactly these
+          // ids; the awaiting items keep `pending`.
+          const directIds = new Set(directItems.map(item => item.id))
+          await runChatTransferJob(job, {
+            toolUseId: '',
+            onlyItemIds: directIds,
+            emitProgress: (event) => {
+              if (typeof input.emitChatTransferProgress === 'function') input.emitChatTransferProgress(event)
+            },
+            uploadOne: (item, signal, onProgress) => uploadOneFor(item, signal, onProgress, 'create'),
+          })
+          // The pass is over but the transfer is NOT settled — the question is
+          // about to land and the answer pass will run through THIS job again.
+          job.state = 'running'
+          job.terminalStatus = undefined
+        }
+        const decision: AppDecisionRequest = {
+          appDecisionVersion: 1,
+          kind,
+          transferId,
+          projectName: current?.projectContext?.name || projectId,
+          manifest: {
+            kind: 'file_batch',
+            name: questionItems[0]?.name ?? 'files',
+            fileCount: questionItems.length,
+            totalBytes: questionItems.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
+            sampleNames: questionItems.slice(0, 8).map(item => item.name),
           },
-          uploadOne: (item, signal, onProgress) => uploadOneFor(item, signal, onProgress, 'create'),
-        })
-        // The pass is over but the transfer is NOT settled — the question is
-        // about to land and the answer pass will run through THIS job again.
-        job.state = 'running'
-        job.terminalStatus = undefined
+          allowedOptionIds,
+          ...(conflictItems.length > 0 ? { conflicts: fileConflictsOf(conflictItems) } : {}),
+        }
+        const payload: ChatTransferResultPayload = {
+          v: 1,
+          transferId,
+          kind: 'upload',
+          status: 'awaiting_user',
+          total: items.length,
+          done: job.items.filter(item => item.status === 'done').length,
+          failed: job.items.filter(item => item.status === 'failed').length,
+          skipped: job.items.filter(item => item.status === 'skipped').length,
+          decisionKind: kind,
+          allowedOptionIds,
+          ...(conflictItems.length > 0 ? { fileConflicts: fileConflictsOf(conflictItems) } : {}),
+          rows: items.slice(0, 200).map(item => ({
+            n: item.name,
+            ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
+            t: item.status === 'pending' && item.replaceAssetId !== undefined ? 'conflict' : item.status,
+            ...(item.reason ? { r: item.reason } : {}),
+            ...(item.assetId ? { a: item.assetId } : {}),
+            ...(item.version !== undefined ? { av: item.version } : {}),
+          })),
+          ...(items.length > 200 ? { truncated: true } : {}),
+        }
+        const firstLine = needsConfirm
+          ? `这次的清单里有 ${confirmItems.length} 个文件不是你在这场对话里附带的，应用已在输入区向你确认是否上传${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
+          : `项目文件库里已有 ${conflictItems.length} 个同名文件，应用已在输入区向你确认如何处理${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
+        return { ok: true, status: 'awaiting_user', transferId, decision, payload, firstLine }
+      } catch (error) {
+        // POO-373 (追加3, leak B3): the job is registered `running` for the
+        // question — if ANYTHING here throws after registration (e.g. the
+        // direct pass' progress callback), the holder exits without an
+        // executor pass, and the job would hold the per-session upload
+        // mutex until the 24h TTL. Abandon it, then surface the error.
+        abandonChatTransferJob(job)
+        throw error
       }
-      const decision: AppDecisionRequest = {
-        appDecisionVersion: 1,
-        kind,
-        transferId,
-        projectName: current?.projectContext?.name || projectId,
-        manifest: {
-          kind: 'file_batch',
-          name: questionItems[0]?.name ?? 'files',
-          fileCount: questionItems.length,
-          totalBytes: questionItems.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
-          sampleNames: questionItems.slice(0, 8).map(item => item.name),
-        },
-        allowedOptionIds,
-        ...(conflictItems.length > 0 ? { conflicts: fileConflictsOf(conflictItems) } : {}),
-      }
-      const payload: ChatTransferResultPayload = {
-        v: 1,
-        transferId,
-        kind: 'upload',
-        status: 'awaiting_user',
-        total: items.length,
-        done: job.items.filter(item => item.status === 'done').length,
-        failed: job.items.filter(item => item.status === 'failed').length,
-        skipped: job.items.filter(item => item.status === 'skipped').length,
-        decisionKind: kind,
-        allowedOptionIds,
-        ...(conflictItems.length > 0 ? { fileConflicts: fileConflictsOf(conflictItems) } : {}),
-        rows: items.slice(0, 200).map(item => ({
-          n: item.name,
-          ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
-          t: item.status === 'pending' && item.replaceAssetId !== undefined ? 'conflict' : item.status,
-          ...(item.reason ? { r: item.reason } : {}),
-          ...(item.assetId ? { a: item.assetId } : {}),
-          ...(item.version !== undefined ? { av: item.version } : {}),
-        })),
-        ...(items.length > 200 ? { truncated: true } : {}),
-      }
-      const firstLine = needsConfirm
-        ? `这次的清单里有 ${confirmItems.length} 个文件不是你在这场对话里附带的，应用已在输入区向你确认是否上传${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
-        : `项目文件库里已有 ${conflictItems.length} 个同名文件，应用已在输入区向你确认如何处理${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
-      return { ok: true, status: 'awaiting_user', transferId, decision, payload, firstLine }
     },
 
     // POO-253 / POO-331 S6: stage a project skill draft from a LOCAL package.

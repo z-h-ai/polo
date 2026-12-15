@@ -19,9 +19,9 @@
 //   phases; stop/archive/delete terminate it; awaiting/executing never track;
 //   a hydrated orphan marker is never re-armed after a restart.
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   getSessionFilePath,
   type StoredSession,
@@ -38,6 +38,9 @@ import {
 } from '@polo-ai/session-tools-core'
 import { SessionManager, createManagedSession } from '../SessionManager.ts'
 import {
+  dropUploadDecisionToken,
+  getChatTransferJobByTransferId,
+  getRunningChatTransferJobForSession,
   getUploadDecisionToken,
   registerChatTransferJob,
   registerUploadDecisionToken,
@@ -52,6 +55,11 @@ import {
   hasChatTransferProcessingWatch,
 } from '../../project-context/chat-transfer-watch'
 import { resetAppDecisionRegistryForTests } from '../../project-skills/decision-registry'
+import {
+  setRuntimeActiveProductSpace,
+  setRuntimeActiveProductSpaceAccount,
+} from '../../runtime/product-space-executions'
+import { setSyncTrustedProductSpaceAccountId } from '../../handlers/rpc/trusted-product-space-account'
 
 setupI18n([])
 // The zh literals (「上传文件」/「先不上传」/…) ARE the copy under test.
@@ -342,6 +350,9 @@ describe('POO-332 T4: the chained second question + the upload execution', () =>
     i18n.changeLanguage('zh-Hans')
     resetAppDecisionRegistryForTests()
     resetChatTransferRegistryForTests()
+    setRuntimeActiveProductSpace(null)
+    setRuntimeActiveProductSpaceAccount(null)
+    setSyncTrustedProductSpaceAccountId(null)
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 
@@ -991,5 +1002,486 @@ describe('POO-332 T6: the processing-status follow-up after the landing (D7 #9 /
       { v: 1, transferId: 'dt-install-1', kind: 'install', status: 'done', installed: { name: 'X', fileCount: 2 } },
     )
     expect(activeChatTransferProcessingWatchCount()).toBe(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-373 F2 — cancelling the confirm card must RELEASE the per-session
+// upload mutex. Release-attachment F2 (release-verify): a cancelled confirm
+// card left the job `running` until its registry TTL (~24h), so every later
+// upload in the session refused with `transfer_already_running`. Now the
+// undecided items are marked cancelled and — when nothing is in flight —
+// the job lands terminal right there; an in-flight (executor-owned) item
+// keeps the job running until the executor settles it.
+// ---------------------------------------------------------------------------
+
+describe('POO-373 F2: cancelling the upload question releases the session mutex', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let events: Array<Record<string, unknown>>
+  // The POO-373 追加3 B2 boundary runs THROUGH guardManagedCallback — the
+  // runtime trusted-scope fence must be up and the managed session must
+  // carry the SAME account for the guard to admit the landing.
+  const ACCOUNT_ID = 'account-f2-boundary'
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-cancelmutex-'))
+    sm = new SessionManager()
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+    events = []
+    ;(sm as unknown as { sendEvent: (e: unknown) => void }).sendEvent = (e: unknown) => {
+      events.push(e as Record<string, unknown>)
+    }
+    ;(sm as unknown as { sendMessage: () => Promise<void> }).sendMessage = async () => { }
+    mkdirSync(join(tmpRoot, 'project-sessions', PROJECT_ID), { recursive: true })
+  })
+
+  afterEach(() => {
+    i18n.changeLanguage('zh-Hans')
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    setRuntimeActiveProductSpace(null)
+    setRuntimeActiveProductSpaceAccount(null)
+    setSyncTrustedProductSpaceAccountId(null)
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function buildWorkspace() {
+    return { id: WORKSPACE_ID, name: 'WS', rootPath: tmpRoot, createdAt: Date.now() } as never
+  }
+
+  /** Seeds a session that already holds a LANDED upload_confirm question. */
+  async function seedConfirm(jobItems: ChatTransferItem[], manifestItems?: UploadDecisionManifestItem[]) {
+    const decision = makeDecision({
+      manifest: { kind: 'file_batch', name: '报告.md', fileCount: jobItems.length, totalBytes: 10 * jobItems.length, sampleNames: jobItems.map(i => i.name) },
+    })
+    registerTokenFor(decision, manifestItems ?? jobItems.map(item => manifestItem({ name: item.name, replaceAssetId: item.replaceAssetId, replaceExpectedRevision: item.replaceExpectedRevision })))
+    const job = makeJob(jobItems, decision.transferId)
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'cancel mutex session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    managed.messages = [toolMsg] as never
+    managed.messagesLoaded = true
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+    const requestId = sm.getPendingQuestion(SESSION_ID)!.requestId
+    return { decision, job, toolMsg, requestId, managed }
+  }
+
+  /** The production callback boundary (guard + POO-373 abandonment). */
+  function boundaryFor(managed: unknown): (decision: AppDecisionRequest, generationAtRequest: number) => Promise<void> {
+    return (sm as unknown as {
+      buildAppDecisionRequestedCallback: (m: unknown) => (d: AppDecisionRequest, g: number) => Promise<void>
+    }).buildAppDecisionRequestedCallback(managed)
+  }
+
+  it('cancel: the undecided items land cancelled AND the job is released (state terminal, status cancelled)', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, requestId } = await seedConfirm([decided])
+
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'cancel'))
+    expect(result).toEqual({ status: 'accepted' })
+
+    // POO-373 F2: the mutex is GONE — a later upload in this session can start.
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    const job = getChatTransferJobByTransferId(decision.transferId)!
+    expect(job.state).toBe('terminal')
+    expect(job.terminalStatus).toBe('cancelled')
+    expect(decided.status).toBe('cancelled')
+  })
+
+  it('mixed batch: the in-flight direct item is NOT cancelled and keeps the job running until the executor settles it', async () => {
+    const direct = jobItem({ name: '附带.md', status: 'done', isUserAttachment: true, assetId: 'as-direct', version: 1 })
+    const inFlight = jobItem({ name: '在传.md', status: 'uploading', isUserAttachment: true })
+    const decided = jobItem({ name: '报告.md' })
+    const { requestId } = await seedConfirm([direct, inFlight, decided])
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'cancel'))
+
+    // The executor-owned item keeps running and is untouched by the cancel;
+    // the undecided item is cancelled; the job is STILL running (the
+    // executor lands its terminal state).
+    expect(inFlight.status).toBe('uploading')
+    expect(decided.status).toBe('cancelled')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).not.toBeNull()
+    expect(direct.status).toBe('done')
+  })
+
+  it('mixed batch settled: with an already-uploaded direct item the released job lands partial', async () => {
+    const direct = jobItem({ name: '附带.md', status: 'done', isUserAttachment: true, assetId: 'as-direct', version: 1 })
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, requestId } = await seedConfirm([direct, decided])
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'cancel'))
+
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    const job = getChatTransferJobByTransferId(decision.transferId)!
+    expect(job.state).toBe('terminal')
+    // The P5 direct item's success makes the settled job partial (executor's
+    // cancel landing semantics).
+    expect(job.terminalStatus).toBe('partial')
+  })
+  // ---------------------------------------------------------------------------
+  // POO-373 (追加3 B2) — the boundary abandons the question's job on ANY
+  // pre-commit rejection (guard, CLI authority, stale generation, another
+  // question pending, missing token): the registered job would otherwise
+  // sit `running` until the 24h TTL holding the session mutex. A COMMITTED
+  // question (delivered) is NEVER abandoned — its post-commit failures
+  // belong to the answer chain.
+  // ---------------------------------------------------------------------------
+
+  it('追加3 B2: a stale-generation landing rejection abandons the question job', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const decision = makeDecision()
+    const job = makeJob([decided], decision.transferId)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'b2 session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+
+    // generation 0 is current (seedConfirm lands with 0); ANY other one is stale.
+    await expect(boundaryFor(managed)(decision, 7)).rejects.toThrow('no longer active')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    expect(job.state).toBe('terminal')
+    expect(decided.status).toBe('cancelled')
+    expect(job.terminalStatus).toBe('cancelled')
+  })
+
+  it('追加3 B2: another question already pending abandons the SECOND job, not the first', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const { managed, requestId } = await seedConfirm([decided])
+    expect(sm.getPendingQuestion(SESSION_ID)?.requestId).toBe(requestId)
+
+    const second = jobItem({ name: '第二批.md' })
+    const secondDecision = makeDecision({ manifest: { kind: 'file_batch', name: '第二批.md', fileCount: 1, totalBytes: 10, sampleNames: ['第二批.md'] } })
+    const secondJob = makeJob([second], secondDecision.transferId)
+
+    await expect(boundaryFor(managed)(secondDecision, 0)).rejects.toThrow('another question is already awaiting')
+    // The SECOND job is abandoned; the FIRST question's job is untouched
+    // (the answer chain owns it).
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).not.toBeNull()
+    expect(secondJob.state).toBe('terminal')
+    expect(getChatTransferJobByTransferId(secondDecision.transferId)!.state).toBe('terminal')
+    const firstJob = getChatTransferJobByTransferId((await Promise.resolve((sm.getPendingQuestion(SESSION_ID)!.appDecision!.transferId))) as string)
+    expect(firstJob?.state).toBe('running')
+  })
+
+  it('追加3 B2: a missing token abandons the question job', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const decision = makeDecision()
+    const job = makeJob([decided], decision.transferId)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'b2 session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    // NO token registered — the landing fails closed.
+
+    await expect(boundaryFor(managed)(decision, 0)).rejects.toThrow('token is no longer valid')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    expect(job.state).toBe('terminal')
+    expect(job.terminalStatus).toBe('cancelled')
+  })
+
+  it('追加3 B2: the CLI-authority refusal abandons the question job', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const decision = makeDecision()
+    const job = makeJob([decided], decision.transferId)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'b2 session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    ;(sm as unknown as { cliAuthority: unknown }).cliAuthority = { refuse: true } as never
+    try {
+      // The guard's CLI branch refuses BEFORE the closure (so the literal
+      // CLI_INTERACTIVE_REQUEST_UNSUPPORTED never surfaces here) — the
+      // point of this case is the ABANDONMENT on any boundary refusal.
+      await expect(boundaryFor(managed)(decision, 0)).rejects.toThrow()
+    } finally {
+      ;(sm as unknown as { cliAuthority: unknown }).cliAuthority = null
+    }
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    expect(job.state).toBe('terminal')
+  })
+
+  it('追加3 B2: a COMMITTED question survives a throwing handoff — no mis-abandonment', async () => {
+    // First question cancelled normally (F2 semantics release its job).
+    const first = jobItem({ name: '报告.md' })
+    const firstSeed = await seedConfirm([first])
+    await sm.respondToQuestion(SESSION_ID, answerOf(firstSeed.requestId, 'cancel'))
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+
+    // The handoff AFTER the durable commit explodes.
+    const realHandoff = (sm as unknown as { handoffAfterQuestionCommitted: unknown }).handoffAfterQuestionCommitted
+    ;(sm as unknown as { handoffAfterQuestionCommitted: unknown }).handoffAfterQuestionCommitted = async () => {
+      throw new Error('handoff exploded')
+    }
+    try {
+      const secondDecision = makeDecision({ manifest: { kind: 'file_batch', name: '第二批.md', fileCount: 1, totalBytes: 10, sampleNames: ['第二批.md'] } })
+      const secondJob = makeJob([jobItem({ name: '第二批.md' })], secondDecision.transferId)
+      registerTokenFor(secondDecision, [manifestItem({ name: '第二批.md' })])
+
+      await expect(boundaryFor(firstSeed.managed)(secondDecision, 0)).rejects.toThrow('handoff exploded')
+      // The question IS committed (in front of the user) — the job must NOT
+      // be abandoned; the answer chain owns it.
+      expect(secondJob.state).toBe('running')
+      expect(getRunningChatTransferJobForSession(SESSION_ID)).not.toBeNull()
+      expect(sm.getPendingQuestion(SESSION_ID)?.appDecision?.transferId).toBe(secondDecision.transferId)
+      // 增量复审 P3-1: the delivered set only ever holds ids whose handoff is
+      // still in flight — a settled (failed) handoff leaves it EMPTY.
+      expect((sm as unknown as { appDecisionDeliveredTransferIds: Set<string> }).appDecisionDeliveredTransferIds.size).toBe(0)
+    } finally {
+      ;(sm as unknown as { handoffAfterQuestionCommitted: unknown }).handoffAfterQuestionCommitted = realHandoff
+    }
+  })
+
+  it('追加3 C: an unresolvable token lands the row expired AND releases the job', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, toolMsg, requestId } = await seedConfirm([decided])
+
+    // The token disappears while the card hangs (scope rebind / chain-conflict
+    // rollback drop) — the answer can only land stale/expired.
+    dropUploadDecisionToken(decision.transferId)
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'upload'))
+    expect(result).toEqual({ status: 'stale' })
+
+    // The row landed expired and the JOB was released (leak C: previously it
+    // sat `running` with a still-`pending` item until the 24h TTL).
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('expired')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    const job = getChatTransferJobByTransferId(decision.transferId)!
+    expect(job.state).toBe('terminal')
+    expect(decided.status).toBe('cancelled')
+  })
+  // ---------------------------------------------------------------------------
+  // POO-373 (追加3 F/G/H) — answer branches that land the row terminal
+  // WITHOUT running the executor also settle the job now (single choke point
+  // in landAppDecisionTerminal): ignore choice (F — the multi-conflict card
+  // is a MAINSTREAM path), a chained conflict question that cannot land (G)
+  // and executor_unavailable (H).
+  // ---------------------------------------------------------------------------
+
+  it('追加3 F: the multi-conflict IGNORE choice lands the row done, items skipped, and releases the job', async () => {
+    const one = jobItem({ name: '甲.md', replaceAssetId: 'as-a', replaceExpectedRevision: 2 })
+    const two = jobItem({ name: '乙.md', replaceAssetId: 'as-b', replaceExpectedRevision: 5 })
+    const decision = makeDecision({
+      kind: 'file_conflict',
+      allowedOptionIds: [...APP_DECISION_FILE_CONFLICT_MULTI_OPTIONS],
+      conflicts: [
+        { name: '甲.md', assetId: 'as-a', revision: 2 },
+        { name: '乙.md', assetId: 'as-b', revision: 5 },
+      ],
+      manifest: { kind: 'file_batch', name: '甲.md', fileCount: 2, totalBytes: 20, sampleNames: ['甲.md', '乙.md'] },
+    })
+    registerTokenFor(decision, [
+      manifestItem({ name: '甲.md', replaceAssetId: 'as-a', replaceExpectedRevision: 2 }),
+      manifestItem({ name: '乙.md', replaceAssetId: 'as-b', replaceExpectedRevision: 5 }),
+    ])
+    const job = makeJob([one, two], decision.transferId)
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'ignore session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    managed.messages = [toolMsg] as never
+    managed.messagesLoaded = true
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+    const requestId = sm.getPendingQuestion(SESSION_ID)!.requestId
+
+    // The ignore branch needs a non-null executor deps seam (it never RUNS
+    // the pass — the stub only crosses the null check).
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' } as never
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'ignore'))
+    expect(result).toEqual({ status: 'accepted' })
+
+    // The row lands done (nothing failed), the items are skipped…
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('done')
+    expect(one.status).toBe('skipped')
+    expect(two.status).toBe('skipped')
+    // …and the job is RELEASED — before the fix it sat `running` until the
+    // 24h TTL on this mainstream path.
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    expect(job.state).toBe('terminal')
+    expect(job.terminalStatus).toBe('done')
+  })
+
+  it('追加3 G: a chained conflict question that cannot land releases the job (row cancelled)', async () => {
+    const conflictOne = jobItem({ name: '甲.md', replaceAssetId: 'as-a', replaceExpectedRevision: 2 })
+    const conflictTwo = jobItem({ name: '乙.md', replaceAssetId: 'as-b', replaceExpectedRevision: 5 })
+    const decision = makeDecision()
+    // The token manifest holds ONLY conflict items — the 'upload' answer has
+    // nothing decided to upload, and the chained question must land next.
+    registerTokenFor(decision, [
+      manifestItem({ name: '甲.md', replaceAssetId: 'as-a', replaceExpectedRevision: 2 }),
+      manifestItem({ name: '乙.md', replaceAssetId: 'as-b', replaceExpectedRevision: 5 }),
+    ])
+    const job = makeJob([conflictOne, conflictTwo], decision.transferId)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'chain session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+
+    // OCCUPY the question slot: the chained conflict question will refuse
+    // (Gate3) and the branch lands the row cancelled instead. The chain
+    // pre-pass needs a non-null executor deps seam (it never RUNS — the
+    // decided set is empty; the stub only crosses the null check).
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' } as never
+    const token = getUploadDecisionToken(decision.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })!
+    ;(managed as unknown as { pendingQuestion: unknown }).pendingQuestion = {
+      requestId: 'q-fake-occupant',
+      sessionId: SESSION_ID,
+      createdAt: Date.now(),
+      questions: [],
+      invocationSource: 'internal',
+    }
+    // The CHAIN orchestration (confirm answer 'upload' with an all-conflict
+    // manifest): empty decided set → terminal land; the chained question then
+    // refuses on the occupied slot → the row lands cancelled.
+    await (sm as unknown as {
+      continueUploadDecisionAfterAnswer: (s: string, t: unknown, c: string) => Promise<void>
+    }).continueUploadDecisionAfterAnswer(SESSION_ID, token, 'upload')
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = null
+
+    expect(conflictOne.status).toBe('cancelled')
+    expect(conflictTwo.status).toBe('cancelled')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    expect(job.state).toBe('terminal')
+  })
+
+  it('追加3 H: executor_unavailable lands the row failed AND releases the job', async () => {
+    // The F2 describe wires NO projectContextFacadeDeps — the executor seam
+    // is absent, exactly the executor_unavailable branch.
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, toolMsg, requestId } = await seedConfirm([decided])
+
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'upload'))
+    expect(result).toEqual({ status: 'accepted' })
+
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('failed')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    const job = getChatTransferJobByTransferId(decision.transferId)!
+    expect(job.state).toBe('terminal')
+    expect(job.terminalStatus).toBe('failed')
+  })
+  it('追加3: an answer whose token vanishes between commit and consume lands the row expired and releases the job', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, toolMsg, requestId } = await seedConfirm([decided])
+
+    // The token disappears in the window between the durable commit and the
+    // one-shot consume (simulated at the consume seam).
+    const smAny = sm as unknown as { consumeAnyAppDecisionToken: unknown }
+    const realConsume = smAny.consumeAnyAppDecisionToken
+    smAny.consumeAnyAppDecisionToken = () => null
+    try {
+      const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'upload'))
+      expect(result).toEqual({ status: 'accepted' })
+      // The row landed EXPIRED (not stuck `executing`)…
+      expect(markerStatusOf(toolMsg.toolResult)).toBe('expired')
+      // …and the job was released by the leak-C settle inside the expiry.
+      expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+      expect(getChatTransferJobByTransferId(decision.transferId)!.state).toBe('terminal')
+      expect(decided.status).toBe('cancelled')
+    } finally {
+      delete smAny.consumeAnyAppDecisionToken
+    }
+  })
+  // ---------------------------------------------------------------------------
+  // 增量复审 P2 — the hydration sweep's abandonment is bound to the
+  // hydrating session. Branch creation copies the source session's messages
+  // up to the branch point (including a still-awaiting upload marker) and
+  // hydrates them on load; the token stays bound to the SOURCE session, so
+  // the sweep's scope check always fails THERE. Without the session binding
+  // the unbound lookup abandoned the SOURCE session's live upload job —
+  // its confirm card and token kept hanging while the job was already
+  // terminal, and answering「上传」uploaded 0 files and landed cancelled.
+  // ---------------------------------------------------------------------------
+
+  it('追加3 增量 P2: branching off a pending-upload row does NOT abandon the SOURCE session job; the source answer still uploads', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, toolMsg, requestId, managed } = await seedConfirm([decided])
+    const sourceJob = getChatTransferJobByTransferId(decision.transferId)!
+    expect(sourceJob.state).toBe('running')
+
+    // Create the branch's on-disk session as a COPY of the source's
+    // persisted messages (what createSession's branch copy produces): it
+    // carries the still-awaiting upload marker.
+    const storeRoot = join(tmpRoot, 'project-sessions', PROJECT_ID)
+    const branchId = 'sess-branch-of-upload'
+    mkdirSync(dirname(getSessionFilePath(storeRoot, branchId)), { recursive: true })
+    const { copyFileSync } = await import('node:fs')
+    copyFileSync(getSessionFilePath(storeRoot, SESSION_ID), getSessionFilePath(storeRoot, branchId))
+    const branchManaged = createManagedSession(
+      { id: branchId, name: 'branch of upload session', accountId: ACCOUNT_ID, createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    // createSession seeds branches with messagesLoaded=false — the load
+    // (and its sweep) happens lazily on the first messages access.
+    expect(branchManaged.messagesLoaded).toBe(false)
+
+    // The production path: ensureMessagesLoaded → loadMessagesFromDisk →
+    // the orphaned-marker sweep.
+    await (sm as unknown as {
+      ensureMessagesLoaded: (m: unknown) => Promise<void>
+    }).ensureMessagesLoaded(branchManaged)
+
+    // P2: the sweep expired the BRANCH's copied marker, but the SOURCE
+    // session's live job must be untouched (same transferId, OTHER session).
+    expect(sourceJob.state).toBe('running')
+    expect(decided.status).toBe('pending')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).not.toBeNull()
+
+    // And the source session's answer STILL uploads: stub the executor pass
+    // (the marker row lands done with 1 upload)…
+    ;(sm as unknown as { projectContextFacadeDeps: unknown }).projectContextFacadeDeps = { stub: 'deps' } as never
+    const uploaded: string[] = []
+    ;(sm as unknown as {
+      runTokenBoundUploadPass: (
+        deps: unknown,
+        job: unknown,
+        onlyIds: ReadonlySet<string>,
+        mode: 'create' | 'replace',
+        emitProgress: (e: unknown) => void,
+      ) => Promise<'done' | 'partial' | 'failed' | 'cancelled'>
+    }).runTokenBoundUploadPass = async (_deps, jobArg, onlyIds, _mode, _emitProgress) => {
+      const typedJob = jobArg as ChatTransferJob
+      for (const item of typedJob.items) {
+        if (onlyIds.has(item.id)) {
+          uploaded.push(item.name)
+          item.status = 'done'
+          item.assetId = `as-${item.name}`
+          item.version = 1
+        }
+      }
+      return 'done'
+    }
+
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'upload'))
+    expect(result).toEqual({ status: 'accepted' })
+    await waitFor(() => markerStatusOf(toolMsg.toolResult) === 'done')
+
+    // …one file uploaded, the row done, the job released.
+    expect(uploaded).toEqual(['报告.md'])
+    expect(markerStatusOf(toolMsg.toolResult)).toBe('done')
+    expect(decided.status).toBe('done')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
   })
 })

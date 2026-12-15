@@ -15,6 +15,7 @@ import {
 import {
   beginChatTransferCancel,
   beginChatTransferRetry,
+  getRunningChatTransferJobForSession,
   registerChatTransferJob,
   resetChatTransferRegistryForTests,
   type ChatTransferItem,
@@ -328,5 +329,33 @@ describe('POO-332 T4: the pass scope + the progress toolUseId (D7 #5)', () => {
     const terminalEvent = events[events.length - 1]!
     expect(terminalEvent.isTerminal).toBe(true)
     expect(terminalEvent.rows?.find(row => row.n === 'big.md')?.b).toBeUndefined()
+  })
+
+  it('POO-373 (追加3 + 增量复审 P3-2): a throwing progress observer still lands the job terminal — EXCEPTION exit reads settledJobTerminalStatus (cancelled here), NORMAL exit keeps the terminalStatusOf wording', async () => {
+    const { hooks, uploads } = makeHooks({
+      emitProgress: () => {
+        throw new Error('progress sink exploded')
+      },
+    })
+    const job = makeJob([makeItem({ name: 'a.md', sourcePath: '/a.md' })])
+
+    // The observer error surfaces to the caller…
+    await expect(runChatTransferJob(job, hooks)).rejects.toThrow('progress sink exploded')
+    // …but the executor's closing section ran under the exception. The
+    // observer exploded at the FIRST forced transition — before any upload
+    // started — yet the already-marked `uploading` item has no executor
+    // left, so it lands cancelled and the job goes terminal: no running
+    // residue holds the session mutex.
+    expect(uploads).toEqual([])
+    expect(job.state).toBe('terminal')
+    // EXCEPTION exit wording (P3-2): no done and no failed rows →
+    // settledJobTerminalStatus answers `cancelled` (the old shape answered
+    // `done` with every row cancelled and pushed an isTerminal done:0
+    // frame). The NORMAL exit keeps the terminalStatusOf wording (a fully
+    // skipped pass still reads `done`, pinned by the empty-manifest facade
+    // case).
+    expect(job.terminalStatus).toBe('cancelled')
+    expect(job.items[0]?.status).toBe('cancelled')
+    expect(getRunningChatTransferJobForSession(JOB_SCOPE.sessionId)).toBeNull()
   })
 })
