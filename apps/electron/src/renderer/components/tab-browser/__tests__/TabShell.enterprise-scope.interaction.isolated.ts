@@ -5,7 +5,7 @@ import { getDefaultStore } from 'jotai'
 import { I18nextProvider } from 'react-i18next'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
 import { activeTabIdAtom, committedSpaceKindAtom, openTabsAtom } from '@/atoms/tab-browser'
-import { HOME_TAB_ID, POLO_TAB, POLO_TAB_ID, projectTabId, type TabInstance } from '../../../../shared/tab-browser-types'
+import { HOME_TAB_ID, POLO_TAB, POLO_TAB_ID, SETTINGS_TAB_ID, projectTabId, type TabInstance } from '../../../../shared/tab-browser-types'
 
 GlobalRegistrator.register()
 setupI18n()
@@ -168,14 +168,22 @@ it('POO-269 D9 (R6): ⌘2 walks the VISIBLE strip in a personal committed space 
   expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
 })
 
-it('C4 (X1): switching tabs closes the shell global settings surface', async () => {
+it('C4 (X1): switching tabs keeps the settings tab in the strip and re-highlighting it on return', async () => {
   await mountShell()
 
+  // POO-392: opening settings activates the singleton settings tab…
   await act(async () => { openGlobalSettings('app') })
-  await screen.findByTestId('global-settings-surface')
+  await waitFor(() => expect(getDefaultStore().get(activeTabIdAtom)).toBe(SETTINGS_TAB_ID))
+  expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)).toBe(true)
 
+  // …switching away RETAINS it (no surface to close anymore)…
   await act(async () => { getDefaultStore().set(activeTabIdAtom, PROJECT_TAB.id) })
+  expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)).toBe(true)
 
-  await waitFor(() => expect(screen.queryByTestId('global-settings-surface')).toBeNull(), { timeout: 5000 })
-  expect(getDefaultStore().get(activeTabIdAtom)).toBe(PROJECT_TAB.id)
+  // …and coming back re-highlights the same tab.
+  await act(async () => { getDefaultStore().set(activeTabIdAtom, SETTINGS_TAB_ID) })
+  expect(getDefaultStore().get(activeTabIdAtom)).toBe(SETTINGS_TAB_ID)
+  const stripTab = document.querySelector('[data-tab-id="settings"]')
+  expect(stripTab).toBeTruthy()
+  expect(stripTab?.getAttribute('data-active')).toBe('true')
 })

@@ -630,8 +630,9 @@ function AppShellContent({
     onMarkSessionUnread,
     onSessionStatusChange,
     onRenameSession,
-    onOpenSettings,
-    onOpenKeyboardShortcuts,
+  onOpenSettings,
+  onOpenSettingsToggle,
+  onOpenKeyboardShortcuts,
     onReset,
     onSendMessage,
     openNewChat,
@@ -1596,16 +1597,17 @@ function AppShellContent({
   useAction('app.newChat', () => handleNewChat())
   useAction('app.newChatInPanel', () => handleNewChat(true))
 
-  // Settings — POO-125: the shortcut toggles. Global settings live in the
-  // TabShell-level surface, which closes again when the same subpage is
-  // re-requested. A settings route still inside THIS tab (a restored route or
-  // history entry from an earlier build) hands the assistant view back first,
-  // so the shortcut never strands the user in a settings view.
+  // Settings — POO-125 / POO-392: the shortcut TOGGLES the singleton settings
+  // tab (⌘, with the tab already active hands the previous tab back). A
+  // settings route still inside THIS tab (a restored route or history entry
+  // from an earlier build) hands the assistant view back first, so the
+  // shortcut never strands the user in a settings view. Minimal hosts without
+  // the toggle entry degrade to the plain open semantics.
   useAction('app.settings', () => {
     if (isSettingsNavigation(navState)) {
       navigate(routes.view.allSessions())
     } else {
-      onOpenSettings()
+      (onOpenSettingsToggle ?? onOpenSettings)()
     }
   })
 

@@ -1,29 +1,28 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { useAtomValue, useStore } from 'jotai'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { TabContent } from './TabContent'
 import { TopBar } from '@/components/app-shell/TopBar'
-import { GlobalSettingsSurface } from '@/components/app-shell/GlobalSettingsSurface'
-import { rightPaneGlobalSettingsSuspendAtom } from '@/atoms/right-pane-suspension'
 import { useTabShell } from '@/context/TabShellContext'
 import { useNarrowViewport, WindowWidthGuard } from '@/components/product-space/WindowWidthGuard'
 import { useClientMaterialScope } from '@/lib/client-workbench-style'
-import { GLOBAL_SETTINGS_EVENT, NAVIGATE_EVENT, navigate, routes } from '@/lib/navigate'
+import { GLOBAL_SETTINGS_EVENT, NAVIGATE_EVENT } from '@/lib/navigate'
 import {
   getGlobalSettingsSubpageFromRoute,
   shouldSurfaceAssistantForNavigate,
 } from './settings-navigate'
-import {
-  DEFAULT_SETTINGS_SUBPAGE,
-  getSettingsPageScope,
-  type SettingsSubpage,
-} from '../../../shared/settings-registry'
+import { type SettingsSubpage } from '../../../shared/settings-registry'
 import {
   cycleVisibleTab,
   POLO_APP_DEFINITION,
   resolveTabShortcutTarget,
+  SETTINGS_TAB_ID,
 } from '../../../shared/tab-browser-types'
-import { committedSpaceKindAtom } from '@/atoms/tab-browser'
+import {
+  committedSpaceKindAtom,
+  lastNonSettingsTabIdAtom,
+  openSettingsTabAtom,
+} from '@/atoms/tab-browser'
 import { useWorkbenchReady } from '@/hooks/useWorkbenchReady'
 
 interface TabShellProps {
@@ -52,12 +51,7 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   // (null) keeps it.
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const projectSpace = committedSpaceKind !== null
-  // POO-125: the shell-level global (Polo-scope) settings surface. `null` is
-  // closed. Owned HERE — above every tab — so opening it never switches the
-  // active tab and never touches the assistant's route, and the explicit
-  // 返回 hands the previous surface back unchanged. The keyed TabShellProvider
-  // remount drops it on an account/ProductSpace switch.
-  const [globalSettingsSubpage, setGlobalSettingsSubpage] = useState<SettingsSubpage | null>(null)
+  const store = useStore()
   // POO-105 默认浅色微透材质（Spec §13.14）：宿主根承载材质标记与派生令牌，
   // 深色/未标记宿主保持既有不透明样式。放在窄窗判定之前，hook 顺序不受早退影响。
   useClientMaterialScope()
@@ -73,57 +67,18 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   // and narrow (<768px) viewports — the TopBar steps aside entirely (pure modal
   // workspace; macOS stoplight clearance and window dragging are owned by the
   // leftmost visible column's own header/padding via app-shell stoplight wiring).
-  // The guard keeps the surfaces that must keep the TopBar:
-  // - `globalSettingsSubpage !== null` (⌘,): GlobalSettingsSurface anchors at
-  //   `--content-top-offset` and owns a 返回 header — restoring the TopBar
-  //   keeps that header clear of the traffic lights;
-  // - Home / Polo / WebApp tabs always keep the unified workbench bar.
-  const hideProjectTopBar = activeTab.type === 'project' && globalSettingsSubpage === null
+  // Home / Polo / WebApp / Settings tabs always keep the unified workbench bar
+  // (POO-392: ⌘, on a frameless project tab switches TO the settings tab, so
+  // the TopBar restoring is just the ordinary active-tab decision).
+  const hideProjectTopBar = activeTab.type === 'project'
 
-  // Assistant-scope categories live in the assistant tab (their pages consume
-  // workspace-scoped providers), so a hand-off from the global surface closes
-  // it and lets the normal assistant-scope navigation take over.
-  const handleGlobalSettingsSubpageSelect = useCallback((subpage: SettingsSubpage) => {
-    if (getSettingsPageScope(subpage) === 'assistant') {
-      // POO-205 C4 (X1), POO-269 D9: assistant-scope categories do not exist
-      // in a committed space (no assistant surface to hand off to) — the
-      // entry is filtered from the list, so a click here is a defensive close
-      // only.
-      setGlobalSettingsSubpage(null)
-      if (projectSpace) return
-      openApp(POLO_APP_DEFINITION)
-      navigate(routes.view.settings(subpage))
-      return
-    }
-    setGlobalSettingsSubpage(subpage)
-  }, [openApp, projectSpace])
-
-  // POO-205 C4 (X1): the global settings surface belongs to ONE tab's
-  // context. Any tab change (click, ⌘-digit, ⌘⇧[ ], close, an entry-routing
-  // hand-off) closes it — a stale surface must never cover the next tab.
+  // POO-392: the toggle memory — remember the last non-settings tab so the
+  // ⌘, toggle can hand focus back to exactly the surface the user left.
   useEffect(() => {
-    setGlobalSettingsSubpage(null)
-  }, [activeTabId])
-
-  // POO-368 U2 复查 (P2-4): the shell-level global settings face is the
-  // FOURTH project sub-view overlay — while it is up (账户菜单 / ⌘, / 原生
-  // 菜单 entry) the right pane must suspend and fold instantly, exactly like
-  // the skills / prompts / settings-route overlays do (a live native view
-  // beside the settings face is the same 残留 bug class). The flag lives
-  // HERE (above every tab). FIX3 复查 (P1-5): it rides its OWN atom
-  // (`rightPaneGlobalSettingsSuspendAtom`, OR-ed into the summaries) —
-  // writing AppShell's `rightPaneProjectOverlaySuspendAtom` made the two
-  // mounted bridges clobber each other's fact with their cleanup resets
-  // (skills view open + settings opened/closed unfolded the pane). Each
-  // writer now asserts its fact on its own atom; the OR merge does the rest.
-  const store = useStore()
-  const globalSettingsSurfaceOpen = globalSettingsSubpage !== null
-  useEffect(() => {
-    store.set(rightPaneGlobalSettingsSuspendAtom, globalSettingsSurfaceOpen)
-    return () => {
-      store.set(rightPaneGlobalSettingsSuspendAtom, false)
+    if (activeTab.type !== 'settings') {
+      store.set(lastNonSettingsTabIdAtom, activeTabId)
     }
-  }, [globalSettingsSurfaceOpen, store])
+  }, [activeTab, activeTabId, store])
 
   useEffect(() => {
     const root = document.documentElement
@@ -147,12 +102,12 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
     // deep-link handler with closures over the previous scope's tabs.
     if (!isReady) return
     return window.electronAPI.onDeepLinkNavigate((nav) => {
-      // POO-125: a Polo-scope settings deep link (poloai://settings/...,
-      // including the "open in new window" entries) shows the shell-level
-      // global surface — it does not activate the assistant tab.
+      // POO-125 / POO-392: a Polo-scope settings deep link (poloai://settings/...,
+      // including the "open in new window" entries) opens the singleton
+      // settings tab — it does not activate the assistant tab.
       const poloSettingsSubpage = getGlobalSettingsSubpageFromRoute(nav.view)
       if (poloSettingsSubpage) {
-        setGlobalSettingsSubpage(poloSettingsSubpage)
+        store.set(openSettingsTabAtom, poloSettingsSubpage)
         return
       }
       if (nav.view || nav.action || nav.joinToken || nav.tabType === 'polo') {
@@ -166,30 +121,28 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
         if (poloTab) activateTab(poloTab.id)
       }
     })
-  }, [isReady, activateTab, openTabs, projectSpace])
+  }, [isReady, activateTab, openTabs, projectSpace, store])
 
   useEffect(() => {
-    // POO-103: the account menu, the Polo app menu, Cmd+, and the native
-    // Settings menu all dispatch from ABOVE NavigationProvider (the TopBar
-    // sits inside TabShell). POO-125: global (Polo-scope) settings requests
-    // open the shell-level surface here — same visibility contract as before,
-    // but without dragging the user into the assistant tab. Re-requesting the
-    // open subpage (Cmd+, again) closes it and hands the previous surface
-    // back. Assistant-scope settings and `action/new-session` still surface
-    // the Polo tab (openApp also restores a closed Polo tab).
+    // POO-103 / POO-392: the account menu, the Polo app menu, Cmd+, and the
+    // native Settings menu all dispatch from ABOVE NavigationProvider (the
+    // TopBar sits inside TabShell). Global (Polo-scope) settings requests
+    // open-or-focus the singleton settings tab here. The `toggle` intent
+    // (⌘, / native menu with the settings tab already active) hands focus
+    // back to the remembered non-settings tab; the plain `open` intent
+    // (account menu, error actions) always lands on the settings tab.
+    // Assistant-scope settings and `action/new-session` still surface the
+    // Polo tab (openApp also restores a closed Polo tab).
     if (!isReady) return
-    const openGlobalSettingsSubpage = (requested: SettingsSubpage | null) => {
-      const subpage = requested ?? DEFAULT_SETTINGS_SUBPAGE
-      setGlobalSettingsSubpage((prev) => (prev === subpage ? null : subpage))
-    }
     const handleNavigate = (event: Event) => {
       const route = (event as CustomEvent<{ route?: unknown }>).detail?.route
       // Fail-closed fallback: a stray Polo-scope settings route (a call site
-      // that still navigate()s instead of openGlobalSettings()) must produce a
-      // visible global surface, not a silent change inside the hidden Polo tab.
+      // that still navigate()s instead of openGlobalSettings()) must open the
+      // settings tab, not a silent change inside the hidden Polo tab.
+      // Navigation routing never toggles — it only activates.
       const poloSettingsSubpage = getGlobalSettingsSubpageFromRoute(route)
       if (poloSettingsSubpage) {
-        openGlobalSettingsSubpage(poloSettingsSubpage)
+        store.set(openSettingsTabAtom, poloSettingsSubpage)
         return
       }
       if (!shouldSurfaceAssistantForNavigate(route)) return
@@ -208,7 +161,17 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       openApp(POLO_APP_DEFINITION)
     }
     const handleGlobalSettings = (event: Event) => {
-      openGlobalSettingsSubpage((event as CustomEvent<{ subpage?: SettingsSubpage | null }>).detail?.subpage ?? null)
+      const detail = (event as CustomEvent<{ subpage?: SettingsSubpage | null; intent?: 'open' | 'toggle' }>).detail
+      const requested = detail?.subpage ?? null
+      const intent = detail?.intent ?? 'open'
+      // POO-392: the ⌘, toggle — with the settings tab already active, hand
+      // focus back to the remembered non-settings tab instead of re-focusing
+      // the settings tab.
+      if (intent === 'toggle' && activeTabId === SETTINGS_TAB_ID) {
+        activateTab(store.get(lastNonSettingsTabIdAtom))
+        return
+      }
+      store.set(openSettingsTabAtom, requested ?? undefined)
     }
     window.addEventListener(NAVIGATE_EVENT, handleNavigate)
     window.addEventListener(GLOBAL_SETTINGS_EVENT, handleGlobalSettings)
@@ -216,7 +179,7 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       window.removeEventListener(NAVIGATE_EVENT, handleNavigate)
       window.removeEventListener(GLOBAL_SETTINGS_EVENT, handleGlobalSettings)
     }
-  }, [isReady, openApp, activeTab, projectSpace])
+  }, [isReady, openApp, activeTab, activeTabId, activateTab, projectSpace, store])
 
   useEffect(() => {
     // Scope-neutral pre-hydration (Review R33/R34): keyboard shortcuts stay
@@ -307,16 +270,6 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
         renderPolo={renderPolo}
         onReauthenticateRequest={onReauthenticateRequest}
       />
-      {/* POO-125: the global (Polo-scope) settings surface. Mounted over the
-          active tab's content — the tab keeps its state underneath, and 返回
-          (or Cmd+, again) closes it, handing that surface back unchanged. */}
-      {globalSettingsSubpage !== null && (
-        <GlobalSettingsSurface
-          subpage={globalSettingsSubpage}
-          onSelectSubpage={handleGlobalSettingsSubpageSelect}
-          onClose={() => setGlobalSettingsSubpage(null)}
-        />
-      )}
     </div>
   )
 }

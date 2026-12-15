@@ -9,6 +9,7 @@ import { rightPaneSurfaceHiddenSuspendAtom } from '@/atoms/right-pane-suspension
 import { WebAppView } from './WebAppView'
 import { PaymentCenterView } from './PaymentCenterView'
 import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
+import { SettingsTabContent } from './SettingsTabContent'
 import { useTabShell } from '@/context/TabShellContext'
 import type { TabInstance } from '../../../shared/tab-browser-types'
 
@@ -118,6 +119,11 @@ export function TabContent({ renderPolo, onReauthenticateRequest }: TabContentPr
           </div>
 
           {activeType === 'home' && <ClientHomeSurface onReauthenticateRequest={onReauthenticateRequest} />}
+
+          {/* POO-392: the singleton settings tab body. Not a polo/project
+          surface — the right-pane suspension below already folds the pane for
+          it through the surface-hidden source. */}
+          {activeType === 'settings' && <SettingsTabContent />}
 
           {[...openTabs, ...backgroundTabs]
             .filter((tab) => tab.type === 'webapp')

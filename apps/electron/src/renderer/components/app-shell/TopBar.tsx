@@ -118,6 +118,11 @@ function TabIcon({ tab }: { tab: TabInstance }) {
   if (tab.type === "project") {
     return <Icons.FolderOpen className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
   }
+  // POO-392: the settings tab shows the same gear the 设置 menu entries use —
+  // never the web page globe fallback.
+  if (tab.type === "settings") {
+    return <Icons.Settings className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
+  }
   return <Icons.Globe2 className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
 }
 

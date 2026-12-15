@@ -2381,8 +2381,11 @@ export default function App() {
     const unsubNewChat = window.electronAPI.onMenuNewChat(() => {
       setMenuNewChatTrigger(n => n + 1)
     })
+    // POO-392: the native menu Settings entry (⌘, semantics) TOGGLES the
+    // singleton settings tab — with it already active the previous tab comes
+    // back; otherwise it opens on the tab's current category.
     const unsubSettings = window.electronAPI.onMenuOpenSettings(() => {
-      handleOpenSettings()
+      openGlobalSettings(null, 'toggle')
     })
     const unsubShortcuts = window.electronAPI.onMenuKeyboardShortcuts(() => {
       openGlobalSettings('shortcuts')
@@ -3677,12 +3680,20 @@ export default function App() {
     t,
   })
 
-  // Cmd+, / account-menu entry → Polo-scope settings (client shell), landing
-  // on the app category. POO-125: a GLOBAL entry — it opens the shell-level
-  // surface without switching tabs or touching the assistant's route. The
+  // Account-menu entry → Polo-scope settings (client shell), landing on the
+  // app category. POO-125 / POO-392: a GLOBAL entry — it opens the singleton
+  // settings tab ('open' intent: always lands on the tab, never toggles back).
+  // The ⌘, / native-menu toggle rides onOpenSettingsToggle below. The
   // assistant sidebar entry is the assistant-scope path.
   const handleOpenSettings = useCallback(() => {
     openGlobalSettings(DEFAULT_SETTINGS_SUBPAGE)
+  }, [])
+
+  // ⌘, / app.settings action / native menu → toggle semantics (POO-392): with
+  // the settings tab already active the remembered non-settings tab comes
+  // back; otherwise the settings tab opens on its current category.
+  const handleOpenSettingsToggle = useCallback(() => {
+    openGlobalSettings(null, 'toggle')
   }, [])
 
   const handleOpenKeyboardShortcuts = useCallback(() => {
@@ -3963,6 +3974,7 @@ export default function App() {
     onRefreshWorkspaces: handleRefreshWorkspaces,
     // App actions
     onOpenSettings: handleOpenSettings,
+    onOpenSettingsToggle: handleOpenSettingsToggle,
     onOpenKeyboardShortcuts: handleOpenKeyboardShortcuts,
     onReset: handleReset,
     // Session options

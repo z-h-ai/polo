@@ -2,7 +2,7 @@ export type AppDefinitionType = 'builtin' | 'webapp'
 // POO-205 Spec §10: a project tab IS the project's assistant workspace —
 // its title is the project name, so the user always knows which project
 // they are talking in. One open project = one tab; several projects coexist.
-export type TabInstanceType = 'home' | 'polo' | 'webapp' | 'project'
+export type TabInstanceType = 'home' | 'polo' | 'webapp' | 'project' | 'settings'
 
 /**
  * POO-326 U5: the embedded admin console tab kinds. `create-enterprise`
@@ -155,6 +155,22 @@ export const POLO_TAB: TabInstance = {
   appId: POLO_APP_ID,
   type: 'polo',
   title: 'Polo 助手',
+}
+
+/**
+ * POO-392: stable singleton id and instance of the global settings tab
+ * (「设置」). ONE tab for the whole window — opening again focuses the
+ * existing tab and only re-points its subpage. The tab NEVER persists: its
+ * whole state is the selected subpage (an atom), so restore drops it and the
+ * persistence write filters it out.
+ */
+export const SETTINGS_TAB_ID = 'settings'
+
+export const SETTINGS_TAB: TabInstance = {
+  id: SETTINGS_TAB_ID,
+  appId: SETTINGS_TAB_ID,
+  type: 'settings',
+  title: '设置',
 }
 
 /** Stable tab id for a project tab — re-entering the same project focuses

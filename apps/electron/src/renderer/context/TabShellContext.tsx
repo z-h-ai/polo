@@ -22,6 +22,7 @@ import {
   PAYMENT_CENTER_TAB_ID,
   POLO_TAB,
   POLO_TAB_ID,
+  SETTINGS_TAB_ID,
   normalizeInstalledApps,
   type AppDefinition,
   type TabInstance,
@@ -153,11 +154,20 @@ function isRestorableTab(tab: TabInstance): boolean {
   return tab.adminConsole?.kind !== 'create-enterprise'
 }
 
-function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance[] {
+/**
+ * POO-392: snapshot → restored strip. Exported pure so the settings-tab drop
+ * rule below is unit-testable without mounting the provider.
+ */
+export function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance[] {
   const appIds = new Set(apps.map((app) => app.id))
   // POO-205: the retired KB tab type fails the `webapp` check and
   // is silently dropped, so legacy persisted snapshots never restore it.
   const restored = rawTabs.filter((tab) => {
+    // POO-392: the settings tab is a single-instance, non-persisted tab —
+    // a legacy snapshot (or a hand-edited localStorage) must never resurrect
+    // it. Both the type and the constant id are matched so a pre-POO-392
+    // snapshot that carried either shape is dropped.
+    if (tab.type === 'settings' || tab.id === SETTINGS_TAB_ID) return false
     if (tab.id === POLO_TAB_ID || tab.type === 'polo') return true
     // POO-205 §10: project tabs persist (title refreshes from the projects
     // list when the user re-enters; a stale title for a DELETED project is
@@ -301,6 +311,10 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
           // POO-326 U5 (rule 11): the create-enterprise console tab is never
           // written — any failure mid-write can never park it on disk.
           .filter(isRestorableTab)
+          // POO-392: the settings tab is a single-instance, non-persisted tab
+          // (its whole state is the settingsTabSubpageAtom) — it is never
+          // written, so a restart always lands without it.
+          .filter(tab => tab.type !== 'settings')
           .map(stripEmbeddedTabEphemeralState),
         storageScope,
       )

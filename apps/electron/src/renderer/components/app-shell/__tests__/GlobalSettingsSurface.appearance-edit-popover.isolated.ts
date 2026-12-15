@@ -3,7 +3,6 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
 import { Component, createElement, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
-import { Provider as JotaiProvider } from 'jotai'
 
 GlobalRegistrator.register()
 setupI18n()
@@ -61,7 +60,10 @@ const { cleanup, render, waitFor } = await import('@testing-library/react')
 const { PlatformProvider, TooltipProvider } = await import('@polo-ai/ui')
 const { AppShellProvider } = await import('@/context/AppShellContext')
 type AppShellContextType = import('@/context/AppShellContext').AppShellContextType
-const { GlobalSettingsSurface } = await import('../GlobalSettingsSurface')
+const { TabShellContext } = await import('@/context/TabShellContext')
+const { getDefaultStore } = await import('jotai')
+const { settingsTabSubpageAtom } = await import('@/atoms/tab-browser')
+const { SettingsTabContent } = await import('../../tab-browser/SettingsTabContent')
 
 /** Records what the root Sentry boundary would have caught in production. */
 class RecordingBoundary extends Component<{ children: ReactNode }, { crashed: boolean }> {
@@ -89,24 +91,31 @@ const shellValue = {
 } as unknown as AppShellContextType
 
 function renderSurface() {
-  const surface = createElement(GlobalSettingsSurface, {
-    subpage: 'appearance',
-    onSelectSubpage: () => {},
-    onClose: () => {},
-  }) as ReactElement
-  // Same App.tsx layer order the surface mounts under in production:
+  // POO-392: the surface is the singleton settings tab's body now — the
+  // category rides settingsTabSubpageAtom instead of props, and the assistant
+  // hand-off reads TabShellContext (mocked minimal: only openApp is consumed
+  // here). NO jotai <Provider>: the tree reads the DEFAULT store, which is
+  // what the atom is preset on below.
+  getDefaultStore().set(settingsTabSubpageAtom, 'appearance')
+  const surface = createElement(SettingsTabContent) as ReactElement
+  // Same App.tsx layer order the tab body mounts under in production:
   // Platform → Tooltip → AppShell. Deliberately NO EscapeInterruptProvider
-  // here — TabShell does not provide one either (that is the bug).
+  // here — the provider under test is the one SettingsTabContent mounts
+  // itself (that is the POO-258 contract).
   return render(
     createElement(RecordingBoundary, {
-      children: createElement(JotaiProvider, {
-        children: createElement(I18nextProvider, {
-          i18n,
-          children: createElement(PlatformProvider, {
-            actions: { onOpenFile: async () => {}, onOpenUrl: async () => {} } as never,
-            children: createElement(TooltipProvider, {
-              delayDuration: 0,
-              children: createElement(AppShellProvider, { value: shellValue, children: surface }),
+      children: createElement(I18nextProvider, {
+        i18n,
+        children: createElement(PlatformProvider, {
+          actions: { onOpenFile: async () => {}, onOpenUrl: async () => {} } as never,
+          children: createElement(TooltipProvider, {
+            delayDuration: 0,
+            children: createElement(AppShellProvider, {
+              value: shellValue,
+              children: createElement(TabShellContext.Provider, {
+                value: { openApp: () => {} } as never,
+                children: surface,
+              }),
             }),
           }),
         }),
@@ -119,17 +128,19 @@ afterEach(() => {
   cleanup()
   caught.length = 0
   electronApiCalls.length = 0
+  getDefaultStore().set(settingsTabSubpageAtom, 'app')
 })
 
 /**
- * POO-258: the Polo-scope settings surface is mounted by TabShell OUTSIDE the
- * AppShell subtree, so it does not inherit AppShell's EscapeInterruptProvider.
- * The appearance page's tool-icons section mounts a real EditPopover once the
- * tool-icons.json path resolves, and EditPopover calls useEscapeInterrupt()
- * during render. Without a provider in the surface that throws straight to the
- * root Sentry boundary — "出了点问题 / 请重启应用" on every open of 外观.
+ * POO-258 (kept for the POO-392 settings tab): the settings tab body mounts
+ * its OWN EscapeInterruptProvider — the TabContent subtree does not inherit
+ * AppShell's. The appearance page's tool-icons section mounts a real
+ * EditPopover once the tool-icons.json path resolves, and EditPopover calls
+ * useEscapeInterrupt() during render. Without the self-provided provider that
+ * throws straight to the root Sentry boundary — "出了点问题 / 请重启应用" on
+ * every open of 外观.
  */
-describe('GlobalSettingsSurface appearance page (POO-258)', () => {
+describe('SettingsTabContent appearance page (POO-258)', () => {
   it('keeps rendering after the tool-icons EditPopover mounts', async () => {
     renderSurface()
 

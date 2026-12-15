@@ -13,12 +13,25 @@ import type { ResolveLaunchResponse } from '@polo-ai/shared/product-spaces'
 import { openTabsAtom } from '@/atoms/tab-browser'
 if (typeof window === 'undefined') GlobalRegistrator.register()
 setupI18n()
+// POO-392: the settings-pages graph (statically hosted by TabContent's
+// settings tab body) reads electronAPI at MODULE scope (e.g.
+// SessionFilesSection's isWebMode). The per-test stub below installs later —
+// seed a minimal read surface before the renderer module graph loads.
+;(window as unknown as { electronAPI: Record<string, unknown> }).electronAPI = {
+  getRuntimeEnvironment: () => 'electron',
+}
 mock.module('@/components/circles/ClientHomeRouter', () => ({ ClientHomeRouter: () => createElement('div', null, 'home') }))
 mock.module('@/context/MemberCircleResourceContext', () => ({ MemberCircleResourceProvider: ({ children }: { children: React.ReactNode }) => children }))
 // Bun does not execute Vite import.meta.glob in the theme loader. POO-259:
 // TabContent now also imports PaymentCenterView (→ useOptionalTheme), so the
 // mock must be registered before that transitive import resolves.
-mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+// POO-392: TabContent now also statically hosts the settings tab body
+// (settings-pages → EditPopover → Markdown), which pulls the pdf worker the
+// plain bun runner cannot resolve, and AppearanceSettingsPage reads useTheme.
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined, useTheme: () => null }))
 const { TabShellProvider, useTabShell } = await import('../TabShellContext')
 const { TabContent } = await import('@/components/tab-browser/TabContent')
 const { render, cleanup, fireEvent, waitFor, act, within } = await import('@testing-library/react')

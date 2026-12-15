@@ -39,6 +39,14 @@ if (typeof window === 'undefined') {
 }
 setupI18n()
 
+// POO-392: TabContent now statically hosts the settings tab body
+// (SettingsTabContent → settings-pages → EditPopover → Markdown), which pulls
+// the pdf worker — the plain bun runner has no Vite asset pipeline for its
+// `?url` import. Same stub the other TabShell harnesses carry.
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+
 // The bridges TabShellProvider mounts are irrelevant here — stub them so the
 // reduced tree never reaches their electronAPI surfaces.
 mock.module('@/components/tab-browser/ProductSpaceAppLaunchBridge', () => ({
@@ -56,14 +64,25 @@ mock.module('@/components/tab-browser/GenUiCardRegistryBridge', () => ({
 mock.module('@/components/tab-browser/GenUiCanvasBridge', () => ({
   GenUiCanvasBridge: () => null,
 }))
+// POO-392: the settings tab body (statically hosted by TabContent) pulls the
+// whole settings-pages graph, whose modules read MORE projects-bus exports
+// than the reduced tree below. Spread the real (tiny, side-effect-free) bus
+// and keep the harness's stubs on top, instead of hand-listing the export
+// surface — a missing export here was a SyntaxError between tests.
+const projectsBusActual = await import('@/components/projects/projects-bus')
 mock.module('@/components/projects/projects-bus', () => ({
+  ...projectsBusActual,
   activeProjectRefOf: () => null,
   clearActiveProjectIfStale: () => {},
   getActiveProjectRaw: () => null,
   setActiveProject: () => {},
   subscribeProjectDirectory: () => () => {},
 }))
+// Same treatment for the reconcile module: the settings-pages graph reads
+// more exports than the reduced tree stubs.
+const reconcileActual = await import('@/components/projects/reconcile')
 mock.module('@/components/projects/reconcile', () => ({
+  ...reconcileActual,
   closeProjectTabForLostProject: () => {},
 }))
 
@@ -81,12 +100,20 @@ mock.module('@/context/MemberCatalogContext', () => ({
 }))
 mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
+  // POO-392: the settings tab body statically pulls the settings pages
+  // (AppearanceSettingsPage reads useTheme at import time). The pages never
+  // render in this harness — only the export surface must exist.
+  useTheme: () => null,
 }))
 
 Object.defineProperty(window, 'electronAPI', {
   configurable: true,
   value: {
     getTabBrowserApps: async () => [],
+    // POO-392: the settings-pages graph (statically pulled by TabContent's
+    // settings tab body) probes the runtime env at render time. Never
+    // rendered in this harness — a stable answer is enough.
+    getRuntimeEnvironment: () => 'electron',
   },
 })
 

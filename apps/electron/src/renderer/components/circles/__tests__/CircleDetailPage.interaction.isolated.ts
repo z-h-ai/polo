@@ -15,7 +15,22 @@ import type { CircleReturnCandidate, CircleReturnPendingState } from '@polo-ai/s
 import type { ClientPageRoute } from '@/context/ClientPageContext'
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
-mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+// POO-392: the settings tab body (statically hosted by TabContent) pulls the
+// settings-pages graph, whose AppearanceSettingsPage reads useTheme at import
+// time — the pages never render in this harness, only the surface must exist.
+mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined, useTheme: () => null }))
+// POO-392 (same reason): the stub keeps the real page registry (EditPopover →
+// Markdown → pdf worker, messaging svg assets) out of this harness's module
+// graph — the plain bun runner cannot resolve either.
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+mock.module('@/pages/settings/settings-pages', () => ({
+  getSettingsPageComponent: () => {
+    const Stub = () => createElement('div', { 'data-testid': 'settings-page-stub' })
+    return Stub
+  },
+}))
 
 
 // -------------------------------------------------------------------------
@@ -32,6 +47,13 @@ mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined
 
 GlobalRegistrator.register()
 setupI18n()
+// POO-392: the settings-pages graph (statically hosted by TabContent's
+// settings tab body) reads electronAPI at MODULE scope (e.g.
+// SessionFilesSection's isWebMode). installBridge() only runs in beforeEach —
+// seed a minimal read surface before the renderer module graph loads below.
+;(window as unknown as { electronAPI: Record<string, unknown> }).electronAPI = {
+  getRuntimeEnvironment: () => 'electron',
+}
 
 const toastErrorSpy = jest.fn()
 const toastSuccessSpy = jest.fn()

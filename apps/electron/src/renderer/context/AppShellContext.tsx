@@ -240,6 +240,14 @@ export interface AppShellContextType {
 
   // App actions
   onOpenSettings: () => void
+  /**
+   * POO-392: the ⌘, / app.settings / native-menu entry with TOGGLE semantics
+   * — with the singleton settings tab already active it hands focus back to
+   * the remembered non-settings tab. Optional so existing context mocks
+   * compile untouched; AppShell falls back to `onOpenSettings` (open
+   * semantics) when a minimal host does not provide it.
+   */
+  onOpenSettingsToggle?: () => void
   onOpenKeyboardShortcuts: () => void
   onReset: () => void
 
