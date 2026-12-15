@@ -1973,7 +1973,11 @@ const T = {
   tabFiles: '[data-testid="pc-tab-files"]',
   // POO-328: the facts pane is gone (merged into the files page) — the type
   // filter's 事实源文件 owns the retired pc-factsource-filter wire param.
+  // POO-368 rule 07 + 修复批六 (P1-6): the 事实源文件 kind chip is RETIRED —
+  // the second-level 「仅看事实源」 toggle (pc-filter-factsonly) owns that
+  // wire now (same driver as poo261 PF-17).
   kindOf: (kind: string) => `[data-testid="pc-kind-filter-${kind}"]`,
+  factSourceOnly: '[data-testid="pc-filter-factsonly"]',
   trashKindFiles: '[data-testid="pc-trash-kind-files"]',
   bookmarkOf: (assetId: string) => `[data-testid="pc-asset-bookmark-${assetId}"]`,
   library: '[data-testid="pc-library"]',
@@ -2390,9 +2394,10 @@ async function scenarioTabLoop() {
   check('[S2] 文件 tab 打开出现资产行', true)
   await capture('s2-files-open')
 
-  // POO-328: the facts page merged into files — the 事实源文件 type filter
-  // shows the fact-source FILES (as-req-doc's current version is confirmed).
-  await js<boolean>(`window.__poo196.click('${T.kindOf('factsource')}')`)
+  // POO-328: the facts page merged into files — the second-level 「仅看事实源」
+  // toggle (POO-368 rule 07; the retired 事实源文件 chip's wire param, driven
+  // like poo261 PF-17) shows the fact-source FILES (as-req-doc is confirmed).
+  await js<boolean>(`window.__poo196.click('${T.factSourceOnly}')`)
   await delay(500)
   await until(async () => (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 1, 10000)
   const factSourceOnlyRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-fact-row-"]')`)
@@ -2656,9 +2661,9 @@ async function scenarioRowActionsAndPins() {
   check('[S5] 书签标记 toast=「已设为事实源」', confirmedToastSeen, { toastNow: (await toastText()).slice(0, 120) })
   await capture('s5-bookmark-marked')
 
-  // 类型筛选「事实源文件」回路（POO-328：接棒「只看事实源」，wire=
+  // 「仅看事实源」回路（POO-368 rule 07 接棒已退役的事实源文件 chip，wire=
   // factSource=true）：as-req-doc（基线已标记）+ 刚标记的 as-design-home ≥2 行。
-  await js<boolean>(`window.__poo196.click('${T.kindOf('factsource')}')`)
+  await js<boolean>(`window.__poo196.click('${T.factSourceOnly}')`)
   await delay(700)
   const factSourceRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)
   check('[S5] 事实源文件类型只留已标记行', factSourceRows >= 2, { factSourceRows })
@@ -4723,7 +4728,8 @@ async function scenarioCreateLoops() {
     'projectContext.statusFilter.available': '已就绪',
     'projectContext.statusFilter.processing': '正在准备',
     'projectContext.statusFilter.failed': '处理失败',
-    'projectContext.kindFilter.factSourceFiles': '事实源文件',
+    // 修复批六 (P1-6): the `projectContext.kindFilter.factSourceFiles` pin is
+    // gone — the key was deleted (修复批五) with the retired chip.
     'projectContext.row.storeOnly': '仅存储',
     'projectContext.share.sourceNote': '来自对话：{{title}}',
     'project.entry.historyFailed': '无法读取项目对话，请重新加载',

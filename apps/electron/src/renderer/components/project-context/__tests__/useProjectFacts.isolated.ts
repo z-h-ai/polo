@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, jest } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import * as React from 'react'
 
@@ -7,13 +7,15 @@ import * as React from 'react'
  * debounced search, segment/view switches, cursor pagination (加载更多),
  * the manual refresh, and the active-view light poll (archived/trash stay
  * quiet; the poll gives up after repeated failures).
+ * POO-368 U4: the module-level SWR cache survives unmounts by design, so
+ * every case resets it first (each case below assumes a cold cache).
  */
 
 GlobalRegistrator.register()
 
 const { cleanup, render, act, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
-const { useProjectFacts, PC_FACTS_POLL_MS } = await import('../useProjectFacts')
+const { useProjectFacts, PC_FACTS_POLL_MS, __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
 
 const SCOPE = { workspaceId: 'ws-facts', productSpaceId: 'ps-1', projectId: 'pj-1' }
 
@@ -63,9 +65,10 @@ interface FactsHarness {
   calls: number
 }
 
-function mountFactsHarness(options: Partial<FactsHarness> = {}, hookOverrides: Partial<{ enabled: boolean; initialView: 'active' | 'archived' | 'trash'; initialKind: 'all' | 'entries' | 'files' }> = {}) {
+function mountFactsHarness(options: Partial<FactsHarness & { /** Full-control wire: when given, it answers INSTEAD of the default script (after the call is counted). */ wire: (input: Record<string, unknown>) => Promise<Record<string, unknown>> }> = {}, hookOverrides: Partial<{ enabled: boolean; initialView: 'active' | 'archived' | 'trash'; initialKind: 'all' | 'entries' | 'files' }> = {}) {
   const firstPage = { items: [entryItem('e-1'), assetItem('f-1')], nextCursor: 'cursor-1' }
   const secondPage = { items: [entryItem('e-2')] }
+  const wire = 'wire' in options ? options.wire : undefined
   const harness: FactsHarness = {
     listCalls: [],
     failuresLeft: 0,
@@ -94,6 +97,7 @@ function mountFactsHarness(options: Partial<FactsHarness> = {}, hookOverrides: P
       pcListFacts: async (input: Record<string, unknown>) => {
         harness.listCalls.push(input)
         harness.calls += 1
+        if (wire) return wire(input)
         if (harness.failuresLeft > 0) {
           harness.failuresLeft -= 1
           throw Object.assign(new Error('down'), { code: 'pc_service_unavailable' })
@@ -107,6 +111,16 @@ function mountFactsHarness(options: Partial<FactsHarness> = {}, hookOverrides: P
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((r) => { resolve = r })
+  return { promise, resolve }
+}
+
+beforeEach(() => {
+  __resetProjectFactsCacheForTests()
+})
 
 afterEach(cleanup)
 
@@ -282,6 +296,41 @@ describe('useProjectFacts (POO-261 C4)', () => {
 
       await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS * 3) })
       expect(harness.listCalls.length).toBe(baseline)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('P2-1 (FIX4): the light poll tick never flips isValidating/validatingSince (background reconciliations own that face)', async () => {
+    jest.useFakeTimers()
+    try {
+      let initialAnswered = false
+      const tickGate = deferred<Record<string, unknown>>()
+      const page = { items: [entryItem('e-1')], nextCursor: null }
+      const { handles, harness } = mountFactsHarness({
+        wire: () => {
+          if (!initialAnswered) {
+            initialAnswered = true
+            return Promise.resolve(page)
+          }
+          return tickGate.promise
+        },
+      })
+      await act(async () => {})
+      expect(handles.result?.items.length).toBe(1)
+
+      // One poll tick fires while its wire read is hanging.
+      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
+      expect(harness.listCalls.length).toBe(2)
+      // The quiet tick must NOT strobe the revalidation face (the old code
+      // latched validating=true for the tick's whole flight, every 15s).
+      expect(handles.result?.isValidating).toBe(false)
+      expect(handles.result?.validatingSince).toBeNull()
+
+      tickGate.resolve(page)
+      await act(async () => {})
+      expect(handles.result?.isValidating).toBe(false)
+      expect(handles.result?.validatingSince).toBeNull()
     } finally {
       jest.useRealTimers()
     }

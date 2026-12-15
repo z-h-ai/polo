@@ -89,11 +89,24 @@ mock.module('@polo-ai/ui', () => {
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
   const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
   const { createElement } = require('react')
-  // HeaderIconButton consumes the Tooltip trio; passthrough stubs suffice —
-  // tooltip content is decorative in these tests.
-  const Tooltip = ({ children }: any) => children ?? null
-  const TooltipTrigger = ({ children }: any) => children ?? null
-  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  // U1 review P1-1: the pick button's armed/idle copy is asserted through the
+  // REAL radix tooltip (role="tooltip") — load the trio by path like
+  // BrowserControls above (the barrel itself still evaluates a Vite-only
+  // pdfjs import bun cannot load). The bare HeaderIconButtons mounted
+  // elsewhere in this file keep working because each Root auto-wraps its own
+  // Provider — and that auto-wrapped Provider sits INSIDE the Root, i.e.
+  // always NEAREST to the tooltip: an explicit <TooltipProvider> around a
+  // test's tree never overrides the auto-wrap's delayDuration={0}.
+  const uiComponentsRoot = uiRoot.replace(/ui\/$/, '')
+  const realTooltip = require(`${uiComponentsRoot}tooltip.tsx`)
+  const TooltipProvider = realTooltip.TooltipProvider
+  const TooltipTrigger = realTooltip.TooltipTrigger
+  const TooltipContent = realTooltip.TooltipContent
+  const Tooltip = ({ children }: any) => createElement(
+    TooltipProvider,
+    { delayDuration: 0 },
+    createElement(realTooltip.Tooltip, null, children ?? null),
+  )
   // U8b: the file tab's built-in viewer consumes the preview components and
   // classifyFile — passthrough stubs make the rendered surface observable.
   // The menu / fallback OS actions ride the platform actions (usePlatform).
@@ -121,7 +134,12 @@ mock.module('@polo-ai/ui', () => {
   // covered by the REALDOC/OFFICE harness; here only the import must resolve.
   const OfficePreview = ({ children }: any) => createElement('div', null, children ?? null)
   const OfficeTextVersion = ({ children }: any) => createElement('div', null, children ?? null)
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, usePlatform }
+  // POO-368 rule 10: FileTabContent's project-file interception imports the
+  // POO-304 type table from the same barrel — link-time stub only (the local
+  // .zip tab here still rides the classifier's own answer; no project file
+  // tab is mounted in this suite).
+  const isPreviewableFileName = () => true
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, usePlatform }
 })
 
 const toastCalls: Record<string, string | undefined> = {}
@@ -194,6 +212,7 @@ const { Provider, createStore, useAtomValue, getDefaultStore } = await import('j
 const { browserAreaMirrorsAtom, areaKey, displayTabs, makeAgentControl, upsertAreaInfo } = await import('@/atoms/browser-area')
 const { activeElementPickingAtom } = await import('@/atoms/sidebar-browser')
 const { BrowserAreaTabStrip, computeStripLayout, computeDropIndex, reorderIds, mapRenderedDropIndexToFull, TAB_ICON_MIN, TAB_STRIP_GAP, TAB_TRUNCATED_MIN } = await import('../BrowserAreaTabStrip')
+const { TooltipProvider } = await import('@polo-ai/ui')
 const { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME } = await import('../browser-area-row-geometry')
 const { BrowserAreaEntry, deriveEntryState } = await import('../BrowserAreaEntry')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
@@ -274,6 +293,17 @@ function mountStrip(store: ReturnType<typeof createStore>, overrides: StripOverr
   }
   render(createElement(Provider, { store }, createElement(Host)))
   return store
+}
+
+/** The strip's DIRECT <button> children, aria-labels in DOM order — the
+ * row-end actions (＋ / 弹出 / 收起 / 放回主窗口). U1 review P2-4: a whole-list
+ * assertion catches an extra, missing OR reordered row-end button that
+ * per-button queries would let slip. */
+function stripDirectButtonLabels(): string[] {
+  const strip = screen.getByTestId('browser-area-tab-strip')
+  return Array.from(strip.children)
+    .filter((el) => el.tagName === 'BUTTON')
+    .map((el) => el.getAttribute('aria-label') ?? '')
 }
 
 describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
@@ -1165,6 +1195,49 @@ describe('POO-323: the tab strip row shares one geometry with the nav row (brows
   })
 })
 
+describe('POO-368 rule 02: host-conditional row-end actions', () => {
+  it('popout: Row 1 renders ＋ + 「放回主窗口」 only — no 「弹出」/「收起」, the return testid moved here from the nav row', () => {
+    const calls: string[] = []
+    mountStrip(createStore(), {
+      host: 'popout',
+      onReturnToSidebar: () => calls.push('return'),
+    })
+
+    // U1 review P2-2: the popout tablist does not announce the SIDEBAR — the
+    // noun-only popout label instead.
+    expect(screen.getByRole('tablist', { name: 'browserArea.tabStrip.labelPopout' })).toBeTruthy()
+
+    const returnBtn = screen.getByTestId('browser-area-return-to-sidebar')
+    expect(returnBtn.getAttribute('aria-label')).toBe('browserArea.window.return')
+    expect(returnBtn.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.popOut' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.collapse' })).toBeNull()
+    // U1 review P2-4: the strip's direct buttons are EXACTLY [＋, 放回主窗口].
+    expect(stripDirectButtonLabels()).toEqual(['browserArea.tabStrip.newTab', 'browserArea.window.return'])
+
+    fireEvent.click(returnBtn)
+    expect(calls).toEqual(['return'])
+  })
+
+  it('popout without onReturnToSidebar renders no return button either', () => {
+    mountStrip(createStore(), { host: 'popout' })
+    expect(screen.queryByTestId('browser-area-return-to-sidebar')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.popOut' })).toBeNull()
+  })
+
+  it('sidebar: the ＋ / 弹出 / 收起 trio stays and no return button renders', () => {
+    mountStrip(createStore(), { onReturnToSidebar: () => {} })
+    for (const label of ['browserArea.tabStrip.newTab', 'browserArea.tabStrip.popOut', 'browserArea.tabStrip.collapse']) {
+      expect(screen.getByRole('button', { name: label })).toBeTruthy()
+    }
+    expect(screen.queryByTestId('browser-area-return-to-sidebar')).toBeNull()
+    // U1 review P2-4: the strip's direct buttons are EXACTLY [＋, 弹出, 收起]
+    // (P2-3's render-only-if-wired guard keeps this order — a host that
+    // omits a handler would shrink the list, not break it).
+    expect(stripDirectButtonLabels()).toEqual(['browserArea.tabStrip.newTab', 'browserArea.tabStrip.popOut', 'browserArea.tabStrip.collapse'])
+  })
+})
+
 describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
   const entryProps = (overrides: Record<string, unknown> = {}) => ({
     hasArea: true,
@@ -1189,53 +1262,57 @@ describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('toggle: the globe reflects expand/collapse via aria-pressed and fires onToggle', () => {
+  it('toggle: the PanelRight entry button reflects expand/collapse via aria-pressed and fires onToggle', () => {
     const calls: string[] = []
     render(createElement(BrowserAreaEntry, entryProps({ onToggle: () => calls.push('toggle') }) as any))
-    const globe = screen.getByTestId('browser-area-entry-toggle')
-    expect(globe.getAttribute('aria-pressed')).toBe('true')
-    expect(globe.getAttribute('aria-label')).toBe('browserArea.entry.collapse')
-    fireEvent.click(globe)
+    const entryButton = screen.getByTestId('browser-area-entry-toggle')
+    expect(entryButton.getAttribute('aria-pressed')).toBe('true')
+    expect(entryButton.getAttribute('aria-label')).toBe('browserArea.entry.collapse')
+    // POO-368 rule 03 (U1 review P2-4): the entry icon is PanelRight — the
+    // retired globe must not resurface.
+    expect(entryButton.querySelector('.lucide-panel-right')).toBeTruthy()
+    expect(entryButton.querySelector('.lucide-globe')).toBeNull()
+    fireEvent.click(entryButton)
     expect(calls).toEqual(['toggle'])
   })
 
-  it('POO-323: the toggle globe renders as a panel-header-btn (the header 「文件 / 事实」 geometry) and carries data-host', () => {
+  it('POO-323: the toggle entry button renders as a panel-header-btn (the header 「文件 / 事实」 geometry) and carries data-host', () => {
     render(createElement(BrowserAreaEntry, entryProps() as any))
-    const globe = screen.getByTestId('browser-area-entry-toggle')
+    const entryButton = screen.getByTestId('browser-area-entry-toggle')
     // PanelHeaderCenterButton identity: one geometry with the header's other
     // icon buttons, so opening the right sidebar can never make them drift.
-    expect(globe.getAttribute('type')).toBe('button')
-    expect(globe.className).toContain('panel-header-btn')
-    expect(globe.className).toContain('rounded-[6px]')
-    expect(globe.className).toContain('p-1.5')
+    expect(entryButton.getAttribute('type')).toBe('button')
+    expect(entryButton.className).toContain('panel-header-btn')
+    expect(entryButton.className).toContain('rounded-[6px]')
+    expect(entryButton.className).toContain('p-1.5')
     // The host passthrough the component forwards (BrowserAreaEntryHost,
     // default 'sidebar').
-    expect(globe.getAttribute('data-host')).toBe('sidebar')
+    expect(entryButton.getAttribute('data-host')).toBe('sidebar')
   })
 
   it('collapsed + assistant operating: active look + visually-hidden state, and the accessible NAME stays the action (r1 m7)', () => {
     const render1 = render(createElement(BrowserAreaEntry, entryProps({ collapsed: true, agentControlActive: true }) as any))
-    const globe = screen.getByTestId('browser-area-entry-toggle')
-    expect(globe.getAttribute('aria-pressed')).toBe('false')
+    const entryButton = screen.getByTestId('browser-area-entry-toggle')
+    expect(entryButton.getAttribute('aria-pressed')).toBe('false')
     // the action name is NOT replaced by the state text (r1 m7)
-    expect(globe.getAttribute('aria-label')).toBe('browserArea.entry.open')
-    expect(globe.getAttribute('title')).toBe('browserArea.entry.open')
+    expect(entryButton.getAttribute('aria-label')).toBe('browserArea.entry.open')
+    expect(entryButton.getAttribute('title')).toBe('browserArea.entry.open')
     // the operating state rides as visually-hidden description
-    expect(globe.textContent).toContain('browserArea.entry.agentActive')
-    expect(globe.className).toContain('text-primary')
+    expect(entryButton.textContent).toContain('browserArea.entry.agentActive')
+    expect(entryButton.className).toContain('text-primary')
     // r2 R8: the state line is exposed to AT via aria-describedby
-    const describedBy = globe.getAttribute('aria-describedby')
+    const describedBy = entryButton.getAttribute('aria-describedby')
     expect(describedBy).toBeTruthy()
     expect(document.getElementById(describedBy!)?.textContent).toContain('browserArea.entry.agentActive')
     render1.unmount()
 
-    // operation ended → plain collapsed globe again
+    // operation ended → the plain collapsed entry button again
     render(createElement(BrowserAreaEntry, entryProps({ collapsed: true, agentControlActive: false }) as any))
-    const globeAfter = screen.getByTestId('browser-area-entry-toggle')
-    expect(globeAfter.getAttribute('aria-label')).toBe('browserArea.entry.open')
-    expect(globeAfter.textContent).not.toContain('browserArea.entry.agentActive')
-    expect(globeAfter.getAttribute('aria-describedby')).toBeNull()
-    expect(globeAfter.className).not.toContain('text-primary')
+    const entryButtonAfter = screen.getByTestId('browser-area-entry-toggle')
+    expect(entryButtonAfter.getAttribute('aria-label')).toBe('browserArea.entry.open')
+    expect(entryButtonAfter.textContent).not.toContain('browserArea.entry.agentActive')
+    expect(entryButtonAfter.getAttribute('aria-describedby')).toBeNull()
+    expect(entryButtonAfter.className).not.toContain('text-primary')
   })
 
   it('popout chip: wide = 「收回」 fires onReturn; narrow = 「显示」 fires onFocusPopout', () => {
@@ -1290,11 +1367,51 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(toastCalls.error).toBeUndefined()
   })
 
+  it('POO-368 rule 01: the pick entry is a PURE icon in the row-end geometry — no text label, idle tooltip/aria stays 「选择网页元素」', () => {
+    render(createElement(BrowserAreaNavRow, navProps() as any))
+    const pick = screen.getByTestId('browser-area-pick-element')
+    // HeaderIconButton geometry: the same h-7 w-6 box + rounded-[4px] as the
+    // strip's row-end icons (one right edge), armed tint swapped in below.
+    expect(pick.className).toContain(BROWSER_AREA_TRAILING_ICON_CLASSNAME)
+    expect(pick.className).toContain('rounded-[4px]')
+    expect(pick.className).not.toContain('rounded-[6px]')
+    // the label lives in the tooltip/aria only — the button shows the icon
+    expect(pick.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
+    expect(pick.getAttribute('title')).toBeNull()
+    expect(pick.textContent).not.toContain('browserPane.sidebar.pickElement')
+    expect(pick.getAttribute('aria-pressed')).toBe('false')
+    expect(pick.className).not.toContain('bg-primary/10')
+  })
+
   it('「选择网页元素」 is wired: the default path arms the picker with the target session and clicking again disarms (r1 M2)', async () => {
     const store = createStore()
-    render(createElement(Provider, { store }, createElement(BrowserAreaNavRow, navProps({ sessionId: 'sess-1' }) as any)))
+    // U1 review P1-1: the armed copy lives in the TOOLTIP — open it under an
+    // immediate TooltipProvider (the PanelSlot.close-button harness shape).
+    render(
+      createElement(TooltipProvider, {
+        delayDuration: 0,
+        children: createElement(Provider, { store }, createElement(BrowserAreaNavRow, navProps({ sessionId: 'sess-1' }) as any)),
+      }),
+    )
     const pickButton = screen.getByTestId('browser-area-pick-element') as HTMLButtonElement
     expect(pickButton.disabled).toBe(false)
+
+    // radix opens on the timer tick after the pointer enters (delayDuration 0)
+    const openTooltip = async () => {
+      fireEvent.pointerMove(pickButton)
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+    }
+
+    // P2-6 (FIX4): read the tooltip through THIS trigger's aria-describedby
+    // id — a global [role="tooltip"] query matches ANY tooltip node left in
+    // the document, not necessarily this button's.
+    const pickTooltipText = () => {
+      const describedBy = pickButton.getAttribute('aria-describedby')
+      expect(describedBy).toBeTruthy()
+      return document.getElementById(describedBy!)?.textContent ?? null
+    }
 
     fireEvent.click(pickButton)
     await Promise.resolve()
@@ -1303,6 +1420,17 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(armed?.instanceId).toBe('t1')
     expect(armed?.targetSessionId).toBe('sess-1')
     expect(pickButton.getAttribute('aria-pressed')).toBe('true')
+    // POO-368 rule 01: armed keeps the primary tint …
+    expect(pickButton.className).toContain('bg-primary/10')
+    expect(pickButton.className).toContain('text-primary')
+    // … U1 review P1-1: the ACCESSIBLE NAME does NOT follow the armed state —
+    // it stays the idle prompt (the armed state rides aria-pressed); the hover
+    // tooltip carries the picking-active copy instead.
+    expect(pickButton.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
+    await openTooltip()
+    expect(pickTooltipText()).toBe('browserPane.sidebar.pickingActive')
+    // leave the trigger so the hover latch resets for the next opening
+    fireEvent.pointerLeave(pickButton)
 
     // second click cancels
     fireEvent.click(pickButton)
@@ -1312,6 +1440,11 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
       { name: 'setElementPicking', args: ['t1', false, undefined] },
     ])
     expect(store.get(activeElementPickingAtom)).toBeNull()
+    // disarmed → the plain look returns and the tooltip swaps to the idle copy
+    expect(pickButton.getAttribute('aria-label')).toBe('browserPane.sidebar.pickElement')
+    expect(pickButton.className).not.toContain('bg-primary/10')
+    await openTooltip()
+    expect(pickTooltipText()).toBe('browserPane.sidebar.pickElement')
   })
 
   it('「选择网页元素」 defers to onPickElement when the caller provides it', () => {

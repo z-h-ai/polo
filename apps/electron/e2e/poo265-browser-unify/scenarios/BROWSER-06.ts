@@ -65,7 +65,7 @@ export const browser06: Scenario = {
       const popped = await state()
       const popout = popped.popout as { windowId: number; manual: boolean; bounds: unknown } | null
       ctx.check('popOut: the mirror carries the carrier state (manual:true)', popout !== null && popout.manual === true, popped.popout)
-      ctx.check('popOut: the chip appears on the conversation header (「独立窗口中 · 收回」)', popped.entry.popout === true && popped.entry.toggle === false, popped.entry)
+      ctx.check('popOut: the chip appears on the conversation header (「在独立窗口中 · 放回主窗口」)', popped.entry.popout === true && popped.entry.toggle === false, popped.entry)
 
       // 3. Right pane folded; the tab's embed host is now the CARRIER (the
       // bare attached flag says nothing about WHICH window hosts the view —

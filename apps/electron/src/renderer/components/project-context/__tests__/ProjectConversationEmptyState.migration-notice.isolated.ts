@@ -68,6 +68,10 @@ const { AppShellProvider } = await import('@/context/AppShellContext')
 const { ActionRegistryProvider } = await import('@/actions')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { I18nextProvider: I18nProvider } = await import('react-i18next')
+// FIX4: the pane tree touches the module-level project-context list caches —
+// reset both families before every case (same seam the hook suites use).
+const { __resetProjectListCachesForTests } = await import('../useProjectAssets')
+const { __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
 const { ProductSpaceProvider } = await import('@/context/ProductSpaceContext')
@@ -202,6 +206,8 @@ function renderNoticeState(props: Record<string, unknown> = {}) {
 }
 
 beforeEach(async () => {
+  __resetProjectListCachesForTests()
+  __resetProjectFactsCacheForTests()
   await i18n.changeLanguage('zh-Hans')
   setActiveProject({ ...ACTIVE_PROJECT })
   jotaiStore.set(defaultProjectEntryStateAtom, {

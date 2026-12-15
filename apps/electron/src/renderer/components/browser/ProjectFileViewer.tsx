@@ -28,7 +28,7 @@ import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
-import { FileOsActionButtons } from './FileOsActionButtons'
+import { UnsupportedFileNotice } from './UnsupportedFileNotice'
 import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
 
 export interface ProjectFileViewerProps {
@@ -113,14 +113,16 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: Proje
     return <OfficeDocumentView path={path} kind={officeKind} sizeBytes={sizeBytes} sessionId={sessionId} onClose={onClose} />
   }
   if (unpreviewable) {
+    // POO-368 rule 10 (D): the unified 「无法预览」 face — same title/body and
+    // primary exit as every other face. The copy is ALREADY on disk here (the
+    // viewer only mounts over bound paths), so there is no download action to
+    // name — the reveal exit keeps the file reachable.
     return (
-      <div
-        data-testid="project-file-viewer-unpreviewable"
-        className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
-      >
-        <p className="text-[13px] text-muted-foreground">{t('browserArea.file.noPreview')}</p>
-        <FileOsActionButtons path={path} testIdPrefix="project-file-viewer" />
-      </div>
+      <UnsupportedFileNotice
+        path={path}
+        testId="project-file-viewer-unpreviewable"
+        testIdPrefix="project-file-viewer"
+      />
     )
   }
   if (imageUnsupported) {

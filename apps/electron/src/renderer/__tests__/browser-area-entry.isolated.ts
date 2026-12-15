@@ -3,9 +3,10 @@
  * minimal isolated coverage:
  * - the carrier mounts the SAME production chrome as the right pane with
  *   `host: 'popout'` (data-host markers on the strip / nav row / content);
- * - the 「收回右栏」 button requests `browserArea.returnToSidebar`;
+ * - the 「放回主窗口」 button (POO-368 rule 02: the popout strip's Row 1
+ *   end) requests `browserArea.returnToSidebar` (no setCollapsed);
  * - the strip's tab actions reach `browserArea.*` from the carrier; the
- *   strip's 「弹出」 stays inert in the window;
+ *   strip renders no 「弹出」/「收起」 in the window;
  * - the query payload parses `sessionId` / `workspaceId` and an absent
  *   sessionId renders the invalid card, an unknown area the empty card.
  *
@@ -109,6 +110,11 @@ mock.module('@polo-ai/ui', () => {
     OfficePreview: passthrough('div'),
     OfficeTextVersion: passthrough('div'),
     classifyFile: () => ({ canPreview: true, type: 'text' }),
+    // POO-368 rule 10: FileTabContent's project-file interception imports the
+    // POO-304 type table from the same barrel — link-time stub only (no test
+    // here exercises the unpreviewable path), the same shape as the office
+    // passthroughs above.
+    isPreviewableFileName: () => true,
     usePlatform: platformCtx.usePlatform,
     PlatformProvider: platformCtx.PlatformProvider,
   }
@@ -229,7 +235,7 @@ describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
     expect(view.getByTestId('browser-area-content-web').getAttribute('data-embed-tab-id')).toBe('t1')
   })
 
-  it('the 「收回右栏」 button requests browserArea.returnToSidebar', async () => {
+  it('the 「放回主窗口」 button (strip Row 1 end) requests browserArea.returnToSidebar without setCollapsed', async () => {
     const store = createStore()
     seedCarrierArea(store)
     const view = mountAreaWindow(store)
@@ -237,25 +243,30 @@ describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
     fireEvent.click(view.getByTestId('browser-area-return-to-sidebar'))
     await act(async () => {})
     expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
+    // POO-368 rule 02: return = returnToSidebar ONLY — the same semantics as
+    // the window close, never a forced collapse on top.
+    expect(calls.setCollapsed).toBeUndefined()
   })
 
-  it('carrier tab actions reach browserArea (activate / ＋ / collapse; 「弹出」 is inert in the window)', async () => {
+  it('popout Row 1 renders ＋ + 「放回主窗口」 only: no 「弹出」/「收起」 buttons (POO-368 rule 02)', async () => {
     const store = createStore()
     seedCarrierArea(store)
     const view = mountAreaWindow(store)
 
+    // the moved return button lives at the strip's Row 1 end
+    expect(view.getByTestId('browser-area-return-to-sidebar').getAttribute('aria-label')).toBe('browserArea.window.return')
+    expect(view.queryByRole('button', { name: 'browserArea.tabStrip.popOut' })).toBeNull()
+    expect(view.queryByRole('button', { name: 'browserArea.tabStrip.collapse' })).toBeNull()
+
     fireEvent.click(view.getByRole('tab', { name: 'Tab t2' }))
     fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.newTab' }))
-    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.collapse' }))
+    fireEvent.click(view.getByTestId('browser-area-return-to-sidebar'))
     await act(async () => {})
     expect(calls.activateTab).toEqual([[{ sessionId: SESSION, tabId: 't2' }]])
     expect(calls.openNewTab).toEqual([[{ sessionId: SESSION }]])
-    // r1 (review M2): the carrier's 「收起」 = RETURN + collapse — the window
-    // goes away AND the sidebar lands collapsed (the old in-place
-    // setCollapsed had no visible effect in the carrier).
-    expect(calls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
     expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
     expect(calls.popOut).toBeUndefined()
+    expect(calls.setCollapsed).toBeUndefined()
   })
 
   it('an area the mirror does not know yet renders the empty card (pre-broadcast boot)', () => {
@@ -400,7 +411,7 @@ describe('POO-341: the carrier renders the active app tab native carrier', () =>
     // for any renderer-side reason) unembeds with ITS appId so Main re-points
     // the view alive, and the renderer never destroys the carrier (Main owns
     // the guest).
-    // What this does NOT cover: the actual 「收回右栏」/window-close path —
+    // What this does NOT cover: the actual 「放回主窗口」/window-close path —
     // production tears the renderer process down directly (Main's
     // `carrierWentAway` / teardown), so NO React cleanup runs there; Main
     // re-embeds and resets the occlusion state itself (parkTab). There is no

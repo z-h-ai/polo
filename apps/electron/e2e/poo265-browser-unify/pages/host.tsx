@@ -409,7 +409,7 @@ function Harness() {
         void sync.setCollapsed(SESSION_ID, !area.info.collapsed)
       }}
       onReturn={() => {
-        // U6 (Spec D5/D6): 「独立窗口中 · 收回」 — the area moves back to the pane.
+        // U6 (Spec D5/D6): 「在独立窗口中 · 放回主窗口」 — the area moves back to the pane.
         void sync.returnToSidebar(SESSION_ID)
       }}
       onFocusPopout={() => {

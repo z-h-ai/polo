@@ -351,3 +351,22 @@ describe('POO-304 U4 修复批: the D9 image-transcode face on the project viewe
     expect(view.queryByTestId('image-overlay-stub')).toBeNull()
   })
 })
+
+// --- POO-368 rule 10 (D): the viewer's cannot-render face is the unified one
+
+describe('POO-368 rule 10: the shared viewer face is the unified cannot-preview notice', () => {
+  it('a bound copy whose bytes the viewer cannot render shows the D copy with open + reveal', async () => {
+    // A PREVIEWABLE title (so the tab's own interception does not fire) whose
+    // local bytes fail the classification — the defensive face inside the
+    // shared viewer.
+    const tab = boundTab({ url: '/tmp/project-folder/报告.bin', title: '报告.md' })
+    const view = render(createElement(ProjectFileTabContent, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    const face = await waitFor(() => view.getByTestId('project-file-viewer-unpreviewable'))
+    expect(face.textContent).toContain('browserArea.file.unsupportedTitle')
+    expect(face.textContent).toContain('browserArea.file.unsupportedBody')
+    expect(view.getByTestId('project-file-viewer-open-default-app')).toBeTruthy()
+    // The bytes are on disk — reveal stays the second exit here.
+    expect(view.getByTestId('project-file-viewer-reveal')).toBeTruthy()
+    expect(view.queryByTestId('project-file-viewer-unpreviewable-download-local')).toBeNull()
+  })
+})

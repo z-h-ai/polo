@@ -17,12 +17,16 @@ import { cn } from '@/lib/utils'
 
 /**
  * One project-asset row (POO-196, POO-261 D13): the main line is the file
- * name, the second line is the provenance 「谁放的 · 时间 · 来源」 (member
- * upload, or the conversation a share came from), the row-end bookmark marks
- * the CURRENT version as a fact source (solid = fact source; one click
- * toggles it — every member may, D4) and the row action menu carries the
- * rest (版本记录 instead of the removed pin/tag entries). Shared by the files
- * list and, in trash mode with reduced actions, the trash view.
+ * name — a BUTTON whose ::after spans the whole row as the click entry
+ * (POO-368 rule 09; the caller's onPreview IS the row activation, and the
+ * activation outline rides `activeInPane`) — plus the second provenance line
+ * 「谁放的 · 时间 · 来源」 (member upload, or the conversation a share came
+ * from), the 「事实源」 light badge beside the name (POO-368 rule 08), the
+ * row-end bookmark that marks the CURRENT version as a fact source (solid =
+ * fact source; one click toggles it — every member may, D4) and the row
+ * action menu carrying the rest (版本记录 instead of the removed pin/tag
+ * entries). Shared by the files list and, in trash mode with reduced actions
+ * and no click entry, the trash view.
  */
 
 export interface AssetStatusBadgeInfo {
@@ -113,6 +117,34 @@ export interface AssetRowProps extends AssetRowActionHandlers {
    * an outline and scrolls into view, so the file is findable in a long list.
    */
   highlight?: boolean
+  /**
+   * POO-368 rule 09 (Q8): the ACTIVATION highlight, derived by the caller
+   * from the right-pane mirror — true only while THIS file's preview tab is
+   * the area's active tab AND the pane is expanded (a tab close/switch or a
+   * pane collapse clears it from the caller side). FIX3 复查 (P2-9) chose a
+   * `ring` (box-shadow) so it could coexist VISIBLY with the 「参考了」 info
+   * highlight's `outline` — the two used to fight over the one outline
+   * property and only the later class survived. FIX10 (真机走查 FAIL#1): the
+   * packaged build's legacy utilities layer still ships `.ring-1,.ring-2,…`
+   * rules whose values lean on a bare fallback-less `var(--tw-ring-inset)`
+   * (the @property has no initial-value) — they override TW4's `.ring-2` and
+   * the ring computes to box-shadow:none, so the highlight now dyes the
+   * row's OWN border (`border-accent`) plus a self-contained 1px inset
+   * shadow (color baked into the arbitrary value, no ring/shadow variable
+   * chain): 2px accent stroke, and the outline stays reserved for the info
+   * highlight.
+   */
+  activeInPane?: boolean
+  /**
+   * FIX3 复查 (P1-2): the borrow-degraded state from the caller (the list's
+   * `listDegraded`). The row is INERT — `pointer-events:none` inherits into
+   * every child (the name button's row-spanning ::after included), the row
+   * carries `aria-busy` + `data-degraded`, and the click handler returns
+   * before anything fires. Previously the name button's
+   * `after:pointer-events-auto` re-enabled hit-testing on the spanning
+   * pseudo-element, so a degraded row still opened previews.
+   */
+  degraded?: boolean
 }
 
 export function AssetRow({
@@ -125,6 +157,8 @@ export function AssetRow({
   busy = false,
   prepTimedOut = false,
   highlight = false,
+  activeInPane = false,
+  degraded = false,
   onRecheck,
   onPreview,
   onDownload,
@@ -171,27 +205,92 @@ export function AssetRow({
     if (highlight) rowRef.current?.scrollIntoView({ block: 'nearest' })
   }, [highlight])
 
+  // POO-368 rule 09: the row's click entry is the NAME button whose ::after
+  // spans the whole row (the row div is the positioned ancestor, so the
+  // pseudo-element stretches to the row bounds without any row-level
+  // role=button). A text-selection drag must not fire the preview — the
+  // mousedown→mouseup displacement plus a live selection guard it.
+  const namePointerDownRef = React.useRef<{ x: number; y: number } | null>(null)
+
   return (
     <div
       ref={rowRef}
       className={cn(
-        'flex items-center gap-3 rounded-[10px] border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
+        'relative flex items-center gap-3 rounded-[10px] border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
         busy && 'opacity-60',
         highlight && 'outline outline-2 outline-info outline-offset-2',
+        // POO-368 rule 09 + FIX3 复查 (P2-9) → FIX10 (真机走查 FAIL#1): the
+        // activation highlight is the row's OWN BORDER dyed accent, doubled
+        // to the old ring-2 weight by a 1px arbitrary-value inset shadow.
+        // Both declarations are self-contained (border-color + a literal
+        // box-shadow with the color baked in as var(--accent) — the packaged
+        // CSS defines it, same style as the skills panel's inset marker
+        // shadow): the legacy `.ring-*` utilities that kill the ring chain
+        // never match here, and the 「参考了」 info outline keeps the outline
+        // property, so when both ride the same row each stays visible.
+        activeInPane && 'border-accent shadow-[inset_0_0_0_1px_var(--accent)]',
       )}
       data-testid={`pc-asset-row-${asset.id}`}
       data-highlighted={highlight ? 'true' : undefined}
+      data-active-in-pane={activeInPane ? 'true' : undefined}
+      data-degraded={degraded ? 'true' : undefined}
+      aria-busy={degraded ? 'true' : undefined}
       data-confirmed={currentConfirmed ? 'true' : 'false'}
       data-processing={asset.current.processing}
     >
       <Icons.FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
 
       <div className="min-w-0 flex-1">
-        {/* Main line: the file name alone. */}
+        {/* Main line: the file name + the 「事实源」 light badge (POO-368
+            rule 08: Bookmark icon + text; the badge carries NO title — it
+            must not borrow the row-end bookmark's action copy). */}
         <div className="flex items-center gap-1.5">
-          <span className="truncate text-[13px] font-medium text-foreground" title={asset.name}>
-            {asset.name}
-          </span>
+          {trashed ? (
+            <span className="truncate text-[13px] font-medium text-foreground" title={asset.name}>
+              {asset.name}
+            </span>
+          ) : (
+            <button
+              type="button"
+              onMouseDown={(event) => { namePointerDownRef.current = { x: event.clientX, y: event.clientY } }}
+              onClick={(event) => {
+                // FIX3 复查 (P1-2): a degraded (borrowed) row never activates.
+                if (degraded) return
+                // FIX3 复查 (P2-8): a KEYBOARD activation (Enter/Space fires
+                // click with detail 0) has no mousedown pair — pass it
+                // straight through instead of tripping the drag guards.
+                if (event.detail === 0) {
+                  onPreview?.(asset)
+                  return
+                }
+                const down = namePointerDownRef.current
+                namePointerDownRef.current = null
+                if (down && Math.abs(event.clientX - down.x) + Math.abs(event.clientY - down.y) > 4) return
+                if ((window.getSelection()?.toString() ?? '').length > 0) return
+                onPreview?.(asset)
+              }}
+              data-testid={`pc-asset-name-${asset.id}`}
+              // The ::after overlays the WHOLE row (containing block = the
+              // positioned row div); the row-end controls stay above it via
+              // their own `relative`, and their clicks never reach the name
+              // button. Keyboard focus keeps the standard visible ring. NO
+              // `after:pointer-events-auto` — the pseudo-element must inherit
+              // the caller's degraded `pointer-events:none` (P1-2), which the
+              // explicit auto used to defeat.
+              className="min-w-0 cursor-pointer truncate text-left text-[13px] font-medium text-foreground after:absolute after:inset-0 after:rounded-[10px] after:content-[''] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {asset.name}
+            </button>
+          )}
+          {currentConfirmed && (
+            <span
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-accent/10 px-1.5 py-px text-[11px] font-medium text-accent"
+              data-testid={`pc-asset-factsource-${asset.id}`}
+            >
+              <Icons.Bookmark className="h-3 w-3" aria-hidden="true" fill="currentColor" />
+              {t('projectContext.badges.factSource')}
+            </span>
+          )}
         </div>
         {/* Second line: 谁放的 · 时间 · 来源 (+ the trash retention hint). */}
         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
@@ -216,7 +315,10 @@ export function AssetRow({
           type="button"
           onClick={() => onRecheck?.(asset)}
           className={cn(
-            'shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80',
+            // `relative` lifts the row-end controls above the name button's
+            // row-spanning ::after (POO-368 rule 09) — their clicks never
+            // trigger the row preview.
+            'relative shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80',
             asset.current.processing === 'processing'
               ? 'bg-amber-500/15 text-amber-600'
               : 'bg-destructive/10 text-destructive',
@@ -230,7 +332,7 @@ export function AssetRow({
         </button>
       ) : status && (
         <span
-          className={cn('shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', status.className)}
+          className={cn('relative shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', status.className)}
           data-testid={`pc-asset-status-${asset.id}`}
           title={status.hintKey ? t(status.hintKey) : undefined}
         >
@@ -249,7 +351,7 @@ export function AssetRow({
           disabled={busy}
           onClick={() => onSetConfirmed(asset, !currentConfirmed)}
           className={cn(
-            'shrink-0 rounded-[8px] p-1 transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60',
+            'relative shrink-0 rounded-[8px] p-1 transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60',
             currentConfirmed ? 'text-accent' : 'text-muted-foreground hover:text-foreground',
           )}
           data-testid={`pc-asset-bookmark-${asset.id}`}
@@ -265,7 +367,7 @@ export function AssetRow({
         onRestore && (
           <button
             type="button"
-            className="shrink-0 rounded-[8px] border border-border px-2 py-1 text-[12px] text-foreground transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60"
+            className="relative shrink-0 rounded-[8px] border border-border px-2 py-1 text-[12px] text-foreground transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60"
             disabled={busy}
             data-testid={`pc-asset-restore-${asset.id}`}
             onClick={() => onRestore(asset)}
@@ -281,7 +383,7 @@ export function AssetRow({
               aria-label={t('projectContext.row.actionsAria', { name: asset.name })}
               data-testid={`pc-asset-menu-${asset.id}`}
               disabled={busy}
-              className="shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
+              className="relative shrink-0 rounded-[8px] p-1 text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
             >
               <Icons.MoreHorizontal className="h-4 w-4" />
             </button>

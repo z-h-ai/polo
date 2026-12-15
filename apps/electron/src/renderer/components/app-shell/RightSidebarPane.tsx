@@ -55,7 +55,14 @@ import {
 import { CanvasPaneCard } from './CanvasPane'
 import { KEYS, set as setStored } from '@/lib/local-storage'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
-import { rightPaneNativeSuspendAtom } from '@/atoms/right-pane-suspension'
+import {
+  rightPaneGlobalSettingsSuspendAtom,
+  rightPaneProjectOverlaySuspendAtom,
+  rightPaneSuspendedAtom,
+  rightPaneSurfaceFoldedAtom,
+  rightPaneSurfaceHiddenSuspendAtom,
+  resolveRightPaneReturnVisibility,
+} from '@/atoms/right-pane-suspension'
 import {
   activeTabOf,
   areaKey,
@@ -64,6 +71,8 @@ import {
   resolveSessionArea,
 } from '@/atoms/browser-area'
 import { browserFindResultsAtom, browserInstancesMapAtom } from '@/atoms/browser-pane'
+import { activateTabAtom, openTabsAtom } from '@/atoms/tab-browser'
+import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
 import { useNativePaneOcclusion } from '@/hooks/use-native-pane-occlusion'
 import { BrowserAreaChrome } from '@/components/browser/BrowserAreaChrome'
@@ -191,7 +200,25 @@ export function RightSidebarPane({
 
   const fileVisible = Boolean(filePreview && filePreviewVisible)
   const areaOpen = hasArea && !!mirror && !mirror.info.collapsed && mirror.info.popout === null
-  const paneVisible = visible && (fileVisible || areaOpen)
+  // POO-368 U2: the surface sources fold the pane (visible=false) while the
+  // user is away from the polo/project surface or inside a project sub-view;
+  // the pane COMPONENT stays mounted (rule: 不卸载 RightSidebarPane) — width
+  // 0 + hidden, state and width memory untouched, restore is same-frame.
+  const folded = useAtomValue(rightPaneSurfaceFoldedAtom)
+  // Rule 04: the fold is INSTANT (0ms, no spring) and the resume frame
+  // re-expands WITHOUT an animation — a spring on either edge would read as
+  // the 残留/折叠残影 the rule exists to kill. `instantFold` covers the
+  // fold frames AND the resume render(s); the ref flips after commit, so the
+  // marker LINGERS until the next arbitrary re-render (NOT strictly a single
+  // frame — an animation edge in between would still be instant). Behavior
+  // is unaffected either way (U2 验收 only asserts the marker's presence);
+  // later width changes (sash drag, collapse) animate as before.
+  const foldedRef = useRef(folded)
+  const instantFold = folded || foldedRef.current
+  useEffect(() => {
+    foldedRef.current = folded
+  }, [folded])
+  const paneVisible = visible && (fileVisible || areaOpen) && !folded
 
   // The canvas is just one of the area's tabs now (U5) — the only content
   // precedence left is the legacy file-preview slot (U8 converges it).
@@ -257,10 +284,13 @@ export function RightSidebarPane({
     api.findInPage(tabId, findQuery, { findNext: true, forward }).catch(() => {})
   }, [activeTab?.id, findQuery])
 
-  // POO-196 R3 (D8): while a members drawer is open the active tab's view is
-  // withdrawn — unmounting the content slot runs its cleanup (unembed), and
-  // the remount after the drawer closes re-embeds at the same bounds.
-  const suspended = useAtomValue(rightPaneNativeSuspendAtom)
+  // POO-196 R3 (D8) → POO-368 U2 multi-source: the content slot withdraws
+  // while ANY suspension source is up (members drawer, surface hidden,
+  // project sub-view overlay) — unmounting it runs its cleanup (unembed →
+  // park; nothing is destroyed), and the remount on resume re-embeds at the
+  // same bounds. The surface sources ALSO fold the pane body itself
+  // (instant, derived above), the drawer keeps the layout as-is (现状).
+  const suspended = useAtomValue(rightPaneSuspendedAtom)
 
   // --- element picking (Spec D2: web tabs only, never while the assistant
   // operates — BrowserAreaNavRow already disables the entry in both cases).
@@ -289,16 +319,18 @@ export function RightSidebarPane({
     })
   }, [mirror, picking, store, currentSessionId, t])
 
-  // Leaving the armed tab (switch, close, area gone) disarms the picker —
-  // the page-side picking never silently re-points (POO-135 r1).
+  // Leaving the armed tab (switch, close, area gone) — or suspending the pane
+  // (POO-368 U2 rule 04: 选取中切走 surface 时选取自动取消，回到项目不残留
+  // armed 态) — disarms the picker; the page-side picking never silently
+  // re-points or survives an invisible surface (POO-135 r1).
   const activeTabId = activeTab?.id ?? null
   useEffect(() => {
     const armed = store.get(activeElementPickingAtom)
     if (!armed) return
-    if (armed.instanceId === activeTabId) return
+    if (!suspended && armed.instanceId === activeTabId) return
     store.set(activeElementPickingAtom, null)
     void window.electronAPI?.browserPane?.setElementPicking?.(armed.instanceId, false).catch(() => {})
-  }, [activeTabId, store])
+  }, [activeTabId, suspended, store])
 
   // Sash drag: pointer x → ratio of the shell row — same contract as
   // CanvasPane (content-box basis; see the measurement comment there).
@@ -418,11 +450,16 @@ export function RightSidebarPane({
       transition={
         isDragging
           ? { duration: 0 }
-          : reduceMotion
-            ? CANVAS_PANE_REDUCED_TWEEN
-            : CANVAS_PANE_SPRING
+          : instantFold
+            // POO-368 U2 (rule 04): fold AND the resume frame complete in the
+            // same frame — no spring, no 270ms tween (the 残影 path).
+            ? { duration: 0 }
+            : reduceMotion
+              ? CANVAS_PANE_REDUCED_TWEEN
+              : CANVAS_PANE_SPRING
       }
       data-right-sidebar-pane="true"
+      data-right-sidebar-instant-fold={instantFold || undefined}
     >
       {isDragging &&
         createPortal(
@@ -552,4 +589,120 @@ export function RightSidebarPane({
       </div>
     </motion.div>
   )
+}
+
+// ---------------------------------------------------------------------------
+// POO-368 U2 (rule 02 C): the popout RETURN visibility — shell-level wiring.
+// ---------------------------------------------------------------------------
+
+export interface RightPaneReturnVisibilityOptions {
+  currentSessionId: string | null
+  activeWorkspaceId: string | null
+  remoteWorkspaceId: string | null
+  /** Shell navigation: select the returned area's conversation (「前往」 click). */
+  navigateToSession: (sessionId: string) => void
+  /** Activate the owning project's tab when it is open (「前往」 click). */
+  activateProjectTab: (tabId: string) => void
+  /** Expand the right pane for the returned area (undo a carried-collapse). */
+  expandArea: (sessionId: string) => void
+}
+
+/**
+ * Mounted ONCE at the AppShell layer (the pane itself is UNMOUNTED while its
+ * area rides the standalone window, so it can never observe the
+ * `popout → null` flip its own return produces).
+ *
+ * Main tears the carrier down identically wherever the user is — it has no
+ * renderer-surface fact — so the branch lives here, on the mirror flip: at
+ * that moment this process knows whether the polo/project surface is visible
+ * (the suspension channel's surface sources) and whether the area's
+ * conversation is the one on screen (resolveRightPaneReturnVisibility).
+ * Owning → nothing: the existing presentation runs (pane re-embeds, focus
+ * follows the user). Foreign (首页 / 别的项目 / 空间应用) → silent: the
+ * suspension channel keeps the tabs parked, and the RESULT is made visible
+ * with a toast —「已收回「项目名」的右侧栏」+ a 「前往」 action that
+ * activates the owning project tab, selects the conversation and expands the
+ * pane ONLY on the user's click (never a focus-stealing auto switch).
+ *
+ * The project name resolves through the area conversation's project context
+ * (session meta projectId → the open project tab's payload). Unresolvable,
+ * the toast falls back to the generic copy key
+ * `browserArea.window.returnedToastFallback` (i18n keys landed in 33734e3e1).
+ *
+ * Two returns NEVER toast: an AUTO carrier's return (manual:false — the
+ * narrow-window pop-out rides the session switch, so the flip fires on every
+ * 会话切换 while narrow and must stay silent) and a return under a project
+ * sub-view overlay (source C — the overlay is a view INSIDE the owning
+ * project's surface, not a foreign one; the pane stays folded by source C
+ * until the overlay closes, then the Q6 resume restores it).
+ */
+export function useRightPaneReturnVisibility(options: RightPaneReturnVisibilityOptions): void {
+  const { t } = useTranslation()
+  const mirrors = useAtomValue(browserAreaMirrorsAtom)
+  // The ambient provider store (POO-135 r3) — read fresh inside the diff so
+  // callbacks never act on stale suspension/sessions facts.
+  const store = useStore()
+  const optionsRef = useRef(options)
+  optionsRef.current = options
+
+  // Last seen popout state per area key — `{ poppedOut, manual }` from the
+  // PRE-flip mirror (the manual fact is gone once the carrier is torn down,
+  // so it must be captured BEFORE the flip). The FIRST sighting of an area is
+  // baseline only (a shell mount mid-popout must not toast for a return that
+  // happened before it existed).
+  const prevPopoutByAreaRef = useRef<Map<string, { poppedOut: boolean; manual: boolean }>>(new Map())
+
+  useEffect(() => {
+    const prev = prevPopoutByAreaRef.current
+    const next = new Map<string, { poppedOut: boolean; manual: boolean }>()
+    for (const [key, mirror] of mirrors) {
+      const popout = mirror.info.popout
+      const poppedOut = popout !== null
+      next.set(key, { poppedOut, manual: popout?.manual ?? false })
+      const prevState = prev.get(key)
+      if (prevState === undefined) continue
+      if (!(prevState.poppedOut && !poppedOut)) continue
+      // An area emptied by its own teardown (session destroyed → carrier
+      // died with it) is not a 「收回」 — nothing remains to travel to.
+      if (mirror.info.tabs.length === 0) continue
+      // P1 (U2 复查): only a MANUAL pop-out's return may toast. An AUTO
+      // carrier (narrow window) is returned automatically with the session
+      // switch — its flip fires on every 会话切换 while narrow and must stay
+      // silent, or the user gets 「已收回」 toasts for windows they never
+      // popped out.
+      if (!prevState.manual) continue
+      const areaSessionId = mirror.info.sessionId
+      const decision = resolveRightPaneReturnVisibility({
+        poloSurfaceVisible: !store.get(rightPaneSurfaceHiddenSuspendAtom),
+        // FIX3 复查 (P1-5): the overlay fact is the OR of BOTH source-C
+        // atoms since the global-settings face got its own atom.
+        projectOverlayOpen: store.get(rightPaneProjectOverlaySuspendAtom)
+          || store.get(rightPaneGlobalSettingsSuspendAtom),
+        selectedSessionId: optionsRef.current.currentSessionId,
+        areaSessionId,
+      })
+      if (decision === 'owning') continue
+      // Foreign surface: silent teardown + make the result visible.
+      const meta = store.get(sessionMetaMapAtom).get(areaSessionId)
+      const owningTab = meta?.projectId
+        ? store.get(openTabsAtom).find((tab) => tab.type === 'project' && tab.project?.projectId === meta.projectId)
+        : undefined
+      const projectName = owningTab?.project?.name
+      const go = () => {
+        // 「前往」: the user's explicit click — only NOW may we switch.
+        if (owningTab) optionsRef.current.activateProjectTab(owningTab.id)
+        optionsRef.current.navigateToSession(areaSessionId)
+        optionsRef.current.expandArea(areaSessionId)
+      }
+      toast.info(
+        projectName
+          ? t('browserArea.window.returnedToast', { project: projectName })
+          : // Fallback key landed with U1's i18n batch (33734e3e1): generic
+            // copy without a project name.
+            t('browserArea.window.returnedToastFallback'),
+        { action: { label: t('browserArea.window.returnedGo'), onClick: go } },
+      )
+    }
+    prevPopoutByAreaRef.current = next
+  }, [mirrors, store, t])
 }

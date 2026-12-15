@@ -362,6 +362,10 @@ window.electronAPI = {
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
+// FIX4: the page tree touches the module-level project-context list caches —
+// reset both families before every case (same seam the hook suites use).
+const { __resetProjectListCachesForTests } = await import('../components/project-context/useProjectAssets')
+const { __resetProjectFactsCacheForTests } = await import('../components/project-context/useProjectFacts')
 const { default: ChatPage } = await import('../pages/ChatPage')
 // POO-221 D2: the header view buttons carry tooltips — PanelHeaderCenterButton
 // wraps them in the @polo-ai/ui Tooltip, which requires a provider ancestor
@@ -384,6 +388,8 @@ function renderChatPage(sessionId: string) {
 
 beforeEach(async () => {
   cleanup()
+  __resetProjectListCachesForTests()
+  __resetProjectFactsCacheForTests()
   setActiveProject(null)
   sessionFixture = PROJECT_SESSION
   skeletonSessionUnloaded = false
@@ -560,6 +566,37 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     // POO-269 UI-2b review: the ENTERPRISE project session DOES read the
     // member line — proves the counter works, so the personal 0 is meaningful.
     expect(pmMemberReads).toBeGreaterThan(0)
+  })
+
+  it('POO-368 M1 (rule 14): 成员按钮 toggle — 展开态再点一次收起，aria-expanded 翻转，收起后焦点回按钮', async () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    const membersBtn = screen.getByTestId('pc-members-button')
+    // Closed at rest: aria-expanded false, ghost style, no panel body.
+    expect(membersBtn.getAttribute('aria-expanded')).toBe('false')
+    expect(membersBtn.className).toContain('bg-transparent')
+    expect(screen.queryByTestId('project-members-roster')).toBeNull()
+
+    // First click OPENS: aria-expanded flips true and the existing expanded
+    // highlight branch arms; the roster body mounts (the same button drives
+    // push and drawer — the host resolves the form factor, not the entry).
+    fireEvent.click(membersBtn)
+    expect(membersBtn.getAttribute('aria-expanded')).toBe('true')
+    expect(membersBtn.className).toContain('bg-accent/10')
+    expect(membersBtn.className).toContain('text-accent')
+    await waitFor(() => expect(screen.getByTestId('project-members-roster')).toBeTruthy())
+
+    // Second click on the expanded trigger CLOSES (toggle): aria-expanded
+    // flips back, the highlight resets to the ghost face, the body unmounts
+    // and focus returns to the button — the hook's P8 close path, driven
+    // end-to-end through the real trigger ref.
+    fireEvent.click(membersBtn)
+    expect(membersBtn.getAttribute('aria-expanded')).toBe('false')
+    expect(membersBtn.className).toContain('bg-transparent')
+    expect(membersBtn.className).not.toContain('bg-accent/10')
+    expect(membersBtn.className).not.toContain('text-accent')
+    await waitFor(() => expect(screen.queryByTestId('project-members-roster')).toBeNull())
+    await waitFor(() => expect(document.activeElement).toBe(membersBtn))
   })
 
   it('POO-249 PROJ-UI-04: 未分享会话隐藏 header 分享按钮；已分享会话显示高亮的已分享选项按钮', () => {

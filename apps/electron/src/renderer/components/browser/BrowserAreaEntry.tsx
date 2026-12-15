@@ -3,18 +3,19 @@
  * (mirror-driven, host-agnostic):
  * - `hidden`: the conversation has no browser area → render NOTHING (no
  *   button, no shortcut affordance).
- * - `toggle`: ≥1 tab → the 🌐 globe button toggling expand/collapse
- *   (`aria-pressed`). While the pane is COLLAPSED and the assistant is
- *   operating, the globe shows the active look (Spec D8 attention) and
- *   reverts when the operation ends.
- * - `popout`: the area lives in a standalone window → the 「独立窗口中 ·
- *   收回」 chip; narrow layout swaps the label to 「在独立窗口中 · 显示」
- *   (U6 wires return / focus).
+ * - `toggle`: ≥1 tab → the panel button toggling expand/collapse
+ *   (`aria-pressed`; POO-368 rule 03: the icon is PanelRight — paired with
+ *   the sidebar's own collapse family, no longer the globe). While the pane
+ *   is COLLAPSED and the assistant is operating, the button shows the active
+ *   look (Spec D8 attention) and reverts when the operation ends.
+ * - `popout`: the area lives in a standalone window → the 「在独立窗口中 ·
+ *   放回主窗口」 chip (POO-368 rule 02 B wording); narrow layout swaps the
+ *   label to 「在独立窗口中 · 显示」 (U6 wires return / focus).
  */
 
 import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ExternalLink, Globe } from 'lucide-react'
+import { ExternalLink, PanelRight } from 'lucide-react'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { cn } from '@/lib/utils'
 
@@ -45,8 +46,9 @@ export interface BrowserAreaEntryProps {
    * reverts when the operation ends. Callers pass the OPERATING predicate
    * (`agentControlOperating(control)`) — NOT `agentControlEngaged` (U4a r1
    * M4: a taken-over / stopped round is not "operating"). The accessible
-   * NAME stays 「展开 / 收起浏览器」 (U4a r1 m7); the state text is extra
-   * description, never a replacement.
+   * NAME stays the action — 「打开右侧栏 / 收起右侧栏」 (U4a r1 m7; POO-368
+   * rule 03 wording) — the state text is extra description, never a
+   * replacement.
    */
   agentControlActive?: boolean
   /** Narrow layout (<768px): the chip becomes 「在独立窗口中 · 显示」. */
@@ -105,7 +107,7 @@ export function BrowserAreaEntry({
   const expanded = !collapsed
   const agentLook = !expanded && agentControlActive
   const name = expanded ? t('browserArea.entry.collapse') : t('browserArea.entry.open')
-  // POO-323: the toggle globe is the SAME icon button as the conversation
+  // POO-323: the toggle button is the SAME icon button as the conversation
   // header's 「文件 / 事实」 (PanelHeaderCenterButton / .panel-header-btn) —
   // one geometry (p-1.5 rounded-[6px]), one hover/active vocabulary — so
   // opening the right sidebar (or anything else in that row) can never make
@@ -126,7 +128,9 @@ export function BrowserAreaEntry({
       onClick={onToggle}
       icon={
         <>
-          <Globe className="size-4" aria-hidden="true" />
+          {/* POO-368 rule 03 (Q3): the entry pairs with the sidebar's own
+              collapse icon (PanelRight family) instead of the old globe. */}
+          <PanelRight className="size-4" aria-hidden="true" />
           {agentLook && (
             <span id={stateDescriptionId} className="sr-only">{t('browserArea.entry.agentActive')}</span>
           )}
