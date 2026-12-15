@@ -529,7 +529,17 @@ describe('lookupProjectFileLocal (POO-304 P3 review)', () => {
     const registered = path.join(real, SPACE_NAME, PROJECT_NAME, '需求说明.md')
     await seedRegistry({ path: registered, version: 2, fetchedAt: '' }, true)
     const local = await lookupProjectFileLocal(SPACE_ID, PROJECT_ID, 'asset-1')
-    expect(local).toEqual({ path: registered, version: 2 })
+    // POO-385 review F7: the answer now carries name/layer — a PRE-F7
+    // record (neither field) degrades to the on-disk basename / 'material'.
+    expect(local).toEqual({ path: registered, version: 2, name: '需求说明.md', layer: 'material' })
+  })
+
+  it('a record WITH name and layer=fact answers both fields verbatim (review F7)', async () => {
+    const real = await realRoot()
+    const registered = path.join(real, SPACE_NAME, PROJECT_NAME, '需求说明.md')
+    await seedRegistry({ path: registered, version: 2, fetchedAt: '', name: '需求说明（新）.md', layer: 'fact' }, true)
+    const local = await lookupProjectFileLocal(SPACE_ID, PROJECT_ID, 'asset-1')
+    expect(local).toEqual({ path: registered, version: 2, name: '需求说明（新）.md', layer: 'fact' })
   })
 
   it('a record whose path escapes the root is REJECTED (same containment caliber as the fetch flow)', async () => {
@@ -728,18 +738,34 @@ describe('registerProjectFileLocalCopy (POO-385)', () => {
     }
   })
 
-  it('a source that IS the registered destination answers same_file and writes nothing', async () => {
+  it('same_file with a MATCHING checksum advances the registry version (review F8)', async () => {
     const first = await registerProjectFileLocalCopy(registerInput())
     if (first.status !== 'registered') throw new Error('expected registered')
     // The user fetched the copy, edited it, re-uploaded it as a NEW version —
-    // the source now lives AT the registered path.
+    // the source now lives AT the registered path. The disk content IS the
+    // new version: the record's version moves to 2 so a later local-first
+    // read answers the new version honestly, without recopying the bytes.
     await writeFile(first.path, 'USER EDIT AS NEW VERSION', 'utf8')
     const good = createHash('sha256').update('USER EDIT AS NEW VERSION', 'utf8').digest('hex')
     const again = await registerProjectFileLocalCopy(registerInput({ version: 2, checksumSha256: good, sourcePath: first.path }))
     expect(again).toEqual({ status: 'skipped', reason: 'same_file' })
     // The Agent's edit target keeps its bytes (the copy was NOT clobbered
-    // with a fresh inode for identical placement) — but the version record
-    // is untouched too, so a later fetch still refreshes properly.
+    // with a fresh inode for identical placement)…
+    expect(await readFile(first.path, 'utf8')).toBe('USER EDIT AS NEW VERSION')
+    // …and the registry record now names the NEW version.
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { version: number }> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-up-1']?.version).toBe(2)
+  })
+
+  it('same_file with a MISMATCHED checksum keeps the old record version (review F8)', async () => {
+    const first = await registerProjectFileLocalCopy(registerInput())
+    if (first.status !== 'registered') throw new Error('expected registered')
+    // The file changed UNDER the upload (the digest no longer matches the
+    // disk bytes) — no version advance is fabricated; the record stays.
+    await writeFile(first.path, 'USER EDIT AS NEW VERSION', 'utf8')
+    const stale = createHash('sha256').update('SOMETHING ELSE', 'utf8').digest('hex')
+    const again = await registerProjectFileLocalCopy(registerInput({ version: 2, checksumSha256: stale, sourcePath: first.path }))
+    expect(again).toEqual({ status: 'skipped', reason: 'same_file' })
     expect(await readFile(first.path, 'utf8')).toBe('USER EDIT AS NEW VERSION')
     const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { version: number }> }> }
     expect(registry.projects[PROJECT_ID]?.files['asset-up-1']?.version).toBe(1)

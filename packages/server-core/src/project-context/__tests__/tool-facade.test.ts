@@ -621,7 +621,12 @@ describe('createProjectContextToolFacade — local-copy-first read (POO-385)', (
    */
   let seededDirs: Array<{ root: string; registry: string }>
 
-  async function seedLocalCopy(fileName: string, body: string, registeredVersion = 3): Promise<string> {
+  async function seedLocalCopy(
+    fileName: string,
+    body: string,
+    registeredVersion = 3,
+    record?: { name?: string; layer?: 'fact' | 'material' },
+  ): Promise<string> {
     const tempRoot = await mkdtemp(path.join(tmpdir(), 'pc-local-root-'))
     const tempRegistry = await mkdtemp(path.join(tmpdir(), 'pc-local-registry-'))
     setProjectContextLocalRootForTests(tempRoot)
@@ -633,7 +638,7 @@ describe('createProjectContextToolFacade — local-copy-first read (POO-385)', (
     await writeFile(filePath, body, 'utf8')
     await writeFile(path.join(tempRegistry, `${SPACE_ID}.json`), JSON.stringify({
       spaceFolder: '测试企业空间',
-      projects: { [PROJECT_ID]: { folder: '示例项目', files: { 'asset-1': { path: filePath, version: registeredVersion, fetchedAt: '' } } } },
+      projects: { [PROJECT_ID]: { folder: '示例项目', files: { 'asset-1': { path: filePath, version: registeredVersion, fetchedAt: '', ...record } } } },
     }), 'utf8')
     return filePath
   }
@@ -656,7 +661,15 @@ describe('createProjectContextToolFacade — local-copy-first read (POO-385)', (
     // exactly on the character budget (no newline offsets to track).
     const filePath = await seedLocalCopy('产品定稿.md', `${'A'.repeat(16_000)}${'B'.repeat(16_000)}${'C'.repeat(9_000)}`)
     const reads: Array<{ assetId: string; version?: number; offset?: number }> = []
+    // POO-385 review F5: the version-less read now spends ONE lightweight
+    // getAsset probe proving the registered version is the remote current
+    // — content reads (getRead) must still be ZERO on the local-hit path.
+    let assetProbes = 0
     setProjectContextAdminForTests({
+      getAsset: async (_s: string, _p: string, assetId: string) => {
+        assetProbes += 1
+        return { asset: { id: assetId, name: '产品定稿.md', currentVersion: 3 } }
+      },
       getRead: async (_s: string, _p: string, assetId: string, version?: number, offset?: number) => {
         reads.push({ assetId, version, offset })
         return { kind: 'text', version: 3, name: '产品定稿.md', layer: 'fact', content: 'ADMIN BODY', nextOffset: null }
@@ -680,6 +693,7 @@ describe('createProjectContextToolFacade — local-copy-first read (POO-385)', (
       expect(first.layer).toBe('material')
     }
     expect(reads).toEqual([])
+    expect(assetProbes).toBe(1)
 
     // Continuing pages ride the SAME local view — no admin anywhere.
     const second = await facade!.read({ assetId: 'asset-1', offset: 16_000 })
@@ -722,6 +736,96 @@ describe('createProjectContextToolFacade — local-copy-first read (POO-385)', (
       expect(result.version).toBe(2)
     }
     expect(reads).toEqual([{ version: 2 }])
+  })
+
+  it('a local copy whose line text came back TRUNCATED falls to the admin read (review F4)', async () => {
+    // A binary-format copy the converter seam answers with truncated:true —
+    // POO-376 caps line text at 2_000_000 chars, and a silently clipped page
+    // chain is never an honest answer: the read must use the admin read
+    // (index text / original fallback) instead.
+    await seedLocalCopy('长报告.docx', '%DOCX-not-really', 3)
+    setProjectContextLineTextConverterForTests(async () => {
+      return { text: 'CLIPPED VIEW', truncated: true }
+    })
+    const reads: Array<{ version?: number }> = []
+    setProjectContextAdminForTests({
+      getRead: async (_s: string, _p: string, _a: string, version?: number, _o?: number) => {
+        reads.push({ version })
+        return { kind: 'text', version: 3, name: '长报告.docx', layer: 'material', content: 'ADMIN FULL BODY', nextOffset: null }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-1', version: 3 })
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'text') {
+      expect(result.content).toBe('ADMIN FULL BODY')
+    }
+    expect(reads).toEqual([{ version: 3 }])
+  })
+
+  it('an OMITTED version with a STALE registered copy answers the remote LATEST through the admin read (review F5)', async () => {
+    // The registry holds v1; the remote current is v2. The omitted-version
+    // read means "latest", so the local copy must NOT answer — one getAsset
+    // probe detects the mismatch and the authoritative admin read returns v2.
+    await seedLocalCopy('产品定稿.md', 'LOCAL v1 BODY', 1)
+    const assetProbes: string[] = []
+    const reads: Array<{ version?: number }> = []
+    setProjectContextAdminForTests({
+      getAsset: async (_s: string, _p: string, assetId: string) => {
+        assetProbes.push(assetId)
+        return { asset: { id: assetId, name: '产品定稿.md', currentVersion: 2 } }
+      },
+      getRead: async (_s: string, _p: string, _a: string, version?: number, _o?: number) => {
+        reads.push({ version })
+        return { kind: 'text', version: 2, name: '产品定稿.md', layer: 'fact', content: 'ADMIN v2 BODY', nextOffset: null }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-1' })
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'text') {
+      expect(result.version).toBe(2)
+      expect(result.content).toBe('ADMIN v2 BODY')
+    }
+    expect(assetProbes).toEqual(['asset-1'])
+    expect(reads).toEqual([{ version: undefined }])
+  })
+
+  it('a registry record with name and layer=fact answers BOTH from the registry (review F7)', async () => {
+    // The on-disk spelling deliberately differs from the ASSET name: the
+    // read must answer the registry's name/layer, never a basename guess.
+    await seedLocalCopy('定稿 (a1b2c3d4).md', 'FACT BODY', 3, { name: '产品定稿.md', layer: 'fact' })
+    setProjectContextAdminForTests({
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: { id: assetId, name: '产品定稿.md', currentVersion: 3 },
+      }),
+      getRead: async () => {
+        throw new Error('the local fact copy must answer, no content read')
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-1' })
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'text') {
+      expect(result.name).toBe('产品定稿.md')
+      expect(result.layer).toBe('fact')
+      expect(result.content).toBe('FACT BODY')
+    }
   })
 
   it('NO registered copy → the admin read path is untouched (existing behavior)', async () => {
@@ -770,6 +874,7 @@ describe('createProjectContextToolFacade — local-copy-first read (POO-385)', (
         asset: {
           id: assetId,
           name: '扫描.pdf',
+          currentVersion: 3,
           current: { version: 3, checksumSha256: null, confirmedAt: null },
         },
       }),

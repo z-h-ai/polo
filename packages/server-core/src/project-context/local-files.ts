@@ -103,6 +103,16 @@ interface LocalFileRecord {
   path: string
   version: number
   fetchedAt: string
+  /**
+   * POO-385 review F7: the ASSET's display name (the server's truth), not
+   * the on-disk spelling — a local-first read must answer the same name the
+   * admin read would. Absent on pre-F7 records (tolerated below: the on-disk
+   * basename stands in, the exact old behavior until the record is rewritten).
+   */
+  name?: string
+  /** POO-385 review F7: 'fact' when the registered version was confirmed
+   * server-side; else 'material'. Absent on pre-F7 records → 'material'. */
+  layer?: 'fact' | 'material'
 }
 
 interface ProjectRecord {
@@ -139,11 +149,17 @@ async function readRegistry(productSpaceId: string): Promise<SpaceRegistry> {
         if (!isRecord(fileValue)) continue
         if (typeof fileValue.path !== 'string' || fileValue.path.length === 0) continue
         if (typeof fileValue.version !== 'number' || !Number.isInteger(fileValue.version) || fileValue.version < 1) continue
-        files[assetId] = {
+        // F7 migration tolerance: pre-F7 records carry neither field — the
+        // reader (`lookupProjectFileLocal`) answers name=basename /
+        // layer='material' for them, exactly the old behavior.
+        const record: LocalFileRecord = {
           path: fileValue.path,
           version: fileValue.version,
           fetchedAt: typeof fileValue.fetchedAt === 'string' ? fileValue.fetchedAt : '',
         }
+        if (typeof fileValue.name === 'string' && fileValue.name) record.name = fileValue.name
+        if (fileValue.layer === 'fact' || fileValue.layer === 'material') record.layer = fileValue.layer
+        files[assetId] = record
       }
       projects[projectId] = {
         folder: typeof projectValue.folder === 'string' ? projectValue.folder : '',
@@ -336,6 +352,18 @@ function sanitizeFileName(raw: string, fallbackId: string): string {
   return fallback || fallbackId
 }
 
+/**
+ * POO-385 review F8: a streamed sha256 over ONE existing file (1 MiB-class
+ * chunks via the reader's own backpressure — the whole file is never held),
+ * the same digest shape the `.part` writer computes while streaming.
+ */
+async function sha256OfFile(filePath: string): Promise<string> {
+  const { createReadStream } = await import('node:fs')
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer)
+  return hash.digest('hex')
+}
+
 /* ------------------------------------------------------------------ */
 /* The fetch flow                                                      */
 /* ------------------------------------------------------------------ */
@@ -354,6 +382,11 @@ export interface FetchProjectFileToLocalInput {
   fileName: string
   /** The version's checksum when the admin knows one; null skips verify. */
   checksumSha256: string | null
+  /**
+   * POO-385 review F7: the version's layer from the admin DTO
+   * (`confirmedAt != null → 'fact'`); 'material' when absent.
+   */
+  layer?: 'fact' | 'material'
   /**
    * Lazy download grant — only invoked when bytes are actually needed.
    * POO-304 (D5): the grant may carry the file's `sizeBytes` (from the admin
@@ -418,6 +451,11 @@ interface PlaceProjectFileInput {
   fileName: string
   /** The version's checksum when the admin knows one; null skips verify. */
   checksumSha256: string | null
+  /**
+   * POO-385 review F7: the version's layer, derived by the caller from the
+   * admin DTO (`confirmedAt != null → 'fact'`); 'material' when absent.
+   */
+  layer?: 'fact' | 'material'
 }
 
 /**
@@ -538,8 +576,14 @@ async function placeProjectFileLocked(
         ordinal += 1
       }
     }
-    targetPath = path.join(root, spaceFolder, project.folder, candidate)
-    project.files[input.assetId] = { path: targetPath, version: input.version, fetchedAt: new Date().toISOString() }
+  targetPath = path.join(root, spaceFolder, project.folder, candidate)
+  project.files[input.assetId] = {
+    path: targetPath,
+    version: input.version,
+    fetchedAt: new Date().toISOString(),
+    name: input.fileName,
+    layer: input.layer ?? 'material',
+  }
   }
 
   // Defense in depth: the PROJECT FOLDER itself must resolve INSIDE the
@@ -592,6 +636,22 @@ async function placeProjectFileLocked(
     try {
       const targetReal = await realpath(resolvedTarget)
       if (targetReal === registerSourceRealPath) {
+        // POO-385 review F8: the disk content IS what the user just uploaded
+        // — when a fresh streamed hash matches the upload's own digest, the
+        // registry record's version advances to the NEW version (a later
+        // local-first read then answers honestly). A mismatch means the file
+        // changed under us; the record keeps its old version (the old
+        // behavior — skip, never a fabricated registration).
+        if (input.checksumSha256 && (await sha256OfFile(resolvedTarget)) === input.checksumSha256) {
+          project.files[input.assetId] = {
+            path: resolvedTarget,
+            version: input.version,
+            fetchedAt: new Date().toISOString(),
+            name: input.fileName,
+            layer: input.layer ?? 'material',
+          }
+          await writeRegistryAtomic(input.productSpaceId, registry)
+        }
         return { status: 'same_file' }
       }
     } catch {
@@ -645,7 +705,13 @@ async function placeProjectFileLocked(
   }
 
   // Only a successful publish updates the registry.
-  project.files[input.assetId] = { path: resolvedTarget, version: input.version, fetchedAt: new Date().toISOString() }
+  project.files[input.assetId] = {
+    path: resolvedTarget,
+    version: input.version,
+    fetchedAt: new Date().toISOString(),
+    name: input.fileName,
+    layer: input.layer ?? 'material',
+  }
   await writeRegistryAtomic(input.productSpaceId, registry)
   // POO-375 (D2): the first placement that assigns this pair's on-disk
   // folders notifies the listener so RUNNING agents get their project local
@@ -715,6 +781,11 @@ export interface RegisterProjectFileLocalCopyInput {
   fileName: string
   /** The uploader's computed digest of the EXACT bytes at sourcePath. */
   checksumSha256: string
+  /**
+   * POO-385 review F7: the published version's layer from the upload
+   * response (`confirmedAt != null → 'fact'`); 'material' when absent.
+   */
+  layer?: 'fact' | 'material'
   /** Absolute local path the bytes stream from. */
   sourcePath: string
 }
@@ -855,7 +926,7 @@ export async function lookupProjectFileLocal(
   productSpaceId: string,
   projectId: string,
   assetId: string,
-): Promise<{ path: string; version: number } | null> {
+): Promise<{ path: string; version: number; name: string; layer: 'fact' | 'material' } | null> {
   const registry = await readRegistry(productSpaceId)
   const record = registry.projects[projectId]?.files[assetId]
   if (!record || typeof record.path !== 'string' || record.path.length === 0) return null
@@ -867,7 +938,15 @@ export async function lookupProjectFileLocal(
     if (!realPath.startsWith(rootWithSep)) return null
     const fileStat = await stat(realPath)
     if (!fileStat.isFile()) return null
-    return { path: realPath, version: record.version }
+    return {
+      path: realPath,
+      version: record.version,
+      // F7: the registry name/layer when the record carries them; a pre-F7
+      // record degrades to the on-disk basename / 'material' — exactly the
+      // pre-F7 answer, so old registries stay honest until rewritten.
+      name: record.name ?? path.basename(realPath),
+      layer: record.layer ?? 'material',
+    }
   } catch {
     return null
   }

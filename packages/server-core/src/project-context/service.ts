@@ -10,7 +10,7 @@ import type {
   PcStagedZipBatchResponse,
   ProjectAssetReference,
 } from '@polo-ai/shared/protocol'
-import { mimeFromName } from '@polo-ai/shared/protocol'
+import { isTextClassFile, mimeFromName } from '@polo-ai/shared/protocol'
 import type { PcDigestResponse } from '@polo-ai/shared/admin/project-context-contract'
 import {
   PcCreateAssetInputSchema,
@@ -603,11 +603,14 @@ async function registerPublishedUploadLocalCopy(
   },
 ): Promise<void> {
   try {
-    const asset = (input.asset ?? null) as { id?: unknown; name?: unknown; currentVersion?: unknown } | null
+    const asset = (input.asset ?? null) as { id?: unknown; name?: unknown; currentVersion?: unknown; current?: { confirmedAt?: unknown } } | null
     const assetId = typeof asset?.id === 'string' ? asset.id : ''
     const assetName = typeof asset?.name === 'string' ? asset.name : ''
     const version = typeof asset?.currentVersion === 'number' ? asset.currentVersion : 0
     if (!assetId || !assetName || !Number.isInteger(version) || version < 1) return
+    // POO-385 review F7: the layer comes from the published version's own
+    // confirmation state (same derivation the fetch flow uses).
+    const layer = asset?.current?.confirmedAt != null ? 'fact' as const : 'material' as const
     const result = await registerProjectFileLocalCopy({
       productSpaceId: input.productSpaceId,
       projectId: input.projectId,
@@ -618,6 +621,7 @@ async function registerPublishedUploadLocalCopy(
       fileName: assetName,
       sourcePath: input.filePath,
       checksumSha256: input.checksumSha256,
+      layer,
     })
     if (result.status === 'skipped') {
       deps.platform.logger?.warn(`PC_LOCAL_REGISTER: skipped (${result.reason}) asset=${assetId}`)
@@ -692,13 +696,16 @@ export async function pcUploadFile(
     // register them as the project's local copy so the very first read of
     // this file needs no download. AWAITED, but never allowed to fail the
     // upload: skips and errors are log-only (see the helper).
+    // Review F9-1 fix: the helper consumes the ASSET object — the complete
+    // response WRAPS it (`{ published, asset }`), so the registration used
+    // to see `asset.id === undefined` and silently skip on EVERY upload.
     await registerPublishedUploadLocalCopy(deps, {
       productSpaceId: input.productSpaceId,
       projectId: input.projectId,
       spaceName: scope.space.name,
       filePath: input.filePath,
       checksumSha256: input.checksumSha256,
-      asset: result as { asset?: unknown } | null | undefined,
+      asset: (result as { asset?: unknown } | null | undefined)?.asset,
     })
     return result
   } catch (error) {
@@ -1740,7 +1747,14 @@ export async function resolveSessionProjectContext(
       for (const ref of normalizedRefs) {
         try {
           const local = await lookupProjectFileLocal(sessionSpaceId as string, projectId, ref.assetId).catch(() => null)
-          if (local && local.version === ref.version) {
+          // POO-385 review F6: ONLY a pure-text extension answers locally —
+          // the UTF-8 direct read costs nothing against the 4s send budget
+          // and never queues a converter. A binary format (docx/pdf/…) would
+          // need the one-at-a-time worker conversion INSIDE the budget: a
+          // couple of concurrent references queue and every one of them
+          // times out — so binary keeps the admin read (already converted,
+          // cached server-side).
+          if (local && local.version === ref.version && isTextClassFile(local.path)) {
             const localText = await getProjectFileLineText({
               path: local.path,
               version: local.version,
@@ -1930,6 +1944,9 @@ export async function pcFetchProjectFile(
       version: asset.current.version,
       fileName: asset.name,
       checksumSha256: asset.current.checksumSha256,
+      // POO-385 review F7: the version's layer rides INTO the registry so a
+      // local-first read answers it without another admin round trip.
+      layer: asset.current.confirmedAt !== null ? 'fact' : 'material',
       // POO-304 (D5): the gate rides the caller's confirmation — the tab flow
       // leaves it absent so the first oversized ask returns needsConfirm.
       largeFileConfirmed: input.largeFileConfirmed === true,
@@ -1969,9 +1986,11 @@ export async function pcFetchProjectFile(
         return {
           path: local.path,
           version: local.version,
-          name: path.basename(local.path),
+          // POO-385 review F7: the registered name/layer (pre-F7 records
+          // degrade to the on-disk basename / 'material' inside the lookup).
+          name: local.name,
           reused: true,
-          layer: 'material',
+          layer: local.layer,
           unverified: true,
         }
       }
