@@ -294,7 +294,11 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
           const bound = await (await publish()).bind(accountId)
           return { ok: true, account: bound.account }
         } catch (error) {
-          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code }
+          // POO-379: carry the AppSdkPublishError reason (e.g.
+          // "publish_bind_failed: ticket: FORBIDDEN" — never a token) so the
+          // model-facing failure names the cause. A foreign error keeps the
+          // bare code; its message is never leaked.
+          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code, detail: error.message }
           return { ok: false, code: 'publish_bind_failed' }
         }
       },
@@ -313,7 +317,8 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
             ...(deployed.verifyStatus !== undefined ? { verifyStatus: deployed.verifyStatus } : {}),
           }
         } catch (error) {
-          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code }
+          // POO-379: same detail passthrough as `bind`; foreign errors stay bare.
+          if (error instanceof AppSdkPublishError) return { ok: false, code: error.code, detail: error.message }
           return { ok: false, code: 'publish_failed' }
         }
       },

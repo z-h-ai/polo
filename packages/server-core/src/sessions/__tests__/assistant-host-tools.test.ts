@@ -560,6 +560,24 @@ describe('polo_publish_airdrop', () => {
     expect(state.deployCalls.length).toBe(0)
   })
 
+  test('executor failure detail is appended to the tool text; absent detail keeps the bare code text (POO-379)', async () => {
+    workdirHolder.dir = makeWorkdir()
+    // Binding failure WITH an executor detail (an AppSdkPublishError message
+    // — code plus reason, never a token).
+    installFakeExecutor({ bound: false, bindResult: { ok: false, code: 'publish_bind_failed', detail: 'publish_bind_failed: ticket: FORBIDDEN' } })
+    const bindCallbacks = createAssistantHostToolCallbacks(makeDeps())
+    const bindResult = await bindCallbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(bindResult.isError).toBe(true)
+    expect(parseToolText(bindResult.content).error).toBe('publish_bind_failed')
+    expect(parseToolText(bindResult.content).message).toBe('AirDrop binding failed: publish_bind_failed (publish_bind_failed: ticket: FORBIDDEN)')
+    // Deploy failure WITH a detail.
+    installFakeExecutor({ deployResult: { ok: false, code: 'publish_failed', detail: 'POST /api/auth/polo/token: HTTP 400 invalid_ticket' } })
+    const deployCallbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    const deployResult = await deployCallbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(parseToolText(deployResult.content).error).toBe('publish_failed')
+    expect(parseToolText(deployResult.content).message).toBe('AirDrop deploy failed: publish_failed (POST /api/auth/polo/token: HTTP 400 invalid_ticket)')
+  })
+
   test('update with projectId never asks for confirmation', async () => {
     workdirHolder.dir = makeWorkdir()
     let confirmCalls = 0

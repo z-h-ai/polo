@@ -11,16 +11,18 @@
  *    behavior, kept verbatim).
  * 3. POO-379: the compact JSON failure shape
  *    `{"error":"<lowercase_snake_code>","message":"…"` — exactly what the
- *    host tools return through `toolFailure`. The regex is deliberately
- *    narrow (lowercase snake_case code, `message` key next) so arbitrary
- *    JSON the model happens to return is NEVER misread as a failure.
+ *    host tools return through `toolFailure` (`JSON.stringify`, no spaces,
+ *    at the very start of the text). The regex is deliberately narrow
+ *    (lowercase snake_case code, `message` key next, NO whitespace) so
+ *    arbitrary or pretty-printed JSON — e.g. a `cat` of a formatted file —
+ *    is NEVER misread as a failure.
  */
 
 /** Legacy failure prefixes (kept verbatim from the previous inline check). */
 const ERROR_PREFIX_PATTERN = /^\s*(\[ERROR\]|Error:|error:)/;
 
-/** Compact host-tool failure JSON: `{"error":"<code>","message":"…`. */
-const ERROR_JSON_PATTERN = /^\s*\{\s*"error"\s*:\s*"[a-z0-9_]+"\s*,\s*"message"\s*:\s*"/;
+/** Compact host-tool failure JSON: `{"error":"<code>","message":"…` with no whitespace. */
+const ERROR_JSON_PATTERN = /^\{"error":"[a-z0-9_]+","message":"/;
 
 /**
  * True when the tool result should be displayed (and persisted) as a failure

@@ -153,7 +153,7 @@ export type AssistantHostToolDeployResult =
       verified?: boolean;
       verifyStatus?: number;
     }
-  | { ok: false; code: string };
+  | { ok: false; code: string; detail?: string };
 
 /**
  * The desktop-host executor port. Installed once per process (U5); the
@@ -165,7 +165,7 @@ export interface AssistantHostToolExecutor {
   image(input: AssistantHostToolImageInput): Promise<AssistantImageItemResult[]>;
   airdrop: {
     status(accountId: string): Promise<{ bound: boolean; account?: { id: string; name: string } }>;
-    bind(accountId: string): Promise<{ ok: true; account: { id: string; name: string } } | { ok: false; code: string }>;
+    bind(accountId: string): Promise<{ ok: true; account: { id: string; name: string } } | { ok: false; code: string; detail?: string }>;
     deployFiles(
       accountId: string,
       input: AssistantHostToolDeployInput,

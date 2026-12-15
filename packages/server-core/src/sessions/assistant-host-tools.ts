@@ -947,7 +947,9 @@ async function executePublishTool(
     } else {
       const bound = await executor.airdrop.bind(scope.accountId)
       if (!bound.ok) {
-        return toolFailure(bound.code, `AirDrop binding failed: ${bound.code}`)
+        // POO-379: the executor's detail (when present) names the real cause
+        // without ever carrying a token.
+        return toolFailure(bound.code, `AirDrop binding failed: ${bound.code}${bound.detail ? ` (${bound.detail})` : ''}`)
       }
       accountName = bound.account.name
     }
@@ -1044,7 +1046,7 @@ async function executePublishTool(
       return toolFailure('publish_failed', `AirDrop deploy failed while reading the approved files: ${reason}`)
     }
     if (!deployed.ok) {
-      return toolFailure(deployed.code, `AirDrop deploy failed: ${deployed.code}`)
+      return toolFailure(deployed.code, `AirDrop deploy failed: ${deployed.code}${deployed.detail ? ` (${deployed.detail})` : ''}`)
     }
     return {
       content: JSON.stringify({

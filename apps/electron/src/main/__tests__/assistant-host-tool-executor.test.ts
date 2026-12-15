@@ -286,9 +286,11 @@ describe('POO-286 U5: assistant host tool executor — airdrop forwards to the s
       },
     })
     expect(await executor.airdrop.bind('u1')).toEqual({ ok: true, account: { id: 'u1', name: 'Maker' } })
-    expect(await executor.airdrop.bind('no-session')).toEqual({ ok: false, code: 'host_auth_failed' })
-    expect(await executor.airdrop.bind('ticket-fail')).toEqual({ ok: false, code: 'publish_bind_failed' })
-    // A non-AppSdkPublishError must not leak its message into a code.
+    // POO-379: an AppSdkPublishError carries its reason as `detail` (the
+    // `${code}: ${detail}` message — never a token).
+    expect(await executor.airdrop.bind('no-session')).toEqual({ ok: false, code: 'host_auth_failed', detail: 'host_auth_failed: the Polo session for this account is no longer current' })
+    expect(await executor.airdrop.bind('ticket-fail')).toEqual({ ok: false, code: 'publish_bind_failed', detail: 'publish_bind_failed: ticket: FORBIDDEN' })
+    // A non-AppSdkPublishError must not leak its message into a code or a detail.
     expect(await executor.airdrop.bind('crash')).toEqual({ ok: false, code: 'publish_bind_failed' })
   })
 
@@ -335,7 +337,7 @@ describe('POO-286 U5: assistant host tool executor — airdrop forwards to the s
       },
     })
     const files = [{ path: 'index.html', read: async () => new Uint8Array(0) }] as const
-    expect(await failure.airdrop.deployFiles('unbound', { name: 'x' }, files)).toEqual({ ok: false, code: 'publish_unbound' })
+    expect(await failure.airdrop.deployFiles('unbound', { name: 'x' }, files)).toEqual({ ok: false, code: 'publish_unbound', detail: 'publish_unbound: no token for this account' })
     expect(await failure.airdrop.deployFiles('crash', { name: 'x' }, files)).toEqual({ ok: false, code: 'publish_failed' })
   })
 })

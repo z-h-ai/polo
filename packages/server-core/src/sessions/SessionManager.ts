@@ -2727,11 +2727,11 @@ export class SessionManager implements ISessionManager {
    * the host tools work in every runtime profile and without a browser manager
    * — only the process-level desktop executor installation decides visibility.
    *
- * Everything session-scoped resolves AT CALL TIME through the injected
- * closures (trusted scope, billing, ProductSpace connection, live working
- * directory, session store directory — the POO-379 fallback root when the
- * working directory is empty, per-turn abort signal); the first-publish
- * confirmation gate
+   * Everything session-scoped resolves AT CALL TIME through the injected
+   * closures (trusted scope, billing, ProductSpace connection, live working
+   * directory, session store directory — the POO-379 fallback root when the
+   * working directory is empty, per-turn abort signal); the first-publish
+   * confirmation gate
    * reuses the `permission_request` pipeline with a `publish_confirm` marker
    * in `pendingPermissionRequests` (plan D11). Kept as ONE method so the
    * POO-265 merge of this file stays a one-method / one-branch conflict.

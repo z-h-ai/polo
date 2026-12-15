@@ -28,8 +28,8 @@ describe('inferToolResultError', () => {
   test('compact host-tool failure JSON infers a failure', () => {
     expect(inferToolResultError(undefined, '{"error":"publish_project_dir_required","message":"x"}')).toBe(true)
     expect(inferToolResultError(undefined, '{"error":"working_directory_unavailable","message":"session has no working directory"}')).toBe(true)
-    // Leading whitespace is tolerated.
-    expect(inferToolResultError(undefined, '  {"error":"image_failed","message":"nope"}')).toBe(true)
+    // Exactly the JSON.stringify shape: no whitespace anywhere in the prefix.
+    expect(inferToolResultError(undefined, '{"error":"image_failed","message":"nope"}')).toBe(true)
   })
 
   test('non-failure JSON shapes stay completions', () => {
@@ -39,6 +39,12 @@ describe('inferToolResultError', () => {
     expect(inferToolResultError(undefined, '{"error":"x"}')).toBe(false)
     // A code with uppercase characters is not the failure shape.
     expect(inferToolResultError(undefined, '{"error":"X","message":"y"}')).toBe(false)
+    // Whitespace breaks the compact shape (POO-379 review: host tools emit
+    // JSON.stringify — a pretty-printed `cat`, with spaces or newlines, is
+    // model content and must not be misread as a failure).
+    expect(inferToolResultError(undefined, '{ "error": "x", "message": "y" }')).toBe(false)
+    expect(inferToolResultError(undefined, '{\n  "error": "x",\n  "message": "y"\n}')).toBe(false)
+    expect(inferToolResultError(undefined, '  {"error":"x","message":"y"}')).toBe(false)
   })
 
   test('explicit event.isError === true wins regardless of the text', () => {
