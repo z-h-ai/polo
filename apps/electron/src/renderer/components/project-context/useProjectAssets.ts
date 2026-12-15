@@ -6,7 +6,14 @@ import type {
   PcListProcessingFilter,
 } from '@polo-ai/shared/protocol'
 import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
+import { classifyProjectFailure } from '@polo-ai/shared/admin/failure-class'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
+import {
+  projectFailureCodeCopyOverride,
+  projectFailureCopyKeys,
+  projectFailureMessageKey,
+} from './project-failure-copy'
+import { clearProjectSigninRequired, markProjectSigninRequired } from './project-signin-state'
 
 /**
  * POO-196 renderer data hook for the project file surface (files / trash
@@ -63,6 +70,7 @@ export type PcCapabilityState =
   | 'storage_unavailable'
   | 'signed_out'
   | 'forbidden'
+  | 'offline'
   | 'service_unavailable'
 
 /**
@@ -260,42 +268,33 @@ export function writeListCacheEntry<P extends { nextCursor?: string | null }>(
   })
 }
 
-/** Every `pc_*` error code the surface can produce, mapped to its i18n key. */
-const PC_ERROR_KEYS: Record<string, string> = {
-  pc_forbidden: 'projectContext.errors.forbidden',
-  pc_not_found: 'projectContext.errors.notFound',
-  pc_feature_disabled: 'projectContext.errors.featureDisabled',
-  pc_read_only: 'projectContext.errors.readOnly',
-  pc_library_not_ready: 'projectContext.errors.libraryNotReady',
-  pc_validation_error: 'projectContext.errors.validation',
-  pc_revision_conflict: 'projectContext.errors.revisionConflict',
-  pc_replace_not_uploader: 'projectContext.errors.replaceNotUploader',
-  pc_confirmed_required: 'projectContext.errors.confirmedRequired',
-  pc_upload_not_found: 'projectContext.errors.uploadNotFound',
-  pc_upload_expired: 'projectContext.errors.uploadExpired',
-  pc_upload_too_large: 'projectContext.errors.uploadTooLarge',
-  pc_upload_failed: 'projectContext.errors.uploadFailed',
-  pc_content_not_indexed: 'projectContext.errors.contentNotIndexed',
-  pc_trash_expired: 'projectContext.errors.trashExpired',
-  pc_service_unavailable: 'projectContext.errors.serviceUnavailable',
-  pc_signin_required: 'projectContext.errors.signinRequired',
-  pc_unavailable_in_personal: 'projectContext.errors.unavailableInPersonal',
-  pc_download_failed: 'projectContext.errors.downloadFailed',
-  // POO-261 C6 (D10): fetch-to-local failed at the trusted side's own
-  // boundary (grant, containment or atomic write) — deliberately distinct
-  // from pc_download_failed (the legacy ~/Downloads flow).
-  pc_local_file_failed: 'projectContext.errors.localFileFailed',
-}
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-383 U5 — the ONE error → i18n-key mapping for the whole
+ * project-context surface, as a THIN WRAPPER: the preserved business-rule
+ * keys first (键与文案保留不动), then the shared classifier's class copy via
+ * `project-failure-copy.ts` (with the code-specific stage overrides in
+ * between). The old per-code PC_ERROR_KEYS table is gone — its remaining
+ * specific sentences either survive as business keys or collapsed into the
+ * four-class copy.
+ * ─────────────────────────────────────────────────────────────────────────── */
 
 /**
  * The ONE error-code → i18n-key mapping for the whole project-context surface.
- * A coded `pc_*` failure maps to its user-facing copy; anything else (transport
- * loss, non-coded Error) degrades to the generic retryable text.
+ * A coded `pc_*` failure maps to its class copy; anything else (transport
+ * loss recovered by the bridge, non-coded Error) lands on the class the
+ * classifier picks — `unknown` renders the generic retryable text.
  */
 export function projectContextErrorKey(error: unknown): string {
   const code = readRpcErrorCode(error)
-  if (code && PC_ERROR_KEYS[code]) return PC_ERROR_KEYS[code]
-  return 'projectContext.errors.generic'
+  // Business-rule keys (preserved, 键与文案保留不动): 个人不可用, and the
+  // forbidden family (the class keeps the established no-permission copy).
+  if (code === 'pc_unavailable_in_personal') return 'projectContext.errors.unavailableInPersonal'
+  if (code === 'pc_forbidden') return 'projectContext.errors.forbidden'
+  // Code-specific recovery sentences (the five pc_stage_* keys, now alive).
+  const override = projectFailureCodeCopyOverride(code)
+  if (override) return override
+  return projectFailureMessageKey('pc', classifyProjectFailure(error, 'pc', code).class)
+    ?? 'projectContext.errors.generic'
 }
 
 /** True when the error carries the given `pc_*` code (bridge-carriable aware). */
@@ -486,7 +485,9 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
         return await latestCapabilitiesVerdict(key, own.request)
       }
       // ONLY a success is cached as the answer — a failed read must not pin
-      // a stale verdict.
+      // a stale verdict. POO-383: any successful project read clears the
+      // first-class signin state (任一读成功即清除).
+      clearProjectSigninRequired()
       storeEntryOf(key).fetchedAt = Date.now()
       writeCapabilitiesSnapshot(key, (previous) => ({
         caps,
@@ -506,6 +507,10 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
         fetching: false,
         version: previous.version + 1,
       }))
+      // POO-383: a signin-class failure marks the first-class state (Q11).
+      if (classifyProjectFailure(error, 'pc', readRpcErrorCode(error)).class === 'signinRequired') {
+        markProjectSigninRequired(key)
+      }
       return false
     } finally {
       if (capabilitiesInflight.get(key) === own.request) capabilitiesInflight.delete(key)
@@ -754,7 +759,13 @@ function applyStatusFilter(assets: PcAssetDto[], status: PcStatusFilter): PcAsse
   return assets.filter((asset) => asset.current.processing === status)
 }
 
-/** Maps a gate state to its neutral title/hint i18n key pair. */
+/**
+ * Maps a gate state to its neutral title/hint i18n key pair. POO-383 U5: the
+ * four FAILURE states (signed_out / forbidden / offline /
+ * service_unavailable) point at the `projectContext.failure.*` class keys —
+ * the same copy group the members panel and the file tab render — while the
+ * two SETUP states keep their own neutral keys.
+ */
 export function pcCapabilityCopyKeys(state: PcCapabilityState): { titleKey: string; hintKey: string } | null {
   switch (state) {
     case 'not_configured':
@@ -762,11 +773,19 @@ export function pcCapabilityCopyKeys(state: PcCapabilityState): { titleKey: stri
     case 'storage_unavailable':
       return { titleKey: 'projectContext.capability.storageUnavailableTitle', hintKey: 'projectContext.capability.storageUnavailableHint' }
     case 'signed_out':
-      return { titleKey: 'projectContext.capability.signedOutTitle', hintKey: 'projectContext.capability.signedOutHint' }
     case 'forbidden':
-      return { titleKey: 'projectContext.capability.forbiddenTitle', hintKey: 'projectContext.capability.forbiddenHint' }
-    case 'service_unavailable':
-      return { titleKey: 'projectContext.capability.serviceUnavailableTitle', hintKey: 'projectContext.capability.serviceUnavailableHint' }
+    case 'offline':
+    case 'service_unavailable': {
+      const failureClass = state === 'signed_out'
+        ? 'signinRequired'
+        : state === 'forbidden'
+          ? 'forbidden'
+          : state === 'offline'
+            ? 'offline'
+            : 'serviceUnavailable'
+      const copy = projectFailureCopyKeys('pc', failureClass)
+      return copy ? { titleKey: copy.titleKey, hintKey: copy.bodyKey } : null
+    }
     default:
       return null
   }
@@ -787,6 +806,9 @@ export function capabilityStateOf(caps: PcCapabilitiesCompat | null, error: unkn
   // The feature being switched off at the source is a persistent, neutral
   // state — same face as `featureEnabled=false`, not a transient outage.
   if (code === 'pc_feature_disabled') return 'not_configured'
+  // POO-383 (PFR-49): a genuine transport loss is its own state — no longer
+  // disguised as the 5xx/service face.
+  if (classifyProjectFailure(error, 'pc', code).class === 'offline') return 'offline'
   return 'service_unavailable'
 }
 

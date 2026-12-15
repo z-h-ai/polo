@@ -193,6 +193,14 @@ function mapAdminFailure(error: unknown): Error {
   if ((error as { status?: unknown })?.status === 401) {
     return pcError('pc_signin_required')
   }
+  // POO-383 U5 (PFR-49): a genuine transport loss is NOT a server outage —
+  // 断网 says 「连不上服务器」, a 5xx keeps saying 「服务暂时不可用」, and the
+  // two must never share one sentence. A 5xx arrives as AdminError
+  // SERVER_ERROR (or a status), which falls through to the
+  // pc_service_unavailable fallback below.
+  if (error instanceof AdminError && (error.errorCode === 'NETWORK_ERROR' || error.errorCode === 'TIMEOUT')) {
+    return pcError('pc_network_unreachable')
+  }
   return pcError('pc_service_unavailable', error instanceof Error ? error.message : undefined)
 }
 
@@ -638,7 +646,11 @@ export async function pcUploadFile(
       })
     }
     deps.platform.logger?.warn(`PC_UPLOAD: ${error instanceof Error ? error.message : String(error)}`)
-    throw pcError('pc_validation_error', 'The file could not be uploaded')
+    // POO-383 U5: the byte channel's own failure (missing/unreadable/drifted
+    // source — `putFailure` is set only when the local read+PUT failed) is a
+    // file problem, not a validation one — its own code so the renderer says
+    // 「无法读取这个文件」 instead of the generic validation sentence.
+    throw pcError(putFailure ? 'pc_file_unreadable' : 'pc_validation_error', 'The file could not be uploaded')
   }
 }
 
@@ -756,7 +768,11 @@ export async function chatTransferUploadOneFile(
     }
     const pcCode = projectContextErrorCodeOf(error)
     if (pcCode === 'pc_signin_required') return { ok: false, reason: 'not_authorized' }
-    if (pcCode === 'pc_payload_too_large') return { ok: false, reason: 'payload_too_large' }
+    // POO-383 U5: the contract's code name is `pc_upload_too_large` — the old
+    // `pc_payload_too_large` spelling was never a contract code, so the check
+    // never matched and an oversized conversation upload fell through to
+    // 服务不可用.
+    if (pcCode === 'pc_upload_too_large') return { ok: false, reason: 'payload_too_large' }
     // POO-358 (rule 18): the policy refused the write — the result line says
     // 没有权限 (never 服务不可用), and the cached write verdict is dropped so
     // the NEXT turn's tool visibility follows the new policy immediately.

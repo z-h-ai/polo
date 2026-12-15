@@ -57,9 +57,11 @@ export type FactItem = PcFactsResponse['items'][number]
 
 /**
  * The error-code → i18n-key mapping for the entry family RPCs (detail,
- * editor, history, archive/trash/restore). Entry-specific failures get their
- * own copy — a vanished entry is NOT a vanished file — everything else falls
- * through to the shared pc_* table.
+ * editor, history, archive/trash/restore). POO-383 U5: a THIN wrapper — the
+ * entry-class business keys first (键与文案保留不动: a vanished entry is NOT
+ * a vanished file), everything else falls through to the converged shared
+ * mapping (`projectContextErrorKey`: business keys → stage overrides →
+ * classifier class copy).
  */
 export function factsErrorKey(error: unknown): string {
   const code = readRpcErrorCode(error)
@@ -540,7 +542,9 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
           pollFailuresRef.current += 1
           if (pollFailuresRef.current >= PC_FACTS_POLL_MAX_CONSECUTIVE_FAILURES) {
             pollSeqRef.current += 1
-            setErrorKey('projectContext.errors.serviceUnavailable')
+            // POO-383 (PFR-49): classify the ACTUAL failure — a dead network
+            // says 连不上服务器, a server outage says 服务暂时不可用.
+            setErrorKey(projectContextErrorKey(outcome.error))
           }
         })
     }, PC_FACTS_POLL_MS)

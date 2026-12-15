@@ -26,10 +26,13 @@ import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 /** POO-304 (D4): the closed failure-reason set of a reference tab (project
  * file / fact entry alike). `signin` is the split-out admin session-expired
- * face (P3 review): the copy rides the EXISTING
- * `projectContext.errors.signinRequired` key — no new i18n key. */
+ * face (P3 review, POO-383: the copy rides the first-class
+ * `projectContext.failure.signinRequired.*` group). POO-383 (PFR-49) adds
+ * `serviceUnavailable`: a server-side 5xx says 服务暂时不可用 — it is NOT
+ * 「连不上服务器」 anymore; only a genuine transport loss reads `offline`. */
 export type ReferenceFailureReason =
   | 'offline'
+  | 'serviceUnavailable'
   | 'signin'
   | 'forbidden'
   | 'trashed'
@@ -299,10 +302,13 @@ export function ReferenceFailureFace({ reason, onRetry, testId = 'browser-area-f
       data-failure-reason={reason}
       className="flex h-full min-h-0 flex-col items-center justify-center gap-3 overflow-auto p-6 text-center"
     >
-      {/* P3 review: the signin reason's copy rides the EXISTING
-          `projectContext.errors.signinRequired` key (no new i18n key). */}
+      {/* POO-383: the signin reason renders the FIRST-CLASS sign-in copy
+          (`projectContext.failure.signinRequired.message`) — the same group
+          the file page and the members panel render. */}
       <p className="text-[13px] text-muted-foreground">
-        {reason === 'signin' ? t('projectContext.errors.signinRequired') : t(`browserArea.file.failure.${reason}`)}
+        {reason === 'signin'
+          ? t('projectContext.failure.signinRequired.message')
+          : t(`browserArea.file.failure.${reason}`)}
       </p>
       <button
         type="button"

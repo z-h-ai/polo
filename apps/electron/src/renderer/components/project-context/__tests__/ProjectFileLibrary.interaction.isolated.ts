@@ -499,7 +499,10 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
 
     fireEvent.click(screen.getByTestId('pc-trash-button'))
     const error = await screen.findByTestId('pc-trash-error')
-    expect(error.textContent).toContain('unreachable')
+    // POO-383 U5: pc_service_unavailable rides the class copy now
+    // (「服务暂时不可用」-shaped, no 检查网络).
+    expect(error.textContent).toContain('temporarily unavailable')
+    expect(error.textContent).not.toContain('Check your connection')
   })
 
   it('a disabled capability replaces the pane with neutral guidance; the parallel list request fires but lands NO data (SX-15)', async () => {

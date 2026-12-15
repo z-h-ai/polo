@@ -110,7 +110,10 @@ export function FactEntryTabContent({ tab, workspaceId }: FactEntryTabContentPro
     const code = readRpcErrorCode(error)
     if (code === 'pc_not_found') return 'notFound'
     if (code === 'pc_forbidden') return 'forbidden'
-    if (code === 'pc_service_unavailable') return 'offline'
+    // POO-383 (PFR-49): transport loss (offline) vs server outage
+    // (serviceUnavailable) split faces.
+    if (code === 'pc_network_unreachable') return 'offline'
+    if (code === 'pc_service_unavailable') return 'serviceUnavailable'
     if (code === 'pc_signin_required') return 'signin'
     if (code === 'PRODUCT_SPACE_CONTEXT_REQUIRED') return 'noProject'
     return 'unknown'

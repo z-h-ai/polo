@@ -141,7 +141,8 @@
     "./resources": "./src/resources/index.ts",
     "./runtime-discovery": "./src/runtime-discovery.ts",
     "./agent/host-llm-executor": "./src/agent/host-llm-executor.ts",
-    "./agent/backend/host-executor-factory": "./src/agent/host-llm-executor.ts"
+    "./agent/backend/host-executor-factory": "./src/agent/host-llm-executor.ts",
+    "./admin/failure-class": "./src/admin/failure-class.ts"
   },
   "dependencies": {
     "@isaacs/ttlcache": "^2.1.4",

@@ -29,10 +29,17 @@ export type AssetUploadPrepFailure =
 
 export class AssetUploadPrepError extends Error {
   readonly failure: AssetUploadPrepFailure
-  constructor(failure: AssetUploadPrepFailure, cause?: unknown) {
+  /**
+   * POO-383 (PFR-51): the server-advertised ceiling the refusal was judged
+   * against — the oversized copy interpolates it as a number. Present only
+   * on the `too_large` refusal.
+   */
+  readonly limitBytes?: number
+  constructor(failure: AssetUploadPrepFailure, cause?: unknown, limitBytes?: number) {
     super(failure)
     this.name = 'AssetUploadPrepError'
     this.failure = failure
+    if (limitBytes !== undefined) this.limitBytes = limitBytes
     if (cause) (this as { cause?: unknown }).cause = cause
   }
 }
@@ -82,7 +89,7 @@ export async function prepareAssetUploadFile(
   }
   if (options.signal?.aborted) throw new AssetUploadPrepError('read_failed')
   if (bytes.byteLength <= 0 || bytes.byteLength > maxBytes) {
-    throw new AssetUploadPrepError('too_large')
+    throw new AssetUploadPrepError('too_large', undefined, maxBytes)
   }
 
   // Incremental SHA-256 over fixed chunks: identical digest to a one-shot

@@ -80,6 +80,16 @@ export const PC_LOCAL_ERROR_CODES = [
   // Deliberately distinct from `pc_download_failed`, which stays scoped to
   // the legacy save-to-~/Downloads flow, so each failure gets its own copy.
   'pc_local_file_failed',
+  // POO-383 U5: the four-class error model's boundary codes. A genuine
+  // transport loss (AdminError NETWORK_ERROR / TIMEOUT reaching mapAdminFailure)
+  // is DISTINCT from a server-side 5xx (`pc_service_unavailable`) — 断网 says
+  // 「连不上服务器」, a 5xx says 「服务暂时不可用」, never each other's copy.
+  // The local-file upload boundary (missing/unreadable source bytes) and the
+  // caller-initiated cancellation split away from `pc_validation_error` for
+  // the same reason.
+  'pc_network_unreachable',
+  'pc_file_unreadable',
+  'pc_upload_cancelled',
 ] as const
 export type PcLocalErrorCode = (typeof PC_LOCAL_ERROR_CODES)[number]
 

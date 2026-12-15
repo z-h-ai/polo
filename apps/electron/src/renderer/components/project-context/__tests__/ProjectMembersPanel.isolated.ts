@@ -211,6 +211,12 @@ function renderPanel(options: Parameters<typeof makeHarness>[0] & {
 
 beforeEach(async () => {
   await i18n.changeLanguage('zh-Hans')
+  // POO-383 U4: the members list lives in the module-level shared store —
+  // per-file isolation resets it between cases.
+  const { resetProjectMembersStoreForTests } = await import('../project-members-store')
+  const { resetProjectSigninStateForTests } = await import('../project-signin-state')
+  resetProjectMembersStoreForTests()
+  resetProjectSigninStateForTests()
 })
 
 afterEach(cleanup)
@@ -462,7 +468,11 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     expect(screen.getByTestId('project-members-roster-empty').textContent).toContain('还没有其他成员')
 
     // Rows exist but the query filters them all out → the no-matches copy.
+    // (POO-383 U4: the previous branch's EMPTY answer is TTL-fresh in the
+    // shared store — reset it so the second panel reads its own roster.)
     cleanup()
+    const { resetProjectMembersStoreForTests } = await import('../project-members-store')
+    resetProjectMembersStoreForTests()
     const harness = makeHarness({
       members: [member(SCOPE.accountId, '李明', 'owner'), member('owner-1', '王芳', 'member')],
     })
@@ -496,5 +506,46 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     fireEvent.click(screen.getByTestId('project-colleagues-confirm'))
     await waitFor(() => expect(screen.getByTestId('project-colleagues-compose-error')).toBeTruthy())
     expect(onMembersChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it('PFR-48: removing a member syncs the live header (real roster hook) with ZERO new list requests', async () => {
+    // The REAL useCollaborationRoster (the header's projection) mounted next
+    // to the panel — both read the SAME shared store answer.
+    const harness = makeHarness()
+    const { useCollaborationRoster } = await import('../useCollaborationRoster')
+    const rosterRecorder: { current: ReturnType<typeof useCollaborationRoster> | null } = { current: null }
+    function HostedPanelProbe(): React.ReactElement {
+      const roster = useCollaborationRoster(SCOPE)
+      rosterRecorder.current = roster
+      return createElement(
+        ProjectMembersPanel as unknown as (props: Record<string, unknown>) => React.ReactElement,
+        {
+          open: true,
+          mode: 'push',
+          scope: SCOPE,
+          projectName: '华东区资料库',
+          roster: roster,
+          onClose: () => {},
+        },
+      )
+    }
+    render(createElement(I18nextProvider, { i18n }, createElement(HostedPanelProbe)) as unknown as React.ReactElement)
+    await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(2))
+    // PFR-47 precondition: header + panel shared ONE wire read.
+    expect(harness.listCalls).toHaveLength(1)
+    expect(rosterRecorder.current?.totalActiveMembers).toBe(2)
+
+    // Remove 王芳 (owner-1) through the panel's own confirm flow.
+    fireEvent.click(screen.getAllByTestId('project-members-row-manage')[0]!)
+    await screen.findByTestId('project-members-role-menu')
+    fireEvent.click(screen.getByTestId('project-members-remove-option'))
+    await screen.findByTestId('project-members-remove-confirm')
+    fireEvent.click(screen.getByTestId('project-members-remove-confirm-action'))
+    await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(1))
+
+    // The header count followed the write-through — with NO new wire read.
+    expect(harness.removeCalls).toHaveLength(1)
+    expect(harness.listCalls).toHaveLength(1)
+    expect(rosterRecorder.current?.totalActiveMembers).toBe(1)
   })
 })

@@ -48,10 +48,13 @@ import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
 import { useConfirmDialog } from '../components/ui/confirm-dialog'
 
 /** The closed failure-reason set (D4). `signin` is the split-out admin
- * session-expired face (P3 review): the copy rides the EXISTING
- * `projectContext.errors.signinRequired` key — no new i18n key. */
+ * session-expired face (P3 review; POO-383: the copy rides the first-class
+ * `projectContext.failure.signinRequired.*` group). POO-383 (PFR-49) adds
+ * `serviceUnavailable`: a server-side 5xx says 服务暂时不可用 — only a
+ * genuine transport loss reads `offline`. */
 export type ProjectFileFailureReason =
   | 'offline'
+  | 'serviceUnavailable'
   | 'signin'
   | 'forbidden'
   | 'trashed'
@@ -218,11 +221,12 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     }
     if (code === 'pc_not_found') return 'notFound'
     if (code === 'pc_forbidden') return 'forbidden'
-    // The admin-unreachable family (mapAdminFailure): service down reads as
-    // 「连不上服务器」; the admin session signed out reads as the sign-in face
-    // (P3 review: split from offline — the copy rides the existing
-    // `projectContext.errors.signinRequired` key).
-    if (code === 'pc_service_unavailable') return 'offline'
+    // POO-383 (PFR-49): the transport-loss and server-outage families no
+    // longer share a face — a dead network reads 「连不上服务器」 (offline),
+    // a server-side 5xx reads 「服务暂时不可用」 (serviceUnavailable). The
+    // admin session signed out reads the first-class sign-in face.
+    if (code === 'pc_network_unreachable') return 'offline'
+    if (code === 'pc_service_unavailable') return 'serviceUnavailable'
     if (code === 'pc_signin_required') return 'signin'
     // No committed fence / trusted scope — no usable project context (D6:
     // 没有关联项目的对话).

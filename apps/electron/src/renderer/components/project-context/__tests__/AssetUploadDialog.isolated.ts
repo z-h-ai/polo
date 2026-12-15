@@ -146,6 +146,8 @@ describe('AssetUploadDialog (POO-196)', () => {
     fireEvent.click(screen.getByTestId('pc-upload-pick'))
     const error = await screen.findByTestId('pc-upload-error')
     expect(error.textContent).toContain('too large')
+    // POO-383 (PFR-51): the copy carries the NUMERIC ceiling.
+    expect(error.textContent).toContain('100 MB')
     expect(screen.queryByTestId('pc-upload-file-summary')).toBeNull()
 
     // The submit stays disabled without a prepared file.
@@ -193,7 +195,9 @@ describe('AssetUploadDialog (POO-196)', () => {
     fireEvent.click(screen.getByTestId('pc-upload-submit'))
 
     const error = await screen.findByTestId('pc-upload-error')
-    expect(error.textContent).toContain(i18n.t('projectContext.errors.validation'))
+    // POO-383 U5: an unkeyed validation failure lands on the unknown-class
+    // copy (the converged four-class model).
+    expect(error.textContent).toContain(i18n.t('projectContext.failure.unknown.message'))
     expect(harness.submissions).toHaveLength(0)
   })
 })

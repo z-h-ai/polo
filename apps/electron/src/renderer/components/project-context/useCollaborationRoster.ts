@@ -1,26 +1,36 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { PmProjectScopeInput, ProjectMember } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { membersErrorKey } from './useProjectMembers'
+import {
+  projectMembersScopeKey,
+  readProjectMembersSnapshot,
+  requestProjectMembers,
+  subscribeProjectMembersSnapshot,
+  type ProjectMembersSnapshot,
+} from './project-members-store'
 
 /**
  * POO-205 collaboration-roster state hook (rewritten from the POO-196 R3
- * roster: the safe all-roles projection of ONE project's members, read from
- * the same `pm:listProjectMembers` wire as the management surface).
+ * roster; POO-383 U4: a READ-ONLY projection of the SHARED members store).
+ * The safe all-roles projection of ONE project's members — the header count
+ * and the management panel consume the SAME `pm:listProjectMembers` answer
+ * through `project-members-store.ts`, so mounting both costs ONE wire read
+ * (PFR-47) and a panel mutation's write-through updates the header with ZERO
+ * new requests (PFR-48).
  *
  * The projection carries NO contact and NO governance fields. The member
  * count is the SERVER's full array length — `pm:listProjectMembers` answers
  * the complete list (no pagination), so the client counts exactly what the
  * server sent and never a fabricated 0; the viewer's role is derived from
  * the list's own row for the acting account. A forbidden read is a real
- * authority loss: data clears, count and role fall back to unknown — never
- * a stale roster behind the error (失权即清数据).
+ * authority loss: the store cleared the data, so count and role fall back to
+ * unknown — never a stale roster behind the error (失权即清数据).
  *
  * Name search is CLIENT-side over the loaded snapshot (the wire takes no `q`
- * on this channel). Every scope change (account / space / project) clears
- * everything and bumps the generation, so a late response of the previous
- * scope is discarded instead of being published into the wrong panel.
- * Nothing here is persisted; the count a header shows dies with the scope.
+ * on this channel). Every scope change (account / space / project) moves to
+ * another store key; the projection resets with the empty snapshot. Nothing
+ * here is persisted; the count a header shows dies with the scope.
  */
 
 export type CollaborationRosterScope = PmProjectScopeInput
@@ -54,6 +64,14 @@ function toRosterMembers(items: readonly ProjectMember[], accountId: string): Co
   }))
 }
 
+const EMPTY_SNAPSHOT: ProjectMembersSnapshot = {
+  members: [],
+  error: null,
+  fetching: false,
+  loaded: false,
+  version: 0,
+}
+
 function emptyRoster(): CollaborationRosterState {
   return {
     members: [],
@@ -70,51 +88,51 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
   const scopeKey = scope
     ? `${scope.accountId}:${scope.productSpaceId}:${scope.organizationEnterpriseId}:${scope.projectId}`
     : null
+  const storeKey = projectMembersScopeKey(scope)
 
-  const [state, setState] = useState<CollaborationRosterState>(emptyRoster)
   const [query, setQuery] = useState('')
-  const generationRef = useRef(0)
 
-  const load = useCallback(async () => {
-    if (!scope) return
-    const generation = ++generationRef.current
-    setState(previous => ({ ...emptyRoster(), loading: previous.members.length === 0 }))
-    try {
-      const response = await window.electronAPI.pmListProjectMembers({ ...scope })
-      if (generation !== generationRef.current) return
-      const members = toRosterMembers(response.members, scope.accountId)
-      const mine = members.find(member => member.isSelf)
-      setState({
-        members,
-        totalActiveMembers: members.length,
-        viewerRole: mine?.role ?? null,
-        nextCursor: null,
-        loading: false,
-        loadingMore: false,
-        errorKey: null,
-      })
-    } catch (error) {
-      if (generation !== generationRef.current) return
-      // E2-5: pm codes ride the context-bridge message marker; a bare
-      // `.code` read would classify every failure as generic. A 403 clears
-      // the pages so the header count falls back to unknown — never a stale
-      // roster behind the error.
-      const code = readRpcErrorCode(error)
-      setState({
-        ...emptyRoster(),
-        errorKey: membersErrorKey(code),
-      })
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeProjectMembersSnapshot(storeKey, listener),
+    [storeKey],
+  )
+  const getSnapshot = useCallback(() => {
+    if (!storeKey) return EMPTY_SNAPSHOT
+    return readProjectMembersSnapshot(storeKey)
+  }, [storeKey])
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+
+  // The projection: the store key is scope-partitioned, so a scope change
+  // reads the empty snapshot of the new key until ITS own write lands — the
+  // previous scope's late writes are invisible here by construction.
+  const projected = useMemo<CollaborationRosterState>(() => {
+    if (!scope) return emptyRoster()
+    const errorKey = snapshot.error != null
+      ? membersErrorKey(readRpcErrorCode(snapshot.error))
+      : null
+    const members = toRosterMembers(snapshot.members, scope.accountId)
+    const mine = members.find(member => member.isSelf)
+    return {
+      members,
+      // `loaded` separates 「已加载的空名单」(0) from 「还没有数据」(null) —
+      // the header keeps a members affordance instead of a fabricated 0.
+      totalActiveMembers: snapshot.loaded ? members.length : null,
+      viewerRole: mine?.role ?? null,
+      nextCursor: null,
+      loading: snapshot.fetching && snapshot.members.length === 0,
+      loadingMore: false,
+      errorKey,
     }
-  }, [scope])
+  }, [scope, snapshot])
 
-  // Scope change (account / space / project) clears EVERYTHING and rejects
-  // the late responses of the previous scope.
+  // Scope change (account / space / project) clears the query and lets the
+  // store's single-flight serve the new key.
   useEffect(() => {
-    generationRef.current += 1
     setQuery('')
-    setState(emptyRoster())
-    if (scope) void load()
-  }, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps -- `load` follows `scope`, captured by scopeKey
+    if (scope) void requestProjectMembers(scope, 'adopt-or-fetch').catch(() => {
+      // The failure is already in the shared snapshot; the face reads it.
+    })
+  }, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps -- `scope` follows `scopeKey`
 
   /** Client-side name search over the loaded snapshot: a new query filters
    * in place (no re-read — the wire channel has no `q`). The raw text is
@@ -129,35 +147,40 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
    * `members` so count surfaces can keep reading the UNFILTERED total. */
   const visibleMembers = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase()
-    if (!normalized) return state.members
-    return state.members.filter(member =>
+    if (!normalized) return projected.members
+    return projected.members.filter(member =>
       (member.displayName ?? '').toLocaleLowerCase().includes(normalized))
-  }, [query, state.members])
+  }, [projected.members, query])
 
   const retry = useCallback(() => {
     if (!scope) return
-    if (!state.errorKey) return
-    void load()
-  }, [load, scope, state.errorKey])
+    if (!projected.errorKey) return
+    // A failure was never cached as the answer, but force makes the intent
+    // explicit: a fresh wire read that rides the single-flight.
+    void requestProjectMembers(scope, 'force').catch(() => {})
+  }, [projected.errorKey, scope])
 
   return useMemo(() => ({
     scopeKey,
     query,
     members: visibleMembers,
-    allMembers: state.members,
-    totalActiveMembers: state.totalActiveMembers,
-    viewerRole: state.viewerRole,
+    allMembers: projected.members,
+    totalActiveMembers: projected.totalActiveMembers,
+    viewerRole: projected.viewerRole,
     enterpriseName: null,
     nextCursor: null,
-    loading: state.loading,
+    loading: projected.loading,
     loadingMore: false,
-    errorKey: state.errorKey,
+    errorKey: projected.errorKey,
     search,
     loadMore: () => {},
     retry,
-    /** Unconditional re-read (C10): the members-panel mutations notify the
-     * host through onMembersChanged → reload, so the header「成员 N」count
-     * follows the panel's writes even when this projection had no error. */
-    reload: load,
-  }), [load, retry, scopeKey, search, state.errorKey, state.loading, state.members, state.totalActiveMembers, state.viewerRole, visibleMembers])
+    /** Unconditional re-read (C10): adopts the store's answer (after a
+     * panel mutation the write-through IS the fresh answer, so this costs
+     * ZERO wire reads — PFR-48) or starts the single-flight re-read. */
+    reload: () => {
+      if (!scope) return
+      void requestProjectMembers(scope, 'adopt-or-fetch').catch(() => {})
+    },
+  }), [projected.loading, projected.errorKey, projected.totalActiveMembers, projected.viewerRole, projected.members, retry, scope, scopeKey, search, visibleMembers])
 }

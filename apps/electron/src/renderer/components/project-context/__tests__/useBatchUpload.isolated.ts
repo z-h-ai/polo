@@ -140,7 +140,9 @@ describe('useBatchUpload (POO-210)', () => {
     expect(harness.settled.at(-1)).toEqual({ succeeded: 1, failed: 1 })
     const bad = harness.controller.entries.find((entry) => entry.displayName === 'bad.md')
     expect(bad?.status).toBe('failed')
-    expect(bad?.errorKey).toBe('projectContext.errors.uploadFailed')
+    // POO-383 U5: pc_upload_failed has no class of its own → the
+    // unknown-class copy (the converged four-class model).
+    expect(bad?.errorKey).toBe('projectContext.failure.unknown.message')
 
     // The failure keeps the queue healthy: good.md was attempted exactly once.
     expect(harness.uploads.filter((u) => u.name === 'good.md')).toHaveLength(1)

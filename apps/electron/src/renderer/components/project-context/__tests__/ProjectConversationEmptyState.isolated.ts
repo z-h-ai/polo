@@ -330,6 +330,12 @@ function renderEmptyState(contextValue: Record<string, unknown>, options: { tabS
 beforeEach(async () => {
   __resetProjectListCachesForTests()
   __resetProjectFactsCacheForTests()
+  // POO-383 U4: the members roster lives in the module-level shared store —
+  // per-file isolation resets it between cases.
+  const { resetProjectMembersStoreForTests } = await import('../project-members-store')
+  const { resetProjectSigninStateForTests } = await import('../project-signin-state')
+  resetProjectMembersStoreForTests()
+  resetProjectSigninStateForTests()
   await i18n.changeLanguage('zh-Hans')
   navigatedTo.length = 0
   composerFocusCalls = 0
@@ -1529,14 +1535,15 @@ describe('ProjectConversationEmptyState 个人项目落地页 (POO-269 UI-2b)', 
     expect(screen.getByTestId('project-entry-action-invite')).toBeTruthy()
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
     expect(screen.getByTestId('empty-state-composer').getAttribute('data-project-composer')).toBe('true')
-    // POO-269 UI-2b review: the enterprise landing DOES read the pm member
-    // line — exactly TWO reads, each with its own reader: the entry roster
-    // (useCollaborationRoster feeding「成员 N」) and the mounted-but-closed
-    // members panel's list prefetch (useProjectMembers). The colleagues read
-    // stays idle until the panel actually opens on the directory page. This
-    // is the contrast that makes the personal zero above meaningful.
+    // POO-269 UI-2b review, amended by POO-383 U4 (PFR-47): the enterprise
+    // landing DOES read the pm member line — exactly ONE read now: the entry
+    // roster (useCollaborationRoster feeding「成员 N」) and the mounted-but-
+    // closed members panel's prefetch (useProjectMembers) SHARE the store's
+    // single flight instead of double-reading. The colleagues read stays
+    // idle until the panel actually opens on the directory page. This is the
+    // contrast that makes the personal zero above meaningful.
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
-    expect(memberReads.roster).toBe(2)
+    expect(memberReads.roster).toBe(1)
     expect(memberReads.colleagues).toBe(0)
   })
 })

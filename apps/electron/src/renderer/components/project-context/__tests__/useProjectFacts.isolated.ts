@@ -219,7 +219,9 @@ describe('useProjectFacts (POO-261 C4)', () => {
       expect(harness.listCalls.length).toBe(baseline + 4)
       // POO-261 review fix (F11-5): the stall is SURFACED, and a manual
       // refresh clears the banner and RE-ARMS the poll.
-      expect(handles.result?.errorKey).toBe('projectContext.errors.serviceUnavailable')
+      // POO-383 U5: the stall banner classifies the ACTUAL failure
+      // (the harness throws pc_service_unavailable → the class copy).
+      expect(handles.result?.errorKey).toBe('projectContext.failure.serviceUnavailable.message')
       harness.failuresLeft = 0
       await act(async () => { await handles.result?.refresh() })
       await act(async () => {})

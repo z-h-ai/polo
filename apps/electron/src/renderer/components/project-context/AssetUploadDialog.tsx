@@ -93,12 +93,13 @@ export interface AssetUploadDialogProps {
 }
 
 /**
- * Upload-write failures map through the shared pc_* table; prep failures
- * get their own copy. POO-358 review round 3 (R1): a policy-refused write
- * arrives with the host's judged copy key riding the error
- * (`pcErrorCopyKey` — the classifier awaited the REFRESHED capability
- * answer before choosing); the mapper recognizes that key first so the
- * precise policy copy reaches the dialog face intact.
+ * Upload-write failures map through the CONVERGED mapping
+ * (`projectContextErrorKey`: business keys → stage overrides → classifier
+ * class copy); prep failures keep their own copy. POO-358 review round 3
+ * (R1): a policy-refused write arrives with the host's judged copy key
+ * riding the error (`pcErrorCopyKey` — the classifier awaited the REFRESHED
+ * capability answer before choosing); the mapper recognizes that key first
+ * so the precise policy copy reaches the dialog face intact.
  */
 export function projectContextUploadErrorKey(error: unknown): string {
   if (error instanceof AssetUploadPrepError) {
@@ -109,6 +110,15 @@ export function projectContextUploadErrorKey(error: unknown): string {
   const judgedKey = (error as { pcErrorCopyKey?: unknown } | null)?.pcErrorCopyKey
   if (typeof judgedKey === 'string' && judgedKey.length > 0) return judgedKey
   return projectContextErrorKey(error)
+}
+
+/**
+ * POO-383 (PFR-51): the oversized-pick copy carries the numeric limit —
+ * every upload-error render passes these interpolation params (formatted
+ * from the server-advertised ceiling); keys without `{{limit}}` ignore them.
+ */
+export function uploadCopyInterpolation(t: (key: string, options?: Record<string, unknown>) => string, limitBytes: number): Record<string, unknown> {
+  return { limit: formatAssetBytes(t, limitBytes) }
 }
 
 /** Locale-neutral m:ss rendering for the staged upload feedback. */
@@ -412,7 +422,7 @@ export function AssetUploadForm({
 
       {errorKey && (
         <p className="text-[12px] text-destructive" role="alert" data-testid={`${testIdPrefix}-error`}>
-          {t(errorKey)}
+          {t(errorKey, uploadCopyInterpolation(t, maxUploadBytes))}
         </p>
       )}
       {submitting && (
@@ -832,12 +842,13 @@ export function AssetUploadDialog({
           <div className="max-h-[70vh] overflow-y-auto px-[20px] pb-[18px]">
             {batchErrorKey && (
               <p className="mb-3 text-[12px] text-destructive" role="alert" data-testid="pc-upload-batch-error">
-                {t(batchErrorKey)}
+                {t(batchErrorKey, uploadCopyInterpolation(t, maxUploadBytes))}
               </p>
             )}
             {batchActive ? (
               <BatchUploadView
                 controller={batch}
+                maxUploadBytes={maxUploadBytes}
                 onBack={() => { void batch.stopForClose(); exitBatch() }}
                 onClose={handleBatchDone}
               />

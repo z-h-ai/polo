@@ -66,4 +66,17 @@ describe('rpc-error-bridge message carriage', () => {
     expect(toBridgeCarriableError(source)).toBe(source)
     expect(toBridgeCarriableError('raw string failure').message).toBe('raw string failure')
   })
+
+  it('POO-383: recovers the transport codes from codeless messages by their prefix', () => {
+    // The context-bridge clone keeps only the message; the transport raises
+    // codeless plain Errors whose text is the only carrier.
+    expect(readRpcErrorCode(new Error('Not connected (channel: pc.LIST_ASSETS)'))).toBe('CLIENT_DISCONNECTED')
+    expect(readRpcErrorCode(new Error('Request timeout: pc.LIST_CAPABILITIES (30000ms)'))).toBe('CLIENT_REQUEST_TIMEOUT')
+    expect(readRpcErrorCode(new Error('Request timeout (channel: pm.LIST_PROJECT_MEMBERS)'))).toBe('CLIENT_REQUEST_TIMEOUT')
+    // Only the message HEAD counts — a mid-message mention is not a verdict.
+    expect(readRpcErrorCode(new Error('failed because Not connected (channel: x) earlier'))).toBeNull()
+    expect(readRpcErrorCode(new Error('plain failure'))).toBeNull()
+    // A live code property still wins over the prefix.
+    expect(readRpcErrorCode(Object.assign(new Error('Not connected (channel: x)'), { code: 'pc_forbidden' }))).toBe('pc_forbidden')
+  })
 })
