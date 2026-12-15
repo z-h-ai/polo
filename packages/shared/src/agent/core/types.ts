@@ -86,6 +86,15 @@ export interface PromptBuilderConfig {
   workspace: Workspace;
   /** Session configuration */
   session?: SessionConfig;
+  /**
+   * POO-380 (rule 04): the session's ACTUAL store directory when the host
+   * sends one (a project session's store). The `<working_directory>` fallback
+   * prefers it over the legacy `{workspaceRoot}/sessions/{id}` composition —
+   * which does not exist for project sessions. Backends whose constructor
+   * does not forward sessionDir (Claude today, POO-205 C5 gap) keep the
+   * legacy fallback until the forward lands (follow-up card).
+   */
+  sessionDir?: string;
   /** Runtime-owned session storage boundary. */
   sessionStorage?: SessionStorage;
   /** Whether debug mode is enabled */

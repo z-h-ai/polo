@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { shouldAllowToolInMode, extractBashWriteTarget } from '../../agent/mode-manager.ts';
+import { shouldAllowToolInMode, extractBashWriteTarget, getPathHint } from '../../agent/mode-manager.ts';
 
 describe('mode-manager path containment for plans/data exceptions', () => {
   let base: string;
@@ -117,5 +117,33 @@ describe('mode-manager path containment for plans/data exceptions', () => {
       expect(result.reason).toContain('read-only allowlist');
       expect(result.reason).not.toContain('Write blocked (Explore mode) - target not in allowed folders');
     }
+  });
+});
+
+// POO-380: a project session's store lives at
+// `…/project-sessions/<projectId>/sessions/<sessionId>/…`. getPathHint's
+// session-id extraction must read the STANDALONE `sessions/` segment — the
+// pre-POO-380 `/sessions\/([^/]+)/` pattern matched inside the
+// `project-sessions/` directory name, so same-project cross-session targets
+// missed the hint entirely and legacy-layout targets reported the PROJECT id
+// as the "current session".
+describe('getPathHint project-store session id extraction (POO-380)', () => {
+  const WORKSPACE = '/tmp/polo-ai/.polo-ai/workspaces/poo380-hint-ws';
+  const projectId = 'prj_poo380';
+  const sessionId = 'poo380-hint-curr';
+  const storeDir = join(WORKSPACE, 'project-sessions', projectId, 'sessions', sessionId);
+  const plansFolderPath = join(storeDir, 'plans');
+  const dataFolderPath = join(storeDir, 'data');
+
+  it('gives no Wrong session ID hint for a target inside the project store plans folder', () => {
+    const target = join(plansFolderPath, 'plan.md');
+    expect(getPathHint(target, plansFolderPath, dataFolderPath)).toBeNull();
+  });
+
+  it('still hints on a genuinely different session id, displaying the REAL session id (not the project id)', () => {
+    const target = join(WORKSPACE, 'project-sessions', projectId, 'sessions', 'poo380-hint-other', 'plans', 'plan.md');
+    expect(getPathHint(target, plansFolderPath, dataFolderPath)).toBe(
+      `Hint: Wrong session ID. Current session is "${sessionId}".`,
+    );
   });
 });

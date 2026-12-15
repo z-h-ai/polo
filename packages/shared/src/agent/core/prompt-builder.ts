@@ -131,10 +131,24 @@ export class PromptBuilder {
 
   /**
    * Get working directory context for prompt injection.
+   *
+   * POO-380 (rule 04): without a user-chosen working directory the fallback
+   * is the session's ACTUAL store directory (config.sessionDir — the host
+   * sends it for project sessions) BEFORE the legacy
+   * `{workspaceRoot}/sessions/{id}` composition, which does not exist for
+   * project sessions and used to send the model into a phantom folder.
+   * Non-project sessions carry sessionDir equal to that legacy composition,
+   * so their output is byte-for-byte unchanged; hosts that never send
+   * sessionDir fall through to the legacy composition as before. The
+   * session-root wording below is likewise unchanged. Backend note: this
+   * only helps backends whose constructor forwards sessionDir — Pi does;
+   * Claude's constructor drops it today (POO-205 C5 gap), so Claude project
+   * sessions keep the legacy fallback until the follow-up card wires it.
    */
   getWorkingDirectoryContext(): string | null {
     const sessionId = this.config.session?.id;
     const effectiveWorkingDir = this.config.session?.workingDirectory ??
+      this.config.sessionDir ??
       (sessionId ? this.sessionStorage.getSessionPath(this.workspaceRootPath, sessionId) : undefined);
     const isSessionRoot = !this.config.session?.workingDirectory && !!sessionId;
 

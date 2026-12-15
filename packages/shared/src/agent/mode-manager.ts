@@ -1703,11 +1703,17 @@ export function getPathHint(targetPath: string, plansFolderPath: string, dataFol
   }
 
   // Case: Wrong session ID (use lowercase for comparison)
-  const targetSessionMatch = normalizedTarget.match(/sessions\/([^/]+)/);
-  const plansSessionMatch = normalizedPlans.match(/sessions\/([^/]+)/);
+  // POO-380: a project session's store lives at
+  // `…/project-sessions/<projectId>/sessions/<sessionId>/…` — the id segment
+  // must be captured from the standalone `sessions/` path segment only
+  // (preceded by start-of-string or `/`), never from the
+  // `project-sessions/` directory name, or the "current session" reported
+  // to the model is the project id.
+  const targetSessionMatch = normalizedTarget.match(/(?:^|\/)sessions\/([^/]+)/);
+  const plansSessionMatch = normalizedPlans.match(/(?:^|\/)sessions\/([^/]+)/);
   if (targetSessionMatch && plansSessionMatch && targetSessionMatch[1] !== plansSessionMatch[1]) {
     // Get the original casing from plansFolderPath for display
-    const originalSessionMatch = plansFolderPath.replace(/\\/g, '/').match(/sessions\/([^/]+)/);
+    const originalSessionMatch = plansFolderPath.replace(/\\/g, '/').match(/(?:^|\/)sessions\/([^/]+)/);
     return `Hint: Wrong session ID. Current session is "${originalSessionMatch?.[1] ?? plansSessionMatch[1]}".`;
   }
 
