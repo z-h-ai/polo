@@ -714,5 +714,25 @@ describe('BrowserCDP', () => {
       const facts = await cdp.inspectAction(['key', 'Enter'])
       expect(facts.display).toEqual({ pageTitle: '', targetLabel: '姓名' })
     })
+
+    it('display facts are bounded to 500 characters like the core name (review P3-A)', async () => {
+      // A hostile or enormous page title/label must not stream unbounded into
+      // the card — both display probes truncate at the same 500-char bound
+      // inspectAction applies to `name`.
+      const longTitle = 'T'.repeat(800)
+      const longLabel = 'L'.repeat(800)
+      const { wc } = createInspectMock({
+        titleResult: () => ({ result: { type: 'string', value: longTitle } }),
+        labelResult: () => ({ result: { type: 'string', value: longLabel } }),
+      })
+      const cdp = new BrowserCDP(wc as any)
+
+      const facts = await cdp.inspectAction(['key', 'Enter'])
+
+      expect(facts.display?.pageTitle).toBe(longTitle.slice(0, 500))
+      expect(facts.display?.pageTitle).toHaveLength(500)
+      expect(facts.display?.targetLabel).toBe(longLabel.slice(0, 500))
+      expect(facts.display?.targetLabel).toHaveLength(500)
+    })
   })
 })

@@ -149,7 +149,9 @@ function mainSentenceParts(main: CardMain): { key: string; vars: Record<string, 
 // POO-378 rule 8: any field value shows at most 2 lines; longer values collapse
 // (CSS line-clamp) behind an expand link. The trigger is a length heuristic —
 // real clamping is CSS-only, and the link must be deterministic in tests.
-const FACT_VALUE_EXPAND_THRESHOLD = 100;
+// Review2: 40 chars (was 100) — on a narrow viewport (~27 chars/line) a 55-100
+// char value would clamp to two lines with NO way to read the full text.
+const FACT_VALUE_EXPAND_THRESHOLD = 40;
 
 function factValueNeedsExpand(value: string): boolean {
     return value.length > FACT_VALUE_EXPAND_THRESHOLD || value.includes('\n');

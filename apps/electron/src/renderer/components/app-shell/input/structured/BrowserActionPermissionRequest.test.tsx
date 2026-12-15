@@ -278,17 +278,17 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
     expect(main?.className).toContain('line-clamp-2')
   })
 
-  it('a fact value under the expand threshold still clamps to two lines (review P2-B)', () => {
-    // 72 chars: below the expand heuristic (no 「展开」 control) yet the CSS
-    // clamp applies unconditionally so narrow viewports stay at two lines.
+  it('a 72-char fact value offers the expand control (review2 threshold 40)', () => {
+    // 72 chars > 40-char threshold: on a narrow viewport (~27 chars/line) the
+    // collapsed two lines cannot hold it, so 「展开」 must be offered.
     const value72 = '字'.repeat(72)
     const { container } = renderCard(makeRequest('card-fact-clamp-12', localCard({
       facts: [{ key: 'target', value: value72 }],
       command: 'type 小马',
     })))
-    const clamped = container.querySelector('span.line-clamp-2')
-    expect(clamped?.textContent).toBe(value72)
-    expect(screen.queryByText('展开')).toBeNull()
+    expect(screen.getByText('展开')).toBeDefined()
+    // …and it is still two-line clamped while collapsed
+    expect(container.querySelector('span.line-clamp-2')?.textContent).toBe(value72)
   })
 
   it('allow sends digest and phase; always-allow sends alwaysAllow true; deny sends false', async () => {
