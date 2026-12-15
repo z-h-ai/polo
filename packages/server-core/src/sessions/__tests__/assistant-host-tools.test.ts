@@ -1396,7 +1396,7 @@ describe('会话存储目录回退 / session store fallback', () => {
     expect(existsSync(join(store, 'attachments', 'abs.png'))).toBe(false)
   })
 
-  test('fallback root write-guard resolves darwin case variants of reserved entries to their stored spelling', { skip: process.platform !== 'darwin' }, async () => {
+  test.skipIf(process.platform !== 'darwin')('fallback root write-guard resolves darwin case variants of reserved entries to their stored spelling', async () => {
     ensureStore()
     const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
     // On a case-insensitive filesystem `Attachments` IS `attachments`; the
