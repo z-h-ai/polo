@@ -84,7 +84,7 @@ afterEach(() => {
   cleanup()
 })
 
-function keyDown(key: string, modifiers: { metaKey?: boolean; ctrlKey?: boolean } = {}) {
+function keyDown(key: string, modifiers: { metaKey?: boolean; ctrlKey?: boolean; isComposing?: boolean } = {}) {
   fireEvent.keyDown(document, { key, ...modifiers })
 }
 
@@ -134,6 +134,43 @@ describe('$ 面板 — POO-397 U4 页签', () => {
     keyDown('2', { ctrlKey: true })
     expect(screen.queryByTestId('picker-tab-prompts')).toBeNull()
     expect(screen.getAllByTestId('skill-picker-row').length).toBeGreaterThan(0)
+  })
+
+  // 复查 F6 — the ctrl+2 switch WITH a directory, asserted on the REAL
+  // render (tab aria-selected + the prompt list actually swaps).
+  it('ctrl+2 with a prompts directory switches to the prompts tab (real render)', () => {
+    renderPanel()
+    keyDown('2', { ctrlKey: true })
+    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
+    expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
+    expect(screen.queryByTestId('skill-picker-row')).toBeNull()
+  })
+
+  // 复查 F6 — IME-composing ⌘2 belongs to the input method: never routed,
+  // the `$` panel stays on the skills tab.
+  it('a composing ⌘2 does NOT switch tabs (isComposing guard)', () => {
+    renderPanel()
+    keyDown('2', { metaKey: true, isComposing: true })
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+    expect(screen.queryAllByTestId('prompt-picker-row')).toHaveLength(0)
+  })
+
+  // 复查 F6 边界 — the filter hits ONLY the skills side, so the prompts tab
+  // walks a 0-length list: ↑↓ move nothing, Enter neither picks nor closes.
+  it('prompts tab with an activeLen of 0 (filter misses that side): ↑↓ dead, Enter inert', () => {
+    const handlers = renderPanel({ filter: 'fb', promptTemplates: [{ name: '周报模板', description: '' }] })
+    // Skills side: fb hits 发布检查清单 (the panel stays open — its router
+    // is attached). Prompts side: 周报模板 misses fb → 0 rows.
+    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(1)
+    keyDown('2', { metaKey: true })
+    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
+    expect(screen.queryAllByTestId('prompt-picker-row')).toHaveLength(0)
+    keyDown('ArrowDown')
+    keyDown('ArrowUp')
+    expect(document.querySelector('[data-testid="inline-skill-mention"] [data-selected="true"]')).toBeNull()
+    keyDown('Enter')
+    expect(handlers.pickedPromptNames).toEqual([])
+    expect(handlers.openChanges).toEqual([])
   })
 
   it('on the prompts tab ↑↓ walk the prompt rows (highlight only, no pick) and Enter fires onPickPromptName', () => {

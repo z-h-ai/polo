@@ -108,11 +108,40 @@ describe('PickerBigPanel — 列表与尾行随页签切换', () => {
     expect(screen.queryByTestId('prompt-picker-create')).toBeNull()
   })
 
+  // 复查 F6 — not just "onModeChange was called": switching to the prompts
+  // tab REALLY renders the prompt rows and the 新建常用提示词… footer (the
+  // panel is controlled, so the assertion rides a rerender with the new mode
+  // — the exact round trip the hosts perform).
   it('prompts tab: prompt rows + the 新建常用提示词… footer (the footer FOLLOWS the tab)', () => {
     const modes: string[] = []
-    renderPanel({ onModeChange: (m: string) => { modes.push(m) } })
+    const { rerender } = renderPanel({ onModeChange: (m: string) => { modes.push(m) } })
     fireEvent.click(screen.getByTestId('picker-tab-prompts'))
     expect(modes).toEqual(['prompts'])
+    rerender(
+      createElement(I18nextProvider, { i18n },
+        createElement(PickerBigPanel, {
+          mode: 'prompts',
+          onModeChange: (m: string) => { modes.push(m) },
+          skills: SKILLS,
+          prompts: PROMPTS,
+          hasPromptsRow: true,
+          selectedSkill: 0,
+          selectedPrompt: 0,
+          onHoverSkill: () => {},
+          onHoverPrompt: () => {},
+          onPickSkill: () => {},
+          searchValue: '',
+          onSearchValueChange: () => {},
+        }),
+      ),
+    )
+    // Real render: prompt rows visible, skills rows gone, the footer follows.
+    expect(screen.queryByTestId('skill-picker-row')).toBeNull()
+    const rows = screen.getAllByTestId('prompt-picker-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.getAttribute('data-name')).toBe('整理本周周报')
+    expect(screen.getByTestId('prompt-picker-create').textContent).toContain('新建常用提示词')
+    expect(screen.queryByTestId('skill-picker-add')).toBeNull()
   })
 
   it('the prompts tab renders the shared PromptPickerList rows (name + two-line clamp desc)', () => {
