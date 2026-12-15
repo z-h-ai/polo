@@ -2,6 +2,7 @@ import * as React from 'react'
 import type { PcFactsResponse } from '@polo-ai/shared/protocol'
 import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
+import { useResumeSignal } from '@/lib/use-resume-signal'
 import {
   bumpListKeyEpoch,
   createProjectListCache,
@@ -29,9 +30,13 @@ export type { PcScope }
  * shape is `{ kind:'entry', entry } | { kind:'asset', asset, markedByName,
  * markedAt }` with a cursor for 加载更多. Owns: the view (active/archived/
  * trash) and segment (all/entries/files) state, the debounced search query,
- * cursor pagination, a LIGHT refresh poll for the active view only
- * (archived/trash are quiet states — nothing there changes behind the
- * user's back), and `refresh` for post-mutation re-syncs.
+ * cursor pagination, and `refresh` for post-mutation re-syncs.
+ *
+ * POO-384 U9 (Q12): the old 15s light poll (and its consecutive-failure
+ * budget) is GONE — entries change behind the user's back only through
+ * others' edits, and the accepted visibility trade-off is that they appear
+ * on the next resume (window focus / tab visible, 15s throttled via
+ * `useResumeSignal`), the next manual refresh, or the next local write.
  *
  * Error codes surface as i18n keys — `factsErrorKey` below layers the
  * ENTRY-specific copy (revision conflict, trash expiry, vanished entry) on
@@ -43,13 +48,6 @@ export type { PcScope }
  * borrows the previous rows as a degraded display. Contracts ①…⑫ are marked
  * at their implementation points (shared helpers live in useProjectAssets).
  */
-
-/** Light active-view refresh cadence (POO-261 D13: 轻轮询, not the per-asset
- * processing poll — entries have no processing state to chase). */
-export const PC_FACTS_POLL_MS = 15_000
-/** Consecutive failed poll ticks before the light poll gives up (the error
- * banner with 重试 takes over; the next manual refresh re-arms it). */
-const PC_FACTS_POLL_MAX_CONSECUTIVE_FAILURES = 3
 
 export type FactView = 'active' | 'archived' | 'trash'
 export type FactKind = 'all' | 'entries' | 'files'
@@ -76,8 +74,8 @@ interface UseProjectFactsOptions {
   /** False keeps the hook idle (the pane never issues pc calls without a
    * committed project scope). */
   enabled: boolean
-  /** False pauses the light poll and refreshes (pane hidden); re-activation
-   * re-syncs (same discipline as useProjectAssets X6). */
+  /** False pauses refreshes (pane hidden); re-activation re-syncs (same
+   * discipline as useProjectAssets X6). */
   active?: boolean
   /** POO-328 D7: the view the hook STARTS in. The facts trash section mounts
    * straight into the trash view, so it seeds `trash` instead of paying a
@@ -177,20 +175,20 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
 
   const scopeKey = scope ? `${scope.workspaceId}::${scope.productSpaceId}::${scope.projectId}` : null
   const isActive = Boolean(scope) && enabled && active
+  // POO-384 U9 (Q12): a resume (window focus / tab visible, 15s throttled)
+  // re-runs the activation layout effect below — the X6 branch there answers
+  // with ONE quiet background revalidation of the committed key.
+  const resumeSignal = useResumeSignal(isActive)
   const requestSeq = React.useRef(0)
-  /** True while a foreground (first-page) fetch is in flight — the light poll
-   * skips its tick instead of racing it. */
-  const fetchInFlightRef = React.useRef(false)
   /** POO-261 review fix (F9): pages the user has LOADED — 1 after every
-   * (re)read of page 1, more only after explicit 加载更多. The quiet poll
-   * reads this, not `hasMore`: a whole-list tick may only be skipped when a
-   * multi-page list is actually on screen (a tick would truncate it). */
+   * (re)read of page 1, more only after explicit 加载更多. The background
+   * reconciliations never truncate a multi-page list (F9). */
   const pagesLoadedRef = React.useRef(1)
 
   // Latest-value holders: the fetch chain stays stable per scope and reads
   // the live values through refs instead of re-binding on every keystroke.
-  // The page mirror is written eagerly on every commit so the poll tick and
-  // a user action can never chain onto stale rows.
+  // The page mirror is written eagerly on every commit so a background
+  // revalidation and a user action can never chain onto stale rows.
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
   const activeRef = React.useRef(isActive)
@@ -234,7 +232,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   // F-H (FIX7): the validating face has an OWNER — the background read that
   // started it. A landing read clears the face only when it still owns it
   // (superseded reads — including their discards — never switch off a newer
-  // read's progress line; the light poll owns no face at all, P2-1).
+  // read's progress line).
   const validatingTokenRef = React.useRef(0)
   const validatingOwnerRef = React.useRef<number | null>(null)
   const beginValidating = React.useCallback(() => {
@@ -294,15 +292,14 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   /**
    * Applies a settled wire outcome for `key` to the cache and, when `key` is
    * still the committed key, to the displayed state. `mode` distinguishes the
-   * loading-state face (foreground), quiet reconciliations (background: SWR
-   * hit revalidate / borrow fetch / mutation re-sync) and the light poll's
-   * quiet tick (poll: failures surface through the poll budget, not the pill).
+   * loading-state face (foreground) from quiet reconciliations (background:
+   * SWR hit revalidate / borrow fetch / mutation re-sync / resume revalidate).
    * `seqAtStart` is the foreground seq that owns the loading flag.
    */
-  const applyFactsOutcome = React.useCallback((key: string, outcome: ProjectListOutcome<FactsPage>, mode: 'foreground' | 'background' | 'poll', seqAtStart: number | null, allowTruncate: boolean, validatingToken: number | null = null) => {
+  const applyFactsOutcome = React.useCallback((key: string, outcome: ProjectListOutcome<FactsPage>, mode: 'foreground' | 'background', seqAtStart: number | null, allowTruncate: boolean, validatingToken: number | null = null) => {
     // P1-2 (FIX4): the guard compares the scope BY VALUE; an abandoned
     // response still clears the faces it owns so loading/validating never
-    // latch past a scope switch. (The poll owns no faces — P2-1 below.)
+    // latch past a scope switch.
     if (pcScopeKey(scopeRef.current) !== pcScopeKey(outcome.scope) || !activeRef.current) {
       if (mode === 'foreground') {
         if (seqAtStart !== null && seqAtStart === requestSeq.current) setLoading(false)
@@ -334,18 +331,15 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       const fingerprint = listFingerprint(items, cursor)
       const prevEntry = FACTS_LIST_CACHE.entries.get(key)
       // ① 相同不替换: identical fingerprint — drop the response, no setState.
-      // (P2-1: the poll owns no validating face — it never sets, never clears.
-      // F-H: the background read only clears the face it still owns.)
+      // (F-H: the background read only clears the face it still owns.)
       if (prevEntry && prevEntry.fingerprint === fingerprint) {
         prevEntry.storedAt = Date.now()
         if (isCurrent) {
           degradedKeyRef.current = null
-          if (mode !== 'poll') {
-            // P2-2 (FIX8): a success retires any stale error banner.
-            setErrorKey(null)
-            setStaleError(null)
-            clearValidatingOwned(validatingToken)
-          }
+          // P2-2 (FIX8): a success retires any stale error banner.
+          setErrorKey(null)
+          setStaleError(null)
+          clearValidatingOwned(validatingToken)
           pagesLoadedRef.current = prevEntry.pagesLoaded
         }
         return
@@ -354,7 +348,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       // explicitly via 加载更多 — EXCEPT a deliberate refresh, which reloads
       // everything on purpose (that is its contract).
       if (prevEntry && prevEntry.pagesLoaded > 1 && !allowTruncate) {
-        if (isCurrent && mode !== 'poll') {
+        if (isCurrent) {
           // P2-2 (FIX8): the read SUCCEEDED — retire a stale error banner.
           setErrorKey(null)
           setStaleError(null)
@@ -377,12 +371,10 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
         displayedKeyRef.current = key
         degradedKeyRef.current = null
         pagesLoadedRef.current = 1
-        if (mode !== 'poll') {
-          // P2-2 (FIX8): a success retires any stale error banner.
-          setErrorKey(null)
-          setStaleError(null)
-          clearValidatingOwned(validatingToken)
-        }
+        // P2-2 (FIX8): a success retires any stale error banner.
+        setErrorKey(null)
+        setStaleError(null)
+        clearValidatingOwned(validatingToken)
         commitPage(nextEntry.page)
       }
       return
@@ -400,7 +392,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
       return
     }
     if (mode === 'background') clearValidatingOwned(validatingToken)
-    if (!isCurrent || mode === 'poll') return
+    if (!isCurrent) return
     // ⑦ 命中缓存（或借用中）: keep every row on screen, surface the pill with
     // its retry exit instead of the blank error face.
     const entry = FACTS_LIST_CACHE.entries.get(key)
@@ -413,57 +405,33 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
 
   /**
    * Runs one wire round for `key`. `foreground` owns the loading face and the
-   * seq chain (existing discipline); `background` is a quiet reconciliation;
-   * `poll` is the light poll's quiet tick — it never rides the foreground seq
-   * chain (synchronous back-to-back ticks would each judge every other stale)
-   * and reports its outcome for the consecutive-failure budget. Resolves with
-   * the outcome (or null when a guard bailed) — it never rejects.
+   * seq chain (existing discipline); `background` is a quiet reconciliation
+   * (SWR hit revalidate / mutation re-sync / resume revalidate). Resolves
+   * with the outcome (or null when a guard bailed) — it never rejects.
    */
-  const fetchKey = React.useCallback(async (key: string, opts: { mode: 'foreground' | 'background' | 'poll', allowTruncate?: boolean }): Promise<ProjectListOutcome<FactsPage> | null> => {
+  const fetchKey = React.useCallback(async (key: string, opts: { mode: 'foreground' | 'background', allowTruncate?: boolean }): Promise<ProjectListOutcome<FactsPage> | null> => {
     const currentScope = scopeRef.current
     if (!currentScope || !activeRef.current) return null
     if (opts.mode === 'foreground') {
       const seq = ++requestSeq.current
-      fetchInFlightRef.current = true
       setLoading(true)
       setErrorKey(null)
       setStaleError(null)
       const outcome = await requestFactsList(key, currentScope)
       applyFactsOutcome(key, outcome, 'foreground', seq, true)
-      if (seq === requestSeq.current) fetchInFlightRef.current = false
       return outcome
     }
     // P2-1 (FIX4): only a BACKGROUND reconciliation flips the validating
-    // face. The light poll's quiet tick must not strobe the progress line
-    // every 15s — it never sets the flag, and (owning no flag) it never
-    // clears one either.
-    if (opts.mode === 'background') {
-      const validatingToken = beginValidating()
-      const outcome = await requestFactsList(key, currentScope)
-      applyFactsOutcome(key, outcome, 'background', null, opts.allowTruncate ?? false, validatingToken)
-      return outcome
-    }
-    const seqAtTick = requestSeq.current
+    // face — a quiet revalidation must not strobe the progress line.
+    const validatingToken = beginValidating()
     const outcome = await requestFactsList(key, currentScope)
-    // A tick discards itself only when a FOREGROUND fetch or a scope switch
-    // started after it fired.
-    if (requestSeq.current !== seqAtTick
-      || pcScopeKey(scopeRef.current) !== pcScopeKey(currentScope)
-      || !activeRef.current) {
-      return null
-    }
-    applyFactsOutcome(key, outcome, 'poll', null, false)
+    applyFactsOutcome(key, outcome, 'background', null, opts.allowTruncate ?? false, validatingToken)
     return outcome
   }, [requestFactsList, applyFactsOutcome, beginValidating])
 
   revalidateRef.current.run = (key) => { void fetchKey(key, { mode: 'background' }) }
 
   const refresh = React.useCallback(async (): Promise<void> => {
-    // POO-261 review fix (F11-5): a manual/mutation refresh also RE-ARMS the
-    // light poll after a stall (the poll gave up silently below) and clears
-    // the stall banner.
-    pollFailuresRef.current = 0
-    setPollEpoch((epoch) => epoch + 1)
     const key = currentKeyRef.current
     if (!key) return
     setErrorKey(null)
@@ -504,57 +472,6 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     await fetchKey(key, { mode: hasRows ? 'background' : 'foreground', allowTruncate: true })
   }, [fetchKey, commitPage])
 
-  /* ---------------- light active-view poll ---------------- */
-
-  const pollFailuresRef = React.useRef(0)
-  const pollSeqRef = React.useRef(0)
-  // POO-261 review fix (F9): a quiet WHOLE-LIST tick truncates a multi-page
-  // list back to page 1 — the tick skips entirely once the user has loaded
-  // more (row-inline updates are not worth that cost; a manual refresh still
-  // reloads everything deliberately).
-  const multiPageLoadedRef = React.useRef(false)
-  multiPageLoadedRef.current = pagesLoadedRef.current > 1
-  // POO-261 review fix (F11-5): bumping this epoch re-arms the poll after a
-  // stall (the poll gave up after its consecutive-failure budget; the next
-  // manual refresh restarts it).
-  const [pollEpoch, setPollEpoch] = React.useState(0)
-  const pollTickRef = React.useRef(fetchKey)
-  pollTickRef.current = fetchKey
-
-  React.useEffect(() => {
-    if (!isActive || view !== 'active') return
-    const pollSeq = ++pollSeqRef.current
-    const timer = window.setInterval(() => {
-      if (pollSeq !== pollSeqRef.current) return
-      if (fetchInFlightRef.current) return // a foreground fetch is in flight
-      if (multiPageLoadedRef.current) return // F9: page>1 loaded — skip the truncating tick
-      void pollTickRef.current(currentKeyRef.current ?? '', { mode: 'poll' })
-        .then((outcome) => {
-          if (outcome === null) return // a guard bailed — not a poll verdict
-          // A clean tick resets the consecutive-failure budget; a failed one
-          // spends it (three in a row stop the silent polling and surface
-          // the banner — the visible rows stay whatever the last good page
-          // held, and 重试 (refresh) clears it and re-arms the poll).
-          if (outcome.ok) {
-            pollFailuresRef.current = 0
-            return
-          }
-          pollFailuresRef.current += 1
-          if (pollFailuresRef.current >= PC_FACTS_POLL_MAX_CONSECUTIVE_FAILURES) {
-            pollSeqRef.current += 1
-            // POO-383 (PFR-49): classify the ACTUAL failure — a dead network
-            // says 连不上服务器, a server outage says 服务暂时不可用.
-            setErrorKey(projectContextErrorKey(outcome.error))
-          }
-        })
-    }, PC_FACTS_POLL_MS)
-    return () => window.clearInterval(timer)
-  }, [isActive, view, scopeKey, pollEpoch])
-
-  React.useEffect(() => {
-    pollFailuresRef.current = 0
-  }, [scopeKey, view, kind, debouncedQ])
-
   /* ---------------- committed-key changes (cache-first) ---------------- */
 
   // Contract ⑪ observed above; this effect replaces the old always-refetch
@@ -562,7 +479,11 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
   // through the cache FIRST — a hit adopts the cached page pre-paint (same
   // frame) and revalidates quietly; a miss borrows the previous rows as
   // degraded (⑤) within the SAME project, else runs the foreground loading
-  // fetch. A pane becoming visible again re-syncs on return (X6).
+  // fetch. A pane becoming visible again re-syncs on return (X6). POO-384
+  // U9 (Q12): a resume signal (window focus / tab visible, 15s throttled)
+  // hits the SAME branch — the committed key is unchanged, rows are on
+  // screen, so exactly ONE quiet background revalidation runs (the old 15s
+  // interval's replacement), with the rows never blanked.
   React.useLayoutEffect(() => {
     if (!isActive) return
     const key = currentKeyRef.current
@@ -607,7 +528,7 @@ export function useProjectFacts({ scope, enabled, active = true, initialView = '
     }
     degradedKeyRef.current = null
     void fetchKey(key, { mode: 'foreground' })
-  }, [scopeKey, isActive, view, kind, debouncedQ, fetchKey, commitPage, clearValidating])
+  }, [scopeKey, isActive, view, kind, debouncedQ, fetchKey, commitPage, clearValidating, resumeSignal])
 
   const loadMore = React.useCallback(async (): Promise<void> => {
     const currentScope = scopeRef.current

@@ -259,6 +259,41 @@ function buildUploadJob(parts: {
     state: 'running',
   })
 }
+/* ───────────────────────────────────────────────────────────────────────────
+ * POO-384 U6b — the search tool's best-effort 「未纳入内容检索」count.
+ * One answer per project for 60s (the TTL cache below); the scan reads at
+ * most 5 pages of 100 active rows and counts every row whose CURRENT
+ * version is not `indexed` (still processing, or stored-only). Evidence of
+ * more than 500 (a cursor still standing after 500 all-unindexed rows)
+ * collapses to the 500+ sentinel; ANY failure — or the scan outliving its
+ * 3s budget (F6 review fix) — answers null: the field is simply omitted
+ * (and the omission negatively cached for 30s) and the search itself is
+ * never degraded.
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+const UNINDEXED_COUNT_TTL_MS = 60_000
+const UNINDEXED_COUNT_SCAN_PAGES = 5
+const UNINDEXED_COUNT_PAGE_LIMIT = 100
+/** F6 review fix: the count scan rides ALONGSIDE the search but must never
+ * hold the answer hostage — past this budget the scan is abandoned and the
+ * field is simply omitted (the search answers normally). */
+const UNINDEXED_COUNT_BUDGET_MS = 3_000
+/** F6 review fix: a failed or timed-out scan is negatively cached for this
+ * long, so a hanging list wire costs at most ONE budget per TTL window
+ * instead of one per search. */
+const UNINDEXED_COUNT_NEGATIVE_TTL_MS = 30_000
+/** The sentinel the handler renders as 「500+」. */
+export const PC_UNINDEXED_COUNT_CAP_EXCEEDED = 501
+/** F6 review fix: `failedAt` marks a negative entry (the count failed or ran
+ * out of budget) — it expires on its own, shorter TTL. */
+const unindexedCountCache = new Map<string, { value: number; at: number; failedAt?: number }>()
+
+/** Test seam: the TTL cache is module-level by design (per-project),
+ * isolated tests reset it between cases. */
+export function resetProjectContextUnindexedCountCacheForTests(): void {
+  unindexedCountCache.clear()
+}
+
 export function createProjectContextToolFacade(input: ProjectContextToolFacadeInput): ProjectContextFacade | null {
   const { deps, sessionId, workspaceId } = input
 
@@ -293,8 +328,83 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       : getWorkspaceAllowedDirs(workspaceId)
   }
 
+  /**
+   * POO-384 U6b: the best-effort count behind `unindexedCount`. TTL-cached
+   * per project; answers null on ANY failure (the field is omitted — never
+   * a degraded search) and the 500+ sentinel when 500 scanned rows were all
+   * unindexed and a cursor still stands. F6 review fix: the scan races a 3s
+   * budget — a slow (or hung) listing is abandoned and the field omitted
+   * instead of delaying every search by up to a full scan; a failure OR a
+   * timeout is negatively cached for 30s so a dead list wire costs one
+   * budget per window, not one per search.
+   */
+  const countUnindexedAssets = async (productSpaceId: string, projectId: string): Promise<number | null> => {
+    // F8 review fix: the cache key carries the workspace dimension too
+    // (aligned with the capabilities store's key shape; the facade has no
+    // account id at this seam) — two workspaces can never share a verdict.
+    const cacheKey = `${workspaceId}::${productSpaceId}::${projectId}`
+    const cached = unindexedCountCache.get(cacheKey)
+    if (cached) {
+      if (cached.failedAt !== undefined) {
+        if (Date.now() - cached.failedAt < UNINDEXED_COUNT_NEGATIVE_TTL_MS) return null
+      } else if (Date.now() - cached.at < UNINDEXED_COUNT_TTL_MS) {
+        return cached.value
+      }
+    }
+    const scan = (async (): Promise<number> => {
+      let cursor: string | undefined
+      let unindexed = 0
+      for (let page = 0; page < UNINDEXED_COUNT_SCAN_PAGES; page += 1) {
+        const result = await pcListAssets(deps, facadeRequestContext(workspaceId), {
+          workspaceId,
+          productSpaceId,
+          projectId,
+          view: 'active',
+          limit: UNINDEXED_COUNT_PAGE_LIMIT,
+          ...(cursor ? { cursor } : {}),
+        }) as PcAssetListResponse
+        for (const row of result.assets) {
+          if (row.current.processing !== 'indexed') unindexed += 1
+        }
+        cursor = result.nextCursor ?? undefined
+        if (!cursor) break
+      }
+      // 5 × 100 rows scanned, all unindexed, and the listing still overflows:
+      // honest 500+; fewer than 500 counted answers the (floored) count.
+      return cursor !== undefined && unindexed >= UNINDEXED_COUNT_SCAN_PAGES * UNINDEXED_COUNT_PAGE_LIMIT
+        ? PC_UNINDEXED_COUNT_CAP_EXCEEDED
+        : unindexed
+    })()
+    // F6 review fix: the budget race. The scan promise never writes the
+    // cache itself — only the race's WINNER does, so an abandoned scan that
+    // settles late cannot clobber the negative entry.
+    let budgetTimer: ReturnType<typeof setTimeout> | undefined
+    const budget = new Promise<'timeout'>((resolve) => {
+      budgetTimer = setTimeout(() => resolve('timeout'), UNINDEXED_COUNT_BUDGET_MS)
+    })
+    try {
+      const outcome = await Promise.race([
+        scan.then(
+          (value) => ({ ok: true as const, value }),
+          () => ({ ok: false as const }),
+        ),
+        budget.then(() => ({ ok: false as const, timeout: true as const })),
+      ])
+      if ('ok' in outcome && outcome.ok) {
+        unindexedCountCache.set(cacheKey, { value: outcome.value, at: Date.now() })
+        return outcome.value
+      }
+      // Failure or timeout: best-effort only — omit the field, and pin the
+      // omission for 30s so the next search does not pay the budget again.
+      unindexedCountCache.set(cacheKey, { value: 0, at: Date.now(), failedAt: Date.now() })
+      return null
+    } finally {
+      if (budgetTimer !== undefined) clearTimeout(budgetTimer)
+    }
+  }
+
   return {
-    async search({ query, scope, limit }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[] }> {
+    async search({ query, scope, limit }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[]; unindexedCount?: number }> {
       try {
         // Re-read the session so a rebinding mid-turn is honored: the space +
         // project addressed are the session's CURRENT bindings, and the
@@ -306,6 +416,9 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         const productSpaceId = current?.productSpaceId
         const projectId = current?.projectId
         if (!productSpaceId || !projectId) return { degraded: true, hits: [] }
+        // POO-384 U6b: the 未纳入内容检索 count rides ALONGSIDE the search
+        // (best-effort — its own failure only omits the field).
+        const unindexedPromise = countUnindexedAssets(productSpaceId, projectId)
         const result = await pcSearchAssets(deps, facadeRequestContext(workspaceId), {
           workspaceId,
           productSpaceId,
@@ -314,6 +427,13 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           scope,
           limit,
         }) as PcScopedSearchResponse
+        let unindexedCount: number | undefined
+        try {
+          const counted = await unindexedPromise
+          if (counted !== null) unindexedCount = counted
+        } catch {
+          // Never degrades the search result.
+        }
         return {
           degraded: result.degraded === true,
           hits: result.hits.map((hit) => hit.kind === 'asset'
@@ -335,6 +455,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
               text: hit.body,
               score: hit.score,
             }),
+          ...(unindexedCount !== undefined ? { unindexedCount } : {}),
         }
       } catch (error) {
         // Search has no error channel — every failure (gate, outage, scope
