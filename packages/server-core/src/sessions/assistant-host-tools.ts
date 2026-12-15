@@ -99,15 +99,21 @@ export const PUBLISH_TOP_LEVEL_SKIP_DIRS: ReadonlySet<string> = new Set(['design
 /**
  * POO-379 (rule 03): entries of a session STORE directory that are never
  * publishable — the conversation record, tool metadata, and the internal
- * directories holding user uploads, browser downloads and long-response
- * staging. Consulted when the publish root fell back to the session store
- * directory (no working directory): reserved entries are refused as a
- * `projectDir` and skipped defensively during collection.
+ * directories holding user uploads, browser downloads, long-response staging
+ * and the host's own scratch/metadata subtrees (`tmp/` — e.g. the
+ * `resized-<uuid>` image copies written by `onImageResize` — and `meta/`,
+ * the turn-anchor bookkeeping, mirroring
+ * `project-context/session-dir-containment.ts` INTERNAL_SUBTREE_ROOTS minus
+ * the model draft areas). Consulted when the publish root fell back to the
+ * session store directory (no working directory): reserved entries are
+ * refused as a `projectDir` and skipped defensively during collection.
  */
 export const SESSION_STORE_RESERVED_ENTRIES: ReadonlySet<string> = new Set([
   'attachments',
   'downloads',
   'long_responses',
+  'tmp',
+  'meta',
   'session.jsonl',
   'tool-metadata.json',
 ])
@@ -722,12 +728,12 @@ function buildSessionStoreRootPublishRefusal(workdir: SessionWorkdir, subdirecto
 
 /**
  * Refusal text for a projectDir inside a reserved session-store entry
- * (POO-379 rule 03): attachments / downloads / long_responses are internal
- * session directories and are never published.
+ * (POO-379 rule 03): the internal session directories and record files are
+ * never published.
  */
 function buildReservedSessionStorePathRefusal(workdir: SessionWorkdir): string {
   return [
-    'Nothing was deployed: attachments, downloads and long_responses are internal session directories (user uploads, browser downloads and long-response staging), not site files, and are never published.',
+    'Nothing was deployed: attachments, downloads, long_responses, tmp and meta are internal session directories (user uploads, browser downloads, long-response staging, host scratch and metadata), and session.jsonl / tool-metadata.json are the session\'s own records — none of them are site files and none are ever published.',
     'Pick a different subdirectory of the session folder that holds only the site files, then call polo_publish_airdrop again with projectDir set to it.',
     sessionFolderLine(workdir),
   ].join('\n')
@@ -743,8 +749,11 @@ async function collectPublishFiles(
     includeDir: (relativeDir, isTopLevel) => {
       if (!isTopLevel || relativeDir === '') return true
       // POO-379 (rule 03, defensive): reserved session-store entries are
-      // never descended into when the guard is on.
-      if (excludeReservedEntries && isReservedSessionStorePath(relativeDir)) return false
+      // never descended into when the guard is on. `relativeDir` is relative
+      // to the COLLECTION root, but reservation is judged against the STORE
+      // root — otherwise a publishable site's own top-level `attachments/`
+      // or `downloads/` (under scanRoot `site`) would be silently dropped.
+      if (excludeReservedEntries && isReservedSessionStorePath(scanRootRelative === '' ? relativeDir : `${scanRootRelative}/${relativeDir}`)) return false
       // Only top-level names are consulted (plan D12).
       if (PUBLISH_TOP_LEVEL_SKIP_DIRS.has(relativeDir) && !includeDirs.has(relativeDir)) return false
       return true

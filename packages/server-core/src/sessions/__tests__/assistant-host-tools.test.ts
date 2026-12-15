@@ -52,8 +52,9 @@ function makeWorkdir(): string {
 
 /**
  * A temp SESSION STORE directory (POO-379): what a real session folder holds —
- * conversation record, tool metadata, and the reserved attachments/ directory
- * — so the fallback-root tests exercise real reserved entries.
+ * conversation record, tool metadata, the reserved attachments/downloads/
+ * long_responses/tmp/meta subtrees — so the fallback-root tests exercise real
+ * reserved entries.
  */
 function makeSessionStore(): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'polo-u4-session-store-')))
@@ -61,6 +62,12 @@ function makeSessionStore(): string {
   writeFileSync(join(dir, 'tool-metadata.json'), '{}', 'utf-8')
   mkdirSync(join(dir, 'attachments'), { recursive: true })
   writeFileSync(join(dir, 'attachments', 'user-file.txt'), 'user upload', 'utf-8')
+  mkdirSync(join(dir, 'downloads'), { recursive: true })
+  mkdirSync(join(dir, 'long_responses'), { recursive: true })
+  mkdirSync(join(dir, 'tmp'), { recursive: true })
+  writeFileSync(join(dir, 'tmp', 'resized-abc.jpg'), 'resized', 'utf-8')
+  mkdirSync(join(dir, 'meta'), { recursive: true })
+  writeFileSync(join(dir, 'meta', 'turn-anchor.json'), '{}', 'utf-8')
   return dir
 }
 
@@ -937,8 +944,8 @@ describe('会话存储目录回退 / session store fallback', () => {
   }
 
   test('reserved entries: exported set and first-segment judgment', () => {
-    expect(SESSION_STORE_RESERVED_ENTRIES).toEqual(new Set(['attachments', 'downloads', 'long_responses', 'session.jsonl', 'tool-metadata.json']))
-    for (const reserved of ['attachments', 'attachments/u.txt', 'attachments/sub/deep.html', 'downloads', 'downloads/d.png', 'long_responses', 'long_responses/r.md', 'session.jsonl', 'tool-metadata.json']) {
+    expect(SESSION_STORE_RESERVED_ENTRIES).toEqual(new Set(['attachments', 'downloads', 'long_responses', 'tmp', 'meta', 'session.jsonl', 'tool-metadata.json']))
+    for (const reserved of ['attachments', 'attachments/u.txt', 'attachments/sub/deep.html', 'downloads', 'downloads/d.png', 'long_responses', 'long_responses/r.md', 'tmp', 'tmp/resized-x.jpg', 'meta', 'meta/anchors.json', 'session.jsonl', 'tool-metadata.json']) {
       expect(isReservedSessionStorePath(reserved)).toBe(true)
     }
     for (const publishable of ['', 'site', 'site/index.html', 'sessions.jsonl', 'tool-metadata.json.bak', 'data/notes.md', 'plans/draft.md']) {
@@ -983,8 +990,9 @@ describe('会话存储目录回退 / session store fallback', () => {
     const message = parsed.message as string
     expect(message).toContain('Nothing was deployed')
     expect(message).toContain('Subdirectories available:')
-    // Real publishable subdirectories are listed; reserved and dot entries are not.
-    expect(message).toContain('site/')
+    // The listing line names ONLY publishable directories — no reserved entry
+    // (POO-379 review: including tmp/ and meta/) and no dot entry appears.
+    expect(message.split('\n').find(line => line.startsWith('Subdirectories available:'))).toBe('Subdirectories available: site/')
     expect(message).not.toContain('attachments/')
     expect(message).not.toContain('.hidden')
     expect(message).toContain(`Session folder: ${store}`)
@@ -1025,15 +1033,46 @@ describe('会话存储目录回退 / session store fallback', () => {
       const parsed = parseToolText(result.content)
       expect(parsed.error).toBe('publish_invalid_input')
       const message = parsed.message as string
+      // The refusal names EVERY reserved entry (POO-379 review: including
+      // tmp/, meta/ and the two record files).
       expect(message).toContain('attachments')
       expect(message).toContain('downloads')
       expect(message).toContain('long_responses')
-      expect(message).toContain('never published')
+      expect(message).toContain('tmp')
+      expect(message).toContain('meta')
+      expect(message).toContain('session.jsonl')
+      expect(message).toContain('tool-metadata.json')
+      expect(message).toContain('ever published')
       expect(message).toContain(`Session folder: ${store}`)
       expect(state.deployCalls.length).toBe(0)
     }
     expect(state.statusCalls.length).toBe(0)
     expect(state.bindCalls.length).toBe(0)
+  })
+
+  test('fallback root: a publishable site may contain its own attachments/, downloads/ and long_responses/ (review P1: judged against the STORE root)', async () => {
+    const store = ensureStore()
+    mkdirSync(join(store, 'site', 'attachments'), { recursive: true })
+    mkdirSync(join(store, 'site', 'downloads'), { recursive: true })
+    mkdirSync(join(store, 'site', 'long_responses'), { recursive: true })
+    writeFileSync(join(store, 'site', 'index.html'), '<html></html>', 'utf-8')
+    writeFileSync(join(store, 'site', 'attachments', 'a.txt'), 'a', 'utf-8')
+    writeFileSync(join(store, 'site', 'downloads', 'b.txt'), 'b', 'utf-8')
+    writeFileSync(join(store, 'site', 'long_responses', 'c.txt'), 'c', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
+    expect(result.isError).toBe(false)
+    // ALL four files deploy, with scan-root-relative deploy paths — the
+    // site's own reserved-named subdirectories are site content, not the
+    // session's internal ones.
+    expect([...state.deployCalls[0]!.files.map(file => file.path)].sort()).toEqual([
+      'attachments/a.txt',
+      'downloads/b.txt',
+      'index.html',
+      'long_responses/c.txt',
+    ])
+    expect(state.deployReadChunks.sort()).toEqual(['<html></html>', 'a', 'b', 'c'])
   })
 
   test('fallback root image generation succeeds and the file lands inside the session store directory', async () => {
