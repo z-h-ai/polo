@@ -87,6 +87,15 @@ import {
 import { scanFolderBatch } from './batch-source'
 import { isSessionLocalArtifact } from './session-dir-containment'
 import { getProjectFileLineText } from './line-text'
+import { lookupProjectFileLocal } from './local-files'
+
+/**
+ * POO-385: the local-copy text page size, in characters — the SAME page
+ * budget the admin text read serves (`PC_BLOCK_TOTAL_BYTES`), so a paged
+ * local read and a paged admin read feel identical to the model. Offsets
+ * are JS string code units on both paths.
+ */
+const PC_LOCAL_READ_PAGE_CHARS = 16_000
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -411,6 +420,45 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           }
         }
         if (original) return await fetchOriginal(false)
+
+        // POO-385 (本机副本优先): a registered LOCAL copy at the requested
+        // version answers the text directly from this machine — no admin
+        // read, no download, offline-capable (判别 = 登记表 + the requested
+        // version, no feature flag: works against old and new backends).
+        // An EMPTY view (conversion failure/unsupported) falls through to
+        // the admin read below, and its pc_content_not_indexed fallback
+        // fetches the original — the chain is unchanged past this point.
+        if (assetId) {
+          const local = await lookupProjectFileLocal(productSpaceId, projectId, assetId).catch(() => null)
+          if (local && (version === undefined || local.version === version)) {
+            const lineText = await getProjectFileLineText({
+              path: local.path,
+              version: local.version,
+              logger: deps.platform.logger,
+            }).catch(() => null)
+            if (lineText && lineText.lines.length > 0) {
+              // Character paging over the joined line view — the SAME
+              // offset semantics the admin text pages use (code units; a
+              // page ends on the 16_000th character, `nextOffset: null`
+              // closes the file).
+              const text = lineText.lines.join('\n')
+              const start = Math.max(0, Math.min(offset ?? 0, text.length))
+              const end = start + PC_LOCAL_READ_PAGE_CHARS
+              return {
+                ok: true,
+                kind: 'text',
+                version: local.version,
+                // The registry is the only metadata a local read has — the
+                // on-disk name and the offline-fallback's material layer
+                // (the same shapes the offline original fetch answers).
+                name: basename(local.path),
+                layer: 'material',
+                content: text.slice(start, end),
+                nextOffset: end < text.length ? end : null,
+              }
+            }
+          }
+        }
 
         try {
           // ALWAYS page (offset defaults to 0): the paged response carries the

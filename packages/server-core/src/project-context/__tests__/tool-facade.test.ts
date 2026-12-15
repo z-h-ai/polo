@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
-import { mkdtemp, realpath } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
@@ -16,6 +16,7 @@ import {
   setProjectContextLocalRootForTests,
   setProjectContextRegistryDirForTests,
 } from '../local-files'
+import { resetProjectContextLineTextCacheForTests, setProjectContextLineTextConverterForTests } from '../line-text'
 import {
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
@@ -607,6 +608,191 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
     expect(read.ok).toBe(false)
     if (!read.ok) {
       expect(read.error).toBe('pc_service_unavailable')
+    }
+  })
+})
+
+describe('createProjectContextToolFacade — local-copy-first read (POO-385)', () => {
+  /**
+   * Seeds a registry + a real on-disk copy for `asset-1`, exactly the state
+   * a prior fetch/upload leaves behind. The read must answer from THIS file
+   * — every admin read spy in this describe records calls and must stay
+   * empty on the local-hit paths.
+   */
+  let seededDirs: Array<{ root: string; registry: string }>
+
+  async function seedLocalCopy(fileName: string, body: string, registeredVersion = 3): Promise<string> {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), 'pc-local-root-'))
+    const tempRegistry = await mkdtemp(path.join(tmpdir(), 'pc-local-registry-'))
+    setProjectContextLocalRootForTests(tempRoot)
+    setProjectContextRegistryDirForTests(tempRegistry)
+    seededDirs.push({ root: tempRoot, registry: tempRegistry })
+    const projectDir = path.join(await realpath(tempRoot), '测试企业空间', '示例项目')
+    await mkdir(projectDir, { recursive: true })
+    const filePath = path.join(projectDir, fileName)
+    await writeFile(filePath, body, 'utf8')
+    await writeFile(path.join(tempRegistry, `${SPACE_ID}.json`), JSON.stringify({
+      spaceFolder: '测试企业空间',
+      projects: { [PROJECT_ID]: { folder: '示例项目', files: { 'asset-1': { path: filePath, version: registeredVersion, fetchedAt: '' } } } },
+    }), 'utf8')
+    return filePath
+  }
+
+  beforeEach(() => {
+    seededDirs = []
+    commitProjectFence()
+  })
+
+  afterEach(async () => {
+    resetProjectContextLineTextCacheForTests()
+    for (const seeded of seededDirs.splice(0)) {
+      await rm(seeded.root, { recursive: true, force: true }).catch(() => {})
+      await rm(seeded.registry, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+
+  it('a registered copy answers WITHOUT any admin read (PFR-59), paged at 16_000 chars', async () => {
+    // One single-line body: 16k A + 16k B + 9k C — page boundaries land
+    // exactly on the character budget (no newline offsets to track).
+    const filePath = await seedLocalCopy('产品定稿.md', `${'A'.repeat(16_000)}${'B'.repeat(16_000)}${'C'.repeat(9_000)}`)
+    const reads: Array<{ assetId: string; version?: number; offset?: number }> = []
+    setProjectContextAdminForTests({
+      getRead: async (_s: string, _p: string, assetId: string, version?: number, offset?: number) => {
+        reads.push({ assetId, version, offset })
+        return { kind: 'text', version: 3, name: '产品定稿.md', layer: 'fact', content: 'ADMIN BODY', nextOffset: null }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const first = await facade!.read({ assetId: 'asset-1' })
+    expect(first.ok).toBe(true)
+    if (first.ok && first.kind === 'text') {
+      // Page 1: exactly the 16_000-char budget, offset semantics identical
+      // to the admin pages (code units), name/layer from the registry.
+      expect(first.content).toBe('A'.repeat(16_000))
+      expect(first.nextOffset).toBe(16_000)
+      expect(first.version).toBe(3)
+      expect(first.name).toBe('产品定稿.md')
+      expect(first.layer).toBe('material')
+    }
+    expect(reads).toEqual([])
+
+    // Continuing pages ride the SAME local view — no admin anywhere.
+    const second = await facade!.read({ assetId: 'asset-1', offset: 16_000 })
+    if (second.ok && second.kind === 'text') {
+      expect(second.content).toBe('B'.repeat(16_000))
+      expect(second.nextOffset).toBe(32_000)
+    }
+    const third = await facade!.read({ assetId: 'asset-1', offset: 32_000 })
+    if (third.ok && third.kind === 'text') {
+      expect(third.content).toBe('C'.repeat(9_000))
+      expect(third.nextOffset).toBeNull()
+    }
+    expect(reads).toEqual([])
+
+    // And the file really did come from the seeded path.
+    if (first.ok && first.kind === 'text') {
+      expect(await readFile(filePath, 'utf8')).toContain(first.content)
+    }
+  })
+
+  it('a requested version DIFFERENT from the registered copy still answers through the admin read', async () => {
+    await seedLocalCopy('产品定稿.md', 'LOCAL v3 BODY', 3)
+    const reads: Array<{ version?: number }> = []
+    setProjectContextAdminForTests({
+      getRead: async (_s: string, _p: string, _a: string, version?: number, _o?: number) => {
+        reads.push({ version })
+        return { kind: 'text', version: 2, name: '产品定稿.md', layer: 'fact', content: 'ADMIN v2 BODY', nextOffset: null }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-1', version: 2 })
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'text') {
+      expect(result.content).toBe('ADMIN v2 BODY')
+      expect(result.version).toBe(2)
+    }
+    expect(reads).toEqual([{ version: 2 }])
+  })
+
+  it('NO registered copy → the admin read path is untouched (existing behavior)', async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), 'pc-local-root-'))
+    const tempRegistry = await mkdtemp(path.join(tmpdir(), 'pc-local-registry-'))
+    setProjectContextLocalRootForTests(tempRoot)
+    setProjectContextRegistryDirForTests(tempRegistry)
+    seededDirs.push({ root: tempRoot, registry: tempRegistry })
+    const reads: Array<{ assetId: string }> = []
+    setProjectContextAdminForTests({
+      getRead: async (_s: string, _p: string, assetId: string) => {
+        reads.push({ assetId })
+        return { kind: 'text', version: 1, name: 'n.md', layer: 'material', content: 'ADMIN BODY', nextOffset: null }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-1' })
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'text') {
+      expect(result.content).toBe('ADMIN BODY')
+    }
+    expect(reads).toEqual([{ assetId: 'asset-1' }])
+  })
+
+  it('an unreadable local copy falls to the admin read, then pc_content_not_indexed fetches the ORIGINAL', async () => {
+    // A binary-format copy whose conversion FAILS (the worker pipeline is
+    // replaced by the line-text test seam; a throwing converter answers the
+    // facade's null — honestly unreadable) — the read must fall through the
+    // admin read and take the automatic original fetch.
+    await seedLocalCopy('扫描.pdf', '%PDF-not-really', 3)
+    setProjectContextLineTextConverterForTests(async () => {
+      throw new Error('conversion failed')
+    })
+    let readCalls = 0
+    setProjectContextAdminForTests({
+      getRead: async () => {
+        readCalls += 1
+        throw new AdminError('content not indexed', 'pc_content_not_indexed', { status: 409 })
+      },
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: {
+          id: assetId,
+          name: '扫描.pdf',
+          current: { version: 3, checksumSha256: null, confirmedAt: null },
+        },
+      }),
+      getDownload: async () => {
+        throw new Error('the registered copy must be REUSED, never re-downloaded')
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-1' })
+    // The fall-through DID consult the admin read first…
+    expect(readCalls).toBe(1)
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'original') {
+      // …then the not-indexed fallback answered the REGISTERED copy.
+      expect(result.textUnavailable).toBe(true)
+      expect(result.reused).toBe(true)
+      expect(result.version).toBe(3)
+      expect(result.path.startsWith(await realpath(seededDirs[0]!.root))).toBe(true)
     }
   })
 })

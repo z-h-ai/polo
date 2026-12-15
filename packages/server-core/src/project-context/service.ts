@@ -54,7 +54,9 @@ import { AdminError } from '@polo-ai/shared/admin'
 import { cleanupStagedBatch, stageZipBatch } from './batch-staging'
 import { scanFolderBatch } from './batch-source'
 import { resolveProjectContext } from '../project-members/project-context-resolver'
-import { fetchProjectFileToLocal, lookupProjectFileLocal } from './local-files'
+import { fetchProjectFileToLocal, lookupProjectFileLocal, registerProjectFileLocalCopy, trustedProjectNameOf } from './local-files'
+import { getProjectFileLineText } from './line-text'
+import { attachPcUploadControl, releasePcUploadControl } from './upload-engine'
 
 /**
  * POO-196 project-context service — the client-side composition layer
@@ -532,6 +534,13 @@ export interface PcUploadFileInput {
   checksumSha256: string
   assetId?: string
   expectedRevision?: number
+  /**
+   * POO-385: the token a `pc:prepareUpload` registered — attaches the
+   * throttled progress push and the cancel signal to THIS call's byte
+   * stream. A cancel mid-PUT fails the call with the stable
+   * `pc_upload_cancelled` code. Absent = the legacy shape, unchanged.
+   */
+  uploadToken?: string
 }
 
 /** POO-255: the pcUploadFile failure phases the diag event distinguishes. */
@@ -570,6 +579,57 @@ function classifyProjectFileUploadFailure(error: unknown): { stage: ProjectFileU
 }
 
 /**
+ * POO-385 (登记即复制): registers a JUST-PUBLISHED upload's local bytes as
+ * the project's on-device copy, so the file's first read answers from this
+ * machine instead of a download. The identity comes from the complete
+ * response (`asset.id` / `asset.name` / `asset.currentVersion`); the project
+ * name from {@link trustedProjectNameOf} (the same source the fetch flow's
+ * session record carries).
+ *
+ * 上传失败永不因登记而失败: every skip and every unexpected error is ONE
+ * log line — the upload's own result (already published server-side) is
+ * returned untouched. A response shape without a usable asset record (older
+ * admin, test stub) simply registers nothing.
+ */
+async function registerPublishedUploadLocalCopy(
+  deps: HandlerDeps,
+  input: {
+    productSpaceId: string
+    projectId: string
+    spaceName: string
+    filePath: string
+    checksumSha256: string
+    asset?: unknown
+  },
+): Promise<void> {
+  try {
+    const asset = (input.asset ?? null) as { id?: unknown; name?: unknown; currentVersion?: unknown } | null
+    const assetId = typeof asset?.id === 'string' ? asset.id : ''
+    const assetName = typeof asset?.name === 'string' ? asset.name : ''
+    const version = typeof asset?.currentVersion === 'number' ? asset.currentVersion : 0
+    if (!assetId || !assetName || !Number.isInteger(version) || version < 1) return
+    const result = await registerProjectFileLocalCopy({
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+      spaceName: input.spaceName,
+      projectName: trustedProjectNameOf(deps, input.productSpaceId, input.projectId),
+      assetId,
+      version,
+      fileName: assetName,
+      sourcePath: input.filePath,
+      checksumSha256: input.checksumSha256,
+    })
+    if (result.status === 'skipped') {
+      deps.platform.logger?.warn(`PC_LOCAL_REGISTER: skipped (${result.reason}) asset=${assetId}`)
+    }
+  } catch (error) {
+    deps.platform.logger?.warn(
+      `PC_LOCAL_REGISTER: failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
+/**
  * The whole upload flow in one RPC: the grant is requested, the bytes are
  * streamed to the granted URL, and the admin verifies + publishes. The
  * renderer sees only the final asset snapshot — never the grant, the URL or
@@ -585,6 +645,12 @@ export async function pcUploadFile(
   assertRequestedProject(input.projectId)
   assertWritable(scope)
   const mime = input.mime ?? 'application/octet-stream'
+  // POO-385: the uploadToken's control (registered by pc:prepareUpload)
+  // supplies the throttled progress push and the cancel signal. No token =
+  // the legacy single-RPC shape with neither.
+  const control = input.uploadToken
+    ? attachPcUploadControl(input.uploadToken, input.sizeBytes)
+    : null
   // POO-255: the byte channel's failure is classified at the origin, so the
   // catch below records which phase failed without re-guessing. Admin-side
   // failures (grant / complete) never set it and never reach the diag write.
@@ -611,15 +677,38 @@ export async function pcUploadFile(
         }),
       )
     try {
-      await putProjectContextFile({ grant, filePath: input.filePath })
+      await putProjectContextFile({
+        grant,
+        filePath: input.filePath,
+        ...(control ? { onProgress: control.onProgress, signal: control.signal } : {}),
+      })
     } catch (error) {
       putFailure = classifyProjectFileUploadFailure(error)
       throw error
     }
     const result = await theAdmin().completeUpload(input.productSpaceId, input.projectId, grant.assetId, grant.uploadId)
     assertScopeCurrent(scope)
+    // POO-385 (登记即复制): the just-published bytes ARE on this machine —
+    // register them as the project's local copy so the very first read of
+    // this file needs no download. AWAITED, but never allowed to fail the
+    // upload: skips and errors are log-only (see the helper).
+    await registerPublishedUploadLocalCopy(deps, {
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+      spaceName: scope.space.name,
+      filePath: input.filePath,
+      checksumSha256: input.checksumSha256,
+      asset: result as { asset?: unknown } | null | undefined,
+    })
     return result
   } catch (error) {
+    // POO-385: a caller-cancelled upload (pc:cancelUpload) is a decision,
+    // not a failure family — it answers its own stable code and writes no
+    // failure diag (the existing timeout/abort classification stays for
+    // every non-token path, unchanged).
+    if (control?.signal.aborted) {
+      throw pcError('pc_upload_cancelled', 'The upload was cancelled')
+    }
     if (error instanceof ProjectContextAdminUnavailableError || projectContextErrorCodeOf(error)) {
       throw mapAdminFailure(error)
     }
@@ -662,6 +751,10 @@ export async function pcUploadFile(
       }
     }
     throw pcError(uploadFailureCode, 'The file could not be uploaded')
+  } finally {
+    // POO-385: the control dies with the call (any outcome) — a later
+    // pc:cancelUpload under the same token then answers cancelled:false.
+    releasePcUploadControl(input.uploadToken)
   }
 }
 
@@ -765,6 +858,17 @@ export async function chatTransferUploadOneFile(
     }
     const result = await theAdmin().completeUpload(input.productSpaceId, input.projectId, grant.assetId, grant.uploadId)
     assertScopeCurrent(scope)
+    // POO-385 (登记即复制): same registration discipline as pcUploadFile —
+    // awaited, log-only on skip/failure, never allowed to fail the upload
+    // result that already published.
+    await registerPublishedUploadLocalCopy(deps, {
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+      spaceName: scope.space.name,
+      filePath: input.filePath,
+      checksumSha256: input.checksumSha256,
+      asset: result as { asset?: unknown } | null | undefined,
+    })
     return { ok: true, assetId: result.asset.id, version: result.asset.currentVersion, name: result.asset.name }
   } catch (error) {
     if (aborted(error)) return { ok: false, reason: 'service_unavailable', cancelled: true }
@@ -1626,11 +1730,39 @@ export async function resolveSessionProjectContext(
       })()
       : Promise.resolve([])
 
-    // The explicit references, one authorized read each.
+    // The explicit references, one authorized read each — POO-385: a file
+    // with a registered LOCAL copy answers from this machine first (same
+    // version only; the local read is near-free against the 4s budget and
+    // NEVER triggers a download), the admin read path stays the authority
+    // for everything else.
     const referencePromise = (async (): Promise<Array<ProjectAssetReference & { content?: string }>> => {
       const resolved: Array<ProjectAssetReference & { content?: string }> = []
       for (const ref of normalizedRefs) {
         try {
+          const local = await lookupProjectFileLocal(sessionSpaceId as string, projectId, ref.assetId).catch(() => null)
+          if (local && local.version === ref.version) {
+            const localText = await getProjectFileLineText({
+              path: local.path,
+              version: local.version,
+              logger: deps.platform.logger,
+            }).catch(() => null)
+            if (localText && localText.lines.length > 0) {
+              const content = localText.lines.join('\n')
+              resolved.push({
+                assetId: ref.assetId,
+                version: ref.version,
+                name: ref.name,
+                status: 'ok',
+                // Same consumption semantics as the admin read: the renderer
+                // sees the bounded snippet, the model context the body.
+                snippet: content.slice(0, 200),
+                content,
+              })
+              continue
+            }
+            // An unreadable local copy falls through to the admin read —
+            // never a fabricated empty answer.
+          }
           const read = await admin.getRead(sessionSpaceId as string, projectId, ref.assetId, ref.version)
           resolved.push({
             assetId: ref.assetId,

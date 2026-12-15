@@ -60,6 +60,8 @@ import {
   PcListAssetVersionsInputSchema,
   PcListEntryVersionsInputSchema,
   PcListFactsInputSchema,
+  PcPrepareUploadInputSchema,
+  PcCancelUploadInputSchema,
   PcRelatedEntriesIpcSchema,
   PcRestoreEntryIpcSchema,
   PcRestoreEntryVersionIpcSchema,
@@ -69,6 +71,7 @@ import {
 import { cleanStagingRoot } from '../../project-context/batch-staging'
 import { resolveChatTransferJob, beginChatTransferCancel, beginChatTransferRetry } from '../../project-context/chat-transfer-registry'
 import { runChatTransferJob } from '../../project-context/chat-transfer-upload'
+import { cancelPcUpload, preparePcUpload, releasePcUploadControl } from '../../project-context/upload-engine'
 import { z } from 'zod'
 
 /**
@@ -102,6 +105,11 @@ export const PROJECT_CONTEXT_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectContext.GET_PREVIEW_URL,
   RPC_CHANNELS.projectContext.SEARCH_ASSETS,
   RPC_CHANNELS.projectContext.REBUILD,
+  // POO-385: the upload engine — prepare (streamed size+sha256 in the MAIN
+  // process) and cancel. UPLOAD_PROGRESS is a server→client push, not a
+  // handled channel, so it has no manifest row here.
+  RPC_CHANNELS.projectContext.PREPARE_UPLOAD,
+  RPC_CHANNELS.projectContext.CANCEL_UPLOAD,
   // POO-215 U5 index retry — the handler below (line ~224) shipped without a
   // manifest row, surfacing only when POO-253 touched routing classification.
   RPC_CHANNELS.projectContext.INDEX_RETRY,
@@ -195,12 +203,19 @@ const UploadFileSchema = z.object({
   checksumSha256: z.string().regex(/^[0-9a-f]{64}$/),
   assetId: z.string().min(1).max(128).optional(),
   expectedRevision: z.number().int().min(1).optional(),
+  // POO-385: the pc:prepareUpload-registered control token (progress + cancel).
+  uploadToken: z.string().min(8).max(128).optional(),
 }).strict()
 
 const DownloadSchema = AssetIdSchema.extend({
   version: z.coerce.number().int().min(1).optional(),
   targetPath: z.string().min(1).max(4_096),
 }).strict()
+
+// POO-385: the upload engine channels parse through the SAME protocol
+// schemas the wire declares (no hand-copied fields at the boundary).
+const PrepareUploadSchema = PcPrepareUploadInputSchema
+const CancelUploadSchema = PcCancelUploadInputSchema
 
 const TrashSchema = AssetIdSchema.extend({
   expectedRevision: z.number().int().min(1),
@@ -230,6 +245,25 @@ function parseOrThrow<T>(schema: { safeParse(input: unknown): { success: boolean
   return parsePcInput(schema, raw)
 }
 
+/**
+ * POO-385: the streamed prepare's local failures answer the stable
+ * `pc_file_unreadable` code (the POO-383 four-class vocabulary the renderer
+ * already maps) — a missing/unreadable source is the file's problem, never a
+ * service outage.
+ */
+function mapPrepareUploadError(error: unknown): Error {
+  const code = (error as { code?: unknown } | null)?.code
+  // The streamed hasher aborts with its own coded shape (`code: 'aborted'`);
+  // errno shapes mean the source itself is unreadable.
+  if (code === 'aborted') {
+    return pcError('pc_upload_cancelled', 'The upload was cancelled')
+  }
+  if (typeof code === 'string' && ['ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTDIR'].includes(code)) {
+    return pcError('pc_file_unreadable', 'The file could not be read')
+  }
+  return pcError('pc_file_unreadable', 'The file could not be read')
+}
+
 export function registerProjectContextHandlers(
   server: RpcServer,
   deps: HandlerDeps<ISessionManager>,
@@ -257,6 +291,36 @@ export function registerProjectContextHandlers(
   server.handle(RPC_CHANNELS.projectContext.UPLOAD_FILE, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parseOrThrow(UploadFileSchema, rawInput)
     return pcUploadFile(deps, ctx, input)
+  })
+
+  // POO-385: ONE streamed size+sha256 pass over the file in THIS process —
+  // the renderer never whole-reads a file to hash it. A token on the input
+  // pre-registers the upload's control (abort signal + progress tap bound
+  // to THIS client via server.push); pcUploadFile({ uploadToken }) picks
+  // the same control up later.
+  server.handle(RPC_CHANNELS.projectContext.PREPARE_UPLOAD, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PrepareUploadSchema, rawInput)
+    if (input.uploadToken) {
+      try {
+        return await preparePcUpload(input, {
+          notify: (event) => {
+            // Per-client push (the preparing renderer), never a broadcast.
+            server.push(RPC_CHANNELS.projectContext.UPLOAD_PROGRESS, { to: 'client', clientId: ctx.clientId }, event)
+          },
+        })
+      } catch (error) {
+        // The prepare died (missing file, unreadable): the control must not
+        // linger — a later cancel would answer cancelled:true for nothing.
+        releasePcUploadControl(input.uploadToken)
+        throw mapPrepareUploadError(error)
+      }
+    }
+    return preparePcUpload(input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.CANCEL_UPLOAD, async (_ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(CancelUploadSchema, rawInput)
+    return cancelPcUpload(input.uploadToken)
   })
 
   server.handle(RPC_CHANNELS.projectContext.UPDATE_ASSET, async (ctx: RequestContext, rawInput: unknown) => {
