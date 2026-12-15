@@ -133,7 +133,9 @@ function mainSentenceParts(main: CardMain): { key: string; vars: Record<string, 
         case 'fill': return { key: 'fill', vars: { target: main.target, value: main.value } };
         case 'fillUnnamed': return { key: 'fillUnnamed', vars: { value: main.value } };
         case 'type': return { key: 'type', vars: { value: main.value } };
-        case 'select': return { key: 'select', vars: { target: main.target, value: main.value } };
+        // POO-378 review P3-C: an unnamed select target (empty string — the host
+        // data shape is unchanged) renders the unnamed-list sentence.
+        case 'select': return main.target !== '' ? { key: 'select', vars: { target: main.target, value: main.value } } : { key: 'selectUnnamed', vars: { value: main.value } };
         case 'paste': return { key: 'paste', vars: {} };
         case 'key': return { key: 'key', vars: { value: formatKeyValue(main.value, main.modifiers) } };
         case 'evaluate': return { key: 'evaluate', vars: {} };
@@ -206,31 +208,39 @@ function CardLayout({ request, card, actionDigest, phase, onResponse, unstyled }
           <ShieldAlert className="h-3.5 w-3.5 text-info"/>
           <span>{t(isBusiness ? 'browserAuthorization.newTitle.business' : 'browserAuthorization.newTitle.local')}</span>
         </div>
-        {/* 2. Main sentence — one plain sentence derived by the host (rule 6/18) */}
-        <p className="text-sm leading-[20px] text-foreground break-words">
+        {/* 2. Main sentence — one plain sentence derived by the host (rule 6/18).
+            POO-378 review P2-B: clamped unconditionally to two lines so a huge
+            interpolated target/value can never stretch the card. */}
+        <p className="text-sm leading-[20px] text-foreground break-words line-clamp-2">
           {t(`browserAuthorization.main.${mainParts.key}`, mainParts.vars)}
         </p>
-        {/* 3. Fact row — one line, `·`-separated; a missing label shows the value only */}
+        {/* 3. Fact row — one line, `·`-separated; a missing label shows the value only.
+            POO-378 review P2-B: the two-line clamp applies to EVERY value;
+            only the expand CONTROL follows the length heuristic (rule 8). */}
         {card.facts.length > 0 && (
           <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1 text-xs leading-[18px] text-muted-foreground">
-            {card.facts.map((fact, index) => (
-              <span key={fact.key} className="inline-flex min-w-0 max-w-full items-baseline gap-1.5">
-                {index > 0 && <span aria-hidden="true">·</span>}
-                <span className="min-w-0">
-                  {fact.label !== undefined && fact.label !== '' && (<span>{fact.label} </span>)}
-                  {factValueNeedsExpand(fact.value) && !expansion.expandedFacts.has(fact.key) ? (
-                    <span className="align-bottom">
-                      <span className="line-clamp-2 break-words">{fact.value}</span>
-                      <button type="button" className="text-info hover:underline" onClick={() => expandFact(fact.key)}>
-                        {t('browserAuthorization.expand')}
-                      </button>
-                    </span>
-                  ) : (
-                    <span className="break-words">{fact.value}</span>
-                  )}
+            {card.facts.map((fact, index) => {
+              const needsExpand = factValueNeedsExpand(fact.value);
+              const expanded = expansion.expandedFacts.has(fact.key);
+              return (
+                <span key={fact.key} className="inline-flex min-w-0 max-w-full items-baseline gap-1.5">
+                  {index > 0 && <span aria-hidden="true">·</span>}
+                  <span className="min-w-0">
+                    {fact.label !== undefined && fact.label !== '' && (<span>{fact.label} </span>)}
+                    {needsExpand && !expanded ? (
+                      <span className="align-bottom">
+                        <span className="line-clamp-2 break-words">{fact.value}</span>
+                        <button type="button" className="text-info hover:underline" onClick={() => expandFact(fact.key)}>
+                          {t('browserAuthorization.expand')}
+                        </button>
+                      </span>
+                    ) : (
+                      <span className={expanded ? 'break-words' : 'line-clamp-2 break-words'}>{fact.value}</span>
+                    )}
+                  </span>
                 </span>
-              </span>
-            ))}
+              );
+            })}
           </div>
         )}
         {/* 4. Technical details — collapsed by default, full command when expanded (rule 9) */}

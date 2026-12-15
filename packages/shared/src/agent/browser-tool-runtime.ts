@@ -601,9 +601,15 @@ function parseStringCommandParts(input: string): string[] {
 
 /**
  * Index of the first standalone `evaluate` word outside quotes, or -1.
- * A word boundary before (start, whitespace, `;`) and whitespace or
- * end-of-input after. `;` after the word is excluded so legacy inputs like
- * `evaluate; click @e1` keep splitting (and failing) exactly as before.
+ * A word boundary (whitespace or end-of-input) after. `;` after the word is
+ * excluded so legacy inputs like `evaluate; click @e1` keep splitting (and
+ * failing) exactly as before.
+ *
+ * POO-378 review P2-A: the FRONT boundary accepts only the start of the input
+ * or a `;` (whitespace between the two allowed) — evaluate must be the FIRST
+ * word of a batch segment. A bare word boundary would turn the standalone
+ * word inside `type evaluate the results` or `fill @e1 evaluate` into a
+ * script boundary and truncate/execute the text.
  */
 function findStandaloneEvaluateIndex(input: string): number {
   let inSingle = false;
@@ -631,8 +637,11 @@ function findStandaloneEvaluateIndex(input: string): number {
     if (input.slice(i, i + 8).toLowerCase() !== 'evaluate') continue;
     const next = input[i + 8];
     if (next !== undefined && !/\s/.test(next)) continue;
-    const prev = i > 0 ? input[i - 1]! : '';
-    if (prev !== '' && !/\s/.test(prev) && prev !== ';') continue;
+    if (i > 0) {
+      let prev = i - 1;
+      while (prev >= 0 && /\s/.test(input[prev]!)) prev -= 1;
+      if (prev < 0 || input[prev] !== ';') continue;
+    }
     return i;
   }
   return -1;

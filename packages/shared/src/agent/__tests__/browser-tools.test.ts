@@ -927,6 +927,49 @@ describe('createBrowserTools', () => {
         expect(result.content[0].text).toContain('ok')
       })
 
+      // POO-378 review P2-A: the evaluate boundary must be the FIRST word of a
+      // batch segment (input start or after `;`) — a standalone word inside
+      // other text is content, never a script boundary.
+      describe('evaluate front boundary (review P2-A)', () => {
+        it('type keeps a standalone evaluate word as typed text', async () => {
+          const typed: string[] = []
+          mockFns.type = async (text) => { typed.push(text) }
+          const result = await executeTool(tools, 'browser_tool', { command: 'type evaluate the results' })
+          expect(typed).toEqual(['evaluate the results'])
+          expect(result.isError).toBeUndefined()
+        })
+
+        it('fill keeps a standalone evaluate word as the field value', async () => {
+          const fills: Array<[string, string]> = []
+          mockFns.fill = async (ref, value) => { fills.push([ref, value]) }
+          await executeTool(tools, 'browser_tool', { command: 'fill @e1 evaluate' })
+          expect(fills).toEqual([['@e1', 'evaluate']])
+        })
+
+        it('select keeps a standalone evaluate word as the option value', async () => {
+          const selections: Array<[string, string]> = []
+          mockFns.select = async (ref, value) => { selections.push([ref, value]) }
+          await executeTool(tools, 'browser_tool', { command: 'select @e1 evaluate' })
+          expect(selections).toEqual([['@e1', 'evaluate']])
+        })
+
+        it('key keeps a standalone evaluate word as the key name', async () => {
+          const strokes: Array<{ key: string; modifiers?: Array<'shift' | 'control' | 'alt' | 'meta'> }> = []
+          mockFns.sendKey = async (args) => { strokes.push(args) }
+          await executeTool(tools, 'browser_tool', { command: 'key evaluate' })
+          expect(strokes).toEqual([{ key: 'evaluate', modifiers: [] }])
+        })
+
+        it('evaluate after a semicolon still starts a new batch segment', async () => {
+          const fills: Array<[string, string]> = []
+          mockFns.fill = async (ref, value) => { fills.push([ref, value]) }
+          const result = await executeTool(tools, 'browser_tool', { command: 'fill @e1 a; evaluate 1+1' })
+          expect(fills).toEqual([['@e1', 'a']])
+          expect(evaluatedExpression).toBe('1+1')
+          expect(result.content[0].text).toContain('ok')
+        })
+      })
+
       it('array-mode evaluate is unchanged', async () => {
         const script = "var q = 'a;b'; q + '!'"
         const result = await executeTool(tools, 'browser_tool', { command: ['evaluate', script] })

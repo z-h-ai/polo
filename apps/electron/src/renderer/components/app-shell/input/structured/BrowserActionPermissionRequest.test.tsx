@@ -42,6 +42,7 @@ i18n.addResourceBundle('zh-Hans', 'translation', {
   'browserAuthorization.main.fillUnnamed': '在当前输入位置输入「{{value}}」',
   'browserAuthorization.main.type': '在当前输入位置输入「{{value}}」',
   'browserAuthorization.main.select': '在「{{target}}」里选择「{{value}}」',
+  'browserAuthorization.main.selectUnnamed': '在页面上的一个列表里选择「{{value}}」',
   'browserAuthorization.main.paste': '粘贴一段内容',
   'browserAuthorization.main.key': '按下 {{value}}',
   'browserAuthorization.main.evaluate': '在页面里运行一段脚本',
@@ -251,8 +252,9 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
       command: 'type 小马',
     })))
 
-    // Rule 8: collapsed to two lines behind an expand link
-    const clamped = container.querySelector('.line-clamp-2')
+    // Rule 8: collapsed to two lines behind an expand link (the fact span —
+    // the main sentence <p> carries its own unconditional clamp, review P2-B)
+    const clamped = container.querySelector('span.line-clamp-2')
     expect(clamped?.textContent).toBe(longTarget)
     expect(screen.getByText('展开')).toBeDefined()
 
@@ -260,8 +262,32 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
       await user.click(screen.getByText('展开'))
     })
     // Expanded: full value without the clamp; the expand link is gone
-    expect(container.querySelector('.line-clamp-2')).toBeNull()
+    expect(container.querySelector('span.line-clamp-2')).toBeNull()
     expect(container.textContent).toContain(longTarget)
+    expect(screen.queryByText('展开')).toBeNull()
+  })
+
+  it('an overlong main sentence is clamped to two lines (review P2-B)', () => {
+    // 500-char target / 3000-char value must never stretch the card: the main
+    // sentence <p> carries the clamp unconditionally.
+    const { container } = renderCard(makeRequest('card-main-clamp-11', localCard({
+      main: { key: 'fill', target: '很长的目标文字'.repeat(60), value: '很长的输入内容'.repeat(200) },
+      command: 'fill @e1 ' + '很长的输入内容'.repeat(200),
+    })))
+    const main = container.querySelector('p')
+    expect(main?.className).toContain('line-clamp-2')
+  })
+
+  it('a fact value under the expand threshold still clamps to two lines (review P2-B)', () => {
+    // 72 chars: below the expand heuristic (no 「展开」 control) yet the CSS
+    // clamp applies unconditionally so narrow viewports stay at two lines.
+    const value72 = '字'.repeat(72)
+    const { container } = renderCard(makeRequest('card-fact-clamp-12', localCard({
+      facts: [{ key: 'target', value: value72 }],
+      command: 'type 小马',
+    })))
+    const clamped = container.querySelector('span.line-clamp-2')
+    expect(clamped?.textContent).toBe(value72)
     expect(screen.queryByText('展开')).toBeNull()
   })
 
@@ -369,7 +395,8 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
     })
     await waitFor(() => {
       // Both instances show the full unclamped value and neither shows the link
-      expect(document.querySelectorAll('.line-clamp-2')).toHaveLength(0)
+      // (fact clamps are spans; the main sentence <p> keeps its own clamp)
+      expect(document.querySelectorAll('span.line-clamp-2')).toHaveLength(0)
     })
     expect(measuring.container.textContent).toContain(longFactValue)
     expect(visible.container.textContent).toContain(longFactValue)
@@ -386,6 +413,7 @@ describe('BrowserActionPermissionRequest — main sentence mapping (rule 6/18)',
     { id: 'main-fill-unnamed', name: 'fillUnnamed types at the current caret', card: { main: { key: 'fillUnnamed', value: '小马' } }, sentence: /在当前输入位置输入「小马」/ },
     { id: 'main-type', name: 'type types at the current caret', card: { main: { key: 'type', value: '小马' } }, sentence: /在当前输入位置输入「小马」/ },
     { id: 'main-select', name: 'select names the target and the option', card: { main: { key: 'select', target: '城市', value: '上海' } }, sentence: /在「城市」里选择「上海」/ },
+    { id: 'main-select-unnamed', name: 'select without a target names the page list', card: { main: { key: 'select', target: '', value: '上海' } }, sentence: /在页面上的一个列表里选择「上海」/ },
     { id: 'main-paste', name: 'paste stays vague', card: { main: { key: 'paste' } }, sentence: /粘贴一段内容/ },
     { id: 'main-evaluate', name: 'evaluate names no script body', card: { main: { key: 'evaluate' } }, sentence: /在页面里运行一段脚本/ },
     { id: 'main-send', name: 'send names the recipient', card: { main: { key: 'send', recipient: '小马' } }, sentence: /发送消息给「小马」/ },
@@ -404,10 +432,11 @@ describe('BrowserActionPermissionRequest — main sentence mapping (rule 6/18)',
 
   it('key composes modifiers in host order and uppercases single-char keys', () => {
     const { container } = renderCard(makeRequest('main-key-modifiers', localCard({
-      main: { key: 'key', value: 's', modifiers: ['meta', 'control'] },
+      // Review P3-B: real host data — modifiers always arrive in the host
+      // order (control, alt, shift, meta) after `key s control+meta`.
+      main: { key: 'key', value: 's', modifiers: ['control', 'meta'] },
     })))
-    // Host modifier order is control, alt, shift, meta — so control renders
-    // before meta; meta is Cmd on macOS and Super elsewhere (registration-order dependent)
+    // meta is Cmd on macOS and Super elsewhere (registration-order dependent)
     expect(container.querySelector('p')?.textContent).toMatch(/按下 Ctrl\+(Cmd|Super)\+S/)
   })
 
