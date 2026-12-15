@@ -72,13 +72,19 @@ export const LOCAL_ACCESS_GUIDANCE = {
     "Look inside the session folder, the attached files, the working directory and the project's own files first. " +
     'If the file is probably a personal document, search ONE of ~/Desktop, ~/Documents or ~/Downloads ' +
     '(Polo asks the user once). Otherwise ask the user where the file is.',
-  appData: (path: string) =>
+  appData: (path: string, operand?: string) =>
     `Blocked by Polo: "${path}" belongs to another app or a cloud drive container. ` +
     'Polo only reads it when the user explicitly provides it. Do not work around this. ' +
-    'If you need it, ask the user to attach the folder or paste its full path.',
-  otherProject: (path: string) =>
+    'If you need it, ask the user to attach the folder or paste its full path.' +
+    // POO-375: the RAW operand that triggered the block — a relative bare
+    // word resolves against the session bases into a path the model never
+    // wrote; showing the original token keeps the guidance debuggable.
+    (operand ? ` (triggered by operand: '${operand}')` : ''),
+  otherProject: (path: string, operand?: string) =>
     `Blocked by Polo: "${path}" belongs to another space or project. ` +
-    "Use that project's own tools instead. Do not work around this.",
+    "Use that project's own tools instead. Do not work around this." +
+    // POO-375: the RAW operand that triggered the block (see appData).
+    (operand ? ` (triggered by operand: '${operand}')` : ''),
   // POO-365 unit 2: the two deny outcomes of the confirm card (rules 07, 11).
   // Both are agent-side decisions (user clicked Deny, or the session is
   // unattended) — the classifier never produces them itself, so they ride on
@@ -899,10 +905,10 @@ function aggregateTargets(targets: InternalTarget[]): LocalAccessResult {
     return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.blanketScan, targets: rawTargets };
   }
   if (appData) {
-    return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.appData(appData.display), targets: rawTargets };
+    return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.appData(appData.display, appData.raw), targets: rawTargets };
   }
   if (otherProject) {
-    return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.otherProject(otherProject.display), targets: rawTargets };
+    return { action: 'block', reason: LOCAL_ACCESS_GUIDANCE.otherProject(otherProject.display, otherProject.raw), targets: rawTargets };
   }
   if (folders.size > 0) {
     return { action: 'confirm', folders: [...folders.values()], targets: rawTargets };
@@ -1205,7 +1211,7 @@ function unwrapCommands(cmds: SimpleCommand[], depth: number): SimpleCommand[] {
 
 // ---- operand plans per command (rule 04 operand selection) ----
 
-type CommandMode = 'root-first' | 'pattern-first' | 'all-bare' | 'archive-first' | 'sources-last' | 'mdfind';
+type CommandMode = 'root-first' | 'pattern-first' | 'script-first' | 'all-bare' | 'archive-first' | 'sources-last' | 'mdfind';
 
 interface CommandProfile {
   mode: CommandMode;
@@ -1224,6 +1230,19 @@ interface CommandProfile {
 const GREP_VALUE_FLAGS = new Set(['A', 'B', 'C', 'm', 'e', '--include', '--exclude', '--exclude-dir', '--color', '--context', '--before-context', '--after-context', '--max-count']);
 const RG_VALUE_FLAGS = new Set(['A', 'B', 'C', 'm', 'e', 't', 'g', 'M', '--type', '--glob', '--max-count', '--context', '--colors', '--color', '--path-separator', '--max-columns', '--max-filesize', '--threads', '--sort']);
 const FD_VALUE_FLAGS = new Set(['e', 't', 'd', 'E', 'c', '--extension', '--type', '--depth', '--exclude', '--color']);
+
+/** Shared by awk/gawk (POO-375): program-text-first operand selection. `-F`
+ * stays a unary flag ON PURPOSE: the dominant spelling is the ATTACHED
+ * `-F,`/`-F:` (a value inside the flag token), and a value-flag entry would
+ * over-consume the following program text — the engine treats bundled/attached
+ * values as consuming the next word (same as `head -n5`). The rare separated
+ * `-F ,` form leaves a stray bare `,` that then reads as the script; accepted
+ * residual (fail-open lives on the other side of this trade). */
+const AWK_PROFILE: CommandProfile = {
+  mode: 'script-first',
+  valueFlags: new Set(['v', 'e', 'W', '--assign', '--source']),
+  targetValueFlags: new Set(['f', 'i', '--file', '--include']),
+};
 
 const COMMAND_PROFILES: Record<string, CommandProfile> = {
   find: { mode: 'root-first', recursive: true },
@@ -1281,7 +1300,20 @@ const COMMAND_PROFILES: Record<string, CommandProfile> = {
   wc: { mode: 'all-bare' },
   file: { mode: 'all-bare' },
   diff: { mode: 'all-bare', valueFlags: new Set(['x', '--exclude', 'S', '--from-file', '--to-file']) },
-  sed: { mode: 'all-bare', valueFlags: new Set(['e']), targetValueFlags: new Set(['f']) },
+  // POO-375 (D1): sed's first bare word is the SCRIPT (e.g. '10487,10510p'),
+  // never a path operand — under `all-bare` it joined the session's last-cd
+  // base into a fake path inside ~/Polo/项目文件 and misfired the
+  // other-project block. `-e`/`-i` consume their value (script text / BSD
+  // in-place suffix), `-f` consumes a script FILE path (still an operand).
+  // Attached-suffix spellings (`-i.bak`) over-consume the next word like any
+  // bundled value flag — the fail-open direction, same as `head -n5`.
+  sed: { mode: 'script-first', valueFlags: new Set(['e', 'i']), targetValueFlags: new Set(['f']) },
+  // POO-375 (D1): awk/gawk share sed's shape — first bare word is the
+  // program text (`/x/ {print}` starts with `/` and would read as an
+  // absolute path). `-v`/`-e`/`-W` consume values, `-f`/`-i` consume
+  // source-file paths (operands); see AWK_PROFILE for the `-F` note.
+  awk: AWK_PROFILE,
+  gawk: AWK_PROFILE,
   vim: { mode: 'all-bare' },
   vi: { mode: 'all-bare' },
   nano: { mode: 'all-bare' },
@@ -1410,6 +1442,24 @@ function buildOperandPlan(name: string, args: string[]): OperandPlan {
         return /^-[A-Za-z]*[efp]/.test(a);
       });
       const start = explicitPattern ? 0 : 1; // first bare word is the pattern
+      for (const token of bare.slice(start)) {
+        plan.operands.push({ token, scan: recursive });
+      }
+      for (const t of flagValueTargets) {
+        plan.operands.push({ token: t, scan: false });
+      }
+      return plan;
+    }
+    case 'script-first': {
+      // sed/awk (POO-375): the first bare word is the PROGRAM TEXT and never
+      // a path operand; the remaining bare words are file operands. When the
+      // program arrives via -e/-f/--expression/…, every bare word is a file.
+      const { bare, flagValueTargets } = splitBareArgs(args, profile);
+      const explicitProgram = args.some((a) => {
+        if (a === '-e' || a === '-f' || a.startsWith('--expression') || a.startsWith('--file') || a.startsWith('--source')) return true;
+        return /^-[A-Za-z]*[ef]/.test(a);
+      });
+      const start = explicitProgram ? 0 : 1; // first bare word is the program
       for (const token of bare.slice(start)) {
         plan.operands.push({ token, scan: recursive });
       }
@@ -1599,6 +1649,11 @@ function classifyResolved(
     const target = classifyPathToken(candidate, ctx, [], opts);
     best = strictestTarget(best, target);
   }
+  // POO-375: the target's raw value stays the ORIGINAL command token. A
+  // relative word resolves against the bases into a path the model never
+  // wrote, and a `~/` spelling expands — block reasons must be able to quote
+  // what the command actually contained.
+  if (best) best.raw = token;
   return best;
 }
 

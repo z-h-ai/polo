@@ -937,3 +937,139 @@ describe('collectToolPathValues', () => {
     expect(collectToolPathValues('browser_tool', { action: 'click @e3' })).toEqual([]);
   });
 });
+
+// ============================================================
+// 15. POO-375: sed/awk script-first operands + raw-token reasons
+//
+// The real incident (polo v0.65.0): `sed -n '10487,10510p' /tmp/shwg.txt`
+// in a project session was blocked because the line-range script was read
+// as a bare operand and resolved against the session's last `cd` into a
+// fake path under ~/Polo/项目文件 (the machine had no registry, so the
+// session's own project dir was never own territory). The dispatch's
+// LAS-01..08 ids below are the POO-375 card's numbering (they intentionally
+// differ from the POO-365 ids used above).
+// ============================================================
+
+describe('POO-375: sed/awk script-first operand selection (D1)', () => {
+  // The D2-fixed session shape: last cd into the OWN project dir, and the
+  // registry-assigned own project dir present.
+  const ownProjectCtx = baseContext({
+    projectLocalDir: OWN_PROJECT_DIR,
+    lastCdTarget: OWN_PROJECT_DIR,
+  });
+  // A neighbor project under the same root — outside the session's territory.
+  const otherProjectDir = join(HOME, 'Polo', '项目文件', '花火空间', '另一个项目');
+
+  it("POO-375 LAS-01: sed -n '10487,10510p' /tmp/x.txt after cd into the own project → allow", () => {
+    const result = classifyBashCommand("sed -n '10487,10510p' /tmp/x.txt", ownProjectCtx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('POO-375 LAS-01 variant: the incident still allows even without a project local dir', () => {
+    // D1 alone must fix the misfire; /tmp is absolute and outside the root.
+    const result = classifyBashCommand("sed -n '10487,10510p' /tmp/shwg.txt", baseContext({ lastCdTarget: OWN_PROJECT_DIR }));
+    expect(result.action).toBe('allow');
+  });
+
+  it("POO-375 LAS-02: sed -n '10,20p' relative.txt still classifies via the bases → block", () => {
+    const result = classifyBashCommand("sed -n '10,20p' relative.txt", baseContext({ lastCdTarget: otherProjectDir }));
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain('belongs to another space or project');
+  });
+
+  it("POO-375 LAS-02 variant: a relative path into the OWN project stays allowed", () => {
+    const result = classifyBashCommand("sed -n '10,20p' notes.md", ownProjectCtx);
+    expect(result.action).toBe('allow');
+  });
+
+  it("POO-375 LAS-03: sed 's/a/b/' ~/Desktop/x.txt keeps the personal-folder confirm", () => {
+    const result = classifyBashCommand("sed 's/a/b/' ~/Desktop/x.txt", ownProjectCtx);
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Desktop']);
+  });
+
+  it('POO-375 LAS-03 variant: macOS in-place suffix form confirms too', () => {
+    const result = classifyBashCommand("sed -i '' 's/a/b/' ~/Desktop/x.txt", ownProjectCtx);
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Desktop']);
+  });
+
+  it('POO-375 LAS-03 variant: -e script form confirms the file operand', () => {
+    const result = classifyBashCommand("sed -e 's/a/b/' ~/Desktop/x.txt", ownProjectCtx);
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Desktop']);
+  });
+
+  it('POO-375: -f script file operand is still a path candidate', () => {
+    const result = classifyBashCommand('sed -f ~/Desktop/rules.sed /tmp/x.txt', baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Desktop']);
+  });
+
+  it('POO-375: with an explicit -e program, every bare word is a file operand', () => {
+    const result = classifyBashCommand("sed -e 's/a/b/' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
+    expect(result.action).toBe('block');
+  });
+
+  it("POO-375 LAS-05: awk '/x/ {print}' /tmp/x.txt → allow", () => {
+    const result = classifyBashCommand("awk '/x/ {print}' /tmp/x.txt", ownProjectCtx);
+    expect(result.action).toBe('allow');
+  });
+
+  it('POO-375 LAS-05 variant: gawk with flags and a relative file operand still classifies', () => {
+    const result = classifyBashCommand("gawk -F, 'NR>1 {print $2}' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
+    expect(result.action).toBe('block');
+  });
+
+  it('POO-375: awk -v consumes the assignment, the file operand confirms', () => {
+    const result = classifyBashCommand("awk -v x=1 '{print}' ~/Downloads/x.txt", baseContext());
+    expect(result.action).toBe('confirm');
+    expect(result.folders).toEqual(['~/Downloads']);
+  });
+
+  it('POO-375: the line-range script is never an operand, but the file operand still classifies', () => {
+    // Only the SCRIPT is exempt; `file.txt` is a genuine operand and its
+    // resolution against a neighbor-project base blocks (LAS-02 semantics).
+    const result = classifyBashCommand("sed -n '10487,10510p' file.txt", baseContext({ lastCdTarget: otherProjectDir }));
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain("(triggered by operand: 'file.txt')");
+  });
+});
+
+describe('POO-375: own-territory precedence and raw-token reasons', () => {
+  const ownProjectCtx = baseContext({ projectLocalDir: OWN_PROJECT_DIR });
+
+  it('POO-375 LAS-07: a candidate inside the own project dir is never other-project', () => {
+    expect(classifyBashCommand(`cat ${OWN_PROJECT_DIR}/notes.md`, ownProjectCtx).action).toBe('allow');
+    expect(classifySinglePath(`${OWN_PROJECT_DIR}/notes.md`, ownProjectCtx).action).toBe('allow');
+    // A relative candidate resolving onto the own project dir base.
+    const relative = classifyBashCommand('cat notes.md', baseContext({ projectLocalDir: OWN_PROJECT_DIR, lastCdTarget: OWN_PROJECT_DIR }));
+    expect(relative.action).toBe('allow');
+  });
+
+  it('POO-375 LAS-04: reading another project still blocks (isolation intact)', () => {
+    const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/其他空间/其他项目/x.md`, ownProjectCtx);
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain('belongs to another space or project');
+  });
+
+  it('POO-375 LAS-08: the other-project block reason carries the RAW operand token', () => {
+    // Relative token: the reason must show the token the command contained,
+    // not the joined fake path.
+    const relative = classifyBashCommand("sed -n '10,20p' relative.txt", baseContext({ lastCdTarget: join(HOME, 'Polo', '项目文件', '花火空间', '另一个项目') }));
+    expect(relative.action).toBe('block');
+    expect(relative.reason).toContain("(triggered by operand: 'relative.txt')");
+
+    // Absolute ~ token: shown as written (never the expanded display path
+    // alone).
+    const absolute = classifyBashCommand(`cat ~/Polo/项目文件/其他空间/其他项目/x.md`, ownProjectCtx);
+    expect(absolute.action).toBe('block');
+    expect(absolute.reason).toContain("(triggered by operand: '~/Polo/项目文件/其他空间/其他项目/x.md')");
+  });
+
+  it('POO-375: the app-data block reason carries the raw operand token too', () => {
+    const result = classifyBashCommand('cat ~/Library/Containers/com.other.Data/x.db', baseContext());
+    expect(result.action).toBe('block');
+    expect(result.reason).toContain("(triggered by operand: '~/Library/Containers/com.other.Data/x.db')");
+  });
+});

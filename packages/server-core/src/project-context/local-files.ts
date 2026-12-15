@@ -186,6 +186,36 @@ async function writeRegistryAtomic(productSpaceId: string, registry: SpaceRegist
 }
 
 /* ------------------------------------------------------------------ */
+/* First-assignment notification (POO-375 / D2)                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * POO-375: invoked by the fetch flow AFTER the registry FIRST assigns the
+ * on-disk space/project folders for a (productSpaceId, projectId) pair.
+ * Sessions whose agents were created before that first fetch resolved their
+ * project local dir as `null` (own-territory for the local project dir was
+ * never effective for them); the listener (SessionManager) uses this to
+ * backfill those agents. Fire-and-forget and best-effort — a throwing
+ * listener is swallowed here and must also survive on its own.
+ */
+let projectFolderAssignedNotifier: ((productSpaceId: string, projectId: string) => void) | null = null
+
+export function setProjectFolderAssignedNotifier(
+  notifier: ((productSpaceId: string, projectId: string) => void) | null,
+): void {
+  projectFolderAssignedNotifier = notifier
+}
+
+function notifyProjectFolderAssigned(productSpaceId: string, projectId: string): void {
+  try {
+    projectFolderAssignedNotifier?.(productSpaceId, projectId)
+  } catch (error) {
+    // The backfill is a guard upgrade — never a fetch failure.
+    console.warn('[project-context] project folder assigned notifier failed:', error)
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Registry mutex (per productSpaceId)                                 */
 /* ------------------------------------------------------------------ */
 
@@ -366,6 +396,12 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
   const root = await projectFilesRoot()
   const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep
 
+  // POO-375 (D2): does THIS fetch create the space/project folder assignment?
+  // A first assignment must reach the listener so already-running agents get
+  // their project local dir backfilled before their next tool call.
+  const hadSpaceFolder = registry.spaceFolder !== ''
+  const hadProjectFolder = (registry.projects[input.projectId]?.folder ?? '') !== ''
+
   // The space folder is fixed per registry; a NEW assignment checks the
   // OTHER spaces' registries too — two distinct spaces with the same display
   // name must not share (and overwrite) one on-disk folder.
@@ -454,6 +490,10 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
     // Drop the poisoned record so a later fetch reassigns a clean path.
     delete project.files[input.assetId]
     await writeRegistryAtomic(input.productSpaceId, registry)
+    // The project folder assignment itself persisted — first-timers notify.
+    if (!hadSpaceFolder || !hadProjectFolder) {
+      notifyProjectFolderAssigned(input.productSpaceId, input.projectId)
+    }
     throw new Error('The project file destination escaped the project folder')
   }
 
@@ -523,6 +563,13 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
   // Only a successful publish updates the registry.
   project.files[input.assetId] = { path: resolvedTarget, version: input.version, fetchedAt: new Date().toISOString() }
   await writeRegistryAtomic(input.productSpaceId, registry)
+  // POO-375 (D2): the first fetch that assigns this pair's on-disk folders
+  // notifies the listener so RUNNING agents get their project local dir
+  // backfilled (they resolved `null` at creation). Later fetches skip — any
+  // agent created after a prior fetch already holds the assignment.
+  if (!hadSpaceFolder || !hadProjectFolder) {
+    notifyProjectFolderAssigned(input.productSpaceId, input.projectId)
+  }
   return { status: 'saved', path: resolvedTarget, reused: false }
 }
 

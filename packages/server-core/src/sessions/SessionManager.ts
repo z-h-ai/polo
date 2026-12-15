@@ -25,7 +25,9 @@ import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
 // POO-365: the session's own local project dir resolver (own territory for
 // the access-scope guard) and the session-lived folder memory type.
-import { resolveSessionProjectLocalDir } from '../project-context/local-files'
+// POO-375 (D2): the first-assignment notifier backfills RUNNING agents whose
+// creation-time resolve saw an unassigned registry.
+import { resolveSessionProjectLocalDir, setProjectFolderAssignedNotifier } from '../project-context/local-files'
 import { FolderMemory } from '@polo-ai/shared/agent/core/local-access-scope'
 // POO-331 S3 / D6: the app-decision token registry (main-process memory only)
 // and the chat-side install orchestration the user's choice executes through.
@@ -2926,6 +2928,42 @@ export class SessionManager implements ISessionManager {
     this.cliAuthority = options?.cliAuthority
     this.runtimeWorkspace = options?.workspace
     this.sessionStorage = options?.sessionStorage ?? new WorkspaceSessionStorage()
+    // POO-375 (D2): the project-files fetch flow notifies its FIRST space/
+    // project folder assignment per pair — backfill every running agent of
+    // that pair (agents created before the first fetch hold a `null` project
+    // local dir). Fire-and-forget, best-effort inside.
+    setProjectFolderAssignedNotifier((productSpaceId, projectId) => {
+      void this.backfillProjectLocalDir(productSpaceId, projectId)
+    })
+  }
+
+  /**
+   * POO-375 (D2): after a fetch FIRST assigns the on-disk space/project
+   * folders for a (productSpaceId, projectId) pair, re-resolve the project
+   * local dir from the registry and push it into every running agent of that
+   * pair, so the next tool call classifies the session's own project dir as
+   * OWN TERRITORY (a stale `null` made it fall through to the root-level
+   * other-project rules). Best-effort: any failure only warns — the next
+   * agent (re)creation resolves it the usual way, and the classifier itself
+   * stays synchronous and disk-free.
+   */
+  private async backfillProjectLocalDir(productSpaceId: string, projectId: string): Promise<void> {
+    try {
+      const projectLocalDir = await resolveSessionProjectLocalDir(productSpaceId, projectId)
+      if (!projectLocalDir) return
+      for (const managed of this.sessions.values()) {
+        if (managed.productSpaceId !== productSpaceId || managed.projectId !== projectId) continue
+        if (!managed.agent) continue
+        try {
+          managed.agent.setLocalAccessProjectDir(projectLocalDir)
+          sessionLog.info(`Scope guard: backfilled session ${managed.id} own project dir → ${projectLocalDir}`)
+        } catch (error) {
+          sessionLog.warn(`Scope guard: failed to backfill project local dir for session ${managed.id}:`, error)
+        }
+      }
+    } catch (error) {
+      sessionLog.warn(`Scope guard: failed to backfill project local dir for space ${productSpaceId} project ${projectId}:`, error)
+    }
   }
 
   /** Shared execution policy for CLI RPCs, callbacks, events and provider selection. */
