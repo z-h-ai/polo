@@ -395,6 +395,44 @@ export function selectPendingPermission(queue: PermissionRequest[] | undefined):
 }
 
 /**
+ * POO-378 rule 16/17: a settled browser request that still carries the
+ * structured `card` is not a confirmation the user can act on — the post-hoc
+ * reminder ("timed out", "page changed", "outcome unverified") travels as a
+ * transient `info` system message instead, so the card must not occupy the
+ * input area at all. Enqueueing such a request removes any stale queue entry
+ * for the same requestId and never appends it.
+ *
+ * Requests WITHOUT a `card` come from old servers that send no `info`
+ * reminder, so dropping them would drop the reminder itself (POO-286) — they
+ * keep the legacy upsert: replace by requestId, append otherwise.
+ *
+ * Pure: returns the next queue, never mutates `queue`.
+ */
+export function upsertPendingPermission(queue: PermissionRequest[], request: PermissionRequest): PermissionRequest[] {
+  const browserAction = request.browserAction
+  if (browserAction?.card && browserAction.phase !== 'awaiting_authorization') {
+    return queue.filter(p => p.requestId !== request.requestId)
+  }
+  return [...queue.filter(p => p.requestId !== request.requestId), request]
+}
+
+/**
+ * POO-378 rule 16/17: what survives the queue when the session turn
+ * completes. Every card-bearing browser request is dropped — a settled re-emit
+ * of one is filtered at enqueue time (upsertPendingPermission) and the
+ * reminder arrived as an `info` system message, so keeping it would only park
+ * a dead card in front of the input. Card-less browser requests keep the
+ * POO-286 behaviour: a settled (non-awaiting) card stays queued until the user
+ * closes it, because the old server behind it sends no reminder. Non-browser
+ * requests are dropped, exactly as before this function existed.
+ *
+ * Pure: returns a new array, never mutates `queue`.
+ */
+export function retainPermissionsAfterComplete(queue: PermissionRequest[]): PermissionRequest[] {
+  return queue.filter(p => p.browserAction && !p.browserAction.card && p.browserAction.phase !== 'awaiting_authorization')
+}
+
+/**
  * Get the pending permission for a session
  */
 export function usePendingPermission(sessionId: string): PermissionRequest | undefined {

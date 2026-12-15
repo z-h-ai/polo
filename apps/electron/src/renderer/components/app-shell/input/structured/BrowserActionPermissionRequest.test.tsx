@@ -1,0 +1,420 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n/setupI18n'
+import { createElement } from 'react'
+
+// DOM + i18n first, then component imports (no mock.module — the real Button
+// only pulls Radix Slot + cva, which is happy-dom safe and keeps this file
+// free of global module pollution that destabilizes parallel full-suite runs).
+// Register only when another test file in the same process hasn't already:
+// plain `bun test` runs files sequentially in one process, and a double
+// register() throws.
+//
+// The userAgent MUST be an explicit macOS UA (see QuestionRequest.test.tsx):
+// happy-dom defaults to a Windows one, which would flip `isMac`/`PATH_SEP` in
+// @/lib/platform for EVERY test file that runs after this one in the shared
+// bun process. The Cmd-vs-Super modifier label in this component therefore
+// depends on WHICH file registered first — its assertions match either.
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+setupI18n()
+
+// POO-378: the new-layout `browserAuthorization.*` keys land with the U8
+// locale wave across all seven language packs. This file must not touch the
+// locale files, so the authoritative zh-Hans copy (the strings U8 will add)
+// is registered inline here as a deep-merging overlay.
+i18n.addResourceBundle('zh-Hans', 'translation', {
+  // Titles (rule 5.1 / 18.1)
+  'browserAuthorization.newTitle.local': '助手想在网页上执行一个操作，等你允许',
+  'browserAuthorization.newTitle.business': '助手要完成一个敏感操作，等你确认',
+  // Main sentences (rule 6 / 18) — host-derived data, renderer-localized
+  'browserAuthorization.main.click': '点击「{{target}}」',
+  'browserAuthorization.main.clickPosition': '点击页面上的一个位置',
+  'browserAuthorization.main.fill': '在「{{target}}」里输入「{{value}}」',
+  'browserAuthorization.main.fillUnnamed': '在当前输入位置输入「{{value}}」',
+  'browserAuthorization.main.type': '在当前输入位置输入「{{value}}」',
+  'browserAuthorization.main.select': '在「{{target}}」里选择「{{value}}」',
+  'browserAuthorization.main.paste': '粘贴一段内容',
+  'browserAuthorization.main.key': '按下 {{value}}',
+  'browserAuthorization.main.evaluate': '在页面里运行一段脚本',
+  'browserAuthorization.main.pay': '支付订单 {{amount}}',
+  'browserAuthorization.main.send': '发送消息给「{{recipient}}」',
+  'browserAuthorization.main.delete': '删除「{{object}}」',
+  'browserAuthorization.main.save': '保存或提交「{{object}}」',
+  // Buttons (rules 10/12/19) — the new layout uses 「允许」, not the legacy 「允许本次」
+  'browserAuthorization.allow': '允许',
+  'browserAuthorization.alwaysAllowSession': '始终允许',
+  // Scope notes (rules 11/12/19)
+  'browserAuthorization.scope.turnAndSession': '“允许”本轮有效，“始终允许”本会话内不再询问这个页面',
+  'browserAuthorization.scope.alwaysAsk': '这类操作每次都会询问',
+  'browserAuthorization.scope.once': '仅这一次，不会记住',
+  // Details toggle (rule 9) and per-field expand link (rule 8)
+  'browserAuthorization.detailsToggle': '技术细节',
+  'browserAuthorization.expand': '展开',
+}, true, true)
+
+const { cleanup, render, screen, waitFor, act } = await import('@testing-library/react')
+const userEvent = (await import('@testing-library/user-event')).default
+const { I18nextProvider } = await import('react-i18next')
+const { BrowserActionPermissionRequest } = await import('./BrowserActionPermissionRequest')
+
+// The dynamically-imported component loses precise typing across the import
+// boundary; this cast restores it for createElement.
+type PermissionRequestType = import('../../../../../shared/types').PermissionRequest
+type PermissionResponseType = import('./types').PermissionResponse
+type BrowserActionCardType = NonNullable<NonNullable<PermissionRequestType['browserAction']>['card']>
+type ComponentProps = {
+  request: PermissionRequestType
+  onResponse: (response: PermissionResponseType) => void
+  unstyled?: boolean
+}
+const TypedBrowserActionRequest = BrowserActionPermissionRequest as unknown as (props: ComponentProps) => ReturnType<typeof createElement>
+
+// ---------------------------------------------------------------------------
+// Fixtures. Each test uses its own requestId: the expansion state is shared
+// per requestId at module level, so reusing one would leak state across tests.
+// ---------------------------------------------------------------------------
+
+function localCard(overrides: Partial<BrowserActionCardType> = {}): BrowserActionCardType {
+  return {
+    variant: 'local',
+    main: { key: 'click', target: '许个愿' },
+    facts: [
+      { key: 'site', value: '127.0.0.1:8080' },
+      { key: 'title', value: '圣诞树商店' },
+    ],
+    command: 'click 「许个愿」',
+    scope: 'turnAndSession',
+    ...overrides,
+  }
+}
+
+function makeRequest(requestId: string, card: BrowserActionCardType | null, phase: 'awaiting_authorization' | 'invalidated_before_dispatch' | 'dispatched_outcome_unknown' = 'awaiting_authorization'): PermissionRequestType {
+  return {
+    requestId,
+    sessionId: 's-1',
+    toolName: 'browser_tool',
+    type: 'browser_action',
+    description: 'confirm browser action',
+    ...(card !== null
+      ? { browserAction: { phase, fields: [], actionDigest: 'digest-' + requestId, card } }
+      : { browserAction: { phase, fields: [['网站', 'https://shop.example.com'], ['操作', '支付订单']], actionDigest: 'digest-' + requestId } }),
+  } as PermissionRequestType
+}
+
+interface Harness {
+  responses: PermissionResponseType[]
+}
+
+function renderCard(request: PermissionRequestType) {
+  const harness: Harness = { responses: [] }
+  const merged: ComponentProps = {
+    request,
+    onResponse: (response) => { harness.responses.push(response) },
+  }
+  const view = render(
+    createElement(I18nextProvider, { i18n }, createElement(TypedBrowserActionRequest, merged)),
+  )
+  return { view, harness, props: merged, container: view.container as HTMLElement }
+}
+
+function detailsToggle(scope: ParentNode = document) {
+  const button = Array.from(scope.querySelectorAll('button')).find(b => b.textContent === '技术细节')
+  if (!button) throw new Error('details toggle not found')
+  return button as HTMLButtonElement
+}
+
+function allowButton() {
+  return document.querySelector('[data-tutorial="permission-allow-button"]') as HTMLButtonElement
+}
+
+beforeEach(() => {
+  i18n.changeLanguage?.('zh-Hans')
+})
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12)', () => {
+  it('local card renders title, main sentence, fact row, a collapsed details toggle, three buttons and the scope note', () => {
+    const { container } = renderCard(makeRequest('card-local-1', localCard()))
+
+    expect(screen.getByText('助手想在网页上执行一个操作，等你允许')).toBeDefined()
+    expect(screen.getByText('点击「许个愿」')).toBeDefined()
+    // Fact row: values joined by the `·` separator, no label needed
+    expect(screen.getByText('127.0.0.1:8080')).toBeDefined()
+    expect(screen.getByText('圣诞树商店')).toBeDefined()
+    // (lucide icons also carry aria-hidden; filter for the text separator)
+    const separators = Array.from(container.querySelectorAll('[aria-hidden="true"]')).filter(el => el.textContent === '·')
+    expect(separators.length).toBeGreaterThanOrEqual(1)
+    // Details collapsed by default: toggle present, command hidden
+    const toggle = detailsToggle()
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByText('click 「许个愿」')).toBeNull()
+    // Rules 10/11: three buttons on a turnAndSession card + scope note
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('始终允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
+    expect(screen.getByText('“允许”本轮有效，“始终允许”本会话内不再询问这个页面')).toBeDefined()
+  })
+
+  it('a dangerous local card renders two buttons and the always-ask note', () => {
+    renderCard(makeRequest('card-danger-2', localCard({
+      main: { key: 'click', target: '删除全部数据' },
+      command: 'click 删除全部数据',
+      scope: 'alwaysAsk',
+    })))
+
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
+    expect(screen.queryByText('始终允许')).toBeNull()
+    expect(screen.getByText('这类操作每次都会询问')).toBeDefined()
+  })
+
+  it('a business card renders two buttons and the once note', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const { container } = renderCard(makeRequest('card-biz-3', {
+      variant: 'business',
+      main: { key: 'pay', amount: '120.00', currency: 'CNY' },
+      facts: [
+        { key: 'recipient', value: '小马智行' },
+        { key: 'order', value: 'PO-20261215-042' },
+        { key: 'domain', value: 'shop.example.com' },
+      ],
+      command: 'pay --order PO-20261215-042 --amount 120.00 --currency CNY',
+      targetLabel: '确认支付',
+      scope: 'once',
+    }))
+
+    // Rule 18: business title + main sentence with the symbol-formatted amount
+    expect(screen.getByText('助手要完成一个敏感操作，等你确认')).toBeDefined()
+    expect(screen.getByText('支付订单 ¥120.00')).toBeDefined()
+    // Rule 19: two buttons only, note 「仅这一次，不会记住」
+    expect(screen.getByText('允许')).toBeDefined()
+    expect(screen.getByText('拒绝')).toBeDefined()
+    expect(screen.queryByText('始终允许')).toBeNull()
+    expect(screen.getByText('仅这一次，不会记住')).toBeDefined()
+    // Rule 18: details reveal the target element label alongside the command
+    await act(async () => {
+      await user.click(detailsToggle(container))
+    })
+    expect(screen.getByText('确认支付')).toBeDefined()
+  })
+
+  it('details expand to the full untruncated command and collapse again', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const longCommand = 'evaluate (function(){ ' + 'document.title = "t"; '.repeat(14) + '})()'
+    const { container } = renderCard(makeRequest('card-details-4', localCard({ command: longCommand })))
+
+    const toggle = detailsToggle(container)
+    const detailsId = toggle.getAttribute('aria-controls')
+    expect(detailsId).toBe('browser-action-details-card-details-4')
+    expect(screen.queryByText(longCommand)).toBeNull()
+
+    await act(async () => {
+      await user.click(toggle)
+    })
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    const region = document.getElementById(detailsId!)
+    expect(region?.getAttribute('role')).toBe('region')
+    // Rule 9: the FULL original command, never truncated, whitespace verbatim
+    expect(region?.querySelector('.font-mono.whitespace-pre-wrap')?.textContent).toBe(longCommand)
+    // Rule 9 classes: monospace, capped height, scrollable, no wrapping
+    const commandBox = region?.querySelector('.font-mono') as HTMLElement | null
+    expect(commandBox?.className).toContain('max-h-40')
+    expect(commandBox?.className).toContain('overflow-y-auto')
+    expect(commandBox?.className).toContain('break-all')
+
+    await act(async () => {
+      await user.click(toggle)
+    })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(document.getElementById(detailsId!)).toBeNull()
+    expect(screen.queryByText(longCommand)).toBeNull()
+  })
+
+  it('long values clamp to two lines and expand on request', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const longTarget = '很长的目标文字'.repeat(30)
+    const { container } = renderCard(makeRequest('card-clamp-5', localCard({
+      main: { key: 'type', value: '小马' },
+      facts: [{ key: 'target', value: longTarget }],
+      command: 'type 小马',
+    })))
+
+    // Rule 8: collapsed to two lines behind an expand link
+    const clamped = container.querySelector('.line-clamp-2')
+    expect(clamped?.textContent).toBe(longTarget)
+    expect(screen.getByText('展开')).toBeDefined()
+
+    await act(async () => {
+      await user.click(screen.getByText('展开'))
+    })
+    // Expanded: full value without the clamp; the expand link is gone
+    expect(container.querySelector('.line-clamp-2')).toBeNull()
+    expect(container.textContent).toContain(longTarget)
+    expect(screen.queryByText('展开')).toBeNull()
+  })
+
+  it('allow sends digest and phase; always-allow sends alwaysAllow true; deny sends false', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const { harness } = renderCard(makeRequest('card-buttons-6', localCard()))
+
+    await act(async () => {
+      await user.click(allowButton())
+    })
+    await act(async () => {
+      await user.click(screen.getByText('始终允许'))
+    })
+    await act(async () => {
+      await user.click(screen.getByText('拒绝'))
+    })
+
+    expect(harness.responses).toEqual([
+      { type: 'permission', allowed: true, alwaysAllow: false, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
+      { type: 'permission', allowed: true, alwaysAllow: true, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
+      { type: 'permission', allowed: false, alwaysAllow: false, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
+    ])
+  })
+
+  it('a request without card falls back to the legacy layout', () => {
+    renderCard(makeRequest('card-legacy-7', null))
+
+    // Legacy copy, zero changes: legacy title + 「允许本次」 button, no details toggle
+    expect(screen.getByText('确认浏览器操作')).toBeDefined()
+    expect(screen.getByText('允许本次')).toBeDefined()
+    expect(screen.getByText('请核对本次操作的具体对象和后果。')).toBeDefined()
+    expect(screen.queryByText('技术细节')).toBeNull()
+    expect(screen.queryByText('点击「许个愿」')).toBeNull()
+  })
+
+  it('page text containing braces or markup renders literally', () => {
+    const { container } = renderCard(makeRequest('card-text-8', localCard({
+      main: { key: 'click', target: '<img src=x onerror=alert(1)>' },
+      facts: [
+        { key: 'site', value: '127.0.0.1:8080' },
+        { key: 'title', value: '页面 {占位} 与 <b>标记</b>' },
+      ],
+      command: 'click <img src=x onerror=alert(1)>',
+    })))
+
+    // Host/page strings never become HTML — i18n interpolation is unescaped
+    // (setupI18n escapeValue:false) and React renders them as text nodes.
+    expect(document.querySelector('img')).toBeNull()
+    expect(document.querySelector('b')).toBeNull()
+    const mainSentence = container.querySelector('p')?.textContent ?? ''
+    expect(mainSentence).toContain('<img src=x onerror=alert(1)>')
+    expect(container.textContent).toContain('页面 {占位} 与 <b>标记</b>')
+    // i18n interpolation braces in page data are not treated as placeholders
+    expect(container.textContent).toContain('{占位}')
+  })
+
+  it('tutorial anchors are preserved', () => {
+    const { container } = renderCard(makeRequest('card-anchor-9', localCard()))
+    expect(container.querySelector('[data-tutorial="permission-banner"]')).not.toBeNull()
+    expect(allowButton()).not.toBeNull()
+  })
+
+  it('the measuring and visible instances share the expanded state', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const longFactValue = '长'.repeat(140)
+    const sharedRequest = makeRequest('card-share-10', localCard({
+      main: { key: 'type', value: '小马' },
+      facts: [{ key: 'target', value: longFactValue }],
+      command: 'type 小马 --focus',
+    }))
+
+    // InputContainer mounts the card twice: a hidden measuring instance and
+    // the visible instance, each with its own React root. The expansion state
+    // must be ONE value for both.
+    const measuring = render(
+      createElement('div', { 'aria-hidden': 'true' },
+        createElement(I18nextProvider, { i18n }, createElement(TypedBrowserActionRequest, { request: sharedRequest, onResponse: () => {} }))),
+    )
+    const visible = render(
+      createElement(I18nextProvider, { i18n }, createElement(TypedBrowserActionRequest, { request: sharedRequest, onResponse: () => {} })),
+    )
+    const banners = document.querySelectorAll('[data-tutorial="permission-banner"]')
+    expect(banners).toHaveLength(2)
+
+    const toggles = Array.from(document.querySelectorAll('button')).filter(b => b.textContent === '技术细节')
+    expect(toggles).toHaveLength(2)
+
+    // Expand the details in the VISIBLE instance; the MEASURING instance must
+    // follow, otherwise the measured height stays collapsed.
+    await act(async () => {
+      await user.click(toggles[1]!)
+    })
+    await waitFor(() => {
+      for (const toggle of toggles) expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    })
+    const regions = document.querySelectorAll('[role="region"]')
+    expect(regions).toHaveLength(2)
+    for (const region of Array.from(regions)) expect(region.textContent).toBe('type 小马 --focus')
+
+    // Fact-field expansion is shared the same way.
+    const expandLinks = Array.from(document.querySelectorAll('button')).filter(b => b.textContent === '展开')
+    expect(expandLinks).toHaveLength(2)
+    await act(async () => {
+      await user.click(expandLinks[0]!)
+    })
+    await waitFor(() => {
+      // Both instances show the full unclamped value and neither shows the link
+      expect(document.querySelectorAll('.line-clamp-2')).toHaveLength(0)
+    })
+    expect(measuring.container.textContent).toContain(longFactValue)
+    expect(visible.container.textContent).toContain(longFactValue)
+    expect(Array.from(document.querySelectorAll('button')).filter(b => b.textContent === '展开')).toHaveLength(0)
+  })
+})
+
+// POO-378 rule 6 table coverage for the remaining verbs: each structured main
+// renders its one-sentence copy with interpolated host data.
+describe('BrowserActionPermissionRequest — main sentence mapping (rule 6/18)', () => {
+  const cases: Array<{ id: string; name: string; card: Partial<BrowserActionCardType> & Pick<BrowserActionCardType, 'main'>; sentence: RegExp }> = [
+    { id: 'main-click-position', name: 'clickPosition falls back to the position sentence', card: { main: { key: 'clickPosition' } }, sentence: /点击页面上的一个位置/ },
+    { id: 'main-fill', name: 'fill names the target and the value', card: { main: { key: 'fill', target: '姓名', value: '小马' } }, sentence: /在「姓名」里输入「小马」/ },
+    { id: 'main-fill-unnamed', name: 'fillUnnamed types at the current caret', card: { main: { key: 'fillUnnamed', value: '小马' } }, sentence: /在当前输入位置输入「小马」/ },
+    { id: 'main-type', name: 'type types at the current caret', card: { main: { key: 'type', value: '小马' } }, sentence: /在当前输入位置输入「小马」/ },
+    { id: 'main-select', name: 'select names the target and the option', card: { main: { key: 'select', target: '城市', value: '上海' } }, sentence: /在「城市」里选择「上海」/ },
+    { id: 'main-paste', name: 'paste stays vague', card: { main: { key: 'paste' } }, sentence: /粘贴一段内容/ },
+    { id: 'main-evaluate', name: 'evaluate names no script body', card: { main: { key: 'evaluate' } }, sentence: /在页面里运行一段脚本/ },
+    { id: 'main-send', name: 'send names the recipient', card: { main: { key: 'send', recipient: '小马' } }, sentence: /发送消息给「小马」/ },
+    { id: 'main-delete', name: 'delete names the object', card: { main: { key: 'delete', object: '草稿' } }, sentence: /删除「草稿」/ },
+    { id: 'main-save', name: 'save names the object', card: { main: { key: 'save', object: '表单' } }, sentence: /保存或提交「表单」/ },
+    { id: 'main-pay-symbol', name: 'pay formats a known currency as a symbol', card: { main: { key: 'pay', amount: '120.00', currency: 'USD' } }, sentence: /支付订单 \$120\.00/ },
+    { id: 'main-pay-code', name: 'pay without a known currency keeps the code', card: { main: { key: 'pay', amount: '5', currency: 'AUD' } }, sentence: /支付订单 5 AUD/ },
+  ]
+
+  for (const { id, name, card, sentence } of cases) {
+    it(name, () => {
+      const { container } = renderCard(makeRequest(id, localCard(card as Partial<BrowserActionCardType>)))
+      expect(container.querySelector('p')?.textContent).toMatch(sentence)
+    })
+  }
+
+  it('key composes modifiers in host order and uppercases single-char keys', () => {
+    const { container } = renderCard(makeRequest('main-key-modifiers', localCard({
+      main: { key: 'key', value: 's', modifiers: ['meta', 'control'] },
+    })))
+    // Host modifier order is control, alt, shift, meta — so control renders
+    // before meta; meta is Cmd on macOS and Super elsewhere (registration-order dependent)
+    expect(container.querySelector('p')?.textContent).toMatch(/按下 Ctrl\+(Cmd|Super)\+S/)
+  })
+
+  it('key without modifiers renders the plain key name', () => {
+    const { container } = renderCard(makeRequest('main-key-plain', localCard({
+      main: { key: 'key', value: 'Enter' },
+    })))
+    expect(container.querySelector('p')?.textContent).toBe('按下 Enter')
+  })
+})

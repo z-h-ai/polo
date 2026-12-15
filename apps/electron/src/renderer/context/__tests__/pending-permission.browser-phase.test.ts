@@ -15,11 +15,12 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 import { createElement } from 'react'
 
 const { render, cleanup } = await import('@testing-library/react')
-const { AppShellProvider, selectPendingPermission, usePendingPermission } = await import('../AppShellContext')
+const { AppShellProvider, selectPendingPermission, usePendingPermission, upsertPendingPermission, retainPermissionsAfterComplete } = await import('../AppShellContext')
 import type { AppShellContextType } from '../AppShellContext'
 import type { PermissionRequest } from '../../../shared/types'
 
 type Phase = NonNullable<PermissionRequest['browserAction']>['phase']
+type Card = NonNullable<NonNullable<PermissionRequest['browserAction']>['card']>
 
 const browserCard = (requestId: string, phase: Phase): PermissionRequest => ({
   requestId,
@@ -28,6 +29,26 @@ const browserCard = (requestId: string, phase: Phase): PermissionRequest => ({
   type: 'browser_action',
   description: 'confirm browser action',
   browserAction: { phase, fields: [], actionDigest: 'digest-' + requestId },
+})
+
+// POO-378: a request carrying the structured card (new server); `card` absent
+// = old server. Card payload shape is irrelevant to the queue logic — the
+// phases and the mere presence of the card are what the pure functions read.
+const businessCard: Card = {
+  variant: 'business',
+  main: { key: 'pay', amount: '120.00', currency: 'CNY' },
+  facts: [{ key: 'domain', value: 'shop.example.com' }],
+  command: 'pay --order PO-1 --amount 120.00 --currency CNY',
+  scope: 'once',
+}
+
+const cardedBrowserCard = (requestId: string, phase: Phase): PermissionRequest => ({
+  requestId,
+  sessionId: 's',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: { phase, fields: [], actionDigest: 'digest-' + requestId, card: businessCard },
 })
 
 const toolCard = (requestId: string): PermissionRequest => ({
@@ -128,5 +149,51 @@ describe('usePendingPermission hook', () => {
     }
     render(createElement(AppShellProvider, { value, children: createElement(Probe) }))
     expect(shown).toBeUndefined()
+  })
+})
+
+// POO-378 rules 16/17: a settled browser request that carries the structured
+// `card` never occupies the input area — its post-hoc reminder travels as a
+// transient `info` system message. Both queue mutations the App event handler
+// performs are pure functions here.
+describe('POO-378 card-bearing browser requests leave the queue to the info reminder', () => {
+  test('a non-awaiting browser request carrying a card is removed from the queue and never enqueued', () => {
+    // The settled re-emit of a card the user never answered: any stale queue
+    // entry under the same requestId is dropped, and nothing is appended...
+    const live = browserCard('live-2', 'awaiting_authorization')
+    const settledCarded = cardedBrowserCard('settled-1', 'dispatched_outcome_unknown')
+    expect(upsertPendingPermission([settledCarded, live], settledCarded)).toEqual([live])
+    expect(upsertPendingPermission([live], cardedBrowserCard('settled-1', 'invalidated_before_dispatch'))).toEqual([live])
+
+    // ...while a LIVE card-bearing request still enqueues normally, replacing
+    // any previous entry with the same requestId.
+    expect(upsertPendingPermission([browserCard('live-1', 'invalidated_before_dispatch')], cardedBrowserCard('live-1', 'awaiting_authorization')))
+      .toEqual([cardedBrowserCard('live-1', 'awaiting_authorization')])
+    // Non-browser requests keep the plain upsert (replace-by-requestId).
+    expect(upsertPendingPermission([toolCard('tool-1')], toolCard('tool-1'))).toEqual([toolCard('tool-1')])
+  })
+
+  test('a non-awaiting browser request without a card (old server) keeps the POO-286 behaviour', () => {
+    // Old servers never send the `info` reminder — the settled card itself is
+    // the only reminder, so it must still be enqueued (POO-286).
+    const oldServerSettled = browserCard('settled-1', 'invalidated_before_dispatch')
+    expect(upsertPendingPermission([], oldServerSettled)).toEqual([oldServerSettled])
+    const queue = [cardedBrowserCard('carded-1', 'awaiting_authorization')]
+    expect(upsertPendingPermission(queue, oldServerSettled)).toEqual([cardedBrowserCard('carded-1', 'awaiting_authorization'), oldServerSettled])
+  })
+
+  test('complete drops every browser card that carries a card and keeps other requests', () => {
+    // Card-bearing browser requests: dropped in EVERY phase — a settled
+    // re-emit never enqueues (first test), so an awaiting leftover here is a
+    // card whose turn ended before the user answered; its reminder arrives
+    // via `info` as well.
+    const cardedAwaiting = cardedBrowserCard('carded-awaiting', 'awaiting_authorization')
+    const cardedSettled = cardedBrowserCard('carded-settled', 'dispatched_outcome_unknown')
+    // Card-less browser requests keep the POO-286 retention: a settled card
+    // stays queued (it IS the reminder), a live awaiting card is cleared.
+    const plainSettled = browserCard('plain-settled', 'invalidated_before_dispatch')
+    const plainAwaiting = browserCard('plain-awaiting', 'awaiting_authorization')
+    expect(retainPermissionsAfterComplete([cardedAwaiting, cardedSettled, plainSettled, plainAwaiting]))
+      .toEqual([plainSettled])
   })
 })
