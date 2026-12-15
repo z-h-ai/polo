@@ -148,6 +148,18 @@ export interface ProjectContextFacade {
    * field rules re-validate here (server-core owns the generated contract).
    */
   proposePrompt?(draft: ProposeProjectPromptDraftInput): Promise<ProposeProjectPromptResult>;
+  /**
+   * POO-376: line-level grep across the session's own project files (ONE file
+   * when `assetId` is given, the file area otherwise). OPTIONAL like the other
+   * facade extensions — an older facade build without it fails closed in the
+   * handler with an explicit unavailable message, never a crash.
+   */
+  grepLines?(input: { query: string; assetId?: string; contextLines?: number; limit?: number }): Promise<ProjectContextGrepResult>;
+  /**
+   * POO-376: read an exact 1-based line range of ONE project file (its
+   * CURRENT version). OPTIONAL for the same reason as `grepLines`.
+   */
+  readLines?(input: { assetId: string; start?: number; limit?: number }): Promise<ProjectContextReadLinesResult>;
 }
 
 // ============================================================
@@ -457,6 +469,113 @@ export type ProposeProjectPromptResult =
   | { ok: false; error: string };
 
 // ============================================================
+// POO-376 — project_context_grep / project_context_read_lines
+// ============================================================
+
+/**
+ * POO-376: line-level lookups into ONE consistent plain-text view of the
+ * project's files. Binary formats (docx/pdf/xlsx/…) are converted to plain
+ * text entirely behind the tools; the line numbers both tools answer with
+ * refer to THAT converted text, so a grep hit's line can always be re-read
+ * with `project_context_read_lines`. Neither the conversion nor its cache
+ * (keyed by file record path + version, invalidated on any version change)
+ * is ever visible in a schema description or a tool result.
+ */
+
+export const PROJECT_CONTEXT_GREP_TOOL_NAME = 'project_context_grep' as const;
+export const PROJECT_CONTEXT_READ_LINES_TOOL_NAME = 'project_context_read_lines' as const;
+
+/** The file a grep hit came from or read_lines read — always the CURRENT
+ * version (these tools never address an older one; `project_context_read`
+ * with `version` covers that). */
+export interface ProjectContextLineFileRef {
+  assetId: string;
+  version: number;
+  name: string;
+  layer: 'fact' | 'material';
+}
+
+/** One grep hit: a 1-based line number, the raw context block and the file. */
+export interface ProjectContextGrepHit {
+  /** 1-based line number of the MATCHED line (the block may start earlier
+   * when context lines are included). */
+  line: number;
+  /** The matched line plus the requested context lines, raw text joined by
+   * `\n` — no line-number prefixes (the handler renders those). */
+  snippet: string;
+  file: ProjectContextLineFileRef;
+}
+
+export type ProjectContextGrepResult =
+  | {
+      ok: true;
+      hits: ProjectContextGrepHit[];
+      /** Matching lines found in full, BEFORE the output cap cut any. */
+      totalMatches: number;
+      /** Hits actually carried in `hits` (≤ the call's limit). */
+      returned: number;
+      /** Files whose text was searched. */
+      filesSearched: number;
+      /** Files whose text could not be made readable — skipped and counted,
+       * never fabricated. Oversized (download-confirmation-pending) files are
+       * counted here too, with the subset in {@link filesTooLarge}. */
+      filesSkipped: number;
+      /** Review P1-1 — the project's TOTAL file-list size, so the answer can
+       * state its own coverage honestly (a no-assetId grep examines at most
+       * the first 20 files of the list). A single-file grep answers 1. */
+      filesTotal: number;
+      /** Review P2 (r2) — true when `filesTotal` is only a LOWER BOUND: the
+       * whole-list count hit its page cap or was pulled up short by a
+       * mid-count admin failure (rendered「N+」; `hasMore` is then always
+       * true). */
+      filesTotalCapped: boolean;
+      /** Review P1-1 — true when list files were NOT examined this call
+       * (beyond the first-20 bound, or the hit cap stopped early). */
+      hasMore: boolean;
+      /** Subset of `filesSkipped`: files too large to download without the
+       * user's explicit confirmation (never auto-confirmed by these tools). */
+      filesTooLarge: number;
+    }
+  | { ok: false; error: string };
+
+export type ProjectContextReadLinesResult =
+  | {
+      ok: true;
+      file: ProjectContextLineFileRef;
+      /** 1-based first line actually returned (clamped into the file). */
+      startLine: number;
+      /** Raw lines WITHOUT line-number prefixes (the handler renders those). */
+      lines: string[];
+      totalLines: number;
+      /** True when the requested range was clipped — the limit cap or EOF
+       * cut it short (start beyond EOF answers an empty `lines`). */
+      truncated: boolean;
+      /** Review P2-2 — true when the SOURCE BODY itself was cut at the
+       * character cap, so `totalLines` counts the readable view only and
+       * lines beyond it do not exist to this tool. */
+      bodyTruncated: boolean;
+    }
+  | { ok: false; error: string };
+
+export const PROJECT_CONTEXT_GREP_MAX_QUERY_CHARS = 512;
+export const PROJECT_CONTEXT_GREP_MAX_CONTEXT_LINES = 5;
+export const PROJECT_CONTEXT_GREP_MAX_HITS = 100;
+export const PROJECT_CONTEXT_READ_LINES_MAX_LINES = 2000;
+
+export const ProjectContextGrepArgsSchema = z.object({
+  query: z.string().trim().min(1).max(PROJECT_CONTEXT_GREP_MAX_QUERY_CHARS).describe('The text to find — a literal substring, NOT a regex; matching is case-insensitive.'),
+  assetId: z.string().min(1).max(128).optional().describe('Restrict the search to ONE file (an assetId from a project_context_search hit or an @ mention). Omit it to check the project\'s files in list order — at most the FIRST 20 files per call; locate the file with project_context_search first and pass assetId for a precise search.'),
+  contextLines: z.number().int().min(0).max(PROJECT_CONTEXT_GREP_MAX_CONTEXT_LINES).default(1).describe('Raw lines shown before and after each hit (default 1, max 5).'),
+  limit: z.number().int().min(1).max(PROJECT_CONTEXT_GREP_MAX_HITS).default(20).describe('Max hits to return (default 20, cap 100).'),
+}).strict();
+
+export const ProjectContextReadLinesArgsSchema = z.object({
+  assetId: z.string().min(1).max(128).describe('Asset id of the project file (from a project_context_search hit, a project_context_grep hit or an @ mention). Reads the file\'s CURRENT version.'),
+  start: z.number().int().min(1).default(1).describe('First line to return (1-based).'),
+  limit: z.number().int().min(1).max(PROJECT_CONTEXT_READ_LINES_MAX_LINES).default(200).describe('Max lines to return (default 200, cap 2000).'),
+}).strict();
+
+// ============================================================
 // POO-331 S2 — the ONE project-session tool name list
 // ============================================================
 
@@ -476,6 +595,10 @@ export const PROJECT_CONTEXT_TOOL_NAMES = [
   INSPECT_PROJECT_SKILL_TOOL_NAME,
   INSTALL_PROJECT_SKILL_TOOL_NAME,
   UPLOAD_PROJECT_FILES_TOOL_NAME,
+  // POO-376: the line-level read/search pair — read-only, so it rides the
+  // same visibility gate and stays untouched by the write-tool (POO-358) flag.
+  PROJECT_CONTEXT_GREP_TOOL_NAME,
+  PROJECT_CONTEXT_READ_LINES_TOOL_NAME,
 ] as const;
 
 /** Set form for membership checks (tool filtering and per-call re-checks). */

@@ -7,9 +7,11 @@ import path from 'node:path'
 import {
   fetchProjectFileToLocal,
   lookupProjectFileLocal,
+  resolveSessionProjectLocalDir,
   setProjectContextFetchBodyForTests,
   setProjectContextLocalRootForTests,
   setProjectContextRegistryDirForTests,
+  setProjectFolderAssignedNotifier,
 } from '../local-files'
 
 /**
@@ -104,6 +106,7 @@ afterEach(() => {
   setProjectContextLocalRootForTests(null)
   setProjectContextRegistryDirForTests(null)
   setProjectContextFetchBodyForTests(null)
+  setProjectFolderAssignedNotifier(null)
   return rm(tempRoot, { recursive: true, force: true }).then(() => rm(tempRegistry, { recursive: true, force: true }))
 })
 
@@ -389,6 +392,116 @@ describe('fetchProjectFileToLocal (PF-13)', () => {
     // The poisoned project record was wiped so a later fetch reassigns.
     const cleaned = JSON.parse(await readFile(path.join(tempRegistry, `${SPACE_ID}.json`), 'utf8')) as { projects: Record<string, unknown> }
     expect(cleaned.projects[PROJECT_ID]).toBeUndefined()
+  })
+})
+
+describe('first-assignment notification (POO-375 D2)', () => {
+  /** Records (productSpaceId, projectId) pairs the notifier receives. */
+  function captureNotifications(): Array<{ space: string; project: string }> {
+    const received: Array<{ space: string; project: string }> = []
+    setProjectFolderAssignedNotifier((space, project) => {
+      received.push({ space, project })
+    })
+    return received
+  }
+
+  it('the FIRST fetch notifies once and the registry then resolves the project local dir', async () => {
+    const received = captureNotifications()
+    const before = await resolveSessionProjectLocalDir(SPACE_ID, PROJECT_ID)
+    expect(before).toBeNull()
+    await fetchSaved(baseInput())
+    expect(received).toEqual([{ space: SPACE_ID, project: PROJECT_ID }])
+    // This is exactly the value the SessionManager backfills into running agents.
+    const dir = await resolveSessionProjectLocalDir(SPACE_ID, PROJECT_ID)
+    expect(dir).toBe(path.join(await realRoot(), SPACE_NAME, PROJECT_NAME))
+  })
+
+  it('later fetches of the SAME pair (reuse, newer version) do not notify again', async () => {
+    const received = captureNotifications()
+    await fetchSaved(baseInput())
+    expect(received.length).toBe(1)
+    stubBytes('SHOULD NEVER LAND')
+    await fetchSaved(baseInput()) // same version → reuse
+    expect(received.length).toBe(1)
+    stubBytes('BYTES v2')
+    await fetchSaved(baseInput({ version: 2 })) // newer version → overwrite
+    expect(received.length).toBe(1)
+  })
+
+  it('a DIFFERENT project of the same space notifies with its own pair', async () => {
+    const received = captureNotifications()
+    await fetchSaved(baseInput())
+    stubBytes('p2')
+    await fetchSaved(baseInput({ projectId: 'project-2', projectName: '第二个项目' }))
+    expect(received).toEqual([
+      { space: SPACE_ID, project: PROJECT_ID },
+      { space: SPACE_ID, project: 'project-2' },
+    ])
+  })
+
+  it('a needs-confirm oversized grant writes NO registry and notifies nobody', async () => {
+    const received = captureNotifications()
+    const result = await fetchProjectFileToLocal(baseInput({
+      fetchDownload: async () => ({ url: 'grant-url', sizeBytes: 50_000_001 }),
+    }))
+    expect(result.status).toBe('needs-confirm')
+    await expect(readFile(path.join(tempRegistry, `${SPACE_ID}.json`), 'utf8')).rejects.toThrow()
+    expect(received).toEqual([])
+  })
+
+  // ---- POO-375 (P3 review): notification ordering under poison ----
+
+  it('the fetch AWAITS the notifier: the backfill is never in flight when the fetch returns', async () => {
+    const events: Array<{ space: string; project: string }> = []
+    setProjectFolderAssignedNotifier(async (space, project) => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      events.push({ space, project })
+    })
+    await fetchSaved(baseInput())
+    // No sleep: if the notifier's promise were not awaited, this would run
+    // before the deferred push and fail.
+    expect(events).toEqual([{ space: SPACE_ID, project: PROJECT_ID }])
+  })
+
+  it('a poisoned FILE record still notifies when the folder assignment itself persisted (first-timer)', async () => {
+    const received = captureNotifications()
+    // Seed a registry whose SPACE folder is not yet assigned (first-timer)
+    // but whose project record already carries a poisoned FILE path.
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(
+      path.join(tempRegistry, `${SPACE_ID}.json`),
+      JSON.stringify({
+        spaceFolder: '',
+        projects: { [PROJECT_ID]: { folder: PROJECT_NAME, files: { 'asset-1': { path: path.join(await realRoot(), '..', 'escaped.txt'), version: 1, fetchedAt: '' } } } },
+      }),
+      'utf8',
+    )
+    stubBytes('never lands')
+    await expect(fetchSaved(baseInput())).rejects.toThrow('escaped the project folder')
+    // The FILE record was dropped fail-closed, but the SAME registry write
+    // persisted the space/project folder assignment — running agents of the
+    // pair must still be backfilled. (Deleting the notify here makes this
+    // test red.)
+    expect(received).toEqual([{ space: SPACE_ID, project: PROJECT_ID }])
+  })
+
+  it('a poisoned PROJECT folder wipes the record and notifies NOBODY', async () => {
+    const received = captureNotifications()
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(
+      path.join(tempRegistry, `${SPACE_ID}.json`),
+      JSON.stringify({
+        spaceFolder: SPACE_NAME,
+        projects: { [PROJECT_ID]: { folder: path.join('..', '..', 'escaped-outside'), files: {} } },
+      }),
+      'utf8',
+    )
+    stubBytes('never lands')
+    await expect(fetchSaved(baseInput())).rejects.toThrow('escaped the local project files root')
+    // The project record was fail-closed cleared: the pair has NO persisted
+    // folder assignment, so there is nothing to backfill. (Adding a notify to
+    // that branch makes this test red.)
+    expect(received).toEqual([])
   })
 })
 

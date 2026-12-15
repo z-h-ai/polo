@@ -1,7 +1,9 @@
 /**
  * POO-261 C7 / D12 「参考了」— the renderer-side parser for the machine-
- * readable reference line the `project_context_search` / `project_context_read`
- * tools append to every successful tool_result:
+ * readable reference line the `project_context_search` /
+ * `project_context_read` tools — and, since POO-376 review P1-2, the
+ * `project_context_grep` / `project_context_read_lines` tools — append to
+ * every successful tool_result:
  *
  *   PC_REFS_V1 {"items":[{"kind":"asset","id":"…","version":3,"name":"…","layer":"fact","via":"read"},…]}
  *
@@ -10,7 +12,7 @@
  * session-tools-core at runtime (红线③) — the marker string is copied here
  * and pinned on both sides by fixture tests.
  *
- * Parsing rules (D12): only COMPLETED tool messages of the two known tool
+ * Parsing rules (D12): only COMPLETED tool messages of the known lookup-tool
  * names count; the marker is looked for inside the LAST 4000 characters of
  * the message text; a malformed line is ignored (never breaks the turn);
  * across messages items dedupe by `kind+id`; when the same id surfaces again
@@ -57,13 +59,19 @@ export interface ProjectRefSourceMessage {
   content?: string
 }
 
-/** Tool-name predicate: registry tools surface under the bare name and the
- * session MCP prefix (same twin-shape convention as the distill card). */
+/** Tool-name predicate: the project lookup tools whose results carry the
+ * reference line — search/read plus the POO-376 line-level pair (review
+ * P1-2). Registry tools surface under the bare name and the session MCP
+ * prefix (same twin-shape convention as the distill card). */
 export function isProjectRefsToolName(name: string | undefined): boolean {
   return name === 'project_context_search'
     || name === 'project_context_read'
+    || name === 'project_context_grep'
+    || name === 'project_context_read_lines'
     || name === 'mcp__session__project_context_search'
     || name === 'mcp__session__project_context_read'
+    || name === 'mcp__session__project_context_grep'
+    || name === 'mcp__session__project_context_read_lines'
 }
 
 /** Structural guard for one parsed item — a wrong-shaped item voids the LINE
