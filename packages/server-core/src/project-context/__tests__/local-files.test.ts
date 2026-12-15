@@ -7,6 +7,7 @@ import path from 'node:path'
 import {
   fetchProjectFileToLocal,
   lookupProjectFileLocal,
+  registerProjectFileLocalCopy,
   resolveSessionProjectLocalDir,
   setProjectContextFetchBodyForTests,
   setProjectContextLocalRootForTests,
@@ -585,3 +586,212 @@ async function mkdirStatSiblings(filePath: string): Promise<string[]> {
     return []
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* POO-385 — registerProjectFileLocalCopy (登记即复制)                  */
+/* ------------------------------------------------------------------ */
+
+describe('registerProjectFileLocalCopy (POO-385)', () => {
+  /** A "just uploaded" source file OUTSIDE the project folder — the shape
+   * pcUploadFile holds after a successful upload (an arbitrary local path). */
+  let sourceDir = ''
+
+  function registerInput(overrides: Partial<Parameters<typeof registerProjectFileLocalCopy>[0]> = {}): Parameters<typeof registerProjectFileLocalCopy>[0] {
+    return {
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      spaceName: SPACE_NAME,
+      projectName: PROJECT_NAME,
+      assetId: 'asset-up-1',
+      version: 1,
+      fileName: '已上传文件.txt',
+      sourcePath: path.join(sourceDir, '已上传文件.txt'),
+      // The default digest matches the bytes beforeEach wrote; a test that
+      // rewrites the source passes its own matching (or deliberately wrong)
+      // checksum through overrides.
+      checksumSha256: createHash('sha256').update('UPLOADED BYTES', 'utf8').digest('hex'),
+      ...overrides,
+    }
+  }
+
+  beforeEach(async () => {
+    sourceDir = await mkdtemp(path.join(tmpdir(), 'pc-local-source-'))
+    await writeFile(path.join(sourceDir, '已上传文件.txt'), 'UPLOADED BYTES', 'utf8')
+  })
+
+  afterEach(() => {
+    if (sourceDir) void rm(sourceDir, { recursive: true, force: true })
+  })
+
+  it('registers the uploaded file under <root>/<空间>/<项目>/ and a SAME-VERSION re-register reuses it', async () => {
+    const result = await registerProjectFileLocalCopy(registerInput())
+    expect(result.status).toBe('registered')
+    if (result.status !== 'registered') return
+    expect(result.reused).toBe(false)
+    expect(result.path.startsWith(await realRoot())).toBe(true)
+    expect(result.path.includes(SPACE_NAME)).toBe(true)
+    expect(result.path.includes(PROJECT_NAME)).toBe(true)
+    expect(path.basename(result.path)).toBe('已上传文件.txt')
+    expect(await readFile(result.path, 'utf8')).toBe('UPLOADED BYTES')
+    // The registry record IS the fetch flow's record: the same version
+    // re-registers as reused without rewriting the bytes.
+    const again = await registerProjectFileLocalCopy(registerInput())
+    expect(again.status).toBe('registered')
+    if (again.status === 'registered') {
+      expect(again.reused).toBe(true)
+      expect(again.path).toBe(result.path)
+    }
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { version: number; path: string }> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-up-1']?.version).toBe(1)
+    expect(registry.projects[PROJECT_ID]?.files['asset-up-1']?.path).toBe(result.path)
+  })
+
+  it('a NEWER version overwrites the SAME fixed path (fetch parity)', async () => {
+    const first = await registerProjectFileLocalCopy(registerInput())
+    if (first.status !== 'registered') throw new Error('expected registered')
+    await writeFile(path.join(sourceDir, '已上传文件.txt'), 'UPLOADED v2', 'utf8')
+    const good = createHash('sha256').update('UPLOADED v2', 'utf8').digest('hex')
+    const second = await registerProjectFileLocalCopy(registerInput({ version: 2, checksumSha256: good }))
+    expect(second.status).toBe('registered')
+    if (second.status === 'registered') {
+      expect(second.reused).toBe(false)
+      expect(second.path).toBe(first.path)
+    }
+    expect(await readFile(first.path, 'utf8')).toBe('UPLOADED v2')
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { version: number }> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-up-1']?.version).toBe(2)
+  })
+
+  it('a SYMLINK source is refused (not_a_regular_file) and registers nothing', async () => {
+    const real = await realRoot()
+    const target = path.join(await mkdtemp(path.join(tmpdir(), 'pc-local-target-')), 'target.txt')
+    await writeFile(target, 'elsewhere', 'utf8')
+    // A symlink TO a regular file — lstat still refuses it: the registered
+    // copy must be real bytes, never an alias that can be repointed later.
+    const linkPath = path.join(sourceDir, '符号链接.txt')
+    const { symlink } = await import('node:fs/promises')
+    await symlink(target, linkPath)
+    try {
+      const result = await registerProjectFileLocalCopy(registerInput({ sourcePath: linkPath }))
+      expect(result).toEqual({ status: 'skipped', reason: 'not_a_regular_file' })
+      // No registry file, no project folder — nothing was created.
+      await expect(stat(path.join(real, SPACE_NAME))).rejects.toThrow()
+      await expect(readFile(path.join(tempRegistry, `${SPACE_ID}.json`), 'utf8')).rejects.toThrow()
+    } finally {
+      await rm(path.dirname(target), { recursive: true, force: true })
+    }
+  })
+
+  it('a checksum mismatch discards the temp file and registers nothing', async () => {
+    const wrong = createHash('sha256').update('other bytes', 'utf8').digest('hex')
+    const result = await registerProjectFileLocalCopy(registerInput({ checksumSha256: wrong }))
+    expect(result).toEqual({ status: 'skipped', reason: 'checksum_mismatch' })
+    await expect(stat(path.join(await realRoot(), SPACE_NAME, PROJECT_NAME, '已上传文件.txt'))).rejects.toThrow()
+    const registry = JSON.parse(await registryRaw().catch(() => '{}') as string) as { projects?: Record<string, unknown> }
+    expect(registry.projects?.[PROJECT_ID]).toBeUndefined()
+  })
+
+  it('an unreadable source answers source_unreadable (missing file, relative path)', async () => {
+    expect(await registerProjectFileLocalCopy(registerInput({ sourcePath: path.join(sourceDir, 'gone.txt') })))
+      .toEqual({ status: 'skipped', reason: 'source_unreadable' })
+    expect(await registerProjectFileLocalCopy(registerInput({ sourcePath: 'relative/path.txt' })))
+      .toEqual({ status: 'skipped', reason: 'source_unreadable' })
+  })
+
+  it('no trusted project name + unassigned folder skips (no_trusted_project_name 防呆)', async () => {
+    // FRESH space id so no other test's registry assigns the folder first.
+    const freshSpace = `space-fresh-${Date.now()}`
+    const result = await registerProjectFileLocalCopy(registerInput({
+      productSpaceId: freshSpace,
+      projectName: '',
+    }))
+    expect(result).toEqual({ status: 'skipped', reason: 'no_trusted_project_name' })
+    // The fallback id-name folder must NEVER be pinned by the register flow.
+    const registry = await readFile(path.join(tempRegistry, `${freshSpace}.json`), 'utf8').catch(() => '')
+    expect(registry).toBe('')
+    await expect(stat(path.join(await realRoot(), `project-${freshSpace.slice(-8)}`))).rejects.toThrow()
+  })
+
+  it('no trusted name still registers when the folder is ALREADY assigned', async () => {
+    const first = await registerProjectFileLocalCopy(registerInput())
+    if (first.status !== 'registered') throw new Error('expected registered')
+    // Name lost (no session carries one), but the folder assignment exists —
+    // the fixed assignment wins over the missing name.
+    const again = await registerProjectFileLocalCopy(registerInput({
+      assetId: 'asset-up-2',
+      fileName: '第二个.txt',
+      projectName: '',
+    }))
+    expect(again.status).toBe('registered')
+    if (again.status === 'registered') {
+      expect(path.dirname(again.path)).toBe(path.dirname(first.path))
+    }
+  })
+
+  it('a source that IS the registered destination answers same_file and writes nothing', async () => {
+    const first = await registerProjectFileLocalCopy(registerInput())
+    if (first.status !== 'registered') throw new Error('expected registered')
+    // The user fetched the copy, edited it, re-uploaded it as a NEW version —
+    // the source now lives AT the registered path.
+    await writeFile(first.path, 'USER EDIT AS NEW VERSION', 'utf8')
+    const good = createHash('sha256').update('USER EDIT AS NEW VERSION', 'utf8').digest('hex')
+    const again = await registerProjectFileLocalCopy(registerInput({ version: 2, checksumSha256: good, sourcePath: first.path }))
+    expect(again).toEqual({ status: 'skipped', reason: 'same_file' })
+    // The Agent's edit target keeps its bytes (the copy was NOT clobbered
+    // with a fresh inode for identical placement) — but the version record
+    // is untouched too, so a later fetch still refreshes properly.
+    expect(await readFile(first.path, 'utf8')).toBe('USER EDIT AS NEW VERSION')
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { version: number }> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-up-1']?.version).toBe(1)
+  })
+
+  it('concurrent fetch + register of ONE space keep BOTH registry records', async () => {
+    // Same discipline as the fetch-vs-fetch mutex test: the fetch stalls in
+    // its grant until released, so without the shared per-space lock the
+    // register would read the still-empty registry and a racing registry
+    // write would drop one record.
+    let releaseFetch: () => void = () => {}
+    const gate = new Promise<void>(resolve => { releaseFetch = resolve })
+    stubBytes('FETCHED BYTES')
+    const fetching = fetchSaved(baseInput({
+      assetId: 'asset-fx-1',
+      fileName: '并发.txt',
+      fetchDownload: async () => {
+        await gate
+        return { url: 'grant-x' }
+      },
+    }))
+    const registering = registerProjectFileLocalCopy(registerInput({ assetId: 'asset-up-9', fileName: '登记.txt' }))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    releaseFetch()
+    const [fetched, registered] = await Promise.all([fetching, registering])
+    expect(fetched.path).toBeTruthy()
+    expect(registered.status).toBe('registered')
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { path: string }> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-fx-1']).toBeTruthy()
+    expect(registry.projects[PROJECT_ID]?.files['asset-up-9']).toBeTruthy()
+    // Both files exist at their assigned paths.
+    expect(await readFile(fetched.path, 'utf8')).toBe('FETCHED BYTES')
+    if (registered.status === 'registered') {
+      expect(await readFile(registered.path, 'utf8')).toBe('UPLOADED BYTES')
+    }
+  }, 20000)
+
+  it('registration assigns the folders: resolveSessionProjectLocalDir answers non-null', async () => {
+    const before = await resolveSessionProjectLocalDir(SPACE_ID, PROJECT_ID)
+    expect(before).toBeNull()
+    const registered = await registerProjectFileLocalCopy(registerInput())
+    expect(registered.status).toBe('registered')
+    const dir = await resolveSessionProjectLocalDir(SPACE_ID, PROJECT_ID)
+    expect(dir).toBe(path.join(await realRoot(), SPACE_NAME, PROJECT_NAME))
+  })
+
+  it('the FIRST register notifies the folder-assignment listener (fetch parity)', async () => {
+    const received: Array<{ space: string; project: string }> = []
+    setProjectFolderAssignedNotifier((space, project) => {
+      received.push({ space, project })
+    })
+    await registerProjectFileLocalCopy(registerInput())
+    expect(received).toEqual([{ space: SPACE_ID, project: PROJECT_ID }])
+  })
+})
