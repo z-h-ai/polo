@@ -646,11 +646,22 @@ export async function pcUploadFile(
       })
     }
     deps.platform.logger?.warn(`PC_UPLOAD: ${error instanceof Error ? error.message : String(error)}`)
-    // POO-383 U5: the byte channel's own failure (missing/unreadable/drifted
-    // source — `putFailure` is set only when the local read+PUT failed) is a
-    // file problem, not a validation one — its own code so the renderer says
-    // 「无法读取这个文件」 instead of the generic validation sentence.
-    throw pcError(putFailure ? 'pc_file_unreadable' : 'pc_validation_error', 'The file could not be uploaded')
+    // POO-383 U5 + review F3: split the byte channel's failure by PHASE. A
+    // `read_file` failure is the file's problem (「无法读取这个文件」); a
+    // `put_object` failure belongs to the transport, not the file — a network
+    // loss / timeout says the network is unreachable (NOT 「读不到这个文件」),
+    // and a server-side rejection (or an unclassified PUT failure) stays the
+    // validation-grade fallback. The 413 case never needs a local guess: the
+    // server already answers `pc_upload_too_large` through mapAdminFailure.
+    let uploadFailureCode: string = 'pc_validation_error'
+    if (putFailure) {
+      if (putFailure.stage === 'read_file') {
+        uploadFailureCode = 'pc_file_unreadable'
+      } else if (putFailure.errorCode === 'network_error' || putFailure.errorCode === 'timeout') {
+        uploadFailureCode = 'pc_network_unreachable'
+      }
+    }
+    throw pcError(uploadFailureCode, 'The file could not be uploaded')
   }
 }
 

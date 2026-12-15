@@ -7,11 +7,18 @@ import * as React from 'react'
  * the same `failure.signinRequired` copy off it instead of each guessing from
  * its own error shape.
  *
- * Clearing: a read that SUCCEEDS clears the state; a read STARTING for a
- * DIFFERENT scope (the user switched account / space / project) clears it —
- * the verdict belonged to the previous scope, not to the session. The stop
- * signal for in-flight polling (`isProjectSigninRequired`) ships in this
- * card; wiring it into the asset/facts poll structures is POO-384's job.
+ * Clearing (POO-383 review F6): the verdict is scope-partitioned — the store
+ * records the scope key the mark came from, and ONLY a success (or a read
+ * STARTING) for THAT SAME scope key clears it. 「任一读成功清」 was a blind
+ * clear: a success on any other scope wiped a verdict it knew nothing about.
+ * Both stores mark and clear under the SAME key per project
+ * (`acct::workspace::space::project` — see project-members-store.ts), so a
+ * members success clears the capabilities side's standing verdict for the
+ * same project and vice versa. A read STARTING for a DIFFERENT scope still
+ * clears unconditionally (切 scope 即清除): the verdict belonged to the
+ * previous scope, not to the session. The stop signal for in-flight polling
+ * (`isProjectSigninRequired(scopeKey)`) ships in this card; wiring it into
+ * the asset/facts poll structures is POO-384's job.
  *
  * Module-level external store, same discipline as the capabilities store.
  */
@@ -45,24 +52,34 @@ export function markProjectSigninRequired(scopeKey: string | null): void {
   write({ scopeKey, version: state.version + 1 })
 }
 
-/** Clears the state — a read succeeded, or the surfaces otherwise recovered. */
-export function clearProjectSigninRequired(): void {
-  if (state.scopeKey === null) return
+/**
+ * Scope-compared clear (review F6): only the scope whose verdict is STANDING
+ * clears it. A success on any other scope is a no-op — it must not wipe a
+ * verdict it knows nothing about (the old blind clear let any store's success
+ * erase any store's mark).
+ */
+export function clearProjectSigninRequired(scopeKey: string | null): void {
+  if (state.scopeKey === null || state.scopeKey !== scopeKey) return
   write({ scopeKey: null, version: state.version + 1 })
 }
 
 /**
  * Scope-partitioned clearing: a read STARTING for `scopeKey` clears a verdict
  * that belonged to a DIFFERENT scope (切 scope 即清除), and refreshes nothing
- * when the mark is already this scope's.
+ * when the mark is already this scope's. Deliberately UNCONDITIONAL across
+ * scopes — the user switched scope, so the previous scope's verdict no longer
+ * describes this session.
  */
 export function observeProjectScopeRead(scopeKey: string): void {
-  if (state.scopeKey !== null && state.scopeKey !== scopeKey) clearProjectSigninRequired()
+  if (state.scopeKey !== null && state.scopeKey !== scopeKey) {
+    write({ scopeKey: null, version: state.version + 1 })
+  }
 }
 
-/** The stop signal for poll loops: true while a signin verdict is standing. */
-export function isProjectSigninRequired(): boolean {
-  return state.scopeKey !== null
+/** The stop signal for poll loops (POO-384): true while a signin verdict is
+ * standing FOR THIS scope — another scope's verdict never gates this one. */
+export function isProjectSigninRequired(scopeKey: string): boolean {
+  return state.scopeKey !== null && state.scopeKey === scopeKey
 }
 
 /** Test seam: reset the module store (per-file isolation). */
@@ -82,8 +99,9 @@ function getSnapshot(): SigninStateSnapshot {
 }
 
 /**
- * Reactive read for the surfaces: true while any project read's failure
- * verdict says the admin session is gone.
+ * Reactive read for the surfaces: true while ANY standing scope's verdict
+ * says the admin session is gone. Scope-specific gating (poll loops) reads
+ * the pure `isProjectSigninRequired(scopeKey)` instead.
  */
 export function useProjectSigninRequired(): boolean {
   const snapshot = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)

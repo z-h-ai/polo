@@ -7,6 +7,7 @@ import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
 import { Button } from '@/components/ui/button'
 import { FactDetailPanel } from './FactDetailPanel'
 import { FactListItem } from './FactListItem'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { useProjectFacts, type FactItem } from './useProjectFacts'
 import type { PcScope } from './useProjectAssets'
 
@@ -104,7 +105,11 @@ export function ProjectFactsTrashSection({ scope, active = true, onBack, onEntry
           role="alert"
           data-testid="pc-facts-error"
         >
-          <span className="flex-1">{t(facts.errorKey)}</span>
+          {/* POO-383 review F2: list-level face with no single-file context —
+              the classified file-family copy renders with the empty-name
+              params (the same form the merged-library banners use), so the
+              raw `{{name}}` placeholder never reaches the screen. */}
+          <span className="flex-1">{t(facts.errorKey, fileCopyInterpolation(''))}</span>
           <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={refresh} data-testid="pc-facts-error-retry">
             {t('projectContext.library.retry')}
           </Button>

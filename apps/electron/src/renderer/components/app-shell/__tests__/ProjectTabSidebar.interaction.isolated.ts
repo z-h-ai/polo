@@ -203,6 +203,14 @@ async function renderSidebar(
 
 beforeEach(async () => {
   toastSuccessCalls.length = 0
+  // POO-383 review F5: the sidebar's settings view mounts the SHARED
+  // module-level members store — without a reset a case's fetched/mutated
+  // roster leaks into the next case (a TTL-fresh snapshot is adopted without
+  // a wire call). Same discipline as the ProjectMembersPanel harness.
+  const { resetProjectMembersStoreForTests } = await import('../../project-context/project-members-store')
+  const { resetProjectSigninStateForTests } = await import('../../project-context/project-signin-state')
+  resetProjectMembersStoreForTests()
+  resetProjectSigninStateForTests()
   await i18n.changeLanguage('zh-Hans')
 })
 afterEach(cleanup)

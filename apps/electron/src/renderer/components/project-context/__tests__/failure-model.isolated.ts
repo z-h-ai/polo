@@ -28,6 +28,7 @@ const {
   observeProjectScopeRead,
 } = await import('../project-signin-state')
 const {
+  projectMembersScopeKey,
   requestProjectMembers,
   resetProjectMembersStoreForTests,
 } = await import('../project-members-store')
@@ -92,8 +93,12 @@ describe('PFR-52: the context-not-ready face', () => {
 })
 
 describe('PFR-50 (置位部分): the first-class sign-in state', () => {
-  it('a signin-class members failure marks the state; a success clears it', async () => {
-    expect(isProjectSigninRequired()).toBe(false)
+  it('a signin-class members failure marks the state; a same-scope success clears it', async () => {
+    // POO-383 review F6: the store keys on the unified
+    // acct::workspace::space::project form — the mark lands under THIS key.
+    const storeKey = projectMembersScopeKey(SCOPE)!
+    expect(storeKey).toBe('account-a::::space-org::pj-1')
+    expect(isProjectSigninRequired(storeKey)).toBe(false)
     let fail = true
     Object.defineProperty(window, 'electronAPI', {
       configurable: true,
@@ -110,32 +115,46 @@ describe('PFR-50 (置位部分): the first-class sign-in state', () => {
     })
 
     await expect(requestProjectMembers(SCOPE, 'force')).rejects.toThrow('revoked')
-    expect(isProjectSigninRequired()).toBe(true)
+    expect(isProjectSigninRequired(storeKey)).toBe(true)
 
-    // 任一读成功即清除.
+    // 本 scope 读成功清本 scope (review F6 — was the blind 任一读成功即清除).
     fail = false
     await requestProjectMembers(SCOPE, 'force')
-    expect(isProjectSigninRequired()).toBe(false)
+    expect(isProjectSigninRequired(storeKey)).toBe(false)
   })
 
   it('a read starting for a DIFFERENT scope clears a standing verdict (切 scope 即清除)', () => {
-    markProjectSigninRequired(`${SCOPE.accountId}::${SCOPE.productSpaceId}::${SCOPE.organizationEnterpriseId}::${SCOPE.projectId}`)
-    expect(isProjectSigninRequired()).toBe(true)
+    markProjectSigninRequired('account-a::ws-a::space-org::pj-1')
+    expect(isProjectSigninRequired('account-a::ws-a::space-org::pj-1')).toBe(true)
 
-    observeProjectScopeRead('account-b::space-org::ent-org::pj-1')
-    expect(isProjectSigninRequired()).toBe(false)
+    observeProjectScopeRead('account-b::ws-b::space-org::pj-2')
+    expect(isProjectSigninRequired('account-a::ws-a::space-org::pj-1')).toBe(false)
 
     // The same scope's read does NOT clear its own verdict.
-    markProjectSigninRequired('account-b::space-org::ent-org::pj-1')
-    observeProjectScopeRead('account-b::space-org::ent-org::pj-1')
-    expect(isProjectSigninRequired()).toBe(true)
+    markProjectSigninRequired('account-b::ws-b::space-org::pj-2')
+    observeProjectScopeRead('account-b::ws-b::space-org::pj-2')
+    expect(isProjectSigninRequired('account-b::ws-b::space-org::pj-2')).toBe(true)
+  })
+
+  it('POO-383 review F6: the clear is scope-COMPARED — B 读成功不清 A，A 读成功清 A', () => {
+    markProjectSigninRequired('account-a::ws-a::space-org::pj-1')
+    // Another scope's read success clears only ITS OWN scope: A stands.
+    clearProjectSigninRequired('account-b::ws-b::space-org::pj-2')
+    expect(isProjectSigninRequired('account-a::ws-a::space-org::pj-1')).toBe(true)
+
+    // A's own success clears A.
+    clearProjectSigninRequired('account-a::ws-a::space-org::pj-1')
+    expect(isProjectSigninRequired('account-a::ws-a::space-org::pj-1')).toBe(false)
   })
 
   it('the state store clears explicitly', () => {
     markProjectSigninRequired('k')
-    expect(isProjectSigninRequired()).toBe(true)
-    clearProjectSigninRequired()
-    expect(isProjectSigninRequired()).toBe(false)
+    expect(isProjectSigninRequired('k')).toBe(true)
+    // A non-matching clear is a no-op (review F6).
+    clearProjectSigninRequired('other')
+    expect(isProjectSigninRequired('k')).toBe(true)
+    clearProjectSigninRequired('k')
+    expect(isProjectSigninRequired('k')).toBe(false)
   })
 })
 
@@ -158,6 +177,30 @@ describe('the converged wrappers keep the business-rule keys', () => {
       .toBe('projectContext.errors.stageWriteFailed')
     expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_not_found' })))
       .toBe('projectContext.failure.fileNotFound.message')
+  })
+
+  it('POO-383 review F9: the produced codes with recovery-guidance copy read their DEDICATED keys', () => {
+    // Product ruling: these sentences carry recovery guidance the generic
+    // unknown-class copy would lose — each code asserts its own key once.
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_read_only' })))
+      .toBe('projectContext.errors.readOnly')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_validation_error' })))
+      .toBe('projectContext.errors.validation')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'VALIDATION_ERROR' })))
+      .toBe('projectContext.errors.validation')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_feature_disabled' })))
+      .toBe('projectContext.errors.featureDisabled')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_upload_expired' })))
+      .toBe('projectContext.errors.uploadExpired')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_upload_not_found' })))
+      .toBe('projectContext.errors.uploadNotFound')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_confirmed_required' })))
+      .toBe('projectContext.errors.confirmedRequired')
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_upload_failed' })))
+      .toBe('projectContext.errors.uploadFailed')
+    // The Downloads flow's dedicated sentence (review F2) rides the same table.
+    expect(projectContextErrorKey(Object.assign(new Error('x'), { code: 'pc_download_failed' })))
+      .toBe('projectContext.errors.downloadFailed')
   })
 
   it('the pm list wrapper keeps notFound / scopeChanged / spaceRequired / forbidden', () => {

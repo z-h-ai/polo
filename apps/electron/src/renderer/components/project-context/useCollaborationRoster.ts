@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import type { PmProjectScopeInput, ProjectMember } from '@polo-ai/shared/protocol'
+import type { ProjectMember } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { membersErrorKey } from './useProjectMembers'
 import {
@@ -7,6 +7,7 @@ import {
   readProjectMembersSnapshot,
   requestProjectMembers,
   subscribeProjectMembersSnapshot,
+  type ProjectMembersScope,
   type ProjectMembersSnapshot,
 } from './project-members-store'
 
@@ -33,7 +34,10 @@ import {
  * here is persisted; the count a header shows dies with the scope.
  */
 
-export type CollaborationRosterScope = PmProjectScopeInput
+/** POO-383 review F6: the roster keys on the store's unified
+ * `acct::workspace::space::project` form — callers hand the optional
+ * `workspaceId` through (it never reaches the pm wire). */
+export type CollaborationRosterScope = ProjectMembersScope
 
 export interface CollaborationRosterMember {
   accountId: string

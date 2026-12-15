@@ -103,8 +103,8 @@ export function FactEntryTabContent({ tab, workspaceId }: FactEntryTabContentPro
   const disposedRef = useRef(false)
 
   /** The closed-set failure mapping for the entry family — no permission,
-   * deleted, offline, sign-in required (P3 review: split from offline; the
-   * copy rides the existing `projectContext.errors.signinRequired` key), no
+   * deleted, offline, sign-in required (P3 review: split from offline; since
+   * POO-383 the copy rides the first-class `failure.signinRequired` group), no
    * project context; everything else is unknown. */
   const mapFailure = useCallback((error: unknown): ReferenceFailureReason => {
     const code = readRpcErrorCode(error)

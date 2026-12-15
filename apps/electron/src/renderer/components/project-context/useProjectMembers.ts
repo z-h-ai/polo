@@ -9,6 +9,7 @@ import {
   requestProjectMembers,
   subscribeProjectMembersSnapshot,
   writeProjectMembersSnapshot,
+  type ProjectMembersScope,
   type ProjectMembersSnapshot,
 } from './project-members-store'
 import { projectFailureMessageKey } from './project-failure-copy'
@@ -93,7 +94,7 @@ function wireScope(scope: PmProjectScopeInput): PmProjectScopeInput {
   }
 }
 
-export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleHint?: ProjectRole | null) {
+export function useProjectMembers(scope: ProjectMembersScope | null, viewerRoleHint?: ProjectRole | null) {
   const scopeKey = scope
     ? `${scope.accountId}:${scope.productSpaceId}:${scope.organizationEnterpriseId}:${scope.projectId}`
     : null
@@ -185,7 +186,10 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
 
   /** pm:updateProjectMember — a role change answers the fresh member row
    * (POL-379: the target role is manager|member only). The merged roster is
-   * written through (the row swap, no re-read). */
+   * written through (the row swap, no re-read). POO-383 review F7: the merge
+   * reads the STORE's CURRENT snapshot, not this closure's `snapshot.members`
+   * — a render that happened before another instance's write-through would
+   * otherwise resurrect that pre-write roster over the fresh answer. */
   const updateMemberRole = useCallback(async (targetAccountId: string, role: ProjectAssignableRole): Promise<MemberMutationOutcome> => {
     if (!scope) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
@@ -199,7 +203,8 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
       writeProjectMembersSnapshot(
         scope,
-        snapshot.members.map(member => member.accountId === targetAccountId ? response.member : member),
+        readProjectMembersSnapshot(storeKey).members
+          .map(member => member.accountId === targetAccountId ? response.member : member),
       )
       return { ok: true }
     } catch (error) {
@@ -208,7 +213,7 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
     } finally {
       if (generation === mutateGenerationRef.current) setMutating(false)
     }
-  }, [scope, snapshot.members])
+  }, [scope, storeKey])
 
   /** pm:removeProjectMember — leaves the project; the mutation's own answer
    * IS the fresh roster (A1/C10), written through with no second

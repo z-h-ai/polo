@@ -309,4 +309,36 @@ describe('useCollaborationRoster (POO-205 Q10, POO-383 U4 shared store)', () => 
     expect(recorder.current?.loading).toBe(true)
     expect(recorder.current?.scopeKey).toContain('account-b')
   })
+
+  it('POO-383 review F7: an in-flight read that lands after a write-through is discarded', async () => {
+    const gates: Array<(response: ListProjectMembersResponse) => void> = []
+    const harness = makeHarness(async () => new Promise<ListProjectMembersResponse>(resolve => { gates.push(resolve) }))
+    const recorder: RosterRecorder = { current: null }
+    await mountWith(SCOPE, recorder)
+    expect(recorder.current?.loading).toBe(true)
+    expect(harness.calls).toHaveLength(1)
+
+    // The mutation's response IS the freshest roster: written through with a
+    // generation bump — the read that started BEFORE the command must never
+    // publish its pre-command wire page over the fresh answer (PFR-48).
+    await act(async () => {
+      writeProjectMembersSnapshot(SCOPE, [
+        member('88888888-8888-4888-8888-888888888888', '写穿者', 'manager'),
+      ])
+    })
+    expect(recorder.current?.members[0]?.displayName).toBe('写穿者')
+    expect(recorder.current?.totalActiveMembers).toBe(1)
+
+    await act(async () => {
+      gates[0]!(rosterResponse({
+        members: [member('77777777-7777-4777-7777-777777777777', '陈旧读', 'member')],
+      }))
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    // The stale pre-write read landed and was dropped at its generation
+    // check: the write-through's roster stays on screen, no re-read fired.
+    expect(recorder.current?.members[0]?.displayName).toBe('写穿者')
+    expect(recorder.current?.totalActiveMembers).toBe(1)
+    expect(harness.calls).toHaveLength(1)
+  })
 })

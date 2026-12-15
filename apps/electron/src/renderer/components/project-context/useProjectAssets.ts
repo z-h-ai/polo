@@ -490,9 +490,10 @@ async function requestCapabilities(scope: PcScope, mode: 'adopt-or-fetch' | 'for
         return await latestCapabilitiesVerdict(key, own.request)
       }
       // ONLY a success is cached as the answer — a failed read must not pin
-      // a stale verdict. POO-383: any successful project read clears the
-      // first-class signin state (任一读成功即清除).
-      clearProjectSigninRequired()
+      // a stale verdict. POO-383: a successful project read clears the
+      // first-class signin state FOR THIS SCOPE (review F6: scope-compared —
+      // another scope's standing verdict is not ours to wipe).
+      clearProjectSigninRequired(key)
       storeEntryOf(key).fetchedAt = Date.now()
       writeCapabilitiesSnapshot(key, (previous) => ({
         caps,

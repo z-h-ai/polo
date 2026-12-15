@@ -4,25 +4,40 @@ import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { clearProjectSigninRequired, markProjectSigninRequired, observeProjectScopeRead } from './project-signin-state'
 
 /**
- * POO-383 U4 — the ONE shared project-members store (account × space ×
- * enterprise × project), shaped after the capabilities store precedent
- * (useProjectAssets.ts): a module-level external store read through
- * `useSyncExternalStore`, single-flight wire reads per key, generation-gated
- * completions, and a TTL on ADOPTION only.
+ * POO-383 U4 — the ONE shared project-members store (the capabilities store's
+ * `acct::workspace::space::project` key form — review F6), shaped after the
+ * capabilities store precedent (useProjectAssets.ts): a module-level external
+ * store read through `useSyncExternalStore`, single-flight wire reads per
+ * key, generation-gated completions, and a TTL on ADOPTION only.
  *
  * Contracts (POO-383 定案):
  * - 页头 (useCollaborationRoster) and 面板 (useProjectMembers) consume ONE
  *   answer — `pm:listProjectMembers` fires at most once however many readers
  *   mount (PFR-47);
  * - a mutation response IS the freshest roster: `writeProjectMembersSnapshot`
- *   writes it through to every subscriber with NO new wire read (PFR-48);
+ *   writes it through to every subscriber with NO new wire read (PFR-48) and
+ *   bumps the key's generation so a pre-command in-flight read is discarded
+ *   when it lands (review F7);
  * - failures are never cached as the answer (`fetchedAt` stays 0, so the next
  *   adopt-or-fetch re-reads); a forbidden read CLEARS the data (失权即清数据);
- * - the store is keyed by (account, space, enterprise, project) — an account
+ * - the store is keyed by (account, workspace, space, project) — an account
  *   or scope switch can never adopt a previous scope's roster;
  * - a failure classifying to `signinRequired` marks the first-class
- *   sign-in state; a success or a different scope's read clears it.
+ *   sign-in state for THIS scope key; a success for the same scope clears it,
+ *   and a read starting for another scope clears a standing verdict.
  */
+
+/**
+ * The renderer scope the members store keys on: the strict pm wire scope plus
+ * the OPTIONAL workspace id. POO-383 review F6: the store key adopts the
+ * capabilities store's `acct::workspace::space::project` form so BOTH stores
+ * mark and clear the first-class sign-in verdict under ONE key per project —
+ * the old `acct::space::enterprise::project` shape let a members success and a
+ * capabilities mark disagree about which scope a verdict belonged to.
+ * `workspaceId` never reaches the pm wire: every wire input is built
+ * field-by-field (the `.strict()` pm schemas reject unknown keys).
+ */
+export type ProjectMembersScope = PmProjectScopeInput & { workspaceId?: string }
 
 /** The shared roster cache TTL — one answer per project for this long. */
 export const PROJECT_MEMBERS_CACHE_TTL_MS = 60_000
@@ -71,10 +86,13 @@ const membersInflight = new Map<string, Promise<readonly ProjectMember[]>>()
  * fresh one. */
 const membersGeneration = new Map<string, number>()
 
-/** The value identity of a scope — account × space × enterprise × project. */
-export function projectMembersScopeKey(scope: PmProjectScopeInput | null | undefined): string | null {
+/** The value identity of a scope — the capabilities store's
+ * `acct::workspace::space::project` form (review F6). A missing workspace id
+ * reads as the '' bucket, exactly like the capabilities key's optional
+ * account segment. */
+export function projectMembersScopeKey(scope: ProjectMembersScope | null | undefined): string | null {
   return scope
-    ? `${scope.accountId}::${scope.productSpaceId}::${scope.organizationEnterpriseId}::${scope.projectId}`
+    ? `${scope.accountId}::${scope.workspaceId ?? ''}::${scope.productSpaceId}::${scope.projectId}`
     : null
 }
 
@@ -142,7 +160,7 @@ function writeMembersSnapshot(
  * classifies it for its own face); the snapshot carries it too.
  */
 export async function requestProjectMembers(
-  scope: PmProjectScopeInput,
+  scope: ProjectMembersScope,
   mode: 'adopt-or-fetch' | 'force',
 ): Promise<readonly ProjectMember[]> {
   const key = projectMembersScopeKey(scope)
@@ -179,9 +197,10 @@ export async function requestProjectMembers(
       if ((membersGeneration.get(key) ?? 0) !== generation) {
         return await latestMembersAnswer(key, own.request)
       }
-      // ONLY a success is cached as the answer — and any success clears a
-      // standing signin verdict (任一读成功即清除).
-      clearProjectSigninRequired()
+      // ONLY a success is cached as the answer — and a success for THIS scope
+      // clears a standing signin verdict FOR THIS SCOPE (review F6: the
+      // scope-compared clear; another scope's verdict stands).
+      clearProjectSigninRequired(key)
       storeEntryOf(key).fetchedAt = Date.now()
       writeMembersSnapshot(key, (previous) => ({
         members: response.members,
@@ -245,11 +264,17 @@ function latestMembersAnswer(key: string, self?: Promise<readonly ProjectMember[
  * refreshed (it is a successful authoritative read), no wire re-read, no
  * single-flight bypass. The pending error retires with the write.
  */
-export function writeProjectMembersSnapshot(scope: PmProjectScopeInput, members: readonly ProjectMember[]): void {
+export function writeProjectMembersSnapshot(scope: ProjectMembersScope, members: readonly ProjectMember[]): void {
   const key = projectMembersScopeKey(scope)
   if (!key) return
-  // A successful authoritative answer clears a standing signin verdict too.
-  clearProjectSigninRequired()
+  // A successful authoritative answer clears a standing signin verdict for
+  // THIS scope too (review F6: scope-compared, never another scope's).
+  clearProjectSigninRequired(key)
+  // POO-383 review F7 (write-through generation): a member command's response
+  // IS the freshest roster — bumping the key's generation discards any
+  // pre-command in-flight read when it lands, so the stale wire page can
+  // never overwrite the write-through (the capabilities store's N3 algebra).
+  membersGeneration.set(key, (membersGeneration.get(key) ?? 0) + 1)
   storeEntryOf(key).fetchedAt = Date.now()
   writeMembersSnapshot(key, (previous) => ({
     members,
@@ -266,7 +291,7 @@ export function writeProjectMembersSnapshot(scope: PmProjectScopeInput, members:
  * single-flight lives inside `requestProjectMembers`. The previous answer
  * STAYS in the snapshot until the fresh one lands (no flicker).
  */
-export function invalidateProjectMembers(scope: PmProjectScopeInput): void {
+export function invalidateProjectMembers(scope: ProjectMembersScope): void {
   const key = projectMembersScopeKey(scope)
   if (!key) return
   const entry = membersStore.get(key)

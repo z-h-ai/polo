@@ -60,9 +60,20 @@ export function stripRpcErrorCodeFromMessage(message: unknown): string {
  * attaches to them (no code property to encode), so without this fallback
  * every channel drop degraded to the generic 操作失败 copy. The two mapped
  * codes are already in the transport whitelist, so no transport change.
+ *
+ * POO-383 review F8: the connection lifecycle messages are covered too —
+ * `Connection lost (…)` / `Connection lost before handshake (…)` /
+ * `Connection timeout after …s` / `Connection closed (…)` all describe a
+ * dropped or never-established channel, so they map onto
+ * CLIENT_DISCONNECTED (the classifier's offline family), NOT the timeout
+ * request code — a lost CONNECTION is not a timed-out REQUEST.
  */
 const RPC_MESSAGE_CODE_PREFIXES: ReadonlyArray<{ prefix: string; code: string }> = [
   { prefix: 'Not connected (', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection lost before handshake', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection lost', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection timeout after', code: 'CLIENT_DISCONNECTED' },
+  { prefix: 'Connection closed (', code: 'CLIENT_DISCONNECTED' },
   { prefix: 'Request timeout (', code: 'CLIENT_REQUEST_TIMEOUT' },
   { prefix: 'Request timeout:', code: 'CLIENT_REQUEST_TIMEOUT' },
 ]

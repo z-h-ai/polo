@@ -109,6 +109,22 @@ const CODE_COPY_OVERRIDES: Record<string, string> = {
   pc_stage_zip_invalid: 'projectContext.errors.stageZipInvalid',
   pc_stage_read_failed: 'projectContext.errors.stageReadFailed',
   pc_stage_write_failed: 'projectContext.errors.stageWriteFailed',
+  // POO-383 review F2: the ~/Downloads flow keeps its own dedicated sentence —
+  // the localSaveFailed class copy names the PROJECT folder, which does not
+  // fit a download that failed at the Downloads-folder boundary.
+  pc_download_failed: 'projectContext.errors.downloadFailed',
+  // POO-383 review F9 (product ruling): codes whose dedicated sentence carries
+  // recovery guidance the classifier's generic class copy would lose. The
+  // classifier keeps folding them (no new classes); only the COPY gets the
+  // specific sentence back. pc_replace_not_uploader is retired (no producer).
+  pc_read_only: 'projectContext.errors.readOnly',
+  pc_validation_error: 'projectContext.errors.validation',
+  VALIDATION_ERROR: 'projectContext.errors.validation',
+  pc_feature_disabled: 'projectContext.errors.featureDisabled',
+  pc_upload_expired: 'projectContext.errors.uploadExpired',
+  pc_upload_not_found: 'projectContext.errors.uploadNotFound',
+  pc_confirmed_required: 'projectContext.errors.confirmedRequired',
+  pc_upload_failed: 'projectContext.errors.uploadFailed',
 }
 
 /** The override key for a specific wire code, when one exists. */

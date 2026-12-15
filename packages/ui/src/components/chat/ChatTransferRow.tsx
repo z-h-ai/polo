@@ -98,7 +98,10 @@ function uploadItemStateCopy(item: ChatTransferRowItem, progressRow: { b?: numbe
 function phaseBadge(item: ChatTransferRowItem, t: (key: string) => string): { label: string; className: string } | null {
   switch (item.phase) {
     case 'processing':
-      return { label: t('projectContext.status.processing'), className: 'bg-info/12 text-info-text' }
+      // POO-383 review F1: the chat transfer row has no capabilities context
+      // (no elapsed seconds) — the parameterized `status.processing` key would
+      // print the raw `{{seconds}}`; use the interpolation-free key.
+      return { label: t('projectContext.status.processingUnknown'), className: 'bg-info/12 text-info-text' }
     case 'failed':
       // 丙卡出入 #2: 处理失败 (NOT the file page's 处理失败，可重试 — the row
       // carries its own retry affordance; a second would repeat).

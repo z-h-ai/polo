@@ -184,7 +184,7 @@ describe('AssetUploadDialog (POO-196)', () => {
     expect(screen.queryByTestId('pc-upload-error')).toBeNull()
   })
 
-  it('an unkeyed wire failure keeps the generic pc_* mapping (the mapper fallback)', async () => {
+  it('a pc_validation_error wire failure reads its DEDICATED validation copy (review F9)', async () => {
     const harness = renderDialog()
     harness.dialogPaths.push(['/tmp/spec.md'])
     harness.fileBodies['/tmp/spec.md'] = utf8('# spec')
@@ -195,9 +195,9 @@ describe('AssetUploadDialog (POO-196)', () => {
     fireEvent.click(screen.getByTestId('pc-upload-submit'))
 
     const error = await screen.findByTestId('pc-upload-error')
-    // POO-383 U5: an unkeyed validation failure lands on the unknown-class
-    // copy (the converged four-class model).
-    expect(error.textContent).toContain(i18n.t('projectContext.failure.unknown.message'))
+    // POO-383 review F9: the dedicated recovery sentence beats the generic
+    // unknown-class copy for this produced code.
+    expect(error.textContent).toContain(i18n.t('projectContext.errors.validation'))
     expect(harness.submissions).toHaveLength(0)
   })
 })

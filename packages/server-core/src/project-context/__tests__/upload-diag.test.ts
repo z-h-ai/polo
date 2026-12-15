@@ -243,3 +243,74 @@ describe('pcUploadFile diag events (POO-255)', () => {
     expect(existsSync(diagPath)).toBe(false)
   })
 })
+
+/**
+ * POO-383 review F3: the thrown `pc_*` code splits by PHASE on the classified
+ * upload failure — a local read problem is the file's (`pc_file_unreadable`),
+ * a transport loss is the network's (`pc_network_unreachable`), and a
+ * server-side PUT rejection stays validation-grade. Four shapes, one code
+ * assertion each.
+ */
+describe('pcUploadFile failure code by phase (POO-383 review F3)', () => {
+  /** Runs one create-mode upload and returns the thrown error's `pc_*` code. */
+  async function failingUploadCode(filePath: string, sizeBytes: number): Promise<string> {
+    try {
+      await pcUploadFile(makeDeps(), makeCtx(), {
+        workspaceId: WORKSPACE_ID,
+        productSpaceId: SPACE_ID,
+        projectId: PROJECT_ID,
+        mode: 'create',
+        filePath,
+        name: 'report.md',
+        tags: [],
+        source: { kind: 'file' },
+        sizeBytes,
+        checksumSha256: CHECKSUM_SHA256,
+      })
+    } catch (error) {
+      return (error as { code?: string }).code ?? ''
+    }
+    throw new Error('expected pcUploadFile to reject')
+  }
+
+  it('a read_file failure (missing local file) → pc_file_unreadable', async () => {
+    pinAdmin(makeGrant(12))
+    const missing = join(tmpdir(), `pc-upload-missing-${Date.now()}.md`)
+    await expect(failingUploadCode(missing, 12)).resolves.toBe('pc_file_unreadable')
+  })
+
+  it('a put_object network_error (fetch TypeError) → pc_network_unreachable', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pc-upload-net-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'report.md')
+    const payload = 'network gone\n'
+    await writeFile(filePath, payload, 'utf8')
+    pinAdmin(makeGrant(Buffer.byteLength(payload)))
+    globalThis.fetch = (async () => { throw new TypeError('fetch failed') }) as unknown as typeof fetch
+    await expect(failingUploadCode(filePath, Buffer.byteLength(payload))).resolves.toBe('pc_network_unreachable')
+  })
+
+  it('a put_object timeout (aborted request) → pc_network_unreachable', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pc-upload-timeout-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'report.md')
+    const payload = 'aborted\n'
+    await writeFile(filePath, payload, 'utf8')
+    pinAdmin(makeGrant(Buffer.byteLength(payload)))
+    globalThis.fetch = (async () => {
+      throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
+    }) as unknown as typeof fetch
+    await expect(failingUploadCode(filePath, Buffer.byteLength(payload))).resolves.toBe('pc_network_unreachable')
+  })
+
+  it('a put_object put_rejected (server refuses the PUT) → pc_validation_error', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pc-upload-rejected-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'report.md')
+    const payload = 'rejected\n'
+    await writeFile(filePath, payload, 'utf8')
+    pinAdmin(makeGrant(Buffer.byteLength(payload)))
+    globalThis.fetch = (async () => new Response('forbidden', { status: 403 })) as unknown as typeof fetch
+    await expect(failingUploadCode(filePath, Buffer.byteLength(payload))).resolves.toBe('pc_validation_error')
+  })
+})
