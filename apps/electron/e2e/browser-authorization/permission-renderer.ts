@@ -1,12 +1,16 @@
-/** Production confirmation component connected to the owned E2E Host RPC. */
+/** Production confirmation component connected to the owned E2E Host RPC.
+ *  POO-378 U8: `?lang=en` renders the production component with en.json so the
+ *  English card can be screenshotted alongside the zh-Hans default. */
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { PermissionRequest } from '../../src/renderer/components/app-shell/input/structured/PermissionRequest';
 import zh from '../../../../packages/shared/src/i18n/locales/zh-Hans.json';
+import en from '../../../../packages/shared/src/i18n/locales/en.json';
+const lang = new URLSearchParams(location.search).get('lang') === 'en' ? 'en' : 'zh-Hans';
 const i18n = createInstance();
-void i18n.use(initReactI18next).init({ lng: 'zh-Hans', resources: { 'zh-Hans': { translation: zh } }, interpolation: { escapeValue: false } });
+void i18n.use(initReactI18next).init({ lng: lang, resources: { 'zh-Hans': { translation: zh }, en: { translation: en } }, interpolation: { escapeValue: false } });
 function Confirmation() {
     const [request, setRequest] = useState<any>();
     useEffect(() => {

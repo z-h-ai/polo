@@ -7,7 +7,7 @@
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
 import { BrowserNavigationBlockedError } from '../browser-navigation-scheme'
-import { BrowserActionNotDispatched } from '@polo-ai/shared/agent/browser-action-authorization'
+import { BrowserActionNotDispatched, isPageChangeRefusal } from '@polo-ai/shared/agent/browser-action-authorization'
 import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../../shared/browser-navigation'
 
 // POO-265 U3b: the overlay capsule texts are i18n-resolved in Main — real
@@ -81,6 +81,7 @@ function createMockWebContents() {
     }),
     getTitle: mock(() => 'Test Page'),
     getURL: mock(() => currentUrl),
+    getZoomFactor: mock(() => 1),
     canGoBack: mock(() => false),
     canGoForward: mock(() => false),
     goBack: mock(() => {}),
@@ -299,6 +300,7 @@ mock.module('../browser-cdp', () => ({
       box: { x: 5, y: 5, width: 20, height: 20 },
       clickPoint: { x: 15, y: 15 },
     }))
+    evaluateExpression = mock(async (_expression: string) => null)
   },
 }))
 
@@ -1805,5 +1807,126 @@ describe('browser wait terminal lifecycle', () => {
       await expect(f.manager.waitFor(f.instance.id, { kind: 'text', value: 'ready', timeoutMs: 100 })).rejects.toThrow('guest execution denied')
       expect((f.manager as any).pendingWaits?.size ?? 0).toBe(0)
     } finally { f.manager.destroyAll() }
+  })
+})
+
+// POO-378 U5: evaluate goes through CDP so page errors carry their original
+// text, and the authorized-action digest ignores volatile display facts.
+describe('POO-378 U5: evaluate error surface and digest display', () => {
+  it('evaluate surfaces the page error with the BROWSER_PAGE_ERROR marker', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('eval-err')
+    const instance = manager.getInstance('eval-err')! as any
+    try {
+      instance.cdp.evaluateExpression = mock(async (expression: string) => {
+        expect(expression).toBe('boom()')
+        throw new Error('[BROWSER_PAGE_ERROR] ReferenceError: boom is not defined')
+      })
+
+      await expect(manager.evaluate('eval-err', 'boom()')).rejects.toThrow('[BROWSER_PAGE_ERROR] ReferenceError: boom is not defined')
+
+      // Rule 14: the page's original error text rides the CDP path — the
+      // legacy executeJavaScript path is not consulted anymore.
+      expect(instance.pageView.webContents.executeJavaScript).not.toHaveBeenCalled()
+    } finally { manager.destroyAll() }
+  })
+
+  it('the authorized-action check ignores display facts', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('auth-display')
+    const instance = manager.getInstance('auth-display')! as any
+    try {
+      const coreFacts = {
+        documentId: 'doc:1',
+        url: 'https://example.com/',
+        frameUrl: 'https://example.com/',
+        connected: true,
+        tag: 'body',
+        role: '',
+        name: '',
+        href: '',
+        inputType: '',
+        formText: '',
+        fields: {},
+        hasInlineMutation: false,
+        zoomFactor: 1,
+        targetId: '42',
+      }
+      let current: Record<string, unknown> = {
+        ...coreFacts,
+        display: { pageTitle: 'Title While Waiting', targetLabel: 'Renamed Control' },
+      }
+      ;(instance as any).cdp = {
+        inspectAction: mock(async () => current),
+        // Run the real guard ordering: the pre-dispatch check, then dispatch.
+        withActionGuard: mock(async (check: () => Promise<void>, dispatch: () => Promise<unknown>, assertCurrent: () => void) => {
+          await check()
+          assertCurrent()
+          return dispatch()
+        }),
+        beforeActionInput: mock(async () => {}),
+      }
+      const facts = {
+        ...coreFacts,
+        browserId: 'auth-display',
+        display: { pageTitle: 'Initial Title', targetLabel: 'Original Label' },
+      }
+
+      // The page title and control label changed while the card waited — the
+      // digest strips display facts, so the action still dispatches.
+      await manager.executeAuthorizedAction(
+        'auth-display',
+        ['navigate', 'https://other.example/'],
+        facts,
+        'navigate',
+        ['https://other.example/'],
+        'a'.repeat(36),
+        Date.now() + 60_000,
+      )
+      expect(instance.pageView.webContents.loadURL).toHaveBeenCalledWith('https://other.example/')
+
+      // A change to a CORE fact still invalidates the check.
+      current = {
+        ...coreFacts,
+        documentId: 'doc:2',
+        display: { pageTitle: 'Initial Title', targetLabel: 'Original Label' },
+      }
+      await expect(manager.executeAuthorizedAction(
+        'auth-display',
+        ['navigate', 'https://other.example/'],
+        facts,
+        'navigate',
+        ['https://other.example/'],
+        'b'.repeat(36),
+        Date.now() + 60_000,
+      )).rejects.toThrow('Browser target changed')
+    } finally { manager.destroyAll() }
+  })
+
+  it('native refusal messages are classified as page change or other', () => {
+    // Contract with shared's isPageChangeRefusal: the verdict strings this
+    // manager emits at the pre-dispatch checks split into page/zoom changes
+    // (settle as page_or_policy_changed, rule 17)…
+    for (const message of [
+      '[BROWSER_PRE_DISPATCH] Browser zoom changed; nothing was executed',
+      '[BROWSER_PRE_DISPATCH] Browser target expired; nothing was executed',
+      '[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed',
+      '[BROWSER_PRE_DISPATCH] Browser click landing target changed; nothing was executed',
+    ]) {
+      expect(isPageChangeRefusal(message)).toBe(true)
+    }
+    // …and permission/lease/binding verdicts, which must NOT produce a
+    // "page changed" notice.
+    for (const message of [
+      '[BROWSER_PRE_DISPATCH] Original native permission expired',
+      '[BROWSER_PRE_DISPATCH] Missing native permission',
+      '[BROWSER_PRE_DISPATCH] Native permission cancelled',
+      '[BROWSER_PRE_DISPATCH] Native permission cancelled; nothing was executed',
+      '[BROWSER_PRE_DISPATCH] Native permission capacity reached',
+      '[BROWSER_PRE_DISPATCH] Browser command binding changed; nothing was executed',
+      '[BROWSER_PRE_DISPATCH] Unsupported authorized command; nothing was executed',
+    ]) {
+      expect(isPageChangeRefusal(message)).toBe(false)
+    }
   })
 })

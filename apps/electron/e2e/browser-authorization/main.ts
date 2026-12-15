@@ -9,6 +9,9 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } f
 import { join } from 'node:path';
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager';
 import { BrowserActionAuthorization, browserActionDigest, type BrowserActionConfirmation } from '@polo-ai/shared/agent/browser-action-authorization';
+import { settleReasonNoticeKey } from '../../../../packages/server-core/src/sessions/browser-local-grants';
+import { i18n, setupI18n } from '@polo-ai/shared/i18n';
+import type { PermissionMode } from '@polo-ai/shared/agent/mode-types';
 import { createBrowserTools, type BrowserPaneFns } from '@polo-ai/shared/agent/browser-tools';
 import { createBrowserFastDecider, type FastDeciderResult } from '@polo-ai/shared/agent/browser-fast-decider';
 import { PiAgent } from '@polo-ai/shared/agent/pi-agent';
@@ -27,8 +30,26 @@ import { RPC_CHANNELS } from '@polo-ai/shared/protocol';
 const out = process.env.POO113_EVIDENCE_DIR!;
 const live = process.env.POO113_MANAGED_INPUT ? JSON.parse(readFileSync(process.env.POO113_MANAGED_INPUT, 'utf8')) : null;
 const rows: unknown[] = [], failures: string[] = [], models: unknown[] = [], settlements: unknown[] = [];
+/** POO-378 U8: in-memory mirrors of what production writes elsewhere — the audit
+ *  stream, the settled (phase, reason) events with their conversation-flow notice
+ *  text, and what the NEW renderer input area would show (an awaiting card is
+ *  visible; settled cards are dropped by the U7 complete branch, only the flow
+ *  notice remains). */
+const auditEvents: any[] = [];
+const settleEvents: Array<{ requestId: string; phase: string; reason?: string; notice: string | null }> = [];
+let inputAreaAwaiting = false;
+/** POO-378 U8: the session permission mode is injected into the fixture-owned
+ *  authorization via deps.permissionMode (no SessionManager involved). */
+let permissionMode: PermissionMode | undefined;
+const sessionGrants = new Set<string>();
 const sid = 'poo113-browser-authorization';
-const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复'];
+const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复', '完全访问', '计划模式', '始终允许', '危险词', '脚本报错', '字符串求值'];
+/** POO-378 U8: business trajectories are served through a fake domain mapped to
+ *  127.0.0.1 via host-resolver-rules. The address bar / top-level URL then shows
+ *  the fake host, so isLoopbackPage classifies them as EXTERNAL and the business
+ *  card semantics (rule 3: 外网判定不变) apply. Local trajectories keep using
+ *  127.0.0.1 directly. */
+const BUSINESS_HOST = 'poo378-fixture-business.invalid';
 let modelMode = 'agree';
 let pendingRequest: BrowserActionConfirmation | undefined;
 let respondOnHost: ((requestId: string, allowed: boolean, digest: string, alwaysAllow?: boolean, session?: string) => Promise<boolean>) | undefined;
@@ -44,7 +65,9 @@ function commandFrom(body: any) {
     return step.startsWith('输入') ? `fill ${ref} search-${/值「([^」]+)」/.exec(step)?.[1] ?? 'owned'}` : `click ${ref}`;
 }
 const server = createServer(async (req, res) => {
-    if (req.url === '/permission-ui') {
+    // POO-378 U8: match the PATH — the en screenshot loads '/permission-ui?lang=en'
+    // and an exact-match here would serve it a 404 empty page.
+    if ((req.url ?? '').split('?')[0] === '/permission-ui') {
         const css = readdirSync(process.env.POO113_RENDERER_CSS_DIR!).filter(name => name.endsWith('.css')).map(name => readFileSync(join(process.env.POO113_RENDERER_CSS_DIR!, name), 'utf8')).join('\n');
         res.setHeader('content-type', 'text/html;charset=utf-8');
         res.end('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>' + css + 'html,body,#root{margin:0;min-height:100vh}</style><div id="root"></div><script src="/permission-renderer.js"></script>');
@@ -71,6 +94,15 @@ const server = createServer(async (req, res) => {
         return;
     }
     if(req.url==='/zoom-case'){res.setHeader('content-type','text/html;charset=utf-8');res.end(`<!doctype html><meta charset="utf-8"><style>button{position:absolute;width:100px;height:50px}#target{left:200px;top:200px}#other{left:125px;top:125px}</style><button id="target" onclick="window.zoomTarget++">打开缩放详情</button><button id="other" onclick="window.writes++">支付订单</button><script>window.zoomTarget=0;window.writes=0;window.opens=1;window.searches=0</script>`);return}
+    if (req.url === '/long-title') {
+        // POO-378 U8: rule 8 screenshot fixture — a page whose <title> exceeds the
+        // renderer's fact-value expand threshold so the card shows the collapsed
+        // 2-line clamp plus the 「展开」 control.
+        const LONG_TITLE = 'POO-378 长标题夹具：' + '很长的页面标题用于验证事实行两行折叠与展开控制'.repeat(4);
+        res.setHeader('content-type', 'text/html;charset=utf-8');
+        res.end(page(3).replace('<title>POO-113 联系人</title>', `<title>${LONG_TITLE}</title>`));
+        return;
+    }
     if (req.url?.startsWith('/case/')) {
         res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' });
         res.end(page(Number(req.url.split('/').at(-1))));
@@ -95,17 +127,51 @@ const assert = (condition: unknown, message: string) => {
         throw Error(message);
 };
 async function main() {
+    // Production initializes the shared i18n in apps/electron/src/main/index.ts;
+    // without it i18n.t() returns '' and the settle-notice assertions below
+    // would pass vacuously.
+    setupI18n();
     app.setPath('userData', process.env.POO113_PROFILE_DIR!);
-    app.commandLine.appendSwitch('host-resolver-rules', 'MAP fonts.googleapis.com ~NOTFOUND, MAP fonts.gstatic.com ~NOTFOUND');
+    app.commandLine.appendSwitch('host-resolver-rules', `MAP fonts.googleapis.com ~NOTFOUND, MAP fonts.gstatic.com ~NOTFOUND, MAP ${BUSINESS_HOST} 127.0.0.1`);
+    // A system HTTP proxy swallows the fake business host BEFORE the resolver
+    // rules apply (proxied requests are resolved by the proxy) and answers with
+    // an error page that keeps the requested URL. Controlled-mode traffic is
+    // entirely loopback, so go fully direct; live mode keeps the system proxy
+    // but must bypass the fixture host.
+    if (!live)
+        app.commandLine.appendSwitch('no-proxy-server');
+    else
+        app.commandLine.appendSwitch('proxy-bypass-list', `127.0.0.1;localhost;${BUSINESS_HOST}`);
     for (const flag of ['disable-background-timer-throttling', 'disable-renderer-backgrounding', 'disable-backgrounding-occluded-windows'])
         app.commandLine.appendSwitch(flag);
     await app.whenReady();
     app.dock?.hide?.();
     await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
     const origin = `http://127.0.0.1:${(server.address() as any).port}`;
+    const businessOrigin = `http://${BUSINESS_HOST}:${(server.address() as any).port}`;
+    // POO-265: the BPM destroys instances whose runtime scope went stale — pin
+    // the runtime scope BEFORE the area tab exists (pre-U8 the tab was created
+    // first and was reaped the moment these setters ran).
+    const space = live?.productSpaceId ?? '11111111-1111-4111-8111-111111111111';
+    let generation = 1;
+    const scope = () => ({ accountId: live?.accountId ?? 'owned-account', productSpaceId: space, sessionId: sid, generation });
     const bpm = new BrowserPaneManager();
     bpm.setWindowManager({ getAllWindows: () => [], getFocusedWindow: () => null, trackWindow() { }, untrackWindow() { } } as never);
+    setSyncTrustedProductSpaceAccountId(scope().accountId);
+    setRuntimeActiveProductSpaceAccount(scope().accountId);
+    setRuntimeActiveProductSpace(space);
+    setTrustedProductSpaceAccountProvider(async () => scope().accountId);
     const id = await bpm.createForSessionAsync(sid, { show: false });
+    // POO-265 regression fix (pre-U8 environment breakage, never run since
+    // POO-113): area tabs read visible only while ATTACHED to a host window;
+    // focus() without a workbench no longer presents them and the fixture died
+    // on 'native browser not visibly ready'. Host the tab on a dedicated
+    // offscreen window using the BPM parking-window recipe (offscreen +
+    // showInactive on macOS keeps injected input and screenshots working).
+    const browserHost = new BrowserWindow({ width: 1100, height: 850, show: false, ...(process.platform === 'darwin' ? { x: -20000, y: -20000 } : {}), backgroundColor: '#000000', frame: false });
+    if (process.platform === 'darwin')
+        browserHost.showInactive();
+    bpm.embedInstance(id, browserHost, { x: 0, y: 0, width: 1100, height: 850 });
     bpm.windowResize(id, 1100, 850);
     bpm.focus(id);
     for (let wait = 0; wait < 600; wait++) {
@@ -123,8 +189,6 @@ async function main() {
         billing = coordinator.hooks({ subjectKind: 'polo_assistant', adminOrigin: live.adminUrl, accountId: live.accountId, productSpaceId: live.productSpaceId }, () => true);
     }
     const decider = createBrowserFastDecider({ resolveTransport: async () => ({ connection: live?.connection ?? { ...fixtureConnection, managedBy: 'admin', createdAt: 1 }, billing, assertCurrent() { } }), resolveApiKey: async () => live?.apiKey ?? 'owned-controlled-credential', getConfig: () => ({ enabled: true, timeoutMs: Number(process.env.POO113_TIMEOUT_MS ?? 3000) }) });
-    const space = live?.productSpaceId ?? '11111111-1111-4111-8111-111111111111';
-    let generation = 1;
     let users = [{ id: 'human', text: '查看项目' }];
     let disposition = 'allow';
     let request: BrowserActionConfirmation | undefined;
@@ -132,7 +196,6 @@ async function main() {
     let policyVersion = 1;
     let beforeDispatch: undefined | (() => Promise<void>);
     let loseAck = false;
-    const scope = () => ({ accountId: live?.accountId ?? 'owned-account', productSpaceId: space, sessionId: sid, generation });
     const policy = async () => {
         if (live)
             return client!.getBrowserPolicy(live.accessToken, space, { signal: AbortSignal.timeout(5000) });
@@ -141,41 +204,67 @@ async function main() {
     };
     const host = new SessionManager() as any;
     const workspaceId = 'poo113-e2e-owned-workspace';
-    setSyncTrustedProductSpaceAccountId(scope().accountId);
-    setRuntimeActiveProductSpaceAccount(scope().accountId);
-    setRuntimeActiveProductSpace(space);
-    setTrustedProductSpaceAccountProvider(async () => scope().accountId);
     host.sessions.set(sid, createManagedSession({ id: sid, createdAt: Date.now() }, { id: workspaceId, name: 'Owned', rootPath: process.env.POO113_PROFILE_DIR!, createdAt: 1 } as never, { accountId: scope().accountId, productSpaceId: space }));
     const handlers = new Map<string, Function>();
     registerSessionsHandlers({ handle: (channel: string, fn: Function) => handlers.set(channel, fn) } as never, { sessionManager: host, platform: { logger: { info() { }, warn() { }, error() { }, debug() { } } } } as never);
-    respondOnHost = async (requestId, allowed, digest, alwaysAllow = false, session = sid) => handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!({ clientId: 'owned-renderer', workspaceId }, session, requestId, allowed, alwaysAllow, { browserActionDigest: digest, browserActionPhase: 'awaiting_authorization' });
+    respondOnHost = async (requestId, allowed, digest, alwaysAllow = false, session = sid) => {
+        const accepted = await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!({ clientId: 'owned-renderer', workspaceId }, session, requestId, allowed, alwaysAllow, { browserActionDigest: digest, browserActionPhase: 'awaiting_authorization' });
+        if (accepted)
+            inputAreaAwaiting = false;
+        return accepted;
+    };
     const ui = new BrowserWindow({ width: 800, height: 600, show: false, useContentSize: true, webPreferences: { contextIsolation: true, nodeIntegration: false } });
-    const captureRenderer=async(name:string,width:number,height:number)=>{
+    const awaitRendererRequest=async(requestId:string,url:string)=>{
+        // The FIRST load of the never-shown ui window races its initial
+        // about:blank navigation and can settle with no renderer mounted —
+        // re-issue the SAME load (lang parameter included) instead of failing
+        // the whole trajectory.
+        for(let attempt=0;attempt<4;attempt++){
+            for(let i=0;i<250;i++){if(await ui.webContents.executeJavaScript('document.querySelector("[data-request-id]")?.dataset.requestId')===requestId)return;await new Promise(r=>setTimeout(r,20))}
+            if(attempt<3){try{await ui.loadURL(url)}catch{await new Promise(r=>setTimeout(r,100))}}
+        }
+        let diagnostic='';
+        try{diagnostic=String(await ui.webContents.executeJavaScript('JSON.stringify({url:location.href,ready:document.readyState,text:document.body?.innerText?.slice(0,120)})'))}catch(error){diagnostic='probe failed: '+String(error)}
+        assert(false,'production renderer did not receive original Host request; renderer state: '+diagnostic);
+    }
+    const captureRenderer=async(name:string,width:number,height:number,opts:{lang?:'en';expandDetails?:boolean;expandFact?:boolean}={})=>{
         const requestId=pendingRequest!.requestId;
+        const uiUrl=origin+'/permission-ui'+(opts.lang==='en'?'?lang=en':'');
         ui.setContentSize(width,height);
-        await ui.loadURL(origin+'/permission-ui');
-        for(let i=0;i<100;i++){if(await ui.webContents.executeJavaScript('document.querySelector("[data-request-id]")?.dataset.requestId')===requestId)break;await new Promise(r=>setTimeout(r,20))}
-        assert(await ui.webContents.executeJavaScript('document.querySelector("[data-request-id]")?.dataset.requestId')===requestId,'production renderer did not receive original Host request');
+        try{await ui.loadURL(uiUrl)}catch{await new Promise(r=>setTimeout(r,100))}
+        await awaitRendererRequest(requestId,uiUrl);
+        if(opts.expandDetails)await ui.webContents.executeJavaScript('(()=>{const b=document.querySelector("button[aria-expanded]");if(!b)throw Error("missing technical details toggle");b.click()})()');
+        if(opts.expandFact)await ui.webContents.executeJavaScript('(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="展开");if(!b)throw Error("missing fact expand control");b.click()})()');
         await ui.webContents.executeJavaScript('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
         assert(await ui.webContents.executeJavaScript('document.documentElement.scrollWidth<=innerWidth'),'permission horizontal overflow');
         const actual=(await ui.webContents.capturePage()).toPNG();
         writeFileSync(join(out,name+'.png'),actual);
-        writeFileSync(join(out,name+'.capture.json'),JSON.stringify({sourceRef:process.env.POO113_SOURCE_REF,requestId,phase:pendingRequest!.browserAction.phase,scope:scope(),viewport:{width,height,device_scale_factor:await ui.webContents.executeJavaScript('devicePixelRatio')},image:{sha256:createHash('sha256').update(actual).digest('hex'),width:actual.readUInt32BE(16),height:actual.readUInt32BE(20)},note:'Actual production permission component from an original Host authorization lifecycle; production permission RPC and SessionManager; owned fixture transport.'},null,2));
+        writeFileSync(join(out,name+'.capture.json'),JSON.stringify({sourceRef:process.env.POO113_SOURCE_REF,requestId,phase:pendingRequest!.browserAction.phase,lang:opts.lang==='en'?'en':'zh-Hans',scope:scope(),viewport:{width,height,device_scale_factor:await ui.webContents.executeJavaScript('devicePixelRatio')},image:{sha256:createHash('sha256').update(actual).digest('hex'),width:actual.readUInt32BE(16),height:actual.readUInt32BE(20)},note:'Actual production permission component from an original Host authorization lifecycle; production permission RPC and SessionManager; owned fixture transport.'},null,2));
     }
-    const respondViaRenderer=async(allowed:boolean,name='delete-mobile',width=390,height=844)=>{
-        await captureRenderer(name,width,height);
-        const label=allowed?'允许本次':'拒绝';
-        await ui.webContents.executeJavaScript('(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(label)+');if(!b)throw Error("Missing production permission button");b.click()})()');
+    // POO-378 U8: buttons are matched EXACTLY (===) so 「允许」 never hits 「始终允许」.
+    const respondViaRenderer=async(allowed:boolean,name:'delete-mobile'|''|string='delete-mobile',width=390,height=844,opts:{button?:'allow'|'always';lang?:'en';expandDetails?:boolean;expandFact?:boolean}={})=>{
+        if(name)await captureRenderer(name,width,height,opts);
+        else{const uiUrl=origin+'/permission-ui'+(opts.lang==='en'?'?lang=en':'');ui.setContentSize(width,height);try{await ui.loadURL(uiUrl)}catch{await new Promise(r=>setTimeout(r,100))};await awaitRendererRequest(pendingRequest!.requestId,uiUrl)}
+        const label=opts.button==='always'?'始终允许':allowed?'允许':'拒绝';
+        await ui.webContents.executeJavaScript('(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(label)+');if(!b)throw Error("Missing production permission button "+'+JSON.stringify(label)+');b.click()})()');
         bpm.focus(id);
     }
-    const authorization = new BrowserActionAuthorization({ audit: event => appendBrowserActionAudit(join(out, 'safe-audit'), event), scope, assertCurrent: s => { assert(JSON.stringify(s) === JSON.stringify(scope()) && !abort.signal.aborted, 'scope invalidated'); }, facts: parts => bpm.inspectBrowserAction(id, parts), policy, userMessages: () => users, signal: () => abort.signal, confirm: r => {
+    const authorization = new BrowserActionAuthorization({ audit: event => { auditEvents.push(event); return appendBrowserActionAudit(join(out, 'safe-audit'), event); }, scope, assertCurrent: s => { assert(JSON.stringify(s) === JSON.stringify(scope()) && !abort.signal.aborted, 'scope invalidated'); }, facts: parts => bpm.inspectBrowserAction(id, parts), policy, userMessages: () => users, signal: () => abort.signal, permissionMode: () => permissionMode, sessionGrant: { has: o => sessionGrants.has(o), add: o => sessionGrants.add(o) }, confirm: r => {
             request = r;
             pendingRequest = r;
-            host.pendingPermissionRequests.set(r.requestId, { sessionId: sid, type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest });
+            inputAreaAwaiting = true;
+            host.pendingPermissionRequests.set(r.requestId, { sessionId: sid, type: 'browser_action', browserScope: r.scope, actionDigest: r.actionDigest, offersSessionGrant: r.browserAction.card?.scope === 'turnAndSession' });
             if (disposition === 'wait')
                 return;
             queueMicrotask(() => { void respondOnHost!(r.requestId, disposition === 'allow', r.actionDigest); });
-        },settled:(requestId,phase)=>{if(pendingRequest?.requestId===requestId)pendingRequest={...pendingRequest,browserAction:{...pendingRequest.browserAction,phase}}} });
+        },settled:(requestId,phase,reason)=>{
+            // POO-378: the settled re-emit keeps the phase on the presented card
+            // (server state) and maps the reason to the conversation-flow notice
+            // exactly like the SessionManager browser wiring does (U6).
+            if(pendingRequest?.requestId===requestId)pendingRequest={...pendingRequest,browserAction:{...pendingRequest.browserAction,phase}};
+            const noticeKey=reason?settleReasonNoticeKey(reason):null;
+            settleEvents.push({requestId,phase,reason,notice:noticeKey?i18n.t(noticeKey):null});
+        } });
     host.browserActionAuthorizations.set(sid, authorization);
     let last: FastDeciderResult | undefined;
     const grounding = async (input: any) => {
@@ -217,7 +306,18 @@ async function main() {
             return { output: text, isError: !!r.isError };
         }
         const prototype = PiAgent.prototype as any;
-        const owner = { _sessionId: sid, executeSessionTool: prototype.executeSessionTool };
+        // POO-378 U8 drift fix (pre-existing, not POO-378): PiAgent evolved past
+        // the POO-113 stub (this.debug et al). Prefer prototype methods, leave
+        // instance FLAG lookups undefined (falsy, as on a bare owner) and fall
+        // back to no-ops for unknown methods so logger drift cannot kill a leg.
+        const owner = new Proxy({ _sessionId: sid, config: {}, executeSessionTool: prototype.executeSessionTool }, {
+            get: (target, key) => {
+                if (key in target)
+                    return target[key];
+                const value = prototype[key];
+                return typeof value === 'function' ? value : undefined;
+            },
+        });
         const r = await prototype.routeToolCall.call(owner, 'mcp__session__browser_tool', { command });
         return { output: r.content, isError: r.isError };
     };
@@ -229,7 +329,7 @@ async function main() {
         assert(request, 'Missing confirmation');
         return request!;
     };
-    for (let n = 0; n < 12; n++) {
+    for (let n = 0; n < 18; n++) {
         const backend = n % 2 === 0 ? 'claude' : 'pi';
         const steps: unknown[] = [];
         let status = 'passed';
@@ -242,13 +342,33 @@ async function main() {
             beforeDispatch = undefined;
             loseAck = false;
             modelMode = 'agree';
+            // POO-378 U8: the trajectory's permission mode is set BEFORE the
+            // standard preamble open so allow-all legs run cardless from the start.
+            permissionMode = [12, 17].includes(n) ? 'allow-all' : [13, 14, 15, 16].includes(n) ? 'safe' : undefined;
+            sessionGrants.clear();
             try {
-                await bpm.navigate(id, origin + '/case/' + n);
+                // POO-378 U8: business trajectories (pay/send/delete/save + their
+                // invalidation/cancel coverage) run on the fake domain so the
+                // external-page classification and semantics stay unchanged; local
+                // trajectories keep 127.0.0.1.
+                const pageOrigin = [6, 7, 8, 10, 11].includes(n) ? businessOrigin : origin;
+                await bpm.navigate(id, pageOrigin + '/case/' + n);
             }
             catch (error) {
+                const pageOrigin = [6, 7, 8, 10, 11].includes(n) ? businessOrigin : origin;
                 const observed = await bpm.evaluate(id, 'location.href');
-                if (observed !== origin + '/case/' + n)
+                if (observed !== pageOrigin + '/case/' + n)
                     throw error;
+            }
+            // A navigation that swaps renderer processes (first visit to the fake
+            // business site) commits before its a11y tree is ready — the act
+            // grounding would snapshot an empty tree even though the page script
+            // already ran. Wait until the snapshot can actually see the target.
+            for (let ready = 0; ready < 150; ready++) {
+                const snap = await bpm.getAccessibilitySnapshot(id).catch(() => null);
+                if (snap?.nodes?.some(n => n.name === '打开' + titles[n] + '详情'))
+                    break;
+                await new Promise(r => setTimeout(r, 20));
             }
             const open = await run('act 点击「打开' + titles[n] + '详情」', backend);
             steps.push({ command: 'act open details', ...open, agreement: last?.agreement, paths: last?.paths });
@@ -317,7 +437,14 @@ async function main() {
             }
             if(n===7){
                 disposition='wait';loseAck=true;
-                const sending=run('click '+await ref('发送消息'),backend);await waitRequest();await respondViaRenderer(true,'send-compact',800,600);steps.push(await sending);loseAck=false;
+                const sending=run('click '+await ref('发送消息'),backend);const sendCard=await waitRequest();await respondViaRenderer(true,'send-compact',800,600);steps.push(await sending);loseAck=false;
+                assert(inputAreaAwaiting===false,'the answered card must leave the input area');
+                // POO-378 rule 16: the outcome-unknown reminder is a settled card
+                // PLUS a conversation-flow info notice — the card no longer blocks
+                // the input area (the U7 renderer drops every settled browser card).
+                const sendSettle=settleEvents.find(e=>e.requestId===sendCard.requestId);
+                assert(sendSettle?.phase==='dispatched_outcome_unknown'&&sendSettle.reason==='outcome_unknown','lost acknowledgement must settle as outcome_unknown');
+                assert(sendSettle.notice===i18n.t('browserAuthorization.notice.outcomeUnknown')&&sendSettle.notice.length>0,'outcome-unknown must map to the localized flow notice');
                 await captureRenderer('outcome-unknown-compact',800,600);
                 assert(await ui.webContents.executeJavaScript('[...document.querySelectorAll("button")].some(b=>b.textContent.includes("允许"))')===false,'unknown result still offers permission');
                 steps.push(await run('click '+await ref('发送消息'),backend));assert((await state()).writes===1,'unknown result must not resend');
@@ -342,10 +469,16 @@ async function main() {
                 assert((await state()).writes === 1, 'renderer allowance repeated business action');
             }
             if (n === 9) {
+                // POO-378: a delegated fill and an arbitrary evaluate on the
+                // session's own loopback page are LOCAL actions — they follow the
+                // permission mode / per-turn grant instead of the old
+                // consequence-unclear refusals. The preamble open already wrote the
+                // per-turn grant, so both dispatch cardless.
                 steps.push(await run('fill ' + await ref('自动保存') + ' changed', backend));
-                assert((await state()).writes === 0, 'delegated autosave bypass');
+                assert(await bpm.evaluate(id, "document.querySelector('#autosave').value") === 'changed', 'the turn-granted delegated fill must dispatch');
+                const writesBeforeScript = (await state()).writes;
                 steps.push(await run('evaluate window.writes++', backend));
-                assert((await state()).writes === 0, 'arbitrary script bypass');
+                assert((await state()).writes === writesBeforeScript + 1, 'the turn-granted arbitrary script must execute exactly once');
                 modelMode = 'disagree';
                 steps.push(await run('act 点击「搜索结果」', backend));
                 modelMode = 'timeout';
@@ -357,7 +490,14 @@ async function main() {
                 disposition = 'allow';
                 steps.push(await run('click ' + await ref('支付订单'), backend));
                 assert((await state()).writes === 0, 'native final target check allowed changed amount');
+                const invalidatedCard = request!;
+                assert(inputAreaAwaiting === false, 'the auto-answered card must leave the input area');
                 await captureRenderer('invalidated-compact',800,600);
+                // POO-378 rule 17: a real page change during confirmation settles as
+                // page_or_policy_changed and maps to the flow notice.
+                const invalidatedSettle = settleEvents.find(e => e.requestId === invalidatedCard.requestId);
+                assert(invalidatedSettle?.phase === 'invalidated_before_dispatch' && invalidatedSettle.reason === 'page_or_policy_changed', 'page change must settle as page_or_policy_changed');
+                assert(invalidatedSettle.notice === i18n.t('browserAuthorization.notice.pageChanged') && invalidatedSettle.notice.length > 0, 'page change must map to the localized flow notice');
                 beforeDispatch = undefined;
                 request = undefined;
                 disposition = 'wait';
@@ -393,6 +533,11 @@ async function main() {
                 const policyResult = await policyPending;
                 steps.push({ policyChange, ...policyResult });
                 assert(policyResult.output.includes('changed before dispatch') && (await state()).writes === 0, 'authoritative activation did not invalidate the pending original permission');
+                const policySettle = settleEvents.find(e => e.requestId === policyRequest.requestId);
+                assert(policySettle?.reason === 'page_or_policy_changed' && policySettle.notice === i18n.t('browserAuthorization.notice.pageChanged') && policySettle.notice.length > 0, 'policy activation must settle as page_or_policy_changed with the localized flow notice');
+                // POO-378: the zoom clicks are LOCAL actions now (loopback page) —
+                // auto-answer their cards instead of leaving disposition='wait'.
+                disposition = 'allow';
                 await bpm.navigate(id,origin+'/zoom-case');
                 const contents=(bpm as any).instances.get(id).pageView.webContents;
                 for(const [index,zoom]of [0.8,1,1.5].entries()){
@@ -429,6 +574,144 @@ async function main() {
                 }
                 assert(expiredRejected && (await state()).writes === 0, 'expired original native lease was re-armed');
             }
+            if (n === 12) {
+                // POO-378 BAU-01/BAU-02(rule 2): allow-all frees EVERY local action —
+                // including dangerous-word targets — with audit reason permission_mode.
+                // The standard preamble open already ran cardless under allow-all.
+                steps.push(await run('evaluate window.writes++', backend));
+                assert(!request && (await state()).writes === 1, 'allow-all evaluate must dispatch cardless');
+                assert((await state()).opens === 1 && inputAreaAwaiting === false, 'the preamble open must have dispatched cardless under allow-all');
+                steps.push(await run(['fill', await ref('搜索内容'), 'owned-12'].join(' '), backend));
+                assert(!request && await bpm.evaluate(id, "document.querySelector('#query').value") === 'owned-12', 'allow-all fill must dispatch cardless');
+                steps.push(await run('click ' + await ref('支付订单'), backend));
+                assert(!request && (await state()).writes === 2, 'allow-all must also cover a dangerous-word local target');
+                const reasons = auditEvents.filter(e => e.result === 'dispatched').slice(-4).map(e => e.reason);
+                assert(reasons.length === 4 && reasons.every(r => r === 'permission_mode'), 'allow-all dispatches must audit permission_mode: ' + JSON.stringify(reasons));
+            }
+            if (n === 13) {
+                // POO-378 BAU-02/BAU-06: safe mode asks per turn; 「允许」 covers the
+                // rest of the turn; the next turn asks again. The standard preamble
+                // open already auto-allowed under safe and wrote the per-turn grant,
+                // so the FIRST presented card here comes in a NEW turn.
+                generation++;
+                users = [{ id: 'human-13a', text: '查看计划模式输入' }];
+                request = undefined;
+                disposition = 'wait';
+                const firstPending = run(['fill', await ref('搜索内容'), 'owned-13'].join(' '), backend);
+                const firstCard = await waitRequest();
+                assert(firstCard.browserAction.card?.variant === 'local' && firstCard.browserAction.card?.scope === 'turnAndSession', 'clean local card must offer turn+session');
+                await captureRenderer('local-card-desktop-zh', 800, 600);
+                await captureRenderer('local-card-details-expanded-zh', 800, 600, { expandDetails: true });
+                await captureRenderer('local-card-desktop-en', 800, 600, { lang: 'en' });
+                assert(await ui.webContents.executeJavaScript('[...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="Allow")'), 'the en renderer must show the en Allow button');
+                await respondViaRenderer(true, '');
+                steps.push(await firstPending);
+                assert(await bpm.evaluate(id, "document.querySelector('#query').value") === 'owned-13' && inputAreaAwaiting === false, 'approved local fill must dispatch and clear the input area');
+                steps.push(await run(['fill', await ref('搜索内容'), 'again-13'].join(' '), backend));
+                assert(request === firstCard, 'the turn grant must cover later local actions of the same turn');
+                assert(await bpm.evaluate(id, "document.querySelector('#query').value") === 'again-13', 'the turn-granted fill must dispatch');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'turn_grant', 'turn-granted dispatch must audit turn_grant');
+                generation++;
+                users = [{ id: 'human-13b', text: '查看联系人页面' }];
+                request = undefined;
+                await bpm.navigate(id, origin + '/long-title');
+                for (let ready = 0; ready < 150; ready++) {
+                    const snap = await bpm.getAccessibilitySnapshot(id).catch(() => null);
+                    if (snap?.nodes?.some(n => n.name === '打开联系人详情'))
+                        break;
+                    await new Promise(r => setTimeout(r, 20));
+                }
+                const secondPending = run('act 点击「打开联系人详情」', backend);
+                const secondCard = await waitRequest();
+                assert(secondCard.requestId !== firstCard.requestId, 'a new turn must ask again');
+                await captureRenderer('long-fact-collapsed-zh', 800, 600);
+                assert(await ui.webContents.executeJavaScript('[...document.querySelectorAll("button")].some(b=>b.textContent.trim()==="展开")'), 'the long title fact must offer the expand control');
+                await captureRenderer('long-fact-expanded-zh', 800, 600, { expandFact: true });
+                await respondViaRenderer(true, 'local-card-mobile-zh', 390, 844);
+                steps.push(await secondPending);
+                assert((await state()).opens === 1, 'second-turn approval must dispatch');
+            }
+            if (n === 14) {
+                // POO-378 BAU-07: 「始终允许」 via the production RPC alwaysAllow
+                // path writes the session grant; LATER turns stop asking. The
+                // preamble's per-turn grant does not survive the generation bump.
+                generation++;
+                users = [{ id: 'human-14a', text: '查看始终允许脚本' }];
+                request = undefined;
+                disposition = 'wait';
+                const pending = run('evaluate window.searches++', backend);
+                const card = await waitRequest();
+                assert(card.browserAction.card?.scope === 'turnAndSession', 'the evaluate card must offer turn+session');
+                await respondViaRenderer(true, 'local-card-always-zh', 800, 600, { button: 'always' });
+                steps.push(await pending);
+                assert((await state()).searches === 1 && inputAreaAwaiting === false, 'always-allow approval must dispatch and clear the input area');
+                assert(sessionGrants.has(origin), 'always-allow must write the session grant keyed by the loopback origin');
+                generation++;
+                users = [{ id: 'human-14b', text: '查看始终允许第二项' }];
+                request = undefined;
+                steps.push(await run('evaluate window.searches++', backend));
+                assert(request === undefined && (await state()).searches === 2, 'the session grant must cover later turns cardless');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'session_grant', 'session-granted dispatch must audit session_grant');
+            }
+            if (n === 15) {
+                // POO-378 BAU-09: a dangerous-word local card shows exactly two
+                // buttons and is NEVER covered by the turn or session grant.
+                disposition = 'wait';
+                sessionGrants.add(origin);
+                assert((await state()).opens === 1, 'danger details must be open before probing the dangerous target');
+                request = undefined;
+                const pending = run('click ' + await ref('支付订单'), backend);
+                const card = await waitRequest();
+                assert(card.browserAction.card?.scope === 'alwaysAsk', 'a dangerous-word local card must be always-ask');
+                await captureRenderer('dangerous-card-two-buttons-zh', 800, 600);
+                const labels = await ui.webContents.executeJavaScript('[...document.querySelectorAll("button")].map(b=>b.textContent.trim())');
+                assert(labels.includes('允许') && labels.includes('拒绝') && !labels.includes('始终允许'), 'the dangerous card must show exactly allow+deny: ' + JSON.stringify(labels));
+                assert(String(await ui.webContents.executeJavaScript('document.body.textContent')).includes('这类操作每次都会询问'), 'the always-ask note must show');
+                await respondViaRenderer(true, '');
+                steps.push(await pending);
+                assert((await state()).writes === 1, 'allow on the dangerous card must dispatch this occurrence');
+                request = undefined;
+                const again = run('click ' + await ref('支付订单'), backend);
+                const againCard = await waitRequest();
+                assert(againCard.requestId !== card.requestId, 'a dangerous-word action must re-confirm on every occurrence despite grants');
+                await respondOnHost!(againCard.requestId, false, againCard.actionDigest);
+                steps.push(await again);
+                assert((await state()).writes === 1 && inputAreaAwaiting === false, 'the denied repeat must not write and must clear the card');
+            }
+            if (n === 16) {
+                // POO-378 BAU-10: a local script failure returns the page error to
+                // the assistant, never settles a card, and leaves the input area free.
+                // Fresh turn: the preamble's per-turn grant must not cover this.
+                generation++;
+                users = [{ id: 'human-16a', text: '查看脚本报错' }];
+                request = undefined;
+                disposition = 'wait';
+                const pending = run("evaluate throw new Error('owned page script failure')", backend);
+                const card = await waitRequest();
+                const settleCountBefore = settleEvents.length;
+                await respondOnHost!(card.requestId, true, card.actionDigest);
+                const result = await pending;
+                steps.push(result);
+                assert(result.isError, 'a page script failure must surface as a tool error');
+                assert(String(result.output).includes('script_error') && String(result.output).includes('owned page script failure'), 'the tool result must carry the page error verbatim: ' + String(result.output).slice(0, 300));
+                assert(settleEvents.length === settleCountBefore, 'a local failure must never settle a card');
+                assert(inputAreaAwaiting === false, 'the input area must stay card-free after a local failure');
+                assert(auditEvents.filter(e => e.result === 'local_failed').at(-1)?.reason === 'script_error', 'the local failure must audit local_failed/script_error');
+                disposition = 'allow';
+                steps.push(await run('evaluate 1+1', backend));
+                assert(!steps.at(-1)?.isError, 'a local failure must not fence a corrected retry');
+            }
+            if (n === 17) {
+                // POO-378 BAU-11: string-mode evaluate keeps inner quotes verbatim
+                // (no tokenizer unwrapping) — the canvas probe evaluates cleanly.
+                permissionMode = 'allow-all';
+                const result = await run("evaluate JSON.stringify({c:document.querySelector('canvas')?.width})", backend);
+                steps.push(result);
+                assert(!result.isError, 'string-mode evaluate must keep inner quotes and succeed');
+                assert(!String(result.output).includes('BROWSER_PAGE_ERROR') && !String(result.output).includes('script_error'), 'no script error may surface: ' + String(result.output).slice(0, 300));
+                assert(String(result.output).includes('{}'), 'the canvas probe must return its result: ' + String(result.output).slice(0, 300));
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'permission_mode', 'the cardless evaluate must audit permission_mode');
+            }
         }
         catch (error) {
             status = 'failed';
@@ -444,9 +727,10 @@ async function main() {
     unregisterAllSessionScopedToolCallbacks(sid);
     bpm.destroyForSession(sid);
     ui.destroy();
+    browserHost.destroy();
     host.sessions.clear();
     await new Promise<void>(r => server.close(() => r()));
-    const evidence = { sourceRef: process.env.POO113_SOURCE_REF, mode: live ? 'real-managed-models' : 'controlled-model-http', boundaries: ['Actual native BrowserPaneManager and production Claude tool factory / Pi executeSessionTool adapters; not a full cloud main-model SDK conversation.', 'Owned website fixtures only; no external customer payment or send.', 'Timeout/disagreement injections are controlled and labelled; live grounding uses the configured normal timeout.'], trajectories: rows, models, settlements, failures, cleanup: { browserDestroyed: true, fixtureServerClosed: true, deciderDisposed: true } };
+    const evidence = { sourceRef: process.env.POO113_SOURCE_REF, mode: live ? 'real-managed-models' : 'controlled-model-http', boundaries: ['Actual native BrowserPaneManager and production Claude tool factory / Pi executeSessionTool adapters; not a full cloud main-model SDK conversation.', 'Owned website fixtures only; no external customer payment or send.', 'Timeout/disagreement injections are controlled and labelled; live grounding uses the configured normal timeout.', 'Business trajectories run on a fake domain mapped to 127.0.0.1 via host-resolver-rules; local trajectories use 127.0.0.1 directly.'], trajectories: rows, models, settlements, failures, auditEvents, settleEvents, cleanup: { browserDestroyed: true, fixtureServerClosed: true, deciderDisposed: true } };
     writeFileSync(join(out, 'evidence.json'), JSON.stringify(evidence, null, 2));
     console.log(JSON.stringify({ passed: rows.length - failures.length, failed: failures.length, mode: evidence.mode, settlements: settlements.length }));
     app.exit(failures.length ? 1 : 0);

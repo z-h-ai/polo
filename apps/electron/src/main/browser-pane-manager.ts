@@ -11,7 +11,7 @@
  *    automation support.
  */
 
-import {browserActionDigest, BrowserActionNotDispatched, type BrowserActionFacts} from '@polo-ai/shared/agent/browser-action-authorization'
+import {BrowserActionNotDispatched, digestFacts, type BrowserActionFacts} from '@polo-ai/shared/agent/browser-action-authorization'
 import type { AgentBrowserControlCommand, AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import { join, parse as parsePath } from 'path'
 import { pathToFileURL } from 'node:url'
@@ -3279,7 +3279,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     const check=async(point?:{x:number;y:number})=>{
       let current:BrowserActionFacts
       try{current=await this.inspectBrowserAction(id,parts)}catch{throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target expired; nothing was executed')}
-      if(browserActionDigest(current)!==browserActionDigest(facts))throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+      if(digestFacts(current)!==digestFacts(facts))throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
       if(point){
         let matches=false
         try{matches=!!facts.targetId&&await instance.cdp.actionPointMatches(facts.targetId,point.x,point.y)}catch{/* No page input was sent; an unresolvable landing point is a stale target. */}
@@ -4215,7 +4215,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   async evaluate(id: string, expression: string): Promise<unknown> {
     const instance = this.requireAliveInstance(id)
-    return instance.pageView.webContents.executeJavaScript(expression)
+    // POO-378 rule 14: CDP Runtime.evaluate so page-thrown errors come back
+    // with their original text ([BROWSER_PAGE_ERROR]) instead of Electron's
+    // generic "Script failed to execute" message.
+    return instance.cdp.evaluateExpression(expression)
   }
 
   async detectSecurityChallenge(id: string): Promise<{ detected: boolean; provider: string; signals: string[] }> {

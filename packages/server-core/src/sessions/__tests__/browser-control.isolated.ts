@@ -749,6 +749,32 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
     expect(await second).toBe('dispatched-ok')
   })
 
+  it('takeover and stop cancel the pending card without clearing session grants', async () => {
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+    const { authorization, confirmations } = makeAuthorization()
+    manager.browserActionAuthorizations.set(managed.id, authorization)
+    // POO-378 rule 10: a 「始终允许」 grant this session earned earlier.
+    const grants = manager.browserLocalSessionGrants
+    grants.add(managed.id, 'http://127.0.0.1:5173')
+
+    const first = authorization.perform(['pay', '支付订单 #1'], async () => 'ok')
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(1) // the pending confirmation card
+
+    // Takeover and stop both cancel the pending card (denial)…
+    manager.setBrowserControl(managed.id, 'taken_over')
+    await expect(first).rejects.toThrow('denied or cancelled before dispatch')
+    manager.setBrowserControl(managed.id, 'stopped')
+    // …but neither transition touches the session grant (only session
+    // deletion, via clearPendingPermissionRequestsForSession, clears it).
+    expect(grants.has(managed.id, 'http://127.0.0.1:5173')).toBe(true)
+
+    manager.clearPendingPermissionRequestsForSession(managed.id)
+    expect(grants.has(managed.id, 'http://127.0.0.1:5173')).toBe(false)
+  })
+
   it('stop during an in-flight APPROVED dispatch: truthful audit, no phantom outcome, retry after hand-back pops a NEW card (r1 M3)', async () => {
     const manager = new SessionManager() as any
     const managed = makeManaged()

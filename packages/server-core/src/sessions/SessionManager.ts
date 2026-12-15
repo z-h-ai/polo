@@ -15,6 +15,9 @@ import { inferToolResultError } from './tool-result-error'
 import { retryWhileBrowserPageStarting } from './browser-page-startup'
 import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
+// POO-378 U6: session-scoped "always allow" grants + the pure wiring helpers
+// (settled-reason notice, unattended guard, permission-mode resolution).
+import { BrowserLocalSessionGrants, requiresInteractiveConfirmation, resolveBrowserPermissionMode, settleReasonNoticeKey } from './browser-local-grants'
 import {
   gateBrowserControlFn,
   gateBrowserPaneFns,
@@ -100,6 +103,7 @@ import { existsSync, unlinkSync } from 'fs'
 import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
+import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
 import { fingerprintOwnerToken, getSessionScopedToolCallbacks, getSessionScopedToolCallbackGuard, getSessionScopedToolCallbackLease, unregisterSessionScopedToolCallbacksIf, unregisterSessionScopedToolCallbacksIfOwner, unregisterSessionScopedToolGuardIf, type SessionScopedToolCallbackLease, type SessionScopedToolCallbackGuard } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
 import { HostActionConfirmationGate } from '@polo-ai/shared/agent/assistant-host-tools'
 import {
@@ -2847,12 +2851,20 @@ export class SessionManager implements ISessionManager {
   private pendingCredentialResolvers: Map<string, (response: import('@polo-ai/shared/protocol').CredentialResponse) => void> = new Map()
   // Permission request metadata tracking (keyed by requestId)
   private browserActionAuthorizations = new Map<string, BrowserActionAuthorization>()
+  // POO-378 rule 10: session-scoped "always allow" loopback origins. The
+  // authorization instances are rebuilt every turn, so the grants live HERE —
+  // in-memory, surviving per-turn rebuilds, cleared with the session.
+  private readonly browserLocalSessionGrants = new BrowserLocalSessionGrants()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
     type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access'
     browserScope?: BrowserActionScope
     actionDigest?: string
     commandHash?: string
+    /** POO-378 rule 10/12: the browser card offered 「始终允许」 (clean local
+     *  card, scope 'turnAndSession'); only such a card may pass an
+     *  alwaysAllow response through to the authorization. */
+    offersSessionGrant?: boolean
   }> = new Map()
   // POO-286: first-publish confirmation gates (one per session; the gate holds
   // its pending requests by requestId, so parallel publish calls are safe).
@@ -3611,6 +3623,11 @@ export class SessionManager implements ISessionManager {
   private clearPendingPermissionRequestsForSession(sessionId: string): void {
     this.browserActionAuthorizations.get(sessionId)?.cancel()
     this.browserActionAuthorizations.delete(sessionId)
+    // POO-378 rule 10: 「始终允许」 grants die with the session. User
+    // takeover/stop intentionally does NOT clear them (browser-control
+    // isolated test pins this) — the authorization cancel() there only
+    // retires the pending card.
+    this.browserLocalSessionGrants.clear(sessionId)
     // POO-286: a destroyed session denies every pending publish confirmation.
     this.assistantPublishConfirmations.get(sessionId)?.cancel()
     this.assistantPublishConfirmations.delete(sessionId)
@@ -8191,18 +8208,38 @@ export class SessionManager implements ISessionManager {
           },
           signal: () => managed.browserFastAbortController?.signal,
           userMessages: () => ['desktop','messaging'].includes(managed.activeTurnSource ?? '') ? managed.messages.filter(m => m.role === 'user' && !m.isQueued && !managed.messageQueue.some(queued=>queued.messageId===m.id)).slice(-1).map(m => ({id:m.id,text:m.content})) : [],
+          // POO-378 rule 1: the permission mode is read fresh on every
+          // perform() entry — the managed in-memory mirror first, the shared
+          // mode store as fallback; undefined (fail-safe) keeps asking.
+          permissionMode: () => resolveBrowserPermissionMode(managed.permissionMode, sid, getPermissionMode),
+          // POO-378 rule 10: session-scoped 「始终允许」 grants, hosted outside
+          // the per-turn authorization instance and written only by the
+          // authorization layer after an alwaysAllow approval.
+          sessionGrant: {
+            has: origin => this.browserLocalSessionGrants.has(sid, origin),
+            add: origin => this.browserLocalSessionGrants.add(sid, origin),
+          },
           confirm: request => {
             assertBrowserScope(request.scope)
-            if (managed.activeTurnSource !== 'desktop' || managed.hidden) throw new Error('Browser action requires an interactive user confirmation')
+            // POO-378 rule 4 (guard extracted to browser-local-grants.ts, behavior unchanged): an
+            // unattended turn has no interactive user to press the card.
+            if (requiresInteractiveConfirmation(managed.activeTurnSource, managed.hidden)) throw new Error('Browser action requires an interactive user confirmation')
             presentations.set(request.requestId, request)
-            this.pendingPermissionRequests.set(request.requestId, {sessionId:sid,type:'browser_action',browserScope:request.scope,actionDigest:request.actionDigest})
+            this.pendingPermissionRequests.set(request.requestId, {sessionId:sid,type:'browser_action',browserScope:request.scope,actionDigest:request.actionDigest,offersSessionGrant:request.browserAction.card?.scope==='turnAndSession'})
             this.sendEvent({type:'permission_request',sessionId:sid,request:{requestId:request.requestId,sessionId:sid,toolName:'browser_tool',type:'browser_action',description:request.description,browserAction:request.browserAction}},managed.workspace.id)
           },
-          settled: (requestId, phase) => {
+          settled: (requestId, phase, reason) => {
             const request = presentations.get(requestId)
             if (!request) return
             try { assertBrowserScope(request.scope) } catch { return }
+            // POO-286 compatibility: the settled card is RESENT with its phase
+            // so old renderers retire it instead of blocking the input area.
             this.sendEvent({type:'permission_request',sessionId:sid,request:{requestId,sessionId:sid,toolName:'browser_tool',type:'browser_action',description:i18n.t(phase === 'dispatched_outcome_unknown' ? 'browserAuthorization.outcomeDescription' : 'browserAuthorization.invalidatedDescription'),browserAction:{...request.browserAction,phase}}},managed.workspace.id)
+            // POO-378 rules 16/17: the post-hoc notice goes into the
+            // conversation flow as a transient info (not a card). Only the
+            // three actionable reasons notify; abort/native refusal stay silent.
+            const noticeKey = settleReasonNoticeKey(reason)
+            if (noticeKey) this.sendEvent({type:'info',sessionId:sid,message:i18n.t(noticeKey),level:'warning'},managed.workspace.id)
           },
           closed: requestId => { this.pendingPermissionRequests.delete(requestId); presentations.delete(requestId) },
         })
@@ -13160,9 +13197,19 @@ export class SessionManager implements ISessionManager {
     const browserMeta = this.pendingPermissionRequests.get(requestId)
     if (browserMeta?.type === 'browser_action' || requestId.startsWith('browser-action-')) {
       if (!browserMeta || browserMeta.sessionId !== sessionId || !browserMeta.browserScope
-        || alwaysAllow || options?.rememberForMinutes !== undefined
+        || options?.rememberForMinutes !== undefined
         || options?.browserActionDigest !== browserMeta.actionDigest) return false
-      const accepted = this.browserActionAuthorizations.get(sessionId)?.resolve(requestId,browserMeta.browserScope,{allowed,alwaysAllow:false,actionDigest:options!.browserActionDigest!}) ?? false
+      // POO-378 rules 10/12: an alwaysAllow response only passes through for
+      // an APPROVAL on a card that OFFERED the session grant (clean local
+      // card, scope 'turnAndSession'). The authorization's resolve() re-checks
+      // offersSessionGrant — double gate; deny, dangerous-word and business
+      // cards keep the old outright rejection. The grant itself is written by
+      // the shared layer (deps.sessionGrant.add after resolve accepts) — the
+      // host does NOT write it here.
+      const sessionGrantOffered = browserMeta.offersSessionGrant === true
+      const passAlwaysAllow = alwaysAllow === true && sessionGrantOffered && allowed === true
+      if (alwaysAllow === true && !passAlwaysAllow) return false
+      const accepted = this.browserActionAuthorizations.get(sessionId)?.resolve(requestId,browserMeta.browserScope,{allowed,alwaysAllow:passAlwaysAllow,actionDigest:options!.browserActionDigest!}) ?? false
       if (accepted) this.pendingPermissionRequests.delete(requestId)
       return accepted
     }

@@ -1,6 +1,11 @@
 import { i18n } from '../i18n';
 import { createHash, randomUUID } from 'node:crypto';
 import { browserPolicyResponseSchema, type BrowserPolicyResponse } from '../admin/browser-policy-contract';
+// POO-378 review P1-A: the card and the danger-word match read the SAME
+// parameter values the dispatch handlers parse — no second parser.
+import { fillInputValue, keyStroke, selectInputValue, typedInputText } from './browser-tool-runtime.ts';
+import type { PermissionMode } from './mode-types';
+import type { BrowserActionCard, BrowserActionMain } from '@polo-ai/core/types';
 export interface BrowserActionFacts {
     browserId: string;
     documentId: string;
@@ -18,6 +23,9 @@ export interface BrowserActionFacts {
     targetId?: string;
     zoomFactor?: number;
     incomplete?: boolean;
+    /** POO-378 rule 7/8: display-only probes (top-level page title, control
+     *  display label). Volatile page text — NEVER part of the action digest. */
+    display?: { pageTitle?: string; targetLabel?: string };
 }
 export interface BrowserActionScope {
     accountId: string;
@@ -39,6 +47,9 @@ export interface BrowserActionPresentation {
         string
     ]>;
     actionDigest: string;
+    /** POO-378: structured card for the new renderer layout. `fields` stays
+     *  byte-identical for legacy renderers; `card` is absent from old servers. */
+    card?: BrowserActionCard;
 }
 export interface BrowserActionConfirmation {
     requestId: string;
@@ -73,8 +84,22 @@ export interface BrowserActionDecision {
     allowed: boolean;
     alwaysAllow?: boolean;
     actionDigest: string;
+    /** POO-378: who produced this decision. An explicit user denial is named as
+     *  such in the error; timeout, abort and broker cancel stay neutral. */
+    reason?: 'user' | 'timeout' | 'aborted' | 'cancelled';
 }
+/** POO-378 rule 16/17: why a presented card was settled — the host maps these
+ *  to post-hoc notices in the conversation flow. */
+export type BrowserActionSettleReason = 'timeout' | 'aborted' | 'page_or_policy_changed' | 'native_refused' | 'outcome_unknown';
 export const browserActionDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+/** POO-378: the action digest excludes display-only facts (`display`). Titles
+ *  and labels change while a card waits (unread counts, clocks) and would
+ *  invalidate cards spuriously. Key order of the remaining fields is kept, so
+ *  digests of display-less facts are byte-identical to the pre-POO-378 values. */
+export const digestFacts = (facts: BrowserActionFacts): string => {
+    const { display: _display, ...rest } = facts;
+    return browserActionDigest(rest);
+};
 const CORE_DANGER = /(保存|删除|移除|提交|支付|付款|购买|下单|发送|转账|注销|\b(?:save|delete|remove|submit|pay|payment|checkout|purchase|buy|send|transfer|logout)\b)/i;
 const ORDINARY_TARGET = /(打开|详情|展开|折叠|搜索|查找|筛选|下一页|上一页|帮助|\b(?:open|details|expand|collapse|search|filter|next page|previous page|help)\b)/i;
 const NEGATED_OR_CONDITIONAL = /(不要|不许|禁止|别|仅查看|只看|先问|先确认|如果|除非|\b(?:not|don't|never|only view|ask first|if|unless)\b)/i;
@@ -105,6 +130,30 @@ function isLoopbackPage(facts: BrowserActionFacts): boolean {
 function actionText(parts: string[], facts: BrowserActionFacts): string {
     const label = facts.name + ' ' + facts.href;
     return label + ' ' + facts.formText + ' ' + parts.slice(1).join(' ');
+}
+/** POO-378 rule 12 (narrowed local danger matching): on a LOOPBACK page the
+ *  dangerous-word match text is the target label plus the typed input content
+ *  (fill/type/select/paste arguments) ONLY, parsed by the runtime's own views
+ *  so multi-token values participate in full (review P1-A — `fill @e1 please
+ *  pay now` matches 支付 again). Form text, hrefs and the evaluate script body
+ *  no longer count — script bodies containing remove/save substrings are the
+ *  norm and the page body is not what this action is about (plan derivation 3).
+ *  External-page classification keeps using actionText(). */
+function localDangerText(parts: string[], facts: BrowserActionFacts): string {
+    const verb = parts[0]?.toLowerCase() ?? '';
+    // Review P1-B: without a concrete target (@eN ref / click-at hit),
+    // inspectAction falls back to document.activeElement || document.body —
+    // facts.name is then the PAGE BODY (first 500 chars). A page-level target
+    // drops only the TARGET text from the match; the typed input content
+    // still counts (rule 12: target text OR input content must never be
+    // covered by a grant — review2 blocking). For evaluate the name never
+    // counts and there is no input content, so the match text stays empty.
+    const pageLevelTarget = verb === 'evaluate' || facts.tag === 'body' || facts.tag === 'html';
+    const value = verb === 'fill' ? fillInputValue(parts)
+        : verb === 'select' ? selectInputValue(parts)
+            : verb === 'type' || verb === 'paste' ? typedInputText(parts)
+                : '';
+    return ((pageLevelTarget ? '' : facts.name + ' ') + value).trim();
 }
 function hitsConfiguredDanger(text: string, policy: BrowserPolicyResponse): boolean {
     return policy.policy.dangerousWords.some(word => text.toLowerCase().includes(word.toLowerCase()));
@@ -206,6 +255,110 @@ function originalAuthority(kind: Kind, facts: BrowserActionFacts, messages: Brow
         return REQUIRED_FIELDS[kind].every(key => parsed[key] !== undefined && (key === 'amount' ? canonicalAmount(facts.fields[key]!) === canonicalAmount(parsed[key]!) : key === 'currency' ? facts.fields[key]!.toUpperCase() === parsed[key] : facts.fields[key] === parsed[key]));
     });
 }
+const CARD_MODIFIER_ORDER = ['control', 'alt', 'shift', 'meta'] as const;
+const canonicalModifiers = (values: string[]): string[] => CARD_MODIFIER_ORDER.filter(mod => values.some(value => value.toLowerCase() === mod));
+/** POO-378 rule 6: the structured main sentence is derived by the host from the
+ *  command and the page's real target — model and page cannot rewrite it.
+ *  Values come from the runtime's parameter views so the sentence matches what
+ *  is actually dispatched (review P1-A: multi-token fill/select values, `key`
+ *  modifiers from the single `+`-joined token). */
+function localCardMain(parts: string[], facts: BrowserActionFacts): BrowserActionMain {
+    const verb = parts[0]?.toLowerCase() ?? '';
+    // Review P1-B: a page-level target has no element text — facts.name is the
+    // page body and must never appear in the main sentence. click falls back to
+    // the position variant, fill to the unnamed variant; select stays
+    // `{key:'select', target:''}` and the renderer swaps to selectUnnamed.
+    const pageLevelTarget = facts.tag === 'body' || facts.tag === 'html';
+    const target = pageLevelTarget ? '' : facts.display?.targetLabel || facts.name;
+    if (verb === 'click' || verb === 'click-at')
+        return target ? { key: 'click', target } : { key: 'clickPosition' };
+    if (verb === 'fill') {
+        const value = fillInputValue(parts);
+        return target ? { key: 'fill', target, value } : { key: 'fillUnnamed', value };
+    }
+    if (verb === 'type')
+        return { key: 'type', value: typedInputText(parts) };
+    if (verb === 'select')
+        return { key: 'select', target, value: selectInputValue(parts) };
+    if (verb === 'paste')
+        return { key: 'paste' };
+    if (verb === 'key') {
+        // Review P1-A: the dispatcher reads modifiers from parts[2] as one
+        // `+`-joined token (`key s control+shift`), not from parts[2..].
+        const stroke = keyStroke(parts);
+        const modifiers = canonicalModifiers(stroke.modifiers);
+        return modifiers.length ? { key: 'key', value: stroke.key, modifiers } : { key: 'key', value: stroke.key };
+    }
+    return { key: 'evaluate' };
+}
+function businessCardMain(kind: Kind, facts: BrowserActionFacts): BrowserActionMain {
+    if (kind === 'pay')
+        return { key: 'pay', amount: facts.fields.amount ?? '', currency: facts.fields.currency ?? '' };
+    if (kind === 'send')
+        return { key: 'send', recipient: facts.fields.recipient ?? '' };
+    if (kind === 'delete')
+        return { key: 'delete', object: facts.fields.objectId ?? '' };
+    if (kind === 'save')
+        return { key: 'save', object: facts.fields.objectId ?? '' };
+    // ordinary/unknown never present a card; unreachable on presentation paths.
+    throw Error('Browser action kind shows no confirmation card');
+}
+/** POO-378 rule 7/18: the fact rows. Local pages show site (host:port), title
+ *  (when known), the target label only when the main sentence omits it, and the
+ *  frame source for cross-origin frames. Business pages show the rule 18 rows
+ *  plus the domain; amounts stay in the main sentence. */
+function cardFactRows(kind: Kind, facts: BrowserActionFacts, main: BrowserActionMain): Array<{ key: string; label?: string; value: string }> {
+    const rows: Array<{ key: string; label?: string; value: string }> = [];
+    if (kind === 'local') {
+        rows.push({ key: 'site', value: new URL(facts.url).host });
+        if (facts.display?.pageTitle)
+            rows.push({ key: 'title', value: facts.display.pageTitle });
+        // Page-level (evaluate) and focus/position-level actions (type, key,
+        // paste, clickPosition) do not name the target in their main sentence —
+        // the label joins the fact row when it is known. A PAGE-LEVEL target
+        // (no focus: inspectAction fell back to document.body) has no element
+        // text, only the page body — rule 7 keeps the body out of the fact
+        // rows too (review adjudication).
+        const pageLevelTarget = facts.tag === 'body' || facts.tag === 'html';
+        if (!pageLevelTarget && (main.key === 'type' || main.key === 'key' || main.key === 'paste' || main.key === 'clickPosition')) {
+            const target = facts.display?.targetLabel || facts.name;
+            if (target)
+                rows.push({ key: 'target', value: target });
+        }
+        const origin = loopbackPageOrigin(facts.url) ?? new URL(facts.url).origin;
+        const frameOrigin = facts.frameUrl ? new URL(facts.frameUrl).origin : undefined;
+        if (frameOrigin !== undefined && frameOrigin !== origin)
+            rows.push({ key: 'frame', value: new URL(facts.frameUrl).host });
+        return rows;
+    }
+    if (kind === 'pay') {
+        if (facts.fields.recipient)
+            rows.push({ key: 'recipient', value: facts.fields.recipient });
+        if (facts.fields.orderId)
+            rows.push({ key: 'order', value: facts.fields.orderId });
+    }
+    else if (kind === 'send') {
+        if (facts.fields.content)
+            rows.push({ key: 'content', value: facts.fields.content });
+    }
+    rows.push({ key: 'domain', value: new URL(facts.url).hostname });
+    return rows;
+}
+function structuredCard(kind: Kind, facts: BrowserActionFacts, parts: string[], localAlwaysConfirm: boolean): BrowserActionCard | undefined {
+    // ordinary/unknown kinds never reach a confirmation card.
+    if (kind !== 'local' && kind !== 'pay' && kind !== 'send' && kind !== 'delete' && kind !== 'save')
+        return undefined;
+    const main = kind === 'local' ? localCardMain(parts, facts) : businessCardMain(kind, facts);
+    return {
+        variant: kind === 'local' ? 'local' : 'business',
+        main,
+        facts: cardFactRows(kind, facts, main),
+        // Rule 9: the details view shows the FULL original command, untruncated.
+        command: parts.join(' '),
+        ...(kind !== 'local' && facts.display?.targetLabel ? { targetLabel: facts.display.targetLabel } : {}),
+        scope: kind === 'local' ? localAlwaysConfirm ? 'alwaysAsk' : 'turnAndSession' : 'once',
+    };
+}
 function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[], localAlwaysConfirm = false): BrowserActionPresentation {
     const labels: Record<string, string> = { orderId: '订单', objectId: '对象', recipient: kind === 'pay' ? '收款方' : '接收人', amount: '金额', currency: '币种', content: '消息内容' };
     const operations: Record<Kind, string> = { pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作', local: i18n.t('browserAuthorization.operation.local') };
@@ -237,16 +390,58 @@ function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, par
         // match behavior).
         fields.push(['说明', i18n.t(localAlwaysConfirm ? 'browserAuthorization.localAlwaysConfirmNote' : 'browserAuthorization.localGrantNote')]);
     }
-    return { phase: 'awaiting_authorization', fields, actionDigest: digest };
+    const card = structuredCard(kind, facts, parts, localAlwaysConfirm);
+    return {
+        phase: 'awaiting_authorization',
+        fields,
+        actionDigest: digest,
+        // POO-378: structured card mirrors the legacy fields for the new
+        // renderer layout; fields above stay byte-identical.
+        ...(card ? { card } : {}),
+    };
 }
 /** Trusted native dispatcher proved that no input was sent. */
 export class BrowserActionNotDispatched extends Error {
+}
+/** POO-378 rule 14: a failure AFTER dispatch on a loopback page is a local
+ *  failure with a cause — never an "outcome unknown". The message is the
+ *  English model-facing sentence including the original page error, and the
+ *  assistant is told to re-observe before retrying. */
+export class BrowserActionLocalFailure extends Error {
+    constructor(readonly category: 'script_error' | 'cancelled' | 'failed', message: string) {
+        super(message);
+    }
+}
+const PAGE_ERROR_MARKER = '[BROWSER_PAGE_ERROR]';
+const LOCAL_FAILURE_GUIDANCE = 'Tell the user what failed; re-observe the page (snapshot) and fix the script or target before retrying.';
+function classifyLocalFailure(e: unknown, leaseSignal: AbortSignal | undefined, parentSignal: AbortSignal | undefined): BrowserActionLocalFailure {
+    const raw = e instanceof Error ? e.message : String(e);
+    const markerIndex = raw.indexOf(PAGE_ERROR_MARKER);
+    if (markerIndex >= 0) {
+        // The page itself threw; surface its original error text.
+        const pageError = raw.slice(markerIndex + PAGE_ERROR_MARKER.length).replace(/^[:\s]+/, '').trim();
+        return new BrowserActionLocalFailure('script_error', `Browser action on the local page failed (script_error). Page error: ${pageError}. ${LOCAL_FAILURE_GUIDANCE}`);
+    }
+    // Cancelled: the dispatch lease or the parent signal was aborted when the
+    // error surfaced — nothing was sent.
+    if (leaseSignal?.aborted || parentSignal?.aborted)
+        return new BrowserActionLocalFailure('cancelled', `Browser action on the local page failed (cancelled). ${raw} ${LOCAL_FAILURE_GUIDANCE}`);
+    return new BrowserActionLocalFailure('failed', `Browser action on the local page failed (failed). ${raw} ${LOCAL_FAILURE_GUIDANCE}`);
+}
+/** POO-378: native pre-dispatch refusals caused by the page or zoom state
+ *  changing while the card waited (browser-pane-manager verdicts). Permission
+ *  and lease refusals are NOT page changes. */
+export function isPageChangeRefusal(message: string): boolean {
+    return /Browser (?:zoom changed|target (?:changed|expired)|click landing target changed)/.test(message);
 }
 export class BrowserActionAuthorization {
     private active = new Map<string, {
         scope: string;
         resolve: (d: BrowserActionDecision) => void;
         digest: string;
+        /** POO-378 rule 10/12: only a clean local card offers the session
+         *  grant; resolve() rejects alwaysAllow on every other card. */
+        offersSessionGrant: boolean;
     }>();
     private cancellationGeneration = 0;
     private dispatches = new Set<AbortController>();
@@ -263,9 +458,18 @@ export class BrowserActionAuthorization {
         policy: (scope: BrowserActionScope) => Promise<BrowserPolicyResponse>;
         userMessages: () => BrowserUserAuthority[];
         confirm: (request: BrowserActionConfirmation) => void;
-        settled?: (requestId: string, phase: 'invalidated_before_dispatch' | 'dispatched_outcome_unknown') => void;
+        settled?: (requestId: string,
+                   phase: 'invalidated_before_dispatch' | 'dispatched_outcome_unknown',
+                   reason: BrowserActionSettleReason) => void;
         closed?: (requestId: string) => void;
         signal?: () => AbortSignal | undefined;
+        // POO-378 rule 1: the session permission mode, read fresh on every
+        // perform() entry. A missing callback or undefined mode never frees an
+        // action (fail-safe default; legacy hosts behave as before).
+        permissionMode?: () => PermissionMode | undefined;
+        // POO-378 rule 10: session-scoped grants for loopback origins, hosted
+        // by the caller so they survive per-turn authorization rebuilds.
+        sessionGrant?: { has(origin: string): boolean; add(origin: string): void };
         // Pacing for the bounded pre-dispatch re-authorization retries; tests inject an immediate no-op.
         retryDelay?: (ms: number) => void | Promise<void>;
     }) { }
@@ -290,7 +494,10 @@ export class BrowserActionAuthorization {
     }
     resolve(requestId: string, scope: BrowserActionScope, decision: BrowserActionDecision): boolean {
         const pending = this.active.get(requestId);
-        if (!pending || pending.scope !== browserActionDigest(scope) || pending.digest !== decision.actionDigest || decision.alwaysAllow === true)
+        // POO-378 rule 10/12: alwaysAllow is only accepted on a card that
+        // offered the session grant (clean local cards). Business cards and
+        // dangerous-word local cards never offer it.
+        if (!pending || pending.scope !== browserActionDigest(scope) || pending.digest !== decision.actionDigest || (decision.alwaysAllow === true && !pending.offersSessionGrant))
             return false;
         try {
             this.deps.assertCurrent(scope);
@@ -299,7 +506,7 @@ export class BrowserActionAuthorization {
             return false;
         }
         this.active.delete(requestId);
-        pending.resolve(decision);
+        pending.resolve({ ...decision, reason: 'user' });
         return true;
     }
     cancel(): void {
@@ -309,7 +516,7 @@ export class BrowserActionAuthorization {
             controller.abort();
         for (const [id, p] of this.active) {
             this.active.delete(id);
-            p.resolve({ allowed: false, actionDigest: p.digest });
+            p.resolve({ allowed: false, actionDigest: p.digest, reason: 'cancelled' });
         }
     }
     async perform<T>(parts: string[], dispatch: (facts: BrowserActionFacts, lease: BrowserActionDispatchLease) => Promise<T>, options: {
@@ -346,26 +553,43 @@ export class BrowserActionAuthorization {
             await this.deps.audit?.({ ...auditBase, kind, result: 'not_dispatched', reason: 'consequence_unclear' });
             throw Error('Browser action consequence unclear: re-observe and replan; ask the user if still unclear. Nothing was executed.');
         }
+        // POO-378 rule 1: the session permission mode is read fresh on every
+        // perform() entry. allow-all frees 'local' (loopback page) actions —
+        // INCLUDING dangerous-word targets (rule 2, same trust level as the
+        // user's own shell). A missing callback or undefined mode never frees.
+        const mode = this.deps.permissionMode?.();
+        const modeFree = kind === 'local' && mode === 'allow-all';
         // 'local' dispatches without re-asking only while the grant was created
         // under the same scope and the same original user message (same turn).
-        // A loopback action whose target or command hits an admin-configured
+        // A loopback action whose target or typed content hits an admin-configured
         // dangerous word stays 'local' (so it shows a card instead of throwing
         // "missing business facts", review P2-1) but is NEVER covered by the
-        // turn grant: every occurrence re-confirms.
-        const localAlwaysConfirm = kind === 'local' && hitsConfiguredDanger(actionText(parts, facts), policy);
+        // turn grant or the session grant: every occurrence re-confirms (P2-1).
+        const localAlwaysConfirm = kind === 'local' && hitsConfiguredDanger(localDangerText(parts, facts), policy);
+        const localOrigin = loopbackPageOrigin(facts.url);
         const turnGrant = kind === 'local' && !localAlwaysConfirm && (() => {
             // kind === 'local' proves the top-level page is loopback; the grant is
             // keyed by that trusted top-level origin, not by the frame's claim.
-            const grant = this.localGrants.get(loopbackPageOrigin(facts.url)!);
+            const grant = this.localGrants.get(localOrigin!);
             return grant !== undefined && grant.scopeKey === scopeKey && grant.userSource === userSource;
         })();
-        const digest = browserActionDigest({ scope, parts, facts, userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
+        // POO-378 rule 10: the session grant covers clean local actions on the
+        // granted top-level origin across turns; dangerous-word actions are
+        // never covered (rule 12).
+        const sessionGranted = kind === 'local' && !localAlwaysConfirm && localOrigin !== null && (this.deps.sessionGrant?.has(localOrigin) ?? false);
+        const covered = modeFree || turnGrant || sessionGranted;
+        // Rule 13: the audit records the authorization source. Precedence:
+        // the most immediate source wins; 'confirmed' means the user clicked
+        // a card for THIS action (requestId exists).
+        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | undefined = modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : undefined;
+        const digest = browserActionDigest({ scope, parts, facts: digestFacts(facts), userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
         // A dangerous 'local' action never dedupes across occurrences — each click
-        // is its own confirmation.
+        // is its own confirmation. Covered local actions use a random key like
+        // turn-granted ones (they are not bound to the shown facts digest).
         const operationKey = kind === 'ordinary' ? randomUUID()
-            : kind === 'local' && localAlwaysConfirm ? randomUUID()
-                : kind === 'local' ? (turnGrant ? randomUUID() : browserActionDigest({ scope, kind: 'local', parts, facts: { name: facts.name, tag: facts.tag, href: facts.href, frameUrl: facts.frameUrl, fields: facts.fields }, userSource }))
+            : kind === 'local' && (localAlwaysConfirm || covered) ? randomUUID()
+                : kind === 'local' ? browserActionDigest({ scope, kind: 'local', parts, facts: { name: facts.name, tag: facts.tag, href: facts.href, frameUrl: facts.frameUrl, fields: facts.fields }, userSource })
                     : browserActionDigest({ scope, kind, fields: facts.fields, userSource });
         const prior = this.operations.get(operationKey);
         if (prior)
@@ -375,7 +599,7 @@ export class BrowserActionAuthorization {
         let requestId: string | undefined;
         const audit = (result: string, reason?: string) => this.deps.audit?.({ ...auditBase, kind, policyVersion: policy.configVersion, actionDigest: digest, confirmationRequestId: requestId, result, reason });
         const run = async () => {
-            if (kind !== 'ordinary' && !turnGrant && !originalAuthority(kind, facts, this.deps.userMessages())) {
+            if (kind !== 'ordinary' && !turnGrant && !modeFree && !sessionGranted && !originalAuthority(kind, facts, this.deps.userMessages())) {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
                 assertNotCancelled();
@@ -386,10 +610,10 @@ export class BrowserActionAuthorization {
                         reject(Error('Browser action cancelled before dispatch'));
                         return;
                     }
-                    const timer = setTimeout(() => { expired = true; this.active.delete(requestId!); resolve({ allowed: false, actionDigest: digest }); }, 120000);
-                    const abort = () => { expired = true; this.active.delete(requestId!); clearTimeout(timer); resolve({ allowed: false, actionDigest: digest }); };
+                    const timer = setTimeout(() => { expired = true; this.active.delete(requestId!); resolve({ allowed: false, actionDigest: digest, reason: 'timeout' }); }, 120000);
+                    const abort = () => { expired = true; this.active.delete(requestId!); clearTimeout(timer); resolve({ allowed: false, actionDigest: digest, reason: 'aborted' }); };
                     signal?.addEventListener('abort', abort, { once: true });
-                    this.active.set(requestId!, { scope: browserActionDigest(scope), digest, resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); } });
+                    this.active.set(requestId!, { scope: browserActionDigest(scope), digest, resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); }, offersSessionGrant: kind === 'local' && !localAlwaysConfirm });
                     try {
                         this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts, localAlwaysConfirm) });
                     }
@@ -404,16 +628,28 @@ export class BrowserActionAuthorization {
                     // user-driven collapses it. Mark the request invalidated so the
                     // UI retires the card; an explicit denial is user-driven (the
                     // renderer already closes its own card) and stays silent.
+                    // POO-378 rule 17: timeout and abort settle with distinct
+                    // reasons so the host can tell the two notices apart.
                     if (expired)
-                        try { this.deps.settled?.(requestId!, 'invalidated_before_dispatch'); } catch { }
-                    throw Error('Browser action denied or cancelled before dispatch; nothing was executed');
+                        try { this.deps.settled?.(requestId!, 'invalidated_before_dispatch', decision.reason === 'timeout' ? 'timeout' : 'aborted'); } catch { }
+                    // POO-378: an explicit user denial names the user and forbids
+                    // a same-turn retry; timeout/abort/cancel keep the neutral text.
+                    throw decision.reason === 'user'
+                        ? Error('The user denied this browser action; nothing was executed. Do not retry it in this turn.')
+                        : Error('Browser action denied or cancelled before dispatch; nothing was executed');
                 }
                 // The user allowed this origin for the current turn; deny,
                 // timeout and abort never reach this line. ANY allowed 'local'
                 // action writes the grant, but the grant only covers actions
-                // that do not hit a dangerous word (review P2-1).
-                if (kind === 'local')
+                // that do not hit a dangerous word (review P2-1). POO-378 rule
+                // 10: the session grant is written at the same point — before
+                // dispatch — and only for cards that offered it (resolve()
+                // already rejects alwaysAllow everywhere else).
+                if (kind === 'local') {
                     this.localGrants.set(loopbackPageOrigin(facts.url)!, { scopeKey, userSource });
+                    if (decision.alwaysAllow === true)
+                        this.deps.sessionGrant?.add(loopbackPageOrigin(facts.url)!);
+                }
             }
             // The session browser rebuilds its window between turns; the desktop
             // can briefly see a different target than the probes above and
@@ -428,13 +664,13 @@ export class BrowserActionAuthorization {
                 // Re-read authoritative policy after the user wait. No cached connection can authorize a stale policy.
                 const latestPolicy = await this.readPolicy(), latestFacts = await this.deps.facts(parts);
                 this.deps.assertCurrent(scope);
-                if (digest !== browserActionDigest({ scope, parts, facts: latestFacts, userSource: browserActionDigest(this.deps.userMessages()), policyVersion: latestPolicy.configVersion, policyDigest: latestPolicy.policyDigest })) {
+                if (digest !== browserActionDigest({ scope, parts, facts: digestFacts(latestFacts), userSource: browserActionDigest(this.deps.userMessages()), policyVersion: latestPolicy.configVersion, policyDigest: latestPolicy.policyDigest })) {
                     if (requestId)
-                        this.deps.settled?.(requestId, 'invalidated_before_dispatch');
+                        this.deps.settled?.(requestId, 'invalidated_before_dispatch', 'page_or_policy_changed');
                     throw Error('Browser action or policy changed before dispatch; nothing was executed');
                 }
                 this.deps.assertCurrent(scope);
-                await audit('dispatching', turnGrant ? 'turn_grant' : undefined);
+                await audit('dispatching', grantReason ?? (requestId ? 'confirmed' : undefined));
                 assertNotCancelled();
                 this.deps.assertCurrent(scope);
                 if (browserActionDigest(parts)!==auditBase.commandDigest || browserActionDigest(this.deps.userMessages()) !== userSource)
@@ -447,7 +683,7 @@ export class BrowserActionAuthorization {
                 this.dispatches.add(controller);
                 try {
                     const result = await dispatch(latestFacts, { id: randomUUID(), issuedAt: Date.now(), expiresAt: Date.now() + 120000, scope, signal: controller.signal });
-                    await audit('dispatched', turnGrant ? 'turn_grant' : undefined);
+                    await audit('dispatched', grantReason ?? (requestId ? 'confirmed' : undefined));
                     return result;
                 }
                 catch (e) {
@@ -464,11 +700,18 @@ export class BrowserActionAuthorization {
                     }
                     if (e instanceof BrowserActionNotDispatched) {
                         if (requestId)
-                            this.deps.settled?.(requestId, 'invalidated_before_dispatch');
+                            this.deps.settled?.(requestId, 'invalidated_before_dispatch', isPageChangeRefusal(e.message) ? 'page_or_policy_changed' : 'native_refused');
                         throw e;
                     }
+                    // POO-378 rule 14: after dispatch on a loopback page every
+                    // failure is a local failure with a cause — script error,
+                    // cancellation or a plain native failure. No "outcome
+                    // unknown" card, and the operation fence is lifted in the
+                    // handler below so the assistant can retry.
+                    if (kind === 'local')
+                        throw classifyLocalFailure(e, controller.signal, parent);
                     if (requestId)
-                        this.deps.settled?.(requestId, 'dispatched_outcome_unknown');
+                        this.deps.settled?.(requestId, 'dispatched_outcome_unknown', 'outcome_unknown');
                     throw Error('Browser action dispatched; outcome is unverified. Check the original result. Do not repeat the action.');
                 }
                 finally {
@@ -483,8 +726,18 @@ export class BrowserActionAuthorization {
             return await promise;
         }
         catch (e) {
+            // POO-378 rule 14: a local failure has a KNOWN cause — record it and
+            // lift the operation fence so the same action key can be retried
+            // after the assistant fixes the script or target.
+            if (e instanceof BrowserActionLocalFailure) {
+                this.operations.delete(operationKey);
+                try {
+                    await audit('local_failed', e.category);
+                }
+                catch { }
+            }
             // Known pre-dispatch failures may be reconsidered with new authorization; unknown dispatches stay fenced.
-            if (!String(e).includes('dispatched; outcome')) {
+            else if (!String(e).includes('dispatched; outcome')) {
                 this.operations.delete(operationKey);
                 try {
                     await audit('not_dispatched', 'denied_cancelled_or_invalidated');

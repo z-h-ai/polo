@@ -1,6 +1,6 @@
 import { AdminClient, AdminError } from '@polo-ai/shared/admin'
 import { getAdminUrl } from '@polo-ai/shared/config'
-import { getCredentialManager } from '@polo-ai/shared/credentials'
+import { getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
 import {
   CLIENT_ENTERPRISE_ERROR_CODES,
   type ClientEnterpriseErrorCode,
@@ -154,17 +154,59 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   if (!adminUrl) {
     throw new ProjectMembersAdminUnavailableError('pm_admin_unreachable', 'No admin server is configured')
   }
-  let accessToken: string | null = null
+  let session: Awaited<ReturnType<CredentialManager['getAdminTokens']>> = null
   try {
-    const tokens = await getCredentialManager().getAdminTokens()
-    accessToken = tokens?.accessToken ?? null
+    session = await getCredentialManager().getAdminTokens()
   } catch {
-    accessToken = null
+    session = null
   }
-  if (!accessToken) {
+  if (!session) {
     throw new ProjectMembersAdminUnavailableError('pm_signed_out', 'No signed-in admin session is available')
   }
-  return run(new AdminClient(adminUrl, { requestTimeoutMs: PM_REQUEST_TIMEOUT_MS }), accessToken)
+  // The pm surface MUST ride the same 401 → refresh → retry contract as every
+  // other admin client: admin access tokens live 15 minutes, and a client
+  // without a tokenStore turned every routine lapse (the member panel's
+  // "操作失败，请重试") into a raw 401. The stored account id anchors the
+  // refresh — a token that drifted to another account (workspace switch
+  // mid-call) is never reused or persisted. POO-382: the shared refresh is
+  // single-flighted inside AdminClient, and the optional getAccessToken lets
+  // a late 401 retry directly with the token another channel just refreshed.
+  const accountId = session.userId
+  const client = new AdminClient(adminUrl, {
+    requestTimeoutMs: PM_REQUEST_TIMEOUT_MS,
+    // POO-382: opt-in wire retry (read-optimized budget; first non-GET attempt keeps full T)
+    // within the 24s budget (RPC 30s − 6s headroom).
+    retryBudgetMs: 24_000,
+    tokenStore: {
+      async getRefreshToken() {
+        const current = await getCredentialManager().getAdminTokens()
+        if (!current || current.userId !== accountId) return null
+        return current.refreshToken
+      },
+      async getAccessToken() {
+        const current = await getCredentialManager().getAdminTokens()
+        if (!current || current.userId !== accountId) return null
+        return current.accessToken
+      },
+      async onTokensRefreshed(refreshed) {
+        const current = await getCredentialManager().getAdminTokens()
+        if (!current || current.userId !== accountId) {
+          throw new Error('Admin session changed during project-members token refresh')
+        }
+        await getCredentialManager().setAdminTokens({
+          accessToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken,
+          expiresAt: Date.now() + refreshed.expiresIn * 1000,
+          userId: current.userId,
+          username: current.username,
+          displayName: current.displayName,
+          role: current.role,
+          groupIds: current.groupIds,
+        })
+      },
+    },
+  })
+  return run(client, session.accessToken)
 }
 
 /** The live adapter used by the RPC handlers. */
