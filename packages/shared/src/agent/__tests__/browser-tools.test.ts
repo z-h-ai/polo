@@ -869,6 +869,93 @@ describe('createBrowserTools', () => {
       expect(result.content[0].text).toContain('ok')
     })
 
+    // POO-378 rule 20: string-mode evaluate passes its remainder to the page
+    // verbatim — no batch splitting, no quote-eating tokenization.
+    describe('string mode evaluate (POO-378 rule 20)', () => {
+      let evaluatedExpression = ''
+
+      beforeEach(() => {
+        evaluatedExpression = ''
+        mockFns.evaluate = async (expression) => {
+          evaluatedExpression = expression
+          return 'ok'
+        }
+      })
+
+      it('string-mode evaluate keeps inner quotes verbatim', async () => {
+        const script = "JSON.stringify({c:document.querySelector('canvas')?.width})"
+        const result = await executeTool(tools, 'browser_tool', { command: `evaluate ${script}` })
+        expect(evaluatedExpression).toBe(script)
+        expect(result.content[0].text).toContain('ok')
+      })
+
+      it('string-mode evaluate keeps semicolons in the script (no batch split)', async () => {
+        const script = 'var x = 1; var y = 2; x + y'
+        const result = await executeTool(tools, 'browser_tool', { command: `evaluate ${script}` })
+        expect(evaluatedExpression).toBe(script)
+        expect(result.content[0].text).toContain('ok')
+      })
+
+      it('an evaluate segment mid-batch takes the rest of the command', async () => {
+        const calls: string[] = []
+        mockFns.fill = async (ref, value) => { calls.push(`fill:${ref}:${value}`) }
+        const script = "document.title + ';' + 'done'"
+        const result = await executeTool(tools, 'browser_tool', {
+          command: `fill @e1 start; evaluate ${script}`,
+        })
+        expect(calls).toEqual(['fill:@e1:start'])
+        expect(evaluatedExpression).toBe(script)
+        expect(result.content[0].text).toContain('ok')
+      })
+
+      it('an evaluate script with an apostrophe no longer raises a parse error', async () => {
+        const calls: string[] = []
+        mockFns.fill = async (ref, value) => { calls.push(`fill:${ref}:${value}`) }
+        const script = "// don't stop: it's fine"
+        const result = await executeTool(tools, 'browser_tool', {
+          command: `fill @e1 start; evaluate ${script}`,
+        })
+        expect(calls).toEqual(['fill:@e1:start'])
+        expect(evaluatedExpression).toBe(script)
+        expect(result.content[0].text).toContain('ok')
+        expect(result.content[0].text).not.toContain('Parse error')
+      })
+
+      it('a script that starts and ends with string literals is not unwrapped', async () => {
+        const result = await executeTool(tools, 'browser_tool', { command: "evaluate 'a' + 'b'" })
+        expect(evaluatedExpression).toBe("'a' + 'b'")
+        expect(result.content[0].text).toContain('ok')
+      })
+
+      it('array-mode evaluate is unchanged', async () => {
+        const script = "var q = 'a;b'; q + '!'"
+        const result = await executeTool(tools, 'browser_tool', { command: ['evaluate', script] })
+        expect(evaluatedExpression).toBe(script)
+        expect(result.content[0].text).toContain('ok')
+      })
+
+      it('other commands keep tokenization', async () => {
+        const calls: string[] = []
+        mockFns.fill = async (ref, value) => { calls.push(`fill:${ref}:${value}`) }
+        const result = await executeTool(tools, 'browser_tool', { command: 'fill @e1 "a;b"' })
+        expect(calls).toEqual(['fill:@e1:a;b'])
+        expect(result.content[0].text).toContain('Filled element @e1 with "a;b"')
+      })
+
+      it('help and description recommend array mode for quoted scripts', async () => {
+        const helpResult = await executeTool(tools, 'browser_tool', { command: '--help' })
+        const helpText = helpResult.content[0].text
+        expect(helpText).toContain('String-mode evaluate')
+        expect(helpText).toContain('verbatim')
+        expect(helpText).toContain('containing quotes should prefer array mode')
+
+        const description = findTool(tools, 'browser_tool')?.description
+        if (!description) throw new Error('browser_tool description not found')
+        expect(description).toContain('String-mode evaluate passes the remainder verbatim')
+        expect(description).toContain('Scripts containing quotes are easier to write in array mode')
+      })
+    })
+
     it('lists browser windows via windows command without release hint', async () => {
       const result = await executeTool(tools, 'browser_tool', { command: 'windows' })
       expect(result.content[0].text).toContain('Browser windows (1)')

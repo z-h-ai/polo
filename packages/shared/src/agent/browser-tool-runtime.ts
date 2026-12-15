@@ -115,6 +115,11 @@ export function getBrowserToolHelp(): string {
     'Batching (string mode, semicolon-separated, stops after navigation commands):',
     '  fill @e1 user@example.com; fill @e2 password123; click @e3',
     '',
+    'String-mode evaluate: everything after "evaluate" is passed to the page',
+    '  verbatim as the script (no quote parsing, no semicolon splitting).',
+    '  Scripts containing quotes should prefer array mode:',
+    '  evaluate document.title + ";" + location.href',
+    '',
     'Array mode (JSON array input, no batch splitting/tokenization):',
     '  ["evaluate", "var x = 1; var y = 2; x + y"]',
     '  ["paste", "Name\\tAge\\nAlice\\t30"]',
@@ -550,15 +555,106 @@ function decodeEscapes(input: string): string {
   });
 }
 
+/**
+ * POO-378 rule 20: in string mode the whole remainder after `evaluate` is the
+ * page script verbatim — it must not be batch-split or quote-tokenized.
+ */
+const STRING_MODE_EVALUATE_PATTERN = /^evaluate(?:\s+([\s\S]*))?$/i;
+
+/**
+ * POO-378 rule 20 compatibility: legacy string-mode usage wrapped the whole
+ * evaluate script in one pair of quotes (`evaluate "document.title"`), and the
+ * old tokenizer stripped them. When the remainder is exactly one quoted
+ * literal — first and last char are the same quote with no unescaped same
+ * quote in between — unwrap it (and decode legacy escapes) so those commands
+ * keep working. Anything else (`'a' + 'b'`, unquoted scripts) stays verbatim.
+ */
+function stripOuterQuotedLiteral(input: string): string {
+  const first = input[0];
+  if (first !== '"' && first !== "'") return input;
+  if (input.length < 2 || input[input.length - 1] !== first) return input;
+  let escaped = false;
+  for (let i = 1; i < input.length - 1; i += 1) {
+    const ch = input[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === first) return input;
+  }
+  return decodeEscapes(input.slice(1, -1));
+}
+
+/**
+ * POO-378 rule 20: string-mode parts. Only `evaluate` bypasses tokenization —
+ * every other command keeps the existing quote-eating tokenizer behavior.
+ */
+function parseStringCommandParts(input: string): string[] {
+  const match = STRING_MODE_EVALUATE_PATTERN.exec(input);
+  if (!match) return tokenizeCommand(input);
+  return ['evaluate', match[1] === undefined ? '' : stripOuterQuotedLiteral(match[1])];
+}
+
+/**
+ * Index of the first standalone `evaluate` word outside quotes, or -1.
+ * A word boundary before (start, whitespace, `;`) and whitespace or
+ * end-of-input after. `;` after the word is excluded so legacy inputs like
+ * `evaluate; click @e1` keep splitting (and failing) exactly as before.
+ */
+function findStandaloneEvaluateIndex(input: string): number {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (input.slice(i, i + 8).toLowerCase() !== 'evaluate') continue;
+    const next = input[i + 8];
+    if (next !== undefined && !/\s/.test(next)) continue;
+    const prev = i > 0 ? input[i - 1]! : '';
+    if (prev !== '' && !/\s/.test(prev) && prev !== ';') continue;
+    return i;
+  }
+  return -1;
+}
+
 function splitBatchCommands(input: string): string[] {
+  // POO-378 rule 20: once a standalone `evaluate` word appears outside quotes,
+  // the rest of the input (from that word) is its script and becomes the final
+  // batch segment without further splitting. Quotes inside the tail may be
+  // unbalanced, so they are never checked.
+  const evaluateIndex = findStandaloneEvaluateIndex(input);
+  const splittable = evaluateIndex >= 0 ? input.slice(0, evaluateIndex) : input;
+  const evaluateTail = evaluateIndex >= 0 ? input.slice(evaluateIndex).trim() : '';
+
   const commands: string[] = [];
   let current = '';
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
 
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]!;
+  for (let i = 0; i < splittable.length; i += 1) {
+    const ch = splittable[i]!;
 
     if (escaped) {
       current += ch;
@@ -604,7 +700,19 @@ function splitBatchCommands(input: string): string[] {
 
   const trimmed = current.trim();
   if (trimmed.length > 0) commands.push(trimmed);
+
+  if (evaluateTail.length > 0) commands.push(evaluateTail);
   return commands;
+}
+
+/**
+ * POO-378 rule 20: batch-loop stop detection only needs the command verb, so
+ * take the first non-whitespace word instead of re-tokenizing (the tokenizer
+ * throws on unbalanced quotes in evaluate scripts and would discard the
+ * results already collected in the batch).
+ */
+function firstCommandWord(command: string): string {
+  return /^\s*(\S+)/.exec(command)?.[1]?.toLowerCase() ?? '';
 }
 
 function tokenizeCommand(input: string): string[] {
@@ -841,6 +949,12 @@ export async function executeBrowserToolCommand(args: {
     throw new Error('Missing command. Use "--help" to see supported browser_tool commands.');
   }
 
+  // POO-378 rule 20: the remainder after `evaluate` is the page script
+  // verbatim — skip batch splitting entirely, semicolons and all.
+  if (STRING_MODE_EVALUATE_PATTERN.test(trimmed)) {
+    return executeSingleCommand(args);
+  }
+
   const commands = splitBatchCommands(trimmed);
   if (commands.length > 1) {
     return executeBatchCommands({ ...args, commands });
@@ -874,7 +988,7 @@ async function executeBatchCommands(args: {
     if (result.saved) lastSaved = result.saved;
     if (result.appendReleaseHint) appendReleaseHint = true;
 
-    const batchCmd = tokenizeCommand(command)[0]?.toLowerCase();
+    const batchCmd = firstCommandWord(command);
     if (batchCmd && NAVIGATION_COMMANDS.has(batchCmd) && i < args.commands.length - 1) {
       outputs.push(`(stopped batch after "${batchCmd}" — page may have changed, re-snapshot before continuing)`);
       break;
@@ -900,10 +1014,12 @@ async function executeSingleCommand(args: {
   saveScreenshot?: SaveScreenshotFn;
   resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
-  // Array mode: use parts directly, no parsing needed
+  // Array mode: use parts directly, no parsing needed. String mode parses via
+  // parseStringCommandParts so an evaluate script stays verbatim (POO-378
+  // rule 20) while every other command keeps tokenizing.
   const parts = Array.isArray(args.command)
     ? [...args.command]
-    : tokenizeCommand(args.command.trim());
+    : parseStringCommandParts(args.command.trim());
   const cmd = parts[0]?.toLowerCase();
   if(cmd)parts[0]=cmd;
   Object.freeze(parts); // Tool input cannot change while authorization awaits.
