@@ -156,7 +156,30 @@ export async function rebuildMenu(): Promise<void> {
           click: () => { void openNewMainWindowFromMain('native_menu') }
         },
         { type: 'separator' as const },
-        isMac ? { role: 'close' as const } : { role: 'quit' as const }
+        // POO-392 U4 / POO-289: on macOS ⌘W belongs to the TAB STRIP, not the
+        // window. The old `role:'close'` leaf registered the native ⌘W
+        // accelerator, so the key never reached the renderer and always
+        // closed the whole window. Now: the Close Tab leaf is declared with
+        // `registerAccelerator: false` — ⌘W reaches the page and TabShell's
+        // own keydown closes the ACTIVE tab (home/permanent tabs are
+        // idempotent no-ops) — while the leaf's CLICK relays the same intent
+        // through the menu broadcast channel. Closing the window moves to
+        // ⌘⇧W (role 'close'). Non-mac keeps `role:'quit'` (the native menu
+        // is never built there; the branch exists only for the shared
+        // template shape).
+        ...(isMac ? [
+          {
+            label: i18n.t('menu.closeTab'),
+            accelerator: 'CmdOrCtrl+W',
+            registerAccelerator: false,  // ⌘W reaches the page; TabShell closes the active tab
+            click: () => sendToRenderer(RPC_CHANNELS.menu.CLOSE_TAB)
+          },
+          {
+            label: i18n.t('menu.closeWindow'),
+            accelerator: 'CmdOrCtrl+Shift+W',
+            role: 'close' as const
+          }
+        ] : [{ role: 'quit' as const }])
       ]
     },
 

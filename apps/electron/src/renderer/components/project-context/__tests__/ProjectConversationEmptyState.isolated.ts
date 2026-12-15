@@ -305,6 +305,7 @@ function tabShellDouble(): TabShellContextValue {
     webAppPartition: null,
     activateHome: () => { activateHomeCalls += 1 },
     activateTab: () => {},
+    reactivateTab: () => {},
     openApp: () => {},
     installApp: async () => {},
     closeTab: () => {},

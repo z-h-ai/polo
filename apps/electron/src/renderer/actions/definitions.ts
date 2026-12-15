@@ -15,7 +15,10 @@ export const actions = {
     id: 'app.newChatInPanel',
     label: 'New Chat in Panel',
     description: 'Create a new chat session in a new panel',
-    defaultHotkey: 'mod+t',
+    // POO-392 U4: no default hotkey — ⌘T is owned by the shell's own ⌘T
+    // handler (it executes app.newChat, mirroring ⌘N) and must not be
+    // double-claimed here. The action stays invocable (panels UI).
+    defaultHotkey: null,
     category: 'General',
   },
   'app.settings': {
@@ -64,22 +67,25 @@ export const actions = {
   // ═══════════════════════════════════════════
   // Navigation
   // ═══════════════════════════════════════════
+  // POO-392 U4 / POO-289: the ⌘1/⌘2/⌘3 digits belong to the TAB STRIP
+  // (TabShell: ⌘1 = Home, ⌘2… = strip order) — these zone-focus actions move
+  // to ⌃1/⌃2/⌃3 so ⌘-digits can never steal the panel focus again.
   'nav.focusSidebar': {
     id: 'nav.focusSidebar',
     label: 'Focus Sidebar',
-    defaultHotkey: 'mod+1',
+    defaultHotkey: 'ctrl+1',
     category: 'Navigation',
   },
   'nav.focusNavigator': {
     id: 'nav.focusNavigator',
     label: 'Focus Navigator',
-    defaultHotkey: 'mod+2',
+    defaultHotkey: 'ctrl+2',
     category: 'Navigation',
   },
   'nav.focusChat': {
     id: 'nav.focusChat',
     label: 'Focus Chat',
-    defaultHotkey: 'mod+3',
+    defaultHotkey: 'ctrl+3',
     category: 'Navigation',
   },
   'nav.nextZone': {

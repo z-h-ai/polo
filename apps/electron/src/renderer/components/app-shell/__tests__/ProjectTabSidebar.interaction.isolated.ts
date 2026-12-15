@@ -178,6 +178,7 @@ async function renderSidebar(
       webAppPartition: null,
       activateHome: () => {},
       activateTab: () => {},
+      reactivateTab: () => {},
       openApp: () => {},
       installApp: async () => {},
       closeTab: () => {},

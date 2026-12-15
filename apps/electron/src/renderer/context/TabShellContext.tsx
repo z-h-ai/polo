@@ -11,11 +11,13 @@ import {
   openTabsAtom,
   reorderTabsAtom,
   setInstalledAppsAtom,
+  settingsTabSubpageAtom,
   updateProjectTabSnapshotAtom,
   updateTabInfoAtom,
   visibleTabsAtom,
 } from '@/atoms/tab-browser'
 import { KEYS, get as getLocalStorage, set as setLocalStorage } from '@/lib/local-storage'
+import { DEFAULT_SETTINGS_SUBPAGE } from '../../shared/settings-registry'
 import {
   BUILTIN_APP_IDS,
   HOME_TAB_ID,
@@ -28,6 +30,7 @@ import {
   type TabInstance,
 } from '../../shared/tab-browser-types'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
+import { useOptionalClientPage } from '@/context/ClientPageContext'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { ProductSpaceAppLaunchBridge } from '@/components/tab-browser/ProductSpaceAppLaunchBridge'
 import { GenUiAppPinBridge } from '@/components/tab-browser/GenUiAppPinBridge'
@@ -92,6 +95,23 @@ interface TabShellContextValue {
   adminConsolePartitionScope?: { accountId: string; enterprise: string; creator: string } | null
   activateHome: () => void
   activateTab: (tabId: string) => void
+  /**
+   * POO-392 U3: re-invoking the ALREADY-ACTIVE tab returns it to its own
+   * starting point. Call ONLY for the current tab (the callers — TopBar's
+   * strip and TabShell's ⌘-digit / ⌘⇧[ ] handlers — both guard on
+   * `tabId === activeTabId`; a foreign id here is a plain activation no-op
+   * per-type):
+   * - `home`    → truncate the ClientPage route stack back to its home root
+   *               (navigate({kind:'home'}) — the stack is reset, not popped);
+   * - `settings`→ the subpage atom resets to the default category;
+   * - `project` → the tab's own workspace broadcasts
+   *               `polo-ai-tab-reactivated` (detail `{ tabId }`) — the
+   *               project surface owns its own "back to start" reaction (a
+   *               later card wires the listener; this contract (event name +
+   *               detail) is frozen here);
+   * - `webapp`  → no-op (a webapp's "start" lives inside the webview).
+   */
+  reactivateTab: (tabId: string) => void
   openApp: (app: AppDefinition) => void
   /** Install (or update) an app in the launcher and persist it. */
   installApp: (app: AppDefinition) => Promise<void>
@@ -206,6 +226,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
   const activateTabWrite = useSetAtom(activateTabAtom)
   const reorderTabsWrite = useSetAtom(reorderTabsAtom)
   const updateTabInfo = useSetAtom(updateTabInfoAtom)
+  const setSettingsTabSubpage = useSetAtom(settingsTabSubpageAtom)
   const [isReady, setIsReady] = useState(false)
   const [webAppNavigation, setWebAppNavigation] = useState<Record<string, WebAppNavigationControls>>({})
   const hydratedRef = useRef(false)
@@ -387,6 +408,49 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     })
   }, [])
 
+  // POO-392 U3: the ClientPage navigate is read through a ref so the shell's
+  // memoized context value never depends on the client-page VALUE (which
+  // changes on every home-route navigation and would re-render every context
+  // consumer). Provider order guarantees the context exists here
+  // (ClientPageProvider wraps TabShellProvider in App.tsx); isolated test
+  // mounts without it degrade to null → no truncation.
+  const clientPage = useOptionalClientPage()
+  const clientPageNavigateRef = useRef(clientPage?.navigate ?? null)
+  clientPageNavigateRef.current = clientPage?.navigate ?? null
+
+  /**
+   * POO-392 U3: see the interface contract above. Plain `activateTab` for any
+   * id this function has no reactivate semantics for (defensive — the
+   * callers only ever pass the current tab).
+   */
+  const reactivateTab = useCallback((tabId: string) => {
+    if (tabId === HOME_TAB_ID) {
+      activateTabWrite(HOME_TAB_ID)
+      // navigate({kind:'home'}) truncates the route stack to its root — the
+      // tab's own starting point — and is a no-op when already at the root.
+      clientPageNavigateRef.current?.({ kind: 'home' })
+      return
+    }
+    const tabType = openTabs.find((tab) => tab.id === tabId)?.type
+    if (tabType === 'settings') {
+      activateTabWrite(tabId)
+      setSettingsTabSubpage(DEFAULT_SETTINGS_SUBPAGE)
+      return
+    }
+    if (tabType === 'project') {
+      activateTabWrite(tabId)
+      // Contract (frozen, consumed by a later card): the project workspace
+      // listens on `polo-ai-tab-reactivated` and returns its own surface to
+      // its starting point. The tab id rides the detail so a multi-project
+      // listener can ignore foreign reactivations.
+      window.dispatchEvent(new CustomEvent('polo-ai-tab-reactivated', { detail: { tabId } }))
+      return
+    }
+    // `webapp` (and anything unknown): a webapp's starting point lives inside
+    // the webview — re-clicking its tab is just an activation.
+    activateTabWrite(tabId)
+  }, [activateTabWrite, openTabs, setSettingsTabSubpage])
+
   // Generation-bound runtime tabs never surface during a context transition,
   // even before passive hydration or while a late start is settling.
   const tabIsCurrent = (tab: TabInstance) => !tab.productSpaceApp || Boolean(liveProductSpace
@@ -432,8 +496,16 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     webAppPartition,
     paymentCenterPartition,
     adminConsolePartitionScope,
-    activateHome: () => activateTabWrite(HOME_TAB_ID),
+    activateHome: () => {
+      // POO-392 U3: activating Home is ALSO a return to Home's starting
+      // point — the ClientPage route stack truncates back to its root, so
+      // ⌘1 / ⌘⇧[ ] / the notifications entries all land on the same "home
+      // from the top" surface a click on the already-active Home tab gives.
+      activateTabWrite(HOME_TAB_ID)
+      clientPageNavigateRef.current?.({ kind: 'home' })
+    },
     activateTab: activateTabWrite,
+    reactivateTab,
     openApp: openAppTab,
     installApp,
     closeTab,
@@ -459,6 +531,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     activeTabId,
     activeWebAppNavigation,
     activateTabWrite,
+    reactivateTab,
     closeTab,
     installApp,
     registerProductSpaceTabClose,

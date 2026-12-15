@@ -1525,6 +1525,8 @@
   "menu.allDocumentation": "すべてのドキュメント",
   "menu.checkForUpdates": "アップデートを確認",
   "menu.checkForUpdatesEllipsis": "アップデートを確認…",
+  "menu.closeTab": "タブを閉じる",
+  "menu.closeWindow": "ウィンドウを閉じる",
   "menu.copy": "コピー",
   "menu.cut": "カット",
   "menu.debug": "デバッグ",

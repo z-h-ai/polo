@@ -1525,6 +1525,8 @@
   "menu.allDocumentation": "All Documentation",
   "menu.checkForUpdates": "Check for Updates",
   "menu.checkForUpdatesEllipsis": "Check for Updates…",
+  "menu.closeTab": "Close Tab",
+  "menu.closeWindow": "Close Window",
   "menu.copy": "Copy",
   "menu.cut": "Cut",
   "menu.debug": "Debug",

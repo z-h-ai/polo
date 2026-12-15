@@ -257,6 +257,7 @@ const EXPECTED_CHANNELS: string[] = [
   "memberCircles:list",
   "memberCircles:listMemberships",
   "memberCircles:previewRenewal",
+  "menu:closeTab",
   "menu:copy",
   "menu:cut",
   "menu:keyboardShortcuts",

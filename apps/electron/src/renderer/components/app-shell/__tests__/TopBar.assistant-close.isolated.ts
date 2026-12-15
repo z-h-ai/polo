@@ -26,6 +26,7 @@ import { POLO_TAB, type TabInstance } from '../../../../shared/tab-browser-types
 const closeTabSpy = mock((_tabId: string) => {})
 const activateTabSpy = mock((_tabId: string) => {})
 const activateHomeSpy = mock(() => {})
+const reactivateTabSpy = mock((_tabId: string) => {})
 const reorderTabsSpy = mock(() => {})
 
 const webAppTab: TabInstance = {
@@ -55,6 +56,7 @@ mock.module('@/context/TabShellContext', () => ({
     openTabs: shellTabs,
     activateHome: activateHomeSpy,
     activateTab: activateTabSpy,
+    reactivateTab: reactivateTabSpy,
     closeTab: closeTabSpy,
     reorderTabs: reorderTabsSpy,
   }),
@@ -105,6 +107,7 @@ afterEach(() => {
   closeTabSpy.mockClear()
   activateTabSpy.mockClear()
   activateHomeSpy.mockClear()
+  reactivateTabSpy.mockClear()
   reorderTabsSpy.mockClear()
   navigateMock.mockClear()
   shellTabs = [POLO_TAB, webAppTab]
@@ -148,7 +151,10 @@ describe('TopBar permanent assistant tab (POO-104)', () => {
     expect(assistantTab.querySelector('img')).toBeTruthy()
     expect(screen.getByText(i18n.t('tabName.poloAssistant'))).toBeTruthy()
     // Activation marker lives on the container's own click surface.
+    // POO-392 U3: with the assistant ACTIVE, the click is a REACTIVATION
+    // (return the tab to its own starting point), not a re-focus.
     fireEvent.click(assistantTab)
-    expect(activateTabSpy).toHaveBeenCalledWith(POLO_TAB.id)
+    expect(reactivateTabSpy).toHaveBeenCalledWith(POLO_TAB.id)
+    expect(activateTabSpy).not.toHaveBeenCalled()
   })
 })

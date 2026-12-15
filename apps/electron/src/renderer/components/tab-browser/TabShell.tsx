@@ -4,6 +4,7 @@ import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { TabContent } from './TabContent'
 import { TopBar } from '@/components/app-shell/TopBar'
 import { useTabShell } from '@/context/TabShellContext'
+import { useOptionalActionRegistry } from '@/actions'
 import { useNarrowViewport, WindowWidthGuard } from '@/components/product-space/WindowWidthGuard'
 import { useClientMaterialScope } from '@/lib/client-workbench-style'
 import { GLOBAL_SETTINGS_EVENT, NAVIGATE_EVENT } from '@/lib/navigate'
@@ -14,6 +15,7 @@ import {
 import { type SettingsSubpage } from '../../../shared/settings-registry'
 import {
   cycleVisibleTab,
+  HOME_TAB_ID,
   POLO_APP_DEFINITION,
   resolveTabShortcutTarget,
   SETTINGS_TAB_ID,
@@ -44,7 +46,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps) {
-  const { activeTab, activeTabId, isReady, openTabs, activateHome, activateTab, closeTab, openApp } = useTabShell()
+  const { activeTab, activeTabId, isReady, openTabs, activateHome, activateTab, reactivateTab, closeTab, openApp } = useTabShell()
+  // POO-392 U4: ⌘T mirrors ⌘N — it creates a NEW CHAT through the action
+  // registry instead of activating Home. TabShell renders inside
+  // ActionRegistryProvider (App.tsx); the optional hook keeps isolated test
+  // mounts without the provider safe (⌘T then stays a no-op).
+  const actionRegistry = useOptionalActionRegistry()
   // POO-205 C4, POO-269 D9: the committed-space kind gates the assistant
   // hand-offs — in ANY committed space (personal and enterprise alike) the
   // assistant tab does not exist as a surface. Only an uncommitted space
@@ -190,8 +197,13 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       if (!mod || event.altKey || isEditableTarget(event.target)) return
 
       if (event.key.toLowerCase() === 't') {
+        // POO-392 U4: ⌘T = NEW CHAT, mirroring ⌘N — it rides the same
+        // registry `app.newChat` action (AppShell registers the handler), so
+        // both shortcuts share one entry point and a user override stays in
+        // sync. It no longer activates Home. Without a registry (isolated
+        // test mounts) the key is swallowed and does nothing.
         event.preventDefault()
-        activateHome()
+        actionRegistry?.execute('app.newChat')
         return
       }
 
@@ -206,26 +218,40 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
         // (openTabs from the context already drops the committed-space
         // invisible Polo tab — POO-269 D9). The mapping is pure —
         // resolveTabShortcutTarget.
+        // POO-392 U3: resolving to the ALREADY-ACTIVE tab re-invokes it
+        // (returns the tab to its own starting point) instead of re-focusing.
         const target = resolveTabShortcutTarget(Number(event.key), openTabs)
         if (target.kind === 'none') return
         event.preventDefault()
-        if (target.kind === 'tab') activateTab(target.tabId)
-        else activateHome()
+        if (target.kind === 'tab') {
+          if (target.tabId === activeTabId) reactivateTab(target.tabId)
+          else activateTab(target.tabId)
+        } else {
+          if (activeTabId === HOME_TAB_ID) reactivateTab(HOME_TAB_ID)
+          else activateHome()
+        }
         return
       }
 
       if (event.shiftKey && (event.key === '[' || event.key === ']')) {
         // POO-205 C4 (R6): the cycle runs over Home + the VISIBLE tabs only.
+        // POO-392 U3: a cycle step that lands back on the current tab (a
+        // single-tab strip) re-invokes it — same semantics as a re-click.
         event.preventDefault()
         const target = cycleVisibleTab(activeTabId, openTabs, event.key === ']' ? 1 : -1)
-        if (target.kind === 'tab') activateTab(target.tabId)
-        else activateHome()
+        if (target.kind === 'tab') {
+          if (target.tabId === activeTabId) reactivateTab(target.tabId)
+          else activateTab(target.tabId)
+        } else {
+          if (activeTabId === HOME_TAB_ID) reactivateTab(HOME_TAB_ID)
+          else activateHome()
+        }
       }
     }
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isReady, activateHome, activateTab, activeTabId, closeTab, openTabs])
+  }, [isReady, activateHome, activateTab, actionRegistry, activeTabId, closeTab, openTabs, reactivateTab])
 
   // PRE-HYDRATION FAIL-CLOSED boundary (Review R33 security finding):
   // `openTabsAtom`/`activeTabAtom` are process-global and still hold the

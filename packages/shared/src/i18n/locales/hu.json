@@ -1525,6 +1525,8 @@
   "menu.allDocumentation": "Összes dokumentáció",
   "menu.checkForUpdates": "Frissítések keresése",
   "menu.checkForUpdatesEllipsis": "Frissítések keresése…",
+  "menu.closeTab": "Lap bezárása",
+  "menu.closeWindow": "Ablak bezárása",
   "menu.copy": "Másolás",
   "menu.cut": "Kivágás",
   "menu.debug": "Debug",

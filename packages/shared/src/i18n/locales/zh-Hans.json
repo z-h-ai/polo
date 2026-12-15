@@ -1525,6 +1525,8 @@
   "menu.allDocumentation": "全部文档",
   "menu.checkForUpdates": "检查更新",
   "menu.checkForUpdatesEllipsis": "检查更新…",
+  "menu.closeTab": "关闭页签",
+  "menu.closeWindow": "关闭窗口",
   "menu.copy": "复制",
   "menu.cut": "剪切",
   "menu.debug": "调试",

@@ -165,6 +165,10 @@ export const RPC_CHANNELS = {
     NEW_CHAT: 'menu:newChat',
     NEW_WINDOW: 'menu:newWindow',
     NEW_WINDOW_FAILED: 'menu:newWindowFailed',
+    // POO-392 U4 / POO-289: the mac native menu's Close Tab leaf — ⌘W stays
+    // renderer-owned (registerAccelerator:false), the leaf's click is relayed
+    // so the menu path and the key path run the same close-tab code.
+    CLOSE_TAB: 'menu:closeTab',
     OPEN_SETTINGS: 'menu:openSettings',
     KEYBOARD_SHORTCUTS: 'menu:keyboardShortcuts',
     TOGGLE_SESSION_LIST: 'menu:toggleSessionList',

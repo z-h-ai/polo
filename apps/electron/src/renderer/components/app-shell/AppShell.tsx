@@ -88,6 +88,7 @@ import { useAction, useActionLabel } from "@/actions"
 import { useFocusZone } from "@/hooks/keyboard"
 import { useFocusContext, adjacentZone } from "@/context/FocusContext"
 import { useTabShell } from "@/context/TabShellContext"
+import { useOptionalClientPage } from "@/context/ClientPageContext"
 import { getSessionTitle } from "@/utils/session"
 import { useSetAtom } from "jotai"
 import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter, AutomationFilter } from "../../../shared/types"
@@ -694,6 +695,11 @@ function AppShellContent({
   // POO-301: activateHome moved out of the shell — the corner 返回首页按钮
   // (ProjectTabHomeButton) owns the call now.
   const { activeTab: shellActiveTab } = useTabShell()
+  // POO-392 U3: the home tab's OWN history lives in the ClientPage route
+  // stack (home root → circles → circle detail). Null outside the App's
+  // provider tree (isolated probes) — the split below then degrades to the
+  // session-history handlers.
+  const clientPage = useOptionalClientPage()
   // POO-240 U3 (P5): the first-entry default-project trigger lives HERE —
   // AppShell mounts inside both NavigationProvider (the landing entry) and
   // TabShellProvider (hydration readiness). The effect keys on the committed
@@ -1621,9 +1627,28 @@ function AppShellContent({
   // Quit (note: also handled by native menu on macOS)
   useAction('app.quit', () => window.electronAPI.menuQuit())
 
-  // History navigation
-  useAction('nav.goBack', goBack)
-  useAction('nav.goForward', goForward)
+  // History navigation — POO-392 U3: it follows the ACTIVE TAB. While the
+  // home tab is active, "back"/"forward" walk the ClientPage route stack
+  // (the home surface's own history); every other tab keeps the
+  // conversation-history navigation.
+  useAction('nav.goBack', () => {
+    if (shellActiveTab.type === 'home') {
+      // The route stack's root is home itself — back() at the root is a
+      // no-op, so this is safe to press anywhere on the home surface.
+      clientPage?.back()
+      return
+    }
+    goBack()
+  })
+  useAction('nav.goForward', () => {
+    if (shellActiveTab.type === 'home') {
+      // ClientPageContext publishes no forward walk — its stack can only be
+      // truncated/popped, never re-walked. Forward on the home tab is a
+      // deliberate no-op.
+      return
+    }
+    goForward()
+  })
 
   // History navigation (arrow key alternatives)
   useAction('nav.goBackAlt', goBack)

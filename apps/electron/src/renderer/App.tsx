@@ -14,7 +14,7 @@ import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '
 // POO-368 FIX4 P1-1: the project-context list caches (files/trash + facts)
 // are account-scoped surfaces — torn down with the rest of the account exit.
 import { resetProjectContextListCaches } from '@/components/project-context/useProjectFacts'
-import { openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-browser'
+import { activeTabIdAtom, closeTabAtom, openPaymentCenterTabAtom, openAdminConsoleTabAtom } from '@/atoms/tab-browser'
 import { useAdminEntries } from './hooks/useAdminEntries'
 import { useEnterpriseCreatedNotice } from './hooks/useEnterpriseCreatedNotice'
 import { clearAdminConsoleRejectionsForAccount, markAdminConsoleClickOrigin } from './lib/admin-console-session'
@@ -2381,6 +2381,15 @@ export default function App() {
     const unsubNewChat = window.electronAPI.onMenuNewChat(() => {
       setMenuNewChatTrigger(n => n + 1)
     })
+    // POO-392 U4 / POO-289: the native Close Tab leaf (its ⌘W accelerator is
+    // NOT registered — the key reaches the page and TabShell closes the
+    // active tab itself). The menu-click path closes whichever tab is active
+    // through the same closeTabAtom (home / the permanent assistant tab are
+    // idempotent no-ops there). The ambient store is used because App sits
+    // ABOVE TabShellProvider (same pattern as openAdminConsoleTab).
+    const unsubCloseTab = window.electronAPI.onMenuCloseTab(() => {
+      store.set(closeTabAtom, store.get(activeTabIdAtom))
+    })
     // POO-392: the native menu Settings entry (⌘, semantics) TOGGLES the
     // singleton settings tab — with it already active the previous tab comes
     // back; otherwise it opens on the tab's current category.
@@ -2398,6 +2407,7 @@ export default function App() {
     })
     return () => {
       unsubNewChat()
+      unsubCloseTab()
       unsubSettings()
       unsubShortcuts()
       unsubNewWindowFailed()

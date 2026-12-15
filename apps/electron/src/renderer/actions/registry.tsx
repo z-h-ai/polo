@@ -154,10 +154,22 @@ function matchesHotkey(e: KeyboardEvent, hotkey: string): boolean {
   const parts = hotkey.toLowerCase().split('+')
   const key = parts[parts.length - 1]
   const needsMod = parts.includes('mod')
+  // POO-392 U4: explicit `ctrl` bindings (⌃1/⌃2/⌃3 zone focus) — the
+  // platform modifier `mod` stays ⌘ on macOS, so a ctrl binding is a REAL
+  // Control-press requirement there. `ctrl+1` reads its key from the LAST
+  // segment ('1'), and since `mod` is absent `needsMod` stays false, so ⌘1
+  // (meta only) can never match a ctrl binding.
+  const needsCtrl = parts.includes('ctrl')
   const needsShift = parts.includes('shift')
   const needsAlt = parts.includes('alt')
 
   const modPressed = isMac ? e.metaKey : e.ctrlKey
+  // POO-392 U4: on Windows/Linux an explicit `ctrl` IS the platform
+  // modifier (`mod` = Ctrl there), so it satisfies the mod requirement
+  // instead of contradicting it — otherwise `ctrl+1` could never match on
+  // non-mac platforms (needsCtrl wants ctrlKey, needsMod=false wants
+  // !ctrlKey). On macOS the two modifiers stay independent.
+  const modCorrect = (needsMod || (needsCtrl && !isMac)) ? modPressed : !modPressed
   // POO-326 U2: the zoom-in binding is written '=' but keyboards reach that
   // key as '+' (Shift+= on the common layouts, numpad add). For THIS binding
   // key only, also match the '+' logical key and treat Shift as optional —
@@ -190,11 +202,17 @@ function matchesHotkey(e: KeyboardEvent, hotkey: string): boolean {
     : logicalKeyMatches
 
   // Check modifier requirements
-  const modCorrect = needsMod ? modPressed : !modPressed
+  // POO-392 U4: an explicit ctrl binding requires the real Ctrl key. For
+  // bindings WITHOUT one, the Ctrl press must be free — EXCEPT when `mod`
+  // itself is Ctrl (Windows/Linux), where demanding !ctrlKey would
+  // contradict the mod requirement and kill every mod binding.
+  const ctrlCorrect = needsCtrl
+    ? e.ctrlKey
+    : (needsMod && !isMac ? true : !e.ctrlKey)
   const shiftCorrect = needsShift ? e.shiftKey : (zoomInKey || !e.shiftKey)
   const altCorrect = needsAlt ? e.altKey : !e.altKey
 
-  return codeMatches && modCorrect && shiftCorrect && altCorrect
+  return codeMatches && modCorrect && ctrlCorrect && shiftCorrect && altCorrect
 }
 
 function formatHotkeyDisplay(hotkey: string): string {
@@ -202,6 +220,9 @@ function formatHotkeyDisplay(hotkey: string): string {
 
   const symbols = parts.map(part => {
     if (part === 'mod') return isMac ? '⌘' : 'Ctrl'
+    // POO-392 U4: explicit Control bindings render the distinct ⌃ glyph on
+    // macOS (the platform ⌘ stays 'mod'), plain "Ctrl" elsewhere.
+    if (part === 'ctrl') return isMac ? '⌃' : 'Ctrl'
     if (part === 'shift') return isMac ? '⇧' : 'Shift'
     if (part === 'alt') return isMac ? '⌥' : 'Alt'
     if (part === 'escape') return 'Esc'
