@@ -632,6 +632,16 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     writeFileSync(join(sessionDir, 'session.jsonl'), '{"id":"header","type":"header"}\n')
     mkdirSync(join(sessionDir, 'meta'), { recursive: true })
     writeFileSync(join(sessionDir, 'meta', 'pi-turn-anchors.json'), '{"anchors":[]}')
+    // All four remaining host-owned subtrees: each file must land in the
+    // confirm set, never in the direct chain.
+    mkdirSync(join(sessionDir, 'attachments'), { recursive: true })
+    writeFileSync(join(sessionDir, 'attachments', 'copy.docx'), 'attachment copy bytes')
+    mkdirSync(join(sessionDir, 'long_responses'), { recursive: true })
+    writeFileSync(join(sessionDir, 'long_responses', 'turn-42.md'), 'spilled response')
+    mkdirSync(join(sessionDir, 'downloads'), { recursive: true })
+    writeFileSync(join(sessionDir, 'downloads', 'page.html'), '<html></html>')
+    mkdirSync(join(sessionDir, 'tmp'), { recursive: true })
+    writeFileSync(join(sessionDir, 'tmp', 'resized.png'), 'resized bytes')
 
     const result = await makeFacade().uploadProjectFiles!({ paths: [sessionDir] })
     expect(result.ok).toBe(true)
@@ -645,7 +655,10 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     const manifestNames = consumeUploadDecisionToken(result.transferId, {
       sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
     })?.manifest.map(item => item.name)
-    expect(manifestNames).toEqual(expect.arrayContaining(['notes.md', 'api-error.json', 'pi-turn-anchors.json']))
+    expect(manifestNames).toEqual(expect.arrayContaining([
+      'notes.md', 'api-error.json', 'pi-turn-anchors.json',
+      'copy.docx', 'turn-42.md', 'page.html', 'resized.png',
+    ]))
     expect(manifestNames).not.toContain('方案.md')
     // The transcript: scanner-skipped (binary_format), never uploaded, never asked.
     expect(result.payload.rows?.find(row => row.n === 'session.jsonl')).toMatchObject({ t: 'skipped', r: 'binary_format' })

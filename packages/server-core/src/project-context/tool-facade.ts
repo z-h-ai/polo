@@ -823,12 +823,17 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       // narrowed to data/): EVERY artifact root is the Agent's scratch area
       // (F1: storage dir + legacy layout dir) — root-level generated files
       // (e.g. 方案R1.md) upload without the confirm card again. Runtime
-      // INTERNAL files never do: session.jsonl (+ sidecars), api-error.json,
-      // tool-metadata.json, notes.md/audit files, the host-owned subtrees
-      // and hidden segments stay behind the question. item.sourcePath is the
-      // tool boundary's REAL path, so a symlink parked inside an artifact
-      // root that points outside confirms like any other escape. Same-name
-      // conflicts keep their own question in every case.
+      // INTERNAL positions never do (the authoritative list is the module
+      // header of session-dir-containment.ts, and the registry test is the
+      // registration point for new writers): top-level session.jsonl* /
+      // api-error.json* / tool-metadata.json* prefixes (atomic-write temps
+      // included), the exact host files notes.md / audit.jsonl /
+      // browser-action-audit.jsonl, the host-owned subtrees meta//
+      // attachments//long_responses//downloads//tmp/, and any hidden
+      // (dot-prefixed) segment. item.sourcePath is the tool boundary's REAL
+      // path, so a symlink parked inside an artifact root that points
+      // outside confirms like any other escape. Same-name conflicts keep
+      // their own question in every case.
       const isSessionGeneratedFile = (item: ChatTransferItem): boolean =>
         artifactRoots.some(root => isSessionLocalArtifact(item.sourcePath, root))
       const directItems = pendingItems.filter(item => (item.isUserAttachment || isSessionGeneratedFile(item)) && item.replaceAssetId === undefined)

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { afterEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager, createManagedSession } from '../SessionManager.ts'
@@ -27,9 +27,15 @@ function seed(sm: SessionManager, tmpRoot: string, sessionFields: Record<string,
 }
 
 describe('getSessionArtifactRoots (POO-373 F1)', () => {
+  const tmpRoots: string[] = []
+  afterEach(() => {
+    for (const root of tmpRoots.splice(0)) rmSync(root, { recursive: true, force: true })
+  })
+
   it('a PROJECT session reports TWO roots: the storage dir and the legacy layout dir', () => {
     const sm = new SessionManager()
     const tmpRoot = mkdtempSync(join(tmpdir(), 'sm-artifact-roots-'))
+    tmpRoots.push(tmpRoot)
     try {
       seed(sm, tmpRoot, { productSpaceId: 'space-x', projectId: PROJECT_ID })
       const roots = sm.getSessionArtifactRoots(SESSION_ID)
@@ -46,6 +52,7 @@ describe('getSessionArtifactRoots (POO-373 F1)', () => {
   it('a LEGACY session (no project binding) has both layouts identical — ONE deduped root', () => {
     const sm = new SessionManager()
     const tmpRoot = mkdtempSync(join(tmpdir(), 'sm-artifact-roots-legacy-'))
+    tmpRoots.push(tmpRoot)
     try {
       seed(sm, tmpRoot, {})
       const roots = sm.getSessionArtifactRoots(SESSION_ID)

@@ -133,9 +133,8 @@ describe('会话目录运行时写入位置登记 (runtime write registry, revie
     [`${SESSION_DIR}/api-error.json.4242.9f2c1a.tmp`, 'interceptor-common.ts (atomic write temp)'],
     [`${SESSION_DIR}/tool-metadata.json`, 'interceptor-common.ts'],
     [`${SESSION_DIR}/tool-metadata.json.4242.9f2c1a.tmp`, 'interceptor-common.ts (atomic write temp)'],
-    // Turn anchors / session state under the meta tree.
+    // Turn anchors under the meta tree.
     [`${SESSION_DIR}/meta/pi-turn-anchors.json`, 'SessionManager.ts'],
-    [`${SESSION_DIR}/meta/deep/state.db`, 'SessionManager.ts (whole subtree)'],
     // Agent runtime hidden state dirs.
     [`${SESSION_DIR}/.pi-sessions/inner/state.json`, 'session-server.ts'],
     [`${SESSION_DIR}/.pi-agent/state.json`, 'session-server.ts'],
@@ -149,10 +148,11 @@ describe('会话目录运行时写入位置登记 (runtime write registry, revie
     [`${SESSION_DIR}/attachments/合同.md`, 'handlers/rpc/files.ts (Office→md conversion)'],
     // Large-model response spills + web fetch dumps.
     [`${SESSION_DIR}/long_responses/turn-42.md`, 'large-response.ts / web-fetch.ts'],
-    [`${SESSION_DIR}/long_responses/assets/inner.bin`, 'large-response.ts / web-fetch.ts'],
-    // Browser downloads + asset downloads.
+    // Browser downloads + asset downloads (web-fetch/large-response asset
+    // dumps land under downloads/assets too).
     [`${SESSION_DIR}/downloads/page.html`, 'binary-detection.ts / large-response.ts / browser-pane-manager.ts'],
     [`${SESSION_DIR}/downloads/assets/img.png`, 'binary-detection.ts / large-response.ts / browser-pane-manager.ts'],
+    [`${SESSION_DIR}/downloads/assets/inner.bin`, 'large-response.ts / web-fetch.ts (asset dump)'],
     // Image resize scratch.
     [`${SESSION_DIR}/tmp/resized-photo_small.png`, 'SessionManager.ts'],
     // Session notes + audit transcripts.
