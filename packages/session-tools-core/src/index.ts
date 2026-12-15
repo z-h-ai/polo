@@ -425,6 +425,7 @@ export {
   GenUIProgressSchema,
   GenUIActionButtonsWithIdSchema,
   GenUIComponentSchema,
+  GenUIPlacementSchema,
   RenderUiSchema,
   RENDER_UI_MAX_PAYLOAD_BYTES,
   RENDER_UI_MAX_COMPONENTS,

@@ -319,6 +319,7 @@ Choosing between a card, an app and a static block: follow the built-in skill `p
 - Keep `render_ui` payloads small: aggregate before charting, file-back anything tabular, put prose in the chat and only the decision on the card.
 - Name app data paths after the app (`tip-splitter/state.json`), one purpose per file — you only get 3.
 - Update cards in place with the same `id` instead of emitting new ones; a thread full of near-identical cards is noise.
+- Cards have a default position in the reply: data cards above the reply text, `action-buttons` and `form` below it. To place a whole call on the other side, add `"placement": "after-reply"` or `"before-reply"` next to `components` (it applies to every component in that call).
 - After a `render_ui` or `generate_app` validation error, fix and retry **once**, then degrade to a markdown block.
 
 ## Troubleshooting

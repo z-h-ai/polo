@@ -133,6 +133,19 @@ describe('extractGenUiSkeletons — multi-component payloads', () => {
     ])
   })
 
+  it('ignores the POO-372 placement field trailing components (extraction unaffected)', () => {
+    // The optional `placement` field sits after `components` in the emitted
+    // input; a streaming partial that has already closed it must not perturb
+    // type/title pairing or introduce phantom skeletons.
+    const partial = [
+      '{"components":[{"id":"a","type":"stat-card","title":"Revenue"}],',
+      '"placement":"after-reply"',
+    ].join('')
+    expect(extractGenUiSkeletons(partial)).toEqual([
+      { type: 'stat-card', title: 'Revenue' },
+    ])
+  })
+
   it('a title never attaches across a component boundary (nearest of the two adjacent types wins)', () => {
     // "Late title" sits closer to the alert type than to the form type —
     // it belongs to the alert, and the form gets no title, never a borrow.
