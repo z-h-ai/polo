@@ -1015,7 +1015,7 @@ Use this instead of plain text when the answer is actionable or data-dense. The 
 - If this tool returns a validation error, fix the payload and retry once.
 - Prefer datatable/spreadsheet blocks for static display; prefer render_ui when the user should act.
 - View-state operations (filter/sort/group, chart legend/range) are handled client-side by the cards; reserve action-buttons for semantic follow-ups that need the model.
-- Cards have a default position: data cards render above your final reply, \`action-buttons\` and \`form\` below it. To place a whole call on the other side, set the call-level argument \`"placement": "before-reply"\` or \`"after-reply"\` next to \`components\` — never inside a component object. Example: \`{"components":[...],"placement":"after-reply"}\` for a chart your reply introduces as "below".`,
+- Cards have a default position: data cards render above your final reply, \`action-buttons\` and \`form\` below it. To place a whole call on the other side, set the call-level argument \`"placement": "before-reply"\` or \`"after-reply"\` next to \`components\` — never inside a component object. Example: \`{"components":[...],"placement":"after-reply"}\` for a chart your reply introduces as "below". When your reply mentions a card, describe its real position: call buttons and forms "below", data cards "above".`,
 
   generate_app: `Create an app for the user: one self-contained HTML file shown in the conversation. The user can save it to this device or the space.
 

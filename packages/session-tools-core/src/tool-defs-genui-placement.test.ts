@@ -187,6 +187,8 @@ describe('TOOL_DESCRIPTIONS.render_ui documents the position contract', () => {
     );
     expect(TOOL_DESCRIPTIONS.render_ui).toContain('next to `components`');
     expect(TOOL_DESCRIPTIONS.render_ui).toContain('never inside a component object');
+    expect(TOOL_DESCRIPTIONS.render_ui).toContain('describe its real position');
+    expect(TOOL_DESCRIPTIONS.render_ui).toContain('call buttons and forms "below", data cards "above"');
   });
 
   it('keeps the pre-existing rules intact', () => {
