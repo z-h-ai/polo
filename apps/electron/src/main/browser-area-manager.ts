@@ -66,7 +66,7 @@ import {
 import { basename, dirname } from 'node:path'
 import type { CanvasTabsPersister } from './browser-area-canvas-persistence'
 import { mainLog } from './logger'
-import { matchBrowserAreaShortcut, matchWebviewMenuShortcut, type BrowserAreaShortcutAction } from './menu'
+import { matchBrowserAreaShortcut, matchWebviewMenuShortcut, type BrowserAreaShortcutAction, type WebviewMenuShortcutAction } from './menu'
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import { resolveWorkspaceIds } from './workspace-id-lookup'
 import { buildPoloFileUrl, isBrowserRenderablePath, isFileTabSensitivePath } from './browser-file-protocol'
@@ -1794,7 +1794,9 @@ export class BrowserAreaManager {
   }
 
   /** U6/U7: menu accelerators pressed INSIDE the carrier are forwarded to its owning main window. */
-  private menuShortcutForwarder: ((action: 'newChat' | 'newWindow' | 'openSettings' | 'toggleSessionList' | 'toggleSidebar' | 'keyboardShortcuts') => void) | null = null
+  // POO-392 fix2 (M3): typed by the shared union so the ⌘W closeTab relay
+  // added to matchWebviewMenuShortcut cannot drift from this forwarder.
+  private menuShortcutForwarder: ((action: WebviewMenuShortcutAction) => void) | null = null
 
   setMenuShortcutForwarder(forwarder: NonNullable<BrowserAreaManager['menuShortcutForwarder']>): void {
     this.menuShortcutForwarder = forwarder

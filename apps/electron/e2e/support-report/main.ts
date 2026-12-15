@@ -996,7 +996,10 @@ async function run(): Promise<void> {
     version: app.getVersion(),
     reports: (await readReports()).map(record => ({ status: record.status, authorization: record.authorization, attachments: (record.body.attachments ?? []).map(attachment => attachment.name) })),
     rendererEntry: rendererHtmlPath,
-    productionUi: ['App', 'useOnboarding', 'OnboardingWizard', 'AdminLoginStep', 'GlobalSettingsSurface', 'SettingsNavigator', 'AppSettingsPage', 'DiagnosticsSettingsPage', 'ReportProblemDialog'],
+    // POO-392: the floating GlobalSettingsSurface is retired — the settings
+    // surface is now the singleton tab's body (SettingsTabContent), which
+    // renders the same AppSettingsPage/DiagnosticsSettingsPage etc.
+    productionUi: ['App', 'useOnboarding', 'OnboardingWizard', 'AdminLoginStep', 'SettingsTabContent', 'SettingsNavigator', 'AppSettingsPage', 'DiagnosticsSettingsPage', 'ReportProblemDialog'],
     chain: ['production-renderer', 'production-preload', 'local-only-rpc', 'support-gui-handler', 'admin-client', 'diag-log', 'encrypted-credentials'],
   }))
   shutdownDiagEvents('e2e-complete')

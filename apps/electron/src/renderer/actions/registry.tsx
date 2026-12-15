@@ -206,6 +206,15 @@ function matchesHotkey(e: KeyboardEvent, hotkey: string): boolean {
   // bindings WITHOUT one, the Ctrl press must be free — EXCEPT when `mod`
   // itself is Ctrl (Windows/Linux), where demanding !ctrlKey would
   // contradict the mod requirement and kill every mod binding.
+  // POO-392 fix2 (D4): the mac `!ctrlKey` demand is a DELIBERATE tightening,
+  // not a refactor side effect. The strip's ⌘1/⌘2/⌘3 moved to explicit
+  // `ctrl+1/2/3` (⌃1/⌃2/⌃3) zone-focus bindings, so a bare-Control chord
+  // must no longer satisfy a binding that never asked for it: ⌃Tab / ⌃⇧Tab /
+  // ⌃Esc no longer hit `nav.nextZone` (Tab) / `chat.cyclePermissionMode`
+  // (Esc) etc. on macOS — Control is reserved for the explicit ⌃ zone-focus
+  // set, and Ctrl-ful chords that these bindings used to swallow now reach
+  // their native/page meanings. Non-mac keeps `mod` = Ctrl semantics via the
+  // exception above.
   const ctrlCorrect = needsCtrl
     ? e.ctrlKey
     : (needsMod && !isMac ? true : !e.ctrlKey)

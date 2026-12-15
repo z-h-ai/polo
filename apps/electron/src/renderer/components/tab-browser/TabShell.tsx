@@ -6,6 +6,7 @@ import { SettingsTabContent } from './SettingsTabContent'
 import { TopBar } from '@/components/app-shell/TopBar'
 import { useTabShell } from '@/context/TabShellContext'
 import { useOptionalActionRegistry } from '@/actions'
+import { useOptionalModalRegistry } from '@/context/ModalContext'
 import { useNarrowViewport, WindowWidthGuard } from '@/components/product-space/WindowWidthGuard'
 import { useClientMaterialScope } from '@/lib/client-workbench-style'
 import { GLOBAL_SETTINGS_EVENT, NAVIGATE_EVENT } from '@/lib/navigate'
@@ -55,6 +56,10 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   // ActionRegistryProvider (App.tsx); the optional hook keeps isolated test
   // mounts without the provider safe (⌘T then stays a no-op).
   const actionRegistry = useOptionalActionRegistry()
+  // POO-392 fix2 (D2): ⌘W asks the modal registry before touching the tab —
+  // ModalContext's contract is "⌘W closes the TOP MODAL first". Optional so
+  // isolated mounts without ModalProvider degrade to the plain tab close.
+  const modalRegistry = useOptionalModalRegistry()
   // POO-205 C4, POO-269 D9: the committed-space kind gates the assistant
   // hand-offs — in ANY committed space (personal and enterprise alike) the
   // assistant tab does not exist as a surface. Only an uncommitted space
@@ -220,8 +225,19 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
         return
       }
 
-      if (event.key.toLowerCase() === 'w') {
+      if (event.key.toLowerCase() === 'w' && !event.shiftKey) {
+        // ⇧⌘W is the explicit Close WINDOW accelerator (File > Close Window,
+        // registered by the native menu) — it must never close a tab here.
         event.preventDefault()
+        // POO-392 fix2 (D2): a top modal (including legacy dialogs registered
+        // in ModalContext) owns ⌘W first — close it and keep the tab, so the
+        // "⌘W closes the dialog first" notes on KeyboardShortcutsDialog /
+        // ResetConfirmationDialog / rename-dialog stay true. Without a
+        // registry (or without open modals) the tab closes.
+        if (modalRegistry?.hasOpenModals()) {
+          modalRegistry.closeTopModal()
+          return
+        }
         closeTab(activeTabId)
         return
       }
@@ -264,7 +280,25 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isReady, activateHome, activateTab, actionRegistry, activeTabId, closeTab, openTabs, reactivateTab])
+  }, [isReady, activateHome, activateTab, actionRegistry, activeTabId, closeTab, modalRegistry, openTabs, reactivateTab])
+
+  useEffect(() => {
+    // POO-392 fix2 (M1): the native menu's Close Tab leaf (its ⌘W accelerator
+    // is NOT registered — the key reaches the page and the keydown branch
+    // above closes the active tab) relays its CLICK through the menu
+    // broadcast. The relay is handled HERE, inside the shell, so the close
+    // rides the context's closeTab: a managed-close hook
+    // (ProductSpaceAppLaunchBridge's stop-and-close ask and the POO107-05
+    // in-flight swallow) keeps applying to the menu path. The pre-fix App
+    // subscription wrote the bare closeTabAtom ABOVE the provider and
+    // bypassed the managed hook. Gated on isReady like the shell's other
+    // listeners; the ambient store read keeps an event firing between a state
+    // change and this effect's re-registration from closing a stale id.
+    if (!isReady) return
+    return window.electronAPI.onMenuCloseTab(() => {
+      closeTab(store.get(activeTabIdAtom))
+    })
+  }, [isReady, closeTab, store])
 
   // PRE-HYDRATION FAIL-CLOSED boundary (Review R33 security finding):
   // `openTabsAtom`/`activeTabAtom` are process-global and still hold the

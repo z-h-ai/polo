@@ -1355,7 +1355,7 @@ function AppShellContent({
   useAction('nav.focusSidebar', () => focusZone('sidebar', { intent: 'keyboard' }))
   // FX3 (P2-7): with the session list an overlay and CLOSED, the navigator
   // zone's DOM is off-stage and `inert` — `.focus()` silently does nothing, so
-  // ⌘2 / zone cycling must open the overlay first, then move focus once the
+  // ⌃2 / zone cycling must open the overlay first, then move focus once the
   // slide-in settles (350ms covers the spring). FX4 (N4): the deferred focus
   // reads a ref so a ⌘B that re-closes the overlay inside the window, or an
   // unmount, never lands focus in a hidden list.
@@ -1607,12 +1607,15 @@ function AppShellContent({
   // tab (⌘, with the tab already active hands the previous tab back).
   // 复查 A3: the toggle wins whenever the settings TAB is active — the Polo
   // route handback below would swallow it (navigate() fires but the settings
-  // tab stays active, so ⌘, reads dead). The handback applies ONLY while the
-  // settings tab is NOT active and a settings route still sits inside the
-  // visible Polo surface (a restored route or history entry from an earlier
-  // build): it hands the assistant view back first, so the shortcut never
-  // strands the user in a settings view. Minimal hosts without the toggle
-  // entry degrade to the plain open semantics.
+  // tab stays active, so ⌘, reads dead). POO-392 fix2 (D1): while a NON-
+  // settings tab is active AND a settings route still sits inside it (the
+  // assistant-scope hand-off also produces those routes, not just stale
+  // pre-POO-392 entries), ⌘, does BOTH steps: hand the assistant view back
+  // (navigate allSessions, so the Polo surface keeps no settings route) AND
+  // run the toggle entry — the user always lands on the settings tab or back
+  // on their previous tab, and no settings route lingers inside the Polo
+  // surface. Minimal hosts without the toggle entry degrade to the plain
+  // open semantics.
   useAction('app.settings', () => {
     if (shellActiveTab.type === 'settings') {
       (onOpenSettingsToggle ?? onOpenSettings)()
@@ -1620,6 +1623,7 @@ function AppShellContent({
     }
     if (isSettingsNavigation(navState)) {
       navigate(routes.view.allSessions())
+      ;(onOpenSettingsToggle ?? onOpenSettings)()
       return
     }
     (onOpenSettingsToggle ?? onOpenSettings)()
@@ -3679,7 +3683,7 @@ function AppShellContent({
       case 'ArrowRight': {
         e.preventDefault()
         // Move to next zone (navigator) - keyboard navigation. Same overlay
-        // awareness as ⌘2 (FX3 P2-7): a closed overlay would swallow focus.
+        // awareness as ⌃2 (FX3 P2-7): a closed overlay would swallow focus.
         focusNavigatorZone()
         break
       }

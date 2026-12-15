@@ -33,7 +33,7 @@ export interface KeybindingContext {
 // ─────────────────────────────────────────────
 // Module-level zone ref
 // Updated by:
-//   1. FocusContext.focusZone() → setCurrentZone() (keyboard navigation: Cmd+1/2/3, Tab)
+//   1. FocusContext.focusZone() → setCurrentZone() (keyboard navigation: Ctrl+1/2/3 — the ⌃1/⌃2/⌃3 zone-focus bindings, Tab)
 //   2. focusin listener below (click-based focus changes)
 // The keyboard handler reads it synchronously via getKeybindingContext().
 // ─────────────────────────────────────────────

@@ -45,12 +45,16 @@ const { i18n, setupI18n } = await import('@polo-ai/shared/i18n')
 
 setupI18n()
 
-/** Pin process.platform so the isMac branches are deterministic. */
-function withPlatform<T>(platform: string, run: () => T): T {
+/** Pin process.platform so the isMac branches are deterministic.
+ * POO-392 fix2 (C4): `return await run()` — the callers pass ASYNC bodies,
+ * and a bare `return run()` restored the platform in `finally` before the
+ * promise settled, leaking the pinned value into concurrently-running suites
+ * of the same process. */
+async function withPlatform<T>(platform: string, run: () => T | Promise<T>): Promise<T> {
   const original = Object.getOwnPropertyDescriptor(process, 'platform')
   Object.defineProperty(process, 'platform', { value: platform, configurable: true })
   try {
-    return run()
+    return await run()
   } finally {
     if (original) Object.defineProperty(process, 'platform', original)
   }

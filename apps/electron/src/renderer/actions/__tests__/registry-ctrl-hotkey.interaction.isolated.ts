@@ -25,9 +25,12 @@ if (typeof window === 'undefined') {
   })
 }
 
-// The platform mock backs the NON-mac display branch: registry.tsx reads
-// `isMac` inside its functions (not at import time), so flipping this flag
-// changes every subsequent read.
+// The platform mock pins this process to macOS: registry.tsx's `import { isMac }`
+// binding freezes the mock's value at first read, so the flag CANNOT be
+// flipped per-test (an in-file flip does not propagate — POO-392 fix2 C5
+// verified). The real non-mac branch therefore runs in the sibling
+// registry-ctrl-hotkey.nonmac.interaction.isolated.ts, whose Windows UA makes
+// platform.isMac false at import time.
 let mockIsMac = true
 mock.module('@/lib/platform', () => ({
   get isMac() { return mockIsMac },
@@ -137,10 +140,11 @@ describe('registry ctrl bindings (POO-392 U4 / POO-289)', () => {
 
   it('non-mac display branch pins "Ctrl+" for explicit ctrl bindings (raw-source contract)', async () => {
     // The platform const is module-frozen, so the non-mac branch cannot be
-    // flipped inside this shared process — pin the branch itself instead
-    // (same raw-source contract pattern as the AppShell tests): the ternary
-    // must render the plain "Ctrl" prefix on Windows/Linux, exactly like
-    // `mod` does there.
+    // flipped inside this shared process — the REAL non-mac behavior runs in
+    // registry-ctrl-hotkey.nonmac.interaction.isolated.ts (Windows UA →
+    // platform.isMac false at import time); this file keeps a source pin as
+    // a cheap tripwire for the ternary (same raw-source contract pattern as
+    // the AppShell tests).
     const source = (await import('../registry.tsx?raw')).default
     expect(source).toContain("if (part === 'ctrl') return isMac ? '⌃' : 'Ctrl'")
   })

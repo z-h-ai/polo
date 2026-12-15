@@ -130,6 +130,8 @@ beforeEach(async () => {
     configurable: true,
     value: {
       getTabBrowserApps: async () => [],
+      // POO-392 fix2 (M1): TabShell now owns the menu Close Tab relay.
+      onMenuCloseTab: () => () => {},
       onDeepLinkNavigate: () => () => {},
       isDebugMode: async () => false,
       onMenuToggleSidebar: () => () => {},

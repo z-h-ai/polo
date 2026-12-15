@@ -63,7 +63,7 @@ beforeEach(async () => {
   localStorage.clear()
   getDefaultStore().set(openTabsAtom, [POLO_TAB])
   getDefaultStore().set(activeTabIdAtom, HOME_TAB_ID)
-  Object.defineProperty(window, 'electronAPI', { configurable: true, value: { getTabBrowserApps: async () => [], onDeepLinkNavigate: () => () => {}, isDebugMode: async () => false } })
+  Object.defineProperty(window, 'electronAPI', { configurable: true, value: { getTabBrowserApps: async () => [], onDeepLinkNavigate: () => () => {}, isDebugMode: async () => false, onMenuCloseTab: () => () => {} } })
   await i18n.changeLanguage('en')
 })
 afterEach(cleanup)

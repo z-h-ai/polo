@@ -24,8 +24,9 @@ export function handleErrorMessageAction(
   {
     sessionId,
     onOpenUrl,
-    // POO-125 / POO-392: a global entry — opens the singleton settings tab
-    // without switching tabs or touching the assistant's route.
+    // POO-125 / POO-392: a global entry — openGlobalSettings()'s default
+    // 'open' intent always lands ON the singleton settings tab (switching to
+    // it when it was not active); the assistant's own route is untouched.
     onOpenSettings = () => openGlobalSettings(),
     onRetryFocus = dispatchFocusInputEvent,
     onRetry,

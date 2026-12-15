@@ -47,6 +47,7 @@ import {
   subscribeProjectDirectory,
 } from '@/components/projects/projects-bus'
 import { closeProjectTabForLostProject } from '@/components/projects/reconcile'
+import { TAB_REACTIVATED_EVENT } from '@/lib/navigate'
 
 export interface WebAppNavigationControls {
   canGoBack: boolean
@@ -105,7 +106,8 @@ interface TabShellContextValue {
    *               (navigate({kind:'home'}) — the stack is reset, not popped);
    * - `settings`→ the subpage atom resets to the default category;
    * - `project` → the tab's own workspace broadcasts
-   *               `polo-ai-tab-reactivated` (detail `{ tabId }`) — the
+   *               TAB_REACTIVATED_EVENT (`polo-ai-tab-reactivated`, detail
+   *               `{ tabId }`) — the
    *               project surface owns its own "back to start" reaction (a
    *               later card wires the listener; this contract (event name +
    *               detail) is frozen here);
@@ -421,7 +423,11 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
   // mounts without it degrade to null → no truncation.
   const clientPage = useOptionalClientPage()
   const clientPageNavigateRef = useRef(clientPage?.navigate ?? null)
-  clientPageNavigateRef.current = clientPage?.navigate ?? null
+  // POO-392 fix2 (C2): the ref used to be synced during RENDER (a render-phase
+  // side effect); it now syncs in an effect so the mutation stays after commit.
+  useEffect(() => {
+    clientPageNavigateRef.current = clientPage?.navigate ?? null
+  })
 
   /**
    * POO-392 U3: see the interface contract above. Plain `activateTab` for any
@@ -445,10 +451,10 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     if (tabType === 'project') {
       activateTabWrite(tabId)
       // Contract (frozen, consumed by a later card): the project workspace
-      // listens on `polo-ai-tab-reactivated` and returns its own surface to
+      // listens on TAB_REACTIVATED_EVENT and returns its own surface to
       // its starting point. The tab id rides the detail so a multi-project
       // listener can ignore foreign reactivations.
-      window.dispatchEvent(new CustomEvent('polo-ai-tab-reactivated', { detail: { tabId } }))
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId } }))
       return
     }
     // `webapp` (and anything unknown): a webapp's starting point lives inside
@@ -504,8 +510,9 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     activateHome: () => {
       // POO-392 U3: activating Home is ALSO a return to Home's starting
       // point — the ClientPage route stack truncates back to its root, so
-      // ⌘1 / ⌘⇧[ ] / the notifications entries all land on the same "home
-      // from the top" surface a click on the already-active Home tab gives.
+      // ⌘1 / ⌘⇧[ ] / the TopBar home-tab click / the project corner
+      // 返回首页 button all land on the same "home from the top" surface a
+      // click on the already-active Home tab gives.
       activateTabWrite(HOME_TAB_ID)
       clientPageNavigateRef.current?.({ kind: 'home' })
     },

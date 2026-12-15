@@ -163,6 +163,8 @@ Object.defineProperty(window, 'electronAPI', {
     // POO-154: the TabShell hydrate reads the persisted pinned canvas apps;
     // the probe tree has none.
     getTabBrowserApps: async () => [],
+    // POO-392 fix2 (M1): TabShell now owns the menu Close Tab relay.
+    onMenuCloseTab: () => () => {},
     productSpaceResolveLaunch: async () => { throw new Error('not reachable in the R34 probe') },
     localApps: localAppsProxy,
   },
@@ -633,10 +635,13 @@ it('POO-392 U3: clicking the ACTIVE home tab returns the ClientPage stack to its
   // POO-392 U3 (定案): clicking the ALREADY-ACTIVE tab returns it to its own
   // starting point — for Home that is the ClientPage route stack's home root
   // (a truncation, not a pop). ⌘1 and ⌘⇧[ ] share the semantics through the
-  // same activateHome/reactivateTab upgrade. This supersedes the old POO-100
-  // "home activation preserves depth" reading: the stack still lives OUTSIDE
-  // TabShell (a tab SWITCH never remounts it), but arriving at Home — by any
-  // path — lands on the home root again.
+  // same activateHome/reactivateTab upgrade. Scope note (POO-392 fix2 D3):
+  // the root return applies ONLY to these explicit go-home paths (re-click /
+  // ⌘1 / cycle / corner 返回首页). A plain tab SWITCH onto Home keeps the
+  // stack depth untouched (the stack lives OUTSIDE TabShell and is never
+  // remounted), and NavigationContext's own route writes keep it too — the
+  // truncation is the "return to the starting point" semantic, not a general
+  // "any arrival at Home" rule.
   fireEvent.click(screen.getByTestId('topbar-home-tab'))
   expect(page.route.kind).toBe('home')
   expect(page.canGoBack).toBe(false)

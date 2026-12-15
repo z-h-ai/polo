@@ -26,6 +26,12 @@ export const NAVIGATE_EVENT = 'polo-ai-navigate'
 // settings tab.
 export const GLOBAL_SETTINGS_EVENT = 'polo-ai-global-settings'
 
+// POO-392 fix2 (C2): event name for the project-tab reactivation broadcast —
+// TabShellContext's reactivateTab dispatches it with `detail { tabId }`; the
+// project workspace (a later card) listens and returns its own surface to its
+// starting point. A listener ignores foreign reactivations via the detail id.
+export const TAB_REACTIVATED_EVENT = 'polo-ai-tab-reactivated'
+
 export interface NavigateOptions {
   /** Open the target in a new panel instead of navigating the current one */
   newPanel?: boolean

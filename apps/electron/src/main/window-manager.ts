@@ -610,13 +610,19 @@ export class WindowManager {
 
     // Detect Cmd/Ctrl+W before close events so renderer can distinguish close source.
     // Intent is short-lived to avoid stale classification.
+    // POO-392 fix2 (M2b): on macOS ⇧⌘W is the explicit Close WINDOW
+    // accelerator (File > Close Window, role 'close' — the tab-strip owns
+    // plain ⌘W). A shift-held ⌘W keydown is therefore NOT flagged as a
+    // keyboard "close the active tab" intent: the close event falls back to
+    // the default source ('window-button'), i.e. a user-explicit window close
+    // the renderer honors directly instead of the layered keyboard dismissal.
     window.webContents.on('before-input-event', (_event, input) => {
       if (!input || input.type !== 'keyDown') return
       const key = input.key?.toLowerCase?.()
       if (key !== 'w') return
 
       const isCloseShortcut = process.platform === 'darwin'
-        ? !!input.meta
+        ? (!!input.meta && !input.shift)
         : !!input.control
 
       if (!isCloseShortcut) return

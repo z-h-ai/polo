@@ -1,9 +1,10 @@
 /**
- * POO-160 version-consistency page. Mounts the PRODUCTION settings surface
- * (`GlobalSettingsSurface` with subpage="app", which renders the real
- * AppSettingsPage including the About section) and reports what the real IPC
- * chain returns. No version string is stubbed anywhere — the number shown is
- * whatever the main process's auto-update module reports.
+ * POO-160 version-consistency page. Mounts the PRODUCTION settings page
+ * (the real AppSettingsPage — since POO-392 the settings surface is the
+ * singleton tab's body, and the "app" category IS AppSettingsPage) and
+ * reports what the real IPC chain returns. No version string is stubbed
+ * anywhere — the number shown is whatever the main process's auto-update
+ * module reports.
  *
  * ?lang=zh-Hans — UI language.
  */
@@ -22,7 +23,7 @@ import { NavigationProvider } from '@/contexts/NavigationContext'
 import { ActionRegistryProvider } from '@/actions/registry'
 import { PlaygroundAppShellProvider } from '@/playground/PlaygroundAppShellProvider'
 import { TooltipProvider } from '@polo-ai/ui'
-import { GlobalSettingsSurface } from '@/components/app-shell/GlobalSettingsSurface'
+import AppSettingsPage from '@/pages/settings/AppSettingsPage'
 import { APP_VERSION } from '@polo-ai/shared/version'
 import '@/index.css'
 
@@ -59,7 +60,7 @@ function AboutProbe() {
     <div style={{ height: '100vh', position: 'relative' }}>
       <style>{':root{--topbar-height:48px}'}</style>
       <div style={{ position: 'absolute', inset: '48px 0 0 0' }}>
-        <GlobalSettingsSurface subpage="app" onSelectSubpage={() => {}} onClose={() => {}} />
+        <AppSettingsPage />
       </div>
       {probe.ready ? null : <div data-testid="probe-loading">loading</div>}
     </div>
