@@ -986,8 +986,10 @@ const T = {
   factsList: '[data-testid="pc-facts-list"]',
   factsNew: '[data-testid="pc-facts-new"]',
   // POO-328 D13: the merged library's type filter (替代 pc-facts-kind-*) —
-  // 全部 / 文件 / 事实源文件 / 事实.
+  // 全部 / 文件 / 事实. POO-368 rule 07: the 事实源文件 chip is retired — the
+  // second-level 「仅看事实源」 toggle (pc-filter-factsonly) owns that wire.
   kindOf: (kind: string) => `[data-testid="pc-kind-filter-${kind}"]`,
+  factSourceOnly: '[data-testid="pc-filter-factsonly"]',
   factViewArchived: '[data-testid="pc-facts-view-archived"]',
   trashKindFiles: '[data-testid="pc-trash-kind-files"]',
   trashKindFacts: '[data-testid="pc-trash-kind-facts"]',
@@ -1220,13 +1222,16 @@ async function scenarioFactsSegments() {
   check('[PF-18] 事实类型只留条目行', factsKindEntries === 4 && factsKindAssets === 0, { factsKindEntries, factsKindAssets })
   await capture('pf18-kind-facts')
 
-  // 事实源文件类型：只剩被标记的文件（AssetRow）。
-  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
+  // 「仅看事实源」开关：只剩被标记的文件（POO-368 规则 07——事实视图下开关
+  // 隐藏，先回「全部」再开）。
+  await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
+  await delay(400)
+  await js<boolean>(`window.__poo261.click('${T.factSourceOnly}')`)
   await delay(500)
   const factSourceEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
   const factSourceAssets = await js<number>(`window.__poo261.count('[data-testid^="pc-asset-row-"]')`)
-  check('[PF-18] 事实源文件类型只留已标记文件', factSourceEntries === 0 && factSourceAssets === 1, { factSourceEntries, factSourceAssets })
-  await capture('pf18-kind-factsource')
+  check('[PF-18] 仅看事实源只留已标记文件', factSourceEntries === 0 && factSourceAssets === 1, { factSourceEntries, factSourceAssets })
+  await capture('pf18-factsonly')
 
   // 回到全部；状态筛选三 chip 在（无「全部」chip）。
   await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
@@ -1324,43 +1329,43 @@ async function scenarioFileRows() {
   await js<boolean>(`window.__poo261.click('${T.bookmarkOf('as-facts-design')}')`)
   await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'false', 8000)
 
-  // ── PF-17 重写（POO-328）: 类型筛选「事实源文件」替代「只看事实源」。──
+  // ── PF-17 重写（POO-368 规则 07）: 「仅看事实源」开关替代事实源文件 chip。──
   // 夹具基线唯一确认文件是 as-facts-req。进页面不勾选时混排含条目；
-  // 点「事实源文件」只剩 as-facts-req；书签标记 as-facts-design 后变 2 行，
-  // 复位后回 1 行。
+  // 开「仅看事实源」只剩 as-facts-req；书签标记 as-facts-design 后变 2 行，
+  // 复位后回 1 行（关=回原 kind，此处原 kind=全部）。
   await until(async () => (await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)) >= 1, 8000)
   const mixedEntries = await js<number>(`window.__poo261.count('[data-testid^="pc-fact-row-entry-"]')`)
   check('[PF-17] 进页面不勾选时混排含事实条目', mixedEntries >= 1, { mixedEntries })
 
-  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
+  await js<boolean>(`window.__poo261.click('${T.factSourceOnly}')`)
   await delay(600)
   const factSourceRows = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)
   const factSourceFactRows = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-fact-row-"]')`)
-  check('[PF-17] 事实源文件类型只留 as-facts-req', factSourceRows === 1 && factSourceFactRows === 0
+  check('[PF-17] 仅看事实源只留 as-facts-req', factSourceRows === 1 && factSourceFactRows === 0
     && Boolean(await js<boolean>(`window.__poo261.q('[data-testid="pc-asset-row-as-facts-req"]')`)), { factSourceRows, factSourceFactRows })
-  await capture('pf17-kind-factsource')
+  await capture('pf17-factsonly')
 
-  // 回「全部」标记第二个文件，再回「事实源文件」看 2 行。
+  // 回「全部」标记第二个文件，再开开关看 2 行。
   await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
   await delay(500)
   await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'false', 8000)
   await js<boolean>(`window.__poo261.click('${T.bookmarkOf('as-facts-design')}')`)
   await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'true', 8000)
-  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
+  await js<boolean>(`window.__poo261.click('${T.factSourceOnly}')`)
   await delay(600)
   const factSourceRowsAfterMark = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)
-  check('[PF-17] 标记第二个文件后事实源类型=2 行', factSourceRowsAfterMark === 2, { factSourceRowsAfterMark })
-  await capture('pf17-factsource-two-rows')
+  check('[PF-17] 标记第二个文件后仅看事实源=2 行', factSourceRowsAfterMark === 2, { factSourceRowsAfterMark })
+  await capture('pf17-factsonly-two-rows')
 
-  // 书签复位（fixture 回到基线），类型复位后回 1 行。
+  // 书签复位（fixture 回到基线），开关复位后回 1 行。
   await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
   await delay(400)
   await js<boolean>(`window.__poo261.click('${T.bookmarkOf('as-facts-design')}')`)
   await until(async () => (await rowConfirmedAttr('as-facts-design')) === 'false', 8000)
-  await js<boolean>(`window.__poo261.click('${T.kindOf('factsource')}')`)
+  await js<boolean>(`window.__poo261.click('${T.factSourceOnly}')`)
   await delay(600)
   const factSourceRowsAfterReset = await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)
-  check('[PF-17] 复位后事实源类型回 1 行', factSourceRowsAfterReset === 1, { factSourceRowsAfterReset })
+  check('[PF-17] 复位后仅看事实源回 1 行', factSourceRowsAfterReset === 1, { factSourceRowsAfterReset })
   await js<boolean>(`window.__poo261.click('${T.kindOf('all')}')`)
   await delay(400)
 }

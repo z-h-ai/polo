@@ -37,7 +37,7 @@ import {
 } from '@polo-ai/ui/chat/GenUiAppCard'
 import { cn } from '@/lib/utils'
 import { type CanvasPaneApp } from '@/atoms/canvas-pane'
-import { rightPaneNativeSuspendAtom } from '@/atoms/right-pane-suspension'
+import { rightPaneSuspendedAtom } from '@/atoms/right-pane-suspension'
 
 /** One focus-flash highlight, long enough to be caught by an aiming eye. */
 const FOCUS_FLASH_MS = 900
@@ -60,10 +60,15 @@ function NativeCanvasSurface({ sessionId, app }: { sessionId: string; app: Canva
   const { t } = useTranslation()
   const [failed, setFailed] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  // POO-196 R3 (D8): a members drawer temporarily hides the native view via
-  // the existing canvasPane.hide IPC — the instance (and its URL/state) stays
-  // alive in Main and the SAME embed is re-issued (no reload) on resume.
-  const suspended = useAtomValue(rightPaneNativeSuspendAtom)
+  // POO-196 R3 (D8) → POO-368 U2 multi-source: ANY suspension source (members
+  // drawer, hidden surface, project overlay) hides the native view through
+  // the existing canvasPane IPC — the instance (and its URL/state) stays
+  // alive in Main and the SAME embed is re-issued (no reload) on resume. In
+  // the sidebar the content slot ALSO unmounts on suspension (the pane's
+  // `{!suspended}` path), whose cleanup runs canvasPane.unembed — the same
+  // not-destroyed lifecycle; the hide/resume pair below covers a host that
+  // keeps the card mounted through a suspension.
+  const suspended = useAtomValue(rightPaneSuspendedAtom)
   const syncRef = useRef<(() => void) | null>(null)
   const lastBoundsRef = useRef('')
   const wasSuspendedRef = useRef<boolean | null>(null)

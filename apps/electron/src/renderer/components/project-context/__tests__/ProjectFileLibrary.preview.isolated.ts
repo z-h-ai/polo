@@ -63,6 +63,13 @@ mock.module('@polo-ai/ui', async () => {
   // P3 review: fileURLToPath — `.pathname` is percent-encoded and breaks on
   // paths with spaces or CJK characters.
   const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
+  // FIX4 item 8: HeaderIconButton (in the AssetRow chain) imports the tooltip
+  // trio from the same barrel — without those names in the stub, bun's
+  // link-time named-import check fails the whole file (baseline-red on dev
+  // too, verified: the same SyntaxError fires at the dev tip). Load the REAL
+  // trio by path like the TabStrip interaction suite does; no tooltip is
+  // opened here (no pointer events), so the radix internals stay inert.
+  const realTooltip = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/components/tooltip.tsx', import.meta.url)))
   return {
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
@@ -73,6 +80,17 @@ mock.module('@polo-ai/ui', async () => {
     Markdown: passthrough('div'),
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    // The bare HeaderIconButtons need a Provider ABOVE their Tooltip — each
+    // Root auto-wraps one here (innermost = nearest, same as the TabStrip
+    // suite's stub).
+    Tooltip: (tooltipProps: Record<string, unknown>) => createElement(
+      realTooltip.TooltipProvider,
+      { delayDuration: 0 },
+      createElement(realTooltip.Tooltip, tooltipProps),
+    ),
+    TooltipTrigger: realTooltip.TooltipTrigger,
+    TooltipContent: realTooltip.TooltipContent,
+    TooltipProvider: realTooltip.TooltipProvider,
     // POO-304 (U4 修复批 P1-8): the SHARED office entry (OfficeDocumentView,
     // reached through ProjectFileViewer) hosts these — inert stubs satisfy the
     // imports; this file never opens an office tab.
@@ -97,6 +115,16 @@ mock.module('@/components/ui/styled-dropdown', () => ({
 
 const { cleanup, fireEvent, render, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
+// FIX4 item 8: ProjectFileLibrary mounts the module-level SWR list caches —
+// every case below assumes a cold cache, so both families reset up front.
+const { __resetProjectListCachesForTests } = await import('../useProjectAssets')
+const { __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
+// FIX4 item 8 (same stub class as the Tooltip trio): ProjectFileLibrary now
+// reads the shell context (useAppShellContext) and registers with the
+// dismissible-layer bridge — the harness wraps it with the real providers,
+// same shape as the facts-merge/interaction suites.
+const { AppShellProvider } = await import('@/context/AppShellContext')
+const { DismissibleLayerProvider } = await import('@/context/DismissibleLayerContext')
 const { AssetRow } = await import('../AssetRow')
 const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
 
@@ -175,13 +203,23 @@ Object.defineProperty(window, 'electronAPI', {
 })
 
 function renderLibrary(props: Record<string, unknown> = {}) {
+  const AppProvider = AppShellProvider as unknown as (props: { children?: React.ReactNode; value?: unknown }) => React.ReactElement
+  const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: React.ReactNode }) => React.ReactElement
   return render(createElement(
-    I18nextProvider,
-    { i18n },
-    createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
-      scope: FULL_SCOPE,
-      ...props,
-    }),
+    AppProvider,
+    { value: { isCompactMode: false } },
+    createElement(
+      LayerProvider,
+      {},
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
+          scope: FULL_SCOPE,
+          ...props,
+        }),
+      ),
+    ),
   ))
 }
 
@@ -205,6 +243,8 @@ afterEach(() => {
 
 beforeEach(async () => {
   toastCalls.length = 0
+  __resetProjectListCachesForTests()
+  __resetProjectFactsCacheForTests()
   await i18n.changeLanguage('en')
 })
 

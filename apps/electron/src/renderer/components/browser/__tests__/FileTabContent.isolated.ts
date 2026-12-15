@@ -21,6 +21,7 @@
 
 import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { fileURLToPath } from 'node:url'
 
 if (typeof window === 'undefined') {
   GlobalRegistrator.register({
@@ -52,8 +53,12 @@ mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
   useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
-mock.module('@polo-ai/ui', () => {
+mock.module('@polo-ai/ui', async () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
+  // POO-368 rule 10: the project-file interception keys on the POO-304 type
+  // table — the REAL pure module (no react-pdf in its import graph), the same
+  // stand-in pattern the project-context suites use.
+  const real = await import(fileURLToPath(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url)))
   return {
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
@@ -62,8 +67,20 @@ mock.module('@polo-ai/ui', () => {
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
     Markdown: passthrough('div'),
-    classifyFile: () => ({ canPreview: true, type: 'text' }),
-    usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
+    // The .cmd case (rule 10) must reach the cannot-render branch — every
+    // other path in this file previews as plain text (html short-circuits in
+    // the component before this runs).
+    classifyFile: (filePath: string) => (/\.cmd$/i.test(filePath)
+      ? { type: null, canPreview: false }
+      : { canPreview: true, type: 'text' }),
+    isPreviewableFileName: real.isPreviewableFileName,
+    // FIX3 复查 (P1-1): the primary exit's open call is recorded — the
+    // explanation page must hand it an ABSOLUTE fetched path, never the
+    // `polo-ref://` marker.
+    usePlatform: () => ({
+      onOpenFileExternal: (path: string) => { openExternalCalls.push(path) },
+      onRevealInFinder: () => {},
+    }),
     // POO-304 (U4): the office renderer host + text version — this file's
     // cases never open an office tab; the stubs only satisfy the imports.
     OfficePreview: passthrough('div'),
@@ -71,7 +88,25 @@ mock.module('@polo-ai/ui', () => {
   }
 })
 
+const toastCalls: Array<{ type: string; message: string }> = []
+mock.module('sonner', () => {
+  const toast = Object.assign((message: string) => {
+    toastCalls.push({ type: 'success', message })
+    return message
+  }, {
+    success: (message: string) => { toastCalls.push({ type: 'success', message }); return message },
+    error: (message: string) => { toastCalls.push({ type: 'error', message }); return message },
+  })
+  return { toast, Toaster: () => null }
+})
+
 const paneCalls: Record<string, unknown[][]> = { embed: [], unembed: [], setEmbedBounds: [] }
+const fetchProjectFileCalls: Array<Record<string, unknown>> = []
+const showInFolderCalls: string[] = []
+const openExternalCalls: string[] = []
+// FIX3 复查 (P1-1): latch the oversized gate's first answer for the
+// needsConfirm dialog flow.
+let needsConfirmNext = false
 Object.defineProperty(window, 'electronAPI', {
   configurable: true,
   value: {
@@ -80,6 +115,14 @@ Object.defineProperty(window, 'electronAPI', {
       unembed: async (...args: unknown[]) => { paneCalls.unembed.push(args); return undefined },
       setEmbedBounds: async (...args: unknown[]) => { paneCalls.setEmbedBounds.push(args); return undefined },
     },
+    pcFetchProjectFile: async (input: Record<string, unknown>) => {
+      fetchProjectFileCalls.push(input)
+      if (needsConfirmNext && !input.largeFileConfirmed) {
+        return { needsConfirm: true, sizeBytes: 60_000_000, version: 1, name: '档案.zip' }
+      }
+      return { path: '/tmp/project-folder/档案.zip', version: 1, name: '档案.zip', reused: false }
+    },
+    showInFolder: async (targetPath: string) => { showInFolderCalls.push(targetPath) },
   },
 })
 
@@ -111,6 +154,11 @@ afterEach(() => {
   HTMLElement.prototype.getBoundingClientRect = realGetBoundingClientRect
   slotRect = { x: 0, y: 0, width: 0, height: 0 }
   for (const record of [paneCalls]) for (const key of Object.keys(record)) record[key].length = 0
+  fetchProjectFileCalls.length = 0
+  showInFolderCalls.length = 0
+  openExternalCalls.length = 0
+  needsConfirmNext = false
+  toastCalls.length = 0
 })
 
 describe('FileDocSlot embed on a zero-size mount (U8 r2 B-M1)', () => {
@@ -162,5 +210,158 @@ describe('FileDocSlot embed on a zero-size mount (U8 r2 B-M1)', () => {
     expect(paneCalls.embed.length).toBe(1)
     view.unmount()
     expect(paneCalls.unembed.map((args) => args[0])).toContain('tab-file-1')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-368 rule 10 (Q8+D): the unified 「无法预览」 faces — the legacy viewer-tab
+// face AND the not-previewable project file's explanation page both render the
+// shared UnsupportedFileNotice with the D copy.
+// ---------------------------------------------------------------------------
+
+const { screen, fireEvent, waitFor } = await import('@testing-library/react')
+const { i18n, setupI18n } = await import('@polo-ai/shared/i18n')
+setupI18n()
+await i18n.changeLanguage('en')
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function projectTab(partial: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'tab-project-1',
+    kind: 'file-html',
+    role: 'user',
+    title: '档案.zip',
+    url: 'polo-ref://project/asset-9',
+    file: {
+      state: 'project',
+      assetId: 'asset-9',
+      productSpaceId: 'ps-1',
+      projectId: 'pj-1',
+      version: null,
+      refVersion: null,
+    },
+    ...partial,
+  }
+}
+
+describe('POO-368 rule 10: the unified cannot-preview faces', () => {
+  it('a not-previewable PROJECT file opens the explanation page DIRECTLY (no download choreography first)', async () => {
+    render(createElement(FileTabContent, { tab: projectTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' } as never))
+    const face = await waitFor(() => screen.getByTestId('browser-area-file-unsupported-preview'))
+    // The D copy — title + subtitle ride the shared component.
+    expect(face.textContent).toContain('browserArea.file.unsupportedTitle')
+    expect(face.textContent).toContain('browserArea.file.unsupportedBody')
+    expect(screen.getByTestId('browser-area-file-unsupported-open-default-app')).toBeTruthy()
+    // 「下载到本机」 is the second exit — the production fetch RPC with the
+    // click as the size confirmation.
+    expect(screen.getByTestId('browser-area-file-unsupported-download-local')).toBeTruthy()
+    expect(screen.queryByTestId('browser-area-file-project-downloading')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('browser-area-file-unsupported-download-local'))
+    await waitFor(() => expect(fetchProjectFileCalls).toHaveLength(1))
+    expect(fetchProjectFileCalls[0]).toMatchObject({
+      workspaceId: 'ws-1',
+      productSpaceId: 'ps-1',
+      projectId: 'pj-1',
+      sessionId: 'sess-1',
+      assetId: 'asset-9',
+      largeFileConfirmed: true,
+    })
+    await waitFor(() => expect(toastCalls.some((entry) => entry.type === 'success')).toBe(true))
+  })
+
+  it('a PREVIEWABLE project file keeps the regular dispatch (the interception never hijacks it)', async () => {
+    render(createElement(FileTabContent, {
+      tab: projectTab({ title: '需求说明.md' }) as never,
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+    } as never))
+    // The project download choreography owns the tab (the spinner face here).
+    await waitFor(() => expect(screen.getByTestId('browser-area-file-project')).toBeTruthy())
+    expect(screen.queryByTestId('browser-area-file-unsupported-preview')).toBeNull()
+  })
+
+  it('a local viewer tab the classifier rejects shows the unified face with the reveal exit (no download channel)', async () => {
+    render(createElement(FileTabContent, {
+      tab: { id: 'tab-cmd-1', kind: 'file-html', role: 'user', title: '安装脚本.cmd', url: '/tmp/ws/fixtures/安装脚本.cmd' } as never,
+      sessionId: 'sess-1',
+    } as never))
+    const face = await waitFor(() => screen.getByTestId('browser-area-file-no-preview'))
+    expect(face.textContent).toContain('browserArea.file.unsupportedTitle')
+    expect(face.textContent).toContain('browserArea.file.unsupportedBody')
+    expect(screen.getByTestId('browser-area-file-no-preview-open-default-app')).toBeTruthy()
+    // The bytes are already local — reveal stays the second exit, the
+    // download exit does not exist here.
+    expect(screen.getByTestId('browser-area-file-no-preview-reveal')).toBeTruthy()
+    expect(screen.queryByTestId('browser-area-file-no-preview-download-local')).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// FIX3 复查 (P1-1): the explanation page's primary exit. The pre-fix code
+// handed the tab's `polo-ref://project/asset-9` MARKER to
+// platform.onOpenFileExternal — validateFilePath rejected it, so 「用默认
+// 应用打开」 failed on EVERY click. It now fetches the local copy through the
+// production pcFetchProjectFile (honoring the oversized `needsConfirm` gate)
+// and opens the fetched ABSOLUTE path.
+// ---------------------------------------------------------------------------
+
+describe('FIX3 复查 (P1-1): the explanation page primary exit opens a fetched ABSOLUTE path', () => {
+  it('clicking 「用默认应用打开」 fetches via pcFetchProjectFile and opens the absolute path (never the polo-ref marker)', async () => {
+    render(createElement(FileTabContent, { tab: projectTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' } as never))
+    await screen.findByTestId('browser-area-file-unsupported-preview')
+
+    fireEvent.click(screen.getByTestId('browser-area-file-unsupported-open-default-app'))
+    // The fetch runs FIRST, without the size confirmation (the click is the
+    // OPEN action, not the oversized confirmation — the gate asks honestly).
+    await waitFor(() => expect(fetchProjectFileCalls).toHaveLength(1))
+    expect(fetchProjectFileCalls[0]).toMatchObject({
+      workspaceId: 'ws-1',
+      productSpaceId: 'ps-1',
+      projectId: 'pj-1',
+      sessionId: 'sess-1',
+      assetId: 'asset-9',
+    })
+    expect('largeFileConfirmed' in fetchProjectFileCalls[0]).toBe(false)
+    // The open bridge receives the FETCHED absolute path — never the
+    // `polo-ref://` marker the tab carries.
+    await waitFor(() => expect(openExternalCalls).toEqual(['/tmp/project-folder/档案.zip']))
+    expect(openExternalCalls[0]).not.toContain('polo-ref://')
+  })
+
+  it('an oversized grant raises the shared large-file dialog; confirming retries and opens the fetched path', async () => {
+    needsConfirmNext = true
+    render(createElement(FileTabContent, { tab: projectTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' } as never))
+    await screen.findByTestId('browser-area-file-unsupported-preview')
+
+    fireEvent.click(screen.getByTestId('browser-area-file-unsupported-open-default-app'))
+    await waitFor(() => expect(fetchProjectFileCalls).toHaveLength(1))
+    // The needsConfirm dialog (the same shape the no-session preview uses).
+    const dialog = await waitFor(() => screen.getByTestId('browser-area-file-open-large-confirm'))
+    expect(dialog.textContent).toContain('browserArea.file.largeTitle')
+    expect(screen.queryByTestId('confirm-dialog-cancel')).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+    // The retry rides `largeFileConfirmed: true` and the open gets the path.
+    await waitFor(() => expect(fetchProjectFileCalls).toHaveLength(2))
+    expect(fetchProjectFileCalls[1]).toMatchObject({ assetId: 'asset-9', largeFileConfirmed: true })
+    await waitFor(() => expect(openExternalCalls).toEqual(['/tmp/project-folder/档案.zip']))
+  })
+
+  it('cancelling the oversized dialog neither retries nor opens anything', async () => {
+    needsConfirmNext = true
+    render(createElement(FileTabContent, { tab: projectTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' } as never))
+    await screen.findByTestId('browser-area-file-unsupported-preview')
+
+    fireEvent.click(screen.getByTestId('browser-area-file-unsupported-open-default-app'))
+    await waitFor(() => expect(fetchProjectFileCalls).toHaveLength(1))
+    await waitFor(() => screen.getByTestId('browser-area-file-open-large-confirm'))
+
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await act(async () => { await sleep(40) })
+    expect(fetchProjectFileCalls).toHaveLength(1)
+    expect(openExternalCalls).toHaveLength(0)
+    await waitFor(() => expect(screen.queryByTestId('browser-area-file-open-large-confirm')).toBeNull())
   })
 })

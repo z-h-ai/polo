@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import * as React from 'react'
 
@@ -10,13 +10,15 @@ import * as React from 'react'
  * row reaching a terminal state never touches a sibling chain, and a transient
  * (non-404) RPC failure retries inside the bounded budget instead of killing
  * the chain.
+ * POO-368 U4: the module-level SWR cache survives unmounts by design, so
+ * every case resets it first (each case below assumes a cold cache).
  */
 
 GlobalRegistrator.register()
 
 const { cleanup, render } = await import('@testing-library/react')
 const { createElement } = await import('react')
-const { useProjectAssets } = await import('../useProjectAssets')
+const { useProjectAssets, __resetProjectListCachesForTests } = await import('../useProjectAssets')
 
 interface AssetScript {
   /** Answers in order; the last answer repeats. An Error answer is thrown. */
@@ -105,6 +107,10 @@ function mountPollHarness(options: { scripts: Record<string, AssetScript> }) {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+beforeEach(() => {
+  __resetProjectListCachesForTests()
+})
 
 afterEach(cleanup)
 

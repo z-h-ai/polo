@@ -177,7 +177,7 @@ describe('POO-265 U6: the narrow-layout follow hook (Spec D7 / decision H)', () 
     await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
     expect(calls).toEqual([])
 
-    // The user closed the carrier (red traffic light / 「收回右栏」): the
+    // The user closed the carrier (red traffic light / 「放回主窗口」): the
     // mirror's popout drops to null. No AUTO rebuild — the area collapses
     // (tabs kept, entry chip).
     calls.length = 0

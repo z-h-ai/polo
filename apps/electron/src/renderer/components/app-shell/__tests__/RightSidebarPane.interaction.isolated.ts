@@ -55,14 +55,20 @@ mock.module('react-i18next', () => ({
 }))
 
 // motion.div → plain div (animation props dropped), reduced motion always on;
-// the animated width is exposed via data-motion-width (happy-dom never runs
-// the real animation).
+// the animated width is exposed via data-motion-width and the transition
+// channel via data-motion-transition (JSON) — happy-dom never runs the real
+// animation, so the instant-fold's `{duration: 0}` frames are pinned through
+// this attribute (POO-368 U2 复查: rule 04 covers fold AND resume frames).
 const motionTags = new Map<string, any>()
 const motionProxy: any = new Proxy({}, {
   get: (_target, tag: string) => {
     if (!motionTags.has(tag)) motionTags.set(tag, (props: Record<string, unknown>) => {
       const { initial: _i, animate: _a, transition: _t, exit: _e, whileHover: _h, whileTap: _p, ...rest } = props
-      return (createElement as any)(tag, { ...rest, 'data-motion-width': (_a as { width?: string } | undefined)?.width })
+      return (createElement as any)(tag, {
+        ...rest,
+        'data-motion-width': (_a as { width?: string } | undefined)?.width,
+        'data-motion-transition': _t === undefined ? undefined : JSON.stringify(_t),
+      })
     })
     return motionTags.get(tag)
   },
@@ -102,6 +108,10 @@ mock.module('@polo-ai/ui', () => {
   const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
   const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
   const classifyFile = () => ({ canPreview: true, type: 'text' })
+  // U3's FileTabContent imports this from the same barrel — link-time stub
+  // only (same pattern as the office passthroughs; no test here exercises
+  // the unpreviewable path).
+  const isPreviewableFileName = () => true
   return {
     BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
     CodeBlock: passthrough('pre'),
@@ -119,6 +129,7 @@ mock.module('@polo-ai/ui', () => {
     OfficePreview: passthrough('div'),
     OfficeTextVersion: passthrough('div'),
     classifyFile,
+    isPreviewableFileName,
     usePlatform,
   }
 })
@@ -877,5 +888,217 @@ describe('RightSidebarPane area actions and picking (POO-265 U4b)', () => {
     expect(probe).toBeTruthy()
     expect(probe).toBe(store)
     expect(probe).not.toBe(getDefaultStore())
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-368 U2 — the suspension channel: multi-source park/restore for the
+// three native hosts, the instant fold (rule 04), the ghost-embed guard
+// (Q5), and the disarm-on-suspend rule. Sources are driven through the SAME
+// provider store the pane reads (real atoms; the drawer writer keeps its own
+// raw atom — covered in atoms/__tests__/right-pane-suspension.test.ts).
+// ---------------------------------------------------------------------------
+const {
+  rightPaneNativeSuspendAtom,
+  rightPaneProjectOverlaySuspendAtom,
+  rightPaneSurfaceHiddenSuspendAtom,
+} = await import('@/atoms/right-pane-suspension')
+
+describe('POO-368 U2 — suspension channel', () => {
+  it('surface hidden (B): the web slot parks (explicit unembed), the pane folds to zero instantly, and no zero-size bounds report is ever sent', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedInstance(store, 't1')
+
+    const view = mountPane(store)
+    await act(async () => {})
+    expect(paneCalls.embed.map((args) => args[0])).toContain('t1')
+    // Animation-edge 0×0 reports stay swallowed by the slot's <1px guard —
+    // happy-dom rects are zero, so the report channel must be silent.
+    expect(paneCalls.setEmbedBounds).toEqual([])
+
+    store.set(rightPaneSurfaceHiddenSuspendAtom, true)
+    await act(async () => {})
+
+    // Content slot AND chrome are gone (no empty chrome), pane folded.
+    expect(view.queryByTestId('browser-area-content-web')).toBeNull()
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe('0%')
+    // The fold is the INSTANT channel (no 270ms spring) — asserted via the
+    // pane's instant-fold marker AND the exposed 0ms transition.
+    expect(pane.getAttribute('data-right-sidebar-instant-fold')).toBe('true')
+    expect(pane.getAttribute('data-motion-transition')).toBe(JSON.stringify({ duration: 0 }))
+    // The suspension path is the EXPLICIT park channel, not a bounds report.
+    expect(paneCalls.unembed).toContainEqual(['t1'])
+    expect(paneCalls.setEmbedBounds).toEqual([])
+    view.unmount()
+  })
+
+  it('surface visible again: the same-frame resume re-expands WITHOUT an animation and re-embeds the web tab', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedInstance(store, 't1')
+
+    const view = mountPane(store)
+    await act(async () => {})
+    store.set(rightPaneSurfaceHiddenSuspendAtom, true)
+    await act(async () => {})
+    store.set(rightPaneSurfaceHiddenSuspendAtom, false)
+    await act(async () => {})
+
+    // Resume frame: full width again AND still flagged instant (no spring) —
+    // the resume render rides the SAME 0ms channel as the fold.
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe('45%')
+    expect(pane.getAttribute('data-right-sidebar-instant-fold')).toBe('true')
+    expect(pane.getAttribute('data-motion-transition')).toBe(JSON.stringify({ duration: 0 }))
+    // The content slot remounted and re-issued the embed.
+    expect(view.getByTestId('browser-area-content-web')).toBeTruthy()
+    const embedCount = paneCalls.embed.filter((args) => args[0] === 't1').length
+    expect(embedCount).toBeGreaterThanOrEqual(2)
+
+    // A LATER render of the SAME instance (the ref flips after commit, so the
+    // marker lingers until the next re-render) leaves the instant channel:
+    // the animation restores to the reduced-motion tween (the harness pins
+    // useReducedMotion → true; the spring path is the same non-0ms channel).
+    store.set(rightPaneNativeSuspendAtom, true)
+    await act(async () => {})
+    store.set(rightPaneNativeSuspendAtom, false)
+    await act(async () => {})
+    const paneAfter = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(paneAfter.getAttribute('data-right-sidebar-instant-fold')).toBeNull()
+    expect(paneAfter.getAttribute('data-motion-transition')).toBe(
+      JSON.stringify({ type: 'tween', duration: 0.12 }),
+    )
+    view.unmount()
+  })
+
+  it('project overlay (C) folds the pane the same instant way', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedInstance(store, 't1')
+
+    const view = mountPane(store)
+    await act(async () => {})
+    expect(view.getByTestId('browser-area-content-web')).toBeTruthy()
+
+    store.set(rightPaneProjectOverlaySuspendAtom, true)
+    await act(async () => {})
+    expect(view.queryByTestId('browser-area-content-web')).toBeNull()
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe('0%')
+    expect(pane.getAttribute('data-right-sidebar-instant-fold')).toBe('true')
+    view.unmount()
+  })
+
+  it('members drawer (A) withdraws the content but does NOT fold the pane (现状)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedInstance(store, 't1')
+
+    const view = mountPane(store)
+    await act(async () => {})
+    expect(view.getByTestId('browser-area-content-web')).toBeTruthy()
+
+    store.set(rightPaneNativeSuspendAtom, true)
+    await act(async () => {})
+
+    // Native content parked through the explicit channel…
+    expect(view.queryByTestId('browser-area-content-web')).toBeNull()
+    expect(paneCalls.unembed).toContainEqual(['t1'])
+    // …but the pane keeps its width and its chrome (drawer = modal overlay
+    // over an unchanged layout), and no fold marker appears.
+    expect(view.getByTestId('browser-area-chrome')).toBeTruthy()
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe('45%')
+    expect(pane.getAttribute('data-right-sidebar-instant-fold')).toBeNull()
+    view.unmount()
+  })
+
+  it('canvas host (U5 carrier): suspension unembeds the carrier, resume re-embeds it (no destroy)', async () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: CANVAS_TAB_ID, kind: 'canvas', title: 'Weather Card', url: '', app: CANVAS_APP },
+    ], { activeTabId: CANVAS_TAB_ID })
+
+    const view = mountPane(store)
+    await act(async () => {})
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    expect(paneCalls.canvasUnembed).toEqual([])
+
+    store.set(rightPaneSurfaceHiddenSuspendAtom, true)
+    await act(async () => {})
+    expect(view.queryByTestId('native-canvas-surface')).toBeNull()
+    expect(paneCalls.canvasUnembed).toContainEqual([SESSION, CANVAS_APP.appId])
+    expect(paneCalls.canvasDestroy).toEqual([])
+
+    store.set(rightPaneSurfaceHiddenSuspendAtom, false)
+    await act(async () => {})
+    expect(view.getByTestId('native-canvas-surface')).toBeTruthy()
+    // The carrier lifecycle is park/restore, never destroy. (The embed
+    // itself stays silent in this harness: happy-dom rects are 0×0 and the
+    // surface's <1px guard skips the report — the REAL re-embed at restored
+    // bounds is Main-side contract, exercised in the canvas pane tests.)
+    expect(paneCalls.canvasDestroy).toEqual([])
+    view.unmount()
+  })
+
+  it('file host (FileDocSlot): suspension parks the rendered document, resume re-embeds it', async () => {
+    const store = createStore()
+    seedArea(store, [
+      { id: 'f1', kind: 'file-html', title: 'Report', url: 'polo-file://local/report.html' },
+    ])
+
+    const view = mountPane(store)
+    await act(async () => {})
+    expect(view.getByTestId('browser-area-content-file')).toBeTruthy()
+    expect(paneCalls.embed.map((args) => args[0])).toContain('f1')
+
+    store.set(rightPaneSurfaceHiddenSuspendAtom, true)
+    await act(async () => {})
+    expect(view.queryByTestId('browser-area-content-file')).toBeNull()
+    expect(paneCalls.unembed).toContainEqual(['f1'])
+
+    store.set(rightPaneSurfaceHiddenSuspendAtom, false)
+    await act(async () => {})
+    expect(view.getByTestId('browser-area-content-file')).toBeTruthy()
+    expect(paneCalls.embed.filter((args) => args[0] === 'f1').length).toBeGreaterThanOrEqual(2)
+    view.unmount()
+  })
+
+  it('Q5 ghost-embed guard: mounting while the surface is hidden (popout-return remount) issues NO embed at all — not even a 0×0 one', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedInstance(store, 't1')
+    // Fold BEFORE the mount — the exact shape of a pane remount that happens
+    // while the user is away from the polo/project surface.
+    store.set(rightPaneSurfaceHiddenSuspendAtom, true)
+
+    const view = mountPane(store)
+    await act(async () => {})
+
+    expect(view.queryByTestId('browser-area-content-web')).toBeNull()
+    // Zero embeds: the renderer-side guard keeps the 0×0→1×1 clamp ghost
+    // impossible (Main never receives any embed request to clamp).
+    expect(paneCalls.embed).toEqual([])
+    view.unmount()
+  })
+
+  it('suspending disarms an armed element picker (no armed residue on return)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    seedInstance(store, 't1')
+    store.set(activeElementPickingAtom, { instanceId: 't1', targetSessionId: SESSION, originSessionId: SESSION })
+
+    const view = mountPane(store)
+    await act(async () => {})
+    expect(store.get(activeElementPickingAtom)).not.toBeNull()
+
+    store.set(rightPaneSurfaceHiddenSuspendAtom, true)
+    await act(async () => {})
+    expect(store.get(activeElementPickingAtom)).toBeNull()
+    expect(paneCalls.setElementPicking).toContainEqual(['t1', false])
+    view.unmount()
   })
 })
