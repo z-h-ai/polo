@@ -517,8 +517,19 @@ export type ProjectContextGrepResult =
       /** Files whose text was searched. */
       filesSearched: number;
       /** Files whose text could not be made readable — skipped and counted,
-       * never fabricated. */
+       * never fabricated. Oversized (download-confirmation-pending) files are
+       * counted here too, with the subset in {@link filesTooLarge}. */
       filesSkipped: number;
+      /** Review P1-1 — the project's TOTAL file-list size, so the answer can
+       * state its own coverage honestly (a no-assetId grep examines at most
+       * the first 20 files of the list). A single-file grep answers 1. */
+      filesTotal: number;
+      /** Review P1-1 — true when list files were NOT examined this call
+       * (beyond the first-20 bound, or the hit cap stopped early). */
+      hasMore: boolean;
+      /** Subset of `filesSkipped`: files too large to download without the
+       * user's explicit confirmation (never auto-confirmed by these tools). */
+      filesTooLarge: number;
     }
   | { ok: false; error: string };
 
@@ -534,6 +545,10 @@ export type ProjectContextReadLinesResult =
       /** True when the requested range was clipped — the limit cap or EOF
        * cut it short (start beyond EOF answers an empty `lines`). */
       truncated: boolean;
+      /** Review P2-2 — true when the SOURCE BODY itself was cut at the
+       * character cap, so `totalLines` counts the readable view only and
+       * lines beyond it do not exist to this tool. */
+      bodyTruncated: boolean;
     }
   | { ok: false; error: string };
 
@@ -544,7 +559,7 @@ export const PROJECT_CONTEXT_READ_LINES_MAX_LINES = 2000;
 
 export const ProjectContextGrepArgsSchema = z.object({
   query: z.string().trim().min(1).max(PROJECT_CONTEXT_GREP_MAX_QUERY_CHARS).describe('The text to find — a literal substring, NOT a regex; matching is case-insensitive.'),
-  assetId: z.string().min(1).max(128).optional().describe('Restrict the search to ONE file (an assetId from a project_context_search hit or an @ mention). Omit it to search every project file — slower, because files are made readable on demand.'),
+  assetId: z.string().min(1).max(128).optional().describe('Restrict the search to ONE file (an assetId from a project_context_search hit or an @ mention). Omit it to check the project\'s files in list order — at most the FIRST 20 files per call; locate the file with project_context_search first and pass assetId for a precise search.'),
   contextLines: z.number().int().min(0).max(PROJECT_CONTEXT_GREP_MAX_CONTEXT_LINES).default(1).describe('Raw lines shown before and after each hit (default 1, max 5).'),
   limit: z.number().int().min(1).max(PROJECT_CONTEXT_GREP_MAX_HITS).default(20).describe('Max hits to return (default 20, cap 100).'),
 }).strict();

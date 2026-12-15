@@ -692,21 +692,58 @@ export async function handleProposeProjectPrompt(ctx: SessionToolContext, args: 
 
 /** Hard output cap for one grep call, refs line included (F6, same as search). */
 const PC_GREP_OUTPUT_MAX_CHARS = 40_000;
-/** One rendered raw line is clamped to this many characters (with an … ellipsis). */
-const PC_GREP_RENDERED_LINE_MAX_CHARS = 240;
+/**
+ * Review P1-4: the grep hit window — total width ~320 characters CENTERED on
+ * the match (a short line renders whole; the window slides to the file edge
+ * when the match sits near one). Context (non-matched) lines clamp from the
+ * head at the same width.
+ */
+const PC_GREP_MATCH_WINDOW_CHARS = 320;
 /** The degraded one-line fallback shows the matched line's first N chars. */
 const PC_GREP_FALLBACK_CHARS = 200;
-/** Reserved head-room for the trailing 未展示/跳过 notice lines. */
-const PC_GREP_NOTICE_RESERVE_CHARS = 160;
-/** Reserved head-room for the read_lines continuation hint line. */
-const PC_READ_LINES_HINT_RESERVE_CHARS = 100;
+/**
+ * Reserved head-room for the trailing notice lines (未展示 / 共-N-命中 /
+ * 覆盖 / 跳过 / 过大). Recalculated for the 320 window (review P1-4/P1-1).
+ */
+const PC_GREP_NOTICE_RESERVE_CHARS = 260;
+/** Reserved head-room for the read_lines continuation hint and the
+ * body-truncation notice (review P2-2). */
+const PC_READ_LINES_HINT_RESERVE_CHARS = 200;
+/** Review P1-4: one read_lines raw line renders up to 2000 characters; a
+ * longer line is cut and marked AT ITS END with its true length. */
+const PC_READ_LINES_RENDERED_LINE_MAX_CHARS = 2_000;
 
-/** Clamp one raw line for rendering: 行12｜内容…… */
-function renderNumberedLine(line: number, text: string): string {
-  const clamped = text.length > PC_GREP_RENDERED_LINE_MAX_CHARS
-    ? `${text.slice(0, PC_GREP_RENDERED_LINE_MAX_CHARS)}……`
+/** The MATCHED grep line: window centered on the match (review P1-4). */
+function renderMatchedLine(line: number, text: string, matchIndex: number): string {
+  if (text.length <= PC_GREP_MATCH_WINDOW_CHARS) {
+    return `行${line}｜${text}`;
+  }
+  const half = PC_GREP_MATCH_WINDOW_CHARS / 2;
+  let start = Math.max(0, matchIndex - half);
+  let end = start + PC_GREP_MATCH_WINDOW_CHARS;
+  if (end > text.length) {
+    end = text.length;
+    start = Math.max(0, end - PC_GREP_MATCH_WINDOW_CHARS);
+  }
+  const body = `${start > 0 ? '……' : ''}${text.slice(start, end)}${end < text.length ? '……' : ''}`;
+  return `行${line}｜${body}`;
+}
+
+/** A context (non-matched) grep line: head-clamped at the window width. */
+function renderContextLine(line: number, text: string): string {
+  const clamped = text.length > PC_GREP_MATCH_WINDOW_CHARS
+    ? `${text.slice(0, PC_GREP_MATCH_WINDOW_CHARS)}……`
     : text;
   return `行${line}｜${clamped}`;
+}
+
+/** One read_lines raw line: up to 2000 chars, longer lines cut with an
+ * end-of-line mark carrying the true length (review P1-4). */
+function renderReadLine(line: number, text: string): string {
+  if (text.length <= PC_READ_LINES_RENDERED_LINE_MAX_CHARS) {
+    return `行${line}｜${text}`;
+  }
+  return `行${line}｜${text.slice(0, PC_READ_LINES_RENDERED_LINE_MAX_CHARS)}……（本行共 ${text.length} 字符，已截断）`;
 }
 
 /** ［layer｜文件 vN］[name](polo-file link) — the same head shape as search. */
@@ -716,11 +753,13 @@ function lineFileHead(ref: ProjectContextLineFileRef): string {
   return `［${layerLabel}｜文件 v${ref.version}］${link}`;
 }
 
-/** The refs item for a line hit — `via: 'read'` on purpose: these tools ARE
- * reads, and the renderer's PC_REFS_V1 parser admits only search|read, so a
- * line-tool item must ride the read provenance to reach the citation card. */
-function lineFileRefItem(ref: ProjectContextLineFileRef): ProjectContextRefItem {
-  return { kind: 'asset', id: ref.assetId, version: ref.version, name: ref.name, layer: ref.layer, via: 'read' };
+/**
+ * The refs item for a line-tool hit — the renderer's PC_REFS_V1 parser now
+ * admits BOTH line tools (review P1-2), so the provenance is TRUTHFUL: a
+ * grep surfaced the file by searching, read_lines by reading.
+ */
+function lineFileRefItem(ref: ProjectContextLineFileRef, via: 'search' | 'read'): ProjectContextRefItem {
+  return { kind: 'asset', id: ref.assetId, version: ref.version, name: ref.name, layer: ref.layer, via };
 }
 
 /**
@@ -760,31 +799,57 @@ export async function handleProjectContextGrep(ctx: SessionToolContext, args: un
   }
 
   const lines: string[] = [];
-  const skipNotice = result.filesSkipped > 0
-    ? `（${result.filesSkipped} 个文件的文字内容暂时无法读取，已跳过）`
+  // Review 附加: oversized files are their OWN honest skip class (pending the
+  // user's download confirmation); the rest of filesSkipped is unreadable text.
+  const unreadableCount = result.filesSkipped - result.filesTooLarge;
+  const tooLargeNotice = result.filesTooLarge > 0
+    ? `（${result.filesTooLarge} 个文件过大，待用户在文件页确认下载后才能检索）`
     : null;
+  const unreadableNotice = unreadableCount > 0
+    ? `（${unreadableCount} 个文件的文字内容暂时无法读取，已跳过）`
+    : null;
+  // Review P1-1: the coverage line — how many of the project's files this
+  // call actually examined, and whether any went unexamined.
+  const examined = result.filesSearched + result.filesSkipped;
+  const coverageNotice = result.hasMore
+    ? `（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件，另有 ${result.filesTotal - examined} 个文件本次未检索；可先用 project_context_search 定位，再传 assetId 精确检索）`
+    : `（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件）`;
   if (result.hits.length === 0) {
-    lines.push(`没有找到「${parsed.data.query}」（${result.filesSearched} 个文件）`);
-    if (skipNotice) lines.push(skipNotice);
+    lines.push(`没有找到「${parsed.data.query}」（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件）`);
+    if (tooLargeNotice) lines.push(tooLargeNotice);
+    if (unreadableNotice) lines.push(unreadableNotice);
+    if (result.hasMore) {
+      lines.push(`（另有 ${result.filesTotal - examined} 个文件本次未检索；可先用 project_context_search 定位，再传 assetId 精确检索）`);
+    }
     return successResponse(lines.join('\n'));
   }
 
-  const refs = result.hits.map(hit => lineFileRefItem(hit.file));
+  const refs = result.hits.map(hit => lineFileRefItem(hit.file, 'search'));
   const refsLine = buildProjectRefsLine(refs);
   // The refs line and the notice head-room ride INSIDE the budget (F6).
   let budget = PC_GREP_OUTPUT_MAX_CHARS
     - (refsLine ? refsLine.length + 1 : 0)
     - PC_GREP_NOTICE_RESERVE_CHARS;
   let hiddenCount = 0;
+  let shownCount = 0;
+  const needle = parsed.data.query.toLowerCase();
   for (const hit of result.hits) {
     const head = lineFileHead(hit.file);
     const rawLines = hit.snippet.split('\n');
     // Facade contract: the block spans max(1, line-contextLines)..(line+contextLines)
     // clamped only at the file's edges — the handler re-derives the numbering.
     const firstLine = Math.max(1, hit.line - (parsed.data.contextLines ?? 1));
-    const block = rawLines.map((text, index) => renderNumberedLine(firstLine + index, text));
-    const fullBlock = `${head} 行 ${firstLine}-${firstLine + rawLines.length - 1}：\n${block.join('\n')}`;
     const matchedIndex = Math.min(rawLines.length - 1, Math.max(0, hit.line - firstLine));
+    // Review P1-4: the matched line renders as a window CENTERED on the
+    // match; context lines clamp from the head at the same width.
+    const block = rawLines.map((text, index) => index === matchedIndex
+      ? renderMatchedLine(
+        firstLine + index,
+        text,
+        Math.max(0, text.toLowerCase().indexOf(needle)),
+      )
+      : renderContextLine(firstLine + index, text));
+    const fullBlock = `${head} 行 ${firstLine}-${firstLine + rawLines.length - 1}：\n${block.join('\n')}`;
     const matchedText = rawLines[matchedIndex] ?? '';
     const oneLinerText = matchedText.length > PC_GREP_FALLBACK_CHARS
       ? `${matchedText.slice(0, PC_GREP_FALLBACK_CHARS)}……`
@@ -793,10 +858,12 @@ export async function handleProjectContextGrep(ctx: SessionToolContext, args: un
     if (fullBlock.length <= budget) {
       lines.push(fullBlock);
       budget -= fullBlock.length + 1;
+      shownCount += 1;
     } else if (oneLiner.length <= budget) {
       // Budget exhausted: degrade to a one-line hit, keep the 行号 usable.
       lines.push(oneLiner);
       budget -= oneLiner.length + 1;
+      shownCount += 1;
     } else {
       hiddenCount += 1;
     }
@@ -804,10 +871,15 @@ export async function handleProjectContextGrep(ctx: SessionToolContext, args: un
   if (hiddenCount > 0) {
     lines.push(`（另有 ${hiddenCount} 处命中未展示，可用更具体的 query）`);
   }
-  if (result.totalMatches > result.returned) {
-    lines.push(`（共 ${result.totalMatches} 处命中，已展示前 ${result.returned} 处）`);
+  // Review P3-1 (顺手修准): the count is what ACTUALLY rendered, not the
+  // facade's returned number (which includes budget-hidden hits).
+  if (result.totalMatches > shownCount) {
+    lines.push(`（共 ${result.totalMatches} 处命中，已展示前 ${shownCount} 处）`);
   }
-  if (skipNotice) lines.push(skipNotice);
+  if (tooLargeNotice) lines.push(tooLargeNotice);
+  if (unreadableNotice) lines.push(unreadableNotice);
+  // Review P1-1: non-zero hits carry the coverage line too.
+  lines.push(coverageNotice);
   const output = lines.join('\n');
   return successResponse(refsLine ? `${output}\n${refsLine}` : output);
 }
@@ -842,33 +914,44 @@ export async function handleProjectContextReadLines(ctx: SessionToolContext, arg
   }
 
   if (!result.ok) {
+    // Review 附加: an oversized file is NOT auto-downloaded for a line read —
+    // the explicit guidance tells the model what to do instead of a bare code.
+    if (result.error === 'pc_file_too_large') {
+      return errorResponse('project_context_read_lines failed: 文件过大（超过 50 MB），行级读取不会自动下载；请先让用户在文件页下载该文件，或先用 project_context_search 定位内容');
+    }
     return errorResponse(`project_context_read_lines failed: ${result.error}`);
   }
 
   const head = lineFileHead(result.file);
+  // Review P2-2: a body-level truncation floats up — the view covers only the
+  // first N lines of an over-long file, and the answer says so.
+  const bodyTruncatedNotice = result.bodyTruncated
+    ? `（文件过长，行视图只覆盖前 ${result.totalLines} 行）`
+    : null;
   let output: string;
   if (result.lines.length === 0) {
     // start beyond EOF — a normal, honest answer (not an error): the model
     // learns the file's true length and can re-anchor.
-    output = `${head} 行 ${parsed.data.start} 超出范围（共 ${result.totalLines} 行）`;
+    output = `${head} 行 ${parsed.data.start} 超出范围（共 ${result.totalLines} 行）${bodyTruncatedNotice ? `\n${bodyTruncatedNotice}` : ''}`;
   } else {
     // PFL-06: hard character budget on top of the line cap — 2000 long lines
-    // would otherwise flood the context. The head line, the continuation hint
-    // and the refs line are reserved UP FRONT so the whole output (F6 style)
-    // can never cross the cap. Clipped lines keep their numbers so the
-    // continuation hint stays exact.
-    const refsLine = buildProjectRefsLine([lineFileRefItem(result.file)]);
+    // would otherwise flood the context. The head line, the continuation hint,
+    // the body-truncation notice and the refs line are reserved UP FRONT so
+    // the whole output (F6 style) can never cross the cap. Clipped lines keep
+    // their numbers so the continuation hint stays exact.
+    const refsLine = buildProjectRefsLine([lineFileRefItem(result.file, 'read')]);
     // Upper bound of the head line: the UNCLIPPED end line has the most digits.
     const headUpperBound = `${head} 行 ${result.startLine}-${result.startLine + result.lines.length - 1}（共 ${result.totalLines} 行，已按输出上限截断）`.length;
     const budget = PC_GREP_OUTPUT_MAX_CHARS
       - headUpperBound - 1
       - PC_READ_LINES_HINT_RESERVE_CHARS
+      - (bodyTruncatedNotice ? bodyTruncatedNotice.length + 1 : 0)
       - (refsLine ? refsLine.length + 1 : 0);
     const rendered: string[] = [];
     let used = budget;
     let clipped = false;
     for (let index = 0; index < result.lines.length; index += 1) {
-      const line = renderNumberedLine(result.startLine + index, result.lines[index] as string);
+      const line = renderReadLine(result.startLine + index, result.lines[index] as string);
       if (line.length + 1 > used) {
         clipped = true;
         break;
@@ -882,9 +965,9 @@ export async function handleProjectContextReadLines(ctx: SessionToolContext, arg
       ? `${head} 行 ${result.startLine}-${endLine}（共 ${result.totalLines} 行，已按输出上限截断）`
       : `${head} 行 ${result.startLine}-${endLine}（共 ${result.totalLines} 行）`;
     const continueHint = rangeClipped ? `\n（行未读完：传 start=${endLine + 1} 继续读取）` : '';
-    output = `${headLine}\n${rendered.join('\n')}${continueHint}`;
+    output = `${headLine}\n${rendered.join('\n')}${continueHint}${bodyTruncatedNotice ? `\n${bodyTruncatedNotice}` : ''}`;
     return successResponse(refsLine ? `${output}\n${refsLine}` : output);
   }
-  const refsLine = buildProjectRefsLine([lineFileRefItem(result.file)]);
+  const refsLine = buildProjectRefsLine([lineFileRefItem(result.file, 'read')]);
   return successResponse(refsLine ? `${output}\n${refsLine}` : output);
 }

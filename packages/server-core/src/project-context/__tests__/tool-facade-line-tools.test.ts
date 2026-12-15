@@ -160,6 +160,7 @@ describe('POO-376 facade grepLines / readLines', () => {
       conversions += 1
       return fixture.version === 1 ? { text: '版本一的正文\n第二行' } : { text: '版本二的全新正文' }
     })
+    let downloads = 0
     setProjectContextAdminForTests({
       getAsset: async (_s: string, _p: string, assetId: string) => ({
         asset: {
@@ -168,7 +169,10 @@ describe('POO-376 facade grepLines / readLines', () => {
           current: { version: fixture.version, checksumSha256: null, confirmedAt: null },
         },
       }),
-      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '外科药学教材.docx', mime: '', sizeBytes: 2, disposition: 'attachment' }),
+      getDownload: async () => {
+        downloads += 1
+        return { url: 'unused', expiresAt: '', name: '外科药学教材.docx', mime: '', sizeBytes: 2, disposition: 'attachment' }
+      },
     } as unknown as ProjectContextAdmin)
 
     const facade = createProjectContextToolFacade({
@@ -184,13 +188,19 @@ describe('POO-376 facade grepLines / readLines', () => {
     if (v1.ok) {
       expect(v1.totalMatches).toBe(1)
       expect(v1.hits[0]).toMatchObject({ line: 1, file: { assetId: 'asset-book', version: 1, name: '外科药学教材.docx', layer: 'material' } })
+      // The single-file grep answers its honest denominator (review P1-1).
+      expect(v1.filesTotal).toBe(1)
+      expect(v1.hasMore).toBe(false)
     }
     expect(conversions).toBe(1)
+    expect(downloads).toBe(1)
 
-    // Same version again: cache hit — no second conversion, no second download.
+    // Same version again: cache hit — no second conversion, no second download
+    // (review 顺手: the module header's「下载不再重跑」claim, now REALLY asserted).
     const again = await facade!.grepLines!({ query: '第二行', assetId: 'asset-book', contextLines: 0 })
     expect(again.ok).toBe(true)
     expect(conversions).toBe(1)
+    expect(downloads).toBe(1)
 
     // v2 publishes at the SAME record path: the next call answers the NEW
     // text (PFL-04 — the (path, version) cache invalidated structurally).
@@ -203,6 +213,7 @@ describe('POO-376 facade grepLines / readLines', () => {
       expect(v2.totalMatches).toBe(1)
     }
     expect(conversions).toBe(2)
+    expect(downloads).toBe(2)
     // The old text is gone from the answer surface.
     const staleQuery = await facade!.grepLines!({ query: '版本一', assetId: 'asset-book', contextLines: 0 })
     expect(staleQuery.ok).toBe(true)
@@ -326,7 +337,195 @@ describe('POO-376 facade grepLines / readLines', () => {
       expect(result.filesSearched).toBe(20)
       expect(result.hits).toHaveLength(20)
       expect(conversionsByPath.size).toBe(20)
+      // Review P1-1: the honest denominator rides even when the stub page
+      // carries more than the bound — 30 listed, 20 examined.
+      expect(result.filesTotal).toBe(30)
+      expect(result.hasMore).toBe(true)
     }
+  })
+
+  it('a no-assetId grep pages the WHOLE list: 57 files → first 20 searched, filesTotal 57, hasMore (测试缺口 4, review P1-1)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    let conversions = 0
+    setProjectContextLineTextConverterForTests(async () => {
+      conversions += 1
+      return { text: '命中词 正文' }
+    })
+    const pageLimits: Array<number | undefined> = []
+    setProjectContextAdminForTests({
+      listAssets: async (_s: string, _p: string, input: { limit?: number; cursor?: string }) => {
+        pageLimits.push(input.limit)
+        // A REAL paged list: 57 files, `limit`-sized pages, cursor chaining.
+        const all = Array.from({ length: 57 }, (_, index) => ({
+          id: `asset-${index}`,
+          name: `书${index}.docx`,
+          revision: 1,
+        }))
+        const start = input.cursor !== undefined ? Number(input.cursor) : 0
+        const end = Math.min(all.length, start + (input.limit ?? 20))
+        return {
+          assets: all.slice(start, end),
+          nextCursor: end < all.length ? String(end) : undefined,
+        }
+      },
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: { id: assetId, name: '书.docx', current: { version: 1, checksumSha256: null, confirmedAt: null } },
+      }),
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.grepLines!({ query: '命中词' })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      // Only the first 20 files of the list were fetched and searched.
+      expect(result.filesSearched).toBe(20)
+      expect(conversions).toBe(20)
+      // But the WHOLE list was counted via the paged pull (57 = 20+20+17).
+      expect(result.filesTotal).toBe(57)
+      expect(result.hasMore).toBe(true)
+      // Every page rode the per-call file bound as its page size.
+      expect(pageLimits).toHaveLength(3)
+      for (const limit of pageLimits) expect(limit).toBe(20)
+    }
+  })
+
+  it('an oversized file is NEVER auto-downloaded: grep counts it too-large; read_lines answers the explicit error (review 附加)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => {
+      throw new Error('an auto-confirmed oversized download must never convert')
+    })
+    let bodyFetches = 0
+    setProjectContextFetchBodyForTests(async () => {
+      bodyFetches += 1
+      const payload = new TextEncoder().encode('BYTES')
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(payload)
+          controller.close()
+        },
+      })
+    })
+    setProjectContextAdminForTests({
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: {
+          id: assetId,
+          name: '巨大教材.docx',
+          current: { version: 1, checksumSha256: null, confirmedAt: null },
+        },
+      }),
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '巨大教材.docx', mime: '', sizeBytes: 60_000_000, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    // grep: the >50 MB needs-confirm answer counts as an honest skip.
+    const grep = await facade!.grepLines!({ query: 'x', assetId: 'asset-book' })
+    expect(grep.ok).toBe(true)
+    if (grep.ok) {
+      expect(grep.filesSearched).toBe(0)
+      expect(grep.filesSkipped).toBe(1)
+      expect(grep.filesTooLarge).toBe(1)
+      expect(grep.filesTotal).toBe(1)
+      expect(grep.hasMore).toBe(false)
+    }
+    // The gate answered BEFORE any body bytes moved.
+    expect(bodyFetches).toBe(0)
+    // read_lines: the explicit too-large error the handler turns into guidance.
+    const read = await facade!.readLines!({ assetId: 'asset-book' })
+    expect(read.ok).toBe(false)
+    if (!read.ok) expect(read.error).toBe('pc_file_too_large')
+  })
+
+  it('one broken file is isolated into filesSkipped; the sweep continues (review P2-3)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async (filePath) => ({ text: `命中 在 ${path.basename(filePath)}` }))
+    setProjectContextAdminForTests({
+      listAssets: async () => ({
+        assets: [
+          { id: 'asset-a', name: '甲.docx', revision: 1 },
+          { id: 'asset-broken', name: '乙.docx', revision: 1 },
+          { id: 'asset-c', name: '丙.docx', revision: 1 },
+        ],
+        nextCursor: undefined,
+      }),
+      getAsset: async (_s: string, _p: string, assetId: string) => {
+        if (assetId === 'asset-broken') throw new Error('admin hiccup on one record')
+        return {
+          asset: { id: assetId, name: `${assetId}.docx`, current: { version: 1, checksumSha256: null, confirmedAt: null } },
+        }
+      },
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.grepLines!({ query: '命中' })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.filesSearched).toBe(2)
+      expect(result.filesSkipped).toBe(1)
+      expect(result.filesTotal).toBe(3)
+      expect(result.hasMore).toBe(false)
+      expect(result.hits).toHaveLength(2)
+    }
+  })
+
+  it('a scope-class failure mid-sweep fails the WHOLE grep (never swallowed per-file, review P2-3)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => ({ text: '命中正文' }))
+    // The committed fence dies after the first file: the next scope gate
+    // (file #2's fetch) answers the PRODUCT_SPACE_CONTEXT_REQUIRED class.
+    let fenceDead = false
+    setProjectContextActiveProductSpaceReaderForTests((accountId, productSpaceId) => {
+      if (accountId !== ACCOUNT_ID || productSpaceId !== SPACE_ID) return null
+      if (fenceDead) return null
+      return ENTERPRISE_SPACE
+    })
+    setProjectContextAdminForTests({
+      listAssets: async () => ({
+        assets: [
+          { id: 'asset-a', name: '甲.docx', revision: 1 },
+          { id: 'asset-b', name: '乙.docx', revision: 1 },
+        ],
+        nextCursor: undefined,
+      }),
+      getAsset: async (_s: string, _p: string, assetId: string) => {
+        // The fence dies while file #1 is processed: file #2's fetch must
+        // re-run the scope gate (each pcFetchProjectFile re-authorizes) and
+        // hit the dead fence.
+        if (assetId === 'asset-a') fenceDead = true
+        return {
+          asset: { id: assetId, name: `${assetId}.docx`, current: { version: 1, checksumSha256: null, confirmedAt: null } },
+        }
+      },
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.grepLines!({ query: '命中' })
+    // Authorization/scope classes fail the whole call — NOT a partial result
+    // quietly counting authorized files as "skipped".
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toBe('pc_service_unavailable')
   })
 
   it('a lost project binding fails closed: the factory answers null (no line tools at all)', async () => {

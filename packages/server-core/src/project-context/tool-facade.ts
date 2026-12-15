@@ -111,9 +111,28 @@ type PcReadErrorCode = 'pc_not_found' | 'pc_content_not_indexed' | 'pc_service_u
  * worst-case call finite); hit collection stops at this many so a query
  * matching thousands of lines cannot balloon memory — the handler reports the
  * true total and its own output cap on top.
+ *
+ * Review P1-1 (coverage honesty): the bound is now REPORTED, not silent — the
+ * facade pages the whole asset list to count it (`filesTotal`) and answers
+ * `hasMore` whenever list files went unexamined, so the handler can state
+ * 「已检索 X / 共 Y 个文件」 instead of implying every file was searched.
  */
 const PC_LINE_TOOLS_MAX_FILES = 20
 const PC_LINE_TOOLS_MAX_COLLECTED_HITS = 500
+
+/**
+ * Review P2-3 — the error classes that fail a grep WHOLE: authorization and
+ * scope integrity (`pc_forbidden`, the trusted-scope classes). Every other
+ * per-file failure (one asset's record, grant, download or conversion) is
+ * isolated: the file is counted in `filesSkipped` and the sweep continues.
+ */
+function isLineToolFatalError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return code === 'pc_forbidden'
+    || code === 'pc_signin_required'
+    || code === 'PRODUCT_SPACE_CONTEXT_REQUIRED'
+    || code === 'workspace_context_mismatch'
+}
 
 function stableReadErrorCode(error: unknown): PcReadErrorCode {
   const code = (error as { code?: unknown } | null)?.code
@@ -443,20 +462,34 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         if (!productSpaceId || !projectId) return { ok: false, error: 'pc_service_unavailable' }
         const ctx = facadeRequestContext(workspaceId)
 
-        // The file set: ONE file, or (paged pull) the project's file area
-        // capped at the per-call file bound — a grep must never convert an
-        // unbounded library.
-        let assetIds: string[]
+        // The file set: ONE file, or (review P1-1) a paged pull of the
+        // project's file list — the FIRST PC_LINE_TOOLS_MAX_FILES entries in
+        // list order are the candidates, the whole list is counted so the
+        // answer can state its own coverage honestly. Listing is cheap
+        // metadata; only the candidates are ever fetched/converted.
+        let candidateIds: string[]
+        let filesTotal: number
         if (assetId) {
-          assetIds = [assetId]
+          candidateIds = [assetId]
+          filesTotal = 1
         } else {
-          const listed = await pcListAssets(deps, ctx, {
-            workspaceId,
-            productSpaceId,
-            projectId,
-            limit: PC_LINE_TOOLS_MAX_FILES,
-          }) as PcAssetListResponse
-          assetIds = listed.assets.map(asset => asset.id).slice(0, PC_LINE_TOOLS_MAX_FILES)
+          candidateIds = []
+          filesTotal = 0
+          let cursor: string | undefined
+          do {
+            const listed = await pcListAssets(deps, ctx, {
+              workspaceId,
+              productSpaceId,
+              projectId,
+              limit: PC_LINE_TOOLS_MAX_FILES,
+              ...(cursor !== undefined ? { cursor } : {}),
+            }) as PcAssetListResponse
+            for (const asset of listed.assets) {
+              if (candidateIds.length < PC_LINE_TOOLS_MAX_FILES) candidateIds.push(asset.id)
+              filesTotal += 1
+            }
+            cursor = listed.nextCursor
+          } while (cursor !== undefined)
         }
 
         const needle = query.toLowerCase()
@@ -466,55 +499,71 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         let totalMatches = 0
         let filesSearched = 0
         let filesSkipped = 0
-        for (const candidateId of assetIds) {
+        // Review 附加 (no silent auto-confirm): oversized files are NOT
+        // downloaded for a grep — the >50 MB needs-confirm answer counts as
+        // skipped (too large, pending the user's explicit download) and the
+        // handler's coverage note reports it.
+        let filesTooLarge = 0
+        for (const candidateId of candidateIds) {
           if (hits.length >= PC_LINE_TOOLS_MAX_COLLECTED_HITS) break
-          const fetched = await pcFetchProjectFile(deps, ctx, {
-            workspaceId,
-            productSpaceId,
-            projectId,
-            sessionId,
-            assetId: candidateId,
-            largeFileConfirmed: true,
-          })
-          // Unreachable while `largeFileConfirmed: true` — narrowed defensively.
-          if ('needsConfirm' in fetched) {
-            filesSkipped += 1
-            continue
-          }
-          const lineText = await getProjectFileLineText({
-            path: fetched.path,
-            version: fetched.version,
-            logger: deps.platform.logger,
-          })
-          if (!lineText) {
-            // Unreadable text — skipped and counted, never fabricated (PFL-03:
-            // no path, no conversion detail rides out).
-            filesSkipped += 1
-            continue
-          }
-          filesSearched += 1
-          const fileRef: ProjectContextLineFileRef = {
-            assetId: candidateId,
-            version: fetched.version,
-            name: fetched.name,
-            layer: fetched.layer,
-          }
-          fileRefs.set(candidateId, fileRef)
-          for (let index = 0; index < lineText.lines.length; index += 1) {
-            if (!(lineText.lines[index] as string).toLowerCase().includes(needle)) continue
-            totalMatches += 1
-            if (hits.length < PC_LINE_TOOLS_MAX_COLLECTED_HITS) {
-              const start = Math.max(0, index - before)
-              const end = Math.min(lineText.lines.length, index + before + 1)
-              hits.push({
-                line: index + 1,
-                snippet: lineText.lines.slice(start, end).join('\n'),
-                file: fileRef,
-              })
+          // Review P2-3: per-file fault isolation — one broken record, grant,
+          // download or conversion skips THAT file; authorization/scope
+          // classes fail the whole call (never swallowed per-file).
+          try {
+            const fetched = await pcFetchProjectFile(deps, ctx, {
+              workspaceId,
+              productSpaceId,
+              projectId,
+              sessionId,
+              assetId: candidateId,
+            })
+            if ('needsConfirm' in fetched) {
+              filesSkipped += 1
+              filesTooLarge += 1
+              continue
             }
+            const lineText = await getProjectFileLineText({
+              path: fetched.path,
+              version: fetched.version,
+              logger: deps.platform.logger,
+            })
+            if (!lineText) {
+              // Unreadable text — skipped and counted, never fabricated (PFL-03:
+              // no path, no conversion detail rides out).
+              filesSkipped += 1
+              continue
+            }
+            filesSearched += 1
+            const fileRef: ProjectContextLineFileRef = {
+              assetId: candidateId,
+              version: fetched.version,
+              name: fetched.name,
+              layer: fetched.layer,
+            }
+            fileRefs.set(candidateId, fileRef)
+            for (let index = 0; index < lineText.lines.length; index += 1) {
+              if (!(lineText.lines[index] as string).toLowerCase().includes(needle)) continue
+              totalMatches += 1
+              if (hits.length < PC_LINE_TOOLS_MAX_COLLECTED_HITS) {
+                const start = Math.max(0, index - before)
+                const end = Math.min(lineText.lines.length, index + before + 1)
+                hits.push({
+                  line: index + 1,
+                  snippet: lineText.lines.slice(start, end).join('\n'),
+                  file: fileRef,
+                })
+              }
+            }
+          } catch (error) {
+            if (isLineToolFatalError(error)) throw error
+            deps.platform.logger?.warn(
+              `PC_TOOL_GREP_LINES: file skipped: ${error instanceof Error ? error.message : String(error)}`,
+            )
+            filesSkipped += 1
           }
         }
         const requestedLimit = Math.max(1, Math.min(limit ?? 20, 100))
+        const examined = filesSearched + filesSkipped
         return {
           ok: true,
           hits: hits.slice(0, requestedLimit),
@@ -522,6 +571,9 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           returned: Math.min(hits.length, requestedLimit),
           filesSearched,
           filesSkipped,
+          filesTotal,
+          hasMore: examined < filesTotal,
+          filesTooLarge,
         }
       } catch (error) {
         deps.platform.logger?.warn(
@@ -547,9 +599,11 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           projectId,
           sessionId,
           assetId,
-          largeFileConfirmed: true,
         })
-        if ('needsConfirm' in fetched) return { ok: false, error: 'pc_local_file_failed' }
+        // Review 附加 (no silent auto-confirm): an oversized file is NOT
+        // downloaded for a line read — the explicit too-large answer tells the
+        // model to let the user download it from the file page first.
+        if ('needsConfirm' in fetched) return { ok: false, error: 'pc_file_too_large' }
         const lineText = await getProjectFileLineText({
           path: fetched.path,
           version: fetched.version,
@@ -569,6 +623,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
             lines: [],
             totalLines,
             truncated: false,
+            bodyTruncated: lineText.truncated,
           }
         }
         const cap = Math.max(1, Math.min(limit ?? 200, PROJECT_CONTEXT_READ_LINES_MAX_LINES))
@@ -581,6 +636,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           lines,
           totalLines,
           truncated,
+          bodyTruncated: lineText.truncated,
         }
       } catch (error) {
         deps.platform.logger?.warn(
