@@ -23,8 +23,9 @@ import {
   setTrustedProductSpaceAccountProvider,
 } from '../../handlers/rpc/trusted-product-space-account'
 import { setProjectContextLineTextConverterForTests } from '../line-text'
+import { AdminError } from '@polo-ai/shared/admin'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
-import type { ProjectContextAdmin } from '../admin-client'
+import { ProjectContextAdminUnavailableError, type ProjectContextAdmin } from '../admin-client'
 import type { HandlerDeps } from '../../handlers/handler-deps'
 import type { ISessionManager } from '../../handlers/session-manager-interface'
 
@@ -333,18 +334,19 @@ describe('POO-376 facade grepLines / readLines', () => {
     expect(result.ok).toBe(true)
     if (result.ok) {
       // Exactly the file cap's worth of files was fetched and searched.
-      expect(listedLimit).toBe(20)
+      expect(listedLimit).toBe(100)
       expect(result.filesSearched).toBe(20)
       expect(result.hits).toHaveLength(20)
       expect(conversionsByPath.size).toBe(20)
       // Review P1-1: the honest denominator rides even when the stub page
       // carries more than the bound — 30 listed, 20 examined.
       expect(result.filesTotal).toBe(30)
+      expect(result.filesTotalCapped).toBe(false)
       expect(result.hasMore).toBe(true)
     }
   })
 
-  it('a no-assetId grep pages the WHOLE list: 57 files → first 20 searched, filesTotal 57, hasMore (测试缺口 4, review P1-1)', async () => {
+  it('a no-assetId grep pages the WHOLE list: 57 files → first 20 searched, filesTotal 57, hasMore (测试缺口 4, review P1-1 + P2 r2)', async () => {
     await pinLocalDirs()
     stubLocalBytes(() => 'BYTES')
     let conversions = 0
@@ -363,7 +365,7 @@ describe('POO-376 facade grepLines / readLines', () => {
           revision: 1,
         }))
         const start = input.cursor !== undefined ? Number(input.cursor) : 0
-        const end = Math.min(all.length, start + (input.limit ?? 20))
+        const end = Math.min(all.length, start + (input.limit ?? 100))
         return {
           assets: all.slice(start, end),
           nextCursor: end < all.length ? String(end) : undefined,
@@ -386,12 +388,150 @@ describe('POO-376 facade grepLines / readLines', () => {
       // Only the first 20 files of the list were fetched and searched.
       expect(result.filesSearched).toBe(20)
       expect(conversions).toBe(20)
-      // But the WHOLE list was counted via the paged pull (57 = 20+20+17).
+      // But the WHOLE list was counted via the paged pull.
       expect(result.filesTotal).toBe(57)
+      expect(result.filesTotalCapped).toBe(false)
       expect(result.hasMore).toBe(true)
-      // Every page rode the per-call file bound as its page size.
-      expect(pageLimits).toHaveLength(3)
-      for (const limit of pageLimits) expect(limit).toBe(20)
+      // The count rides full PC_LIST_LIMIT_MAX pages (review P2 r2): 57 files
+      // fit ONE page of 100.
+      expect(pageLimits).toEqual([100])
+    }
+  })
+
+  it('a repeated/empty cursor stops the COUNT without looping (review P2 r2 防环)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => ({ text: '命中词 正文' }))
+    let listCalls = 0
+    setProjectContextAdminForTests({
+      // A BROKEN server: page 1 hands back a cursor, then every later page
+      // repeats the SAME cursor — without the guard this loop never ends.
+      listAssets: async (_s: string, _p: string, input: { cursor?: string }) => {
+        listCalls += 1
+        const offset = listCalls === 1 ? 0 : 5
+        return {
+          assets: Array.from({ length: 5 }, (_, index) => ({
+            id: `asset-${offset + index}`,
+            name: `书${offset + index}.docx`,
+            revision: 1,
+          })),
+          nextCursor: 'stuck-cursor',
+        }
+      },
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: { id: assetId, name: '书.docx', current: { version: 1, checksumSha256: null, confirmedAt: null } },
+      }),
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.grepLines!({ query: '命中词' })
+    // Terminates (bun test would time out on a hang) after exactly 2 pages:
+    // page 2's nextCursor repeats page 2's own request cursor → stop.
+    expect(result.ok).toBe(true)
+    expect(listCalls).toBe(2)
+    if (result.ok) {
+      expect(result.filesTotal).toBe(10)
+      expect(result.filesSearched).toBe(10)
+      expect(result.hasMore).toBe(false)
+    }
+  })
+
+  it('a mid-count admin failure degrades: the call proceeds on the counted floor (review P2 r2)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => ({ text: '命中词 正文' }))
+    let listCalls = 0
+    setProjectContextAdminForTests({
+      listAssets: async () => {
+        listCalls += 1
+        if (listCalls === 1) {
+          // Page 1 succeeds with a cursor…
+          return {
+            assets: Array.from({ length: 5 }, (_, index) => ({
+              id: `asset-${index}`,
+              name: `书${index}.docx`,
+              revision: 1,
+            })),
+            nextCursor: 'page-2',
+          }
+        }
+        // …then the admin dies mid-count.
+        throw new ProjectContextAdminUnavailableError('pc_admin_unreachable', 'admin died mid-count')
+      },
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: { id: assetId, name: '书.docx', current: { version: 1, checksumSha256: null, confirmedAt: null } },
+      }),
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    // The COUNT failing does NOT fail the grep (the candidate sweep itself
+    // only fails when a CANDIDATE fetch fails — r2 方案一).
+    const result = await facade!.grepLines!({ query: '命中词' })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(listCalls).toBe(2)
+      // The counted floor rides with the honest cap mark.
+      expect(result.filesTotal).toBe(5)
+      expect(result.filesTotalCapped).toBe(true)
+      expect(result.filesSearched).toBe(5)
+      // A floored count always implies unexamined files.
+      expect(result.hasMore).toBe(true)
+    }
+  })
+
+  it('the whole-list count stops at the page cap and answers「N+」(review P2 r2)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => ({ text: '命中词 正文' }))
+    let listCalls = 0
+    setProjectContextAdminForTests({
+      listAssets: async (_s: string, _p: string, input: { limit?: number; cursor?: string }) => {
+        listCalls += 1
+        // 2050 files, PC_LIST_LIMIT_MAX-sized pages: 20 pages = 2000 counted,
+        // the 21st page would exist but must never be requested.
+        const all = Array.from({ length: 2050 }, (_, index) => ({
+          id: `asset-${index}`,
+          name: `书${index}.docx`,
+          revision: 1,
+        }))
+        const start = input.cursor !== undefined ? Number(input.cursor) : 0
+        const end = Math.min(all.length, start + (input.limit ?? 100))
+        return {
+          assets: all.slice(start, end),
+          nextCursor: end < all.length ? String(end) : undefined,
+        }
+      },
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: { id: assetId, name: '书.docx', current: { version: 1, checksumSha256: null, confirmedAt: null } },
+      }),
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.grepLines!({ query: '命中词' })
+    expect(result.ok).toBe(true)
+    expect(listCalls).toBe(20)
+    if (result.ok) {
+      // Exactly the cap's worth was counted; the floor is marked.
+      expect(result.filesTotal).toBe(2000)
+      expect(result.filesTotalCapped).toBe(true)
+      // The first-20 candidates still ride, and the floor implies hasMore.
+      expect(result.filesSearched).toBe(20)
+      expect(result.hasMore).toBe(true)
     }
   })
 
@@ -446,7 +586,7 @@ describe('POO-376 facade grepLines / readLines', () => {
     if (!read.ok) expect(read.error).toBe('pc_file_too_large')
   })
 
-  it('one broken file is isolated into filesSkipped; the sweep continues (review P2-3)', async () => {
+  it('a file deleted since the listing (pc_not_found) is the ONLY isolated per-file failure (r2 方案一)', async () => {
     await pinLocalDirs()
     stubLocalBytes(() => 'BYTES')
     setProjectContextLineTextConverterForTests(async (filePath) => ({ text: `命中 在 ${path.basename(filePath)}` }))
@@ -454,13 +594,17 @@ describe('POO-376 facade grepLines / readLines', () => {
       listAssets: async () => ({
         assets: [
           { id: 'asset-a', name: '甲.docx', revision: 1 },
-          { id: 'asset-broken', name: '乙.docx', revision: 1 },
+          { id: 'asset-gone', name: '乙.docx', revision: 1 },
           { id: 'asset-c', name: '丙.docx', revision: 1 },
         ],
         nextCursor: undefined,
       }),
       getAsset: async (_s: string, _p: string, assetId: string) => {
-        if (assetId === 'asset-broken') throw new Error('admin hiccup on one record')
+        if (assetId === 'asset-gone') {
+          // The admin's honest wire answer for a deleted asset (the one sane
+          // single-file outcome between listing and fetch).
+          throw new AdminError('asset gone', 'pc_not_found')
+        }
         return {
           asset: { id: assetId, name: `${assetId}.docx`, current: { version: 1, checksumSha256: null, confirmedAt: null } },
         }
@@ -479,9 +623,89 @@ describe('POO-376 facade grepLines / readLines', () => {
       expect(result.filesSearched).toBe(2)
       expect(result.filesSkipped).toBe(1)
       expect(result.filesTotal).toBe(3)
+      expect(result.filesTotalCapped).toBe(false)
       expect(result.hasMore).toBe(false)
       expect(result.hits).toHaveLength(2)
     }
+  })
+
+  it('an ordinary Error on one file fails the WHOLE grep — no doomed per-candidate retries (r2 方案一)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => ({ text: '命中正文' }))
+    let getAssetCalls = 0
+    setProjectContextAdminForTests({
+      listAssets: async () => ({
+        assets: [
+          { id: 'asset-a', name: '甲.docx', revision: 1 },
+          { id: 'asset-broken', name: '乙.docx', revision: 1 },
+          { id: 'asset-c', name: '丙.docx', revision: 1 },
+        ],
+        nextCursor: undefined,
+      }),
+      getAsset: async (_s: string, _p: string, assetId: string) => {
+        getAssetCalls += 1
+        if (assetId === 'asset-broken') throw new Error('admin hiccup on one record')
+        return {
+          asset: { id: assetId, name: `${assetId}.docx`, current: { version: 1, checksumSha256: null, confirmedAt: null } },
+        }
+      },
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.grepLines!({ query: '命中' })
+    // The honest whole-call failure: the service boundary maps the ordinary
+    // Error to pc_local_file_failed and stableReadErrorCode relays it.
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toBe('pc_local_file_failed')
+    // TWO record reads, never a third: the sweep stopped at the failure
+    // instead of firing a doomed request at every remaining candidate.
+    expect(getAssetCalls).toBe(2)
+  })
+
+  it('an admin-wide outage fails the whole grep with the honest code — the SAME answer read_lines gives (r2 方案一)', async () => {
+    await pinLocalDirs()
+    stubLocalBytes(() => 'BYTES')
+    setProjectContextLineTextConverterForTests(async () => ({ text: '命中正文' }))
+    let getAssetCalls = 0
+    setProjectContextAdminForTests({
+      listAssets: async () => ({
+        assets: [
+          { id: 'asset-a', name: '甲.docx', revision: 1 },
+          { id: 'asset-b', name: '乙.docx', revision: 1 },
+          { id: 'asset-c', name: '丙.docx', revision: 1 },
+        ],
+        nextCursor: undefined,
+      }),
+      getAsset: async () => {
+        getAssetCalls += 1
+        // The admin is down for EVERY file — the transport-level class the
+        // service boundary collapses to pc_service_unavailable.
+        throw new ProjectContextAdminUnavailableError('pc_admin_unreachable', 'admin down')
+      },
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '书.docx', mime: '', sizeBytes: 5, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const grep = await facade!.grepLines!({ query: '命中' })
+    expect(grep.ok).toBe(false)
+    if (!grep.ok) expect(grep.error).toBe('pc_service_unavailable')
+    // ONE doomed request, not one per candidate (the old bug burned all 20).
+    expect(getAssetCalls).toBe(1)
+    // The two tools no longer disagree: the SAME outage answers read_lines
+    // with the SAME honest code.
+    const read = await facade!.readLines!({ assetId: 'asset-a' })
+    expect(read.ok).toBe(false)
+    if (!read.ok) expect(read.error).toBe('pc_service_unavailable')
   })
 
   it('a scope-class failure mid-sweep fails the WHOLE grep (never swallowed per-file, review P2-3)', async () => {

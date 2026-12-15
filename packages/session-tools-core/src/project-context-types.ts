@@ -524,6 +524,11 @@ export type ProjectContextGrepResult =
        * state its own coverage honestly (a no-assetId grep examines at most
        * the first 20 files of the list). A single-file grep answers 1. */
       filesTotal: number;
+      /** Review P2 (r2) — true when `filesTotal` is only a LOWER BOUND: the
+       * whole-list count hit its page cap or was pulled up short by a
+       * mid-count admin failure (rendered「N+」; `hasMore` is then always
+       * true). */
+      filesTotalCapped: boolean;
       /** Review P1-1 — true when list files were NOT examined this call
        * (beyond the first-20 bound, or the hit cap stopped early). */
       hasMore: boolean;

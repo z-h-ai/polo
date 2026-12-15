@@ -809,17 +809,23 @@ export async function handleProjectContextGrep(ctx: SessionToolContext, args: un
     ? `（${unreadableCount} 个文件的文字内容暂时无法读取，已跳过）`
     : null;
   // Review P1-1: the coverage line — how many of the project's files this
-  // call actually examined, and whether any went unexamined.
+  // call actually examined, and whether any went unexamined. A floored count
+  // (review P2 r2) renders「N+」and says the inventory is incomplete.
   const examined = result.filesSearched + result.filesSkipped;
-  const coverageNotice = result.hasMore
-    ? `（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件，另有 ${result.filesTotal - examined} 个文件本次未检索；可先用 project_context_search 定位，再传 assetId 精确检索）`
-    : `（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件）`;
+  const locateAdvice = '可先用 project_context_search 定位，再传 assetId 精确检索';
+  const coverageNotice = result.filesTotalCapped
+    ? `（已检索 ${result.filesSearched} / 共 ${result.filesTotal}+ 个文件；文件清点未完成，${locateAdvice}）`
+    : result.hasMore
+      ? `（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件，另有 ${result.filesTotal - examined} 个文件本次未检索；${locateAdvice}）`
+      : `（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件）`;
   if (result.hits.length === 0) {
-    lines.push(`没有找到「${parsed.data.query}」（已检索 ${result.filesSearched} / 共 ${result.filesTotal} 个文件）`);
+    lines.push(`没有找到「${parsed.data.query}」（已检索 ${result.filesSearched} / 共 ${result.filesTotal}${result.filesTotalCapped ? '+' : ''} 个文件）`);
     if (tooLargeNotice) lines.push(tooLargeNotice);
     if (unreadableNotice) lines.push(unreadableNotice);
-    if (result.hasMore) {
-      lines.push(`（另有 ${result.filesTotal - examined} 个文件本次未检索；可先用 project_context_search 定位，再传 assetId 精确检索）`);
+    if (result.filesTotalCapped) {
+      lines.push(`（文件清点未完成，结果可能不全；${locateAdvice}）`);
+    } else if (result.hasMore) {
+      lines.push(`（另有 ${result.filesTotal - examined} 个文件本次未检索；${locateAdvice}）`);
     }
     return successResponse(lines.join('\n'));
   }

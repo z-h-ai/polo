@@ -162,6 +162,7 @@ describe('PFL-03 — descriptions and results carry no implementation details', 
         filesSearched: 1,
         filesSkipped: 0,
         filesTotal: 1,
+        filesTotalCapped: false,
         hasMore: false,
         filesTooLarge: 0,
       }),
@@ -227,6 +228,7 @@ describe('PFL-01 — grep answers 行号+片段+文件+版本', () => {
         filesSearched: 1,
         filesSkipped: 0,
         filesTotal: 1,
+        filesTotalCapped: false,
         hasMore: false,
         filesTooLarge: 0,
       }),
@@ -261,6 +263,7 @@ describe('PFL-01 — grep answers 行号+片段+文件+版本', () => {
         filesSearched: 1,
         filesSkipped: 0,
         filesTotal: 1,
+        filesTotalCapped: false,
         hasMore: false,
         filesTooLarge: 0,
       }),
@@ -290,6 +293,7 @@ describe('PFL-01 — grep answers 行号+片段+文件+版本', () => {
         filesSearched: 18,
         filesSkipped: 2,
         filesTotal: 57,
+        filesTotalCapped: false,
         hasMore: true,
         filesTooLarge: 1,
       }),
@@ -314,6 +318,7 @@ describe('PFL-01 — grep answers 行号+片段+文件+版本', () => {
         filesSearched: 20,
         filesSkipped: 0,
         filesTotal: 57,
+        filesTotalCapped: false,
         hasMore: true,
         filesTooLarge: 0,
       }),
@@ -322,6 +327,47 @@ describe('PFL-01 — grep answers 行号+片段+文件+版本', () => {
     expect(result.isError).toBe(false);
     const text = textOf(result);
     expect(text).toContain('（已检索 20 / 共 57 个文件，另有 37 个文件本次未检索；可先用 project_context_search 定位，再传 assetId 精确检索）');
+  });
+
+  it('a floored count renders「N+」and says the inventory is incomplete (review P2 r2)', async () => {
+    const capped = lineFacade({
+      grepLines: async () => ({
+        ok: true,
+        hits: [{ line: 3, snippet: '命中内容', file: FILE_MATERIAL }],
+        totalMatches: 1,
+        returned: 1,
+        filesSearched: 20,
+        filesSkipped: 0,
+        filesTotal: 2000,
+        filesTotalCapped: true,
+        hasMore: true,
+        filesTooLarge: 0,
+      }),
+    });
+    const text = textOf(await handleProjectContextGrep(makeCtx(() => capped), { query: '命中' }));
+    expect(text).toContain('已检索 20 / 共 2000+ 个文件');
+    expect(text).toContain('文件清点未完成');
+    // The exact remainder number must NOT print when the count is a floor.
+    expect(text).not.toContain('另有 1980 个文件');
+
+    const zeroCapped = lineFacade({
+      grepLines: async () => ({
+        ok: true,
+        hits: [],
+        totalMatches: 0,
+        returned: 0,
+        filesSearched: 18,
+        filesSkipped: 0,
+        filesTotal: 2000,
+        filesTotalCapped: true,
+        hasMore: true,
+        filesTooLarge: 0,
+      }),
+    });
+    const zeroText = textOf(await handleProjectContextGrep(makeCtx(() => zeroCapped), { query: '没有的词' }));
+    expect(zeroText).toContain('没有找到「没有的词」（已检索 18 / 共 2000+ 个文件）');
+    expect(zeroText).toContain('文件清点未完成，结果可能不全');
+    expect(zeroText).not.toContain('另有 1982 个文件');
   });
 
   it('facade rejections and thrown errors fail closed without inventing hits', async () => {
@@ -345,7 +391,7 @@ describe('PFL-01 — grep answers 行号+片段+文件+版本', () => {
     const facade = lineFacade({
       grepLines: async (input) => {
         inputs.push(input as Record<string, unknown>);
-        return { ok: true, hits: [], totalMatches: 0, returned: 0, filesSearched: 1, filesSkipped: 0, filesTotal: 1, hasMore: false, filesTooLarge: 0 };
+        return { ok: true, hits: [], totalMatches: 0, returned: 0, filesSearched: 1, filesSkipped: 0, filesTotal: 1, filesTotalCapped: false, hasMore: false, filesTooLarge: 0 };
       },
     });
     const result = await handleProjectContextGrep(makeCtx(() => facade), { query: 'q', intent: '找', _displayName: '行检索' });
@@ -502,6 +548,7 @@ describe('PFL-06 — a 13k-line book against the caps and truncation markers', (
         filesSearched: 1,
         filesSkipped: 0,
         filesTotal: 1,
+        filesTotalCapped: false,
         hasMore: false,
         filesTooLarge: 0,
       }),
@@ -538,6 +585,7 @@ describe('PFL-06 — a 13k-line book against the caps and truncation markers', (
         filesSearched: 1,
         filesSkipped: 0,
         filesTotal: 1,
+        filesTotalCapped: false,
         hasMore: false,
         filesTooLarge: 0,
       }),

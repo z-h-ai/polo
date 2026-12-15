@@ -27,6 +27,7 @@ import type {
   PcReadPageResponse,
   PcScopedSearchResponse,
 } from '@polo-ai/shared/admin/project-context-contract'
+import { PC_LIST_LIMIT_MAX } from '@polo-ai/shared/admin/project-context-contract'
 import type { ProjectPromptDraftProposedEvent, ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
 import { CreateProjectPromptInputSchema, PROJECT_PROMPT_BODY_MAX_BYTES, deriveProjectPromptDescription } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
@@ -119,19 +120,25 @@ type PcReadErrorCode = 'pc_not_found' | 'pc_content_not_indexed' | 'pc_service_u
  */
 const PC_LINE_TOOLS_MAX_FILES = 20
 const PC_LINE_TOOLS_MAX_COLLECTED_HITS = 500
+/**
+ * Review P2 (r2) — the whole-list COUNT rides pages of PC_LIST_LIMIT_MAX and
+ * stops for real at this page cap (20 pages = 2000 entries): a project big
+ * enough to fill it answers its count as an honest floor「N+」.
+ */
+const PC_LINE_TOOLS_LIST_PAGE_CAP = 20
 
 /**
- * Review P2-3 — the error classes that fail a grep WHOLE: authorization and
- * scope integrity (`pc_forbidden`, the trusted-scope classes). Every other
- * per-file failure (one asset's record, grant, download or conversion) is
- * isolated: the file is counted in `filesSkipped` and the sweep continues.
+ * Review P2-3 (r2 裁决·方案一) — the ONLY per-file failure that stays
+ * isolated is `pc_not_found`: the file was deleted from the library between
+ * the listing and its fetch (the one sane single-file outcome). EVERYTHING
+ * else — admin-wide transport failures the service boundary collapses to
+ * pc_local_file_failed / pc_service_unavailable, the scope/authorization
+ * classes, ordinary Errors — fails the WHOLE call with the honest pc_* code,
+ * exactly like read_lines answers the same outage; an admin-wide failure must
+ * not burn through every candidate with a doomed request each.
  */
-function isLineToolFatalError(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code
-  return code === 'pc_forbidden'
-    || code === 'pc_signin_required'
-    || code === 'PRODUCT_SPACE_CONTEXT_REQUIRED'
-    || code === 'workspace_context_mismatch'
+function isLineToolFileGoneError(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'pc_not_found'
 }
 
 function stableReadErrorCode(error: unknown): PcReadErrorCode {
@@ -469,27 +476,48 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         // metadata; only the candidates are ever fetched/converted.
         let candidateIds: string[]
         let filesTotal: number
+        let filesTotalCapped: boolean
         if (assetId) {
           candidateIds = [assetId]
           filesTotal = 1
+          filesTotalCapped = false
         } else {
           candidateIds = []
           filesTotal = 0
+          // Review P2 (r2): pages of PC_LIST_LIMIT_MAX, a hard page cap, an
+          // empty/repeated cursor and a mid-count admin failure all just stop
+          // the COUNT — the call proceeds on the candidates counted so far,
+          // with `filesTotalCapped` marking the count as an honest floor.
           let cursor: string | undefined
-          do {
-            const listed = await pcListAssets(deps, ctx, {
-              workspaceId,
-              productSpaceId,
-              projectId,
-              limit: PC_LINE_TOOLS_MAX_FILES,
-              ...(cursor !== undefined ? { cursor } : {}),
-            }) as PcAssetListResponse
+          let inventoryFloor = false
+          for (let page = 0; page < PC_LINE_TOOLS_LIST_PAGE_CAP; page += 1) {
+            let listed: PcAssetListResponse
+            try {
+              listed = await pcListAssets(deps, ctx, {
+                workspaceId,
+                productSpaceId,
+                projectId,
+                limit: PC_LIST_LIMIT_MAX,
+                ...(cursor !== undefined ? { cursor } : {}),
+              }) as PcAssetListResponse
+            } catch (error) {
+              inventoryFloor = true
+              deps.platform.logger?.warn(
+                `PC_TOOL_GREP_LINES: asset-list count stopped early: ${error instanceof Error ? error.message : String(error)}`,
+              )
+              break
+            }
             for (const asset of listed.assets) {
               if (candidateIds.length < PC_LINE_TOOLS_MAX_FILES) candidateIds.push(asset.id)
               filesTotal += 1
             }
-            cursor = listed.nextCursor
-          } while (cursor !== undefined)
+            const next = listed.nextCursor
+            // Empty or repeated cursor: a looping server — stop counting.
+            if (next === undefined || next === '' || next === cursor) break
+            cursor = next
+            if (page === PC_LINE_TOOLS_LIST_PAGE_CAP - 1) inventoryFloor = true
+          }
+          filesTotalCapped = inventoryFloor
         }
 
         const needle = query.toLowerCase()
@@ -506,9 +534,8 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         let filesTooLarge = 0
         for (const candidateId of candidateIds) {
           if (hits.length >= PC_LINE_TOOLS_MAX_COLLECTED_HITS) break
-          // Review P2-3: per-file fault isolation — one broken record, grant,
-          // download or conversion skips THAT file; authorization/scope
-          // classes fail the whole call (never swallowed per-file).
+          // Review P2-3 (r2 方案一): per-file isolation is ONLY the deleted-
+          // since-listing case — see isLineToolFileGoneError above.
           try {
             const fetched = await pcFetchProjectFile(deps, ctx, {
               workspaceId,
@@ -555,9 +582,9 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
               }
             }
           } catch (error) {
-            if (isLineToolFatalError(error)) throw error
+            if (!isLineToolFileGoneError(error)) throw error
             deps.platform.logger?.warn(
-              `PC_TOOL_GREP_LINES: file skipped: ${error instanceof Error ? error.message : String(error)}`,
+              `PC_TOOL_GREP_LINES: file deleted since the listing, skipped: ${candidateId}`,
             )
             filesSkipped += 1
           }
@@ -572,7 +599,9 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           filesSearched,
           filesSkipped,
           filesTotal,
-          hasMore: examined < filesTotal,
+          filesTotalCapped,
+          // A floored count means there are definitely unexamined files.
+          hasMore: examined < filesTotal || filesTotalCapped,
           filesTooLarge,
         }
       } catch (error) {
