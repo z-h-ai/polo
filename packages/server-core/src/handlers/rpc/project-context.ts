@@ -3,8 +3,10 @@ import type { ChatTransferControlInput, ChatTransferControlResult } from '@polo-
 import { pushTyped } from '@polo-ai/server-core/transport'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { RequestContext } from '@polo-ai/server-core/transport'
+import { homedir, tmpdir } from 'os'
 import type { HandlerDeps } from '../handler-deps'
 import type { ISessionManager } from '../session-manager-interface'
+import { realpathDirs, validateFilePath } from '../utils'
 import { sessionOutsideActiveScope } from './sessions'
 import {
   chatTransferUploadOneFile,
@@ -300,9 +302,29 @@ export function registerProjectContextHandlers(
   // the same control up later.
   server.handle(RPC_CHANNELS.projectContext.PREPARE_UPLOAD, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parseOrThrow(PrepareUploadSchema, rawInput)
-    if (input.uploadToken) {
+    // POO-385 review F3: the streamed hash reads whatever bytes sit at
+    // `filePath` — fence the path BEFORE the first read (the POO-330 read
+    // boundary: containment home ∪ temp + the sensitive list, realpath
+    // resolved). A refusal is the CALLER'S input problem, answered with the
+    // stable `pc_validation_error` and the fence's own wording — deliberately
+    // NOT `pc_file_unreadable` (that stays "an unreadable SOURCE", the file's
+    // problem) and NOT `pc_forbidden` (the renderer reads that as a
+    // share-capability invalidation, PFC-09 — a bad local path must not lock
+    // the page's write classifier or trigger a capability refresh).
+    let safeFilePath: string
+    try {
+      // The base dirs go in their REAL spellings (POO-330's exact wording —
+      // `realpathDirs`): validateFilePath realpaths the FILE but compares it
+      // against the raw dirs, so on macOS a $TMPDIR source under /var →
+      // /private/var would be refused by the raw spellings.
+      safeFilePath = await validateFilePath(input.filePath, realpathDirs([homedir(), tmpdir()]))
+    } catch (error) {
+      throw pcError('pc_validation_error', error instanceof Error ? error.message : 'Invalid file path')
+    }
+    const fenced = { ...input, filePath: safeFilePath }
+    if (fenced.uploadToken) {
       try {
-        return await preparePcUpload(input, {
+        return await preparePcUpload(fenced, {
           notify: (event) => {
             // Per-client push (the preparing renderer), never a broadcast.
             server.push(RPC_CHANNELS.projectContext.UPLOAD_PROGRESS, { to: 'client', clientId: ctx.clientId }, event)
@@ -311,11 +333,11 @@ export function registerProjectContextHandlers(
       } catch (error) {
         // The prepare died (missing file, unreadable): the control must not
         // linger — a later cancel would answer cancelled:true for nothing.
-        releasePcUploadControl(input.uploadToken)
+        releasePcUploadControl(fenced.uploadToken)
         throw mapPrepareUploadError(error)
       }
     }
-    return preparePcUpload(input)
+    return preparePcUpload(fenced)
   })
 
   server.handle(RPC_CHANNELS.projectContext.CANCEL_UPLOAD, async (_ctx: RequestContext, rawInput: unknown) => {

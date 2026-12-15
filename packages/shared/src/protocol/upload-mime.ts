@@ -52,7 +52,13 @@ export const PLAIN_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   '.tex', '.srt', '.vtt',
 ])
 
-/** The bare lowercased extension of a name (no dot), or '' when it has none. */
+/**
+ * The bare lowercased extension of a name (no dot), or '' when it has none.
+ * POO-384 review fix: the SHARED extension reader — the renderer's 仅存储
+ * badge reads a row's format through THIS (its local `storeOnlyFormatOf`
+ * duplicate is gone), so the badge hint and the upload MIME derivation can
+ * never disagree about a file name's extension.
+ */
 export function fileExtensionOf(name: string): string {
   const lower = name.toLowerCase()
   const dot = lower.lastIndexOf('.')
