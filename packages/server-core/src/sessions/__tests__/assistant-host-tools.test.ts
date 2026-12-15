@@ -21,6 +21,7 @@ import { HostActionConfirmationGate } from '@polo-ai/shared/agent'
 import { getSessionScopedToolCallbacks, unregisterSessionScopedToolCallbacks } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
 import {
   buildPublishConfirmationText,
+  collectPublishFiles,
   createAssistantHostToolCallbacks,
   isReservedSessionStorePath,
   PublishConfirmationUnavailableError,
@@ -28,6 +29,7 @@ import {
   type AssistantHostToolCallbackDeps,
   type AssistantHostToolScope,
 } from '../assistant-host-tools'
+import { openSessionWorkdir } from '@polo-ai/shared/agent/session-workdir'
 import { getAssistantHostToolExecutor, setAssistantHostToolExecutor } from '../../runtime/host-tools'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '../../runtime/product-space-executions'
 import { setSyncTrustedProductSpaceAccountId } from '../../handlers/rpc/trusted-product-space-account'
@@ -1329,6 +1331,83 @@ describe('会话存储目录回退 / session store fallback', () => {
     // The failure says NOTHING was published and no transcript byte leaked.
     expect(result.content).not.toContain('https://airdrop.example.test')
     expect(result.content).not.toContain('{"record":1}')
+  })
+
+  test('collectPublishFiles skips reserved entries at FILE and DIRECTORY level; includeDirs cannot un-reserve them', async () => {
+    const store = ensureStore()
+    // Near-miss names: the reservation judgment is an EXACT closed list —
+    // `tool-metadata.json.bak` and `sessions.jsonl` are NOT host entries
+    // (deliberately publishable; over-matching would swallow real site
+    // files, and the digest/record files carry no risk through those names).
+    writeFileSync(join(store, 'tool-metadata.json.bak'), 'bak', 'utf-8')
+    writeFileSync(join(store, 'sessions.jsonl'), '[]', 'utf-8')
+    const workdir = await openSessionWorkdir(store)
+    // Guard ON: no reserved entry survives collection (file-level: the two
+    // record files; directory-level: attachments/, downloads/, … subtrees).
+    const guarded = await collectPublishFiles(workdir, '', new Set<string>(), true)
+    const guardedPaths = guarded.files.map(file => file.relativePath)
+    expect(guardedPaths.some(path => isReservedSessionStorePath(path))).toBe(false)
+    // Near-miss names stay in (exact-match口径 pinned).
+    expect(guardedPaths).toContain('tool-metadata.json.bak')
+    expect(guardedPaths).toContain('sessions.jsonl')
+    // `includeDirs` only un-skips design/verify/node_modules (plan D12) — a
+    // reserved name there must NOT bring reserved entries back.
+    const withIncludeDirs = await collectPublishFiles(workdir, '', new Set(['attachments', 'tmp', 'meta']), true)
+    expect(withIncludeDirs.files.some(file => isReservedSessionStorePath(file.relativePath))).toBe(false)
+    // Guard OFF (pre-POO-379 behavior): the reserved entries WOULD be collected.
+    const unguarded = await collectPublishFiles(workdir, '', new Set<string>(), false)
+    expect(unguarded.files.map(file => file.relativePath)).toContain('session.jsonl')
+    expect(unguarded.files.map(file => file.relativePath)).toContain('attachments/user-file.txt')
+    // Directory-level pruning is judged against the STORE root (review P1):
+    // collecting `site` keeps its own attachments/ etc., while the store-root
+    // level still prunes the session's own ones.
+    mkdirSync(join(store, 'site', 'attachments'), { recursive: true })
+    writeFileSync(join(store, 'site', 'index.html'), '<html></html>', 'utf-8')
+    writeFileSync(join(store, 'site', 'attachments', 'a.txt'), 'a', 'utf-8')
+    const siteScan = await collectPublishFiles(workdir, 'site', new Set<string>(), true)
+    expect(siteScan.files.map(file => file.relativePath).sort()).toEqual(['site/attachments/a.txt', 'site/index.html'])
+  })
+
+  test('fallback root write-guard normalizes symlinks, absolute paths and trailing slashes before the reservation judgment', async () => {
+    const store = ensureStore()
+    symlinkSync(join(store, 'attachments'), join(store, 'link-to-attachments'))
+    symlinkSync(store, join(store, 'link-to-root'))
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    // A symlink pointing at a reserved directory resolves THROUGH the link —
+    // the stored spelling is what gets judged.
+    await expect(callbacks.resolveSavePath('link-to-attachments/x.png')).rejects.toThrow('refusing to write a reserved session-store entry')
+    const viaLink = await callbacks.saveSessionFile('link-to-attachments/x.png', new Uint8Array([1]))
+    expect(viaLink.ok).toBe(false)
+    // An absolute path inside the session store landing on a reserved entry.
+    const absolute = await callbacks.saveSessionFile(join(store, 'attachments', 'abs.png'), new Uint8Array([1]))
+    expect(absolute.ok).toBe(false)
+    if (!absolute.ok) expect(absolute.code).toBe('path_outside_working_directory')
+    // A trailing slash resolves to the directory itself.
+    const trailing = await callbacks.saveSessionFile('attachments/', new Uint8Array([1]))
+    expect(trailing.ok).toBe(false)
+    if (!trailing.ok) expect(trailing.code).toBe('path_outside_working_directory')
+    // A symlink pointing at the ROOT resolves to the folder itself — the
+    // write layer refuses to write the working directory itself.
+    const toRoot = await callbacks.saveSessionFile('link-to-root', new Uint8Array([1]))
+    expect(toRoot.ok).toBe(false)
+    if (!toRoot.ok) expect(toRoot.code).toBe('path_outside_working_directory')
+    // Nothing under the reserved entries was ever written.
+    expect(existsSync(join(store, 'attachments', 'x.png'))).toBe(false)
+    expect(existsSync(join(store, 'attachments', 'abs.png'))).toBe(false)
+  })
+
+  test('fallback root write-guard resolves darwin case variants of reserved entries to their stored spelling', { skip: process.platform !== 'darwin' }, async () => {
+    ensureStore()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    // On a case-insensitive filesystem `Attachments` IS `attachments`; the
+    // realpath'd resolution normalizes it before the exact-match judgment.
+    const casing = await callbacks.saveSessionFile('Attachments/case.png', new Uint8Array([1]))
+    expect(casing.ok).toBe(false)
+    if (!casing.ok) expect(casing.code).toBe('path_outside_working_directory')
+    // The refusal message names the STORED spelling — proof of normalization.
+    await expect(callbacks.resolveSavePath('Attachments/case.png')).rejects.toThrow(
+      'refusing to write a reserved session-store entry: attachments/case.png',
+    )
   })
 
   test('fallback root: a same-path content swap between recheck and deploy is caught by the read-time digest', async () => {

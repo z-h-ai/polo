@@ -778,7 +778,13 @@ function buildReservedSessionStorePathRefusal(workdir: SessionWorkdir): string {
   ].join('\n')
 }
 
-async function collectPublishFiles(
+/**
+ * Collect the publishable file set under `scanRootRelative`. Exported for
+ * tests: the reserved-entry skip (POO-379 rule 03) is only reachable here —
+ * the scan-root guards keep real publishes outside the reserved entries, so
+ * the file-level and directory-level skips below are pure defense.
+ */
+export async function collectPublishFiles(
   workdir: SessionWorkdir,
   scanRootRelative: string,
   includeDirs: ReadonlySet<string>,
