@@ -1255,9 +1255,11 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       canReplace={canShare}
       canIndexRetry={canShare}
       prepTimedOut={timedOutIds.has(asset.id)}
-      // POO-383: the staged 处理中 badge quotes the server-advertised parse
-      // budget; the parsing block is optional on older admins.
+      // POO-384 U6a/U6b: the per-asset 处理中 countdown and the 仅存储 hint
+      // both quote the server-advertised parsing block (optional on older
+      // admins — both faces degrade honestly without it).
       expectedParsingSeconds={capabilities?.parsing?.expectedParsingSeconds ?? null}
+      storeOnlyFormats={capabilities?.parsing?.storeOnly ?? null}
       onRecheck={(target) => recheckAsset(target.id)}
       onPreview={handlePreview}
       onDownload={(target) => void handleDownload(target)}

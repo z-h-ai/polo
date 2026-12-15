@@ -2,6 +2,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
+import { isTextClassFile } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
 import { isPreviewableFileName } from '@polo-ai/ui'
 import {
@@ -14,7 +15,7 @@ import {
   StyledDropdownMenuSeparator,
 } from '@/components/ui/styled-dropdown'
 import { cn } from '@/lib/utils'
-import { PC_POLL_BUDGET_MS } from './useProjectAssets'
+import { prepDeadlineAt } from './useProjectAssets'
 
 /**
  * One project-asset row (POO-196, POO-261 D13): the main line is the file
@@ -39,14 +40,30 @@ export interface AssetStatusBadgeInfo {
   hintParams?: Record<string, unknown>
 }
 
+/** The 剩余-countdown window under which the badge counts seconds (POO-384
+ * U6a: above it the copy switches to minutes). */
+const BADGE_SECONDS_WINDOW_MS = 120_000
+
 /**
- * POO-383: the options behind the staged 处理中 copy — the server-advertised
- * parse budget (`capabilities.parsing.expectedParsingSeconds`, POO-215) is
- * what 「预计还需约 …」 quotes: seconds under a minute, minutes above, and the
- * 「可能需要几分钟」 face when the parsing block is absent.
+ * POO-384 U6a: the options behind the per-asset 处理中 copy — the countdown
+ * is computed off the row's OWN deadline (`prepDeadlineAt`:
+ * createdAt + expectedParsingSeconds + 15s grace), not off a static budget:
+ * ≤120s remaining counts seconds, above it minutes, the 「可能需要几分钟」
+ * face when the parsing block is absent, and 「超时」 (minutes OVER the
+ * deadline) only when the hook has marked the row timed out — the recheck
+ * grace keeps the countdown honest in between.
  */
 export interface AssetStatusBadgeOptions {
   expectedParsingSeconds?: number | null
+  /** The hook's timed-out marking (timedOutIds) — the authority for the
+   * 超时 face; the minutes it quotes come from the row's own deadline. */
+  prepTimedOut?: boolean
+  /** POO-384 U6b: capabilities.parsing.storeOnly — a format ON the list
+   * names itself in the 仅存储 hint; an unknown extension (or a missing
+   * parsing block) degrades to `storeOnlyHintUnknown`. */
+  storeOnlyFormats?: readonly string[] | null
+  /** Test seam: the clock the countdown reads (defaults to Date.now()). */
+  now?: number
 }
 
 /** The bare lowercased extension of a file name, or '' when it has none. */
@@ -63,26 +80,43 @@ export function assetStatusBadge(asset: PcAssetDto, t: (key: string, options?: R
     case 'processing': {
       const className = 'bg-info/12 text-info-text'
       const seconds = options?.expectedParsingSeconds
-      if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
-        if (seconds < 60) {
-          return { label: t('projectContext.status.processing', { seconds: Math.round(seconds) }), className }
-        }
-        return { label: t('projectContext.status.processingMinutes', { minutes: Math.ceil(seconds / 60) }), className }
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+        return { label: t('projectContext.status.processingUnknown'), className }
       }
-      return { label: t('projectContext.status.processingUnknown'), className }
+      const remainingMs = prepDeadlineAt(asset.current.createdAt, seconds) - (options?.now ?? Date.now())
+      if (options?.prepTimedOut === true) {
+        // 超期 (Q4): the minutes OVER the row's own deadline, at least 1.
+        return {
+          label: t('projectContext.status.prepTimedOut', { minutes: Math.max(1, Math.ceil(-remainingMs / 60_000)) }),
+          className: 'bg-amber-500/15 text-amber-600',
+        }
+      }
+      if (remainingMs <= 0) {
+        // Inside the recheck grace (hook not marking yet): the honest face
+        // for an already-long wait, not a countdown that went negative.
+        return { label: t('projectContext.status.processingUnknown'), className }
+      }
+      if (remainingMs <= BADGE_SECONDS_WINDOW_MS) {
+        return { label: t('projectContext.status.processing', { seconds: Math.ceil(remainingMs / 1000) }), className }
+      }
+      return { label: t('projectContext.status.processingMinutes', { minutes: Math.ceil(remainingMs / 60_000) }), className }
     }
     case 'failed':
       return { label: t('projectContext.status.failedRetryable'), className: 'bg-destructive/10 text-destructive' }
     case 'unsupported': {
+      // POO-384 U6b (裁决 3): a TEXT-CLASS file NEVER shows 仅存储 — a
+      // server-side mislabel keeps the row badge-free (diagnostics only).
       // Stored and downloadable, never full-text searchable — the hover hint
-      // says exactly that (D13 视觉定案). POO-383: the hint names the format
-      // when the extension says it, and degrades to the format-less copy
-      // (`storeOnlyHintUnknown`) when the name carries no extension.
+      // says exactly that (D13 视觉定案); it names the format when the
+      // extension is on capabilities.parsing.storeOnly, and degrades to the
+      // format-less copy (`storeOnlyHintUnknown`) when it is not.
+      if (isTextClassFile(asset.name, asset.current.mime)) return null
       const format = storeOnlyFormatOf(asset.name)
+      const knownFormat = format !== '' && (options?.storeOnlyFormats ?? []).includes(format)
       return {
         label: t('projectContext.row.storeOnly'),
         className: 'bg-foreground/8 text-foreground-70',
-        ...(format
+        ...(knownFormat
           ? { hintKey: 'projectContext.row.storeOnlyHint', hintParams: { format } }
           : { hintKey: 'projectContext.row.storeOnlyHintUnknown' }),
       }
@@ -139,18 +173,27 @@ export interface AssetRowProps extends AssetRowActionHandlers {
   /** Row-level pending flag while this asset's in-flight mutation resolves. */
   busy?: boolean
   /**
-   * True when the bounded prep poll ran out its 60s budget for this still-
-   * processing row: the badge names the timeout and clicking re-checks, so a
-   * beginner can tell 「慢」 from 「卡死」 instead of an eternal 正在准备.
+   * True when the row's own processing deadline ran out (POO-384 U6a:
+   * createdAt + expectedParsingSeconds + 15s) and the poll stopped waiting:
+   * the badge names the timeout and clicking re-checks, so a beginner can
+   * tell 「慢」 from 「卡死」 instead of an eternal 正在准备.
    */
   prepTimedOut?: boolean
   /**
-   * POO-383: the server-advertised parse budget the staged 处理中 copy
-   * quotes (「预计还需约 {{seconds}}/{{minutes}} …」); absent → the
-   * 「可能需要几分钟」 face. Wire it from `capabilities.parsing` where the
-   * caller has it; the trash view (no capabilities in hand) omits it.
+   * POO-384 U6a: the server-advertised parse budget the per-asset 处理中
+   * countdown quotes (「预计还需约 {{seconds}}/{{minutes}} …」 off the row's
+   * own deadline); absent → the 「可能需要几分钟」 face. Wire it from
+   * `capabilities.parsing` where the caller has it; the trash view (no
+   * capabilities in hand) omits it.
    */
   expectedParsingSeconds?: number | null
+  /**
+   * POO-384 U6b: `capabilities.parsing.storeOnly` — the formats the server
+   * stores without content parsing. A row's extension ON this list names
+   * itself in the 仅存储 hover hint; anything else (or a missing parsing
+   * block) degrades to `storeOnlyHintUnknown`.
+   */
+  storeOnlyFormats?: readonly string[] | null
   /**
    * Row-level recheck exit (re-fetch this one asset). Also makes a FAILED
    * badge clickable — the same 「re-pull the truth」 semantics for the failure
@@ -202,6 +245,7 @@ export function AssetRow({
   busy = false,
   prepTimedOut = false,
   expectedParsingSeconds = null,
+  storeOnlyFormats = null,
   highlight = false,
   activeInPane = false,
   degraded = false,
@@ -218,7 +262,7 @@ export function AssetRow({
   onIndexRetry,
 }: AssetRowProps) {
   const { t } = useTranslation()
-  const status = assetStatusBadge(asset, t, { expectedParsingSeconds })
+  const status = assetStatusBadge(asset, t, { expectedParsingSeconds, prepTimedOut, storeOnlyFormats })
   // POO-304 (D10 / FP-17): the preview ITEM is offered for every previewable
   // type (image / markdown / code+HTML / text / JSON / PDF / new Office) —
   // name-based, decided BEFORE anything is fetched; archives, audio/video,
@@ -372,9 +416,7 @@ export function AssetRow({
           data-testid={`pc-asset-status-${asset.id}`}
           data-recheckable="true"
         >
-          {asset.current.processing === 'processing'
-            ? t('projectContext.status.prepTimedOut', { minutes: Math.max(1, Math.ceil(PC_POLL_BUDGET_MS / 60_000)) })
-            : status?.label}
+          {status?.label}
         </button>
       ) : status && (
         <span

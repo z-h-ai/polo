@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   createProjectContextToolFacade,
+  resetProjectContextUnindexedCountCacheForTests,
 } from '../tool-facade'
 import {
   setProjectContextActiveProductSpaceReaderForTests,
@@ -644,5 +645,120 @@ describe('createProjectContextToolFacade — suggest gate (POO-215 U1)', () => {
     setRuntimeActiveProductSpace('space-elsewhere', 'enterprise')
     const result = await facade!.suggest()
     expect(result).toEqual({ ok: false, error: 'not_authorized' })
+  })
+})
+
+describe('createProjectContextToolFacade — search unindexedCount (POO-384 U6b)', () => {
+  function adminAssetRow(id: string, processing: string): Record<string, unknown> {
+    return {
+      id,
+      name: `File ${id}`,
+      tags: [],
+      uploaderUserId: 'user-a',
+      uploaderDisplayName: 'Alice',
+      source: { kind: 'file', note: null },
+      status: 'active',
+      currentVersion: 1,
+      revision: 1,
+      pinned: false,
+      pinnedAt: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      trashedAt: null,
+      trashExpiresAt: null,
+      deletedById: null,
+      current: {
+        version: 1,
+        sizeBytes: 10,
+        mime: 'application/octet-stream',
+        checksumSha256: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        createdById: 'user-a',
+        processing,
+        confirmedAt: null,
+        confirmedByUserId: null,
+      },
+    }
+  }
+
+  beforeEach(() => {
+    resetProjectContextUnindexedCountCacheForTests()
+  })
+
+  it('answers unindexedCount from the best-effort count (60s TTL per project — the second search re-lists nothing)', async () => {
+    let listCalls = 0
+    setProjectContextAdminForTests({
+      search: async () => ({ degraded: false, scope: 'files', hits: [] }),
+      listAssets: async () => {
+        listCalls += 1
+        return {
+          assets: [adminAssetRow('a-1', 'indexed'), adminAssetRow('a-2', 'processing'), adminAssetRow('a-3', 'unsupported')],
+          canManage: false,
+        }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    expect(facade).not.toBeNull()
+
+    const first = await facade!.search({ query: 'anything', scope: 'files' })
+    expect(first.degraded).toBe(false)
+    expect(first.hits).toHaveLength(0)
+    expect(first.unindexedCount).toBe(2) // processing + unsupported; indexed not counted
+
+    // The second search rides the 60s TTL cache — no additional list wire.
+    const second = await facade!.search({ query: 'other', scope: 'facts' })
+    expect(second.unindexedCount).toBe(2)
+    expect(listCalls).toBe(1)
+  })
+
+  it('reports the 500+ sentinel when 500 scanned rows are all unindexed and the listing still overflows', async () => {
+    setProjectContextAdminForTests({
+      search: async () => ({ degraded: false, scope: 'files', hits: [] }),
+      listAssets: async (_space: string, _project: string, query: { cursor?: string }) => ({
+        assets: Array.from({ length: 100 }, (_, i) => adminAssetRow(`${query.cursor ?? 'p0'}-${i}`, 'processing')),
+        canManage: false,
+        nextCursor: 'next-page',
+      }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    expect(facade).not.toBeNull()
+
+    const result = await facade!.search({ query: 'anything', scope: 'files' })
+    expect(result.unindexedCount).toBe(501) // the handler renders this as 「500+」
+  })
+
+  it('omits unindexedCount when the count fails — the search itself is never degraded', async () => {
+    setProjectContextAdminForTests({
+      search: async () => ({
+        degraded: false,
+        scope: 'files',
+        hits: [{ kind: 'asset' as const, layer: 'fact' as const, assetId: 'asset-1', version: 2, name: '定稿.md', snippet: 'x', score: 1 }],
+      }),
+      listAssets: async () => {
+        throw new Error('list down')
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    expect(facade).not.toBeNull()
+
+    const result = await facade!.search({ query: 'anything', scope: 'files' })
+    expect(result.degraded).toBe(false)
+    expect(result.hits).toHaveLength(1)
+    expect('unindexedCount' in result).toBe(false)
   })
 })

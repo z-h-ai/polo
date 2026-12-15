@@ -193,6 +193,13 @@ export async function handleProjectContextSearch(ctx: SessionToolContext, args: 
   if (result.degraded) {
     lines.push('索引暂不可达，以下按名称匹配，结果可能不全');
   }
+  // POO-384 U6b: the 未纳入内容检索 notice rides right after the degraded
+  // line (best-effort — the field is simply absent when the count could not
+  // be taken, and 501 is the facade's 「500+」 sentinel).
+  if (typeof result.unindexedCount === 'number' && result.unindexedCount > 0) {
+    const countLabel = result.unindexedCount > 500 ? '500+' : String(result.unindexedCount);
+    lines.push(`有 ${countLabel} 个文件未纳入内容检索（格式暂不支持或仍在处理），只能按文件名匹配`);
+  }
   const refs: ProjectContextRefItem[] = result.hits.map(hit => ({
     kind: hit.kind,
     id: hit.id,
