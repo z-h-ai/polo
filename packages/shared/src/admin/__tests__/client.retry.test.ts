@@ -10,8 +10,14 @@ import { AdminError } from '../types.ts';
  * POO-382 U3 — the opt-in read retry budget (`retryBudgetMs`, PFR-46).
  *
  * - GET retries the transient transport classes (TIMEOUT / NETWORK_ERROR /
- *   SERVER_ERROR / 429); non-GET retries ONLY on `definitelyNotSent` proof
- *   that the request never left the client.
+ *   429) and ANY 5xx by status (review F4: a body-coded 503 such as
+ *   pc_library_not_ready lands on its own errorCode, not SERVER_ERROR);
+ *   non-GET retries ONLY on `definitelyNotSent` proof that the request
+ *   never left the client — and since review F3 that proof excludes the
+ *   TLS/protocol family (EPROTO, ERR_TLS_*), which can also fire on an
+ *   established socket's read/write path.
+ * - The first attempt of a non-GET keeps the instance's full single-attempt
+ *   timeout (review F2); the budget caps only GET attempts and retries.
  * - Never retried: an aborted caller signal, streaming reads, the refresh
  *   endpoint itself, any 4xx except 429.
  * - The retrying promise stays pending across attempts; all attempts share
@@ -174,6 +180,110 @@ describe('AdminClient read retry budget (POO-382 PFR-46)', () => {
     expect((rejection as AdminError).errorCode).toBe('NETWORK_ERROR');
     expect((rejection as AdminError).definitelyNotSent).toBeUndefined();
     expect(fetchCalls.length).toBe(1);
+  });
+
+  it('POST EPROTO is NOT retried (review F3) — a TLS failure may have carried the request', async () => {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      recordFetch(input, init);
+      throw wireFailure('EPROTO');
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com', { retryBudgetMs: 24_000 });
+    const rejection = await rejectionOf(client.logout('access-token'));
+    expect(rejection).toBeInstanceOf(AdminError);
+    expect((rejection as AdminError).errorCode).toBe('NETWORK_ERROR');
+    expect((rejection as AdminError).definitelyNotSent).toBeUndefined();
+    expect(fetchCalls.length).toBe(1);
+  });
+
+  it('GET 503 with a body machine code (pc_library_not_ready) IS retried — 5xx by status, not only SERVER_ERROR (review F4)', async () => {
+    let attempts = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      recordFetch(input, init);
+      attempts += 1;
+      if (attempts === 1) {
+        // The nested pc_* envelope lands on AdminError.errorCode — under the
+        // old errorCode-keyed rule this 503 was NOT retried.
+        return json({ error: { code: 'pc_library_not_ready', message: 'organizing' } }, 503);
+      }
+      return json(ORGANIZATIONS_OK);
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com', { retryBudgetMs: 24_000 });
+    const result = await client.listOrganizations('access-token');
+    expect(result.organizations).toEqual([]);
+    expect(attempts).toBe(2);
+  });
+
+  it('the first attempt of a non-GET keeps the full single-attempt timeout — the budget does not cap it (review F2)', async () => {
+    // The my-apps shape: T=60s single-attempt timeout, 24s retry budget. A
+    // POST whose wire never answers must run its FULL 60s attempt timeout —
+    // the read-optimized budget must not press 24s onto the first write.
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      recordFetch(input, init);
+      return new Promise<Response>(() => {});
+    }) as unknown as typeof globalThis.fetch;
+
+    const realNow = Date.now;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    let now = 0;
+    let nextTimerId = 1;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    Date.now = () => now;
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      const id = nextTimerId++;
+      timers.set(id, { at: now + Math.max(0, ms ?? 0), fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof globalThis.setTimeout;
+    globalThis.clearTimeout = ((id: number) => {
+      timers.delete(id as unknown as number);
+    }) as typeof globalThis.clearTimeout;
+
+    try {
+      const drain = () => new Promise<void>(resolve => realSetTimeout(resolve, 0));
+      let settled = false;
+      let outcome: unknown;
+      const pending = (async () => {
+        const client = new AdminClient('https://admin.example.com', {
+          requestTimeoutMs: 60_000,
+          retryBudgetMs: 24_000,
+        });
+        outcome = await rejectionOf(client.logout('access-token'));
+        settled = true;
+      })();
+      for (let guard = 0; guard < 10_000 && !settled; guard += 1) {
+        await drain();
+        if (settled) break;
+        let earliestId: number | undefined;
+        let earliestAt = Number.POSITIVE_INFINITY;
+        let earliestFn: (() => void) | undefined;
+        for (const [id, timer] of timers) {
+          if (timer.at < earliestAt) {
+            earliestAt = timer.at;
+            earliestId = id;
+            earliestFn = timer.fn;
+          }
+        }
+        if (earliestId === undefined) throw new Error('fake clock stalled');
+        now = Math.max(now, earliestAt);
+        timers.delete(earliestId);
+        earliestFn!();
+      }
+      await pending;
+      expect(settled).toBe(true);
+      expect(outcome).toBeInstanceOf(AdminError);
+      expect((outcome as AdminError).errorCode).toBe('TIMEOUT');
+      // The attempt deadline was min(no caller deadline, now + 60s) = 60s —
+      // under the old cap it would have died at the 24s budget.
+      expect(now).toBe(60_000);
+      // A POST timeout carries no definitelyNotSent proof — no replay.
+      expect(fetchCalls.length).toBe(1);
+    } finally {
+      Date.now = realNow;
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
   });
 
   it('an already-aborted caller signal is never retried — exactly one call', async () => {

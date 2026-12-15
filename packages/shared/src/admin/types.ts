@@ -838,9 +838,9 @@ export class AdminError extends Error {
   /**
    * POO-382: set on transport-level NETWORK_ERROR wrappers whose cause chain
    * proves the request never left the client (connection-refused / DNS /
-   * connect-timeout / TLS-handshake family). The opt-in read-retry budget
-   * uses it to retry a non-GET safely; absent means "not proven", and writes
-   * are never replayed on an unproven failure.
+   * connect-stage timeout / connect-stage certificate family). The opt-in
+   * read-retry budget uses it to retry a non-GET safely; absent means "not
+   * proven", and writes are never replayed on an unproven failure.
    */
   readonly definitelyNotSent?: boolean;
 

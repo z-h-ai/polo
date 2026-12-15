@@ -167,10 +167,12 @@ describe('AdminClient refresh single flight (POO-382)', () => {
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.valid).toBe(true);
     expect(r2.valid).toBe(true);
-    // One refresh wire call for both callers; both stores persisted the
-    // rotated tokens (each adapter's tokenStore writes its own view).
+    // One refresh wire call for both callers. Review F1: the write-back is
+    // the flight INITIATOR's job — exactly one onTokensRefreshed, never one
+    // per joiner; both clients' views share the harness store, so both
+    // retries still carry the rotated tokens.
     expect(refreshCalls).toBe(1);
-    expect(harness.events.refreshed).toBe(2);
+    expect(harness.events.refreshed).toBe(1);
     expect(harness.creds.accessToken).toBe('fresh-access');
     expect(harness.creds.refreshToken).toBe('rotated-refresh');
     const retried = fetchCalls.filter(call => call.url.endsWith('/api/auth/validate') && call.authorization === 'Bearer fresh-access');
@@ -324,5 +326,106 @@ describe('AdminClient refresh single flight (POO-382)', () => {
     expect(e3).toBeInstanceOf(AdminError);
     expect((e3 as AdminError).errorCode).toBe('TOKEN_EXPIRED');
     expect(refreshCalls).toBe(2);
+  });
+
+  // Review F1 scenario ①: the write-back lives in the flight's wire-settling
+  // continuation, so a waiter that gives up (its deadline lost the race)
+  // can no longer drop the rotation — the server already consumed the old
+  // refresh token, and the fresh one must still be persisted.
+  it('a lone waiter that times out still persists the rotation (review F1)', async () => {
+    const harness: Harness = {
+      creds: { accessToken: 'stale-access', refreshToken: 'shared-refresh-token' },
+      events: { refreshed: 0 },
+    };
+    let releaseRefresh: () => void = () => {};
+    const refreshGate = new Promise<void>(resolve => { releaseRefresh = resolve; });
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const { url } = recordFetch(input, init);
+      if (url.endsWith('/api/auth/refresh')) {
+        await refreshGate;
+        return json(REFRESHED);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com', { tokenStore: tokenStoreFor(harness) });
+
+    // The lone waiter, in exactly the shape the 401 branch awaits it
+    // (`withRequestDeadline(this.refresh(R0), deadline)`): the deadline
+    // wins and the waiter abandons the still-in-flight refresh.
+    const loneWaiter = Promise.race([
+      client.refresh('shared-refresh-token'),
+      new Promise(resolve => setTimeout(() => resolve('deadline'), 50)),
+    ]);
+    expect(await loneWaiter).toBe('deadline');
+
+    // The wire completes anyway — the rotation MUST still land exactly once.
+    releaseRefresh();
+    await waitFor(() => harness.events.refreshed === 1);
+    expect(harness.creds.accessToken).toBe('fresh-access');
+    expect(harness.creds.refreshToken).toBe('rotated-refresh');
+    expect(fetchCalls.filter(call => call.url.endsWith('/api/auth/refresh')).length).toBe(1);
+  });
+
+  // Review F1 scenario ②: between wire settle and write-back the store
+  // still holds the CONSUMED refresh token — the map key must survive that
+  // window so a late 401 JOINS the flight (and adopts the fresh token)
+  // instead of re-putting the consumed token on the wire.
+  it('a late 401 after settle does not replay the consumed refresh token (review F1)', async () => {
+    const harness: Harness = {
+      creds: { accessToken: 'stale-access', refreshToken: 'shared-refresh-token' },
+      events: { refreshed: 0 },
+    };
+    let writeBackEntered = 0;
+    let releaseWriteBack: () => void = () => {};
+    const writeBackGate = new Promise<void>(resolve => { releaseWriteBack = resolve; });
+    const gatedStore = {
+      async getRefreshToken(): Promise<string | null> {
+        return harness.creds.refreshToken;
+      },
+      async getAccessToken(): Promise<string | null | undefined> {
+        return harness.creds.accessToken;
+      },
+      async onTokensRefreshed(refreshed: AdminRefreshResponse): Promise<void> {
+        writeBackEntered += 1;
+        await writeBackGate;
+        harness.events.refreshed += 1;
+        harness.creds.accessToken = refreshed.accessToken;
+        harness.creds.refreshToken = refreshed.refreshToken;
+      },
+    };
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const { url } = recordFetch(input, init);
+      if (url.endsWith('/api/auth/validate')) {
+        return fetchCalls.at(-1)!.authorization === 'Bearer fresh-access'
+          ? json(VALIDATE_OK)
+          : json({ errorCode: 'TOKEN_EXPIRED', message: 'expired' }, 401);
+      }
+      if (url.endsWith('/api/auth/refresh')) return json(REFRESHED);
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com', { tokenStore: gatedStore });
+
+    // Request A lapses; the wire settles and the write-back is held INSIDE
+    // the flight continuation. The retried validate resolves without
+    // waiting for the persistence.
+    const first = await client.validate('stale-access');
+    expect(first.valid).toBe(true);
+    await waitFor(() => writeBackEntered === 1);
+    expect(harness.creds.refreshToken).toBe('shared-refresh-token');
+
+    // The late 401 (same stale token snapshot) lands inside that window:
+    // getAccessToken still serves the stale token, getRefreshToken still
+    // serves the consumed R0 — the surviving map key makes this a JOIN.
+    const second = await client.validate('stale-access');
+    expect(second.valid).toBe(true);
+
+    releaseWriteBack();
+    await waitFor(() => harness.events.refreshed === 1);
+    expect(harness.creds.accessToken).toBe('fresh-access');
+    expect(harness.creds.refreshToken).toBe('rotated-refresh');
+    // EXACTLY one refresh wire call — the consumed R0 was never replayed.
+    expect(fetchCalls.filter(call => call.url.endsWith('/api/auth/refresh')).length).toBe(1);
   });
 });

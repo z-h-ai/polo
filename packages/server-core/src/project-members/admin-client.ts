@@ -174,7 +174,8 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   const accountId = session.userId
   const client = new AdminClient(adminUrl, {
     requestTimeoutMs: PM_REQUEST_TIMEOUT_MS,
-    // POO-382: opt-in read retry within the 24s budget (RPC 30s − 6s headroom).
+    // POO-382: opt-in wire retry (read-optimized budget; first non-GET attempt keeps full T)
+    // within the 24s budget (RPC 30s − 6s headroom).
     retryBudgetMs: 24_000,
     tokenStore: {
       async getRefreshToken() {

@@ -172,14 +172,22 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   const accountId = session.userId
   const client = new AdminClient(adminUrl, {
     requestTimeoutMs: PC_REQUEST_TIMEOUT_MS,
-    // POO-382: opt-in read retry within the 24s budget (RPC 30s − 6s
-    // headroom). The tokenStore below is untouched by POO-382.
+    // POO-382: opt-in wire retry (read-optimized budget; first non-GET
+    // attempt keeps full T) within the 24s budget (RPC 30s − 6s headroom).
     retryBudgetMs: 24_000,
     tokenStore: {
       async getRefreshToken() {
         const current = await getCredentialManager().getAdminTokens()
         if (!current || current.userId !== accountId) return null
         return current.refreshToken
+      },
+      // POO-382 review F5: same shape as the pm / my-apps adapters — a late
+      // 401 retries directly with the token another channel's single-flight
+      // refresh just minted, without a second refresh call.
+      async getAccessToken() {
+        const current = await getCredentialManager().getAdminTokens()
+        if (!current || current.userId !== accountId) return null
+        return current.accessToken
       },
       async onTokensRefreshed(refreshed) {
         const current = await getCredentialManager().getAdminTokens()
