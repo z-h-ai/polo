@@ -3,10 +3,12 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { zodToJsonSchema } from 'zod-to-json-schema';
+import { validateToolArguments } from '@mariozechner/pi-ai';
 import type { SessionToolContext } from './context.ts';
 import { handleRenderUi } from './handlers/render-ui.ts';
 import {
   GenUIPlacementSchema,
+  getToolDefsAsJsonSchema,
   RenderUiSchema,
   RENDER_UI_MAX_PAYLOAD_BYTES,
   TOOL_DESCRIPTIONS,
@@ -128,11 +130,63 @@ describe('model-facing JSON Schema shape (zodToJsonSchema $refStrategy none)', (
   });
 });
 
+describe('SDK argument validation is the real gate for placement (pi-ai validateToolArguments)', () => {
+  // POO-372 real-device finding (deepseek-flash): `validateToolArguments` runs
+  // on the MODEL-side JSON Schema BEFORE the tool handler executes — it, not
+  // the zod schema, is the production gate. The schema below must be the exact
+  // one generated for the model by getToolDefsAsJsonSchema
+  // (zodToJsonSchema with $refStrategy 'none', top-level additionalProperties
+  // stripped), so these tests pin the shipped behavior, not a hand-written copy.
+  const renderUiTool = () => {
+    const def = getToolDefsAsJsonSchema({ allowRenderUi: true }).find(d => d.name === 'render_ui')!;
+    return {
+      name: def.name,
+      description: def.description,
+      parameters: def.inputSchema,
+    } as unknown as Parameters<typeof validateToolArguments>[0];
+  };
+  const toolCall = (args: Record<string, unknown>) =>
+    ({ type: 'toolCall', id: 'poo372-probe', name: 'render_ui', arguments: args }) as const;
+  const card = { id: 's1', type: 'stat-card', label: 'Total', value: 42 };
+
+  it('accepts a call-level placement and the validated arguments keep its value', () => {
+    const args = validateToolArguments(renderUiTool(), toolCall({ components: [card], placement: 'after-reply' }));
+    expect(args.placement).toBe('after-reply');
+  });
+
+  it('accepts a call without placement', () => {
+    const args = validateToolArguments(renderUiTool(), toolCall({ components: [card] }));
+    expect(args.placement).toBeUndefined();
+  });
+
+  it('rejects an invalid top-level placement value before the handler runs', () => {
+    // The enum stays in the model-facing JSON Schema, so 'below' never reaches
+    // the handler — the SDK throws first (zod `.catch` is defense in depth).
+    expect(() =>
+      validateToolArguments(renderUiTool(), toolCall({ components: [card], placement: 'below' })),
+    ).toThrow('Validation failed for tool');
+  });
+
+  it('rejects placement nested inside a component object (additionalProperties: false)', () => {
+    // The exact real-device failure: the model wrote placement into a
+    // component, and this SDK gate rejected the whole call with
+    // `components.0: must not have additional properties` before the handler.
+    expect(() =>
+      validateToolArguments(
+        renderUiTool(),
+        toolCall({ components: [{ ...card, placement: 'after-reply' }], placement: 'after-reply' }),
+      ),
+    ).toThrow('must not have additional properties');
+  });
+});
+
 describe('TOOL_DESCRIPTIONS.render_ui documents the position contract', () => {
-  it('contains the POO-372 placement sentence', () => {
+  it('contains the POO-372 placement sentence (call-level argument, never inside a component)', () => {
     expect(TOOL_DESCRIPTIONS.render_ui).toContain(
-      '- Cards have a default position: data cards render above your final reply, `action-buttons` and `form` below it. Pass `"placement": "before-reply"` or `"after-reply"` to place the whole call on that side instead — for example `after-reply` for a chart your reply introduces as "below".',
+      '- Cards have a default position: data cards render above your final reply, `action-buttons` and `form` below it. To place a whole call on the other side, set the call-level argument `"placement": "before-reply"` or `"after-reply"` next to `components` — never inside a component object. Example: `{"components":[...],"placement":"after-reply"}` for a chart your reply introduces as "below".',
     );
+    expect(TOOL_DESCRIPTIONS.render_ui).toContain('next to `components`');
+    expect(TOOL_DESCRIPTIONS.render_ui).toContain('never inside a component object');
   });
 
   it('keeps the pre-existing rules intact', () => {

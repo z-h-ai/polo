@@ -589,9 +589,12 @@ export function buildGenUiComponentsArraySchema(componentSchema: z.ZodTypeAny) {
 // consumers (see the GenUIComponent doc comment).
 const GenUIComponentsArraySchema = buildGenUiComponentsArraySchema(GenUIComponentSchema) as unknown as z.ZodType<GenUIComponent[]>;
 
-// POO-372: explicit whole-call position relative to the final reply. Omitted
-// (or invalid) → the renderer's type-based default: data cards above the
-// reply, `action-buttons`/`form` below it.
+// POO-372: explicit whole-call position relative to the final reply. The
+// model-facing JSON Schema keeps the enum, so the SDK's argument validation
+// rejects invalid values before the handler runs; `.catch` below is defense in
+// depth for callers that skip that validation. Either way the renderer falls
+// back to its type-based default (data cards above the reply,
+// `action-buttons`/`form` below it) whenever the value is missing or unknown.
 export const GenUIPlacementSchema = z
   .enum(['before-reply', 'after-reply'])
   .optional()
@@ -1012,7 +1015,7 @@ Use this instead of plain text when the answer is actionable or data-dense. The 
 - If this tool returns a validation error, fix the payload and retry once.
 - Prefer datatable/spreadsheet blocks for static display; prefer render_ui when the user should act.
 - View-state operations (filter/sort/group, chart legend/range) are handled client-side by the cards; reserve action-buttons for semantic follow-ups that need the model.
-- Cards have a default position: data cards render above your final reply, \`action-buttons\` and \`form\` below it. Pass \`"placement": "before-reply"\` or \`"after-reply"\` to place the whole call on that side instead — for example \`after-reply\` for a chart your reply introduces as "below".`,
+- Cards have a default position: data cards render above your final reply, \`action-buttons\` and \`form\` below it. To place a whole call on the other side, set the call-level argument \`"placement": "before-reply"\` or \`"after-reply"\` next to \`components\` — never inside a component object. Example: \`{"components":[...],"placement":"after-reply"}\` for a chart your reply introduces as "below".`,
 
   generate_app: `Create an app for the user: one self-contained HTML file shown in the conversation. The user can save it to this device or the space.
 
