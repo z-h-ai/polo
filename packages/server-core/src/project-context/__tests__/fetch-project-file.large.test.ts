@@ -47,7 +47,7 @@ import type { RequestContext } from '@polo-ai/server-core/transport'
  *   Agent tool's `original:true` shape — both pass it) downloads normally;
  * - the OFFLINE fallback (admin unreachable + `offlineFallback: true`) answers
  *   from the local registry copy with `unverified: true`, keeps the mapped
- *   `pc_service_unavailable` code when there is no usable copy, and keeps the
+ *   `pc_network_unreachable` code when there is no usable copy, and keeps the
  *   strict error when the caller did not ask for the fallback.
  *
  * Run per-file:
@@ -338,12 +338,13 @@ describe('pcFetchProjectFile — the offline fallback with the REAL AdminError s
     name: string
     throwError: () => unknown
     unreachable: boolean
+    noCopyCode?: string
   }> = [
-    { name: 'NETWORK_ERROR (transport unreachable)', throwError: () => new AdminError('Failed to reach admin server', 'NETWORK_ERROR'), unreachable: true },
-    { name: 'TIMEOUT (request timed out)', throwError: () => new AdminError('Admin request timed out', 'TIMEOUT'), unreachable: true },
-    { name: 'SERVER_ERROR with status 503', throwError: () => new AdminError('Admin request failed', 'SERVER_ERROR', { status: 503 }), unreachable: true },
+    { name: 'NETWORK_ERROR (transport unreachable)', throwError: () => new AdminError('Failed to reach admin server', 'NETWORK_ERROR'), unreachable: true, noCopyCode: 'pc_network_unreachable' },
+    { name: 'TIMEOUT (request timed out)', throwError: () => new AdminError('Admin request timed out', 'TIMEOUT'), unreachable: true, noCopyCode: 'pc_network_unreachable' },
+    { name: 'SERVER_ERROR with status 503', throwError: () => new AdminError('Admin request failed', 'SERVER_ERROR', { status: 503 }), unreachable: true, noCopyCode: 'pc_service_unavailable' },
     { name: 'UNAUTHORIZED with status 401 (definitive answer — NOT unreachable)', throwError: () => new AdminError('Admin session is no longer valid', 'UNAUTHORIZED', { status: 401 }), unreachable: false },
-    { name: 'the pc_service_unavailable volume code', throwError: () => new AdminError('Admin request failed', 'pc_service_unavailable'), unreachable: true },
+    { name: 'the pc_service_unavailable volume code', throwError: () => new AdminError('Admin request failed', 'pc_service_unavailable'), unreachable: true, noCopyCode: 'pc_service_unavailable' },
   ]
 
   for (const testCase of CASES) {
@@ -384,14 +385,14 @@ describe('pcFetchProjectFile — the offline fallback with the REAL AdminError s
       expect(bytes.bodyCalls()).toBe(0)
     })
 
-    it(`${testCase.name}: without a usable copy → pc_service_unavailable (never the local-save failure)`, async () => {
+    it(`${testCase.name}: without a usable copy → pc_network_unreachable (POO-383: transport loss is not an outage)`, async () => {
       stubAdminErrorAdmin(testCase.throwError)
       try {
         await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, { ...INPUT, offlineFallback: true })
-        expect.unreachable('expected pc_service_unavailable')
+        expect.unreachable('expected the no-copy error code')
       } catch (error) {
         expect((error as { code?: string }).code).toBe(
-          testCase.unreachable ? 'pc_service_unavailable' : 'pc_local_file_failed'
+          testCase.noCopyCode ?? (testCase.unreachable ? 'pc_service_unavailable' : 'pc_local_file_failed')
         )
       }
     })
