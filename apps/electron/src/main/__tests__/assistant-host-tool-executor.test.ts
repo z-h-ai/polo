@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import { ASSISTANT_IMAGE_DEFAULT_MODEL } from '@polo-ai/session-tools-core'
 import { assistantHostToolsAvailable } from '@polo-ai/shared/agent/assistant-host-tools'
+import { setupI18n } from '@polo-ai/shared/i18n'
 import { openSessionWorkdir, type SessionWorkdir } from '@polo-ai/shared/agent/session-workdir'
 import { clearInvocationCredentials, setInvocationCredential } from '@polo-ai/shared/credentials'
 import type { ManagedBillingHooks } from '@polo-ai/shared/credentials/managed-billing-observation'
@@ -20,6 +21,10 @@ import { AppSdkStorageError } from '../app-sdk-storage'
 // `publish` seam — which every test here provides or does not exercise.
 import { createAssistantHostToolExecutor } from '../host-tools/assistant-host-tool-executor'
 import { installAssistantHostToolExecutor } from '../host-tools/install'
+// POO-379 review round 2 (P2-3): the digest re-verification tests drive the
+// REAL server-core orchestration against the REAL desktop executor — only
+// the network/token layer (AppSdkPublish) is faked.
+import { createAssistantHostToolCallbacks, type AssistantHostToolCallbackDeps } from '../../../../../packages/server-core/src/sessions/assistant-host-tools'
 
 const ONE_PIXEL_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
 
@@ -286,9 +291,11 @@ describe('POO-286 U5: assistant host tool executor — airdrop forwards to the s
       },
     })
     expect(await executor.airdrop.bind('u1')).toEqual({ ok: true, account: { id: 'u1', name: 'Maker' } })
-    expect(await executor.airdrop.bind('no-session')).toEqual({ ok: false, code: 'host_auth_failed' })
-    expect(await executor.airdrop.bind('ticket-fail')).toEqual({ ok: false, code: 'publish_bind_failed' })
-    // A non-AppSdkPublishError must not leak its message into a code.
+    // POO-379: an AppSdkPublishError carries its reason as `detail` (the
+    // `${code}: ${detail}` message — never a token).
+    expect(await executor.airdrop.bind('no-session')).toEqual({ ok: false, code: 'host_auth_failed', detail: 'host_auth_failed: the Polo session for this account is no longer current' })
+    expect(await executor.airdrop.bind('ticket-fail')).toEqual({ ok: false, code: 'publish_bind_failed', detail: 'publish_bind_failed: ticket: FORBIDDEN' })
+    // A non-AppSdkPublishError must not leak its message into a code or a detail.
     expect(await executor.airdrop.bind('crash')).toEqual({ ok: false, code: 'publish_bind_failed' })
   })
 
@@ -335,8 +342,173 @@ describe('POO-286 U5: assistant host tool executor — airdrop forwards to the s
       },
     })
     const files = [{ path: 'index.html', read: async () => new Uint8Array(0) }] as const
-    expect(await failure.airdrop.deployFiles('unbound', { name: 'x' }, files)).toEqual({ ok: false, code: 'publish_unbound' })
+    expect(await failure.airdrop.deployFiles('unbound', { name: 'x' }, files)).toEqual({ ok: false, code: 'publish_unbound', detail: 'publish_unbound: no token for this account' })
     expect(await failure.airdrop.deployFiles('crash', { name: 'x' }, files)).toEqual({ ok: false, code: 'publish_failed' })
+  })
+})
+
+// ============================================================
+// POO-379 review round 2 (P2-2 / P2-3): the deploy-time digest gate and the
+// model-facing read-failure detail, proven through the REAL executor and the
+// REAL server-core orchestration — only AppSdkPublish (network/token) faked.
+// Without the P2-2 mapping the changed-content failures here would surface
+// as the bare `AirDrop deploy failed: publish_failed` with no explanation.
+// ============================================================
+
+describe('POO-379 review round 2: deploy-time digest through the real executor', () => {
+  setupI18n()
+
+  afterEach(() => { setAssistantHostToolExecutor(null) })
+
+  /**
+   * A session STORE directory (POO-379 fallback root) holding runtime
+   * internals plus a publishable `site/` — what a project session's own
+   * folder looks like.
+   */
+  function makeSessionStore(): string {
+    const store = realpathSync(mkdtempSync(join(tmpdir(), 'polo-executor-store-'))); dirs.push(store)
+    writeFileSync(join(store, 'session.jsonl'), '{"record":1}\n', 'utf-8')
+    writeFileSync(join(store, 'notes.md'), 'host notes', 'utf-8')
+    mkdirSync(join(store, 'attachments'), { recursive: true })
+    writeFileSync(join(store, 'attachments', 'user-file.txt'), 'user upload', 'utf-8')
+    mkdirSync(join(store, '.pi-sessions'), { recursive: true })
+    writeFileSync(join(store, '.pi-sessions', 'transcript.jsonl'), '{"turn":1}\n', 'utf-8')
+    mkdirSync(join(store, 'site'), { recursive: true })
+    writeFileSync(join(store, 'site', 'index.html'), '<html>approved</html>', 'utf-8')
+    return store
+  }
+
+  function storeCallbacks(store: string, overrides: Partial<AssistantHostToolCallbackDeps> = {}) {
+    const deps: AssistantHostToolCallbackDeps = {
+      scope: () => ({ accountId: 'acc-1', productSpaceId: 'space-1', workspaceId: 'ws-1' }),
+      billingFor: () => undefined,
+      resolveSpaceConnection: async () => ({ slug: 'polo-space-space-1', managedBy: 'admin' }),
+      workingDirectory: () => null,
+      sessionStoreDirectory: () => store,
+      signal: () => undefined,
+      confirmPublish: async () => { throw new Error('confirmPublish must not be called for updates or tests that did not wire it') },
+      ...overrides,
+    }
+    return createAssistantHostToolCallbacks(deps)
+  }
+
+  /** Install the REAL executor with the given (faked) publish port. */
+  function installRealExecutor(publish: {
+    status: (accountId: string) => Promise<{ bound: boolean; provider: 'airdrop'; account?: { id: string; name: string } }>
+    bind: (accountId: string) => Promise<never>
+    deployFiles: (accountId: string, input: { name: string; projectId?: string; verifyUrl?: boolean }, files: ReadonlyArray<{ path: string; read: () => Promise<Uint8Array> }>) => Promise<{ provider: 'airdrop'; projectId: string; slug: string; url: string; version: number; isPublic: boolean; verified?: boolean; verifyStatus?: number }>
+  }): void {
+    setAssistantHostToolExecutor(createAssistantHostToolExecutor({ publish: publish as never }))
+  }
+
+  test('update path (projectId): unchanged content deploys fully, no confirmation asked, bytes from the session store', async () => {
+    const store = makeSessionStore()
+    let confirmCalls = 0
+    let uploads = 0
+    const seenBytes: string[] = []
+    installRealExecutor({
+      status: async () => ({ bound: true, provider: 'airdrop', account: { id: 'acc-1', name: 'Maker' } }),
+      bind: async () => { throw new Error('not used') },
+      deployFiles: async (_accountId, _input, files) => {
+        for (const file of files) seenBytes.push(Buffer.from(await file.read()).toString('utf-8'))
+        uploads += 1
+        return { provider: 'airdrop', projectId: 'p1', slug: 'slug-p1', url: 'https://airdrop.example/p/slug-p1', version: 3, isPublic: true }
+      },
+    })
+    const callbacks = storeCallbacks(store, { confirmPublish: async () => { confirmCalls += 1; return true } })
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site', projectId: 'proj-9' })
+    // (a) content unchanged → deploys fully.
+    expect(result.isError).toBe(false)
+    const parsed = JSON.parse(result.content.split('\n```image-preview')[0]!) as Record<string, unknown>
+    expect(parsed.url).toBe('https://airdrop.example/p/slug-p1')
+    expect(parsed.projectId).toBe('p1')
+    expect(parsed.version).toBe(3)
+    // Updates carrying projectId NEVER re-confirm (HOST-PUB-04)…
+    expect(confirmCalls).toBe(0)
+    // …but the lazy reads still re-verify the sha256 digests proven at
+    // collection, and the upload received exactly the store bytes.
+    expect(uploads).toBe(1)
+    expect(seenBytes).toEqual(['<html>approved</html>'])
+  })
+
+  test('update path (projectId): a same-size rewrite between collection and read is caught by the digest — no upload, production detail', async () => {
+    const store = makeSessionStore()
+    let confirmCalls = 0
+    let uploads = 0
+    installRealExecutor({
+      status: async () => ({ bound: true, provider: 'airdrop', account: { id: 'acc-1', name: 'Maker' } }),
+      bind: async () => { throw new Error('not used') },
+      deployFiles: async (_accountId, _input, files) => {
+        // The rewrite happens AFTER the (update path has no) recheck and
+        // BEFORE the lazy reads — only the read-time digest can catch it.
+        // '<html>tampered</html>' keeps the exact 18-byte size, so a
+        // size-only gate would pass it.
+        writeFileSync(join(store, 'site', 'index.html'), '<html>tampered</html>', 'utf-8')
+        for (const file of files) await file.read()
+        uploads += 1
+        return { provider: 'airdrop', projectId: 'p1', slug: 'slug-p1', url: 'https://airdrop.example/p/slug-p1', version: 4, isPublic: true }
+      },
+    })
+    const callbacks = storeCallbacks(store, { confirmPublish: async () => { confirmCalls += 1; return true } })
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site', projectId: 'proj-9' })
+    // (b) rewritten between collection and read → NOT deployed.
+    expect(result.isError).toBe(true)
+    expect(confirmCalls).toBe(0)
+    expect(uploads).toBe(0)
+    // The model sees the P2-2 production text through the executor's own
+    // catch — this is the exact string production produces.
+    const parsed = JSON.parse(result.content) as { error: string; message: string }
+    expect(parsed.error).toBe('publish_failed')
+    expect(parsed.message).toBe('AirDrop deploy failed: publish_failed (the project files changed while the publish was being prepared; nothing was published - call polo_publish_airdrop again)')
+    // Content-free: no path and no file content leak into the model text.
+    expect(result.content).not.toContain('index.html')
+    expect(result.content).not.toContain('<html>tampered</html>')
+  })
+
+  test('first publish: a file rewritten after approval and the recheck is caught at read time with the same production detail', async () => {
+    const store = makeSessionStore()
+    let uploads = 0
+    installRealExecutor({
+      status: async () => ({ bound: true, provider: 'airdrop', account: { id: 'acc-1', name: 'Maker' } }),
+      bind: async () => { throw new Error('not used') },
+      deployFiles: async (_accountId, _input, files) => {
+        // Runs AFTER the confirmation and its re-collect digest comparison
+        // both passed — the swap between recheck and upload is exactly the
+        // window the lazy read closes.
+        writeFileSync(join(store, 'site', 'index.html'), '<html>tampered</html>', 'utf-8')
+        for (const file of files) await file.read()
+        uploads += 1
+        return { provider: 'airdrop', projectId: 'p1', slug: 'slug-p1', url: 'https://airdrop.example/p/slug-p1', version: 1, isPublic: true }
+      },
+    })
+    const callbacks = storeCallbacks(store, { confirmPublish: async () => true })
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
+    expect(result.isError).toBe(true)
+    expect(uploads).toBe(0)
+    const parsed = JSON.parse(result.content) as { error: string; message: string }
+    expect(parsed.error).toBe('publish_failed')
+    expect(parsed.message).toBe('AirDrop deploy failed: publish_failed (the project files changed while the publish was being prepared; nothing was published - call polo_publish_airdrop again)')
+    expect(result.content).not.toContain('<html>tampered</html>')
+  })
+
+  test('first publish: unchanged content deploys fully through the real executor', async () => {
+    const store = makeSessionStore()
+    let uploads = 0
+    installRealExecutor({
+      status: async () => ({ bound: true, provider: 'airdrop', account: { id: 'acc-1', name: 'Maker' } }),
+      bind: async () => { throw new Error('not used') },
+      deployFiles: async (_accountId, _input, files) => {
+        for (const file of files) await file.read()
+        uploads += 1
+        return { provider: 'airdrop', projectId: 'p1', slug: 'slug-p1', url: 'https://airdrop.example/p/slug-p1', version: 1, isPublic: true }
+      },
+    })
+    const callbacks = storeCallbacks(store, { confirmPublish: async () => true })
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
+    expect(result.isError).toBe(false)
+    expect(uploads).toBe(1)
+    const parsed = JSON.parse(result.content.split('\n```image-preview')[0]!) as Record<string, unknown>
+    expect(parsed.url).toBe('https://airdrop.example/p/slug-p1')
   })
 })
 
