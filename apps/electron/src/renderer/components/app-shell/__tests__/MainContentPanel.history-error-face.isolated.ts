@@ -124,6 +124,7 @@ mock.module('@/components/ui/client-workbench', () => ({
   useClientMaterialScope: () => ({}),
 }))
 mock.module('@/lib/navigate', () => ({
+  TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   routes: { view: { allSessions: (id: string) => `session:${id}` } },
   navigate: () => {},
 }))

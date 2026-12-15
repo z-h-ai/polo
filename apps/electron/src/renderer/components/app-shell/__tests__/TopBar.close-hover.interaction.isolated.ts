@@ -72,7 +72,7 @@ mock.module('@/context/TabShellContext', () => ({
 // table stays intact so assertions use production route strings.
 const navigateMock = mock(() => {})
 const { routes } = await import('../../../../shared/routes')
-mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate' }))
+mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate', TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated' }))
 
 // The avatar menu has its own coverage elsewhere; stub it so its electronAPI
 // probes stay out of this file's scope.

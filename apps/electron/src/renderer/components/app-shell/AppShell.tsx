@@ -1608,8 +1608,9 @@ function AppShellContent({
   // 复查 A3: the toggle wins whenever the settings TAB is active — the Polo
   // route handback below would swallow it (navigate() fires but the settings
   // tab stays active, so ⌘, reads dead). POO-392 fix2 (D1): while a NON-
-  // settings tab is active AND a settings route still sits inside it (the
-  // assistant-scope hand-off also produces those routes, not just stale
+  // settings tab is active AND a settings route still sits inside the
+  // possibly-hidden Polo surface (the assistant-scope hand-off also produces
+  // those routes, not just stale
   // pre-POO-392 entries), ⌘, does BOTH steps: hand the assistant view back
   // (navigate allSessions, so the Polo surface keeps no settings route) AND
   // run the toggle entry — the user always lands on the settings tab or back

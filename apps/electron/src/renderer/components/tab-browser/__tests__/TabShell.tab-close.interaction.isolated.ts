@@ -9,7 +9,9 @@
  * D2: ⌘W asks the modal registry first — a top modal (incl. legacy dialogs)
  * is closed and the tab kept; without a modal the tab closes. This keeps the
  * "⌘W closes the dialog first" contracts of KeyboardShortcutsDialog /
- * ResetConfirmationDialog / rename-dialog true.
+ * ResetConfirmationDialog / rename-dialog true. fix3: ⌘W is exempt from the
+ * editable-target early-return — input focus never swallows it (dev
+ * accelerator parity).
  *
  * M2a: ⇧⌘W never closes a tab — it is the explicit Close WINDOW accelerator
  * (registered by the native menu).
@@ -171,6 +173,30 @@ async function fireKey(init: { key: string; metaKey?: boolean; ctrlKey?: boolean
   return event
 }
 
+/** POO-392 fix3 (D2): fires the key from a FOCUSED <input> — the keydown is
+ * dispatched ON the element (event.target is the editable input) and bubbles
+ * up to the window listener, the same path a real keystroke takes. */
+async function fireKeyOnFocusedInput(init: { key: string; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }) {
+  let event!: KeyboardEvent
+  await act(async () => {
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.focus()
+    event = new KeyboardEvent('keydown', {
+      key: init.key,
+      code: init.key,
+      metaKey: init.metaKey ?? false,
+      ctrlKey: init.ctrlKey ?? false,
+      shiftKey: init.shiftKey ?? false,
+      bubbles: true,
+      cancelable: true,
+    })
+    input.dispatchEvent(event)
+    input.remove()
+  })
+  return event
+}
+
 /** A PROJECT tab whose close is owned by the managed hook (the shape
  * ProductSpaceAppLaunchBridge registers for runtime-backed app tabs). */
 async function mountWithManagedProjectTab() {
@@ -278,6 +304,33 @@ describe('D2: ⌘W asks the modal registry before closing the tab', () => {
     expect(event.defaultPrevented).toBe(true)
     expect(managedCloseCalls).toEqual([PROJECT_TAB.id])
     expect(getDefaultStore().get(activeTabIdAtom)).toBe(PROJECT_TAB.id)
+  })
+
+  // POO-392 fix3 (D2): ⌘W is EXEMPT from the editable-target early-return —
+  // on dev the main-process accelerator fires regardless of DOM focus, so a
+  // focused input must not swallow the key.
+  it('⌘W from a focused input still closes the top modal first (tab stays)', async () => {
+    await mountShell()
+    await act(async () => { setModalOpen?.(true) })
+
+    const event = await fireKeyOnFocusedInput({ key: 'w', metaKey: true })
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(modalCloseCalls).toHaveLength(1)
+    expect(getDefaultStore().get(activeTabIdAtom)).toBe(WEBAPP_TAB.id)
+    expect(getDefaultStore().get(openTabsAtom).map(tab => tab.id)).toEqual([POLO_TAB.id, WEBAPP_TAB.id])
+  })
+
+  it('⌘W from a focused input still closes the active tab when no modal is open', async () => {
+    await mountShell()
+    expect(modalCloseCalls).toHaveLength(0)
+
+    const event = await fireKeyOnFocusedInput({ key: 'w', metaKey: true })
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(modalCloseCalls).toHaveLength(0)
+    expect(getDefaultStore().get(activeTabIdAtom)).toBe(POLO_TAB_ID)
+    expect(getDefaultStore().get(openTabsAtom).map(tab => tab.id)).toEqual([POLO_TAB.id])
   })
 })
 

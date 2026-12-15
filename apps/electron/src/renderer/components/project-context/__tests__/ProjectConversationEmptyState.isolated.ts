@@ -137,6 +137,7 @@ mock.module('@/components/ui/client-workbench', () => ({
 // Routing is observed, not executed, in this harness.
 const navigatedTo: string[] = []
 mock.module('@/lib/navigate', () => ({
+  TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   routes: { view: { allSessions: (id: string) => `session:${id}` } },
   navigate: (route: string) => {
     navigatedTo.push(route)

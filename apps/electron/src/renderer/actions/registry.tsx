@@ -211,7 +211,7 @@ function matchesHotkey(e: KeyboardEvent, hotkey: string): boolean {
   // `ctrl+1/2/3` (⌃1/⌃2/⌃3) zone-focus bindings, so a bare-Control chord
   // must no longer satisfy a binding that never asked for it: ⌃Tab / ⌃⇧Tab /
   // ⌃Esc no longer hit `nav.nextZone` (Tab) / `chat.cyclePermissionMode`
-  // (Esc) etc. on macOS — Control is reserved for the explicit ⌃ zone-focus
+  // (shift+tab) etc. on macOS — Control is reserved for the explicit ⌃ zone-focus
   // set, and Ctrl-ful chords that these bindings used to swallow now reach
   // their native/page meanings. Non-mac keeps `mod` = Ctrl semantics via the
   // exception above.

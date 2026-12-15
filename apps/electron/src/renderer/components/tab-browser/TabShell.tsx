@@ -212,22 +212,19 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
     if (!isReady) return
     const handleKeyDown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey
-      if (!mod || event.altKey || isEditableTarget(event.target)) return
+      if (!mod || event.altKey) return
 
-      if (event.key.toLowerCase() === 't') {
-        // POO-392 U4: ⌘T = NEW CHAT, mirroring ⌘N — it rides the same
-        // registry `app.newChat` action (AppShell registers the handler), so
-        // both shortcuts share one entry point and a user override stays in
-        // sync. It no longer activates Home. Without a registry (isolated
-        // test mounts) the key is swallowed and does nothing.
-        event.preventDefault()
-        actionRegistry?.execute('app.newChat')
-        return
-      }
-
+      // POO-392 fix3 (D2): ⌘W ignores input focus (aligned with the original
+      // main-process accelerator semantics — the native accelerator fires
+      // regardless of DOM focus, so the renderer branch must not gate on an
+      // editable target either). It is checked BEFORE the editable
+      // early-return below; every other mod shortcut keeps that gate.
       if (event.key.toLowerCase() === 'w' && !event.shiftKey) {
         // ⇧⌘W is the explicit Close WINDOW accelerator (File > Close Window,
         // registered by the native menu) — it must never close a tab here.
+        // On non-mac, ⇧Ctrl+W therefore stays a dead key on purpose: that
+        // platform has no Close Window menu item, so ⇧W carries no meaning
+        // (the fall-through is intentional, not an oversight).
         event.preventDefault()
         // POO-392 fix2 (D2): a top modal (including legacy dialogs registered
         // in ModalContext) owns ⌘W first — close it and keep the tab, so the
@@ -239,6 +236,19 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
           return
         }
         closeTab(activeTabId)
+        return
+      }
+
+      if (isEditableTarget(event.target)) return
+
+      if (event.key.toLowerCase() === 't') {
+        // POO-392 U4: ⌘T = NEW CHAT, mirroring ⌘N — it rides the same
+        // registry `app.newChat` action (AppShell registers the handler), so
+        // both shortcuts share one entry point and a user override stays in
+        // sync. It no longer activates Home. Without a registry (isolated
+        // test mounts) the key is swallowed and does nothing.
+        event.preventDefault()
+        actionRegistry?.execute('app.newChat')
         return
       }
 
