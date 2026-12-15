@@ -754,6 +754,8 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         sizeBytes: input.sizeBytes,
         mime: input.mime,
         checksumSha256: input.checksumSha256,
+        // POO-385: the prep-registered control token (progress + cancel).
+        uploadToken: input.uploadToken,
       })
     } catch (error) {
       // R1: a policy refusal awaits the refreshed answer and throws the
@@ -788,6 +790,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         sizeBytes: input.sizeBytes,
         mime: input.mime,
         checksumSha256: input.checksumSha256,
+        // POO-385: the prep-registered control token (progress + cancel —
+        // the batch cancel path aborts in-flight entries through it).
+        uploadToken: input.uploadToken,
       })
     } catch (error) {
       // R1: same dialog-copy judgment as the single upload (the batch row

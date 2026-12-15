@@ -37,14 +37,37 @@ interface Harness {
   cleanups: string[]
   settled: Array<{ succeeded: number; failed: number }>
   scripts: Record<string, UploadScript>
+  /** POO-385: the tokens the cancel RPC received (order = call order). */
+  cancelCalls: string[]
+  /** POO-385: the pcUploadFile inputs, for the token-ride assertion. */
+  submitInputs: Array<{ uploadToken?: string }>
 }
 
 /** An in-flight upload the test resolves manually (for the cancel tests).
- * `rejectWith` simulates the transfer dying when the queue is torn down. */
-let pendingGate: { resolve: () => void; rejectWith?: Error } | null = null
+ * `rejectWith` simulates the transfer dying when the queue is torn down.
+ * POO-385: MULTICAST — the lane pool holds SEVERAL submissions at once, so
+ * `release()` resolves every awaiter (the old single-shot resolve silently
+ * dropped all but the last lane). */
+let pendingGate: { resolvers: Array<() => void>; rejectWith?: Error } | null = null
+
+function armPendingGate(rejectWith?: Error): void {
+  pendingGate = { resolvers: [], ...(rejectWith ? { rejectWith } : {}) }
+}
+
+function releasePendingGate(): void {
+  const gate = pendingGate
+  for (const resolve of gate?.resolvers.splice(0) ?? []) resolve()
+}
+/** POO-385: a SHARED barrier every concurrent in-flight upload awaits —
+ * the concurrency test holds all lanes at once, then releases them. */
+let submitBarrier: Promise<void> | null = null
+let submitBarrierResolve: (() => void) | null = null
+/** POO-385: concurrent-in-flight counter for the ≤4 assertion. */
+let inFlight = 0
+let maxInFlight = 0
 
 function mountHarness(scripts: Record<string, UploadScript>, overrides: Record<string, Uint8Array> = {}): Harness {
-  const harness: Harness = { controller: null as never, uploads: [], cleanups: [], settled: [], scripts }
+  const harness: Harness = { controller: null as never, uploads: [], cleanups: [], settled: [], scripts, cancelCalls: [], submitInputs: [] }
   const bytes = new Uint8Array(64).fill(7)
   function Harness() {
     harness.controller = useBatchUpload({
@@ -52,15 +75,23 @@ function mountHarness(scripts: Record<string, UploadScript>, overrides: Record<s
       maxUploadBytes: MAX_UPLOAD_BYTES,
       onSubmit: async (input) => {
         harness.uploads.push({ name: input.name, filePath: input.filePath })
+        harness.submitInputs.push({ uploadToken: input.uploadToken })
         const script = scripts[input.name]
         if (!script) throw Object.assign(new Error('no script'), { code: 'pc_upload_failed' })
         const answer = script.answers[Math.min(script.calls, script.answers.length - 1)]
         script.calls += 1
         if (answer instanceof Error) throw answer
-        if (pendingGate) {
-          const gate = pendingGate
-          await new Promise<void>((resolve) => { gate.resolve = resolve })
-          if (gate.rejectWith) throw gate.rejectWith
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        try {
+          if (submitBarrier) await submitBarrier
+          if (pendingGate) {
+            const gate = pendingGate
+            await new Promise<void>((resolve) => { gate.resolvers.push(resolve) })
+            if (gate.rejectWith) throw gate.rejectWith
+          }
+        } finally {
+          inFlight -= 1
         }
         void overrides
       },
@@ -71,7 +102,13 @@ function mountHarness(scripts: Record<string, UploadScript>, overrides: Record<s
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
     value: {
-      readFileBinary: async () => bytes,
+      // POO-385: prep streams in the MAIN process — the mock answers the
+      // same shape (fixed size/digest) so the hook keeps its real flow.
+      pcPrepareUpload: async () => ({ sizeBytes: bytes.byteLength, mime: 'application/octet-stream', checksumSha256: 'c'.repeat(64) }),
+      pcCancelUpload: async (input: { uploadToken: string }) => {
+        harness.cancelCalls.push(input.uploadToken)
+        return { cancelled: true }
+      },
       pcStageCleanup: async (input: { batchId: string }) => {
         harness.cleanups.push(input.batchId)
         return { cleaned: true }
@@ -107,26 +144,27 @@ async function doAct(action: () => unknown): Promise<void> {
 
 afterEach(() => {
   pendingGate = null
+  submitBarrier = null
+  inFlight = 0
+  maxInFlight = 0
   cleanup()
 })
 
 describe('useBatchUpload (POO-210)', () => {
-  it('runs the queue strictly serially and settles with honest totals', async () => {
+  it('drains the queue in list order and settles with honest totals', async () => {
     const harness = mountHarness({
       'one.md': { answers: ['ok'], calls: 0 },
       'two.md': { answers: ['ok'], calls: 0 },
       'three.md': { answers: ['ok'], calls: 0 },
     })
-    let inFlight = 0
-    let maxInFlight = 0
-    // Wrap to observe concurrency; the harness onSubmit above stays serial.
     await doAct(() => harness.controller.beginFilesBatch(['/x/one.md', '/x/two.md', '/x/three.md']))
     await until(() => harness.controller.selectedCount === 3)
     await doAct(() => harness.controller.startUpload())
     await until(() => harness.controller.settled)
     expect(harness.uploads.map((u) => u.name)).toEqual(['one.md', 'two.md', 'three.md'])
     expect(harness.settled.at(-1)).toEqual({ succeeded: 3, failed: 0 })
-    void inFlight; void maxInFlight
+    // POO-385: every submission rides the prep-registered control token.
+    expect(harness.submitInputs.every((input) => typeof input.uploadToken === 'string' && input.uploadToken.length >= 8)).toBe(true)
   })
 
   it('a failed entry gets its mapped copy and the queue moves on; retry revives only failures', async () => {
@@ -187,49 +225,100 @@ describe('useBatchUpload (POO-210)', () => {
       'later.md': { answers: ['ok'], calls: 0 },
     })
     await doAct(() => harness.controller.beginFilesBatch(['/x/slow.md', '/x/later.md']))
-    // The gate arms BEFORE the queue starts: without it the serial queue
-    // would drain inside the first act tick and there would be nothing to
-    // cancel.
-    pendingGate = { resolve: () => {} }
+    // The gate arms BEFORE the queue starts: without it the lanes would
+    // drain inside the first act tick and there would be nothing to cancel.
+    armPendingGate()
     await doAct(() => harness.controller.startUpload())
     await until(() => harness.controller.uploading)
     await doAct(() => harness.controller.cancelUpload())
-    pendingGate.resolve()
+    releasePendingGate()
     await until(() => !harness.controller.uploading)
     expect(harness.controller.phase).toBe('review')
+    // POO-385 pool: BOTH entries rode lanes, and here the cancel lost the
+    // race (the mock's PUTs complete on release) — an upload that finished
+    // keeps its honest success, never a fabricated cancelled face.
     expect(harness.controller.entries.find((entry) => entry.displayName === 'slow.md')?.status).toBe('success')
-    expect(harness.controller.entries.find((entry) => entry.displayName === 'later.md')?.status).toBe('pending')
+    expect(harness.controller.entries.find((entry) => entry.displayName === 'later.md')?.status).toBe('success')
     // The rewind means no settled report fired.
     expect(harness.settled).toHaveLength(0)
   })
 
-  it('a cancel is not a failure: the stopped entry lands in the neutral cancelled state', async () => {
+  it('a cancel is not a failure: the stopped entries land in the neutral cancelled state', async () => {
     const harness = mountHarness({
       'slow.md': { answers: ['ok'], calls: 0 },
       'later.md': { answers: ['ok'], calls: 0 },
     })
     await doAct(() => harness.controller.beginFilesBatch(['/x/slow.md', '/x/later.md']))
-    // The in-flight transfer dies when the queue is torn down — the old code
-    // marked that entry FAILED (the ✗), which reads as "the upload broke".
-    pendingGate = { resolve: () => {}, rejectWith: Object.assign(new Error('aborted'), { code: 'pc_upload_failed' }) }
+    // The in-flight transfers die when the queue is torn down (the mock's
+    // rejectWith simulates the aborted PUTs) — the old code marked those
+    // entries FAILED (the ✗), which reads as "the upload broke".
+    armPendingGate(Object.assign(new Error('aborted'), { code: 'pc_upload_failed' }))
     await doAct(() => harness.controller.startUpload())
     await until(() => harness.controller.uploading)
     await doAct(() => harness.controller.cancelUpload())
-    pendingGate.resolve()
+    releasePendingGate()
     await until(() => !harness.controller.uploading)
+    // POO-385 pool: both entries were in flight and both died aborted.
     const slow = harness.controller.entries.find((entry) => entry.displayName === 'slow.md')
     expect(slow?.status).toBe('cancelled')
     // No failure copy on a cancelled row — it is the user's own stop.
     expect(slow?.errorKey).toBeNull()
     expect(harness.controller.failedCount).toBe(0)
-    expect(harness.controller.cancelledCount).toBe(1)
-    expect(harness.controller.entries.find((entry) => entry.displayName === 'later.md')?.status).toBe('pending')
+    expect(harness.controller.cancelledCount).toBe(2)
     expect(harness.settled).toHaveLength(0)
 
-    // The cancelled entry re-runs with the next start (only success is kept).
+    // The cancelled entries re-run with the next start (only success is kept).
     pendingGate = null
     await doAct(() => harness.controller.startUpload())
     await until(() => harness.controller.settled)
     expect(harness.controller.entries.find((entry) => entry.displayName === 'slow.md')?.status).toBe('success')
+    expect(harness.controller.entries.find((entry) => entry.displayName === 'later.md')?.status).toBe('success')
+  })
+
+  // ----------------------------------------------------------------
+  // POO-385 — the 4-lane pool over ONE snapshot
+  // ----------------------------------------------------------------
+
+  it('runs at most PC_BATCH_CONCURRENCY (4) uploads in flight over one snapshot', async () => {
+    const names = Array.from({ length: 10 }, (_, index) => `file-${index}.md`)
+    const scripts: Record<string, UploadScript> = Object.fromEntries(names.map((name) => [name, { answers: ['ok'], calls: 0 }]))
+    const harness = mountHarness(scripts)
+    await doAct(() => harness.controller.beginFilesBatch(names.map((name) => `/x/${name}`)))
+    await until(() => harness.controller.selectedCount === 10)
+    // Every lane holds its upload until the barrier releases — the in-flight
+    // count stabilizes at exactly the lane count, never above it.
+    submitBarrier = new Promise<void>((resolve) => { submitBarrierResolve = resolve })
+    await doAct(() => harness.controller.startUpload())
+    await until(() => maxInFlight === 4)
+    expect(maxInFlight).toBeLessThanOrEqual(4)
+    await doAct(() => submitBarrierResolve?.())
+    await until(() => harness.controller.settled)
+    expect(harness.uploads).toHaveLength(10)
+    expect(harness.settled.at(-1)).toEqual({ succeeded: 10, failed: 0 })
+  })
+
+  it('cancel aborts the IN-FLIGHT uploads via their tokens; un-started entries stay pending', async () => {
+    const names = Array.from({ length: 6 }, (_, index) => `cut-${index}.md`)
+    const scripts: Record<string, UploadScript> = Object.fromEntries(names.map((name) => [name, { answers: ['ok'], calls: 0 }]))
+    const harness = mountHarness(scripts)
+    await doAct(() => harness.controller.beginFilesBatch(names.map((name) => `/x/${name}`)))
+    await until(() => harness.controller.selectedCount === 6)
+    // Four lanes fill; entries 5 and 6 have not started when cancel lands.
+    armPendingGate(Object.assign(new Error('pc upload cancelled'), { code: 'pc_upload_cancelled' }))
+    await doAct(() => harness.controller.startUpload())
+    await until(() => maxInFlight === 4)
+    await doAct(() => harness.controller.cancelUpload())
+    // The immediate-abort discipline: one pcCancelUpload per IN-FLIGHT entry
+    // (4), none for the un-started two.
+    await until(() => harness.cancelCalls.length === 4)
+    releasePendingGate()
+    await until(() => !harness.controller.uploading)
+    expect(harness.controller.phase).toBe('review')
+    const statuses = harness.controller.entries.map((entry) => entry.status)
+    expect(statuses.filter((status) => status === 'cancelled')).toHaveLength(4)
+    expect(statuses.filter((status) => status === 'pending')).toHaveLength(2)
+    expect(harness.controller.failedCount).toBe(0)
+    // No settled report fired — the user rewinds to review instead.
+    expect(harness.settled).toHaveLength(0)
   })
 })

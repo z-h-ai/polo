@@ -57,11 +57,14 @@ function makeHarness(): Harness {
     configurable: true,
     value: {
       openFileDialog: async () => harness.dialogPaths.shift() ?? [],
-      readFileBinary: async (path: string) => {
-        const bytes = harness.fileBodies[path]
+      // POO-385: prep streams in the MAIN process — the mock answers the
+      // same shape (size from the stubbed body, fixed digest, token).
+      pcPrepareUpload: async (input: { filePath: string }) => {
+        const bytes = harness.fileBodies[input.filePath]
         if (!bytes) throw new Error('not found')
-        return bytes
+        return { sizeBytes: bytes.byteLength, mime: 'application/octet-stream', checksumSha256: 'a'.repeat(64) }
       },
+      pcCancelUpload: async () => ({ cancelled: false }),
       getFilePath: (file: File) => `/picked/${file.name}`,
     },
   })
@@ -269,11 +272,13 @@ describe('AssetUploadDialog drag-and-drop', () => {
       configurable: true,
       value: {
         openFileDialog: async () => [] as string[],
-        readFileBinary: async (path: string) => {
-          const bytes = harness.fileBodies[path]
+        // POO-385: main-process streamed prep — same shape as above.
+        pcPrepareUpload: async (input: { filePath: string }) => {
+          const bytes = harness.fileBodies[input.filePath]
           if (!bytes) throw new Error('not found')
-          return bytes
+          return { sizeBytes: bytes.byteLength, mime: 'application/octet-stream', checksumSha256: 'a'.repeat(64) }
         },
+        pcCancelUpload: async () => ({ cancelled: false }),
         getFilePath: (file: File) => {
           const spec = lastDropSpecs.find((candidate) => candidate.name === file.name)
           return spec?.path ?? `/picked/${file.name}`

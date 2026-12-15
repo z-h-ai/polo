@@ -26,14 +26,16 @@ import { projectContextUploadErrorKey, type AssetUploadInput } from '../AssetUpl
  *
  * Budgets (D5): `PC_BATCH_SUBMIT_MAX` checked entries by default; the rest
  * stay listed but unchecked, and the view says so (`defaultedDown`). The
- * queue is strictly serial — one file in flight, the next starts only after
- * the previous settles, so a failure never multiplies and the progress
- * counter reads honestly. Cancelling is honest about the wire: the
- * in-flight `pcUploadFile` cannot be revoked, so cancel lets THAT entry
- * settle (its real outcome recorded), then stops the queue and rewinds to
- * review — nothing is silently dropped, the user retries or closes. A cancel
- * is a user decision, not a fault: the stopped entry lands in the neutral
- * `cancelled` state, kept apart from real failures.
+ * queue runs as a FOUR-lane pool over ONE snapshot (POO-385, /goal 授权 并
+ * 发 4): each lane takes the next entry only after its previous one
+ * settles, so a failure never multiplies and the progress counter reads
+ * honestly. Cancelling is honest about the wire AND immediate: the
+ * in-flight entries are aborted through their upload control tokens
+ * (`pc:cancelUpload` — the PUTs fail with `pc_upload_cancelled`), the
+ * stopped entries land in the neutral `cancelled` state (a user decision,
+ * not a fault — kept apart from real failures), un-started entries rewind
+ * to pending, and the view returns to review. Nothing is silently dropped;
+ * the user retries or closes.
  *
  * Lifecycle hygiene: the staging directory a zip batch created is cleaned up
  * when the dialog unmounts, and on the guarded close path via `stopForClose`.
@@ -41,6 +43,11 @@ import { projectContextUploadErrorKey, type AssetUploadInput } from '../AssetUpl
  */
 
 export type BatchUploadPhase = 'review' | 'uploading' | 'settled'
+
+/** POO-385: the upload pool's lane count — the main process runs the heavy
+ * work (streamed hash + PUT), so four concurrent entries keep every lane's
+ * bytes moving without multiplying failures. */
+export const PC_BATCH_CONCURRENCY = 4
 
 /** `cancelled` is deliberately separate from `failed`: the user stopped the
  * queue — nothing broke, so the row gets a neutral face, never the ✗. */
@@ -102,6 +109,9 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
   const batchIdRef = React.useRef<string | null>(null)
   const uploadAbortRef = React.useRef<AbortController | null>(null)
   const uploadingRef = React.useRef(false)
+  // POO-385: the in-flight entries' control tokens (entryId → uploadToken)
+  // — cancelUpload sweeps them so the PUTs die immediately, not at settle.
+  const batchInFlightRef = React.useRef<Map<string, string>>(new Map())
   // Latest-state snapshot for the running queue (state closures go stale).
   const entriesRef = React.useRef<BatchUploadEntry[]>([])
   entriesRef.current = entries
@@ -244,7 +254,7 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
   }, [])
 
   /* ---------------------------------------------------------------- */
-  /* The serialized upload queue                                      */
+  /* The 4-lane upload pool (POO-385)                                 */
   /* ---------------------------------------------------------------- */
 
   const uploadQueue = React.useCallback(async (signal: AbortSignal) => {
@@ -256,12 +266,20 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
       // Snapshot the check order ONCE: toggles during an upload don't sneak
       // new entries into the running batch (they take effect next run).
       const queue = entriesRef.current.filter((entry) => entry.checkable && entry.selected && entry.status !== 'success')
-      for (const entry of queue) {
-        if (signal.aborted) break
+      // POO-385: a 4-lane pool over the SAME snapshot — the main process
+      // streams + hashes + PUTs in parallel, so a 20-file batch takes about
+      // ceil(N/4) single-file times instead of N. Cancel is immediate: the
+      // exported cancelUpload aborts the signal AND every in-flight control
+      // token below; un-started entries rewind to pending.
+      const inFlight = batchInFlightRef.current
+      inFlight.clear()
+      let next = 0
+      const runEntry = async (entry: BatchUploadEntry): Promise<void> => {
         patchEntry(entry.entryId, { status: 'uploading', errorKey: null })
         try {
           const prepared = await prepareAssetUploadFile(entry.stagedPath, maxUploadBytes, { signal })
-          if (signal.aborted) break
+          if (signal.aborted) return
+          if (prepared.uploadToken) inFlight.set(entry.entryId, prepared.uploadToken)
           await onSubmit({
             filePath: entry.stagedPath,
             name: entry.displayName,
@@ -269,6 +287,7 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
             sizeBytes: prepared.sizeBytes,
             mime: mimeFromName(entry.displayName),
             checksumSha256: prepared.digestSha256,
+            uploadToken: prepared.uploadToken,
           })
           patchEntry(entry.entryId, { status: 'success', errorKey: null })
           succeeded += 1
@@ -277,13 +296,36 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
             // The user stopped the queue, not the file: a neutral 已取消
             // state, never the failure ✗ (it reads as "the upload broke").
             patchEntry(entry.entryId, { status: 'cancelled', errorKey: null })
-            break
+            return
           }
           patchEntry(entry.entryId, { status: 'failed', errorKey: projectContextUploadErrorKey(error) })
           failed += 1
+        } finally {
+          inFlight.delete(entry.entryId)
         }
       }
+      const lanes = Array.from({ length: Math.min(PC_BATCH_CONCURRENCY, queue.length) }, async () => {
+        while (!signal.aborted) {
+          const index = next
+          next += 1
+          if (index >= queue.length) return
+          const entry = queue[index]!
+          await runEntry(entry)
+        }
+      })
+      await Promise.all(lanes)
+      if (signal.aborted) {
+        // A straggler still showing 上传中 (its prepare returned after the
+        // abort) lands in the neutral cancelled state too — the sweep keeps
+        // the checklist honest without a failure face.
+        setEntries((prev) => prev.map((entry) => (
+          entry.checkable && entry.selected && entry.status === 'uploading'
+            ? { ...entry, status: 'cancelled' as const, errorKey: null }
+            : entry
+        )))
+      }
     } finally {
+      batchInFlightRef.current.clear()
       uploadingRef.current = false
       uploadAbortRef.current = null
       if (signal.aborted) {
@@ -305,10 +347,15 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
     void uploadQueue(controller.signal)
   }, [uploadQueue])
 
-  /** D5: cancel stops the queue once the in-flight entry settles (the
-   * transfer itself cannot be revoked) and rewinds to review. */
+  /** POO-385: cancel is IMMEDIATE — the in-flight uploads are aborted
+   * through their control tokens (the PUTs fail with pc_upload_cancelled
+   * and their rows land in the neutral 已取消 state), un-started entries
+   * rewind to pending, and the view returns to review. */
   const cancelUpload = React.useCallback(() => {
     uploadAbortRef.current?.abort()
+    for (const token of batchInFlightRef.current.values()) {
+      void window.electronAPI.pcCancelUpload({ uploadToken: token }).catch(() => {})
+    }
   }, [])
 
   /** Single-failure recovery: requeue every failed entry and run again. */
