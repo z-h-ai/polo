@@ -8,17 +8,26 @@ import * as React from 'react'
  * - every tick issues exactly ONE `pcListAssets({view:'active',
  *   processing:'processing', limit:100})` (PFR-56) — never one request per
  *   processing row;
- * - answered rows fold through `upsertAsset(row, { fromPoll: true })` (the
- *   pollTouched compensation stamp — asserted by the SWR suite's F-B case);
+ * - answered rows fold through `upsertAsset(row, { fromPoll, replaceOnly })`
+ *   (the pollTouched compensation stamp — asserted by the SWR suite's F-B
+ *   case). F1 review fix: the fold REPLACES in place only — an answer row
+ *   the displayed page does not carry never enters the visible list or its
+ *   cache, and the tracked set converges to the page on every landing;
  * - a tracked id missing from the answer reconciles ONCE via `pcGetAsset`
  *   (`pc_not_found` → removeAsset); the answer overflowing (>100) keeps the
- *   legacy per-asset chains for the uncovered ids;
+ *   legacy per-asset chains for the uncovered ids (F2: a transient failure
+ *   retries within the deadline, signin/forbidden stop, a covered id drops
+ *   its chain once the overflow lifts);
  * - the 「准备超时」 budget is each row's OWN deadline (createdAt +
- *   expectedParsingSeconds + 15s; no parsing block → 300s default) — a row
-   * seen already overdue is marked straight away and never polled;
+ *   expectedParsingSeconds + 15s; no parsing block → 300s default; F4: a
+ *   tracked row's deadline has the first-seen floor) — a row seen already
+ *   overdue is marked straight away and never polled;
  * - a signinRequired verdict (POO-383 first-class state) stops the tracker;
+ * - F7 review fix: healthy ticks climb 1s→2s→4s→8s and hold the ceiling; a
+ *   tracked-set change restarts the ladder;
  * - a resume signal (window focus / tab visible) triggers exactly one quiet
- *   background revalidation (U9).
+ *   background revalidation (U9) — F5: never a truncating full refresh, and
+ *   no forced capabilities re-read when rows are already displayed.
  */
 
 GlobalRegistrator.register()
@@ -88,8 +97,17 @@ interface AssetScript {
 }
 
 interface PollHarnessOptions {
-  /** The page-1 (filterless) list answer — what the mount fetch lands. */
+  /** The page-1 (filterless) list answer — what the mount fetch lands.
+   * Ignored once `pageAnswers` is given. */
   initialRows: Record<string, unknown>[]
+  /** Filterless list answers in order (page-1 revalidates included; the
+   * last repeats) — lets a later landing return DIFFERENT rows, the way a
+   * search / filter dimension reshapes the displayed page. */
+  pageAnswers?: Array<{ rows: Record<string, unknown>[]; nextCursor?: string }>
+  /** The page-1 answer's cursor (the 加载更多 entry point). */
+  initialNextCursor?: string
+  /** The answer for cursor-carrying (page 2+) filterless calls. */
+  moreRows?: Record<string, unknown>[]
   /** Per-tick answers of the processing-filtered batch list (last repeats). */
   batchAnswers?: BatchAnswer[]
   /** Per-asset pcGetAsset scripts (last answer repeats). */
@@ -101,6 +119,7 @@ interface PollHarnessOptions {
 function mountPollHarness(options: PollHarnessOptions) {
   const listCalls: Array<Record<string, unknown>> = []
   const getCalls: Array<{ assetId?: string }> = []
+  const capsCalls: number[] = []
   const batchTicks: Array<Record<string, unknown>> = []
   const handles: { result: ReturnType<typeof useProjectAssets> | null } = { result: null }
   // Wire consistency: an id the GET answers pc_not_found for is gone
@@ -108,6 +127,7 @@ function mountPollHarness(options: PollHarnessOptions) {
   // revalidate the removal schedules must not resurrect it).
   const notFoundIds = new Set<string>()
   let batchIndex = 0
+  let pageIndex = 0
   function PollHarness() {
     // The scope object must be STABLE across renders — the hook guards its
     // responses against scope identity, exactly like the memoized projectScope
@@ -118,10 +138,13 @@ function mountPollHarness(options: PollHarnessOptions) {
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
     value: {
-      pcListCapabilities: async () => ({
-        ...CAPABILITIES_BASE,
-        ...(options.parsing ? { parsing: { searchable: ['pdf', 'docx'], storeOnly: ['zip'], ...options.parsing } } : {}),
-      }),
+      pcListCapabilities: async () => {
+        capsCalls.push(capsCalls.length)
+        return {
+          ...CAPABILITIES_BASE,
+          ...(options.parsing ? { parsing: { searchable: ['pdf', 'docx'], storeOnly: ['zip'], ...options.parsing } } : {}),
+        }
+      },
       pcListAssets: async (input: Record<string, unknown>) => {
         listCalls.push(input)
         if (input.processing === 'processing') {
@@ -138,7 +161,24 @@ function mountPollHarness(options: PollHarnessOptions) {
             ...(answer.nextCursor ? { nextCursor: answer.nextCursor } : {}),
           }
         }
-        return { assets: options.initialRows.filter((row) => !notFoundIds.has(row.id as string)), canManage: false }
+        if (input.cursor) {
+          return { assets: (options.moreRows ?? []).filter((row) => !notFoundIds.has(row.id as string)), canManage: false }
+        }
+        const pages = options.pageAnswers
+        if (pages && pages.length > 0) {
+          const page = pages[Math.min(pageIndex, pages.length - 1)]
+          pageIndex += 1
+          return {
+            assets: page.rows.filter((row) => !notFoundIds.has(row.id as string)),
+            canManage: false,
+            ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+          }
+        }
+        return {
+          assets: options.initialRows.filter((row) => !notFoundIds.has(row.id as string)),
+          canManage: false,
+          ...(options.initialNextCursor ? { nextCursor: options.initialNextCursor } : {}),
+        }
       },
       pcGetAsset: async (input: { assetId: string }) => {
         getCalls.push({ assetId: input.assetId })
@@ -155,7 +195,7 @@ function mountPollHarness(options: PollHarnessOptions) {
     },
   })
   render(createElement(PollHarness))
-  return { listCalls, getCalls, batchTicks, handles }
+  return { listCalls, getCalls, capsCalls, batchTicks, handles }
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -185,7 +225,8 @@ describe('useProjectAssets processing batch tracker (POO-384 U6a)', () => {
     expect(getCalls).toHaveLength(0)
 
     // Second tick: still exactly one list — the batch never fans out per row.
-    await sleep(1_200)
+    // (F7 cadence: the healthy ladder's second step rides at +2s, not +1s.)
+    await sleep(1_800)
     expect(batchTicks).toHaveLength(2)
     expect(getCalls).toHaveLength(0)
     expect(statusOf('m-0')).toBe('processing')
@@ -206,15 +247,16 @@ describe('useProjectAssets processing batch tracker (POO-384 U6a)', () => {
     })
     await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(2))
 
-    await sleep(1_400) // tick 1: both processing
+    await sleep(1_400) // tick 1 (t≈1s): both processing
     expect(batchTicks).toHaveLength(1)
-    await sleep(1_200) // tick 2: p-b indexed
+    await sleep(1_800) // tick 2 (t≈3s, F7 ladder +2s): p-b indexed
     expect(batchTicks).toHaveLength(2)
     const statusOf = (id: string) => handles.result?.loadedAssets.find((row) => row.id === id)?.current.processing
     expect(statusOf('p-b')).toBe('indexed')
 
-    // Tick 3 no longer carries p-b (it left the tracked set), and the settled
-    // verdict never needed a per-asset GET.
+    // Tick 3 no longer carries p-b (it left the tracked set — a set change
+    // restarts the ladder at 1s), and the settled verdict never needed a
+    // per-asset GET.
     await sleep(1_200)
     expect(batchTicks).toHaveLength(3)
     expect(getCalls).toHaveLength(0)
@@ -358,4 +400,180 @@ describe('useProjectAssets processing batch tracker (POO-384 U6a)', () => {
     expect(handles.result?.loadedAssets[0]?.current.processing).toBe('processing')
     expect(PC_POLL_GRACE_MS).toBe(15_000)
   })
+
+  it('a poll answer row absent from the displayed page is not inserted (F1: folds replace in place only)', async () => {
+    const rows = [processingAsset('p-in')]
+    const outsider = processingAsset('p-out')
+    const { batchTicks, handles } = mountPollHarness({
+      initialRows: rows,
+      batchAnswers: [{ rows: [...rows, outsider] }],
+    })
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(1))
+
+    await sleep(1_400) // tick 1 answers p-in AND the off-page p-out
+    expect(batchTicks).toHaveLength(1)
+    // The outsider's verdict never front-inserts into the displayed page —
+    // the page (a search / filter dimension's view) is untouched.
+    expect(handles.result?.loadedAssets.length).toBe(1)
+    expect(handles.result?.loadedAssets.some((row) => row.id === 'p-out')).toBe(false)
+    expect(handles.result?.loadedAssets[0]?.id).toBe('p-in')
+
+    // The off-page row's fold still updated the TRACKING state (it stays
+    // polled): the ladder continues without any display write.
+    await sleep(1_800) // tick 2 at t≈3s (F7 ladder)
+    expect(batchTicks).toHaveLength(2)
+    expect(handles.result?.loadedAssets.length).toBe(1)
+    expect(handles.result?.loadedAssets.some((row) => row.id === 'p-out')).toBe(false)
+  })
+
+  it('toggling a filter converges the tracked set: a row the new page drops leaves it (chain and graces included)', async () => {
+    const rows = Array.from({ length: 101 }, (_, i) => processingAsset(`o-${i}`))
+    const covered = rows.slice(0, 100)
+    const { batchTicks, getCalls, listCalls, handles } = mountPollHarness({
+      initialRows: rows,
+      pageAnswers: [
+        { rows }, // the mount landing: all 101 rows on the page
+        { rows: covered }, // after the "filter move": o-100 is off the page
+      ],
+      batchAnswers: [{ rows: covered, nextCursor: 'cursor-more' }],
+      getScripts: {
+        // The overflow chain polls o-100; it stays processing until retired.
+        'o-100': { answers: [processingAsset('o-100')], calls: 0 },
+      },
+    })
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(101))
+
+    await sleep(2_400) // tick 1 (t≈1s, overflow) armed o-100's chain; its GET landed ~t≈2s
+    const o100Gets = () => getCalls.filter((call) => call.assetId === 'o-100').length
+    expect(o100Gets()).toBeGreaterThanOrEqual(1)
+    const getsAtConvergence = o100Gets()
+
+    // The "filter move": a page-1 revalidate lands a page WITHOUT o-100.
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    await waitFor(() => expect(listCalls.filter((call) => call.processing === undefined)).toHaveLength(2))
+    await sleep(2_200) // past tick 2 (t≈3s) — long enough for a retired chain to have fired again
+    // Convergence untracked o-100 (and stopped its chain): no further GETs.
+    expect(o100Gets()).toBe(getsAtConvergence)
+    // The page stayed at the revalidated 100 rows — the off-page row was
+    // never folded back in.
+    expect(handles.result?.loadedAssets.some((row) => row.id === 'o-100')).toBe(false)
+    expect(batchTicks.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('loading more after poll write-backs has no duplicate ids (F1 defensive merge)', async () => {
+    const rows = [processingAsset('p-a')]
+    const { batchTicks, handles } = mountPollHarness({
+      initialRows: rows,
+      initialNextCursor: 'c1',
+      moreRows: [processingAsset('p-a'), processingAsset('p-b')], // the server echoes p-a
+      batchAnswers: [{ rows }],
+    })
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(1))
+    await sleep(1_400) // a tick folded p-a in place
+    expect(batchTicks).toHaveLength(1)
+
+    await handles.result!.loadMore()
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(2))
+    const ids = handles.result!.loadedAssets.map((row) => row.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(ids).toEqual(['p-a', 'p-b'])
+  })
+
+  it('a transient (non-404) RPC failure on the legacy chain retries within the deadline instead of marking 超时 (F2)', async () => {
+    const rows = Array.from({ length: 101 }, (_, i) => processingAsset(`o-${i}`))
+    const covered = rows.slice(0, 100)
+    const { getCalls, handles } = mountPollHarness({
+      initialRows: rows,
+      batchAnswers: [{ rows: covered, nextCursor: 'cursor-more' }],
+      getScripts: {
+        'o-100': {
+          answers: [new Error('transport blip'), withProcessing(processingAsset('o-100'), 'indexed')],
+          calls: 0,
+        },
+      },
+    })
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(101))
+
+    await sleep(2_400) // tick 1 armed the chain; its first GET failed transiently
+    expect(getCalls.filter((call) => call.assetId === 'o-100').length).toBeGreaterThanOrEqual(1)
+    // The transient failure was NOT read as a timeout verdict.
+    expect(handles.result?.timedOutIds.has('o-100')).toBe(false)
+    // The retried GET lands the verdict.
+    await waitFor(() => expect(
+      handles.result?.loadedAssets.find((row) => row.id === 'o-100')?.current.processing,
+    ).toBe('indexed'), { timeout: 6_000 })
+    expect(handles.result?.timedOutIds.has('o-100')).toBe(false)
+  })
+
+  it('a signinRequired verdict on the legacy chain stops the polls and marks the first-class state (F2)', async () => {
+    const rows = Array.from({ length: 101 }, (_, i) => processingAsset(`o-${i}`))
+    const covered = rows.slice(0, 100)
+    const { batchTicks, getCalls, handles } = mountPollHarness({
+      initialRows: rows,
+      batchAnswers: [{ rows: covered, nextCursor: 'cursor-more' }],
+      getScripts: {
+        'o-100': {
+          answers: [Object.assign(new Error('sign in'), { code: 'pc_signin_required' })],
+          calls: 0,
+        },
+      },
+    })
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(101))
+
+    await sleep(2_400) // tick 1 armed the chain; its GET failed signin-class
+    expect(isProjectSigninRequired(SIGNIN_SCOPE_KEY)).toBe(true)
+    const getsAtStop = getCalls.filter((call) => call.assetId === 'o-100').length
+    expect(getsAtStop).toBeGreaterThanOrEqual(1)
+
+    // Stopped everywhere: no chain retry, no further batch tick.
+    await sleep(2_200)
+    expect(getCalls.filter((call) => call.assetId === 'o-100').length).toBe(getsAtStop)
+    expect(batchTicks).toHaveLength(1) // tick 2 (armed for t≈3s) never ran
+  })
+
+  it('resume with multiple loaded pages does not truncate and skips the forced capabilities read (F5)', async () => {
+    const rows = [processingAsset('r-1', { processing: 'indexed' })]
+    const { capsCalls, listCalls, handles } = mountPollHarness({
+      initialRows: rows,
+      initialNextCursor: 'c1',
+      moreRows: [processingAsset('r-2', { processing: 'indexed' })],
+    })
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(1))
+    await handles.result!.loadMore()
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(2))
+    expect(capsCalls).toHaveLength(1) // the mount's read
+    const filterless = () => listCalls.filter((call) => call.processing === undefined && !call.cursor).length
+    const before = filterless()
+
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    // Exactly ONE quiet background revalidation.
+    await waitFor(() => expect(filterless()).toBe(before + 1))
+    // Still two loaded pages — the resume never truncated to page 1.
+    expect(handles.result?.loadedAssets.map((row) => row.id)).toEqual(['r-1', 'r-2'])
+    // And no forced capabilities re-read rode the resume.
+    expect(capsCalls).toHaveLength(1)
+  })
+
+  // bun's default per-test timeout is 5s; the ladder alone needs ~26s.
+  it('healthy ticks back off to the 8s ceiling (F7: 1s→2s→4s→8s, no reset while nothing changes)', async () => {
+    const rows = [processingAsset('b-1')]
+    const { batchTicks, handles } = mountPollHarness({
+      initialRows: rows,
+      batchAnswers: [{ rows }],
+    })
+    await waitFor(() => expect(handles.result?.loadedAssets.length).toBe(1))
+
+    await sleep(1_400) // tick 1 at t≈1s (1s step)
+    expect(batchTicks).toHaveLength(1)
+    await sleep(2_400) // tick 2 at t≈3s (2s step)
+    expect(batchTicks).toHaveLength(2)
+    await sleep(4_400) // tick 3 at t≈7s (4s step)
+    expect(batchTicks).toHaveLength(3)
+    await sleep(8_600) // tick 4 at t≈15s (8s step — the ceiling)
+    expect(batchTicks).toHaveLength(4)
+    // The ceiling HOLDS: tick 5 rides another 8s later (t≈23s). A cadence
+    // still climbing (16s) or snapped back to 1s would both miss this count.
+    await sleep(8_600)
+    expect(batchTicks).toHaveLength(5)
+  }, 40_000)
 })

@@ -752,8 +752,12 @@ export interface UseProjectAssetsResult {
   loadMore: () => Promise<void>
   /** Replace/add one asset in the local list (mutation responses carry the
    * DTO). `fromPoll` marks the bounded poll's write-back: it updates the
-   * local rows + cache without scheduling an extra whole-list revalidate. */
-  upsertAsset: (asset: PcAssetDto, opts?: { fromPoll?: boolean }) => void
+   * local rows + cache without scheduling an extra whole-list revalidate.
+   * `replaceOnly` (F1 review fix, poll paths only) never INSERTS: a row the
+   * displayed page does not carry is skipped — only its tracking state
+   * updates — so a tick can never pollute the visible list of another
+   * search / filter dimension. Write ops keep the insert semantics. */
+  upsertAsset: (asset: PcAssetDto, opts?: { fromPoll?: boolean, replaceOnly?: boolean }) => void
   /** Drop one asset from the local active list. */
   removeAsset: (assetId: string) => void
   /**
@@ -762,6 +766,12 @@ export interface UseProjectAssetsResult {
    * uses this to say 「准备超时」 instead of an eternal 「正在准备」.
    */
   timedOutIds: ReadonlySet<string>
+  /** F4 review fix: per tracked row the FIRST-SEEN deadline floor (epoch ms)
+   * the hook judges it against — the AssetRow countdown quotes the same
+   * effective deadline (max(createdAt-based, floor)) so a locally-fast clock
+   * cannot show a countdown that expired before the hook would ever mark it.
+   * Absent = the row is untracked; the plain `prepDeadlineAt` formula rules. */
+  prepDeadlineFloors: ReadonlyMap<string, number>
   /** The timeout exit: re-arm THIS asset's poll now and clear its flag. */
   recheckAsset: (assetId: string) => void
   refreshTrash: () => Promise<void>
@@ -1079,21 +1089,34 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
    * case — ONE hook-level tracker follows every still-processing row and
    * each tick issues a single `pcListAssets({ view:'active',
    * processing:'processing', limit:100 })` whose rows fold back through
-   * `upsertAsset(row, { fromPoll: true })` (the pollTouched compensation
-   * stamp included). Ids tracked but missing from the answer get ONE
+   * `upsertAsset(row, { fromPoll, replaceOnly })` (F1 review fix: replace in
+   * place ONLY — off-page answer rows never enter the visible list or its
+   * cache; the pollTouched compensation stamp is included). The tracked set
+   * itself converges to the displayed page's processing rows on every list
+   * landing (F1). Ids tracked but missing from the answer get ONE
    * `pcGetAsset` each (`pc_not_found` → removeAsset); when the answer
    * overflows (nextCursor — more than 100 processing rows), the ids beyond
-   * the page keep the legacy per-asset chains. Backoff stays 1s→8s; a failed
-   * tick is swallowed (an observation, never a surfaced error) unless it
-   * classifies signinRequired/forbidden — either verdict stops the tracker.
-   * The 「准备超时」 budget is now each row's OWN deadline
-   * (`prepDeadlineAt`: createdAt + expectedParsingSeconds + 15s).
+   * the page keep the legacy per-asset chains (F2: signin/forbidden stop
+   * them too, a transient failure retries within the deadline floor, and a
+   * covered id never keeps a chain once the overflow lifts). F7 review fix:
+   * the healthy tick cadence climbs 1s→2s→4s→8s and holds the ceiling (a
+   * tracked-set change restarts it); a failed tick is observed, swallowed
+   * (never a surfaced error) and backs off one step, unless it classifies
+   * signinRequired/forbidden — either verdict stops the tracker.
+   * The 「准备超时」 budget is each row's OWN deadline (`prepDeadlineAt`:
+   * createdAt + expectedParsingSeconds + 15s), floored by the first-seen
+   * instant (F4 review fix: a locally-fast clock never marks a freshly
+   * tracked row 超时 on sight).
    */
 
-  const pollTrackerRef = React.useRef<{ timer: number | null; attempts: number; token: number; ids: Set<string> }>({
+  const pollTrackerRef = React.useRef<{ timer: number | null; attempts: number; token: number; inFlight: boolean; ids: Set<string> }>({
     timer: null,
     attempts: 0,
     token: 0,
+    // F8 review fix (guard): true while a batch tick's wire call is in
+    // flight — scheduleBatchTick must not arm a second tick (nor may the
+    // folds' own scheduleBatchTick calls) until the run settles.
+    inFlight: false,
     ids: new Set(),
   })
   /** Legacy per-asset chains: only the >100 overflow ids and poll continuations
@@ -1102,6 +1125,31 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   /** recheckAsset's fresh grace per asset (Q4): an overdue row the user just
    * re-checked is not re-marked 超时 until the grace window runs out. */
   const recheckGraceRef = React.useRef<Map<string, number>>(new Map())
+  /** F4 review fix (时钟偏移防护): the instant each row FIRST entered the
+   * tracked set. The deadline a tracked row is judged against is
+   * max(createdAt-based, firstSeen + budget + grace) — a local clock running
+   * ahead of the server's must never read a freshly-tracked row as instantly
+   * overdue, and a slow one only postpones the marking (harmless). */
+  const firstSeenAtRef = React.useRef<Map<string, number>>(new Map())
+  /** The display-side mirror of the first-seen floors (the AssetRow countdown
+   * quotes the same effective deadline the hook judges by). State so the
+   * badge re-renders when a floor first applies; copy-on-write like
+   * timedOutIds. */
+  const [prepDeadlineFloors, setPrepDeadlineFloors] = React.useState<ReadonlyMap<string, number>>(() => new Map<string, number>())
+  /** F4: the first-seen deadline floor for one tracked id (null = never
+   * tracked): `firstSeenAt + budget + grace` — the row can never be judged
+   * (or displayed as) overdue BEFORE this instant, whatever the local clock
+   * says about the server-stamped createdAt. */
+  const firstSeenFloorAt = (assetId: string): number | null => {
+    const firstSeen = firstSeenAtRef.current.get(assetId)
+    if (firstSeen === undefined) return null
+    const expected = typeof expectedParsingRef.current === 'number'
+      && Number.isFinite(expectedParsingRef.current)
+      && expectedParsingRef.current > 0
+      ? expectedParsingRef.current
+      : PC_POLL_DEFAULT_PARSING_SECONDS
+    return firstSeen + expected * 1000 + PC_POLL_GRACE_MS
+  }
 
   const stopPolling = React.useCallback((assetId: string) => {
     const entry = pollersRef.current.get(assetId)
@@ -1112,10 +1160,21 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     pollTokensRef.current.delete(assetId)
   }, [])
 
-  /** Drops one id from every poll bookkeeping (tracker set, grace, chain). */
+  /** Drops one id from every poll bookkeeping (tracker set, grace, first-seen
+   * floor, legacy chain) and restarts the healthy-tick cadence (F7: a
+   * tracked-set change restarts the ladder at 1s). */
   const untrackAsset = React.useCallback((assetId: string) => {
     pollTrackerRef.current.ids.delete(assetId)
+    pollTrackerRef.current.attempts = 0
     recheckGraceRef.current.delete(assetId)
+    if (firstSeenAtRef.current.delete(assetId)) {
+      setPrepDeadlineFloors((prev) => {
+        if (!prev.has(assetId)) return prev
+        const next = new Map(prev)
+        next.delete(assetId)
+        return next
+      })
+    }
   }, [])
 
   const stopAllPolling = React.useCallback(() => {
@@ -1127,11 +1186,34 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     // The token bump invalidates any in-flight batch tick / reconcile.
     tracker.token += 1
     tracker.attempts = 0
+    tracker.inFlight = false
     tracker.ids.clear()
     for (const entry of pollersRef.current.values()) window.clearTimeout(entry.timer)
     pollersRef.current.clear()
     recheckGraceRef.current.clear()
+    firstSeenAtRef.current.clear()
     pollTokensRef.current.clear()
+    setPrepDeadlineFloors((prev) => (prev.size === 0 ? prev : new Map<string, number>()))
+  }, [])
+
+  /** F1/F4/F7: adds an id to the batch tracker. A NEWLY tracked id records
+   * its first-seen instant (the deadline floor) and restarts the healthy-tick
+   * cadence; an already-tracked id changes nothing — the steady-state folds
+   * of a tick must not keep the ladder pinned at 1s. */
+  const trackAsset = React.useCallback((assetId: string) => {
+    const tracker = pollTrackerRef.current
+    if (tracker.ids.has(assetId)) return
+    tracker.ids.add(assetId)
+    tracker.attempts = 0
+    firstSeenAtRef.current.set(assetId, Date.now())
+    const floor = firstSeenFloorAt(assetId)
+    if (floor !== null) {
+      setPrepDeadlineFloors((prev) => {
+        const next = new Map(prev)
+        next.set(assetId, floor)
+        return next
+      })
+    }
   }, [])
 
   // Property holders so the poll bodies can recurse and reach the fetch
@@ -1142,16 +1224,24 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   })
   const batchTickRef = React.useRef<{ run: () => Promise<void> }>({ run: async () => {} })
 
-  /** POO-384 U6a: past the row's own deadline, or an unspent recheck grace. */
+  /** POO-384 U6a: past the row's own deadline, or an unspent recheck grace.
+   * F4: for a TRACKED row the deadline also has the first-seen floor — a
+   * locally-fast clock must not mark a freshly-tracked row 超时 on sight. An
+   * UNTRACKED row (rejected at registration) has no floor, so the
+   * seen-already-overdue semantics are unchanged. */
   const isAssetOverdue = React.useCallback((assetId: string, createdAtIso: string, now: number): boolean => {
     const grace = recheckGraceRef.current.get(assetId) ?? 0
-    return now > Math.max(prepDeadlineAt(createdAtIso, expectedParsingRef.current), grace)
+    const floor = firstSeenFloorAt(assetId) ?? 0
+    return now > Math.max(prepDeadlineAt(createdAtIso, expectedParsingRef.current), floor, grace)
   }, [])
 
-  /** Arms the single batch tick (1s doubling to 8s across failed ticks). */
+  /** Arms the single batch tick (F7 review fix: the healthy tick cadence
+   * climbs 1s→2s→4s→8s and STAYS at the 8s ceiling; each failed tick also
+   * advances one step; a tracked-set change restarts the ladder at 1s).
+   * F8 review fix (guard): never arms while a tick is in flight. */
   const scheduleBatchTick = React.useCallback(() => {
     const tracker = pollTrackerRef.current
-    if (tracker.timer !== null) return
+    if (tracker.timer !== null || tracker.inFlight) return
     if (!activeRef.current || !scopeRef.current) return
     if (tracker.ids.size === 0) return
     const delay = Math.min(PC_POLL_BASE_MS * 2 ** Math.min(tracker.attempts, 4), PC_POLL_MAX_MS)
@@ -1173,7 +1263,12 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   /** Tracks every still-processing row the lists just landed. A row already
    * past its per-asset deadline (Q4: 首次见到已超期) is marked 超时 straight
-   * away and never polled; a row that left processing drops out entirely. */
+   * away and never polled; a row that left processing drops out entirely.
+   * F1 review fix: after registering, the tracked set CONVERGES to the
+   * currently displayed page's processing rows — an id the page no longer
+   * shows (a search / filter dimension moved it out) leaves the set together
+   * with its legacy chain and recheck grace, so a tick can never write a
+   * verdict for an off-page row back into the visible list or its cache. */
   const ensurePolling = React.useCallback((assets: readonly PcAssetDto[]) => {
     if (!activeRef.current || !scopeRef.current) return
     const now = Date.now()
@@ -1190,10 +1285,46 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
         stopPolling(asset.id)
         continue
       }
-      tracker.ids.add(asset.id)
+      trackAsset(asset.id)
+    }
+    const pageRows = pageRef.current?.assets
+    if (pageRows) {
+      const pageProcessingIds = new Set<string>()
+      for (const row of pageRows) {
+        if (row.current.processing === 'processing') pageProcessingIds.add(row.id)
+      }
+      for (const id of [...tracker.ids]) {
+        if (!pageProcessingIds.has(id)) {
+          untrackAsset(id)
+          stopPolling(id)
+        }
+      }
     }
     scheduleBatchTick()
-  }, [isAssetOverdue, markTimedOut, scheduleBatchTick, stopPolling, untrackAsset])
+  }, [isAssetOverdue, markTimedOut, scheduleBatchTick, stopPolling, trackAsset, untrackAsset])
+
+  /** The tracker bookkeeping a poll verdict ALWAYS runs (whatever the display
+   * path does with the row): a terminal verdict leaves the tracker and clears
+   * its timeout face, an overdue one is marked 超时 straight away and never
+   * polled, a still-processing one joins the batch tracker's next tick.
+   * F1 review fix: this is the ONLY effect an off-page row's fold has — no
+   * display write, no cache write. */
+  const absorbPollTracking = React.useCallback((asset: PcAssetDto) => {
+    if (asset.current.processing !== 'processing') {
+      clearTimedOut(asset.id)
+      untrackAsset(asset.id)
+      stopPolling(asset.id)
+      return
+    }
+    if (isAssetOverdue(asset.id, asset.current.createdAt, Date.now())) {
+      stopPolling(asset.id)
+      untrackAsset(asset.id)
+      markTimedOut(asset.id)
+      return
+    }
+    trackAsset(asset.id)
+    scheduleBatchTick()
+  }, [clearTimedOut, untrackAsset, stopPolling, isAssetOverdue, markTimedOut, trackAsset, scheduleBatchTick])
 
   /* ---------------- fetch chains ---------------- */
 
@@ -1303,8 +1434,10 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
           setStaleError(null)
           clearValidatingOwned(validatingToken)
           listReadyRef.current = true
-          // The authoritative page landed (byte-identical): every processing
-          // row re-arms with a fresh budget and timeout faces clear.
+          // The authoritative page landed (byte-identical): the tracked set
+          // converges to the page's processing rows and the timeout faces
+          // clear — already-tracked rows keep their first-seen deadline
+          // floors (F4), so a landing never shortens a running wait.
           setTimedOutIds(() => new Set())
           ensurePolling(prevEntry.page.assets)
         } else {
@@ -1511,9 +1644,20 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     if (opts?.scheduleRevalidate !== false) scheduleMutationRevalidate()
   }, [commitPage, scheduleMutationRevalidate])
 
-  const upsertAsset = React.useCallback((asset: PcAssetDto, opts?: { fromPoll?: boolean }) => {
+  /**
+   * Fold one asset into the list. Write ops (upload / replace / confirm —
+   * ProjectFileLibrary) keep the INSERT semantics: a fresh upload's row is
+   * new to the page and must appear. The poll paths (batch tick folds, the
+   * per-asset reconciles, the legacy chains) pass `replaceOnly` — F1 review
+   * fix: they REPLACE in place only, so a row the displayed page does not
+   * carry (it lives under another search / filter dimension) is never
+   * inserted into the visible list or its cache entry; such a fold updates
+   * just the row's tracking state (`absorbPollTracking` below).
+   */
+  const upsertAsset = React.useCallback((asset: PcAssetDto, opts?: { fromPoll?: boolean, replaceOnly?: boolean }) => {
     mutateLocalAsset((prev) => {
       const exists = prev.assets.some((candidate) => candidate.id === asset.id)
+      if (!exists && opts?.replaceOnly === true) return null
       return {
         ...prev,
         assets: exists
@@ -1521,26 +1665,8 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
           : [asset, ...prev.assets],
       }
     }, { scheduleRevalidate: opts?.fromPoll !== true, fromPoll: opts?.fromPoll === true })
-    // A row that left processing (any terminal state) is no longer timed out —
-    // whether the answer came from a poll, a recheck or a fresh list.
-    if (asset.current.processing !== 'processing') {
-      clearTimedOut(asset.id)
-      untrackAsset(asset.id)
-      stopPolling(asset.id)
-      return
-    }
-    // Still processing (POO-384 U6a): overdue rows are marked 超时 straight
-    // away and never polled (首次见到已超期不再轮询); the rest join the
-    // batch tracker's next tick.
-    if (isAssetOverdue(asset.id, asset.current.createdAt, Date.now())) {
-      stopPolling(asset.id)
-      untrackAsset(asset.id)
-      markTimedOut(asset.id)
-      return
-    }
-    pollTrackerRef.current.ids.add(asset.id)
-    scheduleBatchTick()
-  }, [mutateLocalAsset, clearTimedOut, untrackAsset, stopPolling, isAssetOverdue, markTimedOut, scheduleBatchTick])
+    absorbPollTracking(asset)
+  }, [mutateLocalAsset, absorbPollTracking])
 
   /** Drop one asset from the local active list. */
   const removeAsset = React.useCallback((assetId: string) => {
@@ -1554,16 +1680,18 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   /**
    * One reconciling `pcGetAsset` for a tracked id the batch answer no longer
-   * carries: `pc_not_found` → removeAsset, a landed verdict folds through
-   * upsertAsset ({ fromPoll: true }), a failed lookup is swallowed — not a
-   * verdict; the id stays tracked and the next tick re-lists it. Reached
-   * through a property holder (the file's discipline) so the batch tick and
-   * the recheck exit share it without a circular useCallback dependency.
+   * carries: `pc_not_found` → removeAsset (display page rows only — F1), a
+   * landed verdict folds through upsertAsset ({ fromPoll, replaceOnly }),
+   * a failed lookup is swallowed — not a verdict (A7: but it still respects
+   * the row's own deadline, see below); the id stays tracked and the next
+   * tick re-lists it. Reached through a property holder (the file's
+   * discipline) so the batch tick and the recheck exit share it without a
+   * circular useCallback dependency.
    */
-  const reconcileRef = React.useRef<{ run: (assetId: string, atScope: PcScope, listToken: number) => Promise<void> }>({
+  const reconcileRef = React.useRef<{ run: (assetId: string, atScope: PcScope) => Promise<void> }>({
     run: async () => {},
   })
-  const reconcileTrackedAsset = async (assetId: string, atScope: PcScope, listToken: number) => {
+  const reconcileTrackedAsset = async (assetId: string, atScope: PcScope) => {
     const token = (pollTokensRef.current.get(assetId) ?? 0) + 1
     pollTokensRef.current.set(assetId, token)
     let next: PcAssetDto | null = null
@@ -1579,22 +1707,41 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     } catch (error) {
       // The asset vanished: terminal. Anything else (transport blip,
       // transient 5xx) is not a verdict — stay tracked, never surface.
+      // A7 review fix: the swallow must not outrun the row's own deadline
+      // either — judge by the DISPLAYED row's createdAt; past it, mark 超时
+      // and retire the bookkeeping instead of silently re-listing forever.
       gone = isPcError(error, 'pc_not_found')
-      if (!gone) return
+      if (!gone) {
+        const pageRow = pageRef.current?.assets.find((candidate) => candidate.id === assetId)
+        if (pageRow && isAssetOverdue(assetId, pageRow.current.createdAt, Date.now())) {
+          stopPolling(assetId)
+          untrackAsset(assetId)
+          markTimedOut(assetId)
+        }
+        return
+      }
     }
     // Stale only when THIS asset's chain was superseded (re-armed, removed,
-    // the batch moved on, or the scope/deactivation cleared it) — never
-    // because a sibling reconciled in the same tick (review R-2). P1-2
+    // or the scope/deactivation cleared it) — never because a sibling
+    // reconciled in the same tick (review R-2). A5 review fix: the judgment
+    // is per-asset token ONLY — the batch tracker's shared token moves with
+    // every tick and must not invalidate a sibling's reconcile. P1-2
     // (FIX4): the scope is compared by value.
     if (pollTokensRef.current.get(assetId) !== token
-      || listToken !== pollTrackerRef.current.token
       || pcScopeKey(scopeRef.current) !== pcScopeKey(atScope)
       || !activeRef.current) return
     if (gone) {
-      removeAsset(assetId)
+      if (pageRef.current?.assets.some((candidate) => candidate.id === assetId)) {
+        removeAsset(assetId)
+      } else {
+        // F1: the row is not on the displayed page — bookkeeping only, no
+        // list/cache write, no revalidate.
+        stopPolling(assetId)
+        untrackAsset(assetId)
+      }
       return
     }
-    if (next) upsertAsset(next, { fromPoll: true })
+    if (next) upsertAsset(next, { fromPoll: true, replaceOnly: true })
   }
   reconcileRef.current.run = reconcileTrackedAsset
 
@@ -1618,10 +1765,25 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
       next = result.asset
     } catch (error) {
       // The asset vanished mid-poll: terminal, nothing to keep waiting for.
-      // Anything else (transport blip, transient 5xx) is a retryable tick, not
-      // a verdict — the deadline below still bounds it (review R-2).
       gone = isPcError(error, 'pc_not_found')
-      if (!gone) next = null
+      if (!gone) {
+        // F2 review fix: the chain observes the same verdicts as the batch
+        // tracker — a signinRequired failure marks the first-class state and
+        // stops the polls; a forbidden one stops silently. Neither is
+        // retryable from here.
+        const code = readRpcErrorCode(error)
+        const failureClass = classifyProjectFailure(error, 'pc', code).class
+        if (failureClass === 'signinRequired') {
+          markProjectSigninRequired(capabilitiesKeyOf(currentScope))
+          stopAllPolling()
+          return
+        }
+        if (failureClass === 'forbidden') {
+          stopAllPolling()
+          return
+        }
+        next = null
+      }
     }
     // P1-2 (FIX4): the scope is compared by value, so a parent re-render that
     // rebuilt the scope object never orphans a poll answer.
@@ -1633,17 +1795,35 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
       untrackAsset(assetId)
       return
     }
-    if (next) upsertAsset(next, { fromPoll: true })
+    if (next) upsertAsset(next, { fromPoll: true, replaceOnly: true })
     if (next && PC_POLL_TERMINAL_STATES.has(next.current.processing)) {
       stopPolling(assetId)
       return
     }
-    if (!next || isAssetOverdue(assetId, next.current.createdAt, Date.now())) {
-      // Deadline spent without a verdict: stop the silent wait, but say so —
-      // the row's badge becomes 「超时」 with the recheck exit.
+    if (next && isAssetOverdue(assetId, next.current.createdAt, Date.now())) {
+      // A successful read past the row's own deadline: the budget is spent —
+      // stop the silent wait, but say so. The row's badge becomes 「超时」
+      // with the recheck exit.
       stopPolling(assetId)
       untrackAsset(assetId)
       markTimedOut(assetId)
+      return
+    }
+    if (!next) {
+      // F2 review fix (baseline restored): a transient (non-404) RPC failure
+      // is a retryable tick, not a verdict — the chain keeps going on its own
+      // attempts/backoff, bounded by the row's deadline floor (first seen +
+      // budget + grace, the same bound a tracked row is judged by). Past it
+      // the wait ends in the explicit 超时 face instead of retrying forever.
+      if (!firstSeenAtRef.current.has(assetId)) firstSeenAtRef.current.set(assetId, Date.now())
+      if (Date.now() > (firstSeenFloorAt(assetId) ?? 0)) {
+        stopPolling(assetId)
+        untrackAsset(assetId)
+        markTimedOut(assetId)
+        return
+      }
+      const retryDelay = Math.min(PC_POLL_BASE_MS * 2 ** Math.min(attempts, 4), PC_POLL_MAX_MS)
+      schedulePoll(assetId, retryDelay, attempts + 1)
       return
     }
     const delay = Math.min(PC_POLL_BASE_MS * 2 ** Math.min(attempts, 4), PC_POLL_MAX_MS)
@@ -1652,13 +1832,19 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   /**
    * POO-384 U6a — the batch tick. One `pcListAssets(processing, limit:100)`
-   * per tick folds every answered row back through upsertAsset (fromPoll —
-   * the pollTouched compensation stays intact). A tracked id missing from
-   * the answer reconciles once (`pcGetAsset`, `pc_not_found` → removeAsset);
-   * with the answer overflowing (nextCursor = >100 processing rows) the
-   * uncovered ids keep their legacy chains instead. A tick failure is
-   * swallowed and backed off; signinRequired (marking the first-class state)
-   * or forbidden stops the tracker.
+   * per tick folds every answered row back through upsertAsset
+   * ({ fromPoll, replaceOnly } — F1 review fix: the fold REPLACES in place
+   * only, so an answer row the displayed page does not carry never enters
+   * the visible list or its cache; the pollTouched compensation stays
+   * intact). A tracked id missing from the answer reconciles once
+   * (`pcGetAsset`, `pc_not_found` → removeAsset); with the answer overflowing
+   * (nextCursor = >100 processing rows) the uncovered ids keep their legacy
+   * chains instead — F2 review fix: once the overflow lifts, an id the
+   * answer covers drops its leftover chain (no double polling). F7 review
+   * fix: a HEALTHY tick advances the cadence one step (1s→2s→4s→8s ceiling);
+   * a tracked-set change restarts the ladder. A tick failure is observed
+   * (F8), swallowed and backed off; signinRequired (marking the first-class
+   * state) or forbidden stops the tracker.
    */
   batchTickRef.current.run = async () => {
     const tracker = pollTrackerRef.current
@@ -1673,58 +1859,74 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     }
     const token = ++tracker.token
     const tracked = [...tracker.ids]
-    let response: PcAssetListResponse
+    tracker.inFlight = true
+    let rearm = false
     try {
-      response = await window.electronAPI.pcListAssets({
-        workspaceId: currentScope.workspaceId,
-        productSpaceId: currentScope.productSpaceId,
-        projectId: currentScope.projectId,
-        view: 'active',
-        processing: 'processing',
-        limit: PC_LIST_LIMIT_MAX,
-      })
-    } catch (error) {
+      let response: PcAssetListResponse
+      try {
+        response = await window.electronAPI.pcListAssets({
+          workspaceId: currentScope.workspaceId,
+          productSpaceId: currentScope.productSpaceId,
+          projectId: currentScope.projectId,
+          view: 'active',
+          processing: 'processing',
+          limit: PC_LIST_LIMIT_MAX,
+        })
+      } catch (error) {
+        if (token !== tracker.token
+          || pcScopeKey(scopeRef.current) !== pcScopeKey(currentScope)
+          || !activeRef.current) return
+        const code = readRpcErrorCode(error)
+        const failureClass = classifyProjectFailure(error, 'pc', code).class
+        if (failureClass === 'signinRequired') {
+          markProjectSigninRequired(capabilitiesKeyOf(currentScope))
+          stopAllPolling()
+          return
+        }
+        if (failureClass === 'forbidden') {
+          stopAllPolling()
+          return
+        }
+        // Swallowed — but observed (F8 review fix): a persistent batch-tick
+        // outage leaves a console trail, never a banner or toast.
+        console.warn(`[pc-poll] batch tick failed: ${error instanceof Error ? error.message : String(error)}`)
+        tracker.attempts += 1
+        rearm = true
+        return
+      }
       if (token !== tracker.token
         || pcScopeKey(scopeRef.current) !== pcScopeKey(currentScope)
         || !activeRef.current) return
-      const code = readRpcErrorCode(error)
-      const failureClass = classifyProjectFailure(error, 'pc', code).class
-      if (failureClass === 'signinRequired') {
-        markProjectSigninRequired(capabilitiesKeyOf(currentScope))
-        stopAllPolling()
-        return
-      }
-      if (failureClass === 'forbidden') {
-        stopAllPolling()
-        return
-      }
-      // Swallowed: back off and try again — no banner, no toast.
+      // F7 review fix: a healthy tick ADVANCES the ladder one step (the
+      // answer said "nothing new either way"); a fold that adds or removes a
+      // tracked id restarts it (trackAsset / untrackAsset reset attempts).
       tracker.attempts += 1
-      scheduleBatchTick()
-      return
-    }
-    if (token !== tracker.token
-      || pcScopeKey(scopeRef.current) !== pcScopeKey(currentScope)
-      || !activeRef.current) return
-    tracker.attempts = 0
-    const answerIds = new Set<string>()
-    for (const row of response.assets) {
-      answerIds.add(row.id)
-      upsertAsset(row, { fromPoll: true })
-    }
-    const overflow = Boolean(response.nextCursor)
-    for (const id of tracked) {
-      if (!tracker.ids.has(id)) continue // resolved by one of the folds above
-      if (answerIds.has(id)) continue // still processing per the answer
-      if (overflow) {
-        // >100 processing rows: the ids beyond the 100-row page keep the
-        // legacy per-asset chains (已定案 Q12).
-        if (!pollersRef.current.has(id)) schedulePoll(id, PC_POLL_BASE_MS, 0)
-      } else {
-        void reconcileTrackedAsset(id, currentScope, token)
+      const overflow = Boolean(response.nextCursor)
+      const answerIds = new Set<string>()
+      for (const row of response.assets) {
+        answerIds.add(row.id)
+        upsertAsset(row, { fromPoll: true, replaceOnly: true })
+        // F2 review fix (mutex): a tracked id the batch answer just covered
+        // must not keep a private legacy chain left over from a previous
+        // >100 answer — the fold owns its verdicts now.
+        if (tracker.ids.has(row.id)) stopPolling(row.id)
       }
+      for (const id of tracked) {
+        if (!tracker.ids.has(id)) continue // resolved by one of the folds above
+        if (answerIds.has(id)) continue // still processing per the answer
+        if (overflow) {
+          // >100 processing rows: the ids beyond the 100-row page keep the
+          // legacy per-asset chains (已定案 Q12).
+          if (!pollersRef.current.has(id)) schedulePoll(id, PC_POLL_BASE_MS, 0)
+        } else {
+          void reconcileTrackedAsset(id, currentScope)
+        }
+      }
+      rearm = true
+    } finally {
+      tracker.inFlight = false
+      if (rearm) scheduleBatchTick()
     }
-    scheduleBatchTick()
   }
 
   /** The timeout exit: re-fetch THIS asset now and grant a fresh 15s grace
@@ -1734,10 +1936,10 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     recheckGraceRef.current.set(assetId, Date.now() + PC_POLL_GRACE_MS)
     const currentScope = scopeRef.current
     if (!currentScope || !activeRef.current) return
-    void reconcileRef.current.run(assetId, currentScope, pollTrackerRef.current.token)
-    pollTrackerRef.current.ids.add(assetId)
+    void reconcileRef.current.run(assetId, currentScope)
+    trackAsset(assetId)
     scheduleBatchTick()
-  }, [clearTimedOut, scheduleBatchTick])
+  }, [clearTimedOut, scheduleBatchTick, trackAsset])
 
   const refreshCapabilities = sharedCapabilities.refetchCapabilities
   const refetchCapabilities = sharedCapabilities.refetchCapabilities
@@ -1819,9 +2021,26 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   // POO-384 U9 (Q12): a resume signal (window focus / tab visible, throttled)
   // re-runs the SAME body — the cached page is adopted in the same frame and
   // one quiet background revalidation follows (never a blanking reload).
+  // F5 review fix: a genuine resume with the committed key ALREADY displayed
+  // and rows on screen skips the full refresh — it rides ONE quiet background
+  // revalidation instead, so a multi-page list is never truncated back to
+  // page 1 (F9 applies) and capabilities are not force-refetched (the 60s
+  // shared cache stays authoritative); the mount / re-activation / scope
+  // paths keep the full refresh (its no-rows branch owns the forced
+  // capabilities read).
+  const lastResumeSignalRef = React.useRef(0)
   React.useEffect(() => {
     if (!isActive) {
       stopAllPolling()
+      return
+    }
+    const resumed = resumeSignal !== lastResumeSignalRef.current
+    lastResumeSignalRef.current = resumeSignal
+    const key = currentKeyRef.current
+    if (resumed && key !== null
+      && displayedKeyRef.current === key
+      && (pageRef.current?.assets.length ?? 0) > 0) {
+      revalidateActiveRef.current.run(key)
       return
     }
     listReadyRef.current = false
@@ -1896,7 +2115,15 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
         setErrorKey(projectContextErrorKey(next.error))
         return
       }
-      const merged = [...current.assets, ...next.response.assets]
+      // F1 review fix (defensive): merge by id — a row a poll write-back (or
+      // the server's own paging) already delivered never duplicates in the
+      // loaded pages.
+      const seen = new Set<string>(current.assets.map(assetIdOf))
+      const merged = [...current.assets, ...next.response.assets.filter((row) => {
+        if (seen.has(row.id)) return false
+        seen.add(row.id)
+        return true
+      })]
       const newPage: PcAssetListResponse = { ...next.response, assets: merged }
       commitPage(newPage)
       writeListCacheEntry(ASSET_LIST_CACHE, key, newPage, (p) => p.assets, true)
@@ -2117,6 +2344,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     upsertAsset,
     removeAsset,
     timedOutIds,
+    prepDeadlineFloors,
     recheckAsset,
     refreshTrash,
     loadMoreTrash,

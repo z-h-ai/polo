@@ -760,5 +760,49 @@ describe('createProjectContextToolFacade — search unindexedCount (POO-384 U6b)
     expect(result.degraded).toBe(false)
     expect(result.hits).toHaveLength(1)
     expect('unindexedCount' in result).toBe(false)
+
+    // F6: the failure is NEGATIVELY cached for 30s — the second search omits
+    // the field without paying another scan attempt.
+    const second = await facade!.search({ query: 'other', scope: 'files' })
+    expect('unindexedCount' in second).toBe(false)
+  })
+
+  it('a slow unindexed count is abandoned past the 3s budget — the field is omitted and the search answers normally (F6)', async () => {
+    setProjectContextAdminForTests({
+      search: async () => ({
+        degraded: false,
+        scope: 'files',
+        hits: [{ kind: 'asset' as const, layer: 'fact' as const, assetId: 'asset-1', version: 2, name: '定稿.md', snippet: 'x', score: 1 }],
+      }),
+      // A list wire that never answers: exactly the hung-listing shape the
+      // budget race exists for.
+      listAssets: () => new Promise(() => {}),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    expect(facade).not.toBeNull()
+
+    const startedAt = Date.now()
+    const result = await facade!.search({ query: 'anything', scope: 'files' })
+    const elapsed = Date.now() - startedAt
+    // The search answered normally (never degraded), the field is omitted,
+    // and the whole call cost the ~3s budget — not an indefinite hang.
+    expect(result.degraded).toBe(false)
+    expect(result.hits).toHaveLength(1)
+    expect('unindexedCount' in result).toBe(false)
+    expect(elapsed).toBeGreaterThanOrEqual(2_800)
+    expect(elapsed).toBeLessThan(5_000)
+
+    // The timeout's 30s negative cache: the next search omits the field
+    // immediately — it does not pay the budget a second time.
+    const secondStartedAt = Date.now()
+    const second = await facade!.search({ query: 'other', scope: 'files' })
+    expect('unindexedCount' in second).toBe(false)
+    expect(second.degraded).toBe(false)
+    expect(Date.now() - secondStartedAt).toBeLessThan(2_000)
   })
 })

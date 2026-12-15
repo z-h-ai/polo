@@ -239,6 +239,42 @@ describe('POO-384 U6a: the per-asset 处理中 badge faces', () => {
     expect(badge.textContent).toBe('Processing — large files can take a few minutes')
   })
 
+  it('prepTimedOut is reachable WITHOUT capabilities parsing (F3: the timeout face never hides behind processingUnknown)', () => {
+    // The hook marked the row timed out while no parsing block was available:
+    // the deadline quotes the 300s default budget → ~10 minutes old row is
+    // minutes OVER it. Before the F3 fix the unknown-early-return hid this
+    // face and the recheck exit was unreachable.
+    const createdAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    renderRow({
+      asset: asset({ id: 'a-out-noparse', current: { ...asset({ id: 'a-out-noparse' }).current, processing: 'processing', createdAt } }),
+      prepTimedOut: true,
+      onRecheck: () => {},
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-out-noparse')
+    expect(badge.textContent).toMatch(/^Processing is past the expected \d+ minute\(s\) — click to retry$/)
+    expect(badge.textContent).not.toContain('{{')
+    // The recheck exit rides the timeout face.
+    expect(badge.getAttribute('data-recheckable')).toBe('true')
+  })
+
+  it('the first-seen deadline floor (deadlineFloorAt) lifts the countdown (F4: no expired countdown on a fast clock)', () => {
+    // A row first tracked NOW with a 300s budget: its floor deadline is a
+    // full budget+grace away even though the server-stamped createdAt reads
+    // long past — the countdown must show minutes remaining, not an expired
+    // face.
+    const createdAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    renderRow({
+      asset: asset({ id: 'a-floor', current: { ...asset({ id: 'a-floor' }).current, processing: 'processing', createdAt } }),
+      expectedParsingSeconds: 300,
+      deadlineFloorAt: Date.now() + 300_000 + 15_000,
+      onPreview: () => {},
+    })
+    const badge = screen.getByTestId('pc-asset-status-a-floor')
+    expect(badge.textContent).toMatch(/^Processing, about \d+ minutes? remaining$/)
+    expect(badge.textContent).not.toContain('{{')
+  })
+
   it('past the deadline (prepTimedOut) quotes the minutes OVER it, and the badge becomes the recheck exit', async () => {
     // Deadline = createdAt + 300s default + 15s grace → ~285s ago → 5 minutes over.
     const createdAt = new Date(Date.now() - 10 * 60_000).toISOString()

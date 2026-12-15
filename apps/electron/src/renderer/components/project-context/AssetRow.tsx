@@ -2,7 +2,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
-import { isTextClassFile } from '@polo-ai/shared/protocol'
+import { fileExtensionOf, isTextClassFile } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
 import { isPreviewableFileName } from '@polo-ai/ui'
 import {
@@ -51,25 +51,29 @@ const BADGE_SECONDS_WINDOW_MS = 120_000
  * ≤120s remaining counts seconds, above it minutes, the 「可能需要几分钟」
  * face when the parsing block is absent, and 「超时」 (minutes OVER the
  * deadline) only when the hook has marked the row timed out — the recheck
- * grace keeps the countdown honest in between.
+ * grace keeps the countdown honest in between. F3 review fix: the timed-out
+ * marking is judged BEFORE the no-parsing early return, so the 超时 face
+ * (and its recheck exit) stays reachable without a capabilities parsing
+ * block — the minutes then quote the 300s default budget. F4 review fix:
+ * `deadlineFloorAt` (the hook's first-seen floor) lifts the effective
+ * deadline so a locally-fast clock cannot show a countdown that the hook
+ * would never have marked expired.
  */
 export interface AssetStatusBadgeOptions {
   expectedParsingSeconds?: number | null
   /** The hook's timed-out marking (timedOutIds) — the authority for the
    * 超时 face; the minutes it quotes come from the row's own deadline. */
   prepTimedOut?: boolean
+  /** F4 review fix: the hook's first-seen deadline floor for THIS row
+   * (prepDeadlineFloors.get(id)) — the effective deadline is
+   * max(prepDeadlineAt(createdAt), floor). */
+  deadlineFloorAt?: number | null
   /** POO-384 U6b: capabilities.parsing.storeOnly — a format ON the list
    * names itself in the 仅存储 hint; an unknown extension (or a missing
    * parsing block) degrades to `storeOnlyHintUnknown`. */
   storeOnlyFormats?: readonly string[] | null
   /** Test seam: the clock the countdown reads (defaults to Date.now()). */
   now?: number
-}
-
-/** The bare lowercased extension of a file name, or '' when it has none. */
-function storeOnlyFormatOf(name: string): string {
-  const dot = name.lastIndexOf('.')
-  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : ''
 }
 
 /** POO-261: only the states that need attention render a badge — 处理中 /
@@ -80,16 +84,23 @@ export function assetStatusBadge(asset: PcAssetDto, t: (key: string, options?: R
     case 'processing': {
       const className = 'bg-info/12 text-info-text'
       const seconds = options?.expectedParsingSeconds
-      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
-        return { label: t('projectContext.status.processingUnknown'), className }
-      }
-      const remainingMs = prepDeadlineAt(asset.current.createdAt, seconds) - (options?.now ?? Date.now())
+      const deadlineAt = Math.max(
+        prepDeadlineAt(asset.current.createdAt, seconds),
+        options?.deadlineFloorAt ?? 0,
+      )
+      const remainingMs = deadlineAt - (options?.now ?? Date.now())
+      // F3 review fix: the timed-out face is judged FIRST — a hook-marked
+      // 超时 must never hide behind the no-parsing / inside-grace early
+      // returns (the recheck exit rides it).
       if (options?.prepTimedOut === true) {
         // 超期 (Q4): the minutes OVER the row's own deadline, at least 1.
         return {
           label: t('projectContext.status.prepTimedOut', { minutes: Math.max(1, Math.ceil(-remainingMs / 60_000)) }),
           className: 'bg-amber-500/15 text-amber-600',
         }
+      }
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+        return { label: t('projectContext.status.processingUnknown'), className }
       }
       if (remainingMs <= 0) {
         // Inside the recheck grace (hook not marking yet): the honest face
@@ -111,7 +122,11 @@ export function assetStatusBadge(asset: PcAssetDto, t: (key: string, options?: R
       // extension is on capabilities.parsing.storeOnly, and degrades to the
       // format-less copy (`storeOnlyHintUnknown`) when it is not.
       if (isTextClassFile(asset.name, asset.current.mime)) return null
-      const format = storeOnlyFormatOf(asset.name)
+      // F8 review fix: the extension reader is the SHARED one
+      // (shared/protocol/upload-mime's fileExtensionOf) — the local
+      // storeOnlyFormatOf duplicate is gone, so the 仅存储 hint and the
+      // upload path can never disagree about a name's extension.
+      const format = fileExtensionOf(asset.name)
       const knownFormat = format !== '' && (options?.storeOnlyFormats ?? []).includes(format)
       return {
         label: t('projectContext.row.storeOnly'),
@@ -188,6 +203,14 @@ export interface AssetRowProps extends AssetRowActionHandlers {
    */
   expectedParsingSeconds?: number | null
   /**
+   * F4 review fix: the hook's first-seen deadline floor for this row
+   * (`prepDeadlineFloors.get(asset.id)`) — the countdown's effective
+   * deadline is max(prepDeadlineAt(createdAt, budget), floor), so a
+   * locally-fast clock never shows an already-expired countdown for a
+   * freshly-tracked row.
+   */
+  deadlineFloorAt?: number | null
+  /**
    * POO-384 U6b: `capabilities.parsing.storeOnly` — the formats the server
    * stores without content parsing. A row's extension ON this list names
    * itself in the 仅存储 hover hint; anything else (or a missing parsing
@@ -245,6 +268,7 @@ export function AssetRow({
   busy = false,
   prepTimedOut = false,
   expectedParsingSeconds = null,
+  deadlineFloorAt = null,
   storeOnlyFormats = null,
   highlight = false,
   activeInPane = false,
@@ -262,7 +286,7 @@ export function AssetRow({
   onIndexRetry,
 }: AssetRowProps) {
   const { t } = useTranslation()
-  const status = assetStatusBadge(asset, t, { expectedParsingSeconds, prepTimedOut, storeOnlyFormats })
+  const status = assetStatusBadge(asset, t, { expectedParsingSeconds, prepTimedOut, deadlineFloorAt, storeOnlyFormats })
   // POO-304 (D10 / FP-17): the preview ITEM is offered for every previewable
   // type (image / markdown / code+HTML / text / JSON / PDF / new Office) —
   // name-based, decided BEFORE anything is fetched; archives, audio/video,
