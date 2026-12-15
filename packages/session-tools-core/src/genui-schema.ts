@@ -34,6 +34,7 @@ import {
   GenUIProgressSchema,
   GenUIStatCardSchema,
   buildGenUiComponentsArraySchema,
+  GenUIPlacementSchema,
   RENDER_UI_MAX_COMPONENTS,
 } from './tool-defs.ts';
 import { GENUI_BUILTIN_COMPONENT_DESCRIPTORS, GENUI_RENDER_UI_SCHEMA_VERSION } from './genui-catalog.ts';
@@ -71,7 +72,7 @@ function orderedTypesOf(schemas: Record<string, z.ZodObject<z.ZodRawShape>>): st
  */
 export function buildRenderUiSchemaForComponentTypes(
   types: readonly string[],
-): z.ZodObject<{ components: z.ZodTypeAny }> | null {
+): z.ZodObject<{ components: z.ZodTypeAny; placement: z.ZodTypeAny }> | null {
   const requested = new Set(types);
   const selected = orderedTypesOf(GENUI_COMPONENT_SCHEMAS).filter(type => requested.has(type));
   if (selected.length === 0) return null;
@@ -82,7 +83,10 @@ export function buildRenderUiSchemaForComponentTypes(
     'type',
     selected.map(type => GENUI_COMPONENT_SCHEMAS[type]!) as unknown as [z.ZodDiscriminatedUnionOption<'type'>, ...Array<z.ZodDiscriminatedUnionOption<'type'>>],
   );
-  return z.object({ components: buildGenUiComponentsArraySchema(union) });
+  // POO-372: dynamic subsets carry the same optional `placement` field as the
+  // canonical RenderUiSchema — a subset that dropped it would reject payloads
+  // the canonical schema accepts, silently diverging by enabled-set.
+  return z.object({ components: buildGenUiComponentsArraySchema(union), placement: GenUIPlacementSchema });
 }
 
 /** JSON Schema form of buildRenderUiSchemaForComponentTypes (Pi/MCP consumers). */
