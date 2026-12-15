@@ -1,5 +1,7 @@
 import {describe,test,expect} from 'bun:test'
-import {BrowserActionAuthorization,BrowserActionNotDispatched,browserActionDigest,type BrowserActionFacts,type BrowserActionScope,type BrowserActionConfirmation} from '../browser-action-authorization'
+import {BrowserActionAuthorization,BrowserActionNotDispatched,BrowserActionLocalFailure,isPageChangeRefusal,browserActionDigest,type BrowserActionFacts,type BrowserActionScope,type BrowserActionConfirmation,type BrowserActionSettleReason} from '../browser-action-authorization'
+import type {PermissionMode} from '../mode-types'
+import type {BrowserActionMain} from '@polo-ai/core/types'
 import {defaultBrowserPolicy} from '../../admin/browser-policy-contract'
 import {setupI18n} from '../../i18n/index.ts'
 // The 'local' presentation carries an i18n'd operation label, command field
@@ -13,9 +15,22 @@ function fixture(){
  let users=[{id:'user',text:'查看订单'}],request:BrowserActionConfirmation|undefined,effects=0,policyFailure=false
  let abort=new AbortController();const audits:unknown[]=[];let auditHook:((event:any)=>void|Promise<void>)|undefined
  let delays:number[]=[],probes=0,retryDelayHook:((ms:number)=>Promise<void>|void)|undefined
- let settledCalls:Array<{requestId:string,phase:'invalidated_before_dispatch'|'dispatched_outcome_unknown'}>=[]
- const auth=new BrowserActionAuthorization({audit:event=>{audits.push(event);return auditHook?.(event)},scope:()=>({...scope}),assertCurrent:s=>{if(JSON.stringify(scope)!==JSON.stringify(s))throw Error('scope changed')},facts:async()=>{probes++;return structuredClone(facts)},policy:async()=>{if(policyFailure)throw Error('policy read failed');return structuredClone(policy)},userMessages:()=>users,confirm:r=>{request=r},signal:()=>abort.signal,settled:(requestId,phase)=>{settledCalls.push({requestId,phase})},retryDelay:async ms=>{delays.push(ms);await retryDelayHook?.(ms)}})
- return {setAuditHook(hook:typeof auditHook){auditHook=hook},setRetryDelayHook(hook:typeof retryDelayHook){retryDelayHook=hook},audits,get delays(){return delays},get probes(){return probes},get settledCalls(){return settledCalls},auth,scope,facts,policy,users,get abort(){return abort},rearm(){abort=new AbortController()},get request(){return request},get effects(){return effects},dispatch:async()=>++effects,setPolicyFailure(){policyFailure=true}}
+ let mode:PermissionMode|undefined
+ let sessionGrants=new Set<string>()
+ let settledCalls:Array<{requestId:string,phase:'invalidated_before_dispatch'|'dispatched_outcome_unknown',reason:BrowserActionSettleReason}>=[]
+ const auth=new BrowserActionAuthorization({audit:event=>{audits.push(event);return auditHook?.(event)},scope:()=>({...scope}),assertCurrent:s=>{if(JSON.stringify(scope)!==JSON.stringify(s))throw Error('scope changed')},facts:async()=>{probes++;return structuredClone(facts)},policy:async()=>{if(policyFailure)throw Error('policy read failed');return structuredClone(policy)},userMessages:()=>users,confirm:r=>{request=r},signal:()=>abort.signal,settled:(requestId,phase,reason)=>{settledCalls.push({requestId,phase,reason})},permissionMode:()=>mode,sessionGrant:{has:origin=>sessionGrants.has(origin),add:origin=>sessionGrants.add(origin)},retryDelay:async ms=>{delays.push(ms);await retryDelayHook?.(ms)}})
+ return {setAuditHook(hook:typeof auditHook){auditHook=hook},setRetryDelayHook(hook:typeof retryDelayHook){retryDelayHook=hook},audits,get delays(){return delays},get probes(){return probes},get settledCalls(){return settledCalls},auth,scope,facts,policy,users,get abort(){return abort},rearm(){abort=new AbortController()},get request(){return request},get effects(){return effects},dispatch:async()=>++effects,setPolicyFailure(){policyFailure=true},setMode(m:PermissionMode|undefined){mode=m},get sessionGrants(){return sessionGrants},grantSession(origin:string){sessionGrants.add(origin)}}
+}
+/** A legacy host: no permissionMode and no sessionGrant deps at all — every
+ *  local action must keep asking (POO-378 rule 1 fail-safe default). */
+function legacyFixture(){
+ let scope:BrowserActionScope={accountId:'a',productSpaceId:sid,sessionId:'s',generation:1}
+ let facts:BrowserActionFacts={browserId:'b',documentId:'d',url:'https://orders.example.test',frameUrl:'https://orders.example.test',connected:true,tag:'button',role:'button',name:'Pay',href:'',inputType:'submit',formText:'Pay order',fields:{orderId:'POO-113-100',recipient:'Merchant',amount:'100',currency:'CNY'},hasInlineMutation:false}
+ const policy={productSpaceId:sid,configVersion:'1',policy:defaultBrowserPolicy(),policyDigest:''};policy.policyDigest=browserActionDigest(policy.policy)
+ let request:BrowserActionConfirmation|undefined,effects=0
+ let abort=new AbortController()
+ const auth=new BrowserActionAuthorization({scope:()=>({...scope}),assertCurrent:()=>{},facts:async()=>structuredClone(facts),policy:async()=>structuredClone(policy),userMessages:()=>[{id:'user',text:'查看订单'}],confirm:r=>{request=r},signal:()=>abort.signal,retryDelay:async()=>{}})
+ return {auth,scope,facts,get request(){return request},get effects(){return effects},get abort(){return abort},rearm(){abort=new AbortController()},dispatch:async()=>++effects}
 }
 async function pending(f:ReturnType<typeof fixture>){for(let i=0;i<50&&!f.request;i++)await new Promise(r=>setTimeout(r,1));expect(f.request).toBeDefined();return f.request!}
 function approve(f:ReturnType<typeof fixture>,request:BrowserActionConfirmation){return f.auth.resolve(request.requestId,f.scope,{allowed:true,actionDigest:request.actionDigest})}
@@ -245,7 +260,7 @@ describe('a confirmation that expires or is aborted is marked invalid for the re
 			await expect(run).rejects.toThrow('denied or cancelled')
 			expect(f.effects).toBe(0)
 			// settled once for the presented card; confirm ran exactly once.
-			expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch'}])
+			expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch',reason:'timeout'}])
 			expect(f.request).toBe(req)
 			expect(f.audits.filter(e=>(e as any).result==='not_dispatched')).toHaveLength(1)
 		}finally{(globalThis as any).setTimeout=realSetTimeout}
@@ -265,7 +280,7 @@ describe('a confirmation that expires or is aborted is marked invalid for the re
 		const req=await pending(f)
 		f.abort.abort()
 		await expect(run).rejects.toThrow('denied or cancelled')
-		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch'}])
+		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch',reason:'aborted'}])
 		expect(f.effects).toBe(0)
 	})
 	test('an approved action dispatches without any settled call',async()=>{
@@ -322,7 +337,7 @@ describe('bounded re-authorization when the desktop sees the target change befor
 		expect((err as Error).message).toBe('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
 		expect(calls).toBe(1)
 		expect(f.delays).toEqual([])
-		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch'}])
+		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch',reason:'page_or_policy_changed'}])
 	})
 	test('a plain dispatch failure is never retried and stays an unverified outcome',async()=>{
 		const f=fixture();ordinary(f)
@@ -356,5 +371,488 @@ describe('bounded re-authorization when the desktop sees the target change befor
 		await expect(run).rejects.toThrow('cancelled')
 		expect(calls).toBe(1)
 		expect(auditsOf(f,'dispatching')).toHaveLength(1)
+	})
+})
+
+// ---------- POO-378: permission mode frees loopback actions only ----------
+const makeLocal=(f:{facts:BrowserActionFacts},url='http://127.0.0.1:5173/')=>{f.facts.url=url;f.facts.frameUrl=url;f.facts.name='计算';f.facts.formText='';f.facts.inputType='';f.facts.fields={};f.facts.href=''}
+const fieldOf=(req:BrowserActionConfirmation,label:string)=>req.browserAction.fields.find(([l])=>l===label)?.[1]
+describe('permission mode frees loopback actions only',()=>{
+	test('allow-all dispatches local click, fill and evaluate without a card and audits permission_mode',async()=>{
+		const f=fixture();f.setMode('allow-all');makeLocal(f)
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		expect(f.audits).toMatchObject([{result:'dispatching',reason:'permission_mode'},{result:'dispatched',reason:'permission_mode'}])
+		await f.auth.perform(['fill','@e1','小马'],f.dispatch);expect(f.effects).toBe(2)
+		await f.auth.perform(['evaluate','document.title'],f.dispatch);expect(f.effects).toBe(3)
+		expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(0)
+	})
+	test('allow-all also covers a default-dangerous-word loopback target (rule 2)',async()=>{
+		const f=fixture();f.setMode('allow-all');makeLocal(f);f.facts.name='提交'
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='permission_mode')).toBe(true)
+	})
+	for(const mode of ['safe','ask'] as const)test(mode+' asks before the first local action of a turn',async()=>{
+		const f=fixture();f.setMode(mode);makeLocal(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f);expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('external kinds behave identically under allow-all and safe (table over pay/send/delete/save/unknown/ordinary)',async()=>{
+		const cases:[
+			string,
+			(f:ReturnType<typeof fixture>)=>void,
+			{asksCard?:boolean;error?:string;dispatches?:boolean}
+		][]=[
+			['pay',f=>{f.facts.name='Pay';f.facts.formText='Pay order';f.facts.fields={orderId:'POO-113-100',recipient:'Merchant',amount:'100',currency:'CNY'}},{asksCard:true}],
+			['send',f=>{f.facts.name='Send';f.facts.formText='Send';f.facts.fields={recipient:'Ann',content:'hello'}},{asksCard:true}],
+			['delete',f=>{f.facts.name='Delete';f.facts.formText='Delete item';f.facts.fields={objectId:'item-1'}},{asksCard:true}],
+			['save',f=>{f.facts.name='保存';f.facts.formText='Save draft';f.facts.fields={objectId:'draft-1'}},{asksCard:true}],
+			['unknown',f=>{f.facts.name='继续';f.facts.formText='';f.facts.fields={}},{error:'consequence unclear'}],
+			['ordinary',f=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}},{dispatches:true}],
+		]
+		const probe=async(mode:PermissionMode,c:(typeof cases)[number])=>{
+			const f=fixture();f.setMode(mode);c[1](f)
+			let error='none'
+			// attach the rejection handler at creation so bun never sees a
+			// transiently unhandled rejection while polling for the card
+			const run=f.auth.perform(['click','@e1'],f.dispatch).then(()=>undefined,(e:unknown)=>{error=e instanceof Error?e.message:String(e)})
+			for(let i=0;i<50&&!f.request;i++)await new Promise(r=>setTimeout(r,1))
+			if(f.request)f.abort.abort()
+			await run
+			return {asked:f.request!==undefined,effects:f.effects,error}
+		}
+		for(const c of cases){
+			const underAllowAll=await probe('allow-all',c),underSafe=await probe('safe',c)
+			expect(`${c[0]} ${JSON.stringify(underAllowAll)}`).toBe(`${c[0]} ${JSON.stringify(underSafe)}`)
+			if(c[2].asksCard){expect(underAllowAll.asked).toBe(true);expect(underAllowAll.effects).toBe(0);expect(underAllowAll.error).toContain('denied or cancelled')}
+			if(c[2].error){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.error).toContain(c[2].error)}
+			if(c[2].dispatches){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.effects).toBe(1);expect(underAllowAll.error).toBe('none')}
+		}
+	})
+	test('lookalike and mixed-frame pages are never freed by allow-all',async()=>{
+		// external top-level with a loopback frame claim (review P1-1)
+		const f=fixture();f.setMode('allow-all');f.facts.frameUrl='http://localhost:5173/';f.facts.name='计算';f.facts.formText='';f.facts.fields={};f.facts.href=''
+		await expect(f.auth.perform(['click','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
+		// loopback top-level with an external frame (conservative refusal)
+		const g=fixture();g.setMode('allow-all');makeLocal(g);g.facts.frameUrl='https://evil.example/'
+		await expect(g.auth.perform(['click','@e1'],g.dispatch)).rejects.toThrow('consequence unclear')
+		// lookalike host
+		const h=fixture();h.setMode('allow-all');h.facts.url='http://127.0.0.1.evil.com/';h.facts.frameUrl='http://127.0.0.1:5173/';h.facts.name='计算';h.facts.formText='';h.facts.fields={};h.facts.href=''
+		await expect(h.auth.perform(['click','@e1'],h.dispatch)).rejects.toThrow('consequence unclear')
+		expect(f.effects+g.effects+h.effects).toBe(0)
+	})
+	test('a missing or unknown mode never frees an action',async()=>{
+		// installed callback returning undefined
+		const f=fixture();makeLocal(f)
+		let run=f.auth.perform(['click','@e1'],f.dispatch)
+		await pending(f);expect(f.effects).toBe(0)
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// legacy host without the callback at all
+		const g=legacyFixture();makeLocal(g)
+		run=g.auth.perform(['click','@e1'],g.dispatch)
+		for(let i=0;i<50&&!g.request;i++)await new Promise(r=>setTimeout(r,1))
+		expect(g.request).toBeDefined();expect(g.effects).toBe(0)
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('the mode is read per action: switching to safe mid-turn asks again',async()=>{
+		const f=fixture();f.setMode('allow-all');makeLocal(f)
+		await f.auth.perform(['click','@e1'],f.dispatch);expect(f.effects).toBe(1)
+		// mode-free dispatches never write a turn grant: safe asks on the next action
+		f.setMode('safe')
+		const run=f.auth.perform(['click','@e2'],f.dispatch)
+		await pending(f);expect(f.effects).toBe(1)
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('a pending card is not auto-resolved when the mode changes to allow-all',async()=>{
+		const f=fixture();f.setMode('safe');makeLocal(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		f.setMode('allow-all')
+		for(let i=0;i<20;i++)await new Promise(r=>setTimeout(r,1))
+		expect(f.effects).toBe(0)
+		expect(f.request).toBe(req)
+		expect(approve(f,req)).toBe(true)
+		expect(await run).toBe(1);expect(f.effects).toBe(1)
+	})
+})
+
+describe('session grant for loopback origins',()=>{
+	test('always-allow is accepted only on a card that offers it and writes both grants',async()=>{
+		const f=fixture();makeLocal(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,alwaysAllow:true,actionDigest:req.actionDigest})).toBe(true)
+		await run;expect(f.effects).toBe(1)
+		expect(f.sessionGrants.has('http://127.0.0.1:5173')).toBe(true)
+		// the turn grant was written too: later actions in the same turn are silent
+		f.facts.name='生成'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+	})
+	test('a session grant covers later turns for the same origin without a card and audits session_grant',async()=>{
+		const f=fixture();makeLocal(f);f.grantSession('http://127.0.0.1:5173')
+		f.users[0]!.text='全新的一轮消息'
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='session_grant')).toBe(true)
+		expect(f.audits.some(e=>(e as any).result==='dispatched'&&(e as any).reason==='session_grant')).toBe(true)
+	})
+	test('a session grant never covers a dangerous-word local action',async()=>{
+		const f=fixture();makeLocal(f);f.facts.name='提交';f.grantSession('http://127.0.0.1:5173')
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f);expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('a session grant is keyed by the trusted top-level origin, not the frame',async()=>{
+		// a cross-origin frame does not change the grant key: the top-level origin covers it
+		const f=fixture();makeLocal(f);f.facts.frameUrl='http://localhost:3000/'
+		f.grantSession('http://127.0.0.1:5173')
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		// a grant for a DIFFERENT origin never frees this page
+		const g=fixture();makeLocal(g);g.grantSession('http://localhost:3000')
+		const run=g.auth.perform(['click','@e1'],g.dispatch)
+		await pending(g);expect(g.effects).toBe(0)
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('always-allow on a business card or a dangerous local card is refused',async()=>{
+		const f=fixture()
+		let run=f.auth.perform(['click','@e1'],f.dispatch)
+		let req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('once')
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:true,alwaysAllow:true,actionDigest:req.actionDigest})).toBe(false)
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		const g=fixture();makeLocal(g);g.facts.name='提交'
+		run=g.auth.perform(['click','@e1'],g.dispatch)
+		req=await pending(g)
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		expect(g.auth.resolve(req.requestId,g.scope,{allowed:true,alwaysAllow:true,actionDigest:req.actionDigest})).toBe(false)
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+})
+
+describe('local danger matching is narrowed to target text and typed content',()=>{
+	test('form text and href no longer make a loopback action always-confirm',async()=>{
+		const f=fixture();makeLocal(f)
+		f.facts.formText='请保存并提交订单 支付付款确认';f.facts.href='https://checkout.example/pay?delete=1&transfer=yes'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(fieldOf(req,'说明')).toBe('Once allowed, further clicks, typing and scripts on this local page in this turn will not ask again')
+		expect(approve(f,req)).toBe(true);await run;expect(f.effects).toBe(1)
+		// the turn grant covers the next clean action on this page
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+		expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(1)
+	})
+	test('an evaluate script containing default danger words is not always-confirm',async()=>{
+		const f=fixture();makeLocal(f)
+		const run=f.auth.perform(['evaluate','document.querySelector("#a").remove(); window.save()'],f.dispatch)
+		const req=await pending(f)
+		expect(fieldOf(req,'说明')).toBe('Once allowed, further clicks, typing and scripts on this local page in this turn will not ask again')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('typed dangerous content still re-asks every time',async()=>{
+		const f=fixture();makeLocal(f)
+		const run=f.auth.perform(['fill','@e1','请支付订单'],f.dispatch)
+		const req=await pending(f)
+		expect(fieldOf(req,'说明')).toBe('This action matches a protected word and is confirmed separately every time.')
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('external-page classification is unchanged by the narrowed local text',async()=>{
+		// external fill: the form text STILL participates in classification
+		const f=fixture();f.facts.name='备注';f.facts.formText='publish';f.facts.fields={};f.facts.href=''
+		f.policy.policy.dangerousWords.push('publish');f.policy.policyDigest=browserActionDigest(f.policy.policy)
+		await expect(f.auth.perform(['fill','@e1','hello'],f.dispatch)).rejects.toThrow('consequence unclear')
+		// the same text on a loopback page no longer makes the action always-confirm
+		const g=fixture();makeLocal(g);g.facts.formText='publish'
+		g.policy.policy.dangerousWords.push('publish');g.policy.policyDigest=browserActionDigest(g.policy.policy)
+		const run=g.auth.perform(['fill','@e1','hello'],g.dispatch)
+		const req=await pending(g)
+		expect(fieldOf(req,'说明')).toBe('Once allowed, further clicks, typing and scripts on this local page in this turn will not ask again')
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+})
+
+describe('local failures return the real reason instead of an unverified outcome',()=>{
+	test('a page script error returns the page error text and audits local_failed',async()=>{
+		const f=fixture();makeLocal(f);f.setMode('allow-all')
+		const dispatch=async()=>{throw Error('[BROWSER_PAGE_ERROR] ReferenceError: boom is not defined')}
+		const err=await f.auth.perform(['evaluate','boom()'],dispatch).catch(e=>e)
+		expect(err).toBeInstanceOf(BrowserActionLocalFailure)
+		expect((err as BrowserActionLocalFailure).category).toBe('script_error')
+		expect((err as Error).message).toContain('Page error: ReferenceError: boom is not defined')
+		expect((err as Error).message).toContain('re-observe the page')
+		expect(f.audits).toMatchObject([{result:'dispatching',reason:'permission_mode'},{result:'local_failed',reason:'script_error'}])
+		expect(f.settledCalls).toEqual([])
+	})
+	test('a failed local action can be retried in the same turn (operation fence lifted)',async()=>{
+		const f=fixture();makeLocal(f)
+		let calls=0
+		const dispatch=async()=>{calls++;throw Error('element vanished')}
+		const run=f.auth.perform(['click','@e1'],dispatch)
+		const req=await pending(f);approve(f,req)
+		const err=await run.catch(e=>e)
+		expect(err).toBeInstanceOf(BrowserActionLocalFailure)
+		expect((err as BrowserActionLocalFailure).category).toBe('failed')
+		expect((err as Error).message).toContain('element vanished')
+		expect((err as Error).message).not.toContain('outcome is unverified')
+		// no outcome-unknown settle for the presented card, and the fence is
+		// lifted: the retry dispatches again instead of replaying the rejection
+		// (the approval's turn grant still covers this turn — rule 10)
+		expect(f.settledCalls).toEqual([])
+		const run2=f.auth.perform(['click','@e1'],async()=>++calls)
+		expect(await run2).toBe(2)
+		expect(calls).toBe(2)
+		expect(f.request).toBe(req)
+	})
+	test('a cancelled lease classifies the local failure as cancelled',async()=>{
+		const f=fixture();makeLocal(f);f.setMode('allow-all')
+		const dispatch=async(_facts:unknown,lease:{signal:AbortSignal})=>{f.auth.cancel();await new Promise(r=>setTimeout(r,5));throw Error('input outcome unknown after cancellation')}
+		const err=await f.auth.perform(['evaluate','1'],dispatch as never).catch(e=>e)
+		expect(err).toBeInstanceOf(BrowserActionLocalFailure)
+		expect((err as BrowserActionLocalFailure).category).toBe('cancelled')
+	})
+	test('business kinds keep the unverified-outcome fence and the settled call',async()=>{
+		const f=fixture()
+		const dispatch=async()=>{throw Error('lost acknowledgement')}
+		const run=f.auth.perform(['click','@e1'],dispatch)
+		const req=await pending(f);approve(f,req)
+		await expect(run).rejects.toThrow('outcome is unverified')
+		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'dispatched_outcome_unknown',reason:'outcome_unknown'}])
+		expect(f.audits.some(e=>(e as any).result==='outcome_unverified')).toBe(true)
+		// still fenced: the retry replays the same rejection without a new card
+		const run2=f.auth.perform(['click','@e1'],dispatch)
+		await expect(run2).rejects.toThrow('outcome is unverified')
+		expect(f.request).toBe(req)
+	})
+	test('an explicit user denial names the user; timeout and cancel keep the neutral message',async()=>{
+		// explicit denial
+		const f=fixture();makeLocal(f)
+		let run=f.auth.perform(['click','@e1'],f.dispatch)
+		let req=await pending(f)
+		f.auth.resolve(req.requestId,f.scope,{allowed:false,actionDigest:req.actionDigest})
+		await expect(run).rejects.toThrow('The user denied this browser action; nothing was executed. Do not retry it in this turn.')
+		// timeout keeps the neutral text
+		const g=fixture();makeLocal(g)
+		const realSetTimeout=globalThis.setTimeout
+		let fire:(()=>void)|undefined
+		;(globalThis as any).setTimeout=(fn:(...args:unknown[])=>void,ms?:number,...rest:unknown[])=>{
+			if(ms===120000){fire=()=>fn();return realSetTimeout(()=>{},1)}
+			return realSetTimeout(fn as (...args:unknown[])=>void,ms,...rest)
+		}
+		try{
+			const timeoutRun=g.auth.perform(['click','@e1'],g.dispatch)
+			await pending(g)
+			fire!()
+			await expect(timeoutRun).rejects.toThrow('Browser action denied or cancelled before dispatch; nothing was executed')
+			expect(g.settledCalls).toEqual([{requestId:g.request!.requestId,phase:'invalidated_before_dispatch',reason:'timeout'}])
+		}finally{(globalThis as any).setTimeout=realSetTimeout}
+		// broker abort keeps the neutral text
+		const h=fixture();makeLocal(h)
+		run=h.auth.perform(['click','@e1'],h.dispatch)
+		req=await pending(h)
+		h.abort.abort()
+		await expect(run).rejects.toThrow('Browser action denied or cancelled before dispatch; nothing was executed')
+	})
+})
+
+describe('settle reasons',()=>{
+	test('timeout, abort, digest change and native refusal settle with distinct reasons',async()=>{
+		// timeout
+		const f=fixture()
+		const realSetTimeout=globalThis.setTimeout
+		let fire:(()=>void)|undefined
+		;(globalThis as any).setTimeout=(fn:(...args:unknown[])=>void,ms?:number,...rest:unknown[])=>{
+			if(ms===120000){fire=()=>fn();return realSetTimeout(()=>{},1)}
+			return realSetTimeout(fn as (...args:unknown[])=>void,ms,...rest)
+		}
+		try{
+			const run=f.auth.perform(['click','@e1'],f.dispatch)
+			const req=await pending(f)
+			fire!()
+			await expect(run).rejects.toThrow('denied or cancelled')
+			expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch',reason:'timeout'}])
+		}finally{(globalThis as any).setTimeout=realSetTimeout}
+		// abort
+		const g=fixture()
+		const run2=g.auth.perform(['click','@e1'],g.dispatch)
+		const req2=await pending(g)
+		g.abort.abort()
+		await expect(run2).rejects.toThrow()
+		expect(g.settledCalls).toEqual([{requestId:req2.requestId,phase:'invalidated_before_dispatch',reason:'aborted'}])
+		// digest change while the card waited
+		const h=fixture()
+		const run3=h.auth.perform(['click','@e1'],h.dispatch)
+		const req3=await pending(h)
+		h.facts.documentId='new'
+		approve(h,req3)
+		await expect(run3).rejects.toThrow('changed before dispatch')
+		expect(h.settledCalls).toEqual([{requestId:req3.requestId,phase:'invalidated_before_dispatch',reason:'page_or_policy_changed'}])
+		// native refusal that is NOT a page change
+		const i=fixture()
+		const boom=new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Native permission cancelled; nothing was executed')
+		const run4=i.auth.perform(['click','@e1'],async()=>{throw boom})
+		const req4=await pending(i)
+		approve(i,req4)
+		expect(await run4.catch(e=>e)).toBe(boom)
+		expect(i.settledCalls).toEqual([{requestId:req4.requestId,phase:'invalidated_before_dispatch',reason:'native_refused'}])
+	})
+	test('only page-change refusals count as page_or_policy_changed',async()=>{
+		for(const [message,pageChange] of [
+			['[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed',true],
+			['[BROWSER_PRE_DISPATCH] Browser target expired; nothing was executed',true],
+			['[BROWSER_PRE_DISPATCH] Browser click landing target changed; nothing was executed',true],
+			['[BROWSER_PRE_DISPATCH] Browser zoom changed; nothing was executed',true],
+			['[BROWSER_PRE_DISPATCH] Native permission cancelled; nothing was executed',false],
+			['[BROWSER_PRE_DISPATCH] Original native permission expired',false],
+			['[BROWSER_PRE_DISPATCH] Browser command binding changed; nothing was executed',false],
+			['[BROWSER_PRE_DISPATCH] Missing native permission',false],
+			['totally unrelated error',false],
+		] as const)
+			expect(isPageChangeRefusal(message)).toBe(pageChange)
+		// a confirmed local action refused with a page-change verdict settles accordingly
+		const f=fixture();makeLocal(f)
+		const boom=new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+		const run=f.auth.perform(['click','@e1'],async()=>{throw boom})
+		const req=await pending(f)
+		approve(f,req)
+		expect(await run.catch(e=>e)).toBe(boom)
+		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch',reason:'page_or_policy_changed'}])
+	})
+})
+
+describe('structured card model',()=>{
+	test('card.main for every local verb (table matching rule 6)',async()=>{
+		const table:[
+			string[],
+			((f:ReturnType<typeof fixture>)=>void)|undefined,
+			BrowserActionMain
+		][]=[
+			[['click','@e1'],undefined,{key:'click',target:'计算'}],
+			[['click-at','10','10'],undefined,{key:'click',target:'计算'}],
+			[['click','@e1'],f=>{f.facts.name=''},{key:'clickPosition'}],
+			[['click-at','10','10'],f=>{f.facts.name=''},{key:'clickPosition'}],
+			[['fill','@e1','小马'],undefined,{key:'fill',target:'计算',value:'小马'}],
+			[['fill','@e1','小马'],f=>{f.facts.name=''},{key:'fillUnnamed',value:'小马'}],
+			[['type','小马'],undefined,{key:'type',value:'小马'}],
+			[['select','@e1','上海'],undefined,{key:'select',target:'计算',value:'上海'}],
+			[['paste','text'],undefined,{key:'paste'}],
+			[['key','Enter'],undefined,{key:'key',value:'Enter'}],
+			[['key','s','shift','meta','control'],undefined,{key:'key',value:'s',modifiers:['control','shift','meta']}],
+			[['evaluate','document.title'],undefined,{key:'evaluate'}],
+		]
+		for(const [parts,arrange,main] of table){
+			const f=fixture();makeLocal(f);arrange?.(f)
+			const run=f.auth.perform(parts,f.dispatch)
+			const req=await pending(f)
+			expect(req.browserAction.card).toBeDefined()
+			expect(req.browserAction.card!.main).toEqual(main)
+			f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		}
+	})
+	test('a page-level evaluate card shows site and title and never the page body',async()=>{
+		const f=fixture();makeLocal(f);f.facts.name='';f.facts.display={pageTitle:'圣诞树配置'}
+		const run=f.auth.perform(['evaluate','document.body.innerText'],f.dispatch)
+		const req=await pending(f)
+		const card=req.browserAction.card!
+		expect(card.variant).toBe('local')
+		expect(card.main).toEqual({key:'evaluate'})
+		expect(card.facts).toEqual([{key:'site',value:'127.0.0.1:5173'},{key:'title',value:'圣诞树配置'}])
+		// no target row, and the page body is nowhere in the fact rows
+		expect(card.facts.some(r=>r.key==='target')).toBe(false)
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('the target label joins the fact row only when the main sentence omits it',async()=>{
+		// type omits the target: the label becomes a fact row
+		const f=fixture();makeLocal(f);f.facts.name='';f.facts.display={targetLabel:'姓名'}
+		let run=f.auth.perform(['type','小马'],f.dispatch)
+		let req=await pending(f)
+		expect(req.browserAction.card!.main).toEqual({key:'type',value:'小马'})
+		expect(req.browserAction.card!.facts).toEqual([{key:'site',value:'127.0.0.1:5173'},{key:'target',value:'姓名'}])
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// click names the target in the main sentence: no target row
+		const g=fixture();makeLocal(g);g.facts.display={targetLabel:'许个愿'}
+		run=g.auth.perform(['click','@e1'],g.dispatch)
+		req=await pending(g)
+		expect(g.request!.browserAction.card!.main).toEqual({key:'click',target:'许个愿'})
+		expect(g.request!.browserAction.card!.facts).toEqual([{key:'site',value:'127.0.0.1:5173'}])
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('card.command is never truncated while the legacy Command field stays at 200',async()=>{
+		const f=fixture();makeLocal(f)
+		const script='x'.repeat(300)
+		const run=f.auth.perform(['evaluate',script],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card!.command).toBe('evaluate '+script)
+		expect(fieldOf(req,'Command')).toHaveLength(200)
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('card.scope is turnAndSession, alwaysAsk or once',async()=>{
+		const f=fixture();makeLocal(f)
+		let run=f.auth.perform(['click','@e1'],f.dispatch)
+		let req=await pending(f)
+		expect(req.browserAction.card!.scope).toBe('turnAndSession')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		const g=fixture();makeLocal(g);g.facts.name='提交'
+		run=g.auth.perform(['click','@e1'],g.dispatch)
+		req=await pending(g)
+		expect(req.browserAction.card!.scope).toBe('alwaysAsk')
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		const h=fixture()
+		run=h.auth.perform(['click','@e1'],h.dispatch)
+		req=await pending(h)
+		expect(req.browserAction.card!.scope).toBe('once')
+		h.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('business cards carry the rule 18 main sentence and fact items',async()=>{
+		// pay: amount and currency live in the main sentence, not the fact rows
+		const f=fixture()
+		let run=f.auth.perform(['click','@e1'],f.dispatch)
+		let req=await pending(f)
+		expect(req.browserAction.card!.variant).toBe('business')
+		expect(req.browserAction.card!.main).toEqual({key:'pay',amount:'100',currency:'CNY'})
+		expect(req.browserAction.card!.facts).toEqual([{key:'recipient',value:'Merchant'},{key:'order',value:'POO-113-100'},{key:'domain',value:'orders.example.test'}])
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// send: content row only when present
+		const g=fixture();g.facts.name='Send';g.facts.formText='Send';g.facts.fields={recipient:'Alice',content:'hello world'}
+		run=g.auth.perform(['click','@e1'],g.dispatch)
+		req=await pending(g)
+		expect(req.browserAction.card!.main).toEqual({key:'send',recipient:'Alice'})
+		expect(req.browserAction.card!.facts).toEqual([{key:'content',value:'hello world'},{key:'domain',value:'orders.example.test'}])
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// delete/save: domain only, object lives in the main sentence
+		const h=fixture();h.facts.name='删除';h.facts.formText='Delete item';h.facts.fields={objectId:'item-9'}
+		run=h.auth.perform(['click','@e1'],h.dispatch)
+		req=await pending(h)
+		expect(req.browserAction.card!.main).toEqual({key:'delete',object:'item-9'})
+		expect(req.browserAction.card!.facts).toEqual([{key:'domain',value:'orders.example.test'}])
+		h.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// business 技术细节 carries the target label
+		const i=fixture();i.facts.name='保存';i.facts.formText='Save draft';i.facts.fields={objectId:'draft-2'};i.facts.display={targetLabel:'保存草稿按钮'}
+		run=i.auth.perform(['click','@e1'],i.dispatch)
+		req=await pending(i)
+		expect(req.browserAction.card!.main).toEqual({key:'save',object:'draft-2'})
+		expect(req.browserAction.card!.targetLabel).toBe('保存草稿按钮')
+		i.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('display facts are excluded from the action digest',async()=>{
+		// the page title changing while the card waits is NOT an invalidation
+		const f=fixture();makeLocal(f);f.facts.display={pageTitle:'圣诞树配置',targetLabel:'许愿按钮'}
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		f.facts.display={pageTitle:'圣诞树配置（1条未读）',targetLabel:'许愿'}
+		approve(f,req)
+		await run;expect(f.effects).toBe(1)
+		// a real fact change still invalidates
+		const g=fixture();makeLocal(g);g.facts.display={pageTitle:'t'}
+		const run2=g.auth.perform(['click','@e1'],g.dispatch)
+		const req2=await pending(g)
+		g.facts.name='改名'
+		approve(g,req2)
+		await expect(run2).rejects.toThrow('changed before dispatch')
 	})
 })
