@@ -25,7 +25,6 @@ import {
   createAssistantHostToolCallbacks,
   isReservedSessionStorePath,
   PublishConfirmationUnavailableError,
-  SESSION_STORE_RESERVED_ENTRIES,
   type AssistantHostToolCallbackDeps,
   type AssistantHostToolScope,
 } from '../assistant-host-tools'
@@ -54,14 +53,20 @@ function makeWorkdir(): string {
 
 /**
  * A temp SESSION STORE directory (POO-379): what a real session folder holds —
- * conversation record, tool metadata, the reserved attachments/downloads/
- * long_responses/tmp/meta subtrees — so the fallback-root tests exercise real
- * reserved entries.
+ * conversation record, tool metadata, the runtime-internal attachments/
+ * downloads/long_responses/tmp/meta subtrees, the host bookkeeping files and
+ * the hidden agent-runtime directories (`.pi-sessions/` transcript,
+ * `.pi-agent/` settings) — so the fallback-root tests exercise real internal
+ * entries.
  */
 function makeSessionStore(): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'polo-u4-session-store-')))
   writeFileSync(join(dir, 'session.jsonl'), '{"record":1}\n', 'utf-8')
   writeFileSync(join(dir, 'tool-metadata.json'), '{}', 'utf-8')
+  writeFileSync(join(dir, 'api-error.json'), '{"error":"none"}', 'utf-8')
+  writeFileSync(join(dir, 'notes.md'), 'host notes', 'utf-8')
+  writeFileSync(join(dir, 'audit.jsonl'), '{"audit":1}\n', 'utf-8')
+  writeFileSync(join(dir, 'browser-action-audit.jsonl'), '{"action":1}\n', 'utf-8')
   mkdirSync(join(dir, 'attachments'), { recursive: true })
   writeFileSync(join(dir, 'attachments', 'user-file.txt'), 'user upload', 'utf-8')
   mkdirSync(join(dir, 'downloads'), { recursive: true })
@@ -70,6 +75,10 @@ function makeSessionStore(): string {
   writeFileSync(join(dir, 'tmp', 'resized-abc.jpg'), 'resized', 'utf-8')
   mkdirSync(join(dir, 'meta'), { recursive: true })
   writeFileSync(join(dir, 'meta', 'turn-anchor.json'), '{}', 'utf-8')
+  mkdirSync(join(dir, '.pi-sessions'), { recursive: true })
+  writeFileSync(join(dir, '.pi-sessions', 'transcript.jsonl'), '{"turn":1}\n', 'utf-8')
+  mkdirSync(join(dir, '.pi-agent'), { recursive: true })
+  writeFileSync(join(dir, '.pi-agent', 'settings.json'), '{"settings":1}', 'utf-8')
   return dir
 }
 
@@ -963,13 +972,35 @@ describe('会话存储目录回退 / session store fallback', () => {
     })
   }
 
-  test('reserved entries: exported set and first-segment judgment', () => {
-    expect(SESSION_STORE_RESERVED_ENTRIES).toEqual(new Set(['attachments', 'downloads', 'long_responses', 'tmp', 'meta', 'session.jsonl', 'tool-metadata.json']))
-    for (const reserved of ['attachments', 'attachments/u.txt', 'attachments/sub/deep.html', 'downloads', 'downloads/d.png', 'long_responses', 'long_responses/r.md', 'tmp', 'tmp/resized-x.jpg', 'meta', 'meta/anchors.json', 'session.jsonl', 'tool-metadata.json']) {
-      expect(isReservedSessionStorePath(reserved)).toBe(true)
+  test('reserved judgment derives from POO-373 runtime-internal rule: hidden entries, host files, sidecars, case-insensitive', () => {
+    const root = ensureWorkdir()
+    for (const reserved of [
+      // Host-owned subtrees (first segment only).
+      'attachments', 'attachments/u.txt', 'attachments/sub/deep.html', 'downloads', 'downloads/d.png',
+      'long_responses', 'long_responses/r.md', 'tmp', 'tmp/resized-x.jpg', 'meta', 'meta/anchors.json',
+      // Record + host files, WITH atomic-write sidecars/temps.
+      'session.jsonl', 'session.jsonl.123.tmp', 'tool-metadata.json', 'tool-metadata.json.bak',
+      'api-error.json', 'api-error.json.1.tmp', 'notes.md', 'audit.jsonl', 'browser-action-audit.jsonl',
+      // Hidden (dot-prefixed) agent-runtime entries.
+      '.pi-sessions', '.pi-sessions/transcript.jsonl', '.pi-agent', '.pi-agent/settings.json', '.hidden',
+    ]) {
+      expect(isReservedSessionStorePath(root, reserved)).toBe(true)
     }
-    for (const publishable of ['', 'site', 'site/index.html', 'sessions.jsonl', 'tool-metadata.json.bak', 'data/notes.md', 'plans/draft.md']) {
-      expect(isReservedSessionStorePath(publishable)).toBe(false)
+    // The comparison is CASE-INSENSITIVE (the POO-373 authority folds case):
+    // a differently-cased spelling of an internal name is still internal.
+    for (const caseVariant of ['Attachments', 'ATTACHMENTS/x.png', 'Meta/x.json', 'TMP/t.jpg', 'Notes.md', 'Audit.JSONL', 'Session.JSONL', '.PI-Agent/settings.json']) {
+      expect(isReservedSessionStorePath(root, caseVariant)).toBe(true)
+    }
+    for (const publishable of [
+      // The store root itself is never a reserved entry.
+      '', '.', './',
+      // Agent-owned positions.
+      'site', 'site/index.html', 'site/notes.md', 'site/attachments/a.png',
+      'data/meta/x.json', 'data/notes.md', 'plans/draft.md', 'shot.png', 'shots/a.png',
+      // Near-miss names are NOT host entries (POO-373 prefix/exact semantics).
+      'sessions.jsonl', 'audit.jsonl.bak', 'notes.md.bak', 'browser-action-audit.jsonl.bak',
+    ]) {
+      expect(isReservedSessionStorePath(root, publishable)).toBe(false)
     }
   })
 
@@ -1034,7 +1065,8 @@ describe('会话存储目录回退 / session store fallback', () => {
       const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir })
       expect(result.isError).toBe(true)
       expect((parseToolText(result.content) as Record<string, unknown>).error).toBe('publish_project_dir_required')
-      // Only session.jsonl / attachments exist here — no publishable directory.
+      // Only record/host files and runtime-internal entries exist here — no
+      // publishable directory.
       expect((parseToolText(result.content).message as string)).toContain('Subdirectories available: (none yet) - create one first.')
       expect(state.deployCalls.length).toBe(0)
     }
@@ -1175,7 +1207,15 @@ describe('会话存储目录回退 / session store fallback', () => {
   test('fallback root: writes into reserved entries are refused (saveSessionFile / resolveSavePath)', async () => {
     const store = ensureStore()
     const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
-    for (const rawPath of ['session.jsonl', 'tool-metadata.json', 'attachments/x.png', 'attachments/sub/x.png', 'downloads/d.png', 'long_responses/r.md', 'tmp/resized-x.jpg', 'meta/anchors.json']) {
+    for (const rawPath of [
+      // The original reserved set…
+      'session.jsonl', 'tool-metadata.json', 'attachments/x.png', 'attachments/sub/x.png',
+      'downloads/d.png', 'long_responses/r.md', 'tmp/resized-x.jpg', 'meta/anchors.json',
+      // …and the widened POO-373 rule: host bookkeeping files, atomic-write
+      // sidecars and the hidden agent-runtime entries.
+      'audit.jsonl', 'api-error.json', 'session.jsonl.123.tmp', 'tool-metadata.json.bak',
+      'notes.md', 'browser-action-audit.jsonl', '.pi-agent/settings.json', '.pi-sessions/x.png',
+    ]) {
       const saved = await callbacks.saveSessionFile(rawPath, new Uint8Array([1]))
       expect(saved.ok).toBe(false)
       if (!saved.ok) {
@@ -1185,14 +1225,19 @@ describe('会话存储目录回退 / session store fallback', () => {
       }
       await expect(callbacks.resolveSavePath(rawPath)).rejects.toThrow('refusing to write a reserved session-store entry')
     }
-    // Nothing was written anywhere.
+    // Nothing was written anywhere — every internal file keeps its content.
     expect(readFileSync(join(store, 'session.jsonl'), 'utf-8')).toBe('{"record":1}\n')
+    expect(readFileSync(join(store, 'audit.jsonl'), 'utf-8')).toBe('{"audit":1}\n')
+    expect(readFileSync(join(store, '.pi-agent', 'settings.json'), 'utf-8')).toBe('{"settings":1}')
     expect(existsSync(join(store, 'attachments', 'x.png'))).toBe(false)
-    // A normal save still succeeds into the session store folder.
-    const ok = await callbacks.saveSessionFile('shots/ok.png', new Uint8Array([7, 8]))
-    expect(ok.ok).toBe(true)
-    if (ok.ok) expect(ok.absolutePath).toBe(join(store, 'shots', 'ok.png'))
-    expect(readFileSync(join(store, 'shots', 'ok.png'))).toEqual(Buffer.from([7, 8]))
+    // A normal save still succeeds into the session store folder — root
+    // level, agent-owned directories and reserved-shaped names INSIDE them.
+    for (const allowed of ['shot.png', 'shots/a.png', 'site/notes.md', 'site/attachments/a.png', 'data/meta/x.json']) {
+      const ok = await callbacks.saveSessionFile(allowed, new Uint8Array([7, 8]))
+      expect(ok.ok).toBe(true)
+      if (ok.ok) expect(ok.absolutePath).toBe(join(store, ...allowed.split('/')))
+      expect(readFileSync(join(store, ...allowed.split('/')))).toEqual(Buffer.from([7, 8]))
+    }
   })
 
   test('fallback root: image outputDir landing on a reserved entry is refused (single: top-level, batch: per-item)', async () => {
@@ -1219,6 +1264,137 @@ describe('会话存储目录回退 / session store fallback', () => {
     const input = state.imageInputs[0] as unknown as { items: Array<{ outputDir: string }> }
     expect(input.items.length).toBe(1)
     expect(input.items[0]!.outputDir).toBe('out')
+    // The widened rule: host bookkeeping file names are reserved output dirs.
+    const widened = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: 'audit.jsonl' })
+    expect(widened.isError).toBe(true)
+    const widenedParsed = parseToolText(widened.content)
+    expect(widenedParsed.error).toBe('image_invalid_input')
+    expect(widenedParsed.message as string).toContain('reserved session-store entry')
+    // Hidden entries are grammar-invalid image paths before the reservation
+    // judgment even runs — they can never be output dirs at all.
+    const hidden = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: '.pi-agent' })
+    expect(parseToolText(hidden.content).error).toBe('image_invalid_input')
+    expect(parseToolText(hidden.content).message as string).toContain('not a valid output path')
+    // Only the good batch item ever reached the executor.
+    expect(state.imageInputs.length).toBe(1)
+  })
+
+  test('fallback root: hidden agent-runtime entries (.pi-sessions / .pi-agent) are refused as projectDir — the transcript is never published', async () => {
+    const store = ensureStore() // fixture already holds .pi-sessions/transcript.jsonl and .pi-agent/settings.json
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    for (const projectDir of ['.pi-sessions', '.pi-agent']) {
+      const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir })
+      expect(result.isError).toBe(true)
+      const parsed = parseToolText(result.content)
+      expect(parsed.error).toBe('publish_invalid_input')
+      const message = parsed.message as string
+      // The refusal explains the widened rule: hidden entries hold the agent
+      // runtime state and are never published.
+      expect(message).toContain('hidden')
+      expect(message).toContain('.pi-sessions')
+      expect(message).toContain('.pi-agent')
+      expect(message).toContain('ever published')
+      expect(message).toContain(`Session folder: ${store}`)
+      expect(state.deployCalls.length).toBe(0)
+      expect(result.content).not.toContain('{"turn":1}')
+    }
+    // Neither the transcript nor any settings byte ever reached a deploy read.
+    expect(state.deployReadChunks).toEqual([])
+    expect(state.statusCalls.length).toBe(0)
+    expect(state.bindCalls.length).toBe(0)
+  })
+
+  test('fallback root: a case variant of a reserved entry (Attachments/) is refused, not treated as missing or publishable', async () => {
+    // A store with NO lowercase `attachments/`: on a case-insensitive
+    // filesystem `Attachments` IS the reserved entry; on a case-sensitive one
+    // it is a distinct spelling of it — either way the POO-373 judgment folds
+    // the case and refuses (the old exact-match list let it publish).
+    const caseStore = realpathSync(mkdtempSync(join(tmpdir(), 'polo-u4-store-case-')))
+    storeHolder.dir = caseStore
+    mkdirSync(join(caseStore, 'Attachments'), { recursive: true })
+    writeFileSync(join(caseStore, 'Attachments', 'index.html'), '<html>case</html>', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      workingDirectory: () => null,
+      sessionStoreDirectory: () => caseStore,
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'Attachments' })
+    expect(result.isError).toBe(true)
+    const parsed = parseToolText(result.content)
+    // The RESERVED refusal — not a path_not_found "must be an existing
+    // subdirectory" message — and nothing was published.
+    expect(parsed.error).toBe('publish_invalid_input')
+    const message = parsed.message as string
+    expect(message).toContain('Nothing was deployed')
+    expect(message).toContain('ever published')
+    expect(message).not.toContain('must be an existing subdirectory')
+    expect(state.deployCalls.length).toBe(0)
+    expect(state.deployReadChunks).toEqual([])
+    expect(state.statusCalls.length).toBe(0)
+  })
+
+  test('fallback root: the Subdirectories available listing is exactly the publishable set — hidden and internal entries excluded', async () => {
+    const store = ensureStore()
+    mkdirSync(join(store, 'site'), { recursive: true })
+    writeFileSync(join(store, 'site', 'index.html'), '<html></html>', 'utf-8')
+    mkdirSync(join(store, 'plans'), { recursive: true })
+    // audit.jsonl / session.jsonl and the hidden agent-runtime directories
+    // exist via the fixture; none of them may appear in the listing.
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeStoreDeps())
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect((parseToolText(result.content) as Record<string, unknown>).error).toBe('publish_project_dir_required')
+    expect(parseToolText(result.content).message as string).toContain('Subdirectories available: plans/, site/')
+    expect(state.deployCalls.length).toBe(0)
+  })
+
+  test('working-directory sessions: host-shaped names stay publishable and writable — none of the session-store guards fire', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const workdir = workdirHolder.dir!
+    mkdirSync(join(workdir, 'attachments'), { recursive: true })
+    writeFileSync(join(workdir, 'attachments', 'user-file.txt'), 'user upload', 'utf-8')
+    writeFileSync(join(workdir, 'audit.jsonl'), '{"audit":1}\n', 'utf-8')
+    mkdirSync(join(workdir, '.pi-sessions'), { recursive: true })
+    writeFileSync(join(workdir, '.pi-sessions', 'transcript.jsonl'), '{"turn":1}\n', 'utf-8')
+    mkdirSync(join(workdir, '.pi-agent'), { recursive: true })
+    writeFileSync(join(workdir, '.pi-agent', 'settings.json'), '{"settings":1}', 'utf-8')
+    const state = installFakeExecutor()
+    // A session store ALSO injected — irrelevant: the guards follow the root,
+    // and this root is a working directory, not the session store.
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      sessionStoreDirectory: () => ensureStore(),
+      confirmPublish: async () => true,
+    }))
+    // A whole-root publish is evaluated exactly as before: only the
+    // pre-existing credential-file check applies (dot entries are skipped by
+    // the collector; attachments/ and audit.jsonl are ordinary content).
+    const rootPublish = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(rootPublish.isError).toBe(false)
+    expect([...state.deployCalls[0]!.files.map(file => file.path)].sort()).toEqual([
+      'attachments/user-file.txt',
+      'audit.jsonl',
+      'index.html',
+    ])
+    // projectDir 'attachments' is allowed.
+    const attachmentsPublish = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'attachments' })
+    expect(attachmentsPublish.isError).toBe(false)
+    expect(state.deployCalls[1]!.files.map(file => file.path)).toEqual(['user-file.txt'])
+    // --save audit.jsonl and hidden agent-runtime paths are allowed writes.
+    const saved = await callbacks.saveSessionFile('audit.jsonl', new Uint8Array([9]))
+    expect(saved.ok).toBe(true)
+    const hiddenSave = await callbacks.saveSessionFile('.pi-agent/settings.json', new Uint8Array([1]))
+    expect(hiddenSave.ok).toBe(true)
+    await expect(callbacks.resolveSavePath('.pi-agent/settings.json')).resolves.toBeDefined()
+    // Image outputDir on a host-shaped name is allowed (grammar permits it;
+    // the reservation guard does not apply — `attachments/` here is an
+    // ordinary directory of the working directory).
+    const image = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: 'attachments' })
+    expect(image.isError).toBe(false)
+    expect(state.imageInputs.length).toBe(1)
+    const imageInput = state.imageInputs[0] as unknown as { items: Array<{ outputDir: string }> }
+    expect(imageInput.items[0]!.outputDir).toBe('attachments')
   })
 
   test('fallback root open failures name the session folder; the working-directory branch text is unchanged', async () => {
@@ -1333,30 +1509,37 @@ describe('会话存储目录回退 / session store fallback', () => {
     expect(result.content).not.toContain('{"record":1}')
   })
 
-  test('collectPublishFiles skips reserved entries at FILE and DIRECTORY level; includeDirs cannot un-reserve them', async () => {
+  test('collectPublishFiles skips runtime-internal entries at FILE and DIRECTORY level; includeDirs cannot un-reserve them', async () => {
     const store = ensureStore()
-    // Near-miss names: the reservation judgment is an EXACT closed list —
-    // `tool-metadata.json.bak` and `sessions.jsonl` are NOT host entries
-    // (deliberately publishable; over-matching would swallow real site
-    // files, and the digest/record files carry no risk through those names).
+    // Sidecar vs near-miss: the POO-373 record-file prefixes cover the
+    // atomic-write temps, so `tool-metadata.json.bak` IS internal now,
+    // while `sessions.jsonl` (a different base name) is NOT a host entry
+    // and stays publishable.
     writeFileSync(join(store, 'tool-metadata.json.bak'), 'bak', 'utf-8')
     writeFileSync(join(store, 'sessions.jsonl'), '[]', 'utf-8')
     const workdir = await openSessionWorkdir(store)
-    // Guard ON: no reserved entry survives collection (file-level: the two
-    // record files; directory-level: attachments/, downloads/, … subtrees).
+    // Guard ON: no runtime-internal entry survives collection (file-level:
+    // the record/host files and sidecars; the hidden agent-runtime
+    // transcript; directory-level: attachments/, downloads/, … subtrees).
     const guarded = await collectPublishFiles(workdir, '', new Set<string>(), true)
     const guardedPaths = guarded.files.map(file => file.relativePath)
-    expect(guardedPaths.some(path => isReservedSessionStorePath(path))).toBe(false)
-    // Near-miss names stay in (exact-match口径 pinned).
-    expect(guardedPaths).toContain('tool-metadata.json.bak')
+    expect(guardedPaths.some(path => isReservedSessionStorePath(store, path))).toBe(false)
+    expect(guardedPaths).not.toContain('session.jsonl')
+    expect(guardedPaths).not.toContain('api-error.json')
+    expect(guardedPaths).not.toContain('notes.md')
+    expect(guardedPaths).not.toContain('audit.jsonl')
+    expect(guardedPaths).not.toContain('tool-metadata.json.bak')
+    expect(guardedPaths).not.toContain('attachments/user-file.txt')
+    // The near-miss name stays in (POO-373 prefix semantics pinned).
     expect(guardedPaths).toContain('sessions.jsonl')
     // `includeDirs` only un-skips design/verify/node_modules (plan D12) — a
     // reserved name there must NOT bring reserved entries back.
     const withIncludeDirs = await collectPublishFiles(workdir, '', new Set(['attachments', 'tmp', 'meta']), true)
-    expect(withIncludeDirs.files.some(file => isReservedSessionStorePath(file.relativePath))).toBe(false)
-    // Guard OFF (pre-POO-379 behavior): the reserved entries WOULD be collected.
+    expect(withIncludeDirs.files.some(file => isReservedSessionStorePath(store, file.relativePath))).toBe(false)
+    // Guard OFF (pre-POO-379 behavior): the internal entries WOULD be collected.
     const unguarded = await collectPublishFiles(workdir, '', new Set<string>(), false)
     expect(unguarded.files.map(file => file.relativePath)).toContain('session.jsonl')
+    expect(unguarded.files.map(file => file.relativePath)).toContain('tool-metadata.json.bak')
     expect(unguarded.files.map(file => file.relativePath)).toContain('attachments/user-file.txt')
     // Directory-level pruning is judged against the STORE root (review P1):
     // collecting `site` keeps its own attachments/ etc., while the store-root

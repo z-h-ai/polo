@@ -1294,7 +1294,7 @@ Only files whose content is indexed can be read as text; when the content is not
 
 **Confirmation:** publishing a NEW project first asks the user for confirmation (denying it publishes nothing); passing an existing projectId updates that project in place WITHOUT asking again.
 
-**Path rules:** projectDir and includeDirs refer to the session working directory; the publish path grammar allows deeper export trees than the 8-segment image paths. Sessions without a working directory (for example project sessions) use the session's own folder as the root; path errors state that folder. There the publish MUST name a projectDir subdirectory that holds only the site files — the session folder also contains conversation records and attachments, which are never published.
+**Path rules:** projectDir and includeDirs refer to the session working directory; the publish path grammar allows deeper export trees than the 8-segment image paths. Sessions without a working directory (for example project sessions) use the session's own folder as the root; path errors state that folder. There the publish MUST name a projectDir subdirectory that holds only the site files — the session folder also contains internal/hidden entries (conversation records, host state, agent runtime directories such as .pi-sessions), which are never published.
 
 **Failure rules:** deployment is NEVER retried automatically — after a deploy starts, a failure is final. Report the failure honestly to the user with the exact error; do not re-call the tool on your own and do not claim a URL exists that was not returned.`,
 

@@ -51,6 +51,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
+import path from 'node:path'
 import { i18n } from '@polo-ai/shared/i18n'
 import {
   collectSessionWorkdirFiles,
@@ -74,6 +75,7 @@ import {
   AssistantImageGenerateSchema,
   AssistantPublishAirdropSchema,
 } from '@polo-ai/session-tools-core'
+import { isSessionRuntimeInternalFile } from '../project-context/session-dir-containment'
 import { getAssistantHostToolExecutor } from '../runtime/host-tools'
 
 // ============================================================
@@ -97,33 +99,52 @@ const PUBLISH_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 export const PUBLISH_TOP_LEVEL_SKIP_DIRS: ReadonlySet<string> = new Set(['design', 'verify', 'node_modules'])
 
 /**
- * POO-379 (rule 03): entries of a session STORE directory that are never
- * publishable — the conversation record, tool metadata, and the internal
- * directories holding user uploads, browser downloads, long-response staging
- * and the host's own scratch/metadata subtrees (`tmp/` — e.g. the
- * `resized-<uuid>` image copies written by `onImageResize` — and `meta/`,
- * the turn-anchor bookkeeping, mirroring
- * `project-context/session-dir-containment.ts` INTERNAL_SUBTREE_ROOTS minus
- * the model draft areas). Consulted when the publish root fell back to the
- * session store directory (no working directory): reserved entries are
- * refused as a `projectDir` and skipped defensively during collection.
+ * The reservation judgment over an ABSOLUTE path known to sit inside the
+ * session store root. It DERIVES from POO-373's authoritative
+ * `isSessionRuntimeInternalFile`
+ * (`project-context/session-dir-containment.ts`) — there is deliberately NO
+ * second list here, so the two can never drift. That authority answers true
+ * for:
+ * - any hidden (dot-prefixed) segment anywhere under the store root —
+ *   `.pi-sessions/` (the conversation transcript), `.pi-agent/` (runtime
+ *   settings), dotfiles;
+ * - the session's own record files and their atomic-write sidecars
+ *   (`session.jsonl*`, `tool-metadata.json*`, `api-error.json*`) plus the
+ *   exact top-level host files `notes.md`, `audit.jsonl`,
+ *   `browser-action-audit.jsonl`;
+ * - everything beneath the host-owned subtrees `attachments/`, `downloads/`,
+ *   `long_responses/`, `tmp/`, `meta/`.
+ * ONE extension on top, derived WITHOUT a new list: the host subtree ROOTS
+ * themselves refuse too. The authority answers per FILE (`attachments/x.png`
+ * is internal, the bare `attachments` directory is not "a file inside it"),
+ * but a publish root or write target AT a subtree root — `projectDir:
+ * 'attachments'`, `--save attachments` — must refuse exactly like its
+ * contents; that holds iff a (non-hidden, lexical) child of the path would
+ * be runtime-internal. A NEW host writer must be registered in
+ * `session-dir-containment.ts` — never here.
  */
-export const SESSION_STORE_RESERVED_ENTRIES: ReadonlySet<string> = new Set([
-  'attachments',
-  'downloads',
-  'long_responses',
-  'tmp',
-  'meta',
-  'session.jsonl',
-  'tool-metadata.json',
-])
+function isRuntimeInternalSessionStorePath(sessionStoreRoot: string, absolutePath: string): boolean {
+  return isSessionRuntimeInternalFile(absolutePath, sessionStoreRoot)
+    || isSessionRuntimeInternalFile(path.join(absolutePath, 'x'), sessionStoreRoot)
+}
 
 /**
- * True when the FIRST `/`-separated segment of `relativePath` is a reserved
- * session-store entry (POO-379).
+ * POO-379 (rule 03, acceptance hotfix): true when `relativePath`
+ * (store-root-relative, `/`-separated) lands on one of the session STORE
+ * directory's RUNTIME-INTERNAL positions — the places the host or the agent
+ * runtime itself writes, never site files (see
+ * `isRuntimeInternalSessionStorePath` for the derived rule). The comparison
+ * is CASE-INSENSITIVE (macOS folds case), so `Attachments` is judged
+ * reserved even where it is a distinct spelling on disk. The store root
+ * itself (`''`, `.`, `./`) is not a reserved entry; an EMPTY store root
+ * fails closed (refuse rather than guess).
  */
-export function isReservedSessionStorePath(relativePath: string): boolean {
-  return SESSION_STORE_RESERVED_ENTRIES.has(relativePath.split('/')[0] ?? '')
+export function isReservedSessionStorePath(sessionStoreRoot: string, relativePath: string): boolean {
+  if (relativePath === '' || relativePath === '.' || relativePath === './') return false
+  if (sessionStoreRoot.length === 0) return true
+  // The call sites speak `/`-separated store-root-relative paths; splitting
+  // into segments and resolving over them keeps Windows separators right.
+  return isRuntimeInternalSessionStorePath(sessionStoreRoot, path.resolve(sessionStoreRoot, ...relativePath.split('/')))
 }
 
 /**
@@ -375,16 +396,21 @@ async function openHostToolRoot(deps: AssistantHostToolCallbackDeps): Promise<Ho
 }
 
 /**
- * POO-379 review: refuse a WRITE whose RESOLVED path lands on a reserved
- * session-store entry (conversation records, attachments, host scratch).
- * Resolution goes through the strict boundary first, so symlinks pointing at
- * reserved entries, absolute paths, trailing slashes and case variants all
- * normalize to the stored spelling before the first-segment judgment.
- * Writing the root itself is refused by the write layer.
+ * POO-379 review: refuse a WRITE whose RESOLVED path lands on a runtime-
+ * internal session-store entry (conversation records, agent-runtime hidden
+ * state, attachments, host scratch). Resolution goes through the strict
+ * boundary first, so symlinks pointing at internal entries, absolute paths,
+ * trailing slashes and case variants all normalize to the on-disk spelling
+ * before the judgment. The judgment itself is the POO-373-derived
+ * `isRuntimeInternalSessionStorePath` fed the REALPATH-RESOLVED native path
+ * together with the store root, so existing-segment casing is the on-disk
+ * casing and the widened rule (hidden entries, `audit.jsonl`, sidecars, the
+ * subtree roots themselves) applies verbatim. Writing the root itself is
+ * refused by the write layer.
  */
 async function assertNotReservedSessionStorePath(workdir: SessionWorkdir, rawPath: string): Promise<void> {
   const resolved = await resolveSessionWorkdirPath(workdir, rawPath, { mustExist: false, kind: 'file' })
-  if (isReservedSessionStorePath(resolved.relativePath)) {
+  if (isRuntimeInternalSessionStorePath(workdir.root, resolved.absolutePath)) {
     throw new SessionWorkdirError('path_outside_working_directory', `refusing to write a reserved session-store entry: ${resolved.relativePath}`)
   }
 }
@@ -461,9 +487,10 @@ async function prevalidateImageItem(
       return rejection('image_invalid_input', `outputDir "${outputDirRaw}" is not a valid output path`)
     }
     // POO-379 review: under a session-store root the outputDir is a WRITE,
-    // so it must never land on a reserved entry (conversation records,
-    // attachments, host scratch). Reference-image reads are not affected.
-    if (isSessionStoreRoot && isReservedSessionStorePath(outputDirResolved.relativePath)) {
+    // so it must never land on a runtime-internal session-store entry
+    // (conversation records, agent-runtime hidden state, attachments, host
+    // scratch). Reference-image reads are not affected.
+    if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, outputDirResolved.relativePath)) {
       return rejection('image_invalid_input', `outputDir "${outputDirRaw}" resolves to a reserved session-store entry (${outputDirResolved.relativePath})`)
     }
     // Cheap local prevalidation (review P3): an outputDir that already exists
@@ -731,16 +758,20 @@ const PUBLISH_MAX_LISTED_SESSION_SUBDIRECTORIES = 20
 
 /**
  * POO-379 (rule 03): the publishable top-level subdirectories of the session
- * store root for the refusal text — reserved entries and dot entries
- * excluded, sorted by name, capped, each with a trailing `/`. Best effort:
- * a failing listing counts as empty (same as the confirmation card).
+ * store root for the refusal text. Exclusion uses the SAME predicate that
+ * guards `projectDir` (`isReservedSessionStorePath` over the store root), so
+ * what is listed is exactly what is allowed — runtime-internal entries
+ * (host subtrees, and hidden agent-runtime directories such as
+ * `.pi-sessions` / `.pi-agent`) never appear. Sorted by name, capped, each
+ * with a trailing `/`. Best effort: a failing listing counts as empty (same
+ * as the confirmation card).
  */
 async function listPublishableSessionSubdirectories(root: string): Promise<string[]> {
   try {
     return (await readdir(root, { withFileTypes: true }))
       .filter(entry => entry.isDirectory()
         && !entry.name.startsWith('.')
-        && !SESSION_STORE_RESERVED_ENTRIES.has(entry.name))
+        && !isReservedSessionStorePath(root, entry.name))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       .slice(0, PUBLISH_MAX_LISTED_SESSION_SUBDIRECTORIES)
       .map(entry => `${entry.name}/`)
@@ -766,13 +797,14 @@ function buildSessionStoreRootPublishRefusal(workdir: SessionWorkdir, subdirecto
 }
 
 /**
- * Refusal text for a projectDir inside a reserved session-store entry
- * (POO-379 rule 03): the internal session directories and record files are
- * never published.
+ * Refusal text for a projectDir inside a runtime-internal session-store
+ * entry (POO-379 rule 03, acceptance hotfix): the internal session
+ * directories, the session's own record/host files and the hidden
+ * agent-runtime entries are never published.
  */
 function buildReservedSessionStorePathRefusal(workdir: SessionWorkdir): string {
   return [
-    'Nothing was deployed: attachments, downloads, long_responses, tmp and meta are internal session directories (user uploads, browser downloads, long-response staging, host scratch and metadata), and session.jsonl / tool-metadata.json are the session\'s own records — none of them are site files and none are ever published.',
+    'Nothing was deployed: the internal session directories (attachments, downloads, long_responses, tmp, meta), the session\'s own record and host files (session.jsonl, tool-metadata.json, api-error.json, notes.md, audit.jsonl, browser-action-audit.jsonl) and hidden (dot-prefixed) entries such as .pi-sessions / .pi-agent — the agent runtime state — none of them are site files and none are ever published.',
     'Pick a different subdirectory of the session folder that holds only the site files, then call polo_publish_airdrop again with projectDir set to it.',
     sessionFolderLine(workdir),
   ].join('\n')
@@ -780,9 +812,11 @@ function buildReservedSessionStorePathRefusal(workdir: SessionWorkdir): string {
 
 /**
  * Collect the publishable file set under `scanRootRelative`. Exported for
- * tests: the reserved-entry skip (POO-379 rule 03) is only reachable here —
- * the scan-root guards keep real publishes outside the reserved entries, so
- * the file-level and directory-level skips below are pure defense.
+ * tests: the runtime-internal-entry skip (POO-379 rule 03, judged by the
+ * POO-373-derived `isReservedSessionStorePath` against the STORE root) is
+ * only reachable here — the scan-root guards keep real publishes outside
+ * the internal entries, so the file-level and directory-level skips below
+ * are pure defense.
  */
 export async function collectPublishFiles(
   workdir: SessionWorkdir,
@@ -793,12 +827,13 @@ export async function collectPublishFiles(
   const collected = await collectSessionWorkdirFiles(workdir, scanRootRelative, {
     includeDir: (relativeDir, isTopLevel) => {
       if (!isTopLevel || relativeDir === '') return true
-      // POO-379 (rule 03, defensive): reserved session-store entries are
-      // never descended into when the guard is on. `relativeDir` is relative
-      // to the COLLECTION root, but reservation is judged against the STORE
-      // root — otherwise a publishable site's own top-level `attachments/`
-      // or `downloads/` (under scanRoot `site`) would be silently dropped.
-      if (excludeReservedEntries && isReservedSessionStorePath(scanRootRelative === '' ? relativeDir : `${scanRootRelative}/${relativeDir}`)) return false
+      // POO-379 (rule 03, defensive): runtime-internal session-store entries
+      // are never descended into when the guard is on. `relativeDir` is
+      // relative to the COLLECTION root, but reservation is judged against
+      // the STORE root — otherwise a publishable site's own top-level
+      // `attachments/` or `downloads/` (under scanRoot `site`) would be
+      // silently dropped.
+      if (excludeReservedEntries && isReservedSessionStorePath(workdir.root, scanRootRelative === '' ? relativeDir : `${scanRootRelative}/${relativeDir}`)) return false
       // Only top-level names are consulted (plan D12).
       if (PUBLISH_TOP_LEVEL_SKIP_DIRS.has(relativeDir) && !includeDirs.has(relativeDir)) return false
       return true
@@ -814,11 +849,12 @@ export async function collectPublishFiles(
   const rootPrefix = scanRootRelative === '' ? '' : `${scanRootRelative}/`
   const files: PublishCollectedFile[] = []
   for (const file of collected.files) {
-    // POO-379 (rule 03, defensive): files under reserved session-store
-    // entries (session.jsonl, tool-metadata.json, attachments/…) never
-    // reach the deploy set. The scan-root guards already keep the root
-    // outside the reserved entries — this is the second layer.
-    if (excludeReservedEntries && isReservedSessionStorePath(file.relativePath)) continue
+    // POO-379 (rule 03, defensive): files under runtime-internal session-
+    // store entries (session.jsonl, hidden agent-runtime state,
+    // attachments/…) never reach the deploy set. The scan-root guards
+    // already keep the root outside the internal entries — this is the
+    // second layer.
+    if (excludeReservedEntries && isReservedSessionStorePath(workdir.root, file.relativePath)) continue
     const deployPath = file.relativePath.startsWith(rootPrefix)
       ? file.relativePath.slice(rootPrefix.length)
       : file.relativePath
@@ -888,7 +924,7 @@ async function executePublishTool(
         return toolFailure('publish_project_dir_required',
           buildSessionStoreRootPublishRefusal(workdir, await listPublishableSessionSubdirectories(workdir.root)))
       }
-      if (isSessionStoreRoot && isReservedSessionStorePath(scanRoot.relativePath)) {
+      if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, scanRoot.relativePath)) {
         return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir))
       }
       collection = await collectPublishFiles(workdir, scanRoot.relativePath, includeDirs, isSessionStoreRoot)
@@ -1005,7 +1041,7 @@ async function executePublishTool(
           return toolFailure('publish_project_dir_required',
             buildSessionStoreRootPublishRefusal(workdir, await listPublishableSessionSubdirectories(workdir.root)))
         }
-        if (isSessionStoreRoot && isReservedSessionStorePath(recheckScanRoot.relativePath)) {
+        if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, recheckScanRoot.relativePath)) {
           return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir))
         }
         rechecked = await collectPublishFiles(workdir, recheckScanRoot.relativePath, includeDirs, isSessionStoreRoot)
@@ -1030,9 +1066,10 @@ async function executePublishTool(
         path: file.deployPath,
         read: async () => {
           // POO-379 review (defense in depth): collection already excluded
-          // reserved entries — a read must never ship one even if the set
-          // shifted between collect and deploy under a session-store root.
-          if (isSessionStoreRoot && isReservedSessionStorePath(file.relativePath)) {
+          // runtime-internal entries — a read must never ship one even if
+          // the set shifted between collect and deploy under a session-store
+          // root.
+          if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, file.relativePath)) {
             throw new Error(`refusing to deploy a reserved session-store entry: ${file.relativePath}`)
           }
           const content = await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)
