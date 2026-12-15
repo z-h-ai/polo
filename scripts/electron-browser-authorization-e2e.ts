@@ -27,7 +27,7 @@ else {
   if (rendererCache) cpSync(join(temp, 'renderer'), rendererCache, { recursive: true })
 }
 await build({ bundle: true, entryPoints: [join(root, 'apps/electron/src/preload/browser-toolbar.ts')], external: ['electron'], platform: 'node', format: 'cjs', outfile: join(temp, 'browser-toolbar-preload.cjs') })
-const sourceInputs=['packages/shared/src/agent/browser-fast-decider.ts','packages/shared/src/agent/browser-action-authorization.ts','packages/shared/src/agent/browser-tool-runtime.ts','packages/server-core/src/sessions/SessionManager.ts','apps/electron/src/main/browser-cdp.ts','apps/electron/src/main/browser-pane-manager.ts','apps/electron/src/renderer/components/app-shell/input/structured/BrowserActionPermissionRequest.tsx'];
+const sourceInputs=['packages/shared/src/agent/browser-fast-decider.ts','packages/shared/src/agent/browser-action-authorization.ts','packages/shared/src/agent/browser-tool-runtime.ts','packages/server-core/src/sessions/SessionManager.ts','packages/server-core/src/sessions/browser-local-grants.ts','apps/electron/src/main/browser-cdp.ts','apps/electron/src/main/browser-pane-manager.ts','apps/electron/src/renderer/components/app-shell/input/structured/BrowserActionPermissionRequest.tsx'];
 const sourceHash=createHash('sha256');for(const file of sourceInputs)sourceHash.update(file+'\0').update(readFileSync(join(root,file)));
 const sourceRef='runtime-sha256:'+sourceHash.digest('hex');
 const child = Bun.spawn([require('electron'), join(temp, 'main.cjs')], {
