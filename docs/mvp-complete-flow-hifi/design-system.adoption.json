@@ -46,7 +46,7 @@
     },
     {
       "path": "apps/electron/src/renderer/index.css",
-      "sha256": "a4a77b5bfc6ebbde16c16678beb83f24a255de7047e8f9e733af2cb86cb7dfb5",
+      "sha256": "2d5f3ad7d9b96689e6e071d442e52e6aa47eed47130d48afcb15a74af19a97ba",
       "role": "implementation",
       "scope": "本轮工作树Renderer样式事实；不是发布版或新的产品设计授权"
     },
