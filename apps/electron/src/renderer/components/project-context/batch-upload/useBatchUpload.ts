@@ -70,6 +70,13 @@ export interface BatchUploadEntry {
   errorKey: string | null
   /** The local path the upload RPC streams (staging file or original). */
   stagedPath: string
+  /**
+   * POO-385 review F10: the in-flight upload's byte progress from the
+   * throttled `pc:uploadProgress` tap — undefined until the first event for
+   * this entry's token arrives (the row keeps its plain spinner until then).
+   */
+  sentBytes?: number
+  totalBytes?: number
 }
 
 export type BatchSourceKind = 'zip' | 'folder' | 'files'
@@ -119,6 +126,21 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
   const patchEntry = React.useCallback((entryId: string, patch: Partial<BatchUploadEntry>) => {
     setEntries((prev) => prev.map((entry) => (entry.entryId === entryId ? { ...entry, ...patch } : entry)))
   }, [])
+
+  // POO-385 review F10: ONE subscription maps the throttled progress events
+  // to their in-flight entries (batchInFlightRef holds entryId → token), so
+  // the checklist rows carry a live percent instead of a bare spinner. No
+  // token/no event (tiny file, legacy shape) changes nothing.
+  React.useEffect(() => {
+    return window.electronAPI.onPcUploadProgress((event) => {
+      for (const [entryId, token] of batchInFlightRef.current) {
+        if (token === event.uploadToken) {
+          patchEntry(entryId, { sentBytes: event.sentBytes, totalBytes: event.totalBytes })
+          return
+        }
+      }
+    })
+  }, [patchEntry])
 
   /* ---------------------------------------------------------------- */
   /* Source ingestion — three ways in, one entry shape out            */
@@ -275,7 +297,7 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
       inFlight.clear()
       let next = 0
       const runEntry = async (entry: BatchUploadEntry): Promise<void> => {
-        patchEntry(entry.entryId, { status: 'uploading', errorKey: null })
+        patchEntry(entry.entryId, { status: 'uploading', errorKey: null, sentBytes: undefined, totalBytes: undefined })
         try {
           const prepared = await prepareAssetUploadFile(entry.stagedPath, maxUploadBytes, { signal })
           if (signal.aborted) return

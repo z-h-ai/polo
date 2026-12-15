@@ -10,7 +10,12 @@ import * as React from 'react'
  * and the zip staging directory dies with stopForClose.
  */
 
-GlobalRegistrator.register()
+// Guarded like the other *.isolated.ts files: register only when no window
+// exists yet, so sibling isolated files in the same bun process are not hit
+// by a second global registration.
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register()
+}
 // The import chain reaches AssetUploadDialog's theme surface, which is
 // Vite-only (import.meta.glob) under bun — stub it like the dialog test does.
 mock.module('@/lib/client-workbench-style', () => ({
@@ -41,6 +46,8 @@ interface Harness {
   cancelCalls: string[]
   /** POO-385: the pcUploadFile inputs, for the token-ride assertion. */
   submitInputs: Array<{ uploadToken?: string }>
+  /** POO-385 review F10: subscribers to the throttled progress tap. */
+  progressListeners: Array<(event: { uploadToken: string; sentBytes: number; totalBytes: number }) => void>
 }
 
 /** An in-flight upload the test resolves manually (for the cancel tests).
@@ -67,7 +74,7 @@ let inFlight = 0
 let maxInFlight = 0
 
 function mountHarness(scripts: Record<string, UploadScript>, overrides: Record<string, Uint8Array> = {}): Harness {
-  const harness: Harness = { controller: null as never, uploads: [], cleanups: [], settled: [], scripts, cancelCalls: [], submitInputs: [] }
+  const harness: Harness = { controller: null as never, uploads: [], cleanups: [], settled: [], scripts, cancelCalls: [], submitInputs: [], progressListeners: [] }
   const bytes = new Uint8Array(64).fill(7)
   function Harness() {
     harness.controller = useBatchUpload({
@@ -123,6 +130,14 @@ function mountHarness(scripts: Record<string, UploadScript>, overrides: Record<s
         truncated: false,
       }),
       pcScanFolder: async () => ({ entries: [], truncated: false }),
+      // POO-385 review F10: the harness records every subscriber so a test
+      // can push throttled progress events at the running entries.
+      onPcUploadProgress: (listener: (event: { uploadToken: string; sentBytes: number; totalBytes: number }) => void) => {
+        harness.progressListeners.push(listener)
+        return () => {
+          harness.progressListeners = harness.progressListeners.filter((candidate) => candidate !== listener)
+        }
+      },
     },
   })
   render(createElement(Harness))
@@ -320,5 +335,50 @@ describe('useBatchUpload (POO-210)', () => {
     expect(harness.controller.failedCount).toBe(0)
     // No settled report fired — the user rewinds to review instead.
     expect(harness.settled).toHaveLength(0)
+  })
+})
+
+describe('useBatchUpload — upload progress percent (POO-385 review F10)', () => {
+  it('a throttled progress event names the in-flight row: sentBytes/totalBytes ride the entry', async () => {
+    // Hold the submission in-flight, push an engine tap for its token, then
+    // assert the row model carries the byte progress (the view renders
+    // floor(sent/total*100)% from exactly these fields).
+    const harness = mountHarness({ 'slow.md': { answers: ['ok'], calls: 0 } })
+    await doAct(() => harness.controller.beginFilesBatch(['/x/slow.md']))
+    await until(() => harness.controller.selectedCount === 1)
+    armPendingGate()
+    await doAct(() => harness.controller.startUpload())
+    await until(() => harness.progressListeners.length > 0)
+    await until(() => harness.submitInputs.length === 1)
+    const token = harness.submitInputs[0]!.uploadToken!
+    await until(() => harness.controller.entries[0]?.status === 'uploading')
+
+    // No event yet → no byte counts (the row keeps its bare spinner).
+    expect(harness.controller.entries[0]?.sentBytes).toBeUndefined()
+    expect(harness.controller.entries[0]?.totalBytes).toBeUndefined()
+
+    // The engine's throttled tap arrives (the main process pushes per token).
+    await doAct(() => {
+      for (const listener of harness.progressListeners) {
+        listener({ uploadToken: token, sentBytes: 256, totalBytes: 1024 })
+        // An unknown token must not touch any row.
+        listener({ uploadToken: 'tok-unknown-000001', sentBytes: 999, totalBytes: 1000 })
+      }
+    })
+    expect(harness.controller.entries[0]?.sentBytes).toBe(256)
+    expect(harness.controller.entries[0]?.totalBytes).toBe(1024)
+
+    // A later tap updates in place (25% → 75%).
+    await doAct(() => {
+      for (const listener of harness.progressListeners) {
+        listener({ uploadToken: token, sentBytes: 768, totalBytes: 1024 })
+      }
+    })
+    expect(harness.controller.entries[0]?.sentBytes).toBe(768)
+
+    releasePendingGate()
+    await until(() => harness.controller.settled)
+    // A settled row's counts stay (the badge no longer renders them).
+    expect(harness.controller.entries[0]?.status).toBe('success')
   })
 })
