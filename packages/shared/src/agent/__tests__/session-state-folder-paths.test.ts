@@ -100,6 +100,18 @@ function claudeTextBlocks(message: { message: { content: Array<{ type: string; t
     .join('\n\n')
 }
 
+// POO-380 review P3: the only regions POO-380 is allowed to move are the
+// <session_state> folder-path lines and the <working_directory> element value.
+// Masking exactly those two regions lets a toBe comparison pin EVERY other
+// byte of the prompt between the legacy composition and the store-dir one
+// (same session id on both sides, so the mode-state timestamps match too).
+function stripChangedRegions(prompt: string): string {
+  return prompt
+    .replace(/^plansFolderPath: .*$/m, 'plansFolderPath: <poo380>')
+    .replace(/^dataFolderPath: .*$/m, 'dataFolderPath: <poo380>')
+    .replace(/<working_directory>[^<]*<\/working_directory>/, '<working_directory><poo380></working_directory>')
+}
+
 describe('<session_state> folder paths follow the session store dir (POO-380)', () => {
   it('Pi: with a host-sent sessionDir both paths are <sessionDir>/plans and <sessionDir>/data', async () => {
     const sessionId = 'poo380-pi-store'
@@ -126,6 +138,13 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
     )
     expect(systemPrompt).toContain(`plansFolderPath: ${join(WORKSPACE, 'sessions', sessionId, 'plans')}`)
     expect(systemPrompt).toContain(`dataFolderPath: ${join(WORKSPACE, 'sessions', sessionId, 'data')}`)
+    // Review P3: the title claims byte-for-byte — pin it for the whole prompt.
+    // An explicit sessionDir equal to the legacy composition must change
+    // NOTHING anywhere in the prompt.
+    const explicitLegacyPrompt = await capturePiSystemPrompt(createPiConfig(sessionId, {
+      sessionDir: defaultWorkspaceSessionStorage.getSessionPath(WORKSPACE, sessionId),
+    }))
+    expect(systemPrompt).toBe(explicitLegacyPrompt)
   })
 
   it('Claude buildTextPrompt: contract-driven sessionDir (effective once the constructor forwards it) → both paths <sessionDir>/plans and <sessionDir>/data', async () => {
@@ -173,6 +192,12 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
       )
       expect(prompt).toContain(`plansFolderPath: ${join(WORKSPACE, 'sessions', sessionId, 'plans')}`)
       expect(prompt).toContain(`dataFolderPath: ${join(WORKSPACE, 'sessions', sessionId, 'data')}`)
+      // Review P3: the title claims byte-for-byte — pin it for the whole
+      // prompt: an explicit sessionDir equal to the legacy composition must
+      // change NOTHING anywhere in the prompt (resolveSessionDir() reads
+      // config.sessionDir at call time).
+      agent.config.sessionDir = defaultWorkspaceSessionStorage.getSessionPath(WORKSPACE, sessionId)
+      expect(agent.buildTextPrompt('hello')).toBe(prompt)
     })
   })
 
@@ -221,6 +246,11 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
       )
       expect(prompt).toContain(`plansFolderPath: ${join(WORKSPACE, 'sessions', sessionId, 'plans')}`)
       expect(prompt).toContain(`dataFolderPath: ${join(WORKSPACE, 'sessions', sessionId, 'data')}`)
+      // Review P3: the title claims byte-for-byte — pin it for the whole
+      // prompt: an explicit sessionDir equal to the legacy composition must
+      // change NOTHING anywhere in the prompt.
+      agent.config.sessionDir = defaultWorkspaceSessionStorage.getSessionPath(WORKSPACE, sessionId)
+      expect(claudeTextBlocks(agent.buildSDKUserMessage('hello'))).toBe(prompt)
     })
   })
 
@@ -246,6 +276,12 @@ describe('<working_directory> follows the session store dir (POO-380 rule 04)', 
     expect(dirname(plansPath!)).toBe(storeDir)
     // The session-root wording is unchanged (isSessionRoot untouched).
     expect(systemPrompt).toContain("This is the session's root folder (default).")
+    // Review P3: pin everything OUTSIDE the two POO-380 regions — against the
+    // legacy-composed prompt for the same session, the store-dir prompt may
+    // differ ONLY in the <session_state> folder paths and the
+    // <working_directory> value; every other byte must be equal.
+    const promptLegacy = await capturePiSystemPrompt(createPiConfig(sessionId))
+    expect(stripChangedRegions(systemPrompt)).toBe(stripChangedRegions(promptLegacy))
   })
 
   it('Pi: non-project session (sessionDir = the legacy composition) → <working_directory> byte-identical to pre-POO-380', async () => {
@@ -255,6 +291,52 @@ describe('<working_directory> follows the session store dir (POO-380 rule 04)', 
 
     expect(systemPrompt).toContain(`<working_directory>${legacyDir}</working_directory>`)
     expect(systemPrompt).toContain(`<working_directory>${join(WORKSPACE, 'sessions', sessionId)}</working_directory>`)
+    // Review P3: make "byte-identical to pre-POO-380" real — the pre-POO-380
+    // composition is this exact prompt without any sessionDir.
+    const promptWithoutSessionDir = await capturePiSystemPrompt(createPiConfig(sessionId))
+    expect(systemPrompt).toBe(promptWithoutSessionDir)
+  })
+
+  it('Pi: real host shape (sdkCwd = the store dir, which differs from the legacy layout) → <working_directory> is the store dir', async () => {
+    const sessionId = 'poo380-pi-workdir-sdkcwd'
+    const storeDir = join(PROJECT_STORE_DIR, sessionId)
+    const systemPrompt = await capturePiSystemPrompt(createPiConfig(sessionId, {
+      sessionDir: storeDir,
+      session: { id: sessionId, sdkCwd: storeDir } as any,
+    }))
+
+    expect(systemPrompt).toContain(`<working_directory>${storeDir}</working_directory>`)
+    expect(systemPrompt).not.toContain(`<working_directory>${join(WORKSPACE, 'sessions', sessionId)}</working_directory>`)
+  })
+
+  it('Pi: user-set workingDirectory wins over the store dir, and only the declared regions differ from the legacy prompt', async () => {
+    const sessionId = 'poo380-pi-workdir-user-set'
+    const storeDir = join(PROJECT_STORE_DIR, sessionId)
+    const userDir = join(WORKSPACE, 'user-project')
+    const systemPrompt = await capturePiSystemPrompt(createPiConfig(sessionId, {
+      sessionDir: storeDir,
+      session: { id: sessionId, workingDirectory: userDir } as any,
+    }))
+    const promptLegacy = await capturePiSystemPrompt(createPiConfig(sessionId, {
+      session: { id: sessionId, workingDirectory: userDir } as any,
+    }))
+
+    expect(systemPrompt).toContain(`<working_directory>${userDir}</working_directory>`)
+    expect(systemPrompt).not.toContain(`<working_directory>${storeDir}</working_directory>`)
+    // Same user working directory on both sides → the <working_directory>
+    // value and its context wording are identical; outside the two POO-380
+    // regions the prompts must be byte-equal.
+    expect(stripChangedRegions(systemPrompt)).toBe(stripChangedRegions(promptLegacy))
+  })
+
+  it('Pi: empty-string sessionDir counts as absent → <working_directory> falls back to the legacy composition', async () => {
+    const sessionId = 'poo380-pi-workdir-empty-dir'
+    const systemPrompt = await capturePiSystemPrompt(createPiConfig(sessionId, { sessionDir: '' }))
+
+    // getWorkingDirectoryContext() drops a falsy dir, so before the fix the
+    // whole block vanished instead of showing the legacy composition.
+    expect(systemPrompt).toContain(`<working_directory>${join(WORKSPACE, 'sessions', sessionId)}</working_directory>`)
+    expect(systemPrompt).not.toContain('<working_directory></working_directory>')
   })
 
   it('Pi: host without sessionDir (old layout) → <working_directory> still the legacy composition', async () => {
