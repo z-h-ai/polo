@@ -22,7 +22,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Code } from 'lucide-react'
+import { Code, Loader2 } from 'lucide-react'
 import { CodeBlock, classifyFile } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
@@ -133,16 +133,35 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes }: Proje
     // The hardened sandbox — the SAME protection the preview overlay has
     // always had (拍板点 1): scripts-only sandbox + non-relaxable CSP meta +
     // the navigation guard script, never a `polo-file:` page tab.
+    //
+    // POO-394 (FB-XZGU-CYQ2): the frame mounts only once the content has
+    // arrived. Mounting with EMPTY content and swapping srcdoc a few
+    // milliseconds later cancels the frame's own first about:srcdoc load —
+    // that sub-frame ERR_ABORTED tripped the main window's did-fail-load
+    // fallback into reloading the whole app. While the read is in flight a
+    // same-sized spinner placeholder holds the slot (no text, no new i18n
+    // keys). A read FAILURE still mounts the frame (empty hardened document,
+    // the pre-fix face).
+    const htmlReady = state.content !== null
     return (
       <div className="relative flex h-full min-h-0 w-full flex-col" data-testid="project-file-viewer-html">
-        <iframe
-          title={path}
-          sandbox="allow-scripts"
-          srcDoc={hardenProjectPreviewHtml(state.content ?? '')}
-          className="h-full w-full border-0 bg-white"
-          style={{ visibility: sourceMode ? 'hidden' : undefined }}
-          data-testid="project-file-viewer-html-frame"
-        />
+        {htmlReady ? (
+          <iframe
+            title={path}
+            sandbox="allow-scripts"
+            srcDoc={hardenProjectPreviewHtml(state.content ?? '')}
+            className="h-full w-full border-0 bg-white"
+            style={{ visibility: sourceMode ? 'hidden' : undefined }}
+            data-testid="project-file-viewer-html-frame"
+          />
+        ) : (
+          <div
+            className="flex h-full w-full items-center justify-center"
+            data-testid="project-file-viewer-html-loading"
+          >
+            <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-hidden="true" />
+          </div>
+        )}
         {sourceMode && (
           <div className="absolute inset-0 overflow-auto bg-background p-3" data-testid="project-file-viewer-html-source">
             <CodeBlock code={state.content ?? ''} language="html" forcedTheme={isDark ? 'dark' : 'light'} />
