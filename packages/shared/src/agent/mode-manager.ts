@@ -16,7 +16,7 @@ import { homedir } from 'os';
 import { existsSync, realpathSync } from 'fs';
 import { debug } from '../utils/debug.ts';
 import { i18n } from '../i18n';
-import { dirname, isAbsolute, relative, resolve } from 'path';
+import { dirname, isAbsolute, posix, relative, resolve, win32 } from 'path';
 import {
   getSessionSafeAllowedToolNames,
   SESSION_TOOL_NAMES,
@@ -1697,12 +1697,6 @@ export function getPathHint(targetPath: string, plansFolderPath: string, dataFol
   const normalizedTarget = targetPath.replace(/\\/g, '/').toLowerCase();
   const normalizedPlans = plansFolderPath.replace(/\\/g, '/').toLowerCase();
 
-  // Case: Writing to session folder but missing /plans/ or /data/
-  if (normalizedTarget.includes('/sessions/') && !normalizedTarget.includes('/plans/') && !normalizedTarget.includes('/data/')) {
-    return 'Hint: Write to the /plans/ or /data/ subfolder, not the session folder directly.';
-  }
-
-  // Case: Wrong session ID (use lowercase for comparison)
   // POO-380: a project session's store lives at
   // `…/project-sessions/<projectId>/sessions/<sessionId>/…` — the id segment
   // must be captured from the standalone `sessions/` path segment only
@@ -1711,11 +1705,6 @@ export function getPathHint(targetPath: string, plansFolderPath: string, dataFol
   // to the model is the project id.
   const targetSessionMatch = normalizedTarget.match(/(?:^|\/)sessions\/([^/]+)/);
   const plansSessionMatch = normalizedPlans.match(/(?:^|\/)sessions\/([^/]+)/);
-  if (targetSessionMatch && plansSessionMatch && targetSessionMatch[1] !== plansSessionMatch[1]) {
-    // Get the original casing from plansFolderPath for display
-    const originalSessionMatch = plansFolderPath.replace(/\\/g, '/').match(/(?:^|\/)sessions\/([^/]+)/);
-    return `Hint: Wrong session ID. Current session is "${originalSessionMatch?.[1] ?? plansSessionMatch[1]}".`;
-  }
 
   // Case: right session id, wrong session folder (the old-layout ghost).
   // POO-380 review P3: when plans live in the project store
@@ -1725,6 +1714,11 @@ export function getPathHint(targetPath: string, plansFolderPath: string, dataFol
   // tree that is not this session's store. The storage root in front of
   // `sessions/<id>` tells the two apart: differ → point the model at the
   // session folder the plans path actually lives in.
+  // POO-380 review follow-up: this runs BEFORE the generic "missing /plans/
+  // or /data/" pre-check below, so the wrong-session-folder hint wins for
+  // same-id/different-root targets whether or not the ghost path carries a
+  // /plans/ or /data/ segment (a bare `<ws>/sessions/<id>/note.md` used to be
+  // steered deeper into the ghost tree).
   if (
     targetSessionMatch && plansSessionMatch &&
     targetSessionMatch[1] === plansSessionMatch[1] &&
@@ -1734,7 +1728,31 @@ export function getPathHint(targetPath: string, plansFolderPath: string, dataFol
     const plansDisplayPath = plansFolderPath.replace(/\\/g, '/');
     const currentSessionFolder =
       plansDisplayPath.slice(0, plansDisplayPath.lastIndexOf('/')) || plansDisplayPath;
+    // POO-380 review follow-up: a RELATIVE target that spells the right
+    // session id (e.g. `sessions/<id>/plans/plan.md` from the workspace root)
+    // names the right folder — only the spelling is relative, so tell the
+    // model to go absolute instead of claiming the folder is wrong. The write
+    // is still blocked by the containment check; only the wording differs.
+    // "Absolute" means absolute on any supported platform: a `C:/…` target
+    // must not be misread as relative on POSIX hosts, hence the win32 check.
+    const targetDisplayPath = targetPath.replace(/\\/g, '/');
+    const targetIsAbsolute = posix.isAbsolute(targetDisplayPath) || win32.isAbsolute(targetDisplayPath);
+    if (!targetIsAbsolute) {
+      return `Hint: Use the absolute session folder path. Current session folder is "${currentSessionFolder}".`;
+    }
     return `Hint: Wrong session folder. Current session folder is "${currentSessionFolder}".`;
+  }
+
+  // Case: Writing to session folder but missing /plans/ or /data/
+  if (normalizedTarget.includes('/sessions/') && !normalizedTarget.includes('/plans/') && !normalizedTarget.includes('/data/')) {
+    return 'Hint: Write to the /plans/ or /data/ subfolder, not the session folder directly.';
+  }
+
+  // Case: Wrong session ID (use lowercase for comparison)
+  if (targetSessionMatch && plansSessionMatch && targetSessionMatch[1] !== plansSessionMatch[1]) {
+    // Get the original casing from plansFolderPath for display
+    const originalSessionMatch = plansFolderPath.replace(/\\/g, '/').match(/(?:^|\/)sessions\/([^/]+)/);
+    return `Hint: Wrong session ID. Current session is "${originalSessionMatch?.[1] ?? plansSessionMatch[1]}".`;
   }
 
   // Case: Writing to workspace root instead of session
