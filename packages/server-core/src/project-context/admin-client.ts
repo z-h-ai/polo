@@ -172,6 +172,9 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   const accountId = session.userId
   const client = new AdminClient(adminUrl, {
     requestTimeoutMs: PC_REQUEST_TIMEOUT_MS,
+    // POO-382: opt-in read retry within the 24s budget (RPC 30s − 6s
+    // headroom). The tokenStore below is untouched by POO-382.
+    retryBudgetMs: 24_000,
     tokenStore: {
       async getRefreshToken() {
         const current = await getCredentialManager().getAdminTokens()

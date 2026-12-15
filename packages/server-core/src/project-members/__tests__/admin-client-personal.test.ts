@@ -34,6 +34,19 @@ const ACCOUNT_ID = 'account-1'
 const SPACE_ID = 'space-personal'
 const PROJECT_ID = 'proj-personal-1'
 
+/**
+ * The credential store both the adapter's withAdmin snapshot AND its
+ * tokenStore read. Mutable so the POO-382 refresh test can observe the
+ * onTokensRefreshed persistence; resetFetchPlan restores the baseline tokens.
+ */
+let storedTokens: {
+  accessToken: string
+  refreshToken: string
+  expiresAt: number
+  userId: string
+  username: string
+}
+
 const PERSONAL_PROJECT_ROW: PersonalProjectSummary = {
   id: PROJECT_ID,
   name: '我的求职准备',
@@ -71,13 +84,16 @@ mock.module('@polo-ai/shared/config', () => ({
 
 mock.module('@polo-ai/shared/credentials', () => ({
   getCredentialManager: () => ({
-    getAdminTokens: async () => ({
-      accessToken: 'live-access-token',
-      refreshToken: 'refresh-token',
-      expiresAt: Date.now() + 3_600_000,
-      userId: ACCOUNT_ID,
-      username: 'someone',
-    }),
+    getAdminTokens: async () => storedTokens,
+    setAdminTokens: async (data: {
+      accessToken: string
+      refreshToken: string
+      expiresAt: number
+      userId: string
+      username: string
+    }) => {
+      storedTokens = { ...storedTokens, ...data }
+    },
   }),
 }))
 
@@ -91,6 +107,13 @@ async function rejectionOf(pending: Promise<unknown>): Promise<unknown> {
 }
 
 function resetFetchPlan(): void {
+  storedTokens = {
+    accessToken: 'live-access-token',
+    refreshToken: 'refresh-token',
+    expiresAt: Date.now() + 3_600_000,
+    userId: ACCOUNT_ID,
+    username: 'someone',
+  }
   recorded = []
   // Default happy path: the bare GET /projects read answers the r2 list
   // envelope, everything else (the create POST + the single-project read and
@@ -168,6 +191,58 @@ describe('live adapter — personal methods ride the real client (POO-269 U7b)',
       body: command,
     }])
   })
+
+  // POO-382 PFR-45: the adapter now rides the 401 → refresh → retry contract
+  // — one lapsed access token must turn into exactly one refresh wire call,
+  // a persisted tokenStore write, and a successful retry with the fresh
+  // token, instead of the raw 401 the panel used to show.
+  it('refreshes once on a 401 and retries the read with the fresh token (POO-382 PFR-45)', async () => {
+    let listReads = 0
+    let refreshCalls = 0
+    respondWith = (method, url) => {
+      if (url.endsWith('/api/auth/refresh')) {
+        refreshCalls += 1
+        return new Response(JSON.stringify({
+          accessToken: 'refreshed-access-token',
+          refreshToken: 'rotated-refresh-token',
+          expiresIn: 3600,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (method === 'GET' && url.endsWith('/projects')) {
+        listReads += 1
+        if (listReads === 1) {
+          return new Response(JSON.stringify({ errorCode: 'TOKEN_EXPIRED', message: 'expired' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify(PERSONAL_LIST_RESPONSE), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify(PERSONAL_MUTATION_RESPONSE), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    const response = await getProjectMembersAdmin().listPersonalProjects(ACCOUNT_ID, SPACE_ID)
+
+    expect(response).toEqual(PERSONAL_LIST_RESPONSE)
+    // Exactly one refresh; the retried read carries the fresh token.
+    expect(refreshCalls).toBe(1)
+    expect(listReads).toBe(2)
+    expect(recorded.map(call => `${call.method} ${call.url} ${call.authorization}`)).toEqual([
+      `GET https://admin.test/api/client/product-spaces/${SPACE_ID}/projects Bearer live-access-token`,
+      'POST https://admin.test/api/auth/refresh null',
+      `GET https://admin.test/api/client/product-spaces/${SPACE_ID}/projects Bearer refreshed-access-token`,
+    ])
+    // onTokensRefreshed persisted the rotated tokens into the store.
+    expect(storedTokens.accessToken).toBe('refreshed-access-token')
+    expect(storedTokens.refreshToken).toBe('rotated-refresh-token')
+    expect(storedTokens.userId).toBe(ACCOUNT_ID)
+  })
 })
 
 describe('live adapter — the D8 failure shapes, as the REAL client raises them (U7b)', () => {
@@ -216,7 +291,10 @@ describe('live adapter — the D8 failure shapes, as the REAL client raises them
     const rejection = await rejectionOf(getProjectMembersAdmin().listPersonalProjects(ACCOUNT_ID, SPACE_ID))
     expect(rejection).toBeInstanceOf(AdminError)
     expect((rejection as AdminError).errorCode).toBe('NETWORK_ERROR')
-  })
+    // POO-382: the adapter now opts into the 24s read-retry budget, so a
+    // GET NETWORK_ERROR is retried (500/1000/2000ms backoffs) before it
+    // surfaces — still a rejection, never an empty list.
+  }, 30_000)
 
   it('a client-side timeout raises TIMEOUT with NO status — the real client deadline path (U7b review)', async () => {
     // The live adapter pins the production 15s budget; the timeout MECHANISM
@@ -251,6 +329,9 @@ describe('live adapter — the D8 failure shapes, as the REAL client raises them
     // folding a bad-bodied 5xx into `pm_personal_projects_unsupported` (and
     // what makes the envelope-less 404 the ONLY bodyless-404 unsupported
     // shape). This is the sole regression pin for that distinction.
+    // POO-382: the 503 leg is a retryable SERVER_ERROR under the adapter's
+    // 24s read-retry budget, so it surfaces only after the backoff schedule —
+    // hence the raised per-test timeout (the 404 leg stays single-attempt).
     for (const status of [404, 503]) {
       respondWith = () => new Response('<html>gateway exploded</html>', {
         status,
@@ -261,5 +342,5 @@ describe('live adapter — the D8 failure shapes, as the REAL client raises them
       expect((rejection as AdminError).status).toBe(status)
       expect((rejection as AdminError).errorCode).toBe(status === 404 ? 'NOT_FOUND' : 'SERVER_ERROR')
     }
-  })
+  }, 30_000)
 })
