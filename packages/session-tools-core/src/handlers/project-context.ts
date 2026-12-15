@@ -31,8 +31,12 @@ import {
   InspectProjectSkillArgsSchema,
   InstallProjectSkillArgsSchema,
   UploadProjectFilesArgsSchema,
+  ProjectContextGrepArgsSchema,
+  ProjectContextReadLinesArgsSchema,
   PC_DISTILL_RESULT_MARKER,
   buildProjectRefsLine,
+  type ProjectContextGrepHit,
+  type ProjectContextLineFileRef,
   type ProjectContextRefItem,
   type ProjectContextSearchHit,
   type ProjectContextSuggestion,
@@ -674,4 +678,213 @@ export async function handleProposeProjectPrompt(ctx: SessionToolContext, args: 
     saved: false,
     message: `已向用户发出常用提示词草稿「${parsed.data.name}」。草稿尚未保存，等待用户确认后才会写入项目的常用提示词库。`,
   }));
+}
+
+// ---------------------------------------------------------------------------
+// POO-376 — project_context_grep / project_context_read_lines
+//
+// Line-level lookups into the plain-text view the facade prepares behind the
+// tools (binary files converted first; conversion and its cache are NEVER
+// visible here). Both are read-only search/read tools: they ride the same
+// allowProjectContext visibility gate as the other lookups and are untouched
+// by the POO-358 write-tool flag.
+// ---------------------------------------------------------------------------
+
+/** Hard output cap for one grep call, refs line included (F6, same as search). */
+const PC_GREP_OUTPUT_MAX_CHARS = 40_000;
+/** One rendered raw line is clamped to this many characters (with an … ellipsis). */
+const PC_GREP_RENDERED_LINE_MAX_CHARS = 240;
+/** The degraded one-line fallback shows the matched line's first N chars. */
+const PC_GREP_FALLBACK_CHARS = 200;
+/** Reserved head-room for the trailing 未展示/跳过 notice lines. */
+const PC_GREP_NOTICE_RESERVE_CHARS = 160;
+/** Reserved head-room for the read_lines continuation hint line. */
+const PC_READ_LINES_HINT_RESERVE_CHARS = 100;
+
+/** Clamp one raw line for rendering: 行12｜内容…… */
+function renderNumberedLine(line: number, text: string): string {
+  const clamped = text.length > PC_GREP_RENDERED_LINE_MAX_CHARS
+    ? `${text.slice(0, PC_GREP_RENDERED_LINE_MAX_CHARS)}……`
+    : text;
+  return `行${line}｜${clamped}`;
+}
+
+/** ［layer｜文件 vN］[name](polo-file link) — the same head shape as search. */
+function lineFileHead(ref: ProjectContextLineFileRef): string {
+  const layerLabel = ref.layer === 'fact' ? '事实' : '资料';
+  const link = projectRefMarkdownLink({ kind: 'asset', id: ref.assetId, version: ref.version, name: ref.name });
+  return `［${layerLabel}｜文件 v${ref.version}］${link}`;
+}
+
+/** The refs item for a line hit — `via: 'read'` on purpose: these tools ARE
+ * reads, and the renderer's PC_REFS_V1 parser admits only search|read, so a
+ * line-tool item must ride the read provenance to reach the citation card. */
+function lineFileRefItem(ref: ProjectContextLineFileRef): ProjectContextRefItem {
+  return { kind: 'asset', id: ref.assetId, version: ref.version, name: ref.name, layer: ref.layer, via: 'read' };
+}
+
+/**
+ * POO-376: grep the project's file texts for a literal substring and answer
+ * 1-based line numbers the model can re-read with project_context_read_lines.
+ * PFL-01: every hit carries 行号 + 片段 + 来源文件 + 文件版本; PFL-03: nothing
+ * about the conversion or its cache ever appears in the output.
+ */
+export async function handleProjectContextGrep(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.grepLines !== 'function') {
+    return errorResponse('当前会话不支持项目文件行级检索');
+  }
+
+  const parsed = parseToolArgs(ctx, 'project_context_grep', ProjectContextGrepArgsSchema, args);
+  if (!parsed.ok) {
+    return parsed.response;
+  }
+
+  let result: Awaited<ReturnType<NonNullable<typeof facade.grepLines>>>;
+  try {
+    result = await facade.grepLines({
+      query: parsed.data.query,
+      assetId: parsed.data.assetId,
+      contextLines: parsed.data.contextLines,
+      limit: parsed.data.limit,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`project_context_grep failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    // Stable pc_* code relayed verbatim — the honest outcome, never invented
+    // content around it.
+    return errorResponse(`project_context_grep failed: ${result.error}`);
+  }
+
+  const lines: string[] = [];
+  const skipNotice = result.filesSkipped > 0
+    ? `（${result.filesSkipped} 个文件的文字内容暂时无法读取，已跳过）`
+    : null;
+  if (result.hits.length === 0) {
+    lines.push(`没有找到「${parsed.data.query}」（${result.filesSearched} 个文件）`);
+    if (skipNotice) lines.push(skipNotice);
+    return successResponse(lines.join('\n'));
+  }
+
+  const refs = result.hits.map(hit => lineFileRefItem(hit.file));
+  const refsLine = buildProjectRefsLine(refs);
+  // The refs line and the notice head-room ride INSIDE the budget (F6).
+  let budget = PC_GREP_OUTPUT_MAX_CHARS
+    - (refsLine ? refsLine.length + 1 : 0)
+    - PC_GREP_NOTICE_RESERVE_CHARS;
+  let hiddenCount = 0;
+  for (const hit of result.hits) {
+    const head = lineFileHead(hit.file);
+    const rawLines = hit.snippet.split('\n');
+    // Facade contract: the block spans max(1, line-contextLines)..(line+contextLines)
+    // clamped only at the file's edges — the handler re-derives the numbering.
+    const firstLine = Math.max(1, hit.line - (parsed.data.contextLines ?? 1));
+    const block = rawLines.map((text, index) => renderNumberedLine(firstLine + index, text));
+    const fullBlock = `${head} 行 ${firstLine}-${firstLine + rawLines.length - 1}：\n${block.join('\n')}`;
+    const matchedIndex = Math.min(rawLines.length - 1, Math.max(0, hit.line - firstLine));
+    const matchedText = rawLines[matchedIndex] ?? '';
+    const oneLinerText = matchedText.length > PC_GREP_FALLBACK_CHARS
+      ? `${matchedText.slice(0, PC_GREP_FALLBACK_CHARS)}……`
+      : matchedText;
+    const oneLiner = `${head} 行 ${hit.line}：${oneLinerText}`;
+    if (fullBlock.length <= budget) {
+      lines.push(fullBlock);
+      budget -= fullBlock.length + 1;
+    } else if (oneLiner.length <= budget) {
+      // Budget exhausted: degrade to a one-line hit, keep the 行号 usable.
+      lines.push(oneLiner);
+      budget -= oneLiner.length + 1;
+    } else {
+      hiddenCount += 1;
+    }
+  }
+  if (hiddenCount > 0) {
+    lines.push(`（另有 ${hiddenCount} 处命中未展示，可用更具体的 query）`);
+  }
+  if (result.totalMatches > result.returned) {
+    lines.push(`（共 ${result.totalMatches} 处命中，已展示前 ${result.returned} 处）`);
+  }
+  if (skipNotice) lines.push(skipNotice);
+  const output = lines.join('\n');
+  return successResponse(refsLine ? `${output}\n${refsLine}` : output);
+}
+
+/**
+ * POO-376: read ONE project file's exact 1-based line range. PFL-02: the
+ * answered range is exact (clamped into the file) and the continuation hint
+ * names the next start line; PFL-06: the line cap AND a hard character budget
+ * clip long reads with an explicit marker.
+ */
+export async function handleProjectContextReadLines(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.readLines !== 'function') {
+    return errorResponse('当前会话不支持项目文件行级读取');
+  }
+
+  const parsed = parseToolArgs(ctx, 'project_context_read_lines', ProjectContextReadLinesArgsSchema, args);
+  if (!parsed.ok) {
+    return parsed.response;
+  }
+
+  let result: Awaited<ReturnType<NonNullable<typeof facade.readLines>>>;
+  try {
+    result = await facade.readLines({
+      assetId: parsed.data.assetId,
+      start: parsed.data.start,
+      limit: parsed.data.limit,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`project_context_read_lines failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    return errorResponse(`project_context_read_lines failed: ${result.error}`);
+  }
+
+  const head = lineFileHead(result.file);
+  let output: string;
+  if (result.lines.length === 0) {
+    // start beyond EOF — a normal, honest answer (not an error): the model
+    // learns the file's true length and can re-anchor.
+    output = `${head} 行 ${parsed.data.start} 超出范围（共 ${result.totalLines} 行）`;
+  } else {
+    // PFL-06: hard character budget on top of the line cap — 2000 long lines
+    // would otherwise flood the context. The head line, the continuation hint
+    // and the refs line are reserved UP FRONT so the whole output (F6 style)
+    // can never cross the cap. Clipped lines keep their numbers so the
+    // continuation hint stays exact.
+    const refsLine = buildProjectRefsLine([lineFileRefItem(result.file)]);
+    // Upper bound of the head line: the UNCLIPPED end line has the most digits.
+    const headUpperBound = `${head} 行 ${result.startLine}-${result.startLine + result.lines.length - 1}（共 ${result.totalLines} 行，已按输出上限截断）`.length;
+    const budget = PC_GREP_OUTPUT_MAX_CHARS
+      - headUpperBound - 1
+      - PC_READ_LINES_HINT_RESERVE_CHARS
+      - (refsLine ? refsLine.length + 1 : 0);
+    const rendered: string[] = [];
+    let used = budget;
+    let clipped = false;
+    for (let index = 0; index < result.lines.length; index += 1) {
+      const line = renderNumberedLine(result.startLine + index, result.lines[index] as string);
+      if (line.length + 1 > used) {
+        clipped = true;
+        break;
+      }
+      rendered.push(line);
+      used -= line.length + 1;
+    }
+    const endLine = result.startLine + rendered.length - 1;
+    const rangeClipped = result.truncated || clipped;
+    const headLine = clipped
+      ? `${head} 行 ${result.startLine}-${endLine}（共 ${result.totalLines} 行，已按输出上限截断）`
+      : `${head} 行 ${result.startLine}-${endLine}（共 ${result.totalLines} 行）`;
+    const continueHint = rangeClipped ? `\n（行未读完：传 start=${endLine + 1} 继续读取）` : '';
+    output = `${headLine}\n${rendered.join('\n')}${continueHint}`;
+    return successResponse(refsLine ? `${output}\n${refsLine}` : output);
+  }
+  const refsLine = buildProjectRefsLine([lineFileRefItem(result.file)]);
+  return successResponse(refsLine ? `${output}\n${refsLine}` : output);
 }

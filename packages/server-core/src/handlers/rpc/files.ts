@@ -10,7 +10,6 @@ import {
   unlink,
 } from 'fs/promises'
 import { constants as fsConstants, existsSync } from 'fs'
-import { Worker } from 'node:worker_threads'
 import {
   isAbsolute,
   join,
@@ -46,10 +45,20 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import { pushTyped, requestClientOpenFileDialog } from '@polo-ai/server-core/transport'
 import type { SessionStorage } from '@polo-ai/shared/sessions'
-// Type-only on purpose: the VALUE side of the worker entry (and its
-// markitdown-js bundle) must stay out of the main bundle — the worker is a
-// separately built chunk (POO-318).
-import type { DocumentTextWorkerReply, DocumentTextWorkerRequest } from './document-text-worker'
+// POO-376: the conversion runner moved VERBATIM to ./document-text-runner so
+// the project file line tools' facade can share the exact pipeline (one
+// worker lifecycle, one process-wide serial queue). The names below are
+// re-exported for this module's existing tests and callers.
+import {
+  convertDocumentTextInWorker,
+  documentTextWorkerFactory,
+  enqueueDocumentTextConversion,
+  EXTRACT_DOCUMENT_TEXT_LIMITS,
+  type DocumentTextWorkerHandle,
+} from './document-text-runner'
+
+export { convertDocumentTextInWorker, documentTextWorkerFactory, enqueueDocumentTextConversion, EXTRACT_DOCUMENT_TEXT_LIMITS }
+export type { DocumentTextWorkerHandle }
 
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.file.READ,
@@ -78,154 +87,6 @@ const PRIVATE_FILE_MODE = 0o600
  * codec) instead of serving bytes the <img> would drop.
  */
 const TRANSCODE_IMAGE_EXTENSIONS = new Set(['heic', 'heif', 'tiff', 'tif'])
-
-/**
- * POO-304 (D8): bounds of `file:extract-document-text` — 100 MB in bytes
- * (decimal, rule 15's wording), a 20 s conversion budget, a 2 M character cap
- * on the returned body. Mutable bundle so the unit test can shrink the budget;
- * production always runs the values below.
- */
-export const EXTRACT_DOCUMENT_TEXT_LIMITS = {
-  maxBytes: 100_000_000,
-  timeoutMs: 20_000,
-  maxChars: 2_000_000,
-}
-
-/**
- * POO-318 — the worker chunk the electron main build emits NEXT to main.cjs
- * (`apps/electron/dist/document-text-worker.cjs`), so `__dirname` resolves it
- * identically in dev and in packaged apps (asar is disabled; electron-builder
- * ships the whole dist directory via its files rules).
- */
-const DOCUMENT_TEXT_WORKER_CHUNK = 'document-text-worker.cjs'
-
-/**
- * The minimal Worker surface the conversion runner uses — structural so the
- * unit tests can substitute an in-process fake for the real thread (the
- * narrow test seam: markitdown-js runs in the worker's OWN module registry,
- * where a `mock.module` in the test registry cannot reach it).
- */
-export interface DocumentTextWorkerHandle {
-  postMessage(message: DocumentTextWorkerRequest): void
-  on(event: 'message', listener: (reply: DocumentTextWorkerReply) => void): unknown
-  on(event: 'error', listener: (error: Error) => void): unknown
-  on(event: 'exit', listener: (exitCode: number) => void): unknown
-  terminate(): Promise<number>
-}
-
-/**
- * POO-318 — the ONE place a document-text conversion worker comes into
- * existence. Production uses the real `worker_threads.Worker` against the
- * chunk beside the bundled main; tests replace `create` (in-process fake) and
- * `resolveScript` (fixture path). Both are mutable bundle properties on
- * purpose — the same pattern as EXTRACT_DOCUMENT_TEXT_LIMITS.
- */
-export const documentTextWorkerFactory = {
-  create: (workerScript: string): DocumentTextWorkerHandle => new Worker(workerScript),
-  resolveScript: (): string => {
-    // __dirname inside the BUNDLED main.cjs is the dist directory; under bun
-    // test (source context) it is this source dir, where the chunk does not
-    // exist — callers must inject a path through this seam.
-    const candidate = join(__dirname, DOCUMENT_TEXT_WORKER_CHUNK)
-    if (!existsSync(candidate)) {
-      throw new Error(
-        `document text worker chunk not found at ${candidate} — build the electron main bundle (bun run electron:build:main). Refusing to convert in-process (POO-318).`,
-      )
-    }
-    return candidate
-  },
-}
-
-/**
- * POO-318 — one conversion on one one-shot worker, against the wall-clock
- * budget. Every outcome terminates the thread:
- * - reply `{ ok: true }` → the body is truncated to the char cap HERE (the
- *   single truncation decision; empty → 'unsupported');
- * - reply `{ ok: false }` → the raw converter error text goes to the log only
- *   → 'failed';
- * - worker 'error' / abnormal 'exit' → 'failed';
- * - budget expiry → `worker.terminate()` — a REAL kill (markitdown-js'
- *   synchronous xlsx parse cannot be interrupted by a timer in-process, but
- *   terminate() stops the worker's loop) → 'timeout'. `terminate()` resolves
- *   only after the worker's 'exit' event, so a settled result implies the
- *   thread is gone and the serial queue's next conversion starts clean.
- */
-function convertDocumentTextInWorker(
-  workerScript: string,
-  safePath: string,
-  logger: HandlerDeps['platform']['logger'],
-): Promise<ExtractDocumentTextResult> {
-  return new Promise<ExtractDocumentTextResult>((resolveResult) => {
-    const worker = documentTextWorkerFactory.create(workerScript)
-    let settled = false
-    let budgetTimer: ReturnType<typeof setTimeout> | undefined
-
-    const settle = (result: ExtractDocumentTextResult): Promise<void> => {
-      if (settled) return Promise.resolve()
-      settled = true
-      if (budgetTimer !== undefined) clearTimeout(budgetTimer)
-      // One-shot lifecycle — the worker never answers twice. Await terminate
-      // so the 'exit' event lands BEFORE the caller's promise resolves.
-      return Promise.resolve(worker.terminate()).catch(() => {}).then(() => resolveResult(result))
-    }
-
-    budgetTimer = setTimeout(
-      () => void settle({ status: 'timeout' }),
-      EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs,
-    )
-
-    worker.on('message', (reply) => {
-      if (!reply || reply.ok !== true) {
-        const message = reply && reply.ok === false ? reply.message : 'malformed worker reply'
-        logger.error('extractDocumentText: worker conversion failed:', message)
-        void settle({ status: 'failed' })
-        return
-      }
-      if (!reply.text) {
-        void settle({ status: 'unsupported' })
-        return
-      }
-      const truncated = reply.text.length > EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars
-      void settle({
-        status: 'ok',
-        text: truncated ? reply.text.slice(0, EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars) : reply.text,
-        truncated,
-      })
-    })
-    worker.on('error', (error) => {
-      logger.error('extractDocumentText: worker errored:', error instanceof Error ? error.message : error)
-      void settle({ status: 'failed' })
-    })
-    worker.on('exit', (exitCode) => {
-      // Died without a reply and without the budget firing (crash / kill).
-      if (!settled) {
-        logger.error(`extractDocumentText: worker exited unexpectedly (code ${exitCode})`)
-        void settle({ status: 'failed' })
-      }
-    })
-
-    worker.postMessage({ path: safePath })
-  })
-}
-
-/**
- * ONE conversion at a time (U4 review P1) — kept from the pre-POO-318 shape.
- * What changed in POO-318: the conversion itself now runs on a
- * `worker_threads` worker, so the OLD honest limitation is GONE —
- * markitdown-js' synchronous parse segments (the xlsx branch's sync
- * `XLSX.readFile`, measured in the U4 review at ~3.45 s of main-loop stall
- * for a 27.84 MiB xlsx) now block the WORKER's loop, and the budget expires
- * into a real `worker.terminate()` instead of abandoning a hung async tail
- * while the main loop stayed wedged. The queue remains: concurrent
- * conversions never STACK, now on worker threads.
- */
-let documentTextConversion: Promise<unknown> = Promise.resolve()
-function enqueueDocumentTextConversion<T>(task: () => Promise<T>): Promise<T> {
-  // Whichever way the previous conversion settled, the next one starts fresh.
-  const run = documentTextConversion.then(task, task)
-  documentTextConversion = run.catch(() => undefined)
-  return run
-}
 
 /** POO-255: the STORE_ATTACHMENT phases a failure can be pinned to. Values
  * ride the diag log's `attachment_store_failed` whitelist as `stage`. */

@@ -61,8 +61,8 @@ import {
   handleListTaskSubscriptions,
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
-import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill, handleUploadProjectFiles } from './handlers/project-context.ts';
-import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, UploadProjectFilesArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, UPLOAD_PROJECT_FILES_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
+import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill, handleUploadProjectFiles, handleProjectContextGrep, handleProjectContextReadLines } from './handlers/project-context.ts';
+import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, UploadProjectFilesArgsSchema, ProjectContextGrepArgsSchema, ProjectContextReadLinesArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, UPLOAD_PROJECT_FILES_TOOL_NAME, PROJECT_CONTEXT_GREP_TOOL_NAME, PROJECT_CONTEXT_READ_LINES_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -1213,6 +1213,21 @@ Fact entries: you get the title, body, source and version in one response.
 Only files whose content is indexed can be read as text; when the content is not ready yet you get the original file or an explicit error instead of text. Relay errors as-is: NEVER fabricate or guess file content.
 `,
 
+  // POO-376: the line-level pair. Model-facing wording only — where the text
+  // comes from and how it is produced stays behind the tools (PFL-03).
+  project_context_grep: `Find where a piece of text appears inside the project's files and get exact LINE numbers back. Use this when project_context_search found the right file but you need precise line-level quotes, or when you already know the file and want to locate a term inside it (e.g. a 13k-line textbook document).
+
+\`query\` is a literal substring (not a regex), matched case-insensitively. Pass \`assetId\` to search ONE file (a hit from project_context_search or an @ mention); omit it to search every project file — that can take longer because files are made readable on demand.
+
+Each hit reports the 1-based line number, the matched line plus \`contextLines\` of surrounding raw text, the file name and its version. Line numbers refer to the same text view that \`project_context_read_lines\` reads, so you can always re-read around a hit with it.
+
+Limits (so you can plan calls): default 20 hits, cap 100 per call; each shown line is cut at 240 characters; the whole answer is capped like the other tools, and excess hits are counted in a trailing notice instead of being silently dropped. Files whose text cannot be made readable are skipped and counted in a trailing notice — never invent their content.`,
+
+  project_context_read_lines: `Read an exact line range from ONE project file — use it to pull precise quotes or to continue reading after a project_context_grep hit. Pass \`assetId\`, \`start\` (1-based line, default 1) and \`limit\` (default 200 lines, cap 2000); the file's CURRENT version is read and named in the answer.
+
+Every returned line is prefixed with its 1-based line number (\`行123｜…\`), so citations stay precise; long lines are cut at 240 characters. When the answer says 行未读完, continue with \`start=<next line>\`. A start line beyond the file's end answers the file's total line count so you can re-anchor. Relay errors as-is: NEVER fabricate or guess file content.
+`,
+
   project_context_suggest: `Offer the user distilled fact entries for the project's shared facts (POO-215). Calling this shows a confirmation checklist in the chat; NOTHING is written until the user confirms, so this is a suggestion, not a save — the tool can only propose, the user's tick-and-confirm is what creates anything.
 
 **When to call (strict):**
@@ -1436,6 +1451,12 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // fail closed even if a stale registration still advertises them).
   { name: 'project_context_search', description: TOOL_DESCRIPTIONS.project_context_search, inputSchema: ProjectContextSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectContextSearch },
   { name: 'project_context_read', description: TOOL_DESCRIPTIONS.project_context_read, inputSchema: ProjectContextReadArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectContextRead },
+  // POO-376: line-level grep + exact line-range read over the project's file
+  // texts (conversion/caching fully behind the facade). Read-only lookups
+  // like search/read — same visibility gate, available in safe mode, NOT
+  // touched by the POO-358 write-tool flag (PFL-05).
+  { name: PROJECT_CONTEXT_GREP_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_context_grep, inputSchema: ProjectContextGrepArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectContextGrep },
+  { name: PROJECT_CONTEXT_READ_LINES_TOOL_NAME, description: TOOL_DESCRIPTIONS.project_context_read_lines, inputSchema: ProjectContextReadLinesArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleProjectContextReadLines },
   // POO-215 U1: the suggestion itself writes nothing — but it OPENS a write
   // path (the user-confirmed deposit), so it is gated out of safe mode and is
   // NOT readOnly, exactly like the other user-disposition tools.

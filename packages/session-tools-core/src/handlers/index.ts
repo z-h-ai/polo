@@ -58,6 +58,8 @@ export { handleGoalUpdate } from './goal-update.ts';
 
 // Project Context (POO-196 shared project file area; POO-215 distillation)
 export { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest } from './project-context.ts';
+// POO-376: line-level grep + line-range read handlers
+export { handleProjectContextGrep, handleProjectContextReadLines } from './project-context.ts';
 
 // Update Preferences
 export { handleUpdatePreferences } from './update-preferences.ts';

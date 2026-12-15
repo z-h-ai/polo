@@ -6,6 +6,10 @@ import type {
   ChatTransferProgressEvent,
   ChatTransferResultPayload,
   ProjectContextFacade,
+  ProjectContextGrepHit,
+  ProjectContextGrepResult,
+  ProjectContextLineFileRef,
+  ProjectContextReadLinesResult,
   ProjectContextReadResult,
   ProjectContextSearchHit,
   ProposeProjectSkillDraftInput,
@@ -16,6 +20,7 @@ import type {
   ProjectSkillInstallResult,
   UploadProjectFilesResult,
 } from '@polo-ai/session-tools-core'
+import { PROJECT_CONTEXT_READ_LINES_MAX_LINES } from '@polo-ai/session-tools-core'
 import type {
   PcAssetListResponse,
   PcEntryMutationResponse,
@@ -80,6 +85,7 @@ import {
 } from './chat-transfer-upload'
 import { scanFolderBatch } from './batch-source'
 import { isSessionLocalArtifact } from './session-dir-containment'
+import { getProjectFileLineText } from './line-text'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -98,6 +104,16 @@ import { isSessionLocalArtifact } from './session-dir-containment'
 
 /** The stable pc_* codes a read failure may report — nothing else escapes. */
 type PcReadErrorCode = 'pc_not_found' | 'pc_content_not_indexed' | 'pc_service_unavailable' | 'pc_signin_required' | 'pc_local_file_failed'
+
+/**
+ * POO-376 line-tool bounds. A no-assetId grep examines at most this many
+ * files (conversions ride the shared worker pipeline, so the bound keeps the
+ * worst-case call finite); hit collection stops at this many so a query
+ * matching thousands of lines cannot balloon memory — the handler reports the
+ * true total and its own output cap on top.
+ */
+const PC_LINE_TOOLS_MAX_FILES = 20
+const PC_LINE_TOOLS_MAX_COLLECTED_HITS = 500
 
 function stableReadErrorCode(error: unknown): PcReadErrorCode {
   const code = (error as { code?: unknown } | null)?.code
@@ -401,6 +417,174 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       } catch (error) {
         deps.platform.logger?.warn(
           `PC_TOOL_READ: ${error instanceof Error ? error.message : String(error)}`,
+        )
+        return { ok: false, error: stableReadErrorCode(error) }
+      }
+    },
+
+    // ------------------------------------------------------------------
+    // POO-376 — line-level grep + exact line-range read over the project's
+    // file texts. The SAME per-call re-authorization as search/read: the
+    // session's CURRENT bindings are re-read, the full trusted-scope gate
+    // re-runs inside every pcFetchProjectFile/pcListAssets call, and the
+    // scope CAS re-checks after each admin answer. The plain-text view comes
+    // from line-text.ts (conversion + (path,version)-keyed cache fully
+    // behind the facade — nothing about either ever reaches a tool result).
+    // Read-only: no write of any kind, on any path.
+    // ------------------------------------------------------------------
+
+    async grepLines({ query, assetId, contextLines, limit }): Promise<ProjectContextGrepResult> {
+      try {
+        const current = deps.sessionManager
+          .getSessions()
+          .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+        const productSpaceId = current?.productSpaceId
+        const projectId = current?.projectId
+        if (!productSpaceId || !projectId) return { ok: false, error: 'pc_service_unavailable' }
+        const ctx = facadeRequestContext(workspaceId)
+
+        // The file set: ONE file, or (paged pull) the project's file area
+        // capped at the per-call file bound — a grep must never convert an
+        // unbounded library.
+        let assetIds: string[]
+        if (assetId) {
+          assetIds = [assetId]
+        } else {
+          const listed = await pcListAssets(deps, ctx, {
+            workspaceId,
+            productSpaceId,
+            projectId,
+            limit: PC_LINE_TOOLS_MAX_FILES,
+          }) as PcAssetListResponse
+          assetIds = listed.assets.map(asset => asset.id).slice(0, PC_LINE_TOOLS_MAX_FILES)
+        }
+
+        const needle = query.toLowerCase()
+        const before = Math.max(0, Math.min(contextLines ?? 1, 5))
+        const fileRefs = new Map<string, ProjectContextLineFileRef>()
+        const hits: ProjectContextGrepHit[] = []
+        let totalMatches = 0
+        let filesSearched = 0
+        let filesSkipped = 0
+        for (const candidateId of assetIds) {
+          if (hits.length >= PC_LINE_TOOLS_MAX_COLLECTED_HITS) break
+          const fetched = await pcFetchProjectFile(deps, ctx, {
+            workspaceId,
+            productSpaceId,
+            projectId,
+            sessionId,
+            assetId: candidateId,
+            largeFileConfirmed: true,
+          })
+          // Unreachable while `largeFileConfirmed: true` — narrowed defensively.
+          if ('needsConfirm' in fetched) {
+            filesSkipped += 1
+            continue
+          }
+          const lineText = await getProjectFileLineText({
+            path: fetched.path,
+            version: fetched.version,
+            logger: deps.platform.logger,
+          })
+          if (!lineText) {
+            // Unreadable text — skipped and counted, never fabricated (PFL-03:
+            // no path, no conversion detail rides out).
+            filesSkipped += 1
+            continue
+          }
+          filesSearched += 1
+          const fileRef: ProjectContextLineFileRef = {
+            assetId: candidateId,
+            version: fetched.version,
+            name: fetched.name,
+            layer: fetched.layer,
+          }
+          fileRefs.set(candidateId, fileRef)
+          for (let index = 0; index < lineText.lines.length; index += 1) {
+            if (!(lineText.lines[index] as string).toLowerCase().includes(needle)) continue
+            totalMatches += 1
+            if (hits.length < PC_LINE_TOOLS_MAX_COLLECTED_HITS) {
+              const start = Math.max(0, index - before)
+              const end = Math.min(lineText.lines.length, index + before + 1)
+              hits.push({
+                line: index + 1,
+                snippet: lineText.lines.slice(start, end).join('\n'),
+                file: fileRef,
+              })
+            }
+          }
+        }
+        const requestedLimit = Math.max(1, Math.min(limit ?? 20, 100))
+        return {
+          ok: true,
+          hits: hits.slice(0, requestedLimit),
+          totalMatches,
+          returned: Math.min(hits.length, requestedLimit),
+          filesSearched,
+          filesSkipped,
+        }
+      } catch (error) {
+        deps.platform.logger?.warn(
+          `PC_TOOL_GREP_LINES: ${error instanceof Error ? error.message : String(error)}`,
+        )
+        return { ok: false, error: stableReadErrorCode(error) }
+      }
+    },
+
+    async readLines({ assetId, start, limit }): Promise<ProjectContextReadLinesResult> {
+      try {
+        const current = deps.sessionManager
+          .getSessions()
+          .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+        const productSpaceId = current?.productSpaceId
+        const projectId = current?.projectId
+        if (!productSpaceId || !projectId) return { ok: false, error: 'pc_service_unavailable' }
+        const ctx = facadeRequestContext(workspaceId)
+
+        const fetched = await pcFetchProjectFile(deps, ctx, {
+          workspaceId,
+          productSpaceId,
+          projectId,
+          sessionId,
+          assetId,
+          largeFileConfirmed: true,
+        })
+        if ('needsConfirm' in fetched) return { ok: false, error: 'pc_local_file_failed' }
+        const lineText = await getProjectFileLineText({
+          path: fetched.path,
+          version: fetched.version,
+          logger: deps.platform.logger,
+        })
+        if (!lineText) return { ok: false, error: 'pc_content_not_indexed' }
+
+        const totalLines = lineText.totalLines
+        const requestedStart = Math.max(1, start ?? 1)
+        if (requestedStart > totalLines) {
+          // Beyond EOF: empty answer with the file's TRUE total — the handler
+          // turns this into the honest re-anchor message (never an error).
+          return {
+            ok: true,
+            file: { assetId, version: fetched.version, name: fetched.name, layer: fetched.layer },
+            startLine: requestedStart,
+            lines: [],
+            totalLines,
+            truncated: false,
+          }
+        }
+        const cap = Math.max(1, Math.min(limit ?? 200, PROJECT_CONTEXT_READ_LINES_MAX_LINES))
+        const lines = lineText.lines.slice(requestedStart - 1, requestedStart - 1 + cap)
+        const truncated = requestedStart - 1 + lines.length < totalLines
+        return {
+          ok: true,
+          file: { assetId, version: fetched.version, name: fetched.name, layer: fetched.layer },
+          startLine: requestedStart,
+          lines,
+          totalLines,
+          truncated,
+        }
+      } catch (error) {
+        deps.platform.logger?.warn(
+          `PC_TOOL_READ_LINES: ${error instanceof Error ? error.message : String(error)}`,
         )
         return { ok: false, error: stableReadErrorCode(error) }
       }

@@ -91,7 +91,9 @@ describe('inspect_project_skill / install_project_skill registration and gating 
 
   it('the ONE project tool name constant carries all eight gated names and drives the filter', () => {
     // POO-332 T3: upload_project_files joins as the third chat-side write tool
-    // (Plan D11-T3 名单常量加第三项) — the tuple is intentionally eight now.
+    // (Plan D11-T3 名单常量加第三项) — POO-376 adds the two READ-ONLY
+    // line-level tools (project_context_grep / project_context_read_lines),
+    // so the tuple is intentionally ten now.
     expect(PROJECT_CONTEXT_TOOL_NAMES).toEqual([
       'project_context_search',
       'project_context_read',
@@ -101,6 +103,8 @@ describe('inspect_project_skill / install_project_skill registration and gating 
       'inspect_project_skill',
       'install_project_skill',
       'upload_project_files',
+      'project_context_grep',
+      'project_context_read_lines',
     ]);
     for (const name of PROJECT_CONTEXT_TOOL_NAMES) {
       expect(PROJECT_CONTEXT_TOOL_NAME_SET.has(name)).toBe(true);
