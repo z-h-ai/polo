@@ -1717,6 +1717,26 @@ export function getPathHint(targetPath: string, plansFolderPath: string, dataFol
     return `Hint: Wrong session ID. Current session is "${originalSessionMatch?.[1] ?? plansSessionMatch[1]}".`;
   }
 
+  // Case: right session id, wrong session folder (the old-layout ghost).
+  // POO-380 review P3: when plans live in the project store
+  // (`…/project-sessions/<projectId>/sessions/<id>/…`) but the model wrote to
+  // `<workspace>/sessions/<id>/…` — the pre-POO-380 layout — the id-only
+  // comparison above passes (same id on both sides) and the write lands in a
+  // tree that is not this session's store. The storage root in front of
+  // `sessions/<id>` tells the two apart: differ → point the model at the
+  // session folder the plans path actually lives in.
+  if (
+    targetSessionMatch && plansSessionMatch &&
+    targetSessionMatch[1] === plansSessionMatch[1] &&
+    normalizedTarget.slice(0, targetSessionMatch.index) !== normalizedPlans.slice(0, plansSessionMatch.index)
+  ) {
+    // Display in the original casing (matches the Wrong-session-ID hint above).
+    const plansDisplayPath = plansFolderPath.replace(/\\/g, '/');
+    const currentSessionFolder =
+      plansDisplayPath.slice(0, plansDisplayPath.lastIndexOf('/')) || plansDisplayPath;
+    return `Hint: Wrong session folder. Current session folder is "${currentSessionFolder}".`;
+  }
+
   // Case: Writing to workspace root instead of session
   if (normalizedTarget.includes('/.polo-ai/workspaces/') && !normalizedTarget.includes('/sessions/')) {
     return 'Hint: Write to the session plans or data folder, not the workspace root.';

@@ -147,9 +147,14 @@ export class PromptBuilder {
    */
   getWorkingDirectoryContext(): string | null {
     const sessionId = this.config.session?.id;
+    // POO-380 review P3: `||` (not `??`) for sessionDir — an empty string
+    // counts as absent, matching resolveSessionDir()'s truthiness check in
+    // base-agent.ts. With `??` an empty-string sessionDir survived and
+    // getWorkingDirectoryContext() dropped the whole <working_directory>
+    // block instead of falling back to the legacy composition.
     const effectiveWorkingDir = this.config.session?.workingDirectory ??
-      this.config.sessionDir ??
-      (sessionId ? this.sessionStorage.getSessionPath(this.workspaceRootPath, sessionId) : undefined);
+      (this.config.sessionDir ||
+        (sessionId ? this.sessionStorage.getSessionPath(this.workspaceRootPath, sessionId) : undefined));
     const isSessionRoot = !this.config.session?.workingDirectory && !!sessionId;
 
     return getWorkingDirectoryContext(

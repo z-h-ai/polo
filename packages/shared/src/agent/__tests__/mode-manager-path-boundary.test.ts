@@ -146,4 +146,40 @@ describe('getPathHint project-store session id extraction (POO-380)', () => {
       `Hint: Wrong session ID. Current session is "${sessionId}".`,
     );
   });
+
+  // POO-380 review P3: the model reconstructing the OLD layout
+  // `<workspace>/sessions/<id>` while the session actually lives under the
+  // project store writes the CURRENT session id — the id-only comparison
+  // above passes, so the old code stayed silent (and pre-POO-380 code even
+  // reported the project id as the "current session"). The storage root in
+  // front of `sessions/<id>` tells the two apart; name the real location.
+  it('hints the REAL session folder when the current session id is written under the old {workspace}/sessions layout', () => {
+    const target = join(WORKSPACE, 'sessions', sessionId, 'plans', 'plan.md');
+    expect(getPathHint(target, plansFolderPath, dataFolderPath)).toBe(
+      `Hint: Wrong session folder. Current session folder is "${storeDir}".`,
+    );
+  });
+
+  it('keeps the Wrong session ID hint for an old-layout target carrying a different session id (no project-id relapse)', () => {
+    const target = join(WORKSPACE, 'sessions', 'poo380-hint-other', 'plans', 'plan.md');
+    expect(getPathHint(target, plansFolderPath, dataFolderPath)).toBe(
+      `Hint: Wrong session ID. Current session is "${sessionId}".`,
+    );
+  });
+
+  it('handles a relative target through the standalone-sessions regex (no leading separator, ^ branch)', () => {
+    const target = `project-sessions/${projectId}/sessions/${sessionId}/plans/plan.md`;
+    expect(getPathHint(target, plansFolderPath, dataFolderPath)).toBe(
+      `Hint: Wrong session folder. Current session folder is "${storeDir}".`,
+    );
+  });
+
+  it('normalises a Windows backslash target and keeps the generic hint when the storage roots match', () => {
+    const winSessionDir = 'C:\\ws\\project-sessions\\prj\\sessions\\poo380-hint-curr';
+    const winPlans = `${winSessionDir}\\plans`;
+    const target = `${winPlans}\\plan.md`;
+    expect(getPathHint(target, winPlans, `${winSessionDir}\\data`)).toBe(
+      'Hint: Files must be written to the session plans or data folder. Use plansFolderPath or dataFolderPath from <session_state>.',
+    );
+  });
 });
