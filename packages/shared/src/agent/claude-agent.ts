@@ -606,12 +606,22 @@ export class ClaudeAgent extends BaseAgent {
   }
 
   /**
-   * POO-380: the <session_state> plans/data folder paths follow the session's
-   * ACTUAL store directory (resolveSessionDir()) — a project session's legacy
-   * `{workspace}/sessions/{id}` layout doesn't exist, and pointing the model
-   * there wastes the turn. Without a store dir the legacy composition is
-   * byte-for-byte unchanged. Both prompt builders (buildTextPrompt /
+   * POO-380: the <session_state> plans/data folder paths are composed from
+   * resolveSessionDir() — the session's ACTUAL store directory — with the
+   * legacy `{workspace}/sessions/{id}` composition as the byte-for-byte
+   * unchanged fallback. Both prompt builders (buildTextPrompt /
    * buildSDKUserMessage) share this so the two ports never drift.
+   *
+   * POO-380 review note (NOT yet effective for project sessions): the store
+   * dir only exists when config.sessionDir is set, and that field reaches
+   * resolveSessionDir() only if the constructor forwards it — which the
+   * ClaudeAgent constructor does NOT do today (it rebuilds BackendConfig
+   * field-by-field and drops sessionDir; POO-205 C5 wired only the Pi
+   * backend). So on the Claude backend the project-session branch is
+   * currently unreachable and these paths still resolve to the legacy
+   * layout. Wiring the forward is deliberately OUT OF SCOPE here (it would
+   * migrate Claude project-session artifact placement and mode-hook scopes);
+   * it is handled by a follow-up card.
    */
   private sessionStateFolderPaths(): { plansFolderPath: string; dataFolderPath: string } {
     const sessionDir = this.resolveSessionDir();
@@ -2777,6 +2787,10 @@ This is a branched conversation. All prior messages in this conversation are par
       `[ModeSnapshot] sessionId=${this.modeSessionId} buildTextPrompt mode=${textPromptDiagnostics.permissionMode} ` +
       `modeVersion=${textPromptDiagnostics.modeVersion} changedBy=${textPromptDiagnostics.lastChangedBy} changedAt=${textPromptDiagnostics.lastChangedAt}`
     )
+    // POO-380: plans/data paths via sessionStateFolderPaths() — follows
+    // resolveSessionDir() (store dir) with the legacy fallback. See the
+    // helper's review note: the constructor does not forward sessionDir yet,
+    // so project sessions still get the legacy layout on this backend.
     const contextParts = this.promptBuilder.buildContextParts(
       this.sessionStateFolderPaths(),
       this.sourceManager.formatSourceState()
@@ -2824,6 +2838,10 @@ This is a branched conversation. All prior messages in this conversation are par
       `[ModeSnapshot] sessionId=${this.modeSessionId} buildSDKUserMessage mode=${sdkPromptDiagnostics.permissionMode} ` +
       `modeVersion=${sdkPromptDiagnostics.modeVersion} changedBy=${sdkPromptDiagnostics.lastChangedBy} changedAt=${sdkPromptDiagnostics.lastChangedAt}`
     )
+    // POO-380: plans/data paths via sessionStateFolderPaths() — follows
+    // resolveSessionDir() (store dir) with the legacy fallback. See the
+    // helper's review note: the constructor does not forward sessionDir yet,
+    // so project sessions still get the legacy layout on this backend.
     const contextParts = this.promptBuilder.buildContextParts(
       this.sessionStateFolderPaths(),
       this.sourceManager.formatSourceState()

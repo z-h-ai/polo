@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { PiAgent } from '../pi-agent.ts'
 import type { BackendConfig } from '../backend/types.ts'
 import { createMockBackendConfig, createMockWorkspace } from './test-utils.ts'
@@ -12,6 +12,16 @@ import { unregisterSessionScopedToolCallbacks } from '../session-scoped-tool-cal
 // layout does not exist, and pointing the model at it wasted the turn (the
 // model created files in a phantom data folder). Without a sessionDir the
 // legacy composition stays byte-for-byte what pre-POO-380 code produced.
+//
+// CONTRACT-DRIVEN Claude cases: the ClaudeAgent constructor rebuilds
+// BackendConfig field-by-field and does NOT forward config.sessionDir today
+// (POO-205 C5 wired only the Pi backend), so a construction-time sessionDir
+// cannot reach resolveSessionDir() on the Claude backend yet — project
+// sessions there still get the legacy layout, pending the constructor
+// forward (follow-up card). The Claude store-dir cases below drive the
+// resolveSessionDir() CONTRACT directly (config.sessionDir read at call
+// time) and become effective for real once the forward lands; we do NOT pass
+// sessionDir to the Claude constructor since it would be silently dropped.
 
 const WORKSPACE = '/tmp/polo-poo380-ws'
 const PROJECT_STORE_DIR = join(WORKSPACE, 'project-sessions', 'prj_poo380', 'sessions')
@@ -19,13 +29,11 @@ const PROJECT_STORE_DIR = join(WORKSPACE, 'project-sessions', 'prj_poo380', 'ses
 function createPiConfig(sessionId: string, overrides: Partial<BackendConfig> = {}): BackendConfig {
   return {
     ...createMockBackendConfig({
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       provider: 'pi' as any,
       model: '',
       isHeadless: true,
       sessionCallbackOwnerToken: 'test-owner',
       workspace: createMockWorkspace({ rootPath: WORKSPACE }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       session: { id: sessionId } as any,
     }),
     ...overrides,
@@ -34,7 +42,6 @@ function createPiConfig(sessionId: string, overrides: Partial<BackendConfig> = {
 
 async function capturePiSystemPrompt(config: BackendConfig): Promise<string> {
   const sessionId = config.session!.id as string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const agent = new PiAgent(config) as any
   try {
     // Drive chatImpl's synchronous prologue without a subprocess: the system
@@ -77,7 +84,6 @@ async function withPiAgent<T>(config: BackendConfig, run: (agent: PiAgent) => Pr
 async function withClaudeAgent<T>(config: BackendConfig, run: (agent: any) => Promise<T> | T): Promise<T> {
   const { ClaudeAgent } = await import('../claude-agent.ts')
   const sessionId = config.session!.id as string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const agent = new ClaudeAgent(config) as any
   try {
     return await run(agent)
@@ -122,30 +128,21 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
     expect(systemPrompt).toContain(`dataFolderPath: ${join(WORKSPACE, 'sessions', sessionId, 'data')}`)
   })
 
-  it('Claude buildTextPrompt: with a sessionDir both paths are <sessionDir>/plans and <sessionDir>/data', async () => {
+  it('Claude buildTextPrompt: contract-driven sessionDir (effective once the constructor forwards it) → both paths <sessionDir>/plans and <sessionDir>/data', async () => {
     const sessionId = 'poo380-claude-text-store'
     const storeDir = join(PROJECT_STORE_DIR, sessionId)
     await withClaudeAgent(createMockBackendConfig({
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       provider: 'anthropic' as any,
       model: 'test-model',
       isHeadless: true,
       sessionCallbackOwnerToken: 'test-owner',
       workspace: createMockWorkspace({ rootPath: WORKSPACE }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       session: { id: sessionId } as any,
-      sessionDir: storeDir,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      // NOT passed as config.sessionDir here: the constructor silently drops
+      // it today, so the field is driven via the resolveSessionDir() contract
+      // below (see the file-level CONTRACT-DRIVEN note).
     }) as any, (agent) => {
-      // POO-380 finding (reported to the dispatcher): ClaudeAgent's constructor
-      // rebuilds BackendConfig field-by-field and DROPS config.sessionDir
-      // (POO-205 C5 wired only the Pi backend), so a construction-time
-      // sessionDir never reaches resolveSessionDir() today. The POO-380 call
-      // sites consume the resolveSessionDir() CONTRACT — this.config.sessionDir
-      // read at call time — so drive that contract here until the constructor
-      // forwards the field.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ;(agent as any).config.sessionDir = storeDir
+      agent.config.sessionDir = storeDir
       const prompt = agent.buildTextPrompt('hello') as string
 
       expect(prompt).toContain('<session_state>')
@@ -159,15 +156,12 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
   it('Claude buildTextPrompt: without a sessionDir both paths keep the legacy layout byte-for-byte', async () => {
     const sessionId = 'poo380-claude-text-legacy'
     await withClaudeAgent(createMockBackendConfig({
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       provider: 'anthropic' as any,
       model: 'test-model',
       isHeadless: true,
       sessionCallbackOwnerToken: 'test-owner',
       workspace: createMockWorkspace({ rootPath: WORKSPACE }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       session: { id: sessionId } as any,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
     }) as any, (agent) => {
       const prompt = agent.buildTextPrompt('hello') as string
 
@@ -182,25 +176,21 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
     })
   })
 
-  it('Claude buildSDKUserMessage: with a sessionDir both paths are <sessionDir>/plans and <sessionDir>/data', async () => {
+  it('Claude buildSDKUserMessage: contract-driven sessionDir (effective once the constructor forwards it) → both paths <sessionDir>/plans and <sessionDir>/data', async () => {
     const sessionId = 'poo380-claude-sdk-store'
     const storeDir = join(PROJECT_STORE_DIR, sessionId)
     await withClaudeAgent(createMockBackendConfig({
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       provider: 'anthropic' as any,
       model: 'test-model',
       isHeadless: true,
       sessionCallbackOwnerToken: 'test-owner',
       workspace: createMockWorkspace({ rootPath: WORKSPACE }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       session: { id: sessionId } as any,
-      sessionDir: storeDir,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      // NOT passed as config.sessionDir here: the constructor silently drops
+      // it today, so the field is driven via the resolveSessionDir() contract
+      // below (see the file-level CONTRACT-DRIVEN note).
     }) as any, (agent) => {
-      // Same resolveSessionDir()-contract driver as the buildTextPrompt case:
-      // the constructor drops sessionDir today (POO-205 C5 gap, reported).
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ;(agent as any).config.sessionDir = storeDir
+      agent.config.sessionDir = storeDir
       const prompt = claudeTextBlocks(agent.buildSDKUserMessage('hello'))
 
       expect(prompt).toContain('<session_state>')
@@ -214,15 +204,12 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
   it('Claude buildSDKUserMessage: without a sessionDir both paths keep the legacy layout byte-for-byte', async () => {
     const sessionId = 'poo380-claude-sdk-legacy'
     await withClaudeAgent(createMockBackendConfig({
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       provider: 'anthropic' as any,
       model: 'test-model',
       isHeadless: true,
       sessionCallbackOwnerToken: 'test-owner',
       workspace: createMockWorkspace({ rootPath: WORKSPACE }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       session: { id: sessionId } as any,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
     }) as any, (agent) => {
       const prompt = claudeTextBlocks(agent.buildSDKUserMessage('hello'))
 
@@ -240,10 +227,40 @@ describe('<session_state> folder paths follow the session store dir (POO-380)', 
   it('Pi resolveSessionDir: the legacy fallback is exactly {workspace}/sessions/{id} (storage service, not hand-rolled)', async () => {
     const sessionId = 'poo380-pi-resolve'
     await withPiAgent(createPiConfig(sessionId), (agent) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       expect((agent as any).resolveSessionDir()).toBe(
         defaultWorkspaceSessionStorage.getSessionPath(WORKSPACE, sessionId),
       )
     })
+  })
+})
+
+describe('<working_directory> follows the session store dir (POO-380 rule 04)', () => {
+  it('Pi: project session (sessionDir sent, no working directory) → <working_directory> is the store dir and the plansFolderPath parent', async () => {
+    const sessionId = 'poo380-pi-workdir-store'
+    const storeDir = join(PROJECT_STORE_DIR, sessionId)
+    const systemPrompt = await capturePiSystemPrompt(createPiConfig(sessionId, { sessionDir: storeDir }))
+
+    expect(systemPrompt).toContain(`<working_directory>${storeDir}</working_directory>`)
+    const plansPath = systemPrompt.match(/^plansFolderPath: (.+)$/m)?.[1]
+    expect(plansPath).toBe(join(storeDir, 'plans'))
+    expect(dirname(plansPath!)).toBe(storeDir)
+    // The session-root wording is unchanged (isSessionRoot untouched).
+    expect(systemPrompt).toContain("This is the session's root folder (default).")
+  })
+
+  it('Pi: non-project session (sessionDir = the legacy composition) → <working_directory> byte-identical to pre-POO-380', async () => {
+    const sessionId = 'poo380-pi-workdir-same'
+    const legacyDir = defaultWorkspaceSessionStorage.getSessionPath(WORKSPACE, sessionId)
+    const systemPrompt = await capturePiSystemPrompt(createPiConfig(sessionId, { sessionDir: legacyDir }))
+
+    expect(systemPrompt).toContain(`<working_directory>${legacyDir}</working_directory>`)
+    expect(systemPrompt).toContain(`<working_directory>${join(WORKSPACE, 'sessions', sessionId)}</working_directory>`)
+  })
+
+  it('Pi: host without sessionDir (old layout) → <working_directory> still the legacy composition', async () => {
+    const sessionId = 'poo380-pi-workdir-none'
+    const systemPrompt = await capturePiSystemPrompt(createPiConfig(sessionId))
+
+    expect(systemPrompt).toContain(`<working_directory>${join(WORKSPACE, 'sessions', sessionId)}</working_directory>`)
   })
 })
