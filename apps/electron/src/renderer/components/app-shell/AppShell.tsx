@@ -113,6 +113,7 @@ import {
   resolveProjectSkillsNavigatorCloseAction,
   resolveProjectSkillsNavigatorState,
   resolveProjectSkillsOverlayState,
+  resolveProjectSkillsEscapeTarget,
   resolveProjectSkillsReviewBack,
   resolveProjectSkillsSelection,
   resolveUsedSkillSelectDecision,
@@ -132,6 +133,7 @@ import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkil
 import {
   extractPpromptErrorCode,
   getPpromptErrorMessage,
+  resolveProjectPromptsEscapeTarget,
   resolveProjectPromptsSelection,
   subscribeOpenProjectPromptsView,
 } from "@/components/project-prompts/project-prompts-utils"
@@ -161,7 +163,7 @@ import { resolveEntityColor } from "@polo-ai/shared/colors"
 import { DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from "@polo-ai/shared/agent/modes"
 import * as storage from "@/lib/local-storage"
 import { toast } from "sonner"
-import { navigate, routes } from "@/lib/navigate"
+import { navigate, routes, TAB_REACTIVATED_EVENT } from "@/lib/navigate"
 import { requestNewMainWindow } from "@/lib/new-window-request"
 import { useAssistantViewActions } from '@/hooks/useAssistantViewActions'
 import { useDefaultProjectEntry } from '@/hooks/useDefaultProjectEntry'
@@ -2864,6 +2866,92 @@ function AppShellContent({
       onSave={(input) => { void handleProjectPromptCreate(input) }}
     />
   ) : null
+
+  // ==========================================================================
+  // POO-393 U3 — the project sub-views' unified Esc exit. Both actions are
+  // DEFINED BEFORE `chat.stopProcessing` in the registry, so while a view is
+  // open Esc lands HERE and consumes the key: the view closes even while the
+  // focused session is processing (deliberately NO !processing gate — the
+  // conversation interrupt keeps its double-Esc contract on the chat view
+  // itself, where these actions are disabled). `view.projectContextBack`
+  // (文件 view, ChatPage) is untouched.
+  // ==========================================================================
+  /** Esc leaves the skills view ONE layer at a time — the layering reduces in
+   * resolveProjectSkillsEscapeTarget (unit-tested; see the resolver's contract
+   * notes: desktop has no list-only main area, so desktop detail → close). */
+  const handleProjectSkillsEscape = useCallback(() => {
+    const target = resolveProjectSkillsEscapeTarget({
+      isCompact: isAutoCompact,
+      historyOpen: projectSkillsHistoryOpen,
+      main: projectSkillsMain,
+      overlayState: projectSkillsOverlayState,
+    })
+    if (target === 'close-history') {
+      setProjectSkillsHistoryOpen(false)
+      return
+    }
+    if (target === 'back-to-detail') {
+      const back = resolveProjectSkillsReviewBack({ isCompact: isAutoCompact })
+      setProjectSkillsMain(back.main)
+      if (back.clearSelection) clearProjectSkillsSelection()
+      return
+    }
+    if (target === 'back-to-list') {
+      clearProjectSkillsSelection()
+      return
+    }
+    handleProjectSkillsCloseView()
+  }, [clearProjectSkillsSelection, handleProjectSkillsCloseView, isAutoCompact, projectSkillsHistoryOpen, projectSkillsMain, projectSkillsOverlayState])
+  useAction('view.projectSkillsBack', handleProjectSkillsEscape, {
+    enabled: () => projectSkillsViewOpen && !hasOpenOverlay(),
+  })
+
+  /** Same layering for the prompts view via resolveProjectPromptsEscapeTarget
+   * (the create-editor branch is defensive — while it is up the overlay gate
+   * below disables this action and Radix owns the key). */
+  const handleProjectPromptsEscape = useCallback(() => {
+    const target = resolveProjectPromptsEscapeTarget({
+      isCompact: isAutoCompact,
+      createEditorOpen: projectPromptsCreateOpen,
+      main: projectPromptsMain,
+      overlayState: projectPromptsOverlayState,
+    })
+    if (target === 'close-create-editor') {
+      setProjectPromptsCreateOpen(false)
+      setProjectPromptsCreateError(null)
+      return
+    }
+    if (target === 'back-to-detail') {
+      setProjectPromptsMain('detail')
+      return
+    }
+    if (target === 'back-to-list') {
+      setSelectedProjectPromptId(null)
+      return
+    }
+    handleProjectPromptsCloseView()
+  }, [handleProjectPromptsCloseView, isAutoCompact, projectPromptsCreateOpen, projectPromptsMain, projectPromptsOverlayState])
+  useAction('view.projectPromptsBack', handleProjectPromptsEscape, {
+    enabled: () => projectPromptsViewOpen && !hasOpenOverlay(),
+  })
+
+  // POO-393 U3: re-clicking the ACTIVE project tab (TabShellContext's
+  // reactivateTab) broadcasts TAB_REACTIVATED_EVENT — the workspace returns
+  // its own surfaces to their starting points: skills view and prompts view
+  // close back to the conversation (ChatPage handles the 文件/事实 page on
+  // its own state). The detail tabId filters foreign reactivations
+  // (multi-project tabs). Drafts and scroll survive: nothing unmounts.
+  React.useEffect(() => {
+    const handleTabReactivated = (event: Event) => {
+      const reactivatedTabId = (event as CustomEvent<{ tabId?: string }>).detail?.tabId
+      if (!reactivatedTabId || reactivatedTabId !== shellActiveTab.id) return
+      if (shellActiveTab.type !== 'project') return
+      if (projectSkillsViewOpen) handleProjectSkillsCloseView()
+      if (projectPromptsViewOpen) handleProjectPromptsCloseView()
+    }
+    window.addEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
+    return () => window.removeEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
+  }, [handleProjectPromptsCloseView, handleProjectSkillsCloseView, projectPromptsViewOpen, projectSkillsViewOpen, shellActiveTab])
 
   const workspaceSessionMetas = useMemo(() => {
     const metas = Array.from(sessionMetaMap.values())

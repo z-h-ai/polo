@@ -172,6 +172,27 @@ export const actions = {
     category: 'View',
     scope: 'chat',
   },
+  // POO-393 U3: Esc leaves the project skills / prompts sub-views one layer at
+  // a time (review → detail → list → close the view back to the conversation).
+  // Both MUST stay defined BEFORE `chat.stopProcessing`: the registry matches
+  // in definition order, so while the view is open Esc lands here (closing the
+  // view wins even while a session is processing — the conversation interrupt
+  // keeps its double-Esc on the chat view itself). Handlers live in AppShell
+  // (the view state is shell-owned).
+  'view.projectSkillsBack': {
+    id: 'view.projectSkillsBack',
+    label: 'Back from Project Skills View',
+    defaultHotkey: 'escape',
+    category: 'View',
+    scope: 'chat',
+  },
+  'view.projectPromptsBack': {
+    id: 'view.projectPromptsBack',
+    label: 'Back from Project Prompts View',
+    defaultHotkey: 'escape',
+    category: 'View',
+    scope: 'chat',
+  },
 
   // ═══════════════════════════════════════════
   // Navigator (scoped — active entity list in middle panel)
