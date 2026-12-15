@@ -9,7 +9,6 @@ import {
   ChevronUp,
   CircleAlert,
   ExternalLink,
-  FolderUp,
   Info,
   X,
 } from "lucide-react"
@@ -173,7 +172,8 @@ function getTurnKey(turn: Turn): string {
 interface ChatDisplayProps {
   session: Session | null
   onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => void
-  onOpenFile: (path: string) => void
+  /** POO-366: the click opts (`relativeToSession` / `rawPath`) ride through to the area opener. */
+  onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => void
   onOpenUrl: (url: string) => void
   /** POO-172: dedicated channel for assistant-markdown citation sources
    *  (built-in browser). Business URLs (error cards, user messages) keep
@@ -303,11 +303,20 @@ interface ChatDisplayProps {
   // exactly as before (non-project consumers keep the original behavior).
   submitGate?: () => boolean
   gateNotice?: string | null
-  // POO-196 S-01: present only in an enterprise project session — it turns on
-  // the hover "share to project" action on user messages.
-  projectShareEnabled?: boolean
-  /** Called with the user message the user wants to land in the project library. */
-  onShareToProject?: (message: Message) => void
+  // POO-367 PFU-16: the user-message hover「沉淀到项目文件」entry (POO-196
+  // S-01) was removed — saving to project files goes through the new
+  // conversation entries wired by SaveToProjectProvider instead.
+  /**
+   * POO-358 review fix (M2): the historical distill card's writeDisabled
+   * face. TRUE only on an EXPLICIT capability verdict (enterprise space,
+   * answer loaded, role member, !canShare) — loading, failure, a personal
+   * space and the everyone policy keep the card writable. Deliberately NOT
+   * derived from the share-ENTRY visibility flag (the gate that hides the
+   * 保存到项目文件 entries): that flag reads false while the capabilities
+   * are still loading (the honest hidden-entry face), which must not read
+   * as "this viewer lost the write permission".
+   */
+  distillWriteDisabled?: boolean
   /** POO-215 U1, POO-261 C5: deposit round-trip behind the distillation
    * checklist card (one pcCreateEntry per confirmed suggestion).
    * Present only in an enterprise project session; absent → the card renders
@@ -609,8 +618,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   inputStatusBanner,
   submitGate,
   gateNotice,
-  projectShareEnabled = false,
-  onShareToProject,
+  distillWriteDisabled = false,
   onDistillConfirm,
   onLoadRelated,
   onLoadRelatedEntry,
@@ -2126,8 +2134,6 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                             sessionId={session?.id}
                             workspaceId={session?.workspaceId}
                             compactMode={compactMode}
-                            canShareToProject={projectShareEnabled}
-                            onShareToProject={onShareToProject}
                           />
                         </div>
                       )
@@ -2247,6 +2253,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         usedSkills={turn.usedSkills}
                         onOpenSkill={handleOpenUsedSkill}
                         onDistillConfirm={onDistillConfirm}
+                        // POO-358 (rule 16): a viewer that can no longer
+                        // write project facts sees the historical distill
+                        // card with its write affordances disabled + reason.
+                        // M2: the verdict is the refreshed capability
+                        // answer's (see the prop contract above) — never the
+                        // share-entry flag's loading-time false.
+                        distillWriteDisabled={distillWriteDisabled}
                         onLoadRelated={onLoadRelated}
                         onLoadRelatedEntry={onLoadRelatedEntry}
                         // POO-304 (U3/D12): the row's item is a ProjectRefItem —
@@ -2727,7 +2740,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
  */
 interface MessageBubbleProps {
   message: Message
-  onOpenFile: (path: string) => void
+  onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => void
   onOpenUrl: (url: string) => void
   /** POO-172: citation-source channel for the assistant branch only. */
   onOpenSourceUrl?: (url: string) => void
@@ -2759,10 +2772,7 @@ interface MessageBubbleProps {
   compactMode?: boolean
   /** Callback to resend the user message that preceded an error */
   onRetry?: () => void
-  /** S-01: whether this session can share into the project library at all. */
-  canShareToProject?: boolean
-  /** S-01: opens the share dialog for this message. */
-  onShareToProject?: (message: Message) => void
+  // POO-367 PFU-16: the S-01 hover share props were removed with the entry.
 }
 
 /**
@@ -2856,8 +2866,6 @@ function MessageBubble({
   onPopOut,
   compactMode,
   onRetry,
-  canShareToProject = false,
-  onShareToProject,
 }: MessageBubbleProps) {
   const { t } = useTranslation()
 
@@ -2865,21 +2873,10 @@ function MessageBubble({
   if (message.role === 'user') {
     return (
       <div className="group/msg relative">
-        {/* S-01: the share entry sits on the free left side of the right-aligned
-            bubble and appears on hover, mirroring the assistant pop-out. */}
-        {canShareToProject && onShareToProject && (
-          <button
-            type="button"
-            onClick={() => onShareToProject(message)}
-            data-touch-reveal="true"
-            className="absolute left-0 top-1 rounded-[8px] p-1.5 opacity-0 transition-opacity hover:bg-foreground/5 group-hover/msg:opacity-100"
-            title={t('projectContext.share.entryTitle')}
-            aria-label={t('projectContext.share.entryTitle')}
-            data-testid={`pc-share-message-${message.id}`}
-          >
-            <FolderUp className="h-4 w-4 text-muted-foreground hover:text-foreground" />
-          </button>
-        )}
+        {/* POO-367 PFU-16: the old S-01 hover「沉淀到项目文件」button is gone —
+            saving to project files now rides the conversation entries the host
+            wires through SaveToProjectProvider (turn footer / preview card
+            header / link context menu). */}
         <UserMessageBubble
           content={message.content}
           attachments={message.attachments}
@@ -3085,8 +3082,6 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     prev.compactMode === next.compactMode &&
     prev.onOpenSourceUrl === next.onOpenSourceUrl &&
     prev.onProjectFileClick === next.onProjectFileClick &&
-    prev.onFactEntryClick === next.onFactEntryClick &&
-    prev.canShareToProject === next.canShareToProject &&
-    prev.onShareToProject === next.onShareToProject
+    prev.onFactEntryClick === next.onFactEntryClick
   )
 })

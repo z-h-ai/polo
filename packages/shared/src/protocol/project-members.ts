@@ -10,8 +10,13 @@ import {
   AddProjectMembersInputSchema,
   CreateProjectInputSchema,
   PROJECT_ROLES,
+  PROJECT_ASSIGNABLE_ROLES,
+  UpdateProjectInputR3Schema,
   UpdateProjectInputSchema,
+  type ProjectAssignableRole,
+  type ProjectFileEditPolicy,
   type ProjectRole,
+  type ProjectSummary,
 } from '../admin/project-contract'
 
 /**
@@ -129,9 +134,12 @@ export const PmCreateProjectInputSchema = PmOrganizationScopeSchema.extend({
 }).strict()
 export type PmCreateProjectInput = z.output<typeof PmCreateProjectInputSchema>
 
-/** pm:updateProject — name/purpose/instructions (owner/manager on the wire). */
+/** pm:updateProject — name/purpose/instructions（owner/manager on the wire）。
+ * POL-379：命令入参加可选 `fileEditPolicy`（缺省不改；仅项目管理员可写）。
+ * 企业分支由可信进程按 r3 协商发送；个人分支的 command schema 仍是冻结的
+ * r1 形状（不吃该键，本地即拒绝）。 */
 export const PmUpdateProjectInputSchema = PmProjectScopeSchema.extend({
-  command: UpdateProjectInputSchema,
+  command: UpdateProjectInputR3Schema,
 }).strict()
 export type PmUpdateProjectInput = z.output<typeof PmUpdateProjectInputSchema>
 
@@ -143,19 +151,25 @@ export type PmUpdateProjectInput = z.output<typeof PmUpdateProjectInputSchema>
 export const PmListProjectMembersInputSchema = PmProjectScopeSchema.strict()
 export type PmListProjectMembersInput = z.output<typeof PmListProjectMembersInputSchema>
 
-/** pm:addProjectMembers — bulk pick from the organization roster. */
+/** pm:addProjectMembers — bulk pick from the organization roster.
+ * POL-379：两级化后 role 只收 `manager|member`（'owner' 退役，服务端同判）。 */
 export const PmAddProjectMembersInputSchema = PmProjectScopeSchema.extend({
-  command: AddProjectMembersInputSchema,
+  command: AddProjectMembersInputSchema.extend({
+    role: z.enum(PROJECT_ASSIGNABLE_ROLES),
+  }).strict(),
 }).strict()
 export type PmAddProjectMembersInput = z.output<typeof PmAddProjectMembersInputSchema>
 
-/** pm:updateProjectMember — role change. */
+/** pm:updateProjectMember — role change（POL-379：只收 `manager|member`）。 */
 export const PmUpdateProjectMemberInputSchema = PmProjectScopeSchema.extend({
   targetAccountId: PmAccountIdSchema,
-  role: z.enum(PROJECT_ROLES),
+  role: z.enum(PROJECT_ASSIGNABLE_ROLES),
 }).strict()
 export type PmUpdateProjectMemberInput = z.output<typeof PmUpdateProjectMemberInputSchema>
 export type PmProjectRole = ProjectRole
+
+/** 项目成员命令可授予的角色（两级：manager|member）。 */
+export type PmAssignableRole = ProjectAssignableRole
 
 /** pm:removeProjectMember — leaves the project; organization membership untouched. */
 export const PmRemoveProjectMemberInputSchema = PmProjectScopeSchema.extend({
@@ -270,3 +284,16 @@ export const PmUpdateProjectInputR2Schema = z.union([
   PmPersonalProjectScopeSchema.extend({ command: UpdateProjectInputSchema }).strict(),
 ])
 export type PmUpdateProjectInputR2 = z.output<typeof PmUpdateProjectInputR2Schema>
+
+/* ------------------------------------------------------------------ */
+/* POL-379 r3：企业项目摘要的共享内部形状（策略键可空）                  */
+/* ------------------------------------------------------------------ */
+
+/** 企业项目摘要的客户端投影——r1 或 r3 协商应答共用。`fileEditPolicy` 是
+ * 可选键：r3 应答携带 `everyone|managers`；r1 应答（旧后台，忽略协商参数）
+ * 没有该键——读取方以 `project.fileEditPolicy ?? null` 得到「未知」，按
+ * 全员可编辑工作、不显示设置项、不发送该字段。个人 r2 摘要没有组织字段，
+ * 自然不进这个形状。 */
+export type ProjectSummaryWithOptionalPolicy = ProjectSummary & {
+  fileEditPolicy?: ProjectFileEditPolicy
+}

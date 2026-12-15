@@ -153,19 +153,25 @@ describe('AssetUploadDialog (POO-196)', () => {
     expect(harness.submissions).toHaveLength(0)
   })
 
-  it('a wire failure maps its pc_* code, stays open with the form intact, and a retry succeeds', async () => {
+  // POO-358 review round 3 (R1): a policy-refused upload arrives with the
+  // HOST's judged copy key riding the error — the dialog face shows the
+  // PRECISE policy copy, not the generic no-permission line.
+  it('a policy-refused upload carries the judged copy key and shows the precise policy copy; the form stays intact for a retry', async () => {
     const harness = renderDialog()
     harness.dialogPaths.push(['/tmp/spec.md'])
     harness.fileBodies['/tmp/spec.md'] = utf8('# spec')
-    harness.submitFailures.push(Object.assign(new Error('nope'), { code: 'pc_forbidden' }))
+    harness.submitFailures.push(Object.assign(new Error('policy refuses'), {
+      code: 'pc_forbidden',
+      pcErrorCopyKey: 'projectContext.errors.fileEditPolicyForbidden',
+    }))
 
     fireEvent.click(screen.getByTestId('pc-upload-pick'))
     await screen.findByTestId('pc-upload-file-summary')
     fireEvent.click(screen.getByTestId('pc-upload-submit'))
 
-    // The mapped user-facing copy appears; the prepared file is kept.
     const error = await screen.findByTestId('pc-upload-error')
-    expect(error.textContent).toContain('permission')
+    expect(error.textContent).toContain(i18n.t('projectContext.errors.fileEditPolicyForbidden'))
+    expect(error.textContent).not.toContain(i18n.t('projectContext.errors.forbidden'))
     expect(screen.getByTestId('pc-upload-file-summary')).toBeTruthy()
     expect(harness.submissions).toHaveLength(0)
 
@@ -174,6 +180,21 @@ describe('AssetUploadDialog (POO-196)', () => {
     await waitFor(() => expect(harness.submissions).toHaveLength(1))
     expect(harness.submissions[0]!.mime).toBe('text/markdown')
     expect(screen.queryByTestId('pc-upload-error')).toBeNull()
+  })
+
+  it('an unkeyed wire failure keeps the generic pc_* mapping (the mapper fallback)', async () => {
+    const harness = renderDialog()
+    harness.dialogPaths.push(['/tmp/spec.md'])
+    harness.fileBodies['/tmp/spec.md'] = utf8('# spec')
+    harness.submitFailures.push(Object.assign(new Error('nope'), { code: 'pc_validation_error' }))
+
+    fireEvent.click(screen.getByTestId('pc-upload-pick'))
+    await screen.findByTestId('pc-upload-file-summary')
+    fireEvent.click(screen.getByTestId('pc-upload-submit'))
+
+    const error = await screen.findByTestId('pc-upload-error')
+    expect(error.textContent).toContain(i18n.t('projectContext.errors.validation'))
+    expect(harness.submissions).toHaveLength(0)
   })
 })
 

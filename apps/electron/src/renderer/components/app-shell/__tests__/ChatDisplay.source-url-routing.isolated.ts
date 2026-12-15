@@ -240,12 +240,15 @@ const calls = {
   business: [] as string[],
   source: [] as string[],
   file: [] as string[],
+  /** POO-366: the FULL click payload (path + opts) for wire-shape assertions. */
+  fileClicks: [] as Array<{ path: string; opts?: { relativeToSession?: boolean; rawPath?: string } }>,
 }
 
 function resetCalls() {
   calls.business.length = 0
   calls.source.length = 0
   calls.file.length = 0
+  calls.fileClicks.length = 0
 }
 
 // --- Fixtures ----------------------------------------------------------------
@@ -271,7 +274,10 @@ function Harness({ messages, onOpenSourceUrl, onOpenUrl }: { messages: any[]; on
     React.createElement(ChatDisplay, {
       session: makeSession(messages),
       onSendMessage: () => {},
-      onOpenFile: (path: string) => calls.file.push(path),
+      onOpenFile: (path: string, opts?: { relativeToSession?: boolean; rawPath?: string }) => {
+        calls.file.push(path)
+        calls.fileClicks.push({ path, opts })
+      },
       onOpenUrl: onOpenUrl ?? ((url: string) => calls.business.push(url)),
       onOpenSourceUrl,
       currentModel: 'test-model',
@@ -374,6 +380,33 @@ describe('ChatDisplay citation-source routing (POO-172)', () => {
     expect(calls.source).toEqual([])
     expect(calls.business).toEqual([])
     expect(container.textContent).toContain('请运行')
+  })
+
+  it('POO-366: an encoded Chinese/space file link forwards the DECODED path WITH the click opts (relativeToSession + rawPath)', async () => {
+    // The P2 hop: the click payload opts (relativeToSession / rawPath from
+    // classifier steps ③④) must reach the onOpenFile callback INTACT —
+    // ChatPage.handleOpenFile rebases rawPath onto the working directory
+    // downstream; a dropped opts here breaks the main-surface rawPath retry.
+    const { container } = mount([
+      {
+        id: 'a10',
+        role: 'assistant',
+        content: '结果见 [报告 v2](%E6%8A%A5%E5%91%8A%20v2.md)。',
+        createdAt: 13,
+      },
+    ])
+
+    const link = await screen_findLink('报告 v2')
+    expect(link).toBeTruthy()
+    fireEvent.click(link!)
+    expect(calls.fileClicks).toEqual([
+      {
+        path: '报告 v2.md',
+        opts: { relativeToSession: true, rawPath: '%E6%8A%A5%E5%91%8A%20v2.md' },
+      },
+    ])
+    expect(calls.source).toEqual([])
+    expect(container.textContent).toContain('结果见')
   })
 
   it('POO-304 修复批 P1-3: a raw HTML anchor with a backslash drive path routes the RAW path through the file channel', async () => {

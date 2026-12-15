@@ -44,6 +44,7 @@ const REASON_KEY: Record<ChatTransferFailureReason, string> = {
   invalid_package: 'invalidPackage',
   payload_too_large: 'payloadTooLarge',
   not_authorized: 'notAuthorized',
+  no_write_permission: 'noWritePermission',
   manifest_changed: 'manifestChanged',
   slug_conflict: 'slugConflict',
   service_unavailable: 'serviceUnavailable',

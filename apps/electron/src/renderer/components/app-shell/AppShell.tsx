@@ -1,3 +1,4 @@
+import type { ProjectFileEditPolicy } from "@polo-ai/shared/protocol"
 import * as React from "react"
 import { useTranslation, Trans } from "react-i18next"
 import { useRef, useState, useEffect, useCallback, useMemo, useSyncExternalStore } from "react"
@@ -93,6 +94,7 @@ import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSourc
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { activateTabAtom, committedSpaceKindAtom } from "@/atoms/tab-browser"
+import { invalidateProjectCapabilities } from '@/components/project-context/useProjectAssets'
 import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isProjectTabLayout } from "./ProjectTabSidebar"
 import { ProjectTabHomeButton, resolveProjectCornerHomeHost } from "./project-corner-home"
 import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
@@ -1911,7 +1913,7 @@ function AppShellContent({
   // POO-207: the tab also opens with the sidebar collapsed (the override near
   // the sidebar-visibility state) and its header lost the 「新建会话」 button —
   // the navigator header owns new-session since POO-202.
-  const handleProjectSaved = useCallback((fresh: { name: string; purpose?: string; instructions?: string; myRole: 'owner' | 'manager' | 'member' }) => {
+  const handleProjectSaved = useCallback((fresh: { name: string; purpose?: string; instructions?: string; fileEditPolicy?: ProjectFileEditPolicy | null; myRole: 'owner' | 'manager' | 'member' }) => {
     // C9 (R12): a successful save BROADCASTS the fresh snapshot — the
     // directory-event bridge refreshes EVERY open tab carrying the project
     // (title included, background tabs too) and the active-project ref;
@@ -1930,10 +1932,28 @@ function AppShellContent({
       ...(carried.organizationEnterpriseId !== undefined
         ? { organizationEnterpriseId: carried.organizationEnterpriseId }
         : {}),
+      // POL-379 (POO-358): a policy-only save must reach the open tabs and
+      // the active ref (the file page's read-only face follows it live).
+      ...(fresh.fileEditPolicy !== undefined ? { fileEditPolicy: fresh.fileEditPolicy } : {}),
       organizationProductSpaceId: carried.organizationProductSpaceId,
       myRole: fresh.myRole,
     })
-  }, [shellActiveTab])
+    // POO-358 review fix (M1, PFC-10): the settings save is the PRODUCTION
+    // trigger for the reverse policy switch (managers → everyone). The
+    // broadcast above refreshes tabs + the active ref; the shared capability
+    // store must be invalidated too, so the mounted file page and the
+    // conversation refetch NOW and the write entries come back without
+    // waiting out the 60s TTL. (The forward switch needs no special trigger:
+    // the next pc_forbidden write invalidates — PFC-09.)
+    if (activeProject?.projectId === carried.projectId && activeWorkspaceId) {
+      invalidateProjectCapabilities({
+        accountId: activeProject.accountId,
+        workspaceId: activeWorkspaceId,
+        productSpaceId: carried.organizationProductSpaceId,
+        projectId: carried.projectId,
+      })
+    }
+  }, [shellActiveTab, activeProject, activeWorkspaceId])
   /** C8 (R7): the sidebar trim is a no-op everywhere except an enterprise
    * project tab — the unified list passes through untouched there.
    * POO-253 v2: `reviewsItem` (when present) is inserted after

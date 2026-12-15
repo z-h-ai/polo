@@ -332,6 +332,108 @@ export async function pcCapabilities(
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* POO-358: the trusted process's shared "can this viewer write" probe  */
+/* ------------------------------------------------------------------ */
+
+/** The probe cache TTL (POO-358): the file page probe (the per-send agent
+ * visibility + the upload path) shares ONE answer per project for this
+ * long. A policy switch lands on the next expiry or the next invalidation
+ * (a pc_forbidden write refusal invalidates; see
+ * `invalidateProjectFilesWritable`). */
+export const PC_WRITE_PROBE_CACHE_TTL_MS = 60_000
+
+/** POO-358 review fix (m3): a FAILED probe's fail-open verdict is kept for
+ * THIS long only — short enough that a recovered admin is trusted again in
+ * seconds, long enough that a burst of sends while the admin is unreachable
+ * shares ONE failed read instead of stacking one full timeout per turn.
+ * (The renderer's capability read keeps its no-negative-cache discipline:
+ * page refreshes there are user-triggered.) */
+export const PC_WRITE_PROBE_FAILURE_TTL_MS = 5_000
+
+interface WriteProbeCacheEntry {
+  writable: boolean
+  expiresAt: number
+}
+
+const writeProbeCache = new Map<string, WriteProbeCacheEntry>()
+const writeProbeInflight = new Map<string, Promise<boolean>>()
+
+function writeProbeKeyOf(accountId: string | undefined, productSpaceId: string, projectId: string): string {
+  // POO-358 review fix (m1): the account id partitions the probe cache — an
+  // account switch inside one trusted process never adopts the previous
+  // account's still-fresh verdict. The session context supplies the id
+  // (ManagedSession.accountId on the per-turn probe; the resolved trusted
+  // scope on the write-refusal invalidation); a legacy record without one
+  // reads the '' bucket exactly as before.
+  return `${accountId ?? ''}::${productSpaceId}::${projectId}`
+}
+
+/** POO-358 (PFC-09/10): drop ONE project's cached write verdict — the
+ * callers are the pc_* write surface (a pc_forbidden refusal means the
+ * policy switched under us). The account id must match the one the verdict
+ * was probed under. */
+export function invalidateProjectFilesWritable(productSpaceId: string, projectId: string, accountId?: string): void {
+  writeProbeCache.delete(writeProbeKeyOf(accountId, productSpaceId, projectId))
+}
+
+/** Test seam: clear the whole probe cache. */
+export function resetProjectFilesWritableProbeForTests(): void {
+  writeProbeCache.clear()
+  writeProbeInflight.clear()
+}
+
+/**
+ * POO-358 (rule 17): "can THIS signed-in viewer write THIS project's files &
+ * facts right now" — one admin capabilities read per project per TTL, keyed
+ * by (account, space, project). Answers:
+ * - `caps.canShare === true` → writable (the `everyone` policy, a project
+ *   manager, or a personal project);
+ * - anything else → not writable (the `managers` policy + a plain member);
+ * - ANY failure (admin unreachable, signin, parse) → WRITABLE: the probe
+ *   only shapes tool VISIBILITY, the admin re-judges every call, and a
+ *   flaky read must never hide a manager's upload entry. POO-358 review fix
+ *   (m3): the fail-open verdict rides the SHORT failure TTL (one shared
+ *   failed read per burst), never the full TTL — recovery lands within
+ *   seconds.
+ */
+export async function probeProjectFilesWritable(productSpaceId: string, projectId: string, accountId?: string): Promise<boolean> {
+  const key = writeProbeKeyOf(accountId, productSpaceId, projectId)
+  const cached = writeProbeCache.get(key)
+  if (cached && Date.now() < cached.expiresAt) return cached.writable
+  const inflight = writeProbeInflight.get(key)
+  if (inflight) return inflight
+  // Review round 2 (N2): only the request that OWNS the in-flight slot may
+  // clear it — a superseded completion must never delete a sibling's
+  // registration (same discipline as the renderer store).
+  const own: { request?: Promise<boolean> } = {}
+  const request = (async () => {
+    // Review round 3 (N2 residual): yield before any awaitable work so the
+    // registration below is always in place first — a synchronous throw or
+    // a re-entrant probe during the prelude can never start a rival read
+    // (or wedge the slot on a dead promise).
+    await Promise.resolve()
+    try {
+      const caps = await theAdmin().capabilities(productSpaceId, projectId)
+      const writable = caps.canShare === true
+      writeProbeCache.set(key, { writable, expiresAt: Date.now() + PC_WRITE_PROBE_CACHE_TTL_MS })
+      return writable
+    } catch {
+      // Failure → writable (the visibility layer fails open; the admin's
+      // per-call gate stays the authority). The negative cache below only
+      // deduplicates the NEXT few probes during the outage — it expires
+      // before a recovered admin could be mistakenly trusted for long.
+      writeProbeCache.set(key, { writable: true, expiresAt: Date.now() + PC_WRITE_PROBE_FAILURE_TTL_MS })
+      return true
+    } finally {
+      if (writeProbeInflight.get(key) === own.request) writeProbeInflight.delete(key)
+    }
+  })()
+  own.request = request
+  writeProbeInflight.set(key, request)
+  return request
+}
+
 export async function pcSummary(
   deps: HandlerDeps,
   ctx: RequestContext,
@@ -561,7 +663,7 @@ export interface ChatTransferUploadOneInput {
 
 export type ChatTransferUploadOneResult =
   | { ok: true; assetId: string; version: number; name: string }
-  | { ok: false; reason: 'source_unreadable' | 'payload_too_large' | 'not_authorized' | 'service_unavailable' | 'unknown'; cancelled?: boolean }
+  | { ok: false; reason: 'source_unreadable' | 'payload_too_large' | 'not_authorized' | 'no_write_permission' | 'service_unavailable' | 'unknown'; cancelled?: boolean }
 
 /**
  * POO-332 T1 — one chat-transfer file upload: grant → streaming PUT (progress
@@ -650,6 +752,14 @@ export async function chatTransferUploadOneFile(
     const pcCode = projectContextErrorCodeOf(error)
     if (pcCode === 'pc_signin_required') return { ok: false, reason: 'not_authorized' }
     if (pcCode === 'pc_payload_too_large') return { ok: false, reason: 'payload_too_large' }
+    // POO-358 (rule 18): the policy refused the write — the result line says
+    // 没有权限 (never 服务不可用), and the cached write verdict is dropped so
+    // the NEXT turn's tool visibility follows the new policy immediately.
+    // Review fix (m1): under the probed account's own key.
+    if (pcCode === 'pc_forbidden') {
+      invalidateProjectFilesWritable(input.productSpaceId, input.projectId, scope.accountId)
+      return { ok: false, reason: 'no_write_permission' }
+    }
     if (pcCode) return { ok: false, reason: 'service_unavailable' }
     const status = (error as { status?: unknown }).status
     if (status === 413) return { ok: false, reason: 'payload_too_large' }

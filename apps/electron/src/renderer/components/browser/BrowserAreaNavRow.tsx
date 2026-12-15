@@ -54,17 +54,18 @@
  * grayed.
  */
 
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
 import { BrowserControls, SimpleDropdown, SimpleDropdownItem, usePlatform } from '@polo-ai/ui'
-import { Bookmark, Code, Copy, ExternalLink, Files, FolderOpen, Globe, MessageSquare, MoreHorizontal, MousePointerClick, Pin, RotateCw } from 'lucide-react'
+import { Bookmark, Code, Copy, ExternalLink, Files, FolderOpen, Globe, Loader2, MessageSquare, MoreHorizontal, MousePointerClick, Pin, RotateCw, Upload } from 'lucide-react'
 import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { getFileManagerName } from '@/lib/platform'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
+import { getSaveToProjectBridge } from '@/components/project-context/useProjectFileUpload'
 import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabActionMenuItems, fileTabPathFromUrl, fileTabRevealRef, isFileTabUnboundReference, type FileTabMenuItem, type FileTabMenuItemId } from './file-tab-menu-items'
@@ -72,6 +73,7 @@ import { BROWSER_AREA_ROW_BASE_CLASSNAME, BROWSER_AREA_TRAILING_ICON_CLASSNAME }
 
 /** POO-304 (D11): per-item icons for the recomposed 「⋯」 menu. */
 const MENU_ITEM_ICONS: Record<FileTabMenuItemId, typeof Code> = {
+  'upload-to-project-files': Upload,
   'open-default-app': ExternalLink,
   'reveal-in-folder': FolderOpen,
   'view-source': Code,
@@ -80,6 +82,10 @@ const MENU_ITEM_ICONS: Record<FileTabMenuItemId, typeof Code> = {
   'show-in-facts-page': Bookmark,
   'copy-path': Copy,
 }
+
+/** Stable no-ops so useSyncExternalStore stays legal while no bridge is live. */
+const noopBridgeSubscribe = () => () => {}
+const noopBridgeVersion = () => 0
 
 export type BrowserAreaNavRowHost = 'sidebar' | 'popout'
 
@@ -588,9 +594,32 @@ function FileTabMenu({ tab, sessionId, disabled }: {
   const items = fileTabActionMenuItems(tab)
   const path = fileTabPathFromUrl(tab.url)
 
+  // POO-367 Q3-B: the 「上传到项目文件」 first item rides the chat host's
+  // controller bridge (published only while a PROJECT-scoped ChatPage is
+  // live — personal sessions and popout windows publish nothing, so the
+  // item vanishes there). Uploading locks the item with a spinner; a done
+  // upload keeps the plain label (the right pane has no persistent green
+  // state — success feedback is the controller's toast).
+  const bridge = getSaveToProjectBridge()
+  const statusVersion = useSyncExternalStore(
+    bridge ? bridge.subscribe : noopBridgeSubscribe,
+    bridge ? bridge.getVersion : noopBridgeVersion,
+  )
+  void statusVersion
+  const uploadOriginKey = `file:${path}`
+  const uploadStatus = bridge ? bridge.statusOf(uploadOriginKey) : null
+  const uploadUploading = uploadStatus?.phase === 'uploading'
+  const handleUpload = useCallback(() => {
+    if (!bridge || uploadUploading) return
+    void bridge.uploadFile(path)
+  }, [bridge, path, uploadUploading])
+
   const runItem = useCallback((item: FileTabMenuItem) => {
     setOpen(false)
     switch (item.id) {
+      case 'upload-to-project-files':
+        handleUpload()
+        return
       case 'open-default-app':
         platform.onOpenFileExternal?.(path)
         return
@@ -621,7 +650,7 @@ function FileTabMenu({ tab, sessionId, disabled }: {
       default:
         return
     }
-  }, [path, platform, store, tab, sessionId, t])
+  }, [path, platform, store, tab, sessionId, t, handleUpload])
 
   // A `missing` tab's menu is the single 「复制路径」 item (final-q4-a 定案:
   // the ⋯ stays on its address line); the guard only covers a sub-state the
@@ -646,6 +675,32 @@ function FileTabMenu({ tab, sessionId, disabled }: {
       }
     >
       {items.map((item) => {
+        // POO-367 Q3-B: without a live controller bridge the upload item
+        // doesn't exist (and the i18n key still resolves — hiding is by
+        // bridge, not by locale).
+        if (item.id === 'upload-to-project-files' && !bridge) return null
+        if (item.id === 'upload-to-project-files') {
+          return (
+            <SimpleDropdownItem
+              key={item.id}
+              onClick={handleUpload}
+              className={cn(uploadUploading && 'pointer-events-none opacity-60')}
+            >
+              <span
+                className="flex items-center gap-2 min-w-0"
+                data-testid="browser-area-file-menu-upload-to-project"
+                aria-disabled={uploadUploading || undefined}
+              >
+                {uploadUploading
+                  ? <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  : <Upload className="size-3.5 shrink-0" aria-hidden="true" />}
+                <span className="truncate">
+                  {t(item.i18nKey)}
+                </span>
+              </span>
+            </SimpleDropdownItem>
+          )
+        }
         const Icon = MENU_ITEM_ICONS[item.id] ?? Code
         return (
           <SimpleDropdownItem key={item.id} onClick={() => runItem(item)}>

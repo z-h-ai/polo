@@ -500,6 +500,13 @@ function ProjectTabActiveProjectBridge({ scope }: { scope: { accountId: string; 
         name: project.name,
         ...(project.purpose ? { purpose: project.purpose } : {}),
         ...(project.instructions ? { instructions: project.instructions } : {}),
+        // POL-379 (POO-358): the tab payload's policy (可空) reaches the ref —
+        // without this, the tab-driven republication erased the key that
+        // enterProjectLightweight had just published, and the settings view
+        // fell back to its unknown-policy posture on every tab activation.
+        ...(project.fileEditPolicy !== undefined
+          ? { fileEditPolicy: project.fileEditPolicy }
+          : {}),
         myRole: project.myRole,
       })
       return
@@ -543,6 +550,11 @@ function ProjectDirectoryTabSyncBridge({ scope }: { scope: { accountId: string; 
         // fake/empty value.
         ...(fresh.organizationEnterpriseId !== undefined
           ? { organizationEnterpriseId: fresh.organizationEnterpriseId }
+          : {}),
+        // POL-379 (POO-358): a settings save that changed ONLY the file edit
+        // policy must still refresh the tab snapshot and the active ref.
+        ...(fresh.fileEditPolicy !== undefined
+          ? { fileEditPolicy: fresh.fileEditPolicy }
           : {}),
         organizationProductSpaceId: fresh.organizationProductSpaceId,
         myRole: fresh.myRole,

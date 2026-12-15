@@ -381,6 +381,15 @@ export abstract class BaseAgent implements AgentBackend {
   /** POO-365: the session's OWN project dir under ~/Polo/项目文件 (own territory). */
   private localAccessProjectDir: string | null = null;
   /**
+   * POO-358 (POL-379): per-turn capability flag — whether this turn may WRITE
+   * the project's files & facts (the `upload_project_files` and
+   * `project_context_suggest` visibility gate). Set by the SessionManager
+   * before each turn from the shared capability probe; a probe FAILURE reads
+   * as writable (visibility is only visibility — the admin re-judges every
+   * call). Default true keeps every existing consumer's tool set unchanged.
+   */
+  projectFilesWritable = true;
+  /**
    * POO-196: host-injected per-call re-authorized project context facade
    * factory (from {@link BackendConfig.getProjectContext}). server-core owns
    * the HandlerDeps; shared backends only see this factory and never import

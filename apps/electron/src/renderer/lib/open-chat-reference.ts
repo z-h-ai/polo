@@ -145,10 +145,14 @@ export function createChatReferenceOpener(
         try {
           // D2: `relativeToSession` rides along so Main resolves step-③④
           // relative targets against the session directory itself.
+          // POO-366: the UNDECODED href spelling rides as `rawPath` so Main
+          // can retry it when the decoded path is missing on disk (a name
+          // that really contains `%XX` text).
           const result = await areaApi!.openFile({
             sessionId: route.sessionId,
             path: route.path,
             relativeToSession: target.relativeToSession,
+            ...(target.raw ? { rawPath: target.raw } : {}),
           }) as { status?: string }
           if (result?.status === 'opened') return { status: 'opened-file', path: target.path }
           // A Main-side fallback — Main also broadcast FILE_FALLBACK and its

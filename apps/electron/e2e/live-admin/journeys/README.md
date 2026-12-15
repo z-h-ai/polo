@@ -159,8 +159,8 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts conclude   --evidence
   `button[type="submit"][aria-label="发送消息"]`；轮次进行中该按钮消失、出现「停止」
   按钮；**会话 id 只在第一条消息发出后才出现在路由里**
   （`route=allSessions%2Fsession%2F<id>`），新建会话草稿态没有。
-- 用户消息气泡：带 `[data-testid^="pc-share-message-<消息id>"]` 的分享入口，气泡容器
-  类名含 `group/msg`；助手气泡没有 test id（轮次容器 = 用户气泡外两层）。
+- 用户消息气泡：容器类名含 `group/msg`（POO-367 PFU-16 起旧分享入口
+  `pc-share-message-*` 已删）；助手气泡没有 test id（轮次容器 = 用户气泡外两层）。
 - 界面卡片（render_ui 的 action-buttons）：按钮无 test id，按文字找（**包含匹配**——
   实测模型会给按钮加 emoji 前缀，如「📝 写周报」，精确相等会漏）；卡片容器是
   `div.rounded-[8px].overflow-hidden.border`，外层块无 `data-gen-ui` 属性。

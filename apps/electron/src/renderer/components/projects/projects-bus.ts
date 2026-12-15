@@ -1,4 +1,4 @@
-import type { ProjectRole } from '@polo-ai/shared/protocol'
+import type { ProjectFileEditPolicy, ProjectRole } from '@polo-ai/shared/protocol'
 
 /**
  * POO-205 — the renderer-wide "active project" store and the project-page
@@ -38,6 +38,11 @@ export interface ActiveProjectRef {
   name: string
   purpose?: string
   instructions?: string
+  /** POL-379 (POO-358): the project's file edit policy when the last wire
+   * read spoke r3. `null`/absent = unknown (an r1 answer, or a personal
+   * project which never carries the key) — consumers treat unknown as
+   * "old backend" and keep the everyone-editable posture. */
+  fileEditPolicy?: ProjectFileEditPolicy | null
   myRole: ProjectRole
 }
 
@@ -51,6 +56,8 @@ export type LightweightProjectInput = {
   name: string
   purpose?: string
   instructions?: string
+  /** POL-379 (POO-358): see ActiveProjectRef.fileEditPolicy. */
+  fileEditPolicy?: ProjectFileEditPolicy | null
   myRole: ProjectRole
 }
 
@@ -65,6 +72,9 @@ export function activeProjectRefOf(accountId: string, project: LightweightProjec
     name: project.name,
     ...(project.purpose ? { purpose: project.purpose } : {}),
     ...(project.instructions ? { instructions: project.instructions } : {}),
+    ...(project.fileEditPolicy !== undefined
+      ? { fileEditPolicy: project.fileEditPolicy }
+      : {}),
     myRole: project.myRole,
   }
 }

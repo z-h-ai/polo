@@ -525,7 +525,8 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
     fireEvent.click(await screen.findByTestId('project-tab-settings'))
     await waitFor(() => expect(screen.getByTestId('project-settings-readonly')).toBeTruthy())
     // The advisory names the authority…
-    expect(screen.getByTestId('project-settings-readonly-hint').textContent).toContain('负责人或管理员')
+    // POO-358: the advisory names the (two-tier) authority — managers only.
+    expect(screen.getByTestId('project-settings-readonly-hint').textContent).toContain('只有管理员可以编辑项目设置')
     // …but the content is ALL there — the instructions in full.
     expect(screen.getByTestId('project-settings-readonly-instructions').textContent).toContain(INSTRUCTIONS_TEXT)
     expect(screen.getByTestId('project-settings-readonly-name').textContent).toContain('华东区资料库')

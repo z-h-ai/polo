@@ -1129,7 +1129,7 @@ function buildSessionDom(options: { chatViewports?: number; hiddenChatIndexes?: 
   const hidden = new Set(options.hiddenChatIndexes ?? [])
   let chatViewports = ''
   for (let i = 0; i < count; i++) {
-    chatViewports += `<div data-radix-scroll-area-viewport data-pane="chat" ${hidden.has(i) ? 'data-pane-hidden="1"' : ''}><div class="group/msg"><span data-testid="pc-share-message-m1">做一个加法计算器应用</span></div><button id="chat-open">在右侧打开</button><button id="chat-save">保存到本机</button></div>`
+    chatViewports += `<div data-radix-scroll-area-viewport data-pane="chat" ${hidden.has(i) ? 'data-pane-hidden="1"' : ''}><div class="group/msg"><span>做一个加法计算器应用</span></div><button id="chat-open">在右侧打开</button><button id="chat-save">保存到本机</button></div>`
   }
   document.body.innerHTML = `
     <aside data-testid="sidebar">

@@ -42,6 +42,11 @@ export type ProjectDirectoryEntry = {
    * row (committed personal space) omits the key entirely. */
   organizationEnterpriseId?: string
   organizationProductSpaceId: string
+  /** POL-379 (POO-358): the project's file edit policy when the directory
+   * row came from an r3 answer. Absent = unknown (an r1 row — no key at all,
+   * deliberately NOT null) — the settings view keeps its read-only posture
+   * and the entry pipeline passes the absence through untouched. */
+  fileEditPolicy?: import('@polo-ai/shared/protocol').ProjectFileEditPolicy
 }
 
 const PROJECT_VISIT_STORAGE_PREFIX = 'poo196.projects:visit-order:'
@@ -195,6 +200,9 @@ function isProjectDirectoryEntry(value: unknown): value is ProjectDirectoryEntry
     && (entry.instructions === undefined || typeof entry.instructions === 'string')
     && (entry.memberCount === undefined
       || (typeof entry.memberCount === 'number' && Number.isInteger(entry.memberCount) && entry.memberCount >= 0))
+    && (entry.fileEditPolicy === undefined
+      || entry.fileEditPolicy === 'everyone'
+      || entry.fileEditPolicy === 'managers')
 }
 
 /**

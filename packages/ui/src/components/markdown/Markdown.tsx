@@ -119,7 +119,7 @@ export interface MarkdownProps {
    * the POO-304 classifier resolved as session-relative (step ③ `./`/`../`
    * and the step ④ catch-all) — the host needs it to resolve the path.
    */
-  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean; rawPath?: string }) => void
   /**
    * POO-304 (D1): callback when a `polo-file://project/<id>` reference link
    * is clicked. `version` is the referenced version, null when absent.
@@ -185,7 +185,7 @@ function stableHash(input: string): string {
 function createComponents(
   mode: RenderMode,
   onUrlClick?: (url: string) => void,
-  onFileClick?: (path: string, opts?: { relativeToSession: boolean }) => void,
+  onFileClick?: (path: string, opts?: { relativeToSession: boolean; rawPath?: string }) => void,
   collapsibleContext?: CollapsibleContext | null,
   firstMermaidCodeRef?: React.RefObject<string | null>,
   hideFirstMermaidExpand: boolean = true,
@@ -195,6 +195,23 @@ function createComponents(
 ): Partial<Components> {
   const isPreviewEnabled = (name: DisablablePreviewBlock) => !disablePreviewBlocks?.has(name)
   let blockIndex = 0
+  // POO-367: the block identity extracted so a block's own child (the
+  // markdown-preview card's upload entry) can carry the SAME id as its
+  // wrapper — computeBlockId uses the index wrapBlock will assign for THIS
+  // block (the call site evaluates before wrapBlock increments).
+  const computeBlockId = (
+    blockType: string,
+    content: string,
+    nodePosition: { start?: { line?: number }; end?: { line?: number } } | undefined,
+    index: number,
+  ): string => {
+    const startLine = nodePosition?.start?.line
+    const endLine = nodePosition?.end?.line
+    const path = startLine && endLine
+      ? `line:${startLine}-${endLine}`
+      : `idx:${index}`
+    return `blk-${stableHash(`${blockType}|${path}|${content.slice(0, 240)}`)}`
+  }
   const wrapBlock = (
     blockType: string,
     content: string,
@@ -207,7 +224,7 @@ function createComponents(
     const path = startLine && endLine
       ? `line:${startLine}-${endLine}`
       : `idx:${blockIndex}`
-    const blockId = `blk-${stableHash(`${blockType}|${path}|${content.slice(0, 240)}`)}`
+    const blockId = computeBlockId(blockType, content, nodePosition, blockIndex)
 
     return (
       <div
@@ -314,7 +331,12 @@ function createComponents(
         e.preventDefault()
 
         if (linkTarget.kind === 'file' && onFileClick) {
-          onFileClick(linkTarget.path, { relativeToSession: linkTarget.relativeToSession })
+          // POO-366: `rawPath` carries the UNDECODED href spelling (steps ③④)
+          // so Main can retry it when the decoded path is missing on disk.
+          onFileClick(linkTarget.path, {
+            relativeToSession: linkTarget.relativeToSession,
+            ...(linkTarget.raw ? { rawPath: linkTarget.raw } : {}),
+          })
         } else if (linkTarget.kind === 'project-file' && onProjectFileClick) {
           onProjectFileClick(linkTarget.assetId, linkTarget.version, linkTitle)
         } else if (linkTarget.kind === 'fact-entry' && onFactEntryClick) {
@@ -441,10 +463,13 @@ function createComponents(
           }
           // Markdown preview blocks → inline rendered .md file
           if (match?.[1] === 'markdown-preview' && isPreviewEnabled('markdown-preview')) {
+            // POO-367 Q2-C: the card's upload entry carries the SAME block id
+            // its wrapper gets (wrapBlock assigns blockIndex + 1 for it).
+            const blockId = computeBlockId('markdown-preview', code, props.node?.position, blockIndex + 1)
             return wrapBlock(
               'markdown-preview',
               code,
-              <MarkdownDocBlock code={code} className="my-2" onUrlClick={onUrlClick} onFileClick={onFileClick} onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick} />,
+              <MarkdownDocBlock code={code} className="my-2" blockId={blockId} onUrlClick={onUrlClick} onFileClick={onFileClick} onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick} />,
               props.node?.position,
             )
           }
@@ -576,10 +601,12 @@ function createComponents(
         }
         // Markdown preview blocks → inline rendered .md file
         if (match?.[1] === 'markdown-preview' && isPreviewEnabled('markdown-preview')) {
+          // POO-367 Q2-C: same block id as the wrapper (see the full-mode branch).
+          const blockId = computeBlockId('markdown-preview', code, props.node?.position, blockIndex + 1)
           return wrapBlock(
             'markdown-preview',
             code,
-            <MarkdownDocBlock code={code} className="my-2" onUrlClick={onUrlClick} onFileClick={onFileClick} onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick} />,
+            <MarkdownDocBlock code={code} className="my-2" blockId={blockId} onUrlClick={onUrlClick} onFileClick={onFileClick} onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick} />,
             props.node?.position,
           )
         }

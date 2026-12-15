@@ -40,6 +40,17 @@ export interface EntryEditorProps {
   entry: PcEntryDto | null
   onSaved: (entry: PcEntryDto) => void
   onCancel: () => void
+  /**
+   * POO-358 review round 4 (缺陷 1+2): classifies THIS editor's own save
+   * failure. The CREATE path never rode the detail panel's write wrapper,
+   * so a `pc_forbidden` here answered the generic facts copy and never
+   * converged the capability face. Same contract as
+   * FactDetailPanel.onWriteForbidden: the host invalidates the shared store
+   * and AWAITS the refreshed answer — the precise policy copy key when the
+   * new verdict says member+!canShare on a writable space, else the caller's
+   * shared table copy. Absent → the shared facts table.
+   */
+  onWriteForbidden?: (error: unknown) => Promise<string>
 }
 
 interface AssetFilesState {
@@ -47,7 +58,7 @@ interface AssetFilesState {
   files: PcAssetDto[]
 }
 
-export function EntryEditor({ scope, entry, onSaved, onCancel }: EntryEditorProps) {
+export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden }: EntryEditorProps) {
   const { t } = useTranslation()
   const editing = entry !== null
 
@@ -148,11 +159,17 @@ export function EntryEditor({ scope, entry, onSaved, onCancel }: EntryEditorProp
     write.then((response) => {
       toast.success(t('projectContext.toast.entrySaved'))
       onSaved(response.entry)
-    }).catch((error: unknown) => {
+    }).catch(async (error: unknown) => {
       if (readRpcErrorCode(error) === 'pc_revision_conflict') {
         setConflict(true)
       } else {
-        setErrorKey(factsErrorKey(error))
+        // POO-358 review round 4 (缺陷 1+2): a `pc_forbidden` save awaits
+        // the REFRESHED capability answer (the host classifier also
+        // invalidates, so the page behind flips read-only via the store's
+        // write-through) and shows the judged copy — the precise policy key
+        // only for member+!canShare on a writable space; everything else
+        // keeps the shared facts table.
+        setErrorKey(onWriteForbidden ? await onWriteForbidden(error) : factsErrorKey(error))
       }
     }).finally(() => {
       setSaving(false)

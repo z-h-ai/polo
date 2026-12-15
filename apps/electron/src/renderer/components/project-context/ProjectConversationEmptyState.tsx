@@ -457,10 +457,12 @@ export function ProjectConversationEmptyState({
   const hasProjectScope = projectScope !== null
   const libraryScope = useMemo(
     () => (hasProjectScope
-      ? { workspaceId, productSpaceId, projectId: projectScope!.projectId }
+      // POO-358 review fix (m1): the account id rides the scope so
+      // the shared capability store partitions per account.
+      ? { accountId, workspaceId, productSpaceId, projectId: projectScope!.projectId }
       : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [hasProjectScope, projectId, productSpaceId, workspaceId],
+    [accountId, hasProjectScope, projectId, productSpaceId, workspaceId],
   )
 
   // POO-306 D4: the project's callable-skill directory for the landing-page

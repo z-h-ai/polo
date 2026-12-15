@@ -202,7 +202,7 @@ describe('routeChatFileLink — the pure file decision (U8b)', () => {
 })
 
 function makeFileBridges(result?: { status: string; reason?: string }, failure?: Error) {
-  const calls: Array<{ sessionId: string; path: string }> = []
+  const calls: Array<{ sessionId: string; path: string; relativeToSession?: boolean; rawPath?: string }> = []
   const bridges = {
     area: {
       openFile: mock(async (input: { sessionId: string; path: string }) => {
@@ -233,6 +233,26 @@ describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', 
     outcome = await opener('/ws/other.md')
     expect(f.calls[1]).toEqual({ sessionId: 'sess-b', path: '/ws/other.md' })
     expect(outcome).toBe('opened')
+  })
+
+  it('POO-366: the click opts (relativeToSession / rawPath) ride the openFile request; a bare click omits them', async () => {
+    const f = makeFileBridges()
+    const opener = createChatFileLinkOpener({
+      getSessionId: () => 'sess-a',
+      bridges: f.bridges,
+    })
+    await opener('data/a b.md', { relativeToSession: true, rawPath: 'data/a%20b.md' })
+    expect(f.calls[0]).toEqual({
+      sessionId: 'sess-a',
+      path: 'data/a b.md',
+      relativeToSession: true,
+      rawPath: 'data/a%20b.md',
+    })
+    // Backward compatible: the legacy single-arg click carries neither field.
+    await opener('/ws/plain.md')
+    expect(f.calls[1]).toEqual({ sessionId: 'sess-a', path: '/ws/plain.md' })
+    expect(f.calls[1]).not.toHaveProperty('rawPath')
+    expect(f.calls[1]).not.toHaveProperty('relativeToSession')
   })
 
   it('a Main-side fallback result reports preview but does NOT run onPreview (F1: the broadcast consumer handles it once)', async () => {

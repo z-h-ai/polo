@@ -12,7 +12,7 @@ import {
 } from '@/components/ui/client-workbench'
 import { useProductSpaceContext } from '@/context/ProductSpaceContext'
 import { PROJECT_INSTRUCTIONS_MAX_CHARS, PROJECT_NAME_MAX_CHARS, PROJECT_PURPOSE_MAX_CHARS } from '@polo-ai/shared/protocol'
-import type { PersonalProjectSummary, PmPersonalScopeInput, PmOrganizationScopeInput, ProjectSummary } from '@polo-ai/shared/protocol'
+import type { PersonalProjectSummary, PmPersonalScopeInput, PmOrganizationScopeInput, ProjectFileEditPolicy, ProjectSummaryWithOptionalPolicy } from '@polo-ai/shared/protocol'
 import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
 
 /**
@@ -42,16 +42,19 @@ import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
  */
 
 export function ProjectSettingsView({ project, canManage, onSaved }: {
-  /** POO-269: a wire summary of either shape — the r1 enterprise summary or
-   * the r2 personal one (the view reads only the shared fields). */
-  project: ProjectSummary | PersonalProjectSummary
+  /** POO-269: a wire summary of either shape — the r1/r3 enterprise summary
+   * or the r2 personal one (the view reads only the shared fields).
+   * POL-379 (POO-358): an r3 summary carries `fileEditPolicy`; an r1 one has
+   * no such key, which reads as "unknown / old backend" and hides the
+   * policy field (rule 20). */
+  project: ProjectSummaryWithOptionalPolicy | PersonalProjectSummary
   /** Edit authority, resolved by the CALLER from the live member roster
    * (the member-panel source). False renders the read-only view. When
    * omitted the view falls back to the summary's own role. */
   canManage?: boolean
-  /** Success continuation — the fresh summary (name/purpose may have
-   * changed; the nav list re-reads on next mount). */
-  onSaved: (project: ProjectSummary | PersonalProjectSummary) => void
+  /** Success continuation — the fresh summary (name/purpose/fileEditPolicy
+   * may have changed; the nav list re-reads on next mount). */
+  onSaved: (project: ProjectSummaryWithOptionalPolicy | PersonalProjectSummary) => void
 }) {
   const { t } = useTranslation()
   const space = useProductSpaceContext()
@@ -76,6 +79,14 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
   const [name, setName] = useState(project.name)
   const [purpose, setPurpose] = useState(project.purpose ?? '')
   const [instructions, setInstructions] = useState(project.instructions ?? '')
+  // POL-379 (POO-358): the file edit policy the WIRE answered for this
+  // project. `null` = unknown (a personal project, or an old backend whose
+  // r1 answer has no key) — the field stays hidden and the save never
+  // carries it (rule 13 / rule 20).
+  const wirePolicy: ProjectFileEditPolicy | null = 'organizationEnterpriseId' in project && 'fileEditPolicy' in project
+    ? project.fileEditPolicy ?? null
+    : null
+  const [fileEditPolicy, setFileEditPolicy] = useState<ProjectFileEditPolicy | null>(wirePolicy)
   const [fieldErrors, setFieldErrors] = useState<{ name?: string; purpose?: string; instructions?: string }>({})
   const [errorKey, setErrorKey] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -87,6 +98,9 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
     setName(project.name)
     setPurpose(project.purpose ?? '')
     setInstructions(project.instructions ?? '')
+    setFileEditPolicy('organizationEnterpriseId' in project && 'fileEditPolicy' in project
+      ? project.fileEditPolicy ?? null
+      : null)
     setFieldErrors({})
     setErrorKey(null)
     setSaving(false)
@@ -96,7 +110,8 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
     name !== project.name
     || purpose !== (project.purpose ?? '')
     || instructions !== (project.instructions ?? '')
-  ), [instructions, name, project.instructions, project.name, project.purpose, purpose])
+    || (fileEditPolicy !== null && fileEditPolicy !== wirePolicy)
+  ), [fileEditPolicy, instructions, name, project.instructions, project.name, project.purpose, purpose, wirePolicy])
 
   const save = useCallback(async () => {
     if (!orgScope || saving) return
@@ -114,6 +129,10 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
         ...(trimmedName !== project.name ? { name: trimmedName } : {}),
         ...(purpose !== (project.purpose ?? '') ? { purpose } : {}),
         ...(instructions !== (project.instructions ?? '') ? { instructions } : {}),
+        // POL-379: the policy travels only when the draft differs from what
+        // the wire answered (absent = unchanged; the personal scope never
+        // sends it — the field is null there and this branch cannot fire).
+        ...(fileEditPolicy !== null && fileEditPolicy !== wirePolicy ? { fileEditPolicy } : {}),
       }))
       if (generation !== generationRef.current) return
       toast.success(t('projectSettings.saved'))
@@ -126,7 +145,7 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
     } finally {
       if (generation === generationRef.current) setSaving(false)
     }
-  }, [instructions, name, onSaved, orgScope, project.id, project.instructions, project.name, project.purpose, purpose, saving, t])
+  }, [fileEditPolicy, instructions, name, onSaved, orgScope, project.id, project.instructions, project.name, project.purpose, purpose, saving, t, wirePolicy])
 
   // C8 R7: a member sees the project as it IS — every field, instructions in
   // full — with no editing affordance. The advisory names the authority, it
@@ -153,6 +172,17 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
           multiline={true}
           emptyText={t('poo205.settings.instructionsHint')}
         />
+        {/* POL-379 (POO-358): a member READS the current file-edit mode
+            (rule 13) — hidden entirely when the wire never spoke r3. */}
+        {wirePolicy !== null && (
+          <ReadOnlyField
+            label={t('projectSettings.fileEditPolicy.label')}
+            value={t(wirePolicy === 'everyone'
+              ? 'projectSettings.fileEditPolicy.option.everyone'
+              : 'projectSettings.fileEditPolicy.option.managers')}
+            testId="project-settings-readonly-file-edit-policy"
+          />
+        )}
       </div>
     )
   }
@@ -232,6 +262,35 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
             {t('poo205.settings.instructionsHint')}
           </span>
         </label>
+
+        {/* POL-379 (POO-358): 「文件权限」 — two radio options, committed with
+            the same 保存 (rule 13). Hidden for a personal project and when
+            the backend never spoke r3 (wirePolicy null). */}
+        {wirePolicy !== null && (
+          <fieldset className="block shrink-0 border-0 p-0" data-testid="project-settings-file-edit-policy">
+            <span className="mb-[5px] block text-[12px] font-medium text-foreground">
+              {t('projectSettings.fileEditPolicy.label')}
+            </span>
+            <div role="radiogroup" aria-label={t('projectSettings.fileEditPolicy.label')} className="flex flex-col gap-[6px]">
+              <PolicyRadio
+                testId="project-settings-file-edit-policy-everyone"
+                checked={fileEditPolicy === 'everyone'}
+                disabled={saving}
+                onCheck={() => setFileEditPolicy('everyone')}
+              >
+                {t('projectSettings.fileEditPolicy.option.everyone')}
+              </PolicyRadio>
+              <PolicyRadio
+                testId="project-settings-file-edit-policy-managers"
+                checked={fileEditPolicy === 'managers'}
+                disabled={saving}
+                onCheck={() => setFileEditPolicy('managers')}
+              >
+                {t('projectSettings.fileEditPolicy.option.managers')}
+              </PolicyRadio>
+            </div>
+          </fieldset>
+        )}
       </div>
 
       <DialogFooter data-testid="project-settings-footer">
@@ -252,6 +311,7 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
             setName(project.name)
             setPurpose(project.purpose ?? '')
             setInstructions(project.instructions ?? '')
+            setFileEditPolicy(wirePolicy)
             setFieldErrors({})
             setErrorKey(null)
           }}
@@ -269,6 +329,40 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
         </Button>
       </DialogFooter>
     </>
+  )
+}
+
+/** POL-379 (POO-358): one radio option of the 「文件权限」 group — the same
+ * border-box visual language as the read-only face's fields, one 12px line. */
+function PolicyRadio({ testId, checked, disabled, onCheck, children }: {
+  testId: string
+  checked: boolean
+  disabled?: boolean
+  onCheck: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={onCheck}
+      data-testid={testId}
+      className="flex min-h-[32px] w-full items-center gap-[8px] rounded-[10px] border border-border px-[12px] py-[8px] text-left text-[13px] leading-[1.6] text-foreground transition-colors hover:bg-foreground-5 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60"
+    >
+      <span
+        aria-hidden="true"
+        className={
+          checked
+            ? 'grid size-[14px] shrink-0 place-items-center rounded-full border-[1.5px] border-accent'
+            : 'size-[14px] shrink-0 rounded-full border-[1.5px] border-muted-foreground/40'
+        }
+      >
+        {checked ? <span className="size-[6px] rounded-full bg-accent" /> : null}
+      </span>
+      <span className="min-w-0 flex-1">{children}</span>
+    </button>
   )
 }
 

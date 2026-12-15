@@ -1518,6 +1518,18 @@ export interface SessionToolFilterOptions {
    */
   allowProjectContext?: boolean;
   /**
+   * POO-358 (POL-379): only a turn whose session can WRITE the project's
+   * files & facts (the shared capability probe: the `everyone` policy, or a
+   * project manager) exposes `upload_project_files` and
+   * `project_context_suggest`. Visibility-only — the admin re-judges every
+   * call. DEFAULT TRUE (fail-open at the visibility layer only): the probe
+   * failure path in the host answers "writable" and the admin remains the
+   * authority; every consumer that does not know the flag keeps its exact
+   * previous tool set. Search/read/inspect and the skill/prompt proposal
+   * tools are NOT gated by this flag.
+   */
+  projectFilesWritable?: boolean;
+  /**
    * POO-104 model-side component index (proposal §5.7): the enabled-component
    * catalog snapshot appended, one `type — one-line description` per entry, to
    * the render_ui tool description. Description-only — it never changes which
@@ -1570,6 +1582,7 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
+  const projectFilesWritable = options?.projectFilesWritable ?? true;
   const allowHostTools = options?.allowHostTools ?? false;
   const includeLoadTools = options?.includeLoadTools ?? false;
   const includeUseTool = options?.includeUseTool ?? false;
@@ -1605,6 +1618,15 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     // the Pi adapter re-checks the same list, so the two copies can no longer
     // drift apart.
     if (!allowProjectContext && PROJECT_CONTEXT_TOOL_NAME_SET.has(def.name)) {
+      return false;
+    }
+    // POO-358: the two WRITE tools hide on a managers-only member turn —
+    // the rest of the project surface (search/read/inspect and the
+    // skill/prompt proposals) stays untouched.
+    if (
+      !projectFilesWritable
+      && (def.name === UPLOAD_PROJECT_FILES_TOOL_NAME || def.name === 'project_context_suggest')
+    ) {
       return false;
     }
     if (!allowHostTools && ASSISTANT_HOST_TOOL_NAME_SET.has(def.name)) {
@@ -1742,6 +1764,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowGenerateApp?: boolean;
   allowGoalUpdate?: boolean;
   allowProjectContext?: boolean;
+  /** POO-358: the project WRITE tools' per-turn gate (default true). */
+  projectFilesWritable?: boolean;
   allowHostTools?: boolean;
   includeLoadTools?: boolean;
   includeUseTool?: boolean;
@@ -1755,6 +1779,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowGenerateApp: opts?.allowGenerateApp,
     allowGoalUpdate: opts?.allowGoalUpdate,
     allowProjectContext: opts?.allowProjectContext,
+    projectFilesWritable: opts?.projectFilesWritable,
     allowHostTools: opts?.allowHostTools,
     includeLoadTools: opts?.includeLoadTools,
     includeUseTool: opts?.includeUseTool,
