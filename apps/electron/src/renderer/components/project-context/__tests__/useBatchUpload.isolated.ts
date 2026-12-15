@@ -140,6 +140,8 @@ describe('useBatchUpload (POO-210)', () => {
     expect(harness.settled.at(-1)).toEqual({ succeeded: 1, failed: 1 })
     const bad = harness.controller.entries.find((entry) => entry.displayName === 'bad.md')
     expect(bad?.status).toBe('failed')
+    // POO-383 review F9: pc_upload_failed reads its DEDICATED recovery copy —
+    // no longer folded into the unknown-class sentence.
     expect(bad?.errorKey).toBe('projectContext.errors.uploadFailed')
 
     // The failure keeps the queue healthy: good.md was attempted exactly once.

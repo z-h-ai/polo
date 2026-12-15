@@ -1,39 +1,52 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PmProjectScopeInput, ProjectAssignableRole, ProjectMember, ProjectRole } from '@polo-ai/shared/protocol'
+import { classifyProjectFailure } from '@polo-ai/shared/admin/failure-class'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { memberActionErrorKey } from '../projects/projects-api'
+import {
+  projectMembersScopeKey,
+  readProjectMembersSnapshot,
+  requestProjectMembers,
+  subscribeProjectMembersSnapshot,
+  writeProjectMembersSnapshot,
+  type ProjectMembersScope,
+  type ProjectMembersSnapshot,
+} from './project-members-store'
+import { projectFailureMessageKey } from './project-failure-copy'
 
 /**
  * POO-205 project-members state hook (Spec Q10: project members ⊆ the
  * organization roster; the targeted invitation flow is RETIRED).
  *
- * Authority stays server-side: the hook renders WHAT the wire answered and
- * re-classifies the viewer from the member list itself (the list carries the
- * acting account's own row — a role change for this viewer shows up on the
- * next read without any client-side authority bookkeeping). A forbidden
- * read is a real lost-access state: the data clears instead of falling back
- * to the previous cache (失权即清数据).
+ * POO-383 U4: the list itself moved into the SHARED per-scope store
+ * (`project-members-store.ts`) — the members header (useCollaborationRoster)
+ * and this panel consume ONE wire answer, a member command's response is
+ * written through as the fresh roster (no re-read), and failures are never
+ * cached as the answer. Authority stays server-side: the hook renders WHAT
+ * the wire answered and re-classifies the viewer from the member list itself.
+ * A forbidden read is a real lost-access state: the store cleared the data,
+ * so the panel shows the lost-access face (失权即清数据).
  *
  * Management commands (add / role change / remove) surface their own
- * per-command error keys; the list only ever changes from a server answer
- * (the add response IS the fresh member list, so no optimistic merging).
- * Every scope change (account / space / project) resets everything. Nothing
+ * per-command error keys; every scope change (account / space / project)
+ * moves to a different store key, so nothing leaks across scopes. Nothing
  * here is persisted.
  */
 
-export type MemberListState = {
-  items: ProjectMember[]
-  loading: boolean
-  mutating: boolean
-  /** i18n key of the load failure (first read). */
-  errorKey: string | null
+/** The store's EMPTY constant shape for cheap comparisons. */
+const EMPTY_SNAPSHOT: ProjectMembersSnapshot = {
+  members: [],
+  error: null,
+  fetching: false,
+  loaded: false,
+  version: 0,
 }
 
-function emptyList(): MemberListState {
-  return { items: [], loading: false, mutating: false, errorKey: null }
-}
-
-/** Stable i18n key for a member-list load failure. */
+/**
+ * Stable i18n key for a member-list load failure (POO-383 U5 thin wrapper):
+ * the business-rule keys first (键与文案保留不动), then the failure
+ * classifier's class copy.
+ */
 export function membersErrorKey(code: string | null): string {
   switch (code) {
     case 'prj_forbidden':
@@ -47,19 +60,21 @@ export function membersErrorKey(code: string | null): string {
       return 'projectMembers.error.scopeChanged'
     case 'pm_unavailable_in_personal':
       return 'projectMembers.error.spaceRequired'
-    case 'pm_signin_required':
-    case 'unauthorized':
-    case 'token_revoked':
-    case 'account_disabled':
-    case 'prj_signin_required':
-      return 'projectMembers.error.signinRequired'
-    case 'prj_validation_error':
-    case 'validation_error':
-    case 'pm_service_unavailable':
-    case 'prj_service_unavailable':
-    default:
-      return 'projectMembers.error.generic'
   }
+  return projectFailureMessageKey('pm', classifyProjectFailure({}, 'pm', code).class)
+    ?? 'projectMembers.error.generic'
+}
+
+export type MemberListState = {
+  items: ProjectMember[]
+  loading: boolean
+  mutating: boolean
+  /** i18n key of the load failure (first read). */
+  errorKey: string | null
+}
+
+function emptyList(): MemberListState {
+  return { items: [], loading: false, mutating: false, errorKey: null }
 }
 
 export type MemberMutationOutcome =
@@ -79,87 +94,106 @@ function wireScope(scope: PmProjectScopeInput): PmProjectScopeInput {
   }
 }
 
-export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleHint?: ProjectRole | null) {
+export function useProjectMembers(scope: ProjectMembersScope | null, viewerRoleHint?: ProjectRole | null) {
   const scopeKey = scope
     ? `${scope.accountId}:${scope.productSpaceId}:${scope.organizationEnterpriseId}:${scope.projectId}`
     : null
+  // The STORE key (×:: partitioning) — also the signin-state partition.
+  const storeKey = projectMembersScopeKey(scope)
 
-  const [state, setState] = useState<MemberListState>(emptyList)
-  const generationRef = useRef(0)
+  // The list is the store's shared snapshot (POO-383 U4): mounted panel
+  // instances converge onto ONE answer.
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeProjectMembersSnapshot(storeKey, listener),
+    [storeKey],
+  )
+  const getSnapshot = useCallback(() => {
+    if (!storeKey) return EMPTY_SNAPSHOT
+    return readProjectMembersSnapshot(storeKey)
+  }, [storeKey])
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+
+  const [mutating, setMutating] = useState(false)
+  // The mutation epoch: a scope change rejects an in-flight command's UI
+  // outcome (the write-through itself is scope-partitioned and harmless).
   const mutateGenerationRef = useRef(0)
 
   // The viewer's live role comes from THIS project's member list — the list
   // is the authority (Q10: membership is the admin wire's answer, never a
   // client-side guess). A forbidden read clears the list, so the role
   // degrades to the hint and every management affordance disappears.
+  const loadErrorKey = snapshot.error != null
+    ? membersErrorKey(readRpcErrorCode(snapshot.error))
+    : null
+
   const viewerRole: ProjectRole | null = useMemo(() => {
     if (!scope) return null
-    const mine = state.items.find(member => member.accountId === scope.accountId)
+    const mine = snapshot.members.find(member => member.accountId === scope.accountId)
     if (mine) return mine.role
-    return state.errorKey ? null : (viewerRoleHint ?? null)
-  }, [scope, viewerRoleHint, state.errorKey, state.items])
+    return loadErrorKey ? null : (viewerRoleHint ?? null)
+  }, [scope, viewerRoleHint, loadErrorKey, snapshot.members])
 
   // POL-379 two-tier (POO-358): management authority is the manager tier.
   // The `owner` comparison stays as belt-and-braces for a legacy literal that
   // could still ride an old cached wire answer; the DISPLAYED vocabulary is
   // manager/member only (the panel's word list).
   const canManage = viewerRole === 'owner' || viewerRole === 'manager'
-  const lostAccess = state.errorKey === 'projectMembers.error.forbidden'
+  const lostAccess = loadErrorKey === 'projectMembers.error.forbidden'
 
   const load = useCallback(async () => {
     if (!scope) return
-    const generation = ++generationRef.current
-    setState(previous => ({ ...emptyList(), loading: previous.items.length === 0 }))
+    // Single-flight lives in the store; adopt-or-fetch costs nothing while a
+    // fresh answer stands, and re-reads after a failure (failures are never
+    // cached as the answer).
     try {
-      const response = await window.electronAPI.pmListProjectMembers(wireScope(scope))
-      if (generation !== generationRef.current) return
-      setState({ items: response.members, loading: false, mutating: false, errorKey: null })
-    } catch (error) {
-      if (generation !== generationRef.current) return
-      // E2-5: pm codes ride the context-bridge message marker; a bare
-      // `.code` read would classify every failure as generic. A 403 clears
-      // the data (never a stale roster behind the lost-access note).
-      setState({ items: [], loading: false, mutating: false, errorKey: membersErrorKey(readRpcErrorCode(error)) })
+      await requestProjectMembers(scope, 'adopt-or-fetch')
+    } catch {
+      // The failure is already in the shared snapshot; the faces read it.
     }
   }, [scope])
 
-  // Scope change (account / space / project) clears EVERYTHING.
+  // Scope change (account / space / project) moves to another store key and
+  // rejects the UI outcome of an in-flight command.
   useEffect(() => {
-    generationRef.current += 1
     mutateGenerationRef.current += 1
-    setState(emptyList())
+    setMutating(false)
     if (scope) void load()
   }, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps -- `load` follows `scope`, captured by scopeKey
 
   /** pm:addProjectMembers — bulk pick from the organization roster. The
-   * response is the fresh member list; on success it REPLACES the state (no
-   * optimistic merge, no client-side membership arithmetic). POL-379: the
-   * granted role is the two-tier vocabulary (manager|member) only. */
+   * response IS the fresh member list: written through to the store so the
+   * panel AND the header converge with zero new wire reads (PFR-48).
+   * POL-379: the granted role is the two-tier vocabulary (manager|member). */
   const addMembers = useCallback(async (accountIds: readonly string[], role: ProjectAssignableRole): Promise<MemberMutationOutcome> => {
     if (!scope || accountIds.length === 0) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
-    setState(previous => ({ ...previous, mutating: true }))
+    setMutating(true)
     try {
       const response = await window.electronAPI.pmAddProjectMembers({
         ...wireScope(scope),
         command: { accountIds: [...accountIds], role },
       })
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      setState({ items: response.members, loading: false, mutating: false, errorKey: null })
+      writeProjectMembersSnapshot(scope, response.members)
       return { ok: true }
     } catch (error) {
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      setState(previous => ({ ...previous, mutating: false }))
       return { ok: false, errorKey: memberActionErrorKey(readRpcErrorCode(error)) }
+    } finally {
+      if (generation === mutateGenerationRef.current) setMutating(false)
     }
   }, [scope])
 
   /** pm:updateProjectMember — a role change answers the fresh member row
-   * (POL-379: the target role is manager|member only). */
+   * (POL-379: the target role is manager|member only). The merged roster is
+   * written through (the row swap, no re-read). POO-383 review F7: the merge
+   * reads the STORE's CURRENT snapshot, not this closure's `snapshot.members`
+   * — a render that happened before another instance's write-through would
+   * otherwise resurrect that pre-write roster over the fresh answer. */
   const updateMemberRole = useCallback(async (targetAccountId: string, role: ProjectAssignableRole): Promise<MemberMutationOutcome> => {
     if (!scope) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
-    setState(previous => ({ ...previous, mutating: true }))
+    setMutating(true)
     try {
       const response = await window.electronAPI.pmUpdateProjectMember({
         ...wireScope(scope),
@@ -167,37 +201,46 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
         role,
       })
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      setState(previous => ({
-        ...previous,
-        items: previous.items.map(member => member.accountId === targetAccountId ? response.member : member),
-        mutating: false,
-      }))
+      writeProjectMembersSnapshot(
+        scope,
+        readProjectMembersSnapshot(storeKey).members
+          .map(member => member.accountId === targetAccountId ? response.member : member),
+      )
       return { ok: true }
     } catch (error) {
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      setState(previous => ({ ...previous, mutating: false }))
       return { ok: false, errorKey: memberActionErrorKey(readRpcErrorCode(error)) }
+    } finally {
+      if (generation === mutateGenerationRef.current) setMutating(false)
     }
-  }, [scope])
+  }, [scope, storeKey])
 
   /** pm:removeProjectMember — leaves the project; the mutation's own answer
-   * IS the fresh roster (A1/C10), so the state is replaced without a second
+   * IS the fresh roster (A1/C10), written through with no second
    * pm:listProjectMembers round-trip. */
   const removeMember = useCallback(async (targetAccountId: string): Promise<MemberMutationOutcome> => {
     if (!scope) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
-    setState(previous => ({ ...previous, mutating: true }))
+    setMutating(true)
     try {
       const response = await window.electronAPI.pmRemoveProjectMember({ ...wireScope(scope), targetAccountId })
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      setState({ items: response.members, loading: false, mutating: false, errorKey: null })
+      writeProjectMembersSnapshot(scope, response.members)
       return { ok: true }
     } catch (error) {
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      setState(previous => ({ ...previous, mutating: false }))
       return { ok: false, errorKey: memberActionErrorKey(readRpcErrorCode(error)) }
+    } finally {
+      if (generation === mutateGenerationRef.current) setMutating(false)
     }
   }, [scope])
+
+  const state: MemberListState = useMemo(() => ({
+    items: [...snapshot.members],
+    loading: snapshot.fetching && snapshot.members.length === 0,
+    mutating,
+    errorKey: loadErrorKey,
+  }), [loadErrorKey, mutating, snapshot.fetching, snapshot.members])
 
   return useMemo(() => ({
     scopeKey,
@@ -212,5 +255,5 @@ export function useProjectMembers(scope: PmProjectScopeInput | null, viewerRoleH
     addMembers,
     updateMemberRole,
     removeMember,
-  }), [addMembers, canManage, load, lostAccess, removeMember, scopeKey, state, updateMemberRole, viewerRole])
+  }), [addMembers, canManage, load, loadErrorKey, lostAccess, removeMember, scopeKey, state, updateMemberRole, viewerRole])
 }

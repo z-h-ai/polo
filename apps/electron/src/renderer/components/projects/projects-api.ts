@@ -8,7 +8,9 @@ import type {
   PmUpdateProjectInputR2,
   ProjectSummaryWithOptionalPolicy,
 } from '@polo-ai/shared/protocol'
+import { classifyProjectFailure } from '@polo-ai/shared/admin/failure-class'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
+import { projectFailureMessageKey } from '../project-context/project-failure-copy'
 import type { LightweightProjectInput } from './projects-bus'
 
 /**
@@ -16,6 +18,11 @@ import type { LightweightProjectInput } from './projects-bus'
  * (`prj_*` wire codes + the `pm_*` local boundary codes). One mapping so the
  * create dialog, the project settings view and the member management surfaces
  * classify identically — never a raw code on screen.
+ *
+ * POO-383 U5: a THIN wrapper — the business-rule keys first (键与文案保留
+ * 不动: name conflict / personal unavailability / not-in-organization /
+ * last owner / scope / not-found), then the shared failure classifier's
+ * class copy (`projectMembers.failure.*`). The code itself never renders.
  */
 
 /** Stable i18n key for a pm project-channel failure. */
@@ -44,19 +51,9 @@ export function projectActionErrorKey(code: string | null): string {
       // POO-269 U7a: the connected background does not serve personal
       // projects yet (D8's verdict codes) — the named unavailable copy.
       return 'poo205.projects.error.personalUnsupported'
-    case 'pm_signin_required':
-    case 'unauthorized':
-    case 'token_revoked':
-    case 'account_disabled':
-    case 'prj_signin_required':
-      return 'projectMembers.error.signinRequired'
-    case 'prj_validation_error':
-    case 'validation_error':
-    case 'pm_service_unavailable':
-    case 'prj_service_unavailable':
-    default:
-      return 'poo205.projects.error.generic'
   }
+  return projectFailureMessageKey('pm', classifyProjectFailure({}, 'pm', code).class)
+    ?? 'poo205.projects.error.generic'
 }
 
 /**

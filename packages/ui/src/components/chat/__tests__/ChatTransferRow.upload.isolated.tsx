@@ -199,7 +199,9 @@ describe('ChatTransferRow upload — expanded list (D7 #8 order, badges, retry, 
     }, { actions: { onOpenAsset: () => { } } }))
     fireEvent.click(screen.getByTestId('chat-transfer-toggle'))
     const list2 = screen.getByTestId('chat-transfer-list')
-    expect(list2.textContent).toContain('正在准备')
+    // POO-383 review F1: the processing badge uses the interpolation-free
+    // `status.processingUnknown` key (no {{seconds}} on screen).
+    expect(list2.textContent).toContain('处理中，大文件可能需要几分钟')
     expect(list2.textContent).toContain('处理失败')
     expect(list2.textContent).toContain('仅存储')
     // 就绪不显示 — the healthy row carries no badge; its name is a jump button

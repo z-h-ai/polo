@@ -491,14 +491,16 @@ describe('pm lifecycle — D8 unsupported classification over REAL AdminError sh
       expectedCode: PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
     },
     {
+      // POO-383 review F4: a transport loss is NOT a server outage —
+      // 断网 says pm_network_unreachable (PFR-49, the pc side's split).
       name: 'a timeout',
       error: new AdminError('Admin request timed out', 'TIMEOUT'),
-      expectedCode: 'pm_service_unavailable',
+      expectedCode: 'pm_network_unreachable',
     },
     {
       name: 'a network failure',
       error: new AdminError('Failed to reach admin server', 'NETWORK_ERROR'),
-      expectedCode: 'pm_service_unavailable',
+      expectedCode: 'pm_network_unreachable',
     },
   ]
 

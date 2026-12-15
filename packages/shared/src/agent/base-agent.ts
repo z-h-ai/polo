@@ -599,6 +599,13 @@ export abstract class BaseAgent implements AgentBackend {
     this.promptBuilder = new PromptBuilder({
       workspace: config.workspace,
       session: config.session,
+      // POO-380 (rule 04): the <working_directory> fallback resolves through
+      // the session's ACTUAL store directory (project sessions), not the
+      // legacy workspace-root composition. resolveSessionDir() itself is
+      // untouched — this only hands the host-sent field to the prompt layer.
+      // Backends whose constructor drops sessionDir (Claude today) keep the
+      // legacy fallback until the forward lands (follow-up card).
+      sessionDir: config.sessionDir,
       sessionStorage: this.sessionStorage,
       debugMode: config.debugMode,
       systemPromptPreset: config.systemPromptPreset,

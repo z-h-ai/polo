@@ -20,6 +20,7 @@ import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { AssetRow } from './AssetRow'
 import { basenameOfPath } from './asset-upload-prep'
 import { AssetUploadDialog, type AssetUploadInput } from './AssetUploadDialog'
+import { fileCopyInterpolation } from './project-failure-copy'
 import { AssetReplaceDialog } from './AssetReplaceDialog'
 import { AssetVersionsPopover } from './AssetVersionsPopover'
 import { ProjectAssetPreviewOverlay } from './ProjectAssetPreviewOverlay'
@@ -353,18 +354,22 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
    * member+!canShare on a writable space; everything else keeps the shared
    * pc_* table copy.
    */
-  const handleWriteFailure = React.useCallback(async (error: unknown) => {
-    toast.error(t(await writeRefusalCopyKey(error, projectContextErrorKey(error))))
+  /** POO-383 review F2: the classified file-family copy carries `{{name}}` —
+   * the toast always renders with the interpolation params (the asset's name
+   * when the caller has it in hand; the empty-name banner form otherwise),
+   * so the placeholder never reaches the screen verbatim. */
+  const handleWriteFailure = React.useCallback(async (error: unknown, assetName?: string) => {
+    toast.error(t(await writeRefusalCopyKey(error, projectContextErrorKey(error)), fileCopyInterpolation(assetName ?? '')))
   }, [writeRefusalCopyKey, t])
 
-  const withBusy = async (assetId: string, write: () => Promise<PcAssetDto | null>): Promise<boolean> => {
-    setBusyAssetId(assetId)
+  const withBusy = async (asset: PcAssetDto, write: () => Promise<PcAssetDto | null>): Promise<boolean> => {
+    setBusyAssetId(asset.id)
     try {
       const updated = await write()
       if (updated) upsertAsset(updated)
       return true
     } catch (error) {
-      void handleWriteFailure(error)
+      void handleWriteFailure(error, asset.name)
       return false
     } finally {
       setBusyAssetId(null)
@@ -373,7 +378,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
 
   const handleSetConfirmed = (asset: PcAssetDto, confirmed: boolean) => {
     const activeScope = scopeRef.current
-    void withBusy(asset.id, async () => {
+    void withBusy(asset, async () => {
       const result = await window.electronAPI.pcSetConfirmed({
         workspaceId: activeScope.workspaceId,
         productSpaceId: activeScope.productSpaceId,
@@ -485,7 +490,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           : t('projectContext.toast.indexRetryRequestedSlow'))
         void refresh()
       } catch (error) {
-        void handleWriteFailure(error)
+        void handleWriteFailure(error, asset.name)
       } finally {
         setBusyAssetId(null)
       }
@@ -524,7 +529,10 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         toast.success(t('projectContext.toast.downloaded', { name: asset.name }), reveal)
       }
     } catch (error) {
-      toast.error(t(projectContextErrorKey(error)))
+      // POO-383 review F2: pc_download_failed keeps its dedicated Downloads
+      // copy (the code override); every other classified key renders with the
+      // asset name so `{{name}}` never reaches the screen verbatim.
+      toast.error(t(projectContextErrorKey(error), fileCopyInterpolation(asset.name)))
     } finally {
       setBusyAssetId(null)
     }
@@ -561,7 +569,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         })
       }
     } catch (error) {
-      toast.error(t(projectContextErrorKey(error)))
+      // POO-383 review F2: the asset is in hand — pass the interpolation so
+      // the file-family copy names the file instead of the raw placeholder.
+      toast.error(t(projectContextErrorKey(error), fileCopyInterpolation(asset.name)))
     } finally {
       setBusyAssetId(null)
     }
@@ -601,7 +611,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         title: asset.name,
       })?.catch((error) => {
         console.error('Failed to open the project file preview tab:', error)
-        toast.error(t(projectContextErrorKey(error)))
+        toast.error(t(projectContextErrorKey(error), fileCopyInterpolation(asset.name)))
       })
       return
     }
@@ -685,11 +695,11 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           })
         } catch {
           console.error('Project preview cloud fallback failed:', downloadError)
-          toast.error(t(projectContextErrorKey(downloadError)))
+          toast.error(t(projectContextErrorKey(downloadError), fileCopyInterpolation(asset.name)))
         }
       } else {
         console.error('Project preview download failed:', downloadError)
-        toast.error(t(projectContextErrorKey(downloadError)))
+        toast.error(t(projectContextErrorKey(downloadError), fileCopyInterpolation(asset.name)))
       }
     } finally {
       setPreviewLoading(false)
@@ -1245,6 +1255,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       canReplace={canShare}
       canIndexRetry={canShare}
       prepTimedOut={timedOutIds.has(asset.id)}
+      // POO-383: the staged 处理中 badge quotes the server-advertised parse
+      // budget; the parsing block is optional on older admins.
+      expectedParsingSeconds={capabilities?.parsing?.expectedParsingSeconds ?? null}
       onRecheck={(target) => recheckAsset(target.id)}
       onPreview={handlePreview}
       onDownload={(target) => void handleDownload(target)}
@@ -1455,7 +1468,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                 role="alert"
                 data-testid="pc-error"
               >
-                <span className="flex-1">{t(errorKey)}</span>
+                <span className="flex-1">{t(errorKey, fileCopyInterpolation(''))}</span>
                 <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={() => void refresh()} data-testid="pc-error-retry">
                   {t('projectContext.library.retry')}
                 </Button>
@@ -1468,7 +1481,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
                 role="alert"
                 data-testid="pc-facts-error"
               >
-                <span className="flex-1">{t(facts.errorKey)}</span>
+                <span className="flex-1">{t(facts.errorKey, fileCopyInterpolation(''))}</span>
                 <Button variant="ghost" className="h-6 px-2 text-[12px] text-destructive" onClick={factsRefresh} data-testid="pc-facts-error-retry">
                   {t('projectContext.library.retry')}
                 </Button>

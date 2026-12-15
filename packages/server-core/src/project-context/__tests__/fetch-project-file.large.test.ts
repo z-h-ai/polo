@@ -338,12 +338,16 @@ describe('pcFetchProjectFile — the offline fallback with the REAL AdminError s
     name: string
     throwError: () => unknown
     unreachable: boolean
+    /** POO-383 U5 (PFR-49): the no-usable-copy face — transport loss is
+     * pc_network_unreachable (「连不上服务器」), a 5xx / volume code keeps
+     * pc_service_unavailable, a definitive 401 stays the strict error. */
+    expectCode: string
   }> = [
-    { name: 'NETWORK_ERROR (transport unreachable)', throwError: () => new AdminError('Failed to reach admin server', 'NETWORK_ERROR'), unreachable: true },
-    { name: 'TIMEOUT (request timed out)', throwError: () => new AdminError('Admin request timed out', 'TIMEOUT'), unreachable: true },
-    { name: 'SERVER_ERROR with status 503', throwError: () => new AdminError('Admin request failed', 'SERVER_ERROR', { status: 503 }), unreachable: true },
-    { name: 'UNAUTHORIZED with status 401 (definitive answer — NOT unreachable)', throwError: () => new AdminError('Admin session is no longer valid', 'UNAUTHORIZED', { status: 401 }), unreachable: false },
-    { name: 'the pc_service_unavailable volume code', throwError: () => new AdminError('Admin request failed', 'pc_service_unavailable'), unreachable: true },
+    { name: 'NETWORK_ERROR (transport unreachable)', throwError: () => new AdminError('Failed to reach admin server', 'NETWORK_ERROR'), unreachable: true, expectCode: 'pc_network_unreachable' },
+    { name: 'TIMEOUT (request timed out)', throwError: () => new AdminError('Admin request timed out', 'TIMEOUT'), unreachable: true, expectCode: 'pc_network_unreachable' },
+    { name: 'SERVER_ERROR with status 503', throwError: () => new AdminError('Admin request failed', 'SERVER_ERROR', { status: 503 }), unreachable: true, expectCode: 'pc_service_unavailable' },
+    { name: 'UNAUTHORIZED with status 401 (definitive answer — NOT unreachable)', throwError: () => new AdminError('Admin session is no longer valid', 'UNAUTHORIZED', { status: 401 }), unreachable: false, expectCode: 'pc_local_file_failed' },
+    { name: 'the pc_service_unavailable volume code', throwError: () => new AdminError('Admin request failed', 'pc_service_unavailable'), unreachable: true, expectCode: 'pc_service_unavailable' },
   ]
 
   for (const testCase of CASES) {
@@ -384,15 +388,13 @@ describe('pcFetchProjectFile — the offline fallback with the REAL AdminError s
       expect(bytes.bodyCalls()).toBe(0)
     })
 
-    it(`${testCase.name}: without a usable copy → pc_service_unavailable (never the local-save failure)`, async () => {
+    it(`${testCase.name}: without a usable copy → ${testCase.expectCode} (never the local-save failure)`, async () => {
       stubAdminErrorAdmin(testCase.throwError)
       try {
         await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, { ...INPUT, offlineFallback: true })
-        expect.unreachable('expected pc_service_unavailable')
+        expect.unreachable(`expected ${testCase.expectCode}`)
       } catch (error) {
-        expect((error as { code?: string }).code).toBe(
-          testCase.unreachable ? 'pc_service_unavailable' : 'pc_local_file_failed'
-        )
+        expect((error as { code?: string }).code).toBe(testCase.expectCode)
       }
     })
   }

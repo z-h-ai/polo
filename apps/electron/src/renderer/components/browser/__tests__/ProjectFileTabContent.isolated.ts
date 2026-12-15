@@ -79,6 +79,10 @@ mock.module('@polo-ai/ui', () => {
 
 const readFileCalls: string[] = []
 let readFileResult = ''
+// POO-394: hold/unblock the HTML content read in flight (the frame-mount gate)
+// and inject a read failure (the frame still mounts on the empty document).
+let readFileHold: { promise: Promise<string>; resolve: (value: string) => void } | null = null
+let readFileError: Error | null = null
 // U4b 复查 (阻塞 1): the office read/extract channels are observable from the
 // project tab — the same-instance path-switch cases assert through them.
 const binaryCalls: string[] = []
@@ -92,6 +96,8 @@ Object.defineProperty(window, 'electronAPI', {
   value: {
     readFile: async (path: string) => {
       readFileCalls.push(path)
+      if (readFileHold) return await readFileHold.promise
+      if (readFileError) throw readFileError
       return readFileResult
     },
     readFileDataUrl: async () => {
@@ -167,6 +173,8 @@ afterEach(() => {
   cleanup()
   readFileCalls.length = 0
   readFileResult = ''
+  readFileHold = null
+  readFileError = null
   binaryCalls.length = 0
   extractCalls.length = 0
   extractResult = { status: 'unsupported' }
@@ -233,6 +241,44 @@ describe('POO-304 U3: project HTML renders through the hardened sandbox (拍板�
     expect(srcDoc.indexOf('Content-Security-Policy')).toBeLessThan(srcDoc.indexOf('<title>'))
     // The document was read from the local copy (the bound path).
     expect(readFileCalls).toEqual(['/tmp/project-folder/页面.html'])
+  })
+})
+
+describe('POO-394 (FB-XZGU-CYQ2): the HTML frame mounts only after the content arrives', () => {
+  function htmlTab() {
+    return boundTab({ url: '/tmp/project-folder/页面.html', title: '页面.html' })
+  }
+
+  it('content in flight → spinner placeholder, NO iframe (no doomed first about:srcdoc load)', async () => {
+    let resolveRead: ((value: string) => void) | undefined
+    readFileHold = { promise: new Promise<string>((resolve) => { resolveRead = resolve }), resolve: (v) => resolveRead?.(v) }
+    const view = render(createElement(ProjectFileTabContent, { tab: htmlTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    await waitFor(() => expect(view.getByTestId('project-file-viewer-html-loading')).toBeTruthy())
+    expect(view.queryByTestId('project-file-viewer-html-frame')).toBeNull()
+    // The read left the renderer (the mount gate sits AFTER the fetch kicks off).
+    expect(readFileCalls).toEqual(['/tmp/project-folder/页面.html'])
+  })
+
+  it('content arrived → the hardened frame mounts and the placeholder is gone', async () => {
+    let resolveRead: ((value: string) => void) | undefined
+    readFileHold = { promise: new Promise<string>((resolve) => { resolveRead = resolve }), resolve: (v) => resolveRead?.(v) }
+    const view = render(createElement(ProjectFileTabContent, { tab: htmlTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    await waitFor(() => expect(view.getByTestId('project-file-viewer-html-loading')).toBeTruthy())
+    readFileHold.resolve('<html><head><title>t</title></head><body><p>hello</p></body></html>')
+    const frame = await waitFor(() => view.getByTestId('project-file-viewer-html-frame'))
+    expect(view.queryByTestId('project-file-viewer-html-loading')).toBeNull()
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts')
+    const srcDoc = frame.getAttribute('srcdoc') ?? ''
+    expect(srcDoc).toContain('http-equiv="Content-Security-Policy"')
+    expect(srcDoc).toContain('hello')
+  })
+
+  it('the read FAILING still mounts the frame (empty hardened document, the pre-fix face)', async () => {
+    readFileError = new Error('read rejected')
+    const view = render(createElement(ProjectFileTabContent, { tab: htmlTab() as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    const frame = await waitFor(() => view.getByTestId('project-file-viewer-html-frame'))
+    expect(view.queryByTestId('project-file-viewer-html-loading')).toBeNull()
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts')
   })
 })
 

@@ -287,10 +287,11 @@ describe('POO-304 U3: the failure reason mapping is the closed set (D4)', () => 
   it('pc_forbidden → forbidden', async () => {
     expect(await reasonFor('pc_forbidden')).toBe('forbidden')
   })
-  it('pc_service_unavailable → offline (the admin-unreachable family)', async () => {
-    expect(await reasonFor('pc_service_unavailable')).toBe('offline')
+  it('POO-383 (PFR-49): pc_service_unavailable → serviceUnavailable; pc_network_unreachable → offline', async () => {
+    expect(await reasonFor('pc_service_unavailable')).toBe('serviceUnavailable')
+    expect(await reasonFor('pc_network_unreachable')).toBe('offline')
   })
-  it('P3 review: pc_signin_required → signin (split from offline; the face shows the existing signinRequired copy)', async () => {
+  it('P3 review: pc_signin_required → signin (the face shows the first-class signinRequired copy)', async () => {
     expect(await reasonFor('pc_signin_required')).toBe('signin')
   })
   it('pc_local_file_failed → localFailed', async () => {
@@ -309,8 +310,8 @@ describe('POO-304 U3: the failure reason mapping is the closed set (D4)', () => 
   it('pc_not_found → pcGetAsset decides: not trashed → notFound (已删除)', async () => {
     expect(await reasonFor('pc_not_found', [{ asset: { current: { version: 3 }, trashedAt: null } }])).toBe('notFound')
   })
-  it('P3 review: pc_not_found + the detail read failing with a network error → THAT error maps (offline), never a blanket 已删除', async () => {
-    expect(await reasonFor('pc_not_found', [codedError('pc_service_unavailable')])).toBe('offline')
+  it('P3 review: pc_not_found + the detail read failing with a service error → THAT error maps (serviceUnavailable), never a blanket 已删除', async () => {
+    expect(await reasonFor('pc_not_found', [codedError('pc_service_unavailable')])).toBe('serviceUnavailable')
   })
   it('P3 review: pc_not_found + the detail read forbidden → forbidden (a lost grant is not a delete verdict)', async () => {
     expect(await reasonFor('pc_not_found', [codedError('pc_forbidden')])).toBe('forbidden')

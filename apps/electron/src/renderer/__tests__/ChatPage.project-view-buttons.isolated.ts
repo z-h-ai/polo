@@ -390,6 +390,14 @@ beforeEach(async () => {
   cleanup()
   __resetProjectListCachesForTests()
   __resetProjectFactsCacheForTests()
+  // POO-383 review F5: the header's members button rides the SHARED
+  // module-level members store — a TTL-fresh snapshot adopted from a previous
+  // case suppresses this case's wire read (pmMemberReads stays 0). The mock
+  // roster is constant, so a per-case reset is behavior-neutral otherwise.
+  const { resetProjectMembersStoreForTests } = await import('../components/project-context/project-members-store')
+  const { resetProjectSigninStateForTests } = await import('../components/project-context/project-signin-state')
+  resetProjectMembersStoreForTests()
+  resetProjectSigninStateForTests()
   setActiveProject(null)
   sessionFixture = PROJECT_SESSION
   skeletonSessionUnloaded = false

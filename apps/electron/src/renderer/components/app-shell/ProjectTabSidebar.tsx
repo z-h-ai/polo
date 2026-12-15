@@ -123,7 +123,8 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
   // (host = 'sidebar'), its header carries the single corner 返回首页 button.
   // Optional reader on purpose: hosts without an AppShellProvider (isolated
   // tests, embedded surfaces) simply render no corner button.
-  const projectCornerHomeHost = useOptionalAppShellContext()?.projectCornerHomeHost
+  const appShellContext = useOptionalAppShellContext()
+  const projectCornerHomeHost = appShellContext?.projectCornerHomeHost
   const showCornerHome = projectCornerHomeHost === 'sidebar'
 
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -132,16 +133,20 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
   // (no organizationEnterpriseId) passes `null`, so the wire is never pulled;
   // `viewerRole` falls back to the tab-carried `myRole` ('owner' by contract)
   // and the member count degrades to the literal 1.
+  // POO-383 review F6: the roster scope carries the active workspace id so the
+  // shared members store keys on the capabilities form
+  // acct::workspace::space::project (absent in provider-less hosts → '' bucket).
   const membersScope = useMemo(() => (
     project.organizationEnterpriseId === undefined
       ? null
       : {
         accountId: project.accountId,
+        workspaceId: appShellContext?.activeWorkspaceId ?? undefined,
         productSpaceId: project.organizationProductSpaceId,
         organizationEnterpriseId: project.organizationEnterpriseId,
         projectId: project.projectId,
       }
-  ), [project])
+  ), [project, appShellContext])
   const roster = useCollaborationRoster(membersScope)
 
   const viewerRole = projectTabViewerRole(project, roster.viewerRole)
