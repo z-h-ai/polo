@@ -26,7 +26,7 @@ import { generateMessageId } from '../shared/types'
 import { useEventProcessor } from './event-processor'
 import type { AgentEvent, Effect } from './event-processor'
 import { AppShell } from '@/components/app-shell/AppShell'
-import { AppShellProvider, type AppShellContextType, type ChatAccessIssue, type ChatAccessStatus } from '@/context/AppShellContext'
+import { AppShellProvider, retainPermissionsAfterComplete, upsertPendingPermission, type AppShellContextType, type ChatAccessIssue, type ChatAccessStatus } from '@/context/AppShellContext'
 import { isManagedBillingIssue, refreshResultApplies, resolveBillingRefreshOutcome, type BillingLatchSourceLease } from '@/lib/billing-refresh'
 import { useBillingRefresh } from '@/hooks/useBillingRefresh'
 import type { AdminRefreshBillingRpcInput } from '@polo-ai/shared/admin/schemas'
@@ -1995,13 +1995,23 @@ export default function App() {
             setPendingPermissions(prevPerms => {
               const next = new Map(prevPerms)
               const existingQueue = next.get(sessionId) || []
-              next.set(sessionId, [...existingQueue.filter(p => p.requestId !== effect.request.requestId), effect.request])
+              // POO-378: a settled card-bearing browser request never enters
+              // the queue (upsertPendingPermission) — its reminder travels as
+              // an `info` system message (rule 16).
+              next.set(sessionId, upsertPendingPermission(existingQueue, effect.request))
               return next
             })
 
             // Native notification for approval-required pauses (same gating as completion notifications)
+            // POO-378: skipped for settled card-bearing browser requests too —
+            // they never enter the queue (same condition as upsertPendingPermission),
+            // so there is nothing awaiting the user's click.
+            const settledCardedBrowser = Boolean(
+              effect.request.browserAction?.card
+              && effect.request.browserAction.phase !== 'awaiting_authorization',
+            )
             const notifySession = store.get(sessionAtomFamily(sessionId))
-            if (notifySession && !notifySession.hidden) {
+            if (notifySession && !notifySession.hidden && !settledCardedBrowser) {
               const isAdminPrompt = effect.request.type === 'admin_approval'
               const promptBody = isAdminPrompt
                 ? `Admin approval required: ${effect.request.appName || effect.request.toolName}`
@@ -2097,7 +2107,11 @@ export default function App() {
         setPendingPermissions(prevPerms => {
           if (prevPerms.has(sessionId)) {
             const next = new Map(prevPerms)
-            const retained = (next.get(sessionId) || []).filter(p => p.browserAction && p.browserAction.phase !== 'awaiting_authorization')
+            // POO-378: card-bearing browser requests are all dropped here —
+            // their reminder travels as an `info` system message. Card-less
+            // browser requests keep the POO-286 retention (no reminder source
+            // on old servers); non-browser requests are dropped as before.
+            const retained = retainPermissionsAfterComplete(next.get(sessionId) || [])
             if (retained.length) next.set(sessionId, retained)
             else next.delete(sessionId)
             return next

@@ -9,7 +9,7 @@ test('missing execution authority cannot dispatch a browser mutation',async()=>{
  expect(effects).toBe(0)
 })
 
-import {browserActionDigest} from '../browser-action-authorization'
+import {browserActionDigest,BrowserActionAuthorization} from '../browser-action-authorization'
 import {defaultBrowserPolicy} from '../../admin/browser-policy-contract'
 import type {FastDeciderResult} from '../browser-fast-decider'
 function runtimeFixture(){
@@ -30,3 +30,28 @@ for(const mismatch of ['action','value','invalid-target','timeout'])test('act re
 
 test('mutable caller arguments cannot replace an authorized action during an await',async()=>{const command=['fill','@e1','original'];const values:string[]=[];const fns={authorizeCommand:async(_parts:any,dispatch:any)=>{command[2]='replaced';return dispatch({}as never,{}as never)},evaluate:async()=>({}),fill:async(_ref:string,value:string)=>{values.push(value)}}as unknown as BrowserPaneFns;await executeBrowserToolCommand({command,sessionId:'owned',fns});expect(values).toEqual(['original'])})
 test('uppercase mutation names are normalized before Host and native inspection',async()=>{const seen:string[][]=[];const fns={authorizeCommand:async(parts:any,dispatch:any)=>{seen.push([...parts]);return dispatch({}as never,{}as never)},evaluate:async()=>({}),fill:async()=>{}}as unknown as BrowserPaneFns;await executeBrowserToolCommand({command:['FILL','@e1','value'],sessionId:'owned',fns});expect(seen).toEqual([['fill','@e1','value']])})
+
+test('an act-originated loopback action follows the permission mode',async()=>{
+	for(const mode of ['allow-all','safe'] as const){
+		let effects=0,confirmations=0
+		const policy={productSpaceId:'11111111-1111-4111-8111-111111111111',configVersion:'1',policy:{...defaultBrowserPolicy(),autoAcceptEnabled:true},policyDigest:''};policy.policyDigest=browserActionDigest(policy.policy)
+		// The act path reaches the SAME authorization core through authorizeCommand:
+		// a loopback click is 'local', so allow-all dispatches it without a card
+		// (POO-378 rule 1) and safe raises the confirmation card instead.
+		const authorization=new BrowserActionAuthorization({scope:()=>({accountId:'a',productSpaceId:'11111111-1111-4111-8111-111111111111',sessionId:'s',generation:1}),assertCurrent:()=>{},audit:async()=>{},policy:async()=>policy,facts:async()=>({browserId:'b',documentId:'d',url:'http://127.0.0.1:5173/',frameUrl:'http://127.0.0.1:5173/',connected:true,tag:'button',role:'button',name:'打开详情',href:'',inputType:'',formText:'',fields:{},hasInlineMutation:false}),userMessages:()=>[{id:'user',text:'打开详情'}],confirm:()=>{confirmations++},permissionMode:()=>mode,retryDelay:async()=>{}})
+		const result:FastDeciderResult={agreement:'both',suggestedCommand:'click @e1',dangerous:false,paths:[{name:'A',command:'click @e1',latencyMs:1},{name:'B',command:'click @e1',latencyMs:1}]}
+		const fns={detectChallenge:async()=>({detected:false,provider:'',signals:[]}),readBrowserPolicy:async()=>policy,authorizeCommand:(parts:string[],dispatch:()=>Promise<unknown>,context?:{automatic?:boolean})=>authorization.perform(parts,dispatch,context),click:async()=>{effects++},evaluate:async()=>({url:'http://127.0.0.1:5173/',title:'Local',scrollX:0,scrollY:0,width:800,height:600}),snapshot:async()=>({url:'http://127.0.0.1:5173/',title:'Local',nodes:[{ref:'@e1',role:'button',name:'打开详情'}]})}as unknown as BrowserPaneFns
+		if(mode==='allow-all'){
+			const r=await executeBrowserToolCommand({command:'act 打开详情',sessionId:'s',fns,getFastDecider:()=>async()=>result})
+			expect(r.output).toContain('through browser authorization')
+			expect(effects).toBe(1);expect(confirmations).toBe(0)
+		}else{
+			const run=executeBrowserToolCommand({command:'act 打开详情',sessionId:'s',fns,getFastDecider:()=>async()=>result})
+			for(let i=0;i<50&&!confirmations;i++)await new Promise(r=>setTimeout(r,1))
+			expect(confirmations).toBe(1);expect(effects).toBe(0)
+			authorization.cancel()
+			await expect(run).rejects.toThrow('denied or cancelled')
+			expect(effects).toBe(0)
+		}
+	}
+})

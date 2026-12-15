@@ -49,6 +49,8 @@ export type {
   ErrorCode,
   TypedError,
   PermissionRequest,
+  BrowserActionMain,
+  BrowserActionCard,
   AgentEvent,
   // Auth-related types
   CredentialInputMode,

@@ -46,6 +46,81 @@ const samplePermissionRequest: PermissionRequest = {
   command: 'npm install --save-dev typescript @types/react',
 }
 
+// POO-378 U7: three browser action confirmation card samples for manual
+// inspection — local three-button (turnAndSession), dangerous-word two-button
+// (alwaysAsk) and business two-button (once). Only the structured `card`
+// drives the new layout; `fields` stays byte-identical for the legacy renderer.
+const sampleBrowserLocalPermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-local-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-local-1',
+    card: {
+      variant: 'local',
+      main: { key: 'click', target: '许个愿' },
+      facts: [
+        { key: 'site', value: '127.0.0.1:8080' },
+        { key: 'title', value: '圣诞树商店' },
+      ],
+      command: 'click 「许个愿」',
+      scope: 'turnAndSession',
+    },
+  },
+}
+
+const sampleBrowserDangerousPermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-dangerous-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-dangerous-1',
+    card: {
+      variant: 'local',
+      main: { key: 'click', target: '删除全部数据' },
+      facts: [
+        { key: 'site', value: '127.0.0.1:8080' },
+        { key: 'title', value: '管理后台' },
+      ],
+      command: 'click 删除全部数据',
+      scope: 'alwaysAsk',
+    },
+  },
+}
+
+const sampleBrowserBusinessPermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-business-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-business-1',
+    card: {
+      variant: 'business',
+      main: { key: 'pay', amount: '120.00', currency: 'CNY' },
+      facts: [
+        { key: 'recipient', value: '小马智行' },
+        { key: 'order', value: 'PO-20261215-042' },
+        { key: 'domain', value: 'shop.example.com' },
+      ],
+      command: 'pay --order PO-20261215-042 --amount 120.00 --currency CNY',
+      targetLabel: '确认支付',
+      scope: 'once',
+    },
+  },
+}
+
 const longPermissionRequest: PermissionRequest = {
   requestId: 'perm-2',
   sessionId: 'session-1',
@@ -554,7 +629,7 @@ const deepNestedActivities: ActivityItem[] = [
   },
 ]
 
-type InputContainerMode = 'freeform' | 'permission' | 'admin_approval' | 'question'
+type InputContainerMode = 'freeform' | 'permission' | 'admin_approval' | 'question' | 'browser_permission_local' | 'browser_permission_dangerous' | 'browser_permission_business'
 
 /** Deterministic question submit behaviors for the Playground (P1 review contract). */
 type QuestionSubmitScenario = 'normal' | 'submitting' | 'error'
@@ -765,6 +840,27 @@ function InputContainerPlayground({
       return {
         type: 'permission' as const,
         data: samplePermissionRequest,
+      }
+    }
+
+    // POO-378 U7: browser action card samples (local three-button,
+    // dangerous-word two-button, business two-button) for manual inspection.
+    if (inputMode === 'browser_permission_local') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserLocalPermissionRequest,
+      }
+    }
+    if (inputMode === 'browser_permission_dangerous') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserDangerousPermissionRequest,
+      }
+    }
+    if (inputMode === 'browser_permission_business') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserBusinessPermissionRequest,
       }
     }
 
@@ -1317,6 +1413,9 @@ export const chatComponents: ComponentEntry[] = [
             { label: 'Permission', value: 'permission' },
             { label: 'Admin Approval', value: 'admin_approval' },
             { label: 'Question', value: 'question' },
+            { label: 'Browser Action Card (Local, 3 buttons)', value: 'browser_permission_local' },
+            { label: 'Browser Action Card (Dangerous word, 2 buttons)', value: 'browser_permission_dangerous' },
+            { label: 'Browser Action Card (Business, 2 buttons)', value: 'browser_permission_business' },
           ],
         },
         defaultValue: 'freeform',
@@ -1548,6 +1647,30 @@ export const chatComponents: ComponentEntry[] = [
         description: 'Structured permission request replaces freeform input',
         props: {
           inputMode: 'permission',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (Local)',
+        description: 'POO-378 local page card: one-sentence main, fact row, collapsed details, three buttons (allow / always allow / deny)',
+        props: {
+          inputMode: 'browser_permission_local',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (Dangerous Word)',
+        description: 'POO-378 dangerous-word local card: two buttons (allow / deny) and the always-ask scope note',
+        props: {
+          inputMode: 'browser_permission_dangerous',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (Business)',
+        description: 'POO-378 business card: pay main sentence, fact rows, collapsed details with target label, two buttons (allow / deny)',
+        props: {
+          inputMode: 'browser_permission_business',
           showFollowUps: false,
         },
       },

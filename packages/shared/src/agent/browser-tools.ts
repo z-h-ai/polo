@@ -225,6 +225,10 @@ All browser interactions use this single tool with strict validation and actiona
 String mode supports batching with semicolons: \`fill @e1 value; fill @e2 value; click @e3\`
 Batch stops after navigation commands (click, navigate, back, forward) since page state may change.
 
+String-mode evaluate passes the remainder verbatim to the page as the script (no quote parsing):
+- \`evaluate document.title + ";" + location.href\` — semicolons and quotes stay intact.
+Scripts containing quotes are easier to write in array mode.
+
 Array mode bypasses string parsing and preserves raw arguments exactly (recommended for semicolons, tabs, and newlines):
 - \`["evaluate", "var x = 1; var y = 2; x + y"]\`
 - \`["paste", "Name\\tAge\\nAlice\\t30"]\`
