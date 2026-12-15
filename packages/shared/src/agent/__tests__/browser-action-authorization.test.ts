@@ -400,11 +400,12 @@ describe('permission mode frees loopback actions only',()=>{
 		expect(req.browserAction.card?.scope).toBe('turnAndSession')
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
-	test('external kinds behave identically under allow-all and safe (table over pay/send/delete/save/unknown/ordinary)',async()=>{
+	test('external kinds behave identically under allow-all and safe (table over pay/send/delete/save/unknown/ordinary + incomplete/drag/upload/navigate)',async()=>{
 		const cases:[
 			string,
 			(f:ReturnType<typeof fixture>)=>void,
-			{asksCard?:boolean;error?:string;dispatches?:boolean}
+			{asksCard?:boolean;error?:string;dispatches?:boolean},
+			string[]?
 		][]=[
 			['pay',f=>{f.facts.name='Pay';f.facts.formText='Pay order';f.facts.fields={orderId:'POO-113-100',recipient:'Merchant',amount:'100',currency:'CNY'}},{asksCard:true}],
 			['send',f=>{f.facts.name='Send';f.facts.formText='Send';f.facts.fields={recipient:'Ann',content:'hello'}},{asksCard:true}],
@@ -412,13 +413,20 @@ describe('permission mode frees loopback actions only',()=>{
 			['save',f=>{f.facts.name='保存';f.facts.formText='Save draft';f.facts.fields={objectId:'draft-1'}},{asksCard:true}],
 			['unknown',f=>{f.facts.name='继续';f.facts.formText='';f.facts.fields={}},{error:'consequence unclear'}],
 			['ordinary',f=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}},{dispatches:true}],
+			// review P3-B: the four facts whose behavior the review pinned —
+			// identical under allow-all and safe. incomplete stays unknown even
+			// on a loopback page; drag/upload stay opaque; navigate is ordinary.
+			['incomplete',f=>{makeLocal(f);f.facts.incomplete=true},{error:'consequence unclear'}],
+			['drag',f=>{makeLocal(f)},{error:'consequence unclear'},['drag','@e1','@e2']],
+			['upload',f=>{makeLocal(f)},{error:'consequence unclear'},['upload','@e2','/tmp/owned']],
+			['navigate',f=>{makeLocal(f)},{dispatches:true},['navigate','https://example.test/app']],
 		]
 		const probe=async(mode:PermissionMode,c:(typeof cases)[number])=>{
 			const f=fixture();f.setMode(mode);c[1](f)
 			let error='none'
 			// attach the rejection handler at creation so bun never sees a
 			// transiently unhandled rejection while polling for the card
-			const run=f.auth.perform(['click','@e1'],f.dispatch).then(()=>undefined,(e:unknown)=>{error=e instanceof Error?e.message:String(e)})
+			const run=f.auth.perform(c[3]??['click','@e1'],f.dispatch).then(()=>undefined,(e:unknown)=>{error=e instanceof Error?e.message:String(e)})
 			for(let i=0;i<50&&!f.request;i++)await new Promise(r=>setTimeout(r,1))
 			if(f.request)f.abort.abort()
 			await run
@@ -559,6 +567,48 @@ describe('local danger matching is narrowed to target text and typed content',()
 		const run=f.auth.perform(['fill','@e1','请支付订单'],f.dispatch)
 		const req=await pending(f)
 		expect(fieldOf(req,'说明')).toBe('This action matches a protected word and is confirmed separately every time.')
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('the full multi-token fill value participates in the danger match (review P1-A)',async()=>{
+		// `fill @e1 please pay now` must match 支付 across the WHOLE value, not
+		// just the first token — a rule 12 regression had it slip through clean.
+		const f=fixture();makeLocal(f)
+		const run=f.auth.perform(['fill','@e1','please','pay','now'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		expect(fieldOf(req,'说明')).toBe('This action matches a protected word and is confirmed separately every time.')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('a page-level target never feeds the page body into the danger match (review P1-B)',async()=>{
+		// No focus: inspectAction falls back to document.body, so facts.name is
+		// the page body — with a body full of danger words every page-level
+		// evaluate/type/click used to become always-confirm.
+		const arrange=(f:ReturnType<typeof fixture>)=>{makeLocal(f);f.facts.tag='body';f.facts.name='请保存并提交订单 支付付款确认 '.repeat(20)}
+		// evaluate: the name never counts
+		const f=fixture();arrange(f)
+		let run=f.auth.perform(['evaluate','window.writes++'],f.dispatch)
+		let req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// focused typing with no focused element (body fallback)
+		const g=fixture();arrange(g)
+		run=g.auth.perform(['type','hello'],g.dispatch)
+		req=await pending(g)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// a click resolved to the page body: clean scope AND the position sentence
+		const h=fixture();arrange(h)
+		run=h.auth.perform(['click','@e1'],h.dispatch)
+		req=await pending(h)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		expect(req.browserAction.card?.main).toEqual({key:'clickPosition'})
+		h.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
+	test('the same dangerous text on a real element still re-asks (review P1-B positive control)',async()=>{
+		const f=fixture();makeLocal(f);f.facts.name='请保存并提交订单 支付付款确认'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
 		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
@@ -738,11 +788,21 @@ describe('structured card model',()=>{
 			[['click-at','10','10'],f=>{f.facts.name=''},{key:'clickPosition'}],
 			[['fill','@e1','小马'],undefined,{key:'fill',target:'计算',value:'小马'}],
 			[['fill','@e1','小马'],f=>{f.facts.name=''},{key:'fillUnnamed',value:'小马'}],
+			// review P1-A: multi-token values read exactly like the dispatcher —
+			// string mode joins the tail, array mode carries one value token.
+			[['fill','@e1','hello','world'],undefined,{key:'fill',target:'计算',value:'hello world'}],
+			[['fill','@e1','hello world'],undefined,{key:'fill',target:'计算',value:'hello world'}],
 			[['type','小马'],undefined,{key:'type',value:'小马'}],
 			[['select','@e1','上海'],undefined,{key:'select',target:'计算',value:'上海'}],
+			[['select','@e1','option','two','--assert-text','Target'],undefined,{key:'select',target:'计算',value:'option two'}],
 			[['paste','text'],undefined,{key:'paste'}],
 			[['key','Enter'],undefined,{key:'key',value:'Enter'}],
-			[['key','s','shift','meta','control'],undefined,{key:'key',value:'s',modifiers:['control','shift','meta']}],
+			// review P1-A: the runtime reads modifiers from parts[2] as one
+			// `+`-joined token — `key s control+shift` shows Ctrl+Shift.
+			[['key','s','control+shift'],undefined,{key:'key',value:'s',modifiers:['control','shift']}],
+			// review P1-B: a page-level target (body) has no element text — click
+			// renders the position sentence, never the page body.
+			[['click','@e1'],f=>{f.facts.tag='body';f.facts.name='整页正文'.repeat(80)},{key:'clickPosition'}],
 			[['evaluate','document.title'],undefined,{key:'evaluate'}],
 		]
 		for(const [parts,arrange,main] of table){

@@ -787,11 +787,14 @@ interface ParsedSelectCommand {
   timeoutMs: number;
 }
 
-function parseSelectCommand(parts: string[]): ParsedSelectCommand {
-  const ref = parts[1];
-  if (!ref) throw new Error('select requires ref and value. Example: select @e3 optionValue');
+interface ParsedSelectTokens {
+  value: string;
+  assertText?: string;
+  assertValue?: string;
+  timeoutMs: number;
+}
 
-  const tokens = parts.slice(2);
+function parseSelectTokens(tokens: string[]): ParsedSelectTokens {
   const valueTokens: string[] = [];
   let assertText: string | undefined;
   let assertValue: string | undefined;
@@ -825,10 +828,52 @@ function parseSelectCommand(parts: string[]): ParsedSelectCommand {
     valueTokens.push(token);
   }
 
-  const value = valueTokens.join(' ').trim();
-  if (!value) throw new Error('select requires ref and value. Example: select @e3 optionValue');
+  return { value: valueTokens.join(' ').trim(), assertText, assertValue, timeoutMs };
+}
 
-  return { ref, value, assertText, assertValue, timeoutMs };
+function parseSelectCommand(parts: string[]): ParsedSelectCommand {
+  const ref = parts[1];
+  if (!ref) throw new Error('select requires ref and value. Example: select @e3 optionValue');
+
+  const tokens = parseSelectTokens(parts.slice(2));
+  if (!tokens.value) throw new Error('select requires ref and value. Example: select @e3 optionValue');
+
+  return { ref, value: tokens.value, assertText: tokens.assertText, assertValue: tokens.assertValue, timeoutMs: tokens.timeoutMs };
+}
+
+// ---------------------------------------------------------------------------
+// POO-378 review P1-A: authorization-facing parameter views of a command.
+// The confirmation card and the danger-word match must read the SAME parsed
+// values the dispatch handlers send — no second parser. String-mode tokens and
+// array-mode parts share the same layout (both reach executeSingleCommand's
+// frozen parts unchanged), so these views are shape-agnostic. They are
+// best-effort: a malformed command never throws here; dispatch re-validates.
+// ---------------------------------------------------------------------------
+
+/** fill: everything after the ref joined back — the value `fns.fill` receives. */
+export function fillInputValue(parts: string[]): string {
+  return parts.slice(2).join(' ');
+}
+
+/** type / paste: everything after the verb — the text that is typed or pasted. */
+export function typedInputText(parts: string[]): string {
+  return parts.slice(1).join(' ');
+}
+
+/** select: the option tokens after the ref, minus `--assert-*` / `--timeout`
+ *  flags — the same token rules as parseSelectCommand without its errors. */
+export function selectInputValue(parts: string[]): string {
+  try {
+    return parseSelectTokens(parts.slice(2)).value;
+  } catch {
+    return '';
+  }
+}
+
+/** key: the keystroke as the dispatcher reads it — the key name plus the
+ *  single `+`-joined modifier token (parts[2]) split apart. */
+export function keyStroke(parts: string[]): { key: string; modifiers: string[] } {
+  return { key: parts[1] ?? '', modifiers: parts[2] ? parts[2].split('+') : [] };
 }
 
 function includesNormalized(haystack: string | undefined, needle: string): boolean {

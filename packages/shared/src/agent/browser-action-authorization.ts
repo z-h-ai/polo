@@ -1,6 +1,9 @@
 import { i18n } from '../i18n';
 import { createHash, randomUUID } from 'node:crypto';
 import { browserPolicyResponseSchema, type BrowserPolicyResponse } from '../admin/browser-policy-contract';
+// POO-378 review P1-A: the card and the danger-word match read the SAME
+// parameter values the dispatch handlers parse — no second parser.
+import { fillInputValue, keyStroke, selectInputValue, typedInputText } from './browser-tool-runtime.ts';
 import type { PermissionMode } from './mode-types';
 import type { BrowserActionCard, BrowserActionMain } from '@polo-ai/core/types';
 export interface BrowserActionFacts {
@@ -130,14 +133,24 @@ function actionText(parts: string[], facts: BrowserActionFacts): string {
 }
 /** POO-378 rule 12 (narrowed local danger matching): on a LOOPBACK page the
  *  dangerous-word match text is the target label plus the typed input content
- *  (fill/type/select/paste arguments) ONLY. Form text, hrefs and the evaluate
- *  script body no longer count — script bodies containing remove/save
- *  substrings are the norm and the page body is not what this action is about
- *  (plan derivation 3). External-page classification keeps using actionText(). */
+ *  (fill/type/select/paste arguments) ONLY, parsed by the runtime's own views
+ *  so multi-token values participate in full (review P1-A — `fill @e1 please
+ *  pay now` matches 支付 again). Form text, hrefs and the evaluate script body
+ *  no longer count — script bodies containing remove/save substrings are the
+ *  norm and the page body is not what this action is about (plan derivation 3).
+ *  External-page classification keeps using actionText(). */
 function localDangerText(parts: string[], facts: BrowserActionFacts): string {
     const verb = parts[0]?.toLowerCase() ?? '';
-    const value = verb === 'fill' || verb === 'select' ? parts[2] ?? '' : verb === 'type' || verb === 'paste' ? parts.slice(1).join(' ') : '';
-    return (facts.name + ' ' + value).trim();
+    // Review P1-B: without a concrete target (@eN ref / click-at hit),
+    // inspectAction falls back to document.activeElement || document.body —
+    // facts.name is then the PAGE BODY (first 500 chars). Page-level targets
+    // never feed it into the match, and for evaluate the name never counts.
+    const pageLevelTarget = verb === 'evaluate' || facts.tag === 'body' || facts.tag === 'html';
+    const value = verb === 'fill' ? fillInputValue(parts)
+        : verb === 'select' ? selectInputValue(parts)
+            : verb === 'type' || verb === 'paste' ? typedInputText(parts)
+                : '';
+    return (pageLevelTarget ? '' : facts.name + ' ' + value).trim();
 }
 function hitsConfiguredDanger(text: string, policy: BrowserPolicyResponse): boolean {
     return policy.policy.dangerousWords.some(word => text.toLowerCase().includes(word.toLowerCase()));
@@ -242,23 +255,36 @@ function originalAuthority(kind: Kind, facts: BrowserActionFacts, messages: Brow
 const CARD_MODIFIER_ORDER = ['control', 'alt', 'shift', 'meta'] as const;
 const canonicalModifiers = (values: string[]): string[] => CARD_MODIFIER_ORDER.filter(mod => values.some(value => value.toLowerCase() === mod));
 /** POO-378 rule 6: the structured main sentence is derived by the host from the
- *  command and the page's real target — model and page cannot rewrite it. */
+ *  command and the page's real target — model and page cannot rewrite it.
+ *  Values come from the runtime's parameter views so the sentence matches what
+ *  is actually dispatched (review P1-A: multi-token fill/select values, `key`
+ *  modifiers from the single `+`-joined token). */
 function localCardMain(parts: string[], facts: BrowserActionFacts): BrowserActionMain {
     const verb = parts[0]?.toLowerCase() ?? '';
-    const target = facts.display?.targetLabel || facts.name;
+    // Review P1-B: a page-level target has no element text — facts.name is the
+    // page body and must never appear in the main sentence. click falls back to
+    // the position variant, fill to the unnamed variant; select stays
+    // `{key:'select', target:''}` and the renderer swaps to selectUnnamed.
+    const pageLevelTarget = facts.tag === 'body' || facts.tag === 'html';
+    const target = pageLevelTarget ? '' : facts.display?.targetLabel || facts.name;
     if (verb === 'click' || verb === 'click-at')
         return target ? { key: 'click', target } : { key: 'clickPosition' };
-    if (verb === 'fill')
-        return target ? { key: 'fill', target, value: parts[2] ?? '' } : { key: 'fillUnnamed', value: parts[2] ?? '' };
+    if (verb === 'fill') {
+        const value = fillInputValue(parts);
+        return target ? { key: 'fill', target, value } : { key: 'fillUnnamed', value };
+    }
     if (verb === 'type')
-        return { key: 'type', value: parts.slice(1).join(' ') };
+        return { key: 'type', value: typedInputText(parts) };
     if (verb === 'select')
-        return { key: 'select', target, value: parts[2] ?? '' };
+        return { key: 'select', target, value: selectInputValue(parts) };
     if (verb === 'paste')
         return { key: 'paste' };
     if (verb === 'key') {
-        const modifiers = canonicalModifiers(parts.slice(2));
-        return modifiers.length ? { key: 'key', value: parts[1] ?? '', modifiers } : { key: 'key', value: parts[1] ?? '' };
+        // Review P1-A: the dispatcher reads modifiers from parts[2] as one
+        // `+`-joined token (`key s control+shift`), not from parts[2..].
+        const stroke = keyStroke(parts);
+        const modifiers = canonicalModifiers(stroke.modifiers);
+        return modifiers.length ? { key: 'key', value: stroke.key, modifiers } : { key: 'key', value: stroke.key };
     }
     return { key: 'evaluate' };
 }
