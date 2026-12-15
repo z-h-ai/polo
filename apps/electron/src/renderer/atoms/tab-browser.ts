@@ -33,8 +33,10 @@ export const activeTabIdAtom = atom<string>(HOME_TAB_ID)
  * POO-392: the selected Polo-scope category inside the singleton settings tab.
  * Lives OUTSIDE the tab model (which stays a bare SETTINGS_TAB) so the whole
  * settings state is this atom + the tab's presence in openTabsAtom. It
- * survives tab switches (going home and back keeps the category) but not
- * scope remounts — the same surface the old floating surface owned.
+ * survives tab switches (going home and back keeps the category); it is
+ * reset to the default on every scope (re)hydration — TabShellProvider's
+ * hydrate() writes it back — so an account/ProductSpace switch never
+ * inherits the previous scope's category.
  */
 export const settingsTabSubpageAtom = atom<SettingsSubpage>(DEFAULT_SETTINGS_SUBPAGE)
 

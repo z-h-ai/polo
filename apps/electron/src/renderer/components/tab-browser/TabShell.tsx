@@ -2,6 +2,7 @@ import { useEffect, type ReactNode } from 'react'
 import { useAtomValue, useStore } from 'jotai'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { TabContent } from './TabContent'
+import { SettingsTabContent } from './SettingsTabContent'
 import { TopBar } from '@/components/app-shell/TopBar'
 import { useTabShell } from '@/context/TabShellContext'
 import { useOptionalActionRegistry } from '@/actions'
@@ -21,9 +22,11 @@ import {
   SETTINGS_TAB_ID,
 } from '../../../shared/tab-browser-types'
 import {
+  activeTabIdAtom,
   committedSpaceKindAtom,
   lastNonSettingsTabIdAtom,
   openSettingsTabAtom,
+  openTabsAtom,
 } from '@/atoms/tab-browser'
 import { useWorkbenchReady } from '@/hooks/useWorkbenchReady'
 
@@ -173,9 +176,19 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       const intent = detail?.intent ?? 'open'
       // POO-392: the ⌘, toggle — with the settings tab already active, hand
       // focus back to the remembered non-settings tab instead of re-focusing
-      // the settings tab.
-      if (intent === 'toggle' && activeTabId === SETTINGS_TAB_ID) {
-        activateTab(store.get(lastNonSettingsTabIdAtom))
+      // the settings tab. Both facts read through the store (复查 A2): the
+      // listener re-registers on commit, but the event can fire between a
+      // state change and that re-registration, so the closure can be stale.
+      if (intent === 'toggle' && store.get(activeTabIdAtom) === SETTINGS_TAB_ID) {
+        const remembered = store.get(lastNonSettingsTabIdAtom)
+        // 复查 A2: the remembered tab may have been CLOSED while the settings
+        // tab was active — activating it would strand a dangling activeTabId
+        // on a tab that no longer exists. Only hand back to a tab that is
+        // still in the tab model (Home is not in the list and always valid);
+        // otherwise fall back to Home.
+        const rememberedExists = remembered === HOME_TAB_ID
+          || store.get(openTabsAtom).some((tab) => tab.id === remembered)
+        activateTab(rememberedExists ? remembered : HOME_TAB_ID)
         return
       }
       store.set(openSettingsTabAtom, requested ?? undefined)
@@ -186,7 +199,7 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       window.removeEventListener(NAVIGATE_EVENT, handleNavigate)
       window.removeEventListener(GLOBAL_SETTINGS_EVENT, handleGlobalSettings)
     }
-  }, [isReady, openApp, activeTab, activeTabId, activateTab, projectSpace, store])
+  }, [isReady, openApp, activeTab, activateTab, projectSpace, store])
 
   useEffect(() => {
     // Scope-neutral pre-hydration (Review R33/R34): keyboard shortcuts stay
@@ -294,6 +307,11 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       {!hideProjectTopBar && <TopBar />}
       <TabContent
         renderPolo={renderPolo}
+        // POO-392 复查 B1: the settings tab body is injected here (the import
+        // lives in TabShell, not TabContent) so a direct TabContent mount —
+        // several isolated test harnesses — no longer pulls the whole
+        // settings-pages module graph the way renderPolo is injected.
+        renderSettings={() => <SettingsTabContent />}
         onReauthenticateRequest={onReauthenticateRequest}
       />
     </div>

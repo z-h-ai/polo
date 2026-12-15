@@ -24,8 +24,8 @@ export function handleErrorMessageAction(
   {
     sessionId,
     onOpenUrl,
-    // POO-125: a global entry — opens the shell-level surface without
-    // switching tabs or touching the assistant's route.
+    // POO-125 / POO-392: a global entry — opens the singleton settings tab
+    // without switching tabs or touching the assistant's route.
     onOpenSettings = () => openGlobalSettings(),
     onRetryFocus = dispatchFocusInputEvent,
     onRetry,

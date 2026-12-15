@@ -63,7 +63,7 @@ type AppShellContextType = import('@/context/AppShellContext').AppShellContextTy
 const { TabShellContext } = await import('@/context/TabShellContext')
 const { getDefaultStore } = await import('jotai')
 const { settingsTabSubpageAtom } = await import('@/atoms/tab-browser')
-const { SettingsTabContent } = await import('../../tab-browser/SettingsTabContent')
+const { SettingsTabContent } = await import('../SettingsTabContent')
 
 /** Records what the root Sentry boundary would have caught in production. */
 class RecordingBoundary extends Component<{ children: ReactNode }, { crashed: boolean }> {

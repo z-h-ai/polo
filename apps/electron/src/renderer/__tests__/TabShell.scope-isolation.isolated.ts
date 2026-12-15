@@ -644,6 +644,37 @@ it('POO-392 U3: clicking the ACTIVE home tab returns the ClientPage stack to its
   expect(screen.getByTestId('app-topbar').querySelector('button[aria-label="' + i18n.t('topbar.brand.home') + '"]')).toBeNull()
 })
 
+// POO-392 复查 A4/D: a keyed scope remount never inherits the previous
+// scope's settings-tab state. The tab itself is non-persisted (restoreTabs
+// drops it), the active id resets to Home, and — the A4 fix — hydrate()
+// resets the process-global category atom to the default, so the new scope's
+// settings tab opens on app and not on whatever the previous scope was
+// looking at.
+it('POO-392: a keyed scope remount drops the settings tab, lands Home, and resets the settings category', async () => {
+  const store = getDefaultStore()
+  const { SETTINGS_TAB, SETTINGS_TAB_ID } =
+    await import('../../shared/tab-browser-types') as typeof import('../../shared/tab-browser-types')
+  const { settingsTabSubpageAtom } = await import('@/atoms/tab-browser')
+  const { DEFAULT_SETTINGS_SUBPAGE } =
+    await import('../../shared/settings-registry') as typeof import('../../shared/settings-registry')
+
+  // Previous scope's residue: the settings tab open and active on a
+  // non-default category (the atom is process-global, so a freshly mounted
+  // keyed provider would observe it until hydration).
+  store.set(openTabsAtom, [POLO_TAB, SETTINGS_TAB])
+  store.set(activeTabIdAtom, SETTINGS_TAB_ID)
+  store.set(settingsTabSubpageAtom, 'appearance')
+
+  render(buildShellTree(SCOPE_B))
+  await waitFor(() => {
+    if (!screen.getByTestId('app-topbar')) throw new Error('shell not restored')
+  })
+
+  expect(store.get(openTabsAtom).some(tab => tab.id === SETTINGS_TAB_ID)).toBe(false)
+  expect(store.get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+  expect(store.get(settingsTabSubpageAtom)).toBe(DEFAULT_SETTINGS_SUBPAGE)
+}, 30_000)
+
 // POO-193: the POO-142 workbench "not joined yet" banner was REMOVED — a
 // personal-space account has no use for an enterprise-join prompt. Regression
 // pin against the REAL TabShell tree (TopBar + TabContent + the shared

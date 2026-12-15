@@ -19,6 +19,13 @@ mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined
 mock.module('../../tab-browser/TabContent', () => ({
   TabContent: () => createElement('div', { 'data-testid': 'tab-content-stub' }),
 }))
+// POO-392 复查 B1: the settings tab body's import moved into TabShell, so
+// the REAL TabShell above pulls the whole settings-pages graph. The tab
+// bodies are not under test here — stub the settings body like TabContent
+// (the body has its own suite).
+mock.module('../../tab-browser/SettingsTabContent', () => ({
+  SettingsTabContent: () => createElement('div', { 'data-testid': 'settings-tab-body-stub' }),
+}))
 
 const { TabShell } = await import('../../tab-browser/TabShell')
 const { TabShellProvider } = await import('@/context/TabShellContext')

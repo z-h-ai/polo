@@ -794,7 +794,7 @@ function AppShellContent({
   const isSessionListColumnVisible = !isAutoCompact && !effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay
   // POO-103/POO-125: the assistant scope (sidebar Settings row) keeps the main
   // sidebar. Polo-scope (global) settings no longer renders INSIDE the Polo
-  // tab at all — it opens the shell-level GlobalSettingsSurface owned by
+  // tab at all — POO-392: it opens the singleton settings TAB owned by
   // TabShell, so this tab keeps its own route and its sidebar. A Polo-scope
   // settings route can only still land here through a restored route/history
   // entry from an earlier build; it then behaves like any other navigator
@@ -1604,17 +1604,25 @@ function AppShellContent({
   useAction('app.newChatInPanel', () => handleNewChat(true))
 
   // Settings — POO-125 / POO-392: the shortcut TOGGLES the singleton settings
-  // tab (⌘, with the tab already active hands the previous tab back). A
-  // settings route still inside THIS tab (a restored route or history entry
-  // from an earlier build) hands the assistant view back first, so the
-  // shortcut never strands the user in a settings view. Minimal hosts without
-  // the toggle entry degrade to the plain open semantics.
+  // tab (⌘, with the tab already active hands the previous tab back).
+  // 复查 A3: the toggle wins whenever the settings TAB is active — the Polo
+  // route handback below would swallow it (navigate() fires but the settings
+  // tab stays active, so ⌘, reads dead). The handback applies ONLY while the
+  // settings tab is NOT active and a settings route still sits inside the
+  // visible Polo surface (a restored route or history entry from an earlier
+  // build): it hands the assistant view back first, so the shortcut never
+  // strands the user in a settings view. Minimal hosts without the toggle
+  // entry degrade to the plain open semantics.
   useAction('app.settings', () => {
+    if (shellActiveTab.type === 'settings') {
+      (onOpenSettingsToggle ?? onOpenSettings)()
+      return
+    }
     if (isSettingsNavigation(navState)) {
       navigate(routes.view.allSessions())
-    } else {
-      (onOpenSettingsToggle ?? onOpenSettings)()
+      return
     }
+    (onOpenSettingsToggle ?? onOpenSettings)()
   })
 
   // Keyboard shortcuts
@@ -2246,12 +2254,12 @@ function AppShellContent({
   // state (not atoms), so this bridge writes the suspension atom; the
   // unmount cleanup resets it. Left mounted, the pane reacts through
   // rightPaneSurfaceFoldedAtom / rightPaneSuspendedAtom.
-  // FIX3 复查 (P1-5): this atom is now exclusively AppShell's overlays —
-  // the TabShell-level global settings face (账户菜单 / ⌘, / 原生菜单
-  // entry) writes its OWN `rightPaneGlobalSettingsSuspendAtom` (OR-ed into
-  // the summaries). The two bridges used to share THIS atom and their
-  // "reset on cleanup" writes clobbered each other (skills view open +
-  // settings opened/closed unfolded the pane under the still-open view).
+  // This atom is exclusively AppShell's overlays. The TabShell-level global
+  // settings face that once rode its own
+  // `rightPaneGlobalSettingsSuspendAtom` (FIX3 复查 P1-5) retired with
+  // POO-392: the face is now the singleton settings TAB, whose hidden body
+  // folds the pane through TabContent's surface-hidden source B — no second
+  // writer, so the old clobber cannot recur.
   const rightPaneProjectOverlayOpen =
     projectSkillsViewOpen
     || projectPromptsViewOpen
@@ -3850,10 +3858,11 @@ function AppShellContent({
           bottom PANEL_EDGE_INSET at the top to give the rounded chat card
           breathing room from the window top edge. The gate is the TAB TYPE
           (isProjectTab), not "is a TopBar rendered": compact stays
-          0 on all outer edges, and when the global-settings shortcut (⌘,)
-          re-opens the shell-level GlobalSettingsSurface on a project tab the
-          TopBar returns while this padding stays 6 — fully hidden behind that
-          opaque surface, so no visible defect. */}
+          0 on all outer edges, and POO-392: when the global-settings
+          shortcut (⌘,) switches to the settings TAB the project tab stops
+          being active — this padding drops to 0 and the ordinary TopBar
+          returns with it, the same ordinary active-tab decision as any other
+          tab switch. */}
       <div
         ref={shellRef}
         data-assistant-shell="true"
@@ -5263,11 +5272,13 @@ function AppShellContent({
             LAST shell child, after PanelStackContainer/RightSidebarPane and the
             resize handles: it wins inside its 6px band, where nothing
             interactive lives (panel columns start at y = PANEL_EDGE_INSET; the
-            resize handles start at PANEL_STACK_VERTICAL_OVERFLOW = 8). The
-            z-panel GlobalSettingsSurface (⌘, regression) is a TabShell-level
-            sibling rendered AFTER TabContent, so it still paints above this
-            strip; the TopBar that returns with it is fixed top-0 z-panel and
-            owns the band as a drag region too. The macOS traffic lights sit at
+            resize handles start at PANEL_STACK_VERTICAL_OVERFLOW = 8).
+            POO-392: the strip only exists on the frameless project tab, and
+            the former TabShell-level GlobalSettingsSurface overlay that once
+            painted above it is retired — ⌘, now switches to the settings
+            TAB, which deactivates this tab entirely (the strip unmounts and
+            the TopBar that returns is fixed top-0 z-panel and owns the band
+            as a drag region). The macOS traffic lights sit at
             y ≈ 17..29, outside this strip. */}
         {isFramelessProjectTab && !isAutoCompact && (
           <div

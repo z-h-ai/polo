@@ -43,6 +43,13 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
   default: 'data:application/javascript,',
 }))
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+// POO-392 复查 B1: the settings tab body's import moved into TabShell
+// (renderSettings injection), so the REAL TabShell here pulls the whole
+// settings-pages graph. The bodies stay stubbed per this harness's contract
+// above — the settings body is no exception.
+mock.module('../SettingsTabContent', () => ({
+  SettingsTabContent: () => createElement('div', { 'data-testid': 'settings-tab-body-stub' }),
+}))
 mock.module('../TabContent', () => ({
   TabContent: ({ renderPolo }: { renderPolo: () => ReactNode }) =>
     createElement('div', { 'data-testid': 'tab-content-stub', children: renderPolo() }),

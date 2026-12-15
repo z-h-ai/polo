@@ -489,8 +489,9 @@ export function PanelStackContainer({
         <motion.div
           data-panel-role="navigator"
           // POO-221 D7: marks the DESKTOP session-list column for the material
-          // scope rule in index.css (compact branch and GlobalSettingsSurface
-          // carry the role without this attribute).
+          // scope rule in index.css (the compact branch and the POO-392
+          // settings tab's own navigator carry the role without this
+          // attribute).
           // POO-221 R7: only while the column actually shows — the collapsed
           // column (width 0) must drop the marker or the border-box 1px
           // border-right keeps a residual navigator width (measured 1px).

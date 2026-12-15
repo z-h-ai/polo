@@ -4046,6 +4046,10 @@ export default function App() {
     handleSelectWorkspace,
     handleRefreshWorkspaces,
     handleOpenSettings,
+    // POO-392 复查 C2: the value object forwards onOpenSettingsToggle — the
+    // missing dep made a (currently stable) handler swap invisible to memo
+    // consumers.
+    handleOpenSettingsToggle,
     handleOpenKeyboardShortcuts,
     handleReset,
     handleSessionOptionsChange,

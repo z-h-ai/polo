@@ -311,6 +311,11 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
       const tabs = restoreTabs(rawTabs, apps)
       setInstalledApps(apps)
       setOpenTabs(tabs)
+      // POO-392 复查 A4: the settings category is session state of ONE scope —
+      // a fresh hydrate (account/ProductSpace remount) resets it to the
+      // default, so the new scope never inherits the previous scope's
+      // category. Matches restoreTabs dropping the settings tab itself.
+      setSettingsTabSubpage(DEFAULT_SETTINGS_SUBPAGE)
       setActiveTabId(HOME_TAB_ID)
       hydratedRef.current = true
       setIsReady(true)
@@ -320,7 +325,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     return () => {
       cancelled = true
     }
-  }, [isProductSpaceWindow, setActiveTabId, setInstalledApps, setOpenTabs, storageScope])
+  }, [isProductSpaceWindow, setActiveTabId, setInstalledApps, setOpenTabs, setSettingsTabSubpage, storageScope])
 
   useEffect(() => {
     if (!hydratedRef.current) return

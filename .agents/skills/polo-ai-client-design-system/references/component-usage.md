@@ -103,3 +103,11 @@ Settings 分类注册（`registry/settings.tsx`，与本文联动校验；id 集
 - 规则：新增或调整视口定位（fixed + 视口坐标）浮层时，默认经 `renderer/components/ui/viewport-portal.tsx` 的 `ViewportPortal` 挂到 body；`useCloseOnViewportResize` 负责视口/布局变化时关闭旧锚，`clampFloatLeft`/`clampFloatBottom` 是统一的视口夹紧（浮层不得溢出视口，光标右侧时取右缘夹紧值）。新建/调整任何祖先的 container-type、contain、transform、filter、backdrop-filter 时，必须检查其子树内 fixed 浮层的实际包含块与锚定，并在真实 Electron 布局（非 jsdom）做几何回归：正常锚点 `abs(menu.left - caret.x) ≤ 40px` 且 `menu.bottom ≈ caret.y - 8`；边缘用夹紧期望值 ±2px；遮罩类浮层需验证覆盖全窗且实际命中层级正确。例外（需要面板局部定位的浮层）必须写明坐标契约并留同等回归。
 - 层级：body 直挂浮层沿用语义 z token（panel 50 / dropdown 100 / tooltip 150 / modal 200 / overlay 300），处理遮罩类取 `calc(var(--z-dropdown)-1)` 夹在被挡面与浮层之间，不任意抬 z-index。
 - 截图检查清单在常规项外必查：锚点是否在触发处、浮层四边是否可见（未溢出未截断）、遮罩覆盖范围、真实命中（点击落点）层级。
+
+## 遮盖类界面退出通则（POO-392 复查，2026-12-15）
+
+- 盖住内容区的界面（面板、抽屉、浮层、页内遮罩）必须同时提供至少三条退出路径：`Esc` 键、点击页签条任意项（页签是壳层的顶层导航，任何盖层不得拦截它）、以及界面自身的关闭钮。三者缺一即视为可困住用户的缺陷。
+- 全窗口遮罩（z-modal 级及以上）至少保留两条：`Esc` + 关闭钮；无页签可点的宿主（如独立窗口内）以关闭钮为准。
+- 弹窗统一语义：`Esc` = 取消，点击遮罩外面 = 取消；存在未保存改动时，两条路径都先走确认（丢弃/保存/继续编辑），不得静默丢弃。
+- 退出路径只做「关闭/返回上一状态」，不夹带路由跳转或副作用；需要导航的入口（如「前往设置」）是界面内的显式动作，不是退出路径的替代品。
+- POO-125 全局设置浮层已退役为设置页签（POO-392），新界面不得再引入盖层式全局面板；全局能力一律落为页签或弹窗既有形态。

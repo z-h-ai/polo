@@ -9,12 +9,22 @@ import { rightPaneSurfaceHiddenSuspendAtom } from '@/atoms/right-pane-suspension
 import { WebAppView } from './WebAppView'
 import { PaymentCenterView } from './PaymentCenterView'
 import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
-import { SettingsTabContent } from './SettingsTabContent'
 import { useTabShell } from '@/context/TabShellContext'
 import type { TabInstance } from '../../../shared/tab-browser-types'
 
 interface TabContentProps {
   renderPolo: () => ReactNode
+  /**
+   * POO-392 复查 B1: the singleton settings tab's body, injected by TabShell
+   * (the import lives there, mirroring renderPolo). Injecting keeps this
+   * module free of the settings-pages graph, so a direct TabContent mount —
+   * several isolated test harnesses — no longer pulls it. Optional: unset
+   * renders nothing for an active settings tab. The tab never persists and
+   * never restores (restoreTabs drops it), so only a host that explicitly
+   * activates settings without the injection could observe the absence —
+   * production always mounts through TabShell.
+   */
+  renderSettings?: () => ReactNode
   /**
    * The App-threaded A1 re-login entry for the C8 account-mismatch recovery
    * (POO-100 C8 wiring). OPTIONAL: App forwards enterAdminLogin via TabShell;
@@ -76,7 +86,7 @@ function ClientHomeSurface({
   )
 }
 
-export function TabContent({ renderPolo, onReauthenticateRequest }: TabContentProps) {
+export function TabContent({ renderPolo, renderSettings, onReauthenticateRequest }: TabContentProps) {
   const { activeTab, openTabs, backgroundTabs = [] } = useTabShell()
   // Optional read: isolated shells (tests, minimal mounts) have no App-level
   // catalog — relations still load, only invalidateAndRefresh's catalog
@@ -120,10 +130,11 @@ export function TabContent({ renderPolo, onReauthenticateRequest }: TabContentPr
 
           {activeType === 'home' && <ClientHomeSurface onReauthenticateRequest={onReauthenticateRequest} />}
 
-          {/* POO-392: the singleton settings tab body. Not a polo/project
-          surface — the right-pane suspension below already folds the pane for
-          it through the surface-hidden source. */}
-          {activeType === 'settings' && <SettingsTabContent />}
+          {/* POO-392: the singleton settings tab body — injected by TabShell
+          (renderSettings). Not a polo/project surface — the right-pane
+          suspension below already folds the pane for it through the
+          surface-hidden source. */}
+          {activeType === 'settings' && renderSettings?.()}
 
           {[...openTabs, ...backgroundTabs]
             .filter((tab) => tab.type === 'webapp')
