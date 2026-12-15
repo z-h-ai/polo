@@ -33,6 +33,7 @@ import type {
   AssistantImageFile,
   AssistantImageItemResult,
 } from '@polo-ai/shared/agent/assistant-host-tools'
+import { PublishFileReadError, publishFileReadFailureDetail } from '@polo-ai/shared/agent/assistant-host-tools'
 import { SessionWorkdirError, readSessionWorkdirFile, writeSessionWorkdirFile, type SessionWorkdir, type SessionWorkdirErrorCode } from '@polo-ai/shared/agent/session-workdir'
 import type { ManagedBillingHooks } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { PoloErrorCode, ImageBatchResult, ImageGenerateWireInput, ImageResult } from '../../../../../packages/sdk/src/protocol'
@@ -319,6 +320,15 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
         } catch (error) {
           // POO-379: same detail passthrough as `bind`; foreign errors stay bare.
           if (error instanceof AppSdkPublishError) return { ok: false, code: error.code, detail: error.message }
+          // POO-379 review round 2 (P2-2): a deploy-time read failure of an
+          // approved file (digest mismatch / unreadable) used to surface as
+          // the bare `publish_failed` with no explanation. Map the typed,
+          // content-free error to its static detail so the model learns what
+          // happened and that a retry re-reads the current files. The
+          // canonical text lives in shared, next to the error class.
+          if (error instanceof PublishFileReadError) {
+            return { ok: false, code: 'publish_failed', detail: publishFileReadFailureDetail(error.reason) }
+          }
           return { ok: false, code: 'publish_failed' }
         }
       },

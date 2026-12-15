@@ -68,7 +68,7 @@ import type {
   HostToolText,
   SessionFileSaveResult,
 } from '@polo-ai/shared/agent/assistant-host-tools'
-import { messageCarriesMeteringHint, meteringUnconfirmedHint } from '@polo-ai/shared/agent/assistant-host-tools'
+import { messageCarriesMeteringHint, meteringUnconfirmedHint, PublishFileReadError } from '@polo-ai/shared/agent/assistant-host-tools'
 import type { ManagedBillingHooks } from '@polo-ai/shared/credentials/managed-billing-observation'
 import {
   AssistantImageBatchSchema,
@@ -100,44 +100,73 @@ export const PUBLISH_TOP_LEVEL_SKIP_DIRS: ReadonlySet<string> = new Set(['design
 
 /**
  * The reservation judgment over an ABSOLUTE path known to sit inside the
- * session store root. It DERIVES from POO-373's authoritative
- * `isSessionRuntimeInternalFile`
+ * session store root (POO-379 review round 2, P2-1): judged on the FIRST
+ * store-root-relative segment ONLY. Runtime state lives exclusively at the
+ * store ROOT — the agent runtime's own hidden directories `.pi-sessions/`
+ * (the conversation transcript) and `.pi-agent/` (runtime settings), the
+ * session's record files and their atomic-write sidecars (`session.jsonl*`,
+ * `tool-metadata.json*`, `api-error.json*`), the exact host files `notes.md`,
+ * `audit.jsonl`, `browser-action-audit.jsonl`, and the host-owned subtrees
+ * `attachments/`, `downloads/`, `long_responses/`, `tmp/`, `meta/`. A dot
+ * entry DEEPER down is the model's OWN artifact — `site/.vitepress/dist`,
+ * `hwd01-site/.gitignore`, `data/.cache.json` — exactly like for sessions
+ * WITH a working directory, where no guard applies at all; refusing those
+ * was a regression of the previous draft that reused POO-373's any-depth
+ * hidden-segment rule (that rule is fine for the upload-confirm exemption,
+ * where the cost is one extra confirmation — fatal as a hard publish/save
+ * refusal).
+ *
+ * It still DERIVES from POO-373's authoritative `isSessionRuntimeInternalFile`
  * (`project-context/session-dir-containment.ts`) — there is deliberately NO
- * second list here, so the two can never drift. That authority answers true
- * for:
- * - any hidden (dot-prefixed) segment anywhere under the store root —
- *   `.pi-sessions/` (the conversation transcript), `.pi-agent/` (runtime
- *   settings), dotfiles;
- * - the session's own record files and their atomic-write sidecars
- *   (`session.jsonl*`, `tool-metadata.json*`, `api-error.json*`) plus the
- *   exact top-level host files `notes.md`, `audit.jsonl`,
- *   `browser-action-audit.jsonl`;
- * - everything beneath the host-owned subtrees `attachments/`, `downloads/`,
- *   `long_responses/`, `tmp/`, `meta/`.
- * ONE extension on top, derived WITHOUT a new list: the host subtree ROOTS
- * themselves refuse too. The authority answers per FILE (`attachments/x.png`
- * is internal, the bare `attachments` directory is not "a file inside it"),
- * but a publish root or write target AT a subtree root — `projectDir:
- * 'attachments'`, `--save attachments` — must refuse exactly like its
- * contents; that holds iff a (non-hidden, lexical) child of the path would
- * be runtime-internal. A NEW host writer must be registered in
- * `session-dir-containment.ts` — never here.
+ * second list here, so the two can never drift. The first segment is folded
+ * through the authority twice: as a bare top-level name it answers the
+ * record/host FILE names (`session.jsonl*`, `notes.md`, …), and as
+ * `<segment>/x` it answers the host SUBTREE ROOTS (`attachments/…`). One
+ * extension on top, derived WITHOUT a new list: those subtree roots
+ * themselves refuse (the authority answers per FILE — the bare `attachments`
+ * directory is not "a file inside it" — but `projectDir: 'attachments'` or
+ * `--save attachments` must refuse exactly like their contents). A NEW host
+ * writer must be registered in `session-dir-containment.ts` — never here.
+ *
+ * Fail closed: an empty store root and a path that lexically ESCAPES the
+ * root (`..`-led relative segment) are both reserved. Purely lexical and
+ * CASE-INSENSITIVE (macOS folds case; `Attachments` is the reserved entry).
  */
 function isRuntimeInternalSessionStorePath(sessionStoreRoot: string, absolutePath: string): boolean {
-  return isSessionRuntimeInternalFile(absolutePath, sessionStoreRoot)
-    || isSessionRuntimeInternalFile(path.join(absolutePath, 'x'), sessionStoreRoot)
+  if (sessionStoreRoot.length === 0) return true
+  // The FIRST segment, computed lexically over case-FOLDED paths —
+  // `path.relative` itself is case-sensitive and would answer `..`-led
+  // segments for a spelling that only differs in case.
+  const relative = path.relative(sessionStoreRoot.toLowerCase(), path.resolve(absolutePath).toLowerCase())
+  const top = relative.split(path.sep)[0] ?? ''
+  if (top === '') {
+    // The store root itself: not a reserved ENTRY (the whole-root publish and
+    // write layers refuse it in their own terms), unlike an escape.
+    return false
+  }
+  // An escape (`../…`) fails closed to reserved.
+  if (top === '..') return true
+  // Hidden runtime state lives at the store root — first segment only.
+  if (top.startsWith('.')) return true
+  // Derived, list-free: the authority answers the record/host FILE names for
+  // a bare top-level segment, and the host SUBTREE ROOTS for segment + child.
+  return isSessionRuntimeInternalFile(path.join(sessionStoreRoot, top), sessionStoreRoot)
+    || isSessionRuntimeInternalFile(path.join(sessionStoreRoot, top, 'x'), sessionStoreRoot)
 }
 
 /**
  * POO-379 (rule 03, acceptance hotfix): true when `relativePath`
  * (store-root-relative, `/`-separated) lands on one of the session STORE
  * directory's RUNTIME-INTERNAL positions — the places the host or the agent
- * runtime itself writes, never site files (see
- * `isRuntimeInternalSessionStorePath` for the derived rule). The comparison
- * is CASE-INSENSITIVE (macOS folds case), so `Attachments` is judged
- * reserved even where it is a distinct spelling on disk. The store root
- * itself (`''`, `.`, `./`) is not a reserved entry; an EMPTY store root
- * fails closed (refuse rather than guess).
+ * runtime itself writes, never site files. Judged on the FIRST segment only
+ * (see `isRuntimeInternalSessionStorePath`): `site/.vitepress/dist` and
+ * `data/.cache.json` are the model's own artifacts and stay publishable,
+ * while `.pi-sessions/…`, `session.jsonl*`, `notes.md` and the host subtree
+ * roots `attachments/` etc. are reserved. The comparison is CASE-INSENSITIVE
+ * (macOS folds case), so `Attachments` is judged reserved even where it is a
+ * distinct spelling on disk. The store root itself (`''`, `.`, `./`) is not a
+ * reserved entry; an EMPTY store root and an escape (`site/../.pi-sessions`
+ * folds to one) fail closed (refuse rather than guess).
  */
 export function isReservedSessionStorePath(sessionStoreRoot: string, relativePath: string): boolean {
   if (relativePath === '' || relativePath === '.' || relativePath === './') return false
@@ -397,16 +426,15 @@ async function openHostToolRoot(deps: AssistantHostToolCallbackDeps): Promise<Ho
 
 /**
  * POO-379 review: refuse a WRITE whose RESOLVED path lands on a runtime-
- * internal session-store entry (conversation records, agent-runtime hidden
- * state, attachments, host scratch). Resolution goes through the strict
- * boundary first, so symlinks pointing at internal entries, absolute paths,
- * trailing slashes and case variants all normalize to the on-disk spelling
- * before the judgment. The judgment itself is the POO-373-derived
- * `isRuntimeInternalSessionStorePath` fed the REALPATH-RESOLVED native path
- * together with the store root, so existing-segment casing is the on-disk
- * casing and the widened rule (hidden entries, `audit.jsonl`, sidecars, the
- * subtree roots themselves) applies verbatim. Writing the root itself is
- * refused by the write layer.
+ * internal session-store entry (first segment only — conversation records,
+ * host files, host subtrees and the store root's hidden agent-runtime
+ * entries; deeper dot entries are the model's own and stay writable).
+ * Resolution goes through the strict boundary first, so symlinks pointing at
+ * internal entries, absolute paths, trailing slashes and case variants all
+ * normalize to the on-disk spelling before the judgment. The judgment itself
+ * is `isRuntimeInternalSessionStorePath` fed the REALPATH-RESOLVED native
+ * path together with the store root, so existing-segment casing is the
+ * on-disk casing. Writing the root itself is refused by the write layer.
  */
 async function assertNotReservedSessionStorePath(workdir: SessionWorkdir, rawPath: string): Promise<void> {
   const resolved = await resolveSessionWorkdirPath(workdir, rawPath, { mustExist: false, kind: 'file' })
@@ -488,10 +516,12 @@ async function prevalidateImageItem(
     }
     // POO-379 review: under a session-store root the outputDir is a WRITE,
     // so it must never land on a runtime-internal session-store entry
-    // (conversation records, agent-runtime hidden state, attachments, host
-    // scratch). Reference-image reads are not affected.
+    // (first-segment rule — conversation records, host state and the store
+    // root's hidden agent-runtime entries; deeper dot entries are the
+    // model's own). Reference-image reads are not affected. The wording
+    // matches the publish refusal (review round 2 P3-4).
     if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, outputDirResolved.relativePath)) {
-      return rejection('image_invalid_input', `outputDir "${outputDirRaw}" resolves to a reserved session-store entry (${outputDirResolved.relativePath})`)
+      return rejection('image_invalid_input', `outputDir "${outputDirRaw}" is an internal or hidden entry of the session folder (${outputDirResolved.relativePath})`)
     }
     // Cheap local prevalidation (review P3): an outputDir that already exists
     // as a regular file can never receive images — reject BEFORE any paid
@@ -797,14 +827,15 @@ function buildSessionStoreRootPublishRefusal(workdir: SessionWorkdir, subdirecto
 }
 
 /**
- * Refusal text for a projectDir inside a runtime-internal session-store
- * entry (POO-379 rule 03, acceptance hotfix): the internal session
- * directories, the session's own record/host files and the hidden
- * agent-runtime entries are never published.
+ * Refusal text for a projectDir landing on a reserved session-store entry
+ * (POO-379 rule 03, acceptance hotfix; wording per review round 2 P3-1).
+ * Names the refused store-root-relative path and describes the CATEGORY —
+ * the entry list itself lives only in `session-dir-containment.ts` and is
+ * deliberately NOT enumerated here (a second list would drift).
  */
-function buildReservedSessionStorePathRefusal(workdir: SessionWorkdir): string {
+function buildReservedSessionStorePathRefusal(workdir: SessionWorkdir, relativePath: string): string {
   return [
-    'Nothing was deployed: the internal session directories (attachments, downloads, long_responses, tmp, meta), the session\'s own record and host files (session.jsonl, tool-metadata.json, api-error.json, notes.md, audit.jsonl, browser-action-audit.jsonl) and hidden (dot-prefixed) entries such as .pi-sessions / .pi-agent — the agent runtime state — none of them are site files and none are ever published.',
+    `Nothing was deployed: \`${relativePath}\` is an internal or hidden entry of the session folder (the conversation's own records, user uploads, host state or the agent runtime's files) — these are never site files and are never published.`,
     'Pick a different subdirectory of the session folder that holds only the site files, then call polo_publish_airdrop again with projectDir set to it.',
     sessionFolderLine(workdir),
   ].join('\n')
@@ -925,7 +956,7 @@ async function executePublishTool(
           buildSessionStoreRootPublishRefusal(workdir, await listPublishableSessionSubdirectories(workdir.root)))
       }
       if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, scanRoot.relativePath)) {
-        return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir))
+        return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir, scanRoot.relativePath))
       }
       collection = await collectPublishFiles(workdir, scanRoot.relativePath, includeDirs, isSessionStoreRoot)
     } catch (error) {
@@ -1042,7 +1073,7 @@ async function executePublishTool(
             buildSessionStoreRootPublishRefusal(workdir, await listPublishableSessionSubdirectories(workdir.root)))
         }
         if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, recheckScanRoot.relativePath)) {
-          return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir))
+          return toolFailure('publish_invalid_input', buildReservedSessionStorePathRefusal(workdir, recheckScanRoot.relativePath))
         }
         rechecked = await collectPublishFiles(workdir, recheckScanRoot.relativePath, includeDirs, isSessionStoreRoot)
       } catch (error) {
@@ -1065,20 +1096,25 @@ async function executePublishTool(
         // using the workdir-relative path through the session boundary.
         path: file.deployPath,
         read: async () => {
-          // POO-379 review (defense in depth): collection already excluded
-          // runtime-internal entries — a read must never ship one even if
-          // the set shifted between collect and deploy under a session-store
-          // root.
-          if (isSessionStoreRoot && isReservedSessionStorePath(workdir.root, file.relativePath)) {
-            throw new Error(`refusing to deploy a reserved session-store entry: ${file.relativePath}`)
+          // The sha256 digest proven at (re-)collection time is the LAST
+          // gate: a file swapped between the recheck and the actual upload —
+          // e.g. replaced by a symlink, or rewritten in place — must never
+          // reach deploy. (There is deliberately no reserved-entry check
+          // here: collection already filtered the set by the same predicate,
+          // and the judgment is lexical on the stored path, so it cannot
+          // change after collection — a swap is caught by the digest.)
+          let content: Awaited<ReturnType<typeof readSessionWorkdirFile>>
+          try {
+            content = await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)
+          } catch {
+            // Removed, replaced or otherwise unreadable — the typed,
+            // content-free error is what the desktop executor maps into the
+            // model-facing detail (P2-2); no path, no bytes.
+            throw new PublishFileReadError('unreadable')
           }
-          const content = await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)
-          // The digest was proven at (re-)collection time; this lazy read is
-          // the LAST gate. A file swapped between the recheck and the actual
-          // upload — e.g. replaced by a symlink — must never reach deploy.
           const digest = createHash('sha256').update(content.data).digest('hex')
           if (digest !== file.contentDigest) {
-            throw new Error(`published file changed after confirmation: ${file.relativePath}`)
+            throw new PublishFileReadError('changed_after_prepare')
           }
           return content.data
         },
