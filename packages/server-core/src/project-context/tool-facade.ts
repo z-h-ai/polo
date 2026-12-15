@@ -76,7 +76,7 @@ import {
   uploadResultFirstLine,
 } from './chat-transfer-upload'
 import { scanFolderBatch } from './batch-source'
-import { isPathInsideSessionDataDirectory } from './session-dir-containment'
+import { isSessionLocalArtifact } from './session-dir-containment'
 
 /**
  * POO-196 — the per-call re-authorized facade the session tools ride.
@@ -781,15 +781,17 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         signal,
         onProgress,
       })
-      // POO-367 (PFU-14, 业务规则 4; review P2-6 narrows to the POO-325
-      // posture): only the session directory's data/ subdirectory — the
-      // Agent's artifact area — rides the direct chain without the confirm
-      // card. The session root, attachments/ and everything else still ask.
-      // item.sourcePath is the tool boundary's REAL path, so a symlink
-      // parked in data/ that points outside confirms like any other escape.
+      // POO-373 (restores the PFU-14 业务规则 4 posture POO-367's review had
+      // narrowed to data/): the WHOLE session directory is the Agent's
+      // scratch area — root-level generated files (e.g. 方案R1.md) upload
+      // without the confirm card again. Runtime INTERNAL files never do:
+      // session.jsonl (+ sidecars), api-error.json, tool-metadata.json,
+      // meta/ and hidden segments stay behind the question. item.sourcePath
+      // is the tool boundary's REAL path, so a symlink parked inside the
+      // session dir that points outside confirms like any other escape.
       // Same-name conflicts keep their own question in every case.
       const isSessionGeneratedFile = (item: ChatTransferItem): boolean =>
-        sessionDirectory !== null && isPathInsideSessionDataDirectory(item.sourcePath, sessionDirectory)
+        sessionDirectory !== null && isSessionLocalArtifact(item.sourcePath, sessionDirectory)
       const directItems = pendingItems.filter(item => (item.isUserAttachment || isSessionGeneratedFile(item)) && item.replaceAssetId === undefined)
       const confirmItems = pendingItems.filter(item => !item.isUserAttachment && !isSessionGeneratedFile(item) && item.replaceAssetId === undefined)
       const conflictItems = conflicts.map(({ item }) => item)

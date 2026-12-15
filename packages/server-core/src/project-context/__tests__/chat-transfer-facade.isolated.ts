@@ -46,7 +46,7 @@ const ENTERPRISE_SPACE = {
 /** The seeded asset rows the fake list answers with (paged, cursor). */
 let seededAssets: Array<{ id: string; name: string; revision: number }> = []
 /** The fake create-asset / create-upload calls, in order. */
-let createdGrants: Array<{ mode: 'create' | 'replace'; name?: string; checksumSha256: string; sizeBytes: number; source?: { kind: string; note?: string } }> = []
+let createdGrants: Array<{ mode: 'create' | 'replace'; name?: string; checksumSha256: string; sizeBytes: number; mime?: string; source?: { kind: string; note?: string } }> = []
 
 function makeFakeAdmin(overrides: { createAssetFailureFor?: string } = {}): unknown {
   return {
@@ -60,11 +60,11 @@ function makeFakeAdmin(overrides: { createAssetFailureFor?: string } = {}): unkn
       const next = start + page.length < seededAssets.length ? String(start + page.length) : undefined
       return { assets: page, ...(next !== undefined ? { nextCursor: next } : {}), canManage: true }
     },
-    async createAsset(_space: string, _project: string, input: { name: string; sizeBytes: number; checksumSha256: string; source?: { kind: string; note?: string } }) {
+    async createAsset(_space: string, _project: string, input: { name: string; sizeBytes: number; checksumSha256: string; mime?: string; source?: { kind: string; note?: string } }) {
       if (overrides.createAssetFailureFor === input.name) {
         throw Object.assign(new Error('Admin rejected the create'), { errorCode: 'pc_service_unavailable' })
       }
-      createdGrants.push({ mode: 'create', name: input.name, checksumSha256: input.checksumSha256, sizeBytes: input.sizeBytes, source: input.source })
+      createdGrants.push({ mode: 'create', name: input.name, checksumSha256: input.checksumSha256, sizeBytes: input.sizeBytes, mime: input.mime, source: input.source })
       return {
         assetId: `as-${input.name}`,
         uploadId: 'up-1',
@@ -76,8 +76,8 @@ function makeFakeAdmin(overrides: { createAssetFailureFor?: string } = {}): unkn
         asset: {},
       }
     },
-    async createUpload(_space: string, _project: string, _assetId: string, input: { sizeBytes: number; checksumSha256: string }) {
-      createdGrants.push({ mode: 'replace', checksumSha256: input.checksumSha256, sizeBytes: input.sizeBytes })
+    async createUpload(_space: string, _project: string, _assetId: string, input: { sizeBytes: number; checksumSha256: string; mime?: string }) {
+      createdGrants.push({ mode: 'replace', checksumSha256: input.checksumSha256, sizeBytes: input.sizeBytes, mime: input.mime })
       return {
         assetId: 'as-replace',
         uploadId: 'up-2',
@@ -357,8 +357,14 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     })).toBeNull()
   })
 
-  it('tampered attachment: hash mismatch turns the user attachment into a confirm case', async () => {
-    const attached = join(fixtureRoot, 'victim.md')
+  it('tampered attachment: hash mismatch turns the user attachment into a confirm case (REAL layout: the copy lives under the session attachments/ tree)', async () => {
+    // The production layout stores the session copy of a user attachment at
+    // <sessionDir>/attachments/<id>_<name> (handlers/rpc/files.ts) — the
+    // fixture must sit THERE so the tampered copy also exercises the P1-2
+    // attachments/ runtime-subtree rule (which would confirm a non-attachment
+    // item at that position even if the hash re-check somehow passed it).
+    mkdirSync(join(sessionDir, 'attachments'), { recursive: true })
+    const attached = join(sessionDir, 'attachments', 'a1_victim.md')
     writeFileSync(attached, 'rewritten after store')
     const sha = createHash('sha256').update('original stored bytes').digest('hex')
     seedAttachment({ id: 'a1', type: 'document', name: 'victim.md', mimeType: 'text/markdown', size: 24, storedPath: attached, contentSha256: sha })
@@ -492,11 +498,14 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
   })
 
   // ---------------------------------------------------------------------------
-  // POO-367 (PFU-14, 业务规则 4; review P2-6): ONLY the session directory's
-  // data/ subdirectory (the Agent's POO-325 artifact area) skips the confirm
-  // card; the session ROOT, attachments/ and anything else still ask;
-  // symlink escapes confirm because items carry their REAL path; conflicts
-  // always ask.
+  // POO-367 (PFU-14, 业务规则 4) as RESTORED by POO-373: the WHOLE session
+  // directory (root included) skips the confirm card — real sessions write
+  // plan files at the root. The session's RUNTIME-INTERNAL positions (the
+  // registered host writes: transcript + sidecars/temps, api-error.json /
+  // tool-metadata.json + atomic temps, host notes/audit files, the meta//
+  // attachments//long_responses//downloads//tmp/ subtrees, hidden segments)
+  // still ask; symlink escapes confirm because items carry their REAL path;
+  // conflicts always ask.
   // ---------------------------------------------------------------------------
 
   it('PFU-14: a data/ artifact uploads DIRECTLY without a confirm card', async () => {
@@ -518,17 +527,123 @@ describe('POO-332 T3: the upload facade end-to-end (fake admin + in-process PUT)
     expect('transferId' in result).toBe(false)
   })
 
-  it('PFU-14 (P2-6): a session-ROOT generated file still walks the confirm card', async () => {
-    // Narrowed boundary: only data/ is the Agent's area — a file at the
-    // session root (no attachment position) keeps the old confirm behavior.
-    const generated = join(sessionDir, '方案.md')
+  it('POO-373: a session-ROOT generated file uploads DIRECTLY (the data/-only narrowing is undone)', async () => {
+    // Real sessions write plan files at the session root (e.g. 方案R1.md) —
+    // the exemption covers the whole session directory again, and the
+    // inferred mime rides the upload request (same table as the UI entry).
+    const generated = join(sessionDir, '方案R1.md')
     writeFileSync(generated, 'agent generated at root')
+    const sha = createHash('sha256').update('agent generated at root').digest('hex')
 
     const result = await makeFacade().uploadProjectFiles!({ paths: [generated] })
     expect(result.ok).toBe(true)
-    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for a root-level file')
+    if (!result.ok || result.status !== 'uploaded') throw new Error('expected direct upload for a root-level file')
+    expect(result.payload).toMatchObject({ total: 1, done: 1, failed: 0, skipped: 0 })
+    expect(createdGrants).toHaveLength(1)
+    expect(createdGrants[0]).toMatchObject({ mode: 'create', name: '方案R1.md', checksumSha256: sha, mime: 'text/markdown' })
+    expect('transferId' in result).toBe(false)
+  })
+
+  it('POO-373: session.jsonl walks the confirm card (runtime internal files never免确认)', async () => {
+    // The transcript itself lives at the root — a model reaching for it must
+    // still ask even though the root is otherwise exempt.
+    const transcript = join(sessionDir, 'session.jsonl')
+    writeFileSync(transcript, '{"id":"header","type":"header"}\n')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [transcript] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for session.jsonl')
     expect(result.payload.decisionKind).toBe('upload_confirm')
     expect(createdGrants).toHaveLength(0)
+  })
+
+  it('POO-373: session.jsonl SIDECARS walk the confirm card', async () => {
+    const sidecar = join(sessionDir, 'session.jsonl.bak')
+    writeFileSync(sidecar, 'sidecar bytes')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [sidecar] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for a session.jsonl sidecar')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('POO-373 (P1-2): api-error.json / tool-metadata.json / notes.md walk the confirm card', async () => {
+    // Host bookkeeping + the host-written notes file at the root (round-2
+    // registry): each alone still asks. The registry resets between the
+    // iterations — a landed upload_confirm question holds the session's
+    // transfer mutex until its answer, and each iteration is a FRESH
+    // question.
+    for (const name of ['api-error.json', 'tool-metadata.json', 'notes.md']) {
+      createdGrants = []
+      resetChatTransferRegistryForTests()
+      const host = join(sessionDir, name)
+      writeFileSync(host, '{"host":true}')
+
+      const result = await makeFacade().uploadProjectFiles!({ paths: [host] })
+      expect(result.ok).toBe(true)
+      if (!result.ok || result.status !== 'awaiting_user') throw new Error(`expected awaiting_user for ${name}`)
+      expect(result.payload.decisionKind).toBe('upload_confirm')
+      expect(createdGrants).toHaveLength(0)
+    }
+  })
+
+  it('POO-373: files under the top-level meta/ tree walk the confirm card', async () => {
+    mkdirSync(join(sessionDir, 'meta'), { recursive: true })
+    const anchor = join(sessionDir, 'meta', 'pi-turn-anchors.json')
+    writeFileSync(anchor, '{"anchors":[]}')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [anchor] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for a meta/ file')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('POO-373: hidden (dot-prefixed) segments walk the confirm card', async () => {
+    // The Agent runtime's own hidden state directories and root dotfiles.
+    mkdirSync(join(sessionDir, '.pi-agent'), { recursive: true })
+    const hidden = join(sessionDir, '.pi-agent', 'state.json')
+    writeFileSync(hidden, '{"state":1}')
+    const dotfile = join(sessionDir, '.hidden-plan.md')
+    writeFileSync(dotfile, 'dot-prefixed')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [hidden, dotfile] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user for hidden paths')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    expect(createdGrants).toHaveLength(0)
+  })
+
+  it('POO-373 (P1-2): the WHOLE session directory as the argument — the Agent file rides direct, every runtime position lands in the confirm set (never the direct chain)', async () => {
+    // The model asks to upload the session directory ITSELF. The exemption
+    // must NOT sweep the runtime files along: the root plan uploads in-turn,
+    // while notes.md / api-error.json / the meta tree wait at upload_confirm
+    // and the transcript is scanner-skipped (.jsonl is not an included
+    // extension) — either way NOTHING runtime goes up without a question.
+    writeFileSync(join(sessionDir, '方案.md'), 'the plan')
+    writeFileSync(join(sessionDir, 'notes.md'), '{"host":true}')
+    writeFileSync(join(sessionDir, 'api-error.json'), '{"error":null}')
+    writeFileSync(join(sessionDir, 'session.jsonl'), '{"id":"header","type":"header"}\n')
+    mkdirSync(join(sessionDir, 'meta'), { recursive: true })
+    writeFileSync(join(sessionDir, 'meta', 'pi-turn-anchors.json'), '{"anchors":[]}')
+
+    const result = await makeFacade().uploadProjectFiles!({ paths: [sessionDir] })
+    expect(result.ok).toBe(true)
+    if (!result.ok || result.status !== 'awaiting_user') throw new Error('expected awaiting_user — runtime files must not ride the direct chain')
+    expect(result.payload.decisionKind).toBe('upload_confirm')
+    // ONLY the Agent-authored plan went up without a question.
+    expect(createdGrants.map(grant => grant.name)).toEqual(['方案.md'])
+    // The confirm set carries every included runtime FILE, one by one (the
+    // scanner's display names are basenames — the meta/ prefix only appears
+    // on collisions; directories recurse without a manifest row).
+    const manifestNames = consumeUploadDecisionToken(result.transferId, {
+      sessionId: SESSION_ID, workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })?.manifest.map(item => item.name)
+    expect(manifestNames).toEqual(expect.arrayContaining(['notes.md', 'api-error.json', 'pi-turn-anchors.json']))
+    expect(manifestNames).not.toContain('方案.md')
+    // The transcript: scanner-skipped (binary_format), never uploaded, never asked.
+    expect(result.payload.rows?.find(row => row.n === 'session.jsonl')).toMatchObject({ t: 'skipped', r: 'binary_format' })
   })
 
   it('PFU-14 (P2-7d/ancestral): a symlinked ancestor INSIDE data/ pointing OUTSIDE confirms', async () => {
