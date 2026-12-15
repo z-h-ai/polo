@@ -70,6 +70,7 @@ import {
   type ChatTransferScope,
 } from './chat-transfer-registry'
 import {
+  abandonChatTransferJob,
   buildUploadResultPayload,
   progressEventOf,
   runChatTransferJob,
@@ -890,65 +891,75 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         sessionTitle,
         transferId,
       })
-      if (directItems.length > 0) {
-        // P5: 免确认 items upload NOW — the question landing must not
-        // interrupt them (D5 混合批次). The pass is scoped to exactly these
-        // ids; the awaiting items keep `pending`.
-        const directIds = new Set(directItems.map(item => item.id))
-        await runChatTransferJob(job, {
-          toolUseId: '',
-          onlyItemIds: directIds,
-          emitProgress: (event) => {
-            if (typeof input.emitChatTransferProgress === 'function') input.emitChatTransferProgress(event)
+      try {
+        if (directItems.length > 0) {
+          // P5: 免确认 items upload NOW — the question landing must not
+          // interrupt them (D5 混合批次). The pass is scoped to exactly these
+          // ids; the awaiting items keep `pending`.
+          const directIds = new Set(directItems.map(item => item.id))
+          await runChatTransferJob(job, {
+            toolUseId: '',
+            onlyItemIds: directIds,
+            emitProgress: (event) => {
+              if (typeof input.emitChatTransferProgress === 'function') input.emitChatTransferProgress(event)
+            },
+            uploadOne: (item, signal, onProgress) => uploadOneFor(item, signal, onProgress, 'create'),
+          })
+          // The pass is over but the transfer is NOT settled — the question is
+          // about to land and the answer pass will run through THIS job again.
+          job.state = 'running'
+          job.terminalStatus = undefined
+        }
+        const decision: AppDecisionRequest = {
+          appDecisionVersion: 1,
+          kind,
+          transferId,
+          projectName: current?.projectContext?.name || projectId,
+          manifest: {
+            kind: 'file_batch',
+            name: questionItems[0]?.name ?? 'files',
+            fileCount: questionItems.length,
+            totalBytes: questionItems.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
+            sampleNames: questionItems.slice(0, 8).map(item => item.name),
           },
-          uploadOne: (item, signal, onProgress) => uploadOneFor(item, signal, onProgress, 'create'),
-        })
-        // The pass is over but the transfer is NOT settled — the question is
-        // about to land and the answer pass will run through THIS job again.
-        job.state = 'running'
-        job.terminalStatus = undefined
+          allowedOptionIds,
+          ...(conflictItems.length > 0 ? { conflicts: fileConflictsOf(conflictItems) } : {}),
+        }
+        const payload: ChatTransferResultPayload = {
+          v: 1,
+          transferId,
+          kind: 'upload',
+          status: 'awaiting_user',
+          total: items.length,
+          done: job.items.filter(item => item.status === 'done').length,
+          failed: job.items.filter(item => item.status === 'failed').length,
+          skipped: job.items.filter(item => item.status === 'skipped').length,
+          decisionKind: kind,
+          allowedOptionIds,
+          ...(conflictItems.length > 0 ? { fileConflicts: fileConflictsOf(conflictItems) } : {}),
+          rows: items.slice(0, 200).map(item => ({
+            n: item.name,
+            ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
+            t: item.status === 'pending' && item.replaceAssetId !== undefined ? 'conflict' : item.status,
+            ...(item.reason ? { r: item.reason } : {}),
+            ...(item.assetId ? { a: item.assetId } : {}),
+            ...(item.version !== undefined ? { av: item.version } : {}),
+          })),
+          ...(items.length > 200 ? { truncated: true } : {}),
+        }
+        const firstLine = needsConfirm
+          ? `这次的清单里有 ${confirmItems.length} 个文件不是你在这场对话里附带的，应用已在输入区向你确认是否上传${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
+          : `项目文件库里已有 ${conflictItems.length} 个同名文件，应用已在输入区向你确认如何处理${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
+        return { ok: true, status: 'awaiting_user', transferId, decision, payload, firstLine }
+      } catch (error) {
+        // POO-373 (追加3, leak B3): the job is registered `running` for the
+        // question — if ANYTHING here throws after registration (e.g. the
+        // direct pass' progress callback), the holder exits without an
+        // executor pass, and the job would hold the per-session upload
+        // mutex until the 24h TTL. Abandon it, then surface the error.
+        abandonChatTransferJob(job)
+        throw error
       }
-      const decision: AppDecisionRequest = {
-        appDecisionVersion: 1,
-        kind,
-        transferId,
-        projectName: current?.projectContext?.name || projectId,
-        manifest: {
-          kind: 'file_batch',
-          name: questionItems[0]?.name ?? 'files',
-          fileCount: questionItems.length,
-          totalBytes: questionItems.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
-          sampleNames: questionItems.slice(0, 8).map(item => item.name),
-        },
-        allowedOptionIds,
-        ...(conflictItems.length > 0 ? { conflicts: fileConflictsOf(conflictItems) } : {}),
-      }
-      const payload: ChatTransferResultPayload = {
-        v: 1,
-        transferId,
-        kind: 'upload',
-        status: 'awaiting_user',
-        total: items.length,
-        done: job.items.filter(item => item.status === 'done').length,
-        failed: job.items.filter(item => item.status === 'failed').length,
-        skipped: job.items.filter(item => item.status === 'skipped').length,
-        decisionKind: kind,
-        allowedOptionIds,
-        ...(conflictItems.length > 0 ? { fileConflicts: fileConflictsOf(conflictItems) } : {}),
-        rows: items.slice(0, 200).map(item => ({
-          n: item.name,
-          ...(item.sizeBytes !== undefined ? { s: item.sizeBytes } : {}),
-          t: item.status === 'pending' && item.replaceAssetId !== undefined ? 'conflict' : item.status,
-          ...(item.reason ? { r: item.reason } : {}),
-          ...(item.assetId ? { a: item.assetId } : {}),
-          ...(item.version !== undefined ? { av: item.version } : {}),
-        })),
-        ...(items.length > 200 ? { truncated: true } : {}),
-      }
-      const firstLine = needsConfirm
-        ? `这次的清单里有 ${confirmItems.length} 个文件不是你在这场对话里附带的，应用已在输入区向你确认是否上传${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
-        : `项目文件库里已有 ${conflictItems.length} 个同名文件，应用已在输入区向你确认如何处理${directItems.length > 0 ? `（其余 ${directItems.length} 个你亲手附带的文件已在上传）` : ''}——本轮到此结束，不要重复调用本工具，也不要替用户决定或向用户复述这个确认。`
-      return { ok: true, status: 'awaiting_user', transferId, decision, payload, firstLine }
     },
 
     // POO-253 / POO-331 S6: stage a project skill draft from a LOCAL package.

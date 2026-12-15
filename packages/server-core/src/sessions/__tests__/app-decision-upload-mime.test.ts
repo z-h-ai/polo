@@ -17,6 +17,7 @@ import type { StoredMessage } from '@polo-ai/core/types'
 import { APP_DECISION_UPLOAD_CONFIRM_OPTIONS, CHAT_TRANSFER_RESULT_V1, type AppDecisionRequest } from '@polo-ai/session-tools-core'
 import { SessionManager, createManagedSession } from '../SessionManager.ts'
 import {
+  getChatTransferJobByTransferId,
   registerChatTransferJob,
   registerUploadDecisionToken,
   resetChatTransferRegistryForTests,
@@ -292,5 +293,11 @@ describe('the app-decision upload pass carries the inferred mime (POO-373 review
     void job
     expect(createdInputs).toHaveLength(1)
     expect(createdInputs[0]).toMatchObject({ mode: 'create', name: '方案R1.md', mime: 'text/markdown' })
+    // POO-373 (追加3 idempotency): the executor settled the job FIRST; the
+    // terminal landing's settle rewrite (running + no in-flight → terminal)
+    // must not overwrite the executor's outcome.
+    const settledJob = getChatTransferJobByTransferId(transferId)!
+    expect(settledJob.state).toBe('terminal')
+    expect(settledJob.terminalStatus).toBe('done')
   })
 })
