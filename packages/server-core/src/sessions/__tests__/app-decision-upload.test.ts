@@ -38,6 +38,8 @@ import {
 } from '@polo-ai/session-tools-core'
 import { SessionManager, createManagedSession } from '../SessionManager.ts'
 import {
+  getChatTransferJobByTransferId,
+  getRunningChatTransferJobForSession,
   getUploadDecisionToken,
   registerChatTransferJob,
   registerUploadDecisionToken,
@@ -991,5 +993,114 @@ describe('POO-332 T6: the processing-status follow-up after the landing (D7 #9 /
       { v: 1, transferId: 'dt-install-1', kind: 'install', status: 'done', installed: { name: 'X', fileCount: 2 } },
     )
     expect(activeChatTransferProcessingWatchCount()).toBe(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-373 F2 — cancelling the confirm card must RELEASE the per-session
+// upload mutex. Release-attachment F2 (release-verify): a cancelled confirm
+// card left the job `running` until its registry TTL (~24h), so every later
+// upload in the session refused with `transfer_already_running`. Now the
+// undecided items are marked cancelled and — when nothing is in flight —
+// the job lands terminal right there; an in-flight (executor-owned) item
+// keeps the job running until the executor settles it.
+// ---------------------------------------------------------------------------
+
+describe('POO-373 F2: cancelling the upload question releases the session mutex', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let events: Array<Record<string, unknown>>
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-cancelmutex-'))
+    sm = new SessionManager()
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    events = []
+    ;(sm as unknown as { sendEvent: (e: unknown) => void }).sendEvent = (e: unknown) => {
+      events.push(e as Record<string, unknown>)
+    }
+    ;(sm as unknown as { sendMessage: () => Promise<void> }).sendMessage = async () => { }
+    mkdirSync(join(tmpRoot, 'project-sessions', PROJECT_ID), { recursive: true })
+  })
+
+  afterEach(() => {
+    i18n.changeLanguage('zh-Hans')
+    resetAppDecisionRegistryForTests()
+    resetChatTransferRegistryForTests()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function buildWorkspace() {
+    return { id: WORKSPACE_ID, name: 'WS', rootPath: tmpRoot, createdAt: Date.now() } as never
+  }
+
+  /** Seeds a session that already holds a LANDED upload_confirm question. */
+  async function seedConfirm(jobItems: ChatTransferItem[], manifestItems?: UploadDecisionManifestItem[]) {
+    const decision = makeDecision({
+      manifest: { kind: 'file_batch', name: '报告.md', fileCount: jobItems.length, totalBytes: 10 * jobItems.length, sampleNames: jobItems.map(i => i.name) },
+    })
+    registerTokenFor(decision, manifestItems ?? jobItems.map(item => manifestItem({ name: item.name, replaceAssetId: item.replaceAssetId, replaceExpectedRevision: item.replaceExpectedRevision })))
+    const job = makeJob(jobItems, decision.transferId)
+    const toolMsg = makeUploadToolMessage(SESSION_ID)
+    const managed = createManagedSession(
+      { id: SESSION_ID, name: 'cancel mutex session', createdAt: Date.now(), productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      buildWorkspace(),
+    )
+    managed.messages = [toolMsg] as never
+    managed.messagesLoaded = true
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SESSION_ID, managed)
+    await (sm as unknown as {
+      routeAgentAppDecisionRequested: (m: unknown, d: AppDecisionRequest, g: number) => Promise<void>
+    }).routeAgentAppDecisionRequested(managed, decision, 0)
+    const requestId = sm.getPendingQuestion(SESSION_ID)!.requestId
+    return { decision, job, toolMsg, requestId }
+  }
+
+  it('cancel: the undecided items land cancelled AND the job is released (state terminal, status cancelled)', async () => {
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, requestId } = await seedConfirm([decided])
+
+    const result = await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'cancel'))
+    expect(result).toEqual({ status: 'accepted' })
+
+    // POO-373 F2: the mutex is GONE — a later upload in this session can start.
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    const job = getChatTransferJobByTransferId(decision.transferId)!
+    expect(job.state).toBe('terminal')
+    expect(job.terminalStatus).toBe('cancelled')
+    expect(decided.status).toBe('cancelled')
+  })
+
+  it('mixed batch: the in-flight direct item is NOT cancelled and keeps the job running until the executor settles it', async () => {
+    const direct = jobItem({ name: '附带.md', status: 'done', isUserAttachment: true, assetId: 'as-direct', version: 1 })
+    const inFlight = jobItem({ name: '在传.md', status: 'uploading', isUserAttachment: true })
+    const decided = jobItem({ name: '报告.md' })
+    const { requestId } = await seedConfirm([direct, inFlight, decided])
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'cancel'))
+
+    // The executor-owned item keeps running and is untouched by the cancel;
+    // the undecided item is cancelled; the job is STILL running (the
+    // executor lands its terminal state).
+    expect(inFlight.status).toBe('uploading')
+    expect(decided.status).toBe('cancelled')
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).not.toBeNull()
+    expect(direct.status).toBe('done')
+  })
+
+  it('mixed batch settled: with an already-uploaded direct item the released job lands partial', async () => {
+    const direct = jobItem({ name: '附带.md', status: 'done', isUserAttachment: true, assetId: 'as-direct', version: 1 })
+    const decided = jobItem({ name: '报告.md' })
+    const { decision, requestId } = await seedConfirm([direct, decided])
+
+    await sm.respondToQuestion(SESSION_ID, answerOf(requestId, 'cancel'))
+
+    expect(getRunningChatTransferJobForSession(SESSION_ID)).toBeNull()
+    const job = getChatTransferJobByTransferId(decision.transferId)!
+    expect(job.state).toBe('terminal')
+    // The P5 direct item's success makes the settled job partial (executor's
+    // cancel landing semantics).
+    expect(job.terminalStatus).toBe('partial')
   })
 })

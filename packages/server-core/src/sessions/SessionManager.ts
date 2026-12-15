@@ -49,7 +49,7 @@ import {
   CHAT_TRANSFER_REGISTRATION_TTL_MS,
   type UploadDecisionToken,
 } from '../project-context/chat-transfer-registry'
-import { runChatTransferJob, type ChatTransferRunHooks } from '../project-context/chat-transfer-upload'
+import { runChatTransferJob, settledJobTerminalStatus, type ChatTransferRunHooks } from '../project-context/chat-transfer-upload'
 // POO-332 T6: the processing-status follow-up module (D7 #9 / P17) + the SAME
 // pc:getAsset service call the files page's poll rides (never a copy).
 import {
@@ -14103,17 +14103,30 @@ export class SessionManager implements ISessionManager {
    * `cancelled` inside the SAME commit as the marker rewrite — the direct
    * (P5) items already settled during the facade's in-turn pass, so every
    * still-`pending` item in the job is exactly a question item that will
-   * never run.
+   * never run. Items still `uploading` are NOT touched: an executor owns
+   * them, and POO-373 F2 below leaves the job to that executor when one is.
+   *
+   * POO-373 F2: with nothing left in flight (no `pending`/`uploading` item),
+   * the job is finished right here — it would otherwise sit `running` until
+   * its registry TTL and hold the per-session upload mutex (~24h), making
+   * every later upload in the session refuse with `transfer_already_running`.
+   * The terminal status mirrors the executor's cancel landing via
+   * {@link settledJobTerminalStatus}: an already-uploaded direct item makes
+   * it `partial`, otherwise `cancelled`.
    */
   private cancelUndecidedUploadItems(transferId: string): void {
     const job = getChatTransferJobByTransferId(transferId)
     if (!job) return
     for (const item of job.items) {
-      if (item.status === 'pending' || item.status === 'uploading') {
+      if (item.status === 'pending') {
         item.status = 'cancelled'
         item.reason = undefined
         item.sentBytes = undefined
       }
+    }
+    if (!job.items.some(item => item.status === 'pending' || item.status === 'uploading')) {
+      job.state = 'terminal'
+      job.terminalStatus = settledJobTerminalStatus(job)
     }
   }
 

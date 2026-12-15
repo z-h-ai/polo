@@ -131,6 +131,18 @@ export function terminalStatusOf(job: ChatTransferJob): 'done' | 'partial' | 'fa
   return 'done'
 }
 
+/**
+ * POO-373 F2: the terminal status a job lands with when the executor is NOT
+ * the one finishing it — the question was cancelled and its undecided items
+ * were marked out-of-band (any already-uploaded P5 direct item makes the
+ * settled job partial, otherwise it is simply cancelled). Deliberately NOT
+ * {@link terminalStatusOf}: that one answers `done` for a pass with no
+ * failures, which a CANCELLED question never is.
+ */
+export function settledJobTerminalStatus(job: ChatTransferJob): 'partial' | 'cancelled' {
+  return job.items.some(item => item.status === 'done') ? 'partial' : 'cancelled'
+}
+
 /** Builds the terminal CHAT_TRANSFER_RESULT_V1 payload for a job. */
 export function buildUploadResultPayload(
   job: ChatTransferJob,
