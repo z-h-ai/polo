@@ -4040,11 +4040,20 @@ export class PiAgent extends BaseAgent {
       }
 
       // Build context parts using centralized PromptBuilder
+      // POO-380: both <session_state> folder paths follow the session's ACTUAL
+      // store directory (resolveSessionDir()) — a project session's legacy
+      // `{workspace}/sessions/{id}` layout doesn't exist, and an unoverridden
+      // dataFolderPath used to send the model there. Without a store dir the
+      // legacy composition is byte-for-byte unchanged.
+      const sessionDir = this.resolveSessionDir();
       const contextParts = this.promptBuilder.buildContextParts(
         {
-          plansFolderPath: this.resolveSessionDir()
-            ? join(this.resolveSessionDir()!, 'plans')
+          plansFolderPath: sessionDir
+            ? join(sessionDir, 'plans')
             : this.sessionStorage.getPlansPath(this.config.workspace.rootPath, this._sessionId),
+          dataFolderPath: sessionDir
+            ? join(sessionDir, 'data')
+            : this.sessionStorage.getDataPath(this.config.workspace.rootPath, this._sessionId),
         },
         sourceContext,
         stablePrefix ? { datePrecision: 'day' } : undefined

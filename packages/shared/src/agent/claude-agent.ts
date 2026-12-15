@@ -605,6 +605,26 @@ export class ClaudeAgent extends BaseAgent {
     return this.config.workspace.rootPath;
   }
 
+  /**
+   * POO-380: the <session_state> plans/data folder paths follow the session's
+   * ACTUAL store directory (resolveSessionDir()) — a project session's legacy
+   * `{workspace}/sessions/{id}` layout doesn't exist, and pointing the model
+   * there wastes the turn. Without a store dir the legacy composition is
+   * byte-for-byte unchanged. Both prompt builders (buildTextPrompt /
+   * buildSDKUserMessage) share this so the two ports never drift.
+   */
+  private sessionStateFolderPaths(): { plansFolderPath: string; dataFolderPath: string } {
+    const sessionDir = this.resolveSessionDir();
+    return {
+      plansFolderPath: sessionDir
+        ? joinPath(sessionDir, 'plans')
+        : this.sessionStorage.getPlansPath(this.workspaceRootPath, this.modeSessionId),
+      dataFolderPath: sessionDir
+        ? joinPath(sessionDir, 'data')
+        : this.sessionStorage.getDataPath(this.workspaceRootPath, this.modeSessionId),
+    };
+  }
+
   private getInvocationDefaultOptions(): Partial<Options> {
     const credentialIsolation = this.sessionStorage.owner === 'cli';
     const privateHome = credentialIsolation
@@ -2758,7 +2778,7 @@ This is a branched conversation. All prior messages in this conversation are par
       `modeVersion=${textPromptDiagnostics.modeVersion} changedBy=${textPromptDiagnostics.lastChangedBy} changedAt=${textPromptDiagnostics.lastChangedAt}`
     )
     const contextParts = this.promptBuilder.buildContextParts(
-      { plansFolderPath: this.sessionStorage.getPlansPath(this.workspaceRootPath, this.modeSessionId) },
+      this.sessionStateFolderPaths(),
       this.sourceManager.formatSourceState()
     );
 
@@ -2805,7 +2825,7 @@ This is a branched conversation. All prior messages in this conversation are par
       `modeVersion=${sdkPromptDiagnostics.modeVersion} changedBy=${sdkPromptDiagnostics.lastChangedBy} changedAt=${sdkPromptDiagnostics.lastChangedAt}`
     )
     const contextParts = this.promptBuilder.buildContextParts(
-      { plansFolderPath: this.sessionStorage.getPlansPath(this.workspaceRootPath, this.modeSessionId) },
+      this.sessionStateFolderPaths(),
       this.sourceManager.formatSourceState()
     );
 
