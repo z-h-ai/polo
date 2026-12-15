@@ -62,7 +62,7 @@ share-q / toggles 的本轮回答为空就记 0 字（`NO_REPLY_TEXT`），不�
 | `converse` | `--instance <N>`；`--instance-root <目录>`；`--evidence-dir <E>`（都必填）；`--project-id <编号>`（必填，企业验收项目）；`--label <运行标号>`（可选，conclude 用它核对各阶段同轮）；`--only named-skill`（可选，只补跑这一步；`--label` 必须与已有 summary.json 的 run_label 完全一致，否则连接前就按用法错误退出 2；其它值直接用法错误） | 连接后先落一份 `status: "running"` 的 summary（上一轮的 summary 不会在新标签下留存；异常中止记 `error_step`/`error_message`）→ 开跑前核对两个设置开关为开（核对不了如实记录；确认关且拨不回开 → 环境错误中止）→ 进项目 → 「新建会话」→ 依次发 7 步消息（每轮 5 分钟上限、每轮只发一次、失败不重试）：① card 三按钮界面卡片 ② app1 加法计算器（顺带读对话页「画布」事实 `chat_canvas`，APPNAME-01 用）③ app2 摄氏转华氏 ④ share-q 问分享（只认本轮新增回答，空则记 `NO_REPLY_TEXT`）⑤ big-table 25 行表（datatable 块 vs 新应用，只数本轮新增）⑥ card-click 点回第一张卡片的首个按钮（**不代发**：按钮没把提示词发出去就是 `CLICK_DID_NOT_SEND` 并记录 `composer_after_click`；本轮同样做环境信号汇总并按时间窗归属本回合记录（N15/R3），聊天主窗格读数失败记 `CHAT_PANE_READ_FAILED`——消息计数不可信，不判产品失败码（R4））⑦ named-skill 再开一条会话点名 `[skill:polo-create-app]`。每步结束即写 `<E>/converse/<步骤>/result.json`（带 `schema_version:2` 与 `thread_text_tail`）并刷新 `<E>/converse/summary.json`；熔断规则：某步轮次超时、环境受阻（统一口径：命中信号且本回合无真实回答）、聊天主窗格读数失败（`CHAT_PANE_READ_FAILED`）或连续两步未过，即熔断后续计费步骤，任何一步抛错也把已完成部分落盘 | 0 全过；1 有步骤未过或熔断；2 用法 |
 | `evidence` | `--instance`；`--instance-root`；`--evidence-dir <E>`；`--session <id>`（必填）；`--session2 <id>`（可选，点名技能的会话）；`--label`（可选） | 不发消息。在实例目录定位会话日志（`config/workspaces/<工作区>/project-sessions/<项目>/sessions/<id>/session.jsonl` 与会话目录里 `.pi-sessions/` 的 Pi 转录），解析每轮工具名序列（`per_turn_tools`，conclude 拿它核对 APPSKILL-04 的工具契约）与关键参数、技能发现块（是否列出 polo-create-app、source、readPath、是否内联正文）、技能先读后建的位置（isError 的读取不算）、大表轮是否调了 generate_app。状态：`ok` / `not_applicable_on_this_build`（仅当发现块找到但未列出该技能）/ `not_run`（发现块没找到或日志缺失或日志 0 轮 `session_log_empty`）/ `parse_error`；非 ok 一律退出非 0。写 `<E>/evidence/result.json` | 0 且仅 status=ok；1 其它状态；2 用法 |
 | `toggles` | `--instance`；`--instance-root`；`--evidence-dir <E>`；`--project-id`（必填）；`--label`（可选） | 打开 设置→工具页（TabShell 监听 `polo-ai-global-settings` 事件带 `subpage: 'tools'`，与 ⌘, 同路；账号菜单打开的只有 Polo scope），截图并记录两个开关行标签（内联卡片「交互式界面卡片」、应用开关旧「画布应用」新「在对话中创建应用」）→ 关内联卡片开关：项目新建会话要三按钮卡片，断言没有卡片且本轮确有新增回复 → 拨回 ON → 关应用开关：新会话要计算器应用（稳定版卡片读数），断言没有应用卡片 → 拨回 ON。等待轮次时每 ~2 秒轮询 request_user_input 待答卡片：出现就记录卡片事实并经跳过控件（「暂不回答」等，绝不代选选项）关闭后提前收工，不等满 5 分钟；关闭核对必须真的读到窗格，带 `read_error` 的读数不算「已关闭」（N12）。每步都从该轮会话日志读工具序列（`turn_tools`）并记 `fallback_form`（markdown / generate_app / render_ui / request_user_input / none；工具被调时 form 以工具名为准，另记 `tool_called_while_disabled`）；每轮做环境信号汇总并按统一口径记 `env_blocked`（命中信号且无真实回答），窗格/按钮读数失败记 `CHAT_PANE_READ_FAILED`。**第一回合受阻（环境/轮次失败/超时/读数失败）→ 第二回合不跑**（N21：`app_off` 按未跑记录并继承受阻码，不烧计费轮次）。拨动不到位按环境错误中止；恢复失败独立退出码 3；SIGINT 先恢复再退出。写 `<E>/toggles/result.json` + 截图 | 0 全过；1 未过或环境错误；3 恢复失败；2 用法 |
-| `home-scan` | `--instance`；`--instance-root`；`--evidence-dir <E>`（必填）；`--label`（可选） | 只读：回首页（项目页签先点 `project-home-button`）截图，记录应用分区标题（`home-apps-title`，实测「空间应用」；`home-directory-title` 是页面 h1「首页」）、「我的应用」标题/副标题/计数/卡片数与 `document.body.innerText` 里「画布」出现事实；再进 设置→工具页 截图记录同一事实（读失败记 `settings_tools: null` + `read_error`，conclude 按 not_run 处理，不再当成「没出现」）。写 `<E>/home-scan/result.json` | 0 写出；1/2 同上 |
+| `home-scan` | `--instance`；`--instance-root`；`--evidence-dir <E>`（必填）；`--label`（可选） | 只读：回首页（顶栏常驻，POO-393 U1 起一律点 `topbar-home-tab`）截图，记录应用分区标题（`home-apps-title`，实测「空间应用」；`home-directory-title` 是页面 h1「首页」）、「我的应用」标题/副标题/计数/卡片数与 `document.body.innerText` 里「画布」出现事实；再进 设置→工具页 截图记录同一事实（读失败记 `settings_tools: null` + `read_error`，conclude 按 not_run 处理，不再当成「没出现」）。写 `<E>/home-scan/result.json` | 0 写出；1/2 同上 |
 | `restart` | `--instance`；`--instance-root`；`--new-port <P>`（必填） | 保留实例目录与登录态的重启：**先核对归属**——带本实例 marker 的客户端形态进程里必须有 `pid === session.pid`（或该 pid 活着且命令行带 marker），否则 `RESTART_INSTANCE_NOT_RUNNING`、什么都不动（防止 session.json 过期时退出现在占用端口的别人的客户端）→ 核对 Electron 二进制存在（缺则 `ELECTRON_MISSING`，不退出）→ 预检 `--new-port` 空闲（被占用直接失败、什么都不动）→ CDP `menuQuit` 干净退出 → 等进程消失（只认客户端形态、命令行以 marker 结尾的进程）→ 同一套隔离环境原地拉起 → 从本次拉起的 stderr 增量里核对 `DevTools listening on ws://127.0.0.1:<P>/` 确认端口归属（约 200 秒窗）→ 才更新 `<实例目录>/session.json`（0600）。期间 SIGINT/SIGTERM 只终止本次拉起的子进程；旧实例已退出而拉起失败时把 session.json 改名为 `session.json.restart-failed` 并把原因写入 `run/restart-failure.json`。stdout 是 `{ ok, pid, debug_port, cdp_ws_url }` | 0 成功；1 失败（含端口被占用、实例不在跑）；2 用法 |
 | `conclude` | `--evidence-dir <E>`（必填） | 输入核对（纯函数在 lib、单测覆盖，全部通过才产结论）：各阶段 run_label 齐全（缺 → `LABEL_MISSING`）且一致（不一致 → `LABEL_MISMATCH`）；各阶段 repo_head 一致（→ `REPO_HEAD_MISMATCH`）；evidence 的 session_id/session2_id 必须等于 converse summary 的 session1_id/session2_id（→ `CONCLUDE_INPUTS_MISMATCH`）；evidence 生成时间不得早于 converse 结束时间（→ `EVIDENCE_STALE`）；toggles/home-scan 时间戳早于 converse 结束、或时间戳缺失/不可解析 → 一律 `STAGE_STALE` 拒绝（N21：核对不了的新鲜度等于没有新鲜度，不静默放行）。四阶段落盘 JSON 先过只读投影（lib 的 `projectConcludeInputs`：schema_version 旧版阶段名单 + 步骤级环境字段透传）。然后按 `cases/apps-refactor.json` 的 33 个场景逐一给 `passed / failed / not_run / not_applicable_on_this_build`（判定规则在 lib 的 `judgeScenario`：只有正向证据才 passed；超时/限流/没跑/证据缺失 → not_run；`schema_version !== 2` 的旧版阶段证据按 not_run 拒绝并写明需重跑），写 `<E>/ui-conclusions.json`（`schema_version: 2`）。阶段缺失按该阶段场景 not_run 处理 | 0 写出；1 用例文件不合规 / 任一输入核对失败；2 用法 |
 
@@ -187,7 +187,7 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts conclude   --evidence
   是 **Polo scope**（提交空间下没有 assistant 捷径行，POO-205 C4）；**工具页要用
   `polo-ai-global-settings` 事件带 `subpage: 'tools'` 打开**（与 ⌘, 同路）；开关行是
   `[data-layout="settings-row"]` + 行内 `[role="switch"]`；收起 `global-settings-back`。
-- 项目页签没有顶栏首页页签（frameless），回首页用 `[data-testid="project-home-button"]`
+- POO-393 U1 起顶栏常驻（项目页签也有标签条），回首页一律用 `[data-testid="topbar-home-tab"]`（已退役的左上角 `project-home-button` 不再存在）
   （角落返回首页）；项目卡片 `[data-testid="home-project-card"][data-product-space-id=…]`。
 - 会话落盘：`<实例目录>/config/workspaces/my-workspace/project-sessions/<项目 id>/sessions/<会话 id>/session.jsonl`
   （首行头，之后每行一条记录；记录带 `type` 字段 **不是 `role`**；工具记录的
@@ -1024,10 +1024,9 @@ bun apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.ts conclude-tabs --
   「保存应用失败。」「当前没有可保存的空间。」）不是成功证据——此前「有任何提示就算
   成功」会把失败当成成功。提示统一先取基线再做差（`waitToasts` 的 baseline 参数）：
   只认点击后新出现的提示，上一步残留的提示不算本步证据。
-- 项目页签下顶栏整个不渲染（POO-249 免顶栏设计，不是缺陷）：需要顶栏（首页记录、
-  退出登录、空间切换记录）时先点项目头部的「返回首页」离开项目（`planHomeNavigation`
-  按读数决策、`ensureTopbarForAccountMenu` 带重试），不再回退进会话视图——那会切回
-  项目页签，顶栏只会再次消失。
+- POO-393 U1 起顶栏常驻（POO-249 免顶栏设计连同左上角「返回首页」一并退役）：首页记录、
+  退出登录、空间切换记录直接读顶栏（`ensureTopbarForAccountMenu` 只剩就绪等待；
+  免顶栏时代的 `planHomeNavigation` 分流函数已删）。
 - restore 与 teardown-check 会重启实例 / 改登录态：restore 用保留实例目录的重启
   （menuQuit → 原地拉起，session.json 更新）；teardown-check 之后实例应仍处于
   登录态。重启后若回登录界面，先 login.ts 再继续断言（`relogin_required` 入档）。
@@ -1088,7 +1087,7 @@ bun test apps/electron/e2e/live-admin/journeys/apps-refactor-tabs.test.ts
 各自对基线：左键减小 = W1 < W0、右键增大 = W2 > W1，含左键被忽略/反向负例）、
 「保存到本机」成功证据（`pinnedAppId` / `judgeSaveDevice`：应用页签为当前页签才算
 证据，页签存在但不在前台不算）、「保存到空间」同一规则（`judgeSaveSpace`，失败文案
-负例）、提示做差（`freshToasts`）、回首页路径选择（`planHomeNavigation`）、顶层页签
+负例）、提示做差（`freshToasts`）、顶层页签
 按 id 选择器（`topTabSelectorById`）、主窗口正向识别（cdp.ts 的 `pickMainWindowTarget`：
 「Polo AI」优先、无标题页只在无别的选择时兜底）、卡片容器/直点兜底表达式契约
 （`cardContainerFinderJs` / `directCardClickExpression`：过滤 disabled 与零矩形）、

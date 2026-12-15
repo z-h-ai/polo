@@ -15,11 +15,13 @@
  * reach its premise is a `setupFailed` capture (caught by no-setup-failures),
  * never a skip.
  *
- * POO-269 U8-G: the readiness probe accepts the frameless project tab shell
- * root as well as the TopBar (POO-249 unit 3 c344f51c7). `three-tabs`/
- * `three-tabs-hover` return Home through the production corner 返回首页按钮
- * (project-home-button, POO-301: fixed in the leftmost visible column's
- * header). `list-overlay` opens
+ * POO-269 U8-G: the readiness probe accepts the project tab through the
+ * documentElement `data-active-tab` marker. POO-393 U1: the POO-249 frameless
+ * project workspace is retired — the TopBar (and its tab strip) is permanent,
+ * so `three-tabs`/`three-tabs-hover` return Home through the production Home
+ * tab in the strip (topbar-home-tab) and the premise probe reads
+ * `data-active-tab="project"` instead of the retired
+ * `data-project-frameless` root marker. `list-overlay` opens
  * the floating overlay through the PROJ-UI-09 left-edge hover trigger (the
  * PROJ-UI-10 toggle click now restores the permanent column). `focus-mode`
  * retirement is MEASURED from the DOM (both markers absent → retired; either
@@ -503,11 +505,9 @@ const TEXT_PROBE = `(() => {
       ?? content.querySelector('h1, h2, h3, [data-testid*="title"]')
     if (cand) contentHeaderTitle = ((cand.innerText || '').trim().split('\\n')[0] || '').slice(0, 80) || null
   }
-  // 2. active tab label in the workbench bar. POO-269 U8-G: since POO-249
-  //    unit 3 (c344f51c7) the frameless PROJECT tab renders no TopBar, so on
-  //    project-tab scenes this reads null — kept as an honest null on purpose
-  //    (no synthetic bar node); it reads a real label only on the Home tab,
-  //    which keeps the bar.
+  // 2. active tab label in the workbench bar. POO-393 U1: the TopBar is
+  //    PERMANENT again (the POO-249 frameless project tab is retired), so this
+  //    reads a real label on every tab — project scenes included.
   let topbarActiveTab = null
   const nav = document.querySelector('[data-testid="app-topbar"] nav')
   if (nav) {
@@ -548,9 +548,8 @@ const MEASURE_PROBE = `(() => {
     return { top: round(r.top), left: round(r.left), width: round(r.width), height: round(r.height), bottom: round(r.bottom), right: round(r.right), display: cs.display }
   }
   const viewport = { innerWidth: window.innerWidth, innerHeight: window.innerHeight, devicePixelRatio: window.devicePixelRatio }
-  // POO-269 U8-G: null on frameless project tabs — POO-249 unit 3 (c344f51c7)
-  // removed the TopBar from project tabs (TabShell.tsx hideProjectTopBar);
-  // populated only on the Home tab. Kept honest, no synthetic node fabricated.
+  // POO-393 U1: the TopBar is permanent on every tab (the POO-249 frameless
+  // project tab is retired), so this rect is populated on project scenes too.
   const topbar = rectOf(document.querySelector('[data-testid="app-topbar"]'))
   const chatColumn = rectOf(document.querySelector('[data-panel-role="content"]'))
   const navigator = rectOf(document.querySelector('[data-panel-role="navigator"]'))
@@ -790,16 +789,11 @@ async function loadPage(search: string) {
 }
 
 async function ensureAppReady(entryMode = false) {
-  // POO-269 U8-G: since POO-249 unit 3 (c344f51c7) the ACTIVE PROJECT tab is
-  // frameless — TabShell renders NO TopBar there (TabShell.tsx:78,279) and
-  // stamps `data-project-frameless="true"` on the shell root instead
-  // (TabShell.tsx:272, rendered only after the hydration gate). Accept EITHER
-  // readiness marker (app-topbar, TopBar.tsx:294 — OR the frameless shell
-  // root) together with the content panel, so the probe is neutral across the
-  // pre- and post-frameless trees; `runAcceptance()` never consults this
-  // probe.
-  const ok = await waitForDom('app mounted', domHas(`(document.querySelector('[data-testid="app-topbar"]') || document.querySelector('[data-project-frameless="true"]')) && document.querySelector('[data-panel-role="content"]')`), 25_000)
-  if (!ok) throw new Error('harness host did not mount (topbar/frameless shell or content missing)')
+  // POO-393 U1: the TopBar is PERMANENT on every tab (the POO-249 frameless
+  // project tab is retired), so the readiness marker is app-topbar plus the
+  // content panel; `runAcceptance()` never consults this probe.
+  const ok = await waitForDom('app mounted', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-panel-role="content"]')`), 25_000)
+  if (!ok) throw new Error('harness host did not mount (topbar or content missing)')
   // POO-240 U5: first-entry loads start on the Home tab (no auto-opened
   // evidence session) — wait for the home surface and skip the legacy
   // trailing settle (the 首屏 shot must stay first-screen). Legacy loads keep
@@ -809,12 +803,12 @@ async function ensureAppReady(entryMode = false) {
   // context supplies `onOpenCreateProject` (HomePage.tsx:1425), which the
   // harness fixture never does, so it NEVER appears in this fixture space:
   // every home-resident entry scenario waited out the full 15s (four WARNs
-  // per run), and the landing scenarios' 首屏 only fired after the frameless
-  // shell had already landed — the transition was never in frame. Wait for
-  // the home projects SECTION instead (it mounts with the loading skeleton)
-  // or the already-landed frameless shell.
+  // per run), and the landing scenarios' 首屏 only fired after the shell had
+  // already landed — the transition was never in frame. Wait for the home
+  // projects SECTION instead (it mounts with the loading skeleton) or the
+  // already-landed project shell.
   if (entryMode) {
-    const home = await waitForDom('home surface rendered', domHas(`document.querySelector('[data-testid="home-projects"]') || document.querySelector('[data-project-frameless="true"]')`), 15_000)
+    const home = await waitForDom('home surface rendered', domHas(`document.querySelector('[data-testid="home-projects"]') || document.documentElement.dataset.activeTab === 'project'`), 15_000)
     if (!home) console.warn('[poo221] WARN home surface not detected in entry mode')
     return
   }
@@ -1183,42 +1177,41 @@ async function stateThreeTabsDefault(viewportId: string) {
   // surface, so the visible strip after openTabs() is the three project tabs
   // (the old `>= 4` assumed a Polo tab in the strip and never hit, on the
   // baseline tree too).
-  // POO-269 U8-G (review A): openTabs() leaves the LAST project tab active,
-  // and since POO-249 unit 3 (c344f51c7) an active project tab is frameless —
-  // no app-topbar strip exists there. The production way back to Home is the
-  // corner 返回首页按钮: project-home-button (POO-301 — fixed in the leftmost
-  // visible column's header; clicking calls activateHome(), which touches
-  // only activeTabId, so the strip KEEPS its three project tabs). Home keeps
-  // the TopBar, so the SAME assertion object (app-topbar nav > div >= 3) is
-  // measurable. (⌘1/⌘T would be shadowed here anyway: the ActionRegistry's
-  // capture-phase hotkey handler answers mod+1 as nav.focusSidebar and mod+t
-  // as app.newChatInPanel before TabShell's bubble-phase handler runs —
-  // existing product behavior, recorded here so nobody re-introduces the
-  // shortcut path believing it drives Home.)
+  // POO-269 U8-G (review A): openTabs() leaves the LAST project tab active.
+  // POO-393 U1: the TopBar (and its tab strip) is PERMANENT again, so the
+  // production way back to Home is the strip's own Home tab (topbar-home-tab;
+  // clicking it calls activateHome(), which touches only activeTabId, so the
+  // strip KEEPS its three project tabs). The SAME assertion object (app-topbar
+  // nav > div >= 3) is measurable. (⌘1/⌘T would be shadowed here anyway: the
+  // ActionRegistry's capture-phase hotkey handler answers mod+1 as
+  // nav.focusSidebar and mod+t as app.newChatInPanel before TabShell's
+  // bubble-phase handler runs — existing product behavior, recorded here so
+  // nobody re-introduces the shortcut path believing it drives Home.)
   // POO-240 U5 (D12): the premise is confirmed BEFORE the way-home click —
-  // the openTabs() tab must have mounted the frameless shell root first. A
-  // missing shell OR a missing 返回首页按钮 on a mounted shell is a FAILED
-  // setup (no-setup-failures catches it) — `skipped` is reserved for trees
-  // with no entry point at all, never for a reachable premise that broke.
-  const frameless = await js<boolean>(domHas(`document.querySelector('[data-project-frameless="true"]')`))
-  if (!frameless) {
-    await capture(viewportId, 'three-tabs', { setupFailed: 'premise tab did not mount: [data-project-frameless="true"] absent after openTabs()' })
+  // the openTabs() tab must have mounted the project shell first
+  // (documentElement data-active-tab="project"). A missing premise OR a
+  // missing Home tab on a mounted shell is a FAILED setup (no-setup-failures
+  // catches it) — `skipped` is reserved for trees with no entry point at all,
+  // never for a reachable premise that broke.
+  const projectMounted = await js<boolean>(domHas(`document.documentElement.dataset.activeTab === 'project'`))
+  if (!projectMounted) {
+    await capture(viewportId, 'three-tabs', { setupFailed: 'premise tab did not mount: data-active-tab="project" absent after openTabs()' })
     return
   }
-  const clicked = await clickSelector('[data-testid="project-home-button"]')
+  const clicked = await clickSelector('[data-testid="topbar-home-tab"]')
   const opened = clicked
     ? await waitForDom('≥3 tabs in strip on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 3`), 6000)
     : false
   await delay(600)
   if (!clicked) {
-    await capture(viewportId, 'three-tabs', { setupFailed: 'project-home-button (POO-301 左上角返回首页按钮) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
+    await capture(viewportId, 'three-tabs', { setupFailed: 'topbar-home-tab not present although the project shell is mounted — no production click path back to Home' })
     return
   }
   if (!opened) {
     // The production click landed but the measured state did not materialize
     // — a FAILED setup, not a skip (review A/C: reachable premise that does
     // not materialize must be caught by no-setup-failures).
-    await capture(viewportId, 'three-tabs', { setupFailed: 'project-home-button clicked but the tab strip (app-topbar nav > div >= 3) did not surface on Home' })
+    await capture(viewportId, 'three-tabs', { setupFailed: 'topbar-home-tab clicked but the tab strip (app-topbar nav > div >= 3) did not surface on Home' })
     return
   }
   await capture(viewportId, 'three-tabs')
@@ -1226,28 +1219,28 @@ async function stateThreeTabsDefault(viewportId: string) {
 
 async function stateThreeTabsHover(viewportId: string) {
   // POO-269 U8-G (review A): same Home premise as three-tabs — the strip is
-  // measured on the Home tab (frameless project tabs render no TopBar since
-  // POO-249 unit 3 c344f51c7). openTabs() is idempotent (open-or-focus); the
-  // corner 返回首页按钮 re-homes without touching the strip.
+  // measured on the Home tab. openTabs() is idempotent (open-or-focus); the
+  // strip's Home tab re-homes without touching the strip (POO-393 U1: the
+  // TopBar is permanent, so the strip is reachable from the project tab too).
   await js<boolean>('window.__poo221.openTabs()')
   // POO-240 U5 (D12): same premise discipline as three-tabs — confirm the
-  // frameless shell root first; any broken premise is a setupFailed capture,
+  // project shell first; any broken premise is a setupFailed capture,
   // not a skip.
-  const frameless = await js<boolean>(domHas(`document.querySelector('[data-project-frameless="true"]')`))
-  if (!frameless) {
-    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'premise tab did not mount: [data-project-frameless="true"] absent after openTabs()' })
+  const projectMounted = await js<boolean>(domHas(`document.documentElement.dataset.activeTab === 'project'`))
+  if (!projectMounted) {
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'premise tab did not mount: data-active-tab="project" absent after openTabs()' })
     return
   }
-  const clicked = await clickSelector('[data-testid="project-home-button"]')
+  const clicked = await clickSelector('[data-testid="topbar-home-tab"]')
   const stripReady = clicked
     ? await waitForDom('tab strip present on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 1`), 6000)
     : false
   if (!clicked) {
-    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-home-button (POO-301 左上角返回首页按钮) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'topbar-home-tab not present although the project shell is mounted — no production click path back to Home' })
     return
   }
   if (!stripReady) {
-    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-home-button clicked but the topbar tab strip did not surface on Home' })
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'topbar-home-tab clicked but the topbar tab strip did not surface on Home' })
     return
   }
   const target = await js<{ x: number; y: number; title: string } | null>(`(() => {
@@ -1320,11 +1313,11 @@ async function stateFocusMode(viewportId: string) {
 
 /* ── POO-240 U5 first-entry states ──────────────────────────────────────── */
 
-/** First-entry DOM probe (POO-240 U5 B.3): frameless/topbar faces, tab strip
+/** First-entry DOM probe (POO-240 U5 B.3): project/topbar faces, tab strip
  * listing, home project-area markers, dialog/alert nodes, and the flash
  * recorder (home-project-empty appearances, B.4). */
 const FIRST_ENTRY_PROBE = `(() => {
-  const frameless = Boolean(document.querySelector('[data-project-frameless="true"]'))
+  const projectTab = document.documentElement.dataset.activeTab === 'project'
   const topbar = document.querySelector('[data-testid="app-topbar"]')
   const strip = topbar ? [...topbar.querySelectorAll('nav > div')].map((el) => ({
     title: ((el.innerText || '').trim().split('\\n')[0] || '').slice(0, 30),
@@ -1377,11 +1370,11 @@ const FIRST_ENTRY_PROBE = `(() => {
     const atom = b && b.defaultProjectEntryStateAtom
     if (store && atom) entryAtom = store.get(atom)
   } catch { entryAtom = { error: 'probe read failed' } }
-  return { frameless, hasTopbar: Boolean(topbar), strip, markers, conversationFace, dialogHits, dialogs, contentTitle, composer, entryAtom, flash: window.__poo221Flash ?? null }
+  return { projectTab, hasTopbar: Boolean(topbar), strip, markers, conversationFace, dialogHits, dialogs, contentTitle, composer, entryAtom, flash: window.__poo221Flash ?? null }
 })()`
 
 interface FirstEntryProbe {
-  frameless: boolean
+  projectTab: boolean
   hasTopbar: boolean
   strip: Array<{ title: string; active: boolean }>
   markers: { homeProjects: boolean; homeProjectLoading: boolean; homeProjectEmpty: boolean; homeProjectCreate: boolean; homeProjectError: boolean; homeProjectCards: number; firstCardTitle: string | null }
@@ -1429,12 +1422,13 @@ function firstEntryFixtureRecord(probe: FirstEntryProbe): FirstEntryFixtureRecor
 }
 
 /** The premise each scenario waits for after the page load: the `created`
- * scenarios land the frameless default-project tab; every home-resident
- * scenario waits out the pending skeleton until the empty face or cards
- * render. */
+ * scenarios land the default-project tab (POO-393 U1: probed through the
+ * documentElement `data-active-tab` marker — the retired frameless root
+ * marker is gone); every home-resident scenario waits out the pending
+ * skeleton until the empty face or cards render. */
 function firstEntrySettledProbe(scenario: EntryScenario): string {
   if (scenario === 'first-entry-new' || scenario === 'first-entry-restart-first') {
-    return domHas(`document.querySelector('[data-project-frameless="true"]')`)
+    return domHas(`document.documentElement.dataset.activeTab === 'project'`)
   }
   return domHas(`!document.querySelector('[data-testid="home-project-loading"]') && (Boolean(document.querySelector('[data-testid="home-project-empty"]')) || document.querySelectorAll('[data-testid="home-project-card"]').length > 0)`)
 }
@@ -1461,18 +1455,19 @@ async function stateFirstEntry(viewportId: string, state: string, scenario: Entr
   const settled = await waitForDom(`${state} settled`, firstEntrySettledProbe(scenario), 15_000)
   if (!settled) console.warn(`[poo221] WARN ${state}: entry decision did not settle (probe timeout)`)
   await capture(viewportId, `${state}-settled`, undefined, { probeAfterShot: readFirstEntryProbe })
-  // 3. landing scenarios only: back through the production corner 返回首页按钮
-  //    to evidence the tab strip (项目页签) and the home project area with the
-  //    default project card. (The restart-first leg skips the detour: the
-  //    leg must leave the landing snapshot + localStorage untouched for the
-  //    reentry leg.)
+  // 3. landing scenarios only: back through the production strip Home tab
+  //    (POO-393 U1: the TopBar is permanent, so the strip — with topbar-home-tab
+  //    — is reachable from the landed project tab) to evidence the tab strip
+  //    (项目页签) and the home project area with the default project card. (The
+  //    restart-first leg skips the detour: the leg must leave the landing
+  //    snapshot + localStorage untouched for the reentry leg.)
   if (landsProject && scenario !== 'first-entry-restart-first') {
-    const clicked = await clickSelector('[data-testid="project-home-button"]')
+    const clicked = await clickSelector('[data-testid="topbar-home-tab"]')
     if (!clicked) {
       // POO-240 U5 review (item 7.4) + follow-up (review-2 item 1): the return
-      // path was not driven because the corner 返回首页按钮 is not on screen —
-      // the entry did not LAND a project tab in this phase (the baseline tree
-      // HAS the button: the before-phase three-tabs state clicks it). That is
+      // path was not driven because the strip's Home tab is not on screen —
+      // the entry did not LAND a project tab in this phase (the TopBar would
+      // carry the strip: the before-phase three-tabs state clicks it). That is
       // the file-header `skipped` classification (no entry point on this
       // tree/phase), recorded via recordStateUnavailable like the other
       // no-premise states: no PNG, not evaluated, and the log line reads
@@ -1481,10 +1476,10 @@ async function stateFirstEntry(viewportId: string, state: string, scenario: Entr
       // definition and logged as FAIL. Note: on the after tree a skipped
       // record here still reddens acceptance (home-return-clean needs the
       // capture), which is the intended verdict for a missing detour.
-      await recordStateUnavailable(viewportId, `${state}-home-return`, 'skipped: 返回首页按钮 (project-home-button) not on screen — the entry did not land a project tab in this phase, so no corner return button exists to click (the button itself is on this tree: before-phase three-tabs drives it)', 'skipped')
+      await recordStateUnavailable(viewportId, `${state}-home-return`, 'skipped: Home tab (topbar-home-tab) not on screen — the entry did not land a project tab in this phase, so the strip has no Home tab to click (the strip itself is on this tree: before-phase three-tabs drives it)', 'skipped')
     } else {
       const home = await waitForDom('back on home', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-testid="home-projects"]')`), 6000)
-      if (!home) console.warn(`[poo221] WARN ${state}: 返回首页按钮 did not re-home (clicked=${clicked})`)
+      if (!home) console.warn(`[poo221] WARN ${state}: topbar-home-tab did not re-home (clicked=${clicked})`)
       await capture(viewportId, `${state}-home-return`, {
         homeReturn: { clicked, home },
       }, { probeAfterShot: readFirstEntryProbe })
@@ -1615,7 +1610,7 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
    * shared by plain runs (`first-entry-new-member` captures) and the restart
    * first leg (`first-entry-restart` captures, which previously had no
    * acceptance). Asserts ensure-once/enterprise-scope, the landed default
-   * project (frameless + no topbar + composer + empty-conversation face
+   * project (project tab marker + permanent topbar + composer + empty-conversation face
    * markers), and no 「还没有项目」 flash — the flash assertion reads the
    * OBSERVER INSTALL TIMESTAMP the flash record carries since review item 3:
    * a record without it means the observer never installed (missing
@@ -1634,11 +1629,15 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
       const cap = byId.get(`${vp}/${captureState}`)
       const m = cap?.measures as Record<string, unknown> | undefined
       const tb = topbar(m)
-      const topbarAbsent = !tb || tb.height === 0 || tb.display === 'none' || (tb as { hidden?: boolean }).hidden === true
+      // POO-393 U1: the TopBar is PERMANENT on the landed project tab too —
+      // the landed-project premise is the documentElement data-active-tab
+      // marker (the retired frameless root marker is gone) plus the
+      // always-present bar.
+      const topbarPresent = Boolean(tb) && (tb as { height?: number }).height! > 0
       const probe = fe(`${vp}/${captureState}`)?.probe
-      const pass = probe?.frameless === true && topbarAbsent && probe.composer === true
+      const pass = probe?.projectTab === true && topbarPresent && probe.composer === true
         && Boolean(probe.contentTitle && probe.contentTitle.includes(DEFAULT_PROJECT_NAME_ZH))
-      entries.push({ id: `first-entry-new-member-lands-default-project-empty-state/${vp}`, pass, detail: `frameless=${Boolean(probe?.frameless)} topbarAbsent=${topbarAbsent} composer=${Boolean(probe?.composer)} contentTitle=${JSON.stringify(probe?.contentTitle ?? null)}` })
+      entries.push({ id: `first-entry-new-member-lands-default-project-empty-state/${vp}`, pass, detail: `projectTab=${Boolean(probe?.projectTab)} topbarPresent=${topbarPresent} composer=${Boolean(probe?.composer)} contentTitle=${JSON.stringify(probe?.contentTitle ?? null)}` })
     }
     {
       // POO-240 U5 review (item 7.3) + follow-up (review-2 item 4): the
@@ -1706,9 +1705,9 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
       }
       {
         const probe = fe(`${vp}/first-entry-existing-member-settled`)?.probe
-        const pass = probe?.hasTopbar === true && probe?.frameless === false
+        const pass = probe?.hasTopbar === true && probe?.projectTab === false
           && probe?.markers.homeProjectEmpty === false && (probe?.markers.homeProjectCards ?? 0) >= 1
-        entries.push({ id: `first-entry-existing-member-settled-on-home/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1}` })
+        entries.push({ id: `first-entry-existing-member-settled-on-home/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} projectTab=${Boolean(probe?.projectTab)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1}` })
       }
       {
         // 「界面与『前』相位一致（量测相同）」: the settled home chrome must
@@ -1737,10 +1736,10 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
         const probe = fe(`${vp}/first-entry-create-failed-settled`)?.probe
         const entry = (probe?.entryAtom ?? null) as Record<string, Record<string, unknown>> | null
         const entrySummary = entry ? Object.values(entry).map(v => `${String(v.status)}/${String(v.outcome)}`).join(',') : 'unreadable'
-        const pass = probe?.hasTopbar === true && probe?.frameless === false && (probe?.dialogs ?? 1) === 0
+        const pass = probe?.hasTopbar === true && probe?.projectTab === false && (probe?.dialogs ?? 1) === 0
           && probe?.markers.homeProjectError === false
           && (probe?.markers.homeProjectEmpty === true || (probe?.markers.homeProjectCards ?? 0) > 0)
-        entries.push({ id: `first-entry-create-failed-home-no-dialog-normal-area/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} dialogs=${probe?.dialogs ?? -1} dialogHits=${JSON.stringify(probe?.dialogHits ?? null)} errorFace=${Boolean(probe?.markers.homeProjectError)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1} loading=${Boolean(probe?.markers.homeProjectLoading)} entryAtom=${entrySummary}` })
+        entries.push({ id: `first-entry-create-failed-home-no-dialog-normal-area/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} projectTab=${Boolean(probe?.projectTab)} dialogs=${probe?.dialogs ?? -1} dialogHits=${JSON.stringify(probe?.dialogHits ?? null)} errorFace=${Boolean(probe?.markers.homeProjectError)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1} loading=${Boolean(probe?.markers.homeProjectLoading)} entryAtom=${entrySummary}` })
       }
     }
   }
@@ -1763,11 +1762,11 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
         entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass: false, notRun: true, detail: `not-run: flash observer never installed (observerInstalledAt missing) — the 无空态闪现 conjunct of this entry is unmeasured` })
       } else {
         const stripHasDefault = (probe?.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
-        const pass = probe?.hasTopbar === true && probe?.frameless === false
+        const pass = probe?.hasTopbar === true && probe?.projectTab === false
           && (probe?.markers.homeProjectCards ?? 0) >= 1
           && Boolean(probe?.markers.firstCardTitle && probe.markers.firstCardTitle.includes(DEFAULT_PROJECT_NAME_ZH))
           && stripHasDefault && flash.appeared === false
-        entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} cards=${probe?.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe?.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe?.strip ?? null)} flashAppeared=${String(flash.appeared)} observerInstalledAt=${flash.observerInstalledAt}` })
+        entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} projectTab=${Boolean(probe?.projectTab)} cards=${probe?.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe?.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe?.strip ?? null)} flashAppeared=${String(flash.appeared)} observerInstalledAt=${flash.observerInstalledAt}` })
       }
     }
   }

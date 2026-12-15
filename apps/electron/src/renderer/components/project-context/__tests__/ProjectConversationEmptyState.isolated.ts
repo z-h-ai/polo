@@ -541,67 +541,45 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
 })
 
 /**
- * POO-301: the project LANDING page renders NO top-right × — PanelSlot
- * injects null into rightSidebarButton for a project tab's single panel. When
- * the landing panel is the leftmost visible column (host = 'panel'), the
- * corner 返回首页 button leads the header's start cluster instead and clicks
- * through to activateHome (project tab stays open). Any other host renders no
- * corner button here. The landing title stays the bare project name (no
- * breadcrumb prefix).
+ * POO-393 U2 (supersedes the POO-301 corner-host tests): the corner 返回首页
+ * button is RETIRED — the landing header never renders one, whatever a stale
+ * shell publishes, and the project LANDING page still renders NO top-right ×
+ * (PanelSlot injects null into rightSidebarButton for a project tab's single
+ * panel). The landing title stays the bare project name (no breadcrumb
+ * prefix).
  */
-describe('ProjectConversationEmptyState 返回首页按钮 (POO-301)', () => {
-  it("host='panel'：无 ×，project-home-button 领跑 startActions 且点击调 activateHome", () => {
+describe('ProjectConversationEmptyState 头部簇 (POO-393 U2)', () => {
+  it('无 ×：单面板项目页签的落地头没有任何关闭钮', () => {
     makeHarness()
     renderEmptyState({
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
       filePreview: null,
       filePreviewVisible: false,
-      projectCornerHomeHost: 'panel',
-    }, { tabShell: true })
+    })
 
-    // No close × and no 返回首页-labeled control exist in this header
-    // (PanelSlot injects null on this tree; the corner button is the only
-    // return-home home and it IS this header's start action).
     expect(document.querySelector(`[aria-label="${String(i18n.t('common.close'))}"]`)).toBeNull()
-
-    // The corner home button leads the start cluster.
-    const home = screen.getByTestId('project-home-button')
-    expect(home.getAttribute('aria-label')).toBe(String(i18n.t('projectTab.returnHome')))
-    fireEvent.click(home)
-    expect(activateHomeCalls).toBe(1)
-
-    // Other header furniture unchanged: members entry next to it.
+    // Members entry and bare project name unchanged.
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
-    // Landing page shows the project name ALONE — no breadcrumb prefix.
     expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
     expect(screen.getByText(SCOPE.projectName)).toBeTruthy()
   })
 
-  it("host!=='panel'（sidebar 持有角钮）：落地头既无返回首页按钮也无 ×", () => {
+  it('角钮彻底退役：宿主上下文再发布 corner 宿主也不渲染 project-home-button', () => {
     makeHarness()
     renderEmptyState({
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
       filePreview: null,
       filePreviewVisible: false,
-      projectCornerHomeHost: 'sidebar',
-      // A REAL rightSidebarButton: the shell publishes content in this slot
-      // in real layouts, so「无 ×」must hold WITH slot content present — an
-      // empty slot would make the assertion vacuous (nothing could render a
-      // × at all).
-      rightSidebarButton: createElement('span', {
-        'aria-label': 'injected-sidebar-toggle',
-        'data-testid': 'injected-right-sidebar-button',
-      }),
-    })
+      // POO-393 U2: the field itself is gone from the context contract; a
+      // stale shell that still publishes it must change nothing here.
+      projectCornerHomeHost: 'panel',
+    }, { tabShell: true })
 
-    // The injected slot content actually renders in the header…
-    expect(screen.getByTestId('injected-right-sidebar-button')).toBeTruthy()
-    // …and the header still carries no close × and no corner home button
-    // (the sidebar column hosts the corner button in this layout).
     expect(screen.queryByTestId('project-home-button')).toBeNull()
-    expect(document.querySelector(`[aria-label="${String(i18n.t('common.close'))}"]`)).toBeNull()
+    expect(document.querySelectorAll(`[aria-label="${String(i18n.t('projectTab.returnHome'))}"]`).length).toBe(0)
+    expect(activateHomeCalls).toBe(0)
   })
 })
 
@@ -610,7 +588,8 @@ describe('ProjectConversationEmptyState 返回首页按钮 (POO-301)', () => {
  * from「开始项目对话」shows the arrow leading the start cluster; clicking it
  * lands back on the landing view (projectTab → messages, same state the
  * 文件 icon toggle and Esc reach). The conversation view itself shows no
- * arrow, and the POO-301 corner button keeps leading on the messages view.
+ * arrow. POO-393 U2: the corner button that once followed the arrow is
+ * retired — the cluster is arrow → (toggle).
  */
 describe('ProjectConversationEmptyState 返回对话箭头 (POO-327)', () => {
   const BASE_CONTEXT_VALUE = {
@@ -640,20 +619,19 @@ describe('ProjectConversationEmptyState 返回对话箭头 (POO-327)', () => {
     expect(screen.getByTestId('empty-state-composer').closest('.hidden')).toBeNull()
   })
 
-  it("host='panel'：进文件视图后顺序 = 返回对话箭头 → 返回首页（→ 会话列表开关）", () => {
+  it('POO-393 U2：进文件视图后顺序 = 返回对话箭头 → 会话列表开关（角钮已退役）', () => {
     makeHarness()
     renderEmptyState({
       ...BASE_CONTEXT_VALUE,
-      projectCornerHomeHost: 'panel',
       isSessionListOverlayMode: true,
       isSessionListOverlayOpen: false,
-    }, { tabShell: true })
+    })
 
     fireEvent.click(screen.getByTestId('pc-tab-files'))
 
     const cluster = (screen.getByTestId('pc-back-to-chat').parentElement) as HTMLElement
     expect(Array.from(cluster.children).map(child => (child as HTMLElement).getAttribute('data-testid')))
-      .toEqual(['pc-back-to-chat', 'project-home-button', 'chat-session-list-toggle'])
+      .toEqual(['pc-back-to-chat', 'chat-session-list-toggle'])
   })
 })
 

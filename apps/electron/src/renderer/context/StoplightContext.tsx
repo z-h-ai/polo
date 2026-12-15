@@ -12,10 +12,12 @@
 import { createContext, useContext } from 'react'
 
 /**
- * Left inset that clears the macOS traffic lights on the frameless project tab
- * (`trafficLightPosition` {x:18, y:17} → buttons span x 18..78). Shared by
- * PanelHeader and the surfaces that sit flush at the window's left edge without
- * a PanelHeader (POO-268: the project-skills content overlay top bars).
+ * Left inset that clears the macOS traffic lights in a focused standalone
+ * window (`trafficLightPosition` {x:18, y:17} → buttons span x 18..78). Shared
+ * by PanelHeader and the surfaces that sit flush at the window's left edge
+ * without a PanelHeader (the project-skills/prompts overlay top bars).
+ * POO-393 U1: the frameless project-tab compensation that also rode this
+ * constant is retired with the frameless workspace.
  */
 export const STOPLIGHT_LEFT_INSET = 84
 

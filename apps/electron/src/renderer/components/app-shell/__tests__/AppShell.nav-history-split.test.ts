@@ -5,7 +5,7 @@ import { describe, expect, it } from 'bun:test'
 // route stack (the home surface's own history — back only, its stack cannot
 // be re-walked forward); every other tab keeps the conversation-history
 // handlers. Mounting the full AppShell is out of scope for this contract —
-// like the frameless-top-inset / shell-compact-gate contracts, the wiring is
+// like the shell-compact-gate contract, the wiring is
 // pinned against the real source so a regression fails in CI.
 
 const appShellTsx = (await import('../AppShell.tsx?raw')).default

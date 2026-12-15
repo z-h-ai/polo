@@ -295,14 +295,11 @@ export interface AppShellContextType {
   /** Whether the session list is currently pinned as a permanent column. */
   isSessionListPinned?: boolean
   onSetSessionListPinned?: (pinned: boolean) => void
-  /** POO-249 M3-A: true when the active tab is a frameless enterprise project tab (desktop or compact). */
+  /** True when the ACTIVE tab is a project tab. Named after the retired
+   * POO-249 frameless workspace; since POO-393 U1 the TopBar is permanent and
+   * the flag's one consumer is PanelSlot's POO-301 single-panel criterion (a
+   * project tab's single panel renders no ×). */
   isFramelessProjectTab?: boolean
-  /** POO-301: which leftmost-visible column hosts the single corner 返回首页
-   * button — 'sidebar' (ProjectTabSidebar header), 'navigator' (session-list
-   * PanelHeader leading cluster), 'panel' (first content panel header);
-   * `null` (non-project tabs) renders none. Optional: shells/fixtures that
-   * predate the corner host simply render no corner button. */
-  projectCornerHomeHost?: import('../components/app-shell/project-corner-home').ProjectCornerHomeHost | null
 
   // Session list search state (for ChatDisplay highlighting)
   /** Current search query from session list - used to highlight matches in ChatDisplay */

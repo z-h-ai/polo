@@ -12,7 +12,6 @@ import { useAtomValue, useSetAtom, useStore } from 'jotai'
 import { AlertCircle, Globe, Copy, RefreshCw, Link2Off, Info, PanelLeft } from 'lucide-react'
 import { ChatDisplay, type ChatDisplayHandle } from '@/components/app-shell/ChatDisplay'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
-import { ProjectTabHomeButton } from '@/components/app-shell/project-corner-home'
 import { SessionMenu } from '@/components/app-shell/SessionMenu'
 import { CompactSessionMenu } from '@/components/app-shell/CompactSessionMenu'
 import { SessionInfoPopover } from '@/components/app-shell/SessionInfoPopover'
@@ -142,7 +141,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     chatDisplayRef,
     onChatMatchInfoChange,
     isFocusedPanel,
-    projectCornerHomeHost,
     filePreview,
     filePreviewVisible,
   } = useAppShellContext()
@@ -1315,22 +1313,17 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       ? <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
       : undefined
   ), [showProjectTabs, isCompactMode, projectTab])
-  // POO-301: when this conversation panel is the leftmost visible column
-  // (host = 'panel' — session list collapsed & closed, navigation
-  // auto-hidden/focused), the corner 返回首页 button leads the header's
-  // start cluster, before the session-list restore toggle. Any other host
-  // keeps the toggle alone (non-project tabs unchanged).
   // POO-327: while a project content view is showing (文件/事实 — desktop,
-  // non-compact), the「返回对话」arrow leads the start cluster; in the corner
-  // form (POO-301) it precedes the 返回首页 button. The whole cluster rides a
-  // spaced flex wrapper — same treatment as PanelHeader's leadingAction — so
-  // an extra button no longer glues to its neighbor.
+  // non-compact), the「返回对话」arrow leads the start cluster. The whole
+  // cluster rides a spaced flex wrapper — same treatment as PanelHeader's
+  // leadingAction — so an extra button no longer glues to its neighbor.
+  // POO-393 U2: the POO-301 corner 返回首页 button that once followed it is
+  // retired.
   const headerStartActions = (
     <div className="flex items-center gap-0.5">
       {projectPaneVisible && !isCompactMode && (
         <ProjectViewBackButton onClick={() => setProjectTab('messages')} />
       )}
-      {projectCornerHomeHost === 'panel' && <ProjectTabHomeButton />}
       {sessionListToggleButton}
     </div>
   )

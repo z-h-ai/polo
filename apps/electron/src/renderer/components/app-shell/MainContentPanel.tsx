@@ -54,16 +54,8 @@ import { subscribeActiveProject, getActiveProjectRaw } from '@/components/projec
 import { ProjectConversationEmptyState } from '@/components/project-context/ProjectConversationEmptyState'
 
 export interface MainContentPanelProps {
-  /** Whether both sidebar and navigator are hidden (standalone focused windows / frameless stoplight compensation) */
+  /** Whether both sidebar and navigator are hidden (standalone focused windows) */
   isSidebarAndNavigatorHidden?: boolean
-  /**
-   * POO-249 PROJ-UI-01: frameless desktop project tab with NO leftmost
-   * navigation column — this panel is the leftmost visible column and clears
-   * the macOS traffic lights itself (AppShell → PanelStackContainer →
-   * PanelSlot, first panel only). OR-ed with the focused-mode value so
-   * `?focused=true` compensates exactly as before.
-   */
-  stoplightCompensation?: boolean
   /** Optional className for the container */
   className?: string
   /**
@@ -130,7 +122,6 @@ export function ProjectEntryHistoryErrorFace({ projectName, createOrigin, onRetr
 
 export function MainContentPanel({
   isSidebarAndNavigatorHidden = false,
-  stoplightCompensation = false,
   className,
   navStateOverride,
 }: MainContentPanelProps) {
@@ -329,11 +320,12 @@ export function MainContentPanel({
   }, [selectedSkillIds, statusBySlug, setSkillsEnabledBulk, clearSkillSelection, t])
 
   // Wrap content with StoplightProvider so PanelHeaders auto-compensate in focused mode.
-  // POO-249 PROJ-UI-01: also when this panel is the frameless project tab's
-  // leftmost visible column (no sidebar, no session-list column before it).
+  // POO-393 U1: the POO-249 frameless OR-arm is retired — the permanent TopBar
+  // owns the macOS traffic lights again, so the focused-window path is the
+  // only compensation left.
   // Also renders the Send to Workspace dialog (portal-based, so it overlays regardless of position).
   const wrapWithStoplight = (content: React.ReactNode) => (
-    <StoplightProvider value={(!isCompactMode && isSidebarAndNavigatorHidden) || stoplightCompensation}>
+    <StoplightProvider value={!isCompactMode && isSidebarAndNavigatorHidden}>
       {content}
       <SendResourceToWorkspaceDialog
         open={sendDialogOpen}

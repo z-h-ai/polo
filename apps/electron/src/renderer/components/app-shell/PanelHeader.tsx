@@ -24,7 +24,7 @@
  *
  * The header automatically compensates for macOS traffic lights when rendered
  * inside a StoplightProvider (e.g., in MainContentPanel for standalone focused
- * windows or frameless stoplight compensation).
+ * windows).
  * You can also explicitly control this with the `compensateForStoplight` prop.
  */
 
@@ -149,18 +149,20 @@ export function PanelHeader({
   // PanelSlot in compact mode) propagate to every page's PanelHeader without each
   // page having to forward the prop manually. ChatPage explicitly passes its own
   // value, which overrides the context.
-  const { leadingAction: contextLeadingAction, isCompactMode, isFramelessProjectTab } = useAppShellContext()
+  const { leadingAction: contextLeadingAction, isCompactMode } = useAppShellContext()
   const leadingAction = explicitLeadingAction ?? contextLeadingAction
 
-  // Use context as fallback when prop is not explicitly set.
-  // POO-249 PROJ-UI-01 / M3-A: an EXPLICIT `compensateForStoplight` wins over
-  // everything. On compact frameless project tabs, detail headers have BOTH a
-  // `leadingAction` (< back button) AND `contextCompensate === true` from
-  // StoplightProvider — they must compensate so the < button clears traffic lights.
+  // Use context as fallback when prop is not explicitly set. An EXPLICIT
+  // `compensateForStoplight` wins over everything. Without one, a leading
+  // control (a < back button) occupies the lights' lane, so the legacy skip
+  // applies; otherwise the provider's answer (the focused-window path) wins.
+  // POO-393 U1: the POO-249 compact-frameless branch is retired — the TopBar
+  // is permanent again, so headers never sit in the lights' lane on a
+  // project tab.
   const contextCompensate = useCompensateForStoplight()
   const shouldCompensate = compensateForStoplight !== undefined
     ? compensateForStoplight
-    : ((isCompactMode && Boolean(isFramelessProjectTab)) ? contextCompensate : (leadingAction ? false : contextCompensate))
+    : (leadingAction ? false : contextCompensate)
 
   // Controlled dropdown state for anchoring to chevron while keeping full title clickable
   const [dropdownOpen, setDropdownOpen] = useState(false)
@@ -379,10 +381,6 @@ export function PanelHeader({
 
   const baseClassName = cn(
     'flex shrink-0 items-center pr-2 min-w-0 gap-1.5 relative z-panel h-[42px]',
-    // POO-249 PROJ-UI-01 / M3-A: with the TopBar hidden (frameless project
-    // tab, desktop or compact) the headers ARE the window drag regions; every
-    // interactive control inside them carries `titlebar-no-drag`.
-    (!isCompactMode || Boolean(isFramelessProjectTab)) && 'titlebar-drag-region',
     // Only use static paddingLeft class when not animating
     !shouldCompensate && (paddingLeft || (leadingAction ? 'pl-2' : 'pl-4')),
     className

@@ -78,14 +78,10 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   const narrowViewport = useNarrowViewport()
   useWorkbenchReady(isReady && !narrowViewport)
 
-  // POO-249 PROJ-UI-01 / M3-A: the PROJECT tab runs FRAMELESS on both desktop
-  // and narrow (<768px) viewports — the TopBar steps aside entirely (pure modal
-  // workspace; macOS stoplight clearance and window dragging are owned by the
-  // leftmost visible column's own header/padding via app-shell stoplight wiring).
-  // Home / Polo / WebApp / Settings tabs always keep the unified workbench bar
-  // (POO-392: ⌘, on a frameless project tab switches TO the settings tab, so
-  // the TopBar restoring is just the ordinary active-tab decision).
-  const hideProjectTopBar = activeTab.type === 'project'
+  // POO-393 U1: the unified workbench bar is PERMANENT again — every tab
+  // (project included, desktop and compact alike) renders the TopBar. The
+  // POO-249 frameless project workspace (bar + drag strip + stoplight wiring
+  // in the shell's own columns) is retired with it.
 
   // POO-392: the toggle memory — remember the last non-settings tab so the
   // ⌘, toggle can hand focus back to exactly the surface the user left.
@@ -338,17 +334,13 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
     // 93% 底板直接承在窗口原生材质上；未标记宿主保持 bg-background。
     <div
       className="relative h-full min-h-0 bg-background client-material-canvas"
-      // POO-249 PROJ-UI-01: marks the frameless project tab — the document
-      // stylesheet zeroes --content-top-offset on it so TabContent sits flush
-      // at y = 0 (index.css, right after the :root declaration).
-      data-project-frameless={hideProjectTopBar ? 'true' : undefined}
     >
       {/* The unified workbench bar (brand + tabs + space/account actions).
           Rendered inside the hydration gate: pre-hydration the boundary above
           returns first, so a stale previous-scope bar never surfaces.
-          POO-249 PROJ-UI-01: the frameless desktop project tab renders NO bar
-          and NO drag strip — a pure modal workspace. */}
-      {!hideProjectTopBar && <TopBar />}
+          POO-393 U1: it renders on EVERY tab again — the POO-249 frameless
+          project workspace is retired. */}
+      <TopBar />
       <TabContent
         renderPolo={renderPolo}
         // POO-392 复查 B1: the settings tab body is injected here (the import

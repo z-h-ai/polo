@@ -1,18 +1,17 @@
-/** POO-301 D1/D4: the project tab's PanelSlot × semantics.
+/** POO-301 D1/D4 (kept after POO-393 U2 retired the corner 返回首页 button):
+ * the project tab's PanelSlot × semantics.
  *
  * - single panel + project tab (AppShellContext.isFramelessProjectTab) → NO ×
- *   at all: neither `common.close` nor any 返回首页 button in the panel
- *   header — the corner home button lives in the leftmost visible column
- *   (project-corner-home.tsx), never in the panel header;
+ *   at all: the removal of the ambiguous「× = 返回首页」affordance is the
+ *   standing behavior (the button's home — the corner host — is retired, but
+ *   the × never returns on a single-panel project tab);
  * - project tab, dual panels → one plain × per panel (`common.close`), each
  *   click removes ITS panel from the panelStack;
  * - Polo tab active → the × keeps its plain close behavior (closePanel);
  * - compact project single panel → no ×, and the `<` back-to-list button
  *   still calls closePanel (never anything else);
- * - POO-301 RT-03: in a dual-panel tree only the FIRST slot (no sash) keeps
- *   the shell's projectCornerHomeHost — the sash-carrying second slot's
- *   context override clears it (exactly one project-home-button), and the
- *   compact single slot keeps the host.
+ * - POO-393 U2: NO 返回首页-labeled control ever renders inside a panel slot —
+ *   the corner button is retired everywhere.
  *
  * POO-249's「× = 返回首页」wiring is gone: PanelSlot no longer touches
  * TabShellContext at all — the harness deliberately mounts NONE, and the
@@ -59,21 +58,13 @@ mock.module('@sentry/electron/renderer', () => new Proxy({}, {
 const { useAppShellContext: readPanelContext } = await import('@/context/AppShellContext')
 mock.module('@/components/app-shell/MainContentPanel', () => ({
   MainContentPanel: () => {
-    const { leadingAction, rightSidebarButton, projectCornerHomeHost } = readPanelContext() as {
+    const { leadingAction, rightSidebarButton } = readPanelContext() as {
       leadingAction?: ReactNode
       rightSidebarButton?: ReactNode
-      projectCornerHomeHost?: string | null
     }
     return createElement('div', { 'data-testid': 'main-content-panel-stub' },
       createElement('div', { 'data-testid': 'panel-header-leading-stub' }, leadingAction ?? null),
       createElement('div', { 'data-testid': 'panel-header-actions-stub' }, rightSidebarButton ?? null),
-      // POO-301 RT-03: expose the override context's corner-home host so the
-      // dual-panel test can tell the first slot (host kept) from a later one
-      // (host cleared → no duplicate project-home-button).
-      createElement('div', {
-        'data-testid': 'panel-corner-home-host-stub',
-        'data-host': projectCornerHomeHost ?? 'none',
-      }),
     )
   },
 }))
@@ -99,16 +90,13 @@ const ENTRY_A = makeEntry('panel-close-a')
 const ENTRY_B = makeEntry('panel-close-b')
 
 /** The shell context slice PanelSlot reads. `isFramelessProjectTab` is the
- * POO-301 channel that replaces the old TabShell read; `as never` mirrors the
+ * POO-301 channel (the flag keeps its historical name); `as never` mirrors the
  * old harness — the full AppShellContextType graph is exactly what these
- * tests must NOT need. `projectCornerHomeHost` defaults to 'panel' on a
- * project tab (the focused-mode layout that hosts the corner button on the
- * first panel — the exact premise RT-03 guards). */
-function shellValue(isProjectTab: boolean, cornerHomeHost: string | null = isProjectTab ? 'panel' : null) {
+ * tests must NOT need. */
+function shellValue(isProjectTab: boolean) {
   return {
     currentAdminUser: { username: 'member' },
     ...(isProjectTab ? { isFramelessProjectTab: true } : {}),
-    projectCornerHomeHost: cornerHomeHost,
   } as never
 }
 
@@ -168,21 +156,21 @@ function closeButtons() {
   return document.querySelectorAll<HTMLElement>(`[aria-label="${String(i18n.t('common.close'))}"]`)
 }
 
-/** The retired「× = 返回首页」shape resurfaces only through this copy — the
- * header must never carry a 返回首页-labeled control (the corner button lives
- * in the leftmost column, outside PanelSlot). */
+/** The retired「× = 返回首页」shape and the retired corner button resurface
+ * only through this copy — a panel slot must never carry a 返回首页-labeled
+ * control (POO-393 U2 retired the button everywhere). */
 function returnHomeButtons() {
   return document.querySelectorAll<HTMLElement>(`[aria-label="${String(i18n.t('projectTab.returnHome'))}"]`)
 }
 
-describe('PanelSlot × 关闭语义 (POO-301)', () => {
+describe('PanelSlot × 关闭语义 (POO-301, kept by POO-393)', () => {
   it('项目页签单面板：头部无 ×——common.close 与返回首页按钮都不存在', () => {
     jotaiStore.set(panelStackAtom, [ENTRY_A])
     render(tree(ENTRY_A, true, true))
 
     expect(closeButtons().length).toBe(0)
     // The retired「× = 返回首页」shape stays gone from the panel header, and
-    // the corner home button never renders here either.
+    // the (now-retired) corner home button never renders here either.
     expect(returnHomeButtons().length).toBe(0)
     expect(screen.queryByTestId('project-home-button')).toBeNull()
     // The stack is untouched — there is no button to close the only panel.
@@ -232,24 +220,11 @@ describe('PanelSlot × 关闭语义 (POO-301)', () => {
     expect(jotaiStore.get(panelStackAtom).some(entry => entry.id === ENTRY_A.id)).toBe(false)
   })
 
-  it('POO-301 RT-03：双面板树仅首槽保留角钮宿主——带 sash 的第二槽 host 清空', () => {
+  it('POO-393 U2：双面板树两槽的上下文都不携带 corner-home 宿主痕迹', () => {
     jotaiStore.set(panelStackAtom, [ENTRY_A, ENTRY_B])
     render(treeDual(true))
 
-    const stubs = document.querySelectorAll<HTMLElement>('[data-testid="panel-corner-home-host-stub"]')
-    expect(stubs.length).toBe(2)
-    // First slot (no sash — desktop index 0) keeps the shell's host: its
-    // header carries the corner 返回首页 button (project-home-button).
-    expect(stubs[0]!.getAttribute('data-host')).toBe('panel')
-    // Second slot (sash) gets a cleared host — no duplicate project-home-button.
-    expect(stubs[1]!.getAttribute('data-host')).toBe('none')
-  })
-
-  it('POO-301 RT-03：compact 单面板槽（无 sash）保留角钮宿主', () => {
-    jotaiStore.set(panelStackAtom, [ENTRY_A])
-    render(tree(ENTRY_A, true, true, true))
-
-    const stub = document.querySelector<HTMLElement>('[data-testid="panel-corner-home-host-stub"]')
-    expect(stub!.getAttribute('data-host')).toBe('panel')
+    expect(screen.queryByTestId('panel-corner-home-host-stub')).toBeNull()
+    expect(returnHomeButtons().length).toBe(0)
   })
 })
