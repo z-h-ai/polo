@@ -94,6 +94,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.LIST_ASSETS,
   RPC_CHANNELS.projectContext.GET_ASSET,
   RPC_CHANNELS.projectContext.UPLOAD_FILE,
+  // POO-385 upload engine — streamed size+sha256 over the LOCAL file and
+  // the abort handle for the local byte stream; never workspace-routable.
+  // UPLOAD_PROGRESS is the throttled server→client push of that same local
+  // byte stream (per-client targeted, never a routed RPC).
+  RPC_CHANNELS.projectContext.PREPARE_UPLOAD,
+  RPC_CHANNELS.projectContext.UPLOAD_PROGRESS,
+  RPC_CHANNELS.projectContext.CANCEL_UPLOAD,
   RPC_CHANNELS.projectContext.UPDATE_ASSET,
   RPC_CHANNELS.projectContext.SET_CONFIRMED,
   RPC_CHANNELS.projectContext.SET_PINNED,

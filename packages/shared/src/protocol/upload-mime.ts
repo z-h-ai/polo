@@ -37,3 +37,36 @@ export function mimeFromName(name: string): string {
   const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : ''
   return MIME_BY_EXTENSION[ext] ?? 'application/octet-stream'
 }
+
+/**
+ * POO-384 — the plain-text extension table, now the SHARED single source.
+ * Migrated VERBATIM from server-core's POO-376 line-text (dotted, lowercase
+ * extensions read directly as UTF-8 there; the renderer's 仅存储 badge and
+ * the upload path read the same list through `isTextClassFile`), so the line
+ * tools and the UI can never disagree about what counts as a text-class file.
+ * Extensions carry the leading dot exactly as line-text matches them.
+ */
+export const PLAIN_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.txt', '.md', '.markdown', '.mdx', '.rst', '.csv', '.tsv', '.log',
+  '.json', '.yaml', '.yml', '.toml', '.ini', '.xml', '.html', '.htm',
+  '.tex', '.srt', '.vtt',
+])
+
+/** The bare lowercased extension of a name (no dot), or '' when it has none. */
+export function fileExtensionOf(name: string): string {
+  const lower = name.toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  return dot > 0 && dot < lower.length - 1 ? lower.slice(dot + 1) : ''
+}
+
+/**
+ * POO-384 — a TEXT-CLASS file, by the shared table or a `text/*` mime. The
+ * 仅存储 badge never renders for these (裁决：服务端误标也只记诊断 — a
+ * mislabelled text file keeps its downloadable row without the badge).
+ */
+export function isTextClassFile(name: string, mime?: string | null): boolean {
+  const dot = name.toLowerCase().lastIndexOf('.')
+  const dotted = dot >= 0 ? name.toLowerCase().slice(dot) : ''
+  if (PLAIN_TEXT_EXTENSIONS.has(dotted)) return true
+  return typeof mime === 'string' && mime.startsWith('text/')
+}

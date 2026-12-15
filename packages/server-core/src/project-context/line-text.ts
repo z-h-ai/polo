@@ -32,6 +32,7 @@
  */
 
 import { readFile, stat } from 'node:fs/promises'
+import { PLAIN_TEXT_EXTENSIONS } from '@polo-ai/shared/protocol'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import {
   convertDocumentTextInWorker,
@@ -47,13 +48,6 @@ export interface ProjectLineText {
   /** True when the converted body was cut at the character cap. */
   truncated: boolean
 }
-
-/** Plain-text extensions read directly as UTF-8 (line-faithful, no parse). */
-const PLAIN_TEXT_EXTENSIONS = new Set([
-  '.txt', '.md', '.markdown', '.mdx', '.rst', '.csv', '.tsv', '.log',
-  '.json', '.yaml', '.yml', '.toml', '.ini', '.xml', '.html', '.htm',
-  '.tex', '.srt', '.vtt',
-])
 
 /**
  * The cache: LRU by insertion order, sized to cover a FULL full-library grep
