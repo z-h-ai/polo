@@ -151,6 +151,9 @@ mock.module('@polo-ai/ui', () => {
     OfficePreview: NullComponent,
     OfficeTextVersion: NullComponent,
     classifyFile: () => ({ previewable: false }),
+    // POO-368 rule 10: FileTabContent names this barrel export too; this
+    // suite never renders the file face, so the same no-preview stub stance.
+    isPreviewableFileName: () => false,
     detectLanguage: () => 'text',
     detectLanguageFromPath: () => 'text',
     parseReadResult: () => null,

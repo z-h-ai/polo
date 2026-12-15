@@ -716,7 +716,12 @@ describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => 
 
 describe('POO-368 rule 09: 点行即右栏预览（Q8）', () => {
   it('clicking the name opens the pane preview tab via the session link; row-end controls never do', async () => {
-    const harness = makeHarness()
+    // POO-358: the row-end bookmark is a WRITE affordance — this rule 09
+    // interaction runs as an everyone-editable member (read-only members are
+    // covered by the read-only suite; the PREVIEW itself needs no write bit).
+    const harness = makeHarness({
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
+    })
     renderLibrary(harness, 'user-a', { sessionId: 'sess-9' })
     await screen.findByTestId('pc-asset-row-a-1')
 
@@ -779,7 +784,12 @@ describe('POO-368 rule 09: 点行即右栏预览（Q8）', () => {
   })
 
   it('回收站行不可点：trash rows render the bare name, no click entry', async () => {
-    const harness = makeHarness()
+    // POO-358: same write-side entry gate as the trash view tests above —
+    // reach the trash view as an everyone-editable member; the assertion
+    // under test (trash rows offer no row-click entry) is read-side.
+    const harness = makeHarness({
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
+    })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
@@ -790,7 +800,10 @@ describe('POO-368 rule 09: 点行即右栏预览（Q8）', () => {
   })
 
   it('rules 08+13⑧: the 「事实源」 badge rides the confirmed version and clears with the bookmark', async () => {
+    // POO-358: unmarking rides the WRITE permission — run the badge-clear
+    // flow as an everyone-editable member.
     const harness = makeHarness({
+      capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
       activeAssets: [
         asset({ id: 'a-marked', current: { version: 1, sizeBytes: 10, mime: 'text/markdown', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'indexed', confirmedAt: '2026-01-05T00:00:00.000Z', confirmedByUserId: 'user-a' } as PcAssetDto['current'] }),
         asset({ id: 'a-plain' }),
