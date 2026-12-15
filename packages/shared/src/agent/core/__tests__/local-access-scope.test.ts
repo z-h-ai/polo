@@ -1065,6 +1065,22 @@ describe('POO-375: sed/awk script-first operand selection (D1)', () => {
     expect(result.action).toBe('allow');
   });
 
+  it("POO-375 P1 (review): sed -i '' BSD separated suffix consumes the empty string → allow", () => {
+    // Pins the empty-suffix special case, BUNDLED spelling included: without
+    // it the empty string falls to the operand scan, reads as the script,
+    // and the script text joins the non-own cd base into a fake path (block).
+    const ctx = baseContext({ lastCdTarget: otherProjectDir });
+    expect(classifyBashCommand("sed -i '' 's/x/y/' /tmp/ok.txt", ctx).action).toBe('allow');
+    expect(classifyBashCommand("sed -ni '' 's/x/y/' /tmp/ok.txt", ctx).action).toBe('allow');
+  });
+
+  it('POO-375 P2 (review): awk -l library flag consumes its value, /tmp operand allows', () => {
+    // Pins `l` in the awk valueFlags: without it `lib` reads as the script
+    // and the program text joins the non-own cd base into a fake path (block).
+    const result = classifyBashCommand("awk -l lib '{print}' /tmp/ok.txt", baseContext({ lastCdTarget: otherProjectDir }));
+    expect(result.action).toBe('allow');
+  });
+
   // ---- POO-375 review P2: awk `-F` consumes only the separated form ----
 
   it('POO-375 P2 (review): awk -F , separated form keeps the /tmp operand → allow', () => {
@@ -1092,10 +1108,12 @@ describe('POO-375: own-territory precedence and raw-token reasons', () => {
     expect(result.reason).toContain('belongs to another space or project');
   });
 
-  it('POO-375 LAS-04 (review): a sibling project in the tree still blocks against the own project dir', () => {
-    // Isolation is per-PROJECT, not per-space-root: with the session's own
-    // project dir assigned, another project's files stay other-territory.
-    const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/智回科技/另一个项目/x.md`, baseContext({ projectLocalDir: OWN_PROJECT_DIR }));
+  it('POO-375 LAS-04 (review): a sibling project of the SAME space still blocks against the own project dir', () => {
+    // Isolation is per-PROJECT, not per space root: with the session's own
+    // project dir assigned, ANOTHER PROJECT of the same space stays
+    // other-territory — loosening the rule to the whole space must turn this
+    // red (the cross-space neighbor is pinned by LAS-04 above).
+    const result = classifyBashCommand(`cat ${HOME}/Polo/项目文件/花火空间/另一个项目/x.md`, baseContext({ projectLocalDir: OWN_PROJECT_DIR }));
     expect(result.action).toBe('block');
     expect(result.reason).toContain('belongs to another space or project');
   });

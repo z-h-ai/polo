@@ -1226,13 +1226,14 @@ interface CommandProfile {
   /** Flags that consume a value which IS a path operand (grep -f, du -X…). */
   targetValueFlags?: ReadonlySet<string>;
   /**
-   * Flags (stored as FULL flag tokens, e.g. `-i`) that consume the next word
-   * ONLY when that word is the EMPTY STRING token — sed's BSD separated
-   * in-place suffix (`sed -i '' -e 's/x/y/' f`). GNU `-i` is unary and the
-   * attached `-i.bak` spelling carries its suffix inside the token, so either
-   * form must not swallow what follows: consuming the script leaves the
-   * command operand-less (fail-open), consuming `-e` re-creates the
-   * script-as-operand misfire POO-375 fixes (fail-closed).
+   * POO-375 (P1): SHORT flag letters whose token consumes the next word ONLY
+   * when that word is the EMPTY STRING token — sed's BSD separated in-place
+   * suffix (`sed -i '' -e 's/x/y/' f`). Bundled spellings that END at the
+   * letter match too (`sed -ni '' …`, the /^-[A-Za-z]*i$/ shape); an attached
+   * suffix (`-i.bak`) never matches — it does not end at the letter. Either
+   * way the following word must not be swallowed: consuming the script
+   * leaves the command operand-less (fail-open), consuming `-e` re-creates
+   * the script-as-operand misfire POO-375 fixes (fail-closed).
    */
   emptySuffixValueFlags?: ReadonlySet<string>;
 }
@@ -1321,12 +1322,13 @@ const COMMAND_PROFILES: Record<string, CommandProfile> = {
   // POO-375 (P1): `-i` is NOT an ordinary value flag. It consumes the next
   // word ONLY when that word is the empty string — the BSD separated
   // in-place suffix (`sed -i '' -e 's/x/y/' f`); see emptySuffixValueFlags.
-  // GNU `-i` is unary and attached `-i.bak` carries its suffix inside the
-  // token; letting `-i` swallow anything else both fail-opened (`-i` eating
-  // the script → the command has no operands at all) and re-created the
-  // script-as-operand misfire (`-i` eating `-e` → the script joined onto the
-  // cd base as a fake path and blocked).
-  sed: { mode: 'script-first', valueFlags: new Set(['e']), emptySuffixValueFlags: new Set(['-i']), targetValueFlags: new Set(['f']) },
+  // Bundled spellings ending at the letter (`-ni ''`) match too; GNU `-i`
+  // without a following empty string and attached `-i.bak` (its suffix
+  // inside the token) are unary. Letting `-i` swallow anything else both
+  // fail-opened (`-i` eating the script → the command has no operands at
+  // all) and re-created the script-as-operand misfire (`-i` eating `-e` →
+  // the script joined onto the cd base as a fake path and blocked).
+  sed: { mode: 'script-first', valueFlags: new Set(['e']), emptySuffixValueFlags: new Set(['i']), targetValueFlags: new Set(['f']) },
   // POO-375 (D1): awk/gawk share sed's shape — first bare word is the
   // program text (`/x/ {print}` starts with `/` and would read as an
   // absolute path). `-v`/`-e`/`-W` consume values, `-f`/`-i` consume
@@ -1398,15 +1400,22 @@ function splitBareArgs(args: string[], profile: CommandProfile | undefined): { b
         i++;
         continue;
       }
-      // POO-375 (P1): a flag in emptySuffixValueFlags (sed's `-i`) consumes
-      // the next word ONLY when that word is the empty string — the BSD
-      // separated in-place suffix (`sed -i '' -e 's/x/y/' f`). Both parse
+      // POO-375 (P1): a flag letter in emptySuffixValueFlags (sed's `-i`)
+      // consumes the next word ONLY when that word is the empty string —
+      // the BSD separated in-place suffix (`sed -i '' -e 's/x/y/' f`). The
+      // flag may be BUNDLED as long as the token ends at the letter
+      // (`sed -ni '' …`, the /^-[A-Za-z]*i$/ shape); attached suffix
+      // spellings (`-i.bak`) never match — they do not end at the letter —
+      // and bundles ending elsewhere (`-in`) are plain unary. Both parse
       // paths agree: bash-parser strips the quotes into an empty token, and
       // the fallback tokenizer drops empty tokens entirely, which classifies
-      // identically to consuming. GNU `-i` and attached `-i.bak` are unary.
-      if (emptySuffixFlags?.has(a) && nextArg === '') {
-        i++;
-        continue;
+      // identically to consuming.
+      if (emptySuffixFlags && nextArg === '') {
+        const emptySuffixLetter = /^-[A-Za-z]*([A-Za-z])$/.exec(a)?.[1]
+        if (emptySuffixLetter !== undefined && emptySuffixFlags.has(emptySuffixLetter)) {
+          i++;
+          continue;
+        }
       }
       // Unknown flag: treat as unary. Values of value-flags are consumed
       // above; remaining bare words fall through to operand collection.
