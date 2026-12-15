@@ -557,7 +557,15 @@ export class WindowManager {
     // In dev mode, retry the Vite dev server (it may not be ready yet) instead of falling back
     // to file:// which doesn't exist during development.
     let failLoadRetries = 0
-    window.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
+    // POO-394 (FB-XZGU-CYQ2): only a REAL MAIN-frame load failure may trigger
+    // the recovery below. Sub-frame failures bubble into this handler too —
+    // notably the project HTML preview's sandboxed iframe, whose empty→real
+    // srcdoc swap cancels the frame's own first about:srcdoc load with
+    // net::ERR_ABORTED; treating that as a renderer failure reloaded the
+    // whole app to Home. -3 = a superseded/aborted load, not a failure, in
+    // any frame. Precedent: phone-auth-challenge-window.ts (same filter).
+    window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return
       windowLog.warn('Failed to load renderer:', errorCode, errorDescription)
       if (VITE_DEV_SERVER_URL && failLoadRetries < 5) {
         failLoadRetries++
