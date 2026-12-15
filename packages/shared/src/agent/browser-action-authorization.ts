@@ -143,14 +143,17 @@ function localDangerText(parts: string[], facts: BrowserActionFacts): string {
     const verb = parts[0]?.toLowerCase() ?? '';
     // Review P1-B: without a concrete target (@eN ref / click-at hit),
     // inspectAction falls back to document.activeElement || document.body —
-    // facts.name is then the PAGE BODY (first 500 chars). Page-level targets
-    // never feed it into the match, and for evaluate the name never counts.
+    // facts.name is then the PAGE BODY (first 500 chars). A page-level target
+    // drops only the TARGET text from the match; the typed input content
+    // still counts (rule 12: target text OR input content must never be
+    // covered by a grant — review2 blocking). For evaluate the name never
+    // counts and there is no input content, so the match text stays empty.
     const pageLevelTarget = verb === 'evaluate' || facts.tag === 'body' || facts.tag === 'html';
     const value = verb === 'fill' ? fillInputValue(parts)
         : verb === 'select' ? selectInputValue(parts)
             : verb === 'type' || verb === 'paste' ? typedInputText(parts)
                 : '';
-    return (pageLevelTarget ? '' : facts.name + ' ' + value).trim();
+    return ((pageLevelTarget ? '' : facts.name + ' ') + value).trim();
 }
 function hitsConfiguredDanger(text: string, policy: BrowserPolicyResponse): boolean {
     return policy.policy.dangerousWords.some(word => text.toLowerCase().includes(word.toLowerCase()));

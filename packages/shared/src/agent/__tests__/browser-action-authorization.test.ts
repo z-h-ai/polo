@@ -562,6 +562,17 @@ describe('local danger matching is narrowed to target text and typed content',()
 		expect(fieldOf(req,'说明')).toBe('Once allowed, further clicks, typing and scripts on this local page in this turn will not ask again')
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
+	test('evaluate never counts the focused element text as its target text (pinned per ruling)',async()=>{
+		// The focus may happen to sit on a dangerous element (tag button, name
+		// 支付) when the script runs — per the review2 ruling the script body is
+		// excluded by plan derivation 3 and the coincidental focus target is not
+		// the evaluate's target text, so the card stays grant-covered.
+		const f=fixture();makeLocal(f);f.facts.name='支付'
+		const run=f.auth.perform(['evaluate','window.writes++'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+	})
 	test('typed dangerous content still re-asks every time',async()=>{
 		const f=fixture();makeLocal(f)
 		const run=f.auth.perform(['fill','@e1','请支付订单'],f.dispatch)
@@ -580,23 +591,33 @@ describe('local danger matching is narrowed to target text and typed content',()
 		expect(fieldOf(req,'说明')).toBe('This action matches a protected word and is confirmed separately every time.')
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
-	test('a page-level target never feeds the page body into the danger match (review P1-B)',async()=>{
+	test('a page-level target drops the body text but keeps the input content in the danger match (review P1-B + review2 blocking)',async()=>{
 		// No focus: inspectAction falls back to document.body, so facts.name is
 		// the page body — with a body full of danger words every page-level
-		// evaluate/type/click used to become always-confirm.
+		// evaluate/type/click used to become always-confirm. The TARGET text is
+		// dropped, but rule 12 keeps the INPUT content in the match: typeText
+		// reaches the page even without focus.
 		const arrange=(f:ReturnType<typeof fixture>)=>{makeLocal(f);f.facts.tag='body';f.facts.name='请保存并提交订单 支付付款确认 '.repeat(20)}
-		// evaluate: the name never counts
+		// evaluate: the name never counts and there is no input content
 		const f=fixture();arrange(f)
 		let run=f.auth.perform(['evaluate','window.writes++'],f.dispatch)
 		let req=await pending(f)
 		expect(req.browserAction.card?.scope).toBe('turnAndSession')
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
-		// focused typing with no focused element (body fallback)
+		// review2 blocking: typed dangerous content on a page-level target is
+		// ALWAYS-ASK — dropping the target text must not drop the input
 		const g=fixture();arrange(g)
-		run=g.auth.perform(['type','hello'],g.dispatch)
+		run=g.auth.perform(['type','支付'],g.dispatch)
 		req=await pending(g)
-		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		expect(req.browserAction.card?.scope).toBe('alwaysAsk')
+		expect(fieldOf(req,'说明')).toBe('This action matches a protected word and is confirmed separately every time.')
 		g.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		// clean typed content on a page-level target stays grant-covered
+		const g2=fixture();arrange(g2)
+		run=g2.auth.perform(['type','hello'],g2.dispatch)
+		req=await pending(g2)
+		expect(req.browserAction.card?.scope).toBe('turnAndSession')
+		g2.abort.abort();await expect(run).rejects.toThrow('cancelled')
 		// a click resolved to the page body: clean scope AND the position sentence
 		const h=fixture();arrange(h)
 		run=h.auth.perform(['click','@e1'],h.dispatch)
