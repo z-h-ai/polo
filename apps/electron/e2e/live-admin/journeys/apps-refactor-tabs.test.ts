@@ -24,7 +24,6 @@ import {
   parseTabId,
   pickAppTarget,
   pinnedAppId,
-  planHomeNavigation,
   sashKeyboardVerdict,
   topTabSelectorById,
   widthWithinTolerance,
@@ -313,21 +312,6 @@ describe('主窗口正向识别（pickMainWindowTarget）', () => {
 })
 
 // ------------------------------------------------------------------ 回首页路径与顶层页签选择器
-
-describe('回首页路径选择（planHomeNavigation：免顶栏对齐）', () => {
-  test('正例：顶栏不渲染且项目头部有「返回首页」→ 先离开项目', () => {
-    expect(planHomeNavigation({ topbar: false, homeButton: true })).toBe('leave-project-then-topbar')
-  })
-
-  test('顶栏在 → 直接点顶栏首页页签', () => {
-    expect(planHomeNavigation({ topbar: true, homeButton: true })).toBe('topbar-home-tab')
-    expect(planHomeNavigation({ topbar: true, homeButton: false })).toBe('topbar-home-tab')
-  })
-
-  test('负例：两处都没有 → 仍走顶栏路径（让 openHome 带上下文超时报错，不盲点）', () => {
-    expect(planHomeNavigation({ topbar: false, homeButton: false })).toBe('topbar-home-tab')
-  })
-})
 
 describe('顶层页签按 id 的选择器（topTabSelectorById：回会话页签按 id 点）', () => {
   test('正例：按已取到的 id 构造选择器，不按类型点第一枚', () => {

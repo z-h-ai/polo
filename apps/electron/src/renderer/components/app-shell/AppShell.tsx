@@ -97,7 +97,6 @@ import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } fr
 import { activateTabAtom, committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { invalidateProjectCapabilities } from '@/components/project-context/useProjectAssets'
 import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isProjectTabLayout } from "./ProjectTabSidebar"
-import { ProjectTabHomeButton, resolveProjectCornerHomeHost } from "./project-corner-home"
 import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
 import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
 import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
@@ -114,6 +113,7 @@ import {
   resolveProjectSkillsNavigatorCloseAction,
   resolveProjectSkillsNavigatorState,
   resolveProjectSkillsOverlayState,
+  resolveProjectSkillsEscapeTarget,
   resolveProjectSkillsReviewBack,
   resolveProjectSkillsSelection,
   resolveUsedSkillSelectDecision,
@@ -133,6 +133,7 @@ import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkil
 import {
   extractPpromptErrorCode,
   getPpromptErrorMessage,
+  resolveProjectPromptsEscapeTarget,
   resolveProjectPromptsSelection,
   subscribeOpenProjectPromptsView,
 } from "@/components/project-prompts/project-prompts-utils"
@@ -162,7 +163,7 @@ import { resolveEntityColor } from "@polo-ai/shared/colors"
 import { DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from "@polo-ai/shared/agent/modes"
 import * as storage from "@/lib/local-storage"
 import { toast } from "sonner"
-import { navigate, routes } from "@/lib/navigate"
+import { navigate, routes, TAB_REACTIVATED_EVENT } from "@/lib/navigate"
 import { requestNewMainWindow } from "@/lib/new-window-request"
 import { useAssistantViewActions } from '@/hooks/useAssistantViewActions'
 import { useDefaultProjectEntry } from '@/hooks/useDefaultProjectEntry'
@@ -692,8 +693,8 @@ function AppShellContent({
   // pre-entry visibility back (the hook + its contract test own the rules).
   // Computed early because the auto-compact width math below needs the
   // effective value.
-  // POO-301: activateHome moved out of the shell — the corner 返回首页按钮
-  // (ProjectTabHomeButton) owns the call now.
+  // POO-393 U2: the POO-301 corner 返回首页 button is retired — returning
+  // home is the tab strip's own job again (⌘1 / activating the Home tab).
   const { activeTab: shellActiveTab } = useTabShell()
   // POO-392 U3: the home tab's OWN history lives in the ClientPage route
   // stack (home root → circles → circle detail). Null outside the App's
@@ -804,40 +805,14 @@ function AppShellContent({
   // (which clears effectiveSidebarAndNavigatorHidden) must be reflected here
   // or the right-pane clamp counts a sidebar column that is not on screen.
   const isAssistantSidebarVisible = effectiveSidebarVisible && !effectiveSidebarAndNavigatorHidden
-  // POO-249 PROJ-UI-01: the frameless desktop PROJECT tab renders no TopBar
-  // (TabShell), so the macOS traffic lights need clearance from the shell's
-  // own columns. STRICTLY ONE leftmost visible column pads — never two:
-  //
-  // 1. assistant sidebar visible → ProjectTabSidebar (the identity header);
-  // 2. no sidebar, session list as a column → the navigator PanelHeader;
-  // 3. neither column (small-desktop overlay closed / auto-hidden nav /
-  //    ?focused=true) → the FIRST content panel, via its StoplightProvider;
-  // 4. the floating session-list overlay always hugs the window's left edge
-  //    (it covers whatever column is before it) → its own PanelHeader pads.
-  // WebUI windows have no traffic lights. On compact (<768px) enterprise
-  // project tabs, both the full-width navigator header and the full-width
-  // detail panel sit at y=0 and need stoplight clearance when visible.
-  const isFramelessProjectTab = isProjectTab
-  const needsFramelessStoplight = isFramelessProjectTab && isMac && !isWebUI
-  const projectSidebarCompensates = isAssistantSidebarVisible && needsFramelessStoplight
-  const navigatorHeaderCompensates = needsFramelessStoplight
-    && (isAutoCompact || navigatorAsOverlay || (!isAssistantSidebarVisible && isSessionListColumnVisible))
-  const firstPanelCompensates = needsFramelessStoplight
-    && (isAutoCompact || (!isAssistantSidebarVisible && !isSessionListColumnVisible))
-  // POO-301: which column hosts the single corner 返回首页 button — the
-  // LEFTMOST VISIBLE column's header. Derived from layout facts ONLY (never
-  // isMac/isWebUI: needsFramelessStoplight carries the Mac gate and must not
-  // leak into the host choice — the Mac-only part is the stoplight band's
-  // absolute positioning inside the sidebar host). Published through
-  // AppShellContext so every host renders the same one button.
-  const projectCornerHomeHost = resolveProjectCornerHomeHost({
-    isProjectTab,
-    isAutoCompact,
-    isAssistantSidebarVisible,
-    isSessionListColumnVisible,
-    navigatorAsOverlay,
-    navigatorOverlayOpen,
-  })
+  // POO-393 U1/U2: the POO-249 frameless wiring is retired — the TopBar is
+  // permanent again, so the macOS traffic lights belong to it once more and
+  // the shell's own columns never compensate for them (the per-column
+  // needsFramelessStoplight / *Compensates derivations are gone). The only
+  // remaining stoplight compensation is the PRE-POO-249 focused-window path
+  // (MainContentPanel's StoplightProvider on ?focused=true), untouched here.
+  // `isProjectTab` still rides the context for PanelSlot's POO-301
+  // single-panel criterion (a project tab's single panel renders no ×).
   const leftColumnsPx =
     (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
@@ -2892,6 +2867,98 @@ function AppShellContent({
     />
   ) : null
 
+  // ==========================================================================
+  // POO-393 U3 — the project sub-views' unified Esc exit. Both actions are
+  // DEFINED BEFORE `chat.stopProcessing` in the registry, so while a view is
+  // open Esc lands HERE and consumes the key: the view closes even while the
+  // focused session is processing (deliberately NO !processing gate — the
+  // conversation interrupt keeps its double-Esc contract on the chat view
+  // itself, where these actions are disabled). `view.projectContextBack`
+  // (文件 view, ChatPage) is untouched.
+  // ==========================================================================
+  /** Esc leaves the skills view ONE layer at a time — the layering reduces in
+   * resolveProjectSkillsEscapeTarget (unit-tested; see the resolver's contract
+   * notes: desktop has no list-only main area, so desktop detail → close). */
+  const handleProjectSkillsEscape = useCallback(() => {
+    const target = resolveProjectSkillsEscapeTarget({
+      isCompact: isAutoCompact,
+      historyOpen: projectSkillsHistoryOpen,
+      main: projectSkillsMain,
+      overlayState: projectSkillsOverlayState,
+    })
+    // Defensive (theoretical layer): while the history drawer is up it
+    // registers a dismissible layer, so the `!hasOpenOverlay()` gate below
+    // disables THIS action and the drawer closes through its own
+    // DismissibleLayerProvider Esc handling — this branch only fires if that
+    // layer registration ever lapses (same posture as the prompts side's
+    // 'close-create-editor' branch).
+    if (target === 'close-history') {
+      setProjectSkillsHistoryOpen(false)
+      return
+    }
+    if (target === 'back-to-detail') {
+      const back = resolveProjectSkillsReviewBack({ isCompact: isAutoCompact })
+      setProjectSkillsMain(back.main)
+      if (back.clearSelection) clearProjectSkillsSelection()
+      return
+    }
+    if (target === 'back-to-list') {
+      clearProjectSkillsSelection()
+      return
+    }
+    handleProjectSkillsCloseView()
+  }, [clearProjectSkillsSelection, handleProjectSkillsCloseView, isAutoCompact, projectSkillsHistoryOpen, projectSkillsMain, projectSkillsOverlayState])
+  useAction('view.projectSkillsBack', handleProjectSkillsEscape, {
+    enabled: () => projectSkillsViewOpen && !hasOpenOverlay(),
+  })
+
+  /** Same layering for the prompts view via resolveProjectPromptsEscapeTarget
+   * (the create-editor branch is defensive — while it is up the overlay gate
+   * below disables this action and Radix owns the key). */
+  const handleProjectPromptsEscape = useCallback(() => {
+    const target = resolveProjectPromptsEscapeTarget({
+      isCompact: isAutoCompact,
+      createEditorOpen: projectPromptsCreateOpen,
+      main: projectPromptsMain,
+      overlayState: projectPromptsOverlayState,
+    })
+    if (target === 'close-create-editor') {
+      setProjectPromptsCreateOpen(false)
+      setProjectPromptsCreateError(null)
+      return
+    }
+    if (target === 'back-to-detail') {
+      setProjectPromptsMain('detail')
+      return
+    }
+    if (target === 'back-to-list') {
+      setSelectedProjectPromptId(null)
+      return
+    }
+    handleProjectPromptsCloseView()
+  }, [handleProjectPromptsCloseView, isAutoCompact, projectPromptsCreateOpen, projectPromptsMain, projectPromptsOverlayState])
+  useAction('view.projectPromptsBack', handleProjectPromptsEscape, {
+    enabled: () => projectPromptsViewOpen && !hasOpenOverlay(),
+  })
+
+  // POO-393 U3: re-clicking the ACTIVE project tab (TabShellContext's
+  // reactivateTab) broadcasts TAB_REACTIVATED_EVENT — the workspace returns
+  // its own surfaces to their starting points: skills view and prompts view
+  // close back to the conversation (ChatPage handles the 文件/事实 page on
+  // its own state). The detail tabId filters foreign reactivations
+  // (multi-project tabs). Drafts and scroll survive: nothing unmounts.
+  React.useEffect(() => {
+    const handleTabReactivated = (event: Event) => {
+      const reactivatedTabId = (event as CustomEvent<{ tabId?: string }>).detail?.tabId
+      if (!reactivatedTabId || reactivatedTabId !== shellActiveTab.id) return
+      if (shellActiveTab.type !== 'project') return
+      if (projectSkillsViewOpen) handleProjectSkillsCloseView()
+      if (projectPromptsViewOpen) handleProjectPromptsCloseView()
+    }
+    window.addEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
+    return () => window.removeEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
+  }, [handleProjectPromptsCloseView, handleProjectSkillsCloseView, projectPromptsViewOpen, projectSkillsViewOpen, shellActiveTab])
+
   const workspaceSessionMetas = useMemo(() => {
     const metas = Array.from(sessionMetaMap.values())
     if (!activeWorkspaceId) return metas.filter(s => !s.hidden)
@@ -3229,8 +3296,7 @@ function AppShellContent({
     onSessionListHoverLeave: handleSessionListHoverLeave,
     isSessionListPinned: !navigatorAsOverlay,
     onSetSessionListPinned: handleSetSessionListPinned,
-    isFramelessProjectTab,
-    projectCornerHomeHost,
+    isProjectTab,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
     isSearchModeActive: searchActive,
@@ -3243,7 +3309,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, projectCornerHomeHost, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -3861,15 +3927,10 @@ function AppShellContent({
           boundary) and visible on every shell surface, Home included. */}
 
       {/* === OUTER LAYOUT: Unified Panel Stack | Right Sidebar === */}
-      {/* POO-249: frameless desktop project tab has no TopBar, so mirror the
-          bottom PANEL_EDGE_INSET at the top to give the rounded chat card
-          breathing room from the window top edge. The gate is the TAB TYPE
-          (isProjectTab), not "is a TopBar rendered": compact stays
-          0 on all outer edges, and POO-392: when the global-settings
-          shortcut (⌘,) switches to the settings TAB the project tab stops
-          being active — this padding drops to 0 and the ordinary TopBar
-          returns with it, the same ordinary active-tab decision as any other
-          tab switch. */}
+      {/* POO-393 U1: the POO-249 top inset + drag strip pair is retired with
+          the frameless project workspace — the permanent TopBar owns the top
+          edge again, so the shell mirrors the bottom PANEL_EDGE_INSET on the
+          right/bottom only (compact stays 0 on all outer edges). */}
       <div
         ref={shellRef}
         data-assistant-shell="true"
@@ -3877,7 +3938,6 @@ function AppShellContent({
         className="flex items-stretch relative"
         style={{
           height: '100%',
-          paddingTop: isFramelessProjectTab && !isAutoCompact ? PANEL_EDGE_INSET : 0,
           paddingRight: isAutoCompact ? 0 : PANEL_EDGE_INSET,
           paddingBottom: isAutoCompact ? 0 : PANEL_EDGE_INSET,
           paddingLeft: 0,
@@ -3911,7 +3971,6 @@ function AppShellContent({
                   <ProjectTabSidebar
                     project={activeProject}
                     onProjectSaved={handleProjectSaved}
-                    compensateForStoplight={projectSidebarCompensates}
                   />
                 )}
                 <LeftSidebar
@@ -4212,15 +4271,14 @@ function AppShellContent({
             >
             <PanelHeader
               title={projectNavHeaderState.title}
-              compensateForStoplight={navigatorHeaderCompensates}
               rightSidebarButton={(() => {
                 // POO-253 v2 (render-review R3): the compact header X reduces in
                 // a pure helper — while the skills view is open it is the
                 // 「返回对话」exit (the only way out of the overlay stack in
-                // compact). POO-301: the former return-home × branch renders
-                // nothing — the corner 返回首页 button moved to this header's
-                // leading cluster below (resolveProjectSkillsNavigatorCloseAction
-                // itself is unchanged).
+                // compact). POO-301/POO-393 U2: the former return-home × branch
+                // renders nothing — the corner 返回首页 button it hosted is
+                // RETIRED (the permanent TopBar owns the way home again);
+                // resolveProjectSkillsNavigatorCloseAction itself is unchanged.
                 const closeAction = resolveProjectSkillsNavigatorCloseAction({
                   isAutoCompact,
                   isProjectTab,
@@ -4257,13 +4315,9 @@ function AppShellContent({
                    session list column in 1 click; in permanent column mode it
                    toggles the left classification sidebar (1 ↔ 2 columns).
                    Auto-compact force-hides the sidebar, so omit it there.
-                   POO-301: when the navigator is the leftmost visible column
-                   (compact, or the overlay open without a sidebar), the corner
-                   返回首页 button leads this header — left of the sidebar
-                   toggle on desktop, alone in compact (the PanelHeader
-                   compact-title inset formula counts it automatically). */
+                   POO-393 U2: the POO-301 corner 返回首页 button that once led
+                   this cluster is retired. */
                 (() => {
-                  const cornerHome = projectCornerHomeHost === 'navigator' ? <ProjectTabHomeButton /> : undefined
                   const navToggle = !isAutoCompact ? (() => {
                     const toggle = resolveNavigatorToggleAction({
                       navigatorAsOverlay,
@@ -4281,12 +4335,7 @@ function AppShellContent({
                       />
                     )
                   })() : undefined
-                  return cornerHome || navToggle ? (
-                    <>
-                      {cornerHome}
-                      {navToggle}
-                    </>
-                  ) : undefined
+                  return navToggle
                 })()}
               titleAccessory={
                 <>
@@ -5133,11 +5182,6 @@ function AppShellContent({
           // overlays the content panels (chat stays mounted underneath).
           contentOverlay={projectSkillsContentOverlay ?? projectPromptsContentOverlay}
           forceNavigatorVisible={projectSkillsForceNavigatorVisible || projectPromptsForceNavigatorVisible}
-          // POO-249 PROJ-UI-01: no leftmost navigation column → the first
-          // content panel clears the macOS traffic lights itself (?focused=
-          // true keeps its own always-on compensation through
-          // isSidebarAndNavigatorHidden inside MainContentPanel).
-          firstPanelCompensateForStoplight={firstPanelCompensates}
           // POO-221: this prop only drives PanelSlot's `isAtRightEdge` corner
           // rounding (and its compact-branch equivalent) — it never controls
           // whether the right pane mounts (that is the RightSidebarPane block
@@ -5150,7 +5194,6 @@ function AppShellContent({
           // reserve pane space that is visually collapsed.
           isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden && !rightPaneProjectOverlayOpen}
           isCompact={isAutoCompact}
-          isFramelessCompact={isFramelessProjectTab}
           isResizing={!!isResizing}
           navigatorAsOverlay={navigatorAsOverlay}
           navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}
@@ -5262,38 +5305,6 @@ function AppShellContent({
             }}
           />
         </div>
-        )}
-
-        {/* POO-249 review P2: the 6px top inset above leaves y = 0..PANEL_EDGE_INSET
-            without any titlebar drag region on the frameless desktop project tab
-            (no TopBar here; the panel headers start at y = PANEL_EDGE_INSET), which
-            would be a window drag dead zone. This strip hands those 6px back to the
-            native drag region. Absolute positioning keeps it out of the flex flow.
-            P2 follow-up: the strip must reach the PANEL level (z-panel — the same
-            semantic z-index: var(--z-panel) level as TopBar, PanelStackContainer
-            and RightSidebarPane). Its first version stayed at z-auto and lost:
-            PanelStackContainer's relative z-panel root overflows the shell's top
-            padding (marginBlock:-8/paddingBlock:8), so in the shared stacking
-            context it painted over the strip and the band stayed a dead zone.
-            Equal z-index resolves by DOM order, so this strip is rendered as the
-            LAST shell child, after PanelStackContainer/RightSidebarPane and the
-            resize handles: it wins inside its 6px band, where nothing
-            interactive lives (panel columns start at y = PANEL_EDGE_INSET; the
-            resize handles start at PANEL_STACK_VERTICAL_OVERFLOW = 8).
-            POO-392: the strip only exists on the frameless project tab, and
-            the former TabShell-level GlobalSettingsSurface overlay that once
-            painted above it is retired — ⌘, now switches to the settings
-            TAB, which deactivates this tab entirely (the strip unmounts and
-            the TopBar that returns is fixed top-0 z-panel and owns the band
-            as a drag region). The macOS traffic lights sit at
-            y ≈ 17..29, outside this strip. */}
-        {isFramelessProjectTab && !isAutoCompact && (
-          <div
-            data-testid="project-frameless-top-drag-region"
-            aria-hidden="true"
-            className="titlebar-drag-region absolute left-0 right-0 top-0 z-panel"
-            style={{ height: PANEL_EDGE_INSET }}
-          />
         )}
       </div>
 

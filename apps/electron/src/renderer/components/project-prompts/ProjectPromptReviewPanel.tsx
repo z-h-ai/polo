@@ -96,7 +96,7 @@ export function ProjectPromptReviewPanel({
 
   return (
     <div data-testid="project-prompt-review-panel" className={cn('flex h-full flex-col min-h-0 bg-background', className)}>
-      <div className="titlebar-drag-region relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2">
+      <div className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2">
         <div className="flex items-center gap-1">
           <button
             type="button"

@@ -462,12 +462,12 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
       onCreateInChat: mock(() => {}),
     })))
 
-    // In the frameless project tab this row sits where the panel header (the
-    // window drag region) would be; a control inside it that does not opt out
-    // is unreachable by a real mouse click on macOS.
+    // POO-393 U1: the TopBar is permanent again, so the header row sits BELOW
+    // the bar — it is ordinary chrome and never a window drag region; the
+    // controls keep their POO-268 no-drag opt-outs (inert, harmless).
     const exportAll = view.getByTestId('project-skills-export-all')
     const header = exportAll.parentElement!.parentElement!
-    expect(header.classList.contains('titlebar-drag-region')).toBe(true)
+    expect(header.classList.contains('titlebar-drag-region')).toBe(false)
     expect(exportAll.classList.contains('titlebar-no-drag')).toBe(true)
     expect(view.getByTestId('project-skills-add-trigger').classList.contains('titlebar-no-drag')).toBe(true)
   })

@@ -12,14 +12,11 @@
  * any panel removes it from the stack. A reactive effect handles window close
  * when the stack becomes empty.
  *
- * POO-301: a PROJECT tab with a single content panel renders NO × at all —
- * return-home moved out of the panel header into the leftmost visible
- * column's corner button (project-corner-home.tsx). Dual panels keep one
- * plain close × each; non-project tabs are unchanged (× = close panel).
- *
- * POO-301 RT-03: only the FIRST content panel keeps the corner-home host —
- * a later panel's context override clears projectCornerHomeHost so a
- * dual-panel layout still renders exactly one project-home-button.
+ * POO-301 (kept by POO-393): a PROJECT tab with a single content panel
+ * renders NO × at all — the retired corner 返回首页 button was the reason it
+ * went away, and the removal of the ambiguous「× = 返回首页」affordance stays
+ * the standing behavior. Dual panels keep one plain close × each;
+ * non-project tabs are unchanged (× = close panel).
  */
 
 import { useCallback, useMemo } from 'react'
@@ -40,12 +37,6 @@ interface PanelSlotProps {
   /** Whether this panel is the focused panel in a multi-panel layout */
   isFocusedPanel: boolean
   isSidebarAndNavigatorHidden: boolean
-  /**
-   * POO-249 PROJ-UI-01: frameless desktop project tab, no leftmost navigation
-   * column — this panel (only ever index 0, set by PanelStackContainer)
-   * clears the macOS traffic lights via its own StoplightProvider.
-   */
-  compensateForStoplight?: boolean
   /** Whether this panel's left corners touch the window edge (no sidebar/navigator before it) */
   isAtLeftEdge: boolean
   /** Whether this panel's right corners touch the window edge (no right sidebar after it) */
@@ -56,8 +47,6 @@ interface PanelSlotProps {
   sash?: React.ReactNode
   /** Compact (mobile) mode — shows back button in panel header */
   isCompact?: boolean
-  /** POO-249 M3-A: compact frameless project tab (flush at y=0, no top corner radius) */
-  isFramelessCompact?: boolean
 }
 
 export function PanelSlot({
@@ -65,24 +54,21 @@ export function PanelSlot({
   isOnly,
   isFocusedPanel,
   isSidebarAndNavigatorHidden,
-  compensateForStoplight,
   isAtLeftEdge,
   isAtRightEdge,
   proportion,
   sash,
   isCompact,
-  isFramelessCompact,
 }: PanelSlotProps) {
   const { t } = useTranslation()
   const closePanel = useSetAtom(closePanelAtom)
   const setFocusedPanel = useSetAtom(focusedPanelIdAtom)
   const parentContext = useAppShellContext()
   const navState = parseRouteToNavigationState(entry.route)
-  // POO-301 D1: the shell publishes whether the ACTIVE tab is a frameless
-  // project tab (AppShellContext.isFramelessProjectTab); combined with
-  // isOnly it gates the × entirely — a single-panel project tab renders no
-  // close button (the corner 返回首页 button lives in the leftmost column).
-  const isProjectSinglePanel = isOnly && parentContext.isFramelessProjectTab === true
+  // POO-301 D1: the shell publishes whether the ACTIVE tab is a project tab
+  // (AppShellContext.isProjectTab); combined with isOnly it gates the ×
+  // entirely — a single-panel project tab renders no close button.
+  const isProjectSinglePanel = isOnly && parentContext.isProjectTab === true
 
   const handleClose = useCallback(() => {
     closePanel(entry.id)
@@ -121,11 +107,9 @@ export function PanelSlot({
     )
   }, [isCompact, handleBackToList, t])
 
-  // POO-301 RT-03: whether this slot is the stack's first (only) panel.
-  // PanelStackContainer's desktop branch passes a sash to index > 0 only, and
-  // its compact branch never passes one (it always renders a single focused
-  // panel) — so `sash === undefined` marks the first/only slot.
-  const isFirstPanel = sash === undefined
+  // POO-301 RT-03 (retired with the corner-home button by POO-393 U2): the
+  // first-panel marker was only consumed by the corner-home host override,
+  // which is gone — `sash === undefined` no longer needs to be derived here.
 
   // Override AppShellContext so ChatPage/PanelHeader gets our per-panel close button,
   // back button (compact mode), and isFocusedPanel for input field appearance
@@ -139,12 +123,8 @@ export function PanelSlot({
         ? <>{parentContext.rightSidebarButton}{closeButton}</>
         : null,
     leadingAction: backButton,
-    // RT-03: the corner 返回首页 button is hosted by the first/only panel
-    // alone — clearing the host here keeps a dual-panel layout at exactly one
-    // project-home-button.
-    projectCornerHomeHost: isFirstPanel ? parentContext.projectCornerHomeHost : null,
     isFocusedPanel,
-  }), [parentContext, closeButton, backButton, isFocusedPanel, isFirstPanel])
+  }), [parentContext, closeButton, backButton, isFocusedPanel])
 
   const handlePointerDown = useCallback(() => {
     if (!isFocusedPanel) {
@@ -183,10 +163,11 @@ export function PanelSlot({
           ),
           // Corner radii: edge corners (touching window boundary) vs interior corners.
           // Compact mode panels run flush to the viewport floor — no rounded bottom.
-          // Frameless compact panels also sit flush at y=0 (no TopBar above).
-          borderTopLeftRadius: isCompact && isFramelessCompact ? 0 : RADIUS_INNER,
+          // POO-393 U1: the frameless-compact flush-top override (y=0, no TopBar)
+          // is retired — the permanent TopBar sits above the panel band again.
+          borderTopLeftRadius: RADIUS_INNER,
           borderBottomLeftRadius: isCompact ? 0 : (isAtLeftEdge ? RADIUS_EDGE : RADIUS_INNER),
-          borderTopRightRadius: isCompact && isFramelessCompact ? 0 : RADIUS_INNER,
+          borderTopRightRadius: RADIUS_INNER,
           borderBottomRightRadius: isCompact ? 0 : (isAtRightEdge ? RADIUS_EDGE : RADIUS_INNER),
           ...(isOnly
             ? { flexGrow: 1, minWidth: 0 }
@@ -199,7 +180,6 @@ export function PanelSlot({
             <MainContentPanel
               navStateOverride={navState}
               isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
-              stoplightCompensation={compensateForStoplight ?? false}
             />
           </AppShellProvider>
         </div>

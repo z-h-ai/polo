@@ -40,8 +40,8 @@ POO-240 U5 起**两相位共用证据目录时**，每次运行同时把 `summar
 | `files-view` | 真实鼠标点击 `[data-testid="pc-tab-files"]`，等文件库渲染；Esc 退回消息视图——按**可见性**判定（files 控件不再激活且消息视口高度 >0；文件库/消息视图常驻挂载、只翻 `hidden` 类，行元素不离开 DOM）；`pc-tab-messages` 不存在（桌面 Tab 行退役）时兜底再点一次 `pc-tab-files`（激活态再点即回消息） |
 | `list-overlay` | 仅当 `[data-testid="chat-session-list-toggle"]` 存在：点击开浮层→截图→Esc 关→再开→点消息区空白关；不存在则记 `skipped:true`。开/关判定读浮层元素 `[data-session-list-overlay][data-state="…"]`（开还要 computed `visibility !== 'hidden'` 且 `pointer-events` 非 none；按钮只带 `aria-pressed`，没有 `aria-expanded`——FX3 前探针误读后者） |
 | `focus-mode` | 点击 `[data-testid="chat-focus-toggle"]` → 截图（内容头缺席按文本探针判定：桌面 PanelHeader 整体卸载 → `contentHeaderTitle` 与 `focusTogglePressed` 均为 null，`headerRows` 仅作信息——面板栈 8px 垂直溢出内边距会被行扫描计成第二行）。进入判定读产品自带的 `[data-workbench-focus="true"]` 标记（任务树 D9 整体卸载 header，按钮自身已不在 DOM，aria-pressed 探不到——FX3 前该探针误记 `setupFailed`）；基线树 header 不卸载，回落读按钮 `aria-pressed`；Esc 探测是否退出（结果记 `focus-mode-dismiss.json`），随后用同一按钮退出 |
-| `three-tabs` | 测试钩子 `window.__poo221.openTabs()` 经生产 `openProjectTabAtom` 追加两个项目 tab（夹具空间为 enterprise，Polo tab 不入条——条内即 3 个项目 tab，FX3 前探针误按含 Polo 的 ≥4 计数）→ 截图；hover 态把鼠标 `mouseMove` 到一个非活动 tab 中心再截图，并记录每个 tab × 按钮的 computed `opacity`。**前提判定（POO-240 U5 D12）**：先确认 `[data-project-frameless="true"]` 已挂载，缺壳或壳在而无「返回首页 ×」都记 `setupFailed`（`skipped` 只留给树上完全没有入口的情形） |
-| `first-entry-new-member` | POO-240 U5 首进·企业新成员：加载带 `?entry=first-entry-new`（host 页**停在首页**，不自动开工程 tab），生产 hook 触发 `pm:ensureDefaultProject`；夹具应答空列表 + `{outcome:'created', project, targetProjectId}`。采三张：首屏（transient——就绪探针只等 `home-projects` 区块挂载，捕到的是 ensure 应答落地**之前**的「判定中」加载骨架帧，不做前后文本对照）、稳定后（frameless 落地 + composer + 空对话面正向标记）、`-home-return`（生产「返回首页 ×」回首页后的标签条与项目区；按钮不存在的树如实记 notRun，不进 ok） |
+| `three-tabs` | 测试钩子 `window.__poo221.openTabs()` 经生产 `openProjectTabAtom` 追加两个项目 tab（夹具空间为 enterprise，Polo tab 不入条——条内即 3 个项目 tab，FX3 前探针误按含 Polo 的 ≥4 计数）→ 截图；hover 态把鼠标 `mouseMove` 到一个非活动 tab 中心再截图，并记录每个 tab × 按钮的 computed `opacity`。**前提判定（POO-240 U5 D12；POO-393 U1 更新）**：先确认 `data-active-tab="project"` 已挂载（POO-393 U1 起顶栏常驻，回首页走标签条自带的 `topbar-home-tab`；旧 `[data-project-frameless]` 标记与左上角返回首页钮已退役），缺壳或壳在而 Home 页签点不到都记 `setupFailed`（`skipped` 只留给树上完全没有入口的情形） |
+| `first-entry-new-member` | POO-240 U5 首进·企业新成员：加载带 `?entry=first-entry-new`（host 页**停在首页**，不自动开工程 tab），生产 hook 触发 `pm:ensureDefaultProject`；夹具应答空列表 + `{outcome:'created', project, targetProjectId}`。采三张：首屏（transient——就绪探针只等 `home-projects` 区块挂载，捕到的是 ensure 应答落地**之前**的「判定中」加载骨架帧，不做前后文本对照）、稳定后（项目页签落地 + 顶栏常驻 + composer + 空对话面正向标记）、`-home-return`（生产标签条 Home 页签回首页后的标签条与项目区；按钮不存在的树如实记 notRun，不进 ok） |
 | `first-entry-existing-member` | POO-240 U5 首进·企业老成员：列表一条已有项目，ensure 应答 `{outcome:'none', reason:'observed'}`；落在首页，采首屏 + 稳定后（量测与 before 相位对照进 acceptance） |
 | `first-entry-create-failed` | POO-240 U5 首进·创建失败：列表空，ensure 应答 `{outcome:'aborted', reason:'create-failed', errorCode:'prj_service_unavailable'}`（P7 的 aborted **结果**，不是抛错）；落在首页，断言无 dialog/alert、项目区不是错误面 |
 | `first-entry-restart` | POO-240 U5 首进·重启（`POO221_RESTART=1` 专属，两段）：第一段「first」= 首进落地（同新成员），夹具把 marker 写进 profile 内 `fixture-default-project-marker.json`，收尾滞留 2.5s 让 localStorage 页签快照落盘；after 相位下复用新成员那组条目验收本段（此前该段无任何验收） |
@@ -88,7 +88,7 @@ console error 都让该 capture `ok:false`。
 - **POO-240 U5 首进断言（只加不改）**，1440×900 与 1080×895，读各稳定后 capture 的
   `firstEntry` 探针记录（探针在**截图抓帧后立刻读**——JSON 与 PNG 同帧）：
   - 企业新成员：ensure 恰好一次、入参带 `organizationEnterpriseId`（夹具 `ent-apollo-01`）且
-    name 非空；落在默认项目（frameless 壳 + 无 topbar + composer 在（`data-tutorial="chat-input"`，
+    name 非空；落在默认项目（`data-active-tab="project"` + 顶栏常驻（POO-393 U1）+ composer 在（`data-tutorial="chat-input"`，
     FreeFormInput.tsx:2080）+ 内容头标题含「默认项目」）；
     空对话面区分性标记：`[data-testid="project-composer-help"]`（项目作曲「输入帮助」图标，
     FreeFormInput.tsx:2366——只在 projectComposer 模式渲染，即「有项目页、无会话」）。
@@ -97,7 +97,7 @@ console error 都让该 capture `ok:false`。
     ChatInputZone 的 `data-testid="chat-input"` 包装（ChatInputZone.tsx:168）；
     整个进入过程 `home-project-empty` 从未出现（flash.appeared=false，且 flash 记录带
     `observerInstalledAt` 安装时间戳——Observer 未装上记 notRun，不算 pass）；
-    生产「返回首页 ×」回首页后标签条里有「默认项目」页签
+    生产标签条 Home 页签（`topbar-home-tab`）回首页后标签条里有「默认项目」页签
   - **home-return 显式验收（`first-entry-new-member-home-return-clean`）**：返回首页后
     `flash.appeared === false`（全程没有出现「还没有项目」；同样要求 `observerInstalledAt`
     在，缺戳记 notRun——不闪子句不许空过）、稳定态 `homeProjectEmpty === false`
@@ -105,7 +105,7 @@ console error 都让该 capture `ok:false`。
     `homeReturn.clicked === true` 且真的回到首页、标签条留有「默认项目」页签。
     缺记录或缺 capture 一律判红（不记 ok）。机制（产品侧已修，归因见「已知差异」）：
     目录读早于首进落定时按过期处理——显示骨架并补读一次，harness 按结果钉住「不闪 + 卡片在」
-  - 企业老成员：落在首页（topbar 在、非 frameless、非空态面、卡片 ≥1）；ensure 入参同上；
+  - 企业老成员：落在首页（topbar 在、`data-active-tab` 非 project、非空态面、卡片 ≥1）；ensure 入参同上；
     settled 量测（topbar/chatColumn/navigator/sidebar）与同目录 before 相位同一状态一致
   - 创建失败：落在首页；无 `dialog[open]` / `[role="dialog"]` / `[role=alertdialog]` /
     `[role=alert]` / `[data-sonner-toast]`（`[role="dialog"]` 是产品自己的弹窗信号——
@@ -118,9 +118,9 @@ console error 都让该 capture `ok:false`。
     应答 `none/marked`（夹具 marker 在 profile 内）；首页有「默认项目」卡片；标签条留有项目页签；
     无空态闪现（同样要求 `observerInstalledAt` 在，缺戳记 notRun）。
     重启段（first/reentry）不跑既有验收矩阵——它的 captures 只有它自己
-  - before 相位的头条数字：基线树**有** `project-return-home-button`（POO-249 的
-    「× = 返回首页」旧钮，本任务 POO-301 才换成左上角 `project-home-button`——
-    宿主=最左可见列头部；before 相位的 three-tabs 就点得到）——基线树缺的是首进入口本身，
+  - before 相位的头条数字：基线树**有**回首页入口（POO-249 的「× = 返回首页」旧钮，
+    POO-301 换成左上角 `project-home-button`，POO-393 U1 起退役——回首页一律走标签条
+    Home 页签 `topbar-home-tab`）——基线树缺的是首进入口本身，
     entry 不落地工程 tab，按钮不在屏上，home-return 走 `recordStateUnavailable` 记
     **`skipped`**（不产出截图，不进 ok/evaluated；before 相位 skipped 头条 +1/视口，
     新成员跑两个视口即 +2）。after 相位落地后按钮在屏上，照常 evaluated；
@@ -155,7 +155,7 @@ console error 都让该 capture `ok:false`。
 - **「无弹窗」探针补盲区**：选择器加 `[role="dialog"]`（产品自身的弹窗信号）与
   `[data-sonner-toast]`（Toaster）。
 - **就绪条件修正**：首进就绪改等 `home-projects` 区块（挂载即带加载骨架）或已落地的
-  frameless 壳——旧条件等 `home-project-create`，该按钮在夹具空间永不渲染（宿主 context
+  项目壳（`data-active-tab="project"`，POO-393 U1 前写法为 frameless 根标记）——旧条件等 `home-project-create`，该按钮在夹具空间永不渲染（宿主 context
   不提供 `onOpenCreateProject`），停在首页的场景每视口白等 15s（每次运行四次 WARN），
   落地场景的首屏也因此只拍到落地后。修正后首屏是真正的过渡帧（判定中骨架）。
 - **重启 first 段验收**：复用新成员那组条目验收 `first-entry-restart-settled`。

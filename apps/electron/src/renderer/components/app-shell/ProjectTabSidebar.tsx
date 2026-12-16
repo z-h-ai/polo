@@ -1,8 +1,9 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Settings2 } from 'lucide-react'
 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   clientWorkbenchDialogClassName,
   clientWorkbenchOverlayClassName,
@@ -14,8 +15,6 @@ import type { ProjectFileEditPolicy } from '@polo-ai/shared/protocol'
 import type { WireProjectSummary } from '@/components/projects/projects-api'
 import type { ActiveProjectRef } from '@/components/projects/projects-bus'
 import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
-import { useOptionalAppShellContext } from '@/context/AppShellContext'
-import { ProjectTabHomeButton } from './project-corner-home'
 
 /**
  * POO-205 C8 (R7), trimmed by POO-208: the ENTERPRISE PROJECT tab's sidebar
@@ -107,27 +106,46 @@ export interface ProjectTabSidebarProps {
   /** A settings save landed: the caller refreshes the active tab's project
    * payload (which re-publishes the bus and re-renders this header). */
   onProjectSaved?: (fresh: { name: string; purpose?: string; instructions?: string; fileEditPolicy?: ProjectFileEditPolicy | null; myRole: ActiveProjectRef['myRole'] }) => void
-  /**
-   * POO-249 PROJ-UI-01: true when this sidebar is the frameless desktop
-   * project tab's LEFTMOST visible column — it then clears the macOS traffic
-   * lights (36px = pt-9 below the lights at y≈17..29) and its header acts as
-   * a window drag region. AppShell passes it so strictly one column pads.
-   */
-  compensateForStoplight?: boolean
 }
 
-export function ProjectTabSidebar({ project, onProjectSaved, compensateForStoplight }: ProjectTabSidebarProps) {
+export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebarProps) {
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
-  // POO-301: when this sidebar is the project tab's LEFTMOST visible column
-  // (host = 'sidebar'), its header carries the single corner 返回首页 button.
-  // Optional reader on purpose: hosts without an AppShellProvider (isolated
-  // tests, embedded surfaces) simply render no corner button.
+  // POO-383 F6: the shared members store keys on the capabilities form —
+  // the optional reader survives the POO-393 corner-home retirement (the
+  // corner-home fields are gone; activeWorkspaceId below still needs it).
   const appShellContext = useOptionalAppShellContext()
-  const projectCornerHomeHost = appShellContext?.projectCornerHomeHost
-  const showCornerHome = projectCornerHomeHost === 'sidebar'
+  // POO-393 U4: the design-system confirm for 放弃未保存的修改 — promise-style
+  // ask rendered beside the host (the dialog element mounts next to it).
+  // POO-393 fix2: `cancel` is the orphan-confirm backstop's release lever.
+  const { requestConfirm, cancel: cancelDirtyConfirm, confirmElement } = useConfirmDialog()
 
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // POO-393 fix2: the 放弃未保存的修改 ask is bound to THIS dialog's lifetime —
+  // it only makes sense while the settings dialog is open. The synthetic
+  // same-frame race (保存点下 then Esc before the view's passive saving mirror
+  // commits: the stale settingsSaving read skips the freeze and asks 放弃;
+  // the save then lands and handleSaved's CONTROLLED close takes the dialog
+  // down) used to leave that already-pending ask orphaned over the bare
+  // project surface — no owner left to resolve it. Whenever the dialog is
+  // (or becomes) closed, any pending ask is cancelled (resolved `false` —
+  // never a discard write from a dead dialog).
+  useEffect(() => {
+    if (!settingsOpen) cancelDirtyConfirm()
+  }, [settingsOpen, cancelDirtyConfirm])
+  // The settings draft's dirtiness, mirrored up by ProjectSettingsView's
+  // onDirtyChange. Closing the dialog over a dirty draft asks 放弃未保存的修改.
+  const [settingsDirty, setSettingsDirty] = useState(false)
+  const handleSettingsDirtyChange = useCallback((dirty: boolean) => {
+    setSettingsDirty(dirty)
+  }, [])
+  // POO-393 review (C): the in-flight-save mirror (ProjectSettingsView's
+  // onSavingChange). While a save is in flight every close path is frozen —
+  // the window must not vanish under a pending write.
+  const [settingsSaving, setSettingsSaving] = useState(false)
+  const handleSettingsSavingChange = useCallback((saving: boolean) => {
+    setSettingsSaving(saving)
+  }, [])
 
   // POO-269 D13: the member roster is ENTERPRISE-only — a personal project
   // (no organizationEnterpriseId) passes `null`, so the wire is never pulled;
@@ -153,9 +171,52 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
   const canManage = viewerRole === 'owner' || viewerRole === 'manager'
 
   const handleSaved = useCallback((fresh: { name: string; purpose?: string; instructions?: string; fileEditPolicy?: ProjectFileEditPolicy | null; myRole: ActiveProjectRef['myRole'] }) => {
+    // POO-393 U4: the save path closes the dialog by setting the state
+    // DIRECTLY — a controlled state set never routes through Radix's
+    // onOpenChange, so the 放弃确认 below is structurally unreachable from
+    // this path (no just-saved latch needed; POO-393 review removed one whose
+    // controlled-dialog semantics left it permanently armed and leaking into
+    // the NEXT user close).
+    setSettingsDirty(false)
     setSettingsOpen(false)
     onProjectSaved?.(fresh)
   }, [onProjectSaved])
+
+  /** POO-393 U4: EVERY USER close path (the dialog X, Esc, outside click)
+   * funnels through Radix's onOpenChange(false) — one guard covers all three;
+   * the save path never passes here (see handleSaved). A clean dialog closes
+   * directly; a dirty one asks 放弃未保存的修改：继续编辑 keeps the dialog
+   * open (draft intact), 放弃 closes it WITHOUT saving — and the view
+   * remounts fresh from the saved project summary, so reopening shows the
+   * SAVED values (the discarded edits are gone, exactly as the confirm
+   * states). */
+  const handleSettingsOpenChange = useCallback((open: boolean) => {
+    if (open) {
+      setSettingsOpen(true)
+      return
+    }
+    if (settingsSaving) {
+      // POO-393 review (C): a save is in flight — freeze EVERY close path
+      // (X / Esc / outside click): neither close nor ask 放弃. The dialog
+      // stays until the save lands (handleSaved closes it) or the save fails
+      // (saving flips false and the usual dirty guard applies again).
+      return
+    }
+    if (!settingsDirty) {
+      setSettingsOpen(false)
+      return
+    }
+    void requestConfirm({
+      testId: 'project-settings-dirty-confirm',
+      title: t('projectTab.settingsDirtyTitle'),
+      description: t('projectTab.settingsDirtyBody'),
+      confirmLabel: t('projectTab.dirtyDiscard'),
+      cancelLabel: t('projectTab.dirtyContinue'),
+      destructive: true,
+    }).then((discard) => {
+      if (discard) setSettingsOpen(false)
+    })
+  }, [requestConfirm, settingsDirty, settingsSaving, t])
 
   // The dialog edits a wire project summary; the bus ref carries the identity
   // and the display fields — the bookkeeping fields are stubs the view never
@@ -200,29 +261,13 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
     <>
       <div
         data-testid="project-tab-sidebar-header"
-        // POO-249 PROJ-UI-01: with the TopBar hidden this header drags the
-        // window; the settings gear opts out below. When the sidebar is the
-        // leftmost visible column on a frameless desktop project tab, pt-9
-        // clears the macOS traffic lights (they sit at y≈17..29). `relative`
-        // anchors the POO-301 corner button inside the stoplight band.
-        className={`relative shrink-0 px-2 pb-1 titlebar-drag-region ${compensateForStoplight ? 'pt-9' : 'pt-2'}`}
+        // POO-393 U1/U2: the header is ordinary chrome again — the permanent
+        // TopBar owns the window dragging and the macOS traffic lights, so
+        // the POO-249 drag region / stoplight padding and the POO-301 corner
+        // 返回首页 button that rode it are gone.
+        className="relative shrink-0 px-2 pb-1 pt-2"
       >
-        {showCornerHome && compensateForStoplight && (
-          // POO-301: the stoplight band exists (macOS frameless) — the button
-          // rides it, absolutely positioned at the window x≈90/y≈14 the other
-          // column headers' first icon button sits at (measured in the mock).
-          <div className="absolute left-[90px] top-[8px]" data-testid="project-corner-home-slot">
-            <ProjectTabHomeButton />
-          </div>
-        )}
         <div className="flex items-start gap-1">
-          {showCornerHome && !compensateForStoplight && (
-            // POO-301: no stoplight band (non-mac) — inline at the project
-            // name row's head, aligned to the name line.
-            <div className="mt-[3px] shrink-0" data-testid="project-corner-home-slot">
-              <ProjectTabHomeButton />
-            </div>
-          )}
           <h2
             data-testid="project-tab-name"
             className="min-w-0 flex-1 truncate pt-[3px] text-[14px] font-semibold leading-[1.4] text-foreground"
@@ -236,7 +281,7 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
             aria-label={t('projectTab.openSettings')}
             aria-haspopup="dialog"
             onClick={() => setSettingsOpen(true)}
-            className="titlebar-no-drag inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <Settings2 className="size-3.5" aria-hidden="true" />
           </button>
@@ -252,7 +297,7 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
         ) : null}
       </div>
 
-      <Dialog open={settingsOpen} onOpenChange={(open) => { if (!open) setSettingsOpen(false) }}>
+      <Dialog open={settingsOpen} onOpenChange={handleSettingsOpenChange}>
         <DialogContent
           data-testid="project-tab-settings-dialog"
           style={workbenchStyle}
@@ -272,9 +317,14 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
             project={settingsProject}
             canManage={canManage}
             onSaved={handleSaved}
+            onDirtyChange={handleSettingsDirtyChange}
+            onSavingChange={handleSettingsSavingChange}
           />
         </DialogContent>
       </Dialog>
+      {/* POO-393 U4: the 放弃未保存的修改 confirm element (portal-rendered when
+          an ask is pending). */}
+      {confirmElement}
     </>
   )
 }

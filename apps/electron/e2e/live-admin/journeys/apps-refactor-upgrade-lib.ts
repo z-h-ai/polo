@@ -1811,11 +1811,11 @@ export async function clickReloginButtonIfPresent(main: CdpSession, timeoutMs = 
 // ------------------------------------------------------------------ IO：页面读数（首页我的应用、提示快照、会话导航）
 
 /**
- * 回首页（升级阶段的健壮版）：会话/项目页签是 frameless、没有顶栏首页页签，
- * 角落「返回首页」按钮（project-home-button）是兜底；重登后客户端恢复旧会话视图时
- * 就靠它（2026-12-12 实测）。已在首页（目录标题 + 我的应用分区都在）直接返回。
+ * 回首页（升级阶段的健壮版）：顶栏常驻（POO-393 U1 起项目页签也有标签条），
+ * 回首页走标签条自带的 Home 页签（topbar-home-tab）。已在首页（目录标题 +
+ * 我的应用分区都在）直接返回。
  */
-export async function openHomeRobust(main: CdpSession, timeoutMs = 45_000): Promise<{ via: 'already' | 'topbar' | 'corner' }> {
+export async function openHomeRobust(main: CdpSession, timeoutMs = 45_000): Promise<{ via: 'already' | 'topbar' }> {
   const homeReadyExpr = `Boolean(document.querySelector('[data-testid="home-directory-title"]')) && Boolean(document.querySelector('[data-testid="home-my-apps"]'))`
   const tryClick = async (selector: string): Promise<void> => {
     const rect = await evaluate<{ x: number; y: number; covered: boolean } | null>(main, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return null; const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); const covered = !(hit === el || el.contains(hit) || (hit && hit.contains(el))); if (covered) return null; return { x: r.x + r.width / 2, y: r.y + r.height / 2, covered: false } })()`).catch(() => null)
@@ -1823,19 +1823,12 @@ export async function openHomeRobust(main: CdpSession, timeoutMs = 45_000): Prom
   }
   if (await evaluate<boolean>(main, homeReadyExpr).catch(() => false)) return { via: 'already' }
   const deadline = Date.now() + timeoutMs
-  let via: 'topbar' | 'corner' = 'topbar'
   while (Date.now() < deadline) {
-    const corner = await evaluate<boolean>(main, `Boolean(document.querySelector('[data-testid="project-home-button"]'))`).catch(() => false)
-    if (corner) {
-      via = 'corner'
-      await tryClick('[data-testid="project-home-button"]')
-    } else {
-      await tryClick('[data-testid="topbar-home-tab"]')
-    }
+    await tryClick('[data-testid="topbar-home-tab"]')
     await sleep(1200)
-    if (await evaluate<boolean>(main, homeReadyExpr).catch(() => false)) return { via }
+    if (await evaluate<boolean>(main, homeReadyExpr).catch(() => false)) return { via: 'topbar' }
   }
-  throw new CdpError(`回首页超时（${timeoutMs}ms；顶栏首页与角落返回首页都不可点）`)
+  throw new CdpError(`回首页超时（${timeoutMs}ms；顶栏首页页签不可点）`)
 }
 
 /** 首页「我的应用」分区的明细读数（本机项 testid、空间徽标、卡片标题、计数徽标、空间行打开按钮）。 */

@@ -42,6 +42,43 @@ export function resolveProjectPromptsSelection(params: {
   return { promptId: first ? first.id : null }
 }
 
+/**
+ * POO-393 U3: what ONE Esc press does in the project prompts view — the view
+ * exits one layer at a time:
+ *
+ * - 'close-create-editor' — the create editor dialog (defensive layer: while
+ *   it is up the shell's overlay gate disables this action and Radix owns the
+ *   key; the branch keeps the handler total);
+ * - 'back-to-detail'      — the review main area returns to the detail (same
+ *   reduce as the review panel's own 返回按钮);
+ * - 'back-to-list'        — COMPACT detail: the selection clears and the
+ *   navigator list becomes the foreground ('hidden' overlay state — the same
+ *   reduce as the detail page's own 返回列表). DESKTOP has no list-only state
+ *   (the selection reducer auto-picks the first prompt), so a desktop detail
+ *   resolves straight to 'close-view' (the detail page's own 返回对话);
+ * - 'close-view'          — everything else: leave the view back to the
+ *   conversation.
+ *
+ * Pure so the layering stays unit-testable without an AppShell mount.
+ */
+export type ProjectPromptsEscapeTarget =
+  | 'close-create-editor'
+  | 'back-to-detail'
+  | 'back-to-list'
+  | 'close-view'
+
+export function resolveProjectPromptsEscapeTarget(params: {
+  isCompact: boolean
+  createEditorOpen: boolean
+  main: 'detail' | 'review'
+  overlayState: 'closed' | 'review' | 'detail' | 'hidden' | 'empty'
+}): ProjectPromptsEscapeTarget {
+  if (params.createEditorOpen) return 'close-create-editor'
+  if (params.main === 'review') return 'back-to-detail'
+  if (params.isCompact && params.overlayState === 'detail') return 'back-to-list'
+  return 'close-view'
+}
+
 /** The stable `pprompt_*` wire codes this client maps to dedicated copy —
  * anything else (and the future-code case) falls back to the generic line. */
 const PPROMPT_ERROR_KEYS: Record<string, string> = {

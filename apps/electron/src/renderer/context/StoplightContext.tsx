@@ -12,10 +12,14 @@
 import { createContext, useContext } from 'react'
 
 /**
- * Left inset that clears the macOS traffic lights on the frameless project tab
- * (`trafficLightPosition` {x:18, y:17} → buttons span x 18..78). Shared by
- * PanelHeader and the surfaces that sit flush at the window's left edge without
- * a PanelHeader (POO-268: the project-skills content overlay top bars).
+ * Left inset that clears the macOS traffic lights in a focused standalone
+ * window (`trafficLightPosition` {x:18, y:17} → buttons span x 18..78).
+ * POO-393 U1 retired the frameless project-tab compensation that also rode
+ * this constant, and POO-393 review notes the project-skills/prompts overlay
+ * top bars CANNOT reach it either: they mount OUTSIDE the only
+ * StoplightProvider (MainContentPanel's), so their `useCompensateForStoplight`
+ * always reads the `false` default and their padding branches are dead. The
+ * constant is de facto PanelHeader-in-focused-windows only.
  */
 export const STOPLIGHT_LEFT_INSET = 84
 

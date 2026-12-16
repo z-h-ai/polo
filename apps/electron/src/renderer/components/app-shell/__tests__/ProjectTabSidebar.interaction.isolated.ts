@@ -86,9 +86,12 @@ interface Harness {
   updateCalls: Array<Record<string, unknown>>
   listMembers: Array<Record<string, unknown>>
   updateResponse: Record<string, unknown> | Error
+  /** With `holdUpdate`, releases the held pm:updateProject answer. */
+  releaseUpdate: () => void
 }
 
-function makeHarness(options: { members?: Array<Record<string, unknown>> } = {}): Harness {
+function makeHarness(options: { members?: Array<Record<string, unknown>>; holdUpdate?: boolean } = {}): Harness {
+  let releaseUpdate: (() => void) | null = null
   const harness: Harness = {
     listCalls: [],
     updateCalls: [],
@@ -97,6 +100,7 @@ function makeHarness(options: { members?: Array<Record<string, unknown>> } = {})
       member('owner-1', '王芳', 'member'),
     ],
     updateResponse: {},
+    releaseUpdate: () => { releaseUpdate?.() },
   }
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
@@ -113,6 +117,9 @@ function makeHarness(options: { members?: Array<Record<string, unknown>> } = {})
         harness.updateCalls.push(input)
         PmUpdateProjectInputSchema.parse(input)
         if (harness.updateResponse instanceof Error) throw harness.updateResponse
+        // Hold the answer mid-flight so the harness can observe the SAVING
+        // state (the view's saving indicator, the host's close freeze).
+        if (options.holdUpdate) await new Promise<void>(resolve => { releaseUpdate = resolve })
         return harness.updateResponse
       },
     },
@@ -144,60 +151,16 @@ mock.module('sonner', () => ({
 
 async function renderSidebar(
   props: Record<string, unknown> = {},
-  options: { members?: Array<Record<string, unknown>>; cornerHomeHost?: 'sidebar' } = {},
+  options: { members?: Array<Record<string, unknown>>; holdUpdate?: boolean } = {},
 ) {
   const harness = makeHarness(options)
   const { ProjectTabSidebar } = await import('../ProjectTabSidebar')
   const onProjectSaved = mock(() => {})
-  let surface: ReactElement = createElement(ProjectTabSidebar, {
+  const surface: ReactElement = createElement(ProjectTabSidebar, {
     project: activeProject(),
     onProjectSaved,
     ...props,
   })
-  // POO-301 RT-05: an AppShellProvider publishing projectCornerHomeHost='sidebar'
-  // makes the header render the corner 返回首页 button, whose ProjectTabHomeButton
-  // reads TabShellContext (useTabShell throws without a provider) — provide
-  // both, mirroring the real App tree above this surface. Inert double: only
-  // presence/label/position are asserted here (the click contract lives in
-  // the ProjectConversationEmptyState harness).
-  if (options.cornerHomeHost) {
-    const { AppShellProvider } = await import('@/context/AppShellContext')
-    const { TabShellContext } = await import('@/context/TabShellContext')
-    type TabShellContextValue = import('@/context/TabShellContext').TabShellContextValue
-    const { POLO_TAB } = await import('../../../../shared/tab-browser-types')
-    // The corner button's PanelHeaderCenterButton renders a Radix Tooltip —
-    // the TooltipProvider exists above this surface in the real App tree.
-    const { TooltipProvider } = await import('@polo-ai/ui')
-    const tabShell: TabShellContextValue = {
-      installedApps: [],
-      openTabs: [POLO_TAB],
-      activeTab: POLO_TAB,
-      activeTabId: POLO_TAB.id,
-      isReady: true,
-      activeWebAppNavigation: null,
-      webAppPartition: null,
-      activateHome: () => {},
-      activateTab: () => {},
-      reactivateTab: () => {},
-      openApp: () => {},
-      installApp: async () => {},
-      closeTab: () => {},
-      reorderTabs: () => {},
-      removeApp: async () => {},
-      updateTabInfo: () => {},
-      registerWebAppNavigation: () => {},
-    }
-    surface = createElement(
-      AppShellProvider,
-      {
-        value: { projectCornerHomeHost: options.cornerHomeHost },
-        children: createElement(TooltipProvider, {
-          delayDuration: 0,
-          children: createElement(TabShellContext.Provider, { value: tabShell }, surface),
-        }),
-      } as never,
-    )
-  }
   const view = render(createElement(I18nextProvider, { i18n }, surface))
   return { harness, onProjectSaved, view }
 }
@@ -411,65 +374,18 @@ describe('ProjectTabSidebar header (C8 R7, POO-208 trim)', () => {
 })
 
 // =============================================================================
-// Part B' — the frameless desktop header (POO-249 PROJ-UI-01)
+// Part B' — POO-393 U1/U2 regression guard: the header is ordinary chrome again
 // =============================================================================
 
-describe('ProjectTabSidebar frameless header (POO-249 PROJ-UI-01)', () => {
-  it('header always carries titlebar-drag-region and the settings gear opts out (titlebar-no-drag)', async () => {
-    await renderSidebar()
-    const header = screen.getByTestId('project-tab-sidebar-header')
-    expect(header.className).toContain('titlebar-drag-region')
-
-    const gear = screen.getByTestId('project-tab-settings')
-    expect(gear.className).toContain('titlebar-no-drag')
-  })
-
-  it('compensateForStoplight=true pads pt-9 (36px below the macOS traffic lights); default keeps pt-2', async () => {
-    await renderSidebar({ compensateForStoplight: true })
-    expect(screen.getByTestId('project-tab-sidebar-header').className).toContain('pt-9')
-    expect(screen.getByTestId('project-tab-sidebar-header').className).not.toContain('pt-2')
-
-    cleanup()
+describe('ProjectTabSidebar header chrome (POO-393 U1/U2)', () => {
+  it('no drag region, no stoplight padding, no corner 返回首页 button (POO-249/POO-301 retired)', async () => {
     await renderSidebar()
     const header = screen.getByTestId('project-tab-sidebar-header')
     expect(header.className).toContain('pt-2')
     expect(header.className).not.toContain('pt-9')
-  })
-})
-
-// =============================================================================
-// Part B'' — the corner 返回首页 button (POO-301 RT-05)
-// =============================================================================
-
-describe('ProjectTabSidebar corner 返回首页 (POO-301 RT-05)', () => {
-  const returnHomeLabel = () => String(i18n.t('projectTab.returnHome'))
-
-  it('compensateForStoplight=true：角钮骑 stoplight 带——project-corner-home-slot 存在且按钮 aria-label=返回首页', async () => {
-    await renderSidebar({ compensateForStoplight: true }, { cornerHomeHost: 'sidebar' })
-
-    const slot = screen.getByTestId('project-corner-home-slot')
-    const home = slot.querySelector(`[aria-label="${returnHomeLabel()}"]`)
-    expect(home).toBeTruthy()
-    expect(home!.getAttribute('aria-label')).toBe(returnHomeLabel())
-    // The stoplight-band variant is absolutely positioned on the header,
-    // outside the project-name flex row.
-    expect(slot.className).toContain('absolute')
-    expect(slot.contains(screen.getByTestId('project-tab-name'))).toBe(false)
-    // Exactly one corner slot — no duplicate from the inline branch.
-    expect(screen.getAllByTestId('project-corner-home-slot')).toHaveLength(1)
-  })
-
-  it('compensateForStoplight=false：角钮内联在项目名行——名字行 flex 的首子，紧邻 project-tab-name', async () => {
-    await renderSidebar({ compensateForStoplight: false }, { cornerHomeHost: 'sidebar' })
-
-    const name = screen.getByTestId('project-tab-name')
-    const slot = screen.getByTestId('project-corner-home-slot')
-    // Inline variant: the slot rides the project-name flex row as its first
-    // child, the h2 directly after it — NOT the absolute stoplight band.
-    expect(slot.parentElement).toBe(name.parentElement)
-    expect(slot.nextElementSibling).toBe(name)
-    expect(slot.className).not.toContain('absolute')
-    expect(slot.querySelector(`[aria-label="${returnHomeLabel()}"]`)).toBeTruthy()
+    expect(header.className).not.toContain('titlebar-drag-region')
+    expect(screen.queryByTestId('project-corner-home-slot')).toBeNull()
+    expect(screen.queryByTestId('project-home-button')).toBeNull()
   })
 })
 
@@ -620,5 +536,237 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
     fireEvent.click(save())
     expect(harness.updateCalls).toHaveLength(0)
     expect(screen.getByTestId('project-settings-view')).toBeTruthy()
+  })
+})
+
+// =============================================================================
+// Part D — POO-393 U4: the settings dialog's 放弃未保存的修改 confirm. Every
+// close path (the dialog X, Esc, outside click) funnels through Radix's
+// onOpenChange(false), so one guard covers all three; the SAVE path closes
+// without asking.
+// =============================================================================
+
+describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
+  async function openDirtyDialog() {
+    const rendered = await renderSidebar()
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    // Dirty the draft (name change) — the view mirrors the flip up.
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '改名未保存' } })
+    return rendered
+  }
+
+  it('干净弹窗点 X：直接关，不弹确认', async () => {
+    await renderSidebar()
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+
+    fireEvent.click(document.querySelector('[data-slot="dialog-close"]')!)
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+  })
+
+  it('脏弹窗点 X：弹「放弃未保存的修改？」；放弃 → 关且不保存（无 pm:updateProject）', async () => {
+    const { harness } = await openDirtyDialog()
+    fireEvent.click(document.querySelector('[data-slot="dialog-close"]')!)
+
+    const confirm = await screen.findByTestId('project-settings-dirty-confirm')
+    expect(confirm.textContent).toContain('放弃未保存的修改？')
+    expect(confirm.textContent).toContain('设置尚未保存，确定要放弃吗？')
+
+    // 放弃 = the destructive confirm button.
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull())
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    // Discard never writes.
+    expect(harness.updateCalls).toHaveLength(0)
+  })
+
+  it('脏弹窗点 X：继续编辑 → 确认框关、设置弹窗留在屏上（草稿保留）', async () => {
+    await openDirtyDialog()
+    fireEvent.click(document.querySelector('[data-slot="dialog-close"]')!)
+    await screen.findByTestId('project-settings-dirty-confirm')
+
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull())
+    // The settings dialog stays open with the dirty draft intact.
+    expect(screen.getByTestId('project-settings-view')).toBeTruthy()
+    expect((screen.getByTestId('project-settings-name') as HTMLInputElement).value).toBe('改名未保存')
+  })
+
+  it('脏弹窗按 Esc：同一确认框（Esc 也经 onOpenChange 收口）', async () => {
+    await openDirtyDialog()
+    fireEvent.keyDown(screen.getByTestId('project-tab-settings-dialog'), { key: 'Escape' })
+    expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
+    // 继续编辑 leaves the dialog open.
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull())
+    expect(screen.getByTestId('project-settings-view')).toBeTruthy()
+  })
+
+  it('脏弹窗外点：同一确认框（outside click 也经 onOpenChange 收口）', async () => {
+    await openDirtyDialog()
+    fireEvent.pointerDown(document.body)
+    expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
+  })
+
+  it('保存成功 → 重开 → 弄脏 → Esc：弹「放弃未保存的修改？」（justSaved 闩不得泄漏到下一次用户关闭）', async () => {
+    const { harness } = await renderSidebar()
+    harness.updateResponse = {
+      contractVersion: 'poo205-contract-r1',
+      project: {
+        id: SCOPE.projectId,
+        organizationEnterpriseId: SCOPE.organizationEnterpriseId,
+        organizationProductSpaceId: SCOPE.productSpaceId,
+        name: '华东区主资料库',
+        purpose: '区域销售资料与口径',
+        instructions: INSTRUCTIONS_TEXT,
+        createdByAccountId: SCOPE.accountId,
+        createdAt: '2026-11-08T00:00:00.000Z',
+        updatedAt: '2026-11-09T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 2,
+      },
+    }
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '华东区主资料库' } })
+    fireEvent.click(screen.getByTestId('project-settings-save'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+
+    // Reopen on the saved project and dirty the draft again. One real-timer
+    // tick lets the remounted view's dirty flip reach the sidebar before Esc
+    // (same act-settle idiom the POO-269 harness uses above).
+    fireEvent.click(screen.getByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '重开后再弄脏' } })
+    // One plain real-timer tick lets the REMOUNTED view's dirty flip reach
+    // the sidebar before Esc — the two-level onDirtyChange propagation needs
+    // a macrotask here (an act-wrapped settle does not flush it).
+    await new Promise(resolve => setTimeout(resolve, 30))
+    fireEvent.keyDown(screen.getByTestId('project-tab-settings-dialog'), { key: 'Escape' })
+    // Esc must hit the dirty confirm — a silent close would drop the edits.
+    expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
+  })
+
+  it('POO-393 review (C)：saving 中按 Esc —— 弹窗保持打开、不弹放弃确认（保存中冻结全部关闭路径）', async () => {
+    const { harness } = await renderSidebar({}, { holdUpdate: true })
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '保存中改名' } })
+    fireEvent.click(screen.getByTestId('project-settings-save'))
+    await waitFor(() => expect(harness.updateCalls).toHaveLength(1))
+    // The save is in flight — the view shows its saving indicator.
+    await waitFor(() => expect(screen.getByTestId('project-settings-saving')).toBeTruthy())
+
+    // Esc mid-save: neither close nor ask 放弃 — the window stays.
+    await new Promise(resolve => setTimeout(resolve, 30))
+    fireEvent.keyDown(screen.getByTestId('project-tab-settings-dialog'), { key: 'Escape' })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+    expect(screen.getByTestId('project-settings-view')).toBeTruthy()
+    expect(screen.getByTestId('project-settings-saving')).toBeTruthy()
+
+    // The save lands → the save path closes the dialog directly (still no confirm).
+    harness.releaseUpdate()
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+  })
+
+  it('保存路径不弹确认：保存成功直接关（不经 onOpenChange）', async () => {
+    const { harness } = await renderSidebar()
+    harness.updateResponse = {
+      contractVersion: 'poo205-contract-r1',
+      project: {
+        id: SCOPE.projectId,
+        organizationEnterpriseId: SCOPE.organizationEnterpriseId,
+        organizationProductSpaceId: SCOPE.productSpaceId,
+        name: '华东区主资料库',
+        purpose: '区域销售资料与口径',
+        instructions: INSTRUCTIONS_TEXT,
+        createdByAccountId: SCOPE.accountId,
+        createdAt: '2026-11-08T00:00:00.000Z',
+        updatedAt: '2026-11-09T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 2,
+      },
+    }
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '华东区主资料库' } })
+    fireEvent.click(screen.getByTestId('project-settings-save'))
+
+    await waitFor(() => expect(harness.updateCalls).toHaveLength(1))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    // No dirty confirm ever surfaced on the save path.
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+  })
+
+  it('POO-393 fix2：保存点下后同帧 Esc —— 受控关闭后不残留孤儿确认框', async () => {
+    // The synthetic <10ms frame the real-device walkthrough flagged: 保存点下
+    // then Esc in the SAME dispatch frame. The view mirrors `saving` up via a
+    // passive effect, so an Esc dispatched before that commit reads a STALE
+    // settingsSaving=false, skips the freeze and asks 放弃未保存的修改 — then
+    // the save lands and handleSaved's CONTROLLED close takes the dialog down.
+    // Nothing owned the already-pending ask: it outlived the dialog as an
+    // orphan 放弃确认 over the bare project surface. Human timing never gets
+    // there; the harness builds the exact one-frame interleaving — both raw
+    // events inside ONE act scope, so React commits them together (fireEvent
+    // would flush the saving commit between the two and the freeze would hold).
+    const { harness, onProjectSaved } = await renderSidebar({}, { holdUpdate: true })
+    harness.updateResponse = {
+      contractVersion: 'poo205-contract-r1',
+      project: {
+        id: SCOPE.projectId,
+        organizationEnterpriseId: SCOPE.organizationEnterpriseId,
+        organizationProductSpaceId: SCOPE.productSpaceId,
+        name: '华东区主资料库',
+        purpose: '区域销售资料与口径',
+        instructions: INSTRUCTIONS_TEXT,
+        createdByAccountId: SCOPE.accountId,
+        createdAt: '2026-11-08T00:00:00.000Z',
+        updatedAt: '2026-11-09T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 2,
+      },
+    }
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '同帧竞态草稿' } })
+
+    // The same frame: click 保存 then Esc, raw-dispatched inside ONE act scope.
+    await act(async () => {
+      screen.getByTestId('project-settings-save')
+        .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      screen.getByTestId('project-tab-settings-dialog')
+        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+
+    // The frame's fingerprints: the save is in flight AND the stale-read ask
+    // slipped out alongside it (on the FIXED build this ask still pops — the
+    // backstop cancels it when the dialog closes, not at birth; the freeze
+    // itself cannot see a saving bit React has not committed yet).
+    await waitFor(() => expect(screen.getByTestId('project-settings-saving')).toBeTruthy())
+    expect(screen.getByTestId('project-settings-dirty-confirm')).toBeTruthy()
+
+    // The save lands: the controlled close takes the dialog down. The ask
+    // must NOT outlive it. (A bounded settle loop, not waitFor — the settle
+    // here rides the pm promise's own microtask continuation, which this
+    // harness's waitFor never observed in time.)
+    harness.releaseUpdate()
+    for (let i = 0; i < 20; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      if (!document.querySelector('[data-testid="project-settings-view"]')
+        && onProjectSaved.mock.calls.length > 0) break
+    }
+    expect(screen.queryByTestId('project-settings-view')).toBeNull()
+
+    // The save wrote once (the save path, never a discard), the host got the
+    // fresh project, and — the fix — NO orphan confirm lingers.
+    expect(harness.updateCalls).toHaveLength(1)
+    expect(onProjectSaved).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
   })
 })

@@ -455,7 +455,7 @@
   "default_story": "UI-refinement",
   "design": {
     "revision": "native-materials-r7-client-design-system-20261101",
-    "sha256": "067096785785ef41308eb5a47c8c20945b29f14a77eb3a5a8272555cda33020d",
+    "sha256": "a2a11c532e958666582f9733d6c57f9860a1f3adcaac74ad8a79e7133cbd2a18",
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sources": [
       {
