@@ -863,6 +863,27 @@ describe('Electron final artifact validation pipeline', () => {
       expect(readFileSync(stagedWasmPath)).toEqual(readFileSync(layout.photonWasmSource))
       expect(findPiAgentImageMarkerProblems(staged)).toEqual([])
 
+      // POO-399 line-level probe: run the STAGED bundle under node with the
+      // wasm mask (only the staged dir's wasm is allowed), read a small and
+      // a large PNG through the REAL agent, and require the images to reach
+      // the mock model — with maskedReads > 0 proving the frozen
+      // build-machine wasm path was exercised and rejected.
+      const { runAgentImageReadProbe } = await import(
+        join(root, 'apps', 'electron', 'e2e', 'poo399-agent-image-read', 'probe.ts')
+      )
+      const probe = await runAgentImageReadProbe({
+        runtime: 'node',
+        serverPath: stagedResource,
+        workDir: join(layoutRoot, 'probe-work'),
+        maskModule: join(root, 'apps', 'electron', 'e2e', 'poo399-agent-image-read', 'photon-wasm-mask.cjs'),
+        allowWasmDir: layout.resourceDir,
+        scenarios: ['small', 'large'],
+      })
+      expect(probe.error ?? '(no error)').toBe('(no error)')
+      expect(probe.maskedReads).toBeGreaterThan(0)
+      expect(probe.passed).toBe(true)
+      expect(probe.scenarios.map((scenario) => scenario.scenarioPassed)).toEqual([true, true])
+
       // HOST HANDSHAKE on the STAGED RESOURCE: init → ready under Node +
       // ELECTRON_RUN_AS_NODE=1.
       const host = Bun.spawn({
