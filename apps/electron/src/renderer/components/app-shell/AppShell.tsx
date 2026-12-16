@@ -1572,6 +1572,11 @@ function AppShellContent({
     restoreSessionList()
   }, [restoreSessionList])
 
+  const handleSetSessionListPinned = useCallback((next: boolean) => {
+    if (next) restoreSessionList()
+    else collapseSessionList()
+  }, [restoreSessionList, collapseSessionList])
+
   // Toggling the classification sidebar column (POO-398 规则 01: the navigator
   // header button's column-mode action — state-paired 收起/打开分类导航 copy).
   // In overlay mode the navigator header button opens the left sidebar column

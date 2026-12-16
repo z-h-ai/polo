@@ -243,6 +243,8 @@ let toggleSessionListOverlayCalls = 0
 let restoreSessionListCalls = 0
 let useRestoreSessionList = false
 let restoreDisabled = false
+let sessionListHoverEnterCalls = 0
+let sessionListHoverLeaveCalls = 0
 
 const noop = () => {}
 const BASE_CONTEXT = {
@@ -303,6 +305,8 @@ mock.module('@/context/AppShellContext', () => ({
     isSessionListRestoreDisabled: restoreDisabled,
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
     onRestoreSessionList: useRestoreSessionList ? () => { restoreSessionListCalls += 1 } : undefined,
+    onSessionListHoverEnter: () => { sessionListHoverEnterCalls += 1 },
+    onSessionListHoverLeave: () => { sessionListHoverLeaveCalls += 1 },
   }),
   // Dispatch by id: tests may render the plain session while sessionFixture
   // still points at the project one (beforeEach resets to project). The
@@ -395,6 +399,8 @@ beforeEach(async () => {
   restoreSessionListCalls = 0
   useRestoreSessionList = false
   restoreDisabled = false
+  sessionListHoverEnterCalls = 0
+  sessionListHoverLeaveCalls = 0
   capturedActions.length = 0
   pmMemberReads = 0
   const { getDefaultStore } = await import('jotai')
@@ -487,7 +493,7 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     }
   })
 
-  it('会话列表浮层模式：header 有 ghost 按钮（POO-398 规则 03：无 hover 预览），文案「打开左侧栏」，点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
+  it('会话列表浮层模式：header 有 ghost 按钮（文案 POO-398「打开左侧栏」），hover 触发预览（POO-393 语义保留），点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
     isSessionListOverlayMode = true
     isSessionListOverlayOpen = false
     useRestoreSessionList = true
@@ -496,9 +502,12 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     const toggle = screen.getByTestId('chat-session-list-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
     expect(toggle.getAttribute('aria-label')).toBe('打开左侧栏')
-    // POO-398 规则 03 复查 P3: the retired hover-preview context handlers are
-    // gone from the context contract itself — the button carries no mouse
-    // wiring to inject or assert (the left-edge strip is the only hover entry).
+    // POO-393 hover preview stays (merge policy: dev semantics win where the
+    // batches overlap; POO-398's rule-03 retirement did not land on dev).
+    fireEvent.mouseEnter(toggle)
+    fireEvent.mouseLeave(toggle)
+    expect(sessionListHoverEnterCalls).toBe(1)
+    expect(sessionListHoverLeaveCalls).toBe(1)
 
     fireEvent.click(toggle)
     expect(restoreSessionListCalls).toBe(1)
