@@ -47,9 +47,12 @@ import {
  * OnboardingState instead.
  */
 function onboardingStateFixture(input: {
-  phoneAuthEnabled?: boolean
+  /** POO-401: the browser-login switch (undefined = config still loading). */
+  browserLoginEnabled?: boolean
   loginStatus?: 'idle' | 'waiting' | 'success' | 'error'
   errorMessage?: string
+  /** The live flow's authorize URL (the waiting state's copy-link escape hatch). */
+  browserLoginUrl?: string
 }): OnboardingState {
   return {
     step: 'admin-login',
@@ -58,7 +61,8 @@ function onboardingStateFixture(input: {
     completionStatus: 'saving',
     apiSetupMethod: null,
     isExistingUser: false,
-    phoneAuthEnabled: input.phoneAuthEnabled,
+    browserLoginEnabled: input.browserLoginEnabled,
+    browserLoginUrl: input.browserLoginUrl,
     errorMessage: input.errorMessage,
   }
 }
@@ -69,9 +73,6 @@ const wizardHandlers = {
   onSelectApiSetupMethod: () => {},
   onSubmitCredential: () => {},
   onFinish: () => {},
-  onAdminLogin: () => {},
-  onAdminSendPhoneCode: () => Promise.resolve({ success: true } as never),
-  onAdminVerifyPhoneCode: () => Promise.resolve(true),
   onAdminRelogin: () => {},
   onClearError: () => {},
 }
@@ -422,25 +423,33 @@ export const baselineScenes: BaselineScene[] = [
     render: () => <ComponentGallery />,
   },
   {
-    id: 'login-phone',
+    // POO-401：登录收敛一期——右栏只剩一句说明与一个「浏览器授权登录」按钮。
+    id: 'login-browser',
     region: '登录',
-    title: 'OnboardingWizard · 管理员登录（手机验证码）',
+    title: 'OnboardingWizard · 管理员登录（浏览器授权，可用态）',
     note: '真实外层壳 OnboardingWizard（含 useClientMaterialScope 材质画布与居中布局）；fixture 仅提供 state 与回调。',
-    render: () => <OnboardingWizard state={onboardingStateFixture({ phoneAuthEnabled: true })} {...wizardHandlers} />,
+    render: () => <OnboardingWizard state={onboardingStateFixture({ browserLoginEnabled: true })} {...wizardHandlers} />,
   },
   {
-    id: 'login-password',
+    id: 'login-browser-waiting',
     region: '登录',
-    title: 'OnboardingWizard · 管理员登录（密码模式）',
-    note: '同上，phoneAuthEnabled=false。',
-    render: () => <OnboardingWizard state={onboardingStateFixture({ phoneAuthEnabled: false })} {...wizardHandlers} />,
+    title: 'OnboardingWizard · 管理员登录（浏览器授权，等待确认）',
+    note: '同上，loginStatus=waiting + 授权链接（复制链接/取消在等待块里，主按钮隐藏）。',
+    render: () => <OnboardingWizard state={onboardingStateFixture({ browserLoginEnabled: true, loginStatus: 'waiting', browserLoginUrl: 'https://admin.example.com/desktop-login/authorize?flow=baseline' })} {...wizardHandlers} />,
+  },
+  {
+    id: 'login-browser-disabled',
+    region: '登录',
+    title: 'OnboardingWizard · 管理员登录（浏览器授权，部署开关关）',
+    note: '同上，browserLoginEnabled=false：按钮禁用，不可用文案由错误区承载（「报告问题」可达）。',
+    render: () => <OnboardingWizard state={onboardingStateFixture({ browserLoginEnabled: false, errorMessage: '浏览器登录暂不可用，请稍后再试。' })} {...wizardHandlers} />,
   },
   {
     id: 'login-error',
     region: '登录',
     title: 'OnboardingWizard · 登录错误 + 提交中',
-    note: '同上，loginStatus=waiting + errorMessage。',
-    render: () => <OnboardingWizard state={onboardingStateFixture({ phoneAuthEnabled: true, loginStatus: 'waiting', errorMessage: '密码不正确，请重试。' })} {...wizardHandlers} />,
+    note: '同上，loginStatus=waiting + 拒绝文案。',
+    render: () => <OnboardingWizard state={onboardingStateFixture({ browserLoginEnabled: true, loginStatus: 'waiting', errorMessage: '浏览器端拒绝了本次登录请求，请重新开始。' })} {...wizardHandlers} />,
   },
   {
     id: 'home-page',

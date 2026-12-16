@@ -23,7 +23,7 @@
 
 | 区域 | Skill 内场景（`assets/source-baseline/entries/baseline.html?scene=`） | 生产文件 |
 |---|---|---|
-| 登录 | `login-phone` / `login-password` / `login-error`（真实 OnboardingWizard 外层壳，含 useClientMaterialScope 材质画布） | `components/onboarding/OnboardingWizard.tsx` + `AdminLoginStep.tsx`/`PhoneAuthStep.tsx` |
+| 登录 | `login-browser` / `login-browser-waiting` / `login-browser-disabled` / `login-error`（真实 OnboardingWizard 外层壳，含 useClientMaterialScope 材质画布） | `components/onboarding/OnboardingWizard.tsx` + `AdminLoginStep.tsx`/`BrowserLoginStep.tsx` |
 | 工作台整页 | `workspace-home` / `workspace-assistant-tab` / `workspace-circle-detail`（真实 TabShell+TopBar+ClientHomeRouter，首页→圈子→详情产品路由；`workspace-assistant-tab` 经 openApp(POLO_APP_DEFINITION) 激活真实助手标签页） | `tab-browser/TabShell.tsx` + `app-shell/TopBar.tsx` + `circles/ClientHomeRouter.tsx` + `context/ClientPageContext.tsx` |
 | 工作台首页 | `home-page`（正常应用目录 + 圈子关系，异常态另列于目录 fixture 说明） | `tab-browser/HomePage.tsx` |
 | 圈子列表 | `circles-list`（付费+免费两条样例） | `circles/MyCirclesPage.tsx` + `MemberCircleRow.tsx` |
@@ -47,7 +47,7 @@ Settings 分类注册（`registry/settings.tsx`，与本文联动校验；id 集
 - `settings-textarea` — SettingsTextarea（字数计数）
 - `settings-row-divider-group` — SettingsRow / SettingsDivider / SettingsGroup 原语
 
-相邻可参考的既有注册：`messaging-settings-page`（messaging 设置整页，间接展示 SettingsSection/SettingsCard 的真实组合，`registry/messaging.tsx`）；onboarding 登录步骤（`registry/onboarding.tsx`，对应 AdminLoginStep/PhoneAuthStep）。
+相邻可参考的既有注册：`messaging-settings-page`（messaging 设置整页，间接展示 SettingsSection/SettingsCard 的真实组合，`registry/messaging.tsx`）；onboarding 登录步骤（`registry/onboarding.tsx`，对应 AdminLoginStep/BrowserLoginStep）。
 
 ## 生产组件消费
 
@@ -65,7 +65,7 @@ Settings 分类注册（`registry/settings.tsx`，与本文联动校验；id 集
 
 | Skill 合同组件 | 生产落点 | 可再生展示 |
 |---|---|---|
-| 登录表单 | `components/onboarding/AdminLoginStep.tsx` + PhoneAuthStep/MethodSwitch | playground `registry/onboarding.tsx`；页面基线 P-M01-* |
+| 登录表单 | `components/onboarding/AdminLoginStep.tsx` + BrowserLoginStep | playground `registry/onboarding.tsx`；页面基线 P-M01-* 与 login-browser 系列 |
 | 工作台顶栏 | `components/app-shell/TopBar.tsx` + `product-space/ProductSpaceSwitcher.tsx` | 页面基线 P-M03-HOME-*（无独立 playground 注册） |
 | 工作区布局 | `tab-browser/HomePage.tsx` / `circles/MyCirclesPage.tsx` / `CircleDetailPage.tsx` / `ClientHomeRouter.tsx` | 页面基线各整页场景 |
 | 应用卡 | `components/tab-browser/MemberAppCard.tsx` | 页面基线 P-M03-HOME-PERSONAL / P-M07-DETAIL-* |
@@ -89,7 +89,7 @@ Settings 分类注册（`registry/settings.tsx`，与本文联动校验；id 集
 
 ## POO-162 选择控件与菜单复用（2026-10-27）
 
-- 复选框复用 `@polo-ai/ui/ui/checkbox`：原生 input 保留 label、表单、checked/onChange/ref 语义，外观由当前主题统一；登录同意、卸载保留数据和 Markdown 只读清单共用。只读清单点击不改动选中状态。
+- 复选框复用 `@polo-ai/ui/ui/checkbox`：原生 input 保留 label、表单、checked/onChange/ref 语义，外观由当前主题统一；卸载保留数据和 Markdown 只读清单共用。只读清单点击不改动选中状态。
 
 - 单值选择复用 `@polo-ai/ui/ui/select` 的 Radix 基元；简单 options/value 场景用 `@polo-ai/ui/ui/option-select`。支持空值、禁用项、键盘导航、Escape 取消与焦点返回；对外值与内部 Radix key 分离。设置现有 Select 导入路径是兼容再导出，不维护第二实现。
 - 首页/圈子使用 `components/ui/workbench-controls.tsx` 的 `WorkbenchSelect`。账号菜单根层和所有子层分别使用 `WorkbenchMenuContent` / `WorkbenchMenuSubContent`，每个 portal 都消费既有工作台 token adapter、44px 行、14px 面板圆角和相同焦点/悬停样式。空间切换保留身份、角色、当前项和不可切换语义。
