@@ -109,10 +109,12 @@ mock.module('@polo-ai/ui', () => {
     usePlatform,
     // The pane graph also names these barrel exports; none are exercised by
     // this suite's assertions, so null stubs keep the imports closed
-    // (POO-333 组B).
+    // (POO-333 组B). POO-368 rule 10 added isPreviewableFileName to the
+    // graph (FileTabContent's not-previewable dispatch reads it at import).
     Spinner: () => null,
     FileTypeIcon: () => null,
     getFileTypeLabel: () => 'File',
+    isPreviewableFileName: (fileName: string) => /\.(html?|md|txt|json|pdf|png|jpe?g|gif|webp|svg|docx|xlsx|pptx)$/i.test(fileName ?? ''),
     OfficePreview: () => null,
     OfficeTextVersion: () => null,
     MultiDiffPreviewOverlay: () => null,

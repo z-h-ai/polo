@@ -190,6 +190,10 @@ mock.module('@polo-ai/shared/workspaces', () => ({
       defaultLlmConnection: undefined,
     },
   }),
+  // SessionManager also imports this (POO-363 permission-mode defaults
+  // migration at restore) — a missing binding breaks the module link for the
+  // WHOLE mock (same class as the POO-389 SessionManager stub debts).
+  migrateWorkspacePermissionModeDefaults: () => ({ migrated: [], skipped: [], failed: [] }),
 }))
 
 mock.module('@polo-ai/shared/agent', () => ({

@@ -84,7 +84,11 @@ describe('buildClientApi coded-error bridge', () => {
   })
 
   it('leaves a code-less failure on a coded channel unchanged', async () => {
-    const bare = new Error('Request timeout: pc.LIST_CAPABILITIES (30000ms)')
+    // POO-383 note: the message must NOT start with one of the bridge's
+    // transport-prefix families ('Not connected (', 'Connection lost',
+    // 'Request timeout (', …) — those now intentionally map onto their
+    // whitelist codes. A genuinely code-less message stays code-less.
+    const bare = new Error('pc.LIST_CAPABILITIES blew up (30000ms)')
     const api = buildClientApi(rejectingClient(bare), CHANNEL_MAP)
     const error = await api.pcListCapabilities({ workspaceId: 'ws', productSpaceId: 'space-1', projectId: 'project-1' }).then(
       () => { throw new Error('expected rejection') },
@@ -92,5 +96,16 @@ describe('buildClientApi coded-error bridge', () => {
     ) as Error
     expect(error).toBe(bare)
     expect(readRpcErrorCode(error)).toBeNull()
+  })
+
+  it('POO-383: a code-less TRANSPORT message maps onto its whitelist code', async () => {
+    const bare = new Error('Request timeout: pc.LIST_CAPABILITIES (30000ms)')
+    const api = buildClientApi(rejectingClient(bare), CHANNEL_MAP)
+    const error = await api.pcListCapabilities({ workspaceId: 'ws', productSpaceId: 'space-1', projectId: 'project-1' }).then(
+      () => { throw new Error('expected rejection') },
+      e => e,
+    ) as Error
+    expect(error).toBe(bare)
+    expect(readRpcErrorCode(error)).toBe('CLIENT_REQUEST_TIMEOUT')
   })
 })
