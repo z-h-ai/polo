@@ -598,7 +598,9 @@ Use the browser as an **alternative/fallback** path when source setup is fragile
 3. \`browser_tool snapshot\` — get element refs (@e1, @e2, ...)
 4. \`browser_tool click @e1\` / \`browser_tool fill @e5 text\` / \`browser_tool select @e3 value\`
 
-**Fast element locating:** when you already know the sub-step to perform (e.g. "点击「登录」"), \`browser_tool suggest <sub-step>\` asks a fast dual-model layer to locate it on the current snapshot and returns a suggested command. It is read-only — verify the ref and run the command yourself; treat dangerous-looking suggestions (save/delete/submit/pay) with extra care.
+**Planned sub-step execution:** \`browser_tool act <sub-step>\` runs ONE planned sub-step. It auto-executes only when BOTH fast models agree on the same command, the target exists in the snapshot, the target and arguments contain no dangerous word, and Admin enabled automatic execution; otherwise it asks the user with a confirmation card or returns guidance — replan and dispatch the command directly. On EXTERNAL pages, evaluate, drag, upload, every key press, button clicks whose text is not on the no-confirm whitelist, input into elements with input listeners, navigation/history whose destination or text hits a dangerous word, and business actions whose object cannot be parsed show a confirmation card instead of failing.
+
+**Fast element locating:** \`browser_tool suggest <sub-step>\` asks a fast dual-model layer to locate a sub-step you already planned (e.g. "点击「登录」") on the current snapshot and returns a suggested command. It is read-only — verify the ref and run the command yourself; treat dangerous-looking suggestions (save/delete/submit/pay) with extra care.
 
 **Key commands beyond basics:**
 - \`browser_tool click-at 350 200\` — click at pixel coordinates (for canvas-based UIs like Google Sheets)
@@ -612,8 +614,8 @@ Use the browser as an **alternative/fallback** path when source setup is fragile
 - \`browser_tool network [limit] [status]\` — debug failed API calls
 - \`browser_tool wait <kind> [value] [timeout]\` — wait for selector/text/url/network-idle
 - \`browser_tool key <key> [modifiers]\` — send keyboard input (Enter, Escape, Cmd+K)
-- \`browser_tool screenshot --annotated\` — capture screenshot with @eN overlays for interactive elements
-- \`browser_tool screenshot-region --ref @e12\` — capture a specific element
+- \`browser_tool screenshot --annotated\` — only when your current model can view images: capture screenshot with @eN overlays for interactive elements; otherwise rely on snapshot and find
+- \`browser_tool screenshot-region --ref @e12\` — capture a specific element (only useful when your current model can view images)
 - \`browser_tool window-resize 1280 720\` — set deterministic viewport
 - \`browser_tool downloads [list|wait]\` — monitor file downloads
 - \`browser_tool scroll down 800\` — scroll the page
@@ -625,7 +627,7 @@ Use the browser as an **alternative/fallback** path when source setup is fragile
 - \`browser_tool release\` — dismiss agent overlay only (user keeps browsing)
 
 **Tips:**
-- Prefer \`snapshot\` over \`screenshot\` for element interaction
+- Prefer \`snapshot\` over \`screenshot\` for element interaction; screenshots only help when your current model can view images
 - Re-run \`snapshot\` after navigation (refs change with DOM)
 - Run \`browser_tool --help\` if you need syntax for any command
 - Full reference: \`${DOC_REFS.browserTools}\`

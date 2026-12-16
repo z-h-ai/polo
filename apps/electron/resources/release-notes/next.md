@@ -69,3 +69,4 @@ This file accumulates release notes for the next unreleased version. PRs that ad
 - **Standalone terminal execution** — Bound bundled CLI execution to its private Thread owner and lease so owned connections can run without a desktop ProductSpace. Managed platform connections remain unavailable through this path. Terminal settings now distinguish an included CLI from a command that has not been enabled.
 
 - 新增创作者浏览器 SDK 候选：获授权本地 App 可调用 Polo AI 单次查询、观察状态并取消，无需自建后端或持有 Provider 密钥；附可构建报价助手与随包创作者 Skill。依赖包含 bridge v1 的宿主构建，既有发布版兼容性未声明。
+- **浏览器外网页面可操作** — 外网页面上被拦截的动作不再直接报错：`act <子步骤>` 在两路快模型一致、目标无危险词且后台开关打开时自动执行（审计记 two_model_agreement），其余被拦动作（evaluate、拖动、上传、全部按键、非白名单按钮、危险词导航、解析不出对象的业务动作等）改为弹只有「允许/拒绝」的确认卡逐次放行，无人值守按拒绝处理；`act`/`suggest` 对超过 120 个元素的页面先本地预筛，不再报「快照过大」，自动执行开关关闭时返回指引而非报错；外网确认卡的技术细节展示完整命令与上传完整路径。(POO-400)
