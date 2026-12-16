@@ -153,13 +153,17 @@ export const actions = {
   },
   'view.toggleSessionList': {
     id: 'view.toggleSessionList',
-    label: 'Toggle Session List',
+    // POO-398 复查 P1-4: ⌘. is ALWAYS the classification sidebar switch —
+    // state-paired copy matching navigator.s1.hide/open (⌘B counterpart below).
+    label: 'Hide/Open Category Navigation',
     defaultHotkey: 'mod+.',
     category: 'View',
   },
   'view.toggleSidebar': {
     id: 'view.toggleSidebar',
-    label: 'Toggle Sidebar',
+    // POO-398 复查 P1-4: ⌘B is ALWAYS show/hide of the LEFT SIDEBAR —
+    // state-paired copy matching navigator.leftbar.open.
+    label: 'Hide/Open Left Sidebar',
     defaultHotkey: 'mod+b',
     category: 'View',
   },

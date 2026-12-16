@@ -282,13 +282,17 @@ export interface AppShellContextType {
   /** Whether the shell is currently in compact/narrow mode */
   isCompactMode?: boolean
 
-  /** POO-249 PROJ-UI-09/10: the session list renders as a floating overlay (collapsed or small-desktop auto). */
+  /** POO-249 PROJ-UI-09/10 + POO-398 规则 04: the session list renders as a floating overlay (collapsed or space-derived). */
   isSessionListOverlayMode?: boolean
   /** Whether that overlay is currently open. */
   isSessionListOverlayOpen?: boolean
   onToggleSessionListOverlay?: () => void
-  /** Restore the collapsed session list back to a permanent column (1-click header restore). */
+  /** POO-398 规则 01: open the left sidebar as a column (overlay → 1-click header restore). */
   onRestoreSessionList?: () => void
+  /** 复审 P3: true when the restore action would be a dead click — the space
+   * derivation says overlay AND the overlay is already open (the column cannot
+   * land). The header button renders disabled with its aria label kept. */
+  isSessionListRestoreDisabled?: boolean
   /** Debounced hover preview enter/leave handlers for the header ghost button and overlay. */
   onSessionListHoverEnter?: () => void
   onSessionListHoverLeave?: () => void

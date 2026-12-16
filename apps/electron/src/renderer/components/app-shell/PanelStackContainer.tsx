@@ -24,7 +24,7 @@
 
 import { useRef, useEffect, useMemo, useCallback } from 'react'
 import { useAtomValue } from 'jotai'
-import { motion } from 'motion/react'
+import { motion, useReducedMotion } from 'motion/react'
 import { cn } from '@/lib/utils'
 import { panelStackAtom, focusedPanelIdAtom, focusedPanelRouteAtom } from '@/atoms/panel-stack'
 import { parseRouteToNavigationState } from '../../../shared/route-parser'
@@ -36,7 +36,6 @@ import { PanelResizeSash } from './PanelResizeSash'
 import { CompactPanelTransition } from './CompactPanelTransition'
 import {
   clampSessionListWidth,
-  SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA,
   SESSION_LIST_OVERLAY_LAYER_ID,
 } from './session-list-layout'
 import {
@@ -105,8 +104,14 @@ interface PanelStackContainerProps {
   /** Debounced hover trigger callbacks for left-edge hover zone and floating overlay. */
   onNavigatorHoverEnter?: () => void
   onNavigatorHoverLeave?: () => void
-  /** Right-drag from the floating overlay's right edge restores the permanent column. */
-  onRestoreNavigatorFromDrag?: (width?: number) => void
+  /**
+   * POO-398 规则 05/07 (LSB-10): right-drag from the floating overlay's edge
+   * ONLY adjusts the overlay width — the ≥40px restore-to-column semantics
+   * are retired. Called live on mousemove and once more on mouseup.
+   */
+  onNavigatorOverlayWidthChange?: (width: number) => void
+  /** Mouseup at the end of an overlay width drag (persist point for AppShell). */
+  onNavigatorOverlayResizeEnd?: () => void
   /** Notifies AppShell while the user is actively dragging the floating overlay's right edge. */
   onNavigatorOverlayDraggingChange?: (dragging: boolean) => void
 }
@@ -129,12 +134,16 @@ export function PanelStackContainer({
   onNavigatorOverlayClose,
   onNavigatorHoverEnter,
   onNavigatorHoverLeave,
-  onRestoreNavigatorFromDrag,
+  onNavigatorOverlayWidthChange,
+  onNavigatorOverlayResizeEnd,
   onNavigatorOverlayDraggingChange,
 }: PanelStackContainerProps) {
   const panelStack = useAtomValue(panelStackAtom)
   const focusedPanelId = useAtomValue(focusedPanelIdAtom)
   const focusedRoute = useAtomValue(focusedPanelRouteAtom)
+  // 复查 P3: the hover handle's inline opacity fade only transitions when
+  // motion is allowed (reduced-motion users get the instant flip).
+  const reduceMotion = useReducedMotion()
 
   const contentPanels = panelStack
 
@@ -276,8 +285,9 @@ export function PanelStackContainer({
   )
   useRegisterDismissibleLayer(overlayDismissibleLayer)
 
-  // POO-249 PROJ-UI-10: right-drag from the floating overlay's right edge
-  // restores the permanent session list column once dragged >= 40px right.
+  // POO-398 规则 05/07 (LSB-10): right-drag from the floating overlay's edge
+  // ONLY adjusts the overlay width (live, clamped) and persists on mouseup —
+  // no restore/pin side effects anymore.
   const overlayDragCleanupRef = useRef<(() => void) | null>(null)
   useEffect(() => () => {
     overlayDragCleanupRef.current?.()
@@ -301,36 +311,45 @@ export function PanelStackContainer({
       finished = true
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
-      window.removeEventListener('blur', finishDrag)
+      window.removeEventListener('blur', handleBlur)
       overlayDragCleanupRef.current = null
+      // 复查 P3: every drag END persists the width through the resize-end
+      // hook — mouseup, window blur, and the unmount/overlay-close cleanup
+      // (overlayDragCleanupRef) all funnel through finishDrag, so the last
+      // pointer-set width always lands in storage exactly once.
+      onNavigatorOverlayResizeEnd?.()
       onNavigatorOverlayDraggingChange?.(false)
     }
 
-    const computeRestoredWidth = (clientX: number) => {
+    const computeOverlayWidth = (clientX: number) => {
       const overlayLeft = overlayRef.current?.getBoundingClientRect().left ?? PANEL_EDGE_INSET
       return clampSessionListWidth(clientX - overlayLeft)
     }
 
     const handleMouseMove = (ev: MouseEvent) => {
-      if (ev.clientX - startX >= SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA) {
-        finishDrag()
-        onRestoreNavigatorFromDrag?.(computeRestoredWidth(ev.clientX))
+      // Width follows the pointer live; no threshold, no restore.
+      if (ev.clientX !== startX) {
+        onNavigatorOverlayWidthChange?.(computeOverlayWidth(ev.clientX))
       }
     }
 
     const handleMouseUp = (ev: MouseEvent) => {
-      const shouldRestore = ev.clientX - startX >= SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA
-      finishDrag()
-      if (shouldRestore) {
-        onRestoreNavigatorFromDrag?.(computeRestoredWidth(ev.clientX))
+      if (ev.clientX !== startX) {
+        onNavigatorOverlayWidthChange?.(computeOverlayWidth(ev.clientX))
       }
+      finishDrag()
+    }
+
+    const handleBlur = () => {
+      // Window lost focus mid-drag: persist what the pointer last set.
+      finishDrag()
     }
 
     window.addEventListener('mousemove', handleMouseMove)
     window.addEventListener('mouseup', handleMouseUp)
-    window.addEventListener('blur', finishDrag)
+    window.addEventListener('blur', handleBlur)
     overlayDragCleanupRef.current = finishDrag
-  }, [onNavigatorOverlayDraggingChange, onNavigatorHoverEnter, onRestoreNavigatorFromDrag])
+  }, [onNavigatorOverlayDraggingChange, onNavigatorHoverEnter, onNavigatorOverlayWidthChange, onNavigatorOverlayResizeEnd])
 
   // === COMPACT BRANCH ===
   // Single-panel layout with iOS-style slide between navigator and detail.
@@ -547,7 +566,8 @@ export function PanelStackContainer({
       </motion.div>
 
       {/* === POO-221 D7: FLOATING SESSION LIST OVERLAY ===
-          Small desktop (<1280) with the list unpinned: the navigator mounts
+          Space-derived overlay mode (POO-398 规则 04: collapsed mode, or 'auto'
+          where the available space demotes the column): the navigator mounts
           here instead of the column above and slides in from the left. It
           stays mounted (data-state open/closed) so the list keeps its
           internal state across open/close animations.
@@ -586,6 +606,27 @@ export function PanelStackContainer({
             onMouseEnter={onNavigatorHoverEnter}
             onMouseLeave={onNavigatorHoverLeave}
           />
+          {/* POO-398 规则 03 (Q3-B / LSB-07): the left-edge hover strip is
+              ALWAYS visible as a 3px handle (accent/40) so the summon affordance
+              is discoverable while the overlay is closed; it hides (opacity 0,
+              click-transparent) while the overlay is open. Same traffic-light
+              clearance (top: 42) and no z-index of its own — it paints below
+              the z-[3] overlay in DOM order. */}
+          <div
+            aria-hidden
+            data-testid="session-list-hover-handle"
+            className="rounded-full bg-accent/40"
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 42,
+              bottom: 0,
+              width: 3,
+              opacity: navigatorOverlayOpen ? 0 : 1,
+              pointerEvents: 'none',
+              transition: reduceMotion ? undefined : 'opacity 150ms ease-out',
+            }}
+          />
           <motion.div
             ref={overlayRef}
             data-session-list-overlay="true"
@@ -613,7 +654,7 @@ export function PanelStackContainer({
             }}
           >
             <div className="h-full" style={{ width: navigatorOverlayWidth }}>{navigatorSlot}</div>
-            {/* POO-249 PROJ-UI-10: right-edge drag handle — dragging right >=40px restores the permanent column. */}
+            {/* POO-398 规则 05/07 (LSB-10): right-edge drag handle — adjusts the overlay width ONLY (no restore/pin side effects). */}
             <div
               data-testid="session-list-overlay-resize-handle"
               className="cursor-col-resize z-panel"

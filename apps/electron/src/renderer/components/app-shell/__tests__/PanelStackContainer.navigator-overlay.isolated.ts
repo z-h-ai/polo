@@ -400,14 +400,16 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(hoverLeave).toHaveBeenCalledTimes(2)
   })
 
-  it('POO-249 PROJ-UI-10: right-drag >=40px from session-list-overlay-resize-handle restores the column with clamped width', () => {
-    const restoreSpy = mock((_w?: number) => {})
+  it('POO-398 规则 05/07 (LSB-10): right-drag from session-list-overlay-resize-handle adjusts the width ONLY (no restore)', () => {
+    const widthSpy = mock((_w: number) => {})
+    const resizeEndSpy = mock(() => {})
     const draggingStates: boolean[] = []
     const view = mountPanelStack({
       navigatorAsOverlay: true,
       navigatorOverlayOpen: true,
       navigatorOverlayWidth: 300,
-      onRestoreNavigatorFromDrag: restoreSpy,
+      onNavigatorOverlayWidthChange: widthSpy,
+      onNavigatorOverlayResizeEnd: resizeEndSpy,
       onNavigatorOverlayDraggingChange: (dragging: boolean) => draggingStates.push(dragging),
     })
 
@@ -416,56 +418,68 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(handle.style.right).toBe('0px')
     expect(handle.style.width).toBe('8px')
 
-    // Dragging <40px does not trigger restore.
+    // Any drag delta adjusts the width live (clamped [240, 480]) — no threshold.
     fireEvent.mouseDown(handle, { clientX: 300 })
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 330 }))
-    window.dispatchEvent(new MouseEvent('mouseup', { clientX: 330 }))
-    expect(restoreSpy).toHaveBeenCalledTimes(0)
-    expect(draggingStates).toEqual([true, false])
-
-    // Dragging >=40px triggers restore with clamped width [240, 480].
-    draggingStates.length = 0
-    fireEvent.mouseDown(handle, { clientX: 300 })
-    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 360 }))
-    expect(restoreSpy).toHaveBeenCalledTimes(1)
-    expect(restoreSpy).toHaveBeenCalledWith(360)
-    expect(draggingStates).toEqual([true, false])
+    expect(widthSpy).toHaveBeenCalledTimes(1)
+    expect(widthSpy).toHaveBeenCalledWith(330)
+    expect(draggingStates).toEqual([true])
 
     // Over-dragging past 480 clamps to 480.
-    restoreSpy.mockClear()
+    widthSpy.mockClear()
     fireEvent.mouseDown(handle, { clientX: 460 })
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 540 }))
-    expect(restoreSpy).toHaveBeenCalledTimes(1)
-    expect(restoreSpy).toHaveBeenCalledWith(480)
+    expect(widthSpy).toHaveBeenCalledTimes(1)
+    expect(widthSpy).toHaveBeenCalledWith(480)
+
+    // Mouseup fires the persist hook and ends the drag. 复查 P3: EVERY drag
+    // end persists through finishDrag — the first drag above was already
+    // ended by the re-mousedown (its cleanup persisted the pointer's last
+    // width), the second ends here.
+    widthSpy.mockClear()
+    window.dispatchEvent(new MouseEvent('mouseup', { clientX: 540 }))
+    expect(widthSpy).toHaveBeenCalledTimes(1)
+    expect(resizeEndSpy).toHaveBeenCalledTimes(2)
+    expect(draggingStates).toEqual([true, false, true, false])
   })
 
-  it('POO-249 PROJ-UI-10: overlay right-edge drag <40px cancels without calling onRestoreNavigatorFromDrag', () => {
-    const restoreSpy = mock((_w?: number) => {})
-    const draggingStates: boolean[] = []
-    const view = mountPanelStack({
+  it('POO-398 规则 03 (LSB-07): the left-edge 3px handle is mounted while the overlay is closed and hides when open', () => {
+    const closedView = mountPanelStack({
       navigatorAsOverlay: true,
-      navigatorOverlayOpen: true,
+      navigatorOverlayOpen: false,
       navigatorOverlayWidth: 300,
-      onRestoreNavigatorFromDrag: restoreSpy,
-      onNavigatorOverlayDraggingChange: (dragging: boolean) => draggingStates.push(dragging),
     })
+    const handle = closedView.getByTestId('session-list-hover-handle') as HTMLElement
+    expect(handle.className).toContain('rounded-full')
+    expect(handle.className).toContain('bg-accent/40')
+    expect(handle.style.position).toBe('absolute')
+    expect(handle.style.left).toBe('0px')
+    expect(handle.style.top).toBe('42px')
+    expect(handle.style.width).toBe('3px')
+    expect(handle.style.opacity).toBe('1')
+    expect(handle.style.pointerEvents).toBe('none')
 
-    const handle = view.getByTestId('session-list-overlay-resize-handle') as HTMLElement
-    fireEvent.mouseDown(handle, { clientX: 300 })
-    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 339 }))
-    window.dispatchEvent(new MouseEvent('mouseup', { clientX: 339 }))
-    expect(restoreSpy).toHaveBeenCalledTimes(0)
-    expect(draggingStates).toEqual([true, false])
+    cleanup()
+    const openView = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+    })
+    const openHandle = openView.getByTestId('session-list-hover-handle') as HTMLElement
+    expect(openHandle.style.opacity).toBe('0')
+    expect(openHandle.style.pointerEvents).toBe('none')
   })
 
-  it('POO-249 PROJ-UI-10: window blur during overlay drag cleans up dragging state and detaches drag listeners', () => {
-    const restoreSpy = mock((_w?: number) => {})
+  it('POO-398 规则 05/07: window blur during overlay width drag persists the width and cleans up dragging state', () => {
+    const widthSpy = mock((_w: number) => {})
+    const resizeEndSpy = mock(() => {})
     const draggingStates: boolean[] = []
     const view = mountPanelStack({
       navigatorAsOverlay: true,
       navigatorOverlayOpen: true,
       navigatorOverlayWidth: 300,
-      onRestoreNavigatorFromDrag: restoreSpy,
+      onNavigatorOverlayWidthChange: widthSpy,
+      onNavigatorOverlayResizeEnd: resizeEndSpy,
       onNavigatorOverlayDraggingChange: (dragging: boolean) => draggingStates.push(dragging),
     })
 
@@ -475,21 +489,25 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
 
     window.dispatchEvent(new Event('blur'))
     expect(draggingStates).toEqual([true, false])
+    expect(resizeEndSpy).toHaveBeenCalledTimes(1)
 
-    // Subsequent mousemove/mouseup after blur must NOT restore or fire extra drag state updates.
+    // Subsequent mousemove/mouseup after blur must NOT fire extra drag state updates.
+    const widthCallsBefore = widthSpy.mock.calls.length
+    const endCallsBefore = resizeEndSpy.mock.calls.length
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 400 }))
     window.dispatchEvent(new MouseEvent('mouseup', { clientX: 400 }))
-    expect(restoreSpy).toHaveBeenCalledTimes(0)
+    expect(widthSpy.mock.calls.length).toBe(widthCallsBefore)
+    expect(resizeEndSpy.mock.calls.length).toBe(endCallsBefore)
     expect(draggingStates).toEqual([true, false])
   })
 
-  it('POO-249 PROJ-UI-10: restored width subtracts overlayLeft offset from clientX', () => {
-    const restoreSpy = mock((_w?: number) => {})
+  it('POO-398 规则 05/07: dragged width subtracts overlayLeft offset from clientX', () => {
+    const widthSpy = mock((_w: number) => {})
     const view = mountPanelStack({
       navigatorAsOverlay: true,
       navigatorOverlayOpen: true,
       navigatorOverlayWidth: 300,
-      onRestoreNavigatorFromDrag: restoreSpy,
+      onNavigatorOverlayWidthChange: widthSpy,
     })
 
     const overlay = document.querySelector('[data-session-list-overlay="true"]') as HTMLElement
@@ -509,8 +527,8 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     fireEvent.mouseDown(handle, { clientX: 324 })
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 380 }))
     // 380 - 24 (overlayLeft) = 356
-    expect(restoreSpy).toHaveBeenCalledTimes(1)
-    expect(restoreSpy).toHaveBeenCalledWith(356)
+    expect(widthSpy).toHaveBeenCalledTimes(1)
+    expect(widthSpy).toHaveBeenCalledWith(356)
   })
 })
 
