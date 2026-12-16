@@ -295,7 +295,7 @@ async function openGlobalSettings(subpage: string | null): Promise<void> {
 async function scrollIntoViewByText(text: string): Promise<void> {
   const scrolled = await evaluate<boolean>(`
     (() => {
-      const nodes = [...document.querySelectorAll('[data-testid="global-settings-surface"] *')]
+      const nodes = [...document.querySelectorAll('[data-testid="settings-tab-surface"] *')]
         .filter(node => node.children.length === 0 && (node.textContent ?? '').trim() === ${JSON.stringify(text)})
       const node = nodes[0]
       if (!(node instanceof HTMLElement)) return false
@@ -365,7 +365,7 @@ const SIGNED_IN = '已登录用户（support-report-e2e）'
 const headlineIdentity = { headline: { selector: '[data-testid="admin-login-step"] h1', text: COPY.headline } }
 /** POO-401: the typed identifier is gone — the login panel identity is the action. */
 const accountIdentity = { account: { selector: '[data-testid="admin-browser-login-start"]', text: COPY.browserLogin } }
-const surfaceIdentity = { surface: { selector: '[data-testid="global-settings-surface"]', text: COPY.settings } }
+const surfaceIdentity = { surface: { selector: '[data-testid="settings-tab-surface"]', text: COPY.settings } }
 const dialogNode = '[data-testid="report-problem-dialog"]'
 const dialogIdentity = { dialog: { selector: '[data-testid="report-problem-title"]', text: COPY.dialogTitle } }
 // The receipt state renames the dialog; it is the same dialog, in its done state.
@@ -765,7 +765,7 @@ async function runLoginError(): Promise<void> {
 async function openSettingsSurface(subpage: string): Promise<void> {
   await waitForSelector('[data-testid="home-directory-title"]')
   await openGlobalSettings(subpage)
-  await waitForSelector('[data-testid="global-settings-surface"]')
+  await waitForSelector('[data-testid="settings-tab-surface"]')
 }
 
 async function runSettings(): Promise<void> {
@@ -895,13 +895,13 @@ async function runBaseline(scenario: 'login-error' | 'settings'): Promise<void> 
   await capture('01-settings-about', {
     object: SETTINGS_SURFACE, state: '打开设置 → 应用（关于）', role: SIGNED_IN, data: dataSignedIn,
     identity: surfaceIdentity,
-    stateChecks: [{ selector: '[data-testid="global-settings-surface"]', text: COPY.about }],
+    stateChecks: [{ selector: '[data-testid="settings-tab-surface"]', text: COPY.about }],
   })
   // Asking for the page by name resolves to the default page: it is not there.
   await openGlobalSettings('diagnostics')
   await new Promise(resolve => setTimeout(resolve, 500))
   await assertNoEntry()
-  await waitForSelector('[data-testid="global-settings-surface"]')
+  await waitForSelector('[data-testid="settings-tab-surface"]')
 }
 
 async function diagnose(): Promise<void> {
@@ -917,7 +917,7 @@ async function diagnose(): Promise<void> {
         diagnostics: await api.supportDiagnosticsInfo?.().catch(error => ({ error: String(error) })),
         stepText: document.querySelector('[data-testid="admin-login-step"]')?.innerText?.slice(0, 1500) ?? null,
         dialogText: document.querySelector('[data-testid="report-problem-dialog"]')?.innerText?.slice(0, 1500) ?? null,
-        surfaceText: document.querySelector('[data-testid="global-settings-surface"]')?.innerText?.slice(0, 1500) ?? null,
+        surfaceText: document.querySelector('[data-testid="settings-tab-surface"]')?.innerText?.slice(0, 1500) ?? null,
       }
     })()`)
     console.error('[diagnose:renderer]', JSON.stringify(renderer))
