@@ -126,7 +126,7 @@ function formatAmount(amount: string, currency: string): string {
     return symbol ? `${symbol}${amount}` : `${amount} ${currency}`.trim();
 }
 
-function mainSentenceParts(main: CardMain): { key: string; vars: Record<string, string> } {
+function mainSentenceParts(main: CardMain): { key: string; vars: Record<string, string | number> } {
     switch (main.key) {
         case 'click': return { key: 'click', vars: { target: main.target } };
         case 'clickPosition': return { key: 'clickPosition', vars: {} };
@@ -143,6 +143,16 @@ function mainSentenceParts(main: CardMain): { key: string; vars: Record<string, 
         case 'send': return { key: 'send', vars: { recipient: main.recipient } };
         case 'delete': return { key: 'delete', vars: { object: main.object } };
         case 'save': return { key: 'save', vars: { object: main.object } };
+        // POO-400: main sentences of the external card. `count` stays a NUMBER
+        // so i18next resolves the upload_one/upload_other plural suffixes.
+        case 'drag': return { key: 'drag', vars: {} };
+        case 'upload': return { key: 'upload', vars: { count: main.count } };
+        case 'navigate': return { key: 'navigate', vars: { url: main.url } };
+        case 'back': return { key: 'back', vars: {} };
+        case 'forward': return { key: 'forward', vars: {} };
+        // Unknown main-sentence key (newer server, older renderer): fall back to
+        // the position sentence instead of landing in an error boundary.
+        default: return { key: 'clickPosition', vars: {} };
     }
 }
 
