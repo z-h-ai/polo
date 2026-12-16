@@ -242,6 +242,13 @@ const eventMethods = [
   'onMessagingBindingChanged', 'onMessagingPendingChanged', 'onMessagingPlatformStatus',
   'onSessionFilesChanged', 'onAdminReauthRequired', 'onWhatsAppEvent',
   'onAuditRecorded',
+  // POO-392/393 integration: channels that entered the host module graph
+  // with the merged project-files batch (POO-382..386) and circle-return —
+  // inert here (never fired), present so the graph loads.
+  'onPcUploadProgress', 'onCircleReturnCandidate', 'onControlChanged',
+  'onDownloadEvent', 'onFileFallback', 'onStateChanged', 'onRemoved',
+  'onProjectPromptDraftProposed', 'onProjectSkillDraftProposed',
+  'onInteracted',
 ]
 
 const api: Record<string, unknown> = {
