@@ -117,7 +117,8 @@ export interface PanelHeaderProps {
   rightSidebarButton?: React.ReactNode
   /** When true, animates left margin to avoid macOS traffic lights (use when this is the first panel on screen) */
   compensateForStoplight?: boolean
-  /** Left padding override (e.g., for standalone focused windows or frameless stoplight compensation) */
+  /** Left padding override (e.g., for standalone focused windows — POO-393 U1
+   * retired the frameless stoplight compensation that also rode this slot) */
   paddingLeft?: string
   /** Optional className for additional styling */
   className?: string

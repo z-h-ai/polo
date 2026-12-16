@@ -7,9 +7,11 @@ import { describe, expect, it } from 'bun:test'
 // resolvers in project-skills-utils.selection.isolated.ts and
 // project-prompts-utils.escape.isolated.ts):
 //
-// - the two Esc actions are DEFINED BEFORE `chat.stopProcessing` (the
-//   registry matches in definition order, so an open sub-view consumes Esc
-//   first) with the `escape` hotkey;
+// - the two Esc actions are DEFINED BEFORE `chat.stopProcessing` AND BEFORE
+//   `view.projectContextBack` (the registry matches in definition order, so
+//   an open sub-view consumes Esc first — even when the 文件/置顶 page sits
+//   open underneath it and ChatPage's own exit is armed too) with the
+//   `escape` hotkey;
 // - the AppShell handlers arm ONLY while their view is open and no overlay
 //   is up — deliberately WITHOUT a !processing gate: while a sub-view is
 //   open Esc closes it even mid-processing (the conversation interrupt keeps
@@ -34,6 +36,19 @@ describe('POO-393 U3: the sub-view Esc actions precede chat.stopProcessing in th
     const stopProcessing = indexOfFirst(definitionsTs, "'chat.stopProcessing'")
     expect(skillsBack).toBeLessThan(stopProcessing)
     expect(promptsBack).toBeLessThan(stopProcessing)
+  })
+
+  it('POO-393 review: definition order — the sub-view exits precede view.projectContextBack (文件页 can sit UNDER an open sub-view)', () => {
+    // The registry matches in definition order: with the 文件/置顶 page open
+    // underneath the skills (or prompts) sub-view, ChatPage's
+    // view.projectContextBack is armed too — if it were defined FIRST it
+    // would swallow the first Esc and silently flip the COVERED page back to
+    // messages instead of peeling the sub-view layer.
+    const skillsBack = indexOfFirst(definitionsTs, "'view.projectSkillsBack'")
+    const promptsBack = indexOfFirst(definitionsTs, "'view.projectPromptsBack'")
+    const contextBack = indexOfFirst(definitionsTs, "'view.projectContextBack'")
+    expect(skillsBack).toBeLessThan(contextBack)
+    expect(promptsBack).toBeLessThan(contextBack)
   })
 
   it('both actions ride the escape hotkey in the View category with chat scope', () => {

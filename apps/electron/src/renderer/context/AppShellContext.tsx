@@ -295,11 +295,11 @@ export interface AppShellContextType {
   /** Whether the session list is currently pinned as a permanent column. */
   isSessionListPinned?: boolean
   onSetSessionListPinned?: (pinned: boolean) => void
-  /** True when the ACTIVE tab is a project tab. Named after the retired
-   * POO-249 frameless workspace; since POO-393 U1 the TopBar is permanent and
-   * the flag's one consumer is PanelSlot's POO-301 single-panel criterion (a
-   * project tab's single panel renders no ×). */
-  isFramelessProjectTab?: boolean
+  /** True when the ACTIVE tab is a project tab. POO-393 review: named for
+   * what it is (the frameless-era alias is gone); its one consumer is
+   * PanelSlot's POO-301 single-panel criterion (a project tab's single panel
+   * renders no ×). */
+  isProjectTab?: boolean
 
   // Session list search state (for ChatDisplay highlighting)
   /** Current search query from session list - used to highlight matches in ChatDisplay */

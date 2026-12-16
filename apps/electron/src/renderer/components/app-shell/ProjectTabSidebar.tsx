@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Settings2 } from 'lucide-react'
 
@@ -119,12 +119,15 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
   // The settings draft's dirtiness, mirrored up by ProjectSettingsView's
   // onDirtyChange. Closing the dialog over a dirty draft asks 放弃未保存的修改.
   const [settingsDirty, setSettingsDirty] = useState(false)
-  // The SAVE path closes the dialog from handleSaved — that close must not
-  // ask (the draft just landed). One-shot latch: set before the close, read
-  // (and cleared) by onOpenChange.
-  const justSavedRef = useRef(false)
   const handleSettingsDirtyChange = useCallback((dirty: boolean) => {
     setSettingsDirty(dirty)
+  }, [])
+  // POO-393 review (C): the in-flight-save mirror (ProjectSettingsView's
+  // onSavingChange). While a save is in flight every close path is frozen —
+  // the window must not vanish under a pending write.
+  const [settingsSaving, setSettingsSaving] = useState(false)
+  const handleSettingsSavingChange = useCallback((saving: boolean) => {
+    setSettingsSaving(saving)
   }, [])
 
   // POO-269 D13: the member roster is ENTERPRISE-only — a personal project
@@ -147,28 +150,35 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
   const canManage = viewerRole === 'owner' || viewerRole === 'manager'
 
   const handleSaved = useCallback((fresh: { name: string; purpose?: string; instructions?: string; fileEditPolicy?: ProjectFileEditPolicy | null; myRole: ActiveProjectRef['myRole'] }) => {
-    // POO-393 U4: the save path closes the dialog — latch the just-saved fact
-    // so the close-through-onOpenChange below skips the 放弃确认.
-    justSavedRef.current = true
+    // POO-393 U4: the save path closes the dialog by setting the state
+    // DIRECTLY — a controlled state set never routes through Radix's
+    // onOpenChange, so the 放弃确认 below is structurally unreachable from
+    // this path (no just-saved latch needed; POO-393 review removed one whose
+    // controlled-dialog semantics left it permanently armed and leaking into
+    // the NEXT user close).
     setSettingsDirty(false)
     setSettingsOpen(false)
     onProjectSaved?.(fresh)
   }, [onProjectSaved])
 
-  /** POO-393 U4: EVERY close path (the dialog X, Esc, outside click) funnels
-   * through Radix's onOpenChange(false) — one guard covers all three. A clean
-   * dialog (or a just-landed save) closes directly; a dirty one asks
-   * 放弃未保存的修改：继续编辑 keeps the dialog open, 放弃 closes it WITHOUT
-   * saving (the view's internal draft stays behind — reopening re-edits it,
-   * same contract as any form dialog). */
+  /** POO-393 U4: EVERY USER close path (the dialog X, Esc, outside click)
+   * funnels through Radix's onOpenChange(false) — one guard covers all three;
+   * the save path never passes here (see handleSaved). A clean dialog closes
+   * directly; a dirty one asks 放弃未保存的修改：继续编辑 keeps the dialog
+   * open (draft intact), 放弃 closes it WITHOUT saving — and the view
+   * remounts fresh from the saved project summary, so reopening shows the
+   * SAVED values (the discarded edits are gone, exactly as the confirm
+   * states). */
   const handleSettingsOpenChange = useCallback((open: boolean) => {
     if (open) {
       setSettingsOpen(true)
       return
     }
-    if (justSavedRef.current) {
-      justSavedRef.current = false
-      setSettingsOpen(false)
+    if (settingsSaving) {
+      // POO-393 review (C): a save is in flight — freeze EVERY close path
+      // (X / Esc / outside click): neither close nor ask 放弃. The dialog
+      // stays until the save lands (handleSaved closes it) or the save fails
+      // (saving flips false and the usual dirty guard applies again).
       return
     }
     if (!settingsDirty) {
@@ -185,7 +195,7 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
     }).then((discard) => {
       if (discard) setSettingsOpen(false)
     })
-  }, [requestConfirm, settingsDirty, t])
+  }, [requestConfirm, settingsDirty, settingsSaving, t])
 
   // The dialog edits a wire project summary; the bus ref carries the identity
   // and the display fields — the bookkeeping fields are stubs the view never
@@ -287,6 +297,7 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
             canManage={canManage}
             onSaved={handleSaved}
             onDirtyChange={handleSettingsDirtyChange}
+            onSavingChange={handleSettingsSavingChange}
           />
         </DialogContent>
       </Dialog>

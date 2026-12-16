@@ -811,10 +811,8 @@ function AppShellContent({
   // needsFramelessStoplight / *Compensates derivations are gone). The only
   // remaining stoplight compensation is the PRE-POO-249 focused-window path
   // (MainContentPanel's StoplightProvider on ?focused=true), untouched here.
-  // The context flag itself survives under its historical name — its one
-  // consumer is PanelSlot's POO-301 single-panel criterion (a project tab's
-  // single panel renders no ×).
-  const isFramelessProjectTab = isProjectTab
+  // `isProjectTab` still rides the context for PanelSlot's POO-301
+  // single-panel criterion (a project tab's single panel renders no ×).
   const leftColumnsPx =
     (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
@@ -2886,6 +2884,12 @@ function AppShellContent({
       main: projectSkillsMain,
       overlayState: projectSkillsOverlayState,
     })
+    // Defensive (theoretical layer): while the history drawer is up it
+    // registers a dismissible layer, so the `!hasOpenOverlay()` gate below
+    // disables THIS action and the drawer closes through its own
+    // DismissibleLayerProvider Esc handling — this branch only fires if that
+    // layer registration ever lapses (same posture as the prompts side's
+    // 'close-create-editor' branch).
     if (target === 'close-history') {
       setProjectSkillsHistoryOpen(false)
       return
@@ -3290,7 +3294,7 @@ function AppShellContent({
     onSessionListHoverLeave: handleSessionListHoverLeave,
     isSessionListPinned: !navigatorAsOverlay,
     onSetSessionListPinned: handleSetSessionListPinned,
-    isFramelessProjectTab,
+    isProjectTab,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
     isSearchModeActive: searchActive,
@@ -3303,7 +3307,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -4269,10 +4273,10 @@ function AppShellContent({
                 // POO-253 v2 (render-review R3): the compact header X reduces in
                 // a pure helper — while the skills view is open it is the
                 // 「返回对话」exit (the only way out of the overlay stack in
-                // compact). POO-301: the former return-home × branch renders
-                // nothing — the corner 返回首页 button moved to this header's
-                // leading cluster below (resolveProjectSkillsNavigatorCloseAction
-                // itself is unchanged).
+                // compact). POO-301/POO-393 U2: the former return-home × branch
+                // renders nothing — the corner 返回首页 button it hosted is
+                // RETIRED (the permanent TopBar owns the way home again);
+                // resolveProjectSkillsNavigatorCloseAction itself is unchanged.
                 const closeAction = resolveProjectSkillsNavigatorCloseAction({
                   isAutoCompact,
                   isProjectTab,

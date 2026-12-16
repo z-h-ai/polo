@@ -41,7 +41,7 @@ import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
  * so the footer stays visible while the body scrolls.
  */
 
-export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange }: {
+export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange, onSavingChange }: {
   /** POO-269: a wire summary of either shape — the r1/r3 enterprise summary
    * or the r2 personal one (the view reads only the shared fields).
    * POL-379 (POO-358): an r3 summary carries `fileEditPolicy`; an r1 one has
@@ -60,6 +60,12 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
    * settings dialog) uses it to decide whether closing the dialog needs a
    * 放弃未保存的修改 confirmation. Behavior-neutral when unset. */
   onDirtyChange?: (dirty: boolean) => void
+  /** POO-393 review (C): optional saving mirror, the dirty mirror's twin —
+   * fires whenever the in-flight-save state FLIPS. The host freezes the
+   * dialog's close paths (X / Esc / outside click) while a save is in flight,
+   * so the window cannot vanish under a pending write. Behavior-neutral when
+   * unset. */
+  onSavingChange?: (saving: boolean) => void
 }) {
   const { t } = useTranslation()
   const space = useProductSpaceContext()
@@ -95,6 +101,16 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
   const [fieldErrors, setFieldErrors] = useState<{ name?: string; purpose?: string; instructions?: string }>({})
   const [errorKey, setErrorKey] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  // POO-393 review (C): generation guard — every save() attempt takes a
+  // number; after the await, toast / onSaved / state writes only apply while
+  // that number is still CURRENT, so a stale answer never overreaches: a
+  // 还原 (reset) or a project switch (the [project.id] effect above) bumps
+  // the generation and invalidates the in-flight attempt's callbacks. If the
+  // dialog vanishes mid-save for a system reason, a LANDED save's onSaved
+  // still fires once (correct — the write did land; the host refreshes) and
+  // the guard keeps it from double-firing after a newer attempt took over.
+  // The sidebar additionally freezes every close path while saving
+  // (onSavingChange), so the normal flow never unmounts mid-flight at all.
   const generationRef = useRef(0)
 
   // A different project's settings must never inherit this form's draft.
@@ -125,6 +141,13 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
   useEffect(() => {
     onDirtyChange?.(dirty)
   }, [dirty, onDirtyChange])
+
+  // POO-393 review (C): mirror the saving state up, the same way dirty is —
+  // the host owns the close-freeze decision; the view's own behavior is
+  // untouched. Mounted after the `saving` state — hook order is unaffected.
+  useEffect(() => {
+    onSavingChange?.(saving)
+  }, [saving, onSavingChange])
 
   const save = useCallback(async () => {
     if (!orgScope || saving) return

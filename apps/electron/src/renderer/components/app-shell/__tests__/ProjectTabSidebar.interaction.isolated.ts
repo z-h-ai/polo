@@ -86,9 +86,12 @@ interface Harness {
   updateCalls: Array<Record<string, unknown>>
   listMembers: Array<Record<string, unknown>>
   updateResponse: Record<string, unknown> | Error
+  /** With `holdUpdate`, releases the held pm:updateProject answer. */
+  releaseUpdate: () => void
 }
 
-function makeHarness(options: { members?: Array<Record<string, unknown>> } = {}): Harness {
+function makeHarness(options: { members?: Array<Record<string, unknown>>; holdUpdate?: boolean } = {}): Harness {
+  let releaseUpdate: (() => void) | null = null
   const harness: Harness = {
     listCalls: [],
     updateCalls: [],
@@ -97,6 +100,7 @@ function makeHarness(options: { members?: Array<Record<string, unknown>> } = {})
       member('owner-1', '王芳', 'member'),
     ],
     updateResponse: {},
+    releaseUpdate: () => { releaseUpdate?.() },
   }
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
@@ -113,6 +117,9 @@ function makeHarness(options: { members?: Array<Record<string, unknown>> } = {})
         harness.updateCalls.push(input)
         PmUpdateProjectInputSchema.parse(input)
         if (harness.updateResponse instanceof Error) throw harness.updateResponse
+        // Hold the answer mid-flight so the harness can observe the SAVING
+        // state (the view's saving indicator, the host's close freeze).
+        if (options.holdUpdate) await new Promise<void>(resolve => { releaseUpdate = resolve })
         return harness.updateResponse
       },
     },
@@ -144,7 +151,7 @@ mock.module('sonner', () => ({
 
 async function renderSidebar(
   props: Record<string, unknown> = {},
-  options: { members?: Array<Record<string, unknown>> } = {},
+  options: { members?: Array<Record<string, unknown>>; holdUpdate?: boolean } = {},
 ) {
   const harness = makeHarness(options)
   const { ProjectTabSidebar } = await import('../ProjectTabSidebar')
@@ -595,7 +602,70 @@ describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
     expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
   })
 
-  it('保存路径不弹确认：保存成功直接关（justSaved 闩）', async () => {
+  it('保存成功 → 重开 → 弄脏 → Esc：弹「放弃未保存的修改？」（justSaved 闩不得泄漏到下一次用户关闭）', async () => {
+    const { harness } = await renderSidebar()
+    harness.updateResponse = {
+      contractVersion: 'poo205-contract-r1',
+      project: {
+        id: SCOPE.projectId,
+        organizationEnterpriseId: SCOPE.organizationEnterpriseId,
+        organizationProductSpaceId: SCOPE.productSpaceId,
+        name: '华东区主资料库',
+        purpose: '区域销售资料与口径',
+        instructions: INSTRUCTIONS_TEXT,
+        createdByAccountId: SCOPE.accountId,
+        createdAt: '2026-11-08T00:00:00.000Z',
+        updatedAt: '2026-11-09T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 2,
+      },
+    }
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '华东区主资料库' } })
+    fireEvent.click(screen.getByTestId('project-settings-save'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+
+    // Reopen on the saved project and dirty the draft again. One real-timer
+    // tick lets the remounted view's dirty flip reach the sidebar before Esc
+    // (same act-settle idiom the POO-269 harness uses above).
+    fireEvent.click(screen.getByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '重开后再弄脏' } })
+    // One plain real-timer tick lets the REMOUNTED view's dirty flip reach
+    // the sidebar before Esc — the two-level onDirtyChange propagation needs
+    // a macrotask here (an act-wrapped settle does not flush it).
+    await new Promise(resolve => setTimeout(resolve, 30))
+    fireEvent.keyDown(screen.getByTestId('project-tab-settings-dialog'), { key: 'Escape' })
+    // Esc must hit the dirty confirm — a silent close would drop the edits.
+    expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
+  })
+
+  it('POO-393 review (C)：saving 中按 Esc —— 弹窗保持打开、不弹放弃确认（保存中冻结全部关闭路径）', async () => {
+    const { harness } = await renderSidebar({}, { holdUpdate: true })
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '保存中改名' } })
+    fireEvent.click(screen.getByTestId('project-settings-save'))
+    await waitFor(() => expect(harness.updateCalls).toHaveLength(1))
+    // The save is in flight — the view shows its saving indicator.
+    await waitFor(() => expect(screen.getByTestId('project-settings-saving')).toBeTruthy())
+
+    // Esc mid-save: neither close nor ask 放弃 — the window stays.
+    await new Promise(resolve => setTimeout(resolve, 30))
+    fireEvent.keyDown(screen.getByTestId('project-tab-settings-dialog'), { key: 'Escape' })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+    expect(screen.getByTestId('project-settings-view')).toBeTruthy()
+    expect(screen.getByTestId('project-settings-saving')).toBeTruthy()
+
+    // The save lands → the save path closes the dialog directly (still no confirm).
+    harness.releaseUpdate()
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+  })
+
+  it('保存路径不弹确认：保存成功直接关（不经 onOpenChange）', async () => {
     const { harness } = await renderSidebar()
     harness.updateResponse = {
       contractVersion: 'poo205-contract-r1',

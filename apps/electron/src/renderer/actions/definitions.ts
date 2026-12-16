@@ -163,22 +163,18 @@ export const actions = {
     defaultHotkey: 'mod+b',
     category: 'View',
   },
-  // POO-221 D2: Esc returns from the 文件/置顶 content view to messages. The
-  // ChatPage handler (registered separately) enables it only while that view is open.
-  'view.projectContextBack': {
-    id: 'view.projectContextBack',
-    label: 'Back to Messages',
-    defaultHotkey: 'escape',
-    category: 'View',
-    scope: 'chat',
-  },
   // POO-393 U3: Esc leaves the project skills / prompts sub-views one layer at
   // a time (review → detail → list → close the view back to the conversation).
-  // Both MUST stay defined BEFORE `chat.stopProcessing`: the registry matches
-  // in definition order, so while the view is open Esc lands here (closing the
-  // view wins even while a session is processing — the conversation interrupt
-  // keeps its double-Esc on the chat view itself). Handlers live in AppShell
-  // (the view state is shell-owned).
+  // Both MUST stay defined BEFORE `chat.stopProcessing` AND BEFORE
+  // `view.projectContextBack` below: the registry matches in definition order,
+  // so while a sub-view is open Esc lands HERE and consumes the key — closing
+  // the view wins even while a session is processing (the conversation
+  // interrupt keeps its double-Esc on the chat view itself), and the sub-view
+  // peels BEFORE the 文件 view's own exit: ChatPage's 文件/置顶 page can sit
+  // open UNDER the sub-view, and a later-defined projectContextBack would
+  // otherwise swallow the first Esc, silently flipping the covered page back
+  // to messages (POO-393 review). Handlers live in AppShell (the view state
+  // is shell-owned).
   'view.projectSkillsBack': {
     id: 'view.projectSkillsBack',
     label: 'Back from Project Skills View',
@@ -189,6 +185,17 @@ export const actions = {
   'view.projectPromptsBack': {
     id: 'view.projectPromptsBack',
     label: 'Back from Project Prompts View',
+    defaultHotkey: 'escape',
+    category: 'View',
+    scope: 'chat',
+  },
+  // POO-221 D2: Esc returns from the 文件/置顶 content view to messages. The
+  // ChatPage handler (registered separately) enables it only while that view
+  // is open — and only AFTER the sub-view exits above have had their chance
+  // (registry definition order): an open sub-view always takes the first Esc.
+  'view.projectContextBack': {
+    id: 'view.projectContextBack',
+    label: 'Back to Messages',
     defaultHotkey: 'escape',
     category: 'View',
     scope: 'chat',

@@ -66,10 +66,9 @@ export function PanelSlot({
   const parentContext = useAppShellContext()
   const navState = parseRouteToNavigationState(entry.route)
   // POO-301 D1: the shell publishes whether the ACTIVE tab is a project tab
-  // (AppShellContext.isFramelessProjectTab — the flag keeps its historical
-  // name); combined with isOnly it gates the × entirely — a single-panel
-  // project tab renders no close button.
-  const isProjectSinglePanel = isOnly && parentContext.isFramelessProjectTab === true
+  // (AppShellContext.isProjectTab); combined with isOnly it gates the ×
+  // entirely — a single-panel project tab renders no close button.
+  const isProjectSinglePanel = isOnly && parentContext.isProjectTab === true
 
   const handleClose = useCallback(() => {
     closePanel(entry.id)

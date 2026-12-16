@@ -97,8 +97,10 @@ export function ProjectSkillDetailPage({
 }: ProjectSkillDetailPageProps) {
   const { t } = useTranslation()
   const { requestConfirm, confirmElement } = useConfirmDialog()
-  // POO-268: leftmost surface on the frameless project tab → the top bar
-  // clears the macOS traffic lights (see ProjectSkillsEmptyState).
+  // POO-393 review: this overlay mounts OUTSIDE the only StoplightProvider
+  // (MainContentPanel's), so the hook always reads `false` and the top bar's
+  // traffic-light padding branch below is unreachable — kept as a defensive
+  // leftover (POO-268's frameless reading is retired).
   const compensateStoplight = useCompensateForStoplight()
   // POO-269 D16 (UI-3): the committed-PERSONAL space reads the personal copy
   // of the local-changes lines —「团队版本」presumes a team. Absent/null kind
@@ -401,8 +403,10 @@ export function ProjectSkillDetailPage({
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
       {/* Top bar: 返回对话 (compact: 返回技能列表) / skill name / 历史版本.
-          POO-268: the bar is the window drag region (it covers the panel
-          header); its buttons opt out so macOS does not swallow real clicks. */}
+          POO-393 U1: the permanent TopBar owns the window drag region now —
+          this bar overlays the panel header but is NOT a drag region; the
+          buttons' titlebar-no-drag opt-out is an inert leftover kept
+          harmless. */}
       <div
         className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
         style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}

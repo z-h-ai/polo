@@ -1,7 +1,7 @@
 /** POO-301 D1/D4 (kept after POO-393 U2 retired the corner 返回首页 button):
  * the project tab's PanelSlot × semantics.
  *
- * - single panel + project tab (AppShellContext.isFramelessProjectTab) → NO ×
+ * - single panel + project tab (AppShellContext.isProjectTab) → NO ×
  *   at all: the removal of the ambiguous「× = 返回首页」affordance is the
  *   standing behavior (the button's home — the corner host — is retired, but
  *   the × never returns on a single-panel project tab);
@@ -89,14 +89,14 @@ function makeEntry(id: string): PanelStackEntry {
 const ENTRY_A = makeEntry('panel-close-a')
 const ENTRY_B = makeEntry('panel-close-b')
 
-/** The shell context slice PanelSlot reads. `isFramelessProjectTab` is the
- * POO-301 channel (the flag keeps its historical name); `as never` mirrors the
- * old harness — the full AppShellContextType graph is exactly what these
- * tests must NOT need. */
+/** The shell context slice PanelSlot reads. `isProjectTab` is the POO-301
+ * channel (the project-tab leg of the single-panel criterion); `as never`
+ * mirrors the old harness — the full AppShellContextType graph is exactly
+ * what these tests must NOT need. */
 function shellValue(isProjectTab: boolean) {
   return {
     currentAdminUser: { username: 'member' },
-    ...(isProjectTab ? { isFramelessProjectTab: true } : {}),
+    ...(isProjectTab ? { isProjectTab: true } : {}),
   } as never
 }
 

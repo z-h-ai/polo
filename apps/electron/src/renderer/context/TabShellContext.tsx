@@ -510,9 +510,10 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     activateHome: () => {
       // POO-392 U3: activating Home is ALSO a return to Home's starting
       // point — the ClientPage route stack truncates back to its root, so
-      // ⌘1 / ⌘⇧[ ] / the TopBar home-tab click / the project corner
-      // 返回首页 button all land on the same "home from the top" surface a
-      // click on the already-active Home tab gives.
+      // ⌘1 / ⌘⇧[ ] and the TopBar home-tab click all land on the same
+      // "home from the top" surface a click on the already-active Home tab
+      // gives. (POO-393 U2: the POO-301 project corner 返回首页 button that
+      // once rode this list is retired.)
       activateTabWrite(HOME_TAB_ID)
       clientPageNavigateRef.current?.({ kind: 'home' })
     },
