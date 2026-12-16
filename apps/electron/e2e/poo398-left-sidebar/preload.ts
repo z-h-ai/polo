@@ -204,6 +204,9 @@ const eventMethods = [
   'onSourcesChanged', 'onStatusesChanged', 'onLabelsChanged', 'onAutomationsChanged',
   'onMenuNewChat', 'onMenuOpenSettings', 'onMenuToggleSidebar', 'onMenuToggleFocusMode',
   'onMenuKeyboardShortcuts', 'onMenuNewWindow', 'onMenuNewWindowFailed',
+  // POO-392/393 页签导航批次合入后 host 模块图新增的菜单事件（TabShell 订阅）：
+  // 与 poo392-393-tab-nav harness 对齐，neutral 订阅、从不触发。
+  'onMenuCloseTab',
   'onCloseRequested', 'onNotificationNavigate', 'onBadgeDraw', 'onBadgeDrawWindows',
   'onTransferProgress', 'onCreatorSkillProgress', 'onCopilotDeviceCode',
   'onMessagingBindingChanged', 'onMessagingPendingChanged', 'onMessagingPlatformStatus',

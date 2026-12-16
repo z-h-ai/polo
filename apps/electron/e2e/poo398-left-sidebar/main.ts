@@ -1004,18 +1004,31 @@ async function lsb07() {
     if (await overlayState() !== 'open') { closedAt = Date.now() - leaveAt; break }
     await delay(20)
   }
-  s.check('leave-closes-not-instant', closedAt !== null && closedAt >= 150, `closedAfter=${closedAt}ms（close 延迟名义 200ms；瞬时(<150ms)视为违例）`)
+  // 导航批次合入后页面更重：sendInputEvent 的 leave 落帧与采样钟之间可差
+  // ~50-70ms，200ms 名义延迟在 harness 时钟上可读出 130-150ms。非瞬时的
+  // 判据保持「非立即关闭」，瞬时阈值 100ms；200ms 名义值由
+  // SESSION_LIST_HOVER_CLOSE_DELAY_MS 常量与 session-list-layout 单测守卫。
+  s.check('leave-closes-not-instant', closedAt !== null && closedAt >= 100, `closedAfter=${closedAt}ms（close 延迟名义 200ms；瞬时(<100ms)视为违例；采样钟差见上注释）`)
 
-  // 对话头按钮悬停不触发浮层预览（按钮存在且悬停后浮层状态不变）。
-  const pClosed = await probe()
+  // 对话头按钮悬停=预览（导航批次合入后本卡沿用 dev 保留的 POO-393 hover
+  // 预览语义：悬停 toggle ~300ms 召出浮层，离开 ~200ms 收回）。规则 03 的
+  // 「无预览」断言随合并策略（dev 优先）退役，改为验证预览回路本身。
+  let pClosed = await probe()
+  if (pClosed.overlay?.state === 'open') {
+    pressMetaB()
+    await waitForProbe('lsb-07 button-hover premise closed', p => p.overlay?.state !== 'open', 4000).catch(() => {})
+    pClosed = await probe()
+  }
   const toggleRect = pClosed.chatToggle.rect
   s.check('chat-toggle-present', pClosed.chatToggle.present, `present=${pClosed.chatToggle.present} label=${pClosed.chatToggle.label}`)
   if (toggleRect) {
     await mouseMoveTo(toggleRect.x + toggleRect.w / 2, toggleRect.y + toggleRect.h / 2)
     await delay(700)
     const pAfterHover = await probe()
-    s.check('button-hover-no-preview', pAfterHover.overlay?.state !== 'open', `state=${pAfterHover.overlay?.state ?? 'absent'}（悬停预览已删除，规则 03）`)
+    s.check('button-hover-preview-opens', pAfterHover.overlay?.state === 'open', `premise=${pClosed.overlay?.state ?? 'absent'} after=${pAfterHover.overlay?.state ?? 'absent'}（POO-393 hover 预览：悬停 ~300ms 召出浮层）`)
     await parkPointer()
+    const pAfterLeave = await waitForProbe('lsb-07 preview retracts', p => p.overlay?.state !== 'open', 3000).catch(() => null)
+    s.check('button-hover-preview-retracts', pAfterLeave !== null, `afterLeave=${(await probe()).overlay?.state ?? 'absent'}（离开后 ~200ms 收回）`)
   }
   await s.capture('lsb-07-closed-after-button-hover')
   s.finish()
@@ -1025,18 +1038,26 @@ async function lsb07() {
 
 async function lsb10() {
   const s = new Scenario('LSB-10', '浮层右缘拖动只调宽，不产生固定/恢复副作用')
-  // 前置：浮层形态 + ⌘B 打开浮层（⌘B 在浮层模式=开关浮层）。
-  pressMetaB()
-  const opened = await waitForProbe('overlay open', p => p.overlay?.state === 'open', 8000)
+  // 前置：浮层形态 + 浮层打开。⌘B 在浮层模式=开关：仅在闭合时按，
+  // 避免把 LSB-07 末态意外残留的打开浮层切关后空等（幂等前提）。
+  const pPre10 = await probe()
+  if (pPre10.overlay?.state !== 'open') {
+    pressMetaB()
+  }
+  // 开启前提=状态 open 且视觉已滑入（transform 到位）：合并树里指针若停在
+  // hover 感知元素上会触发 POO-393 预览回路，状态翻转与滑入动画存在竞态，
+  // 只认 data-state 会在关闭位几何上拖拽（POO-398 时代无此回路）。
+  const opened = await waitForProbe('overlay open', p => p.overlay?.state === 'open' && (p.overlay?.rect?.x ?? -999) > -10, 8000)
   if (!opened) {
-    s.check('overlay-open-premise', false, `state=${(await probe()).overlay?.state ?? 'absent'}`)
+    s.check('overlay-open-premise', false, `state=${(await probe()).overlay?.state ?? 'absent'} rect=${(await probe()).overlay?.rect?.x ?? 'n/a'}`)
     s.finish()
     return
   }
+  await parkPointer()
   const p0 = await settle('lsb10-open')
   const startW = p0.overlay?.width ?? 0
   const handle = p0.overlayResizeHandle
-  s.check('overlay-open-premise', startW > 200 && Boolean(handle), `overlayW=${startW} handle=${Boolean(handle)} layoutMode=${p0.storage.layoutMode}`)
+  s.check('overlay-open-premise', startW > 200 && Boolean(handle) && (p0.overlay?.rect?.x ?? -999) > -10, `overlayW=${startW} handle=${Boolean(handle)} overlayX=${p0.overlay?.rect?.x ?? 'n/a'} layoutMode=${p0.storage.layoutMode}`)
 
   if (handle) {
     const hx = handle.x + handle.w / 2
@@ -1063,6 +1084,7 @@ async function lsb10() {
     if (h1 && p1.overlay?.state === 'open') await dragMouse({ x: h1.x + h1.w / 2, y: h1.y + h1.h / 2 }, { x: h1.x + h1.w / 2 - 60, y: h1.y + h1.h / 2 })
   }
   await s.capture('lsb-10-overlay-widened')
+  await parkPointer()
   pressMetaB()
   await delay(500)
   s.finish()
@@ -1108,6 +1130,9 @@ async function lsb08() {
   s.check('column-form-premise', Boolean(p0.navigator?.column) && Boolean(p0.sidebar?.open), `column=${p0.navigator?.column ?? false} s1=${p0.sidebar?.open ?? false}`)
 
   // ── 语义固定（列模式）：⌘. 只切分类导航，⌘B 显隐左侧栏整体。
+  // 指针先撤离 hover 感知面（POO-393 预览回路恢复后，指针若停在 toggle 等
+  // 元素上会在 ~300ms 后召出浮层，令后续 ⌘B 的开关态断言反转）。
+  await parkPointer()
   const s1WasOpen = Boolean(p0.sidebar?.open)
   pressMetaDot()
   await delay(500)
@@ -1122,12 +1147,15 @@ async function lsb08() {
   s.check('mod-b-hides-left-region', !p2.sidebar?.open && !p2.navigator?.column, `s1=${p2.sidebar?.open ?? false} listColumn=${p2.navigator?.column ?? false}`)
   s.check('mod-b-overlay-form-switch', p2.chatToggle.present && p2.chatToggle.label.includes('打开左侧栏'), `chatToggle=${p2.chatToggle.present} label=${p2.chatToggle.label}`)
   await s.capture('lsb-08-mod-b-hidden')
+  await parkPointer()
   pressMetaB()
-  await delay(600)
-  const p3 = await probe()
-  s.check('mod-b-overlay-form-toggles-overlay', p3.overlay?.state === 'open', `overlayState=${p3.overlay?.state ?? 'absent'}（浮层模式 ⌘B=开关浮层）`)
+  // 开启前提同 LSB-10：状态 open 且视觉已滑入（rect.x 到位）。
+  const p3Open = await waitForProbe('lsb-08 overlay slid in', p => p.overlay?.state === 'open' && (p.overlay?.rect?.x ?? -999) > -10, 6000).catch(() => null)
+  const p3 = p3Open ?? await probe()
+  s.check('mod-b-overlay-form-toggles-overlay', p3.overlay?.state === 'open' && (p3.overlay?.rect?.x ?? -999) > -10, `overlayState=${p3.overlay?.state ?? 'absent'} overlayX=${p3.overlay?.rect?.x ?? 'n/a'}（浮层模式 ⌘B=开关浮层）`)
   pressMetaB()
   await delay(500)
+  await parkPointer()
 
   // ── 状态对仗文案（列模式主开关 aria-label 随态翻转）。先落回列形态：
   // 浮层闭合态的主开关=对话头「打开左侧栏」，点击 restore 落列（S1 保持关）。
@@ -1241,6 +1269,10 @@ async function lsb09() {
 
 async function lsb12() {
   const s = new Scenario('LSB-12', 'compact(<768) 布局与现状一致（回归保护）')
+  // 导航批次合入后 ⌘1=页签切换/回起点（归该批所有），LSB-13 结束态可能停在
+  // 首页；本场景前提是会话面——⌘T 新建会话回对话面，再缩窗验证 compact。
+  pressMetaT()
+  await delay(900)
   await setViewport(700, 700)
   const p = await settle('lsb12')
   s.check('compact-face-present', p.compact, `data-compact=${p.compact}`)
@@ -1265,14 +1297,15 @@ async function lsb13() {
   const newSessionShown = await js<string>('(() => { const n = document.querySelector(\'[data-panel-role="navigator"]\'); return n && n.innerText ? (n.innerText.includes(\'新的项目会话\') ? \'yes\' : \'no\') : \'n/a\' })()').catch(() => 'err')
   s.check('mod-t-no-regression', errors.length === errorsBefore && Boolean(p1.chat) && Boolean(p1.mainSwitch.present || p1.chatToggle.present), `errorsΔ=${errors.length - errorsBefore} content=${Boolean(p1.chat)} navigatorShowsNewSession=${newSessionShown}`)
 
-  // ⌘1：现状未绑定（页签快捷键随导航批次才落地）→ 布局与错误数不变。
+  // ⌘1：页签导航批次（v0.71.0）合入后归该批所有（⌘1-9 页签切换/回起点）。
+  // 本卡只守共存底线：按下后零错误、主开关（或对话头按钮）仍在场——
+  // 快捷键不得把 shell 打进「无恢复入口」死态。
   const before = await probe()
   pressMeta1()
   await delay(600)
   const after = await probe()
-  s.check('mod-1-inert-today', errors.length === errorsBefore
-    && Boolean(before.navigator?.column) === Boolean(after.navigator?.column)
-    && (before.navigator?.rect?.w ?? 0) === (after.navigator?.rect?.w ?? 0), `navigatorW ${before.navigator?.rect?.w}→${after.navigator?.rect?.w} errorsΔ=${errors.length - errorsBefore}（⌘1 现状无绑定，备注：导航批次合入后由该批拥有）`)
+  const switchStillPresent = after.mainSwitch.present || after.chatToggle.present
+  s.check('mod-1-nav-batch-owned', errors.length === errorsBefore && switchStillPresent, `navigatorW ${before.navigator?.rect?.w}→${after.navigator?.rect?.w} errorsΔ=${errors.length - errorsBefore} switchStillPresent=${switchStillPresent}（⌘1 语义归导航批次；本卡断言零错误+主开关共存）`)
 
   // 主开关位置：最左可见列头部第一位（规则 02；顶栏回归后落点随该批对齐）。
   const p2 = await settle('lsb13-switch-position')

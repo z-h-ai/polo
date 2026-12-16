@@ -67,3 +67,14 @@ POO398_REDUCED_MOTION=1 node run.mjs  # LSB-14
 `summary-reduced-motion.json`（LSB-14 腿）；类型检查
 `cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo398-left-sidebar/tsconfig.harness.json`。
 运行方式见同目录 README。
+
+## 重排树复跑（导航批次合入后，2026-12-16）
+
+v0.72.0 发布分支（release/pre-v0.72.0）在 POO-392/393 页签导航批次（v0.71.0）合入后的重排树上全套重跑：**标准腿 LSB-01..13 两轮 13/13 全 PASS、reduced-motion 腿 LSB-14 1/1 PASS（共 14/14），0 FAIL**。
+
+harness 自身适配（非产品缺陷，沿此前「harness 修复记录」同类分诊）：
+- preload 缺导航批次新增的 `onMenuCloseTab` 订阅（TabShell 进入模块图即订阅），补齐后 host 才能挂载。
+- dev 侧 POO-393 hover 预览（ChatPage toggle 悬停 ~300ms 召出浮层）按合并策略保留，规则 03「按钮悬停无预览」断言退役，改为验证预览回路：悬停召出 + 离开收回。
+- LSB-13 的 ⌘1 断言按其原备注落定：⌘1 语义归导航批次（页签切换/回起点），本卡只断言零错误 + 主开关共存；「主开关=最左可见列头部第一位」检查在真实顶栏下通过（switchX-navigatorX=0）。
+- LSB-12 因 ⌘1 会切离会话面，前置 ⌘T 回对话面再缩窗验证 compact（3/3 PASS）。
+- 场景间指针归位（parkPointer）与浮层「状态 open 且视觉滑入」前提（rect.x>-10），消除预览回路与 ⌘B 开关态的竞态。
