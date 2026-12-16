@@ -67,6 +67,9 @@ import { registerShellBridge } from '../../src/main/shell-bridge'
 import type { HandlerDeps } from '../../src/main/handlers/handler-deps'
 import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, shutdownDiagEvents } from '../../src/main/diag-events'
 import { initErrorReporting, isErrorReportingEnabled, startErrorReportingForwarding } from '../../src/main/error-reporting'
+// The mirror sink's idle flush cadence (exported for the flush-ordering wait
+// below, so the harness reads the real constant instead of a copy).
+import { ERROR_EVENT_SINK_FLUSH_INTERVAL_MS } from '../../src/main/error-event-sink'
 
 const preloadPath = process.argv[2]
 const rendererHtmlPath = process.argv[3]
@@ -538,6 +541,13 @@ async function runReporting(): Promise<void> {
   await setControl({ login: 'accept', sync: 'fail' })
   await startBrowserSignIn()
   await waitForEventAtReceiver('the post-login sync failure at the receiver', 'Post-login sync failed')
+  // POO-401: the refused sign-in's poll budget (six 401 rounds) mints five
+  // extra "Login failed (server check)" mirror events, so the queue's
+  // flush-at-10 boundary moved ahead of this capture — the sync-failure
+  // event now rides the NEXT batch, whose idle timer must fire before the
+  // toggle-off below, or CERR-03's queue drop would swallow it. One flush
+  // interval past this point guarantees the batch carrying it has left.
+  await new Promise(resolve => setTimeout(resolve, ERROR_EVENT_SINK_FLUSH_INTERVAL_MS + 3_000))
 
   // POO-227 (third round): the signed-in user tries another account and the
   // server refuses. The login handler's own record order, with this account

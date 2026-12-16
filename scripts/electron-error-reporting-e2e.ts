@@ -901,9 +901,14 @@ async function main(): Promise<void> {
     }, 30_000)
     assertClientErrorsMirror(await readClientErrorsPosts())
     // One refused sign-in and one accepted one, both through the production UI.
+    // POO-401: under the desktop-login flow the poll fixture counts an
+    // accepted poll in `loginCount` and a refused FLOW in `loginRefusals`
+    // (once, however many poll retries it took) — the password route's
+    // unconditional attempt counter no longer applies, so the invariant is
+    // 1 accepted + 1 refused.
     const logins = state.loginCount - loginsBefore
     const refusals = state.loginRefusals - refusalsBefore
-    if (logins !== 2 || refusals !== 1) {
+    if (logins !== 1 || refusals !== 1) {
       throw new Error(`Expected one refused and one accepted sign-in, got ${JSON.stringify({ logins, refusals })}`)
     }
     console.log(JSON.stringify({ event: 'error_reporting_e2e_reporting_verified', envelopeRequests: state.envelopeRequests, expectedAccountHash }))
