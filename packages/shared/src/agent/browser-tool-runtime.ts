@@ -8,6 +8,9 @@ import type {
   BrowserWaitArgs,
 } from './browser-tools.ts';
 import type { BrowserFastDeciderFn } from './browser-fast-decider.ts';
+// POO-400: the act branch chooses which authorization request to carry
+// ('auto' vs 'confirm'); perform() re-derives the verdict from its own facts.
+import { ACT_AUTO_EXECUTE_VERBS, agreementBlock } from './browser-agreement-policy.ts';
 
 export interface BrowserCommandImage {
   data: string;
@@ -77,7 +80,7 @@ export function getBrowserToolHelp(): string {
     '  navigate <url>',
     '  snapshot',
     '  find <query>                                   search elements by keyword (matches role, name, value)',
-    '  act <sub-step>                                 execute one complete two-model agreement through Host authorization (managed opt-in)',
+    '  act <sub-step>                                run one sub-step; auto-executes only when both fast models agree, the target has no dangerous word and Admin enabled it; otherwise asks the user or returns guidance',
     '  suggest <sub-step>                             ask the fast decider to locate a planned sub-step (read-only suggestion)',
     '  click <ref> [none|navigation|network-idle] [timeoutMs]',
     '  click-at <x> <y>                               click at pixel coordinates (canvas elements)',
@@ -93,6 +96,7 @@ export function getBrowserToolHelp(): string {
     '                                                 capture screenshot (JPEG default, --png for lossless);',
     '                                                 --save writes a PNG into the session working directory',
     '                                                 and returns the saved path plus the viewport',
+    '                                                 screenshots only help when your current model can view images; otherwise rely on snapshot and find',
     '  screenshot-region <x> <y> <width> <height> [--png]',
     '  screenshot-region --ref <@eN> [--padding <px>] [--png]',
     '  screenshot-region --selector <css-selector> [--padding <px>] [--png]',
@@ -118,7 +122,7 @@ export function getBrowserToolHelp(): string {
     'String-mode evaluate: everything after "evaluate" is passed to the page',
     '  verbatim as the script (no quote parsing, no semicolon splitting).',
     '  Scripts containing quotes should prefer array mode:',
-    '  evaluate document.title + ";" + location.href',
+    '  evaluate location.href + ";" + document.title',
     '',
     'Array mode (JSON array input, no batch splitting/tokenization):',
     '  ["evaluate", "var x = 1; var y = 2; x + y"]',
@@ -136,7 +140,7 @@ export function getBrowserToolHelp(): string {
     '  get-clipboard',
     '  paste Name\\tAge\\nAlice\\t30',
     '  scroll down 800',
-    '  evaluate document.title',
+    '  evaluate location.href',
     '  screenshot --annotated',
     '  screenshot --png',
     '  screenshot --save shots/page.png',
@@ -176,6 +180,93 @@ function formatNodeLine(
   }
   if (node.description) line += ` — ${node.description}`;
   return line;
+}
+
+/**
+ * Single-keyword score of one snapshot node — the weights `find` has always
+ * used: name 3, role 2, value 1, description 1. Shared by `find` (ALL query
+ * keywords must hit) and the POO-400 prefilter (ANY keyword may hit).
+ */
+function scoreNodeForKeyword(
+  node: Parameters<typeof formatNodeLine>[0],
+  keyword: string,
+): number {
+  let score = 0;
+  if ((node.name ?? '').toLowerCase().includes(keyword)) score += 3;
+  if ((node.role ?? '').toLowerCase().includes(keyword)) score += 2;
+  if ((node.value ?? '').toLowerCase().includes(keyword)) score += 1;
+  if ((node.description ?? '').toLowerCase().includes(keyword)) score += 1;
+  return score;
+}
+
+/** POO-400 rule 11: sub-step keywords for the local prefilter. NFKC-normalize
+ *  and lowercase, split on non-alphanumeric characters; a consecutive Han run
+ *  of length >= 2 contributes ALL adjacent bigrams (a Chinese sub-step is one
+ *  run without spaces — bigrams survive word-boundary drift); a single Han
+ *  char is dropped only when it is a stopword; latin words and digit runs
+ *  must be at least two characters to survive. */
+const PREFILTER_CJK_STOPWORDS = new Set(['的', '了', '在', '是', '把', '被', '和', '与', '或', '请', '帮', '点', '这', '那', '个', '一', '去', '到', '上', '下', '里', '中']);
+
+function extractSubstepKeywords(substep: string): string[] {
+  const normalized = substep.normalize('NFKC').toLowerCase();
+  const keywords: string[] = [];
+  for (const run of normalized.split(/[^0-9a-z\u4e00-\u9fff]+/).filter(Boolean)) {
+    for (const seg of (run.match(/[0-9a-z]+|[\u4e00-\u9fff]+/g) ?? [])) {
+      if (/^[\u4e00-\u9fff]+$/.test(seg)) {
+        if (seg.length >= 2) {
+          for (let i = 0; i + 1 < seg.length; i++) keywords.push(seg.slice(i, i + 2));
+        } else if (!PREFILTER_CJK_STOPWORDS.has(seg)) {
+          keywords.push(seg);
+        }
+      } else if (seg.length >= 2) {
+        keywords.push(seg);
+      }
+    }
+  }
+  return keywords;
+}
+
+/** POO-400 rule 11: the local prefilter for `act`/`suggest` on snapshots above
+ *  the fast layer's 120-element budget. Any keyword hit qualifies a node; the
+ *  `find` weights score it; stable score-descending order; at most 120
+ *  candidates. Returns [] when the sub-step matches nothing (guidance case). */
+function selectPrefilteredNodes(
+  snapshot: { nodes: Array<Parameters<typeof formatNodeLine>[0]> },
+  substep: string,
+): Array<Parameters<typeof formatNodeLine>[0]> {
+  const keywords = extractSubstepKeywords(substep);
+  if (keywords.length === 0) return [];
+  const scored: Array<{ node: Parameters<typeof formatNodeLine>[0]; score: number }> = [];
+  for (const node of snapshot.nodes) {
+    let score = 0;
+    for (const kw of keywords) {
+      const hit = scoreNodeForKeyword(node, kw);
+      if (hit > 0) score += hit;
+    }
+    if (score > 0) scored.push({ node, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 120).map((entry) => entry.node);
+}
+
+/** POO-400 rule 12: the managed switch is off (or unreadable) — the fast
+ *  models were not called and the assistant plans the command itself. */
+function browserAutomaticOffGuidance(): string {
+  return [
+    'Browser automatic execution is off; the fast models were not called. Nothing was executed.',
+    'Plan the command yourself and dispatch it directly (find <keyword>, then click @eN). On external pages, actions that need confirmation show a confirmation card to the user.',
+  ].join('\n');
+}
+
+/** POO-400 rule 5: report the missing agreement and every path outcome
+ *  honestly so the main model can replan and dispatch directly. */
+function noTwoModelAgreementOutput(pathLines: string[]): string {
+  return [
+    'No two-model agreement; nothing was executed.',
+    'Paths:',
+    ...pathLines,
+    'Plan the command yourself and dispatch it directly (find <keyword>, then click @eN). On external pages, actions that need confirmation show a confirmation card to the user.',
+  ].join('\n');
 }
 
 /**
@@ -1101,25 +1192,96 @@ async function executeSingleCommand(args: {
     }, {automatic: args.automatic, agreement: args.agreement});
   }
   if (cmd === 'act') {
-    const policy = await fns.readBrowserPolicy?.();
-    if (!policy?.policy.autoAcceptEnabled) throw new Error('Browser automatic execution is disabled by managed policy');
+    // POO-400 rule 12: a policy read failure counts as OFF — no fast-model
+    // call, guidance instead of the old hard error. External pages stay
+    // operable through confirmation cards without this switch (rule 2).
+    const policy = await fns.readBrowserPolicy?.().catch(() => undefined);
+    if (!policy?.policy.autoAcceptEnabled) {
+      return { output: browserAutomaticOffGuidance(), appendReleaseHint: true };
+    }
     const substep = parts.slice(1).join(' ').trim();
     if (!substep) throw new Error('act requires a sub-step planned by the main model');
     const decider = args.getFastDecider?.();
-    if (!decider) return { output: 'No fast decider; replan with the main model. Nothing was executed.', appendReleaseHint: true };
+    if (!decider) {
+      // Rule 5: fast layer absent — report it honestly with a (none) path line.
+      return { output: noTwoModelAgreementOutput(['  (none): (none) (0ms)']), appendReleaseHint: true };
+    }
     const original = await fns.snapshot();
-    if (original.nodes.length > 120) return { output: 'Snapshot too large; narrow the page first. Nothing was executed.', appendReleaseHint: true };
-    const result = await decider({ snapshotText: formatSnapshotText(original).join('\n'), substep });
+    // Rule 11: prefilter ONLY above 120 nodes — smaller pages keep the full
+    // snapshot (and the whole-JSON page-change check) exactly as before.
+    const prefiltered = original.nodes.length > 120 ? selectPrefilteredNodes(original, substep) : null;
+    if (prefiltered !== null && prefiltered.length === 0) {
+      return {
+        output: [
+          `No local match for this sub-step among ${original.nodes.length} page elements; the fast models were not called. Nothing was executed.`,
+          'Locate the element yourself with find <keyword> (or snapshot), then dispatch the command directly. On external pages, actions that need confirmation show a confirmation card to the user.',
+        ].join('\n'),
+        appendReleaseHint: true,
+      };
+    }
+    const promptSnapshot = prefiltered !== null ? { ...original, nodes: prefiltered } : original;
+    const snapshotText = formatSnapshotText(promptSnapshot).join('\n');
+    const result = await decider({ snapshotText, substep });
     const {fuseCommand, isExecutableCommand} = await import('./browser-fast-decider.ts');
     const bothPaths = result.paths.length === 2 && new Set(result.paths.map(p => p.name)).size === 2
       && result.paths.every(p => !p.error && fuseCommand(p.command) === result.suggestedCommand);
     if (result.agreement !== 'both' || !result.suggestedCommand || !bothPaths
-      || !isExecutableCommand(result.suggestedCommand, formatSnapshotText(original).join('\n'))) return { output: 'No complete two-model agreement; replan with the main model. Nothing was executed.', appendReleaseHint: true };
+      || !isExecutableCommand(result.suggestedCommand, snapshotText)) {
+      // Rule 5: no complete agreement — nothing executes; report every path.
+      const pathLines = result.paths.map((p) =>
+        `  ${p.name}${p.model ? ` (${p.model})` : ''}: ${p.command ?? '(none)'}${p.error ? ` [${p.error}]` : ''} (${p.latencyMs}ms)`,
+      );
+      return { output: noTwoModelAgreementOutput(pathLines), appendReleaseHint: true };
+    }
     const current = await fns.snapshot();
-    if (JSON.stringify(current) !== JSON.stringify(original)) return { output: 'Page changed while locating the action; re-observe. Nothing was executed.', appendReleaseHint: true };
+    if (prefiltered !== null) {
+      // Rule 11: the prefiltered comparison covers exactly what the models
+      // saw — the SAME refs re-rendered from the fresh snapshot plus the URL
+      // line, compared line by line with the original candidate lines.
+      const candidateLines = [
+        `URL: ${original.url}`,
+        ...prefiltered.map((node) => formatNodeLine(node)),
+      ];
+      const currentLines = [
+        `URL: ${current.url}`,
+        ...prefiltered.map((node) => {
+          const fresh = current.nodes.find((candidate) => candidate.ref === node.ref);
+          return fresh ? formatNodeLine(fresh) : null;
+        }),
+      ];
+      if (currentLines.some((line) => line === null) || currentLines.join('\n') !== candidateLines.join('\n')) {
+        return { output: 'Page changed while locating the action; re-observe. Nothing was executed.', appendReleaseHint: true };
+      }
+    } else if (JSON.stringify(current) !== JSON.stringify(original)) {
+      return { output: 'Page changed while locating the action; re-observe. Nothing was executed.', appendReleaseHint: true };
+    }
     if (result.suggestedCommand === 'done') return {output:'The two models reported this sub-step complete; no browser action was sent.',appendReleaseHint:true};
-    const action = await executeSingleCommand({ ...args, command: result.suggestedCommand, authorizationComplete: false, automatic: true });
-    return { ...action, output: 'Two-model action executed through browser authorization.\n' + action.output };
+    // Rules 3/4/6: the act branch only CHOOSES which authorization request to
+    // carry — perform() re-derives the whole verdict from its own facts.
+    // Not on the auto whitelist (navigation, upload, done verbs…) → confirm.
+    const verb = result.suggestedCommand.split(' ')[0]?.toLowerCase() ?? '';
+    let agreement: 'auto' | 'confirm';
+    if (!ACT_AUTO_EXECUTE_VERBS.includes(verb)) {
+      agreement = 'confirm';
+    } else {
+      // Dangerous-word gate: target text is the ref node's name (the focused
+      // node's name for key presses); arguments per the dispatcher's views.
+      const ref = /@e\d+/.exec(result.suggestedCommand)?.[0];
+      const targetNode = verb === 'key'
+        ? original.nodes.find((node) => node.focused)
+        : ref ? original.nodes.find((node) => node.ref === ref) : undefined;
+      const suggestedParts = result.suggestedCommand.split(' ');
+      const argumentText = verb === 'fill' ? fillInputValue(suggestedParts)
+        : verb === 'select' ? selectInputValue(suggestedParts)
+          : verb === 'key' ? keyStroke(suggestedParts).key
+            : '';
+      agreement = agreementBlock(verb, targetNode?.name ?? '', argumentText, policy.policy.dangerousWords) === null ? 'auto' : 'confirm';
+    }
+    const action = await executeSingleCommand({ ...args, command: result.suggestedCommand, authorizationComplete: false, automatic: true, agreement });
+    const prefix = agreement === 'confirm'
+      ? 'Two-model action confirmed by the user and executed through browser authorization.'
+      : 'Two-model action executed through browser authorization.';
+    return { ...action, output: prefix + '\n' + action.output };
   }
 
   if (cmd === 'open') {
@@ -1278,12 +1440,7 @@ async function executeSingleCommand(args: {
           .toLowerCase();
         if (!keywords.every((kw) => haystack.includes(kw))) return null;
         let score = 0;
-        for (const kw of keywords) {
-          if ((node.name ?? '').toLowerCase().includes(kw)) score += 3;
-          if ((node.role ?? '').toLowerCase().includes(kw)) score += 2;
-          if ((node.value ?? '').toLowerCase().includes(kw)) score += 1;
-          if ((node.description ?? '').toLowerCase().includes(kw)) score += 1;
-        }
+        for (const kw of keywords) score += scoreNodeForKeyword(node, kw);
         return { node, score };
       })
       .filter((x): x is { node: typeof snapshot.nodes[number]; score: number } => !!x)
@@ -1322,17 +1479,21 @@ async function executeSingleCommand(args: {
     }
 
     const snapshot = await fns.snapshot();
-    if (snapshot.nodes.length > 120) {
+    // POO-400 rule 11: prefilter above 120 elements instead of refusing; a
+    // sub-step with no local match returns guidance without calling the
+    // fast decider.
+    const prefiltered = snapshot.nodes.length > 120 ? selectPrefilteredNodes(snapshot, substep) : null;
+    if (prefiltered !== null && prefiltered.length === 0) {
       return {
         output: [
-          `Snapshot has ${snapshot.nodes.length} elements — too large for the fast decider.`,
-          'Narrow the page state first (e.g. "find <keyword>" or interact), then re-run suggest.',
+          `No local match for this sub-step among ${snapshot.nodes.length} page elements; the fast decider was not called.`,
+          "Locate the element yourself with find <keyword> (or snapshot), or rephrase the sub-step using the element's visible text.",
         ].join('\n'),
         appendReleaseHint: true,
       };
     }
 
-    const snapshotText = formatSnapshotText(snapshot).join('\n');
+    const snapshotText = formatSnapshotText(prefiltered !== null ? { ...snapshot, nodes: prefiltered } : snapshot).join('\n');
     const result = await fastDecider({ snapshotText, substep });
 
     const pathLines = result.paths.map((p) =>

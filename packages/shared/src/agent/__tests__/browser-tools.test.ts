@@ -1360,7 +1360,9 @@ describe('browser_tool suggest (fast decider)', () => {
     expect(result.content[0].text).toContain('Fast decider is not available')
   })
 
-  it('rejects oversized snapshots without calling the decider', async () => {
+  it('returns no-match guidance for a sub-step matching nothing on an oversized snapshot', async () => {
+    // POO-400 rule 11: oversized snapshots are prefiltered locally; a sub-step
+    // with no local match returns guidance WITHOUT calling the fast decider.
     let deciderCalled = false
     const decider = async () => {
       deciderCalled = true
@@ -1373,9 +1375,42 @@ describe('browser_tool suggest (fast decider)', () => {
       nodes: Array.from({ length: 121 }, (_, i) => ({ ref: `@e${i + 1}`, role: 'link', name: `Link ${i + 1}` })),
     })
     const tools = createBrowserTools({ sessionId: 's', getBrowserPaneFns: () => manyFns, getFastDecider: () => decider })
-    const result = await executeTool(tools, 'browser_tool', { command: 'suggest anything' })
-    expect(result.content[0].text).toContain('too large')
+    const result = await executeTool(tools, 'browser_tool', { command: 'suggest unrelated thing' })
+    expect(result.content[0].text).toContain('No local match for this sub-step among 121 page elements; the fast decider was not called.')
+    expect(result.content[0].text).toContain("Locate the element yourself with find <keyword> (or snapshot), or rephrase the sub-step using the element's visible text.")
     expect(deciderCalled).toBeFalse()
+  })
+
+  it('prefilters an oversized snapshot down to matching candidates and suggests', async () => {
+    const seen: string[] = []
+    const decider = async (input: { snapshotText: string; substep: string }) => {
+      seen.push(input.snapshotText)
+      return {
+        suggestedCommand: 'click @e1',
+        agreement: 'both' as const,
+        dangerous: false,
+        paths: [
+          { name: 'A', command: 'click @e1', latencyMs: 10 },
+          { name: 'B', command: 'click @e1', latencyMs: 20 },
+        ],
+      }
+    }
+    const manyFns = createMockFns()
+    manyFns.snapshot = async () => ({
+      url: 'https://example.com',
+      title: 'Big',
+      nodes: [
+        { ref: '@e1', role: 'button', name: 'Login button' },
+        ...Array.from({ length: 149 }, (_, i) => ({ ref: `@e${i + 2}`, role: 'link', name: `Item ${i + 2}` })),
+      ],
+    })
+    const tools = createBrowserTools({ sessionId: 's', getBrowserPaneFns: () => manyFns, getFastDecider: () => decider })
+    const result = await executeTool(tools, 'browser_tool', { command: 'suggest login' })
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toContain('Login button')
+    expect(seen[0]).not.toContain('Item 149')
+    expect(result.content[0].text).toContain('Suggested command: click @e1')
+    expect(result.content[0].text).toContain('Agreement: both')
   })
 
   it('requires a sub-step argument', async () => {
