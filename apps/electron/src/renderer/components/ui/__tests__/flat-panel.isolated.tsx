@@ -1,0 +1,168 @@
+/** POO-402 U1 — the flat panel building blocks rendered directly: section
+ * headers appear only with more than one section, the cross-section
+ * highlight index lands on exactly one row (data-selected="true"), the row
+ * title carries the 「名称 — 描述」 full text, the height math reserves the
+ * footer and clamps to 440/120, and the footer shows the three hint labels.
+ * Real i18n (zh-Hans). No class-string assertions — behavior only. */
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { createElement } from 'react'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+setupI18n()
+await i18n.changeLanguage('zh-Hans')
+
+const { cleanup, render, screen } = await import('@testing-library/react')
+const { I18nextProvider } = await import('react-i18next')
+const flat = await import('../flat-panel')
+type FlatSection = import('../flat-panel').FlatSection
+
+function itemRow(id: string, name: string, description?: string) {
+  return {
+    kind: 'item' as const,
+    id,
+    testid: id,
+    icon: createElement('span'),
+    name,
+    description,
+    title: description ? `${name} — ${description}` : name,
+    run: () => {},
+  }
+}
+
+function renderPanel(sections: FlatSection[], panelProps: Record<string, unknown> = {}) {
+  return render(
+    createElement(I18nextProvider, { i18n },
+      createElement(flat.FlatPanel, {
+        sections,
+        selectedIndex: 0,
+        onHoverIndex: () => {},
+        ...panelProps,
+      } as never),
+    ),
+  )
+}
+
+beforeEach(() => {
+  document.body.innerHTML = ''
+})
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('FlatPanel — 组标题只在多组时渲染', () => {
+  it('a single section renders NO section header', () => {
+    renderPanel([{ id: 'skills', title: '技能', rows: [itemRow('row-a', '发布检查清单')] }])
+    expect(screen.getByTestId('row-a')).toBeTruthy()
+    expect(document.querySelector('[data-flat-section]')).toBeNull()
+  })
+
+  it('multiple sections render every header', () => {
+    renderPanel([
+      { id: 'add', title: '添加', rows: [itemRow('row-a', '上传文件')] },
+      { id: 'skills', title: '技能', rows: [itemRow('row-b', '发布检查清单')] },
+    ])
+    const headers = document.querySelectorAll('[data-flat-section]')
+    expect(headers).toHaveLength(2)
+    expect(headers[0]!.getAttribute('data-flat-section')).toBe('add')
+    expect(headers[0]!.textContent).toBe('添加')
+    expect(headers[1]!.textContent).toBe('技能')
+  })
+})
+
+describe('FlatPanel — 跨组序号与渲染同源', () => {
+  const tenRows = Array.from({ length: 10 }, (_, i) => itemRow(`row-${i}`, `技能 ${i}`))
+
+  it('all 10 selectable rows render, and data-selected lands on exactly the selectedIndex row', () => {
+    renderPanel([{ id: 'skills', title: '技能', rows: tenRows }], { selectedIndex: 3 })
+    const rows = screen.getAllByTestId(/^row-\d$/)
+    expect(rows).toHaveLength(10)
+    const selected = document.querySelectorAll('[data-selected="true"]')
+    expect(selected).toHaveLength(1)
+    expect(rows[3]!.getAttribute('data-selected')).toBe('true')
+    expect(rows[0]!.getAttribute('data-selected')).toBe('false')
+    expect(rows[4]!.getAttribute('data-selected')).toBe('false')
+  })
+
+  it('status rows take no index: two items around one status row still highlight the 2nd item at index 1', () => {
+    renderPanel([{
+      id: 'skills',
+      title: '技能',
+      rows: [
+        itemRow('row-0', '技能 0'),
+        { kind: 'status', id: 'failed', testid: 'load-failed', text: '技能加载失败', retryLabel: '重试' },
+        itemRow('row-1', '技能 1'),
+      ],
+    }], { selectedIndex: 1 })
+    expect(screen.getByTestId('row-1')!.getAttribute('data-selected')).toBe('true')
+    expect(screen.getByTestId('row-0')!.getAttribute('data-selected')).toBe('false')
+  })
+})
+
+describe('FlatRow — 行形态', () => {
+  it('the title attribute carries the 「名称 — 描述」 full text (hover tooltip)', () => {
+    renderPanel([{ id: 'skills', title: '技能', rows: [itemRow('row-a', '发布检查清单', '上线前的检查项核对')] }])
+    expect(screen.getByTestId('row-a').getAttribute('title')).toBe('发布检查清单 — 上线前的检查项核对')
+  })
+
+  it('a status row renders its text and the caller-supplied retry label', () => {
+    let retries = 0
+    renderPanel([{
+      id: 'skills',
+      title: '技能',
+      rows: [{ kind: 'status', id: 'failed', testid: 'load-failed', text: '技能加载失败', retryLabel: '重试', retry: () => { retries += 1 } }],
+    }])
+    const row = screen.getByTestId('load-failed')
+    expect(row.textContent).toContain('技能加载失败')
+    expect(row.textContent).toContain('重试')
+    row.querySelector('button')!.click()
+    expect(retries).toBe(1)
+  })
+})
+
+describe('flatListMaxHeight — 高度扣除预留并封顶', () => {
+  it('flatListMaxHeight(300, 40) stays below 300 and never below 120', () => {
+    const height = flat.flatListMaxHeight(300, 40)
+    expect(height).toBeLessThan(300)
+    expect(height).toBeGreaterThanOrEqual(120)
+  })
+
+  it('flatListMaxHeight(2000) caps at FLAT_LIST_MAX_HEIGHT (440)', () => {
+    expect(flat.flatListMaxHeight(2000)).toBe(flat.FLAT_LIST_MAX_HEIGHT)
+    expect(flat.FLAT_LIST_MAX_HEIGHT).toBe(440)
+  })
+})
+
+describe('FlatFooter — 底部提示行', () => {
+  it('renders the three hint labels (@ 项目文件 · / 模式与提示词 · $ 技能)', () => {
+    renderPanel([{ id: 'skills', title: '技能', rows: [itemRow('row-a', '发布检查清单')] }], {
+      footer: createElement(flat.FlatFooter),
+    })
+    const footer = screen.getByTestId('flat-footer')
+    expect(footer.textContent).toContain('@')
+    expect(footer.textContent).toContain('项目文件')
+    expect(footer.textContent).toContain('/')
+    expect(footer.textContent).toContain('模式与提示词')
+    expect(footer.textContent).toContain('$')
+    expect(footer.textContent).toContain('技能')
+  })
+})
+
+describe('skillSourceTagKey — 行内小标签', () => {
+  it('space skills map to the 空间 tag key; project skills carry no tag', () => {
+    expect(flat.skillSourceTagKey('space')).toBe('chat.skillPicker.spaceTag')
+    expect(flat.skillSourceTagKey('project')).toBeUndefined()
+  })
+})
