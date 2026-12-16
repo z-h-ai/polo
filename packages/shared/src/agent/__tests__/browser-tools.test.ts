@@ -7,6 +7,7 @@
 
 import { describe, it, expect, beforeEach } from 'bun:test'
 import { createBrowserTools, type BrowserPaneFns } from '../browser-tools'
+import type { BrowserFastDeciderFn } from '../browser-fast-decider'
 import { executeBrowserToolCommand } from '../browser-tool-runtime'
 import {
   BrowserActionAuthorization,
@@ -1383,7 +1384,7 @@ describe('browser_tool suggest (fast decider)', () => {
 
   it('prefilters an oversized snapshot down to matching candidates and suggests', async () => {
     const seen: string[] = []
-    const decider = async (input: { snapshotText: string; substep: string }) => {
+    const decider: BrowserFastDeciderFn = async (input) => {
       seen.push(input.snapshotText)
       return {
         suggestedCommand: 'click @e1',
