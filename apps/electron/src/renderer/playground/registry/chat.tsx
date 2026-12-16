@@ -121,6 +121,102 @@ const sampleBrowserBusinessPermissionRequest: PermissionRequest = {
   },
 }
 
+// POO-400: external-page confirmation cards (EXT-05/06/10/11) — two buttons
+// (allow / deny) and the once scope note; the details view carries the FULL
+// command (script / file paths) and the card never shows the page body.
+const sampleBrowserExternalEvaluatePermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-external-evaluate-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-external-evaluate-1',
+    card: {
+      variant: 'external',
+      main: { key: 'evaluate' },
+      facts: [
+        { key: 'site', value: 'bailian.console.aliyun.com' },
+        { key: 'title', value: '模型服务与算力管理控制台' },
+      ],
+      command: 'evaluate document.querySelector(\'#product-panel\').classList.add("collapsed"); localStorage.setItem("panel", "collapsed"); location.reload()',
+      scope: 'once',
+    },
+  },
+}
+
+const sampleBrowserExternalClickPermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-external-click-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-external-click-1',
+    card: {
+      variant: 'external',
+      main: { key: 'click', target: '收起产品面板与概览说明（不影响已保存的配置）' },
+      facts: [
+        { key: 'site', value: 'bailian.console.aliyun.com' },
+        { key: 'title', value: '模型服务与算力管理控制台' },
+      ],
+      command: 'click 「收起产品面板与概览说明（不影响已保存的配置）」',
+      scope: 'once',
+    },
+  },
+}
+
+const sampleBrowserExternalMissingPermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-external-missing-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-external-missing-1',
+    card: {
+      variant: 'external',
+      main: { key: 'click', target: '保存并发布' },
+      facts: [
+        { key: 'site', value: 'bailian.console.aliyun.com' },
+        { key: 'title', value: '模型服务与算力管理控制台' },
+      ],
+      command: 'click 「保存并发布」',
+      scope: 'once',
+    },
+  },
+}
+
+const sampleBrowserExternalUploadPermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-external-upload-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-external-upload-1',
+    card: {
+      variant: 'external',
+      main: { key: 'upload', count: 3 },
+      facts: [
+        { key: 'site', value: 'bailian.console.aliyun.com' },
+        { key: 'title', value: '模型服务与算力管理控制台' },
+        { key: 'target', value: '数据集文件' },
+      ],
+      command: 'upload @e7 /Users/test/Downloads/训练数据-2026-第一批.jsonl /Users/test/Downloads/训练数据-2026-第二批.jsonl /Users/test/Downloads/评测集-验证问题.xlsx',
+      scope: 'once',
+    },
+  },
+}
+
 const longPermissionRequest: PermissionRequest = {
   requestId: 'perm-2',
   sessionId: 'session-1',
@@ -629,7 +725,7 @@ const deepNestedActivities: ActivityItem[] = [
   },
 ]
 
-type InputContainerMode = 'freeform' | 'permission' | 'admin_approval' | 'question' | 'browser_permission_local' | 'browser_permission_dangerous' | 'browser_permission_business'
+type InputContainerMode = 'freeform' | 'permission' | 'admin_approval' | 'question' | 'browser_permission_local' | 'browser_permission_dangerous' | 'browser_permission_business' | 'browser_permission_external_evaluate' | 'browser_permission_external_click' | 'browser_permission_external_missing' | 'browser_permission_external_upload'
 
 /** Deterministic question submit behaviors for the Playground (P1 review contract). */
 type QuestionSubmitScenario = 'normal' | 'submitting' | 'error'
@@ -861,6 +957,32 @@ function InputContainerPlayground({
       return {
         type: 'permission' as const,
         data: sampleBrowserBusinessPermissionRequest,
+      }
+    }
+
+    // POO-400: external-page card samples (two buttons + once scope).
+    if (inputMode === 'browser_permission_external_evaluate') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserExternalEvaluatePermissionRequest,
+      }
+    }
+    if (inputMode === 'browser_permission_external_click') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserExternalClickPermissionRequest,
+      }
+    }
+    if (inputMode === 'browser_permission_external_missing') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserExternalMissingPermissionRequest,
+      }
+    }
+    if (inputMode === 'browser_permission_external_upload') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserExternalUploadPermissionRequest,
       }
     }
 
@@ -1416,6 +1538,10 @@ export const chatComponents: ComponentEntry[] = [
             { label: 'Browser Action Card (Local, 3 buttons)', value: 'browser_permission_local' },
             { label: 'Browser Action Card (Dangerous word, 2 buttons)', value: 'browser_permission_dangerous' },
             { label: 'Browser Action Card (Business, 2 buttons)', value: 'browser_permission_business' },
+            { label: 'Browser Action Card (External, evaluate script)', value: 'browser_permission_external_evaluate' },
+            { label: 'Browser Action Card (External, click button)', value: 'browser_permission_external_click' },
+            { label: 'Browser Action Card (External, missing facts)', value: 'browser_permission_external_missing' },
+            { label: 'Browser Action Card (External, upload paths)', value: 'browser_permission_external_upload' },
           ],
         },
         defaultValue: 'freeform',
@@ -1671,6 +1797,38 @@ export const chatComponents: ComponentEntry[] = [
         description: 'POO-378 business card: pay main sentence, fact rows, collapsed details with target label, two buttons (allow / deny)',
         props: {
           inputMode: 'browser_permission_business',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (External, Evaluate)',
+        description: 'POO-400 external card (EXT-05): run-a-script main sentence, site/title facts, full script in the collapsed details, two buttons (allow / deny)',
+        props: {
+          inputMode: 'browser_permission_external_evaluate',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (External, Click)',
+        description: 'POO-400 external card (EXT-06): non-whitelisted button click, main sentence clamped to two lines, two buttons (allow / deny)',
+        props: {
+          inputMode: 'browser_permission_external_click',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (External, Missing Facts)',
+        description: 'POO-400 external card (EXT-10): a save-word button with unresolvable facts still shows a verb main sentence, never an empty-object business sentence',
+        props: {
+          inputMode: 'browser_permission_external_missing',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (External, Upload)',
+        description: 'POO-400 external card (EXT-11): plural upload main sentence, full file paths in the collapsed details, two buttons (allow / deny)',
+        props: {
+          inputMode: 'browser_permission_external_upload',
           showFollowUps: false,
         },
       },
