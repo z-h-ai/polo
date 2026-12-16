@@ -240,6 +240,14 @@ export interface AppShellContextType {
 
   // App actions
   onOpenSettings: () => void
+  /**
+   * POO-392: the ⌘, / app.settings / native-menu entry with TOGGLE semantics
+   * — with the singleton settings tab already active it hands focus back to
+   * the remembered non-settings tab. Optional so existing context mocks
+   * compile untouched; AppShell falls back to `onOpenSettings` (open
+   * semantics) when a minimal host does not provide it.
+   */
+  onOpenSettingsToggle?: () => void
   onOpenKeyboardShortcuts: () => void
   onReset: () => void
 
@@ -287,14 +295,11 @@ export interface AppShellContextType {
   /** Whether the session list is currently pinned as a permanent column. */
   isSessionListPinned?: boolean
   onSetSessionListPinned?: (pinned: boolean) => void
-  /** POO-249 M3-A: true when the active tab is a frameless enterprise project tab (desktop or compact). */
-  isFramelessProjectTab?: boolean
-  /** POO-301: which leftmost-visible column hosts the single corner 返回首页
-   * button — 'sidebar' (ProjectTabSidebar header), 'navigator' (session-list
-   * PanelHeader leading cluster), 'panel' (first content panel header);
-   * `null` (non-project tabs) renders none. Optional: shells/fixtures that
-   * predate the corner host simply render no corner button. */
-  projectCornerHomeHost?: import('../components/app-shell/project-corner-home').ProjectCornerHomeHost | null
+  /** True when the ACTIVE tab is a project tab. POO-393 review: named for
+   * what it is (the frameless-era alias is gone); its one consumer is
+   * PanelSlot's POO-301 single-panel criterion (a project tab's single panel
+   * renders no ×). */
+  isProjectTab?: boolean
 
   // Session list search state (for ChatDisplay highlighting)
   /** Current search query from session list - used to highlight matches in ChatDisplay */

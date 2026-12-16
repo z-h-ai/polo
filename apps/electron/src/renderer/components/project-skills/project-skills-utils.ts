@@ -284,6 +284,42 @@ export function resolveProjectSkillsReviewBack(params: { isCompact: boolean }): 
   return { main: 'detail', clearSelection: params.isCompact }
 }
 
+/**
+ * POO-393 U3: what ONE Esc press does in the project skills view — the view
+ * exits one layer at a time:
+ *
+ * - 'close-history'  — the version-history drawer sits above the detail page;
+ * - 'back-to-detail' — the review main area returns to the detail (the same
+ *   reduce resolveProjectSkillsReviewBack applies to the panel's own
+ *   返回技能列表 button);
+ * - 'back-to-list'   — COMPACT detail: the selection clears and the navigator
+ *   list becomes the foreground ('hidden' overlay state). DESKTOP has no
+ *   list-only main area — the selection reducer auto-picks the first skill —
+ *   so a desktop detail resolves straight to 'close-view' (the same surface
+ *   the detail page's own 返回对话 button offers);
+ * - 'close-view'     — everything else (compact list foreground, desktop
+ *   detail, empty roster): leave the view back to the conversation.
+ *
+ * Pure so the layering stays unit-testable without an AppShell mount.
+ */
+export type ProjectSkillsEscapeTarget =
+  | 'close-history'
+  | 'back-to-detail'
+  | 'back-to-list'
+  | 'close-view'
+
+export function resolveProjectSkillsEscapeTarget(params: {
+  isCompact: boolean
+  historyOpen: boolean
+  main: 'detail' | 'review'
+  overlayState: ProjectSkillsOverlayState
+}): ProjectSkillsEscapeTarget {
+  if (params.historyOpen) return 'close-history'
+  if (params.main === 'review') return 'back-to-detail'
+  if (params.isCompact && (params.overlayState === 'project-detail' || params.overlayState === 'space-detail')) return 'back-to-list'
+  return 'close-view'
+}
+
 // ---------------------------------------------------------------------------
 // POO-293 B3 (P1-B): resolving a「已使用技能」name click against the shell's
 // project-skill list. The list can be stale (not yet loaded / load failed /

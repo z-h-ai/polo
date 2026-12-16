@@ -1,16 +1,15 @@
-/** POO-249 PROJ-UI-01: the desktop PROJECT tab runs frameless — TabShell
- * hides the TopBar entirely (pure modal workspace, no 32px drag strip) and
- * marks its root with `data-project-frameless="true"` (the document
- * stylesheet zeroes --content-top-offset on it).
+/** POO-393 U1: the unified workbench bar is PERMANENT again — every tab,
+ * the PROJECT tab included (desktop and compact alike), renders the TopBar.
+ * The POO-249 frameless project workspace (hidden bar, `data-project-frameless`
+ * marker, drag strip) is retired with it.
  *
  * Contracts under test:
- * - desktop project tab: no TopBar, `data-project-frameless="true"`;
- * - Home / Polo / WebApp tabs: TopBar stays, no marker;
- * - ⌘, (GLOBAL_SETTINGS_EVENT → GlobalSettingsSurface): TopBar RESTORES and
- *   the marker drops — the settings header must never meet the traffic
- *   lights;
- * - compact (641–767px) project tab: TopBar hides too (⌘, restores TopBar;
- *   <=640px still falls back to WindowWidthGuard).
+ * - desktop project tab: TopBar visible, no frameless marker on the root;
+ * - Home / Polo / WebApp tabs: TopBar stays (unchanged);
+ * - ⌘, (GLOBAL_SETTINGS_EVENT → the singleton settings tab, POO-392) and the
+ *   switch BACK to the project tab: the TopBar never leaves;
+ * - compact (641–767px) project tab: TopBar visible too (<=640px still falls
+ *   back to WindowWidthGuard).
  *
  * Harness pattern follows TabShell.workbench-focus.interaction.isolated.ts:
  * the real TabShell + TabShellProvider mount, TabContent is stubbed, and the
@@ -24,10 +23,10 @@ import { I18nextProvider } from 'react-i18next'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
 import { GLOBAL_SETTINGS_EVENT } from '@/lib/navigate'
 import { activeTabIdAtom, openTabsAtom } from '@/atoms/tab-browser'
-import { HOME_TAB_ID, POLO_TAB, type TabInstance } from '../../../../shared/tab-browser-types'
+import { HOME_TAB_ID, POLO_TAB, SETTINGS_TAB_ID, type TabInstance } from '../../../../shared/tab-browser-types'
 
 const webAppTab: TabInstance = {
-  id: 'webapp-frameless',
+  id: 'webapp-topbar',
   appId: 'organization:org-1:app-9',
   type: 'webapp',
   title: 'Web App',
@@ -35,12 +34,12 @@ const webAppTab: TabInstance = {
 }
 
 const projectTab: TabInstance = {
-  id: 'project-frameless',
-  appId: 'project-frameless',
+  id: 'project-topbar',
+  appId: 'project-topbar',
   type: 'project',
   title: '华东区资料库',
   project: {
-    projectId: 'pj-frameless',
+    projectId: 'pj-topbar',
     name: '华东区资料库',
     organizationEnterpriseId: 'ent-1',
     organizationProductSpaceId: 'space-1',
@@ -75,7 +74,7 @@ const { TabShell } = await import('../TabShell')
 const { TabShellProvider } = await import('@/context/TabShellContext')
 const { AppShellProvider } = await import('@/context/AppShellContext')
 const { TooltipProvider } = await import('@polo-ai/ui')
-const { render, screen, cleanup, act, fireEvent } = await import('@testing-library/react')
+const { render, screen, cleanup, act } = await import('@testing-library/react')
 
 // Controllable viewport-width fixture: `matches` is read live through the
 // getter, so each test sets `viewportWidth` BEFORE mounting (the
@@ -111,7 +110,7 @@ function Host() {
     children: createElement(AppShellProvider, {
       value: { currentAdminUser: { username: 'member' } } as never,
       children: createElement(TabShellProvider, {
-        workspaceId: 'project-frameless-shell',
+        workspaceId: 'project-topbar-shell',
         children: createElement(TabShell, {
           renderPolo: () => createElement('div', { 'data-testid': 'polo-surface', children: 'polo' }),
         }),
@@ -130,6 +129,8 @@ beforeEach(async () => {
     configurable: true,
     value: {
       getTabBrowserApps: async () => [],
+      // POO-392 fix2 (M1): TabShell now owns the menu Close Tab relay.
+      onMenuCloseTab: () => () => {},
       onDeepLinkNavigate: () => () => {},
       isDebugMode: async () => false,
       onMenuToggleSidebar: () => () => {},
@@ -152,100 +153,69 @@ async function activate(tab: TabInstance) {
   })
 }
 
-describe('POO-249 PROJ-UI-01: frameless desktop project tab', () => {
-  it('desktop project tab: TopBar hidden, root carries data-project-frameless, no drag strip', async () => {
+describe('POO-393 U1: the TopBar is permanent — the project tab keeps it too', () => {
+  it('desktop project tab: TopBar visible, no data-project-frameless marker', async () => {
     const { container } = await mountShell()
     await activate(projectTab)
 
-    expect(screen.queryByTestId('app-topbar')).toBeNull()
-    expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
-    // Pure modal workspace: no 32px drag strip is rendered either.
-    expect(screen.queryByTestId('workbench-focus-dragbar')).toBeNull()
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
+    expect(container.querySelector('[data-project-frameless]')).toBeNull()
+    // The retired POO-249 drag strip never comes back either.
+    expect(screen.queryByTestId('project-frameless-top-drag-region')).toBeNull()
   })
 
-  it('Home, Polo and WebApp tabs keep the TopBar and never carry the marker', async () => {
-    const { container } = await mountShell()
+  it('Home, Polo and WebApp tabs keep the TopBar', async () => {
+    await mountShell()
 
     // Home (active by default).
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
 
     await activate(POLO_TAB)
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
 
     await activate(webAppTab)
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
   })
 
-  it('⌘, (global settings surface) restores the TopBar and drops the frameless marker; closing it re-hides', async () => {
-    const { container } = await mountShell()
+  it('⌘, (settings tab) and the switch back to the project tab never hide the TopBar', async () => {
+    await mountShell()
     await activate(projectTab)
-    expect(screen.queryByTestId('app-topbar')).toBeNull()
-    expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
 
-    // The shell-level global settings surface opens over the tab (⌘, route).
+    // POO-392: ⌘, (open intent) switches TO the singleton settings tab —
+    // an ordinary tab. POO-393: both sides of the round-trip keep the bar.
     await act(async () => {
       window.dispatchEvent(new CustomEvent(GLOBAL_SETTINGS_EVENT, { detail: {} }))
     })
-    expect(screen.getByTestId('global-settings-surface')).toBeTruthy()
+    expect(getDefaultStore().get(activeTabIdAtom)).toBe(SETTINGS_TAB_ID)
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
 
-    // 返回 closes the surface → the frameless workspace comes back.
+    // Switching back to the project tab → the bar stays (it never left).
     await act(async () => {
-      fireEvent.click(screen.getByTestId('global-settings-back'))
+      getDefaultStore().set(activeTabIdAtom, projectTab.id)
     })
-    expect(screen.queryByTestId('global-settings-surface')).toBeNull()
-    expect(screen.queryByTestId('app-topbar')).toBeNull()
-    expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
+    // The settings tab itself stays in the strip.
+    expect(getDefaultStore().get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)).toBe(true)
   })
 
-  it('compact (700px) viewport: project tab runs frameless too, while Home/Polo/WebApp and ⌘, keep the TopBar', async () => {
+  it('compact (700px) viewport: the project tab keeps the TopBar too', async () => {
     viewportWidth = 700
-    const { container } = await mountShell()
+    await mountShell()
 
     // Home keeps the TopBar in compact mode.
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
 
-    // Project tab hides TopBar and marks data-project-frameless="true".
+    // Project tab keeps the TopBar (compact included).
     await activate(projectTab)
-    expect(screen.queryByTestId('app-topbar')).toBeNull()
-    expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
-
-    // ⌘, GlobalSettings restores TopBar in compact mode.
-    await act(async () => {
-      window.dispatchEvent(new CustomEvent(GLOBAL_SETTINGS_EVENT, { detail: {} }))
-    })
-    expect(screen.getByTestId('global-settings-surface')).toBeTruthy()
-    expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
-
-    // Compact GlobalSettings drills in first: 1st back returns to settings list
-    // (TopBar stays), 2nd back closes GlobalSettings and returns to frameless project tab.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('global-settings-back'))
-    })
-    expect(screen.getByTestId('global-settings-surface')).toBeTruthy()
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('global-settings-back'))
-    })
-    expect(screen.queryByTestId('global-settings-surface')).toBeNull()
-    expect(screen.queryByTestId('app-topbar')).toBeNull()
-    expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
-
-    // Polo and WebApp keep TopBar in compact mode.
+    // Polo and WebApp keep TopBar in compact mode (unchanged).
     await activate(POLO_TAB)
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
 
     await activate(webAppTab)
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
-    expect(container.querySelector('[data-project-frameless]')).toBeNull()
   })
 
   it('narrow (600px, <=640px) viewport: project tab still falls back to WindowWidthGuard', async () => {

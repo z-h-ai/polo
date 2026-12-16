@@ -15,7 +15,10 @@ export const actions = {
     id: 'app.newChatInPanel',
     label: 'New Chat in Panel',
     description: 'Create a new chat session in a new panel',
-    defaultHotkey: 'mod+t',
+    // POO-392 U4: no default hotkey — ⌘T is owned by the shell's own ⌘T
+    // handler (it executes app.newChat, mirroring ⌘N) and must not be
+    // double-claimed here. The action stays invocable (panels UI).
+    defaultHotkey: null,
     category: 'General',
   },
   'app.settings': {
@@ -64,22 +67,25 @@ export const actions = {
   // ═══════════════════════════════════════════
   // Navigation
   // ═══════════════════════════════════════════
+  // POO-392 U4 / POO-289: the ⌘1/⌘2/⌘3 digits belong to the TAB STRIP
+  // (TabShell: ⌘1 = Home, ⌘2… = strip order) — these zone-focus actions move
+  // to ⌃1/⌃2/⌃3 so ⌘-digits can never steal the panel focus again.
   'nav.focusSidebar': {
     id: 'nav.focusSidebar',
     label: 'Focus Sidebar',
-    defaultHotkey: 'mod+1',
+    defaultHotkey: 'ctrl+1',
     category: 'Navigation',
   },
   'nav.focusNavigator': {
     id: 'nav.focusNavigator',
     label: 'Focus Navigator',
-    defaultHotkey: 'mod+2',
+    defaultHotkey: 'ctrl+2',
     category: 'Navigation',
   },
   'nav.focusChat': {
     id: 'nav.focusChat',
     label: 'Focus Chat',
-    defaultHotkey: 'mod+3',
+    defaultHotkey: 'ctrl+3',
     category: 'Navigation',
   },
   'nav.nextZone': {
@@ -157,8 +163,36 @@ export const actions = {
     defaultHotkey: 'mod+b',
     category: 'View',
   },
+  // POO-393 U3: Esc leaves the project skills / prompts sub-views one layer at
+  // a time (review → detail → list → close the view back to the conversation).
+  // Both MUST stay defined BEFORE `chat.stopProcessing` AND BEFORE
+  // `view.projectContextBack` below: the registry matches in definition order,
+  // so while a sub-view is open Esc lands HERE and consumes the key — closing
+  // the view wins even while a session is processing (the conversation
+  // interrupt keeps its double-Esc on the chat view itself), and the sub-view
+  // peels BEFORE the 文件 view's own exit: ChatPage's 文件/置顶 page can sit
+  // open UNDER the sub-view, and a later-defined projectContextBack would
+  // otherwise swallow the first Esc, silently flipping the covered page back
+  // to messages (POO-393 review). Handlers live in AppShell (the view state
+  // is shell-owned).
+  'view.projectSkillsBack': {
+    id: 'view.projectSkillsBack',
+    label: 'Back from Project Skills View',
+    defaultHotkey: 'escape',
+    category: 'View',
+    scope: 'chat',
+  },
+  'view.projectPromptsBack': {
+    id: 'view.projectPromptsBack',
+    label: 'Back from Project Prompts View',
+    defaultHotkey: 'escape',
+    category: 'View',
+    scope: 'chat',
+  },
   // POO-221 D2: Esc returns from the 文件/置顶 content view to messages. The
-  // ChatPage handler (registered separately) enables it only while that view is open.
+  // ChatPage handler (registered separately) enables it only while that view
+  // is open — and only AFTER the sub-view exits above have had their chance
+  // (registry definition order): an open sub-view always takes the first Esc.
   'view.projectContextBack': {
     id: 'view.projectContextBack',
     label: 'Back to Messages',

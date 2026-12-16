@@ -83,6 +83,16 @@ export function useModalRegistry() {
 }
 
 /**
+ * Optional variant of `useModalRegistry` for components that mount above or
+ * outside the provider (TabShell's ⌘W layered close, isolated test harnesses).
+ * Returns null when no provider is mounted; callers degrade gracefully
+ * (⌘W then goes straight to its own action instead of closing a modal first).
+ */
+export function useOptionalModalRegistry(): ModalContextValue | null {
+  return useContext(ModalContext)
+}
+
+/**
  * Hook to register a modal. Call this in your modal component.
  * The modal will be automatically unregistered when the component unmounts.
  *

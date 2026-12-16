@@ -58,7 +58,7 @@ import {
 import { CurrentProductSpaceLabel } from "@/components/product-space/ProductSpaceSwitcher"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { WorkbenchAccountMenu } from "../app-menu/WorkbenchAccountMenu"
-import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
+import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, HOME_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
 import { localizedTabTitle } from "@/lib/tab-display-name"
 import { projectScopedUnreadSessions } from "./unread-scope"
 import poloAppIcon from "../../../../resources/icon.png"
@@ -118,6 +118,11 @@ function TabIcon({ tab }: { tab: TabInstance }) {
   if (tab.type === "project") {
     return <Icons.FolderOpen className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
   }
+  // POO-392: the settings tab shows the same gear the 设置 menu entries use —
+  // never the web page globe fallback.
+  if (tab.type === "settings") {
+    return <Icons.Settings className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
+  }
   return <Icons.Globe2 className="h-3.5 w-3.5 text-foreground/65" strokeWidth={1.5} />
 }
 
@@ -133,6 +138,7 @@ export function TopBar() {
     openTabs,
     activateHome,
     activateTab,
+    reactivateTab,
     closeTab,
     reorderTabs,
   } = useTabShell()
@@ -425,7 +431,7 @@ export function TopBar() {
         <button
           type="button"
           data-testid="topbar-home-tab"
-          onClick={activateHome}
+          onClick={() => (isHome ? reactivateTab(HOME_TAB_ID) : activateHome())}
           aria-label={t("topbar.home")}
           aria-current={isHome ? "page" : undefined}
           className={cn(
@@ -464,7 +470,11 @@ export function TopBar() {
                   : "text-muted-foreground hover:bg-foreground/5 client-material-fg-hover hover:text-foreground client-material-fg-secondary",
               )}
               draggable={tab.id !== POLO_TAB_ID}
-              onClick={() => activateTab(tab.id)}
+              // POO-392 U3: clicking the ALREADY-ACTIVE tab returns it to its
+              // own starting point (home → ClientPage root, settings → default
+              // category, project → reactivated broadcast); a background tab
+              // is a plain activation. aria + styling untouched.
+              onClick={() => (active ? reactivateTab(tab.id) : activateTab(tab.id))}
               onDragStart={(event) => {
                 if (tab.id === POLO_TAB_ID) return
                 event.dataTransfer.setData("text/plain", tab.id)

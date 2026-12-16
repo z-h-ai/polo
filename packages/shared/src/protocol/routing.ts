@@ -271,6 +271,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
 
   // menu — local menu events
   RPC_CHANNELS.menu.NEW_CHAT,
+  // POO-392 U4: the native Close Tab leaf — it closes the ACTIVE tab of the
+  // receiving window (a purely local window matter), same scope as its
+  // siblings here.
+  RPC_CHANNELS.menu.CLOSE_TAB,
   RPC_CHANNELS.menu.NEW_WINDOW,
   // menu — main→renderer failure broadcast for new-window requests the main
   // process initiated (native menu / webview shortcut); local window matter.

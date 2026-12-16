@@ -10,7 +10,7 @@ export type FocusZoneId = 'sidebar' | 'navigator' | 'chat'
 /**
  * Focus intent - describes WHY the focus changed.
  * This allows components to respond appropriately:
- * - 'keyboard': User explicitly navigated via keyboard (Cmd+1/2/3, Tab, Arrow keys)
+ * - 'keyboard': User explicitly navigated via keyboard (Ctrl+1/2/3 — the ⌃1/⌃2/⌃3 zone-focus bindings, Tab, Arrow keys)
  * - 'click': User clicked within a zone
  * - 'programmatic': Code triggered the focus change (e.g., search activation)
  */
@@ -143,7 +143,7 @@ export function FocusProvider({ children }: { children: React.ReactNode }) {
 
   // NOTE: Removed automatic focusin tracking - it caused cascading re-renders
   // across all mounted tabs (250-780ms per focus change). Focus state now only
-  // changes via explicit focusZone() calls (keyboard shortcuts Cmd+1/2/3, Tab).
+  // changes via explicit focusZone() calls (keyboard shortcuts Ctrl+1/2/3, Tab).
   // Components that need to focus on session change should use session?.id as
   // the effect dependency instead of isFocused.
 

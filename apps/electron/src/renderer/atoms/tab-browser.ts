@@ -9,10 +9,13 @@ import {
   POLO_TAB,
   POLO_TAB_ID,
   projectTabId,
+  SETTINGS_TAB,
+  SETTINGS_TAB_ID,
   type AdminConsoleTabKind,
   type AppDefinition,
   type TabInstance,
 } from '../../shared/tab-browser-types'
+import { DEFAULT_SETTINGS_SUBPAGE, type SettingsSubpage } from '../../shared/settings-registry'
 
 export const installedAppsAtom = atom<AppDefinition[]>(normalizeInstalledApps([]))
 
@@ -25,6 +28,24 @@ export const openTabsAtom = atom<TabInstance[]>([POLO_TAB])
 export const committedSpaceKindAtom = atom<'personal' | 'enterprise' | null>(null)
 
 export const activeTabIdAtom = atom<string>(HOME_TAB_ID)
+
+/**
+ * POO-392: the selected Polo-scope category inside the singleton settings tab.
+ * Lives OUTSIDE the tab model (which stays a bare SETTINGS_TAB) so the whole
+ * settings state is this atom + the tab's presence in openTabsAtom. It
+ * survives tab switches (going home and back keeps the category); it is
+ * reset to the default on every scope (re)hydration — TabShellProvider's
+ * hydrate() writes it back — so an account/ProductSpace switch never
+ * inherits the previous scope's category.
+ */
+export const settingsTabSubpageAtom = atom<SettingsSubpage>(DEFAULT_SETTINGS_SUBPAGE)
+
+/**
+ * POO-392: the last active NON-settings tab id — the toggle memory. ⌘, with
+ * the settings tab already active hands focus back here (open intent always
+ * lands on the settings tab; only the explicit toggle intent retreats).
+ */
+export const lastNonSettingsTabIdAtom = atom<string>(HOME_TAB_ID)
 
 /**
  * POO-205 C4 (R4): the SINGLE source of "which tabs exist" for the strip,
@@ -262,6 +283,28 @@ export const openAdminConsoleTabAtom = atom(
     // [Home, ...visible tabs] and must not renumber mid-session).
     set(openTabsAtom, [...tabs, tab])
     set(activeTabIdAtom, tabId)
+  },
+)
+
+/**
+ * POO-392: open-or-focus the singleton settings tab (「设置」), optionally
+ * re-pointing its category first. Same singleton pattern as
+ * openProjectTabAtom/openAppTabAtom — the constant id (`SETTINGS_TAB_ID`)
+ * makes re-opening focus the existing tab instead of stacking a duplicate.
+ * An omitted/undefined subpage keeps the tab's current category (so a bare
+ * ⌘, never resets the user's place); the tab never persists (see
+ * SETTINGS_TAB), so no extra scope keying is needed.
+ */
+export const openSettingsTabAtom = atom(
+  null,
+  (get, set, subpage?: SettingsSubpage) => {
+    if (subpage) set(settingsTabSubpageAtom, subpage)
+    if (!get(openTabsAtom).some((tab) => tab.id === SETTINGS_TAB_ID)) {
+      // Append like every other tab (POO-205 C4 R6: the ⌘-digit mapping is
+      // [Home, ...visible tabs] and must not renumber mid-session).
+      set(openTabsAtom, [...get(openTabsAtom), SETTINGS_TAB])
+    }
+    set(activeTabIdAtom, SETTINGS_TAB_ID)
   },
 )
 

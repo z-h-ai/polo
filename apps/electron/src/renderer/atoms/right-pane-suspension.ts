@@ -61,30 +61,21 @@ export const rightPaneSurfaceHiddenSuspendAtom = atom(false)
 export const rightPaneProjectOverlaySuspendAtom = atom(false)
 
 /**
- * Source C′ — the TabShell-level GLOBAL settings face (账户菜单 / ⌘, / 原生
- * 菜单 entry). FIX3 复查 (P1-5): AppShell's source-C bridge and TabShell's
- * global-settings bridge used to write the SAME raw atom, each with its own
- * "assert my fact + reset on cleanup" write — two writers on one boolean
- * clobber each other (skills view open + global settings opened and closed
- * ⇒ the reset wrote `false` over AppShell's `true` and the pane unfolded
- * under the still-open skills view). Each writer now owns its own atom; the
- * derived summaries below OR them. `rightPaneProjectOverlaySuspendAtom`
- * keeps meaning exactly AppShell's overlays (skills / prompts / navState
- * settings) — TabShell no longer writes it.
- */
-export const rightPaneGlobalSettingsSuspendAtom = atom(false)
-
-/**
  * POO-368 U2 derived summary — ANY source suspends the native hosts: the
  * content slot unmounts (`RightSidebarPane`'s `{!suspended && …}` path) and
  * the unembed runs the area tab's park lifecycle (decision A: unembed of an
  * area tab parks in Main — nothing is destroyed).
+ *
+ * POO-392: the former source C′ (the TabShell-level global settings face,
+ * `rightPaneGlobalSettingsSuspendAtom`) is gone — the face retired into the
+ * singleton settings TAB, whose hidden body is exactly what source B
+ * (TabContent's surface-hidden fact) already folds, so no extra source is
+ * needed and the two-writer clobber FIX3 adjudicated cannot recur.
  */
 export const rightPaneSuspendedAtom = atom((get) =>
   get(rightPaneNativeSuspendAtom)
   || get(rightPaneSurfaceHiddenSuspendAtom)
-  || get(rightPaneProjectOverlaySuspendAtom)
-  || get(rightPaneGlobalSettingsSuspendAtom),
+  || get(rightPaneProjectOverlaySuspendAtom),
 )
 
 /**
@@ -96,8 +87,7 @@ export const rightPaneSuspendedAtom = atom((get) =>
  */
 export const rightPaneSurfaceFoldedAtom = atom((get) =>
   get(rightPaneSurfaceHiddenSuspendAtom)
-  || get(rightPaneProjectOverlaySuspendAtom)
-  || get(rightPaneGlobalSettingsSuspendAtom),
+  || get(rightPaneProjectOverlaySuspendAtom),
 )
 
 // ---------------------------------------------------------------------------

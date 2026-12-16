@@ -17,14 +17,14 @@ const NEW_SESSION_PREFIX = 'action/new-session'
  * tab is active — so the user would see no visible change without surfacing:
  *
  * - Assistant-scope settings routes: the assistant sidebar Settings row and the
- *   surface hand-off from the global settings surface (POO-125).
+ *   hand-off from the singleton settings tab (POO-392).
  * - `action/new-session` (POO-117 P117-04): the avatar menu, Cmd+N, the native
  *   New Chat broadcast and deep links all create the session through the global
  *   navigate event. An explicit "new chat" request must open and activate the
  *   assistant, never build a session inside a hidden tab.
  *
  * POO-125: Polo-scope (client-shell) settings routes are NOT assistant routes
- * any more — they open the shell-level global settings surface instead
+ * any more — POO-392: they open the singleton settings TAB instead
  * (`getGlobalSettingsSubpageFromRoute`). The top-right account-menu entry is a
  * global entry: it must not yank the user into the assistant tab, and the
  * assistant keeps whatever route it had.

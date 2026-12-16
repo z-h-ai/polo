@@ -25,9 +25,10 @@ export interface ProjectSkillsEmptyStateProps {
  */
 export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, className }: ProjectSkillsEmptyStateProps) {
   const { t } = useTranslation()
-  // POO-268: when the overlay is the window's leftmost surface (frameless
-  // project tab, no sidebar / session-list column) the top bar clears the
-  // macOS traffic lights — otherwise 「返回对话」 sits under the native buttons.
+  // POO-393 review: this overlay mounts OUTSIDE the only StoplightProvider
+  // (MainContentPanel's), so the hook always reads `false` and the top bar's
+  // traffic-light padding branch below is unreachable — kept as a defensive
+  // leftover (POO-268's frameless reading is retired).
   const compensateStoplight = useCompensateForStoplight()
 
   return (
@@ -40,10 +41,11 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
       {onBack ? (
         <div
           data-testid="project-skills-empty-topbar"
-          // POO-268: the overlay covers the panel header, so this bar IS the
-          // window drag region; the back button opts out or macOS swallows
-          // the real click (keyboard still works).
-          className="titlebar-drag-region flex w-full shrink-0 items-center border-b border-border/50 px-3 py-2"
+          // POO-393 U1: the permanent TopBar owns the window drag region now —
+          // this bar overlays the panel header but is NOT a drag region; the
+          // back button's titlebar-no-drag opt-out is an inert leftover kept
+          // harmless.
+          className="flex w-full shrink-0 items-center border-b border-border/50 px-3 py-2"
           style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
         >
           <button

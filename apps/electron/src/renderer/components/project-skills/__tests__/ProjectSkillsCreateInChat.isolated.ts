@@ -320,13 +320,13 @@ describe('ProjectSkillsEmptyState visual hierarchy + traffic-light clearance (PO
     expect(STOPLIGHT_LEFT_INSET).toBe(84)
   })
 
-  it('the top bar is the window drag region and 「返回对话」 opts out — a real mouse click reaches the button (POO-268 hand-click regression)', () => {
+  it('the top bar is ordinary chrome (POO-393 U1: never a window drag region) and 「返回对话」 keeps its opt-out — a real mouse click reaches the button (POO-268 hand-click regression)', () => {
     renderEmpty(true)
 
-    // The overlay covers the panel header, so the bar must declare itself the
-    // drag region; a control inside it that does not opt out is unreachable by
-    // a real mouse click on macOS (keyboard focus + Enter still worked).
-    expect(screen.getByTestId('project-skills-empty-topbar').classList.contains('titlebar-drag-region')).toBe(true)
+    // POO-393 U1: the bar sits BELOW the permanent TopBar, so the POO-268
+    // frameless drag-region declaration is retired — clicks pass natively and
+    // the bar no longer drags the window.
+    expect(screen.getByTestId('project-skills-empty-topbar').classList.contains('titlebar-drag-region')).toBe(false)
     expect(screen.getByTestId('project-skills-empty-back').classList.contains('titlebar-no-drag')).toBe(true)
   })
 })

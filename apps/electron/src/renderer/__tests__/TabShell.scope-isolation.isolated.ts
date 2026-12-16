@@ -163,6 +163,8 @@ Object.defineProperty(window, 'electronAPI', {
     // POO-154: the TabShell hydrate reads the persisted pinned canvas apps;
     // the probe tree has none.
     getTabBrowserApps: async () => [],
+    // POO-392 fix2 (M1): TabShell now owns the menu Close Tab relay.
+    onMenuCloseTab: () => () => {},
     productSpaceResolveLaunch: async () => { throw new Error('not reachable in the R34 probe') },
     localApps: localAppsProxy,
   },
@@ -614,7 +616,7 @@ describe('TabShell keyed-scope pre-hydration isolation (Review R33 security)', (
 })
 
 
-it('R3FIX home tab keeps the real ClientPage stack inside TabShell (POO-100 preserve-depth contract)', async () => {
+it('POO-392 U3: clicking the ACTIVE home tab returns the ClientPage stack to its home root', async () => {
   const { ModalProvider } = await import('@/context/ModalContext')
   const { ClientPageProvider, useClientPage } = await import('@/context/ClientPageContext')
   const { act, fireEvent } = await import('@testing-library/react')
@@ -630,16 +632,53 @@ it('R3FIX home tab keeps the real ClientPage stack inside TabShell (POO-100 pres
     page.navigate({ kind: 'circle-detail', circleId: 'circle-r3', section: 'content' })
   })
   expect(page.route.kind).toBe('circle-detail')
-  // The R3FIX reset-on-home-entry behavior was superseded by the POO-100
-  // preserve-depth design (the route stack lives OUTSIDE TabShell exactly so
-  // a tab switch never loses the page or its depth) and is NOT reintroduced:
-  // the home tab only activates the shell tab, the stack stays.
+  // POO-392 U3 (定案): clicking the ALREADY-ACTIVE tab returns it to its own
+  // starting point — for Home that is the ClientPage route stack's home root
+  // (a truncation, not a pop). ⌘1 and ⌘⇧[ ] share the semantics through the
+  // same activateHome/reactivateTab upgrade. Scope note (POO-392 fix2 D3):
+  // the root return applies ONLY to these explicit go-home paths (re-click /
+  // ⌘1 / cycle / corner 返回首页). A plain tab SWITCH onto Home keeps the
+  // stack depth untouched (the stack lives OUTSIDE TabShell and is never
+  // remounted), and NavigationContext's own route writes keep it too — the
+  // truncation is the "return to the starting point" semantic, not a general
+  // "any arrival at Home" rule.
   fireEvent.click(screen.getByTestId('topbar-home-tab'))
-  expect(page.route.kind).toBe('circle-detail')
-  expect(page.canGoBack).toBe(true)
+  expect(page.route.kind).toBe('home')
+  expect(page.canGoBack).toBe(false)
   // POO-117 P117-01: the brand is a decorative mark — no button to click.
   expect(screen.getByTestId('app-topbar').querySelector('button[aria-label="' + i18n.t('topbar.brand.home') + '"]')).toBeNull()
 })
+
+// POO-392 复查 A4/D: a keyed scope remount never inherits the previous
+// scope's settings-tab state. The tab itself is non-persisted (restoreTabs
+// drops it), the active id resets to Home, and — the A4 fix — hydrate()
+// resets the process-global category atom to the default, so the new scope's
+// settings tab opens on app and not on whatever the previous scope was
+// looking at.
+it('POO-392: a keyed scope remount drops the settings tab, lands Home, and resets the settings category', async () => {
+  const store = getDefaultStore()
+  const { SETTINGS_TAB, SETTINGS_TAB_ID } =
+    await import('../../shared/tab-browser-types') as typeof import('../../shared/tab-browser-types')
+  const { settingsTabSubpageAtom } = await import('@/atoms/tab-browser')
+  const { DEFAULT_SETTINGS_SUBPAGE } =
+    await import('../../shared/settings-registry') as typeof import('../../shared/settings-registry')
+
+  // Previous scope's residue: the settings tab open and active on a
+  // non-default category (the atom is process-global, so a freshly mounted
+  // keyed provider would observe it until hydration).
+  store.set(openTabsAtom, [POLO_TAB, SETTINGS_TAB])
+  store.set(activeTabIdAtom, SETTINGS_TAB_ID)
+  store.set(settingsTabSubpageAtom, 'appearance')
+
+  render(buildShellTree(SCOPE_B))
+  await waitFor(() => {
+    if (!screen.getByTestId('app-topbar')) throw new Error('shell not restored')
+  })
+
+  expect(store.get(openTabsAtom).some(tab => tab.id === SETTINGS_TAB_ID)).toBe(false)
+  expect(store.get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+  expect(store.get(settingsTabSubpageAtom)).toBe(DEFAULT_SETTINGS_SUBPAGE)
+}, 30_000)
 
 // POO-193: the POO-142 workbench "not joined yet" banner was REMOVED — a
 // personal-space account has no use for an enterprise-join prompt. Regression

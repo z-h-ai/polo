@@ -1,20 +1,20 @@
-/** POO-249 PROJ-UI-01/06: the frameless desktop project tab's header rules.
+/** PanelHeader header rules that survive POO-393 U1 (the frameless project
+ * workspace is retired — the TopBar is permanent again):
  *
- * - PROJ-UI-01 stoplight precedence: an EXPLICIT `compensateForStoplight`
- *   wins over `leadingAction` — on the frameless desktop the navigator header
- *   carries BOTH the `‖` sidebar toggle (leadingAction) and `true`, and the
- *   macOS traffic lights must never overlap that toggle. Without an explicit
- *   value the legacy skip stays on non-frameless hosts (a leading back button
- *   occupies the lights' space, e.g. compact non-frameless mode), while compact
- *   frameless project headers still honor context-level stoplight compensation.
- * - PROJ-UI-01 drag regions: desktop and compact frameless headers carry
- *   `titlebar-drag-region` (they become the window drag surface when the
- *   TopBar is hidden); compact non-frameless headers do not.
- * - PROJ-UI-06 breadcrumb: `titlePrefix` renders a plain, NON-clickable
- *   project-name span (`panel-header-title-prefix`) before the session title
- *   node — the SessionMenu dropdown trigger stays attached ONLY to the
- *   session title. Compact mode ignores the prefix; omitted prefix renders
- *   the legacy title node.
+ * - stoplight precedence: an EXPLICIT `compensateForStoplight` wins over
+ *   everything (a host header that IS the leftmost surface — the focused
+ *   standalone window path — passes `true`); without an explicit value the
+ *   legacy skip stays when a leading control occupies the lights' lane, and
+ *   the provider's answer wins otherwise.
+ * - POO-393 U1 regression guard: headers never self-declare
+ *   `titlebar-drag-region` (the permanent TopBar owns window dragging) and
+ *   the POO-249 compact-frameless context branch is gone — a compact header
+ *   with a leading action never pads 84px from context alone.
+ * - breadcrumb: `titlePrefix` renders a plain, NON-clickable project-name
+ *   span (`panel-header-title-prefix`) before the session title node — the
+ *   SessionMenu dropdown trigger stays attached ONLY to the session title.
+ *   Compact mode ignores the prefix; omitted prefix renders the legacy title
+ *   node.
  */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
@@ -38,19 +38,17 @@ setupI18n()
 // stoplight value per case.
 let compactMode = false
 let contextCompensate = false
-let framelessProjectTab = false
 mock.module('@/context/AppShellContext', () => ({
   useAppShellContext: () => ({
     leadingAction: undefined,
     isCompactMode: compactMode,
-    isFramelessProjectTab: framelessProjectTab,
   }),
   useOptionalAppShellContext: () => null,
 }))
 mock.module('@/context/StoplightContext', () => ({
   useCompensateForStoplight: () => contextCompensate,
   // POO-268: PanelHeader now imports the shared inset too (the real constant
-  // is exercised by PanelStackContainer.stoplight-wiring with the actual module).
+  // is exercised by MainContentPanel-level harnesses with the actual module).
   STOPLIGHT_LEFT_INSET: 84,
 }))
 
@@ -61,8 +59,7 @@ function tree(props: Record<string, unknown>) {
   return createElement(I18nextProvider, { i18n }, createElement(PanelHeader, props as never))
 }
 
-/** The `‖` sidebar toggle shape the navigator header passes on a frameless
- * desktop project tab. */
+/** A leading control shape (the `‖` sidebar toggle / a `<` back button). */
 const sidebarToggle = createElement('button', {
   'data-testid': 'leading-action-probe',
   type: 'button',
@@ -74,12 +71,11 @@ const sessionTitleMenu = createElement('div', { 'data-testid': 'session-menu-pro
 beforeEach(async () => {
   compactMode = false
   contextCompensate = false
-  framelessProjectTab = false
   await i18n.changeLanguage('zh-Hans')
 })
 afterEach(cleanup)
 
-describe('PanelHeader explicit stoplight precedence (POO-249 PROJ-UI-01)', () => {
+describe('PanelHeader explicit stoplight precedence', () => {
   it('explicit compensateForStoplight={true} WINS over leadingAction — no pl-2 static skip, header animates to the 84px stoplight padding', async () => {
     render(tree({
       title: '全部会话',
@@ -110,67 +106,26 @@ describe('PanelHeader explicit stoplight precedence (POO-249 PROJ-UI-01)', () =>
     expect(header.className).toContain('pl-4')
   })
 
-  it('desktop header carries titlebar-drag-region; compact non-frameless header does not; compact frameless header DOES', () => {
+  it('POO-393 U1: headers never carry titlebar-drag-region (the permanent TopBar owns dragging)', () => {
     render(tree({ title: '全部会话' }))
     const desktopHeader = document.querySelector('.z-panel') as HTMLElement
-    expect(desktopHeader.className).toContain('titlebar-drag-region')
+    expect(desktopHeader.className).not.toContain('titlebar-drag-region')
 
     cleanup()
     compactMode = true
-    framelessProjectTab = false
     render(tree({ title: '全部会话' }))
     const compactHeader = document.querySelector('.z-panel') as HTMLElement
     expect(compactHeader.className).not.toContain('titlebar-drag-region')
-
-    cleanup()
-    compactMode = true
-    framelessProjectTab = true
-    render(tree({ title: '全部会话' }))
-    const compactFramelessHeader = document.querySelector('.z-panel') as HTMLElement
-    expect(compactFramelessHeader.className).toContain('titlebar-drag-region')
   })
 
-  it('compact frameless detail header (contextCompensate=true + leadingAction) pads 84px and shifts title left inset past stoplight + leading control', async () => {
+  it('POO-393 U1: compact header with a leadingAction does NOT pad 84px even when contextCompensate=true (the POO-249 compact-frameless branch is gone)', () => {
     compactMode = true
-    framelessProjectTab = true
-    contextCompensate = true
-    render(tree({ title: '关于交付节奏的讨论', leadingAction: sidebarToggle }))
-
-    const header = screen.getByTestId('leading-action-probe').closest('.relative') as HTMLElement
-    expect(header.className).toContain('titlebar-drag-region')
-    await waitFor(() => expect(header.style.paddingLeft).toBe('84px'), { timeout: 1500 })
-
-    // Title overlay left inset = 84 (stoplight) + 1 * (44 + 6) + 8 = 142px
-    const titleOverlay = screen.getByText('关于交付节奏的讨论').closest('.pointer-events-none') as HTMLElement
-    expect(titleOverlay.style.left).toBe('142px')
-    // Title wrapper carries titlebar-no-drag so tapping title doesn't drag window
-    const titleWrapper = screen.getByText('关于交付节奏的讨论').closest('.pointer-events-auto') as HTMLElement
-    expect(titleWrapper.className).toContain('titlebar-no-drag')
-  })
-
-  it('compact non-frameless header with leadingAction does NOT pad 84px even when contextCompensate=true', () => {
-    compactMode = true
-    framelessProjectTab = false
     contextCompensate = true
     render(tree({ title: '关于交付节奏的讨论', leadingAction: sidebarToggle }))
 
     const header = screen.getByTestId('leading-action-probe').closest('.relative') as HTMLElement
     expect(header.className).not.toContain('titlebar-drag-region')
     expect(header.style.paddingLeft).toBe('8px')
-  })
-
-  it('compact frameless header without leadingAction has title left inset 92px (84px stoplight + 8px)', async () => {
-    compactMode = true
-    framelessProjectTab = true
-    contextCompensate = true
-    render(tree({ title: '全部会话' }))
-
-    const header = document.querySelector('.z-panel') as HTMLElement
-    expect(header.className).toContain('titlebar-drag-region')
-    await waitFor(() => expect(header.style.paddingLeft).toBe('84px'), { timeout: 1500 })
-
-    const titleOverlay = screen.getByText('全部会话').closest('.pointer-events-none') as HTMLElement
-    expect(titleOverlay.style.left).toBe('92px')
   })
 })
 
@@ -221,7 +176,7 @@ describe('PanelHeader 项目名 / 会话名 breadcrumb (POO-249 PROJ-UI-06)', ()
     expect(titleContent.className).toContain('min-w-0')
   })
 
-  it('titleAccessory frameless navigator header keeps non-overlapping min-w-fit button clusters with gap-0.5 and truncating center title', () => {
+  it('titleAccessory clusters keep non-overlapping min-w-fit button clusters with gap-0.5 and truncating center title', () => {
     render(tree({
       title: 'Alle Unterhaltungen',
       compensateForStoplight: true,
@@ -248,7 +203,7 @@ describe('PanelHeader 项目名 / 会话名 breadcrumb (POO-249 PROJ-UI-06)', ()
     expect(leadingWrap.className).toContain('items-center')
     expect(leadingWrap.className).toContain('gap-0.5')
     // Both side halves stay flex-1 (centered when wide) and min-w-fit (never
-    // collapse below their button clusters at narrow 240-300px frameless widths).
+    // collapse below their button clusters at narrow 240-300px widths).
     expect(leftHalf.className).toContain('flex-1')
     expect(leftHalf.className).toContain('min-w-fit')
     expect(rightHalf.className).toContain('flex-1')
@@ -267,8 +222,7 @@ describe('PanelHeader 项目名 / 会话名 breadcrumb (POO-249 PROJ-UI-06)', ()
     render(tree({ title: '关于交付节奏的讨论', titleMenu: sessionTitleMenu }))
 
     expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
-    // The interactive title (dropdown trigger) renders bare — no breadcrumb
-    // wrapper.
+    // The interactive title (dropdown trigger) renders bare.
     const trigger = document.querySelector('.z-panel button.titlebar-no-drag')
     expect(trigger).toBeTruthy()
     expect(trigger!.textContent).toContain('关于交付节奏的讨论')

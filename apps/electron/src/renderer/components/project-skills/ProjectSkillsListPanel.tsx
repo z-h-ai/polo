@@ -368,9 +368,10 @@ export function ProjectSkillsListPanel({
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
       {/* Header: title (optional) + count + '+' dropdown + export all.
-          POO-268: in the frameless project tab this row is the window drag
-          region; its controls opt out so macOS does not swallow real clicks. */}
-      <div className="titlebar-drag-region flex items-center justify-between gap-2 px-3 py-2 border-b border-border/50 shrink-0">
+          POO-393 U1: the permanent TopBar owns the window drag region — this
+          row is ordinary chrome, not a drag region; the controls'
+          titlebar-no-drag opt-outs are inert leftovers kept harmless. */}
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border/50 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           {!hideTitle && (
             <>

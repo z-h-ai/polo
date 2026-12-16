@@ -490,7 +490,11 @@ export function ProjectPromptDetailPage({
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   // Rules of hooks: the stoplight reader runs unconditionally; the explicit
-  // prop (AppShell's first-panel computation) wins when provided.
+  // prop (AppShell's first-panel computation) wins when provided — though no
+  // call site passes it today. POO-393 review: this detail overlay mounts
+  // OUTSIDE the only StoplightProvider (MainContentPanel's), so the hook
+  // always reads `false` and the top bar's traffic-light padding branch
+  // below is unreachable — kept as a defensive leftover.
   const stoplightHook = useCompensateForStoplight()
   const compensate = compensateStoplight || stoplightHook
 
@@ -588,7 +592,7 @@ export function ProjectPromptDetailPage({
     >
       {confirmElement}
       <div
-        className="titlebar-drag-region relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
+        className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
         style={compensate ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
       >
         <div className="flex items-center gap-1">

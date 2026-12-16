@@ -1608,13 +1608,9 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   --content-top-offset: var(--topbar-height);
 }
 
-/* POO-249 PROJ-UI-01: the frameless desktop PROJECT tab renders no TopBar —
-   TabContent sits flush at y = 0 (macOS stoplight clearance is owned by the
-   leftmost visible column's own padding; TabShell sets the marker on its
-   root div only while the bar is hidden). */
-[data-project-frameless] {
-  --content-top-offset: 0px;
-}
+/* POO-393 U1: the POO-249 `[data-project-frameless]` override (which zeroed
+   --content-top-offset on the frameless project tab) is retired with the
+   frameless workspace itself — the TopBar renders on every tab again. */
 
 @media (max-width: 768px) {
   :root {

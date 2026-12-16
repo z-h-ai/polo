@@ -2381,8 +2381,16 @@ export default function App() {
     const unsubNewChat = window.electronAPI.onMenuNewChat(() => {
       setMenuNewChatTrigger(n => n + 1)
     })
+    // POO-392 fix2 (M1): the native menu Close Tab relay moved INTO TabShell
+    // (isReady-gated) so the menu-click path rides the context's managed
+    // closeTab — the App-level bare closeTabAtom write used to bypass the
+    // ProductSpace stop-and-close ask. onMenuCloseTab is no longer
+    // subscribed here.
+    // POO-392: the native menu Settings entry (⌘, semantics) TOGGLES the
+    // singleton settings tab — with it already active the previous tab comes
+    // back; otherwise it opens on the tab's current category.
     const unsubSettings = window.electronAPI.onMenuOpenSettings(() => {
-      handleOpenSettings()
+      openGlobalSettings(null, 'toggle')
     })
     const unsubShortcuts = window.electronAPI.onMenuKeyboardShortcuts(() => {
       openGlobalSettings('shortcuts')
@@ -3677,12 +3685,20 @@ export default function App() {
     t,
   })
 
-  // Cmd+, / account-menu entry → Polo-scope settings (client shell), landing
-  // on the app category. POO-125: a GLOBAL entry — it opens the shell-level
-  // surface without switching tabs or touching the assistant's route. The
+  // Account-menu entry → Polo-scope settings (client shell), landing on the
+  // app category. POO-125 / POO-392: a GLOBAL entry — it opens the singleton
+  // settings tab ('open' intent: always lands on the tab, never toggles back).
+  // The ⌘, / native-menu toggle rides onOpenSettingsToggle below. The
   // assistant sidebar entry is the assistant-scope path.
   const handleOpenSettings = useCallback(() => {
     openGlobalSettings(DEFAULT_SETTINGS_SUBPAGE)
+  }, [])
+
+  // ⌘, / app.settings action / native menu → toggle semantics (POO-392): with
+  // the settings tab already active the remembered non-settings tab comes
+  // back; otherwise the settings tab opens on its current category.
+  const handleOpenSettingsToggle = useCallback(() => {
+    openGlobalSettings(null, 'toggle')
   }, [])
 
   const handleOpenKeyboardShortcuts = useCallback(() => {
@@ -3963,6 +3979,7 @@ export default function App() {
     onRefreshWorkspaces: handleRefreshWorkspaces,
     // App actions
     onOpenSettings: handleOpenSettings,
+    onOpenSettingsToggle: handleOpenSettingsToggle,
     onOpenKeyboardShortcuts: handleOpenKeyboardShortcuts,
     onReset: handleReset,
     // Session options
@@ -4024,6 +4041,10 @@ export default function App() {
     handleSelectWorkspace,
     handleRefreshWorkspaces,
     handleOpenSettings,
+    // POO-392 复查 C2: the value object forwards onOpenSettingsToggle — the
+    // missing dep made a (currently stable) handler swap invisible to memo
+    // consumers.
+    handleOpenSettingsToggle,
     handleOpenKeyboardShortcuts,
     handleReset,
     handleSessionOptionsChange,
@@ -4458,11 +4479,12 @@ export default function App() {
         <DismissibleLayerProvider>
         <ModalProvider>
         <TooltipProvider delayDuration={0}>
-          {/* Handle window close requests (X button, Cmd+W) - close modal first if open.
+          {/* Handle window close requests (X button, ⇧⌘W close-window) - close modal first if open.
               POO-104: this is the only surface that mounts TabShellProvider, so it is
               also the only one allowed to guard the permanent assistant tab against
-              a bare Cmd/Ctrl+W window close (screens below pass no guard, so a stale
-              tab atom can never swallow a legitimate close there). */}
+              a stray keyboard close (⌘W closes TABS in TabShell now; the guard
+              answers the remaining keyboard sources — screens below pass no guard,
+              so a stale tab atom can never swallow a legitimate close there). */}
           <WindowCloseHandler assistantTabGuard />
 
           {/* Splash screen overlay - fades out when fully ready */}

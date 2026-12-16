@@ -107,6 +107,10 @@ export interface BroadcastEventMap {
 
   // Menu events (per-window, no payload)
   [RPC_CHANNELS.menu.NEW_CHAT]: []
+  // POO-392 U4: the native Close Tab menu leaf — no payload; the renderer
+  // closes whichever tab is active (home/permanent tabs are idempotent
+  // no-ops via closeTabAtom).
+  [RPC_CHANNELS.menu.CLOSE_TAB]: []
   [RPC_CHANNELS.menu.OPEN_SETTINGS]: []
   [RPC_CHANNELS.menu.KEYBOARD_SHORTCUTS]: []
   [RPC_CHANNELS.menu.TOGGLE_SESSION_LIST]: []
