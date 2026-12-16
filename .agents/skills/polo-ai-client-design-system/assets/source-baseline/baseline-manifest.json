@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "12ef9096c90e15e5934b8a8bac182fef2b8b1de1a6b65e6c2909bfda262ea0ed"
+    "entries/baseline.html": "a799bcc90362ae0b41bf5299bacbdbc1b096b59b6950aa9fc538391f94830ff5"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,11 +42,11 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "a5b869cad33b35e706f7ba2ad5fffe0c004e8881420160a0bed8434b46c0b00c",
+  "input_fingerprint": "0f679f454f439259e7ba243673619de2f779902b8ada95f953402c20973ae5c2",
   "inputs": {
     "lockfiles": {
-      "bun.lock": "30a364cceeb7c94ad9f852e159df9e200528439e1183234a8240031d235c9b33",
-      "package.json": "c695decef54a96ece3bdb3a08369820f631a17d75824b8757c7e30835a5cab55"
+      "bun.lock": "055ccf9f89ecd1bed29f0e3038708a553df64c134f7a26a44d0d06ca5689d33a",
+      "package.json": "e736bbc9c6567dc301f5e3476cc830672cd4bc34ccc4f8d8324cfd5808fcc7ca"
     },
     "note": "repo_files hold the WORKING TREE contents actually consumed by the build (hashes prove currency — a changed file cannot match). packages/lockfiles record the dependency set vite resolved. references/design-system.json is intentionally NOT an input: it binds upstream sources; material outputs are downstream. Only the revision string is fingerprinted, avoiding model/output cycles.",
     "packages": {},
@@ -5935,7 +5935,7 @@
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx": "8fbe4da35164ba8599a99d3319675641079dcd532672a07aa9e9066a7252972c",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "4f3d1a4c1400b9c6ddebe67f7647e3fab12fb74851dc1bc19413994296c38429",
-      "apps/electron/package.json": "26f5a5fa5829092b00dcc6ec0dd4fb03d29db813421d3ea7b8a233b55d696ffb",
+      "apps/electron/package.json": "7483e658e7a7e878fa3ce40c72c52b9dea48d9a193f4642739626c72eba64928",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
       "apps/electron/resources/themes/default.json": "77ee715b277abf7a28d6d6a34e9967989cf403b81b561ea52e57a431b1ad15da",
@@ -6635,7 +6635,7 @@
       "apps/electron/src/renderer/hooks/__tests__/use-browser-area-narrow-layout.interaction.isolated.ts": "8d9a4cad966a098314d270d561a4fb51ea65f9ed556934283b6754b2c96b7d60",
       "apps/electron/src/renderer/hooks/__tests__/use-browser-area-sync.identity.isolated.ts": "f7a85c95d5b0f206646f1948ad3bfdcf3ea062e9524672f461e468f0c6bd5542",
       "apps/electron/src/renderer/hooks/__tests__/use-browser-area-sync.interaction.isolated.ts": "fbfd955faa00422f7ea7c50b09b9de46cc996e5f4628bdab5822609eaff7e77b",
-      "apps/electron/src/renderer/hooks/__tests__/use-file-preview-area-handoff.isolated.ts": "0fd37c4af350bb4d73ec14799ea42c9b241498b9b3766efddddc30de90015db2",
+      "apps/electron/src/renderer/hooks/__tests__/use-file-preview-area-handoff.isolated.ts": "ae7fd913817c0570d07d41324527219cffc4ede3e13c55cd1a4bcefed132a7cb",
       "apps/electron/src/renderer/hooks/__tests__/use-native-pane-occlusion.isolated.ts": "192dccabb95860f2ab2c06d32394bfdf577b9c51739f0d0d1f136761b81877cb",
       "apps/electron/src/renderer/hooks/__tests__/use-open-browser-link.session.isolated.ts": "5f24677375476b5ef3d74eb2968d761bcbaf98a6ee53c56cec6b977948f6bedc",
       "apps/electron/src/renderer/hooks/__tests__/use-project-file-source.isolated.ts": "fef70121e6fc3c4f116927589ce7561b3562c93566d8c96550425e6a697a80b4",
@@ -6889,8 +6889,8 @@
       "apps/electron/src/shared/tab-browser-partition.ts": "87ff545c1fc7b776383c9bf50df6be9051c34ebf8ddaffedd2bf06b7ab9bfab4",
       "apps/electron/src/shared/tab-browser-types.ts": "22d2778750aeb81a603faf310540261cbb6dd3c926d0d8c183aaa5f479653218",
       "apps/electron/src/shared/types.ts": "83c29a3f115acf7f8a5c6d91e8e7d479f04b45ee77107e74fcb34a71863c1327",
-      "package.json": "c695decef54a96ece3bdb3a08369820f631a17d75824b8757c7e30835a5cab55",
-      "packages/shared/package.json": "773b6725ffae3c0f6f81b2058f3e5ca099c6852a35bcf6113af54ff14482e7b0",
+      "package.json": "e736bbc9c6567dc301f5e3476cc830672cd4bc34ccc4f8d8324cfd5808fcc7ca",
+      "packages/shared/package.json": "baed87abd25a1a7fff66e700be1a673b9da99e2ade15be100abb431a80fcc335",
       "packages/shared/src/config/llm-connections.ts": "3a8a562fd0c1d4d1d09a32b7cc114df33d5699b5a812b3b73a59aca603311460",
       "packages/shared/src/config/models.ts": "224e417638b70447745a5df96c8466413b799fee4295f22e7a3142823c7761f3",
       "packages/shared/src/config/theme.ts": "910d8d7e24d21aba3b8da184c17037fb4115e1addbf0a40646070b00d149d1b5",
@@ -7296,8 +7296,12 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "4a8bf77acac10108dac029d91ffb65ea057d1719",
-    "head_dirty": [],
+    "head": "5dffde2b91c500705d33c962081fad615b2e2864",
+    "head_dirty": [
+      "apps/electron/package.json",
+      "package.json",
+      "packages/shared/package.json"
+    ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
