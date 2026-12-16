@@ -15,8 +15,8 @@ export const KEYS = {
   sidebarWidth: 'sidebar-width',
   sessionListWidth: 'session-list-width',
   sidebarMode: 'sidebar-mode',
-  sessionListPinned: 'session-list-pinned', // POO-221 D7 (legacy migration fallback for sessionListLayoutMode)
-  sessionListLayoutMode: 'session-list-layout-mode', // POO-249 PROJ-UI-09: 'auto' | 'collapsed' | 'pinned'
+  sessionListPinned: 'session-list-pinned', // POO-221 D7 legacy key — retired by POO-398 规则 05 (kept for reference, no longer read)
+  sessionListLayoutMode: 'session-list-layout-mode', // POO-249 PROJ-UI-09 + POO-398 规则 05: 'auto' | 'collapsed' (stored 'pinned' read-normalizes to 'auto')
   listFilter: 'list-filter',
   labelFilter: 'label-filter',
   viewFilters: 'view-filters', // Per-view filter map: { [viewKey]: { statuses, labels } }
