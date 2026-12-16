@@ -87,6 +87,8 @@ Object.defineProperty(window, 'electronAPI', {
   configurable: true,
   value: {
     getTabBrowserApps: async () => [],
+    // POO-392 fix2 (M1): TabShell now owns the menu Close Tab relay.
+    onMenuCloseTab: () => () => {},
   },
 })
 

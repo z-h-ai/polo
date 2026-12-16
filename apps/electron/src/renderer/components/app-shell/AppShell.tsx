@@ -88,6 +88,7 @@ import { useAction, useActionLabel } from "@/actions"
 import { useFocusZone } from "@/hooks/keyboard"
 import { useFocusContext, adjacentZone } from "@/context/FocusContext"
 import { useTabShell } from "@/context/TabShellContext"
+import { useOptionalClientPage } from "@/context/ClientPageContext"
 import { getSessionTitle } from "@/utils/session"
 import { useSetAtom } from "jotai"
 import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter, AutomationFilter } from "../../../shared/types"
@@ -630,8 +631,9 @@ function AppShellContent({
     onMarkSessionUnread,
     onSessionStatusChange,
     onRenameSession,
-    onOpenSettings,
-    onOpenKeyboardShortcuts,
+  onOpenSettings,
+  onOpenSettingsToggle,
+  onOpenKeyboardShortcuts,
     onReset,
     onSendMessage,
     openNewChat,
@@ -693,6 +695,11 @@ function AppShellContent({
   // POO-301: activateHome moved out of the shell — the corner 返回首页按钮
   // (ProjectTabHomeButton) owns the call now.
   const { activeTab: shellActiveTab } = useTabShell()
+  // POO-392 U3: the home tab's OWN history lives in the ClientPage route
+  // stack (home root → circles → circle detail). Null outside the App's
+  // provider tree (isolated probes) — the split below then degrades to the
+  // session-history handlers.
+  const clientPage = useOptionalClientPage()
   // POO-240 U3 (P5): the first-entry default-project trigger lives HERE —
   // AppShell mounts inside both NavigationProvider (the landing entry) and
   // TabShellProvider (hydration readiness). The effect keys on the committed
@@ -787,7 +794,7 @@ function AppShellContent({
   const isSessionListColumnVisible = !isAutoCompact && !effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay
   // POO-103/POO-125: the assistant scope (sidebar Settings row) keeps the main
   // sidebar. Polo-scope (global) settings no longer renders INSIDE the Polo
-  // tab at all — it opens the shell-level GlobalSettingsSurface owned by
+  // tab at all — POO-392: it opens the singleton settings TAB owned by
   // TabShell, so this tab keeps its own route and its sidebar. A Polo-scope
   // settings route can only still land here through a restored route/history
   // entry from an earlier build; it then behaves like any other navigator
@@ -1348,7 +1355,7 @@ function AppShellContent({
   useAction('nav.focusSidebar', () => focusZone('sidebar', { intent: 'keyboard' }))
   // FX3 (P2-7): with the session list an overlay and CLOSED, the navigator
   // zone's DOM is off-stage and `inert` — `.focus()` silently does nothing, so
-  // ⌘2 / zone cycling must open the overlay first, then move focus once the
+  // ⌃2 / zone cycling must open the overlay first, then move focus once the
   // slide-in settles (350ms covers the spring). FX4 (N4): the deferred focus
   // reads a ref so a ⌘B that re-closes the overlay inside the window, or an
   // unmount, never lands focus in a hidden list.
@@ -1596,17 +1603,31 @@ function AppShellContent({
   useAction('app.newChat', () => handleNewChat())
   useAction('app.newChatInPanel', () => handleNewChat(true))
 
-  // Settings — POO-125: the shortcut toggles. Global settings live in the
-  // TabShell-level surface, which closes again when the same subpage is
-  // re-requested. A settings route still inside THIS tab (a restored route or
-  // history entry from an earlier build) hands the assistant view back first,
-  // so the shortcut never strands the user in a settings view.
+  // Settings — POO-125 / POO-392: the shortcut TOGGLES the singleton settings
+  // tab (⌘, with the tab already active hands the previous tab back).
+  // 复查 A3: the toggle wins whenever the settings TAB is active — the Polo
+  // route handback below would swallow it (navigate() fires but the settings
+  // tab stays active, so ⌘, reads dead). POO-392 fix2 (D1): while a NON-
+  // settings tab is active AND a settings route still sits inside the
+  // possibly-hidden Polo surface (the assistant-scope hand-off also produces
+  // those routes, not just stale
+  // pre-POO-392 entries), ⌘, does BOTH steps: hand the assistant view back
+  // (navigate allSessions, so the Polo surface keeps no settings route) AND
+  // run the toggle entry — the user always lands on the settings tab or back
+  // on their previous tab, and no settings route lingers inside the Polo
+  // surface. Minimal hosts without the toggle entry degrade to the plain
+  // open semantics.
   useAction('app.settings', () => {
+    if (shellActiveTab.type === 'settings') {
+      (onOpenSettingsToggle ?? onOpenSettings)()
+      return
+    }
     if (isSettingsNavigation(navState)) {
       navigate(routes.view.allSessions())
-    } else {
-      onOpenSettings()
+      ;(onOpenSettingsToggle ?? onOpenSettings)()
+      return
     }
+    (onOpenSettingsToggle ?? onOpenSettings)()
   })
 
   // Keyboard shortcuts
@@ -1619,9 +1640,28 @@ function AppShellContent({
   // Quit (note: also handled by native menu on macOS)
   useAction('app.quit', () => window.electronAPI.menuQuit())
 
-  // History navigation
-  useAction('nav.goBack', goBack)
-  useAction('nav.goForward', goForward)
+  // History navigation — POO-392 U3: it follows the ACTIVE TAB. While the
+  // home tab is active, "back"/"forward" walk the ClientPage route stack
+  // (the home surface's own history); every other tab keeps the
+  // conversation-history navigation.
+  useAction('nav.goBack', () => {
+    if (shellActiveTab.type === 'home') {
+      // The route stack's root is home itself — back() at the root is a
+      // no-op, so this is safe to press anywhere on the home surface.
+      clientPage?.back()
+      return
+    }
+    goBack()
+  })
+  useAction('nav.goForward', () => {
+    if (shellActiveTab.type === 'home') {
+      // ClientPageContext publishes no forward walk — its stack can only be
+      // truncated/popped, never re-walked. Forward on the home tab is a
+      // deliberate no-op.
+      return
+    }
+    goForward()
+  })
 
   // History navigation (arrow key alternatives)
   useAction('nav.goBackAlt', goBack)
@@ -2221,12 +2261,12 @@ function AppShellContent({
   // state (not atoms), so this bridge writes the suspension atom; the
   // unmount cleanup resets it. Left mounted, the pane reacts through
   // rightPaneSurfaceFoldedAtom / rightPaneSuspendedAtom.
-  // FIX3 复查 (P1-5): this atom is now exclusively AppShell's overlays —
-  // the TabShell-level global settings face (账户菜单 / ⌘, / 原生菜单
-  // entry) writes its OWN `rightPaneGlobalSettingsSuspendAtom` (OR-ed into
-  // the summaries). The two bridges used to share THIS atom and their
-  // "reset on cleanup" writes clobbered each other (skills view open +
-  // settings opened/closed unfolded the pane under the still-open view).
+  // This atom is exclusively AppShell's overlays. The TabShell-level global
+  // settings face that once rode its own
+  // `rightPaneGlobalSettingsSuspendAtom` (FIX3 复查 P1-5) retired with
+  // POO-392: the face is now the singleton settings TAB, whose hidden body
+  // folds the pane through TabContent's surface-hidden source B — no second
+  // writer, so the old clobber cannot recur.
   const rightPaneProjectOverlayOpen =
     projectSkillsViewOpen
     || projectPromptsViewOpen
@@ -3646,7 +3686,7 @@ function AppShellContent({
       case 'ArrowRight': {
         e.preventDefault()
         // Move to next zone (navigator) - keyboard navigation. Same overlay
-        // awareness as ⌘2 (FX3 P2-7): a closed overlay would swallow focus.
+        // awareness as ⌃2 (FX3 P2-7): a closed overlay would swallow focus.
         focusNavigatorZone()
         break
       }
@@ -3825,10 +3865,11 @@ function AppShellContent({
           bottom PANEL_EDGE_INSET at the top to give the rounded chat card
           breathing room from the window top edge. The gate is the TAB TYPE
           (isProjectTab), not "is a TopBar rendered": compact stays
-          0 on all outer edges, and when the global-settings shortcut (⌘,)
-          re-opens the shell-level GlobalSettingsSurface on a project tab the
-          TopBar returns while this padding stays 6 — fully hidden behind that
-          opaque surface, so no visible defect. */}
+          0 on all outer edges, and POO-392: when the global-settings
+          shortcut (⌘,) switches to the settings TAB the project tab stops
+          being active — this padding drops to 0 and the ordinary TopBar
+          returns with it, the same ordinary active-tab decision as any other
+          tab switch. */}
       <div
         ref={shellRef}
         data-assistant-shell="true"
@@ -5238,11 +5279,13 @@ function AppShellContent({
             LAST shell child, after PanelStackContainer/RightSidebarPane and the
             resize handles: it wins inside its 6px band, where nothing
             interactive lives (panel columns start at y = PANEL_EDGE_INSET; the
-            resize handles start at PANEL_STACK_VERTICAL_OVERFLOW = 8). The
-            z-panel GlobalSettingsSurface (⌘, regression) is a TabShell-level
-            sibling rendered AFTER TabContent, so it still paints above this
-            strip; the TopBar that returns with it is fixed top-0 z-panel and
-            owns the band as a drag region too. The macOS traffic lights sit at
+            resize handles start at PANEL_STACK_VERTICAL_OVERFLOW = 8).
+            POO-392: the strip only exists on the frameless project tab, and
+            the former TabShell-level GlobalSettingsSurface overlay that once
+            painted above it is retired — ⌘, now switches to the settings
+            TAB, which deactivates this tab entirely (the strip unmounts and
+            the TopBar that returns is fixed top-0 z-panel and owns the band
+            as a drag region). The macOS traffic lights sit at
             y ≈ 17..29, outside this strip. */}
         {isFramelessProjectTab && !isAutoCompact && (
           <div

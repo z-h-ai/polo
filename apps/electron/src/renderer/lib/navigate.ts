@@ -22,8 +22,15 @@ export type { Route }
 // Event name for internal navigation
 export const NAVIGATE_EVENT = 'polo-ai-navigate'
 
-// POO-125: event name for the shell-level global (Polo-scope) settings surface.
+// POO-125 / POO-392: event name for opening/focusing the global (Polo-scope)
+// settings tab.
 export const GLOBAL_SETTINGS_EVENT = 'polo-ai-global-settings'
+
+// POO-392 fix2 (C2): event name for the project-tab reactivation broadcast —
+// TabShellContext's reactivateTab dispatches it with `detail { tabId }`; the
+// project workspace (a later card) listens and returns its own surface to its
+// starting point. A listener ignores foreign reactivations via the detail id.
+export const TAB_REACTIVATED_EVENT = 'polo-ai-tab-reactivated'
 
 export interface NavigateOptions {
   /** Open the target in a new panel instead of navigating the current one */
@@ -63,20 +70,30 @@ export function navigate(route: Route, options?: NavigateOptions): void {
 }
 
 /**
- * Open the shell-level global (Polo-scope) settings surface — POO-125.
+ * Open-or-focus the singleton global settings tab — POO-125 / POO-392.
  *
  * Global settings belong to the client shell, not to the assistant tab, so
- * this deliberately does NOT go through the route system: no tab switch, no
- * assistant route change, no history entry. TabShell owns the surface and
- * closes it again when the same subpage is requested (Cmd+, toggle).
+ * this deliberately does NOT go through the route system: no assistant route
+ * change, no history entry. TabShell opens (or focuses) the `settings` tab
+ * with the requested Polo-scope subpage (`null` keeps the tab's current
+ * category).
+ *
+ * `intent`:
+ * - `'open'` (default) — always land on the settings tab (account menu,
+ *   error-message actions, shortcuts entries).
+ * - `'toggle'` (⌘, / native menu) — with the settings tab already active,
+ *   hand focus back to the remembered non-settings tab instead.
  *
  * Assistant-scope categories keep navigating inside the assistant
  * (`navigate(routes.view.settings(...))`) — only the client-shell scope is
  * global.
  */
-export function openGlobalSettings(subpage?: SettingsSubpage): void {
+export function openGlobalSettings(
+  subpage?: SettingsSubpage | null,
+  intent: 'open' | 'toggle' = 'open',
+): void {
   const event = new CustomEvent(GLOBAL_SETTINGS_EVENT, {
-    detail: { subpage: subpage ?? null },
+    detail: { subpage: subpage ?? null, intent },
     bubbles: true,
   })
   window.dispatchEvent(event)

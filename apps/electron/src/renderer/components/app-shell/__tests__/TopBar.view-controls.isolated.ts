@@ -58,7 +58,7 @@ mock.module('@/context/TabShellContext', () => ({
 
 const navigateMock = mock(() => {})
 const { routes } = await import('../../../../shared/routes')
-mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate' }))
+mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate', TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated' }))
 
 // The avatar menu (WorkbenchAccountMenu, POO-117) has its own coverage in
 // TopBar.app-menu.isolated.ts; stub it so its electronAPI probes stay out of

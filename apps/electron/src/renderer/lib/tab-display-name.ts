@@ -34,6 +34,9 @@ export function localizedTabTitle(
   t: TFunction,
 ): string {
   if (tab.adminConsole) return t(ADMIN_CONSOLE_TITLE_KEYS[tab.adminConsole.kind])
+  // POO-392: the settings tab resolves its title at render time like every
+  // other built-in tab — the persisted zh-Hans literal is only a fallback.
+  if (tab.type === 'settings') return t('sidebar.settings')
   if (tab.appId === POLO_APP_ID || tab.type === 'polo') return t('tabName.poloAssistant')
   return tab.title
 }

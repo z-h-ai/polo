@@ -37,7 +37,7 @@ mock.module('@/context/TabShellContext', () => ({ useTabShell: () => ({
 // table stays intact so assertions use production route strings.
 const navigateMock = mock(() => {})
 const { routes } = await import('../../../../shared/routes')
-mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate' }))
+mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate', TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated' }))
 
 // Capture the props TopBar hands to the avatar menu; WorkbenchAccountMenu has
 // its own coverage (menu-schema-driven rendering) and this file only asserts

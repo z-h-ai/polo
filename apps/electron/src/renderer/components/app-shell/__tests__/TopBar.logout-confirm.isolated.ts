@@ -58,6 +58,7 @@ const navigateMock = mock(() => {})
 const openGlobalSettingsMock = mock(() => {})
 const { routes } = await import('../../../../shared/routes')
 mock.module('@/lib/navigate', () => ({
+  TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   navigate: navigateMock,
   routes,
   NAVIGATE_EVENT: 'polo-ai-navigate',

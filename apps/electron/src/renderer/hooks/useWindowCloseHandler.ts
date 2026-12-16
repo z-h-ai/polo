@@ -10,10 +10,15 @@ import type { WindowCloseRequest } from '../../shared/types'
 interface WindowCloseHandlerOptions {
   /**
    * POO-104: enable only on surfaces that mount the TabShellProvider (the
-   * main app shell). With the permanent assistant tab active, a bare
-   * Cmd/Ctrl+W close request must NOT destroy the window — only the layered
-   * dismissals below still apply. Explicit sources (`window-button`, quit)
-   * and `unknown` keep their existing semantics, and surfaces without the
+   * main app shell). With the permanent assistant tab active, a stray
+   * keyboard close request must NOT destroy the window — only the layered
+   * dismissals below still apply. POO-392: on macOS this is now a defensive
+   * fallback only — plain ⌘W belongs to the tab strip (TabShell closes the
+   * active tab and no window close follows) and ⇧⌘W is the explicit Close
+   * Window accelerator (main no longer labels it `keyboard-shortcut`). The
+   * guard stays for the remaining keyboard sources (non-mac Ctrl+W shapes
+   * outside TabShell's reach) and explicit sources (`window-button`, quit)
+   * plus `unknown` keep their existing semantics. Surfaces without the
    * tab shell (auth/onboarding screens) pass nothing so a stale tab atom can
    * never swallow a legitimate close.
    */
@@ -23,8 +28,9 @@ interface WindowCloseHandlerOptions {
 /**
  * Hook to handle window close requests with source-aware behavior.
  *
- * - `window-button` closes the window directly.
- * - `keyboard-shortcut` (Cmd/Ctrl+W) uses layered dismissal:
+ * - `window-button` (traffic light, menu close, and since POO-392 the
+ *   ⇧⌘W Close Window accelerator) closes the window directly.
+ * - `keyboard-shortcut` (stray Cmd/Ctrl+W shapes) uses layered dismissal:
  *   1. Close top modal
  *   2. Else close focused panel
  *   3. Else close window (unless the assistant guard consumes it, see
@@ -75,11 +81,14 @@ export function useWindowCloseHandler({ assistantTabGuard = false }: WindowClose
         return
       }
 
-      // POO-104: the assistant tab is permanent — a plain Cmd/Ctrl+W with the
-      // assistant active must keep the window (and the assistant) open. Scoped
-      // to the keyboard source: explicit window-button/menu/quit paths and the
-      // defensive 'unknown' fallback keep their legacy semantics. The cancel
-      // ack also clears the main process's 3s force-close fallback.
+      // POO-104: the assistant tab is permanent — a stray keyboard close with
+      // the assistant active must keep the window (and the assistant) open.
+      // POO-392: on mac this branch is defense only (⌘W closes tabs in
+      // TabShell; ⇧⌘W arrives as the explicit window-button source); it still
+      // answers the remaining keyboard sources. Scoped to the keyboard
+      // source: explicit window-button/menu/quit paths and the defensive
+      // 'unknown' fallback keep their legacy semantics. The cancel ack also
+      // clears the main process's 3s force-close fallback.
       if (assistantTabGuard && activeTabId === POLO_TAB_ID && request.source === 'keyboard-shortcut') {
         window.electronAPI.cancelCloseWindow()
         return

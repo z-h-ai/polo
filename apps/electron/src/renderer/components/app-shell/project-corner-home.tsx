@@ -48,7 +48,9 @@ export function resolveProjectCornerHomeHost(params: {
  * The corner 返回首页 button — same button primitive the × it replaces uses,
  * the lucide `House` at the existing header-button metrics, the existing
  * `projectTab.returnHome` copy. Clicking activates the HOME tab and keeps the
- * project tab open in the strip (activateHome touches only activeTabId).
+ * project tab open in the strip; the shell's activateHome ALSO truncates the
+ * ClientPage route stack back to its root, so 返回首页 is a true "home from
+ * the top" return, not just a tab switch (POO-392 U3).
  */
 export function ProjectTabHomeButton() {
   const { t } = useTranslation()

@@ -59,6 +59,7 @@ mock.module('@/components/ui/button', () => ({
     createElement('button', { type: 'button', ...props }, children),
 }))
 mock.module('@/lib/navigate', () => ({
+  TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   routes: { view: { settings: () => '/settings/app' } },
 }))
 mock.module('@/hooks/useUpdateChecker', () => ({

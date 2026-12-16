@@ -62,9 +62,10 @@ function input(partial: Partial<Parameters<typeof matchWebviewMenuShortcut>[0]>)
 }
 
 describe('matchWebviewMenuShortcut (pure matcher)', () => {
-  it('matches all six renderer-owned menu accelerators on macOS (meta = CmdOrCtrl)', () => {
+  it('matches all seven renderer-owned menu accelerators on macOS (meta = CmdOrCtrl)', () => {
     withPlatform('darwin', () => {
       expect(matchWebviewMenuShortcut(input({ key: 'n', meta: true }))).toBe('newChat')
+      expect(matchWebviewMenuShortcut(input({ key: 'w', meta: true }))).toBe('closeTab')
       expect(matchWebviewMenuShortcut(input({ key: 'N', meta: true, shift: true }))).toBe('newWindow')
       expect(matchWebviewMenuShortcut(input({ key: ',', meta: true }))).toBe('openSettings')
       expect(matchWebviewMenuShortcut(input({ key: '.', meta: true }))).toBe('toggleSessionList')
@@ -76,6 +77,7 @@ describe('matchWebviewMenuShortcut (pure matcher)', () => {
   it('matches the same accelerators on Windows/Linux (control = CmdOrCtrl)', () => {
     withPlatform('win32', () => {
       expect(matchWebviewMenuShortcut(input({ key: 'n', control: true }))).toBe('newChat')
+      expect(matchWebviewMenuShortcut(input({ key: 'w', control: true }))).toBe('closeTab')
       expect(matchWebviewMenuShortcut(input({ key: 'n', control: true, shift: true }))).toBe('newWindow')
       expect(matchWebviewMenuShortcut(input({ key: ',', control: true }))).toBe('openSettings')
       expect(matchWebviewMenuShortcut(input({ key: '.', control: true }))).toBe('toggleSessionList')
@@ -113,9 +115,12 @@ describe('matchWebviewMenuShortcut (pure matcher)', () => {
   it('rejects unexpected shift and unbound keys', () => {
     withPlatform('darwin', () => {
       // Shift only pairs with N (newWindow); every other combo must miss.
+      // POO-392 fix2 (M3): ⇧⌘W especially — it is the registered Close
+      // WINDOW accelerator and must reach that role, never this forwarder.
       expect(matchWebviewMenuShortcut(input({ key: 'b', meta: true, shift: true }))).toBeNull()
       expect(matchWebviewMenuShortcut(input({ key: ',', meta: true, shift: true }))).toBeNull()
       expect(matchWebviewMenuShortcut(input({ key: '/', meta: true, shift: true }))).toBeNull()
+      expect(matchWebviewMenuShortcut(input({ key: 'w', meta: true, shift: true }))).toBeNull()
       // Keys without a menu accelerator.
       expect(matchWebviewMenuShortcut(input({ key: 'x', meta: true }))).toBeNull()
       expect(matchWebviewMenuShortcut(input({ key: 'r', meta: true }))).toBeNull()
@@ -189,7 +194,7 @@ describe('webview menu-shortcut forwarding wiring', () => {
     expect(handler).toBeNull()
   })
 
-  it('forwards newChat/openSettings/toggles/keyboardShortcuts to the focused renderer client', () => {
+  it('forwards newChat/closeTab/openSettings/toggles/keyboardShortcuts to the focused renderer client', () => {
     initMenu()
     const handler = attachWebview(() => 'webview')
 
@@ -207,6 +212,46 @@ describe('webview menu-shortcut forwarding wiring', () => {
       expect(eventSink).toHaveBeenCalledTimes(1)
       expect(eventSink).toHaveBeenCalledWith(channel, { to: 'client', clientId: 'client-1' })
     }
+  })
+
+  it('POO-392 fix2 (M3): forwards guest-focused ⌘W as the Close Tab relay (the dead key)', () => {
+    initMenu()
+    const handler = attachWebview(() => 'webview')
+
+    const preventDefault = dispatch(handler, input({ key: 'w', ...modForPlatform }))
+    // The keystroke is swallowed (the guest page never sees it) and the SAME
+    // channel the native Close Tab leaf's click relays reaches the host
+    // renderer, whose TabShell closes the active tab through the managed
+    // close.
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(eventSink).toHaveBeenCalledTimes(1)
+    expect(eventSink).toHaveBeenCalledWith(RPC_CHANNELS.menu.CLOSE_TAB, { to: 'client', clientId: 'client-1' })
+  })
+
+  it('POO-392 fix2 (M3): a canvas carrier guest still answers ⌘W on the AREA branch (early return, no menu relay)', () => {
+    initMenu()
+    const dispatched: Array<[unknown, string, unknown]> = []
+    setCanvasGuestShortcutWiring(
+      (hostWebContentsId) => (hostWebContentsId === 4242 ? { workspaceId: 'ws-a', sessionId: 'sess-1' } : null),
+      (target, action) => { dispatched.push([target, action, null]) },
+    )
+    // Guest double carrying the host link the area branch reads.
+    let handler: ((...args: unknown[]) => void) | null = null
+    const contents = {
+      getType: () => 'webview',
+      hostWebContents: { id: 4242 },
+      on: (_name: string, cb: (...args: unknown[]) => void) => { handler = cb },
+    }
+    for (const fn of appListeners.get('web-contents-created')!) fn({}, contents)
+    expect(handler).toBeTypeOf('function')
+
+    const preventDefault = mock(() => {})
+    handler!({ preventDefault }, input({ key: 'w', ...modForPlatform }))
+
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(dispatched).toEqual([[{ workspaceId: 'ws-a', sessionId: 'sess-1' }, 'closeTab', null]])
+    // The area branch consumed the key — the menu forwarder never ran.
+    expect(eventSink).not.toHaveBeenCalled()
   })
 
   it('does not forward or swallow unmatched keystrokes', () => {

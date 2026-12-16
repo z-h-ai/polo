@@ -1526,6 +1526,8 @@
   "menu.allDocumentation": "Gesamte Dokumentation",
   "menu.checkForUpdates": "Nach Updates suchen",
   "menu.checkForUpdatesEllipsis": "Nach Updates suchen…",
+  "menu.closeTab": "Tab schließen",
+  "menu.closeWindow": "Fenster schließen",
   "menu.copy": "Kopieren",
   "menu.cut": "Ausschneiden",
   "menu.debug": "Debug",

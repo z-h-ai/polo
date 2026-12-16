@@ -2,9 +2,9 @@
  * POO-368 U2 — the right-pane suspension channel's atom semantics:
  *
  * - the derived summary (`rightPaneSuspendedAtom`) flips when ANY source is
- *   up — one test per source (drawer A, surface hidden B, project overlay C,
- *   global settings C′ — FIX3 复查 P1-5: the TabShell-level face rides its
- *   OWN atom so two mounted writers can never clobber each other);
+ *   up — one test per source (drawer A, surface hidden B, project overlay C;
+ *   POO-392: the former TabShell-level global-settings source C′ retired
+ *   with the face it covered — the settings TAB is surface-hidden fact B);
  * - the instant-fold derivation (`rightPaneSurfaceFoldedAtom`) responds to
  *   the SURFACE sources only — the members drawer is a modal overlay over an
  *   unchanged layout and deliberately does NOT fold the pane (现状);
@@ -19,7 +19,6 @@
 import { describe, it, expect, beforeEach } from 'bun:test'
 import { createStore } from 'jotai'
 import {
-  rightPaneGlobalSettingsSuspendAtom,
   rightPaneNativeSuspendAtom,
   rightPaneProjectOverlaySuspendAtom,
   rightPaneSuspendedAtom,
@@ -50,37 +49,16 @@ describe('rightPaneSuspendedAtom — multi-source derived summary (one test per 
     expect(store.get(rightPaneSuspendedAtom)).toBe(true)
   })
 
-  it("source C′ (global settings face) alone suspends — FIX3 复查 P1-5: its OWN atom", () => {
-    expect(store.get(rightPaneGlobalSettingsSuspendAtom)).toBe(false)
-    store.set(rightPaneGlobalSettingsSuspendAtom, true)
-    expect(store.get(rightPaneSuspendedAtom)).toBe(true)
-  })
-
-  it('FIX3 复查 P1-5: the two source-C writers hold their facts INDEPENDENTLY (dual writers mounted)', () => {
-    // AppShell's bridge (skills view) and TabShell's bridge (global
-    // settings) are both mounted — one resetting its own atom must never
-    // write over the other's fact (the shared-atom clobber this split kills).
-    store.set(rightPaneProjectOverlaySuspendAtom, true)
-    store.set(rightPaneGlobalSettingsSuspendAtom, true)
-    expect(store.get(rightPaneSuspendedAtom)).toBe(true)
-    // 返回 from the global settings face: its own atom drops, the skills
-    // view's fact survives → the pane STAYS folded/suspended.
-    store.set(rightPaneGlobalSettingsSuspendAtom, false)
-    expect(store.get(rightPaneGlobalSettingsSuspendAtom)).toBe(false)
-    expect(store.get(rightPaneProjectOverlaySuspendAtom)).toBe(true)
-    expect(store.get(rightPaneSuspendedAtom)).toBe(true)
-  })
-
   it('the summary lifts only when EVERY source is down', () => {
     store.set(rightPaneNativeSuspendAtom, true)
     store.set(rightPaneSurfaceHiddenSuspendAtom, true)
-    store.set(rightPaneGlobalSettingsSuspendAtom, true)
+    store.set(rightPaneProjectOverlaySuspendAtom, true)
     expect(store.get(rightPaneSuspendedAtom)).toBe(true)
     store.set(rightPaneNativeSuspendAtom, false)
     expect(store.get(rightPaneSuspendedAtom)).toBe(true)
     store.set(rightPaneSurfaceHiddenSuspendAtom, false)
     expect(store.get(rightPaneSuspendedAtom)).toBe(true)
-    store.set(rightPaneGlobalSettingsSuspendAtom, false)
+    store.set(rightPaneProjectOverlaySuspendAtom, false)
     expect(store.get(rightPaneSuspendedAtom)).toBe(false)
   })
 })
@@ -98,14 +76,6 @@ describe('rightPaneSurfaceFoldedAtom — the instant fold tracks the surface sou
   })
 
   it('project overlay (C) folds', () => {
-    store.set(rightPaneProjectOverlaySuspendAtom, true)
-    expect(store.get(rightPaneSurfaceFoldedAtom)).toBe(true)
-  })
-
-  it('global settings face (C′) folds and keeps folding while the overlay source stays up', () => {
-    store.set(rightPaneGlobalSettingsSuspendAtom, true)
-    expect(store.get(rightPaneSurfaceFoldedAtom)).toBe(true)
-    store.set(rightPaneGlobalSettingsSuspendAtom, false)
     store.set(rightPaneProjectOverlaySuspendAtom, true)
     expect(store.get(rightPaneSurfaceFoldedAtom)).toBe(true)
   })
