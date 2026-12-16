@@ -43,6 +43,7 @@ import {
   upsertProjectSkillEnablement,
   type ProjectSkillsScope,
   type SpaceSkillRow,
+  type SystemSkillRow,
 } from './project-skills-utils'
 
 export interface ProjectSkillsListPanelProps {
@@ -53,6 +54,8 @@ export interface ProjectSkillsListPanelProps {
   initialEnablements?: ProjectSkillEnablement[]
   /** Space-level skills available in the workspace (default collapsed group). */
   spaceSkills?: SpaceSkillRow[]
+  /** POO-403 U3: the bundled system skill (「系统技能」group, default expanded). */
+  systemSkills?: SystemSkillRow[]
   /** Machine-local working-copy states keyed by skill id (POO-253 v2 dirty dots). */
   localStates?: Record<string, ProjectSkillLocalState>
   /** Pending proposals the viewer may review (amber group badge when > 0). */
@@ -63,12 +66,16 @@ export interface ProjectSkillsListPanelProps {
   selectedSkillId?: string | null
   /** POO-253 v2 (render-review R2-14): selected space-skill slug — highlights the read-only row too. */
   selectedSpaceSlug?: string | null
+  /** POO-403 U3: selected system-skill slug — highlights the read-only row too. */
+  selectedSystemSlug?: string | null
   /** Hide the inner heading when embedded under a PanelHeader that already displays the title. */
   hideTitle?: boolean
   /** Open detail page for a project skill. */
   onSelectSkill: (skill: ProjectSkill) => void
   /** Open the read-only detail page for a space skill. */
   onSelectSpaceSkill?: (spaceSkill: SpaceSkillRow) => void
+  /** POO-403 U3: open the read-only detail page for the system skill. */
+  onSelectSystemSkill?: (systemSkill: SystemSkillRow) => void
   /** Create a new session prefilled with the skill creation prompt. */
   onCreateInChat: (prefillPrompt: string) => void
   /** Notify parent when the enabled count changes (for sidebar badge). */
@@ -89,14 +96,17 @@ export function ProjectSkillsListPanel({
   initialSkills,
   initialEnablements,
   spaceSkills = [],
+  systemSkills = [],
   localStates,
   pendingReviewCount = 0,
   resolveMemberName,
   selectedSkillId,
   selectedSpaceSlug,
+  selectedSystemSlug,
   hideTitle = false,
   onSelectSkill,
   onSelectSpaceSkill,
+  onSelectSystemSkill,
   onCreateInChat,
   onEnabledCountChange,
   onEnablementsChange,
@@ -115,6 +125,9 @@ export function ProjectSkillsListPanel({
   const [searchQuery, setSearchQuery] = useState('')
   const [projectGroupExpanded, setProjectGroupExpanded] = useState(true)
   const [spaceGroupExpanded, setSpaceGroupExpanded] = useState(false)
+  // POO-403 U3: the single bundled system skill starts expanded (it is the
+  // discoverable entry point; hiding it collapsed defeats that).
+  const [systemGroupExpanded, setSystemGroupExpanded] = useState(true)
   const [togglingKey, setTogglingKey] = useState<string | null>(null)
   const [exportingAll, setExportingAll] = useState(false)
 
@@ -184,6 +197,16 @@ export function ProjectSkillsListPanel({
       || s.slug.toLowerCase().includes(normalizedQuery),
     )
   }, [spaceSkills, searchQuery, normalizedQuery])
+
+  // POO-403 U3: the system group screens through the SAME matcher as the
+  // other groups so a search reaches the bundled skill too.
+  const filteredSystemSkills = useMemo(() => {
+    if (!normalizedQuery) return systemSkills
+    return systemSkills.filter((s) =>
+      matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
+      || s.slug.toLowerCase().includes(normalizedQuery),
+    )
+  }, [systemSkills, searchQuery, normalizedQuery])
 
   const handleToggleEnablement = useCallback(async (
     skillRefKind: ProjectSkillRefKind,
@@ -444,7 +467,7 @@ export function ProjectSkillsListPanel({
       {/* Search bar — POO-253 v2 (render-review R2-16): hidden when there is
           nothing to filter (the main-area empty state owns the zero-skills
           face; the list keeps only its header). */}
-      {!(showEmptyState && spaceSkills.length === 0) && (
+      {!(showEmptyState && spaceSkills.length === 0 && systemSkills.length === 0) && (
         <div className="px-3 py-2 border-b border-border/40 shrink-0">
           <div className="flex items-center gap-1.5 rounded-[6px] bg-foreground/[0.04] px-2 py-1">
             <Search className="size-3.5 text-muted-foreground shrink-0" aria-hidden="true" />
@@ -636,6 +659,73 @@ export function ProjectSkillsListPanel({
                         >
                           <SwitchThumb className={switchThumbClassName} />
                         </Switch>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* POO-403 U3: system skills group (default expanded) — the bundled,
+            read-only app skill. Rows carry a「系统」tag and NO enablement
+            switch; a tap opens the read-only detail. */}
+        {systemSkills.length > 0 && (
+          <section data-testid="project-skills-group-system" className="pt-1 border-t border-border/40">
+            <button
+              type="button"
+              data-testid="project-skills-group-system-toggle"
+              onClick={() => setSystemGroupExpanded((v) => !v)}
+              className="flex w-full items-center gap-1 px-1.5 py-1 text-[12px] font-medium text-muted-foreground hover:text-foreground transition-colors"
+            >
+              {systemGroupExpanded
+                ? <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+                : <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />}
+              <span>{t('projectSkills.systemGroupTitle')}</span>
+              <span className="ml-auto tabular-nums">{filteredSystemSkills.length}</span>
+            </button>
+
+            {systemGroupExpanded && (
+              <div className="mt-1 space-y-1">
+                {filteredSystemSkills.map((skill) => {
+                  const isSelected = selectedSystemSlug === skill.slug
+                  return (
+                    <div
+                      key={skill.slug}
+                      data-testid={`system-skill-row-${skill.slug}`}
+                      role={onSelectSystemSkill ? 'button' : undefined}
+                      tabIndex={onSelectSystemSkill ? 0 : undefined}
+                      aria-current={isSelected || undefined}
+                      onClick={() => onSelectSystemSkill?.(skill)}
+                      onKeyDown={onSelectSystemSkill ? (e) => handleRowKeyDown(e, () => onSelectSystemSkill?.(skill)) : undefined}
+                      className={cn(
+                        'flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors',
+                        onSelectSystemSkill ? 'cursor-pointer' : '',
+                        isSelected
+                          ? 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+                          : 'hover:bg-foreground/[0.04]',
+                      )}
+                    >
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-background text-[14px] shadow-minimal">
+                        {skill.icon ? <span>{skill.icon}</span> : <Sparkles className="size-3.5 text-muted-foreground" />}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-foreground">
+                            {skill.name}
+                          </span>
+                          <span
+                            data-testid={`system-skill-tag-${skill.slug}`}
+                            className="shrink-0 rounded-[5px] bg-foreground/[0.06] px-1.5 py-0 text-[10px] font-semibold text-muted-foreground"
+                          >
+                            {t('chat.skillPicker.systemTag')}
+                          </span>
+                        </div>
+                        <p className="m-0 mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                          {skill.description}
+                        </p>
                       </div>
                     </div>
                   )

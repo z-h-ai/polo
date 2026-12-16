@@ -45,13 +45,13 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       isCompact: false,
       selectedProjectSkillId: null,
       skills: skills(['a', 'b', 'c']),
-    })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null, systemSlug: null })
     expect(resolveProjectSkillsSelection({
       ...view,
       isCompact: false,
       selectedProjectSkillId: null,
       skills: [],
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
   })
 
   it('compact NEVER default-selects: the view opens onto the tappable navigator list', () => {
@@ -60,14 +60,14 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       isCompact: true,
       selectedProjectSkillId: null,
       skills: skills(['a', 'b']),
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
     // Zero skills behaves identically (nothing to select anywhere).
     expect(resolveProjectSkillsSelection({
       ...view,
       isCompact: true,
       selectedProjectSkillId: null,
       skills: [],
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
   })
 
   it('an EXPLICIT selection is honored on compact too (draft-card open / row tap)', () => {
@@ -76,7 +76,7 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       isCompact: true,
       selectedProjectSkillId: 'b',
       skills: skills(['a', 'b']),
-    })).toEqual({ projectSkillId: 'b', spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: 'b', spaceSkillSlug: null, systemSlug: null })
   })
 
   it('R1-2 invalidated selection: a deleted skill falls back — desktop to the first skill, compact back to the list', () => {
@@ -85,13 +85,13 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       isCompact: false,
       selectedProjectSkillId: 'gone',
       skills: skills(['a', 'b']),
-    })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null, systemSlug: null })
     expect(resolveProjectSkillsSelection({
       ...view,
       isCompact: true,
       selectedProjectSkillId: 'gone',
       skills: skills(['a', 'b']),
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
   })
 
   it('R1-2 the empty state means "no skills at all": deleting the LAST skill yields null on desktop too', () => {
@@ -100,7 +100,7 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       isCompact: false,
       selectedProjectSkillId: 'last-one',
       skills: [],
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
   })
 
   it('a closed view clears both selections', () => {
@@ -110,7 +110,7 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       selectedProjectSkillId: 'a',
       selectedSpaceSkillSlug: 'space-skill',
       skills: skills(['a']),
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
   })
 
   it('a live space-skill selection keeps the read-only detail and nulls the project id; a vanished slug falls back', () => {
@@ -122,7 +122,7 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       selectedSpaceSkillSlug: 'space-skill',
       skills: skills(['a']),
       spaceSkills,
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: 'space-skill' })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: 'space-skill', systemSlug: null })
     // The space row disappeared (space roster changed): same fallback as R1-2.
     expect(resolveProjectSkillsSelection({
       ...view,
@@ -131,7 +131,7 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       selectedSpaceSkillSlug: 'space-skill',
       skills: skills(['a', 'b']),
       spaceSkills: [{ slug: 'another-space' }],
-    })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null, systemSlug: null })
     expect(resolveProjectSkillsSelection({
       ...view,
       isCompact: true,
@@ -139,7 +139,31 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
       selectedSpaceSkillSlug: 'space-skill',
       skills: skills(['a']),
       spaceSkills: [],
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
+  })
+
+  it('POO-403 U3: a live system-skill selection keeps its read-only detail; a vanished slug falls back like a space skill', () => {
+    const systemSkills = [{ slug: 'polo-skill-creator' }]
+    expect(resolveProjectSkillsSelection({
+      ...view,
+      isCompact: false,
+      selectedProjectSkillId: null,
+      selectedSpaceSkillSlug: null,
+      selectedSystemSkillSlug: 'polo-skill-creator',
+      skills: skills(['a']),
+      systemSkills,
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: 'polo-skill-creator' })
+    // The bundle dropped the skill (or the list has not loaded it): same
+    // fallback as a vanished space row.
+    expect(resolveProjectSkillsSelection({
+      ...view,
+      isCompact: false,
+      selectedProjectSkillId: null,
+      selectedSpaceSkillSlug: null,
+      selectedSystemSkillSlug: 'polo-skill-creator',
+      skills: skills(['a', 'b']),
+      systemSkills: [],
+    })).toEqual({ projectSkillId: 'a', spaceSkillSlug: null, systemSlug: null })
   })
 })
 
@@ -163,7 +187,7 @@ describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trig
       selectedSpaceSkillSlug: null,
       skills: [],
     })
-    expect(stepOne).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    expect(stepOne).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
 
     // Step 2 — refreshProjectSkills() lands with 1+ skills (same open session,
     // nothing selected in between): the reduction picks the first row, so the
@@ -175,7 +199,7 @@ describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trig
       selectedSpaceSkillSlug: null,
       skills: skills(['fresh-1', 'fresh-2']),
     })
-    expect(stepTwo).toEqual({ projectSkillId: 'fresh-1', spaceSkillSlug: null })
+    expect(stepTwo).toEqual({ projectSkillId: 'fresh-1', spaceSkillSlug: null, systemSlug: null })
   })
 
   it('desktop: the refresh lands but the project is still empty — the empty state remains (and is now TRUE)', () => {
@@ -185,7 +209,7 @@ describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trig
       selectedProjectSkillId: null,
       selectedSpaceSkillSlug: null,
       skills: [],
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
   })
 
   it('desktop: the selected skill vanished while the view was closed — reopening re-selects the first remaining row', () => {
@@ -197,7 +221,7 @@ describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trig
       selectedProjectSkillId: 'deleted-while-away',
       selectedSpaceSkillSlug: null,
       skills: skills(['survivor']),
-    })).toEqual({ projectSkillId: 'survivor', spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: 'survivor', spaceSkillSlug: null, systemSlug: null })
   })
 
   it('compact: the refresh lands with rows but the list stays the foreground — no auto-selection', () => {
@@ -208,7 +232,7 @@ describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trig
       selectedSpaceSkillSlug: null,
       skills: [],
     })
-    expect(stepOne).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    expect(stepOne).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
     // Rows arrived — compact still shows the navigator list (explicit taps
     // select; nothing is selected on the user's behalf).
     expect(resolveProjectSkillsSelection({
@@ -217,7 +241,7 @@ describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trig
       selectedProjectSkillId: stepOne.projectSkillId,
       selectedSpaceSkillSlug: null,
       skills: skills(['fresh-1']),
-    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null, systemSlug: null })
   })
 })
 
@@ -331,6 +355,24 @@ describe('resolveProjectSkillsOverlayState (POO-253 v2 R3)', () => {
       selectedSpaceSkill: { slug: 'space-skill' },
       hasProjectSkills: true,
     })).toBe('space-detail')
+    // POO-403 U3: the bundled system skill drills in the same way, and its
+    // row alone keeps the compact list alive ('hidden', not 'empty').
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: true,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: null,
+      selectedSystemSkill: { slug: 'polo-skill-creator' },
+      hasProjectSkills: true,
+    })).toBe('system-detail')
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: true,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: null,
+      hasProjectSkills: false,
+      hasSystemSkills: true,
+    })).toBe('hidden')
   })
 })
 

@@ -686,4 +686,71 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
       name: 'Sales Playbook v2',
     })
   })
+
+  it('POO-403 U3: the system group renders EXPANDED with a「系统」tag and no enablement switch; a tap selects; search reaches it', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+    const onSelectSystemSkill = mock((_s: unknown) => {})
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [makeSkill()],
+      initialEnablements: [],
+      systemSkills: [{
+        slug: 'polo-skill-creator',
+        name: '技能创建助手',
+        description: '引导在项目里创建技能或常用提示词',
+        icon: '🛠️',
+        content: '# 技能创建助手',
+      }],
+      selectedSystemSlug: 'polo-skill-creator',
+      onSelectSkill: mock(() => {}),
+      onSelectSystemSkill,
+      onCreateInChat: mock(() => {}),
+    })))
+
+    // Expanded by DEFAULT (no toggle click needed) — icon + name + tag + description.
+    const row = screen.getByTestId('system-skill-row-polo-skill-creator')
+    expect(row.textContent).toContain('技能创建助手')
+    expect(row.textContent).toContain('引导在项目里创建技能或常用提示词')
+    expect(row.textContent).toContain('🛠️')
+    expect(screen.getByTestId('system-skill-tag-polo-skill-creator').textContent).toBe('系统')
+    // Group title + count.
+    expect(screen.getByTestId('project-skills-group-system-toggle').textContent).toContain('系统技能')
+
+    // Read-only row anatomy: a real button, selected highlight, and NO switch.
+    expect(row.getAttribute('role')).toBe('button')
+    expect(row.getAttribute('aria-current')).toBe('true')
+    expect(row.className).toContain('accent')
+    expect(screen.queryByTestId('system-skill-switch-polo-skill-creator')).toBeNull()
+
+    // A tap opens the read-only detail with the full row payload.
+    fireEvent.click(row)
+    expect(onSelectSystemSkill).toHaveBeenCalledTimes(1)
+    expect((onSelectSystemSkill.mock.calls[0] as unknown[])[0]).toMatchObject({
+      slug: 'polo-skill-creator',
+      name: '技能创建助手',
+    })
+
+    // The search box screens the system group through the SAME matcher.
+    fireEvent.change(screen.getByTestId('project-skills-search'), { target: { value: '完全无关' } })
+    expect(screen.queryByTestId('system-skill-row-polo-skill-creator')).toBeNull()
+    fireEvent.change(screen.getByTestId('project-skills-search'), { target: { value: '创建' } })
+    expect(screen.getByTestId('system-skill-row-polo-skill-creator')).toBeTruthy()
+  })
+
+  it('POO-403 U3: no system props — no system group in the DOM (other bundles stay hidden)', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [makeSkill()],
+      initialEnablements: [],
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+
+    expect(screen.queryByTestId('project-skills-group-system')).toBeNull()
+  })
 })
