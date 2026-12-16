@@ -34,8 +34,8 @@ const ROW = 'flex h-8 w-full cursor-pointer select-none items-center rounded-[6p
 const ROW_SELECTED = 'bg-foreground/5'
 const STATUS_ROW = 'flex h-8 w-full items-center gap-2 px-3 text-left text-[13px] text-muted-foreground'
 
-/** Emoji 渲染为文本；http(s)/data URL 渲染为图片；其余回退 Zap（与
- *  SkillPickerList 的 SkillRowIcon 同一规则）。 */
+/** Emoji 渲染为文本；http(s)/data URL 渲染为图片；其余回退 Zap（沿用
+ *  POO-306 技能行的图标规则，随页签面板退役迁入本文件）。 */
 export function FlatSkillIcon({ icon }: { icon: string | null | undefined }) {
   if (icon && /^(https?:\/\/|data:image\/)/.test(icon)) {
     return <img src={icon} alt="" className="h-4 w-4 rounded-[2px] shrink-0 object-cover" />

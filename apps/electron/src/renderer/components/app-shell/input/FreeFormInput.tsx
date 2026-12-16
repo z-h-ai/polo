@@ -2016,33 +2016,9 @@ export function FreeFormInput({
     }, 0)
   }, [inlineSlash, syncToParent])
 
-  // POO-397 U4: the `$` panel's PROMPT pick — POO-305 D3 semantics over the
-  // `$` trigger family. This is deliberately NOT
-  // handleInlineSlashPromptSelect: that path strips a `/` token, which would
-  // strip the wrong range here. 复查 F2: the strip range comes from the
-  // HOOK's stored trigger/caret snapshot (stripActiveTrigger — the same
-  // discipline as the `/` path's slashStart strip): re-matching the LIVE
-  // caret turned "no hit" into "strip everything before the caret" and ate
-  // the draft (帮我整理 $周报 → 「帮我整理 」丢失). With no active trigger
-  // NOTHING is stripped — the remainder is the whole current body. F5: the
-  // remainder is trim()ed (the `/` path's semantics; a trailing newline
-  // going with it is accepted). Final body = `/名称 ` + remainder, caret
-  // right after the invocation — the same close-out shape as
-  // handleInlineSkillSelect.
-  const handleInlineSkillPromptSelect = React.useCallback((name: string) => {
-    const stripped = inlineSkill.stripActiveTrigger()
-    const currentBody = richInputRef.current?.value ?? input
-    const remainder = (stripped ? stripped.value : currentBody).trim()
-    const invocation = formatPromptInvocation(name)
-    const nextValue = `${invocation}${remainder}`
-    setInput(nextValue)
-    syncToParent(nextValue)
-    const caret = invocation.length
-    setTimeout(() => {
-      richInputRef.current?.focus()
-      richInputRef.current?.setSelectionRange(caret, caret)
-    }, 0)
-  }, [inlineSkill, input, syncToParent, richInputRef])
+  // POO-402 U3: the `$` panel lists skills only — its prompt-pick path
+  // (handleInlineSkillPromptSelect and the hook's stripActiveTrigger) went
+  // away with the tabbed panel.
 
   // Handle inline slash folder selection (inserts a directory badge)
   const handleInlineSlashFolderSelect = React.useCallback((path: string) => {
@@ -2222,11 +2198,10 @@ export function FreeFormInput({
           onChooseExtra={(item) => item.pick()}
         />
 
-        {/* POO-306 D5: the inline `$` skill panel (project composer only —
-            the panel renders only when its hook opened it). POO-397 U4: the
-            panel is the tabbed big panel — the prompts directory lights the
-            常用提示词 tab, and a prompt pick goes through the `$`-aware
-            insertion (NOT the `/` strip path below). */}
+        {/* POO-402 U3: the inline `$` skill panel (project composer only —
+            the panel renders only when its hook opened it). POO-402: a flat
+            panel pinned to the composer card — skills only, no tabs, no
+            prompts group (the `/` panel owns prompt invocation). */}
         <InlineSkillMention
           open={inlineSkill.isOpen}
           onOpenChange={(open) => !open && inlineSkill.close()}
@@ -2236,15 +2211,12 @@ export function FreeFormInput({
           onSelect={handleInlineSkillSelect}
           // 复查 F4: the panel's own footer rows do NOT close it — the host
           // closes the `$` panel BEFORE acting, the same beat the 「+」 host
-          // uses (otherwise the project-skills page / create flow opens
-          // under a still-floating panel).
+          // uses (otherwise the project-skills page opens under a
+          // still-floating panel).
           onOpenProjectSkills={() => { inlineSkill.close(); onOpenProjectSkills?.() }}
-          promptTemplates={plusPromptTemplates}
-          onPickPromptName={handleInlineSkillPromptSelect}
-          onCreatePrompt={onCreatePrompt
-            ? () => { inlineSkill.close(); onCreatePrompt?.() }
-            : undefined}
           composerWidth={composerWidth}
+          // POO-402 规则 12: the panel pins to the composer card's top edge.
+          composerRef={containerRef}
         />
 
         {/* POO-402 U2: the 「+」 flat panel (desktop float) and its compact
