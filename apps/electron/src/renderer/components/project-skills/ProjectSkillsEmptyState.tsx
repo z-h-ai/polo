@@ -43,7 +43,7 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
           // POO-268: the overlay covers the panel header, so this bar IS the
           // window drag region; the back button opts out or macOS swallows
           // the real click (keyboard still works).
-          className="titlebar-drag-region flex w-full shrink-0 items-center border-b border-border/50 px-3 py-2"
+          className="flex w-full shrink-0 items-center border-b border-border/50 px-3 py-2"
           style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
         >
           <button

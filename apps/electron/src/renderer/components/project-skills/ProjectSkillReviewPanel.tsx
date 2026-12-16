@@ -156,7 +156,7 @@ export function ProjectSkillReviewPanel({
           POO-268: the bar is the window drag region (it covers the panel
           header); the back button opts out so macOS does not swallow real clicks. */}
       <div
-        className="titlebar-drag-region relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
+        className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
         style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
       >
         <div className="flex items-center gap-1">

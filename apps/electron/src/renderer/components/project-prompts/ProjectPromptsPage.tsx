@@ -585,7 +585,7 @@ export function ProjectPromptDetailPage({
     >
       {confirmElement}
       <div
-        className="titlebar-drag-region relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
+        className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
         style={compensate ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
       >
         <div className="flex items-center gap-1">
