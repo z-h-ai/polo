@@ -256,8 +256,6 @@ const electronApiExplicit: Record<string, unknown> = {
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false }),
-  adminGetPhoneAuthChallengeConfig: async () => ({ success: true }),
-  adminAcquirePhoneAuthChallenge: async () => ({ success: true, challengeToken: 'unit-issued-token' }),
   adminSendPhoneAuthCode: mock(async () => ({ success: true, accepted: true, expiresIn: 300, resendAfter: 60 })),
   adminLogin: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER } }),
   adminVerifyPhoneAuthCode: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER, isNewUser: true } }),
@@ -465,13 +463,6 @@ afterEach(() => {
 function assertHome() {
   expect(screen.getByTestId('home-quick-access-section')).toBeTruthy()
   expect(screen.queryByTestId('product-space-select-screen')).toBeNull()
-}
-
-async function passwordLogin() {
-  await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
-  fireEvent.change(screen.getByLabelText('手机号或用户名'), { target: { value: 'unit-user' } })
-  fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'unit-password' } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '继续' })) })
 }
 
 function selectItems() {

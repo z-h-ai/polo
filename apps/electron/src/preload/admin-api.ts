@@ -1,4 +1,5 @@
 import type { RpcClient } from '@polo-ai/server-core/transport'
+import type { AdminDesktopLoginInitInput } from '@polo-ai/shared/admin/types'
 import { RPC_CHANNELS, type ElectronAPI } from '../shared/types'
 import {
   acquirePhoneAuthChallenge,
