@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
@@ -103,6 +103,16 @@ interface LocalFileRecord {
   path: string
   version: number
   fetchedAt: string
+  /**
+   * POO-385 review F7: the ASSET's display name (the server's truth), not
+   * the on-disk spelling — a local-first read must answer the same name the
+   * admin read would. Absent on pre-F7 records (tolerated below: the on-disk
+   * basename stands in, the exact old behavior until the record is rewritten).
+   */
+  name?: string
+  /** POO-385 review F7: 'fact' when the registered version was confirmed
+   * server-side; else 'material'. Absent on pre-F7 records → 'material'. */
+  layer?: 'fact' | 'material'
 }
 
 interface ProjectRecord {
@@ -139,11 +149,17 @@ async function readRegistry(productSpaceId: string): Promise<SpaceRegistry> {
         if (!isRecord(fileValue)) continue
         if (typeof fileValue.path !== 'string' || fileValue.path.length === 0) continue
         if (typeof fileValue.version !== 'number' || !Number.isInteger(fileValue.version) || fileValue.version < 1) continue
-        files[assetId] = {
+        // F7 migration tolerance: pre-F7 records carry neither field — the
+        // reader (`lookupProjectFileLocal`) answers name=basename /
+        // layer='material' for them, exactly the old behavior.
+        const record: LocalFileRecord = {
           path: fileValue.path,
           version: fileValue.version,
           fetchedAt: typeof fileValue.fetchedAt === 'string' ? fileValue.fetchedAt : '',
         }
+        if (typeof fileValue.name === 'string' && fileValue.name) record.name = fileValue.name
+        if (fileValue.layer === 'fact' || fileValue.layer === 'material') record.layer = fileValue.layer
+        files[assetId] = record
       }
       projects[projectId] = {
         folder: typeof projectValue.folder === 'string' ? projectValue.folder : '',
@@ -336,6 +352,18 @@ function sanitizeFileName(raw: string, fallbackId: string): string {
   return fallback || fallbackId
 }
 
+/**
+ * POO-385 review F8: a streamed sha256 over ONE existing file (1 MiB-class
+ * chunks via the reader's own backpressure — the whole file is never held),
+ * the same digest shape the `.part` writer computes while streaming.
+ */
+async function sha256OfFile(filePath: string): Promise<string> {
+  const { createReadStream } = await import('node:fs')
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer)
+  return hash.digest('hex')
+}
+
 /* ------------------------------------------------------------------ */
 /* The fetch flow                                                      */
 /* ------------------------------------------------------------------ */
@@ -354,6 +382,11 @@ export interface FetchProjectFileToLocalInput {
   fileName: string
   /** The version's checksum when the admin knows one; null skips verify. */
   checksumSha256: string | null
+  /**
+   * POO-385 review F7: the version's layer from the admin DTO
+   * (`confirmedAt != null → 'fact'`); 'material' when absent.
+   */
+  layer?: 'fact' | 'material'
   /**
    * Lazy download grant — only invoked when bytes are actually needed.
    * POO-304 (D5): the grant may carry the file's `sizeBytes` (from the admin
@@ -395,14 +428,83 @@ export async function fetchProjectFileToLocal(input: FetchProjectFileToLocalInpu
   return withRegistryLock(input.productSpaceId, () => fetchProjectFileToLocalLocked(input))
 }
 
-async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput): Promise<FetchProjectFileToLocalResult> {
+/* ------------------------------------------------------------------ */
+/* The shared placement flow (POO-385: fetch + upload register)        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The identity + destination fields BOTH byte sources need. The fetch flow
+ * adds its download grant/confirmation inputs on top; the upload register
+ * flow adds its local source path.
+ */
+interface PlaceProjectFileInput {
+  productSpaceId: string
+  projectId: string
+  /** 企业空间名 — from the trusted session context, never the renderer. */
+  spaceName: string
+  /** 项目名 — from the session record's projectContext snapshot. */
+  projectName: string
+  assetId: string
+  /** The asset's CURRENT server version (authoritative comparison base). */
+  version: number
+  /** The asset's display name — contributes the file name only. */
+  fileName: string
+  /** The version's checksum when the admin knows one; null skips verify. */
+  checksumSha256: string | null
+  /**
+   * POO-385 review F7: the version's layer, derived by the caller from the
+   * admin DTO (`confirmedAt != null → 'fact'`); 'material' when absent.
+   */
+  layer?: 'fact' | 'material'
+}
+
+/**
+ * The byte source `placeProjectFileLocked` pulls from AFTER the reuse
+ * judgment (a reuse never touches it). `needs-confirm` rides through
+ * verbatim — the fetch flow's >50 MB gate — and leaves NOTHING on disk.
+ */
+type PlaceOpenBytesResult =
+  | { kind: 'stream'; body: ReadableStream<Uint8Array> }
+  | { status: 'needs-confirm'; sizeBytes: number }
+
+type PlaceProjectFileResult =
+  | { status: 'saved'; path: string; reused: boolean; sizeBytes?: number }
+  | { status: 'needs-confirm'; sizeBytes: number }
+  /** The streamed bytes failed the checksum — the temp file is gone, the
+   * registry holds no record. Fetch throws; register skips. */
+  | { status: 'checksum_mismatch' }
+  /** Register-only: the uploaded source IS the registered destination —
+   * copying it onto itself would needlessly replace the Agent's edit-target
+   * inode, so nothing is written. */
+  | { status: 'same_file' }
+
+/**
+ * Assigns the (space, project, file) destination for ONE asset version and
+ * — when the caller's byte source yields bytes — streams them through a
+ * `.name.part` temp file (sha256 computed WHILE writing), verifies the
+ * checksum and atomically publishes over the fixed registered path. Shared
+ * verbatim by the fetch flow (bytes = the granted download) and the upload
+ * register flow (POO-385, bytes = the just-uploaded local file): one directory
+ * assignment, one containment proof, one reuse judgment, one registry
+ * write, one per-space lock.
+ *
+ * MUST run under `withRegistryLock` — the read-modify-write cycle is only
+ * atomic inside it.
+ */
+async function placeProjectFileLocked(
+  input: PlaceProjectFileInput,
+  openBytes: () => Promise<PlaceOpenBytesResult>,
+  /** Register-only: the source's realpath, for the self-copy guard. */
+  registerSourceRealPath: string | null = null,
+): Promise<PlaceProjectFileResult> {
   const registry = await readRegistry(input.productSpaceId)
   const root = await projectFilesRoot()
   const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep
 
-  // POO-375 (D2): does THIS fetch create the space/project folder assignment?
-  // A first assignment must reach the listener so already-running agents get
-  // their project local dir backfilled before their next tool call.
+  // POO-375 (D2): does THIS placement create the space/project folder
+  // assignment? A first assignment must reach the listener so
+  // already-running agents get their project local dir backfilled before
+  // their next tool call.
   const hadSpaceFolder = registry.spaceFolder !== ''
   const hadProjectFolder = (registry.projects[input.projectId]?.folder ?? '') !== ''
 
@@ -474,8 +576,14 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
         ordinal += 1
       }
     }
-    targetPath = path.join(root, spaceFolder, project.folder, candidate)
-    project.files[input.assetId] = { path: targetPath, version: input.version, fetchedAt: new Date().toISOString() }
+  targetPath = path.join(root, spaceFolder, project.folder, candidate)
+  project.files[input.assetId] = {
+    path: targetPath,
+    version: input.version,
+    fetchedAt: new Date().toISOString(),
+    name: input.fileName,
+    layer: input.layer ?? 'material',
+  }
   }
 
   // Defense in depth: the PROJECT FOLDER itself must resolve INSIDE the
@@ -515,31 +623,59 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
       }
     } catch {
       // The registered copy vanished (user deleted it) — fall through to a
-      // fresh download at the SAME fixed path.
+      // fresh write at the SAME fixed path.
     }
   }
 
-  // POO-304 (D5 + P3 review): the download grant is taken BEFORE anything on
-  // disk is created — the root directory included (the resolve above only
-  // READS paths), so the >50 MB gate below can answer without leaving any
-  // trace: no bytes, no folder, no registry write (the in-memory assignment
-  // above is discarded with this return), and the per-space serial chain is
-  // released while the renderer asks the user.
-  const grant = await input.fetchDownload()
-  if (
-    typeof grant.sizeBytes === 'number'
-    && grant.sizeBytes > PC_FETCH_CONFIRM_BYTES
-    && input.largeFileConfirmed !== true
-  ) {
-    return { status: 'needs-confirm', sizeBytes: grant.sizeBytes }
+  // Register-only self-copy guard (POO-385): the uploaded source may BE the
+  // registered copy (the user re-uploaded a file fetched earlier, or edited
+  // the copy in place and re-uploaded it as a new version). Copying it onto
+  // itself would needlessly replace the Agent-visible edit target's inode,
+  // so the placement stops here — the registry keeps its record.
+  if (registerSourceRealPath) {
+    try {
+      const targetReal = await realpath(resolvedTarget)
+      if (targetReal === registerSourceRealPath) {
+        // POO-385 review F8: the disk content IS what the user just uploaded
+        // — when a fresh streamed hash matches the upload's own digest, the
+        // registry record's version advances to the NEW version (a later
+        // local-first read then answers honestly). A mismatch means the file
+        // changed under us; the record keeps its old version (the old
+        // behavior — skip, never a fabricated registration).
+        if (input.checksumSha256 && (await sha256OfFile(resolvedTarget)) === input.checksumSha256) {
+          project.files[input.assetId] = {
+            path: resolvedTarget,
+            version: input.version,
+            fetchedAt: new Date().toISOString(),
+            name: input.fileName,
+            layer: input.layer ?? 'material',
+          }
+          await writeRegistryAtomic(input.productSpaceId, registry)
+        }
+        return { status: 'same_file' }
+      }
+    } catch {
+      // The destination does not exist yet — no self-copy is possible.
+    }
   }
+
+  // The byte source is taken BEFORE anything on disk is created — the root
+  // directory included (the resolve above only READS paths). For the fetch
+  // flow this is where the download grant + its >50 MB gate live, so a
+  // needs-confirm answer leaves no trace: no bytes, no folder, no registry
+  // write (the in-memory assignment above is discarded with this return),
+  // and the per-space serial chain is released while the renderer asks
+  // the user.
+  const source = await openBytes()
+  if (!('kind' in source)) {
+    return source
+  }
+  const body = source.body
 
   await mkdir(projectFolderReal, { recursive: true })
 
-  // Download → stream to `.name.part`, hashing WHILE writing; a version with
-  // a known checksum must match or nothing is published.
-  const fetchBody = input.fetchBody ?? resolveFetchBody
-  const body = await fetchBody(grant.url)
+  // Stream to `.name.part`, hashing WHILE writing; a version with a known
+  // checksum must match or nothing is published.
   const tempPath = path.join(projectFolderReal, `.${path.basename(resolvedTarget)}.${randomUUID()}.part`)
   const hash = createHash('sha256')
   try {
@@ -553,10 +689,12 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
     })
     await pipeline(projectContextBodyStream(body), hashTransform, createWriteStream(tempPath, { flags: 'wx' }))
     if (input.checksumSha256 && hash.digest('hex') !== input.checksumSha256) {
-      throw new Error('The downloaded file does not match the version checksum')
+      await unlink(tempPath).catch(() => {})
+      void body.cancel?.().catch?.(() => {})
+      return { status: 'checksum_mismatch' }
     }
     // Atomic publish: a fully written temp file replaces the registered path
-    // in one step — an interrupted fetch can never leave a half-written file
+    // in one step — an interrupted write can never leave a half-written file
     // at the visible name, and the Agent-visible edit target keeps its inode
     // identity semantics (a fresh rename, never an in-place partial write).
     await rename(tempPath, resolvedTarget)
@@ -567,18 +705,201 @@ async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput
   }
 
   // Only a successful publish updates the registry.
-  project.files[input.assetId] = { path: resolvedTarget, version: input.version, fetchedAt: new Date().toISOString() }
+  project.files[input.assetId] = {
+    path: resolvedTarget,
+    version: input.version,
+    fetchedAt: new Date().toISOString(),
+    name: input.fileName,
+    layer: input.layer ?? 'material',
+  }
   await writeRegistryAtomic(input.productSpaceId, registry)
-  // POO-375 (D2): the first fetch that assigns this pair's on-disk folders
-  // notifies the listener so RUNNING agents get their project local dir
-  // backfilled (they resolved `null` at creation). Later fetches skip — any
-  // agent created after a prior fetch already holds the assignment. Awaited
-  // (P3 review): when this fetch returns, the backfill has already run or
-  // failed best-effort — never still in flight.
+  // POO-375 (D2): the first placement that assigns this pair's on-disk
+  // folders notifies the listener so RUNNING agents get their project local
+  // dir backfilled (they resolved `null` at creation). Later placements
+  // skip — any agent created after a prior placement already holds the
+  // assignment. Awaited (P3 review): when this call returns, the backfill
+  // has already run or failed best-effort — never still in flight.
   if (!hadSpaceFolder || !hadProjectFolder) {
     await notifyProjectFolderAssigned(input.productSpaceId, input.projectId)
   }
   return { status: 'saved', path: resolvedTarget, reused: false }
+}
+
+async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput): Promise<FetchProjectFileToLocalResult> {
+  const placed = await placeProjectFileLocked(input, async () => {
+    // POO-304 (D5 + P3 review): the download grant is taken BEFORE anything
+    // on disk is created, and an oversized grant answers needs-confirm
+    // without writing a byte (the confirmation dialog owns the next move).
+    const grant = await input.fetchDownload()
+    if (
+      typeof grant.sizeBytes === 'number'
+      && grant.sizeBytes > PC_FETCH_CONFIRM_BYTES
+      && input.largeFileConfirmed !== true
+    ) {
+      return { status: 'needs-confirm' as const, sizeBytes: grant.sizeBytes }
+    }
+    const fetchBody = input.fetchBody ?? resolveFetchBody
+    const body = await fetchBody(grant.url)
+    return { kind: 'stream' as const, body }
+  })
+  if (placed.status === 'needs-confirm') return placed
+  if (placed.status === 'checksum_mismatch') {
+    throw new Error('The downloaded file does not match the version checksum')
+  }
+  if (placed.status !== 'saved') {
+    // 'same_file' is unreachable for the fetch flow — its source is a
+    // granted URL, never a local path. Fail closed so the union stays honest.
+    throw new Error('The fetch placement answered an impossible status')
+  }
+  return {
+    status: 'saved',
+    path: placed.path,
+    reused: placed.reused,
+    ...(placed.sizeBytes !== undefined ? { sizeBytes: placed.sizeBytes } : {}),
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* POO-385 — register an EXISTING local file as the project copy       */
+/* ------------------------------------------------------------------ */
+
+export interface RegisterProjectFileLocalCopyInput {
+  productSpaceId: string
+  projectId: string
+  /** 企业空间名 — from the trusted session context, never the renderer. */
+  spaceName: string
+  /**
+   * 项目名 — the caller derives it with {@link trustedProjectNameOf}; ''
+   * when no session bound to this pair carries one. A never-assigned project
+   * folder is NOT created from an empty name (防呆 below).
+   */
+  projectName: string
+  assetId: string
+  /** The server version this upload published. */
+  version: number
+  /** The asset's display name — contributes the file name only. */
+  fileName: string
+  /** The uploader's computed digest of the EXACT bytes at sourcePath. */
+  checksumSha256: string
+  /**
+   * POO-385 review F7: the published version's layer from the upload
+   * response (`confirmedAt != null → 'fact'`); 'material' when absent.
+   */
+  layer?: 'fact' | 'material'
+  /** Absolute local path the bytes stream from. */
+  sourcePath: string
+}
+
+export type RegisterProjectFileLocalCopyResult =
+  | { status: 'registered'; path: string; reused: boolean }
+  | {
+    status: 'skipped'
+    reason:
+    | 'source_unreadable'
+    | 'not_a_regular_file'
+    | 'checksum_mismatch'
+    | 'same_file'
+    | 'no_trusted_project_name'
+  }
+
+/**
+ * POO-385 (登记即复制): registers an EXISTING local file as the project's
+ * on-device copy — right after `pcUploadFile` / the chat transfer published
+ * it. The SAME placement discipline as a fetch: directory assignment,
+ * containment proof, version-based reuse judgment, `.part` temp write with
+ * a while-writing sha256 (which must equal the upload's digest or nothing
+ * is published), atomic rename, one registry write, one per-space lock —
+ * a concurrent fetch of the same space can never lose a record.
+ *
+ * The guards: absolute path; `lstat` regular file (a SYMLINK is refused);
+ * the source is never the registered destination itself (`same_file`); and
+ * 防呆 — a project whose folder was never assigned and whose name is not
+ * trusted skips (`no_trusted_project_name`), so the `project-xxxxxxxx`
+ * fallback name can never be pinned permanently by an upload.
+ *
+ * Unlike a fetch there is NO size gate (the bytes are already on this
+ * machine), and this function never fails an upload: validation-grade
+ * outcomes answer `skipped`, and unexpected disk failures THROW for the
+ * call sites to swallow (log only — 上传失败绝不因登记而失败).
+ */
+export async function registerProjectFileLocalCopy(
+  input: RegisterProjectFileLocalCopyInput,
+): Promise<RegisterProjectFileLocalCopyResult> {
+  if (!path.isAbsolute(input.sourcePath)) {
+    return { status: 'skipped', reason: 'source_unreadable' }
+  }
+  // lstat — a symlink (to anywhere) is not a regular file: the copy must be
+  // real bytes on this disk, never an alias the user could later repoint.
+  try {
+    const sourceLstat = await lstat(input.sourcePath)
+    if (!sourceLstat.isFile()) return { status: 'skipped', reason: 'not_a_regular_file' }
+  } catch {
+    return { status: 'skipped', reason: 'source_unreadable' }
+  }
+  let sourceRealPath: string
+  try {
+    sourceRealPath = await realpath(input.sourcePath)
+  } catch {
+    return { status: 'skipped', reason: 'source_unreadable' }
+  }
+  return withRegistryLock(input.productSpaceId, async () => {
+    // 目录名防呆: a project whose on-disk folder was never assigned must not
+    // be pinned forever by the `project-xxxxxxxx` id fallback — without a
+    // trusted project name there is nothing legitimate to assign from.
+    const registry = await readRegistry(input.productSpaceId)
+    if (!input.projectName.trim() && (registry.projects[input.projectId]?.folder ?? '') === '') {
+      return { status: 'skipped', reason: 'no_trusted_project_name' }
+    }
+    const placed = await placeProjectFileLocked(
+      input,
+      async () => {
+        // The bytes are already on this machine — no size gate, no grant.
+        const { createReadStream } = await import('node:fs')
+        return {
+          kind: 'stream' as const,
+          body: Readable.toWeb(createReadStream(input.sourcePath)) as unknown as ReadableStream<Uint8Array>,
+        }
+      },
+      sourceRealPath,
+    )
+    switch (placed.status) {
+      case 'saved':
+        return { status: 'registered', path: placed.path, reused: placed.reused }
+      case 'checksum_mismatch':
+        return { status: 'skipped', reason: 'checksum_mismatch' }
+      case 'same_file':
+        return { status: 'skipped', reason: 'same_file' }
+      case 'needs-confirm':
+        // Unreachable — the register byte source has no size gate. Narrowed
+        // defensively so the union stays honest.
+        return { status: 'skipped', reason: 'source_unreadable' }
+    }
+  })
+}
+
+/**
+ * POO-385: the trusted project name for one (productSpaceId, projectId) —
+ * the FIRST non-blank `projectContext.name` among the session manager's
+ * sessions bound to that pair. '' when none carries one (the register flow
+ * then refuses to assign a never-named folder — see 防呆 above). Reads the
+ * session list defensively so test doubles without it stay harmless.
+ */
+export function trustedProjectNameOf(
+  deps: { sessionManager?: { getSessions?: () => unknown } },
+  productSpaceId: string,
+  projectId: string,
+): string {
+  const sessions = (deps.sessionManager?.getSessions?.() ?? []) as Array<{
+    productSpaceId?: string
+    projectId?: string
+    projectContext?: { name?: string }
+  }>
+  for (const session of sessions) {
+    if (session.productSpaceId !== productSpaceId || session.projectId !== projectId) continue
+    const name = session.projectContext?.name?.trim() ?? ''
+    if (name) return name
+  }
+  return ''
 }
 
 /**
@@ -605,7 +926,7 @@ export async function lookupProjectFileLocal(
   productSpaceId: string,
   projectId: string,
   assetId: string,
-): Promise<{ path: string; version: number } | null> {
+): Promise<{ path: string; version: number; name: string; layer: 'fact' | 'material' } | null> {
   const registry = await readRegistry(productSpaceId)
   const record = registry.projects[projectId]?.files[assetId]
   if (!record || typeof record.path !== 'string' || record.path.length === 0) return null
@@ -617,7 +938,15 @@ export async function lookupProjectFileLocal(
     if (!realPath.startsWith(rootWithSep)) return null
     const fileStat = await stat(realPath)
     if (!fileStat.isFile()) return null
-    return { path: realPath, version: record.version }
+    return {
+      path: realPath,
+      version: record.version,
+      // F7: the registry name/layer when the record carries them; a pre-F7
+      // record degrades to the on-disk basename / 'material' — exactly the
+      // pre-F7 answer, so old registries stay honest until rewritten.
+      name: record.name ?? path.basename(realPath),
+      layer: record.layer ?? 'material',
+    }
   } catch {
     return null
   }

@@ -249,6 +249,11 @@ describe('pc gate — manifest sweep over the personal space (POO-269 D7 review 
         sizeBytes: 3,
         checksumSha256: hex32 + hex32,
       },
+      // POO-385 upload engine: the prepare pass streams a LOCAL file (the
+      // sample below is a missing path → the honest pc_file_unreadable
+      // answer); cancel is token-only.
+      [RPC_CHANNELS.projectContext.PREPARE_UPLOAD]: { filePath: '/tmp/personal-upload.txt' },
+      [RPC_CHANNELS.projectContext.CANCEL_UPLOAD]: { uploadToken: 'tok-personal-1' },
       [RPC_CHANNELS.projectContext.UPDATE_ASSET]: { assetId: 'asset-1', input: { expectedRevision: 1, name: 'renamed.txt' } },
       [RPC_CHANNELS.projectContext.SET_CONFIRMED]: { assetId: 'asset-1', input: { expectedVersion: 1, confirmed: true } },
       [RPC_CHANNELS.projectContext.SET_PINNED]: { assetId: 'asset-1', input: { pinned: true } },
@@ -290,8 +295,10 @@ describe('pc gate — manifest sweep over the personal space (POO-269 D7 review 
 
     // POO-332（2026-12-11）把 chatTransfer 的 cancel / retry 两个控制通道挂进本模块
     // （外加应用提问链路的 upload_confirm / file_conflict 两个提问通道），钉数随之
-    // 34 → 36；钉数的作用就是逼着改动 consciously 更新（本次连载荷样例一并补齐）。
-    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(36)
+    // 34 → 36；POO-385（2026-12-15）把上传引擎的 prepare / cancel 两个通道挂进本
+    // 模块，钉数随之 36 → 38。钉数的作用就是逼着改动 consciously 更新（本次连载
+    // 荷样例一并补齐）。
+    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(38)
     for (const channel of PROJECT_CONTEXT_HANDLED_CHANNELS) {
       expect(`missing payload for ${channel}: ${payloads[channel] === undefined}`).toBe(`missing payload for ${channel}: false`)
     }
@@ -301,7 +308,11 @@ describe('pc gate — manifest sweep over the personal space (POO-269 D7 review 
       // STAGE_CLEANUP's strict schema carries ONLY the batchId — no scope keys.
       // POO-332 的 chatTransfer 控制通道同理：载荷只有 sessionId + transferId（strict），
       // 作用域护栏在处理器里按 session 解析，不收 scope 键。
+      // POO-385 的上传引擎两通道同理：载荷只有 filePath / uploadToken（strict），
+      // 纯本地文件通道，不收 scope 键。
       const scopedInput = channel === RPC_CHANNELS.projectContext.STAGE_CLEANUP
+        || channel === RPC_CHANNELS.projectContext.PREPARE_UPLOAD
+        || channel === RPC_CHANNELS.projectContext.CANCEL_UPLOAD
         || channel === RPC_CHANNELS.chatTransfer.CANCEL
         || channel === RPC_CHANNELS.chatTransfer.RETRY
         ? { ...payloads[channel]! }

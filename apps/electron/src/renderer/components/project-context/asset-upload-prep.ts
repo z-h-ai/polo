@@ -1,26 +1,29 @@
-import { IncrementalSha256 } from '../../../shared/sha256'
 import { mimeFromName } from '@polo-ai/shared/protocol'
 
 /**
  * Local file preparation for the project-context upload RPC (POO-196).
  *
- * The renderer hands the upload a LOCAL PATH (never a transfer URL — the
- * trusted side streams the bytes). Before the RPC can fire, this module:
- * reads the file once, measures it, derives a display mime from the
- * extension and computes the SHA-256 integrity digest the contract requires.
+ * The renderer hands the upload a LOCAL PATH (never a transfer URL). Before
+ * the RPC can fire, this module measures the file, derives a display mime
+ * from the extension and obtains the SHA-256 integrity digest the contract
+ * requires.
  *
- * POO-373: the extension→mime table now lives in shared protocol
- * (`@polo-ai/shared/protocol`) as the single source — the chat-transfer tool
- * path derives the same mime server-side. `mimeFromName` is re-exported
- * here unchanged so UI callers keep their import shape.
+ * POO-385: the size + digest come from ONE streamed pass in the MAIN process
+ * (`pc:prepareUpload` → `streamFileSizeAndSha256`, 1 MiB chunks) — the
+ * renderer no longer whole-reads the file (`readFileBinary` is gone from
+ * this path: a 200 MB pick no longer doubles into renderer memory, and the
+ * hashing scales with the main process's streamed reader). The
+ * server-advertised `maxUploadBytes` ceiling is STILL judged HERE (超限判定
+ * 留在渲染层): an oversized pick fails locally with actionable copy instead
+ * of a wire rejection.
  *
- * Implementation note (chunking): the renderer-facing electronAPI exposes
- * only a whole-file `readFileBinary` — there is no chunked read RPC — so the
- * read cannot be split today. The exposure is bounded instead: the caller
- * gates on the server-advertised `limits.maxUploadBytes` BEFORE reading, and
- * a read that still comes back oversized is refused without ever reaching
- * the wire. If a ranged read API lands later, this is the one module to
- * swap for chunked hashing (IncrementalSha256 already supports it).
+ * `mimeFromName` stays the single mime source (`@polo-ai/shared/protocol`);
+ * the main process derives the same mime for its own answer — the renderer's
+ * value keeps feeding the UI unchanged.
+ *
+ * The prep also mints the upload's control token (`uploadToken`) and
+ * registers it main-process side, so the later `pcUploadFile({ uploadToken })`
+ * carries progress events and is cancellable (`pc:cancelUpload`).
  */
 
 export type AssetUploadPrepFailure =
@@ -44,8 +47,6 @@ export class AssetUploadPrepError extends Error {
   }
 }
 
-const SHA256_CHUNK_BYTES = 1024 * 1024
-
 export { mimeFromName }
 
 export function basenameOfPath(filePath: string): string {
@@ -61,19 +62,34 @@ export interface PreparedAssetUpload {
   mime: string
   /** Lowercase hex SHA-256 of the file bytes (contract `checksumSha256`). */
   digestSha256: string
+  /**
+   * POO-385: the control token minted for THIS upload — pass it on the
+   * `pcUploadFile` input to get progress events and cancellation. Present
+   * only when the main process confirmed the registration.
+   */
+  uploadToken?: string
 }
 
-/** The two observable prep stages (staged-feedback UX): the whole-file read,
- * then the integrity digest. `pcUploadFile` has no progress events (a single
- * request/response RPC), so these renderer-side stages are what the user gets. */
+/** The two observable prep stages (staged-feedback UX): the main process's
+ * streamed size+digest pass, then the limit judgment. `pcUploadFile` streams
+ * its own progress events through `pc:uploadProgress` (POO-385), so these
+ * stages keep telling the user WHICH step is running while the engine works. */
 export type AssetUploadPrepPhase = 'reading' | 'verifying'
 
+/** A uuid-shaped control token, tolerating an environment without
+ * `crypto.randomUUID` (the tests' happy-dom registry). */
+function newUploadToken(): string {
+  const c = globalThis.crypto as { randomUUID?: () => string } | undefined
+  if (typeof c?.randomUUID === 'function') return c.randomUUID()
+  return `tok-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
 /**
- * Reads the picked file once and derives everything the upload RPC needs.
- * `maxBytes` is the server-advertised limit — enforced here so an oversized
- * pick fails locally with actionable copy instead of a wire rejection.
- * `onPhase` reports the stage transition (read → digest) so slow files show
- * WHICH step is running instead of one frozen 「正在读取」 line.
+ * Prepares what the upload RPC needs: PATH, size, mime, integrity digest
+ * (all measured in the MAIN process now) and the control token. `maxBytes`
+ * is the server-advertised limit — enforced here so an oversized pick fails
+ * locally with actionable copy instead of a wire rejection. `onPhase`
+ * reports the stage transition so slow files show WHICH step is running.
  */
 export async function prepareAssetUploadFile(
   filePath: string,
@@ -81,34 +97,36 @@ export async function prepareAssetUploadFile(
   options: { signal?: AbortSignal; onPhase?: (phase: AssetUploadPrepPhase) => void } = {},
 ): Promise<PreparedAssetUpload> {
   options.onPhase?.('reading')
-  let bytes: Uint8Array
+  const uploadToken = newUploadToken()
+  let prepared: { sizeBytes: number; mime: string; checksumSha256: string }
   try {
-    bytes = await window.electronAPI.readFileBinary(filePath)
+    prepared = await window.electronAPI.pcPrepareUpload({ filePath, uploadToken })
   } catch (cause) {
     throw new AssetUploadPrepError('read_failed', cause)
   }
-  if (options.signal?.aborted) throw new AssetUploadPrepError('read_failed')
-  if (bytes.byteLength <= 0 || bytes.byteLength > maxBytes) {
+  if (options.signal?.aborted) {
+    void window.electronAPI.pcCancelUpload({ uploadToken }).catch(() => {})
+    throw new AssetUploadPrepError('read_failed')
+  }
+  if (prepared.sizeBytes <= 0 || prepared.sizeBytes > maxBytes) {
+    // The measured size is final — the ceiling judgment stays the
+    // renderer's, with the same interpolated limit copy as before. The
+    // prepared control is dropped best-effort so nothing lingers
+    // main-process side for a file that will never upload.
+    void window.electronAPI.pcCancelUpload({ uploadToken }).catch(() => {})
     throw new AssetUploadPrepError('too_large', undefined, maxBytes)
   }
 
-  // Incremental SHA-256 over fixed chunks: identical digest to a one-shot
-  // crypto.subtle.digest, but the hashing stays cancellable and never
-  // doubles the file's memory footprint.
   options.onPhase?.('verifying')
-  const hash = new IncrementalSha256()
-  for (let offset = 0; offset < bytes.byteLength; offset += SHA256_CHUNK_BYTES) {
-    if (options.signal?.aborted) throw new AssetUploadPrepError('read_failed')
-    hash.update(bytes.subarray(offset, Math.min(bytes.byteLength, offset + SHA256_CHUNK_BYTES)))
-  }
 
   const name = basenameOfPath(filePath)
   return {
     filePath,
     name,
-    sizeBytes: bytes.byteLength,
+    sizeBytes: prepared.sizeBytes,
     mime: mimeFromName(name),
-    digestSha256: hash.digestHex(),
+    digestSha256: prepared.checksumSha256,
+    uploadToken,
   }
 }
 

@@ -176,6 +176,22 @@ describe('ProjectPromptsPage — 导航列表', () => {
     fireEvent.click(screen.getByTestId('project-prompts-retry'))
     expect(retried).toBe(true)
   })
+
+  // POO-397 规则 08 (PICK-07) — the page row's long-description clamp is a
+  // REAL two-line clamp. happy-dom cannot resolve computed
+  // `-webkit-line-clamp` (no build-CSS cascade), so the behavioral
+  // equivalent is: the clamp utility present + NO display utility riding the
+  // same className (the built CSS orders `.block` AFTER `.line-clamp-2`, so
+  // `line-clamp-2 block` cancelled its own display and clamped nothing).
+  it('long description clamps at two lines: line-clamp-2 with no display-utility conflict', async () => {
+    await renderPage()
+    const row = screen.getAllByTestId('project-prompts-row')[0]!
+    const desc = row.querySelector('.line-clamp-2')
+    expect(desc).toBeTruthy()
+    expect(desc!.className).toBe('mt-0.5 line-clamp-2 text-[13px] leading-[1.4] text-foreground/50')
+    expect(desc!.className).toMatch(/(^|\s)line-clamp-2(\s|$)/)
+    expect(desc!.className).not.toMatch(/(^|\s)(block|flex|grid|inline|inline-block|inline-flex|inline-grid)(\s|$)/)
+  })
 })
 
 describe('ProjectPromptDetailPage — 详情', () => {

@@ -491,6 +491,13 @@ export const RPC_CHANNELS = {
     LIST_ASSETS: 'pc:listAssets',
     GET_ASSET: 'pc:getAsset',
     UPLOAD_FILE: 'pc:uploadFile',
+    // POO-385: the unified upload engine — one streamed size+sha256 pass in
+    // the MAIN process (prepare), throttled PUT progress events, and a
+    // cancel that aborts the in-flight byte stream. LOCAL_ONLY like the
+    // rest of the pc block.
+    PREPARE_UPLOAD: 'pc:prepareUpload',
+    UPLOAD_PROGRESS: 'pc:uploadProgress',
+    CANCEL_UPLOAD: 'pc:cancelUpload',
     UPDATE_ASSET: 'pc:updateAsset',
     SET_CONFIRMED: 'pc:setConfirmed',
     SET_PINNED: 'pc:setPinned',

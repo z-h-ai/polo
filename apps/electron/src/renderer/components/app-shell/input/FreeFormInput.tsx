@@ -1428,6 +1428,25 @@ export function FreeFormInput({
     return () => observer.disconnect()
   }, [onHeightChange])
 
+  // POO-397 规则 01: the composer container's live width feeds the 等宽
+  // panels (the 「+」 second layer and the `$` panel). ResizeObserver on the
+  // container root; the state starts UNDEFINED and the panels clamp with a
+  // safe default (480) when unknown — markup/happy-dom environments without
+  // layout never produce a width (and a 0-width observation is ignored).
+  const [composerWidth, setComposerWidth] = React.useState<number | undefined>(undefined)
+  React.useEffect(() => {
+    const el = containerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const width = entry.contentRect.width
+        if (Number.isFinite(width) && width > 0) setComposerWidth(width)
+      }
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
   // In compact mode, immediately report collapsed height when the input is
   // collapsed during processing. This ensures smooth animation timing.
   // When the user expands (or processing ends), the ResizeObserver takes
@@ -1997,6 +2016,34 @@ export function FreeFormInput({
     }, 0)
   }, [inlineSlash, syncToParent])
 
+  // POO-397 U4: the `$` panel's PROMPT pick — POO-305 D3 semantics over the
+  // `$` trigger family. This is deliberately NOT
+  // handleInlineSlashPromptSelect: that path strips a `/` token, which would
+  // strip the wrong range here. 复查 F2: the strip range comes from the
+  // HOOK's stored trigger/caret snapshot (stripActiveTrigger — the same
+  // discipline as the `/` path's slashStart strip): re-matching the LIVE
+  // caret turned "no hit" into "strip everything before the caret" and ate
+  // the draft (帮我整理 $周报 → 「帮我整理 」丢失). With no active trigger
+  // NOTHING is stripped — the remainder is the whole current body. F5: the
+  // remainder is trim()ed (the `/` path's semantics; a trailing newline
+  // going with it is accepted). Final body = `/名称 ` + remainder, caret
+  // right after the invocation — the same close-out shape as
+  // handleInlineSkillSelect.
+  const handleInlineSkillPromptSelect = React.useCallback((name: string) => {
+    const stripped = inlineSkill.stripActiveTrigger()
+    const currentBody = richInputRef.current?.value ?? input
+    const remainder = (stripped ? stripped.value : currentBody).trim()
+    const invocation = formatPromptInvocation(name)
+    const nextValue = `${invocation}${remainder}`
+    setInput(nextValue)
+    syncToParent(nextValue)
+    const caret = invocation.length
+    setTimeout(() => {
+      richInputRef.current?.focus()
+      richInputRef.current?.setSelectionRange(caret, caret)
+    }, 0)
+  }, [inlineSkill, input, syncToParent, richInputRef])
+
   // Handle inline slash folder selection (inserts a directory badge)
   const handleInlineSlashFolderSelect = React.useCallback((path: string) => {
     const newValue = inlineSlash.handleSelectFolder(path)
@@ -2176,7 +2223,10 @@ export function FreeFormInput({
         />
 
         {/* POO-306 D5: the inline `$` skill panel (project composer only —
-            the panel renders only when its hook opened it). */}
+            the panel renders only when its hook opened it). POO-397 U4: the
+            panel is the tabbed big panel — the prompts directory lights the
+            常用提示词 tab, and a prompt pick goes through the `$`-aware
+            insertion (NOT the `/` strip path below). */}
         <InlineSkillMention
           open={inlineSkill.isOpen}
           onOpenChange={(open) => !open && inlineSkill.close()}
@@ -2184,7 +2234,17 @@ export function FreeFormInput({
           filter={inlineSkill.filter}
           position={inlineSkill.position}
           onSelect={handleInlineSkillSelect}
-          onOpenProjectSkills={onOpenProjectSkills}
+          // 复查 F4: the panel's own footer rows do NOT close it — the host
+          // closes the `$` panel BEFORE acting, the same beat the 「+」 host
+          // uses (otherwise the project-skills page / create flow opens
+          // under a still-floating panel).
+          onOpenProjectSkills={() => { inlineSkill.close(); onOpenProjectSkills?.() }}
+          promptTemplates={plusPromptTemplates}
+          onPickPromptName={handleInlineSkillPromptSelect}
+          onCreatePrompt={onCreatePrompt
+            ? () => { inlineSkill.close(); onCreatePrompt?.() }
+            : undefined}
+          composerWidth={composerWidth}
         />
 
         {/* POO-306 D1: the 「+」 two-level menu (desktop float) and its
@@ -2194,6 +2254,8 @@ export function FreeFormInput({
           open={plusMenuOpen && !compactMode}
           onOpenChange={(open) => { if (!open) closeComposerPlus(); else setPlusMenuOpen(true) }}
           anchorRef={plusButtonRef}
+          // POO-397 规则 01: the second layer is composer-equal-width.
+          composerWidth={composerWidth}
           // D1 (复查 P3 小项): ← collapses the second layer; focus must go
           // back to the composer, not fall to body.
           onRequestComposerFocus={() => richInputRef.current?.focus()}
