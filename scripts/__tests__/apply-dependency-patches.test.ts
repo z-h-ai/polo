@@ -53,6 +53,8 @@ const FIXTURE_PATCHED = 'const external = target; HOST_CALLBACK(external) // pat
 const ARCHIVED_PATCH_SHA256: Record<string, string> = {
   'patches/@aiden0z__pptx-renderer@1.2.4.patch': 'e1a90a724324c45a2cc90cf84d1ae1f35755b8fc9438a208d610960bd0d5f65a',
   'patches/@extend-ai__react-xlsx@0.16.0.patch': 'b2fc5fcfa1aab1271d20fd539d2a367f06aac08a191425885cf8f1125b7c6bc8',
+  'patches/@mariozechner__pi-coding-agent@0.73.1.patch':
+    '8bfea7fd367aab48a342cee0c6e36c82087defee89d706a9817d53a8ee63c7cd',
 }
 
 describe('apply-dependency-patches', () => {
@@ -62,6 +64,42 @@ describe('apply-dependency-patches', () => {
       expect(existsSync(patchPath)).toBe(true)
       expect(createHash('sha256').update(readFileSync(patchPath)).digest('hex')).toBe(sha256)
     }
+  })
+
+  it('POO-399 patch touches exactly the three image files, in dictionary order', () => {
+    const patch = readFileSync(
+      join(REPO_ROOT, 'patches/@mariozechner__pi-coding-agent@0.73.1.patch'),
+      'utf8',
+    )
+    // One atomic patch for the three coordinated upstream changes (read tool
+    // imports the probe export; splitting them could leave a half-applied
+    // middle state that imports a missing export).
+    const paths = [...patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)].map((match) => match[1])
+    expect(paths).toHaveLength(3)
+    expect(paths).toEqual([
+      'dist/core/tools/read.js',
+      'dist/utils/image-resize.js',
+      'dist/utils/photon.js',
+    ])
+    // Patch files must keep their LF bytes (.gitattributes: `patches/*.patch -text`).
+    expect(patch).not.toContain('\r')
+  })
+
+  it('POO-399 patch reverse-applies onto the installed package (patch ⇄ files in sync)', () => {
+    const target = PATCH_TARGETS.find((entry) => entry.packageName === '@mariozechner/pi-coding-agent')
+    expect(target).toBeDefined()
+    const packageDir = findPackageDir(REPO_ROOT, target!.packageName)
+    expect(packageDir).not.toBeNull()
+    // The installed files carry the patched state; reversing the patch must
+    // succeed against exactly that state — drift on either side breaks it.
+    const directory = `--directory=${packageDir!.slice(REPO_ROOT.length + 1).replaceAll('\\', '/')}`
+    execFileSync('git', [
+      'apply',
+      '--check',
+      '--reverse',
+      directory,
+      join(REPO_ROOT, target!.patchFile),
+    ], { cwd: REPO_ROOT, stdio: 'pipe' })
   })
 
   it('finds both pinned packages under the hoisted root node_modules', () => {
