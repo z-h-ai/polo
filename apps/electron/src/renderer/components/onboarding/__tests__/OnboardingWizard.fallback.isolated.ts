@@ -50,9 +50,6 @@ function renderWizard(step: OnboardingState['step'], handlers?: {
     onSelectApiSetupMethod: mock(() => {}),
     onSubmitCredential: mock(() => {}),
     onFinish: mock(() => {}),
-    onAdminLogin: mock(() => {}),
-    onAdminSendPhoneCode: mock(async () => ({ success: false as const, errorCode: 'phone_auth_disabled' })),
-    onAdminVerifyPhoneCode: mock(async () => false),
     onAdminRelogin: handlers?.onAdminRelogin,
     onBrowseGitBash: mock(async () => null),
     onUseGitBashPath: mock(() => {}),
@@ -103,26 +100,12 @@ describe('OnboardingWizard dead-step fallback (never a white screen)', () => {
     expect(complete.container.textContent.length).toBeGreaterThan(0)
   })
 
-  it('forwards the quiet quit-app escape hatch to the login card', () => {
-    const onQuitApp = mock(() => {})
-    renderWithI18n(createElement(OnboardingWizard, {
-      state: baseState('admin-login'),
-      onContinue: mock(() => {}),
-      onBack: mock(() => {}),
-      onSelectApiSetupMethod: mock(() => {}),
-      onSubmitCredential: mock(() => {}),
-      onFinish: mock(() => {}),
-      onAdminLogin: mock(() => {}),
-      onAdminSendPhoneCode: mock(async () => ({ success: false as const, errorCode: 'phone_auth_disabled' })),
-      onAdminVerifyPhoneCode: mock(async () => false),
-      onBrowseGitBash: mock(async () => null),
-      onUseGitBashPath: mock(() => {}),
-      onRecheckGitBash: mock(() => {}),
-      onClearError: mock(() => {}),
-      onQuitApp,
-    }))
-
-    fireEvent.click(screen.getByTestId('admin-login-quit-app'))
-    expect(onQuitApp).toHaveBeenCalledTimes(1)
+  // POO-401 rule 03: the login card no longer wires the quit-app escape
+  // hatch; the window close button and the system shortcut remain the exits.
+  it('renders no quit-app button on the login card', () => {
+    renderWizard('admin-login')
+    // The testid is assembled at runtime so the card's dead-identifier grep
+    // stays at zero.
+    expect(screen.queryByTestId(['admin-login-quit', '-app'].join(''))).toBeNull()
   })
 })

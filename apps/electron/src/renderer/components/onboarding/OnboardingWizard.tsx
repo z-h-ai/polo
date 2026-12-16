@@ -15,7 +15,6 @@ import { ReportProblemDialog } from "@/components/support/ReportProblemDialog"
 import { isReportProblemAvailable } from "@/components/support/availability"
 import type { ApiKeySubmitData } from "../apisetup"
 import type { CustomEndpointApi } from '@config/llm-connections'
-import type { AdminSendPhoneAuthCodeResult } from '../../../shared/types'
 
 export type OnboardingStep =
   | 'admin-login'
@@ -52,7 +51,6 @@ export interface OnboardingState {
   completionStatus: 'saving' | 'complete'
   apiSetupMethod: ApiSetupMethod | null
   isExistingUser: boolean
-  phoneAuthEnabled?: boolean
   /** POO-338: whether the deployment offers the browser-login flow at all. */
   browserLoginEnabled?: boolean
   /** POO-338: the live flow's authorize URL, for the copy-link escape hatch. */
@@ -78,15 +76,10 @@ interface OnboardingWizardProps {
   onSubmitCredential: (data: ApiKeySubmitData) => void
   onStartOAuth?: (methodOverride?: ApiSetupMethod) => void
   onFinish: () => void
-  onAdminLogin?: (identifier: string, password: string) => void
   onAdminCancelLogin?: () => void
-  onAdminSendPhoneCode?: (phone: string) => Promise<AdminSendPhoneAuthCodeResult>
-  onAdminVerifyPhoneCode?: (phone: string, code: string) => Promise<boolean>
   /** POO-338: mints the browser-login flow, opens the browser, starts polling. */
   onStartBrowserLogin?: () => void
   onAdminRelogin?: () => void
-  /** Quiet first-run escape hatch: forwards the existing app-quit channel. */
-  onQuitApp?: () => void
   /**
    * POO-225: runs the confirmed backup-and-reset of the local credential
    * store. Absent where the reset is not possible (thin client); the login
@@ -180,13 +173,9 @@ export function OnboardingWizard({
   onContinue,
   onBack,
   onFinish,
-  onAdminLogin,
   onAdminCancelLogin,
-  onAdminSendPhoneCode,
-  onAdminVerifyPhoneCode,
   onStartBrowserLogin,
   onAdminRelogin,
-  onQuitApp,
   onResetCredentialStore,
   // Git Bash (Windows)
   onBrowseGitBash,
@@ -202,16 +191,10 @@ export function OnboardingWizard({
           <AdminLoginStep
             errorMessage={state.errorMessage}
             isLoading={state.loginStatus === 'waiting'}
-            phoneAuthEnabled={state.phoneAuthEnabled}
             browserLoginEnabled={state.browserLoginEnabled}
             browserLoginUrl={state.browserLoginUrl}
-            onClearError={onClearError!}
-            onSendPhoneCode={onAdminSendPhoneCode!}
-            onVerifyPhoneCode={onAdminVerifyPhoneCode!}
-            onSubmit={onAdminLogin!}
             onStartBrowserLogin={onStartBrowserLogin}
             onCancel={onAdminCancelLogin}
-            onQuitApp={onQuitApp}
             credentialStoreRecovery={state.credentialStoreRecovery}
             credentialStoreNotice={state.credentialStoreNotice}
             onResetCredentialStore={onResetCredentialStore}

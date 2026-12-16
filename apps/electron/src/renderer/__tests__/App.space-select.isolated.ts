@@ -256,11 +256,6 @@ const electronApiExplicit: Record<string, unknown> = {
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false }),
-  adminGetPhoneAuthChallengeConfig: async () => ({ success: true }),
-  adminAcquirePhoneAuthChallenge: async () => ({ success: true, challengeToken: 'unit-issued-token' }),
-  adminSendPhoneAuthCode: mock(async () => ({ success: true, accepted: true, expiresIn: 300, resendAfter: 60 })),
-  adminLogin: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER } }),
-  adminVerifyPhoneAuthCode: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER, isNewUser: true } }),
   productSpaceRevokeActiveContext: async () => ({ success: true }),
   // ClientHomeRouter mounts useCircleReturn; its B1 bridge probe reads these
   // properties off window.electronAPI. Declare the slice so the fail-fast
@@ -442,7 +437,6 @@ beforeEach(async () => {
   productSpaceState.requestSwitch.mockImplementation(async () => {})
   productSpaceState.confirmStopAndSwitch.mockReset()
   productSpaceState.confirmStopAndSwitch.mockImplementation(async () => {})
-  ;(electronApiExplicit.adminLogin as ReturnType<typeof mock>).mockClear()
   ;(electronApiExplicit.adminSyncConnections as ReturnType<typeof mock>).mockReset()
   ;(electronApiExplicit.adminSyncConnections as ReturnType<typeof mock>).mockImplementation(async () => ({ success: true }))
   ;(electronApiExplicit.listLlmConnectionsWithStatus as ReturnType<typeof mock>).mockReset()
@@ -465,13 +459,6 @@ afterEach(() => {
 function assertHome() {
   expect(screen.getByTestId('home-quick-access-section')).toBeTruthy()
   expect(screen.queryByTestId('product-space-select-screen')).toBeNull()
-}
-
-async function passwordLogin() {
-  await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
-  fireEvent.change(screen.getByLabelText('手机号或用户名'), { target: { value: 'unit-user' } })
-  fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'unit-password' } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '继续' })) })
 }
 
 function selectItems() {
@@ -762,7 +749,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     renderAppTree()
     await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
     await act(async () => { fireEvent.click(screen.getByTestId('product-space-select-logout')) })
-    await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     // POO-313：登出走保记忆的 teardown（resetAccountState），不清空间记忆
     expect(productSpaceState.resetAccountState).toHaveBeenCalledTimes(1)
     expect(productSpaceState.clearAccount).not.toHaveBeenCalled()
@@ -777,7 +764,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
     // 生产接线：onAdminReauthRequired 订阅直达 handleAdminAuthFailure（同 epoch 用例的触发方式）。
     await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
-    await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     // 与登出同一条保记忆 teardown：会话结束、记忆保留，clearAccount 不参与。
     expect(productSpaceState.resetAccountState).toHaveBeenCalledTimes(1)
     expect(productSpaceState.resetAccountState).toHaveBeenCalledWith(FIXTURE_ACCOUNT_ID)
@@ -816,7 +803,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     })
     expect(productSpaceState.requestSwitch).toHaveBeenCalledTimes(1)
     await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
-    await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     // 晚到的事务完成（fixture 提交 active + 清 pending）不得把过期会话送进 Home
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     expect(screen.queryByTestId('home-quick-access-section')).toBeNull()
@@ -883,7 +870,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     expect(screen.getByTestId('home-quick-access-section')).toBeTruthy()
-    expect(screen.queryByLabelText('手机号或用户名')).toBeNull()
+    expect(screen.queryByTestId('admin-browser-login-start')).toBeNull()
     // 丢弃的回执不得再触发连接列表刷新
     expect(refresh).toHaveBeenCalledTimes(1)
   })
@@ -970,7 +957,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     await act(async () => { publishSpaceCommitted(ENTERPRISE_ID) })
     // 同步在飞时会话失效（auth 失败 → resetAccountScopedClientState）
     await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
-    await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     await act(async () => {
       releaseStale({ success: true })
       await staleReceipt
@@ -978,7 +965,7 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     // 成功回执属于已结束的会话：不得刷新列表、不得改变登录页状态
     expect(refresh).not.toHaveBeenCalled()
-    expect(screen.getByLabelText('手机号或用户名')).toBeTruthy()
+    expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy()
   })
 
   it('POO-144 r2：异账号的空间提交事件被忽略，不触发 scoped 同步（同通道匹配事件对照可触发）', async () => {

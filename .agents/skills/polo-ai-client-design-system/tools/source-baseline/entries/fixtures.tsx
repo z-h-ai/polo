@@ -568,9 +568,3 @@ export function installBaselineApiFixtures(api: Record<string, unknown>) {
   }
 }
 
-export const adminLoginHandlers = {
-  onClearError: () => {},
-  onSendPhoneCode: (_phone: string) => Promise.resolve({ success: true } as never),
-  onVerifyPhoneCode: () => Promise.resolve(true),
-  onSubmit: () => {},
-}

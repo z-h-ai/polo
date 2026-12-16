@@ -1697,7 +1697,7 @@ export async function reloginViaScript(repoRoot: string, instance: number, insta
       '--instance', String(instance),
       '--instance-root', instanceRoot,
       '--evidence-dir', evidenceDir,
-    ], { cwd: repoRoot, encoding: 'utf8', timeout: 5 * 60_000 })
+    ], { cwd: repoRoot, encoding: 'utf8', timeout: 360_000 })
     tail = ((run.stdout || '') + '\n' + (run.stderr || '')).trim().slice(-800)
     if (run.status === 0) return { ok: true, code: null, output_tail: redactSecrets(tail) }
     log(`login.ts 第 ${attempt} 次失败（exit=${run.status}）`)

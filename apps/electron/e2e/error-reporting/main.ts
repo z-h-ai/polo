@@ -67,6 +67,9 @@ import { registerShellBridge } from '../../src/main/shell-bridge'
 import type { HandlerDeps } from '../../src/main/handlers/handler-deps'
 import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, shutdownDiagEvents } from '../../src/main/diag-events'
 import { initErrorReporting, isErrorReportingEnabled, startErrorReportingForwarding } from '../../src/main/error-reporting'
+// The mirror sink's idle flush cadence (exported for the flush-ordering wait
+// below, so the harness reads the real constant instead of a copy).
+import { ERROR_EVENT_SINK_FLUSH_INTERVAL_MS } from '../../src/main/error-event-sink'
 
 const preloadPath = process.argv[2]
 const rendererHtmlPath = process.argv[3]
@@ -94,9 +97,6 @@ const MAIN_UNCAUGHT_SECRET = 'Hunter2MainSecret'
 const RENDERER_UNCAUGHT_SECRET = 'Hunter2RendererSecret'
 const TOGGLE_OFF_SECRET = 'Hunter2ToggleSecret'
 const FAKE_VERIFICATION_CODE = '739104'
-const LOGIN_IDENTIFIER = 'error-reporting-e2e'
-const LOGIN_WRONG_PASSWORD = 'error-reporting-wrong-password'
-const LOGIN_PASSWORD = 'error-reporting-password'
 /**
  * POO-227 P1: one `console.error` line with a labeled token, a labeled
  * password, an unlabeled JWT shape and a mobile number. Its message, its
@@ -106,7 +106,9 @@ const LOGIN_PASSWORD = 'error-reporting-password'
 const CONSOLE_MARKER = 'e2e console marker'
 const CONSOLE_LINE = `${CONSOLE_MARKER} token=e2e-fake-token-0123456789abcdef password=hunter2-console eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJlMmUtZmFrZSJ9.c2lnbmF0dXJlLWZha2U call 13900000000`
 /** Fragments of the shipped zh-Hans copy the login page shows (pinned by the renderer, POO-41). */
-const COPY = { invalidCredentials: '用户名或密码错误' }
+// POO-401: a refused sign-in is a poll 401 — the retry budget runs out and
+// the error area shows the generic copy carrying the code.
+const COPY = { invalidCredentials: 'invalid_credentials' }
 /**
  * POO-227 (third round): a refused attempt for another account while this
  * one is still signed in. Written in the login handler's own record order
@@ -284,19 +286,6 @@ async function waitForGone(selector: string): Promise<void> {
   await waitFor(`${selector} to disappear`, () => evaluate<boolean>(`!document.querySelector(${JSON.stringify(selector)})`))
 }
 
-async function setValue(selector: string, value: string): Promise<void> {
-  await evaluate(`
-    (() => {
-      const element = document.querySelector(${JSON.stringify(selector)});
-      if (!(element instanceof HTMLInputElement)) throw new Error('Field not found');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(element, ${JSON.stringify(value)});
-      element.dispatchEvent(new Event('input', { bubbles: true }));
-      element.dispatchEvent(new Event('change', { bubbles: true }));
-    })()
-  `)
-}
-
 async function click(selector: string): Promise<void> {
   await evaluate(`
     (() => {
@@ -304,16 +293,6 @@ async function click(selector: string): Promise<void> {
       if (!(element instanceof HTMLElement)) throw new Error('Element not found: ' + ${JSON.stringify(selector)});
       element.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
       element.click();
-    })()
-  `)
-}
-
-async function submit(selector: string): Promise<void> {
-  await evaluate(`
-    (() => {
-      const element = document.querySelector(${JSON.stringify(selector)});
-      if (!(element instanceof HTMLFormElement)) throw new Error('Form not found');
-      element.requestSubmit();
     })()
   `)
 }
@@ -342,48 +321,34 @@ async function openRenderer(): Promise<void> {
 
 async function waitForLoginPage(): Promise<void> {
   await waitForSelector('[data-testid="admin-login-step"]')
-  await waitForSelector('[data-testid="admin-password-login-form"]')
-  // Auth config discovery has settled (the form renders only after it).
-  await waitFor('the password login submit button', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]') !== null`,
-  ))
+  // POO-401: the browser start button renders only after config discovery.
+  await waitForSelector('[data-testid="admin-browser-login-start"]')
   await new Promise(resolve => setTimeout(resolve, 300))
 }
 
-async function fillCredentials(secret: string): Promise<void> {
-  await setValue('#admin-identifier', LOGIN_IDENTIFIER)
-  await setValue('#admin-password', secret)
-  // The consent may survive a reset (it did not get unchecked); only tick it.
-  const consented = await evaluate<boolean>(`(() => {
-    const box = document.querySelector('[data-testid="login-trust-consent"]')
-    if (!box) return false
-    const input = box.matches('input') ? box : box.querySelector('input')
-    return input ? input.checked === true : box.getAttribute('aria-checked') === 'true'
-  })()`)
-  if (!consented) await click('[data-testid="login-trust-consent"]')
-  await waitFor('enabled password login button', () => evaluate<boolean>(
-    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]')?.hasAttribute('disabled') === false`,
+/** POO-401: mint a flow and hold on the waiting block (the fixture's poll
+ * decides from here — ready under accept, 401 under reject). */
+async function startBrowserSignIn(): Promise<void> {
+  await waitFor('the browser login button is clickable', () => evaluate<boolean>(
+    `document.querySelector('[data-testid="admin-browser-login-start"]')?.hasAttribute('disabled') === false`,
   ))
+  await click('[data-testid="admin-browser-login-start"]')
+  await waitForSelector('[data-testid="admin-browser-login-waiting"]')
 }
 
-async function submitPasswordLogin(): Promise<void> {
-  await submit('[data-testid="admin-password-login-form"]')
-}
-
-/** The refused sign-in: the page states the reason. */
+/** The refused sign-in: the poll 401 exhausts the retry budget and the page
+ * states the reason (the generic copy carries the code). */
 async function refuseSignIn(): Promise<void> {
-  await fillCredentials(LOGIN_WRONG_PASSWORD)
-  await submitPasswordLogin()
+  await startBrowserSignIn()
   await waitFor('the sign-in error on the login page', () => evaluate<boolean>(
     `document.querySelector('[data-testid="admin-login-step"] [role="alert"]')?.textContent?.includes(${JSON.stringify(COPY.invalidCredentials)}) === true`,
   ))
 }
 
 async function signInThroughProductionUi(): Promise<void> {
-  await fillCredentials(LOGIN_PASSWORD)
-  await submitPasswordLogin()
-  // The submit only starts the sign-in; the wizard leaves once the server
-  // answered and the session was persisted.
+  await startBrowserSignIn()
+  // The click only starts the flow; the wizard leaves once the poll answered
+  // ready and the session was persisted.
   await waitForGone('[data-testid="onboarding-wizard"]')
   await waitForSelector('[data-testid="home-directory-title"]')
 }
@@ -574,9 +539,15 @@ async function runReporting(): Promise<void> {
   // failure is written before `admin_login_finished`, so this event is the
   // one that used to go out without the account hash.
   await setControl({ login: 'accept', sync: 'fail' })
-  await fillCredentials(LOGIN_PASSWORD)
-  await submitPasswordLogin()
+  await startBrowserSignIn()
   await waitForEventAtReceiver('the post-login sync failure at the receiver', 'Post-login sync failed')
+  // POO-401: the refused sign-in's poll budget (six 401 rounds) mints five
+  // extra "Login failed (server check)" mirror events, so the queue's
+  // flush-at-10 boundary moved ahead of this capture — the sync-failure
+  // event now rides the NEXT batch, whose idle timer must fire before the
+  // toggle-off below, or CERR-03's queue drop would swallow it. One flush
+  // interval past this point guarantees the batch carrying it has left.
+  await new Promise(resolve => setTimeout(resolve, ERROR_EVENT_SINK_FLUSH_INTERVAL_MS + 3_000))
 
   // POO-227 (third round): the signed-in user tries another account and the
   // server refuses. The login handler's own record order, with this account

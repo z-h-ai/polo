@@ -83,7 +83,7 @@ skill 的 10 个组件与生产代码的交叉映射(token 桥梁:`renderer/lib/
 
 | skill 组件 | 生产落点 | 备注 |
 |---|---|---|
-| 登录表单 | `components/onboarding/AdminLoginStep.tsx:96`(+ PhoneAuthStep/MethodSwitch/AgreementClause/TrustRow) | `.login-split` 语义 Tailwind 化;focus `0 0 0 3px var(--accent-soft)` |
+| 登录表单 | `components/onboarding/AdminLoginStep.tsx`(+ BrowserLoginStep) | `.login-split` 语义 Tailwind 化;focus `0 0 0 3px var(--accent-soft)` |
 | 工作台顶栏 | `components/app-shell/TopBar.tsx:86` + `product-space/ProductSpaceSwitcher.tsx` + `TransportConnectionBanner` | 毛玻璃 64px、hairline 由 `context/ClientPageContext.registerMainScroller` 驱动(workbench-header-scroll.js 的生产等价) |
 | 工作区布局 | 各页根 main:`tab-browser/HomePage.tsx:488-491`、`circles/MyCirclesPage.tsx:303-306`、`circles/CircleDetailPage.tsx:420-432`、`circles/ClientHomeRouter.tsx:99-104` | `max-w-[1260px]` + 断点 padding 样板重复 4 次,建议抽 WorkbenchPageMain |
 | 应用卡 | `components/tab-browser/MemberAppCard.tsx:58`(variant home/detail) | 42px icon/`--accent-soft`、hover 上浮 1px;退役双胞胎 AllAppsView/OrganizationAppCard/ManageHomeAppsDialog/AppIcon 仅测试引用 |
@@ -107,7 +107,7 @@ skill 的 10 个组件与生产代码的交叉映射(token 桥梁:`renderer/lib/
 ## 6. 业务组件 — 设置/引导/自动化/信息页
 
 - `settings/`(14 文件,约 30 导出):SettingsSection/Group/Card/Row/Toggle/RadioGroup(RadioCard 选中展开)/SegmentedControl/Select/MenuSelect(>8 项自动搜索)/Input/SecretInput/Textarea + settingsUI 常量;消费方 `pages/settings/*` 13 页(自动保存 500ms debounce,无保存指示)。
-- `onboarding/`(16 文件):OnboardingWizard 状态机(useOnboarding)+ StepFormLayout/StepIcon/StepHeader/StepActions/BackButton/ContinueButton 骨架 + 各步骤(Welcome/ProviderSelect/APISetup/Credentials/LocalModel/Completion/GitBashWarning/AdminLogin/PhoneAuth/Reauth/AdminKicked)。
+- `onboarding/`(14 文件):OnboardingWizard 状态机(useOnboarding)+ StepFormLayout/StepIcon/StepHeader/StepActions/BackButton/ContinueButton 骨架 + 各步骤(Welcome/ProviderSelect/APISetup/Credentials/LocalModel/Completion/GitBashWarning/AdminLogin/Reauth/AdminKicked)。
 - `automations/`(15 文件):AutomationsListPanel(EntityRow 体系)、AutomationInfoPage(Info_Page 六节)、AutomationEventTimeline、AutomationMenu/BatchAutomationMenu、AutomationAvatar、PhaseBadge;CronBuilder 与 AutomationCard 仅 playground 引用。
 - `info/`(13 文件):Info_Page(loading/error/empty 三态壳)/Info_Section/Info_Table/Info_DataTable/Info_Alert(四色)/Info_Badge/Info_GroupedList/Info_Markdown + 4 个类型化 DataTable(Permissions/Tools/Labels/AutoRules)。
 - `right-sidebar/SessionFilesSection.tsx`(621 行,文件树复刻 LeftSidebar 连接线/stagger)、`apisetup/ApiKeyInput.tsx`(831 行,20+ Provider 预设)+ OAuthConnect、`workspace/`(8 文件,工作区向导)。

@@ -56,6 +56,7 @@
  * handleAdminRelogin's new loginMessage — React error #31; see
  * apps/electron/e2e/session-persistence/README.md). S2/S3/S4/S6/S7 pass.
  */
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -199,6 +200,8 @@ function resetFixtureState(scenario: Scenario): void {
 let adminBaseUrl = ''
 let fixturePort = 0
 let adminServer: ReturnType<typeof Bun.serve> | undefined
+// POO-401: minted desktop-login flows (flowId → pollToken), one-shot per poll.
+const desktopFlows = new Map<string, string>()
 
 /** Reserve a fixed loopback port once so S7 can stop and re-open the SAME URL. */
 function reserveFixturePort(): void {
@@ -220,7 +223,45 @@ async function fixtureFetch(request: Request): Promise<Response> {
     fixtureState.deviceIdsSeen.add(deviceId)
   }
   if (url.pathname === '/api/auth/config' && request.method === 'GET') {
-    return json(200, { phoneAuthEnabled: false })
+    // POO-401: the login card offers the browser flow only.
+    return json(200, { phoneAuthEnabled: false, browserLoginEnabled: true })
+  }
+  // === POO-401: the desktop-login flow (the only login path now). The poll
+  // answers ready directly with the payload the login route used to issue —
+  // the same token naming, expiresIn and the validate re-arm semantics the
+  // refresh/validate assertions below rely on. The authorize page answers 204.
+  if (url.pathname === '/api/auth/desktop-login/init' && request.method === 'POST') {
+    const flowId = randomBytes(32).toString('base64url')
+    const pollToken = randomBytes(32).toString('base64url')
+    desktopFlows.set(flowId, pollToken)
+    return json(200, {
+      flowId,
+      pollToken,
+      authorizeUrl: `http://127.0.0.1:${adminServer?.port ?? 0}/desktop-login/authorize?flow=${flowId}`,
+      pollIntervalMs: 500,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    })
+  }
+  if (url.pathname === '/api/auth/desktop-login/poll' && request.method === 'POST') {
+    const body = await request.json() as { flowId?: string; pollToken?: string }
+    const flowToken = body.flowId ? desktopFlows.get(body.flowId) : undefined
+    if (!flowToken || flowToken !== body.pollToken) {
+      return json(403, { code: 'flow_invalid', message: 'E2E fixture: flow gone' })
+    }
+    desktopFlows.delete(body.flowId!)
+    fixtureState.counts.login += 1
+    // A fresh login re-arms the server: the sticky validate fault is gone.
+    fixtureState.validateFault = null
+    return json(200, {
+      status: 'ready',
+      accessToken: `e2e-access-${fixtureState.counts.login}-${Date.now()}`,
+      refreshToken: `e2e-refresh-${fixtureState.counts.login}-${Date.now()}`,
+      expiresIn: fixtureState.loginExpiresIn,
+      user: e2eUser,
+    })
+  }
+  if (url.pathname === '/desktop-login/authorize' && request.method === 'GET') {
+    return new Response(null, { status: 204 })
   }
   if (url.pathname === '/api/auth/login' && request.method === 'POST') {
     fixtureState.counts.login += 1
@@ -235,6 +276,14 @@ async function fixtureFetch(request: Request): Promise<Response> {
   }
   if (url.pathname === '/api/auth/refresh' && request.method === 'POST') {
     fixtureState.counts.refresh += 1
+    // S5/S6: a session the server refuses is refused at the refresh boundary
+    // too (a revoked/expired grant never mints new tokens). Since POO-382 the
+    // admin client auto-refreshes on a validate 401; answering 200 here would
+    // rotate the stored tokens mid-flow and break the session-ending CAS, so
+    // the definite validate refusal must ride the original 401 back.
+    if (fixtureState.validateFault) {
+      return json(401, { code: fixtureState.validateFault.code, message: 'E2E fixture: session refused' })
+    }
     if (fixtureState.armedRefresh429 > 0) {
       fixtureState.armedRefresh429 -= 1
       fixtureState.counts.refresh429 += 1
@@ -556,7 +605,10 @@ async function runScenario(scenario: Scenario): Promise<ScenarioOutcome> {
     }
     if (scenario === 's5-revoked-session-kicked') {
       checks.push(['re-login after the kick succeeded', fixtureState.counts.login === 2])
-      checks.push(['validate refused with the sticky 401', fixtureState.counts.validate >= 2])
+      // POO-401 follow-up: since POO-382 the client answers the boot validate
+      // 401 with ONE refused refresh (the fixture refuses it too) and ends the
+      // session — one definite refusal is the whole wire story now.
+      checks.push(['validate refused with the definite 401', fixtureState.counts.validate >= 1])
     }
     if (scenario === 's6-idle-expired-message') {
       checks.push(['validate refused with 401 token_expired', fixtureState.validateFault?.code === 'token_expired' && fixtureState.counts.validate >= 1])

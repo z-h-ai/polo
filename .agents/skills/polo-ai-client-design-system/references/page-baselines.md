@@ -33,10 +33,7 @@
 
 | 场景 | 覆盖 | 生产落点 |
 |---|---|---|
-| `P-M01-LOGIN-PASSWORD` | 密码登录整页（品牌分栏 + 表单） | `components/onboarding/AdminLoginStep.tsx` |
-| `P-M01-LOGIN-PHONE` | 验证码登录切换 | `components/onboarding/PhoneAuthStep.tsx` |
-| `P-M01-LOGIN-CODE` | 验证码已发送态 | 同上 |
-| `P-M01-LOGIN-CANCEL` | 用户取消 | — |
+| `P-M01-LOGIN-PASSWORD` / `P-M01-LOGIN-PHONE` / `P-M01-LOGIN-CODE` / `P-M01-LOGIN-CANCEL` | 已由登录收敛一期取代（POO-401：验证码/密码表单、协议勾选与退出应用按钮下线），当前实现见基线 `login-browser` 系列 | `components/onboarding/AdminLoginStep.tsx` + `BrowserLoginStep.tsx` |
 | `P-M01-PERSONAL-PREP` / `P-M01-PERSONAL-PREP-FAIL` | 我的空间准备中/失败 | `product-space/ProductSpacePreparationScreen` |
 | `P-M01-REOPEN` / `P-M01-COLD-START` | 重开恢复 / 冷启动重验 | `product-space/*` |
 

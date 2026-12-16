@@ -1,9 +1,6 @@
 import type { RpcClient } from '@polo-ai/server-core/transport'
+import type { AdminDesktopLoginInitInput } from '@polo-ai/shared/admin/types'
 import { RPC_CHANNELS, type ElectronAPI } from '../shared/types'
-import {
-  acquirePhoneAuthChallenge,
-  type PhoneAuthChallengeDependencies,
-} from './phone-auth-challenge'
 
 type AdminPreloadApi = Pick<
   ElectronAPI,
@@ -12,7 +9,6 @@ type AdminPreloadApi = Pick<
   | 'adminDesktopLoginInit'
   | 'adminDesktopLoginPoll'
   | 'adminGetPhoneAuthChallengeConfig'
-  | 'adminAcquirePhoneAuthChallenge'
   | 'adminSendPhoneAuthCode'
   | 'adminVerifyPhoneAuthCode'
   | 'adminSetPassword'
@@ -63,10 +59,9 @@ type AdminPreloadApi = Pick<
 
 export function buildAdminPreloadApi(
   client: Pick<RpcClient, 'invoke' | 'on'>,
-  challengeDependencies?: PhoneAuthChallengeDependencies,
 ): AdminPreloadApi {
   return {
-    productSpaceListSkills: spaceId => client.invoke(RPC_CHANNELS.productSpace.LIST_SKILLS,spaceId),
+    productSpaceListSkills: spaceId => client.invoke(RPC_CHANNELS.productSpace.LIST_SKILLS, spaceId),
     productSpaceSetSkillEnablement: (spaceId, instanceId, enabled) =>
       client.invoke(RPC_CHANNELS.productSpace.SET_SKILL_ENABLEMENT, spaceId, instanceId, enabled),
     productSpaceInstallSkill: input => client.invoke(RPC_CHANNELS.productSpace.INSTALL_SKILL, input),
@@ -79,18 +74,12 @@ export function buildAdminPreloadApi(
     // server verbatim (LOCAL_ONLY channel); the authorize URL is opened by
     // the renderer through the existing shell.OPEN_URL channel, never by a
     // workspace server.
-    adminDesktopLoginInit: () =>
-      client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT),
+    adminDesktopLoginInit: (input?: AdminDesktopLoginInitInput) =>
+      client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT, input),
     adminDesktopLoginPoll: (flowId, pollToken) =>
       client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL, flowId, pollToken),
     adminGetPhoneAuthChallengeConfig: () =>
       client.invoke(RPC_CHANNELS.admin.GET_PHONE_AUTH_CHALLENGE_CONFIG),
-    adminAcquirePhoneAuthChallenge: () => challengeDependencies
-      ? acquirePhoneAuthChallenge(client, challengeDependencies)
-      : Promise.resolve({
-          success: false as const,
-          errorCode: 'phone_auth_configuration_error' as const,
-        }),
     adminSendPhoneAuthCode: (phone, challengeToken) =>
       client.invoke(RPC_CHANNELS.admin.SEND_PHONE_AUTH_CODE, phone, challengeToken),
     adminVerifyPhoneAuthCode: (phone, code) =>

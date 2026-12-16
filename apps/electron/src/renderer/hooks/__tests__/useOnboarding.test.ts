@@ -10,11 +10,10 @@ import {
   resolveAdminLoginSuccessState,
   resolveAdminLoginFailureState,
   mapAdminLoginError,
-  mapAdminPhoneAuthError,
   mapAdminBrowserLoginError,
   MAX_BROWSER_LOGIN_POLL_FAILURES,
-  resolvePhoneAuthAvailability,
-  sendPhoneAuthCodeWithChallenge,
+  resolveDesktopLoginLang,
+  resolveBrowserLoginDiscovery,
   resolveAdminReloginState,
   resolveAdminKickedState,
   createAuthRequestGate,
@@ -25,10 +24,8 @@ import {
 import type { ApiSetupMethod, CredentialStoreResetOutcome, OnboardingState } from '@/components/onboarding'
 import type { AdminUser } from '@polo-ai/shared/admin/types'
 import type {
+  AdminDesktopLoginInitResult,
   AdminLoginResult,
-  AdminPhoneAuthChallengeResult,
-  AdminSendPhoneAuthCodeResult,
-  AdminVerifyPhoneAuthCodeResult,
   SetupNeeds,
 } from '../../../shared/types'
 
@@ -268,151 +265,47 @@ describe('admin onboarding flow', () => {
     expect(next.errorMessage).toBe('Username or password is incorrect.')
   })
 
-  it('maps stable phone auth errors without exposing server messages', () => {
-    expect(mapAdminPhoneAuthError({
-      success: false,
-      errorCode: 'verification_code_expired',
-      message: 'internal provider detail',
-    })).toBe('The verification code has expired. Request a new one.')
-
-    expect(mapAdminPhoneAuthError({
-      success: false,
-      errorCode: 'sms_rate_limited',
-      retryAfter: 42,
-    })).toBe('Too many requests. Try again in 42 seconds.')
-
-    expect(mapAdminPhoneAuthError({
-      success: false,
-      errorCode: 'phone_auth_configuration_error',
-      message: 'secret stack',
-      status: 503,
-    })).toBe('Phone verification is temporarily unavailable. Please try again later.')
-
-    expect(mapAdminPhoneAuthError({
-      success: false,
-      errorCode: 'invalid_credentials',
-      message: 'challenge verifier secret detail',
-    })).toBe('Verification challenge failed. Please try again.')
-
-    // POO-151: a failed/timed-out or user-closed in-app challenge shares the
-    // retryable challenge copy, not "temporarily unavailable".
-    expect(mapAdminPhoneAuthError({
-      success: false,
-      errorCode: 'phone_auth_challenge_failed',
-    })).toBe('Verification challenge failed. Please try again.')
-    expect(mapAdminPhoneAuthError({
-      success: false,
-      errorCode: 'phone_auth_challenge_cancelled',
-    })).toBe('Verification challenge failed. Please try again.')
-  })
-
-  it('maps all 5xx login and phone failures before business codes or messages', () => {
+  it('maps 5xx login failures before business codes or messages', () => {
     expect(mapAdminLoginError({
       errorCode: 'INVALID_CREDENTIALS',
       message: 'sensitive upstream credential detail',
       status: 500,
     })).toBe(i18n.t('onboarding.adminLogin.genericError'))
-
-    expect(mapAdminPhoneAuthError({
-      errorCode: 'verification_code_expired',
-      message: 'sensitive provider stack',
-      status: 500,
-    })).toBe(i18n.t('onboarding.adminLogin.phoneAuthUnavailable'))
-
-    expect(mapAdminPhoneAuthError({
-      errorCode: 'sms_rate_limited',
-      message: 'sensitive rate-limit backend detail',
-      retryAfter: 86_400,
-      status: 503,
-    })).toBe(i18n.t('onboarding.adminLogin.phoneAuthUnavailable'))
   })
 
-  it('falls back to password login when no real challenge issuer is configured', () => {
-    expect(resolvePhoneAuthAvailability(true, undefined, true)).toBe(false)
-    const provider = async (): Promise<AdminPhoneAuthChallengeResult> => ({ success: true, challengeToken: 'signed-token' })
-    expect(resolvePhoneAuthAvailability(false, provider, true)).toBe(false)
-    expect(resolvePhoneAuthAvailability(true, provider, false)).toBe(false)
-    expect(resolvePhoneAuthAvailability(true, provider, true)).toBe(true)
+  // POO-401 rule 04: the UI language rides the desktop-login INIT.
+  it('resolves the desktop-login language from the UI locale', () => {
+    expect(resolveDesktopLoginLang('zh-Hans')).toBe('zh')
+    expect(resolveDesktopLoginLang('zh')).toBe('zh')
+    expect(resolveDesktopLoginLang('en')).toBe('en')
+    expect(resolveDesktopLoginLang('de')).toBe('en')
+    expect(resolveDesktopLoginLang(undefined)).toBe('en')
   })
 
-  it('does not send a code without an issuer-signed challenge token', async () => {
-    const send = mock(async () => ({
-      success: true as const,
-      accepted: true,
-      expiresIn: 300,
-      resendAfter: 60,
-    }))
-
-    expect(await sendPhoneAuthCodeWithChallenge('13800138000', undefined, send)).toEqual({
-      success: false,
-      errorCode: 'phone_auth_configuration_error',
-    })
-    expect(send).not.toHaveBeenCalled()
-  })
-
-  it('passes the opaque challenge token through without transforming it', async () => {
-    const send = mock(async () => ({
-      success: true as const,
-      accepted: true,
-      expiresIn: 300,
-      resendAfter: 47,
-    }))
-
-    const result = await sendPhoneAuthCodeWithChallenge(
-      '13800138000',
-      async () => ({ success: true, challengeToken: 'issuer-signed-opaque-token' }),
-      send,
-    )
-
-    expect(result).toMatchObject({ success: true, resendAfter: 47 })
-    expect(send).toHaveBeenCalledWith('13800138000', 'issuer-signed-opaque-token')
-  })
-
-  for (const errorCode of [
-    'phone_auth_configuration_error',
-    'phone_auth_challenge_failed',
-    'phone_auth_challenge_cancelled',
-  ] as const) {
-    it(`preserves ${errorCode} without sending an SMS`, async () => {
-      const send = mock(async () => ({ success: true as const, accepted: true, expiresIn: 300, resendAfter: 60 }))
-      const result = await sendPhoneAuthCodeWithChallenge(
-        '13800138000',
-        async () => ({ success: false, errorCode }),
-        send,
-      )
-      expect(result).toEqual({ success: false, errorCode })
-      expect(mapAdminPhoneAuthError(result)).toBe(i18n.t(
-        errorCode === 'phone_auth_configuration_error'
-          ? 'onboarding.adminLogin.phoneAuthUnavailable'
-          : 'onboarding.adminLogin.challengeFailed',
-      ))
-      expect(send).not.toHaveBeenCalled()
-    })
-  }
-
-  it('rejects empty challenge tokens and thrown providers without sending an SMS', async () => {
-    const send = mock(async () => ({ success: true as const, accepted: true, expiresIn: 300, resendAfter: 60 }))
-    for (const provider of [
-      async (): Promise<AdminPhoneAuthChallengeResult> => ({ success: true, challengeToken: '  ' }),
-      async (): Promise<AdminPhoneAuthChallengeResult> => { throw new Error('challenge failed') },
-    ]) {
-      expect(await sendPhoneAuthCodeWithChallenge('13800138000', provider, send)).toEqual({
-        success: false, errorCode: 'phone_auth_challenge_failed',
-      })
-    }
-    expect(send).not.toHaveBeenCalled()
+  // POO-401 rule 05: only a successful read that says false turns the flow
+  // off; a failed read keeps the card clickable.
+  it('resolves the browser-login discovery verdict from the auth config', () => {
+    expect(resolveBrowserLoginDiscovery({ browserLoginEnabled: true })).toEqual({ enabled: true })
+    expect(
+      resolveBrowserLoginDiscovery({ browserLoginEnabled: false }),
+    ).toEqual({ enabled: false, errorMessage: i18n.t('onboarding.adminLogin.browserLogin.disabled') })
+    // A failed read (error payload) is not a verdict about the feature.
+    expect(resolveBrowserLoginDiscovery({ errorCode: 'NETWORK_ERROR' })).toEqual({ enabled: true })
+    expect(resolveBrowserLoginDiscovery({ browserLoginEnabled: false, errorCode: 'SERVER_ERROR' })).toEqual({ enabled: true })
   })
 
   it('moves from kicked back to admin-login when relogin is requested', () => {
     const next = resolveAdminReloginState(adminState({
       step: 'admin-kicked',
-      phoneAuthEnabled: true,
+      browserLoginEnabled: true,
+      browserLoginUrl: 'https://admin.example.com/authorize?flow=f',
       errorMessage: 'stale error',
     }))
 
     expect(next.step).toBe('admin-login')
     expect(next.loginStatus).toBe('idle')
-    expect(next.phoneAuthEnabled).toBeUndefined()
+    expect(next.browserLoginEnabled).toBeUndefined()
+    expect(next.browserLoginUrl).toBeUndefined()
     expect(next.errorMessage).toBeUndefined()
   })
 
@@ -463,7 +356,6 @@ describe('admin login rejection mapping', () => {
         for (const errorCode of ['TIMEOUT', 'NETWORK_ERROR']) {
           const failure = { errorCode, message: 'Admin request timed out' }
           expect(mapAdminLoginError(failure)).toBe(i18n.t('onboarding.adminLogin.networkError'))
-          expect(mapAdminPhoneAuthError(failure)).toBe(i18n.t('onboarding.adminLogin.networkError'))
         }
         // POO-223: an unrecognized code keeps the generic copy but shows the
         // code; the server message is still never surfaced.
@@ -484,7 +376,6 @@ describe('admin login rejection mapping', () => {
         expect(mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED', status: 401 })).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
         expect(mapAdminLoginError({ errorCode: 'token_expired' })).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
         expect(mapAdminLoginError({ errorCode: 'TIMEOUT', status: 503 })).toBe(i18n.t('onboarding.adminLogin.genericError'))
-        expect(mapAdminPhoneAuthError({ errorCode: 'TIMEOUT', status: 503 })).toBe(i18n.t('onboarding.adminLogin.phoneAuthUnavailable'))
       } finally {
         await i18n.changeLanguage('en')
       }
@@ -621,17 +512,7 @@ const ADMIN_SETUP_NEEDS: SetupNeeds = {
 function installElectronApi(overrides: Record<string, unknown> = {}): void {
   const base = {
     checkGitBash: async () => ({ platform: 'darwin', found: true }),
-    adminGetAuthConfig: async () => ({ phoneAuthEnabled: false }),
-    adminGetPhoneAuthChallengeConfig: async () => ({
-      success: false as const,
-      errorCode: 'phone_auth_configuration_error',
-    }),
-    adminLogin: async () => ({ success: false as const, errorCode: 'UNKNOWN_ERROR' }),
-    adminSendPhoneAuthCode: async () => ({ success: false as const, errorCode: 'NETWORK_ERROR' }),
-    adminVerifyPhoneAuthCode: async () => ({
-      success: false as const,
-      errorCode: 'verification_code_invalid',
-    }),
+    adminGetAuthConfig: async () => ({ phoneAuthEnabled: false, browserLoginEnabled: true }),
     clearClaudeOAuthState: async () => undefined,
   }
   ;(window as unknown as { electronAPI: unknown }).electronAPI = { ...base, ...overrides }
@@ -643,7 +524,6 @@ function renderAdminLoginHooks(
     onAdminAuthenticated?: (intent: { accountId: string; isCurrent: () => boolean }) => void
     onDismiss?: () => void
     onConfigSaved?: () => void
-    phoneAuthChallengeProvider?: () => Promise<AdminPhoneAuthChallengeResult>
     initialStep?: 'welcome' | 'admin-login'
   } = {},
 ) {
@@ -654,7 +534,6 @@ function renderAdminLoginHooks(
     initialStep: handlers.initialStep,
     onDismiss: handlers.onDismiss,
     onConfigSaved: handlers.onConfigSaved,
-    phoneAuthChallengeProvider: handlers.phoneAuthChallengeProvider,
   }))
 }
 
@@ -664,40 +543,123 @@ describe('admin login session fencing (hook)', () => {
     delete (window as unknown as { electronAPI?: unknown }).electronAPI
   })
 
-  for (const method of ['password', 'phone'] as const) {
-    it(`${method} hands off once in StrictMode without a finish click or another auth write`, async () => {
-      const adminLogin = mock(async () => ({ success: true, user: adminUser('user-a') }))
-      const adminVerifyPhoneAuthCode = mock(async () => ({ success: true, user: adminUser('user-a'), isNewUser: true }))
-      installElectronApi({ adminLogin, adminVerifyPhoneAuthCode })
-      const onComplete = mock(() => {})
-      const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {})
-      const { result } = renderHook(() => useOnboarding({
-        onComplete,
-        onAdminAuthenticated,
-        initialSetupNeeds: ADMIN_SETUP_NEEDS,
-      }), { wrapper: ({ children }) => createElement(StrictMode, null, children) })
-      const submit = () => method === 'password'
-        ? result.current.handleAdminLogin('user-a', 'pw')
-        : result.current.handleAdminVerifyPhoneCode('13800138000', '123456')
-      await act(async () => { await submit() })
-      expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
-      const intent = onAdminAuthenticated.mock.calls[0]![0]
-      expect(intent.accountId).toBe('user-a')
-      expect(intent.isCurrent()).toBe(true)
-      expect(result.current.state.step).toBe('admin-login')
-      expect(result.current.state.completionStatus).toBe('saving')
-      await act(async () => { await submit(); result.current.handleFinish() })
-      expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
-      expect(onComplete).not.toHaveBeenCalled()
-      expect(method === 'password' ? adminLogin : adminVerifyPhoneAuthCode).toHaveBeenCalledTimes(1)
-      act(() => result.current.handleAdminRelogin())
-      expect(intent.isCurrent()).toBe(false)
-      await act(async () => { await submit() })
-      expect(onAdminAuthenticated).toHaveBeenCalledTimes(2)
-      // Same account after relogin is a new intent; the old receipt stays stale (ABA).
-      expect(intent.isCurrent()).toBe(false)
+  // POO-401 rule 05 hook level: the three discovery verdicts drive the card.
+  it('discovery: an offered flow turns the switch on with no error', async () => {
+    installElectronApi({
+      adminGetAuthConfig: async () => ({ phoneAuthEnabled: false, browserLoginEnabled: true }),
     })
-  }
+    const { result } = renderAdminLoginHooks()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(result.current.state.browserLoginEnabled).toBe(true)
+    expect(result.current.state.errorMessage).toBeUndefined()
+  })
+
+  it('discovery: an explicit switch-off turns the switch off and carries the unavailable copy', async () => {
+    installElectronApi({
+      adminGetAuthConfig: async () => ({ phoneAuthEnabled: false, browserLoginEnabled: false }),
+    })
+    const { result } = renderAdminLoginHooks()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(result.current.state.browserLoginEnabled).toBe(false)
+    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.browserLogin.disabled'))
+  })
+
+  it('discovery: a failed config read keeps the card clickable (no disabled verdict)', async () => {
+    installElectronApi({
+      adminGetAuthConfig: async () => { throw new Error('network down') },
+    })
+    const { result } = renderAdminLoginHooks()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(result.current.state.browserLoginEnabled).toBe(true)
+    expect(result.current.state.errorMessage).toBeUndefined()
+  })
+
+  // POO-401 review fix: the poll path flips the switch off too. The init
+  // path's verdict is covered above; this one only exists once the flow began
+  // and the poll receipt refuses with the switch-off code.
+  it('a browser_login_disabled poll verdict turns the switch off with the unavailable copy', async () => {
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit: async () => ({
+        success: true as const,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'b'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      }),
+      adminDesktopLoginPoll: async () => ({ success: false as const, errorCode: 'browser_login_disabled' }),
+    })
+    const { result } = renderAdminLoginHooks()
+    await act(async () => { void result.current.handleAdminBrowserLogin() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
+    expect(result.current.state.loginStatus).toBe('error')
+    expect(result.current.state.browserLoginEnabled).toBe(false)
+    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.browserLogin.disabled'))
+  }, 10_000)
+
+  it('POO-401 rule 04: the INIT carries the UI language, zh-Hans maps to zh', async () => {
+    const adminDesktopLoginInit = mock(async () => ({ success: false as const, errorCode: 'rate_limited' as const }))
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+    })
+    const { result } = renderAdminLoginHooks()
+
+    await i18n.changeLanguage('en')
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(adminDesktopLoginInit).toHaveBeenCalledWith({ lang: 'en' })
+
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+    })
+    await i18n.changeLanguage('zh-Hans')
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(adminDesktopLoginInit).toHaveBeenLastCalledWith({ lang: 'zh' })
+    await i18n.changeLanguage('en')
+  })
+
+  it('the browser flow hands off once in StrictMode without a finish click or another INIT', async () => {
+    const adminDesktopLoginInit = mock(async () => ({
+      success: true as const,
+      flowId: 'flow_'.padEnd(43, 'a'),
+      pollToken: 'poll_'.padEnd(43, 'b'),
+      authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+      pollIntervalMs: 1000,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }))
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+      adminDesktopLoginPoll: async () => ({ success: true as const, status: 'ready', user: adminUser('user-a') }),
+    })
+    const onComplete = mock(() => {})
+    const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {})
+    const { result } = renderHook(() => useOnboarding({
+      onComplete,
+      onAdminAuthenticated,
+      initialSetupNeeds: ADMIN_SETUP_NEEDS,
+    }), { wrapper: ({ children }) => createElement(StrictMode, null, children) })
+    const submit = () => result.current.handleAdminBrowserLogin()
+    await act(async () => { await submit() })
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+    const intent = onAdminAuthenticated.mock.calls[0]![0]
+    expect(intent.accountId).toBe('user-a')
+    expect(intent.isCurrent()).toBe(true)
+    expect(result.current.state.step).toBe('admin-login')
+    expect(result.current.state.completionStatus).toBe('saving')
+    await act(async () => { await submit(); result.current.handleFinish() })
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+    expect(onComplete).not.toHaveBeenCalled()
+    expect(adminDesktopLoginInit).toHaveBeenCalledTimes(1)
+    act(() => result.current.handleAdminRelogin())
+    expect(intent.isCurrent()).toBe(false)
+    await act(async () => { await submit() })
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(2)
+    // Same account after relogin is a new intent; the old receipt stays stale (ABA).
+    expect(intent.isCurrent()).toBe(false)
+  }, 20_000)
 
   it('retains the manual completion checkpoint for a non-admin welcome flow', async () => {
     installElectronApi()
@@ -715,94 +677,87 @@ describe('admin login session fencing (hook)', () => {
   })
 
   it('rejects a receipt after the hook unmounts', async () => {
-    const pending = makeDeferred<AdminLoginResult>()
-    installElectronApi({ adminLogin: () => pending.promise })
+    const pending = makeDeferred<AdminDesktopLoginInitResult>()
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit: () => pending.promise,
+    })
     const onComplete = mock(() => {})
     const { result, unmount } = renderAdminLoginHooks({ onComplete })
-    await act(async () => { void result.current.handleAdminLogin('user-a', 'pw') })
+    await act(async () => { void result.current.handleAdminBrowserLogin() })
     unmount()
-    await act(async () => { pending.resolve({ success: true, user: adminUser('user-a') }); await pending.promise })
+    await act(async () => {
+      pending.resolve({
+        success: true,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'b'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      })
+      await pending.promise
+    })
     expect(onComplete).not.toHaveBeenCalled()
   })
 
-  it('keeps a typed password timeout failed until an explicit same-account retry succeeds', async () => {
-    const adminLogin = mock(async () => ({ success: false as const, errorCode: 'TIMEOUT', message: 'Admin request timed out' }))
-    installElectronApi({ adminLogin })
-    const onConfigSaved = mock(() => {})
-    const { result } = renderAdminLoginHooks({ onConfigSaved })
-    await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
-    expect(result.current.state.step).toBe('admin-login')
-    expect(result.current.state.loginStatus).toBe('error')
-    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.networkError'))
-    expect(adminLogin).toHaveBeenCalledTimes(1)
-    expect(onConfigSaved).not.toHaveBeenCalled()
-    const retry = mock(async () => ({ success: true as const, user: adminUser('user-a') }))
-    installElectronApi({ adminLogin: retry })
-    await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
-    expect(retry).toHaveBeenCalledTimes(1)
-    expect(retry).toHaveBeenCalledWith('user-a', 'pw')
-    expect(result.current.state.step).toBe('admin-login')
-    expect(onConfigSaved).toHaveBeenCalledTimes(1)
-  })
-
-  it('does not automatically send or verify again after typed phone timeouts', async () => {
-    const failure = { success: false as const, errorCode: 'TIMEOUT', message: 'Admin request timed out' }
-    const send = mock(async () => failure)
-    const verify = mock(async () => failure)
-    const challenge = mock(async () => ({ success: true as const, challengeToken: 'issuer-signed-opaque-token' }))
-    installElectronApi({ adminSendPhoneAuthCode: send, adminVerifyPhoneAuthCode: verify })
-    const { result } = renderAdminLoginHooks({ phoneAuthChallengeProvider: challenge })
-    await act(async () => { expect(await result.current.handleAdminSendPhoneCode('13800138000')).toEqual(failure) })
-    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.networkError'))
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(challenge).toHaveBeenCalledTimes(1)
-    expect(verify).not.toHaveBeenCalled()
-    await act(async () => { expect(await result.current.handleAdminVerifyPhoneCode('13800138000', '123456')).toBe(false) })
-    expect(result.current.state.step).toBe('admin-login')
-    expect(result.current.state.loginStatus).toBe('error')
-    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.networkError'))
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(verify).toHaveBeenCalledTimes(1)
-    expect(challenge).toHaveBeenCalledTimes(1)
-  })
-
-  it('fires exactly one login RPC for a double submit, then completes once', async () => {
-    const deferred = makeDeferred<AdminLoginResult>()
-    const adminLogin = mock(() => deferred.promise)
-    installElectronApi({ adminLogin })
+  it('fires exactly one INIT for a double submit, then completes once', async () => {
+    const deferred = makeDeferred<AdminDesktopLoginInitResult>()
+    const adminDesktopLoginInit = mock(() => deferred.promise)
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+      adminDesktopLoginPoll: async () => ({ success: true as const, status: 'ready', user: adminUser('user-a') }),
+    })
     const onConfigSaved = mock(() => {})
     const { result } = renderAdminLoginHooks({ onConfigSaved })
 
     await act(async () => {
-      void result.current.handleAdminLogin('user-a', 'pw')
+      void result.current.handleAdminBrowserLogin()
     })
     await act(async () => {
-      void result.current.handleAdminLogin('user-a', 'pw')
+      void result.current.handleAdminBrowserLogin()
     })
 
-    expect(adminLogin).toHaveBeenCalledTimes(1)
+    expect(adminDesktopLoginInit).toHaveBeenCalledTimes(1)
     expect(result.current.state.loginStatus).toBe('waiting')
 
     await act(async () => {
-      deferred.resolve({ success: true, user: adminUser('user-a') })
+      deferred.resolve({
+        success: true,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'b'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      })
       await deferred.promise
     })
 
-    expect(result.current.state.step).toBe('admin-login')
-    expect(onConfigSaved).toHaveBeenCalledTimes(1)
-  })
+    // The first poll tick lands the ready receipt through the shared chain.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
 
-  it('drops the receipt of a cancelled password login', async () => {
-    const deferred = makeDeferred<AdminLoginResult>()
-    const adminLogin = mock(() => deferred.promise)
-    installElectronApi({ adminLogin })
+    expect(result.current.state.step).toBe('admin-login')
+    expect(result.current.state.loginStatus).toBe('success')
+    expect(onConfigSaved).toHaveBeenCalledTimes(1)
+    // A completed flow never re-fires the INIT.
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(adminDesktopLoginInit).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('drops the receipt of a cancelled browser login', async () => {
+    const deferred = makeDeferred<AdminDesktopLoginInitResult>()
+    const adminDesktopLoginInit = mock(() => deferred.promise)
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+    })
     const onDismiss = mock(() => {})
     const onConfigSaved = mock(() => {})
     const onComplete = mock(() => {})
     const { result } = renderAdminLoginHooks({ onDismiss, onConfigSaved, onComplete })
 
     await act(async () => {
-      void result.current.handleAdminLogin('user-a', 'pw')
+      void result.current.handleAdminBrowserLogin()
     })
     act(() => {
       result.current.handleBack()
@@ -810,19 +765,31 @@ describe('admin login session fencing (hook)', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1)
 
     await act(async () => {
-      deferred.resolve({ success: true, user: adminUser('user-a') })
+      deferred.resolve({
+        success: true,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'b'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      })
       await deferred.promise
     })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
 
     expect(result.current.state.step).toBe('admin-login')
+    expect(result.current.state.browserLoginUrl).toBeUndefined()
     expect(onConfigSaved).not.toHaveBeenCalled()
     expect(onComplete).not.toHaveBeenCalled()
-  })
+  }, 20_000)
 
   it('fences the in-flight receipt when back dismisses from the initial step', async () => {
-    const deferred = makeDeferred<AdminLoginResult>()
-    const adminLogin = mock(() => deferred.promise)
-    installElectronApi({ adminLogin })
+    const deferred = makeDeferred<AdminDesktopLoginInitResult>()
+    const adminDesktopLoginInit = mock(() => deferred.promise)
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+    })
     const onDismiss = mock(() => {})
     const onConfigSaved = mock(() => {})
     const { result } = renderAdminLoginHooks({
@@ -832,7 +799,7 @@ describe('admin login session fencing (hook)', () => {
     })
 
     await act(async () => {
-      void result.current.handleAdminLogin('user-a', 'pw')
+      void result.current.handleAdminBrowserLogin()
     })
     // state.step === initialStep here: handleBack takes the early-return
     // path, which must fence the intent exactly like the admin-login branch.
@@ -842,162 +809,148 @@ describe('admin login session fencing (hook)', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1)
 
     await act(async () => {
-      deferred.resolve({ success: true, user: adminUser('user-a') })
+      deferred.resolve({
+        success: true,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'b'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      })
       await deferred.promise
     })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
 
     expect(result.current.state.step).toBe('admin-login')
     expect(onConfigSaved).not.toHaveBeenCalled()
-  })
+  }, 20_000)
 
   it('late receipt of a cancelled intent cannot overwrite the newer account', async () => {
-    const staleReceipt = makeDeferred<AdminLoginResult>()
+    const staleFlow = makeDeferred<AdminDesktopLoginInitResult>()
     let call = 0
-    const adminLogin = mock(() => {
+    const adminDesktopLoginInit = mock(() => {
       call += 1
       return call === 1
-        ? staleReceipt.promise
-        : Promise.resolve({ success: true, user: adminUser('user-b') })
+        ? staleFlow.promise
+        : Promise.resolve({
+            success: true,
+            flowId: 'flow_'.padEnd(43, 'b'),
+            pollToken: 'poll_'.padEnd(43, 'b'),
+            authorizeUrl: 'https://admin.example.com/authorize?flow=g',
+            pollIntervalMs: 1000,
+            expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+          })
     })
-    installElectronApi({ adminLogin })
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+      adminDesktopLoginPoll: async () => ({ success: true as const, status: 'ready', user: adminUser('user-b') }),
+    })
     const onDismiss = mock(() => {})
     const onConfigSaved = mock(() => {})
     const { result } = renderAdminLoginHooks({ onDismiss, onConfigSaved })
 
     await act(async () => {
-      void result.current.handleAdminLogin('user-a', 'pw')
+      void result.current.handleAdminBrowserLogin()
     })
     act(() => {
       result.current.handleBack()
     })
     await act(async () => {
-      void result.current.handleAdminLogin('user-b', 'pw2')
+      void result.current.handleAdminBrowserLogin()
     })
 
     expect(result.current.state.step).toBe('admin-login')
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
     expect(onConfigSaved).toHaveBeenCalledTimes(1)
 
     await act(async () => {
-      staleReceipt.resolve({ success: true, user: adminUser('user-a') })
-      await staleReceipt.promise
+      staleFlow.resolve({
+        success: true,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'a'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      })
+      await staleFlow.promise
     })
 
     expect(onConfigSaved).toHaveBeenCalledTimes(1)
     expect(result.current.state.step).toBe('admin-login')
-  })
+  }, 20_000)
 
-  it('fires exactly one verify RPC for a double submit; the repeat resolves false', async () => {
-    const deferred = makeDeferred<AdminVerifyPhoneAuthCodeResult>()
-    const adminVerifyPhoneAuthCode = mock(() => deferred.promise)
-    installElectronApi({ adminVerifyPhoneAuthCode })
-    const onConfigSaved = mock(() => {})
-    const { result } = renderAdminLoginHooks({ onConfigSaved })
-
-    let firstOutcome: boolean | undefined
-    let secondOutcome: boolean | undefined
-    await act(async () => {
-      void result.current.handleAdminVerifyPhoneCode('138****8000', '123456')
-        .then(outcome => { firstOutcome = outcome })
+  it('clears the authorize link after a successful cancellation', async () => {
+    const cancelled = makeDeferred<{ success: true }>()
+    const adminDesktopLoginInit = mock(async () => ({
+      success: true as const,
+      flowId: 'flow_'.padEnd(43, 'a'),
+      pollToken: 'poll_'.padEnd(43, 'b'),
+      authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+      pollIntervalMs: 1000,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }))
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+      adminDesktopLoginPoll: async () => ({ success: true as const, status: 'pending' as const }),
+      adminLogout: () => cancelled.promise,
     })
-    await act(async () => {
-      void result.current.handleAdminVerifyPhoneCode('138****8000', '123456')
-        .then(outcome => { secondOutcome = outcome })
-    })
+    const { result } = renderAdminLoginHooks()
 
-    expect(adminVerifyPhoneAuthCode).toHaveBeenCalledTimes(1)
-    expect(secondOutcome).toBe(false)
+    await act(async () => { void result.current.handleAdminBrowserLogin() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
+    expect(result.current.state.browserLoginUrl).toBe('https://admin.example.com/authorize?flow=f')
 
-    await act(async () => {
-      deferred.resolve({ success: true, user: adminUser('user-a'), isNewUser: false })
-      await deferred.promise
-    })
+    let cancellation!: Promise<void>
+    act(() => { cancellation = result.current.handleAdminCancelLogin() })
+    await act(async () => { cancelled.resolve({ success: true }); await cancellation })
 
-    expect(firstOutcome).toBe(true)
-    expect(result.current.state.step).toBe('admin-login')
-    expect(onConfigSaved).toHaveBeenCalledTimes(1)
-  })
-
-  it('drops the receipt of a cancelled phone verification', async () => {
-    const deferred = makeDeferred<AdminVerifyPhoneAuthCodeResult>()
-    const adminVerifyPhoneAuthCode = mock(() => deferred.promise)
-    installElectronApi({ adminVerifyPhoneAuthCode })
-    const onDismiss = mock(() => {})
-    const onConfigSaved = mock(() => {})
-    const { result } = renderAdminLoginHooks({ onDismiss, onConfigSaved })
-
-    await act(async () => {
-      void result.current.handleAdminVerifyPhoneCode('138****8000', '123456')
-    })
-    act(() => {
-      result.current.handleBack()
-    })
-
-    await act(async () => {
-      deferred.resolve({ success: true, user: adminUser('user-a'), isNewUser: false })
-      await deferred.promise
-    })
-
-    expect(result.current.state.step).toBe('admin-login')
-    expect(onConfigSaved).not.toHaveBeenCalled()
-  })
-
-  it('fires exactly one send-code RPC for a double submit without re-running the challenge', async () => {
-    const deferred = makeDeferred<AdminSendPhoneAuthCodeResult>()
-    const adminSendPhoneAuthCode = mock(() => deferred.promise)
-    installElectronApi({ adminSendPhoneAuthCode })
-    const challengeProvider = mock(async () => ({ success: true as const, challengeToken: 'issuer-signed-opaque-token' }))
-    const { result } = renderAdminLoginHooks({ phoneAuthChallengeProvider: challengeProvider })
-
-    let firstResult: AdminSendPhoneAuthCodeResult | undefined
-    let secondResult: AdminSendPhoneAuthCodeResult | undefined
-    await act(async () => {
-      void result.current.handleAdminSendPhoneCode('13800138000')
-        .then(sendResult => { firstResult = sendResult })
-    })
-    await act(async () => {
-      void result.current.handleAdminSendPhoneCode('13800138000')
-        .then(sendResult => { secondResult = sendResult })
-    })
-
-    expect(challengeProvider).toHaveBeenCalledTimes(1)
-    expect(adminSendPhoneAuthCode).toHaveBeenCalledTimes(1)
-    expect(secondResult).toEqual({ success: false, errorCode: 'duplicate_request' })
-
-    await act(async () => {
-      deferred.resolve({ success: true, accepted: true, expiresIn: 300, resendAfter: 60 })
-      await deferred.promise
-    })
-
-    expect(firstResult).toEqual({ success: true, accepted: true, expiresIn: 300, resendAfter: 60 })
-  })
+    expect(result.current.state.browserLoginUrl).toBeUndefined()
+    expect(result.current.state.loginStatus).toBe('idle')
+  }, 20_000)
 })
 
 
-describe('R3FIX explicit password cancellation', () => {
+describe('R3FIX explicit browser-login cancellation (POO-401 keeps the gate)', () => {
   afterEach(() => cleanup())
-  it('fences native authentication, blocks resubmit until cancellation settles, and ignores late success', async () => {
-    const pending = makeDeferred<AdminLoginResult>()
+  it('fences the wait, blocks resubmit until cancellation settles, and ignores a late ready receipt', async () => {
     const cancelled = makeDeferred<{ success: true }>()
-    const adminLogin = mock(() => pending.promise)
+    const adminDesktopLoginInit = mock(async () => ({
+      success: true as const,
+      flowId: 'flow_'.padEnd(43, 'a'),
+      pollToken: 'poll_'.padEnd(43, 'b'),
+      authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+      pollIntervalMs: 1000,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }))
     const adminLogout = mock(() => cancelled.promise)
-    installElectronApi({ adminLogin, adminLogout })
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit,
+      adminDesktopLoginPoll: async () => ({ success: true as const, status: 'ready', user: adminUser('a') }),
+      adminLogout,
+    })
     const onComplete = mock(() => {})
     const { result } = renderAdminLoginHooks({ onComplete })
-    await act(async () => { void result.current.handleAdminLogin('a', 'secret') })
+    await act(async () => { void result.current.handleAdminBrowserLogin() })
     let cancellation!: Promise<void>
     act(() => { cancellation = result.current.handleAdminCancelLogin() })
     expect(adminLogout).toHaveBeenCalledTimes(1)
-    await act(async () => { await result.current.handleAdminLogin('b', 'secret') })
-    expect(adminLogin).toHaveBeenCalledTimes(1)
+    // The cancellation holds the single-flight slot: a fresh start is blocked.
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(adminDesktopLoginInit).toHaveBeenCalledTimes(1)
     await act(async () => { cancelled.resolve({ success: true }); await cancellation })
     expect(result.current.state.step).toBe('admin-login')
     expect(result.current.state.loginStatus).toBe('idle')
-    await act(async () => { pending.resolve({ success: true, user: adminUser('a') }) })
+    // The cancelled intent's late ready receipt must not land.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
     expect(onComplete).not.toHaveBeenCalled()
     expect(result.current.state.loginStatus).toBe('idle')
-    await act(async () => { await result.current.handleAdminLogin('b', 'secret') })
-    expect(adminLogin).toHaveBeenCalledTimes(2)
-  })
+    // After the gate settles a fresh flow runs end to end.
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(adminDesktopLoginInit).toHaveBeenCalledTimes(2)
+  }, 20_000)
 })
 
 describe('R5FIX-01 cancellation deletion failure', () => {
@@ -1042,11 +995,9 @@ describe('POO-223 local error code copy (OBS-ERR-01)', () => {
           // A local failure is not a server answer: the code wins over any
           // status, and the raw local message never reaches the copy.
           const failure = { errorCode, message: `raw local detail for ${errorCode}`, status: 500 }
-          for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
-            expect(map(failure)).toBe(i18n.t(key, { code: errorCode }))
-            expect(map(failure)).toContain(errorCode)
-            expect(map(failure)).not.toContain('raw local detail')
-          }
+          expect(mapAdminLoginError(failure)).toBe(i18n.t(key, { code: errorCode }))
+          expect(mapAdminLoginError(failure)).toContain(errorCode)
+          expect(mapAdminLoginError(failure)).not.toContain('raw local detail')
         }
       } finally {
         await i18n.changeLanguage('en')
@@ -1054,20 +1005,16 @@ describe('POO-223 local error code copy (OBS-ERR-01)', () => {
     })
   }
 
-  it('shows an unrecognized code on the generic copy in both sign-in paths', () => {
-    for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
-      const copy = map({ errorCode: 'SOME_NEW_CODE', message: 'internal server detail' })
-      expect(copy).toBe(i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }))
-      expect(copy).toContain('SOME_NEW_CODE')
-      expect(copy).not.toContain('internal server detail')
-    }
+  it('shows an unrecognized code on the generic copy', () => {
+    const copy = mapAdminLoginError({ errorCode: 'SOME_NEW_CODE', message: 'internal server detail' })
+    expect(copy).toBe(i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }))
+    expect(copy).toContain('SOME_NEW_CODE')
+    expect(copy).not.toContain('internal server detail')
   })
 
   it('keeps the plain generic copy when no code reached the renderer', () => {
-    for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
-      for (const failure of [undefined, null, new Error('Safe protocol diagnostic'), { message: 'no code' }, { errorCode: '   ' }]) {
-        expect(map(failure)).toBe(i18n.t('onboarding.adminLogin.genericError'))
-      }
+    for (const failure of [undefined, null, new Error('Safe protocol diagnostic'), { message: 'no code' }, { errorCode: '   ' }]) {
+      expect(mapAdminLoginError(failure)).toBe(i18n.t('onboarding.adminLogin.genericError'))
     }
   })
 
@@ -1077,30 +1024,32 @@ describe('POO-223 local error code copy (OBS-ERR-01)', () => {
       delete (window as unknown as { electronAPI?: unknown }).electronAPI
     })
 
-    it('shows the local-code copy when saving the sign-in on this computer fails', async () => {
+    it('shows the local-code copy when saving the sign-in on this computer fails (browser flow, POO-401)', async () => {
+      const adminDesktopLoginInit = mock(async () => ({
+        success: true as const,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'b'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      }))
       installElectronApi({
-        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
+        openUrl: async () => {},
+        adminDesktopLoginInit,
+        adminDesktopLoginPoll: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
       })
       const { result } = renderAdminLoginHooks()
-      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      await act(async () => { await result.current.handleAdminBrowserLogin() })
       expect(result.current.state.step).toBe('admin-login')
       expect(result.current.state.loginStatus).toBe('error')
       expect(result.current.state.errorMessage).toBe(
         i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
       )
-    })
+    }, 10_000)
 
-    it('shows an unrecognized code on the generic copy at the hook level', async () => {
-      installElectronApi({
-        adminLogin: async () => ({ success: false as const, errorCode: 'SOME_NEW_CODE' }),
-      })
-      const { result } = renderAdminLoginHooks()
-      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
-      expect(result.current.state.loginStatus).toBe('error')
-      expect(result.current.state.errorMessage).toBe(
-        i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }),
-      )
-    })
+    // An unrecognized poll failure code is budgeted as transient and ends on
+    // genericErrorWithCode after the budget — covered by the mapper tests in
+    // the POO-338 suite below, so no slow hook-level duplicate lives here.
   })
 })
 
@@ -1183,7 +1132,17 @@ describe('POO-225 credential store recovery (OBS-REC-01/02)', () => {
     it('a failed sign-in shows the entry; a confirmed reset rebuilds the store and returns to a clean login page', async () => {
       const backupAndResetCredentialStore = mock(async () => ({ success: true, backups: ['/x/credentials.enc.backup-20261129T093012Z'] }))
       installRecoveryApi({
-        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
+        openUrl: async () => {},
+        adminDesktopLoginInit: async () => ({
+          success: true as const,
+          flowId: 'flow_'.padEnd(43, 'a'),
+          pollToken: 'poll_'.padEnd(43, 'b'),
+          authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+          pollIntervalMs: 1000,
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        }),
+        // POO-401: the local save failure surfaces through the poll receipt.
+        adminDesktopLoginPoll: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
         backupAndResetCredentialStore,
       })
       const { result } = renderAdminLoginHooks()
@@ -1191,7 +1150,7 @@ describe('POO-225 credential store recovery (OBS-REC-01/02)', () => {
       // Healthy store at startup: nothing to offer before the sign-in fails.
       expect(result.current.state.credentialStoreRecovery).toBeUndefined()
 
-      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      await act(async () => { await result.current.handleAdminBrowserLogin() })
       expect(result.current.state.loginStatus).toBe('error')
       expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'login_failed', code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' })
       expect(result.current.state.errorMessage).toBeUndefined()
@@ -1207,15 +1166,54 @@ describe('POO-225 credential store recovery (OBS-REC-01/02)', () => {
       expect(result.current.state.errorMessage).toBeUndefined()
       expect(result.current.state.credentialStoreNotice).toBe('reset_done')
 
-      // The next sign-in attempt starts from a clean page.
+      // The next sign-in attempt starts from a clean page: a refused flow
+      // (denied) keeps the plain failure state without any recovery entry.
       installRecoveryApi({
-        adminLogin: async () => ({ success: false as const, errorCode: 'invalid_credentials', status: 401 }),
+        openUrl: async () => {},
+        adminDesktopLoginInit: async () => ({
+          success: true as const,
+          flowId: 'flow_'.padEnd(43, 'a'),
+          pollToken: 'poll_'.padEnd(43, 'b'),
+          authorizeUrl: 'https://admin.example.com/authorize?flow=g',
+          pollIntervalMs: 1000,
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        }),
+        adminDesktopLoginPoll: async () => ({ success: true as const, status: 'denied' as const }),
         backupAndResetCredentialStore,
       })
-      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      await act(async () => { await result.current.handleAdminBrowserLogin() })
       expect(result.current.state.credentialStoreNotice).toBeUndefined()
       expect(result.current.state.credentialStoreRecovery).toBeUndefined()
-    })
+    }, 20_000)
+
+    it('stops polling once the poll answers with a local credential-store verdict (POO-401 self-heal entry)', async () => {
+      let pollCount = 0
+      installRecoveryApi({
+        openUrl: async () => {},
+        adminDesktopLoginInit: async () => ({
+          success: true as const,
+          flowId: 'flow_'.padEnd(43, 'a'),
+          pollToken: 'poll_'.padEnd(43, 'b'),
+          authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+          pollIntervalMs: 1000,
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        }),
+        adminDesktopLoginPoll: async () => {
+          pollCount += 1
+          return { success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }
+        },
+      })
+      const { result } = renderAdminLoginHooks()
+
+      await act(async () => { await result.current.handleAdminBrowserLogin() })
+
+      // The LOCAL_ verdict is terminal: exactly one poll, then the shared
+      // login-failure resolution shows the recovery entry (rule 06).
+      expect(pollCount).toBe(1)
+      expect(result.current.state.loginStatus).toBe('error')
+      expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'login_failed', code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' })
+      expect(result.current.state.errorMessage).toBeUndefined()
+    }, 10_000)
 
     it('the startup store probe offers the same entry without resetting anything by itself (OBS-REC-02)', async () => {
       const backupAndResetCredentialStore = mock(async () => ({ success: true, backups: [] }))
@@ -1237,17 +1235,26 @@ describe('POO-225 credential store recovery (OBS-REC-01/02)', () => {
       installRecoveryApi({
         isChannelAvailable: () => false,
         inspectCredentialStore,
-        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
+        openUrl: async () => {},
+        adminDesktopLoginInit: async () => ({
+          success: true as const,
+          flowId: 'flow_'.padEnd(43, 'a'),
+          pollToken: 'poll_'.padEnd(43, 'b'),
+          authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+          pollIntervalMs: 1000,
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        }),
+        adminDesktopLoginPoll: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
       })
       const { result } = renderAdminLoginHooks()
       await flush()
       expect(inspectCredentialStore).not.toHaveBeenCalled()
       expect(result.current.state.credentialStoreRecovery).toBeUndefined()
 
-      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      await act(async () => { await result.current.handleAdminBrowserLogin() })
       expect(result.current.state.credentialStoreRecovery).toBeUndefined()
       expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }))
-    })
+    }, 10_000)
 
     it('keeps the entry and reports the code when the reset changes nothing', async () => {
       installRecoveryApi({
@@ -1411,6 +1418,9 @@ describe('POO-338 browser login poll loop (hook)', () => {
     expect(poll).not.toHaveBeenCalled()
     expect(result.current.state.loginStatus).toBe('error')
     expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.browserLogin.disabled'))
+    // POO-401 rule 05: the explicit switch-off also flips the card's switch,
+    // so the disabled action and its reason agree.
+    expect(result.current.state.browserLoginEnabled).toBe(false)
   })
 
   it('tolerates transient poll failures and still lands the ready receipt', async () => {
@@ -1485,12 +1495,10 @@ describe('POO-338 browser login poll loop (hook)', () => {
   it('clears the flow state on relogin so the next start re-reads the config', () => {
     const next = resolveAdminReloginState(adminState({
       step: 'admin-kicked',
-      phoneAuthEnabled: true,
       browserLoginEnabled: true,
       browserLoginUrl: FLOW.authorizeUrl,
     }))
     expect(next.browserLoginEnabled).toBeUndefined()
     expect(next.browserLoginUrl).toBeUndefined()
-    expect(next.phoneAuthEnabled).toBeUndefined()
   })
 })
