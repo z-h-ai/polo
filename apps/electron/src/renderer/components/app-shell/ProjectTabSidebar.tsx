@@ -15,6 +15,7 @@ import type { ProjectFileEditPolicy } from '@polo-ai/shared/protocol'
 import type { WireProjectSummary } from '@/components/projects/projects-api'
 import type { ActiveProjectRef } from '@/components/projects/projects-bus'
 import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
+import { useOptionalAppShellContext } from '@/context/AppShellContext'
 
 /**
  * POO-205 C8 (R7), trimmed by POO-208: the ENTERPRISE PROJECT tab's sidebar
