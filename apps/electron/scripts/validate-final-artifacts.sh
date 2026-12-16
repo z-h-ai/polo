@@ -325,6 +325,21 @@ validate_app_bundle() {
         return 1
       fi
     done
+    # POO-399: the photon image-library wasm must ship next to the pi agent
+    # bundle — without it every assistant image read in the packaged app
+    # reports "component unavailable" (existence and non-empty only; the
+    # build-tail assertion verifies the bundle markers). Previous-release
+    # upgrade preflights pass false for this gate, so published predecessors
+    # without the artifact still validate.
+    local photon_wasm="$app_root/resources/pi-agent-server/photon_rs_bg.wasm"
+    if [ ! -e "$photon_wasm" ]; then
+      echo "$label is missing required Pi agent image-library artifact: $photon_wasm" >&2
+      return 1
+    fi
+    if [ ! -s "$photon_wasm" ]; then
+      echo "$label has an empty Pi agent image-library artifact: $photon_wasm" >&2
+      return 1
+    fi
   fi
   if [ -e "$app_root/resources/session-mcp-server" ]; then
     echo "$label still contains the removed session-mcp-server sidecar: $app_root/resources/session-mcp-server" >&2

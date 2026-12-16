@@ -274,6 +274,157 @@ describe('Electron final artifact validation pipeline', () => {
     }
   })
 
+  // POO-399 release-gate regression: the photon image-library wasm check
+  // must sit behind the require_run_helpers gate next to the pi agent bundle
+  // check. Previous-release upgrade preflights call validate_app_bundle with
+  // require_run_helpers=false, and every published predecessor lacks the
+  // wasm — an unconditional check would fail every cross-version release
+  // validation (the same failure class the POO-318 worker-chunk gate covers).
+  it('requires the POO-399 image-library wasm only for the current release, never for a previous-release preflight', () => {
+    const validator = read('apps/electron/scripts/validate-final-artifacts.sh')
+    const lines = validator.split('\n')
+
+    // STRUCTURAL: the wasm check must live inside the require_run_helpers
+    // gate (between its opening and the `fi` that MATCHES it, found by
+    // keyword pairing — same algorithm as the POO-318 test above).
+    const gateIndex = lines.findIndex((line) => line.trim() === 'if [ "$require_run_helpers" = "true" ]; then')
+    expect(gateIndex).toBeGreaterThan(-1)
+    let closingIndex = -1
+    let depth = 1
+    for (let index = gateIndex + 1; index < lines.length; index += 1) {
+      const line = lines[index].trim()
+      if (/^if .*; ?then$/.test(line)) depth += 1
+      if (line === 'fi') {
+        depth -= 1
+        if (depth === 0) {
+          closingIndex = index
+          break
+        }
+      }
+    }
+    expect(closingIndex).toBeGreaterThan(gateIndex)
+    const wasmCheck = 'photon_rs_bg.wasm'
+    const gateBody = lines.slice(gateIndex, closingIndex + 1).join('\n')
+    expect(gateBody).toContain(wasmCheck)
+    // Exactly one wasm mention inside the gate body (the local assignment
+    // feeding both messages via $photon_wasm).
+    expect((gateBody.match(new RegExp(wasmCheck.replaceAll('.', '\\.'), 'g')) ?? []).length).toBe(1)
+
+    // BEHAVIORAL: extract the gate verbatim and execute it under real bash
+    // with label/app_root/require_run_helpers supplied through the
+    // environment, the same way validate_app_bundle receives them.
+    const gateScript = ['gate() {', ...lines.slice(gateIndex, closingIndex + 1), '}', 'gate', ''].join('\n')
+    const tempRoot = mkdtempSync(join(tmpdir(), 'polo-image-library-gate-'))
+    const gatePath = join(tempRoot, 'gate.sh')
+    writeFileSync(gatePath, gateScript)
+    const runGate = (appRoot: string, requireRunHelpers: string) =>
+      Bun.spawnSync(['bash', gatePath], {
+        env: {
+          ...process.env,
+          label: 'gate probe',
+          app_root: appRoot,
+          require_run_helpers: requireRunHelpers,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 30000,
+      })
+    try {
+      const stagedIndex = (appRoot: string) => join(appRoot, 'resources', 'pi-agent-server', 'index.js')
+      const stagedWasm = (appRoot: string) => join(appRoot, 'resources', 'pi-agent-server', 'photon_rs_bg.wasm')
+
+      // Previous-release shape: NO pi bundle helpers at all — the gate off
+      // must pass such a container without mentioning the image library.
+      const previousAppRoot = join(tempRoot, 'previous-app')
+      mkdirSync(join(previousAppRoot, 'resources', 'pi-agent-server'), { recursive: true })
+      const gateOff = runGate(previousAppRoot, 'false')
+      expect(gateOff.exitCode).toBe(0)
+      expect(gateOff.stdout.toString()).not.toContain('image-library')
+      expect(gateOff.stderr.toString()).not.toContain('image-library')
+
+      // Current-release shape: bundle present, wasm missing — the gate must
+      // fail with the missing-artifact message naming the exact path.
+      const currentAppRoot = join(tempRoot, 'current-app', 'app')
+      mkdirSync(join(currentAppRoot, 'resources', 'pi-agent-server'), { recursive: true })
+      writeFileSync(stagedIndex(currentAppRoot), 'pi bundle sentinel')
+      const missing = runGate(currentAppRoot, 'true')
+      expect(missing.exitCode).not.toBe(0)
+      expect(missing.stderr.toString()).toContain('is missing required Pi agent image-library artifact')
+      expect(missing.stderr.toString()).toContain(stagedWasm(currentAppRoot))
+
+      // Current-release shape, EMPTY wasm — the empty-artifact message.
+      writeFileSync(stagedWasm(currentAppRoot), '')
+      const empty = runGate(currentAppRoot, 'true')
+      expect(empty.exitCode).not.toBe(0)
+      expect(empty.stderr.toString()).toContain('has an empty Pi agent image-library artifact')
+
+      // Current-release shape, complete — the gate passes silently.
+      writeFileSync(stagedWasm(currentAppRoot), 'photon wasm sentinel')
+      const complete = runGate(currentAppRoot, 'true')
+      expect(complete.exitCode).toBe(0)
+      expect(complete.stderr.toString()).not.toContain('image-library')
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  // POO-399: the Windows validator mirrors the Unix gate. The file must keep
+  // its UTF-8 BOM (CI parses it with Windows PowerShell before running it),
+  // the check must stay inside Test-InstalledContainer's $RequireRunHelpers
+  // gate, and Test-LegacyInstalledContainer must NOT require the artifact —
+  // published predecessors predate it and the upgrade preflight uses that
+  // function.
+  it('keeps the POO-399 image-library wasm check inside the current-release Windows gate only', () => {
+    const validator = read('apps/electron/scripts/validate-final-artifacts.ps1')
+    const validatorBytes = readFileSync(join(root, 'apps/electron/scripts/validate-final-artifacts.ps1'))
+
+    // BOM still present.
+    expect(validatorBytes.subarray(0, 3).toString('hex')).toBe('efbbbf')
+
+    // The wasm path and both verbatim messages exist.
+    expect(validator).toContain('resources\\pi-agent-server\\photon_rs_bg.wasm')
+    expect(validator).toContain('Installed NSIS container is missing the Pi agent image-library artifact')
+    expect(validator).toContain('Installed NSIS container has an empty Pi agent image-library artifact')
+
+    // The check lives inside Test-InstalledContainer's $RequireRunHelpers
+    // gate: brace-match the gate opening to its closing brace.
+    const containerStart = validator.indexOf('function Test-InstalledContainer')
+    expect(containerStart).toBeGreaterThan(-1)
+    const gateOpening = validator.indexOf('if ($RequireRunHelpers) {', containerStart)
+    expect(gateOpening).toBeGreaterThan(-1)
+    let gateDepth = 0
+    let gateClosing = -1
+    for (let index = validator.indexOf('{', gateOpening); index < validator.length; index += 1) {
+      const char = validator[index]
+      if (char === '{') gateDepth += 1
+      else if (char === '}') {
+        gateDepth -= 1
+        if (gateDepth === 0) {
+          gateClosing = index
+          break
+        }
+      }
+    }
+    expect(gateClosing).toBeGreaterThan(gateOpening)
+    const gateBody = validator.slice(gateOpening, gateClosing)
+    expect(gateBody).toContain('photon_rs_bg.wasm')
+    expect(gateBody).toContain('is missing the Pi agent image-library artifact')
+    expect(gateBody).toContain('has an empty Pi agent image-library artifact')
+
+    // Exactly one wasm mention in the whole file — the current-release gate.
+    expect((validator.match(/photon_rs_bg\.wasm/g) ?? []).length).toBe(1)
+
+    // Test-LegacyInstalledContainer must NOT require the wasm: extract the
+    // function body (up to the next top-level function) and assert absence.
+    const legacyStart = validator.indexOf('function Test-LegacyInstalledContainer')
+    expect(legacyStart).toBeGreaterThan(-1)
+    const nextFunction = validator.indexOf('\nfunction ', legacyStart)
+    const legacyBody = nextFunction === -1
+      ? validator.slice(legacyStart)
+      : validator.slice(legacyStart, nextFunction)
+    expect(legacyBody).not.toContain('photon_rs_bg.wasm')
+  })
+
   it('validates the installed NSIS container and real previous-to-current lifecycle', () => {
     const validator = read('apps/electron/scripts/validate-final-artifacts.ps1')
     const validatorBytes = readFileSync(join(root, 'apps/electron/scripts/validate-final-artifacts.ps1'))
