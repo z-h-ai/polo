@@ -410,12 +410,10 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
   })
 
-  it('FX3 (P2-6) / POO-249 PROJ-UI-10: overlay host mounts chat-session-list-toggle with hover preview and 1-click restore', () => {
+  it('FX3 (P2-6) / POO-249 PROJ-UI-10 + POO-398 规则 03/08: overlay host mounts chat-session-list-toggle (「打开左侧栏」, NO hover preview) with 1-click restore', () => {
     makeHarness()
     const restoreCalls: number[] = []
     const toggleCalls: number[] = []
-    const hoverEnterCalls: number[] = []
-    const hoverLeaveCalls: number[] = []
     const contextValue = {
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
@@ -425,17 +423,17 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
       isSessionListOverlayOpen: false,
       onToggleSessionListOverlay: () => { toggleCalls.push(1) },
       onRestoreSessionList: () => { restoreCalls.push(1) },
-      onSessionListHoverEnter: () => { hoverEnterCalls.push(1) },
-      onSessionListHoverLeave: () => { hoverLeaveCalls.push(1) },
     }
     const view = renderEmptyState(contextValue)
 
     const toggle = screen.getByTestId('chat-session-list-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(toggle.getAttribute('aria-label')).toBe('打开左侧栏')
+    // POO-398 规则 03: NO hover preview — hovering must not summon the overlay.
     fireEvent.mouseEnter(toggle)
     fireEvent.mouseLeave(toggle)
-    expect(hoverEnterCalls).toHaveLength(1)
-    expect(hoverLeaveCalls).toHaveLength(1)
+    expect(restoreCalls).toHaveLength(0)
+    expect(toggleCalls).toHaveLength(0)
     fireEvent.click(toggle)
     expect(restoreCalls).toHaveLength(1)
     expect(toggleCalls).toHaveLength(0)

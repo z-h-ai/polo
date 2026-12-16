@@ -144,7 +144,7 @@ export function ProjectConversationEmptyState({
   const { t } = useTranslation()
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
     isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay,
-    onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton,
+    onRestoreSessionList, rightSidebarButton,
     projectCornerHomeHost, enabledModes, defaultPermissionMode } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
@@ -525,18 +525,17 @@ export function ProjectConversationEmptyState({
       <ProjectMembersEntryLabel roster={membersRoster} />
     </button>
   )
-  // POO-249 PROJ-UI-10: when the session list is collapsed (overlay mode),
-  // hovering previews the floating overlay and clicking restores the permanent
-  // column in 1 step (same contract as ChatPage). Compact owns the list elsewhere.
+  // POO-249 PROJ-UI-10 + POO-398 规则 01/03/08: when the session list floats
+  // as an overlay, the header button opens the left sidebar as a column in 1
+  // click (「打开左侧栏」) — same contract as ChatPage; NO hover preview.
+  // Compact owns the list elsewhere.
   const sessionListToggleButton = isSessionListOverlayMode && !isCompactMode ? (
     <PanelHeaderCenterButton
       icon={<PanelLeft className="h-4 w-4" />}
-      tooltip={t('navigator.restoreColumn')}
-      aria-label={t('navigator.restoreColumn')}
+      tooltip={t('navigator.leftbar.open')}
+      aria-label={t('navigator.leftbar.open')}
       aria-pressed={isSessionListOverlayOpen === true}
       data-testid="chat-session-list-toggle"
-      onMouseEnter={() => onSessionListHoverEnter?.()}
-      onMouseLeave={() => onSessionListHoverLeave?.()}
       onClick={() => (onRestoreSessionList ? onRestoreSessionList() : onToggleSessionListOverlay?.())}
       className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}
     />

@@ -135,8 +135,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     isSessionListOverlayOpen,
     onToggleSessionListOverlay,
     onRestoreSessionList,
-    onSessionListHoverEnter,
-    onSessionListHoverLeave,
     sessionListSearchQuery,
     isSearchModeActive,
     chatDisplayRef,
@@ -1294,25 +1292,25 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     )
   }, [isCompactMode, sessionId, session?.sessionFolderPath, sessionMeta, t])
 
-  // POO-249 PROJ-UI-10: when the session list is collapsed (overlay mode),
-  // hovering previews the floating overlay and clicking restores the permanent
-  // column in 1 step. Compact mode owns the list elsewhere.
+  // POO-249 PROJ-UI-10 + POO-398 规则 01/03/08: when the session list floats
+  // as an overlay, the conversation-header button opens the left sidebar as a
+  // column in 1 click (「打开左侧栏」). POO-398 规则 03: NO hover preview —
+  // the only hover that opens the overlay is the left-edge strip; compact
+  // mode owns the list elsewhere.
   const sessionListToggleButton = React.useMemo(() => {
     if (isCompactMode || !isSessionListOverlayMode) return undefined
     return (
       <PanelHeaderCenterButton
         icon={<PanelLeft className="h-4 w-4" />}
-        tooltip={t('navigator.restoreColumn')}
-        aria-label={t('navigator.restoreColumn')}
+        tooltip={t('navigator.leftbar.open')}
+        aria-label={t('navigator.leftbar.open')}
         aria-pressed={isSessionListOverlayOpen === true}
         data-testid="chat-session-list-toggle"
-        onMouseEnter={() => onSessionListHoverEnter?.()}
-        onMouseLeave={() => onSessionListHoverLeave?.()}
         onClick={() => (onRestoreSessionList ? onRestoreSessionList() : onToggleSessionListOverlay?.())}
         className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}
       />
     )
-  }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onRestoreSessionList, onToggleSessionListOverlay, onSessionListHoverEnter, onSessionListHoverLeave, t])
+  }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onRestoreSessionList, onToggleSessionListOverlay, t])
   // POO-221 D2 (POO-261): 文件 / 事实 ride the header's right cluster on
   // desktop; the tab strip stays the compact selector (see the render branches
   // below).

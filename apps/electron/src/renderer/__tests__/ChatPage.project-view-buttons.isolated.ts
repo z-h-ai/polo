@@ -503,7 +503,7 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     }
   })
 
-  it('会话列表浮层模式：header 有 ghost 按钮，hover 触发预览，点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
+  it('会话列表浮层模式：header 有 ghost 按钮（POO-398 规则 03：无 hover 预览），文案「打开左侧栏」，点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
     isSessionListOverlayMode = true
     isSessionListOverlayOpen = false
     useRestoreSessionList = true
@@ -511,11 +511,13 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
 
     const toggle = screen.getByTestId('chat-session-list-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
-    expect(toggle.getAttribute('aria-label')).toBe('展开并固定会话列表')
+    expect(toggle.getAttribute('aria-label')).toBe('打开左侧栏')
+    // POO-398 规则 03: NO hover preview — hovering the button must not
+    // summon the overlay (the left-edge strip is the only hover entry).
     fireEvent.mouseEnter(toggle)
     fireEvent.mouseLeave(toggle)
-    expect(sessionListHoverEnterCalls).toBe(1)
-    expect(sessionListHoverLeaveCalls).toBe(1)
+    expect(sessionListHoverEnterCalls).toBe(0)
+    expect(sessionListHoverLeaveCalls).toBe(0)
 
     fireEvent.click(toggle)
     expect(restoreSessionListCalls).toBe(1)
