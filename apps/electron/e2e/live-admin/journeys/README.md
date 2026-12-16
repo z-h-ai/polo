@@ -81,7 +81,7 @@ E=/path/to/evidence-root
 R=/Users/wow/polo-acceptance-poo339-a        # 实例根目录（工作树之外）
 PID=prj_8004c9d9-bcf4-4c01-ba19-dfa85a7116ee # 企业验收项目「验收项目」
 
-# 先用 ../launch.ts 起实例、../login.ts 登录（隔离实例与登录是上游脚本，见其文件头）：
+# 先用 ../launch.ts 起实例、../login.ts 登录（浏览器授权登录：假服务自动批准，真实地址需人工在浏览器里确认；隔离实例与登录是上游脚本，见其文件头）：
 cd "$C"
 bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts converse   --instance 961 --instance-root "$R" --evidence-dir "$E" --project-id "$PID" --label run1
 bun apps/electron/e2e/live-admin/journeys/apps-refactor.ts evidence   --instance 961 --instance-root "$R" --evidence-dir "$E" --session <会话1> --session2 <会话2> --label run1
@@ -239,7 +239,7 @@ cd "$C" && bun apps/electron/e2e/live-admin/journeys/skill-import.ts dialog-prob
 # 夹具（离线；上线用 --admin-url https://staging.admin.z-h-ai.com 现读限额）：
 bun apps/electron/e2e/live-admin/journeys/skill-import.ts prepare --evidence-dir "$E/external" --max-archive-bytes 52428800
 
-# 界面场景（先 launch.ts 起实例、login.ts 登录）：
+# 界面场景（先 launch.ts 起实例、login.ts 登录——浏览器授权登录：假服务自动批准，真实地址需人工在浏览器里确认）：
 bun apps/electron/e2e/live-admin/journeys/skill-import.ts run --account enterprise --instance 931 --evidence-dir "$E/external"
 bun apps/electron/e2e/live-admin/journeys/skill-import.ts run --account personal  --instance 932 --evidence-dir "$E/external"
 
@@ -348,7 +348,7 @@ WF=/path/to/fault-window-root
 # 夹具（离线；记号用运行编号）：
 cd "$C" && bun apps/electron/e2e/live-admin/journeys/project-files.ts prepare --evidence-dir "$E/external" --stamp "$RUN"
 
-# 界面场景（先 launch.ts 起实例、login.ts 登录）：
+# 界面场景（先 launch.ts 起实例、login.ts 登录——浏览器授权登录：假服务自动批准，真实地址需人工在浏览器里确认）：
 bun apps/electron/e2e/live-admin/journeys/project-files.ts run --account enterprise --instance 941 --evidence-dir "$E/external"
 bun apps/electron/e2e/live-admin/journeys/project-files.ts run --account personal  --instance 942 --evidence-dir "$E/external"
 

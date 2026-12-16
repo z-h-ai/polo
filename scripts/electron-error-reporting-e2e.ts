@@ -93,6 +93,9 @@ const state = {
   clientErrorsPosts: [] as RecordedClientErrorsPost[],
 }
 let fixtureServer: ReturnType<typeof Bun.serve> | undefined
+// POO-401: minted desktop-login flows (flowId → pollToken + whether its first
+// refusal has been counted yet), so one refused flow counts exactly once.
+const desktopFlows = new Map<string, { pollToken: string; refusals: number }>()
 let fixturePort = 0
 /**
  * The loopback DSN of the fixture. Set by `startFixture()`: the port is only
@@ -162,7 +165,56 @@ function startFixture(): void {
       }
       // Admin auth routes (the shape the desktop's public admin client expects).
       if (url.pathname === '/api/auth/config' && request.method === 'GET') {
-        return json(200, { phoneAuthEnabled: false })
+        // POO-401: the login card offers the browser flow only.
+        return json(200, { phoneAuthEnabled: false, browserLoginEnabled: true })
+      }
+      // === POO-401: the desktop-login flow (the only login path now). Under
+      // login=accept the first poll answers ready with the same payload the
+      // login route used to issue; under login=reject every poll answers 401
+      // invalid_credentials (the refusal counter ticks once per flow so the
+      // one-refused-one-accepted invariant below survives the retry budget).
+      // The authorize page answers 204 — a real browser open stays local.
+      if (url.pathname === '/api/auth/desktop-login/init' && request.method === 'POST') {
+        const flowId = randomBytes(32).toString('base64url')
+        const pollToken = randomBytes(32).toString('base64url')
+        desktopFlows.set(flowId, { pollToken, refusals: 0 })
+        return json(200, {
+          flowId,
+          pollToken,
+          authorizeUrl: `http://127.0.0.1:${fixtureServer?.port ?? 0}/desktop-login/authorize?flow=${flowId}`,
+          pollIntervalMs: 500,
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        })
+      }
+      if (url.pathname === '/api/auth/desktop-login/poll' && request.method === 'POST') {
+        const body = await request.json() as { flowId?: string; pollToken?: string }
+        const flow = body.flowId ? desktopFlows.get(body.flowId) : undefined
+        if (!flow || flow.pollToken !== body.pollToken) {
+          return json(403, { error: { code: 'flow_invalid', message: 'flow gone' } })
+        }
+        if (state.login === 'reject') {
+          flow.refusals += 1
+          if (flow.refusals === 1) state.loginRefusals += 1
+          return json(401, { error: { code: 'invalid_credentials', message: 'Invalid username or password' } })
+        }
+        desktopFlows.delete(body.flowId!)
+        state.loginCount += 1
+        return json(200, {
+          status: 'ready',
+          accessToken: `e2e-access-${randomBytes(12).toString('hex')}`,
+          refreshToken: `e2e-refresh-${randomBytes(12).toString('hex')}`,
+          expiresIn: 3600,
+          user: {
+            id: '550e8400-e29b-41d4-a716-446655440000',
+            username: 'error-reporting-e2e',
+            displayName: null,
+            role: 'user',
+            groupIds: [],
+          },
+        })
+      }
+      if (url.pathname === '/desktop-login/authorize' && request.method === 'GET') {
+        return new Response(null, { status: 204 })
       }
       if (url.pathname === '/api/auth/login' && request.method === 'POST') {
         state.loginCount += 1
@@ -742,7 +794,10 @@ function assertReportingEnvelopes(envelopes: RecordedEnvelope[]): void {
     const loginTags = tagsOf(event)
     if (loginTags.auth_stage !== 'server') throw new Error(`Login stage differs: ${JSON.stringify(loginTags)}`)
     if (!loginTags.error_code || loginTags.error_code === 'unknown') throw new Error('Login failure lacks the error code')
-    if (loginTags.method !== 'password') throw new Error(`Login method differs: ${JSON.stringify(loginTags)}`)
+    // POO-401: the UI's sign-in rides the browser flow — the refused poll is
+    // the server check, so the diag method is 'browser' (the password method
+    // below belongs to the host-side account switch only).
+    if (loginTags.method !== 'browser') throw new Error(`Login method differs: ${JSON.stringify(loginTags)}`)
     // Nobody was signed in for that attempt.
     if ('account_hash' in loginTags) throw new Error(`The refused sign-in carried an account hash although nobody was signed in: ${JSON.stringify(loginTags)}`)
   }

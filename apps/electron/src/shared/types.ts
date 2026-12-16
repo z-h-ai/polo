@@ -329,6 +329,7 @@ import type {
 import type {
   AcceptOrganizationJoinResponse,
   AdminUser,
+  AdminDesktopLoginInitInput,
   CreateOrganizationInput,
   CreateOrganizationInvitationInput,
   CreateOrganizationInvitationResponse,
@@ -571,15 +572,6 @@ export type AdminPhoneAuthChallengeConfigResult =
   | ({ success: false } & AdminRpcErrorPayload)
 
 /**
- * POO-151: main↔preload channels hosting the SMS-login challenge issuer page
- * in an app-owned window (see src/main/phone-auth-challenge-window.ts).
- * Shared so the main handler and the preload controller cannot drift.
- */
-export const PHONE_AUTH_CHALLENGE_OPEN_CHANNEL = '__phone-auth-challenge:open'
-export const PHONE_AUTH_CHALLENGE_CLOSE_CHANNEL = '__phone-auth-challenge:close'
-export const PHONE_AUTH_CHALLENGE_CLOSED_CHANNEL = '__phone-auth-challenge:closed'
-
-/**
  * POO-300: main↔preload channels for the Finder reveal / open-with-default
  * shell capabilities. Shared so the main handler and the preload controller
  * cannot drift. Why they exist: see src/main/shell-bridge.ts
@@ -596,16 +588,6 @@ export type AdminSendPhoneAuthCodeResult =
       resendAfter: number
     }
   | ({ success: false } & AdminRpcErrorPayload)
-
-export type AdminPhoneAuthChallengeResult =
-  | { success: true; challengeToken: string }
-  | {
-      success: false
-      errorCode:
-        | 'phone_auth_configuration_error'
-        | 'phone_auth_challenge_failed'
-        | 'phone_auth_challenge_cancelled'
-    }
 
 export type AdminVerifyPhoneAuthCodeResult =
   | { success: true; user: AdminUser; isNewUser: boolean }
@@ -1028,12 +1010,11 @@ export interface ElectronAPI {
   // Admin auth
   adminLogin(identifier: string, password: string): Promise<AdminLoginResult>
   adminGetAuthConfig(): Promise<AdminAuthConfigResult>
-  /** POO-338: mint one browser-login flow (no session involved). */
-  adminDesktopLoginInit(): Promise<AdminDesktopLoginInitResult>
+  /** POO-338: mint one browser-login flow (no session involved). POO-401 adds the optional UI language. */
+  adminDesktopLoginInit(input?: AdminDesktopLoginInitInput): Promise<AdminDesktopLoginInitResult>
   /** POO-338: present both secrets; `ready` completes the login exactly once. */
   adminDesktopLoginPoll(flowId: string, pollToken: string): Promise<AdminDesktopLoginPollResult>
   adminGetPhoneAuthChallengeConfig(): Promise<AdminPhoneAuthChallengeConfigResult>
-  adminAcquirePhoneAuthChallenge(): Promise<AdminPhoneAuthChallengeResult>
   adminSendPhoneAuthCode(phone: string, challengeToken: string): Promise<AdminSendPhoneAuthCodeResult>
   adminVerifyPhoneAuthCode(phone: string, code: string): Promise<AdminVerifyPhoneAuthCodeResult>
   adminSetPassword(password: string): Promise<AdminSetPasswordResult>

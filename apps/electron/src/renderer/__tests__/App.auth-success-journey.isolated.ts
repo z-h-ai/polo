@@ -154,8 +154,18 @@ const FIXTURE_USER = {
 
 const UNSUBSCRIBE = () => {}
 let authenticated = false
-let phoneEnabled = false
 let reauthListener: ((value: unknown) => void) | undefined
+
+// POO-401: the login card offers the browser flow only; the fixture mints a
+// deterministic flow whose first poll approves (the fake-admin contract).
+const BROWSER_FLOW = {
+  flowId: 'flow-unit-journey'.padEnd(43, 'a'),
+  pollToken: 'poll-unit-journey'.padEnd(43, 'b'),
+  authorizeUrl: 'https://unit.example/desktop-login/authorize?flow=unit',
+  pollIntervalMs: 1000,
+  expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+}
+const BROWSER_POLL_USER = { ...FIXTURE_USER, role: 'admin', groupIds: [] }
 
 const electronApiExplicit: Record<string, unknown> = {
   isDebugMode: async () => false,
@@ -216,12 +226,14 @@ const electronApiExplicit: Record<string, unknown> = {
   adminValidate: async () => authenticated
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
-  adminGetAuthConfig: async () => ({ phoneAuthEnabled: phoneEnabled }),
-  adminGetPhoneAuthChallengeConfig: async () => ({ success: true }),
-  adminAcquirePhoneAuthChallenge: async () => ({ success: true, challengeToken: 'unit-issued-token' }),
-  adminSendPhoneAuthCode: mock(async () => ({ success: true, accepted: true, expiresIn: 300, resendAfter: 60 })),
-  adminLogin: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER } }),
-  adminVerifyPhoneAuthCode: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER, isNewUser: true } }),
+  // POO-401: the desktop-login flow is the only login path — INIT mints the
+  // fixture flow and the first POLL approves it (openUrl is stubbed below).
+  adminGetAuthConfig: async () => ({ phoneAuthEnabled: false, browserLoginEnabled: true }),
+  adminDesktopLoginInit: mock(async () => ({ success: true, ...BROWSER_FLOW })),
+  adminDesktopLoginPoll: mock(async () => {
+    authenticated = true
+    return { success: true, status: 'ready', user: BROWSER_POLL_USER }
+  }),
   productSpaceRevokeActiveContext: async () => ({ success: true }),
   // ClientHomeRouter mounts useCircleReturn; its B1 bridge probe reads these
   // properties off window.electronAPI. Declare the slice so the fail-fast
@@ -379,7 +391,6 @@ const defaultStatus = electronApiExplicit.adminGetStatus
 const defaultWorkspaces = electronApiExplicit.getWorkspaces
 beforeEach(async () => {
   authenticated = false
-  phoneEnabled = false
   electronApiExplicit.adminGetStatus = defaultStatus
   electronApiExplicit.getWorkspaces = defaultWorkspaces
   resetProductSpaceFixture()
@@ -387,8 +398,8 @@ beforeEach(async () => {
   productSpaceState.bootstrap.mockImplementation(async () => 'ready')
   productSpaceState.retryBootstrap.mockReset()
   productSpaceState.retryBootstrap.mockImplementation(async () => 'ready')
-  ;(electronApiExplicit.adminLogin as ReturnType<typeof mock>).mockClear()
-  ;(electronApiExplicit.adminVerifyPhoneAuthCode as ReturnType<typeof mock>).mockClear()
+  ;(electronApiExplicit.adminDesktopLoginInit as ReturnType<typeof mock>).mockClear()
+  ;(electronApiExplicit.adminDesktopLoginPoll as ReturnType<typeof mock>).mockClear()
   ;(electronApiExplicit.adminSyncConnections as ReturnType<typeof mock>).mockReset()
   ;(electronApiExplicit.adminSyncConnections as ReturnType<typeof mock>).mockImplementation(async () => ({ success: true }))
   Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
@@ -404,13 +415,15 @@ function deferred<T>() {
 function renderApp() {
   render(createElement(StrictMode, null, createElement(I18nextProvider, { i18n }, createElement(App))))
 }
-async function passwordLogin() {
-  await waitFor(() => expect(screen.getByLabelText('Phone number or username')).toBeTruthy())
-  fireEvent.change(screen.getByLabelText('Phone number or username'), { target: { value: 'unit-user' } })
-  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'unit-password' } })
-  // Explicit consent: the agreement starts unchecked and gates the submit.
-  fireEvent.click(screen.getByRole('checkbox'))
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Continue' })) })
+/** POO-401: the login card's single action — click and wait for the flow's
+ * approving poll receipt (~1s cadence floor); each test then waits for its own
+ * outcome screen (preparation / error / contract gate). */
+async function browserLogin() {
+  await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+  const start = screen.getByTestId('admin-browser-login-start') as HTMLButtonElement
+  expect(start.disabled).toBe(false)
+  await act(async () => { fireEvent.click(start) })
+  await waitFor(() => expect(authenticated).toBe(true), { timeout: 5_000 })
 }
 // 888754170 made the preparation screen's escape hatch a deliberate two-step:
 // the leaf reads "Cancel and sign out" and asks before firing (the
@@ -441,16 +454,15 @@ describe('authenticated onboarding × real App initialization', () => {
     Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
     renderApp()
     await waitFor(() => expect(screen.getByTestId('product-space-error-screen')).toBeTruthy())
-    expect(screen.queryByLabelText('Phone number or username')).toBeNull()
+    expect(screen.queryByTestId('admin-browser-login-start')).toBeNull()
     expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     fail = false
     const retry = screen.getByTestId('product-space-error-retry')
     await act(async () => { fireEvent.click(retry); fireEvent.click(retry) })
     await assertHome()
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
-    expect(electronApiExplicit.adminLogin).not.toHaveBeenCalled()
-    expect(electronApiExplicit.adminVerifyPhoneAuthCode).not.toHaveBeenCalled()
-    expect(electronApiExplicit.adminSendPhoneAuthCode).not.toHaveBeenCalled()
+    expect(electronApiExplicit.adminDesktopLoginPoll).not.toHaveBeenCalled()
+    expect(electronApiExplicit.adminDesktopLoginInit).not.toHaveBeenCalled()
   })
 
   it('logout from a cold read error returns to definitive unauthenticated onboarding without auth writes', async () => {
@@ -460,10 +472,10 @@ describe('authenticated onboarding × real App initialization', () => {
     renderApp()
     await waitFor(() => expect(screen.getByTestId('product-space-error-screen')).toBeTruthy())
     await act(async () => { fireEvent.click(screen.getByTestId('product-space-error-logout')) })
-    await waitFor(() => expect(screen.getByLabelText('Phone number or username')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     expect(authenticated).toBe(false)
     expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
-    expect(electronApiExplicit.adminLogin).not.toHaveBeenCalled()
+    expect(electronApiExplicit.adminDesktopLoginPoll).not.toHaveBeenCalled()
   })
 
   it('a legal authenticated cold boot goes directly through ProductSpace to Home', async () => {
@@ -471,7 +483,7 @@ describe('authenticated onboarding × real App initialization', () => {
     renderApp()
     await assertHome()
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
-    expect(electronApiExplicit.adminLogin).not.toHaveBeenCalled()
+    expect(electronApiExplicit.adminDesktopLoginPoll).not.toHaveBeenCalled()
   })
 
   it('POO-313: relaunch with stored memory enters the last-used space directly (multi-space, no select gate)', async () => {
@@ -528,57 +540,52 @@ describe('authenticated onboarding × real App initialization', () => {
     renderApp()
     await waitFor(() => expect(read).toHaveBeenCalled())
     await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
-    await waitFor(() => expect(screen.getByLabelText('Phone number or username')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     await act(async () => { status.resolve({ adminUrl: 'https://unit.example', loggedIn: true, userId: FIXTURE_ACCOUNT_ID }); await status.promise })
     expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
-    expect(screen.getByLabelText('Phone number or username')).toBeTruthy()
+    expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy()
   })
 
-  it('password success immediately shows pending through status and space reads, then Home without a finish click', async () => {
+  it('browser-login success immediately shows pending through status and space reads, then Home without a finish click', async () => {
     const status = deferred<{ loggedIn: boolean; userId: string }>()
     electronApiExplicit.adminGetStatus = () => authenticated ? status.promise : (defaultStatus as () => Promise<unknown>)()
     const space = deferred<'ready'>()
     productSpaceState.bootstrap.mockImplementation(() => space.promise)
     Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
     renderApp()
-    await passwordLogin()
-    expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy()
+    await browserLogin()
+    await waitFor(() => expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy())
     assertNotReady()
     expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     await act(async () => { status.resolve({ loggedIn: true, userId: FIXTURE_ACCOUNT_ID }); await status.promise })
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
-    expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy())
     assertNotReady()
     await act(async () => { space.resolve('ready'); await space.promise })
     await assertHome()
-    expect(electronApiExplicit.adminLogin).toHaveBeenCalledTimes(1)
+    expect(electronApiExplicit.adminDesktopLoginInit).toHaveBeenCalledTimes(1)
+    expect(electronApiExplicit.adminDesktopLoginPoll).toHaveBeenCalledTimes(1)
   })
 
-  it('new-phone success automatically reaches a real read failure and explicit space retry without repeating verification', async () => {
-    phoneEnabled = true
+  it('POO-401: browser-login success reaches a real read failure and the explicit space retry without repeating the flow', async () => {
     productSpaceState.bootstrap.mockImplementation(async () => 'error')
     renderApp()
-    await waitFor(() => expect(screen.getByTestId('phone-auth-entry')).toBeTruthy())
-    fireEvent.change(screen.getByPlaceholderText(i18n.t('onboarding.adminLogin.phonePlaceholder')), { target: { value: '13800138000' } })
-    fireEvent.click(screen.getByRole('checkbox'))
-    await act(async () => { fireEvent.click(screen.getByTestId('phone-auth-send-code')) })
-    await waitFor(() => expect(screen.getByTestId('phone-auth-verify')).toBeTruthy())
-    fireEvent.change(screen.getByPlaceholderText(i18n.t('onboarding.adminLogin.codePlaceholder')), { target: { value: '123456' } })
-    await act(async () => { fireEvent.click(screen.getByTestId('phone-auth-continue')) })
+    await browserLogin()
     await waitFor(() => expect(screen.getByTestId('product-space-error-screen')).toBeTruthy())
     assertNotReady()
     await act(async () => { fireEvent.click(screen.getByTestId('product-space-error-retry')) })
     await assertHome()
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
     expect(productSpaceState.retryBootstrap).toHaveBeenCalledTimes(1)
-    expect(electronApiExplicit.adminVerifyPhoneAuthCode).toHaveBeenCalledTimes(1)
-    expect(electronApiExplicit.adminSendPhoneAuthCode).toHaveBeenCalledTimes(1)
+    // One flow, one approving poll — the retry re-reads spaces, never re-authenticates.
+    expect(electronApiExplicit.adminDesktopLoginInit).toHaveBeenCalledTimes(1)
+    expect(electronApiExplicit.adminDesktopLoginPoll).toHaveBeenCalledTimes(1)
   })
 
   it('contract denial stays on the upgrade gate instead of claiming ready', async () => {
     productSpaceState.bootstrap.mockImplementation(async () => 'contract-blocked')
     renderApp()
-    await passwordLogin()
+    await browserLogin()
     await waitFor(() => expect(screen.getByTestId('product-space-contract-gate')).toBeTruthy())
     assertNotReady()
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
@@ -592,14 +599,15 @@ describe('authenticated onboarding × real App initialization', () => {
     }
     Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
     renderApp()
-    await passwordLogin()
+    await browserLogin()
     await waitFor(() => expect(screen.getByTestId('product-space-error-screen')).toBeTruthy())
     assertNotReady()
     expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     fail = false
     await act(async () => { fireEvent.click(screen.getByTestId('product-space-error-retry')); fireEvent.click(screen.getByTestId('product-space-error-retry')) })
     await assertHome()
-    expect(electronApiExplicit.adminLogin).toHaveBeenCalledTimes(1)
+    expect(electronApiExplicit.adminDesktopLoginInit).toHaveBeenCalledTimes(1)
+    expect(electronApiExplicit.adminDesktopLoginPoll).toHaveBeenCalledTimes(1)
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
   })
 
@@ -610,8 +618,8 @@ describe('authenticated onboarding × real App initialization', () => {
         : (defaultStatus as () => Promise<unknown>)()
       Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
       renderApp()
-      await passwordLogin()
-      await waitFor(() => expect(screen.getByLabelText('Phone number or username')).toBeTruthy())
+      await browserLogin()
+      await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
       assertNotReady()
       expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     })
@@ -625,14 +633,15 @@ describe('authenticated onboarding × real App initialization', () => {
     }
     Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
     renderApp()
-    await passwordLogin()
+    await browserLogin()
     await waitFor(() => expect(screen.getByTestId('product-space-error-screen')).toBeTruthy())
     assertNotReady()
     expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     fail = false
     await act(async () => { fireEvent.click(screen.getByTestId('product-space-error-retry')) })
     await assertHome()
-    expect(electronApiExplicit.adminLogin).toHaveBeenCalledTimes(1)
+    expect(electronApiExplicit.adminDesktopLoginInit).toHaveBeenCalledTimes(1)
+    expect(electronApiExplicit.adminDesktopLoginPoll).toHaveBeenCalledTimes(1)
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
   })
 
@@ -640,10 +649,10 @@ describe('authenticated onboarding × real App initialization', () => {
     const staleSpace = deferred<'contract-blocked'>()
     productSpaceState.bootstrap.mockImplementationOnce(() => staleSpace.promise)
     renderApp()
-    await passwordLogin()
-    expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy()
+    await browserLogin()
+    await waitFor(() => expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy())
     await cancelPreparation()
-    await passwordLogin()
+    await browserLogin()
     await assertHome()
     await act(async () => { staleSpace.resolve('contract-blocked'); await staleSpace.promise })
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(2)
@@ -657,10 +666,10 @@ describe('authenticated onboarding × real App initialization', () => {
     electronApiExplicit.getWorkspaces = () => workspaces.promise
     Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
     renderApp()
-    await passwordLogin()
-    expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy()
+    await browserLogin()
+    await waitFor(() => expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy())
     await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
-    await waitFor(() => expect(screen.getByLabelText('Phone number or username')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
     await act(async () => { workspaces.resolve([{ id: 'stale-workspace' }]); await workspaces.promise })
     expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     assertNotReady()
@@ -675,14 +684,15 @@ describe('authenticated onboarding × real App initialization', () => {
     }
     Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
     renderApp()
-    await passwordLogin()
-    expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy()
+    await browserLogin()
+    await waitFor(() => expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy())
     await cancelPreparation()
-    await passwordLogin()
+    await browserLogin()
     await assertHome()
     await act(async () => { oldStatus.resolve({ loggedIn: true, userId: FIXTURE_ACCOUNT_ID }); await oldStatus.promise })
     expect(productSpaceState.bootstrap).toHaveBeenCalledTimes(1)
-    expect(electronApiExplicit.adminLogin).toHaveBeenCalledTimes(2)
+    expect(electronApiExplicit.adminDesktopLoginInit).toHaveBeenCalledTimes(2)
+    expect(electronApiExplicit.adminDesktopLoginPoll).toHaveBeenCalledTimes(2)
     await assertHome()
   })
 })

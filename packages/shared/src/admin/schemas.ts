@@ -427,12 +427,15 @@ export const VerifyPhoneAuthCodeRpcInputSchema = z.object({
   code: z.string().regex(/^\d{6}$/),
 })
 
-// POO-338: the desktop browser-login flow (polo-admin POL-357). The init call
-// carries NOTHING — device identity rides the POL-333 headers and the raw
-// User-Agent — so an empty strict object is the whole input. The poll call
-// carries the two base64url secrets from init; the bounds mirror the server's
-// own body schema (43-char base64url of 32 random bytes, slack for proxies).
-export const AdminDesktopLoginInitRpcInputSchema = z.object({}).strict()
+// POO-338: the desktop browser-login flow (polo-admin POL-357). Device
+// identity rides the POL-333 headers and the raw User-Agent; POO-401 adds one
+// optional UI-language field which the server appends to the authorize URL.
+// The poll call carries the two base64url secrets from init; the bounds mirror
+// the server's own body schema (43-char base64url of 32 random bytes, slack
+// for proxies).
+export const AdminDesktopLoginInitRpcInputSchema = z.object({
+  lang: z.enum(['zh', 'en']).optional(),
+}).strict()
 
 export const AdminDesktopLoginPollRpcInputSchema = z.object({
   flowId: z.string().min(1).max(128),

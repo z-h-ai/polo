@@ -2,6 +2,8 @@
 // init/poll/decide 三端点的 wire 形状与真实服务一致（客户端 schema 对
 // flowId/pollToken 的 43 位 base64url、authorizeUrl 的 http URL、poll 的
 // discriminated union 都有严格校验，形状漂移会让 E2E 在客户端层报错）。
+// POO-401：缺省模式即 on（登录卡只剩浏览器路径），lang 契约（zh|en 拼链接、
+// 观察端点带 lang）也钉在这里。
 // 开关在 fake-admin 模块顶层读取，所以本文件必须单独分进程跑。
 
 process.env.POLO_FAKE_BROWSER_LOGIN = 'on'
@@ -29,9 +31,9 @@ async function withServer(run: (origin: string) => Promise<void>): Promise<void>
   }
 }
 
-function mintFlow(origin: string): Promise<{ flowId: string; pollToken: string }> {
+function mintFlow(origin: string): Promise<{ flowId: string; pollToken: string; authorizeUrl: string }> {
   return fetch(`${origin}/api/auth/desktop-login/init`, { method: 'POST', body: '{}' })
-    .then((response) => response.json() as Promise<{ flowId: string; pollToken: string }>)
+    .then((response) => response.json() as Promise<{ flowId: string; pollToken: string; authorizeUrl: string }>)
 }
 
 function poll(
@@ -148,6 +150,53 @@ describe('fake-admin desktop-login endpoints (browser login on)', () => {
       const pollResponse = await poll(origin, { flowId: 'z'.repeat(43), pollToken: 'z'.repeat(43) })
       expect(pollResponse.status).toBe(403)
       expect(((await pollResponse.json()) as { error: string }).error).toBe('flow_invalid')
+    })
+  })
+
+  // POO-401：lang 只认 zh|en，合法时拼进 authorizeUrl 并记到 flow，
+  // 观察端点每项带 lang（链接按它核对「语言跟随」）。
+  it('carries a legal lang into the authorize URL and the flows observation', async () => {
+    await withServer(async (origin) => {
+      for (const lang of ['zh', 'en'] as const) {
+        const initResponse = await fetch(`${origin}/api/auth/desktop-login/init`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ lang }),
+        })
+        expect(initResponse.status).toBe(200)
+        const flow = await initResponse.json() as { flowId: string; authorizeUrl: string }
+        expect(flow.authorizeUrl).toContain(`lang=${lang}`)
+
+        const observation = await fetch(`${origin}/api/auth/desktop-login/flows`)
+        const body = await observation.json() as { flows: Array<{ flowId: string; lang: string | null; authorizeUrl: string | null }> }
+        const entry = body.flows.find((candidate) => candidate.flowId === flow.flowId)
+        expect(entry).toBeTruthy()
+        expect(entry!.lang).toBe(lang)
+        expect(entry!.authorizeUrl).toBe(flow.authorizeUrl)
+      }
+    })
+  })
+
+  it('rejects a lang outside zh|en with 400 and leaves no flow behind', async () => {
+    await withServer(async (origin) => {
+      const initResponse = await fetch(`${origin}/api/auth/desktop-login/init`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ lang: 'fr' }),
+      })
+      expect(initResponse.status).toBe(400)
+      expect(((await initResponse.json()) as { error: string }).error).toBe('validation_error')
+
+      const observation = await fetch(`${origin}/api/auth/desktop-login/flows`)
+      const body = await observation.json() as { flows: unknown[] }
+      expect(body.flows).toEqual([])
+    })
+  })
+
+  it('omits lang from the URL when the init body carries none', async () => {
+    await withServer(async (origin) => {
+      const flow = await mintFlow(origin)
+      expect(flow.authorizeUrl).not.toContain('lang=')
     })
   })
 })

@@ -1626,8 +1626,11 @@ export function registerAdminHandlers(
   // a transient the renderer retries, while a successful ready consumes the
   // flow exactly once and must run the same completeAdminLogin chain (login
   // attempt fencing, token storage, connection sync) as the password login.
-  server.handle(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT, async () => {
-    const input = AdminDesktopLoginInitRpcInputSchema.safeParse({})
+  // POO-401: the renderer may pass the optional UI-language input; absent or
+  // undefined keeps the historical empty body, unknown keys are rejected by
+  // the strict schema.
+  server.handle(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT, async (_ctx, rawInput: unknown) => {
+    const input = AdminDesktopLoginInitRpcInputSchema.safeParse(rawInput ?? {})
     if (!input.success) {
       return adminInputError('VALIDATION_ERROR')
     }

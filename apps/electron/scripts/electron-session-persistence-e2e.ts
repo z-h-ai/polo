@@ -199,6 +199,8 @@ function resetFixtureState(scenario: Scenario): void {
 let adminBaseUrl = ''
 let fixturePort = 0
 let adminServer: ReturnType<typeof Bun.serve> | undefined
+// POO-401: minted desktop-login flows (flowId → pollToken), one-shot per poll.
+const desktopFlows = new Map<string, string>()
 
 /** Reserve a fixed loopback port once so S7 can stop and re-open the SAME URL. */
 function reserveFixturePort(): void {
@@ -220,7 +222,45 @@ async function fixtureFetch(request: Request): Promise<Response> {
     fixtureState.deviceIdsSeen.add(deviceId)
   }
   if (url.pathname === '/api/auth/config' && request.method === 'GET') {
-    return json(200, { phoneAuthEnabled: false })
+    // POO-401: the login card offers the browser flow only.
+    return json(200, { phoneAuthEnabled: false, browserLoginEnabled: true })
+  }
+  // === POO-401: the desktop-login flow (the only login path now). The poll
+  // answers ready directly with the payload the login route used to issue —
+  // the same token naming, expiresIn and the validate re-arm semantics the
+  // refresh/validate assertions below rely on. The authorize page answers 204.
+  if (url.pathname === '/api/auth/desktop-login/init' && request.method === 'POST') {
+    const flowId = randomBytes(32).toString('base64url')
+    const pollToken = randomBytes(32).toString('base64url')
+    desktopFlows.set(flowId, pollToken)
+    return json(200, {
+      flowId,
+      pollToken,
+      authorizeUrl: `http://127.0.0.1:${adminServer?.port ?? 0}/desktop-login/authorize?flow=${flowId}`,
+      pollIntervalMs: 500,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    })
+  }
+  if (url.pathname === '/api/auth/desktop-login/poll' && request.method === 'POST') {
+    const body = await request.json() as { flowId?: string; pollToken?: string }
+    const flowToken = body.flowId ? desktopFlows.get(body.flowId) : undefined
+    if (!flowToken || flowToken !== body.pollToken) {
+      return json(403, { code: 'flow_invalid', message: 'E2E fixture: flow gone' })
+    }
+    desktopFlows.delete(body.flowId!)
+    fixtureState.counts.login += 1
+    // A fresh login re-arms the server: the sticky validate fault is gone.
+    fixtureState.validateFault = null
+    return json(200, {
+      status: 'ready',
+      accessToken: `e2e-access-${fixtureState.counts.login}-${Date.now()}`,
+      refreshToken: `e2e-refresh-${fixtureState.counts.login}-${Date.now()}`,
+      expiresIn: fixtureState.loginExpiresIn,
+      user: e2eUser,
+    })
+  }
+  if (url.pathname === '/desktop-login/authorize' && request.method === 'GET') {
+    return new Response(null, { status: 204 })
   }
   if (url.pathname === '/api/auth/login' && request.method === 'POST') {
     fixtureState.counts.login += 1
