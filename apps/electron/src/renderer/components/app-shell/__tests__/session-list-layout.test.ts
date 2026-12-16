@@ -190,16 +190,33 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       // it and stores the outcome.
       expect(appShellSource).toContain('resolveRightPaneYieldEpisode({')
       expect(appShellSource).toContain('rightPaneYieldRef.current = episode.armed')
-      // Surface identity = session + left-column PREFERENCE inputs (not the
-      // post-fold derived layout, which the fold itself changes).
-      expect(appShellSource).toContain("${session.selected ?? ''}|${effectiveSidebarVisible}|${sidebarWidth}|${sessionListWidth}")
-      // The hard 360 floor breaking beside the pane's 240 floor re-arms.
+      // Surface identity = session + S1 on/off preference ONLY — 终审 P2: live
+      // column widths are absent (a sash/overlay-edge drag must not flip the
+      // key mid-gesture and stack fold IPC + toast; width pressure is judged
+      // by the width key / band / hard floor).
+      expect(appShellSource).toContain("${session.selected ?? ''}|${effectiveSidebarVisible}")
+      expect(appShellSource).not.toContain("${session.selected ?? ''}|${effectiveSidebarVisible}|${sidebarWidth}")
+      expect(appShellSource).toContain('foldPending: rightPaneFoldInFlightRef.current')
+      // The in-flight guard releases after the fold IPC resolves.
+      expect(appShellSource).toContain('rightPaneFoldInFlightRef.current = false')
+      // The hard 360 floor breaking beside the pane's 240 floor re-arms,
+      // measured against the REAL left columns (终审 P1).
       expect(appShellSource).toContain('shellWidth - RIGHT_PANE_MIN_WIDTH - preferredLeftColumnsPx < MIN_CHAT_WIDTH')
       // The width key + hysteresis live in the pure function (tested there),
       // not inline in the shell.
       expect(appShellSource).not.toContain('RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX')
       // Toast only after the fold actually lands.
       expect(appShellSource).toContain("if (area?.collapsed) toast.info(t('navigator.space.yieldHint'))")
+    })
+
+    it('终审 P1: the fold verdict and hard floor measure the list\'s REAL occupancy — collapsed preference feeds 0, overlay form adds nothing', async () => {
+      const appShellSource = await readAppShellSource()
+      // ① the derivation input: a stored collapsed preference occupies no column.
+      expect(appShellSource).toContain("sessionListColumnPx: sessionListLayoutMode === 'collapsed' ? 0 : sessionListWidth + PANEL_GAP")
+      // ② the hard-floor/pressure-band occupancy consumes the derivation AFTER
+      // the call (collapsed preference OR derived overlay form → 0).
+      expect(appShellSource).toContain("sessionListLayoutMode === 'collapsed' || spaceDecision.form === 'overlay'")
+      expect(appShellSource).toContain('sessionListRealColumnPx')
     })
 
     it('P1-2: ⌘B is a no-op in focused windows and compact (guard precedes any preference write)', async () => {
@@ -255,14 +272,21 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(appShellSource).not.toContain('setProjectTabSidebarOverride(v => !v)')
     })
 
-    it('复审 P3: the restore action renders disabled while the overlay form already hosts the open overlay', async () => {
+    it('复审 P3 + 终审 P3②: both dead clicks render disabled with the aria label kept', async () => {
       const appShellSource = await readAppShellSource()
-      // The dead click: form=overlay + overlay already open (the column cannot
-      // land, the overlay is already summoned).
+      // Restore dead click: form=overlay + overlay already open (the column
+      // cannot land, the overlay is already summoned).
       expect(appShellSource).toContain("isSessionListRestoreDisabled: spaceDecision.form === 'overlay' && navigatorOverlayOpen")
-      // The main switch (restore mode) carries the disabled flag.
-      expect(appShellSource).toContain("disabled={toggle.mode === 'restore' ? restoreDisabled : false}")
       expect(appShellSource).toContain("const restoreDisabled = spaceDecision.form === 'overlay' && navigatorOverlayOpen")
+      // S1 dead ask (终审 P3②): the derivation hosts no sidebar column while
+      // the preference still says visible — the yield-band 打开分类导航 click
+      // can never surface it.
+      expect(appShellSource).toContain('const sidebarToggleDisabled = effectiveSidebarVisible === true && !isAssistantSidebarVisible')
+      expect(appShellSource).toContain("disabled={toggle.mode === 'restore' ? restoreDisabled : sidebarToggleDisabled}")
+      // The EmptyState twin button carries the same flag (终审 P3①).
+      const emptyStateSource = await Bun.file(new URL('../../project-context/ProjectConversationEmptyState.tsx', import.meta.url)).text()
+      expect(emptyStateSource).toContain('isSessionListRestoreDisabled === true')
+      expect(emptyStateSource).toContain('isSessionListRestoreDisabled, onToggleSessionListOverlay')
     })
   })
 })

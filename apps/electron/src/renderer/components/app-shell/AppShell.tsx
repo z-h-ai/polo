@@ -793,23 +793,40 @@ function AppShellContent({
   // browser AREA. A pure file-preview slot cannot fold to a header entry,
   // so it must not trigger the fold+toast; the chain yields the left columns
   // instead.
+  // 终审 P1 ①: the derivation input carries the list's REAL occupancy — a
+  // stored 'collapsed' preference means the list occupies NO column, and
+  // measuring it at its preference width inflated the fold verdict (the pane
+  // mis-folded on widths the chain has room for). This is a preference input,
+  // so there is no feedback loop. ② (the space-DERIVED overlay form) is
+  // handled inside the derivation itself (two-pass) — the caller must not
+  // feed the form back into the call.
   const spaceDecision = resolveSessionListSpace({
     shellWidth,
     rightPaneOpen: hasRightPane,
     rightPaneFoldable: sessionAreaOpen,
     sidebarColumnPx: effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0,
-    sessionListColumnPx: sessionListWidth + PANEL_GAP,
+    sessionListColumnPx: sessionListLayoutMode === 'collapsed' ? 0 : sessionListWidth + PANEL_GAP,
     chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
   })
+  // 终审 P1 ①+②: the same REAL occupancy for the hard-floor and pressure-band
+  // predicates — consumed AFTER the derivation (no loop): a collapsed
+  // preference or a space-derived overlay form both leave the list occupying
+  // zero layout width. Measuring the preference width here made
+  // rightPaneHardFloorBreaking read true on every manual expand in the
+  // overlay band, re-folding the pane each time (the right pane could never
+  // open) and mis-firing first folds at 1000/1100.
+  const sessionListRealColumnPx = sessionListLayoutMode === 'collapsed' || spaceDecision.form === 'overlay'
+    ? 0
+    : sessionListWidth + PANEL_GAP
   // POO-398 复查 P1-1: the fold episode's pressure band, measured
   // fold-INDEPENDENTLY — the pane OPEN at its 240 floor beside the user's
-  // PREFERENCE columns cannot keep the yield floor. Unlike
+  // REAL left columns cannot keep the yield floor. Unlike
   // spaceDecision.rightPaneMustCollapse (which reads false again once the
   // fold itself removes the pane) this keeps the episode armed while the
   // width stays under pressure; only widening out of the band clears it.
   const preferredLeftColumnsPx =
     (effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
-    sessionListWidth + PANEL_GAP +
+    sessionListRealColumnPx +
     PANEL_EDGE_INSET * 2 + PANEL_GAP
   const rightPanePressureBand = isRightPanePressureBand({
     shellWidth,
@@ -2104,22 +2121,30 @@ function AppShellContent({
   // the 「点击后无恢复按钮」state is gone).
   // One fold per pressure EPISODE, and the episode state machine
   // (resolveRightPaneYieldEpisode) re-arms on a NEW pressure event: a session
-  // switch, a left-column preference/derivation change, or the hard 360px
-  // floor about to break — a width key alone muted every later event at the
-  // same width (P2-N1). Within the SAME episode (same session, same column
-  // preferences, same width band) a manual re-expand is not fought, the toast
-  // fires at most once and only after the fold lands (P1-3: gated on the
-  // resolved area flag).
+  // switch, an S1 preference change, or the hard 360px floor about to break —
+  // a width key alone muted every later event at the same width (P2-N1).
+  // Within the SAME episode (same session, same S1 preference, same width
+  // band) a manual re-expand is not fought, the toast fires at most once and
+  // only after the fold lands (P1-3: gated on the resolved area flag).
+  // 终审 P2: the surface key carries NO live column widths — a sash drag or an
+  // overlay-edge drag flipping the key every mousemove would fire fold IPC +
+  // toast mid-gesture; column-width pressure is covered by the width key,
+  // the pressure band and the hard-floor rule instead.
   const rightPaneYieldRef = React.useRef(false)
   const rightPaneYieldEpisodeWidthRef = React.useRef(0)
   const rightPaneYieldEpisodeKeyRef = React.useRef('')
+  // 终审 P2 in-flight guard: while a fold IPC is unresolved the state machine
+  // never re-fires — mid-gesture key flips and dev StrictMode double
+  // invocation cannot stack a second fold.
+  const rightPaneFoldInFlightRef = React.useRef(false)
   React.useEffect(() => {
-    // 复审 P2-N1: the surface identity — session + left-column PREFERENCE
-    // inputs only (not the post-fold derived layout, which the fold itself
-    // changes and would fight the manual re-expand).
-    const rightPaneYieldSurfaceKey = `${session.selected ?? ''}|${effectiveSidebarVisible}|${sidebarWidth}|${sessionListWidth}`
+    // 终审 P2: the surface identity — session + S1 on/off preference only.
+    // Column WIDTHS are deliberately absent: they change continuously under
+    // a drag, and the pressure they create is judged by the width key / band
+    // / hard-floor inputs instead.
+    const rightPaneYieldSurfaceKey = `${session.selected ?? ''}|${effectiveSidebarVisible}`
     // Hard floor breaking: even the pane at its 240 floor cannot keep the
-    // GLOBAL 360px conversation floor beside the preference columns.
+    // GLOBAL 360px conversation floor beside the REAL left columns (终审 P1).
     const rightPaneHardFloorBreaking = shellWidth > 0
       && shellWidth - RIGHT_PANE_MIN_WIDTH - preferredLeftColumnsPx < MIN_CHAT_WIDTH
     const episode = resolveRightPaneYieldEpisode({
@@ -2137,17 +2162,21 @@ function AppShellContent({
       // browser AREA) — a pure file-preview slot never reaches the fold, and
       // an already-collapsed area is not folded a second time.
       areaCollapsed: sessionBrowserArea?.info.collapsed ?? false,
+      foldPending: rightPaneFoldInFlightRef.current,
     })
     rightPaneYieldRef.current = episode.armed
     rightPaneYieldEpisodeWidthRef.current = episode.episodeWidth
     rightPaneYieldEpisodeKeyRef.current = episode.episodeKey
     if (episode.fold && session.selected) {
+      rightPaneFoldInFlightRef.current = true
       void browserArea.setCollapsed(session.selected, true).then((area) => {
         // 复查 P1-3: the toast confirms a fold that actually LANDED — a
         // resolve without the collapsed flag (the area vanished mid-flight)
         // stays mute. The episode flag holds either way, so the toast cannot
         // repeat within the episode.
         if (area?.collapsed) toast.info(t('navigator.space.yieldHint'))
+      }).finally(() => {
+        rightPaneFoldInFlightRef.current = false
       })
     }
   }, [
@@ -2156,8 +2185,6 @@ function AppShellContent({
     shellWidth,
     preferredLeftColumnsPx,
     effectiveSidebarVisible,
-    sidebarWidth,
-    sessionListWidth,
     spaceDecision.rightPaneMustCollapse,
     session.selected,
     sessionBrowserArea,
@@ -4506,13 +4533,20 @@ function AppShellContent({
                     // overlay is already summoned). Disable with the aria
                     // label kept instead of a silent no-op.
                     const restoreDisabled = spaceDecision.form === 'overlay' && navigatorOverlayOpen
+                    // 终审 P3②: in the yield band the S1 toggle is a dead ask
+                    // too — the derivation hosts no sidebar column
+                    // (sidebarColumnVisible false) while the preference still
+                    // says visible, so clicking can never surface it. The
+                    // preference OFF (button reads 打开分类导航) stays enabled:
+                    // that ask can succeed once space allows.
+                    const sidebarToggleDisabled = effectiveSidebarVisible === true && !isAssistantSidebarVisible
                     return (
                       <HeaderIconButton
                         icon={<PanelLeftRounded className="h-4 w-4" />}
                         tooltip={t(toggle.labelKey)}
                         aria-label={t(toggle.labelKey)}
                         aria-pressed={toggle.pressed}
-                        disabled={toggle.mode === 'restore' ? restoreDisabled : false}
+                        disabled={toggle.mode === 'restore' ? restoreDisabled : sidebarToggleDisabled}
                         data-testid="navigator-sidebar-toggle"
                         onClick={() => (toggle.mode === 'restore' ? restoreSessionList() : toggleSidebarColumn())}
                         className={toggle.pressed ? 'bg-foreground/[0.06] text-foreground' : undefined}

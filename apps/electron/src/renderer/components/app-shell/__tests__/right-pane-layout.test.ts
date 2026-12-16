@@ -274,20 +274,79 @@ describe('POO-398 复查 P2-2 + 复审 P3 — 两条左分隔条对称的空间�
   })
 })
 
+describe('POO-398 终审 P1 — 折叠判定用列表真实占位（两步判定）', () => {
+  it('overlay form: the fold verdict re-measures with the list at 0 — S1 up, 1100 wide, pane open no longer mis-folds', () => {
+    // First pass (preference list 306): step 3/4 both fail at the 560 band →
+    // overlay; the inflated verdict would have folded here (1100-240-550=310<560).
+    const out = derive({ shellWidth: 1100, rightPaneOpen: true })
+    expect(out.form).toBe('overlay')
+    expect(out.sidebarColumnVisible).toBe(false)
+    // Second pass: the list is about to float → re-measure with list 0:
+    // 1100-240-244 = 616 ≥ 560 → no fold.
+    expect(out.rightPaneMustCollapse).toBe(false)
+  })
+
+  it('1000 with S1 up still folds — real pressure (pass 2: 1000-240-244=516<560), output form re-derived post-fold', () => {
+    const out = derive({ shellWidth: 1000, rightPaneOpen: true })
+    // Pass 2 measures the REAL neighbors (overlay list → 0): 516 < 560 — a
+    // true 560-band violation, the pane folds; pass 3 re-derives the
+    // surviving columns on the folded layout (both keep ≥360).
+    expect(out.rightPaneMustCollapse).toBe(true)
+    expect(out.form).toBe('column')
+    expect(out.sidebarColumnVisible).toBe(true)
+    expect(1000 - BOTH_COLUMNS).toBeGreaterThanOrEqual(MIN_CHAT_WIDTH)
+  })
+
+  it('overlay form with S1 off: 1000/1100 never fold (the 1000/1100 首次误报 cases)', () => {
+    for (const w of [1000, 1100]) {
+      const out = derive({ shellWidth: w, rightPaneOpen: true, sidebarColumnPx: 0 })
+      expect(out.form).toBe('overlay')
+      // width-240-18 = 742/842 ≥ 560 → the pane opens without a fold+toast.
+      expect(out.rightPaneMustCollapse).toBe(false)
+    }
+  })
+
+  it('collapsed preference fed as list 0 (caller input ①): 900/1100 with S1 off open the pane without folding', () => {
+    for (const w of [900, 1100]) {
+      const out = derive({ shellWidth: w, rightPaneOpen: true, sidebarColumnPx: 0, sessionListColumnPx: 0 })
+      expect(out.rightPaneMustCollapse).toBe(false)
+    }
+  })
+
+  it('collapsed preference, 800 wide, S1 off: ONE first fold (real 560-band pressure 542<560) but the hard floor (542≥360) never re-folds', () => {
+    const out = derive({ shellWidth: 800, rightPaneOpen: true, sidebarColumnPx: 0, sessionListColumnPx: 0 })
+    expect(out.rightPaneMustCollapse).toBe(true)
+    // The hard-floor predicate with the same real occupancy: no re-arm.
+    expect(isRightPanePressureBand({ shellWidth: 800, preferredLeftColumnsPx: CHROME_PX })).toBe(true)
+    expect(800 - RIGHT_PANE_MIN_WIDTH - CHROME_PX).toBeGreaterThanOrEqual(MIN_CHAT_WIDTH)
+  })
+
+  it('non-overlay forms keep the original verdict (both columns measured as before)', () => {
+    // 1024, S1 up, pane open: column form → the original inflated-verdict math
+    // still folds (real: pane@240 + both columns cannot keep 560).
+    expect(derive({ shellWidth: 1024, rightPaneOpen: true })).toEqual({
+      form: 'column',
+      sidebarColumnVisible: true,
+      rightPaneMustCollapse: true,
+    })
+  })
+})
+
 describe('POO-398 复审 P2-N1 — 让位回合状态机（新压力事件重新武装）', () => {
   const episode = (overrides: Partial<Parameters<typeof resolveRightPaneYieldEpisode>[0]> = {}) =>
     resolveRightPaneYieldEpisode({
       compact: false,
       armed: false,
       episodeWidth: 0,
-      episodeKey: 'sess-A|true|220|300',
-      surfaceKey: 'sess-A|true|220|300',
+      episodeKey: 'sess-A|true',
+      surfaceKey: 'sess-A|true',
       shellWidth: 900,
       pressureBand: true,
       hardFloorBreaking: false,
       mustCollapse: true,
       hasSession: true,
       areaCollapsed: false,
+      foldPending: false,
       ...overrides,
     })
 
@@ -308,22 +367,24 @@ describe('POO-398 复审 P2-N1 — 让位回合状态机（新压力事件重新
   })
 
   it('P2-N1 ① session switch re-arms: the next session with an open area folds again', () => {
-    const out = episode({ armed: true, episodeWidth: 900, surfaceKey: 'sess-B|true|220|300' })
+    const out = episode({ armed: true, episodeWidth: 900, surfaceKey: 'sess-B|true' })
     // The re-arm manifests as FOLD happening (the muted event fires again);
     // the returned armed=true is the POST state for the new identity.
     expect(out.fold).toBe(true)
     expect(out.armed).toBe(true)
-    expect(out.episodeKey).toBe('sess-B|true|220|300')
+    expect(out.episodeKey).toBe('sess-B|true')
     expect(out.episodeWidth).toBe(900)
   })
 
-  it('P2-N1 ② left-column preference change re-arms (LSB-03 second time still folds)', () => {
-    // First episode folded at the old column signature…
+  it('P2-N1 ② S1 preference change re-arms (LSB-03 second time still folds)', () => {
+    // First episode folded with the S1 preference on…
     const first = episode({ armed: true, episodeWidth: 900 })
     expect(first.fold).toBe(false)
-    // …the user then drags S1 wider / toggles it — new surface key: the next
-    // pressure event folds+toasts again.
-    const second = episode({ armed: true, episodeWidth: 900, surfaceKey: 'sess-A|true|300|300' })
+    // …the user then toggles the S1 preference — a real intent change flips
+    // the surface key: the next pressure event folds+toasts again. (Column
+    // WIDTH changes no longer flip the key — 终审 P2: mid-gesture width drift
+    // is judged by the width key / band / hard floor instead.)
+    const second = episode({ armed: true, episodeWidth: 900, surfaceKey: 'sess-A|false' })
     expect(second.fold).toBe(true)
     expect(second.armed).toBe(true)
   })
@@ -372,5 +433,21 @@ describe('POO-398 复审 P2-N1 — 让位回合状态机（新压力事件重新
     expect(out.armed).toBe(false)
     expect(out.episodeWidth).toBe(0)
     expect(out.fold).toBe(false)
+  })
+
+  it('终审 P2 in-flight guard: a pending fold IPC swallows the fold until it resolves', () => {
+    // setCollapsed unresolved (mid-gesture key flip / StrictMode double run):
+    // no second fold fires and the episode does NOT arm (it stays judgeable).
+    const held = episode({ armed: false, foldPending: true })
+    expect(held.fold).toBe(false)
+    expect(held.armed).toBe(false)
+    // Once the IPC resolves the judge fires normally.
+    const after = episode({ armed: false, foldPending: false })
+    expect(after.fold).toBe(true)
+    expect(after.armed).toBe(true)
+    // An armed episode with a pending fold is held, not re-fired.
+    const armedPending = episode({ armed: true, episodeWidth: 900, foldPending: true })
+    expect(armedPending.fold).toBe(false)
+    expect(armedPending.armed).toBe(true)
   })
 })

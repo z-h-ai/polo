@@ -143,7 +143,7 @@ export function ProjectConversationEmptyState({
 }: ProjectConversationEmptyStateProps) {
   const { t } = useTranslation()
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
-    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay,
+    isSessionListOverlayMode, isSessionListOverlayOpen, isSessionListRestoreDisabled, onToggleSessionListOverlay,
     onRestoreSessionList, rightSidebarButton,
     projectCornerHomeHost, enabledModes, defaultPermissionMode } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
@@ -528,13 +528,16 @@ export function ProjectConversationEmptyState({
   // POO-249 PROJ-UI-10 + POO-398 规则 01/03/08: when the session list floats
   // as an overlay, the header button opens the left sidebar as a column in 1
   // click (「打开左侧栏」) — same contract as ChatPage; NO hover preview.
-  // Compact owns the list elsewhere.
+  // Compact owns the list elsewhere. 终审 P3①: the restore-disabled flag
+  // (dead click while the overlay form already hosts the open overlay) rides
+  // here too — same disabled+aria-kept treatment as ChatPage.
   const sessionListToggleButton = isSessionListOverlayMode && !isCompactMode ? (
     <PanelHeaderCenterButton
       icon={<PanelLeft className="h-4 w-4" />}
       tooltip={t('navigator.leftbar.open')}
       aria-label={t('navigator.leftbar.open')}
       aria-pressed={isSessionListOverlayOpen === true}
+      disabled={isSessionListRestoreDisabled === true}
       data-testid="chat-session-list-toggle"
       onClick={() => (onRestoreSessionList ? onRestoreSessionList() : onToggleSessionListOverlay?.())}
       className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}

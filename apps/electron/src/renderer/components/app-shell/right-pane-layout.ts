@@ -86,34 +86,76 @@ export function resolveSessionListSpace(input: SessionListSpaceInput): SessionLi
   const compact = input.shellWidth > 0 && input.shellWidth < COMPACT_SHELL_WIDTH
   const paneYields = input.rightPaneOpen && !compact && !unmeasured
   // Rule 06 step 1→2: the pane narrows to RIGHT_PANE_MIN_WIDTH; if the
-  // conversation still cannot keep its floor beside the two columns the pane
+  // conversation still cannot keep its floor beside the left columns the pane
   // folds to its header entry and the derivation measures against the folded
   // pane (the caller acts on the flag in the same commit). 复查 P1-3: only a
   // foldable pane (a browser AREA) arms the fold — a pure file-preview slot
   // cannot fold, so the chain keeps measuring against the narrowed pane and
   // yields the left columns instead.
-  const rightPaneMustCollapse = paneYields
-    && input.rightPaneFoldable !== false
-    && input.shellWidth - RIGHT_PANE_MIN_WIDTH - bothColumns < SMALL_DESKTOP_MIN_CHAT_WIDTH
-  const paneFloor = paneYields && !rightPaneMustCollapse ? RIGHT_PANE_MIN_WIDTH : 0
-  const chatFloor = paneYields && !rightPaneMustCollapse ? SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
-  const budget = input.shellWidth - paneFloor
-
+  // 终审 P1 (三段判定): the fold verdict must measure the pane against its
+  // REAL layout neighbors — a list that floats occupies nothing. So:
+  // pass 1 decides the list's form in the pane-YIELDING layout (pane at its
+  // 240 floor, 560 chat band) — this is the form the user sees while the pane
+  // stays open; pass 2 re-measures the fold verdict with the list at 0 when
+  // that form is `overlay` (the inflated preference-width verdict used to
+  // mis-fold 1000/1100 and re-fold every manual expand in the overlay band);
+  // pass 3, only when the fold fires, re-derives the form for the FOLDED pane
+  // so the surviving left columns are decided on the post-fold layout and
+  // never flash away (the original folded-assumption behavior).
   if (unmeasured || compact) {
     return { form: 'column', sidebarColumnVisible: true, rightPaneMustCollapse: false }
   }
 
-  // Step 3: both columns keep the floor → column with the sidebar.
-  if (budget - bothColumns >= chatFloor) {
-    return { form: 'column', sidebarColumnVisible: true, rightPaneMustCollapse }
+  // Pass 1: the form in the pane-yielding layout.
+  const paneFloorForm = paneYields ? RIGHT_PANE_MIN_WIDTH : 0
+  const chatFloorForm = paneYields ? SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
+  const budgetForm = input.shellWidth - paneFloorForm
+  let openForm: SessionListSpaceForm
+  let openSidebarVisible: boolean
+  if (budgetForm - bothColumns >= chatFloorForm) {
+    // Step 3: both columns keep the floor → column with the sidebar.
+    openForm = 'column'
+    openSidebarVisible = true
+  } else if (budgetForm - listOnly >= chatFloorForm) {
+    // Step 4: the sidebar column yields; the list alone keeps the floor.
+    openForm = 'column'
+    openSidebarVisible = false
+  } else {
+    // Step 5: the list demotes to a floating overlay (列表转浮层 — the chain's
+    // last demotion before the focused-mode total hide, which stays manual).
+    openForm = 'overlay'
+    openSidebarVisible = false
   }
-  // Step 4: the sidebar column yields; the list alone keeps the floor.
-  if (budget - listOnly >= chatFloor) {
-    return { form: 'column', sidebarColumnVisible: false, rightPaneMustCollapse }
+
+  // Pass 2: the fold verdict against the REAL occupancy — an overlay list is
+  // not a layout neighbor.
+  const rightPaneMustCollapse = paneYields
+    && input.rightPaneFoldable !== false
+    && input.shellWidth - RIGHT_PANE_MIN_WIDTH
+      - (openForm === 'overlay' ? input.sidebarColumnPx + input.chromePx : bothColumns)
+      < SMALL_DESKTOP_MIN_CHAT_WIDTH
+
+  if (!rightPaneMustCollapse) {
+    return { form: openForm, sidebarColumnVisible: openSidebarVisible, rightPaneMustCollapse: false }
   }
-  // Step 5: the list demotes to a floating overlay (列表转浮层 — the chain's
-  // last demotion before the focused-mode total hide, which stays manual).
-  return { form: 'overlay', sidebarColumnVisible: false, rightPaneMustCollapse }
+
+  // Pass 3: the pane folds — re-derive the surviving left region on the
+  // post-fold layout (pane gone, global 360 floor) so the columns the caller
+  // renders are the ones that actually fit after the fold.
+  const budgetFolded = input.shellWidth
+  let form: SessionListSpaceForm
+  let sidebarColumnVisible: boolean
+  if (budgetFolded - bothColumns >= MIN_CHAT_WIDTH) {
+    form = 'column'
+    sidebarColumnVisible = true
+  } else if (budgetFolded - listOnly >= MIN_CHAT_WIDTH) {
+    form = 'column'
+    sidebarColumnVisible = false
+  } else {
+    form = 'overlay'
+    sidebarColumnVisible = false
+  }
+  return { form, sidebarColumnVisible, rightPaneMustCollapse: true }
 }
 
 /**
@@ -219,14 +261,20 @@ export function resolveLeftColumnDragMaxWidth(params: {
  * columns: a manual re-expand inside the episode is not fought (unless the
  * hard floor breaks), the toast fires at most once per episode, and only
  * after the fold actually lands (caller gates on the resolved area flag).
+ * 终审 P2: the surface key carries NO live column widths — a sash drag or an
+ * overlay-edge drag changing `sidebarWidth`/`sessionListWidth` mid-gesture
+ * would flip the key every mousemove and fire fold IPC + toast repeatedly.
+ * Column-width pressure is covered by the width key, the pressure band and
+ * the hard-floor rule instead; only the session and the S1 on/off preference
+ * (a real intent change, not a drag) re-arm.
  */
 export interface RightPaneYieldEpisodeState {
   armed: boolean
   /** Width recorded when the current episode folded (hysteresis anchor). */
   episodeWidth: number
-  /** Identity of the surface the episode armed for (session + column prefs). */
+  /** Identity of the surface the episode armed for (session + S1 preference). */
   episodeKey: string
-  /** Fold+toast this commit (pane open, foldable, mustCollapse). */
+  /** Fold+toast this commit (pane open, foldable, mustCollapse, not in flight). */
   fold: boolean
 }
 
@@ -235,7 +283,7 @@ export function resolveRightPaneYieldEpisode(params: {
   armed: boolean
   episodeWidth: number
   episodeKey: string
-  /** Current surface identity: session id + left-column preference signature. */
+  /** Current surface identity: session id + S1 preference (NO live widths). */
   surfaceKey: string
   shellWidth: number
   /** Fold-independent width pressure band (isRightPanePressureBand). */
@@ -245,6 +293,8 @@ export function resolveRightPaneYieldEpisode(params: {
   mustCollapse: boolean
   hasSession: boolean
   areaCollapsed: boolean
+  /** 终审 P2: a setCollapsed IPC is still unresolved — never re-fire. */
+  foldPending: boolean
 }): RightPaneYieldEpisodeState {
   // Compact owns the layout upstream (rule 10) — no episode survives there.
   if (params.compact) {
@@ -261,7 +311,10 @@ export function resolveRightPaneYieldEpisode(params: {
     && !params.hardFloorBreaking
   // The key syncs every call, so a surface change re-arms exactly once.
   const episodeKey = params.surfaceKey
-  const fold = !armed && params.mustCollapse && params.hasSession && !params.areaCollapsed
+  // 终审 P2 in-flight guard: while the previous fold IPC is unresolved the
+  // state machine holds (armed stays as-is) — dev StrictMode double-invocation
+  // and fast re-renders can never stack a second fold.
+  const fold = !armed && !params.foldPending && params.mustCollapse && params.hasSession && !params.areaCollapsed
   return {
     armed: fold || armed,
     episodeWidth: fold ? params.shellWidth : params.episodeWidth,
