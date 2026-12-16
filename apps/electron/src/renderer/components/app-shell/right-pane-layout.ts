@@ -177,17 +177,19 @@ export function resolveSessionListRestoreMaxWidth(params: {
 }
 
 /**
- * POO-398 复查 P2-2: the widest the S1 (classification sidebar) live drag may
- * set WITHOUT demoting the space form — dragging past it would push the
- * session-list column or the chat floor out and make a column vanish
- * mid-drag. `designMaxWidth` is AppShell's fixed design cap; unmeasured
- * widths keep it unchanged (compact never shows the drag handle's column
- * form, and the derivation is inert there).
+ * POO-398 复查 P2-2 + 复审 P3: the widest a LEFT column's live drag may set
+ * WITHOUT demoting the space form — dragging past it would push the OTHER
+ * left column or the chat floor out and make a column vanish mid-drag.
+ * Shared by both left sashes: the S1 (classification sidebar) drag passes the
+ * session-list column as `otherColumnPx`, the session-list drag passes the
+ * sidebar column. `designMaxWidth` is the caller's fixed design cap (S1 320,
+ * list SESSION_LIST_MAX_WIDTH); unmeasured widths keep it unchanged (compact
+ * never shows the column form, and the derivation is inert there).
  */
-export function resolveSidebarDragMaxWidth(params: {
+export function resolveLeftColumnDragMaxWidth(params: {
   shellWidth: number
-  /** Session-list column INCLUDING its trailing gap. */
-  sessionListColumnPx: number
+  /** The OTHER left column INCLUDING its trailing gap (0 when not a column). */
+  otherColumnPx: number
   /** Horizontal chrome left of the conversation column (edge insets + gaps). */
   chromePx: number
   rightPaneOpen: boolean
@@ -196,10 +198,74 @@ export function resolveSidebarDragMaxWidth(params: {
   if (!(params.shellWidth > 0)) return params.designMaxWidth
   const paneFloorPx = params.rightPaneOpen ? RIGHT_PANE_MIN_WIDTH : 0
   const chatFloor = params.rightPaneOpen ? SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
-  // The result is the raw sidebar WIDTH (excluding its trailing gap — the
-  // sidebar column is width + PANEL_GAP), hence the extra PANEL_GAP.
+  // The result is the raw column WIDTH (excluding its trailing gap — a column
+  // is width + PANEL_GAP), hence the extra PANEL_GAP.
   return Math.min(
     params.designMaxWidth,
-    params.shellWidth - paneFloorPx - params.sessionListColumnPx - params.chromePx - chatFloor - PANEL_GAP,
+    params.shellWidth - paneFloorPx - params.otherColumnPx - params.chromePx - chatFloor - PANEL_GAP,
   )
+}
+
+/**
+ * POO-398 复审 P2-N1: the right-pane yield EPISODE state machine, one call per
+ * render. The width key alone (复查 P1-1) muted every later pressure event at
+ * the same width after one fold; the episode now also RESETS on a NEW
+ * pressure event:
+ * - a session switch or a left-column preference/derivation change
+ *   (`surfaceKey` differs from the episode's key), or
+ * - the hard 360 floor about to break beside the pane's 240 floor
+ *   (`hardFloorBreaking` — the pane cannot coexist with the columns at all).
+ * The width key + hysteresis keeps guarding the SAME surface under the SAME
+ * columns: a manual re-expand inside the episode is not fought (unless the
+ * hard floor breaks), the toast fires at most once per episode, and only
+ * after the fold actually lands (caller gates on the resolved area flag).
+ */
+export interface RightPaneYieldEpisodeState {
+  armed: boolean
+  /** Width recorded when the current episode folded (hysteresis anchor). */
+  episodeWidth: number
+  /** Identity of the surface the episode armed for (session + column prefs). */
+  episodeKey: string
+  /** Fold+toast this commit (pane open, foldable, mustCollapse). */
+  fold: boolean
+}
+
+export function resolveRightPaneYieldEpisode(params: {
+  compact: boolean
+  armed: boolean
+  episodeWidth: number
+  episodeKey: string
+  /** Current surface identity: session id + left-column preference signature. */
+  surfaceKey: string
+  shellWidth: number
+  /** Fold-independent width pressure band (isRightPanePressureBand). */
+  pressureBand: boolean
+  /** Hard MIN_CHAT_WIDTH floor about to break beside the pane's 240 floor. */
+  hardFloorBreaking: boolean
+  mustCollapse: boolean
+  hasSession: boolean
+  areaCollapsed: boolean
+}): RightPaneYieldEpisodeState {
+  // Compact owns the layout upstream (rule 10) — no episode survives there.
+  if (params.compact) {
+    return { armed: false, episodeWidth: 0, episodeKey: params.surfaceKey, fold: false }
+  }
+  const episodeChanged = params.surfaceKey !== params.episodeKey
+  const widthEpisodeExhausted = !params.pressureBand
+    && params.shellWidth - params.episodeWidth >= RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX
+  // Any of the three NEW-event conditions re-arms the judge: width exit
+  // (+ hysteresis), surface change, hard floor breaking.
+  const armed = params.armed
+    && !widthEpisodeExhausted
+    && !episodeChanged
+    && !params.hardFloorBreaking
+  // The key syncs every call, so a surface change re-arms exactly once.
+  const episodeKey = params.surfaceKey
+  const fold = !armed && params.mustCollapse && params.hasSession && !params.areaCollapsed
+  return {
+    armed: fold || armed,
+    episodeWidth: fold ? params.shellWidth : params.episodeWidth,
+    episodeKey,
+    fold,
+  }
 }

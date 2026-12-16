@@ -73,6 +73,19 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(clampSessionListWidth(520)).toBe(480)
     })
 
+    it('复审 P3: an optional space-derived maxWidth narrows the design cap (the S1 drag mirror)', () => {
+      // Cap from resolveLeftColumnDragMaxWidth with the sidebar column: keeps
+      // the S1 column instead of demoting it mid-drag.
+      expect(resolveSessionListDrag(600, 280)).toEqual({ collapsePreview: false, width: 280 })
+      // Default stays the design cap.
+      expect(resolveSessionListDrag(600)).toEqual({ collapsePreview: false, width: SESSION_LIST_MAX_WIDTH })
+      // The threshold band is untouched by the cap.
+      expect(resolveSessionListDrag(100, 280)).toEqual({ collapsePreview: true })
+      expect(resolveSessionListDrag(140, 280)).toEqual({ collapsePreview: false, width: SESSION_LIST_MIN_WIDTH })
+      // A pathological cap below the min still lands in the design band.
+      expect(resolveSessionListDrag(300, 100)).toEqual({ collapsePreview: false, width: SESSION_LIST_MIN_WIDTH })
+    })
+
     it('restores prior start width on mouseup when collapse preview is active', () => {
       expect(resolveSessionListDragEnd({
         collapsePreview: true,
@@ -171,30 +184,22 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
   describe('POO-398 复查 P1/P2 — AppShell 接线契约 (source contract, 复查批)', () => {
     const readAppShellSource = async () => Bun.file(new URL('../AppShell.tsx', import.meta.url)).text()
 
-    it('P1-1: the yield episode holds while the width sits in the pressure band and clears only on widening (+24px hysteresis) — never derived from the post-fold derivation output', async () => {
+    it('P1-1/P2-N1: the yield episode runs through the pure state machine — width key + surface identity + hard-floor re-arm', async () => {
       const appShellSource = await readAppShellSource()
-      // The episode width is recorded at fold time…
-      expect(appShellSource).toContain('rightPaneYieldEpisodeWidthRef.current = shellWidth')
-      // …and the flag clears only when OUT of the fold-independent band AND
-      // ≥24px wider than the fold-time width.
-      expect(appShellSource).toContain('!rightPanePressureBand')
-      expect(appShellSource).toContain('rightPaneYieldEpisodeWidthRef.current >= RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX')
-      // Every flag RESET must sit behind either the compact guard or the
-      // widening condition — the old output-keyed reset (`!mustCollapse`,
-      // which reads true again the moment the fold removes the pane) is gone.
-      const resetPattern = 'rightPaneYieldRef.current = false'
-      let from = 0
-      let resets = 0
-      for (;;) {
-        const at = appShellSource.indexOf(resetPattern, from)
-        if (at === -1) break
-        resets += 1
-        const guard = appShellSource.slice(Math.max(0, at - 240), at)
-        const guarded = guard.includes('if (isAutoCompact) {') || guard.includes('RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX')
-        expect(guarded).toBe(true)
-        from = at + resetPattern.length
-      }
-      expect(resets).toBe(2)
+      // The episode state machine owns arming/clearing; the shell only feeds
+      // it and stores the outcome.
+      expect(appShellSource).toContain('resolveRightPaneYieldEpisode({')
+      expect(appShellSource).toContain('rightPaneYieldRef.current = episode.armed')
+      // Surface identity = session + left-column PREFERENCE inputs (not the
+      // post-fold derived layout, which the fold itself changes).
+      expect(appShellSource).toContain("${session.selected ?? ''}|${effectiveSidebarVisible}|${sidebarWidth}|${sessionListWidth}")
+      // The hard 360 floor breaking beside the pane's 240 floor re-arms.
+      expect(appShellSource).toContain('shellWidth - RIGHT_PANE_MIN_WIDTH - preferredLeftColumnsPx < MIN_CHAT_WIDTH')
+      // The width key + hysteresis live in the pure function (tested there),
+      // not inline in the shell.
+      expect(appShellSource).not.toContain('RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX')
+      // Toast only after the fold actually lands.
+      expect(appShellSource).toContain("if (area?.collapsed) toast.info(t('navigator.space.yieldHint'))")
     })
 
     it('P1-2: ⌘B is a no-op in focused windows and compact (guard precedes any preference write)', async () => {
@@ -235,16 +240,29 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(body.indexOf('resolveSessionListRestoreMaxWidth({')).toBeGreaterThan(overlayBranch)
     })
 
-    it('P2-2: the main switch rides the DERIVED visibility, and the S1 live drag caps at the space-derived width', async () => {
+    it('P2-2: the main switch rides the DERIVED visibility, and BOTH left sashes cap at the space-derived width', async () => {
       const appShellSource = await readAppShellSource()
       expect(appShellSource).toContain('effectiveSidebarVisible: isAssistantSidebarVisible,')
-      expect(appShellSource).toContain('resolveSidebarDragMaxWidth({')
+      expect(appShellSource).toContain('resolveLeftColumnDragMaxWidth({')
       expect(appShellSource).toContain('Math.max(SESSION_LIST_COLLAPSE_THRESHOLD, sidebarDragMaxWidth)')
+      // 复审 P3 mirror: the session-list drag caps the same way (S1 column as
+      // the other column) — widening the list cannot demote S1 mid-drag.
+      expect(appShellSource).toContain('resolveSessionListDrag(rawWidth, Math.max(SESSION_LIST_COLLAPSE_THRESHOLD, sessionListDragMaxWidth))')
       // ⌘. delegates to the single S1 flip (the duplicated inline copy is
       // merged, P3) whose direction follows the derived visibility.
       expect(appShellSource).toContain('const wantVisible = !isAssistantSidebarVisible')
       expect(appShellSource).not.toContain('setIsSidebarVisible(v => !v)')
       expect(appShellSource).not.toContain('setProjectTabSidebarOverride(v => !v)')
+    })
+
+    it('复审 P3: the restore action renders disabled while the overlay form already hosts the open overlay', async () => {
+      const appShellSource = await readAppShellSource()
+      // The dead click: form=overlay + overlay already open (the column cannot
+      // land, the overlay is already summoned).
+      expect(appShellSource).toContain("isSessionListRestoreDisabled: spaceDecision.form === 'overlay' && navigatorOverlayOpen")
+      // The main switch (restore mode) carries the disabled flag.
+      expect(appShellSource).toContain("disabled={toggle.mode === 'restore' ? restoreDisabled : false}")
+      expect(appShellSource).toContain("const restoreDisabled = spaceDecision.form === 'overlay' && navigatorOverlayOpen")
     })
   })
 })

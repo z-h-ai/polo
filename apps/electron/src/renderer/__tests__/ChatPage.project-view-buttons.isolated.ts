@@ -253,6 +253,7 @@ let projectCornerHomeHost: 'panel' | 'sidebar' | undefined = undefined
 let toggleSessionListOverlayCalls = 0
 let restoreSessionListCalls = 0
 let useRestoreSessionList = false
+let restoreDisabled = false
 
 const noop = () => {}
 const BASE_CONTEXT = {
@@ -311,6 +312,7 @@ mock.module('@/context/AppShellContext', () => ({
     projectCornerHomeHost,
     isSessionListOverlayMode,
     isSessionListOverlayOpen,
+    isSessionListRestoreDisabled: restoreDisabled,
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
     onRestoreSessionList: useRestoreSessionList ? () => { restoreSessionListCalls += 1 } : undefined,
   }),
@@ -405,6 +407,7 @@ beforeEach(async () => {
   toggleSessionListOverlayCalls = 0
   restoreSessionListCalls = 0
   useRestoreSessionList = false
+  restoreDisabled = false
   capturedActions.length = 0
   pmMemberReads = 0
   const { getDefaultStore } = await import('jotai')
@@ -526,6 +529,32 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     isSessionListOverlayMode = undefined
     renderChatPage(PLAIN_SESSION.id)
     expect(screen.queryByTestId('chat-session-list-toggle')).toBeNull()
+  })
+
+  it('复审 P3: the restore toggle renders disabled (aria label kept, click inert) while the restore action is a dead click', () => {
+    isSessionListOverlayMode = true
+    isSessionListOverlayOpen = true
+    useRestoreSessionList = true
+    restoreDisabled = true
+    renderChatPage(PLAIN_SESSION.id)
+
+    const toggle = screen.getByTestId('chat-session-list-toggle')
+    // 置灰 + 保留 aria 说明: disabled attribute with the aria label intact.
+    expect(toggle.hasAttribute('disabled')).toBe(true)
+    expect(toggle.getAttribute('aria-label')).toBe('打开左侧栏')
+    expect(toggle.getAttribute('aria-pressed')).toBe('true')
+
+    fireEvent.click(toggle)
+    expect(restoreSessionListCalls).toBe(0)
+    expect(toggleSessionListOverlayCalls).toBe(0)
+
+    // Space allows again → the button re-enables and restores.
+    cleanup()
+    restoreDisabled = false
+    isSessionListOverlayOpen = false
+    renderChatPage(PLAIN_SESSION.id)
+    fireEvent.click(screen.getByTestId('chat-session-list-toggle'))
+    expect(restoreSessionListCalls).toBe(1)
   })
 
   it('POO-249 PROJ-UI-08: 专注模式已移除：不渲染 chat-focus-toggle，header 与 pc-view-buttons 始终显示', () => {

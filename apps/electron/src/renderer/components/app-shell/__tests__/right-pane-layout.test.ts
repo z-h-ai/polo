@@ -3,12 +3,13 @@ import {
   COMPACT_SHELL_WIDTH,
   isRightPanePressureBand,
   MIN_CHAT_WIDTH,
+  resolveLeftColumnDragMaxWidth,
+  resolveRightPaneMinChatWidth,
+  resolveRightPaneYieldEpisode,
   RIGHT_PANE_MIN_WIDTH,
   RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX,
-  resolveRightPaneMinChatWidth,
   resolveSessionListRestoreMaxWidth,
   resolveSessionListSpace,
-  resolveSidebarDragMaxWidth,
   SMALL_DESKTOP_MIN_CHAT_WIDTH,
 } from '../right-pane-layout'
 
@@ -229,27 +230,147 @@ describe('POO-398 复查 P2-1 — restore 落列前把列表宽钳到能放下',
   })
 })
 
-describe('POO-398 复查 P2-2 — S1 实时拖拽上限钳到空间可容纳的最大宽', () => {
-  it('roomy width, pane closed: the 320 design cap binds (space allows more)', () => {
-    expect(resolveSidebarDragMaxWidth({ shellWidth: 1440, sessionListColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 320 })).toBe(320)
-    expect(resolveSidebarDragMaxWidth({ shellWidth: 1024, sessionListColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 320 })).toBe(320)
+describe('POO-398 复查 P2-2 + 复审 P3 — 两条左分隔条对称的空间上限', () => {
+  const SIDEBAR_COLUMN_PX = 220 + 6
+
+  it('S1 drag, roomy width, pane closed: the 320 design cap binds (space allows more)', () => {
+    expect(resolveLeftColumnDragMaxWidth({ shellWidth: 1440, otherColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 320 })).toBe(320)
+    expect(resolveLeftColumnDragMaxWidth({ shellWidth: 1024, otherColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 320 })).toBe(320)
   })
 
-  it('pressure width: the space cap narrows the drag range before a column can vanish mid-drag', () => {
+  it('S1 drag, pressure width: the space cap narrows the drag range before a column can vanish mid-drag', () => {
     // Pane open at 1024: 1024-240-306-18-560-6 = -106 → AppShell maxes the
     // cap with the collapse threshold, so the drag can only collapse-preview.
-    expect(resolveSidebarDragMaxWidth({ shellWidth: 1024, sessionListColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: true, designMaxWidth: 320 })).toBe(-106)
+    expect(resolveLeftColumnDragMaxWidth({ shellWidth: 1024, otherColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: true, designMaxWidth: 320 })).toBe(-106)
   })
 
-  it('boundary: at the space cap both columns keep the chat yield floor; one pixel more would demote', () => {
-    const cap = resolveSidebarDragMaxWidth({ shellWidth: 1440, sessionListColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: true, designMaxWidth: 320 })
+  it('S1 drag boundary: at the space cap both columns keep the chat yield floor; one pixel more would demote', () => {
+    const cap = resolveLeftColumnDragMaxWidth({ shellWidth: 1440, otherColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: true, designMaxWidth: 320 })
     expect(cap).toBe(310)
     const bothColumns = (cap + 6) + LIST_COLUMN_PX + CHROME_PX
     expect(1440 - RIGHT_PANE_MIN_WIDTH - bothColumns).toBeGreaterThanOrEqual(SMALL_DESKTOP_MIN_CHAT_WIDTH)
     expect(1440 - RIGHT_PANE_MIN_WIDTH - bothColumns - 1).toBeLessThan(SMALL_DESKTOP_MIN_CHAT_WIDTH)
   })
 
+  it('session-list drag (复审 P3 mirror): the space cap keeps the S1 column instead of demoting it mid-drag', () => {
+    // Pane closed at 900 with the S1 column (226+6) up: max list width =
+    // 900-226-18-360-6 = 290 → below the design 480; dragging to the cap
+    // keeps 900 - bothColumns ≥ 360.
+    const cap = resolveLeftColumnDragMaxWidth({ shellWidth: 900, otherColumnPx: SIDEBAR_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 480 })
+    expect(cap).toBe(290)
+    const bothColumns = SIDEBAR_COLUMN_PX + (cap + 6) + CHROME_PX
+    expect(900 - bothColumns).toBeGreaterThanOrEqual(MIN_CHAT_WIDTH)
+    expect(900 - bothColumns - 1).toBeLessThan(MIN_CHAT_WIDTH)
+    // Pane open at 1280: 1280-240-226-18-560-6 = 230 → S1 keeps its column.
+    expect(resolveLeftColumnDragMaxWidth({ shellWidth: 1280, otherColumnPx: SIDEBAR_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: true, designMaxWidth: 480 })).toBe(230)
+  })
+
+  it('the other column occupying no layout (overlay form) passes 0 — the cap is not over-narrowed', () => {
+    expect(resolveLeftColumnDragMaxWidth({ shellWidth: 1024, otherColumnPx: 0, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 480 })).toBe(480)
+  })
+
   it('unmeasured width keeps the design cap', () => {
-    expect(resolveSidebarDragMaxWidth({ shellWidth: 0, sessionListColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 320 })).toBe(320)
+    expect(resolveLeftColumnDragMaxWidth({ shellWidth: 0, otherColumnPx: LIST_COLUMN_PX, chromePx: CHROME_PX, rightPaneOpen: false, designMaxWidth: 320 })).toBe(320)
+  })
+})
+
+describe('POO-398 复审 P2-N1 — 让位回合状态机（新压力事件重新武装）', () => {
+  const episode = (overrides: Partial<Parameters<typeof resolveRightPaneYieldEpisode>[0]> = {}) =>
+    resolveRightPaneYieldEpisode({
+      compact: false,
+      armed: false,
+      episodeWidth: 0,
+      episodeKey: 'sess-A|true|220|300',
+      surfaceKey: 'sess-A|true|220|300',
+      shellWidth: 900,
+      pressureBand: true,
+      hardFloorBreaking: false,
+      mustCollapse: true,
+      hasSession: true,
+      areaCollapsed: false,
+      ...overrides,
+    })
+
+  it('first pressure event folds and arms the episode at the current width', () => {
+    const out = episode()
+    expect(out.fold).toBe(true)
+    expect(out.armed).toBe(true)
+    expect(out.episodeWidth).toBe(900)
+  })
+
+  it('same surface + same band: a manual re-expand is NOT fought (fold stays mute while armed)', () => {
+    // Armed after the first fold; the user re-expanded (areaCollapsed false
+    // again) and mustCollapse is true — the width key + same surface keeps
+    // the episode armed, no refold, no second toast.
+    const out = episode({ armed: true, episodeWidth: 900, mustCollapse: true })
+    expect(out.fold).toBe(false)
+    expect(out.armed).toBe(true)
+  })
+
+  it('P2-N1 ① session switch re-arms: the next session with an open area folds again', () => {
+    const out = episode({ armed: true, episodeWidth: 900, surfaceKey: 'sess-B|true|220|300' })
+    // The re-arm manifests as FOLD happening (the muted event fires again);
+    // the returned armed=true is the POST state for the new identity.
+    expect(out.fold).toBe(true)
+    expect(out.armed).toBe(true)
+    expect(out.episodeKey).toBe('sess-B|true|220|300')
+    expect(out.episodeWidth).toBe(900)
+  })
+
+  it('P2-N1 ② left-column preference change re-arms (LSB-03 second time still folds)', () => {
+    // First episode folded at the old column signature…
+    const first = episode({ armed: true, episodeWidth: 900 })
+    expect(first.fold).toBe(false)
+    // …the user then drags S1 wider / toggles it — new surface key: the next
+    // pressure event folds+toasts again.
+    const second = episode({ armed: true, episodeWidth: 900, surfaceKey: 'sess-A|true|300|300' })
+    expect(second.fold).toBe(true)
+    expect(second.armed).toBe(true)
+  })
+
+  it('P2-N1 ③ hard 360 floor breaking re-arms: a manual re-expand dragged narrower folds+toasts again', () => {
+    // Armed episode at 900; the user re-expanded (not fought), then dragged
+    // the window narrower until even pane@240 + columns cannot keep 360.
+    const out = episode({
+      armed: true,
+      episodeWidth: 900,
+      shellWidth: 768,
+      hardFloorBreaking: true,
+    })
+    expect(out.fold).toBe(true)
+    expect(out.armed).toBe(true)
+    expect(out.episodeWidth).toBe(768)
+  })
+
+  it('width exit (+24px hysteresis) still clears the episode when nothing else changed', () => {
+    const out = episode({
+      armed: true,
+      episodeWidth: 900,
+      shellWidth: 930,
+      pressureBand: false,
+      mustCollapse: false,
+    })
+    expect(out.armed).toBe(false)
+    expect(out.fold).toBe(false)
+    // …but clearing inside the band (+ <24px) keeps it armed.
+    const held = episode({ armed: true, episodeWidth: 900, shellWidth: 915, pressureBand: false, mustCollapse: false })
+    expect(held.armed).toBe(true)
+    const inBand = episode({ armed: true, episodeWidth: 900, shellWidth: 1200, pressureBand: true, mustCollapse: false })
+    expect(inBand.armed).toBe(true)
+  })
+
+  it('no session, collapsed area, or hard-floor pane-folded state never double-folds', () => {
+    expect(episode({ armed: false, hasSession: false }).fold).toBe(false)
+    expect(episode({ armed: false, areaCollapsed: true }).fold).toBe(false)
+    // Armed + area already collapsed (the fold landed): no refold while the
+    // surface stays the same.
+    expect(episode({ armed: true, episodeWidth: 900, areaCollapsed: true }).fold).toBe(false)
+  })
+
+  it('compact resets the episode entirely', () => {
+    const out = episode({ compact: true, armed: true, episodeWidth: 900 })
+    expect(out.armed).toBe(false)
+    expect(out.episodeWidth).toBe(0)
+    expect(out.fold).toBe(false)
   })
 })

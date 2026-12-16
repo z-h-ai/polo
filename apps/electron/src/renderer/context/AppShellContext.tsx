@@ -281,6 +281,10 @@ export interface AppShellContextType {
   onToggleSessionListOverlay?: () => void
   /** POO-398 规则 01: open the left sidebar as a column (overlay → 1-click header restore). */
   onRestoreSessionList?: () => void
+  /** 复审 P3: true when the restore action would be a dead click — the space
+   * derivation says overlay AND the overlay is already open (the column cannot
+   * land). The header button renders disabled with its aria label kept. */
+  isSessionListRestoreDisabled?: boolean
   // POO-398 规则 03/05 tombstone (复查 P3, 注释归位): the header-button hover
   // preview handlers (onSessionListHoverEnter/Leave) and the pinned toggle
   // (isSessionListPinned/onSetSessionListPinned) are retired — the removed

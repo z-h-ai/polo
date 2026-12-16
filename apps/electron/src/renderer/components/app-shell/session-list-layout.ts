@@ -69,14 +69,18 @@ export type SessionListDragStep =
  * Evaluate a single `mousemove` step while dragging the session list sash.
  * Crossing below `SESSION_LIST_COLLAPSE_THRESHOLD` enters collapse preview
  * without overwriting the stored column width below `SESSION_LIST_MIN_WIDTH`.
+ * 复审 P3: `maxWidth` (AppShell's space-derived cap, resolveLeftColumnDragMaxWidth
+ * with the sidebar column as the other column) narrows the design 480 cap so
+ * dragging the list wider cannot demote the S1 column mid-drag — the mirror
+ * of the S1 drag's own space cap.
  */
-export function resolveSessionListDrag(rawWidth: number): SessionListDragStep {
+export function resolveSessionListDrag(rawWidth: number, maxWidth: number = SESSION_LIST_MAX_WIDTH): SessionListDragStep {
   if (rawWidth < SESSION_LIST_COLLAPSE_THRESHOLD) {
     return { collapsePreview: true }
   }
   return {
     collapsePreview: false,
-    width: clampSessionListWidth(rawWidth),
+    width: clampSessionListWidth(Math.min(rawWidth, maxWidth)),
   }
 }
 
