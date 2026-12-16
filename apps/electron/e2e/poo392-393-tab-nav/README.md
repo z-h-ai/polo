@@ -73,6 +73,7 @@ perl -e 'alarm 2400; exec @ARGV' bun apps/electron/e2e/poo392-393-tab-nav/run.mj
 | PTB-07 | PTB-07 | 处理中 Esc 关子视图不中断（cancelProcessing 零调用） |
 | PTB-08 | PTB-08 | 文件页 Esc 回对话（view.projectContextBack） |
 | PTB-09 | PTB-09 | 点当前项目页签→技能/文件子视图收起回对话（TAB_REACTIVATED）、草稿保留 |
+| PTB-09b | PTB-09b | 无会话落地页同款：点当前项目页签→文件视图收起回对话（TAB_REACTIVATED，ProjectConversationEmptyState 自己的监听）、落地草稿保留（POO-393 fix2 防真实路径再漏） |
 | PTB-10 | PTB-10 | 项目设置脏确认：改→Esc→确认框→继续编辑保留 / 放弃丢弃重开见已存值；放弃路径零 pmUpdateProject |
 | PTB-11 | PTB-11 | 保存路径不弹确认；saving 中 Esc 冻结；保存落地 toast + 页签标题随动 |
 | PTB-13 | PTB-13 | **skipped**：个人项目形态需独立宿主变体（见 EVIDENCE.md）；企业形态已覆盖同一生产分支 |

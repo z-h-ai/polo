@@ -10,6 +10,7 @@ import {
   PROJECT_NAME,
   PROJECT_TAB_ID,
   SESSION_PROCESSING,
+  SESSION_PROJECT,
   activeTabId,
   dismissMenus,
   domAria,
@@ -37,6 +38,11 @@ import {
 
 const CHAT_INPUT = '[data-testid="chat-input"]'
 const CHAT_INPUT_EDITOR = '[data-testid="chat-input"] [role="textbox"]'
+// POO-393 fix2 (PTB-09b): the NO-SESSION landing face (MainContentPanel renders
+// ProjectConversationEmptyState) and its own composer editor.
+const LANDING_SURFACE = '[data-testid="project-entry-empty"]'
+const LANDING_EDITOR = '[data-testid="project-entry-empty"] [role="textbox"]'
+const LANDING_BACK_TO_CHAT = '[data-testid="pc-back-to-chat"]'
 const FILES_VIEW_BUTTON = '[data-testid="pc-tab-files"]'
 const SETTINGS_GEAR = '[data-testid="project-tab-settings"]'
 const SETTINGS_DIALOG = '[data-testid="project-tab-settings-dialog"]'
@@ -57,12 +63,12 @@ async function waitConversation(ctx: RunArgs): Promise<void> {
   await waitFor(ctx, CHAT_INPUT)
 }
 
-/** Type into the composer's RICH editor (a contentEditable [role=textbox],
+/** Type into a composer's RICH editor (a contentEditable [role=textbox],
  * NOT a textarea): focus + selectAll + insertText — the trusted command path
  * whose input events the RichTextInput state machine consumes. */
-async function setDraft(ctx: RunArgs, text: string): Promise<boolean> {
+async function setDraft(ctx: RunArgs, text: string, editorSelector: string = CHAT_INPUT_EDITOR): Promise<boolean> {
   return ctx.js<boolean>(`(() => {
-    const el = document.querySelector(${JSON.stringify(CHAT_INPUT_EDITOR)})
+    const el = document.querySelector(${JSON.stringify(editorSelector)})
     if (!el) return false
     el.focus()
     document.execCommand('selectAll', false, null)
@@ -71,9 +77,9 @@ async function setDraft(ctx: RunArgs, text: string): Promise<boolean> {
   })()`)
 }
 
-/** The composer's current text (textContent of the rich editor). */
-async function getDraft(ctx: RunArgs): Promise<string | null> {
-  return ctx.js<string | null>(`document.querySelector(${JSON.stringify(CHAT_INPUT_EDITOR)})?.textContent ?? null`)
+/** A composer editor's current text (textContent of the rich editor). */
+async function getDraft(ctx: RunArgs, editorSelector: string = CHAT_INPUT_EDITOR): Promise<string | null> {
+  return ctx.js<string | null>(`document.querySelector(${JSON.stringify(editorSelector)})?.textContent ?? null`)
 }
 
 /** 关掉设置页签（如开着）——场景收尾卫生。 */
@@ -345,6 +351,59 @@ const PTB_09: Scenario = {
   },
 }
 
+/** POO-393 fix2 (PTB-09b): the SAME re-click contract as PTB-09, but on the
+ * NO-SESSION landing-page form. The real-device walkthrough caught exactly
+ * this gap: PTB-09 walks ChatPage (a selected session), whose TAB_REACTIVATED
+ * listener was wired in POO-393 U3 — while the landing face
+ * (ProjectConversationEmptyState) owns its OWN projectTab state and its files
+ * page stayed stuck open on the re-click. */
+const PTB_09B: Scenario = {
+  id: 'PTB-09b',
+  title: '无会话落地页：点当前项目页签→文件视图收起回对话（TAB_REACTIVATED）、落地草稿保留',
+  unit: 'POO-393 U3',
+  covers: 'PTB-09b',
+  status: 'implemented',
+  async run(ctx) {
+    await ensureProjectTab(ctx)
+    await waitConversation(ctx)
+
+    // 落地页形态（生产入口）：⌘T（app.newChat → action/new-session，与 ⌘N
+    // 同一入口）。已提交空间里它不建会话——项目页签内落到项目自己的空态
+    // （NavigationContext C4/R3 的 empty-state intent），MainContentPanel 渲染
+    // ProjectConversationEmptyState，不是 ChatPage。
+    ctx.check('⌘T 新建对话入口', await pressChord(ctx, { key: 't', meta: true }), null)
+    await waitFor(ctx, LANDING_SURFACE)
+    ctx.check('落地页形态在（无选中会话，非 ChatPage）', (await domExists(ctx, LANDING_SURFACE)) && !(await domExists(ctx, CHAT_INPUT)), { landing: await domExists(ctx, LANDING_SURFACE), chatInput: await domExists(ctx, CHAT_INPUT) })
+
+    // 落地草稿打进落地页自己的 composer（打字 → 开文件视图 → 重点签）。
+    ctx.check('输入落地草稿', await setDraft(ctx, 'PTB-09b 草稿：落地页重点签。', LANDING_EDITOR), null)
+    await ctx.until(async () => ((await getDraft(ctx, LANDING_EDITOR)) ?? '').includes('PTB-09b 草稿'))
+
+    // 打开文件视图（落地页头部文件按钮 = 生产入口），返回对话箭头出现。
+    await openFilesView(ctx)
+    ctx.check('文件视图激活', (await domAria(ctx, FILES_VIEW_BUTTON))?.ariaPressed === 'true', await domAria(ctx, FILES_VIEW_BUTTON))
+    ctx.check('文件库面板挂载', await domExists(ctx, '[data-testid="pc-library"]'), null)
+    ctx.check('返回对话箭头在', await domExists(ctx, LANDING_BACK_TO_CHAT), null)
+
+    // 点当前（激活的）项目页签 → reactivateTab → TAB_REACTIVATED 广播 →
+    // 落地页监听把 projectTab 收回 messages。
+    ctx.check('点当前项目页签', await domClick(ctx, `[data-tab-id="${PROJECT_TAB_ID}"]`), null)
+    await ctx.until(async () => (await domAria(ctx, FILES_VIEW_BUTTON))?.ariaPressed !== 'true')
+
+    ctx.check('文件视图收起（回对话起点）', (await domAria(ctx, FILES_VIEW_BUTTON))?.ariaPressed !== 'true', await domAria(ctx, FILES_VIEW_BUTTON))
+    ctx.check('返回对话箭头已撤', !(await domExists(ctx, LANDING_BACK_TO_CHAT)), null)
+    ctx.check('落地页对话面在（composer 可见）', await domExists(ctx, LANDING_EDITOR), null)
+    const draft = await getDraft(ctx, LANDING_EDITOR)
+    ctx.check('落地草稿保留', (draft ?? '').includes('PTB-09b 草稿：落地页重点签。'), { draft })
+    ctx.check('仍在项目页签', (await activeTabId(ctx)) === PROJECT_TAB_ID, null)
+    await ctx.capture('PTB-09b-landing-reactivate-collapse')
+
+    // 收尾卫生：恢复选中会话（后续场景的基线形态）。
+    ctx.check('恢复选中会话', await gotoSession(ctx, SESSION_PROJECT), null)
+    await waitConversation(ctx)
+  },
+}
+
 const PTB_10: Scenario = {
   id: 'PTB-10',
   title: '项目设置脏确认：改→Esc→确认框→继续编辑保留 / 放弃丢弃重开见已存值',
@@ -458,6 +517,7 @@ export const ptbScenarios: Scenario[] = [
   PTB_07,
   PTB_08,
   PTB_09,
+  PTB_09B,
   PTB_10,
   PTB_11,
   PTB_13,

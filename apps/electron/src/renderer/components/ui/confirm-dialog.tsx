@@ -170,6 +170,10 @@ interface PendingConfirm {
  */
 export function useConfirmDialog(): {
   requestConfirm: (spec: ConfirmDialogSpec) => Promise<boolean>
+  /** POO-393 fix2: programmatically cancel a PENDING ask (resolved `false`,
+   * element cleared) — for owners whose ask is bound to a host surface that
+   * can close underneath it. No-op when nothing is pending. */
+  cancel: () => void
   confirmElement: React.ReactNode
 } {
   const [spec, setSpec] = React.useState<ConfirmDialogSpec | null>(null)
@@ -191,6 +195,10 @@ export function useConfirmDialog(): {
     })
   }, [])
 
+  const cancel = React.useCallback(() => {
+    if (pendingRef.current) settle(false)
+  }, [settle])
+
   React.useEffect(() => () => {
     // Unmount mid-ask resolves as a cancel — the caller never writes.
     pendingRef.current?.resolve(false)
@@ -198,5 +206,5 @@ export function useConfirmDialog(): {
   }, [])
 
   const confirmElement = <ConfirmDialog spec={spec} onSettled={settle} />
-  return { requestConfirm, confirmElement }
+  return { requestConfirm, cancel, confirmElement }
 }

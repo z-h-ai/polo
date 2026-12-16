@@ -28,7 +28,8 @@ import { useAppShellContext } from '@/context/AppShellContext'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
-import { navigate, routes } from '@/lib/navigate'
+import { navigate, routes, TAB_REACTIVATED_EVENT } from '@/lib/navigate'
+import { useOptionalTabShell } from '@/context/TabShellContext'
 import { projectEntryAtom, projectEntrySendNoticesAtom, projectEmptyPrefillAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
@@ -227,6 +228,29 @@ export function ProjectConversationEmptyState({
   useAction('view.projectContextBack', () => setProjectTab('messages'), {
     enabled: () => projectScope !== null && projectTab !== 'messages' && !hasOpenOverlay(),
   })
+
+  // POO-393 fix2 (U3): re-clicking the ACTIVE project tab (TabShellContext's
+  // reactivateTab broadcasts TAB_REACTIVATED_EVENT) returns the landing
+  // page's 文件 view to messages — the landing half of the workspace-wide
+  // "back to the starting point", the twin of ChatPage's listener (the
+  // with-session path). The landing surface owns its OWN projectTab state,
+  // so without this the real-device walkthrough's re-click left the files
+  // page stuck open. The detail tabId + the optional shell's active tab gate
+  // foreign reactivations; the optional reader keeps isolated mounts without
+  // TabShellProvider safe (the listener then never arms). The landing draft
+  // lives in the module scopeDrafts map and the composer never unmounts, so
+  // it survives the return untouched — same contract as ChatPage.
+  const tabShell = useOptionalTabShell()
+  useEffect(() => {
+    const handleTabReactivated = (event: Event) => {
+      const reactivatedTabId = (event as CustomEvent<{ tabId?: string }>).detail?.tabId
+      if (!reactivatedTabId || !tabShell) return
+      if (tabShell.activeTabId !== reactivatedTabId || tabShell.activeTab.type !== 'project') return
+      setProjectTab('messages')
+    }
+    window.addEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
+    return () => window.removeEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
+  }, [tabShell])
 
   // The panel host (push/drawer + suspension) and the P9 entry roster — the
   // empty state has no session, so no tool pane can occupy the right column.

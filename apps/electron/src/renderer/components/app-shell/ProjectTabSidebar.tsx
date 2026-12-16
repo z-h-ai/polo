@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Settings2 } from 'lucide-react'
 
@@ -113,9 +113,22 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
   const workbenchStyle = useClientWorkbenchStyle()
   // POO-393 U4: the design-system confirm for 放弃未保存的修改 — promise-style
   // ask rendered beside the host (the dialog element mounts next to it).
-  const { requestConfirm, confirmElement } = useConfirmDialog()
+  // POO-393 fix2: `cancel` is the orphan-confirm backstop's release lever.
+  const { requestConfirm, cancel: cancelDirtyConfirm, confirmElement } = useConfirmDialog()
 
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // POO-393 fix2: the 放弃未保存的修改 ask is bound to THIS dialog's lifetime —
+  // it only makes sense while the settings dialog is open. The synthetic
+  // same-frame race (保存点下 then Esc before the view's passive saving mirror
+  // commits: the stale settingsSaving read skips the freeze and asks 放弃;
+  // the save then lands and handleSaved's CONTROLLED close takes the dialog
+  // down) used to leave that already-pending ask orphaned over the bare
+  // project surface — no owner left to resolve it. Whenever the dialog is
+  // (or becomes) closed, any pending ask is cancelled (resolved `false` —
+  // never a discard write from a dead dialog).
+  useEffect(() => {
+    if (!settingsOpen) cancelDirtyConfirm()
+  }, [settingsOpen, cancelDirtyConfirm])
   // The settings draft's dirtiness, mirrored up by ProjectSettingsView's
   // onDirtyChange. Closing the dialog over a dirty draft asks 放弃未保存的修改.
   const [settingsDirty, setSettingsDirty] = useState(false)

@@ -317,14 +317,57 @@ function tabShellDouble(): TabShellContextValue {
   }
 }
 
-function renderEmptyState(contextValue: Record<string, unknown>, options: { tabShell?: boolean } = {}) {
+/** POO-393 fix2 (U3): a shell whose ACTIVE tab hosts THIS scope's project —
+ * the shape TabShellProvider publishes when the landing page is open inside a
+ * project tab. `activeType: 'polo'` yields the反例 shell (matching id, active
+ * tab NOT a project) for the gate test. */
+const PROJECT_TAB_ID = 'project-pj-1'
+function projectTabShellDouble(activeType: 'project' | 'polo' = 'project'): TabShellContextValue {
+  const projectTab: import('../../../../shared/tab-browser-types').TabInstance = {
+    id: PROJECT_TAB_ID,
+    appId: PROJECT_TAB_ID,
+    type: 'project',
+    title: SCOPE.projectName,
+    project: {
+      projectId: ACTIVE_PROJECT.projectId,
+      name: SCOPE.projectName,
+      organizationProductSpaceId: SCOPE.productSpaceId,
+      myRole: 'owner',
+    },
+  }
+  const activeTab = activeType === 'project' ? projectTab : POLO_TAB
+  return {
+    installedApps: [],
+    openTabs: [projectTab, POLO_TAB],
+    activeTab,
+    activeTabId: activeTab.id,
+    isReady: true,
+    activeWebAppNavigation: null,
+    webAppPartition: null,
+    activateHome: () => {},
+    activateTab: () => {},
+    reactivateTab: () => {},
+    openApp: () => {},
+    installApp: async () => {},
+    closeTab: () => {},
+    reorderTabs: () => {},
+    removeApp: async () => {},
+    updateTabInfo: () => {},
+    registerWebAppNavigation: () => {},
+  }
+}
+
+function renderEmptyState(contextValue: Record<string, unknown>, options: { tabShell?: boolean | TabShellContextValue } = {}) {
   const surface = createElement(Provider, { value: contextValue }, createElement(
     ProjectConversationEmptyState,
     { ...SCOPE },
   ))
+  const shellValue = typeof options.tabShell === 'object'
+    ? options.tabShell
+    : (options.tabShell ? tabShellDouble() : null)
   return render(withProviders(
-    options.tabShell
-      ? createElement(TabShellContext.Provider, { value: tabShellDouble() }, surface)
+    shellValue
+      ? createElement(TabShellContext.Provider, { value: shellValue }, surface)
       : surface,
   ))
 }
@@ -632,6 +675,84 @@ describe('ProjectConversationEmptyState 返回对话箭头 (POO-327)', () => {
     const cluster = (screen.getByTestId('pc-back-to-chat').parentElement) as HTMLElement
     expect(Array.from(cluster.children).map(child => (child as HTMLElement).getAttribute('data-testid')))
       .toEqual(['pc-back-to-chat', 'chat-session-list-toggle'])
+  })
+})
+
+/**
+ * POO-393 fix2 (U3): re-clicking the ACTIVE project tab from the LANDING
+ * page's 文件 view. ChatPage owns the TAB_REACTIVATED listener for the
+ * with-session path; the landing page (ProjectConversationEmptyState) owns
+ * its own projectTab state and needed the same listener — the real-device
+ * walkthrough found the files page refusing to collapse on the re-click.
+ * Same semantics as ChatPage: back to the conversation starting point
+ * (projectTab → messages), the landing draft (module map, never unmounted)
+ * survives untouched.
+ */
+describe('ProjectConversationEmptyState 页签重激活 (POO-393 fix2 U3)', () => {
+  const BASE_CONTEXT_VALUE = {
+    onCreateSession: async () => ({ id: 'x' }),
+    onSendMessage: () => {},
+    filePreview: null,
+    filePreviewVisible: false,
+  }
+
+  it('落地页打开文件页后点当前项目页签：回对话、文件页隐藏、草稿保留', async () => {
+    makeHarness()
+    const { TAB_REACTIVATED_EVENT } = await import('@/lib/navigate')
+    renderEmptyState({ ...BASE_CONTEXT_VALUE }, { tabShell: projectTabShellDouble() })
+
+    // Type a landing draft, then open the 文件 view.
+    fireEvent.click(screen.getByTestId('empty-state-type'))
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pc-library').closest('.hidden')).toBeNull()
+
+    // Re-click the ACTIVE project tab → TAB_REACTIVATED broadcast
+    // (detail.tabId = the shell's active project tab id).
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId: PROJECT_TAB_ID } }))
+    })
+
+    // Files view collapses, the landing view (composer) is visible again…
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('false')
+    // The library pane unmounts entirely off-messages (projectPaneVisible=false).
+    expect(screen.queryByTestId('pc-library')).toBeNull()
+    expect(screen.getByTestId('empty-state-composer').closest('.hidden')).toBeNull()
+    // …and the draft survives byte for byte (POO-393 U3: back to the
+    // starting point, never a draft clear).
+    expect(screen.getByTestId('empty-state-send').getAttribute('data-value')).toBe('拦截前的原始草稿')
+  })
+
+  it('foreign tabId（别的项目页签）不动作：文件页保持打开', async () => {
+    makeHarness()
+    const { TAB_REACTIVATED_EVENT } = await import('@/lib/navigate')
+    renderEmptyState({ ...BASE_CONTEXT_VALUE }, { tabShell: projectTabShellDouble() })
+
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId: 'project-some-other' } }))
+    })
+
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pc-library').closest('.hidden')).toBeNull()
+  })
+
+  it('活动页签不是 project（匹配 id 的 polo 页签）不动作', async () => {
+    makeHarness()
+    const { TAB_REACTIVATED_EVENT } = await import('@/lib/navigate')
+    renderEmptyState({ ...BASE_CONTEXT_VALUE }, { tabShell: projectTabShellDouble('polo') })
+
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId: POLO_TAB.id } }))
+    })
+
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pc-library').closest('.hidden')).toBeNull()
   })
 })
 

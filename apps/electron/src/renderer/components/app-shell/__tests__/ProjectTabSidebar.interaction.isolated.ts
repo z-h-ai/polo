@@ -693,4 +693,72 @@ describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
     // No dirty confirm ever surfaced on the save path.
     expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
   })
+
+  it('POO-393 fix2：保存点下后同帧 Esc —— 受控关闭后不残留孤儿确认框', async () => {
+    // The synthetic <10ms frame the real-device walkthrough flagged: 保存点下
+    // then Esc in the SAME dispatch frame. The view mirrors `saving` up via a
+    // passive effect, so an Esc dispatched before that commit reads a STALE
+    // settingsSaving=false, skips the freeze and asks 放弃未保存的修改 — then
+    // the save lands and handleSaved's CONTROLLED close takes the dialog down.
+    // Nothing owned the already-pending ask: it outlived the dialog as an
+    // orphan 放弃确认 over the bare project surface. Human timing never gets
+    // there; the harness builds the exact one-frame interleaving — both raw
+    // events inside ONE act scope, so React commits them together (fireEvent
+    // would flush the saving commit between the two and the freeze would hold).
+    const { harness, onProjectSaved } = await renderSidebar({}, { holdUpdate: true })
+    harness.updateResponse = {
+      contractVersion: 'poo205-contract-r1',
+      project: {
+        id: SCOPE.projectId,
+        organizationEnterpriseId: SCOPE.organizationEnterpriseId,
+        organizationProductSpaceId: SCOPE.productSpaceId,
+        name: '华东区主资料库',
+        purpose: '区域销售资料与口径',
+        instructions: INSTRUCTIONS_TEXT,
+        createdByAccountId: SCOPE.accountId,
+        createdAt: '2026-11-08T00:00:00.000Z',
+        updatedAt: '2026-11-09T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 2,
+      },
+    }
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '同帧竞态草稿' } })
+
+    // The same frame: click 保存 then Esc, raw-dispatched inside ONE act scope.
+    await act(async () => {
+      screen.getByTestId('project-settings-save')
+        .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      screen.getByTestId('project-tab-settings-dialog')
+        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+
+    // The frame's fingerprints: the save is in flight AND the stale-read ask
+    // slipped out alongside it (on the FIXED build this ask still pops — the
+    // backstop cancels it when the dialog closes, not at birth; the freeze
+    // itself cannot see a saving bit React has not committed yet).
+    await waitFor(() => expect(screen.getByTestId('project-settings-saving')).toBeTruthy())
+    expect(screen.getByTestId('project-settings-dirty-confirm')).toBeTruthy()
+
+    // The save lands: the controlled close takes the dialog down. The ask
+    // must NOT outlive it. (A bounded settle loop, not waitFor — the settle
+    // here rides the pm promise's own microtask continuation, which this
+    // harness's waitFor never observed in time.)
+    harness.releaseUpdate()
+    for (let i = 0; i < 20; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      if (!document.querySelector('[data-testid="project-settings-view"]')
+        && onProjectSaved.mock.calls.length > 0) break
+    }
+    expect(screen.queryByTestId('project-settings-view')).toBeNull()
+
+    // The save wrote once (the save path, never a discard), the host got the
+    // fresh project, and — the fix — NO orphan confirm lingers.
+    expect(harness.updateCalls).toHaveLength(1)
+    expect(onProjectSaved).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+  })
 })
