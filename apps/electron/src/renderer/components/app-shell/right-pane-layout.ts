@@ -92,70 +92,80 @@ export function resolveSessionListSpace(input: SessionListSpaceInput): SessionLi
   // foldable pane (a browser AREA) arms the fold — a pure file-preview slot
   // cannot fold, so the chain keeps measuring against the narrowed pane and
   // yields the left columns instead.
-  // 终审 P1 (三段判定): the fold verdict must measure the pane against its
-  // REAL layout neighbors — a list that floats occupies nothing. So:
-  // pass 1 decides the list's form in the pane-YIELDING layout (pane at its
-  // 240 floor, 560 chat band) — this is the form the user sees while the pane
-  // stays open; pass 2 re-measures the fold verdict with the list at 0 when
-  // that form is `overlay` (the inflated preference-width verdict used to
-  // mis-fold 1000/1100 and re-fold every manual expand in the overlay band);
-  // pass 3, only when the fold fires, re-derives the form for the FOLDED pane
-  // so the surviving left columns are decided on the post-fold layout and
-  // never flash away (the original folded-assumption behavior).
+  // 终审 P1: the fold verdict must measure the pane against the list's REAL
+  // occupancy — a stored collapsed preference means the list occupies no
+  // column (the caller feeds 0).
+  // 终审 P2-B (Q6-A 链序对齐): the chain is 右栏收窄→折叠+toast→S1 收→列表浮层 —
+  // the fold comes BEFORE the list floats. So the verdict measures the list at
+  // its input occupancy (a real column keeps its column through the fold:
+  // 折叠+toast+列表保持, LSB-03 literal), and the list-at-0 measure fires only
+  // when the list cannot keep its column even AFTER the fold (折叠后仍不足 →
+  // 列表浮层). The output form when the pane folds is the post-fold form (the
+  // surviving columns never flash away); when it stays open it is the
+  // pane-yielding form (the layout the user sees).
   if (unmeasured || compact) {
     return { form: 'column', sidebarColumnVisible: true, rightPaneMustCollapse: false }
   }
 
-  // Pass 1: the form in the pane-yielding layout.
-  const paneFloorForm = paneYields ? RIGHT_PANE_MIN_WIDTH : 0
-  const chatFloorForm = paneYields ? SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
-  const budgetForm = input.shellWidth - paneFloorForm
-  let openForm: SessionListSpaceForm
-  let openSidebarVisible: boolean
-  if (budgetForm - bothColumns >= chatFloorForm) {
-    // Step 3: both columns keep the floor → column with the sidebar.
-    openForm = 'column'
-    openSidebarVisible = true
-  } else if (budgetForm - listOnly >= chatFloorForm) {
-    // Step 4: the sidebar column yields; the list alone keeps the floor.
-    openForm = 'column'
-    openSidebarVisible = false
+  // Pass F: the post-fold form (pane gone, global 360 floor) — decides
+  // whether the list keeps its column through the fold or floats.
+  let formFolded: SessionListSpaceForm
+  let sidebarFolded: boolean
+  if (input.shellWidth - bothColumns >= MIN_CHAT_WIDTH) {
+    formFolded = 'column'
+    sidebarFolded = true
+  } else if (input.shellWidth - listOnly >= MIN_CHAT_WIDTH) {
+    formFolded = 'column'
+    sidebarFolded = false
   } else {
-    // Step 5: the list demotes to a floating overlay (列表转浮层 — the chain's
-    // last demotion before the focused-mode total hide, which stays manual).
-    openForm = 'overlay'
-    openSidebarVisible = false
+    formFolded = 'overlay'
+    sidebarFolded = false
   }
 
-  // Pass 2: the fold verdict against the REAL occupancy — an overlay list is
-  // not a layout neighbor.
+  // Pass 2: the fold verdict with the list's post-chain occupancy.
+  const listPxAfterChain = formFolded === 'overlay' ? 0 : input.sessionListColumnPx
   const rightPaneMustCollapse = paneYields
     && input.rightPaneFoldable !== false
     && input.shellWidth - RIGHT_PANE_MIN_WIDTH
-      - (openForm === 'overlay' ? input.sidebarColumnPx + input.chromePx : bothColumns)
+      - (input.sidebarColumnPx + listPxAfterChain + input.chromePx)
       < SMALL_DESKTOP_MIN_CHAT_WIDTH
 
   if (!rightPaneMustCollapse) {
-    return { form: openForm, sidebarColumnVisible: openSidebarVisible, rightPaneMustCollapse: false }
+    // The pane stays open — the form is the pane-YIELDING layout (pane at its
+    // 240 floor, 560 chat band). 终审 P2-A: a floating list takes the S1
+    // column with it per the user's PREFERENCE (it fits beside the pane floor
+    // once the list is out of the layout — S1+list+pane no longer lose BOTH
+    // columns); column forms keep the chain-derived S1 yield (step 4: S1 收
+    // precedes 列表浮层).
+    const paneFloorForm = paneYields ? RIGHT_PANE_MIN_WIDTH : 0
+    const chatFloorForm = paneYields ? SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
+    const budgetForm = input.shellWidth - paneFloorForm
+    let openForm: SessionListSpaceForm
+    let openSidebarVisible: boolean
+    if (budgetForm - bothColumns >= chatFloorForm) {
+      // Step 3: both columns keep the floor → column with the sidebar.
+      openForm = 'column'
+      openSidebarVisible = true
+    } else if (budgetForm - listOnly >= chatFloorForm) {
+      // Step 4: the sidebar column yields; the list alone keeps the floor.
+      openForm = 'column'
+      openSidebarVisible = false
+    } else {
+      // Step 5: the list demotes to a floating overlay (列表转浮层 — the
+      // chain's last demotion before the focused-mode total hide, which stays
+      // manual).
+      openForm = 'overlay'
+      openSidebarVisible = false
+    }
+    return {
+      form: openForm,
+      sidebarColumnVisible: openForm === 'overlay' ? input.sidebarColumnPx > 0 : openSidebarVisible,
+      rightPaneMustCollapse: false,
+    }
   }
 
-  // Pass 3: the pane folds — re-derive the surviving left region on the
-  // post-fold layout (pane gone, global 360 floor) so the columns the caller
-  // renders are the ones that actually fit after the fold.
-  const budgetFolded = input.shellWidth
-  let form: SessionListSpaceForm
-  let sidebarColumnVisible: boolean
-  if (budgetFolded - bothColumns >= MIN_CHAT_WIDTH) {
-    form = 'column'
-    sidebarColumnVisible = true
-  } else if (budgetFolded - listOnly >= MIN_CHAT_WIDTH) {
-    form = 'column'
-    sidebarColumnVisible = false
-  } else {
-    form = 'overlay'
-    sidebarColumnVisible = false
-  }
-  return { form, sidebarColumnVisible, rightPaneMustCollapse: true }
+  // The pane folds — the output form is the post-fold form computed above.
+  return { form: formFolded, sidebarColumnVisible: sidebarFolded, rightPaneMustCollapse: true }
 }
 
 /**

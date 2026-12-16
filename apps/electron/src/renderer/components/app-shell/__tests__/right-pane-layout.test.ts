@@ -136,20 +136,23 @@ describe('POO-398 复查 P1-3 — 折叠判定只认可折叠的 area', () => {
     })
   })
 
-  it('a pure file-preview pane (foldable: false) never arms the fold — the chain yields the left columns instead', () => {
+  it('a pure file-preview pane (foldable: false) never arms the fold — the list floats, S1 follows its preference (终审 P2-A)', () => {
     // Same geometry as the fold case above: without a foldable area the
     // derivation measures against the pane narrowed to its 240 floor and
-    // demotes the left region (S1 out, then overlay) — no fold flag, no toast.
+    // floats the list; the S1 column follows the user preference (P2-A —
+    // S1+list+pane no longer lose BOTH columns). No fold flag, no toast.
     expect(derive({ shellWidth: 1024, rightPaneOpen: true, rightPaneFoldable: false })).toEqual({
       form: 'overlay',
-      sidebarColumnVisible: false,
+      sidebarColumnVisible: true,
       rightPaneMustCollapse: false,
     })
     expect(derive({ shellWidth: 800, rightPaneOpen: true, rightPaneFoldable: false })).toEqual({
       form: 'overlay',
-      sidebarColumnVisible: false,
+      sidebarColumnVisible: true,
       rightPaneMustCollapse: false,
     })
+    // S1 OFF stays off (the preference is the source).
+    expect(derive({ shellWidth: 1024, rightPaneOpen: true, rightPaneFoldable: false, sidebarColumnPx: 0 }).sidebarColumnVisible).toBe(false)
   })
 
   it('a non-foldable pane keeps the conversation above the global floor after the chain lands', () => {
@@ -274,36 +277,61 @@ describe('POO-398 复查 P2-2 + 复审 P3 — 两条左分隔条对称的空间�
   })
 })
 
-describe('POO-398 终审 P1 — 折叠判定用列表真实占位（两步判定）', () => {
-  it('overlay form: the fold verdict re-measures with the list at 0 — S1 up, 1100 wide, pane open no longer mis-folds', () => {
-    // First pass (preference list 306): step 3/4 both fail at the 560 band →
-    // overlay; the inflated verdict would have folded here (1100-240-550=310<560).
+describe('POO-398 终审 P2-B — 让位优先级对齐 Q6-A（折叠先于列表浮层）', () => {
+  it('S1 up, 1100 wide, real list column: fold+toast and BOTH columns keep (Q6-A order; P2-A: sidebar stays true)', () => {
+    // The list is a REAL column (auto mode, preference width): the chain
+    // folds the pane FIRST — 1100-240-556 = 304 < 560 → fold; post-fold
+    // 1100-556 = 544 ≥ 360 → S1+list both keep (sidebar true, P2-A).
     const out = derive({ shellWidth: 1100, rightPaneOpen: true })
-    expect(out.form).toBe('overlay')
-    expect(out.sidebarColumnVisible).toBe(false)
-    // Second pass: the list is about to float → re-measure with list 0:
-    // 1100-240-244 = 616 ≥ 560 → no fold.
-    expect(out.rightPaneMustCollapse).toBe(false)
+    expect(out.rightPaneMustCollapse).toBe(true)
+    expect(out.form).toBe('column')
+    expect(out.sidebarColumnVisible).toBe(true)
+    expect(1100 - BOTH_COLUMNS).toBeGreaterThanOrEqual(MIN_CHAT_WIDTH)
   })
 
-  it('1000 with S1 up still folds — real pressure (pass 2: 1000-240-244=516<560), output form re-derived post-fold', () => {
+  it('S1 off, real list column, 818–1124: fold+toast+list keeps (LSB-03 literal behavior)', () => {
+    // The list keeps its column through the fold (post-fold width-list ≥ 360),
+    // so the verdict measures the REAL both-column layout — the pane folds at
+    // every width below 1124.
+    for (const w of [818, 900, 1000, 1100]) {
+      const out = derive({ shellWidth: w, rightPaneOpen: true, sidebarColumnPx: 0 })
+      expect(out.rightPaneMustCollapse).toBe(true)
+      expect(out.form).toBe('column')
+      // The list keeps its column after the fold: width-listOnly ≥ 360.
+      expect(w - LIST_ONLY).toBeGreaterThanOrEqual(MIN_CHAT_WIDTH)
+    }
+  })
+
+  it('S1 off, real list column, 1000/1100 stay no-fold when the list FLOATS (collapsed input 0 — the 终审 P1 case)', () => {
+    // The caller feeds list 0 (stored collapsed preference): the verdict
+    // measures S1+chrome only → 742/842 ≥ 560 → the pane opens without a
+    // fold+toast.
+    for (const w of [1000, 1100]) {
+      const out = derive({ shellWidth: w, rightPaneOpen: true, sidebarColumnPx: 0, sessionListColumnPx: 0 })
+      expect(out.rightPaneMustCollapse).toBe(false)
+    }
+  })
+
+  it('narrower (fold still insufficient): the list demotes to overlay — 折叠后仍不足 → 列表浮层', () => {
+    // S1 off, wide list 480+gap: post-fold 800-504 = 296 < 360 → the list
+    // cannot keep its column even after the fold → the verdict measures list 0
+    // (542 < 560 → fold) and the output form is the post-fold overlay.
+    const out = derive({ shellWidth: 800, rightPaneOpen: true, sidebarColumnPx: 0, sessionListColumnPx: 480 + 6 })
+    expect(out.rightPaneMustCollapse).toBe(true)
+    expect(out.form).toBe('overlay')
+    // Just above the fold edge (840: post-fold 336 < 360 → the list still
+    // floats, but the pane now fits beside it — no fold, no toast).
+    const edge = derive({ shellWidth: 840, rightPaneOpen: true, sidebarColumnPx: 0, sessionListColumnPx: 480 + 6 })
+    expect(edge.rightPaneMustCollapse).toBe(false)
+    expect(edge.form).toBe('overlay')
+  })
+
+  it('1000 with S1 up still folds — real pressure (1000-240-556=204<560), output form re-derived post-fold', () => {
     const out = derive({ shellWidth: 1000, rightPaneOpen: true })
-    // Pass 2 measures the REAL neighbors (overlay list → 0): 516 < 560 — a
-    // true 560-band violation, the pane folds; pass 3 re-derives the
-    // surviving columns on the folded layout (both keep ≥360).
     expect(out.rightPaneMustCollapse).toBe(true)
     expect(out.form).toBe('column')
     expect(out.sidebarColumnVisible).toBe(true)
     expect(1000 - BOTH_COLUMNS).toBeGreaterThanOrEqual(MIN_CHAT_WIDTH)
-  })
-
-  it('overlay form with S1 off: 1000/1100 never fold (the 1000/1100 首次误报 cases)', () => {
-    for (const w of [1000, 1100]) {
-      const out = derive({ shellWidth: w, rightPaneOpen: true, sidebarColumnPx: 0 })
-      expect(out.form).toBe('overlay')
-      // width-240-18 = 742/842 ≥ 560 → the pane opens without a fold+toast.
-      expect(out.rightPaneMustCollapse).toBe(false)
-    }
   })
 
   it('collapsed preference fed as list 0 (caller input ①): 900/1100 with S1 off open the pane without folding', () => {
