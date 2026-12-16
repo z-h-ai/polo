@@ -56,6 +56,7 @@
  * handleAdminRelogin's new loginMessage — React error #31; see
  * apps/electron/e2e/session-persistence/README.md). S2/S3/S4/S6/S7 pass.
  */
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -275,6 +276,14 @@ async function fixtureFetch(request: Request): Promise<Response> {
   }
   if (url.pathname === '/api/auth/refresh' && request.method === 'POST') {
     fixtureState.counts.refresh += 1
+    // S5/S6: a session the server refuses is refused at the refresh boundary
+    // too (a revoked/expired grant never mints new tokens). Since POO-382 the
+    // admin client auto-refreshes on a validate 401; answering 200 here would
+    // rotate the stored tokens mid-flow and break the session-ending CAS, so
+    // the definite validate refusal must ride the original 401 back.
+    if (fixtureState.validateFault) {
+      return json(401, { code: fixtureState.validateFault.code, message: 'E2E fixture: session refused' })
+    }
     if (fixtureState.armedRefresh429 > 0) {
       fixtureState.armedRefresh429 -= 1
       fixtureState.counts.refresh429 += 1
@@ -596,7 +605,10 @@ async function runScenario(scenario: Scenario): Promise<ScenarioOutcome> {
     }
     if (scenario === 's5-revoked-session-kicked') {
       checks.push(['re-login after the kick succeeded', fixtureState.counts.login === 2])
-      checks.push(['validate refused with the sticky 401', fixtureState.counts.validate >= 2])
+      // POO-401 follow-up: since POO-382 the client answers the boot validate
+      // 401 with ONE refused refresh (the fixture refuses it too) and ends the
+      // session — one definite refusal is the whole wire story now.
+      checks.push(['validate refused with the definite 401', fixtureState.counts.validate >= 1])
     }
     if (scenario === 's6-idle-expired-message') {
       checks.push(['validate refused with 401 token_expired', fixtureState.validateFault?.code === 'token_expired' && fixtureState.counts.validate >= 1])
