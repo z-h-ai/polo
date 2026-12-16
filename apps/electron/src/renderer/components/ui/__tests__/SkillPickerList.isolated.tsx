@@ -76,15 +76,24 @@ describe('SkillPickerList — rows and the long-text contract', () => {
     expect(longRow.className).not.toMatch(/h-\[\d+px\]/)
   })
 
-  it('long description: clamped to two lines (line-clamp-2 + overflow contract)', () => {
+  it('long description: clamped to two lines (line-clamp-2 with NO display-utility conflict)', () => {
     renderList()
     const longRow = (screen.getAllByTestId('skill-picker-row').find(r => r.getAttribute('data-slug') === 'long-skill'))! as HTMLElement
     const desc = longRow.querySelector('.line-clamp-2')
     expect(desc).toBeTruthy()
     expect(desc!.textContent).toBe(LONG_DESC)
-    // The clamp is a real two-line clamp (its own block layer, muted fg),
-    // not just a class name fragment.
-    expect(desc!.className).toBe('mt-0.5 line-clamp-2 block text-[13px] leading-[1.4] text-foreground/50')
+    // POO-397 规则 08 (PICK-07) — behavior assertion, not a vacuous class
+    // fragment check. happy-dom cannot resolve computed `-webkit-line-clamp`
+    // (no build-CSS cascade), so the behavioral equivalent is: (a) the
+    // clamp utility is present, and (b) NO display utility class rides the
+    // same className. The build CSS orders `.block { display:block }` AFTER
+    // `.line-clamp-2 { display:-webkit-box }`, so any display utility in the
+    // same string overrides the clamp's display and the two-line ellipsis
+    // never renders — the exact production defect this card fixes
+    // (`line-clamp-2 block` clamped nothing for a year of green tests).
+    expect(desc!.className).toBe('mt-0.5 line-clamp-2 text-[13px] leading-[1.4] text-foreground/50')
+    expect(desc!.className).toMatch(/(^|\s)line-clamp-2(\s|$)/)
+    expect(desc!.className).not.toMatch(/(^|\s)(block|flex|grid|inline|inline-block|inline-flex|inline-grid)(\s|$)/)
   })
 
   it('space skills carry the 「空间」 tag; project skills do not', () => {

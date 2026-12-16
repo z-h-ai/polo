@@ -168,6 +168,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
     loadMore,
     loadMoreTrash,
     timedOutIds,
+    prepDeadlineFloors,
     recheckAsset,
     upsertAsset,
     removeAsset,
@@ -754,6 +755,8 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         sizeBytes: input.sizeBytes,
         mime: input.mime,
         checksumSha256: input.checksumSha256,
+        // POO-385: the prep-registered control token (progress + cancel).
+        uploadToken: input.uploadToken,
       })
     } catch (error) {
       // R1: a policy refusal awaits the refreshed answer and throws the
@@ -788,6 +791,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         sizeBytes: input.sizeBytes,
         mime: input.mime,
         checksumSha256: input.checksumSha256,
+        // POO-385: the prep-registered control token (progress + cancel —
+        // the batch cancel path aborts in-flight entries through it).
+        uploadToken: input.uploadToken,
       })
     } catch (error) {
       // R1: same dialog-copy judgment as the single upload (the batch row
@@ -1255,9 +1261,14 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       canReplace={canShare}
       canIndexRetry={canShare}
       prepTimedOut={timedOutIds.has(asset.id)}
-      // POO-383: the staged 处理中 badge quotes the server-advertised parse
-      // budget; the parsing block is optional on older admins.
+      // POO-384 U6a/U6b: the per-asset 处理中 countdown and the 仅存储 hint
+      // both quote the server-advertised parsing block (optional on older
+      // admins — both faces degrade honestly without it). F4 review fix: the
+      // countdown's deadline carries the hook's first-seen floor, so the
+      // badge never shows expired for a row the hook still waits on.
       expectedParsingSeconds={capabilities?.parsing?.expectedParsingSeconds ?? null}
+      deadlineFloorAt={prepDeadlineFloors.get(asset.id) ?? null}
+      storeOnlyFormats={capabilities?.parsing?.storeOnly ?? null}
       onRecheck={(target) => recheckAsset(target.id)}
       onPreview={handlePreview}
       onDownload={(target) => void handleDownload(target)}
@@ -1351,6 +1362,9 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             loading={trashLoading}
             errorKey={trashErrorKey}
             busyAssetId={busyAssetId}
+            // F8 review fix: the trash rows' 仅存储 hint reads the SAME
+            // storeOnly list as the library rows (same capabilities source).
+            storeOnlyFormats={capabilities?.parsing?.storeOnly ?? null}
             hasMore={trashHasMore}
             loadingMore={trashLoadingMore}
             onLoadMore={() => void loadMoreTrash()}

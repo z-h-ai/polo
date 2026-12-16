@@ -921,3 +921,344 @@ describe('P3-17 — `/` 面板按匹配层级排序', () => {
     expect(rows[2]!.textContent).toContain('整理本周周报')
   })
 })
+
+// ============================================================================
+// POO-397 — the 「+」 second layer is the tabbed big panel at the
+// composer-equal width, and the `$` panel carries the prompts tab with the
+// `$`-aware `/名称 ` insertion.
+// ============================================================================
+
+const { ComposerPlusMenu } = await import('../composer-plus-menu')
+
+/** happy-dom viewport helper — setViewport when the detached-window API is
+ * there, otherwise pin innerWidth. MUST run BEFORE the menu opens: the float
+ * closes on viewport resize. */
+function setViewportWidth(width: number) {
+  const w = window as unknown as { happyDOM?: { setViewport?: (v: { width: number; height?: number }) => void } }
+  if (typeof w.happyDOM?.setViewport === 'function') {
+    w.happyDOM.setViewport({ width, height: 800 })
+  } else {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+  }
+}
+
+/** Renders the desktop menu DIRECTLY (no composer around it) so the layer's
+ * clamped width can be pinned per composerWidth fixture. */
+function renderPlusMenuDirect(extra: Record<string, unknown> = {}) {
+  const anchor = document.createElement('button')
+  document.body.appendChild(anchor)
+  return render(
+    createElement(I18nextProvider, { i18n },
+      createElement(ComposerPlusMenu, {
+        open: true,
+        onOpenChange: () => {},
+        anchorRef: { current: anchor },
+        onUpload: () => {},
+        onMentionFile: () => {},
+        skills: SKILLS,
+        onPickSkill: () => {},
+        promptTemplates: PROMPTS,
+        onPickPrompt: () => {},
+        ...extra,
+      } as never),
+    ),
+  )
+}
+
+describe('POO-397 — 「+」二级层等宽 clamp（规则 01）', () => {
+  afterEach(() => {
+    setViewportWidth(1024)
+  })
+
+  it('composerWidth 840 → the layer is 840 wide', () => {
+    renderPlusMenuDirect({ composerWidth: 840 })
+    fireEvent.mouseEnter(screen.getByTestId('composer-plus-skills'))
+    expect((screen.getByTestId('composer-plus-layer') as HTMLElement).style.width).toBe('840px')
+  })
+
+  // 复查 F1 — the layer box and the inner panel share the 440 ceiling (the
+  // old 320 clipped the tabbed panel; the style string is the unit-testable
+  // layer — happy-dom has no layout).
+  it('the layer maxHeight is 440 and reaches the inner panel (单一高度来源)', () => {
+    renderPlusMenuDirect({ composerWidth: 840 })
+    fireEvent.mouseEnter(screen.getByTestId('composer-plus-skills'))
+    expect((screen.getByTestId('composer-plus-layer') as HTMLElement).style.maxHeight).toBe('440px')
+    expect((screen.getByTestId('picker-big-panel') as HTMLElement).style.maxHeight).toBe('440px')
+  })
+
+  it('composerWidth 300 → clamped up to the 420 floor', () => {
+    renderPlusMenuDirect({ composerWidth: 300 })
+    fireEvent.mouseEnter(screen.getByTestId('composer-plus-skills'))
+    expect((screen.getByTestId('composer-plus-layer') as HTMLElement).style.width).toBe('420px')
+  })
+
+  it('viewport 800 → the layer caps at viewport−16 = 784 (composerWidth 900 ignored)', () => {
+    setViewportWidth(800)
+    renderPlusMenuDirect({ composerWidth: 900 })
+    fireEvent.mouseEnter(screen.getByTestId('composer-plus-skills'))
+    expect((screen.getByTestId('composer-plus-layer') as HTMLElement).style.width).toBe('784px')
+  })
+
+  it('no composerWidth (unknown) → safe default 480, never NaN', () => {
+    renderPlusMenuDirect()
+    fireEvent.mouseEnter(screen.getByTestId('composer-plus-skills'))
+    expect((screen.getByTestId('composer-plus-layer') as HTMLElement).style.width).toBe('480px')
+  })
+})
+
+describe('POO-397 — 「+」二级层页签（规则 03）', () => {
+  it('「常用提示词 ›」 lands DIRECTLY on the prompts tab (prompt rows + create footer)', async () => {
+    harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.mouseEnter(screen.getByTestId('composer-plus-prompts'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
+    expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
+    expect(screen.queryByTestId('skill-picker-row')).toBeNull()
+    expect(screen.queryByTestId('picker-search-display')).toBeNull()
+  })
+
+  it('「技能 ›」 lands on the skills tab; clicking the tab header switches BOTH list and footer', async () => {
+    harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.mouseEnter(screen.getByTestId('composer-plus-skills'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
+
+    // Switch to prompts: list AND footer follow the tab.
+    fireEvent.click(screen.getByTestId('picker-tab-prompts'))
+    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
+    expect(screen.getAllByTestId('prompt-picker-row')).toHaveLength(2)
+    expect(screen.queryByTestId('skill-picker-row')).toBeNull()
+    expect(screen.getByTestId('prompt-picker-create').textContent).toContain('新建常用提示词')
+    // …and back.
+    fireEvent.click(screen.getByTestId('picker-tab-skills'))
+    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
+    expect(screen.getByTestId('skill-picker-add').textContent).toContain('添加技能到项目')
+  })
+
+  // 复查 F6 — a REAL selection-归-0 walk: ↓ first moves the prompts highlight
+  // OFF row 0, then ⌘1/⌘2 round-trips must re-anchor it on row 0 (the old
+  // test only exercised an index that was 0 anyway).
+  it('⌘1/⌘2 switch tabs; after the switch ↑↓/Enter walk the NEW tab (selection 归 0)', async () => {
+    const { handlers } = harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.click(screen.getByTestId('composer-plus-skills'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
+    // ↓ moves the prompts highlight to row 1 FIRST.
+    fireEvent.keyDown(document, { key: 'ArrowDown' })
+    expect(screen.getAllByTestId('prompt-picker-row')[1]!.getAttribute('data-selected')).toBe('true')
+    // Round-trip the tabs — the prompts selection must re-anchor on row 0.
+    fireEvent.keyDown(document, { key: '1', metaKey: true })
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    expect(screen.getAllByTestId('prompt-picker-row')[0]!.getAttribute('data-selected')).toBe('true')
+    expect(screen.getAllByTestId('prompt-picker-row')[1]!.getAttribute('data-selected')).toBe('false')
+    // Enter picks THAT (row 0).
+    fireEvent.keyDown(document, { key: 'Enter' })
+    await waitFor(() => expect(composerValue()).toBe('/整理本周周报 '))
+    expect(handlers.submissions.length).toBe(0)
+  })
+
+  it('⌘1 switches back to the skills tab', async () => {
+    harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.click(screen.getByTestId('composer-plus-prompts'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    fireEvent.keyDown(document, { key: '1', metaKey: true })
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
+  })
+
+  // 复查 F6 — the REAL ⌘2 no-op on a prompts-less project: the layer stays
+  // on its skills content and NO tab header appears (hasPromptsRow=false
+  // renders none); the composer body is untouched.
+  it('a prompts-less project ignores ⌘2 (layer intact, no tab header appears)', async () => {
+    harness()
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.click(screen.getByTestId('composer-plus-skills'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    expect(screen.getByTestId('composer-plus-layer')).toBeTruthy()
+    expect(screen.getAllByTestId('skill-picker-row')).toHaveLength(2)
+    expect(screen.queryByTestId('picker-tab-prompts')).toBeNull()
+    expect(screen.queryByTestId('picker-tab-skills')).toBeNull()
+    expect(composerValue()).toBe('')
+  })
+
+  // 复查 F6 — IME-composing ⌘2 belongs to the input method: never routed
+  // (the 「+」 host's guard), the tab does not switch.
+  it('a composing ⌘2 does NOT switch tabs (isComposing guard)', async () => {
+    harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.click(screen.getByTestId('composer-plus-skills'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+    fireEvent.keyDown(document, { key: '2', metaKey: true, isComposing: true })
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+    expect(screen.queryAllByTestId('prompt-picker-row')).toHaveLength(0)
+  })
+
+  it('keyboard on the prompts tab: ↑↓ walk the prompt rows and Enter picks the highlighted one', async () => {
+    harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.click(screen.getByTestId('composer-plus-prompts'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    fireEvent.keyDown(document, { key: 'ArrowDown' })
+    expect(screen.getAllByTestId('prompt-picker-row')[1]!.getAttribute('data-selected')).toBe('true')
+    fireEvent.keyDown(document, { key: 'Enter' })
+    await waitFor(() => expect(composerValue()).toBe('/发布检查清单 '))
+    await waitFor(() => expect(stubState.caret).toBe('/发布检查清单 '.length))
+  })
+
+  it('Esc collapses the tabbed layer first, menu survives (unchanged two-stage Esc)', async () => {
+    harness({ promptTemplates: PROMPTS })
+    fireEvent.click(screen.getByTestId('composer-plus-button'))
+    fireEvent.click(screen.getByTestId('composer-plus-skills'))
+    await waitFor(() => expect(screen.getByTestId('composer-plus-layer')).toBeTruthy())
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByTestId('composer-plus-layer')).toBeNull()
+    expect(screen.getByTestId('composer-plus-menu')).toBeTruthy()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByTestId('composer-plus-menu')).toBeNull()
+  })
+})
+
+// ============================================================================
+// POO-397 — the `$` panel at the composer level: tabs, ⌘1/⌘2, and the
+// `$`-aware prompt insertion (handleInlineSkillPromptSelect — NOT the `/`
+// strip path). `$` opens on the SKILLS tab (rule 03).
+// ============================================================================
+
+describe('POO-397 — `$` 面板页签与 `/名称 ` 插入（composer 级）', () => {
+  it('typing `$fb` opens the tabbed panel on the SKILLS tab with the readonly $fb line', async () => {
+    harness({ promptTemplates: PROMPTS })
+    typeComposerText('$fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByTestId('picker-search-display').textContent).toBe('$fb')
+    // READONLY: no search input inside the `$` panel.
+    expect(screen.queryByTestId('skill-picker-search')).toBeNull()
+    expect(screen.queryByTestId('prompt-picker-search')).toBeNull()
+  })
+
+  it('no promptTemplates → the `$` panel shows NO tabs (single-column fallback, 规则 06)', async () => {
+    harness()
+    typeComposerText('$fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    expect(screen.queryByTestId('picker-tab-skills')).toBeNull()
+    expect(screen.queryByTestId('picker-tab-prompts')).toBeNull()
+  })
+
+  it('⌘2 → prompts tab; Enter inserts `/名称 ` and the caret lands right after it', async () => {
+    harness({ promptTemplates: PROMPTS })
+    // `$zl` hits BOTH directories on 整理本周周报 — the `$`-analog of the
+    // `/整理本周周报 ` scenario (the typed token opens the panel, the prompt
+    // tab carries the same-named prompt).
+    typeComposerText('$zl')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    const promptRows = screen.getAllByTestId('prompt-picker-row')
+    expect(promptRows).toHaveLength(1)
+    expect(promptRows[0]!.getAttribute('data-selected')).toBe('true')
+    fireEvent.keyDown(document, { key: 'Enter' })
+    // Body: the `$zl` token (trigger at 0 → caret) stripped, `/名称 ` in its
+    // place; caret right after the inserted invocation.
+    await waitFor(() => expect(composerValue()).toBe('/整理本周周报 '))
+    await waitFor(() => expect(stubState.caret).toBe('/整理本周周报 '.length))
+    expect(screen.queryByTestId('inline-skill-mention')).toBeNull()
+  })
+
+  it('the caret-restored insertion via CLICK keeps the text before the `$` (remainder 保留)', async () => {
+    harness({ promptTemplates: PROMPTS })
+    typeComposerText('先看 $zl')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    fireEvent.click(screen.getAllByTestId('prompt-picker-row').find(r => r.getAttribute('data-name') === '整理本周周报')!)
+    // 复查 F5: remainder is trim()ed (the `/` path's semantics) — a trailing
+    // space going with it is accepted.
+    await waitFor(() => expect(composerValue()).toBe('/整理本周周报 先看'))
+    await waitFor(() => expect(stubState.caret).toBe('/整理本周周报 '.length))
+  })
+
+  // 复查 F2 — the strip range is the HOOK's stored trigger/caret snapshot, so
+  // a program-moved caret (selectionStart off the trigger) must NOT re-scope
+  // the removal: 「帮我整理 」 must survive the pick. The old live-rematch
+  // path ate it (matched nothing before the moved caret → stripped from 0).
+  it('a program-moved caret does NOT re-scope the strip — the draft before the `$` survives (复查 F2)', async () => {
+    harness({ promptTemplates: PROMPTS })
+    typeComposerText('帮我整理 $周报')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    // Move the LIVE caret off the trigger (mid-draft, no `$` before it).
+    stubState.caret = 5
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    fireEvent.click(screen.getAllByTestId('prompt-picker-row').find(r => r.getAttribute('data-name') === '整理本周周报')!)
+    // The STORED strip removes exactly `$周报`; 「帮我整理 」 is the remainder.
+    await waitFor(() => expect(composerValue()).toBe('/整理本周周报 帮我整理'))
+    await waitFor(() => expect(stubState.caret).toBe('/整理本周周报 '.length))
+  })
+
+  // 复查 F4 — the panel's own footer rows don't close it; the HOST closes
+  // the `$` panel before acting (the 「+」 host's beat). Assert BOTH footers
+  // close the panel AND still call through.
+  it('the skills footer 添加技能到项目… closes the `$` panel and calls through (复查 F4)', async () => {
+    const { handlers } = harness({ promptTemplates: PROMPTS })
+    typeComposerText('$fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('skill-picker-add'))
+    expect(handlers.openProjectSkillsCalls).toBe(1)
+    await waitFor(() => expect(screen.queryByTestId('inline-skill-mention')).toBeNull())
+  })
+
+  it('the prompts footer 新建常用提示词… closes the `$` panel and calls through (复查 F4)', async () => {
+    let createPromptCalls = 0
+    harness({ promptTemplates: PROMPTS, onCreatePrompt: () => { createPromptCalls++ } })
+    typeComposerText('$zl')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    expect(screen.getByTestId('prompt-picker-create')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('prompt-picker-create'))
+    expect(createPromptCalls).toBe(1)
+    await waitFor(() => expect(screen.queryByTestId('inline-skill-mention')).toBeNull())
+  })
+
+  // 复查 F6.3 边界 — the filter hits ONLY the skills side, so the prompts
+  // tab's activeLen is 0: ↑↓ must not move anything and Enter must neither
+  // pick nor send.
+  it('prompts tab with an activeLen of 0 (filter misses that side): ↑↓ dead, Enter neither picks nor sends', async () => {
+    const { handlers } = harness({ promptTemplates: [{ name: '周报模板', description: '' }] })
+    // `$fb` matches the SKILLS directory (发布检查清单, fb initials) but not
+    // the one-shot 周报模板 — the panel opens, the prompts side is empty.
+    typeComposerText('$fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    expect(screen.getByTestId('picker-tab-prompts').getAttribute('aria-selected')).toBe('true')
+    expect(screen.queryAllByTestId('prompt-picker-row')).toHaveLength(0)
+    fireEvent.keyDown(document, { key: 'ArrowDown' })
+    fireEvent.keyDown(document, { key: 'ArrowUp' })
+    expect(document.querySelector('[data-testid="inline-skill-mention"] [data-selected="true"]')).toBeNull()
+    fireEvent.keyDown(document, { key: 'Enter' })
+    // No pick (nothing highlighted) and no send (Enter is consumed by the
+    // panel's keyboard router).
+    expect(handlers.submissions).toEqual([])
+    expect(composerValue()).toBe('$fb')
+    expect(screen.getByTestId('inline-skill-mention')).toBeTruthy()
+  })
+
+  it('a fresh `$` re-opens on the SKILLS tab even after a prompts-tab session', async () => {
+    harness({ promptTemplates: PROMPTS })
+    typeComposerText('$zl')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    fireEvent.keyDown(document, { key: '2', metaKey: true })
+    fireEvent.keyDown(document, { key: 'Enter' })
+    await waitFor(() => expect(composerValue()).toBe('/整理本周周报 '))
+    // Type a fresh `$` trigger that hits the skills directory again.
+    typeComposerText('/整理本周周报 $fb')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')).toBeTruthy())
+    expect(screen.getByTestId('picker-tab-skills').getAttribute('aria-selected')).toBe('true')
+  })
+})

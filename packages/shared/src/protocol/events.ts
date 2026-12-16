@@ -28,6 +28,7 @@ import type {
 } from './dto'
 import type { ProjectSkillDraftProposedEvent } from './project-skills'
 import type { ProjectPromptDraftProposedEvent } from './project-prompts'
+import type { PcUploadProgressEvent } from './project-context'
 
 export interface BroadcastEventMap {
   // Session events (workspace-scoped via broadcastToWorkspace)
@@ -113,6 +114,10 @@ export interface BroadcastEventMap {
   // POO-117 P117-07: a main-process-initiated new-window request failed —
   // the focused renderer surfaces the failure so it is never a silent no-op.
   [RPC_CHANNELS.menu.NEW_WINDOW_FAILED]: [reason: NewWindowFailureReason]
+
+  // POO-385: throttled project-context upload progress (per-client push,
+  // keyed by the renderer-chosen upload token).
+  [RPC_CHANNELS.projectContext.UPLOAD_PROGRESS]: [event: PcUploadProgressEvent]
 
   // Messaging gateway broadcasts
   [RPC_CHANNELS.messaging.BINDING_CHANGED]: [workspaceId: string]

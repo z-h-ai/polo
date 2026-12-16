@@ -184,17 +184,20 @@ function mountHarness(input: {
         harness.stored.push({ sessionId, attachment })
         return { id: 'att-1', storedPath: `/sessions/${sessionId}/attachments/att-1`, name: attachment.name }
       },
-      readFileBinary: async (filePath: string) => {
+      pcPrepareUpload: async (input: { filePath: string }) => {
         // P2-7b: the REAL bridge only accepts absolute paths — the mock must
         // be at least as strict so a display-relative path can never sneak
-        // through a test (the P1-2 regression guard).
+        // through a test (the P1-2 regression guard). POO-385: the size +
+        // digest now come from the MAIN process's streamed pass; the mock
+        // answers the same shape over the stubbed content.
+        const filePath = input.filePath
         if (!filePath.startsWith('/') && !filePath.startsWith('~/')) {
-          throw new Error(`readFileBinary requires an absolute path, got: ${filePath}`)
+          throw new Error(`pcPrepareUpload requires an absolute path, got: ${filePath}`)
         }
-        // The content only has to be non-empty; the digest is computed
-        // renderer-side over whatever lands here.
-        return UTF8.encode(`content of ${filePath}`)
+        const sizeBytes = UTF8.encode(`content of ${filePath}`).byteLength
+        return { sizeBytes, mime: 'application/octet-stream', checksumSha256: 'b'.repeat(64) }
       },
+      pcCancelUpload: async () => ({ cancelled: false }),
     },
   })
   render(createElement(I18nextProvider, { i18n }, createElement(Harness)))

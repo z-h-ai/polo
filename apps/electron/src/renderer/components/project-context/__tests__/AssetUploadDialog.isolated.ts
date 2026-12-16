@@ -12,7 +12,12 @@ import type { AssetUploadInput } from '../AssetUploadDialog'
  * prepared file on screen. POO-261 dropped the tag step.
  */
 
-GlobalRegistrator.register()
+// Guarded like the other *.isolated.ts files: register only when no window
+// exists yet, so sibling isolated files in the same bun process are not hit
+// by a second global registration.
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register()
+}
 setupI18n()
 
 type ToastEntry = { type: 'success' | 'error'; message: string }
@@ -33,7 +38,7 @@ mock.module('@/lib/client-workbench-style', () => ({
   useClientMaterialScope: () => ({}),
 }))
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { AssetUploadDialog } = await import('../AssetUploadDialog')
 
@@ -44,6 +49,8 @@ interface Harness {
   fileBodies: Record<string, Uint8Array>
   submissions: AssetUploadInput[]
   submitFailures: Error[]
+  /** POO-385 review F10: subscribers to the throttled progress tap. */
+  progressListeners: Array<(event: { uploadToken: string; sentBytes: number; totalBytes: number }) => void>
 }
 
 function makeHarness(): Harness {
@@ -52,15 +59,29 @@ function makeHarness(): Harness {
     fileBodies: {},
     submissions: [],
     submitFailures: [],
+    progressListeners: [],
   }
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
     value: {
       openFileDialog: async () => harness.dialogPaths.shift() ?? [],
-      readFileBinary: async (path: string) => {
-        const bytes = harness.fileBodies[path]
+      // POO-385: prep streams in the MAIN process — the mock answers the
+      // same shape (size from the stubbed body, fixed digest, token).
+      pcPrepareUpload: async (input: { filePath: string }) => {
+        const bytes = harness.fileBodies[input.filePath]
         if (!bytes) throw new Error('not found')
-        return bytes
+        // POO-385 review F10: the real main process confirms the control
+        // registration and echoes the token back — the mock does the same so
+        // the progress percent path is exercisable.
+        return { sizeBytes: bytes.byteLength, mime: 'application/octet-stream', checksumSha256: 'a'.repeat(64), uploadToken: 'tok-dialog-000001' }
+      },
+      pcCancelUpload: async () => ({ cancelled: false }),
+      // POO-385 review F10: recorded so a test can push throttled taps.
+      onPcUploadProgress: (listener: (event: { uploadToken: string; sentBytes: number; totalBytes: number }) => void) => {
+        harness.progressListeners.push(listener)
+        return () => {
+          harness.progressListeners = harness.progressListeners.filter((candidate) => candidate !== listener)
+        }
       },
       getFilePath: (file: File) => `/picked/${file.name}`,
     },
@@ -136,6 +157,63 @@ describe('AssetUploadDialog (POO-196)', () => {
     expect(input.sizeBytes).toBe(5)
     expect(input.mime).toBe('application/pdf')
     expect(input.checksumSha256).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  it('a throttled progress tap renders the live percent on the submitting note (review F10)', async () => {
+    // The write stalls (and later FAILS, keeping the dialog open) so the
+    // submitting note stays up while the mocked engine taps arrive.
+    let release!: () => void
+    const stall = new Promise<void>((resolve) => { release = resolve })
+    const harness = renderDialog(async (input) => {
+      harness.submissions.push(input)
+      await stall
+      throw new Error('wire down')
+    })
+    harness.dialogPaths.push(['/tmp/report.pdf'])
+    harness.fileBodies['/tmp/report.pdf'] = utf8('hello')
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('pc-upload-pick'))
+      await Promise.resolve()
+    })
+    await screen.findByTestId('pc-upload-file-summary')
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('pc-upload-submit'))
+      await Promise.resolve()
+    })
+    expect(harness.submissions).toHaveLength(1)
+    const token = harness.submissions[0]!.uploadToken
+    expect(typeof token).toBe('string')
+
+    // No event yet → no percent (the note keeps its plain 上传中 face).
+    expect(screen.queryByTestId('pc-upload-progress-percent')).toBeNull()
+
+    // The throttled tap arrives — 256/1024 bytes → 25%; an unknown token
+    // must not render anything.
+    await act(async () => {
+      for (const listener of harness.progressListeners) {
+        listener({ uploadToken: 'tok-unknown-000001', sentBytes: 1000, totalBytes: 1000 })
+        listener({ uploadToken: token!, sentBytes: 256, totalBytes: 1024 })
+      }
+    })
+    expect(screen.getByTestId('pc-upload-progress-percent').textContent).toBe('25%')
+
+    // The tap advances — 922/1024 → 90%.
+    await act(async () => {
+      for (const listener of harness.progressListeners) {
+        listener({ uploadToken: token!, sentBytes: 922, totalBytes: 1024 })
+      }
+    })
+    expect(screen.getByTestId('pc-upload-progress-percent').textContent).toBe('90%')
+
+    // The stalled write fails → the note goes away, the mapped copy shows.
+    await act(async () => {
+      release()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(screen.queryByTestId('pc-upload-submitting-note')).toBeNull())
   })
 
   it('an oversized pick is refused locally with the too-large copy and no submission happens', async () => {
@@ -269,10 +347,18 @@ describe('AssetUploadDialog drag-and-drop', () => {
       configurable: true,
       value: {
         openFileDialog: async () => [] as string[],
-        readFileBinary: async (path: string) => {
-          const bytes = harness.fileBodies[path]
+        // POO-385: main-process streamed prep — same shape as above.
+        pcPrepareUpload: async (input: { filePath: string }) => {
+          const bytes = harness.fileBodies[input.filePath]
           if (!bytes) throw new Error('not found')
-          return bytes
+          return { sizeBytes: bytes.byteLength, mime: 'application/octet-stream', checksumSha256: 'a'.repeat(64), uploadToken: `tok-drop-${input.filePath.replace(/[^a-z0-9]/gi, '').slice(-8) || '00000000'}` }
+        },
+        pcCancelUpload: async () => ({ cancelled: false }),
+        onPcUploadProgress: (listener: (event: { uploadToken: string; sentBytes: number; totalBytes: number }) => void) => {
+          harness.progressListeners.push(listener)
+          return () => {
+            harness.progressListeners = harness.progressListeners.filter((candidate) => candidate !== listener)
+          }
         },
         getFilePath: (file: File) => {
           const spec = lastDropSpecs.find((candidate) => candidate.name === file.name)

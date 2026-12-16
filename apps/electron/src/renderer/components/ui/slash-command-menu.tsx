@@ -154,6 +154,14 @@ const MENU_ITEM_STYLE = 'flex cursor-pointer select-none items-center gap-2 roun
 const MENU_ITEM_SELECTED = 'bg-foreground/5'
 const MENU_SECTION_HEADER = 'px-3 py-1.5 mb-0.5 text-[14px] font-medium text-muted-foreground border-b border-foreground/5'
 
+// POO-397 规则 05 — the INLINE `/` panel only (the button-triggered
+// SlashCommandMenu keeps its own sizing): width clamps to [440, 480], the
+// list grows to ~360. Built-in grouping/order/filter rules untouched.
+const INLINE_MENU_MIN_WIDTH = 440
+const INLINE_MENU_MAX_WIDTH = 480
+const INLINE_MENU_LIST_MAX_HEIGHT = 360
+const INLINE_MENU_LIST_STYLE = 'max-h-[360px] overflow-y-auto py-1'
+
 // ============================================================================
 // Shared: Filter utilities
 // ============================================================================
@@ -491,8 +499,8 @@ export function InlineSlashCommand({
   // Hide if no results or not open
   if (!open || flatItems.length === 0) return null
 
-  const bottomPosition = clampFloatBottom(position.y, 260)
-  const leftPosition = clampFloatLeft(position.x, 260)
+  const bottomPosition = clampFloatBottom(position.y, INLINE_MENU_LIST_MAX_HEIGHT)
+  const leftPosition = clampFloatLeft(position.x, INLINE_MENU_MIN_WIDTH)
 
   // Track current item index across all sections
   let currentItemIndex = 0
@@ -503,9 +511,9 @@ export function InlineSlashCommand({
         ref={menuRef}
         data-inline-menu
         className={cn('fixed z-dropdown', MENU_CONTAINER_STYLE, className)}
-        style={{ left: leftPosition, bottom: bottomPosition, minWidth: 220, maxWidth: 260 }}
+        style={{ left: leftPosition, bottom: bottomPosition, minWidth: INLINE_MENU_MIN_WIDTH, maxWidth: INLINE_MENU_MAX_WIDTH }}
       >
-      <div ref={listRef} className={MENU_LIST_STYLE}>
+      <div ref={listRef} className={INLINE_MENU_LIST_STYLE}>
         {filteredSections.map((section, sectionIndex) => (
           <React.Fragment key={section.id}>
             {/* Section header */}
@@ -520,7 +528,10 @@ export function InlineSlashCommand({
 
               if (isPrompt(item)) {
                 // POO-305 D3 (CMD-04): prompt rows show the name and the
-                // description, name first (D5 list-row discipline).
+                // description, name first. POO-397 规则 05: two-line layout —
+                // name on line one (truncated), description on line two (one
+                // line, truncated). Icon / data-selected / keyboard behavior
+                // unchanged.
                 return (
                   <div
                     key={`${section.id}-${item.id}`}
@@ -535,9 +546,9 @@ export function InlineSlashCommand({
                     <div className="shrink-0 text-muted-foreground">
                       <NotebookPen className={MENU_ICON_SIZE} strokeWidth={1.75} />
                     </div>
-                    <div className="flex-1 min-w-0 truncate">
-                      <span>{item.name}</span>
-                      <span className="text-muted-foreground ml-1.5">{item.description}</span>
+                    <div className="flex-1 min-w-0">
+                      <div className="truncate">{item.name}</div>
+                      <div className="truncate text-[13px] leading-[1.4] text-muted-foreground">{item.description}</div>
                     </div>
                   </div>
                 )

@@ -170,7 +170,10 @@ export function SkillPickerList({
                 </span>
                 {skill.description && (
                   // Long-description contract: at most two lines, then clamp.
-                  <span className="mt-0.5 line-clamp-2 block text-[13px] leading-[1.4] text-foreground/50">
+                  // POO-397 规则 08: NO display utility beside `line-clamp-2` —
+                  // the built CSS orders `.block` AFTER `.line-clamp-2`, so
+                  // `block` overrode `-webkit-box` and the clamp never fired.
+                  <span className="mt-0.5 line-clamp-2 text-[13px] leading-[1.4] text-foreground/50">
                     {skill.description}
                   </span>
                 )}

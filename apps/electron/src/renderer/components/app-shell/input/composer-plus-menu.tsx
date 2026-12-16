@@ -20,6 +20,13 @@
  * 修正单 2 N5: this file no longer reserves a keyboard slot for it — the
  * row ships WITH POO-305's props, and a reserved invisible row let ↑↓ cycle
  * onto nothing. This card never passes the props.
+ *
+ * POO-397 U2 — the second layer IS the shared tabbed big panel
+ * (PickerBigPanel): 技能› lands on the skills tab, 常用提示词› on the prompts
+ * tab; the layer width follows the composer container (规则 01, clamped to
+ * `[420, viewport − 16]`), and the keyboard walks the SAME filtered list the
+ * highlight renders (the one-memo discipline, 306 复查 P1). ⌘1/⌘2 switch
+ * tabs; hover preview / ← / Esc behavior is untouched (Q2-A).
  */
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
@@ -40,6 +47,8 @@ import {
   DrawerTitle,
 } from '@/components/ui/drawer'
 import { SkillPickerList } from '@/components/ui/SkillPickerList'
+import { PickerBigPanel, clampComposerPanelWidth } from '@/components/ui/PickerBigPanel'
+import type { PickerPanelMode } from '@/components/ui/PickerBigPanel'
 import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
 
 // ============================================================================
@@ -91,8 +100,12 @@ type LayerId = 'none' | 'skills' | 'prompts'
 const MENU_CONTAINER = 'overflow-hidden rounded-[8px] bg-background text-foreground shadow-modal-small'
 const MENU_ROW = 'flex w-full cursor-pointer select-none items-center gap-2.5 rounded-[6px] px-3 py-2 text-left text-[14px] outline-none hover:bg-foreground/5'
 const ROW_ICON = 'h-4 w-4 shrink-0 text-muted-foreground'
-const LAYER_WIDTH = 280
-const LAYER_MAX_HEIGHT = 320
+// POO-397 规则 01: the layer width is the composer container's live width
+// clamped to [420, viewport − 2×FLOAT_VIEWPORT_MARGIN] — computed per host
+// via clampComposerPanelWidth (safe default 480 when the width is unknown).
+// 复查 F1: 320 cut the tabbed big panel off — the single source now feeds
+// BOTH the layer box and the inner PickerBigPanel's maxHeight.
+const LAYER_MAX_HEIGHT = 440
 
 // ============================================================================
 // Desktop two-level float
@@ -107,6 +120,10 @@ export interface ComposerPlusMenuProps extends ComposerPlusEntriesProps {
    * layer (←) so the host can return focus to the composer instead of
    * letting it fall to body. Hover-preview collapse never calls this. */
   onRequestComposerFocus?: () => void
+  /** POO-397 规则 01 — the composer container's live width (the host
+   * measures it). The second layer clamps it to [420, viewport − 16];
+   * absent/unknown → safe default 480. */
+  composerWidth?: number
 }
 
 export function ComposerPlusMenu({
@@ -114,6 +131,7 @@ export function ComposerPlusMenu({
   onOpenChange,
   anchorRef,
   onRequestComposerFocus,
+  composerWidth,
   onUpload,
   onMentionFile,
   skills,
@@ -158,6 +176,9 @@ export function ComposerPlusMenu({
   // row).
   const hasPromptsRow = promptTemplates !== undefined
   const rowCount = hasPromptsRow ? 4 : 3
+  // POO-397 规则 01: the second layer is composer-equal-width, clamped to
+  // the viewport (safe default 480 — never NaN in markup/SSR contexts).
+  const layerWidth = clampComposerPanelWidth(composerWidth)
 
   // 复查 P1-2: the keyboard index and the highlighted row must live on the
   // SAME list. The SkillPickerList highlights `filterBySearchQuery(skills,
@@ -216,6 +237,11 @@ export function ComposerPlusMenu({
 
   // Second-layer placement: right of the first layer, top-aligned; shifted
   // up when it would exit below, flipped left when it would exit right (D1).
+  // 复查 F1: the fallback is LAYER_MAX_HEIGHT — the first frame runs BEFORE
+  // the layer mounts (it renders only once a position exists), so there is
+  // no measured height yet and the estimate must err on the TALLER side;
+  // clamping with a smaller guess let a 440px layer hang past the window
+  // bottom. The re-clamp effect below measures the real box once it exists.
   React.useLayoutEffect(() => {
     if (!open || layer === 'none') {
       setLayerPosition(null)
@@ -224,17 +250,32 @@ export function ComposerPlusMenu({
     const menuRect = menuRef.current?.getBoundingClientRect()
     if (!menuRect) return
     const margin = FLOAT_VIEWPORT_MARGIN
-    const height = layerRef.current?.offsetHeight ?? 297
+    const height = layerRef.current?.offsetHeight ?? LAYER_MAX_HEIGHT
     let left = menuRect.right + 8
-    if (left + LAYER_WIDTH > window.innerWidth - margin) {
-      left = Math.max(margin, menuRect.left - LAYER_WIDTH - 8)
+    if (left + layerWidth > window.innerWidth - margin) {
+      left = Math.max(margin, menuRect.left - layerWidth - 8)
     }
     let top = menuRect.top
     if (top + height > window.innerHeight - margin) {
       top = Math.max(margin, window.innerHeight - height - margin)
     }
     setLayerPosition({ left, top })
-  }, [open, layer, search, filteredSkills.length, filteredPrompts.length, skillsLoadFailed])
+  }, [open, layer, search, filteredSkills.length, filteredPrompts.length, skillsLoadFailed, layerWidth])
+
+  // 复查 F1: once the layer IS in the DOM, re-measure its real offsetHeight
+  // and re-clamp `top` when the first-frame estimate missed. A shorter-than-
+  // estimated layer settles back down toward the viewport bottom; a taller
+  // one can never — the clamp keeps it inside the window either way.
+  React.useLayoutEffect(() => {
+    if (!open || layer === 'none' || !layerPosition) return
+    const realHeight = layerRef.current?.offsetHeight
+    if (!realHeight) return
+    const margin = FLOAT_VIEWPORT_MARGIN
+    const clampedTop = Math.max(margin, window.innerHeight - realHeight - margin)
+    if (layerPosition.top !== clampedTop) {
+      setLayerPosition(prev => (prev ? { ...prev, top: clampedTop } : prev))
+    }
+  }, [open, layer, layerPosition])
 
   const collapseLayer = React.useCallback(() => {
     expandedRef.current = false
@@ -253,6 +294,19 @@ export function ComposerPlusMenu({
     setSelectedSkillIndex(0)
     setSelectedPromptIndex(0)
   }, [])
+
+  // POO-397 规则 03: a tab switch INSIDE the open layer (tab click or
+  // ⌘1/⌘2). The layer stays expanded; the shared search box keeps focus;
+  // the search and both keyboard selections re-anchor (selection 归 0) so
+  // ↑↓/Enter restart on the new tab's filtered list (306 复查 P1 discipline).
+  const changeMode = React.useCallback((mode: PickerPanelMode) => {
+    const next: LayerId = mode === 'prompts' ? 'prompts' : 'skills'
+    if (next === layer) return
+    setSearch('')
+    setSelectedSkillIndex(0)
+    setSelectedPromptIndex(0)
+    setLayer(next)
+  }, [layer])
 
   // A filter keystroke re-anchors the keyboard selection on the filtered list.
   React.useEffect(() => {
@@ -304,6 +358,19 @@ export function ComposerPlusMenu({
         if (!expandedRef.current && (e.key === 'Enter' || e.key === 'ArrowRight' || e.key === 'Tab')) {
           e.preventDefault()
           expandLayer(layer)
+          return
+        }
+        // POO-397 规则 03: ⌘1/⌘2 switch the big panel's tabs (⌘2 only when
+        // the prompts tab exists — the tab header follows hasPromptsRow).
+        // IME composition keys never route (guard above).
+        if ((e.metaKey || e.ctrlKey) && e.key === '1') {
+          e.preventDefault()
+          changeMode('skills')
+          return
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key === '2') {
+          e.preventDefault()
+          if (hasPromptsRow) changeMode('prompts')
           return
         }
         switch (e.key) {
@@ -387,7 +454,7 @@ export function ComposerPlusMenu({
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [open, layer, activeRow, rowCount, selectedSkillIndex, filteredSkills, selectedPromptIndex, filteredPrompts, hasPromptsRow, onPickSkill, onPickPrompt, onOpenChange, onRequestComposerFocus, runRow, expandLayer, collapseLayer])
+  }, [open, layer, activeRow, rowCount, selectedSkillIndex, filteredSkills, selectedPromptIndex, filteredPrompts, hasPromptsRow, onPickSkill, onPickPrompt, onOpenChange, onRequestComposerFocus, runRow, expandLayer, changeMode, collapseLayer])
 
   // Click outside closes; the anchor button's own pointer-down is excluded
   // (it toggles through its onClick). The second layer is a SIBLING portal
@@ -501,59 +568,56 @@ export function ComposerPlusMenu({
           style={{
             left: layerPosition.left,
             top: layerPosition.top,
-            width: LAYER_WIDTH,
+            width: layerWidth,
             maxHeight: LAYER_MAX_HEIGHT,
           }}
         >
-          {layer === 'skills' ? (
-            <SkillPickerList
-              skills={skills}
-              searchQuery={search}
-              showSearchBox
-              searchValue={search}
-              onSearchValueChange={setSearch}
-              searchInputRef={searchInputRef}
-              loadFailed={skillsLoadFailed}
-              onRetry={onSkillsRetry}
-              onOpenProjectSkills={onOpenProjectSkills}
-              onPick={(skill) => {
+          {/* POO-397 U2: the layer content IS the shared tabbed panel. The
+              layer id doubles as the initial tab (技能› → skills, 常用提示词›
+              → prompts); the keyboard walks the SAME memos the lists render
+              (one matcher, one order — 306 复查 P1). P2-1: the prompts
+              degradation faces ride along (规则 06). */}
+          <PickerBigPanel
+            mode={layer === 'prompts' ? 'prompts' : 'skills'}
+            onModeChange={changeMode}
+            hasPromptsRow={hasPromptsRow}
+            skills={skills}
+            prompts={promptTemplates ?? []}
+            selectedSkill={selectedSkillIndex}
+            selectedPrompt={selectedPromptIndex}
+            onHoverSkill={setSelectedSkillIndex}
+            onHoverPrompt={setSelectedPromptIndex}
+            onPickSkill={(skill) => {
+              onOpenChange(false)
+              onPickSkill(skill)
+            }}
+            onPickPrompt={onPickPrompt
+              ? (template) => {
                 onOpenChange(false)
-                onPickSkill(skill)
-              }}
-              selectedIndex={selectedSkillIndex}
-              onHoverIndex={setSelectedSkillIndex}
-              className="min-h-0 flex-1"
-            />
-          ) : (
-            <PromptsLayer
-              templates={promptTemplates ?? []}
-              searchValue={search}
-              onSearchValueChange={setSearch}
-              searchInputRef={searchInputRef}
-              selectedIndex={selectedPromptIndex}
-              onHoverIndex={setSelectedPromptIndex}
-              // P2-1: the directory's degradation faces ride the same props —
-              // 失败态给「暂不可用 + 重试」，加载中给加载态，只有确认的空列表
-              // 才显示「还没有常用提示词」。
-              loadFailed={promptsLoadFailed}
-              loading={promptsLoading}
-              onRetry={onPromptsRetry}
-              // Absent host callbacks → the rows render disabled (the skills
-              // layer's 添加 row follows the same discipline).
-              onPickPrompt={onPickPrompt
-                ? (template) => {
-                  onOpenChange(false)
-                  onPickPrompt?.(template)
-                }
-                : undefined}
-              onCreatePrompt={onCreatePrompt
-                ? () => {
-                  onOpenChange(false)
-                  onCreatePrompt?.()
-                }
-                : undefined}
-            />
-          )}
+                // The id rides the panel's round trip; fall back to the name
+                // (unique per project, CMD-08) if a host ever omits it.
+                onPickPrompt?.({ ...template, id: template.id ?? template.name })
+              }
+              : undefined}
+            onOpenProjectSkills={onOpenProjectSkills}
+            onCreatePrompt={onCreatePrompt
+              ? () => {
+                onOpenChange(false)
+                onCreatePrompt?.()
+              }
+              : undefined}
+            skillsLoadFailed={skillsLoadFailed}
+            onSkillsRetry={onSkillsRetry}
+            promptsLoadFailed={promptsLoadFailed}
+            promptsLoading={promptsLoading}
+            onPromptsRetry={onPromptsRetry}
+            searchValue={search}
+            onSearchValueChange={setSearch}
+            searchInputRef={searchInputRef}
+            // 复查 F1: single height source — the layer box and the panel
+            // inside it share LAYER_MAX_HEIGHT.
+            maxHeight={LAYER_MAX_HEIGHT}
+          />
         </div>
       )}
     </ViewportPortal>
@@ -695,7 +759,10 @@ export function PromptPickerList({
                 <span className="block min-w-0 truncate font-medium">{template.name}</span>
                 {template.description && (
                   // Long-description contract: at most two lines, then clamp.
-                  <span className="mt-0.5 line-clamp-2 block text-[13px] leading-[1.4] text-foreground/50">
+                  // POO-397 规则 08: NO display utility beside `line-clamp-2` —
+                  // the built CSS orders `.block` AFTER `.line-clamp-2`, so
+                  // `block` overrode `-webkit-box` and the clamp never fired.
+                  <span className="mt-0.5 line-clamp-2 text-[13px] leading-[1.4] text-foreground/50">
                     {template.description}
                   </span>
                 )}
@@ -724,53 +791,6 @@ export function PromptPickerList({
         </div>
       )}
     </div>
-  )
-}
-
-/** POO-305 D4 — the desktop second layer: search box + prompt rows + the
- * 「新建常用提示词…」 tail row (CMD-12). Built-ins never appear here. */
-function PromptsLayer({
-  templates,
-  searchValue,
-  onSearchValueChange,
-  searchInputRef,
-  selectedIndex,
-  onHoverIndex,
-  loadFailed,
-  loading,
-  onRetry,
-  onPickPrompt,
-  onCreatePrompt,
-}: {
-  templates: ComposerPlusPromptTemplate[]
-  searchValue: string
-  onSearchValueChange: (value: string) => void
-  searchInputRef: React.RefObject<HTMLInputElement>
-  selectedIndex: number
-  onHoverIndex: (index: number) => void
-  loadFailed?: boolean
-  loading?: boolean
-  onRetry?: () => void
-  onPickPrompt?: (template: ComposerPlusPromptTemplate) => void
-  onCreatePrompt?: () => void
-}) {
-  return (
-    <PromptPickerList
-      templates={templates}
-      searchValue={searchValue}
-      onSearchValueChange={onSearchValueChange}
-      searchInputRef={searchInputRef}
-      selectedIndex={selectedIndex}
-      onHoverIndex={onHoverIndex}
-      showSearchBox
-      showTailRows
-      loadFailed={loadFailed}
-      loading={loading}
-      onRetry={onRetry}
-      onPickPrompt={onPickPrompt}
-      onCreatePrompt={onCreatePrompt}
-      className="min-h-0 flex-1"
-    />
   )
 }
 

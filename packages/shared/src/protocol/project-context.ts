@@ -181,8 +181,63 @@ export const PcUploadFileInputSchema = z.object({
   checksumSha256: z.string().regex(/^[0-9a-f]{64}$/),
   assetId: z.string().min(1).optional(),
   expectedRevision: z.number().int().min(1).optional(),
+  /**
+   * POO-385: the renderer-generated id that ties this PUT to a
+   * `pc:prepareUpload`-registered control — progress events carry it back and
+   * `pc:cancelUpload` aborts this call's byte stream through it. Absent = the
+   * legacy single-RPC shape with no progress and no cancel (unchanged).
+   */
+  uploadToken: z.string().min(8).max(128).optional(),
 }).strict()
 export type PcUploadFileInput = z.output<typeof PcUploadFileInputSchema>
+
+/* ------------------------------------------------------------------ */
+/* POO-385 — the upload engine channels (prepare / progress / cancel)  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * POO-385: ONE streamed size+sha256 pass over a local file in the MAIN
+ * process (the renderer never whole-reads a file to hash it again). The
+ * optional `uploadToken` pre-registers this upload's control so the later
+ * `pcUploadFile({ uploadToken })` rides the SAME abort signal and pushes
+ * `pc:uploadProgress` back to THIS client. `mime` derives from the file
+ * name (declared wins when the caller knows better) — the same single
+ * source (`mimeFromName`) every other upload entry reads.
+ */
+export const PcPrepareUploadInputSchema = z.object({
+  filePath: z.string().min(1).max(4_096),
+  mime: z.string().min(1).max(128).optional(),
+  uploadToken: z.string().min(8).max(128).optional(),
+}).strict()
+export type PcPrepareUploadInput = z.output<typeof PcPrepareUploadInputSchema>
+
+export const PcPrepareUploadResponseSchema = z.object({
+  sizeBytes: z.number().int().min(0),
+  mime: z.string().min(1).max(128),
+  checksumSha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict()
+export type PcPrepareUploadResponse = z.output<typeof PcPrepareUploadResponseSchema>
+
+/** POO-385: throttled PUT progress (≥200 ms between pushes), keyed by the
+ * upload token the renderer chose. */
+export const PcUploadProgressEventSchema = z.object({
+  uploadToken: z.string().min(8).max(128),
+  sentBytes: z.number().int().min(0),
+  totalBytes: z.number().int().min(1),
+}).strict()
+export type PcUploadProgressEvent = z.output<typeof PcUploadProgressEventSchema>
+
+export const PcCancelUploadInputSchema = z.object({
+  uploadToken: z.string().min(8).max(128),
+}).strict()
+export type PcCancelUploadInput = z.output<typeof PcCancelUploadInputSchema>
+
+/** `cancelled:false` = no in-flight control under this token (already settled
+ * or never prepared) — a benign late cancel, not an error. */
+export const PcCancelUploadResponseSchema = z.object({
+  cancelled: z.boolean(),
+}).strict()
+export type PcCancelUploadResponse = z.output<typeof PcCancelUploadResponseSchema>
 
 export const PcUpdateAssetIpcSchema = z.object({
   workspaceId: PcWorkspaceIdSchema,

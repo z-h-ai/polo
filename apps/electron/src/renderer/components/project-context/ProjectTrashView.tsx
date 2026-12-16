@@ -18,6 +18,10 @@ export interface ProjectTrashViewProps {
   loading: boolean
   errorKey: string | null
   busyAssetId: string | null
+  /** F8 review fix: `capabilities.parsing.storeOnly`, same source as
+   * ProjectFileLibrary's rows — a trashed 仅存储 row's hint names its format
+   * instead of degrading to the unknown-format copy. */
+  storeOnlyFormats?: readonly string[] | null
   /** X7: the server returned a cursor — a page of rows is still unpaged. */
   hasMore?: boolean
   loadingMore?: boolean
@@ -28,7 +32,7 @@ export interface ProjectTrashViewProps {
   onBack: () => void
 }
 
-export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, hasMore = false, loadingMore = false, onLoadMore, onRestore, onRefresh, onBack }: ProjectTrashViewProps) {
+export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, storeOnlyFormats = null, hasMore = false, loadingMore = false, onLoadMore, onRestore, onRefresh, onBack }: ProjectTrashViewProps) {
   const { t } = useTranslation()
 
   return (
@@ -85,6 +89,7 @@ export function ProjectTrashView({ assets, loading, errorKey, busyAssetId, hasMo
               asset={asset}
               mode="trash"
               busy={busyAssetId === asset.id}
+              storeOnlyFormats={storeOnlyFormats}
               onRestore={onRestore}
             />
           ))}

@@ -5,8 +5,11 @@ import * as React from 'react'
 /**
  * POO-261 C4: the facts-page data hook — defaults reaching the wire, the
  * debounced search, segment/view switches, cursor pagination (加载更多),
- * the manual refresh, and the active-view light poll (archived/trash stay
- * quiet; the poll gives up after repeated failures).
+ * and the manual refresh.
+ * POO-384 U9 (Q12): the 15s light poll is GONE — the page is event-driven:
+ * idling costs zero timed requests, and a resume signal (window focus / tab
+ * visible) triggers exactly ONE quiet background revalidation, throttled
+ * within 15s, with the rows never blanked.
  * POO-368 U4: the module-level SWR cache survives unmounts by design, so
  * every case resets it first (each case below assumes a cold cache).
  */
@@ -15,7 +18,7 @@ GlobalRegistrator.register()
 
 const { cleanup, render, act, waitFor } = await import('@testing-library/react')
 const { createElement } = await import('react')
-const { useProjectFacts, PC_FACTS_POLL_MS, __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
+const { useProjectFacts, __resetProjectFactsCacheForTests } = await import('../useProjectFacts')
 
 const SCOPE = { workspaceId: 'ws-facts', productSpaceId: 'ps-1', projectId: 'pj-1' }
 
@@ -61,7 +64,6 @@ function assetItem(id: string) {
 
 interface FactsHarness {
   listCalls: Array<Record<string, unknown>>
-  failuresLeft: number
   calls: number
 }
 
@@ -71,7 +73,6 @@ function mountFactsHarness(options: Partial<FactsHarness & { /** Full-control wi
   const wire = 'wire' in options ? options.wire : undefined
   const harness: FactsHarness = {
     listCalls: [],
-    failuresLeft: 0,
     calls: 0,
     ...options,
   }
@@ -98,10 +99,6 @@ function mountFactsHarness(options: Partial<FactsHarness & { /** Full-control wi
         harness.listCalls.push(input)
         harness.calls += 1
         if (wire) return wire(input)
-        if (harness.failuresLeft > 0) {
-          harness.failuresLeft -= 1
-          throw Object.assign(new Error('down'), { code: 'pc_service_unavailable' })
-        }
         return input.cursor ? secondPage : firstPage
       },
     },
@@ -111,12 +108,6 @@ function mountFactsHarness(options: Partial<FactsHarness & { /** Full-control wi
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((r) => { resolve = r })
-  return { promise, resolve }
-}
 
 beforeEach(() => {
   __resetProjectFactsCacheForTests()
@@ -187,7 +178,7 @@ describe('useProjectFacts (POO-261 C4)', () => {
     expect(harness.listCalls.at(-1)).toMatchObject({ view: 'active', kind: 'all' })
   })
 
-  it('the active view light-polls; a list failure keeps the previous page visible', async () => {
+  it('POO-384 U9 (PFR-57): idling costs ZERO timed requests — 60 quiet seconds issue no wire call', async () => {
     jest.useFakeTimers()
     try {
       const { handles, harness } = mountFactsHarness()
@@ -195,73 +186,49 @@ describe('useProjectFacts (POO-261 C4)', () => {
       expect(handles.result?.items.length).toBe(2)
       const baseline = harness.listCalls.length
 
-      // One poll tick quietly re-fetches the same filters.
-      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
-      expect(harness.listCalls.length).toBe(baseline + 1)
-      expect(harness.listCalls.at(-1)).toMatchObject({ view: 'active', kind: 'all' })
-      // The quiet tick never blanks the loaded rows.
+      // The old 15s interval is gone: advancing a full minute (4 old poll
+      // periods) lands no request. The debounce timer's expiry folds no wire
+      // either (debouncedQ stays '').
+      await act(async () => { jest.advanceTimersByTime(60_000) })
+      await act(async () => {})
+      expect(harness.listCalls.length).toBe(baseline)
       expect(handles.result?.items.length).toBe(2)
-      expect(handles.result?.errorKey).toBeNull()
-
-      // The poll budget: three consecutive failed ticks stop the interval —
-      // advancing further adds no calls (the surfaced state is the last good
-      // page, the error banner stays silent). Each period advances one tick
-      // and drains its rejection, matching the real 15s cadence.
-      harness.failuresLeft = 99
-      for (let i = 0; i < 3; i += 1) {
-        await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
-        await act(async () => {})
-      }
-      expect(harness.listCalls.length).toBe(baseline + 4)
-      expect(handles.result?.items.length).toBe(2)
-      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS * 5) })
-      await act(async () => {})
-      expect(harness.listCalls.length).toBe(baseline + 4)
-      // POO-261 review fix (F11-5): the stall is SURFACED, and a manual
-      // refresh clears the banner and RE-ARMS the poll.
-      // POO-383 U5: the stall banner classifies the ACTUAL failure
-      // (the harness throws pc_service_unavailable → the class copy).
-      expect(handles.result?.errorKey).toBe('projectContext.failure.serviceUnavailable.message')
-      harness.failuresLeft = 0
-      await act(async () => { await handles.result?.refresh() })
-      await act(async () => {})
-      expect(handles.result?.errorKey).toBeNull()
-      const recharged = harness.listCalls.length
-      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
-      await act(async () => {})
-      expect(harness.listCalls.length).toBe(recharged + 1)
     } finally {
       jest.useRealTimers()
     }
   })
 
-  it('a multi-page list (page>1 loaded) skips the truncating poll tick; a refresh re-enables it (F9)', async () => {
-    jest.useFakeTimers()
-    try {
-      const { handles, harness } = mountFactsHarness()
-      await act(async () => {})
-      expect(handles.result?.items.length).toBe(2)
-      await act(async () => { await handles.result?.loadMore() })
-      expect(handles.result?.items.length).toBe(3)
-      const baseline = harness.listCalls.length
+  it('POO-384 U9 (PFR-57): a resume signal revalidates exactly ONCE in the background and keeps the rows', async () => {
+    const { handles, harness } = mountFactsHarness()
+    await waitFor(() => expect(handles.result?.items.length).toBe(2))
+    const baseline = harness.listCalls.length
 
-      // A quiet whole-list tick would truncate back to page 1 — it skips.
-      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
-      await act(async () => {})
-      expect(harness.listCalls.length).toBe(baseline)
-      expect(handles.result?.items.length).toBe(3)
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    // Exactly one quiet background revalidation of the committed key.
+    await waitFor(() => expect(harness.listCalls.length).toBe(baseline + 1))
+    expect(harness.listCalls.at(-1)).toMatchObject({ view: 'active', kind: 'all' })
+    expect(harness.listCalls.at(-1)?.cursor).toBeUndefined()
+    // The rows never blank, and the quiet revalidation leaves no error face.
+    expect(handles.result?.items.length).toBe(2)
+    expect(handles.result?.errorKey).toBeNull()
+    await sleep(200)
+    expect(harness.listCalls.length).toBe(baseline + 1)
+  })
 
-      // A deliberate refresh re-reads page 1 — the poll ticks again.
-      await act(async () => { await handles.result?.refresh() })
-      await act(async () => {})
-      expect(handles.result?.items.length).toBe(2)
-      const afterRefresh = harness.listCalls.length
-      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
-      await act(async () => {})
-      expect(harness.listCalls.length).toBe(afterRefresh + 1)
-    } finally {
-      jest.useRealTimers()
-    }
+  it('POO-384 U9: repeated resumes inside the 15s throttle merge into one revalidation', async () => {
+    const { handles, harness } = mountFactsHarness()
+    await waitFor(() => expect(handles.result?.items.length).toBe(2))
+    const baseline = harness.listCalls.length
+
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    await waitFor(() => expect(harness.listCalls.length).toBe(baseline + 1))
+    // A tab switch fires focus AND visibilitychange — both inside the
+    // throttle window: no further request.
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    await act(async () => { await sleep(200) })
+    expect(harness.listCalls.length).toBe(baseline + 1)
+    expect(handles.result?.items.length).toBe(2)
   })
 
   it('enabled=false keeps the hook idle (POO-328 D3: the merged library idles it under 文件/事实源文件); enabling fetches', async () => {
@@ -283,58 +250,5 @@ describe('useProjectFacts (POO-261 C4)', () => {
     expect(harness.listCalls).toHaveLength(1)
     expect(harness.listCalls[0]).toMatchObject({ view: 'trash' })
     expect(harness.listCalls[0]?.kind).toBeUndefined()
-  })
-
-  it('the archived view does not poll', async () => {
-    jest.useFakeTimers()
-    try {
-      const { handles, harness } = mountFactsHarness()
-      await act(async () => {})
-      expect(handles.result?.items.length).toBe(2)
-      handles.result?.setView('archived')
-      await act(async () => {})
-      expect(harness.listCalls.at(-1)).toMatchObject({ view: 'archived' })
-      const baseline = harness.listCalls.length
-
-      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS * 3) })
-      expect(harness.listCalls.length).toBe(baseline)
-    } finally {
-      jest.useRealTimers()
-    }
-  })
-
-  it('P2-1 (FIX4): the light poll tick never flips isValidating/validatingSince (background reconciliations own that face)', async () => {
-    jest.useFakeTimers()
-    try {
-      let initialAnswered = false
-      const tickGate = deferred<Record<string, unknown>>()
-      const page = { items: [entryItem('e-1')], nextCursor: null }
-      const { handles, harness } = mountFactsHarness({
-        wire: () => {
-          if (!initialAnswered) {
-            initialAnswered = true
-            return Promise.resolve(page)
-          }
-          return tickGate.promise
-        },
-      })
-      await act(async () => {})
-      expect(handles.result?.items.length).toBe(1)
-
-      // One poll tick fires while its wire read is hanging.
-      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
-      expect(harness.listCalls.length).toBe(2)
-      // The quiet tick must NOT strobe the revalidation face (the old code
-      // latched validating=true for the tick's whole flight, every 15s).
-      expect(handles.result?.isValidating).toBe(false)
-      expect(handles.result?.validatingSince).toBeNull()
-
-      tickGate.resolve(page)
-      await act(async () => {})
-      expect(handles.result?.isValidating).toBe(false)
-      expect(handles.result?.validatingSince).toBeNull()
-    } finally {
-      jest.useRealTimers()
-    }
   })
 })

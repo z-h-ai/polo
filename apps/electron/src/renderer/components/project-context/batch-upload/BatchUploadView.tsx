@@ -31,7 +31,26 @@ function exclusionReasonKey(reason: BatchUploadEntry['reason']): string {
 function EntryStatusBadge({ entry }: { entry: BatchUploadEntry }) {
   const { t } = useTranslation()
   if (entry.status === 'uploading') {
-    return <Icons.Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="uploading" />
+    // POO-385 review F10: the throttled engine tap drives a live percent —
+    // shown only once a first event named this row's total (before that the
+    // bare spinner keeps the 「正在上传」 semantics, never a fabricated 0%).
+    const percent = entry.totalBytes !== undefined && entry.totalBytes > 0
+      ? Math.floor(Math.min(1, (entry.sentBytes ?? 0) / entry.totalBytes) * 100)
+      : null
+    return (
+      <span
+        className="inline-flex items-center gap-1 text-muted-foreground"
+        data-testid="pc-batch-entry-status"
+        data-status="uploading"
+      >
+        <Icons.Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+        {percent !== null && (
+          <span className="tabular-nums text-[11px]" data-testid="pc-batch-entry-progress">
+            {percent}%
+          </span>
+        )}
+      </span>
+    )
   }
   if (entry.status === 'success') {
     return <Icons.Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="success" />
