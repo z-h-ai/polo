@@ -9,7 +9,7 @@ import type { AdminLlmConnection } from '@polo-ai/shared/admin'
 import type { HandlerFn, RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import * as realNativeInstallationContract from '../../../../shared/src/admin/native-installations-contract'
-import { LOCAL_ADMIN_ERROR_CODES as realLocalAdminErrorCodes, type AdminErrorCode } from '../../../../shared/src/admin/types'
+import { LOCAL_ADMIN_ERROR_CODES as realLocalAdminErrorCodes, type AdminDesktopLoginInitInput, type AdminErrorCode } from '../../../../shared/src/admin/types'
 import { getSafeAdminErrorMessage as realGetSafeAdminErrorMessage } from '../../../../shared/src/admin/client'
 import { CredentialStorageError as realCredentialStorageError } from '../../../../shared/src/credentials/backends/secure-storage'
 import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
@@ -118,7 +118,7 @@ const adminClientBehavior = {
   verifyPhoneAuthCode: async (_input: { phone: string; code: string }): Promise<any> => {
     throw new Error('verifyPhoneAuthCode behavior not configured')
   },
-  initDesktopLogin: async (_input: Record<string, never>): Promise<any> => {
+  initDesktopLogin: async (_input: AdminDesktopLoginInitInput): Promise<any> => {
     throw new Error('initDesktopLogin behavior not configured')
   },
   pollDesktopLogin: async (_input: { flowId: string; pollToken: string }): Promise<any> => {
@@ -247,7 +247,7 @@ class MockAdminClient {
     return adminClientBehavior.verifyPhoneAuthCode(input)
   }
 
-  async initDesktopLogin(input: Record<string, never>) {
+  async initDesktopLogin(input: AdminDesktopLoginInitInput) {
     adminClientCalls.push({ method: 'initDesktopLogin', args: [input] })
     return adminClientBehavior.initDesktopLogin(input)
   }
@@ -1777,6 +1777,40 @@ describe('registerAdminHandlers', () => {
     // Minting a flow is not a sign-in: nothing is stored locally.
     expect(managerState.tokens).toBeNull()
     expect(configState.connections).toHaveLength(0)
+  })
+
+  it('POO-401: forwards the optional UI language to the init call', async () => {
+    const { desktopLoginInit } = createHarness()
+
+    const result = await desktopLoginInit(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { lang: 'zh' },
+    )
+
+    expect(result).toEqual({ success: true, ...DESKTOP_FLOW })
+    expect(adminClientCalls).toEqual([
+      { method: 'initDesktopLogin', args: [{ lang: 'zh' }] },
+    ])
+  })
+
+  it('POO-401: an undefined init input keeps the historical empty body', async () => {
+    const { desktopLoginInit } = createHarness()
+
+    await expect(desktopLoginInit(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      undefined,
+    )).resolves.toEqual({ success: true, ...DESKTOP_FLOW })
+    expect(adminClientCalls).toEqual([{ method: 'initDesktopLogin', args: [{}] }])
+  })
+
+  it('POO-401: an unknown init input key is rejected before any request', async () => {
+    const { desktopLoginInit } = createHarness()
+
+    await expect(desktopLoginInit(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      { lang: 'zh', extra: true } as Record<string, unknown>,
+    )).resolves.toMatchObject({ success: false, errorCode: 'VALIDATION_ERROR' })
+    expect(adminClientCalls).toEqual([])
   })
 
   it('keeps the admin origin out of the browser-login error copy', async () => {

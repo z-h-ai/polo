@@ -49,6 +49,25 @@ describe('admin preload RPC chain', () => {
     expect(on).toHaveBeenCalledWith('admin:reauthRequired', listener)
   })
 
+  it('POO-401: forwards the optional UI language on the browser-login init channel', async () => {
+    const calls: unknown[][] = []
+    const api = buildAdminPreloadApi({
+      invoke: mock(async (...args: unknown[]) => {
+        calls.push(args)
+        return { success: true }
+      }),
+      on: mock(() => () => {}),
+    })
+
+    await api.adminDesktopLoginInit({ lang: 'zh' })
+    await api.adminDesktopLoginInit()
+
+    expect(calls).toEqual([
+      [RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT, { lang: 'zh' }],
+      [RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT, undefined],
+    ])
+  })
+
   it('forwards organization operations without mixing in workspaceId', async () => {
     const calls: unknown[][] = []
     const api = buildAdminPreloadApi({

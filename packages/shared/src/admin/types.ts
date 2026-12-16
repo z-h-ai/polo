@@ -79,7 +79,18 @@ export interface AdminPhoneAuthChallengeConfig {
  * BOTH at poll time is what consumes the flow and mints the session, so the
  * authorize URL alone can never log anyone in.
  */
-export interface AdminDesktopLoginInitInput {}
+/**
+ * POO-401: the desktop's UI language, forwarded to the server so the browser
+ * login page renders in the same language the user chose in the app. Anything
+ * non-Chinese maps to `en` at the call site; the server only ever sees these
+ * two values.
+ */
+export type AdminDesktopLoginLang = 'zh' | 'en'
+
+export interface AdminDesktopLoginInitInput {
+  /** POO-401: optional UI language; absent means the historical empty body. */
+  lang?: AdminDesktopLoginLang
+}
 
 export interface AdminDesktopLoginInitResponse {
   flowId: string;

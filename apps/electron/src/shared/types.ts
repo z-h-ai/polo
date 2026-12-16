@@ -329,6 +329,7 @@ import type {
 import type {
   AcceptOrganizationJoinResponse,
   AdminUser,
+  AdminDesktopLoginInitInput,
   CreateOrganizationInput,
   CreateOrganizationInvitationInput,
   CreateOrganizationInvitationResponse,
@@ -1028,8 +1029,8 @@ export interface ElectronAPI {
   // Admin auth
   adminLogin(identifier: string, password: string): Promise<AdminLoginResult>
   adminGetAuthConfig(): Promise<AdminAuthConfigResult>
-  /** POO-338: mint one browser-login flow (no session involved). */
-  adminDesktopLoginInit(): Promise<AdminDesktopLoginInitResult>
+  /** POO-338: mint one browser-login flow (no session involved). POO-401 adds the optional UI language. */
+  adminDesktopLoginInit(input?: AdminDesktopLoginInitInput): Promise<AdminDesktopLoginInitResult>
   /** POO-338: present both secrets; `ready` completes the login exactly once. */
   adminDesktopLoginPoll(flowId: string, pollToken: string): Promise<AdminDesktopLoginPollResult>
   adminGetPhoneAuthChallengeConfig(): Promise<AdminPhoneAuthChallengeConfigResult>

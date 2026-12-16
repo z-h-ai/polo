@@ -755,6 +755,23 @@ export function setAdminRequestObserver(observer: AdminRequestObserver | null): 
 }
 
 /**
+ * POO-401: shape-rejection signature of an init call that carried the optional
+ * `lang` field against a backend predating it. Only a definite 4xx answer
+ * (rate-limit answers and the explicit disable flag excluded — those are
+ * deployment states, not body rejections) justifies the one empty-body retry;
+ * transport failures, timeouts and 5xx never do.
+ */
+function shouldFallbackDesktopLoginInit(error: unknown): boolean {
+  if (!(error instanceof AdminError)) return false;
+  const status = error.status;
+  if (typeof status !== 'number' || status < 400 || status >= 500) return false;
+  if (status === 429) return false;
+  const errorCode: string = error.errorCode;
+  return errorCode !== 'rate_limited' && errorCode !== 'RATE_LIMITED'
+    && errorCode !== 'browser_login_disabled';
+}
+
+/**
  * POO-224 K5 (OBS-SRV-01): the identity the desktop declares on every admin
  * request so polo-admin stops recording every client as `node`.
  *
@@ -1059,12 +1076,31 @@ export class AdminClient {
    * identity rides the reviewed POL-333 headers (same as the password login)
    * so the minted session can be attributed to one installation; the raw
    * flowId/pollToken exist ONLY in this return value.
+   *
+   * POO-401: when a UI language is given it rides the body so the browser
+   * page matches the app. A backend that predates the field rejects the body
+   * with a 4xx — retry once with the historical empty body so the login still
+   * works against an un-upgraded server. Rate limiting and the explicit
+   * disable flag are answers about the deployment, not shape rejections; they
+   * surface unchanged.
    */
-  async initDesktopLogin(_input?: AdminDesktopLoginInitInput): Promise<AdminDesktopLoginInitResponse> {
+  async initDesktopLogin(input?: AdminDesktopLoginInitInput): Promise<AdminDesktopLoginInitResponse> {
+    const body: AdminDesktopLoginInitInput = input?.lang ? { lang: input.lang } : {};
+    try {
+      return await this.initDesktopLoginOnce(body);
+    } catch (error) {
+      if (!shouldFallbackDesktopLoginInit(error)) throw error;
+      return await this.initDesktopLoginOnce({});
+    }
+  }
+
+  private async initDesktopLoginOnce(
+    body: AdminDesktopLoginInitInput,
+  ): Promise<AdminDesktopLoginInitResponse> {
     const response = await this.request<unknown>('/api/auth/desktop-login/init', {
       method: 'POST',
       headers: buildAdminDeviceIdentityHeaders(),
-      body: {},
+      body,
     });
     return this.readSuccessResponse(response, DesktopLoginInitResponseSchema);
   }

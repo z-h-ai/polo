@@ -79,8 +79,8 @@ export function buildAdminPreloadApi(
     // server verbatim (LOCAL_ONLY channel); the authorize URL is opened by
     // the renderer through the existing shell.OPEN_URL channel, never by a
     // workspace server.
-    adminDesktopLoginInit: () =>
-      client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT),
+    adminDesktopLoginInit: (input?: AdminDesktopLoginInitInput) =>
+      client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT, input),
     adminDesktopLoginPoll: (flowId, pollToken) =>
       client.invoke(RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL, flowId, pollToken),
     adminGetPhoneAuthChallengeConfig: () =>
