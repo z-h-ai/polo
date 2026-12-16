@@ -763,7 +763,6 @@
   "commands.sectionCommands": "命令",
   "commands.sectionModes": "模式",
   "commands.sectionPrompts": "常用提示词",
-  "commands.useAtMentionHint": "使用 @ 提及文件、文件夹、技能或数据源",
   "common.back": "返回",
   "common.backToList": "返回列表",
   "common.browse": "浏览",

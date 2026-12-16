@@ -23,10 +23,11 @@ if (typeof window === 'undefined') {
 setupI18n()
 await i18n.changeLanguage('zh-Hans')
 
-const { cleanup, render, screen } = await import('@testing-library/react')
+const { cleanup, fireEvent, render, screen } = await import('@testing-library/react')
 const { I18nextProvider } = await import('react-i18next')
 const flat = await import('../flat-panel')
 type FlatSection = import('../flat-panel').FlatSection
+type FlatSelectableRow = import('../flat-panel').FlatSelectableRow
 
 function itemRow(id: string, name: string, description?: string) {
   return {
@@ -127,8 +128,20 @@ describe('FlatRow — 行形态', () => {
     const row = screen.getByTestId('load-failed')
     expect(row.textContent).toContain('技能加载失败')
     expect(row.textContent).toContain('重试')
-    row.querySelector('button')!.click()
+    const retryButton = row.querySelector('button')!
+    // POO-402 U4: the retry button is addressable — `${row.testid}-retry`.
+    expect(retryButton.getAttribute('data-testid')).toBe('load-failed-retry')
+    retryButton.click()
     expect(retries).toBe(1)
+  })
+
+  it('a status row WITHOUT a testid still gives its retry button the flat-status-retry fallback', () => {
+    renderPanel([{
+      id: 'skills',
+      title: '技能',
+      rows: [{ kind: 'status', id: 'failed', text: '技能加载失败', retryLabel: '重试', retry: () => {} }],
+    }])
+    expect(document.querySelector('[data-testid="flat-status-retry"]')).toBeTruthy()
   })
 })
 
@@ -164,5 +177,34 @@ describe('skillSourceTagKey — 行内小标签', () => {
   it('space skills map to the 空间 tag key; project skills carry no tag', () => {
     expect(flat.skillSourceTagKey('space')).toBe('chat.skillPicker.spaceTag')
     expect(flat.skillSourceTagKey('project')).toBeUndefined()
+  })
+})
+
+describe('useFlatPanelKeyboard — 零可选行（POO-402 U4）', () => {
+  /** Minimal host driving the shared keyboard hook directly. */
+  function renderKeyboardHarness(rows: FlatSelectableRow[], onClose: () => void) {
+    function Harness() {
+      const { selectedIndex } = flat.useFlatPanelKeyboard({ open: true, rows, onClose })
+      return createElement('div', { 'data-testid': 'kb-harness', 'data-selected-index': String(selectedIndex) })
+    }
+    render(createElement(Harness))
+  }
+
+  it('Esc still closes when the panel has NO selectable rows (加载失败 + 重试 only)', () => {
+    let closes = 0
+    renderKeyboardHarness([], () => { closes += 1 })
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(closes).toBe(1)
+  })
+
+  it('with zero rows ↑↓/Enter are inert — only Esc routes', () => {
+    let closes = 0
+    renderKeyboardHarness([], () => { closes += 1 })
+    fireEvent.keyDown(document, { key: 'ArrowDown' })
+    fireEvent.keyDown(document, { key: 'Enter' })
+    expect(closes).toBe(0)
+    expect(screen.getByTestId('kb-harness').getAttribute('data-selected-index')).toBe('0')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(closes).toBe(1)
   })
 })

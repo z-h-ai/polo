@@ -1149,6 +1149,8 @@ export function FreeFormInput({
     recentFolders,
     homeDir,
     promptTemplates,
+    // POO-402 U4 (rule 15): the `/` panel lists the callable skills too.
+    skills: composerSkills,
   })
 
   // Handle mention selection (sources, skills, files)
@@ -1379,10 +1381,10 @@ export function FreeFormInput({
   // project composers (nothing registered); concurrent fetches are deduped
   // in the atom.
   React.useEffect(() => {
-    if (plusMenuOpen || plusDrawerOpen || inlineSkill.isOpen) {
+    if (plusMenuOpen || plusDrawerOpen || inlineSkill.isOpen || inlineSlash.isOpen) {
       refreshProjectCallableSkills()
     }
-  }, [plusMenuOpen, plusDrawerOpen, inlineSkill.isOpen])
+  }, [plusMenuOpen, plusDrawerOpen, inlineSkill.isOpen, inlineSlash.isOpen])
 
   const handleInlineSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
     const { value: nextValue, cursorPosition } = inlineSkill.handleSelect(skill)
@@ -2016,6 +2018,21 @@ export function FreeFormInput({
     }, 0)
   }, [inlineSlash, syncToParent])
 
+  // POO-402 U4 (rule 16): picking a SKILL in the `/` panel replaces the
+  // typed `/filter` with the `[skill:slug] ` mention (the hook's
+  // handleSelectSkill splices at the `/` trigger) — apply, persist, refocus
+  // with the caret right after the inserted badge. Same close-out shape as
+  // handleInlineSkillSelect.
+  const handleInlineSlashSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
+    const { value: nextValue, cursorPosition } = inlineSlash.handleSelectSkill(skill)
+    setInput(nextValue)
+    syncToParent(nextValue)
+    setTimeout(() => {
+      richInputRef.current?.focus()
+      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
+    }, 0)
+  }, [inlineSlash, syncToParent, richInputRef])
+
   // POO-402 U3: the `$` panel lists skills only — its prompt-pick path
   // (handleInlineSkillPromptSelect and the hook's stripActiveTrigger) went
   // away with the tabbed panel.
@@ -2163,7 +2180,8 @@ export function FreeFormInput({
           </div>
         )}
 
-        {/* Inline Slash Command Autocomplete */}
+        {/* Inline Slash Command Autocomplete — POO-402 U4: flat panel, skills
+            group included, pinned to the composer card (rule 12/14). */}
         <InlineSlashCommand
           open={inlineSlash.isOpen}
           onOpenChange={(open) => !open && inlineSlash.close()}
@@ -2172,8 +2190,10 @@ export function FreeFormInput({
           onSelectCommand={handleInlineSlashCommandSelect}
           onSelectFolder={handleInlineSlashFolderSelect}
           onSelectPrompt={handleInlineSlashPromptSelect}
+          onSelectSkill={handleInlineSlashSkillSelect}
           filter={inlineSlash.filter}
           position={inlineSlash.position}
+          composerRef={containerRef}
         />
 
         {/* Inline Mention Autocomplete (skills, sources, files) — suppressed

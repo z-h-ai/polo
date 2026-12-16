@@ -763,7 +763,6 @@
   "commands.sectionCommands": "コマンド",
   "commands.sectionModes": "モード",
   "commands.sectionPrompts": "よく使うプロンプト",
-  "commands.useAtMentionHint": "@ でファイル、フォルダー、スキル、データソースをメンション",
   "common.back": "戻る",
   "common.backToList": "リストに戻る",
   "common.browse": "参照",

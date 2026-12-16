@@ -763,7 +763,6 @@
   "commands.sectionCommands": "Commands",
   "commands.sectionModes": "Modes",
   "commands.sectionPrompts": "Prompts",
-  "commands.useAtMentionHint": "Use @ to mention files, folders, skills, or data sources",
   "common.back": "Back",
   "common.backToList": "Back to list",
   "common.browse": "Browse",

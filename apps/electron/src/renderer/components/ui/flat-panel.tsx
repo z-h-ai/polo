@@ -136,6 +136,7 @@ function FlatRowView({
         {row.retry && (
           <button
             type="button"
+            data-testid={`${row.testid ?? 'flat-status'}-retry`}
             onMouseDown={(e) => e.preventDefault()}
             onClick={row.retry}
             className="shrink-0 rounded-[6px] px-2 py-0.5 text-[13px] font-medium text-foreground hover:bg-foreground/5"
@@ -287,7 +288,21 @@ export function useFlatPanelKeyboard({
   }, [open])
 
   React.useEffect(() => {
-    if (!open || rows.length === 0) return
+    if (!open) return
+
+    // 面板里只剩「加载失败 + 重试」这类不可选行（rows.length === 0）时，
+    // Esc 仍要能关面板——只挂 Esc，不让 ↑↓/Enter 落到不存在的行上。
+    if (rows.length === 0) {
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.isComposing) return
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          onClose()
+        }
+      }
+      document.addEventListener('keydown', onKeyDown)
+      return () => document.removeEventListener('keydown', onKeyDown)
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       // 输入法组字期间的按键属于输入法，不路由（规则 08）。

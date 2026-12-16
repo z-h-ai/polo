@@ -770,11 +770,15 @@ describe('P3-17 — `/` 面板按匹配层级排序', () => {
     harness({ promptTemplates: tiered })
     typeComposerText('/zb')
     await waitFor(() => expect(document.querySelector('[data-inline-menu]')).toBeTruthy())
-    const rows = Array.from(document.querySelectorAll('[data-inline-menu] [data-selected]'))
-    expect(rows).toHaveLength(3)
-    expect(rows[0]!.textContent).toContain('zb')
-    expect(rows[1]!.textContent).toContain('周报')
-    expect(rows[2]!.textContent).toContain('整理本周周报')
+    // POO-402 U4: the skills group rides the same panel — scope the tier
+    // order to the PROMPT rows (the `zb` query also matches the weekly-report
+    // skill, which is correct behavior, not part of this ranking).
+    const promptRows = Array.from(document.querySelectorAll('[data-inline-menu] [data-selected]'))
+      .filter(el => el.getAttribute('data-testid') === 'prompt-picker-row')
+    expect(promptRows).toHaveLength(3)
+    expect(promptRows[0]!.textContent).toContain('zb')
+    expect(promptRows[1]!.textContent).toContain('周报')
+    expect(promptRows[2]!.textContent).toContain('整理本周周报')
   })
 })
 
