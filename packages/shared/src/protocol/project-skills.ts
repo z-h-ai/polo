@@ -109,18 +109,21 @@ export type ProjectSkillListIpcInput = z.output<typeof ProjectSkillListIpcInputS
 // ---------------------------------------------------------------------------
 
 /**
- * One skill the composer may name in THIS project: enabled project skills
- * plus the space skills enabled for this account here — the SAME merged list
- * the model loads per turn (`loadEnterpriseProjectSkillCatalog().callable`).
- * Personal global skills never appear. Disabled skills and space skills
- * shadowed by a same-slug project skill are already excluded server-side.
+ * One skill the composer may name in THIS project: enabled project skills,
+ * the space skills enabled for this account here, and — always last — the
+ * read-only system skill shipped with the app (POO-403). The project/space
+ * entries are the SAME merged list the model loads per turn
+ * (`loadEnterpriseProjectSkillCatalog().callable`). Personal global skills
+ * never appear. Disabled skills and space skills shadowed by a same-slug
+ * project skill are already excluded server-side.
  */
 export const ProjectCallableSkillSchema = z.object({
   slug: z.string().min(1),
   name: z.string().min(1),
   description: z.string(),
   icon: z.string().nullable(),
-  source: z.enum(['project', 'space']),
+  /** 'system' = built into the app, read-only, always appended last. */
+  source: z.enum(['project', 'space', 'system']),
   /** Project skills only (the project-skill row id); null for space skills. */
   skillId: z.string().nullable(),
   /** Display name of the owning space for space skills; null when unknown. */

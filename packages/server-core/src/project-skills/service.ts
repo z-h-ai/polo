@@ -76,7 +76,7 @@ import {
   validateProjectSkillFiles,
   type ProjectSkillArchivePolicy,
 } from '@polo-ai/shared/creator-skills'
-import { GLOBAL_AGENT_SKILLS_DIR, type LoadedSkill } from '@polo-ai/shared/skills'
+import { GLOBAL_AGENT_SKILLS_DIR, loadBundledSkill, SYSTEM_SKILL_CREATOR_SLUG, type LoadedSkill } from '@polo-ai/shared/skills'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { currentWorkspaceId, getBoundWorkspace } from '../handlers/rpc/skills'
@@ -890,6 +890,24 @@ export function toProjectCallableSkill(skill: LoadedSkill): ProjectCallableSkill
 }
 
 /**
+ * POO-403 U2: maps the bundled system skill (polo-skill-creator) to the same
+ * wire shape. It has no project-skill row and no owning space — it lives in
+ * the app bundle and is read-only, so both ids stay null and the renderer
+ * treats it as a separate "system" surface.
+ */
+export function toSystemCallableSkill(loaded: LoadedSkill): ProjectCallableSkill {
+  return {
+    slug: loaded.slug,
+    name: loaded.metadata.name,
+    description: loaded.metadata.description ?? '',
+    icon: loaded.metadata.icon ?? null,
+    source: 'system',
+    skillId: null,
+    spaceName: null,
+  }
+}
+
+/**
  * POO-306 D2: the read-only "nameable in THIS project" directory for the
  * composer ('+' menu / '$' panel). Loads through the SAME turn loader the
  * model uses (`loadEnterpriseProjectSkillCatalog`), so what the picker lists
@@ -943,7 +961,18 @@ export async function pskillListCallableSkills(
     throw pskillError('pskill_service_unavailable', 'Project skill list is currently unavailable')
   }
 
-  return { skills: catalog.callable.map(toProjectCallableSkill) }
+  const skills = catalog.callable.map(toProjectCallableSkill)
+  // POO-403 U2: the bundled system skill is appended last so it always sits
+  // after project and space skills. Skip it when the bundle is missing or a
+  // same-slug project/space skill already owns the name (the user's own
+  // skill wins, mirroring the bundled-tier fallback precedence).
+  if (!skills.some(skill => skill.slug === SYSTEM_SKILL_CREATOR_SLUG)) {
+    const systemSkill = loadBundledSkill(SYSTEM_SKILL_CREATOR_SLUG)
+    if (systemSkill) {
+      skills.push(toSystemCallableSkill(systemSkill))
+    }
+  }
+  return { skills }
 }
 
 async function resolveSafeProjectedSkillDir(

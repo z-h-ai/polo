@@ -5,12 +5,14 @@
  * gone, a same-slug project skill shadows the space skill, the wire shape
  * maps 1:1 from LoadedSkill, and the catalog's project-list-unavailable
  * degradation refuses the channel (renderer keeps its stale list + retry)
- * instead of presenting a space-only list as truth.
+ * instead of presenting a space-only list as truth. POO-403 U2: the bundled
+ * system skill (polo-skill-creator) is appended LAST, skipped when a
+ * same-slug project/space skill exists or the bundle is missing.
  *
  * The trusted-scope seams mirror local-copy-and-collab.isolated.ts. */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -19,7 +21,8 @@ import type {
   ProjectSkill,
   ProjectSkillEnablement,
 } from '@polo-ai/shared/admin/project-skills-contract'
-import type { LoadedSkill } from '@polo-ai/shared/skills'
+import { BUNDLED_SKILLS_ASSET_DIRNAME, type LoadedSkill, SYSTEM_SKILL_CREATOR_SLUG } from '@polo-ai/shared/skills'
+import { clearBundledAssetsRoot, getBundledAssetsRoot, setBundledAssetsRoot } from '@polo-ai/shared/utils/paths'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../../handlers/handler-deps'
@@ -41,6 +44,7 @@ import {
   setProjectSkillsActiveProductSpaceReaderForTests,
   setProjectSkillsSpaceSkillsLoaderForTests,
   toProjectCallableSkill,
+  toSystemCallableSkill,
 } from '../service'
 import {
   resetProjectSkillsAdminForTests,
@@ -241,7 +245,8 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
 
     const { skills: callable } = await pskillListCallableSkills(deps(), ctx(), scopeOf())
 
-    expect(callable.map(s => s.slug).sort()).toEqual(['release-checklist'])
+    // Project skills first; the POO-403 system skill always rides last.
+    expect(callable.map(s => s.slug)).toEqual(['release-checklist', SYSTEM_SKILL_CREATOR_SLUG])
     const kept = callable.find(s => s.slug === 'release-checklist')!
     expect(kept).toMatchObject({
       slug: 'release-checklist',
@@ -281,8 +286,10 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
     })
     // Account-disabled space skill is gone.
     expect(bySlug.has('space-off')).toBe(false)
-    // No personal-global or bundled skills leak in.
-    expect(callable).toHaveLength(2)
+    // No personal-global skills leak in; the only bundled entry is the single
+    // POO-403 system skill, appended last.
+    expect(callable).toHaveLength(3)
+    expect(callable[callable.length - 1]?.slug).toBe(SYSTEM_SKILL_CREATOR_SLUG)
   })
 
   it('the catalog project-list-unavailable degradation refuses the channel', async () => {
@@ -341,7 +348,7 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
         acc === ACCOUNT_A && sp === SPACE_ID ? ACTIVE_ENTERPRISE_SPACE : null,
       )
     }
-    expect(await pskillListCallableSkills(deps(), ctx(), scopeOf()).then(r => r.skills.length)).toBe(1)
+    expect(await pskillListCallableSkills(deps(), ctx(), scopeOf()).then(r => r.skills.length)).toBe(2)
   })
 
   it('a productSpaceId that does not match the scope is refused (pskill_forbidden)', async () => {
@@ -374,6 +381,65 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
       spaceName: null,
     })
   })
+
+  it('POO-403: appends the bundled system skill LAST with the system wire shape', async () => {
+    seedProjectSkill(SKILL_ID_KEEP, 'release-checklist', '发布检查清单')
+
+    const { skills: callable } = await pskillListCallableSkills(deps(), ctx(), scopeOf())
+
+    expect(callable).toHaveLength(2)
+    const system = callable[callable.length - 1]!
+    expect(system).toMatchObject({
+      slug: SYSTEM_SKILL_CREATOR_SLUG,
+      name: '技能创建助手',
+      source: 'system',
+      skillId: null,
+      spaceName: null,
+    })
+    expect(system.description).not.toBe('')
+    // Project entry keeps its leading position.
+    expect(callable[0]).toMatchObject({ slug: 'release-checklist', source: 'project' })
+  })
+
+  it('POO-403: a same-slug project skill suppresses the system entry', async () => {
+    seedProjectSkill(SKILL_ID_KEEP, SYSTEM_SKILL_CREATOR_SLUG, '我的技能创建助手')
+
+    const { skills: callable } = await pskillListCallableSkills(deps(), ctx(), scopeOf())
+
+    // Exactly ONE row for the slug, and it is the user's PROJECT skill —
+    // the bundled tier is the lowest precedence, mirroring the fallback rule.
+    expect(callable).toHaveLength(1)
+    expect(callable[0]).toMatchObject({
+      slug: SYSTEM_SKILL_CREATOR_SLUG,
+      source: 'project',
+      skillId: SKILL_ID_KEEP,
+    })
+  })
+
+  it('POO-403: a bundle without the system skill appends nothing', async () => {
+    seedProjectSkill(SKILL_ID_KEEP, 'release-checklist', '发布检查清单')
+    // Point the packaged assets root at a fixture bundle that ships other
+    // bundled skills but NOT polo-skill-creator (the first root candidate
+    // wins, so the dev-checkout fallback never runs).
+    const root = mkdtempSync(join(tmpdir(), 'polo-pskill-callable-nobundle-'))
+    const savedAssetsRoot = getBundledAssetsRoot()
+    try {
+      mkdirSync(join(root, 'electron/resources', BUNDLED_SKILLS_ASSET_DIRNAME, 'polo-upload-app'), { recursive: true })
+      writeFileSync(
+        join(root, 'electron/resources', BUNDLED_SKILLS_ASSET_DIRNAME, 'polo-upload-app/SKILL.md'),
+        '---\nname: "Upload an App to Polo"\ndescription: "Enterprise guide."\n---\nBundled instructions.\n',
+      )
+      setBundledAssetsRoot(join(root, 'electron'))
+
+      const { skills: callable } = await pskillListCallableSkills(deps(), ctx(), scopeOf())
+
+      expect(callable.map(s => s.slug)).toEqual(['release-checklist'])
+    } finally {
+      if (savedAssetsRoot === undefined) clearBundledAssetsRoot()
+      else setBundledAssetsRoot(savedAssetsRoot)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('POO-306: toProjectCallableSkill (pure mapping)', () => {
@@ -404,5 +470,35 @@ describe('POO-306: toProjectCallableSkill (pure mapping)', () => {
     expect(mapped.skillId).toBeNull()
     expect(mapped.spaceName).toBeNull()
     expect(mapped.icon).toBeNull()
+  })
+})
+
+describe('POO-403: toSystemCallableSkill (pure mapping)', () => {
+  it('maps the bundled skill to the read-only system shape', () => {
+    const loaded: LoadedSkill = {
+      slug: SYSTEM_SKILL_CREATOR_SLUG,
+      metadata: { name: '技能创建助手', description: '引导用户在项目里创建技能或常用提示词。', icon: '🛠️' },
+      content: '正文',
+      path: '/tmp/bundle/polo-skill-creator',
+      source: 'bundled',
+    }
+    expect(toSystemCallableSkill(loaded)).toEqual({
+      slug: SYSTEM_SKILL_CREATOR_SLUG,
+      name: '技能创建助手',
+      description: '引导用户在项目里创建技能或常用提示词。',
+      icon: '🛠️',
+      source: 'system',
+      skillId: null,
+      spaceName: null,
+    })
+  })
+
+  it('falls back to null icon and empty description like the project mapping', () => {
+    const loaded = makeSpaceSkill('x', 'y')
+    const mapped = toSystemCallableSkill({ ...loaded, slug: SYSTEM_SKILL_CREATOR_SLUG, source: 'bundled' })
+    expect(mapped.source).toBe('system')
+    expect(mapped.icon).toBeNull()
+    expect(mapped.skillId).toBeNull()
+    expect(mapped.spaceName).toBeNull()
   })
 })
