@@ -73,7 +73,6 @@ import {
   moveAppFileAway,
   chooseCancelResponse,
   clearMessageBoxAnswer,
-  planHomeNavigation,
   readMessageBoxCalls,
   readToasts,
   readWrapperDiag,
@@ -739,19 +738,10 @@ async function cmdTabs(argv: string[]): Promise<void> {
       }
 
       // 首页对应项：只记录不判（首页正式判定是另一张卡的事）。
-      // 新流程下此刻在项目页签：顶栏整个不渲染（POO-249 免顶栏设计），openHome 点
-      // 顶栏首页页签必超时——按读数决定先点项目头部的「返回首页」离开项目。
+      // POO-393 U1：顶栏常驻（项目页签也有标签条），openHome 的顶栏首页页签
+      // 在项目页签上同样可达。
       let homeNote: Record<string, unknown> = { status: 'skipped' }
       try {
-        const nav = await evaluate<{ topbar: boolean; homeButton: boolean }>(main, `(() => ({
-          topbar: Boolean(document.querySelector('[data-testid="topbar-home-tab"]')),
-          homeButton: Boolean(document.querySelector('[data-testid="project-home-button"]')),
-        }))()`).catch(() => ({ topbar: false, homeButton: false }))
-        if (planHomeNavigation(nav) === 'leave-project-then-topbar') {
-          log('APPTAB-04 首页记录：顶栏不渲染，先点「返回首页」离开项目')
-          await clickSelector(main, '[data-testid="project-home-button"]', 10_000).catch(() => undefined)
-          await sleep(1200)
-        }
         await openHome(main, 20_000)
         const home = await readHomeSections(main)
         homeNote = { status: 'recorded', my_apps: home.my_apps }
@@ -1313,10 +1303,8 @@ async function cmdRestore(argv: string[]): Promise<void> {
 // ------------------------------------------------------------------ teardown-check
 
 /**
- * 项目页签不渲染顶栏（POO-249 免顶栏设计，不是缺陷）：需要账号菜单时先点项目头部
- * 的「返回首页」离开项目，等 topbar-account 有矩形。顶栏本来就可见时不动界面；
- * 首次没等到就再点一次重试（不再回退进会话视图——那是切回项目页签，顶栏只会
- * 再次消失）。返回顶栏是否就绪。
+ * POO-393 U1：顶栏常驻（项目页签也渲染标签条），topbar-account 恒在——
+ * 这里只剩就绪等待（首次没等到再轮询一次超时窗口）。返回顶栏是否就绪。
  */
 async function ensureTopbarForAccountMenu(main: CdpSession, timeoutMs = 12_000): Promise<boolean> {
   const topbarVisible = `(() => {
@@ -1324,23 +1312,12 @@ async function ensureTopbarForAccountMenu(main: CdpSession, timeoutMs = 12_000):
     return Boolean(acct && acct.getBoundingClientRect().width > 5)
   })()`
   if (await evaluate<boolean>(main, topbarVisible).catch(() => false)) return true
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const status = await evaluate<string>(main, `(() => {
-      if (document.querySelector('[data-testid="topbar-account"]')) return 'topbar-present'
-      const home = document.querySelector('[data-testid="project-home-button"]')
-      if (!home) return 'no-home-button'
-      home.click()
-      return 'clicked'
-    })()`).catch(() => 'eval-error')
-    log(`顶栏不可见：点「返回首页」离开项目（第 ${attempt} 次）：${status}`)
-    const deadline = Date.now() + timeoutMs
-    for (;;) {
-      await sleep(700)
-      if (await evaluate<boolean>(main, topbarVisible).catch(() => false)) return true
-      if (Date.now() >= deadline) break
-    }
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    await sleep(700)
+    if (await evaluate<boolean>(main, topbarVisible).catch(() => false)) return true
+    if (Date.now() >= deadline) return false
   }
-  return false
 }
 
 async function cmdTeardownCheck(argv: string[]): Promise<void> {

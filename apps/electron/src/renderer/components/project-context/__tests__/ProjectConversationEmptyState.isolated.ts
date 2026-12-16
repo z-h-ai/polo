@@ -137,6 +137,7 @@ mock.module('@/components/ui/client-workbench', () => ({
 // Routing is observed, not executed, in this harness.
 const navigatedTo: string[] = []
 mock.module('@/lib/navigate', () => ({
+  TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   routes: { view: { allSessions: (id: string) => `session:${id}` } },
   navigate: (route: string) => {
     navigatedTo.push(route)
@@ -305,6 +306,7 @@ function tabShellDouble(): TabShellContextValue {
     webAppPartition: null,
     activateHome: () => { activateHomeCalls += 1 },
     activateTab: () => {},
+    reactivateTab: () => {},
     openApp: () => {},
     installApp: async () => {},
     closeTab: () => {},
@@ -315,14 +317,57 @@ function tabShellDouble(): TabShellContextValue {
   }
 }
 
-function renderEmptyState(contextValue: Record<string, unknown>, options: { tabShell?: boolean } = {}) {
+/** POO-393 fix2 (U3): a shell whose ACTIVE tab hosts THIS scope's project —
+ * the shape TabShellProvider publishes when the landing page is open inside a
+ * project tab. `activeType: 'polo'` yields the反例 shell (matching id, active
+ * tab NOT a project) for the gate test. */
+const PROJECT_TAB_ID = 'project-pj-1'
+function projectTabShellDouble(activeType: 'project' | 'polo' = 'project'): TabShellContextValue {
+  const projectTab: import('../../../../shared/tab-browser-types').TabInstance = {
+    id: PROJECT_TAB_ID,
+    appId: PROJECT_TAB_ID,
+    type: 'project',
+    title: SCOPE.projectName,
+    project: {
+      projectId: ACTIVE_PROJECT.projectId,
+      name: SCOPE.projectName,
+      organizationProductSpaceId: SCOPE.productSpaceId,
+      myRole: 'owner',
+    },
+  }
+  const activeTab = activeType === 'project' ? projectTab : POLO_TAB
+  return {
+    installedApps: [],
+    openTabs: [projectTab, POLO_TAB],
+    activeTab,
+    activeTabId: activeTab.id,
+    isReady: true,
+    activeWebAppNavigation: null,
+    webAppPartition: null,
+    activateHome: () => {},
+    activateTab: () => {},
+    reactivateTab: () => {},
+    openApp: () => {},
+    installApp: async () => {},
+    closeTab: () => {},
+    reorderTabs: () => {},
+    removeApp: async () => {},
+    updateTabInfo: () => {},
+    registerWebAppNavigation: () => {},
+  }
+}
+
+function renderEmptyState(contextValue: Record<string, unknown>, options: { tabShell?: boolean | TabShellContextValue } = {}) {
   const surface = createElement(Provider, { value: contextValue }, createElement(
     ProjectConversationEmptyState,
     { ...SCOPE },
   ))
+  const shellValue = typeof options.tabShell === 'object'
+    ? options.tabShell
+    : (options.tabShell ? tabShellDouble() : null)
   return render(withProviders(
-    options.tabShell
-      ? createElement(TabShellContext.Provider, { value: tabShellDouble() }, surface)
+    shellValue
+      ? createElement(TabShellContext.Provider, { value: shellValue }, surface)
       : surface,
   ))
 }
@@ -545,67 +590,45 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
 })
 
 /**
- * POO-301: the project LANDING page renders NO top-right × — PanelSlot
- * injects null into rightSidebarButton for a project tab's single panel. When
- * the landing panel is the leftmost visible column (host = 'panel'), the
- * corner 返回首页 button leads the header's start cluster instead and clicks
- * through to activateHome (project tab stays open). Any other host renders no
- * corner button here. The landing title stays the bare project name (no
- * breadcrumb prefix).
+ * POO-393 U2 (supersedes the POO-301 corner-host tests): the corner 返回首页
+ * button is RETIRED — the landing header never renders one, whatever a stale
+ * shell publishes, and the project LANDING page still renders NO top-right ×
+ * (PanelSlot injects null into rightSidebarButton for a project tab's single
+ * panel). The landing title stays the bare project name (no breadcrumb
+ * prefix).
  */
-describe('ProjectConversationEmptyState 返回首页按钮 (POO-301)', () => {
-  it("host='panel'：无 ×，project-home-button 领跑 startActions 且点击调 activateHome", () => {
+describe('ProjectConversationEmptyState 头部簇 (POO-393 U2)', () => {
+  it('无 ×：单面板项目页签的落地头没有任何关闭钮', () => {
     makeHarness()
     renderEmptyState({
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
       filePreview: null,
       filePreviewVisible: false,
-      projectCornerHomeHost: 'panel',
-    }, { tabShell: true })
+    })
 
-    // No close × and no 返回首页-labeled control exist in this header
-    // (PanelSlot injects null on this tree; the corner button is the only
-    // return-home home and it IS this header's start action).
     expect(document.querySelector(`[aria-label="${String(i18n.t('common.close'))}"]`)).toBeNull()
-
-    // The corner home button leads the start cluster.
-    const home = screen.getByTestId('project-home-button')
-    expect(home.getAttribute('aria-label')).toBe(String(i18n.t('projectTab.returnHome')))
-    fireEvent.click(home)
-    expect(activateHomeCalls).toBe(1)
-
-    // Other header furniture unchanged: members entry next to it.
+    // Members entry and bare project name unchanged.
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
-    // Landing page shows the project name ALONE — no breadcrumb prefix.
     expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
     expect(screen.getByText(SCOPE.projectName)).toBeTruthy()
   })
 
-  it("host!=='panel'（sidebar 持有角钮）：落地头既无返回首页按钮也无 ×", () => {
+  it('角钮彻底退役：宿主上下文再发布 corner 宿主也不渲染 project-home-button', () => {
     makeHarness()
     renderEmptyState({
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
       filePreview: null,
       filePreviewVisible: false,
-      projectCornerHomeHost: 'sidebar',
-      // A REAL rightSidebarButton: the shell publishes content in this slot
-      // in real layouts, so「无 ×」must hold WITH slot content present — an
-      // empty slot would make the assertion vacuous (nothing could render a
-      // × at all).
-      rightSidebarButton: createElement('span', {
-        'aria-label': 'injected-sidebar-toggle',
-        'data-testid': 'injected-right-sidebar-button',
-      }),
-    })
+      // POO-393 U2: the field itself is gone from the context contract; a
+      // stale shell that still publishes it must change nothing here.
+      projectCornerHomeHost: 'panel',
+    }, { tabShell: true })
 
-    // The injected slot content actually renders in the header…
-    expect(screen.getByTestId('injected-right-sidebar-button')).toBeTruthy()
-    // …and the header still carries no close × and no corner home button
-    // (the sidebar column hosts the corner button in this layout).
     expect(screen.queryByTestId('project-home-button')).toBeNull()
-    expect(document.querySelector(`[aria-label="${String(i18n.t('common.close'))}"]`)).toBeNull()
+    expect(document.querySelectorAll(`[aria-label="${String(i18n.t('projectTab.returnHome'))}"]`).length).toBe(0)
+    expect(activateHomeCalls).toBe(0)
   })
 })
 
@@ -614,7 +637,8 @@ describe('ProjectConversationEmptyState 返回首页按钮 (POO-301)', () => {
  * from「开始项目对话」shows the arrow leading the start cluster; clicking it
  * lands back on the landing view (projectTab → messages, same state the
  * 文件 icon toggle and Esc reach). The conversation view itself shows no
- * arrow, and the POO-301 corner button keeps leading on the messages view.
+ * arrow. POO-393 U2: the corner button that once followed the arrow is
+ * retired — the cluster is arrow → (toggle).
  */
 describe('ProjectConversationEmptyState 返回对话箭头 (POO-327)', () => {
   const BASE_CONTEXT_VALUE = {
@@ -644,20 +668,97 @@ describe('ProjectConversationEmptyState 返回对话箭头 (POO-327)', () => {
     expect(screen.getByTestId('empty-state-composer').closest('.hidden')).toBeNull()
   })
 
-  it("host='panel'：进文件视图后顺序 = 返回对话箭头 → 返回首页（→ 会话列表开关）", () => {
+  it('POO-393 U2：进文件视图后顺序 = 返回对话箭头 → 会话列表开关（角钮已退役）', () => {
     makeHarness()
     renderEmptyState({
       ...BASE_CONTEXT_VALUE,
-      projectCornerHomeHost: 'panel',
       isSessionListOverlayMode: true,
       isSessionListOverlayOpen: false,
-    }, { tabShell: true })
+    })
 
     fireEvent.click(screen.getByTestId('pc-tab-files'))
 
     const cluster = (screen.getByTestId('pc-back-to-chat').parentElement) as HTMLElement
     expect(Array.from(cluster.children).map(child => (child as HTMLElement).getAttribute('data-testid')))
-      .toEqual(['pc-back-to-chat', 'project-home-button', 'chat-session-list-toggle'])
+      .toEqual(['pc-back-to-chat', 'chat-session-list-toggle'])
+  })
+})
+
+/**
+ * POO-393 fix2 (U3): re-clicking the ACTIVE project tab from the LANDING
+ * page's 文件 view. ChatPage owns the TAB_REACTIVATED listener for the
+ * with-session path; the landing page (ProjectConversationEmptyState) owns
+ * its own projectTab state and needed the same listener — the real-device
+ * walkthrough found the files page refusing to collapse on the re-click.
+ * Same semantics as ChatPage: back to the conversation starting point
+ * (projectTab → messages), the landing draft (module map, never unmounted)
+ * survives untouched.
+ */
+describe('ProjectConversationEmptyState 页签重激活 (POO-393 fix2 U3)', () => {
+  const BASE_CONTEXT_VALUE = {
+    onCreateSession: async () => ({ id: 'x' }),
+    onSendMessage: () => {},
+    filePreview: null,
+    filePreviewVisible: false,
+  }
+
+  it('落地页打开文件页后点当前项目页签：回对话、文件页隐藏、草稿保留', async () => {
+    makeHarness()
+    const { TAB_REACTIVATED_EVENT } = await import('@/lib/navigate')
+    renderEmptyState({ ...BASE_CONTEXT_VALUE }, { tabShell: projectTabShellDouble() })
+
+    // Type a landing draft, then open the 文件 view.
+    fireEvent.click(screen.getByTestId('empty-state-type'))
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pc-library').closest('.hidden')).toBeNull()
+
+    // Re-click the ACTIVE project tab → TAB_REACTIVATED broadcast
+    // (detail.tabId = the shell's active project tab id).
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId: PROJECT_TAB_ID } }))
+    })
+
+    // Files view collapses, the landing view (composer) is visible again…
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('false')
+    // The library pane unmounts entirely off-messages (projectPaneVisible=false).
+    expect(screen.queryByTestId('pc-library')).toBeNull()
+    expect(screen.getByTestId('empty-state-composer').closest('.hidden')).toBeNull()
+    // …and the draft survives byte for byte (POO-393 U3: back to the
+    // starting point, never a draft clear).
+    expect(screen.getByTestId('empty-state-send').getAttribute('data-value')).toBe('拦截前的原始草稿')
+  })
+
+  it('foreign tabId（别的项目页签）不动作：文件页保持打开', async () => {
+    makeHarness()
+    const { TAB_REACTIVATED_EVENT } = await import('@/lib/navigate')
+    renderEmptyState({ ...BASE_CONTEXT_VALUE }, { tabShell: projectTabShellDouble() })
+
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId: 'project-some-other' } }))
+    })
+
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pc-library').closest('.hidden')).toBeNull()
+  })
+
+  it('活动页签不是 project（匹配 id 的 polo 页签）不动作', async () => {
+    makeHarness()
+    const { TAB_REACTIVATED_EVENT } = await import('@/lib/navigate')
+    renderEmptyState({ ...BASE_CONTEXT_VALUE }, { tabShell: projectTabShellDouble('polo') })
+
+    fireEvent.click(screen.getByTestId('pc-tab-files'))
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId: POLO_TAB.id } }))
+    })
+
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pc-library').closest('.hidden')).toBeNull()
   })
 })
 

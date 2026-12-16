@@ -156,7 +156,30 @@ export async function rebuildMenu(): Promise<void> {
           click: () => { void openNewMainWindowFromMain('native_menu') }
         },
         { type: 'separator' as const },
-        isMac ? { role: 'close' as const } : { role: 'quit' as const }
+        // POO-392 U4 / POO-289: on macOS ⌘W belongs to the TAB STRIP, not the
+        // window. The old `role:'close'` leaf registered the native ⌘W
+        // accelerator, so the key never reached the renderer and always
+        // closed the whole window. Now: the Close Tab leaf is declared with
+        // `registerAccelerator: false` — ⌘W reaches the page and TabShell's
+        // own keydown closes the ACTIVE tab (home/permanent tabs are
+        // idempotent no-ops) — while the leaf's CLICK relays the same intent
+        // through the menu broadcast channel. Closing the window moves to
+        // ⌘⇧W (role 'close'). Non-mac keeps `role:'quit'` (the native menu
+        // is never built there; the branch exists only for the shared
+        // template shape).
+        ...(isMac ? [
+          {
+            label: i18n.t('menu.closeTab'),
+            accelerator: 'CmdOrCtrl+W',
+            registerAccelerator: false,  // ⌘W reaches the page; TabShell closes the active tab
+            click: () => sendToRenderer(RPC_CHANNELS.menu.CLOSE_TAB)
+          },
+          {
+            label: i18n.t('menu.closeWindow'),
+            accelerator: 'CmdOrCtrl+Shift+W',
+            role: 'close' as const
+          }
+        ] : [{ role: 'quit' as const }])
       ]
     },
 
@@ -356,9 +379,13 @@ async function openNewMainWindowFromMain(source: NewWindowRequestSource): Promis
 // the renderer action registry owns the keyboard side via its capture-phase
 // window keydown listener. But when focus is inside a <webview> guest, the
 // keydown never reaches the host renderer, so those shortcuts go dead. The
-// main process forwards the same six combos from the guest's
+// main process forwards the same combos from the guest's
 // before-input-event to the host renderer (newWindow stays in main — it needs
-// WindowManager access).
+// WindowManager access). POO-392 fix2 (M3): ⌘W joined the set — with the
+// Close Tab leaf's accelerator unregistered, a guest-focused ⌘W used to be a
+// dead key; it now forwards `menu:closeTab` and TabShell closes the active
+// tab through the managed close. ⇧⌘W stays excluded (it is the registered
+// Close WINDOW accelerator and must close the window, not forward).
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Structural subset of Electron's `Input` payload from before-input-event. */
@@ -376,15 +403,19 @@ export type WebviewMenuShortcutAction =
   | 'newChat'
   | 'newWindow'
   | 'openSettings'
+  | 'closeTab'
   | 'toggleSessionList'
   | 'toggleSidebar'
   | 'keyboardShortcuts'
 
 /**
- * Pure matcher for the six renderer-owned menu accelerators. CmdOrCtrl
+ * Pure matcher for the renderer-owned menu accelerators. CmdOrCtrl
  * semantics: meta on macOS, control on Windows/Linux — the opposite cmd/ctrl
  * modifier, alt, or an unexpected shift disqualifies the combo. Only keyDown
- * events match (keyUp/rawKeyDown must not re-trigger an action).
+ * events match (keyUp/rawKeyDown must not re-trigger an action). POO-392
+ * fix2 (M3): ⌘W forwards the Close Tab leaf's relay (the accelerator itself
+ * is unregistered, so a guest-focused ⌘W was dead); the shift guard above
+ * keeps ⇧⌘W on the registered Close Window role.
  */
 export function matchWebviewMenuShortcut(input: WebviewShortcutInput): WebviewMenuShortcutAction | null {
   if (input.type !== 'keyDown') return null
@@ -396,6 +427,7 @@ export function matchWebviewMenuShortcut(input: WebviewShortcutInput): WebviewMe
   if (input.shift) return key === 'n' ? 'newWindow' : null
   switch (key) {
     case 'n': return 'newChat'
+    case 'w': return 'closeTab'
     case ',': return 'openSettings'
     case '.': return 'toggleSessionList'
     case 'b': return 'toggleSidebar'
@@ -409,6 +441,7 @@ let webviewShortcutForwardingInstalled = false
 /** Broadcast channel for each forwarded action (newWindow is handled in main). */
 const WEBVIEW_SHORTCUT_CHANNELS: Record<Exclude<WebviewMenuShortcutAction, 'newWindow'>, MenuBroadcastChannel> = {
   newChat: RPC_CHANNELS.menu.NEW_CHAT,
+  closeTab: RPC_CHANNELS.menu.CLOSE_TAB,
   openSettings: RPC_CHANNELS.menu.OPEN_SETTINGS,
   toggleSessionList: RPC_CHANNELS.menu.TOGGLE_SESSION_LIST,
   toggleSidebar: RPC_CHANNELS.menu.TOGGLE_SIDEBAR,

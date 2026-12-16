@@ -130,7 +130,7 @@ const fixtureContext = {
   activeWorkspaceId: WORKSPACE,
   workspaces: [{ id: WORKSPACE, name: 'ws-p304', remoteServer: null }],
   isCompactMode: false,
-  isFramelessProjectTab: false,
+  isProjectTab: false,
 } as unknown as AppShellContextType
 
 function Harness() {

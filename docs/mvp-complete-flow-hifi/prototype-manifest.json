@@ -455,7 +455,7 @@
   "default_story": "UI-refinement",
   "design": {
     "revision": "native-materials-r7-client-design-system-20261101",
-    "sha256": "454735e1cf5f6a1c85f1a72785e4501cf7fe8fdbe64ee5782b8bbbd13581127b",
+    "sha256": "a2a11c532e958666582f9733d6c57f9860a1f3adcaac74ad8a79e7133cbd2a18",
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sources": [
       {
@@ -516,7 +516,7 @@
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/references/component-usage.md",
-        "sha256": "ebb948f8252470a7a7ba9912b144e58a73547354fc5ddc90f91043e35fbf2a52"
+        "sha256": "f967e6fe2de3760ff06586ac2a861ecbfcdb4e1b0293397d20ccde311c3f0beb"
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs",

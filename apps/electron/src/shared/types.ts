@@ -947,6 +947,8 @@ export interface ElectronAPI {
 
   // Menu event listeners
   onMenuNewChat(callback: () => void): () => void
+  /** POO-392 U4: the native menu's Close Tab leaf (mac; ⌘W stays renderer-owned). */
+  onMenuCloseTab(callback: () => void): () => void
   onMenuOpenSettings(callback: () => void): () => void
   onMenuKeyboardShortcuts(callback: () => void): () => void
   /** POO-117 P117-07: a main-process-initiated new-window request (native menu / webview shortcut) failed. */

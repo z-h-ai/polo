@@ -3,6 +3,7 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import {
   formatSkillRelativeTime,
   getProjectSkillErrorMessage,
+  resolveProjectSkillsEscapeTarget,
   resolveProjectSkillsNavigatorCloseAction,
   resolveProjectSkillsOverlayState,
   resolveProjectSkillsReviewBack,
@@ -499,5 +500,84 @@ describe('getProjectSkillErrorMessage runtime limits interpolation (POO-268)', (
     await i18n.changeLanguage('en')
     expect(getProjectSkillErrorMessage(err, i18n.t.bind(i18n))).toContain('not valid UTF-8')
     await i18n.changeLanguage('zh-Hans')
+  })
+})
+
+
+describe('resolveProjectSkillsEscapeTarget (POO-393 U3 逐层退)', () => {
+  it('层 1：历史抽屉开着 → 只关抽屉（detail 保持）', () => {
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: false,
+      historyOpen: true,
+      main: 'detail',
+      overlayState: 'project-detail',
+    })).toBe('close-history')
+    // Even above a review main area the drawer wins — it is the topmost layer.
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: true,
+      historyOpen: true,
+      main: 'review',
+      overlayState: 'review',
+    })).toBe('close-history')
+  })
+
+  it('层 2：review 主区 → 回 detail（compact 同时清选中，desktop 保留——复用 resolveProjectSkillsReviewBack）', () => {
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: false,
+      historyOpen: false,
+      main: 'review',
+      overlayState: 'review',
+    })).toBe('back-to-detail')
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: true,
+      historyOpen: false,
+      main: 'review',
+      overlayState: 'review',
+    })).toBe('back-to-detail')
+  })
+
+  it('层 3（仅 compact）：detail → 清选中回列表（project-detail 与 space-detail 同判）', () => {
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: true,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'project-detail',
+    })).toBe('back-to-list')
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: true,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'space-detail',
+    })).toBe('back-to-list')
+  })
+
+  it('desktop 无纯列表主区（reducer 自动选第一项）：detail 直达 close-view（与 detail 页「返回对话」同面）', () => {
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: false,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'project-detail',
+    })).toBe('close-view')
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: false,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'space-detail',
+    })).toBe('close-view')
+  })
+
+  it('层 4：列表即视图（compact hidden）/ 空名册（empty）→ 关视图回对话', () => {
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: true,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'hidden',
+    })).toBe('close-view')
+    expect(resolveProjectSkillsEscapeTarget({
+      isCompact: false,
+      historyOpen: false,
+      main: 'detail',
+      overlayState: 'empty',
+    })).toBe('close-view')
   })
 })

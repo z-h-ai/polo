@@ -57,6 +57,7 @@ mock.module('@/components/ui/EditPopover', () => ({
   getEditConfig: () => ({}),
 }))
 mock.module('@/lib/navigate', () => ({
+  TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   routes: { view: { settings: () => '/settings/preferences' } },
 }))
 

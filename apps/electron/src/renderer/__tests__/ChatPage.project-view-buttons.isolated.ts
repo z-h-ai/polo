@@ -179,14 +179,6 @@ mock.module('@/components/ui/styled-dropdown', () => ({
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
   ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library-stub' }),
 }))
-// POO-327: the corner 返回首页 button only renders in the corner form
-// (projectCornerHomeHost='panel'); the real one pulls the TabShell context —
-// outside this harness's graph. The stub carries the same testid so the
-// start-cluster ORDER assertion is meaningful (the button's own click
-// contract is POO-301's business, covered by the empty-state harness).
-mock.module('@/components/app-shell/project-corner-home', () => ({
-  ProjectTabHomeButton: () => createElement('button', { type: 'button', 'data-testid': 'project-home-button' }),
-}))
 
 // Real ChatInputZone — loaded before the ChatDisplay shim so the shim's
 // factory can forward into it at ChatPage's import time (same as the
@@ -247,9 +239,6 @@ let skeletonSessionUnloaded = false
 let isCompactMode = false
 let isSessionListOverlayMode: boolean | undefined = undefined
 let isSessionListOverlayOpen: boolean | undefined = undefined
-// POO-327: the corner form (POO-301) — 'panel' renders the 返回首页 button in
-// the start cluster; any other value keeps it out.
-let projectCornerHomeHost: 'panel' | 'sidebar' | undefined = undefined
 let toggleSessionListOverlayCalls = 0
 let restoreSessionListCalls = 0
 let useRestoreSessionList = false
@@ -310,7 +299,6 @@ mock.module('@/context/AppShellContext', () => ({
   useAppShellContext: () => ({
     ...BASE_CONTEXT,
     isCompactMode,
-    projectCornerHomeHost,
     isSessionListOverlayMode,
     isSessionListOverlayOpen,
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
@@ -404,7 +392,6 @@ beforeEach(async () => {
   isCompactMode = false
   isSessionListOverlayMode = undefined
   isSessionListOverlayOpen = undefined
-  projectCornerHomeHost = undefined
   toastCalls.length = 0
   toggleSessionListOverlayCalls = 0
   restoreSessionListCalls = 0
@@ -748,8 +735,7 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.queryByTestId('pc-tab-files')).toBeNull()
   })
 
-  it('POO-327: 角落形态（projectCornerHomeHost=panel）下顺序 = 返回对话箭头 → 返回首页 → 会话列表开关', () => {
-    projectCornerHomeHost = 'panel'
+  it('POO-393 U2: 起始簇顺序 = 返回对话箭头 → 会话列表开关（角钮已退役）', () => {
     isSessionListOverlayMode = true
     isSessionListOverlayOpen = false
     renderChatPage(PROJECT_SESSION.id)
@@ -758,7 +744,7 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
 
     const cluster = (screen.getByTestId('pc-back-to-chat').parentElement) as HTMLElement
     expect(Array.from(cluster.children).map(child => (child as HTMLElement).getAttribute('data-testid')))
-      .toEqual(['pc-back-to-chat', 'project-home-button', 'chat-session-list-toggle'])
+      .toEqual(['pc-back-to-chat', 'chat-session-list-toggle'])
   })
 
   it('POO-327: compact 态不渲染返回箭头', () => {

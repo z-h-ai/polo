@@ -833,10 +833,9 @@ describe('ProjectSkillDetailPage — frameless project tab leftmost surface (POO
     await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'owner' })
 
     await waitFor(() => expect(screen.getByTestId('project-skill-detail-back')).toBeTruthy())
-    // The overlay covers the panel header, so the bar must declare itself the
-    // drag region; a control inside it that does not opt out is unreachable by
-    // a real mouse click on macOS (keyboard focus + Enter still worked).
-    expect(topBarOf().classList.contains('titlebar-drag-region')).toBe(true)
+    // POO-393 U1: the bar sits BELOW the permanent TopBar — ordinary chrome,
+    // never a window drag region; the controls keep their no-drag opt-outs.
+    expect(topBarOf().classList.contains('titlebar-drag-region')).toBe(false)
     expect(screen.getByTestId('project-skill-detail-back').classList.contains('titlebar-no-drag')).toBe(true)
     expect(screen.getByTestId('project-skill-detail-history').classList.contains('titlebar-no-drag')).toBe(true)
   })

@@ -89,7 +89,6 @@ export const SPACE_SELECTORS = {
   composer: '[contenteditable="true"]',
   send: 'button[type="submit"][aria-label="发送消息"]',
   homeTab: '[data-testid="topbar-home-tab"]',
-  projectHomeButton: '[data-testid="project-home-button"]',
   projectCard: (projectId: string) => `[data-testid="home-project-card"][data-product-space-id="${projectId}"]`,
   accountMenu: '[data-testid="topbar-account"]',
   spaceSwitcher: '[data-testid="product-space-switcher"]',
@@ -1435,10 +1434,9 @@ export async function collectEnvFailureEvidence(opts: {
 
 // ------------------------------------------------------------------ 首页导航与读数
 
-/** 回首页并等「我的应用」分区落位（项目页签走角落返回首页，普通页签走顶栏首页）。 */
+/** 回首页并等「我的应用」分区落位（POO-393 U1 起顶栏常驻，一律走顶栏首页页签）。 */
 export async function goHome(main: CdpSession, timeoutMs = 45_000): Promise<void> {
-  const cornerHome = await evaluate<boolean>(main, `Boolean(document.querySelector(${JSON.stringify(SPACE_SELECTORS.projectHomeButton)}))`).catch(() => false)
-  const selector = cornerHome ? SPACE_SELECTORS.projectHomeButton : SPACE_SELECTORS.homeTab
+  const selector = SPACE_SELECTORS.homeTab
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await clickSelector(main, selector, 15_000)

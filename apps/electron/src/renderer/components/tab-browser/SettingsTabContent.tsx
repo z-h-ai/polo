@@ -1,32 +1,38 @@
 /**
- * GlobalSettingsSurface (POO-125) — the shell-level surface for the Polo-scope
- * (client-shell) settings pages.
+ * SettingsTabContent (POO-392) — the body of the singleton settings tab
+ * (「设置」), the former TabShell-level GlobalSettingsSurface remounted as an
+ * ordinary tab surface.
  *
- * The top-right account-menu Settings entry is a GLOBAL entry: it must not
- * activate the Polo assistant tab or touch the assistant's route, and it must
- * always be leftable. TabShell mounts this surface over the current tab's
- * content (the tab keeps its state underneath) and hands back on the explicit
- * 返回 action — the assistant view is exactly where the user left it.
+ * The selected Polo-scope category lives in `settingsTabSubpageAtom`, so the
+ * tab state is just the atom + the tab's presence in the strip: switching
+ * away and back keeps the category, and opening again focuses the existing
+ * tab. There is no 返回-to-previous-tab action — focus moves through the
+ * normal tab strip (⌘, with the tab active is the toggle that hands the
+ * previous tab back).
  *
  * Layout mirrors the in-tab two-column settings surface (navigator + details)
  * and reuses the same production components: SettingsNavigator renders the
  * Polo scope (derived from the selected subpage via settings-registry), and
  * the details column renders the registry page component. Below the 768px
- * compact line the surface drills list → details in a single column, like the
+ * compact line the tab drills list → details in a single column, like the
  * assistant's compact settings.
  */
 
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue, useStore } from 'jotai'
 import { ArrowLeft } from 'lucide-react'
-import { Panel } from '@/components/app-shell/Panel'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { RADIUS_INNER } from '@/components/app-shell/panel-constants'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import SettingsNavigator from '@/pages/settings/SettingsNavigator'
 import { getSettingsPageComponent } from '@/pages/settings/settings-pages'
 import { resolveRenderableSettingsSubpage } from '../../../shared/menu-schema'
-import { getSettingsPage, type SettingsSubpage } from '../../../shared/settings-registry'
+import { getSettingsPage, getSettingsPageScope, type SettingsSubpage } from '../../../shared/settings-registry'
+import { navigate, routes } from '@/lib/navigate'
+import { committedSpaceKindAtom, settingsTabSubpageAtom } from '@/atoms/tab-browser'
+import { POLO_APP_DEFINITION } from '../../../shared/tab-browser-types'
+import { useTabShell } from '@/context/TabShellContext'
 import { EscapeInterruptProvider } from '@/context/EscapeInterruptContext'
 
 /** Same compact line the assistant shell uses (AppShell MOBILE_THRESHOLD). */
@@ -49,33 +55,30 @@ function useCompactSettingsViewport(): boolean {
   return compact
 }
 
-interface GlobalSettingsSurfaceProps {
-  /** Selected Polo-scope subpage (already defaulted by TabShell). */
-  subpage: SettingsSubpage
-  /** Navigator row click. Assistant-scope rows are handed off by TabShell. */
-  onSelectSubpage: (subpage: SettingsSubpage) => void
-  /** Explicit exit — hands the previous tab surface back unchanged. */
-  onClose: () => void
-}
-
 /**
- * TabShell mounts this surface OUTSIDE the AppShell subtree, so nothing the
- * AppShell provides internally reaches it. POO-258: the appearance page's
+ * Mounted inside the TabContent subtree. POO-258: the appearance page's
  * tool-icons section mounts an EditPopover once tool-icons.json resolves, and
- * EditPopover calls useEscapeInterrupt() during render — without the provider
- * that threw straight to the root Sentry boundary ("出了点问题") on every open
- * of 外观. Same shape as AppShell: provider here, content in the inner component.
+ * EditPopover calls useEscapeInterrupt() during render — keep the provider
+ * wrapper (the old floating surface carried it for the same reason; the
+ * TabContent subtree does not inherit one).
  */
-export function GlobalSettingsSurface(props: GlobalSettingsSurfaceProps) {
+export function SettingsTabContent() {
   return (
     <EscapeInterruptProvider>
-      <GlobalSettingsSurfaceContent {...props} />
+      <SettingsTabContentInner />
     </EscapeInterruptProvider>
   )
 }
 
-function GlobalSettingsSurfaceContent({ subpage, onSelectSubpage, onClose }: GlobalSettingsSurfaceProps) {
+function SettingsTabContentInner() {
   const { t } = useTranslation()
+  const store = useStore()
+  const { openApp } = useTabShell()
+  // POO-205 C4, POO-269 D9: in a committed space the assistant shortcut row
+  // is filtered from the navigator — a hand-off click here is defensively
+  // ignored (the row cannot exist).
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const subpage = useAtomValue(settingsTabSubpageAtom)
   const isCompact = useCompactSettingsViewport()
   // Compact drills straight into the landing subpage; desktop shows both columns.
   const [drilled, setDrilled] = useState(isCompact)
@@ -85,16 +88,18 @@ function GlobalSettingsSurfaceContent({ subpage, onSelectSubpage, onClose }: Glo
   const page = resolveRenderableSettingsSubpage(subpage)
   const SettingsPageComponent = getSettingsPageComponent(page)
 
-  const handleBack = () => {
-    if (isCompact && drilled) {
-      setDrilled(false)
+  const handleSelect = (next: SettingsSubpage) => {
+    // POO-103: assistant-scope categories live in the assistant tab (their
+    // pages consume workspace-scoped providers) — hand off instead of pointing
+    // the settings tab at them. The settings tab stays open behind the
+    // assistant surface.
+    if (getSettingsPageScope(next) === 'assistant') {
+      if (committedSpaceKind !== null) return
+      openApp(POLO_APP_DEFINITION)
+      navigate(routes.view.settings(next))
       return
     }
-    onClose()
-  }
-
-  const handleSelect = (next: SettingsSubpage) => {
-    onSelectSubpage(next)
+    store.set(settingsTabSubpageAtom, next)
     if (isCompact) setDrilled(true)
   }
 
@@ -102,12 +107,16 @@ function GlobalSettingsSurfaceContent({ subpage, onSelectSubpage, onClose }: Glo
     <PanelHeader
       title={(isCompact && drilled) ? t(getSettingsPage(page).labelKey) : t('sidebar.settings')}
       leadingAction={
-        <HeaderIconButton
-          icon={<ArrowLeft className="h-4 w-4" />}
-          tooltip={t('common.back')}
-          data-testid="global-settings-back"
-          onClick={handleBack}
-        />
+        // Compact drill-back only: the tab itself is left through the strip,
+        // never through a header arrow.
+        (isCompact && drilled) ? (
+          <HeaderIconButton
+            icon={<ArrowLeft className="h-4 w-4" />}
+            tooltip={t('common.back')}
+            data-testid="settings-tab-back"
+            onClick={() => setDrilled(false)}
+          />
+        ) : undefined
       }
     />
   )
@@ -116,12 +125,8 @@ function GlobalSettingsSurfaceContent({ subpage, onSelectSubpage, onClose }: Glo
   if (isCompact) {
     return (
       <div
-        data-testid="global-settings-surface"
-        className="absolute inset-x-0 bottom-0 z-panel flex min-h-0 flex-col bg-background"
-        style={{
-          // POO-221 D9: follows the 32px focus strip when the bar is hidden
-          top: 'var(--content-top-offset)',
-        }}
+        data-testid="settings-tab-surface"
+        className="flex h-full min-h-0 flex-col bg-background"
       >
         {header}
         <div className="min-h-0 flex-1">
@@ -137,27 +142,10 @@ function GlobalSettingsSurfaceContent({ subpage, onSelectSubpage, onClose }: Glo
 
   // Desktop: navigator column + details panel, same panel materials as the
   // in-tab surface (POO-105 list/reading surfaces, interior corner radius).
-  //
-  // POO-153: this surface mounts as a SIBLING after TabContent but carries no
-  // z-index of its own, so it only covered tab bodies by DOM paint order. Tab
-  // surfaces that create their own stacking level (the Polo assistant's
-  // `relative z-panel` panel columns) then painted ABOVE the open settings
-  // surface — the two UIs rendered on top of each other. Pin the surface to
-  // the same panel level: with an equal z-index the later DOM order (TabShell
-  // renders it after TabContent) wins, over every tab, TopBar geometry is
-  // untouched (the surface starts below the bar), and dropdowns (z-dropdown)
-  // still sit above. The root also paints an opaque background so the layout
-  // gutters and the panels' rounded corners never show the tab body through
-  // (review feedback: same-level stacking alone still lets content bleed
-  // through the 6px gutters).
   return (
     <div
-      data-testid="global-settings-surface"
-      className="absolute inset-x-0 bottom-0 z-panel flex min-h-0 gap-[6px] bg-background px-[6px] pb-[6px]"
-      style={{
-        // POO-221 D9: follows the 32px focus strip when the bar is hidden
-        top: 'var(--content-top-offset)',
-      }}
+      data-testid="settings-tab-surface"
+      className="flex h-full min-h-0 gap-[6px] bg-background px-[6px] pb-[6px]"
     >
       <div
         data-panel-role="navigator"

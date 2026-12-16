@@ -99,7 +99,7 @@ const fixtureContext = {
   activeWorkspaceId: WORKSPACE,
   workspaces: [{ id: WORKSPACE, name: 'ws-a', remoteServer: null }],
   isCompactMode: false,
-  isFramelessProjectTab: false,
+  isProjectTab: false,
 } as unknown as AppShellContextType
 
 /** U5 fixture canvas app — must match main.ts's laid-out bundle exactly; the

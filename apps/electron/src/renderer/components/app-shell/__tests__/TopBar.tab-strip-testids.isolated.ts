@@ -74,7 +74,7 @@ mock.module('@/context/TabShellContext', () => ({
 
 const navigateMock = mock(() => {})
 const { routes } = await import('../../../../shared/routes')
-mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate' }))
+mock.module('@/lib/navigate', () => ({ navigate: navigateMock, routes, NAVIGATE_EVENT: 'polo-ai-navigate', TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated' }))
 
 mock.module('@/components/app-menu/WorkbenchAccountMenu', () => ({
   WorkbenchAccountMenu: () => createElement('div', { 'data-testid': 'topbar-account-menu' }),

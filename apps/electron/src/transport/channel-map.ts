@@ -133,6 +133,8 @@ export const CHANNEL_MAP = {
 
   // Menu event listeners
   onMenuNewChat: listener(RPC_CHANNELS.menu.NEW_CHAT),
+  // POO-392 U4: native Close Tab leaf (mac) → renderer closes the active tab
+  onMenuCloseTab: listener(RPC_CHANNELS.menu.CLOSE_TAB),
   onMenuOpenSettings: listener(RPC_CHANNELS.menu.OPEN_SETTINGS),
   onMenuKeyboardShortcuts: listener(RPC_CHANNELS.menu.KEYBOARD_SHORTCUTS),
   onMenuToggleSessionList: listener(RPC_CHANNELS.menu.TOGGLE_SESSION_LIST),

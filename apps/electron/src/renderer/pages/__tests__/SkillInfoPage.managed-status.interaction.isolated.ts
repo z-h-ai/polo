@@ -57,6 +57,7 @@ mock.module('@/context/AppShellContext', () => ({
   useActiveWorkspace: () => ({ id: 'workspace-one', remoteServer: false }),
 }))
 mock.module('@/lib/navigate', () => ({
+  TAB_REACTIVATED_EVENT: 'polo-ai-tab-reactivated',
   navigate: mock(() => {}),
   routes: { view: { skills: () => '/skills' } },
 }))

@@ -2602,7 +2602,7 @@ export function turnFailed(reading: ThreadReading, opts: TurnFailureContext = {}
 
 // ------------------------------------------------------------------ 导航（项目、新会话、设置、首页）
 
-/** 等主页就绪并点项目卡片，等会话区出现。项目页签里先点角落「返回首页」，设置面盖住时先收起。 */
+/** 等主页就绪并点项目卡片，等会话区出现。设置面盖住时先收起，再经顶栏首页页签回首页。 */
 export async function enterProject(main: CdpSession, projectId: string, timeoutMs = 60_000): Promise<void> {
   const cardClickable = `(() => {
     const card = document.querySelector(${JSON.stringify(SELECTORS.projectCard(projectId))})
@@ -2616,10 +2616,8 @@ export async function enterProject(main: CdpSession, projectId: string, timeoutM
     const ready = await evaluate<boolean>(main, cardClickable).catch(() => false)
     if (ready) break
     await closeSettings(main)
-    // 项目页签没有顶栏首页页签（frameless），用角落「返回首页」；首页/普通页签用顶栏首页。
-    const cornerHome = await evaluate<boolean>(main, `Boolean(document.querySelector('[data-testid="project-home-button"]'))`).catch(() => false)
-    if (cornerHome) await clickSelector(main, '[data-testid="project-home-button"]', 10_000).catch(() => undefined)
-    else await clickSelector(main, SELECTORS.homeTab, 10_000).catch(() => undefined)
+    // POO-393 U1: 顶栏常驻（项目页签也有标签条），一律走顶栏 Home 页签回首页。
+    await clickSelector(main, SELECTORS.homeTab, 10_000).catch(() => undefined)
     await sleep(1800)
   }
   await waitFor(main, '主页就绪（项目卡片可点）', timeoutMs, cardClickable)
@@ -2832,12 +2830,10 @@ export async function setToggle(main: CdpSession, labelMatcherSource: string, wa
   return { row, flipped }
 }
 
-/** 回首页（M5：先收起可能开着的设置面；项目页签没有顶栏，先点角落「返回首页」，普通页签用顶栏首页页签）。 */
+/** 回首页（M5：先收起可能开着的设置面；POO-393 U1 起顶栏常驻，一律走顶栏首页页签）。 */
 export async function openHome(main: CdpSession, timeoutMs = 30_000): Promise<void> {
   await closeSettings(main)
-  const cornerHome = await evaluate<boolean>(main, `Boolean(document.querySelector('[data-testid="project-home-button"]'))`).catch(() => false)
-  if (cornerHome) await clickSelector(main, '[data-testid="project-home-button"]', 15_000).catch(() => undefined)
-  else await clickSelector(main, SELECTORS.homeTab, 15_000)
+  await clickSelector(main, SELECTORS.homeTab, 15_000)
   // 改名后界面的应用分区标题（home-apps-title=「空间应用」）；顺带接受「我的应用」分区。
   await waitFor(main, '首页分区出现', timeoutMs, `Boolean(document.querySelector(${JSON.stringify(SELECTORS.homeAppsTitle)}) || document.querySelector(${JSON.stringify(SELECTORS.homeMyApps)}))`)
   await sleep(800)

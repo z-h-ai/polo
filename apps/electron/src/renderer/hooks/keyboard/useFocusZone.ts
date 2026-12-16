@@ -29,7 +29,8 @@ interface UseFocusZoneReturn {
 
 /**
  * Hook for registering a component as a focus zone.
- * Zones can be navigated between using Tab/Shift+Tab or Cmd+1/2/3.
+ * Zones can be navigated between using Tab/Shift+Tab or Ctrl+1/2/3
+ * (the ⌃1/⌃2/⌃3 zone-focus bindings on macOS).
  */
 export function useFocusZone({
   zoneId,

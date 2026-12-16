@@ -119,6 +119,7 @@ beforeEach(async () => {
     value: {
       getTabBrowserApps: async () => [],
       onDeepLinkNavigate: () => () => {},
+      onMenuCloseTab: () => () => {},
       isDebugMode: async () => false,
     },
   })

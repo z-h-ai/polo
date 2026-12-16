@@ -937,19 +937,8 @@ export async function activateTopTabById(main: CdpSession, tabId: string, timeou
   await clickSelector(main, topTabSelectorById(tabId), timeoutMs)
 }
 
-/**
- * 回首页的路径选择（纯函数，单测覆盖）：顶栏在（或项目头部也没有「返回首页」按钮）
- * → 直接点顶栏首页页签；顶栏不在且项目头部有「返回首页」→ 先点它离开项目再回首页。
- * 背景：活跃顶层页签是「项目」时顶栏整个不渲染（POO-249 免顶栏设计，不是缺陷），
- * openHome 点顶栏首页页签必超时。两者都没有时仍走顶栏路径——让 openHome 自己
- * 超时报错，错误信息里带得点上下文。
- */
-export type HomeNavPlan = 'topbar-home-tab' | 'leave-project-then-topbar'
-
-export function planHomeNavigation(reading: { topbar: boolean; homeButton: boolean }): HomeNavPlan {
-  return reading.topbar || !reading.homeButton ? 'topbar-home-tab' : 'leave-project-then-topbar'
-}
-
+// POO-393 U1：回首页路径收敛为顶栏首页页签一条（顶栏常驻，项目页签也有标签条），
+// 免顶栏时代的 planHomeNavigation 分流函数随之退役。
 /**
  * 「保存到本机」的成功证据，三者任一成立即通过：
  * 1. 出现成功提示（本流程成功时不弹提示，这条只是兜底）；

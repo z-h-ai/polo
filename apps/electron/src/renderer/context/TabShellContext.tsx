@@ -11,22 +11,26 @@ import {
   openTabsAtom,
   reorderTabsAtom,
   setInstalledAppsAtom,
+  settingsTabSubpageAtom,
   updateProjectTabSnapshotAtom,
   updateTabInfoAtom,
   visibleTabsAtom,
 } from '@/atoms/tab-browser'
 import { KEYS, get as getLocalStorage, set as setLocalStorage } from '@/lib/local-storage'
+import { DEFAULT_SETTINGS_SUBPAGE } from '../../shared/settings-registry'
 import {
   BUILTIN_APP_IDS,
   HOME_TAB_ID,
   PAYMENT_CENTER_TAB_ID,
   POLO_TAB,
   POLO_TAB_ID,
+  SETTINGS_TAB_ID,
   normalizeInstalledApps,
   type AppDefinition,
   type TabInstance,
 } from '../../shared/tab-browser-types'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
+import { useOptionalClientPage } from '@/context/ClientPageContext'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { ProductSpaceAppLaunchBridge } from '@/components/tab-browser/ProductSpaceAppLaunchBridge'
 import { GenUiAppPinBridge } from '@/components/tab-browser/GenUiAppPinBridge'
@@ -43,6 +47,7 @@ import {
   subscribeProjectDirectory,
 } from '@/components/projects/projects-bus'
 import { closeProjectTabForLostProject } from '@/components/projects/reconcile'
+import { TAB_REACTIVATED_EVENT } from '@/lib/navigate'
 
 export interface WebAppNavigationControls {
   canGoBack: boolean
@@ -91,6 +96,24 @@ interface TabShellContextValue {
   adminConsolePartitionScope?: { accountId: string; enterprise: string; creator: string } | null
   activateHome: () => void
   activateTab: (tabId: string) => void
+  /**
+   * POO-392 U3: re-invoking the ALREADY-ACTIVE tab returns it to its own
+   * starting point. Call ONLY for the current tab (the callers — TopBar's
+   * strip and TabShell's ⌘-digit / ⌘⇧[ ] handlers — both guard on
+   * `tabId === activeTabId`; a foreign id here is a plain activation no-op
+   * per-type):
+   * - `home`    → truncate the ClientPage route stack back to its home root
+   *               (navigate({kind:'home'}) — the stack is reset, not popped);
+   * - `settings`→ the subpage atom resets to the default category;
+   * - `project` → the tab's own workspace broadcasts
+   *               TAB_REACTIVATED_EVENT (`polo-ai-tab-reactivated`, detail
+   *               `{ tabId }`) — the
+   *               project surface owns its own "back to start" reaction (a
+   *               later card wires the listener; this contract (event name +
+   *               detail) is frozen here);
+   * - `webapp`  → no-op (a webapp's "start" lives inside the webview).
+   */
+  reactivateTab: (tabId: string) => void
   openApp: (app: AppDefinition) => void
   /** Install (or update) an app in the launcher and persist it. */
   installApp: (app: AppDefinition) => Promise<void>
@@ -153,11 +176,20 @@ function isRestorableTab(tab: TabInstance): boolean {
   return tab.adminConsole?.kind !== 'create-enterprise'
 }
 
-function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance[] {
+/**
+ * POO-392: snapshot → restored strip. Exported pure so the settings-tab drop
+ * rule below is unit-testable without mounting the provider.
+ */
+export function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance[] {
   const appIds = new Set(apps.map((app) => app.id))
   // POO-205: the retired KB tab type fails the `webapp` check and
   // is silently dropped, so legacy persisted snapshots never restore it.
   const restored = rawTabs.filter((tab) => {
+    // POO-392: the settings tab is a single-instance, non-persisted tab —
+    // a legacy snapshot (or a hand-edited localStorage) must never resurrect
+    // it. Both the type and the constant id are matched so a pre-POO-392
+    // snapshot that carried either shape is dropped.
+    if (tab.type === 'settings' || tab.id === SETTINGS_TAB_ID) return false
     if (tab.id === POLO_TAB_ID || tab.type === 'polo') return true
     // POO-205 §10: project tabs persist (title refreshes from the projects
     // list when the user re-enters; a stale title for a DELETED project is
@@ -196,6 +228,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
   const activateTabWrite = useSetAtom(activateTabAtom)
   const reorderTabsWrite = useSetAtom(reorderTabsAtom)
   const updateTabInfo = useSetAtom(updateTabInfoAtom)
+  const setSettingsTabSubpage = useSetAtom(settingsTabSubpageAtom)
   const [isReady, setIsReady] = useState(false)
   const [webAppNavigation, setWebAppNavigation] = useState<Record<string, WebAppNavigationControls>>({})
   const hydratedRef = useRef(false)
@@ -280,6 +313,11 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
       const tabs = restoreTabs(rawTabs, apps)
       setInstalledApps(apps)
       setOpenTabs(tabs)
+      // POO-392 复查 A4: the settings category is session state of ONE scope —
+      // a fresh hydrate (account/ProductSpace remount) resets it to the
+      // default, so the new scope never inherits the previous scope's
+      // category. Matches restoreTabs dropping the settings tab itself.
+      setSettingsTabSubpage(DEFAULT_SETTINGS_SUBPAGE)
       setActiveTabId(HOME_TAB_ID)
       hydratedRef.current = true
       setIsReady(true)
@@ -289,7 +327,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     return () => {
       cancelled = true
     }
-  }, [isProductSpaceWindow, setActiveTabId, setInstalledApps, setOpenTabs, storageScope])
+  }, [isProductSpaceWindow, setActiveTabId, setInstalledApps, setOpenTabs, setSettingsTabSubpage, storageScope])
 
   useEffect(() => {
     if (!hydratedRef.current) return
@@ -301,6 +339,10 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
           // POO-326 U5 (rule 11): the create-enterprise console tab is never
           // written — any failure mid-write can never park it on disk.
           .filter(isRestorableTab)
+          // POO-392: the settings tab is a single-instance, non-persisted tab
+          // (its whole state is the settingsTabSubpageAtom) — it is never
+          // written, so a restart always lands without it.
+          .filter(tab => tab.type !== 'settings')
           .map(stripEmbeddedTabEphemeralState),
         storageScope,
       )
@@ -373,6 +415,53 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     })
   }, [])
 
+  // POO-392 U3: the ClientPage navigate is read through a ref so the shell's
+  // memoized context value never depends on the client-page VALUE (which
+  // changes on every home-route navigation and would re-render every context
+  // consumer). Provider order guarantees the context exists here
+  // (ClientPageProvider wraps TabShellProvider in App.tsx); isolated test
+  // mounts without it degrade to null → no truncation.
+  const clientPage = useOptionalClientPage()
+  const clientPageNavigateRef = useRef(clientPage?.navigate ?? null)
+  // POO-392 fix2 (C2): the ref used to be synced during RENDER (a render-phase
+  // side effect); it now syncs in an effect so the mutation stays after commit.
+  useEffect(() => {
+    clientPageNavigateRef.current = clientPage?.navigate ?? null
+  })
+
+  /**
+   * POO-392 U3: see the interface contract above. Plain `activateTab` for any
+   * id this function has no reactivate semantics for (defensive — the
+   * callers only ever pass the current tab).
+   */
+  const reactivateTab = useCallback((tabId: string) => {
+    if (tabId === HOME_TAB_ID) {
+      activateTabWrite(HOME_TAB_ID)
+      // navigate({kind:'home'}) truncates the route stack to its root — the
+      // tab's own starting point — and is a no-op when already at the root.
+      clientPageNavigateRef.current?.({ kind: 'home' })
+      return
+    }
+    const tabType = openTabs.find((tab) => tab.id === tabId)?.type
+    if (tabType === 'settings') {
+      activateTabWrite(tabId)
+      setSettingsTabSubpage(DEFAULT_SETTINGS_SUBPAGE)
+      return
+    }
+    if (tabType === 'project') {
+      activateTabWrite(tabId)
+      // Contract (frozen, consumed by a later card): the project workspace
+      // listens on TAB_REACTIVATED_EVENT and returns its own surface to
+      // its starting point. The tab id rides the detail so a multi-project
+      // listener can ignore foreign reactivations.
+      window.dispatchEvent(new CustomEvent(TAB_REACTIVATED_EVENT, { detail: { tabId } }))
+      return
+    }
+    // `webapp` (and anything unknown): a webapp's starting point lives inside
+    // the webview — re-clicking its tab is just an activation.
+    activateTabWrite(tabId)
+  }, [activateTabWrite, openTabs, setSettingsTabSubpage])
+
   // Generation-bound runtime tabs never surface during a context transition,
   // even before passive hydration or while a late start is settling.
   const tabIsCurrent = (tab: TabInstance) => !tab.productSpaceApp || Boolean(liveProductSpace
@@ -418,8 +507,18 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     webAppPartition,
     paymentCenterPartition,
     adminConsolePartitionScope,
-    activateHome: () => activateTabWrite(HOME_TAB_ID),
+    activateHome: () => {
+      // POO-392 U3: activating Home is ALSO a return to Home's starting
+      // point — the ClientPage route stack truncates back to its root, so
+      // ⌘1 / ⌘⇧[ ] and the TopBar home-tab click all land on the same
+      // "home from the top" surface a click on the already-active Home tab
+      // gives. (POO-393 U2: the POO-301 project corner 返回首页 button that
+      // once rode this list is retired.)
+      activateTabWrite(HOME_TAB_ID)
+      clientPageNavigateRef.current?.({ kind: 'home' })
+    },
     activateTab: activateTabWrite,
+    reactivateTab,
     openApp: openAppTab,
     installApp,
     closeTab,
@@ -445,6 +544,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     activeTabId,
     activeWebAppNavigation,
     activateTabWrite,
+    reactivateTab,
     closeTab,
     installApp,
     registerProductSpaceTabClose,

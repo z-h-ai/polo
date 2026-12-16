@@ -13,7 +13,7 @@ import { describe, expect, it } from 'bun:test'
 // which the MobileWebUIFrame phone frame carries permanently. These
 // assertions read the real sources so a regression fails in CI instead of
 // only in a visual pass (same raw-source contract pattern as
-// AppShell.frameless-top-inset.test.ts).
+// reduced-motion.test.ts / global-focus-styles.test.ts).
 
 const appShellTsx = (await import('../AppShell.tsx?raw')).default
 const indexCss = (await import('../../../index.css?raw')).default

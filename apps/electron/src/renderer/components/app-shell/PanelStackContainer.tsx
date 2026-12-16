@@ -31,7 +31,6 @@ import { parseRouteToNavigationState } from '../../../shared/route-parser'
 import { isDetailNavState } from '@/lib/nav-helpers'
 import { OVERLAY_SELECTORS } from '@/lib/overlay-detection'
 import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
-import { StoplightProvider } from '@/context/StoplightContext'
 import { PanelSlot } from './PanelSlot'
 import { PanelResizeSash } from './PanelResizeSash'
 import { CompactPanelTransition } from './CompactPanelTransition'
@@ -76,13 +75,6 @@ interface PanelStackContainerProps {
   navigatorWidth: number
   isSidebarAndNavigatorHidden: boolean
   /**
-   * POO-249 PROJ-UI-01: frameless desktop project tab with NO leftmost
-   * navigation column — the FIRST content panel (index 0) is then the
-   * leftmost visible column and clears the macOS traffic lights via its own
-   * StoplightProvider. Later panels never compensate (never double-pad).
-   */
-  firstPanelCompensateForStoplight?: boolean
-  /**
    * POO-253 v2: when non-empty, renders a full-cover layer over the CONTENT
    * PANEL AREA only (sidebar and navigator stay visible; the chat panel
    * underneath stays mounted). Both the desktop and the compact branches
@@ -99,8 +91,6 @@ interface PanelStackContainerProps {
   isRightSidebarVisible?: boolean
   /** Compact mode: single-panel, list/content toggle (mobile or narrow window) */
   isCompact?: boolean
-  /** POO-249 M3-A: compact frameless project tab (no TopBar above). */
-  isFramelessCompact?: boolean
   isResizing?: boolean
   /** POO-249 PROJ-UI-09: collapsed or small-desktop auto — the session list floats as an overlay instead of occupying a column. */
   navigatorAsOverlay?: boolean
@@ -127,12 +117,10 @@ export function PanelStackContainer({
   navigatorSlot,
   navigatorWidth,
   isSidebarAndNavigatorHidden,
-  firstPanelCompensateForStoplight = false,
   contentOverlay,
   forceNavigatorVisible = false,
   isRightSidebarVisible,
   isCompact = false,
-  isFramelessCompact = false,
   isResizing,
   navigatorAsOverlay = false,
   navigatorOverlayOpen = false,
@@ -161,18 +149,11 @@ export function PanelStackContainer({
   // 'hidden') IS the navigator, and 返回技能列表 must land on the LIST,
   // not on the chat that happened to sit under the skills view.
   const isContentOverlayActive = contentOverlay != null && contentOverlay !== false
-  // POO-268: the overlay is the LEFTMOST visible surface exactly when the
-  // first content panel is (frameless project tab, no sidebar / session-list
-  // column) — it must then clear the macOS traffic lights like the panel
-  // under it does (StoplightProvider → PanelHeader / skills top bars). The
-  // overlay is NOT inside that panel's provider, so it carries its own;
-  // otherwise its top-left 「返回对话」 sits under the native stoplight
-  // buttons (x 18..78, y 17..29): no hover, no click — keyboard only.
-  const contentOverlayNode = isContentOverlayActive ? (
-    <StoplightProvider value={firstPanelCompensateForStoplight ?? false}>
-      {contentOverlay}
-    </StoplightProvider>
-  ) : null
+  // POO-393 U1: the POO-268 frameless stoplight wrapper around the overlay is
+  // retired — the permanent TopBar owns the macOS traffic lights again, so
+  // the skills/prompts overlay top bars never sit in the lights' lane (the
+  // focused-window path inside MainContentPanel is untouched).
+  const contentOverlayNode = isContentOverlayActive ? contentOverlay : null
   const focusedNavState = focusedRoute ? parseRouteToNavigationState(focusedRoute) : null
   const isDetailFocused = isDetailNavState(focusedNavState)
   const hasSelectedContent = (isCompact && isDetailFocused && !forceNavigatorVisible) || isContentOverlayActive
@@ -367,7 +348,7 @@ export function PanelStackContainer({
           marginBlock: -PANEL_STACK_VERTICAL_OVERFLOW,
           marginBottom: -6,
           paddingBottom: 6,
-          '--compact-panel-stack-top': `${isFramelessCompact ? PANEL_STACK_VERTICAL_OVERFLOW : PANEL_STACK_VERTICAL_OVERFLOW + COMPACT_PANEL_TOP_GAP}px`,
+          '--compact-panel-stack-top': `${PANEL_STACK_VERTICAL_OVERFLOW + COMPACT_PANEL_TOP_GAP}px`,
         } as React.CSSProperties}
       >
         {/* Navigator slot — full width, slides left to -30% when detail focused. */}
@@ -383,10 +364,11 @@ export function PanelStackContainer({
               )}
               style={{
                 // Compact mode runs flush to the viewport floor — no rounded bottom.
-                // Frameless compact also sits flush at y=0 (no TopBar above).
-                borderTopLeftRadius: isFramelessCompact ? 0 : RADIUS_INNER,
+                // POO-393 U1: the frameless flush-top override is retired with
+                // the frameless workspace (the TopBar is permanent again).
+                borderTopLeftRadius: RADIUS_INNER,
                 borderBottomLeftRadius: 0,
-                borderTopRightRadius: isFramelessCompact ? 0 : RADIUS_INNER,
+                borderTopRightRadius: RADIUS_INNER,
                 borderBottomRightRadius: 0,
               }}
             >
@@ -406,12 +388,10 @@ export function PanelStackContainer({
                   isOnly={true}
                   isFocusedPanel={true}
                   isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
-                  compensateForStoplight={firstPanelCompensateForStoplight}
                   isAtLeftEdge={isLeftEdge}
                   isAtRightEdge={!isRightSidebarVisible}
                   proportion={focusedEntry.proportion}
                   isCompact={true}
-                  isFramelessCompact={isFramelessCompact}
                 />
               </div>
               {/* POO-253 v2: skills detail/review/empty overlay — the chat
@@ -489,8 +469,9 @@ export function PanelStackContainer({
         <motion.div
           data-panel-role="navigator"
           // POO-221 D7: marks the DESKTOP session-list column for the material
-          // scope rule in index.css (compact branch and GlobalSettingsSurface
-          // carry the role without this attribute).
+          // scope rule in index.css (the compact branch and the POO-392
+          // settings tab's own navigator carry the role without this
+          // attribute).
           // POO-221 R7: only while the column actually shows — the collapsed
           // column (width 0) must drop the marker or the border-box 1px
           // border-right keeps a residual navigator width (measured 1px).
@@ -536,9 +517,6 @@ export function PanelStackContainer({
                   isOnly={visiblePanels.length === 1}
                   isFocusedPanel={isMultiPanel ? entry.id === focusedPanelId : true}
                   isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
-                  // POO-249 PROJ-UI-01: strictly the FIRST panel compensates — a
-                  // second panel never touches the window's left edge.
-                  compensateForStoplight={index === 0 ? firstPanelCompensateForStoplight : false}
                   isAtLeftEdge={index === 0 && isLeftEdge}
                   isAtRightEdge={index === visiblePanels.length - 1 && !isRightSidebarVisible}
                   proportion={entry.proportion}

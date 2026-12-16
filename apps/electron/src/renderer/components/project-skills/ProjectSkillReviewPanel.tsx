@@ -48,8 +48,10 @@ export function ProjectSkillReviewPanel({
   className,
 }: ProjectSkillReviewPanelProps) {
   const { t } = useTranslation()
-  // POO-268: leftmost surface on the frameless project tab → the top bar
-  // clears the macOS traffic lights (see ProjectSkillsEmptyState).
+  // POO-393 review: this overlay mounts OUTSIDE the only StoplightProvider
+  // (MainContentPanel's), so the hook always reads `false` and the top bar's
+  // traffic-light padding branch below is unreachable — kept as a defensive
+  // leftover (POO-268's frameless reading is retired).
   const compensateStoplight = useCompensateForStoplight()
 
   const [response, setResponse] = useState<ListProjectSkillProposalsResponse | null>(null)
@@ -153,10 +155,12 @@ export function ProjectSkillReviewPanel({
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
       {/* Top bar: 返回技能列表 / 待审核的修改.
-          POO-268: the bar is the window drag region (it covers the panel
-          header); the back button opts out so macOS does not swallow real clicks. */}
+          POO-393 U1: the permanent TopBar owns the window drag region now —
+          this bar overlays the panel header but is NOT a drag region; the
+          back button's titlebar-no-drag opt-out is an inert leftover kept
+          harmless. */}
       <div
-        className="titlebar-drag-region relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
+        className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
         style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
       >
         <div className="flex items-center gap-1">
