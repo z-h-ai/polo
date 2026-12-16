@@ -563,7 +563,7 @@ export class WindowManager {
     // srcdoc swap cancels the frame's own first about:srcdoc load with
     // net::ERR_ABORTED; treating that as a renderer failure reloaded the
     // whole app to Home. -3 = a superseded/aborted load, not a failure, in
-    // any frame. Precedent: phone-auth-challenge-window.ts (same filter).
+    // any frame. Same filter discipline as the guarded shutdown dialogs.
     window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return
       windowLog.warn('Failed to load renderer:', errorCode, errorDescription)

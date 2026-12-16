@@ -21,7 +21,6 @@ type CanvasPaneKeys = `canvasPane.${FunctionKeys<ElectronAPI['canvasPane']>}`
 type ApiToChannelMapKeys = Exclude<
   FunctionKeys<ElectronAPI>,
   | 'performOAuth'
-  | 'adminAcquirePhoneAuthChallenge' // preload opens the system challenge page and receives its loopback callback
   | 'getTransportConnectionState'
   | 'getRuntimeEnvironment'
   | 'onTransportConnectionStateChanged'
