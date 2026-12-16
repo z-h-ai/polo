@@ -24,7 +24,7 @@
 
 import { useRef, useEffect, useMemo, useCallback } from 'react'
 import { useAtomValue } from 'jotai'
-import { motion } from 'motion/react'
+import { motion, useReducedMotion } from 'motion/react'
 import { cn } from '@/lib/utils'
 import { panelStackAtom, focusedPanelIdAtom, focusedPanelRouteAtom } from '@/atoms/panel-stack'
 import { parseRouteToNavigationState } from '../../../shared/route-parser'
@@ -153,6 +153,9 @@ export function PanelStackContainer({
   const panelStack = useAtomValue(panelStackAtom)
   const focusedPanelId = useAtomValue(focusedPanelIdAtom)
   const focusedRoute = useAtomValue(focusedPanelRouteAtom)
+  // 复查 P3: the hover handle's inline opacity fade only transitions when
+  // motion is allowed (reduced-motion users get the instant flip).
+  const reduceMotion = useReducedMotion()
 
   const contentPanels = panelStack
 
@@ -329,6 +332,11 @@ export function PanelStackContainer({
       window.removeEventListener('mouseup', handleMouseUp)
       window.removeEventListener('blur', handleBlur)
       overlayDragCleanupRef.current = null
+      // 复查 P3: every drag END persists the width through the resize-end
+      // hook — mouseup, window blur, and the unmount/overlay-close cleanup
+      // (overlayDragCleanupRef) all funnel through finishDrag, so the last
+      // pointer-set width always lands in storage exactly once.
+      onNavigatorOverlayResizeEnd?.()
       onNavigatorOverlayDraggingChange?.(false)
     }
 
@@ -348,13 +356,11 @@ export function PanelStackContainer({
       if (ev.clientX !== startX) {
         onNavigatorOverlayWidthChange?.(computeOverlayWidth(ev.clientX))
       }
-      onNavigatorOverlayResizeEnd?.()
       finishDrag()
     }
 
     const handleBlur = () => {
       // Window lost focus mid-drag: persist what the pointer last set.
-      onNavigatorOverlayResizeEnd?.()
       finishDrag()
     }
 
@@ -640,7 +646,7 @@ export function PanelStackContainer({
               width: 3,
               opacity: navigatorOverlayOpen ? 0 : 1,
               pointerEvents: 'none',
-              transition: 'opacity 150ms ease-out',
+              transition: reduceMotion ? undefined : 'opacity 150ms ease-out',
             }}
           />
           <motion.div

@@ -111,16 +111,18 @@ interface RightSidebarPaneProps {
    */
   getLayoutRect: () => DOMRect | null
   /**
-   * POO-221 D8: conversation floor the pane must leave room for. AppShell passes
-   * a larger value on small desktops (left columns + 560px chat); defaults to
-   * the global MIN_CHAT_WIDTH elsewhere.
+   * POO-221 D8 + POO-398 复查 P2-3: conversation floor the pane must leave
+   * room for via its max-width clamp. AppShell resolves it from space
+   * (resolveRightPaneMinChatWidth): left columns + the GLOBAL 360px floor on
+   * roomy widths (the pane may grow until the conversation keeps 360), or
+   * left columns + the 560px yield trigger under pressure (the pane pins
+   * against its 240 floor — 「收窄」). Defaults to the global MIN_CHAT_WIDTH.
    */
   minChatWidth?: number
   /**
-   * FX3 (P3): the visible pane's minWidth floor. Only meaningful on small
-   * desktops (the 240px pane minimum is a <1280 clamp, not a global rule) —
-   * AppShell passes RIGHT_PANE_MIN_WIDTH there and leaves it undefined on
-   * wide desktops so ≥1280 keeps the free ratio behavior.
+   * POO-398 规则 06: the visible pane's minWidth floor — the yield chain's
+   * 240px step on EVERY desktop width (was a <1280 clamp only). AppShell
+   * passes RIGHT_PANE_MIN_WIDTH unconditionally.
    */
   minPaneWidth?: number
   currentSessionId: string | null
@@ -440,10 +442,11 @@ export function RightSidebarPane({
       style={{
         visibility: paneVisible ? undefined : 'hidden',
         overflow: paneVisible ? undefined : 'hidden',
-        // POO-221 D8: clamp the pane so the conversation column keeps its floor
-        // (560px on small desktops via AppShell's minChatWidth). FX3 (P3): the
-        // pane minimum is a small-desktop clamp passed by AppShell, not a
-        // global rule — wide desktops keep the free ratio.
+        // POO-221 D8 + POO-398 复查 P2-3: clamp the pane so the conversation
+        // keeps the floor AppShell resolved from space (minChatWidth) — the
+        // global 360px on roomy widths, left columns + 560 (the yield
+        // trigger, pane pinned at its 240 min) under pressure. The 240 pane
+        // minimum is the rule-06 yield floor on every desktop width.
         maxWidth: paneVisible ? `calc(100% - ${minChatWidth}px)` : undefined,
         minWidth: paneVisible ? minPaneWidth : undefined,
       }}

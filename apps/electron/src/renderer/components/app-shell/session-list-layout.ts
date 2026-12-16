@@ -3,15 +3,17 @@
  * POO-398 规则 04/05 (Q4-A/Q5-A): the column/overlay form is derived from
  * available space (`resolveSessionListSpace`); the 「固定为列」 concept is
  * retired — a stored 'pinned' normalizes to 'auto' on read and no write
- * path produces it anymore.
+ * path produces it anymore. 复查 P3: 'pinned' is out of the type and the
+ * runtime branches entirely; only the legacy migration read keeps
+ * understanding it.
  *
  * Persisted layout modes:
  * - `'auto'`      : form follows space (permanent column when it fits, floating overlay otherwise)
  * - `'collapsed'` : floating overlay on ANY desktop width
- * - `'pinned'`    : retired — read-normalized to 'auto' (legacy storage only)
+ * (`'pinned'` — retired; legacy storage values migrate to 'auto' on read)
  */
 
-export type SessionListLayoutMode = 'auto' | 'collapsed' | 'pinned'
+export type SessionListLayoutMode = 'auto' | 'collapsed'
 
 export const SESSION_LIST_COLLAPSE_THRESHOLD = 140
 export const SESSION_LIST_MIN_WIDTH = 240
@@ -21,14 +23,12 @@ export const SESSION_LIST_HOVER_OPEN_DELAY_MS = 300
 export const SESSION_LIST_HOVER_CLOSE_DELAY_MS = 200
 export const SESSION_LIST_OVERLAY_LAYER_ID = 'session-list-overlay'
 
-export function isSessionListLayoutMode(value: unknown): value is SessionListLayoutMode {
-  return value === 'auto' || value === 'collapsed' || value === 'pinned'
-}
-
 /**
  * Resolve initial persisted mode. POO-398 规则 05 (Q5-A): the retired 'pinned'
  * (and the legacy POO-221 D7 `sessionListPinned` boolean) normalize to 'auto'
  * — the form is space-derived from now on, nothing stays permanently pinned.
+ * This legacy migration read is the ONLY place that still understands the
+ * retired value (复查 P3: no runtime branch on 'pinned' remains).
  */
 export function readInitialSessionListLayoutMode(
   savedMode: unknown,
@@ -41,8 +41,7 @@ export function readInitialSessionListLayoutMode(
  * Whether the desktop session list should behave as a collapsible floating
  * overlay (hidden by default, summonable by left-edge hover or header button).
  * POO-398 规则 04: the overlay no longer keys on a width band — it follows
- * the space-derived form; 'collapsed' still overlays at any width and the
- * retired 'pinned' (read-normalized away) keeps behaving as a column.
+ * the space-derived form; 'collapsed' still overlays at any width.
  */
 export function isSessionListOverlayActive(params: {
   isAutoCompact: boolean
@@ -54,8 +53,7 @@ export function isSessionListOverlayActive(params: {
   return (
     !params.isAutoCompact &&
     !params.isSidebarAndNavigatorHidden &&
-    (params.layoutMode === 'collapsed' ||
-      (params.layoutMode !== 'pinned' && params.spaceForm === 'overlay'))
+    (params.layoutMode === 'collapsed' || params.spaceForm === 'overlay')
   )
 }
 
@@ -126,6 +124,12 @@ export interface NavigatorToggleActionConfig {
  */
 export function resolveNavigatorToggleAction(params: {
   navigatorAsOverlay: boolean
+  /**
+   * The classification sidebar's visibility. 复查 P2-2: pass the DERIVED
+   * visibility (AppShell's isAssistantSidebarVisible — space-yield included),
+   * not the raw stored preference, or the pressed state/label would claim a
+   * column the derivation is currently hiding.
+   */
   effectiveSidebarVisible: boolean
 }): NavigatorToggleActionConfig {
   if (params.navigatorAsOverlay) {

@@ -432,11 +432,14 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(widthSpy).toHaveBeenCalledTimes(1)
     expect(widthSpy).toHaveBeenCalledWith(480)
 
-    // Mouseup fires the persist hook exactly once and ends the drag.
+    // Mouseup fires the persist hook and ends the drag. 复查 P3: EVERY drag
+    // end persists through finishDrag — the first drag above was already
+    // ended by the re-mousedown (its cleanup persisted the pointer's last
+    // width), the second ends here.
     widthSpy.mockClear()
     window.dispatchEvent(new MouseEvent('mouseup', { clientX: 540 }))
     expect(widthSpy).toHaveBeenCalledTimes(1)
-    expect(resizeEndSpy).toHaveBeenCalledTimes(1)
+    expect(resizeEndSpy).toHaveBeenCalledTimes(2)
     expect(draggingStates).toEqual([true, false, true, false])
   })
 

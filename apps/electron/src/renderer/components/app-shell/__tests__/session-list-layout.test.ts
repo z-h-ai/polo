@@ -39,11 +39,15 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
   })
 
   describe('isSessionListOverlayActive — 规则 04 space-derived form', () => {
-    it("'auto' follows the space form; 'collapsed' overlays at any width; retired 'pinned' stays a column", () => {
+    it("'auto' follows the space form; 'collapsed' overlays at any width", () => {
       expect(isSessionListOverlayActive({ isAutoCompact: false, isSidebarAndNavigatorHidden: false, layoutMode: 'auto', spaceForm: 'column' })).toBe(false)
       expect(isSessionListOverlayActive({ isAutoCompact: false, isSidebarAndNavigatorHidden: false, layoutMode: 'auto', spaceForm: 'overlay' })).toBe(true)
       expect(isSessionListOverlayActive({ isAutoCompact: false, isSidebarAndNavigatorHidden: false, layoutMode: 'collapsed', spaceForm: 'column' })).toBe(true)
-      expect(isSessionListOverlayActive({ isAutoCompact: false, isSidebarAndNavigatorHidden: false, layoutMode: 'pinned', spaceForm: 'overlay' })).toBe(false)
+      expect(isSessionListOverlayActive({ isAutoCompact: false, isSidebarAndNavigatorHidden: false, layoutMode: 'collapsed', spaceForm: 'overlay' })).toBe(true)
+      // POO-398 复查 P3 (死分支收敛): the retired 'pinned' is out of the
+      // SessionListLayoutMode type and every runtime branch — legacy storage
+      // values are understood only by the readInitialSessionListLayoutMode
+      // migration (asserted above).
     })
 
     it('is always false in compact mode or focused window mode', () => {
@@ -161,6 +165,86 @@ describe('POO-249 PROJ-UI-09/10 + POO-398 session-list-layout', () => {
       expect(appShellSource).not.toContain('navigator.restoreColumn')
       // POO-398 规则 06: the auto-hide is gone — the main switch stays visible.
       expect(appShellSource).not.toContain('shouldAutoHideNavigation')
+    })
+  })
+
+  describe('POO-398 复查 P1/P2 — AppShell 接线契约 (source contract, 复查批)', () => {
+    const readAppShellSource = async () => Bun.file(new URL('../AppShell.tsx', import.meta.url)).text()
+
+    it('P1-1: the yield episode holds while the width sits in the pressure band and clears only on widening (+24px hysteresis) — never derived from the post-fold derivation output', async () => {
+      const appShellSource = await readAppShellSource()
+      // The episode width is recorded at fold time…
+      expect(appShellSource).toContain('rightPaneYieldEpisodeWidthRef.current = shellWidth')
+      // …and the flag clears only when OUT of the fold-independent band AND
+      // ≥24px wider than the fold-time width.
+      expect(appShellSource).toContain('!rightPanePressureBand')
+      expect(appShellSource).toContain('rightPaneYieldEpisodeWidthRef.current >= RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX')
+      // Every flag RESET must sit behind either the compact guard or the
+      // widening condition — the old output-keyed reset (`!mustCollapse`,
+      // which reads true again the moment the fold removes the pane) is gone.
+      const resetPattern = 'rightPaneYieldRef.current = false'
+      let from = 0
+      let resets = 0
+      for (;;) {
+        const at = appShellSource.indexOf(resetPattern, from)
+        if (at === -1) break
+        resets += 1
+        const guard = appShellSource.slice(Math.max(0, at - 240), at)
+        const guarded = guard.includes('if (isAutoCompact) {') || guard.includes('RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX')
+        expect(guarded).toBe(true)
+        from = at + resetPattern.length
+      }
+      expect(resets).toBe(2)
+    })
+
+    it('P1-2: ⌘B is a no-op in focused windows and compact (guard precedes any preference write)', async () => {
+      const appShellSource = await readAppShellSource()
+      const fnStart = appShellSource.indexOf('const handleToggleSidebar = useCallback')
+      expect(fnStart).toBeGreaterThan(-1)
+      const body = appShellSource.slice(fnStart, fnStart + 1200)
+      const guardIdx = body.indexOf('if (isSidebarAndNavigatorHidden || isAutoCompact) return')
+      expect(guardIdx).toBeGreaterThan(-1)
+      // The guard runs BEFORE both the overlay toggle and the collapse write.
+      expect(guardIdx).toBeLessThan(body.indexOf('if (navigatorAsOverlay)'))
+      expect(guardIdx).toBeLessThan(body.indexOf('collapseSessionList()'))
+    })
+
+    it('P1-3: the fold decision consults only a foldable area, and the toast confirms a fold that actually landed', async () => {
+      const appShellSource = await readAppShellSource()
+      // A pure file-preview pane (no open area) is not foldable.
+      expect(appShellSource).toContain('rightPaneFoldable: sessionAreaOpen')
+      // The toast rides the setCollapsed landing (area?.collapsed), not the
+      // initiation — and it cannot repeat within the episode (armed guard).
+      expect(appShellSource).toContain("browserArea.setCollapsed(session.selected, true).then((area) => {")
+      expect(appShellSource).toContain("if (area?.collapsed) toast.info(t('navigator.space.yieldHint'))")
+    })
+
+    it('P2-1: restore in the overlay form summons the floating overlay transiently (no preference write); in the column form it clamps the width to what fits', async () => {
+      const appShellSource = await readAppShellSource()
+      const fnStart = appShellSource.indexOf('const restoreSessionList = useCallback')
+      expect(fnStart).toBeGreaterThan(-1)
+      const body = appShellSource.slice(fnStart, fnStart + 2400)
+      const overlayBranch = body.indexOf("if (restoreSpaceFormRef.current === 'overlay') {")
+      expect(overlayBranch).toBeGreaterThan(-1)
+      const overlayTail = body.slice(overlayBranch, body.indexOf('}', overlayBranch) + 1)
+      // Transient: open the overlay, write NOTHING.
+      expect(overlayTail).toContain('setNavigatorOverlayOpen(true)')
+      expect(overlayTail).not.toContain('storage.set(')
+      // Column form: land the column, clamp the restored width first.
+      expect(body).toContain('resolveSessionListRestoreMaxWidth({')
+      expect(body.indexOf('resolveSessionListRestoreMaxWidth({')).toBeGreaterThan(overlayBranch)
+    })
+
+    it('P2-2: the main switch rides the DERIVED visibility, and the S1 live drag caps at the space-derived width', async () => {
+      const appShellSource = await readAppShellSource()
+      expect(appShellSource).toContain('effectiveSidebarVisible: isAssistantSidebarVisible,')
+      expect(appShellSource).toContain('resolveSidebarDragMaxWidth({')
+      expect(appShellSource).toContain('Math.max(SESSION_LIST_COLLAPSE_THRESHOLD, sidebarDragMaxWidth)')
+      // ⌘. delegates to the single S1 flip (the duplicated inline copy is
+      // merged, P3) whose direction follows the derived visibility.
+      expect(appShellSource).toContain('const wantVisible = !isAssistantSidebarVisible')
+      expect(appShellSource).not.toContain('setIsSidebarVisible(v => !v)')
+      expect(appShellSource).not.toContain('setProjectTabSidebarOverride(v => !v)')
     })
   })
 })

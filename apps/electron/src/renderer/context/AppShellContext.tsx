@@ -281,7 +281,11 @@ export interface AppShellContextType {
   onToggleSessionListOverlay?: () => void
   /** POO-398 规则 01: open the left sidebar as a column (overlay → 1-click header restore). */
   onRestoreSessionList?: () => void
-  /** POO-398 规则 03/05: the header-button hover preview and the pinned toggle are retired. */
+  // POO-398 规则 03/05 tombstone (复查 P3, 注释归位): the header-button hover
+  // preview handlers (onSessionListHoverEnter/Leave) and the pinned toggle
+  // (isSessionListPinned/onSetSessionListPinned) are retired — the removed
+  // props used to live right here.
+
   /** POO-249 M3-A: true when the active tab is a frameless enterprise project tab (desktop or compact). */
   isFramelessProjectTab?: boolean
   /** POO-301: which leftmost-visible column hosts the single corner 返回首页

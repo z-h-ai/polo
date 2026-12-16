@@ -3,7 +3,7 @@ import * as React from "react"
 import { useTranslation, Trans } from "react-i18next"
 import { useRef, useState, useEffect, useCallback, useMemo, useSyncExternalStore } from "react"
 import { useAtomValue, useStore } from "jotai"
-import { motion, AnimatePresence } from "motion/react"
+import { motion, AnimatePresence, useReducedMotion } from "motion/react"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import {
   Archive,
@@ -205,7 +205,17 @@ import { useFilePreviewAreaHandoff } from "@/hooks/use-file-preview-area-handoff
 import { BrowserAreaEntry } from "@/components/browser/BrowserAreaEntry"
 // POO-398 规则 04/06: space-derived form (the SMALL_DESKTOP_THRESHOLD
 // one-size-fits-all and the auto-hide are gone).
-import { resolveSessionListSpace, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
+import {
+  isRightPanePressureBand,
+  MIN_CHAT_WIDTH,
+  resolveRightPaneMinChatWidth,
+  resolveSessionListRestoreMaxWidth,
+  resolveSessionListSpace,
+  resolveSidebarDragMaxWidth,
+  RIGHT_PANE_MIN_WIDTH,
+  RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX,
+  SMALL_DESKTOP_MIN_CHAT_WIDTH,
+} from "./right-pane-layout"
 import {
   type SessionListLayoutMode,
   SESSION_LIST_COLLAPSE_THRESHOLD,
@@ -221,7 +231,6 @@ import {
   resolveSessionListDrag,
   resolveSessionListDragEnd,
 } from "./session-list-layout"
-import { canvasPaneWidthAtomFamily } from "@/atoms/canvas-pane"
 import { MessagingDialogHost } from "@/components/messaging/MessagingDialogHost"
 import { EditPopover, getEditConfig, type EditContextKey } from "@/components/ui/EditPopover"
 import SettingsNavigator from "@/pages/settings/SettingsNavigator"
@@ -680,6 +689,9 @@ function AppShellContent({
   // preview; releasing folds the classification sidebar (S1) and restores
   // the pre-drag width.
   const [sidebarCollapsePreview, setSidebarCollapsePreview] = React.useState(false)
+  // 复查 P3: the collapse preview's inline opacity dim transitions only when
+  // motion is allowed (reduced-motion users get the instant flip).
+  const sidebarPreviewReduceMotion = useReducedMotion()
   const sidebarDragStartWidthRef = React.useRef(sidebarWidth)
   const sidebarCollapsePreviewRef = React.useRef(false)
   const sessionListDragStartWidthRef = React.useRef(sessionListWidth)
@@ -774,12 +786,31 @@ function AppShellContent({
   // auto-hide: the yield chain narrows the right pane, folds it, yields the
   // sidebar column and only then floats the list (the main switch stays
   // visible in every form, killing the corner-sheet B/G traps).
+  // 复查 P1-3: the fold step arms only for a collapsible pane — an open
+  // browser AREA. A pure file-preview slot cannot fold to a header entry,
+  // so it must not trigger the fold+toast; the chain yields the left columns
+  // instead.
   const spaceDecision = resolveSessionListSpace({
     shellWidth,
     rightPaneOpen: hasRightPane,
+    rightPaneFoldable: sessionAreaOpen,
     sidebarColumnPx: effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0,
     sessionListColumnPx: sessionListWidth + PANEL_GAP,
     chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
+  })
+  // POO-398 复查 P1-1: the fold episode's pressure band, measured
+  // fold-INDEPENDENTLY — the pane OPEN at its 240 floor beside the user's
+  // PREFERENCE columns cannot keep the yield floor. Unlike
+  // spaceDecision.rightPaneMustCollapse (which reads false again once the
+  // fold itself removes the pane) this keeps the episode armed while the
+  // width stays under pressure; only widening out of the band clears it.
+  const preferredLeftColumnsPx =
+    (effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
+    sessionListWidth + PANEL_GAP +
+    PANEL_EDGE_INSET * 2 + PANEL_GAP
+  const rightPanePressureBand = isRightPanePressureBand({
+    shellWidth,
+    preferredLeftColumnsPx,
   })
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden
   // POO-249 PROJ-UI-09: unified desktop overlay state — 'collapsed' overlays
@@ -852,11 +883,19 @@ function AppShellContent({
     (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
     PANEL_EDGE_INSET * 2 + PANEL_GAP
-  // POO-398 规则 06 (Q6-A): the pane yield goes through the minChatWidth
-  // clamp — with the pane open the conversation keeps 560px after the left
-  // columns, so the pane narrows (down to minPaneWidth 240) instead of the
-  // left region hiding. Pane closed: the global 360px chat floor.
-  const rightPaneMinChatWidth = hasRightPane ? leftColumnsPx + SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
+  // POO-398 规则 06 (Q6-A) + 复查 P2-3 (Q4-A 口径拆分): the pane yield goes
+  // through the minChatWidth clamp, but the reserved conversation floor is
+  // the GLOBAL 360px on roomy widths (wide-screen behavior — the pane may
+  // grow until the chat keeps 360). 560 is only the yield TRIGGER: once the
+  // width cannot hold chat 560 + pane 240 beside the left columns the
+  // reservation widens to leftColumns + 560, pinning the pane against its
+  // 240 min (「收窄」); when even that cannot keep the floor the derivation
+  // folds the pane (+toast, rule 06) instead. Pane closed: the global floor.
+  const rightPaneMinChatWidth = resolveRightPaneMinChatWidth({
+    shellWidth,
+    leftColumnsPx,
+    rightPaneOpen: hasRightPane,
+  })
   const getCanvasLayoutRect = useCallback(() => shellRef.current?.getBoundingClientRect() ?? null, [])
   const { resolvedMode, isDark, setMode } = useTheme()
   const { canGoBack, canGoForward, goBack, goForward, navigateToSource, navigateToSession } = useNavigation()
@@ -1476,16 +1515,50 @@ function AppShellContent({
     }
   }, [clearSessionListHoverTimers, effectiveSidebarVisible, projectTabSidebarOverride, setProjectTabSidebarOverride])
 
+  // POO-398 复查 P2-1: restore reads render-scoped space facts through refs
+  // (synced post-render) so this callback's identity stays stable — it hangs
+  // off handleRestoreSessionList, which is a contextValue memo dependency; a
+  // per-render identity would bust the memo on every shell render.
+  const restoreSpaceFormRef = React.useRef<'column' | 'overlay'>('column')
+  const restoreShellWidthRef = React.useRef(0)
+  const restoreRightPaneOpenRef = React.useRef(false)
+  const restoreSidebarColumnPxRef = React.useRef(0)
+  React.useEffect(() => {
+    restoreSpaceFormRef.current = spaceDecision.form
+    restoreShellWidthRef.current = shellWidth
+    restoreRightPaneOpenRef.current = hasRightPane
+    restoreSidebarColumnPxRef.current = effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0
+  })
+
   const restoreSessionList = useCallback((newWidth?: number) => {
     clearSessionListHoverTimers()
     isOverlayDraggingRef.current = false
-    // POO-398 规则 05 (Q5-A): no permanent pin — restoring returns to 'auto',
-    // the column/overlay form follows space (rule 04).
+    // POO-398 复查 P2-1: when the space derivation cannot host the list as a
+    // column, restore is TRANSIENT — summon the floating overlay without
+    // writing the permanent layout preference (the old path stored 'auto',
+    // which the derivation immediately floated again: a silent no-op that
+    // still dirtied the preference). The column lands by itself once the
+    // space allows, or via a later restore in a roomy window.
+    if (restoreSpaceFormRef.current === 'overlay') {
+      setNavigatorOverlayOpen(true)
+      return
+    }
+    // Space allows the column: land it (rule 05 — back to 'auto', never
+    // pinned; the form follows space).
     setSessionListLayoutMode('auto')
     storage.set(storage.KEYS.sessionListLayoutMode, 'auto')
     setNavigatorOverlayOpen(false)
     if (typeof newWidth === 'number' && Number.isFinite(newWidth)) {
-      const clamped = clampSessionListWidth(newWidth)
+      // 复查 P2-1: clamp the restored width to what fits beside the sidebar
+      // (and the pane's yielded 240 floor) while the conversation keeps its
+      // global 360px floor — an oversized width must not squeeze the chat.
+      const maxWidth = resolveSessionListRestoreMaxWidth({
+        shellWidth: restoreShellWidthRef.current,
+        rightPaneOpen: restoreRightPaneOpenRef.current,
+        sidebarColumnPx: restoreSidebarColumnPxRef.current,
+        chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
+      })
+      const clamped = clampSessionListWidth(Math.min(newWidth, maxWidth))
       sessionListLatestWidthRef.current = clamped
       setSessionListWidth(clamped)
       storage.set(storage.KEYS.sessionListWidth, clamped)
@@ -1496,23 +1569,42 @@ function AppShellContent({
     restoreSessionList()
   }, [restoreSessionList])
 
+  // Toggling the classification sidebar column (POO-398 规则 01: the navigator
+  // header button's column-mode action — state-paired 收起/打开分类导航 copy).
+  // In overlay mode the navigator header button opens the left sidebar column
+  // first (see resolveNavigatorToggleAction), after which this toggles S1.
+  // Declared ABOVE handleToggleSessionList so the ⌘. handler can delegate to
+  // it (the old inline flip copy existed only as a TDZ workaround).
+  const toggleSidebarColumn = useCallback(() => {
+    if (isSidebarAndNavigatorHidden) return
+    // POO-207: on an enterprise project tab the toggle rides the tab-scoped
+    // override (POO-207 collapse default above) — the persisted workspace
+    // preference stays put and the pre-entry visibility returns with the tab.
+    // 复查 P2-2: the flip direction follows the DERIVED visibility — when the
+    // space yield currently hides the column while the stored intent still
+    // says visible, a toggle must RE-ASK for the column (wantVisible true)
+    // instead of inverting the stored value into hidden, which would keep the
+    // column hidden even after the window widens.
+    const wantVisible = !isAssistantSidebarVisible
+    if (projectTabSidebarOverride !== null) {
+      setProjectTabSidebarOverride(wantVisible)
+      return
+    }
+    setIsSidebarVisible(wantVisible)
+  }, [isSidebarAndNavigatorHidden, isAssistantSidebarVisible, projectTabSidebarOverride, setProjectTabSidebarOverride])
+
   // POO-398 规则 08 (Q8-A): ⌘. is ALWAYS the classification sidebar switch.
-  // In overlay mode it opens the left sidebar as a column (restore); in
-  // column mode it flips S1 in place — the flip is INLINED because
-  // toggleSidebarColumn is declared below this point (its deps array would
-  // otherwise read it before initialization).
+  // In overlay mode it opens the left sidebar (restore — in the overlay form
+  // that summons the floating list, 复查 P2-1); in column mode it flips S1 in
+  // place via toggleSidebarColumn (declared above).
   const handleToggleSessionList = useCallback(() => {
     if (isAutoCompact || isSidebarAndNavigatorHidden) return
     if (navigatorAsOverlay) {
       restoreSessionList()
       return
     }
-    if (projectTabSidebarOverride !== null) {
-      setProjectTabSidebarOverride(v => !v)
-      return
-    }
-    setIsSidebarVisible(v => !v)
-  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, projectTabSidebarOverride, setProjectTabSidebarOverride])
+    toggleSidebarColumn()
+  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, toggleSidebarColumn])
 
   const handleToggleNavigatorOverlay = useCallback(() => {
     clearSessionListHoverTimers()
@@ -1572,23 +1664,12 @@ function AppShellContent({
     storage.set(storage.KEYS.sessionListWidth, sessionListLatestWidthRef.current)
   }, [])
 
-  // Toggling the classification sidebar column (POO-398 规则 01: the navigator
-  // header button's column-mode action — state-paired 收起/打开分类导航 copy).
-  // In overlay mode the navigator header button opens the left sidebar column
-  // first (see resolveNavigatorToggleAction), after which this toggles S1.
-  const toggleSidebarColumn = useCallback(() => {
-    if (isSidebarAndNavigatorHidden) return
-    // POO-207: on an enterprise project tab the toggle rides the tab-scoped
-    // override (POO-207 collapse default above) — the persisted workspace
-    // preference stays put and the pre-entry visibility returns with the tab.
-    if (projectTabSidebarOverride !== null) {
-      setProjectTabSidebarOverride(v => !v)
-      return
-    }
-    setIsSidebarVisible(v => !v)
-  }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride])
-
   const handleToggleSidebar = useCallback(() => {
+    // POO-398 复查 P1-2: focused windows (?focused=true) and auto-compact own
+    // no left region at all — ⌘B must be a no-op there, never a preference
+    // write (aligns with toggleSidebarColumn's guard; without it ⌘B would
+    // persist 'collapsed' from a surface that cannot show the list back).
+    if (isSidebarAndNavigatorHidden || isAutoCompact) return
     // POO-398 规则 08 (Q8-A): ⌘B is ALWAYS show/hide of the LEFT SIDEBAR —
     // in overlay mode it summons or dismisses the floating overlay; in
     // column mode it collapses the left region (space rules bring the column
@@ -1598,7 +1679,7 @@ function AppShellContent({
       return
     }
     collapseSessionList()
-  }, [navigatorAsOverlay, handleToggleNavigatorOverlay, collapseSessionList])
+  }, [isSidebarAndNavigatorHidden, isAutoCompact, navigatorAsOverlay, handleToggleNavigatorOverlay, collapseSessionList])
 
   useAssistantViewActions(handleToggleSidebar, handleToggleSessionList)
 
@@ -1760,15 +1841,36 @@ function AppShellContent({
     return () => document.removeEventListener('paste', handleGlobalPaste)
   }, [focusedSessionId, session.selected])
 
+  // POO-398 复查 P2-2 + P3 (S1 下限语义): the S1 column width bands — the
+  // live drag collapses below SESSION_LIST_COLLAPSE_THRESHOLD (140px = the
+  // preview trigger, shared with the session-list sash); a collapse release
+  // restores the pre-drag width clamped into [SIDEBAR_RESTORE_MIN_WIDTH,
+  // SIDEBAR_DRAG_DESIGN_MAX_WIDTH] so the column reopens at a usable width.
+  // SIDEBAR_DRAG_DESIGN_MAX_WIDTH is also the drag's design cap — the
+  // space-derived cap (P2-2) can only narrow it, never widen.
+  const SIDEBAR_RESTORE_MIN_WIDTH = 180
+  const SIDEBAR_DRAG_DESIGN_MAX_WIDTH = 320
+  const sidebarDragMaxWidth = resolveSidebarDragMaxWidth({
+    shellWidth,
+    sessionListColumnPx: sessionListWidth + PANEL_GAP,
+    chromePx: PANEL_EDGE_INSET * 2 + PANEL_GAP,
+    rightPaneOpen: hasRightPane,
+    designMaxWidth: SIDEBAR_DRAG_DESIGN_MAX_WIDTH,
+  })
+
   // Resize effect for sidebar, session list, browser host lane, and metadata right sidebar.
   React.useEffect(() => {
     if (!isResizing) return
 
     const handleMouseMove = (e: MouseEvent) => {
       if (isResizing === 'sidebar') {
-        // POO-398 规则 07 (Q7-A): below 140px the drag becomes a live-narrow
-        // collapse preview — the column narrows following the pointer and
-        // dims; releasing folds S1 (the session-list sash pattern).
+        // POO-398 规则 07 (Q7-A) + 复查 P3 (S1 下限统一): the drag's lower band
+        // is SESSION_LIST_COLLAPSE_THRESHOLD (140px) — below it the drag
+        // becomes a live-narrow collapse preview: the column narrows
+        // following the pointer and dims; releasing folds S1 (the
+        // session-list sash pattern). The upper cap is the space-derived
+        // width (复查 P2-2, capped at the 320px design max) so dragging wider
+        // can never demote another column mid-drag.
         if (e.clientX < SESSION_LIST_COLLAPSE_THRESHOLD) {
           if (!sidebarCollapsePreviewRef.current) {
             sidebarCollapsePreviewRef.current = true
@@ -1780,7 +1882,7 @@ function AppShellContent({
             sidebarCollapsePreviewRef.current = false
             setSidebarCollapsePreview(false)
           }
-          setSidebarWidth(Math.min(Math.max(e.clientX, SESSION_LIST_COLLAPSE_THRESHOLD), 320))
+          setSidebarWidth(Math.min(Math.max(e.clientX, SESSION_LIST_COLLAPSE_THRESHOLD), Math.max(SESSION_LIST_COLLAPSE_THRESHOLD, sidebarDragMaxWidth)))
         }
         if (resizeHandleRef.current) {
           const rect = resizeHandleRef.current.getBoundingClientRect()
@@ -1814,11 +1916,13 @@ function AppShellContent({
       if (isResizing === 'sidebar') {
         // POO-398 规则 07 (Q7-A): releasing a collapse drag folds the
         // classification sidebar (S1, override-aware inline flip) and
-        // restores the pre-drag width for future expands.
+        // restores the pre-drag width for future expands — clamped into the
+        // restore band [180, 320] (复查 P3: distinct from the 140px live-drag
+        // preview trigger above, so the reopened column is never a sliver).
         if (sidebarCollapsePreviewRef.current) {
           sidebarCollapsePreviewRef.current = false
           setSidebarCollapsePreview(false)
-          const restoredWidth = Math.min(Math.max(sidebarDragStartWidthRef.current, 180), 320)
+          const restoredWidth = Math.min(Math.max(sidebarDragStartWidthRef.current, SIDEBAR_RESTORE_MIN_WIDTH), SIDEBAR_DRAG_DESIGN_MAX_WIDTH)
           setSidebarWidth(restoredWidth)
           storage.set(storage.KEYS.sidebarWidth, restoredWidth)
           if (effectiveSidebarVisible) {
@@ -1858,6 +1962,7 @@ function AppShellContent({
   }, [
     isResizing,
     sidebarWidth,
+    sidebarDragMaxWidth,
     isAssistantSidebarVisible,
     collapseSessionList,
     effectiveSidebarVisible,
@@ -1974,24 +2079,51 @@ function AppShellContent({
     remoteWorkspaceId: remoteWorkspaceId ?? null,
     sync: browserArea,
   })
-  // POO-398 规则 06 (Q6-A / LSB-03): the yield chain's last step — when even
-  // the right pane narrowed to its 240px floor cannot keep the conversation
-  // floor, the pane folds to its header entry with a toast. The left columns
-  // stay and the main switch remains visible (no auto-hide: the「点击后无恢复
-  // 按钮」state is gone). One fold per pressure episode — a manual re-expand
-  // during the same episode is not fought; widening clears the episode.
+  // POO-398 规则 06 (Q6-A / LSB-03) + 复查 P1-1: the yield chain's last step —
+  // when even the right pane narrowed to its 240px floor cannot keep the
+  // conversation floor, the pane folds to its header entry with a toast. The
+  // left columns stay and the main switch remains visible (no auto-hide: the
+  // 「点击后无恢复按钮」state is gone).
+  // One fold per pressure EPISODE, and the episode is keyed on WIDTH, not on
+  // the derivation output: after the fold the pane is gone, so
+  // rightPaneMustCollapse reads false again and an output-keyed flag would
+  // self-reset — the next manual re-expand would be folded+toasted all over
+  // again. The episode stays armed while the width sits in the pressure band
+  // (isRightPanePressureBand — fold-independent) and clears only after the
+  // window widens RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX past the fold-time
+  // width, so boundary jitter cannot re-arm it either.
   const rightPaneYieldRef = React.useRef(false)
+  const rightPaneYieldEpisodeWidthRef = React.useRef(0)
   React.useEffect(() => {
-    if (isAutoCompact || !spaceDecision.rightPaneMustCollapse) {
+    if (isAutoCompact) {
       rightPaneYieldRef.current = false
       return
     }
-    if (rightPaneYieldRef.current || !session.selected) return
+    if (rightPaneYieldRef.current) {
+      // Episode armed: hold it while the width is under pressure; clear only
+      // on widening out of the band (+ hysteresis). Never derived from the
+      // post-fold hasRightPane/derivation output.
+      if (!rightPanePressureBand
+        && shellWidth - rightPaneYieldEpisodeWidthRef.current >= RIGHT_PANE_YIELD_EXIT_HYSTERESIS_PX) {
+        rightPaneYieldRef.current = false
+      }
+      return
+    }
+    if (!spaceDecision.rightPaneMustCollapse || !session.selected) return
+    // 复查 P1-3: the derivation only arms this for a foldable pane (an open
+    // browser AREA) — a pure file-preview slot never reaches the fold, and an
+    // already-collapsed area is not folded a second time.
     if (sessionBrowserArea?.info.collapsed) return
     rightPaneYieldRef.current = true
-    void browserArea.setCollapsed(session.selected, true)
-    toast.info(t('navigator.space.yieldHint'))
-  }, [isAutoCompact, spaceDecision.rightPaneMustCollapse, session.selected, sessionBrowserArea, browserArea, t])
+    rightPaneYieldEpisodeWidthRef.current = shellWidth
+    void browserArea.setCollapsed(session.selected, true).then((area) => {
+      // 复查 P1-3: the toast confirms a fold that actually LANDED — a resolve
+      // without the collapsed flag (the area vanished mid-flight) stays mute.
+      // The episode flag holds either way, so the toast cannot repeat within
+      // the episode.
+      if (area?.collapsed) toast.info(t('navigator.space.yieldHint'))
+    })
+  }, [isAutoCompact, rightPanePressureBand, shellWidth, spaceDecision.rightPaneMustCollapse, session.selected, sessionBrowserArea, browserArea, t])
   // POO-205 §10: while a PROJECT tab is active, the sidebar shows ONLY that
   // project's conversations — every conversation in the strip belongs to the
   // project whose name the tab carries. activeProject is null for home /
@@ -3937,7 +4069,7 @@ function AppShellContent({
           sidebarSlot={
             <div
               ref={sidebarRef}
-              style={{ width: sidebarWidth, opacity: sidebarCollapsePreview ? 0.5 : undefined, transition: sidebarCollapsePreview ? 'opacity 120ms ease-out' : undefined }}
+              style={{ width: sidebarWidth, opacity: sidebarCollapsePreview ? 0.5 : undefined, transition: sidebarCollapsePreview && !sidebarPreviewReduceMotion ? 'opacity 120ms ease-out' : undefined }}
               className="h-full font-sans relative"
               data-focus-zone="sidebar"
               data-collapse-preview={sidebarCollapsePreview ? 'true' : undefined}
@@ -4303,10 +4435,12 @@ function AppShellContent({
               ) : undefined}
               leadingAction={
                 /* POO-202 + POO-249 M1-A: single PanelLeft button in the
-                   navigator header. In overlay mode it restores the permanent
-                   session list column in 1 click; in permanent column mode it
-                   toggles the left classification sidebar (1 ↔ 2 columns).
-                   Auto-compact force-hides the sidebar, so omit it there.
+                   navigator header — the main switch (主开关). In overlay mode
+                   it opens the left sidebar (restore: the floating list when
+                   the space derivation says overlay, the column otherwise —
+                   复查 P2-1); in column mode it toggles the left classification
+                   sidebar (1 ↔ 2 columns). Auto-compact force-hides the
+                   sidebar, so omit it there.
                    POO-301: when the navigator is the leftmost visible column
                    (compact, or the overlay open without a sidebar), the corner
                    返回首页 button leads this header — left of the sidebar
@@ -4315,9 +4449,12 @@ function AppShellContent({
                 (() => {
                   const cornerHome = projectCornerHomeHost === 'navigator' ? <ProjectTabHomeButton /> : undefined
                   const navToggle = !isAutoCompact ? (() => {
+                    // 复查 P2-2: label/pressed ride the DERIVED visibility
+                    // (space-yield included) — the raw preference would claim
+                    // a column the derivation is currently hiding.
                     const toggle = resolveNavigatorToggleAction({
                       navigatorAsOverlay,
-                      effectiveSidebarVisible,
+                      effectiveSidebarVisible: isAssistantSidebarVisible,
                     })
                     return (
                       <HeaderIconButton

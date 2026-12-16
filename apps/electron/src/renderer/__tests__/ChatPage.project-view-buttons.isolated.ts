@@ -253,8 +253,6 @@ let projectCornerHomeHost: 'panel' | 'sidebar' | undefined = undefined
 let toggleSessionListOverlayCalls = 0
 let restoreSessionListCalls = 0
 let useRestoreSessionList = false
-let sessionListHoverEnterCalls = 0
-let sessionListHoverLeaveCalls = 0
 
 const noop = () => {}
 const BASE_CONTEXT = {
@@ -315,8 +313,6 @@ mock.module('@/context/AppShellContext', () => ({
     isSessionListOverlayOpen,
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
     onRestoreSessionList: useRestoreSessionList ? () => { restoreSessionListCalls += 1 } : undefined,
-    onSessionListHoverEnter: () => { sessionListHoverEnterCalls += 1 },
-    onSessionListHoverLeave: () => { sessionListHoverLeaveCalls += 1 },
   }),
   // Dispatch by id: tests may render the plain session while sessionFixture
   // still points at the project one (beforeEach resets to project). The
@@ -409,8 +405,6 @@ beforeEach(async () => {
   toggleSessionListOverlayCalls = 0
   restoreSessionListCalls = 0
   useRestoreSessionList = false
-  sessionListHoverEnterCalls = 0
-  sessionListHoverLeaveCalls = 0
   capturedActions.length = 0
   pmMemberReads = 0
   const { getDefaultStore } = await import('jotai')
@@ -512,12 +506,9 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     const toggle = screen.getByTestId('chat-session-list-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
     expect(toggle.getAttribute('aria-label')).toBe('打开左侧栏')
-    // POO-398 规则 03: NO hover preview — hovering the button must not
-    // summon the overlay (the left-edge strip is the only hover entry).
-    fireEvent.mouseEnter(toggle)
-    fireEvent.mouseLeave(toggle)
-    expect(sessionListHoverEnterCalls).toBe(0)
-    expect(sessionListHoverLeaveCalls).toBe(0)
+    // POO-398 规则 03 复查 P3: the retired hover-preview context handlers are
+    // gone from the context contract itself — the button carries no mouse
+    // wiring to inject or assert (the left-edge strip is the only hover entry).
 
     fireEvent.click(toggle)
     expect(restoreSessionListCalls).toBe(1)
