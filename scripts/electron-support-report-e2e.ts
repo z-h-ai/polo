@@ -97,7 +97,7 @@ interface RecordedReport {
 
 /** The knobs the E2E main process turns through `/__e2e/control`. */
 interface FixtureControl {
-  /** `reject`: /api/auth/login answers 401 invalid_credentials; `accept`: issues tokens. */
+  /** `reject`: the login flow's poll answers 401 invalid_credentials; `accept`: poll answers ready. */
   login: 'reject' | 'accept'
   /** `accept`: /api/support/reports answers 201; `rate_limit`: the K6 429 (minute window, `Retry-After`). */
   report: 'accept' | 'rate_limit'
@@ -120,6 +120,8 @@ function fixtureReportNumber(sequence: number): string {
   return `FB-E2EE-${digits}`
 }
 let adminServer: ReturnType<typeof Bun.serve> | undefined
+// POO-401: minted desktop-login flows (flowId → pollToken), one-shot per poll.
+const desktopFlows = new Map<string, string>()
 let loginCount = 0
 let loginRefusals = 0
 let adminBaseUrl = ''
@@ -185,7 +187,53 @@ function startAdminFixture(): void {
       }
       if (url.pathname === '/api/auth/config' && method === 'GET') {
         // Also the public request the diagnostics connectivity probe sends.
-        return json(200, { phoneAuthEnabled: false })
+        // POO-401: the login card offers the browser flow only.
+        return json(200, { phoneAuthEnabled: false, browserLoginEnabled: true })
+      }
+      // === POO-401: the desktop-login flow (the only login path now). Under
+      // login=accept the first poll answers ready with the payload the login
+      // route used to issue; under login=reject every poll answers the same
+      // 401 (with the pinned x-request-id) the login route used to answer, so
+      // the diagnostic tail and the report preview keep their anchors. The
+      // authorize page answers 204 — a real browser open stays local.
+      if (url.pathname === '/api/auth/desktop-login/init' && method === 'POST') {
+        const flowId = randomBytes(32).toString('base64url')
+        const pollToken = randomBytes(32).toString('base64url')
+        desktopFlows.set(flowId, pollToken)
+        return json(200, {
+          flowId,
+          pollToken,
+          authorizeUrl: `http://127.0.0.1:${adminServer?.port ?? 0}/desktop-login/authorize?flow=${flowId}`,
+          pollIntervalMs: 500,
+          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        })
+      }
+      if (url.pathname === '/api/auth/desktop-login/poll' && method === 'POST') {
+        const body = await request.json() as { flowId?: string; pollToken?: string }
+        const flowToken = body.flowId ? desktopFlows.get(body.flowId) : undefined
+        if (!flowToken || flowToken !== body.pollToken) {
+          return json(403, { error: { code: 'flow_invalid', message: 'flow gone' } })
+        }
+        if (control.login === 'reject') {
+          loginRefusals += 1
+          return json(
+            401,
+            { error: { code: 'invalid_credentials', message: 'Invalid username or password' } },
+            { 'x-request-id': 'req_login_401' },
+          )
+        }
+        desktopFlows.delete(body.flowId!)
+        loginCount += 1
+        return json(200, {
+          status: 'ready',
+          accessToken: `e2e-access-${randomBytes(12).toString('hex')}`,
+          refreshToken: `e2e-refresh-${randomBytes(12).toString('hex')}`,
+          expiresIn: 3600,
+          user: e2eUser,
+        })
+      }
+      if (url.pathname === '/desktop-login/authorize' && method === 'GET') {
+        return new Response(null, { status: 204 })
       }
       if (url.pathname === '/api/auth/login' && method === 'POST') {
         loginCount += 1

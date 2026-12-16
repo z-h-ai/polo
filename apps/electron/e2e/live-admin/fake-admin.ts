@@ -44,14 +44,16 @@ const FAKE_USER = {
 
 const issuedTokens = new Set<string>()
 
-// POO-338：浏览器登录 flow 的假端点开关。未设（或 off）时 config 不带
-// browserLoginEnabled 字段——既有 E2E 的密码/验证码链路照旧；设 on 才打开。
+// POO-338：浏览器登录 flow 的假端点开关。POO-401 起缺省为 on——登录卡只剩
+// 浏览器一条路径，既有旅程与四个原生 harness 全靠它；off 显式关闭（config
+// 不带 browserLoginEnabled 字段，「部署开关关」契约的端到端面）。
 //   on                → 正常流程，等控制端点裁决
+//   off               → config 不带 browserLoginEnabled（部署开关关）
 //   init-disabled     → init 恒 403 browser_login_disabled
 //   init-rate-limited → init 恒 429 rate_limited
 const browserLoginMode = (() => {
   const raw = process.env.POLO_FAKE_BROWSER_LOGIN?.trim() ?? ''
-  return (['on', 'init-disabled', 'init-rate-limited'].includes(raw) ? raw : 'off')
+  return (['on', 'off', 'init-disabled', 'init-rate-limited'].includes(raw) ? raw : 'on')
 })()
 
 interface FakeDesktopFlow {
@@ -59,9 +61,14 @@ interface FakeDesktopFlow {
   pollToken: string
   decision: 'pending' | 'approve' | 'deny'
   createdAt: number
+  /** POO-401：init 请求体带的界面语言（zh|en 才合法），拼进 authorizeUrl。 */
+  lang?: 'zh' | 'en'
+  /** POO-401：铸造时的授权页链接（观察端点按它核对「链接含 lang」）。 */
+  authorizeUrl?: string
 }
 // 测试夹具，进程内存态；flowId 是公开标识，pollToken 是私密回执凭据。
-const desktopFlows = new Map<string, FakeDesktopFlow>()
+// POO-401：Map 挂在 startFakeAdminServer 的闭包里（每个实例一份）——同进程
+// 起多个假服务（单测 harness）时观察端点才不会看到别的实例的 flow。
 let boundOrigin = 'http://127.0.0.1:0'
 
 function logLine(logFile: string, fields: { method: string; path: string; status: number; xClient: string | null; hasToken: boolean }): void {
@@ -106,6 +113,7 @@ function sendJson(response: ServerResponse, status: number, body: string): void 
 export function startFakeAdminServer(options: FakeAdminOptions): Promise<FakeAdminHandle> {
   const stateFile = resolve(options.stateFile)
   const logFile = resolve(options.logFile)
+  const desktopFlows = new Map<string, FakeDesktopFlow>()
   const server: Server = createServer((request, response) => {
     void handleRequest(request, response)
   })
@@ -154,14 +162,32 @@ export function startFakeAdminServer(options: FakeAdminOptions): Promise<FakeAdm
         finish(429, errorBody('rate_limited', '假服务：请求过于频繁'))
         return
       }
+      // POO-401：init 读请求体，lang 只认 zh|en（与上游 POL-394 的契约面一致），
+      // 合法时拼进 authorizeUrl 并记到 flow；其他值 400，链接逐字不含 lang。
+      const body = await readBody(request)
+      let parsed: { lang?: unknown } = {}
+      try { parsed = JSON.parse(body) as { lang?: unknown } } catch { /* 保持空对象 */ }
+      const lang = parsed.lang
+      if (lang !== undefined && lang !== 'zh' && lang !== 'en') {
+        finish(400, errorBody('validation_error', `lang 必须是 zh 或 en，收到：${String(lang)}`))
+        return
+      }
       // base64url(randomBytes(32)) 恰为 43 位，匹配客户端 schema 的正则。
       const flowId = randomBytes(32).toString('base64url')
       const pollToken = randomBytes(32).toString('base64url')
-      desktopFlows.set(flowId, { flowId, pollToken, decision: 'pending', createdAt: Date.now() })
+      const authorizeUrl = `${boundOrigin}/desktop-login/authorize?flow=${flowId}${typeof lang === 'string' ? `&lang=${lang}` : ''}`
+      desktopFlows.set(flowId, {
+        flowId,
+        pollToken,
+        decision: 'pending',
+        createdAt: Date.now(),
+        lang: lang === 'zh' || lang === 'en' ? lang : undefined,
+        authorizeUrl,
+      })
       finish(200, JSON.stringify({
         flowId,
         pollToken,
-        authorizeUrl: `${boundOrigin}/desktop-login/authorize?flow=${flowId}`,
+        authorizeUrl,
         pollIntervalMs: 500,
         expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
       }))
@@ -228,10 +254,12 @@ export function startFakeAdminServer(options: FakeAdminOptions): Promise<FakeAdm
     // 测试观察端点：journey 靠它拿到等待中的 flowId 去调 decide（请求日志不记
     // 请求体，pollToken 不进这里——公开标识 flowId 才允许出这个门）。
     if (path === '/api/auth/desktop-login/flows' && method === 'GET') {
+      // POO-401：每项带 lang（未带语言是 null）与 authorizeUrl——journey 用它
+      // 核对「flow 的语言与页面语言一致、链接含 lang」。pollToken 不出这个门。
       finish(200, JSON.stringify({
         flows: [...desktopFlows.values()]
           .filter((flow) => flow.decision === 'pending')
-          .map((flow) => ({ flowId: flow.flowId, createdAt: flow.createdAt }))
+          .map((flow) => ({ flowId: flow.flowId, createdAt: flow.createdAt, lang: flow.lang ?? null, authorizeUrl: flow.authorizeUrl ?? null }))
           .sort((a, b) => a.createdAt - b.createdAt),
       }))
       return

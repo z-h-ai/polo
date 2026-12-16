@@ -4,11 +4,13 @@
 // 场景：
 //   approve       → 点开始 → decide approve → 登录完成落在主页/空间选择
 //   deny          → 点开始 → decide deny → 登录卡回到开始态并显示拒绝文案
-//   init-disabled → 点开始 → init 403 → 登录卡显示「未启用」文案（不开新 flow）
-//   flag-off      → 部署开关关（POLO_FAKE_BROWSER_LOGIN 不设）：密码表单直接在屏，
-//                   浏览器大按钮与切换都不出现——「默认关」契约的端到端面
+//   cancel        → 点开始 → 点取消 → 回到开始态且复制链接消失（授权链接已清）
+//   init-disabled → 点开始 → init 403 → 按钮变禁用并显示「暂不可用」文案（不开新 flow）
+//   flag-off      → 部署开关关（POLO_FAKE_BROWSER_LOGIN=off）：按钮禁用加不可用
+//                   文案，无密码表单——「默认关」契约的端到端面
+//   lang          → 点开始 → flow 的 lang 与页面语言映射一致，链接含 lang
 // 用法（launch 先起实例，POLO_FAKE_BROWSER_LOGIN 决定 fake-admin 模式）：
-//   POLO_FAKE_BROWSER_LOGIN=on bun apps/electron/e2e/live-admin/launch.ts --fake-admin --instance 931
+//   bun apps/electron/e2e/live-admin/launch.ts --fake-admin --instance 931   # 缺省即 on
 //   bun apps/electron/e2e/live-admin/browser-login.ts --instance 931 --evidence-dir <目录> --scenario approve
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -34,6 +36,7 @@ import {
   type SessionInfo,
 } from './launch.ts'
 import { passThroughPreScreens } from './login.ts'
+import { decide, fakeAdminOrigin, waitForPendingFlow, type PendingFlow } from './browser-login-driver.ts'
 
 const SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
@@ -41,19 +44,22 @@ const SELECTORS = {
   browserWaiting: '[data-testid="admin-browser-login-waiting"]',
   browserCopyLink: '[data-testid="admin-browser-login-copy-link"]',
   browserCancel: '[data-testid="admin-browser-login-cancel"]',
-  passwordForm: '[data-testid="admin-password-login-form"]',
-  methodPassword: '[data-testid="admin-login-method-password"]',
-  consent: '[data-testid="login-trust-consent"]',
   errorAlert: '[data-testid="admin-login-step"] [role="alert"]',
   homeAppsTitle: '[data-testid="home-apps-title"]',
   spaceSelectScreen: '[data-testid="product-space-select-screen"]',
 } as const
 
-// 拒绝/禁用文案的中英锚（locale 文件 onboarding.adminLogin.browserLogin.*）。
-const DENIED_PATTERN = 'declined in the browser|拒绝了本次登录'
-const DISABLED_PATTERN = 'Browser sign-in is disabled|未启用浏览器登录'
+/** POO-401 规则 01：密码表单是删除项——任何场景都不允许它回到屏上。 */
+const PASSWORD_FORM_SELECTOR = '[data-testid="admin-password-login-form"]'
 
-export type BrowserLoginScenario = 'approve' | 'deny' | 'init-disabled' | 'flag-off'
+// 拒绝/禁用文案的中英锚（locale 文件 onboarding.adminLogin.browserLogin.*；
+// POO-401 文案改版后的锚）。
+const DENIED_PATTERN = 'declined in the browser|拒绝了本次登录'
+const DISABLED_PATTERN = 'Browser sign-in is currently unavailable|浏览器登录暂不可用'
+/** 简体开始按钮文案的判别片段：页面语言映射（zh-Hans → zh，其余 → en）。 */
+const ZH_START_TEXT = '浏览器'
+
+export type BrowserLoginScenario = 'approve' | 'deny' | 'cancel' | 'init-disabled' | 'flag-off' | 'lang'
 
 export interface BrowserLoginResult {
   ok: boolean
@@ -84,44 +90,6 @@ async function alertText(session: CdpSession): Promise<string> {
   ).catch(() => '')
 }
 
-/** 读本实例 fake-admin 状态文件（launch 写在 <instanceDir>/run/ 下），拿 origin。 */
-function fakeAdminOrigin(instanceDir: string, fakeAdminPid: number | null): string {
-  const stateFile = join(instanceDir, 'run', 'fake-admin-state.json')
-  if (fakeAdminPid === null || !existsSync(stateFile)) {
-    throw new LiveAdminError('NOT_FAKE_ADMIN', '该实例不是假服务模式（没有 fake-admin 状态文件）', 1, '用 launch.ts --fake-admin 起实例。')
-  }
-  const state = JSON.parse(readFileSync(stateFile, 'utf8')) as { origin?: string; port?: number }
-  if (!state.origin || typeof state.port !== 'number' || state.port <= 0) {
-    throw new LiveAdminError('SESSION_CORRUPT', `fake-admin 状态文件没有 origin：${stateFile}`, 1)
-  }
-  return state.origin
-}
-
-/** 等 fake-admin 出现 pending flow（客户端 init 完成），返回最新 flowId。 */
-async function waitForPendingFlow(origin: string, timeoutMs = 20000): Promise<string> {
-  const deadline = Date.now() + timeoutMs
-  let lastCount = -1
-  while (Date.now() < deadline) {
-    const body = await fetch(`${origin}/api/auth/desktop-login/flows`)
-      .then((response) => response.json() as Promise<{ flows: { flowId: string }[] }>)
-      .catch(() => ({ flows: [] as { flowId: string }[] }))
-    lastCount = body.flows.length
-    if (body.flows.length > 0) return body.flows[body.flows.length - 1].flowId
-    await sleep(300)
-  }
-  throw new LiveAdminError('FLOW_NOT_MINTED', `客户端 ${timeoutMs}ms 内没有铸造 flow（fake-admin 侧 pending=${lastCount}）`, 1)
-}
-
-async function decide(origin: string, flowId: string, decision: 'approve' | 'deny'): Promise<void> {
-  const response = await fetch(`${origin}/api/auth/desktop-login/decide`, {
-    method: 'POST',
-    body: JSON.stringify({ flowId, decision }),
-  })
-  if (!response.ok) {
-    throw new LiveAdminError('DECIDE_FAILED', `裁决端点 ${response.status}：${await response.text().catch(() => '')}`, 1)
-  }
-}
-
 export async function runBrowserLogin(
   main: CdpSession,
   scenario: BrowserLoginScenario,
@@ -148,66 +116,68 @@ export async function runBrowserLogin(
   }
 
   if (scenario === 'flag-off') {
-    // 开关关：密码表单直接在屏，浏览器大按钮与切换都不出现。
+    // 开关关：按钮禁用 + 不可用文案在错误区；密码表单永不出现（POO-401 规则 05）。
     try {
-      await waitFor(main, '密码表单直接可见', 20000, `(() => {
-        const form = document.querySelector(${JSON.stringify(SELECTORS.passwordForm)});
+      await waitFor(main, '禁用按钮与不可用文案', 20000, `(() => {
         const start = document.querySelector(${JSON.stringify(SELECTORS.browserStart)});
-        const quiet = document.querySelector(${JSON.stringify(SELECTORS.methodPassword)});
-        return Boolean(form) && !start && !quiet;
+        const form = document.querySelector(${JSON.stringify(PASSWORD_FORM_SELECTOR)});
+        const alert = document.querySelector(${JSON.stringify(SELECTORS.errorAlert)});
+        const disabled = Boolean(start) && start.hasAttribute('disabled');
+        const explains = Boolean(alert) && new RegExp(${JSON.stringify(DISABLED_PATTERN)}).test(alert.textContent ?? '');
+        return disabled && explains && !form;
       })()`, 300)
     } catch {
       await shoot(main, options.evidenceDir, 'browser-login-flag-off-broken', shots)
-      return { ok: false, scenario, code: 'FLAG_OFF_VIEW_WRONG', message: '开关关时密码表单不在屏，或浏览器入口泄漏了', screenshots: shots, stderrTail: stderrTailNow() }
+      return { ok: false, scenario, code: 'FLAG_OFF_VIEW_WRONG', message: '开关关时按钮没有禁用、不可用文案缺失，或密码表单泄漏了', alertText: await alertText(main), screenshots: shots, stderrTail: stderrTailNow() }
     }
-    await shoot(main, options.evidenceDir, 'browser-login-flag-off-password-view', shots)
-    return { ok: true, scenario, screenshots: shots }
+    await shoot(main, options.evidenceDir, 'browser-login-flag-off-disabled', shots)
+    return { ok: true, scenario, alertText: await alertText(main), screenshots: shots }
   }
 
-  // 断言默认落在浏览器视图：大按钮可见、密码表单不在屏上、密码切换在。
+  // 断言右栏只有说明与按钮：大按钮可见、无协议勾选、无退出应用、无密码表单。
   const browserView = await evaluate<boolean>(
     main,
     `(() => {
+      const card = document.querySelector(${JSON.stringify(SELECTORS.loginStep)});
       const start = document.querySelector(${JSON.stringify(SELECTORS.browserStart)});
-      const form = document.querySelector(${JSON.stringify(SELECTORS.passwordForm)});
-      const quiet = document.querySelector(${JSON.stringify(SELECTORS.methodPassword)});
-      return Boolean(start) && !form && Boolean(quiet);
+      return Boolean(card) && Boolean(start)
+        && !card.querySelector('[data-testid="admin-password-login-form"]')
+        && !card.querySelector('[data-testid="admin-login-quit' + '-app"]')
+        && !document.querySelector('${PASSWORD_FORM_SELECTOR}')
+        && !document.querySelector('[data-testid="login-trust-consent"]');
     })()`,
   ).catch(() => false)
   if (!browserView) {
     await shoot(main, options.evidenceDir, 'browser-login-view-missing', shots)
-    return { ok: false, scenario, code: 'BROWSER_VIEW_MISSING', message: '登录卡没有落在浏览器视图（大按钮/密码切换缺一或密码表单在屏）', screenshots: shots, stderrTail: stderrTailNow() }
+    return { ok: false, scenario, code: 'BROWSER_VIEW_MISSING', message: '登录卡不是单按钮浏览器视图（按钮缺失或密码表单/协议/退出应用泄漏）', screenshots: shots, stderrTail: stderrTailNow() }
   }
   await shoot(main, options.evidenceDir, `browser-login-${scenario}-initial`, shots)
-
-  // 协议框没勾就真实点击（POO-220 的确认弹窗走组件单测覆盖，journey 走已勾路径）。
-  const consentChecked = `document.querySelector(${JSON.stringify(SELECTORS.consent)})?.checked === true`
-  if (!(await evaluate<boolean>(main, consentChecked).catch(() => false))) {
-    await clickSelector(main, SELECTORS.consent, 10000)
-    await waitFor(main, '同意框勾选', 5000, consentChecked, 200)
-  }
 
   await clickSelector(main, SELECTORS.browserStart, 10000)
 
   const origin = options.fakeAdminOrigin
 
   if (scenario === 'init-disabled') {
-    // init 被 403 拒：alert 出现禁用文案，等待块永不出现。
+    // init 被 403 拒：alert 出现「暂不可用」文案，按钮变禁用，等待块永不出现。
     try {
       const text = await waitFor<string>(main, '禁用文案 alert', 20000, `(() => {
         const el = document.querySelector(${JSON.stringify(SELECTORS.errorAlert)});
         const t = el ? (el.textContent ?? '').trim() : '';
         return (t && new RegExp(${JSON.stringify(DISABLED_PATTERN)}).test(t)) ? t : '';
       })()`, 300)
+      await waitFor(main, '按钮变禁用', 10000, `(() => {
+        const start = document.querySelector(${JSON.stringify(SELECTORS.browserStart)});
+        return Boolean(start) && start.hasAttribute('disabled');
+      })()`, 300)
       await shoot(main, options.evidenceDir, 'browser-login-init-disabled', shots)
       return { ok: true, scenario, alertText: text, screenshots: shots }
     } catch {
       await shoot(main, options.evidenceDir, 'browser-login-init-disabled-missing', shots)
-      return { ok: false, scenario, code: 'DISABLED_COPY_MISSING', message: `init 被拒后没有出现禁用文案（锚：${DISABLED_PATTERN}）`, alertText: await alertText(main), screenshots: shots, stderrTail: stderrTailNow() }
+      return { ok: false, scenario, code: 'DISABLED_COPY_MISSING', message: `init 被拒后没有出现不可用文案或按钮未禁用（锚：${DISABLED_PATTERN}）`, alertText: await alertText(main), screenshots: shots, stderrTail: stderrTailNow() }
     }
   }
 
-  // approve/deny：等待块出现（copy-link 与 cancel 一起在）。
+  // approve/deny/cancel/lang：等待块出现（copy-link 与 cancel 一起在）。
   try {
     await waitFor(main, '浏览器等待块', 20000, `Boolean(document.querySelector(${JSON.stringify(SELECTORS.browserWaiting)}) && document.querySelector(${JSON.stringify(SELECTORS.browserCopyLink)}) && document.querySelector(${JSON.stringify(SELECTORS.browserCancel)}))`, 300)
   } catch {
@@ -217,8 +187,55 @@ export async function runBrowserLogin(
   }
   await shoot(main, options.evidenceDir, `browser-login-${scenario}-waiting`, shots)
 
-  const flowId = await waitForPendingFlow(origin)
-  await decide(origin, flowId, scenario === 'approve' ? 'approve' : 'deny')
+  if (scenario === 'cancel') {
+    // 取消：等待块消失、开始按钮回来、复制链接消失（授权链接已清，POO-401）。
+    try {
+      await clickSelector(main, SELECTORS.browserCancel, 10000)
+      await waitFor(main, '回到开始态', 15000, `(() => {
+        const start = document.querySelector(${JSON.stringify(SELECTORS.browserStart)});
+        return Boolean(start)
+          && !document.querySelector(${JSON.stringify(SELECTORS.browserWaiting)})
+          && !document.querySelector(${JSON.stringify(SELECTORS.browserCopyLink)});
+      })()`, 300)
+    } catch {
+      await shoot(main, options.evidenceDir, 'browser-login-cancel-broken', shots)
+      return { ok: false, scenario, code: 'CANCEL_DID_NOT_RESET', message: '点取消后没有回到开始态，或复制链接没有消失', screenshots: shots, stderrTail: stderrTailNow() }
+    }
+    await shoot(main, options.evidenceDir, 'browser-login-cancelled', shots)
+    return { ok: true, scenario, screenshots: shots }
+  }
+
+  if (scenario === 'lang') {
+    // 语言跟随（POO-401 规则 04）：flow 的 lang 与页面语言映射一致，链接含 lang。
+    // 页面语言用开始按钮文案判别：渲染层语言未显式钉死时简体含「浏览器」。
+    let flow: PendingFlow
+    try {
+      flow = await waitForPendingFlow(origin)
+    } catch (error) {
+      await shoot(main, options.evidenceDir, 'browser-login-lang-flow-missing', shots)
+      return { ok: false, scenario, code: 'FLOW_NOT_MINTED', message: String(error instanceof Error ? error.message : error), screenshots: shots, stderrTail: stderrTailNow() }
+    }
+    const buttonText = await evaluate<string>(
+      main,
+      `(() => { const el = document.querySelector(${JSON.stringify(SELECTORS.browserStart)}); return el ? (el.textContent ?? '').trim() : '' })()`,
+    ).catch(() => '')
+    const expectedLang = buttonText.includes(ZH_START_TEXT) ? 'zh' : 'en'
+    if (flow.lang !== expectedLang) {
+      await shoot(main, options.evidenceDir, 'browser-login-lang-mismatch', shots)
+      return { ok: false, scenario, code: 'LANG_MISMATCH', message: `flow.lang=${flow.lang} 与页面语言（按钮「${buttonText}」→ ${expectedLang}）不一致`, screenshots: shots, stderrTail: stderrTailNow() }
+    }
+    if (!flow.authorizeUrl || !flow.authorizeUrl.includes(`lang=${expectedLang}`)) {
+      await shoot(main, options.evidenceDir, 'browser-login-lang-url-missing', shots)
+      return { ok: false, scenario, code: 'LANG_MISSING_IN_URL', message: `授权链接没有带 lang=${expectedLang}：${flow.authorizeUrl ?? '(无)'}`, screenshots: shots, stderrTail: stderrTailNow() }
+    }
+    // 核对完把 flow 批准掉，不留悬挂等待。
+    await decide(origin, flow.flowId, 'approve')
+    await shoot(main, options.evidenceDir, 'browser-login-lang-checked', shots)
+    return { ok: true, scenario, screenshots: shots }
+  }
+
+  const flow = await waitForPendingFlow(origin)
+  await decide(origin, flow.flowId, scenario === 'approve' ? 'approve' : 'deny')
 
   if (scenario === 'approve') {
     const outcomeExpression = `(async () => {
@@ -293,8 +310,8 @@ async function main(): Promise<void> {
       return index >= 0 ? argv[index + 1] : undefined
     }
     const scenarioArg = getArg('--scenario') ?? 'approve'
-    if (scenarioArg !== 'approve' && scenarioArg !== 'deny' && scenarioArg !== 'init-disabled' && scenarioArg !== 'flag-off') {
-      throw new LiveAdminError('USAGE_ERROR', `--scenario 只收 approve/deny/init-disabled/flag-off，收到：${scenarioArg}`, 2)
+    if (scenarioArg !== 'approve' && scenarioArg !== 'deny' && scenarioArg !== 'cancel' && scenarioArg !== 'init-disabled' && scenarioArg !== 'flag-off' && scenarioArg !== 'lang') {
+      throw new LiveAdminError('USAGE_ERROR', `--scenario 只收 approve/deny/cancel/init-disabled/flag-off/lang，收到：${scenarioArg}`, 2)
     }
     const scenario = scenarioArg as BrowserLoginScenario
     const evidenceDir = getArg('--evidence-dir') ?? process.env.POLO_ACCEPTANCE_EVIDENCE_DIR
