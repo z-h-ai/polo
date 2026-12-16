@@ -2247,14 +2247,15 @@ export function FreeFormInput({
           composerWidth={composerWidth}
         />
 
-        {/* POO-306 D1: the 「+」 two-level menu (desktop float) and its
-            compact drawer. POO-305 renders the fourth row by passing its
-            prompt props; this card never does. */}
+        {/* POO-402 U2: the 「+」 flat panel (desktop float) and its compact
+            drawer. POO-305's prompt props light the 常用提示词 group up. */}
         <ComposerPlusMenu
           open={plusMenuOpen && !compactMode}
           onOpenChange={(open) => { if (!open) closeComposerPlus(); else setPlusMenuOpen(true) }}
           anchorRef={plusButtonRef}
-          // POO-397 规则 01: the second layer is composer-equal-width.
+          // POO-402 规则 01: the panel pins to the composer card's top edge.
+          composerRef={containerRef}
+          // POO-397 规则 01: the panel is composer-equal-width.
           composerWidth={composerWidth}
           // D1 (复查 P3 小项): ← collapses the second layer; focus must go
           // back to the composer, not fall to body.
