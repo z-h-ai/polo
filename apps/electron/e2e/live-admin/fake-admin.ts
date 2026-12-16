@@ -145,8 +145,9 @@ export function startFakeAdminServer(options: FakeAdminOptions): Promise<FakeAdm
     }
 
     if (path === '/api/auth/config' && method === 'GET') {
-      // browserLoginEnabled 只在显式开启时出现：缺省字段被客户端解析为 false，
-      // 部署开关默认关的契约由此钉住。
+      // browserLoginEnabled 只在显式开启时出现：缺省字段被客户端解析为 false
+      //（部署开关默认关），off 模式下按钮禁用并提示不可用——POO-401 后没有
+      // 密码表单可回退。
       const browserLogin = browserLoginMode === 'off' ? {} : { browserLoginEnabled: true }
       finish(200, JSON.stringify({ phoneAuthEnabled: false, selfRegistrationEnabled: false, ...browserLogin }))
       return

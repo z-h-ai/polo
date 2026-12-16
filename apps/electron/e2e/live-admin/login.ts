@@ -20,7 +20,7 @@ import {
   type CdpSession,
 } from './cdp.ts'
 import { assertOutsideRepo, commandLineOf, resolveInstanceDir, LiveAdminError, stderrTail, type SessionInfo } from './launch.ts'
-import { decide, fakeAdminOrigin, waitForPendingFlow } from './browser-login-driver.ts'
+import { decide, fakeAdminOrigin, pendingFlowIds, waitForPendingFlow } from './browser-login-driver.ts'
 
 export const LOGIN_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
@@ -198,6 +198,10 @@ export async function loginWithBrowser(
   }
 
   // 真实点击开始：mint flow、打开授权页、进入等待块。
+  // 点击前的 flow 基线：等待里只认这次点击新铸造的 flow（POO-401 复查修复）。
+  const baselineFlowIds = options.fakeAdminOrigin
+    ? await pendingFlowIds(options.fakeAdminOrigin).catch(() => new Set<string>())
+    : new Set<string>()
   await clickSelector(session, LOGIN_SELECTORS.browserStart, 10000)
   try {
     await waitFor(session, '浏览器等待块 admin-browser-login-waiting', 30000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserWaiting)}))`, 300)
@@ -210,7 +214,7 @@ export async function loginWithBrowser(
   // 批准：假服务实例由决策端点扮演「用户确认」；真实地址实例等真人（timeoutMs 兜底）。
   if (options.fakeAdminOrigin) {
     try {
-      const flow = await waitForPendingFlow(options.fakeAdminOrigin)
+      const flow = await waitForPendingFlow(options.fakeAdminOrigin, { exclude: baselineFlowIds })
       await decide(options.fakeAdminOrigin, flow.flowId, 'approve')
     } catch (error) {
       await shoot(session, options.evidenceDir, 'login-browser-decide-failed', shots)

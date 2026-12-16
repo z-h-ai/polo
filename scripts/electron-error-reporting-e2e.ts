@@ -794,7 +794,10 @@ function assertReportingEnvelopes(envelopes: RecordedEnvelope[]): void {
     const loginTags = tagsOf(event)
     if (loginTags.auth_stage !== 'server') throw new Error(`Login stage differs: ${JSON.stringify(loginTags)}`)
     if (!loginTags.error_code || loginTags.error_code === 'unknown') throw new Error('Login failure lacks the error code')
-    if (loginTags.method !== 'password') throw new Error(`Login method differs: ${JSON.stringify(loginTags)}`)
+    // POO-401: the UI's sign-in rides the browser flow — the refused poll is
+    // the server check, so the diag method is 'browser' (the password method
+    // below belongs to the host-side account switch only).
+    if (loginTags.method !== 'browser') throw new Error(`Login method differs: ${JSON.stringify(loginTags)}`)
     // Nobody was signed in for that attempt.
     if ('account_hash' in loginTags) throw new Error(`The refused sign-in carried an account hash although nobody was signed in: ${JSON.stringify(loginTags)}`)
   }

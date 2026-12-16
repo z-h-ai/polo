@@ -36,7 +36,7 @@ import {
   type SessionInfo,
 } from './launch.ts'
 import { passThroughPreScreens } from './login.ts'
-import { decide, fakeAdminOrigin, waitForPendingFlow, type PendingFlow } from './browser-login-driver.ts'
+import { decide, fakeAdminOrigin, pendingFlowIds, waitForPendingFlow, type PendingFlow } from './browser-login-driver.ts'
 
 const SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
@@ -153,9 +153,18 @@ export async function runBrowserLogin(
   }
   await shoot(main, options.evidenceDir, `browser-login-${scenario}-initial`, shots)
 
-  await clickSelector(main, SELECTORS.browserStart, 10000)
-
   const origin = options.fakeAdminOrigin
+
+  // 语言判别的按钮文案在点击前读（POO-401 复查修复）：等待态下按钮不在 DOM
+  // （BrowserLoginStep 条件渲染），点击后再读恒为空。
+  const startButtonText = await evaluate<string>(
+    main,
+    `(() => { const el = document.querySelector(${JSON.stringify(SELECTORS.browserStart)}); return el ? (el.textContent ?? '').trim() : '' })()`,
+  ).catch(() => '')
+  // 点击前的 flow 基线：等待里只认这次点击新铸造的 flow（POO-401 复查修复）。
+  const baselineFlowIds = await pendingFlowIds(origin).catch(() => new Set<string>())
+
+  await clickSelector(main, SELECTORS.browserStart, 10000)
 
   if (scenario === 'init-disabled') {
     // init 被 403 拒：alert 出现「暂不可用」文案，按钮变禁用，等待块永不出现。
@@ -210,19 +219,15 @@ export async function runBrowserLogin(
     // 页面语言用开始按钮文案判别：渲染层语言未显式钉死时简体含「浏览器」。
     let flow: PendingFlow
     try {
-      flow = await waitForPendingFlow(origin)
+      flow = await waitForPendingFlow(origin, { exclude: baselineFlowIds })
     } catch (error) {
       await shoot(main, options.evidenceDir, 'browser-login-lang-flow-missing', shots)
       return { ok: false, scenario, code: 'FLOW_NOT_MINTED', message: String(error instanceof Error ? error.message : error), screenshots: shots, stderrTail: stderrTailNow() }
     }
-    const buttonText = await evaluate<string>(
-      main,
-      `(() => { const el = document.querySelector(${JSON.stringify(SELECTORS.browserStart)}); return el ? (el.textContent ?? '').trim() : '' })()`,
-    ).catch(() => '')
-    const expectedLang = buttonText.includes(ZH_START_TEXT) ? 'zh' : 'en'
+    const expectedLang = startButtonText.includes(ZH_START_TEXT) ? 'zh' : 'en'
     if (flow.lang !== expectedLang) {
       await shoot(main, options.evidenceDir, 'browser-login-lang-mismatch', shots)
-      return { ok: false, scenario, code: 'LANG_MISMATCH', message: `flow.lang=${flow.lang} 与页面语言（按钮「${buttonText}」→ ${expectedLang}）不一致`, screenshots: shots, stderrTail: stderrTailNow() }
+      return { ok: false, scenario, code: 'LANG_MISMATCH', message: `flow.lang=${flow.lang} 与页面语言（按钮「${startButtonText}」→ ${expectedLang}）不一致`, screenshots: shots, stderrTail: stderrTailNow() }
     }
     if (!flow.authorizeUrl || !flow.authorizeUrl.includes(`lang=${expectedLang}`)) {
       await shoot(main, options.evidenceDir, 'browser-login-lang-url-missing', shots)
@@ -234,7 +239,7 @@ export async function runBrowserLogin(
     return { ok: true, scenario, screenshots: shots }
   }
 
-  const flow = await waitForPendingFlow(origin)
+  const flow = await waitForPendingFlow(origin, { exclude: baselineFlowIds })
   await decide(origin, flow.flowId, scenario === 'approve' ? 'approve' : 'deny')
 
   if (scenario === 'approve') {

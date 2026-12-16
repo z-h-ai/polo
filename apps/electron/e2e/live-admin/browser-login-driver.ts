@@ -28,19 +28,41 @@ export function fakeAdminOrigin(instanceDir: string, fakeAdminPid: number | null
   return state.origin
 }
 
-/** 等 fake-admin 出现 pending flow（客户端 init 完成），返回最新一条。 */
-export async function waitForPendingFlow(origin: string, timeoutMs = 20000): Promise<PendingFlow> {
+/** 读 fake-admin 观察端点的当前快照（无 flow 时返回空列表）。 */
+async function fetchFlows(origin: string): Promise<PendingFlow[]> {
+  return fetch(`${origin}/api/auth/desktop-login/flows`)
+    .then((response) => response.json() as Promise<{ flows: PendingFlow[] }>)
+    .catch(() => ({ flows: [] as PendingFlow[] }))
+    .then((body) => body.flows)
+}
+
+/** 点击前的基线快照：此刻已 pending 的 flowId 集合（POO-401 复查修复）。 */
+export async function pendingFlowIds(origin: string): Promise<Set<string>> {
+  return new Set((await fetchFlows(origin)).map((flow) => flow.flowId))
+}
+
+/**
+ * 等 fake-admin 出现 pending flow（客户端 init 完成），返回最新一条。
+ * `exclude` 传点击前的 `pendingFlowIds()` 快照：cancel 等场景会留下旧的
+ * pending flow，不排除的话这里会捞到旧 flow、裁决它而漏掉这次点击铸造的
+ * 那条，客户端等不到批准就以 LOGIN_TIMEOUT 收场。
+ */
+export async function waitForPendingFlow(
+  origin: string,
+  options: { exclude?: ReadonlySet<string>; timeoutMs?: number } = {},
+): Promise<PendingFlow> {
+  const { exclude, timeoutMs = 20000 } = options
   const deadline = Date.now() + timeoutMs
   let lastCount = -1
   while (Date.now() < deadline) {
-    const body = await fetch(`${origin}/api/auth/desktop-login/flows`)
-      .then((response) => response.json() as Promise<{ flows: PendingFlow[] }>)
-      .catch(() => ({ flows: [] as PendingFlow[] }))
-    lastCount = body.flows.length
-    if (body.flows.length > 0) return body.flows[body.flows.length - 1]
+    const flows = await fetchFlows(origin)
+    lastCount = flows.length
+    const fresh = flows.filter((flow) => !exclude?.has(flow.flowId))
+    if (fresh.length > 0) return fresh[fresh.length - 1]
     await sleep(300)
   }
-  throw new LiveAdminError('FLOW_NOT_MINTED', `客户端 ${timeoutMs}ms 内没有铸造 flow（fake-admin 侧 pending=${lastCount}）`, 1)
+  const stale = exclude?.size ? `，其中 ${exclude.size} 条是点击前的旧 flow` : ''
+  throw new LiveAdminError('FLOW_NOT_MINTED', `客户端 ${timeoutMs}ms 内没有铸造新 flow（fake-admin 侧 pending=${lastCount}${stale}）`, 1)
 }
 
 /** 扮演「用户在浏览器里点了同意/拒绝」；只绑回环的假服务端点，无鉴权。 */

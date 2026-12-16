@@ -574,6 +574,30 @@ describe('admin login session fencing (hook)', () => {
     expect(result.current.state.errorMessage).toBeUndefined()
   })
 
+  // POO-401 review fix: the poll path flips the switch off too. The init
+  // path's verdict is covered above; this one only exists once the flow began
+  // and the poll receipt refuses with the switch-off code.
+  it('a browser_login_disabled poll verdict turns the switch off with the unavailable copy', async () => {
+    installElectronApi({
+      openUrl: async () => {},
+      adminDesktopLoginInit: async () => ({
+        success: true as const,
+        flowId: 'flow_'.padEnd(43, 'a'),
+        pollToken: 'poll_'.padEnd(43, 'b'),
+        authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+        pollIntervalMs: 1000,
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      }),
+      adminDesktopLoginPoll: async () => ({ success: false as const, errorCode: 'browser_login_disabled' }),
+    })
+    const { result } = renderAdminLoginHooks()
+    await act(async () => { void result.current.handleAdminBrowserLogin() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
+    expect(result.current.state.loginStatus).toBe('error')
+    expect(result.current.state.browserLoginEnabled).toBe(false)
+    expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.browserLogin.disabled'))
+  }, 10_000)
+
   it('POO-401 rule 04: the INIT carries the UI language, zh-Hans maps to zh', async () => {
     const adminDesktopLoginInit = mock(async () => ({ success: false as const, errorCode: 'rate_limited' as const }))
     installElectronApi({

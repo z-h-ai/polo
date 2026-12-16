@@ -24,7 +24,11 @@
  *                                     the copy assertions are zh-Hans.
  * - POLO_AI_E2E_BASELINE_RENDERER=<index.html>  also run the `before-*` modes
  *   against a renderer built from the baseline commit (same login flows, no
- *   recovery entry expected) for before/after evidence.
+ *   recovery entry expected) for before/after evidence. The fixture answers
+ *   `/api/auth/config` with `browserLoginEnabled: false` while a baseline mode
+ *   runs: the pre-POO-401 renderer then falls back to its password form, which
+ *   the capture driver waits for (the current renderer has no password form
+ *   and always gets `true`).
  *
  * Every screenshot is written with a `.capture.json` receipt (scene identity,
  * state checks, image hash) whose `source_ref` is the commit the renderer was
@@ -84,6 +88,9 @@ let loginCount = 0
 let validateCount = 0
 let adminBaseUrl = ''
 let passEvents = 0
+// The mode whose Electron instance is up right now (modes run sequentially),
+// so the one shared fixture can serve the baseline renderer differently.
+let activeMode: Mode | undefined
 
 function runChecked(command: string[], cwd: string, env?: Record<string, string>): void {
   const result = Bun.spawnSync(command, {
@@ -123,8 +130,13 @@ function startAdminFixture(): void {
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       })
       if (url.pathname === '/api/auth/config' && request.method === 'GET') {
-        // POO-401: the login card offers the browser flow only.
-        return json(200, { phoneAuthEnabled: false, browserLoginEnabled: true })
+        // POO-401 review fix: the current renderer offers the browser flow
+        // only. The baseline renderer (before-* modes, only scheduled with
+        // POLO_AI_E2E_BASELINE_RENDERER) predates that — with the switch off
+        // its login card falls back to the password form the capture driver
+        // waits for, instead of timing out on a form that no longer exists.
+        const browserLoginEnabled = !activeMode?.startsWith('before-')
+        return json(200, { phoneAuthEnabled: false, browserLoginEnabled })
       }
       // === POO-401: the desktop-login flow (the only login path now). The
       // poll answers ready directly; the payload is the same body the login
@@ -303,6 +315,7 @@ function sourceRefFor(mode: Mode): string {
 }
 
 async function runMode(mode: Mode): Promise<void> {
+  activeMode = mode
   const configDirectory = prepareConfigDirectory(mode)
   const renderer = rendererFor(mode)
   const sourceRef = sourceRefFor(mode)

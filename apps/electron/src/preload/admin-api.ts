@@ -61,7 +61,7 @@ export function buildAdminPreloadApi(
   client: Pick<RpcClient, 'invoke' | 'on'>,
 ): AdminPreloadApi {
   return {
-    productSpaceListSkills: spaceId => client.invoke(RPC_CHANNELS.productSpace.LIST_SKILLS,spaceId),
+    productSpaceListSkills: spaceId => client.invoke(RPC_CHANNELS.productSpace.LIST_SKILLS, spaceId),
     productSpaceSetSkillEnablement: (spaceId, instanceId, enabled) =>
       client.invoke(RPC_CHANNELS.productSpace.SET_SKILL_ENABLEMENT, spaceId, instanceId, enabled),
     productSpaceInstallSkill: input => client.invoke(RPC_CHANNELS.productSpace.INSTALL_SKILL, input),

@@ -448,8 +448,8 @@ export const baselineScenes: BaselineScene[] = [
     id: 'login-error',
     region: '登录',
     title: 'OnboardingWizard · 登录错误 + 提交中',
-    note: '同上，loginStatus=waiting + 拒绝文案。',
-    render: () => <OnboardingWizard state={onboardingStateFixture({ browserLoginEnabled: true, loginStatus: 'waiting', errorMessage: '浏览器端拒绝了本次登录请求，请重新开始。' })} {...wizardHandlers} />,
+    note: '同上，loginStatus=error + 拒绝文案（denied 置 error；状态机不会出现 waiting+拒绝文案）。',
+    render: () => <OnboardingWizard state={onboardingStateFixture({ browserLoginEnabled: true, loginStatus: 'error', errorMessage: '浏览器端拒绝了本次登录请求，请重新开始。' })} {...wizardHandlers} />,
   },
   {
     id: 'home-page',

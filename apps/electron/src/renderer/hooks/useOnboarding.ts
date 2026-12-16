@@ -12,6 +12,7 @@ import type { AdminAuthCompletionIntent } from './useAdminAuthCompletion'
 import { i18n } from '@polo-ai/shared/i18n'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { AdminDesktopLoginLang } from '@polo-ai/shared/admin/types'
+import { LOCAL_ADMIN_ERROR_CODES } from '@polo-ai/shared/admin/types'
 import type {
   CredentialStoreResetOutcome,
   OnboardingState,
@@ -304,14 +305,19 @@ const BROWSER_LOGIN_EXPIRY_GRACE_MS = 5_000
 const MIN_BROWSER_LOGIN_POLL_INTERVAL_MS = 1_000
 
 /**
- * POO-401: a `LOCAL_` code is the local completion chain's verdict (e.g. an
- * unreadable credential file), not a transient — the poll loop stops and runs
- * the shared login-failure resolution, whose recovery entry (rule 06) stays
- * reachable now that the password form is gone.
+ * POO-401: a local-admin code is this machine's verdict (an unreadable
+ * credential file, a pending account transition, a superseded session), not a
+ * transient — the poll loop stops and runs the shared login-failure
+ * resolution, whose recovery entry (rule 06) stays reachable now that the
+ * password form is gone. The full `LOCAL_ADMIN_ERROR_CODES` set, not a
+ * `LOCAL_` prefix: `account_transition_pending` and `SESSION_CHANGED` don't
+ * carry the prefix but are equally terminal.
  */
+const LOCAL_ADMIN_ERROR_CODE_SET: ReadonlySet<string> = new Set(Object.values(LOCAL_ADMIN_ERROR_CODES))
+
 function isLocalAdminErrorCode(error: unknown): boolean {
   const code = (error as { errorCode?: unknown } | null)?.errorCode
-  return typeof code === 'string' && code.startsWith('LOCAL_')
+  return typeof code === 'string' && LOCAL_ADMIN_ERROR_CODE_SET.has(code)
 }
 
 export function resolveAdminLoginSuccessState(state: OnboardingState): OnboardingState {
@@ -549,8 +555,9 @@ export function useOnboarding({
 
   // Login session owner fencing (P70-AUTH-03): at most one auth request in
   // flight at a time, and every request's receipt is dropped once its epoch
-  // has been cancelled (dismiss/relogin/kicked/reset). Neither the password,
-  // the code, the raw phone number nor any token is ever logged here.
+  // has been cancelled (dismiss/relogin/kicked/reset). Since POO-401 the
+  // only in-flight auth request is the browser flow's — no secret is ever
+  // logged here.
   const authGateRef = useRef<AuthRequestGate>(createAuthRequestGate())
   const authInFlightRef = useRef(false)
   const authCompletedEpochRef = useRef<number | null>(null)

@@ -1065,7 +1065,9 @@ export class AdminClient {
     return {
       phoneAuthEnabled: response.phoneAuthEnabled === true,
       // POO-338: strict-by-default — a backend that predates the flag reads as
-      // "off", so the login screen keeps its existing forms untouched.
+      // "off". Since POO-401 the login screen has no password form to fall
+      // back on: the browser start button renders disabled with the
+      // "unavailable" copy instead.
       browserLoginEnabled: (response as { browserLoginEnabled?: unknown }).browserLoginEnabled === true,
     };
   }

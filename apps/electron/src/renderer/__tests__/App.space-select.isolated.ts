@@ -256,9 +256,6 @@ const electronApiExplicit: Record<string, unknown> = {
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false }),
-  adminSendPhoneAuthCode: mock(async () => ({ success: true, accepted: true, expiresIn: 300, resendAfter: 60 })),
-  adminLogin: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER } }),
-  adminVerifyPhoneAuthCode: mock(async () => { authenticated = true; return { success: true, user: FIXTURE_USER, isNewUser: true } }),
   productSpaceRevokeActiveContext: async () => ({ success: true }),
   // ClientHomeRouter mounts useCircleReturn; its B1 bridge probe reads these
   // properties off window.electronAPI. Declare the slice so the fail-fast
@@ -440,7 +437,6 @@ beforeEach(async () => {
   productSpaceState.requestSwitch.mockImplementation(async () => {})
   productSpaceState.confirmStopAndSwitch.mockReset()
   productSpaceState.confirmStopAndSwitch.mockImplementation(async () => {})
-  ;(electronApiExplicit.adminLogin as ReturnType<typeof mock>).mockClear()
   ;(electronApiExplicit.adminSyncConnections as ReturnType<typeof mock>).mockReset()
   ;(electronApiExplicit.adminSyncConnections as ReturnType<typeof mock>).mockImplementation(async () => ({ success: true }))
   ;(electronApiExplicit.listLlmConnectionsWithStatus as ReturnType<typeof mock>).mockReset()
