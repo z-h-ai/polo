@@ -41,7 +41,7 @@ import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
  * so the footer stays visible while the body scrolls.
  */
 
-export function ProjectSettingsView({ project, canManage, onSaved }: {
+export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange }: {
   /** POO-269: a wire summary of either shape — the r1/r3 enterprise summary
    * or the r2 personal one (the view reads only the shared fields).
    * POL-379 (POO-358): an r3 summary carries `fileEditPolicy`; an r1 one has
@@ -55,6 +55,11 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
   /** Success continuation — the fresh summary (name/purpose/fileEditPolicy
    * may have changed; the nav list re-reads on next mount). */
   onSaved: (project: ProjectSummaryWithOptionalPolicy | PersonalProjectSummary) => void
+  /** POO-393 U4: optional dirty mirror — fires whenever the draft's dirtiness
+   * FLIPS (clean→dirty and dirty→clean). The host (ProjectTabSidebar's
+   * settings dialog) uses it to decide whether closing the dialog needs a
+   * 放弃未保存的修改 confirmation. Behavior-neutral when unset. */
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const { t } = useTranslation()
   const space = useProductSpaceContext()
@@ -112,6 +117,14 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
     || instructions !== (project.instructions ?? '')
     || (fileEditPolicy !== null && fileEditPolicy !== wirePolicy)
   ), [fileEditPolicy, instructions, name, project.instructions, project.name, project.purpose, purpose, wirePolicy])
+
+  // POO-393 U4: report dirtiness FLIPS to the host (a settings dialog that
+  // must ask 放弃未保存的修改 on X / Esc / outside click). Mounted after the
+  // dirty memo — hook order is unaffected; the host owns the decision, the
+  // view's own behavior is untouched.
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
 
   const save = useCallback(async () => {
     if (!orgScope || saving) return

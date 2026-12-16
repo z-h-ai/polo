@@ -523,3 +523,104 @@ describe('ProjectTabSidebar settings dialog (C8 R8)', () => {
     expect(screen.getByTestId('project-settings-view')).toBeTruthy()
   })
 })
+
+// =============================================================================
+// Part D — POO-393 U4: the settings dialog's 放弃未保存的修改 confirm. Every
+// close path (the dialog X, Esc, outside click) funnels through Radix's
+// onOpenChange(false), so one guard covers all three; the SAVE path closes
+// without asking.
+// =============================================================================
+
+describe('ProjectTabSidebar settings dirty confirm (POO-393 U4)', () => {
+  async function openDirtyDialog() {
+    const rendered = await renderSidebar()
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    // Dirty the draft (name change) — the view mirrors the flip up.
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '改名未保存' } })
+    return rendered
+  }
+
+  it('干净弹窗点 X：直接关，不弹确认', async () => {
+    await renderSidebar()
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+
+    fireEvent.click(document.querySelector('[data-slot="dialog-close"]')!)
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+  })
+
+  it('脏弹窗点 X：弹「放弃未保存的修改？」；放弃 → 关且不保存（无 pm:updateProject）', async () => {
+    const { harness } = await openDirtyDialog()
+    fireEvent.click(document.querySelector('[data-slot="dialog-close"]')!)
+
+    const confirm = await screen.findByTestId('project-settings-dirty-confirm')
+    expect(confirm.textContent).toContain('放弃未保存的修改？')
+    expect(confirm.textContent).toContain('设置尚未保存，确定要放弃吗？')
+
+    // 放弃 = the destructive confirm button.
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull())
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    // Discard never writes.
+    expect(harness.updateCalls).toHaveLength(0)
+  })
+
+  it('脏弹窗点 X：继续编辑 → 确认框关、设置弹窗留在屏上（草稿保留）', async () => {
+    await openDirtyDialog()
+    fireEvent.click(document.querySelector('[data-slot="dialog-close"]')!)
+    await screen.findByTestId('project-settings-dirty-confirm')
+
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull())
+    // The settings dialog stays open with the dirty draft intact.
+    expect(screen.getByTestId('project-settings-view')).toBeTruthy()
+    expect((screen.getByTestId('project-settings-name') as HTMLInputElement).value).toBe('改名未保存')
+  })
+
+  it('脏弹窗按 Esc：同一确认框（Esc 也经 onOpenChange 收口）', async () => {
+    await openDirtyDialog()
+    fireEvent.keyDown(screen.getByTestId('project-tab-settings-dialog'), { key: 'Escape' })
+    expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
+    // 继续编辑 leaves the dialog open.
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull())
+    expect(screen.getByTestId('project-settings-view')).toBeTruthy()
+  })
+
+  it('脏弹窗外点：同一确认框（outside click 也经 onOpenChange 收口）', async () => {
+    await openDirtyDialog()
+    fireEvent.pointerDown(document.body)
+    expect(await screen.findByTestId('project-settings-dirty-confirm')).toBeTruthy()
+  })
+
+  it('保存路径不弹确认：保存成功直接关（justSaved 闩）', async () => {
+    const { harness } = await renderSidebar()
+    harness.updateResponse = {
+      contractVersion: 'poo205-contract-r1',
+      project: {
+        id: SCOPE.projectId,
+        organizationEnterpriseId: SCOPE.organizationEnterpriseId,
+        organizationProductSpaceId: SCOPE.productSpaceId,
+        name: '华东区主资料库',
+        purpose: '区域销售资料与口径',
+        instructions: INSTRUCTIONS_TEXT,
+        createdByAccountId: SCOPE.accountId,
+        createdAt: '2026-11-08T00:00:00.000Z',
+        updatedAt: '2026-11-09T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 2,
+      },
+    }
+    fireEvent.click(await screen.findByTestId('project-tab-settings'))
+    await waitFor(() => expect(screen.getByTestId('project-settings-view')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-settings-name'), { target: { value: '华东区主资料库' } })
+    fireEvent.click(screen.getByTestId('project-settings-save'))
+
+    await waitFor(() => expect(harness.updateCalls).toHaveLength(1))
+    await waitFor(() => expect(screen.queryByTestId('project-settings-view')).toBeNull())
+    // No dirty confirm ever surfaced on the save path.
+    expect(screen.queryByTestId('project-settings-dirty-confirm')).toBeNull()
+  })
+})

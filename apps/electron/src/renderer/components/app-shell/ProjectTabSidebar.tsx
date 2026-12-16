@@ -1,8 +1,9 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Settings2 } from 'lucide-react'
 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   clientWorkbenchDialogClassName,
   clientWorkbenchOverlayClassName,
@@ -110,8 +111,21 @@ export interface ProjectTabSidebarProps {
 export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebarProps) {
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
+  // POO-393 U4: the design-system confirm for 放弃未保存的修改 — promise-style
+  // ask rendered beside the host (the dialog element mounts next to it).
+  const { requestConfirm, confirmElement } = useConfirmDialog()
 
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // The settings draft's dirtiness, mirrored up by ProjectSettingsView's
+  // onDirtyChange. Closing the dialog over a dirty draft asks 放弃未保存的修改.
+  const [settingsDirty, setSettingsDirty] = useState(false)
+  // The SAVE path closes the dialog from handleSaved — that close must not
+  // ask (the draft just landed). One-shot latch: set before the close, read
+  // (and cleared) by onOpenChange.
+  const justSavedRef = useRef(false)
+  const handleSettingsDirtyChange = useCallback((dirty: boolean) => {
+    setSettingsDirty(dirty)
+  }, [])
 
   // POO-269 D13: the member roster is ENTERPRISE-only — a personal project
   // (no organizationEnterpriseId) passes `null`, so the wire is never pulled;
@@ -133,9 +147,45 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
   const canManage = viewerRole === 'owner' || viewerRole === 'manager'
 
   const handleSaved = useCallback((fresh: { name: string; purpose?: string; instructions?: string; fileEditPolicy?: ProjectFileEditPolicy | null; myRole: ActiveProjectRef['myRole'] }) => {
+    // POO-393 U4: the save path closes the dialog — latch the just-saved fact
+    // so the close-through-onOpenChange below skips the 放弃确认.
+    justSavedRef.current = true
+    setSettingsDirty(false)
     setSettingsOpen(false)
     onProjectSaved?.(fresh)
   }, [onProjectSaved])
+
+  /** POO-393 U4: EVERY close path (the dialog X, Esc, outside click) funnels
+   * through Radix's onOpenChange(false) — one guard covers all three. A clean
+   * dialog (or a just-landed save) closes directly; a dirty one asks
+   * 放弃未保存的修改：继续编辑 keeps the dialog open, 放弃 closes it WITHOUT
+   * saving (the view's internal draft stays behind — reopening re-edits it,
+   * same contract as any form dialog). */
+  const handleSettingsOpenChange = useCallback((open: boolean) => {
+    if (open) {
+      setSettingsOpen(true)
+      return
+    }
+    if (justSavedRef.current) {
+      justSavedRef.current = false
+      setSettingsOpen(false)
+      return
+    }
+    if (!settingsDirty) {
+      setSettingsOpen(false)
+      return
+    }
+    void requestConfirm({
+      testId: 'project-settings-dirty-confirm',
+      title: t('projectTab.settingsDirtyTitle'),
+      description: t('projectTab.settingsDirtyBody'),
+      confirmLabel: t('projectTab.dirtyDiscard'),
+      cancelLabel: t('projectTab.dirtyContinue'),
+      destructive: true,
+    }).then((discard) => {
+      if (discard) setSettingsOpen(false)
+    })
+  }, [requestConfirm, settingsDirty, t])
 
   // The dialog edits a wire project summary; the bus ref carries the identity
   // and the display fields — the bookkeeping fields are stubs the view never
@@ -216,7 +266,7 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
         ) : null}
       </div>
 
-      <Dialog open={settingsOpen} onOpenChange={(open) => { if (!open) setSettingsOpen(false) }}>
+      <Dialog open={settingsOpen} onOpenChange={handleSettingsOpenChange}>
         <DialogContent
           data-testid="project-tab-settings-dialog"
           style={workbenchStyle}
@@ -236,9 +286,13 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
             project={settingsProject}
             canManage={canManage}
             onSaved={handleSaved}
+            onDirtyChange={handleSettingsDirtyChange}
           />
         </DialogContent>
       </Dialog>
+      {/* POO-393 U4: the 放弃未保存的修改 confirm element (portal-rendered when
+          an ask is pending). */}
+      {confirmElement}
     </>
   )
 }
