@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { findPiAgentImageMarkerProblems } from '../assert-production-electron-output'
 
 const root = join(import.meta.dir, '..', '..')
 const read = (relativePath: string) => readFileSync(join(root, relativePath), 'utf8')
@@ -685,6 +686,8 @@ describe('Electron final artifact validation pipeline', () => {
         distDir: join(layoutRoot, 'build-output', 'pi-agent-server', 'dist'),
         resourceDir: join(layoutRoot, 'resources', 'pi-agent-server'),
         koffiSource: join(root, 'node_modules', 'koffi'),
+        // POO-399: the image-library wasm must be staged next to the bundle.
+        photonWasmSource: join(root, 'node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm'),
       }
 
       // REAL build + stage path (same core the packaging entry drives).
@@ -701,6 +704,13 @@ describe('Electron final artifact validation pipeline', () => {
       const staged = readFileSync(stagedResource, 'utf8')
       expect(staged).not.toContain('import.meta.require')
       expect(staged).toContain('createRequire')
+
+      // POO-399: the staged wasm is byte-identical to the node_modules
+      // source and the bundle carries all three patch markers.
+      const stagedWasmPath = join(layoutRoot, 'resources', 'pi-agent-server', 'photon_rs_bg.wasm')
+      expect(existsSync(stagedWasmPath)).toBe(true)
+      expect(readFileSync(stagedWasmPath)).toEqual(readFileSync(layout.photonWasmSource))
+      expect(findPiAgentImageMarkerProblems(staged)).toEqual([])
 
       // HOST HANDSHAKE on the STAGED RESOURCE: init → ready under Node +
       // ELECTRON_RUN_AS_NODE=1.
@@ -752,7 +762,7 @@ describe('Electron final artifact validation pipeline', () => {
     } finally {
       rmSync(layoutRoot, { recursive: true, force: true })
     }
-  }, 60000)
+  }, 90000)
 
   it('electron-build-main builds the pi bundle through the shared node-target args', () => {
     const main = read('scripts/electron-build-main.ts')
@@ -815,6 +825,9 @@ describe('Electron final artifact validation pipeline', () => {
       writeFileSync(join(sidecarSrc, 'index.js'), 'stale sidecar sentinel')
       writeFileSync(join(sidecarDist, 'index.js'), 'stale sidecar sentinel')
       writeFileSync(join(piSrc, 'index.js'), 'pi bundle sentinel')
+      // POO-399: the whole resources dir is copied, so the image-library wasm
+      // staged next to the pi bundle must reach dist/resources verbatim.
+      writeFileSync(join(piSrc, 'photon_rs_bg.wasm'), 'photon wasm sentinel')
       writeFileSync(join(electronDir, 'resources', 'config-defaults.json'), '{}')
 
       stageResources(electronDir)
@@ -822,6 +835,9 @@ describe('Electron final artifact validation pipeline', () => {
       expect(existsSync(sidecarSrc)).toBe(false)
       expect(existsSync(sidecarDist)).toBe(false)
       expect(existsSync(join(electronDir, 'dist', 'resources', 'pi-agent-server', 'index.js'))).toBe(true)
+      expect(readFileSync(join(electronDir, 'dist', 'resources', 'pi-agent-server', 'photon_rs_bg.wasm'), 'utf8')).toBe(
+        'photon wasm sentinel',
+      )
     } finally {
       rmSync(electronDir, { recursive: true, force: true })
     }

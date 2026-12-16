@@ -16,6 +16,17 @@ import { join } from 'node:path'
 import { spawn } from 'bun'
 import { piAgentServerBuildArgs } from './pi-build-args.ts'
 
+/**
+ * POO-399 — the photon image-library wasm that must sit NEXT to the staged
+ * bundle: the dependency patch (patches/@mariozechner__pi-coding-agent@0.73.1.patch)
+ * prepends "the directory of this module itself" to the library's wasm
+ * fallback list, and in the packaged bundle that directory is exactly the
+ * staged resource dir. Without this file every assistant image read in a
+ * packaged app reports the honest "component unavailable" message instead
+ * of showing the image.
+ */
+export const PI_AGENT_IMAGE_WASM_FILE = 'photon_rs_bg.wasm'
+
 export interface PiAgentServerStagingLayout {
   /** The package's TypeScript entry (e.g. <pkg>/src/index.ts). */
   sourceEntry: string
@@ -29,6 +40,12 @@ export interface PiAgentServerStagingLayout {
    * for layouts that do not stage the runtime copy.
    */
   koffiSource?: string
+  /**
+   * POO-399: the photon image-library wasm copied as
+   * `<resourceDir>/photon_rs_bg.wasm` next to the staged bundle. Optional
+   * only for layouts that do not stage the runtime copy.
+   */
+  photonWasmSource?: string
 }
 
 /** The build OUTPUT path inside a layout (package dist, pre-staging). */
@@ -88,6 +105,11 @@ export function stagePiAgentServerBundleResource(layout: PiAgentServerStagingLay
   if (layout.koffiSource && !existsSync(layout.koffiSource)) {
     throw new Error(`koffi dependency not found at ${layout.koffiSource}`)
   }
+  if (layout.photonWasmSource && !existsSync(layout.photonWasmSource)) {
+    throw new Error(
+      `photon image-library wasm not found at ${layout.photonWasmSource} — assistant image reads would fail in the packaged app (POO-399)`,
+    )
+  }
 
   rmSync(layout.resourceDir, { recursive: true, force: true })
   mkdirSync(layout.resourceDir, { recursive: true })
@@ -97,5 +119,8 @@ export function stagePiAgentServerBundleResource(layout: PiAgentServerStagingLay
       recursive: true,
       force: true,
     })
+  }
+  if (layout.photonWasmSource) {
+    cpSync(layout.photonWasmSource, join(layout.resourceDir, PI_AGENT_IMAGE_WASM_FILE))
   }
 }

@@ -9,6 +9,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "f
 import { join } from "path";
 import {
   buildPiAgentServerBundle,
+  PI_AGENT_IMAGE_WASM_FILE,
   stagePiAgentServerBundleResource,
 } from "./build/pi-agent-server-staging.ts";
 
@@ -23,6 +24,15 @@ const SESSION_TOOLS_CORE_DIR = join(ROOT_DIR, "packages/session-tools-core");
 const PI_AGENT_SERVER_DIR = join(ROOT_DIR, "packages/pi-agent-server");
 const PI_AGENT_SERVER_OUTPUT = join(PI_AGENT_SERVER_DIR, "dist/index.js");
 const PI_AGENT_SERVER_RESOURCE_DIR = join(ELECTRON_RESOURCES_DIR, "pi-agent-server");
+// POO-399: the photon image-library wasm staged next to the pi bundle (the
+// patched fallback list in pi-coding-agent reads this directory at runtime).
+const PI_AGENT_IMAGE_WASM_SOURCE = join(
+  ROOT_DIR,
+  "node_modules",
+  "@silvia-odwyer",
+  "photon-node",
+  PI_AGENT_IMAGE_WASM_FILE,
+);
 const WA_WORKER_DIR = join(ROOT_DIR, "packages/messaging-whatsapp-worker");
 const WA_WORKER_SOURCE = join(WA_WORKER_DIR, "src/worker.ts");
 const WA_WORKER_OUTPUT = join(WA_WORKER_DIR, "dist/worker.cjs");
@@ -222,6 +232,7 @@ async function buildPiAgentServer(): Promise<void> {
       distDir: join(PI_AGENT_SERVER_DIR, "dist"),
       resourceDir: PI_AGENT_SERVER_RESOURCE_DIR,
       koffiSource: join(ROOT_DIR, "node_modules/koffi"),
+      photonWasmSource: PI_AGENT_IMAGE_WASM_SOURCE,
     }, ROOT_DIR);
   } catch (error) {
     console.error("❌ Pi agent server build failed:", error instanceof Error ? error.message : error);
@@ -243,6 +254,7 @@ function stagePiAgentServerResource(): void {
       distDir: join(PI_AGENT_SERVER_DIR, "dist"),
       resourceDir: PI_AGENT_SERVER_RESOURCE_DIR,
       koffiSource: join(ROOT_DIR, "node_modules/koffi"),
+      photonWasmSource: PI_AGENT_IMAGE_WASM_SOURCE,
     });
   } catch (error) {
     console.error("❌ Pi agent server staging failed:", error instanceof Error ? error.message : error);

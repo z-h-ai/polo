@@ -55,6 +55,7 @@
 
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { PI_AGENT_IMAGE_WASM_FILE } from './build/pi-agent-server-staging.ts'
 
 if (process.env.POLO_AI_CLI_ARTIFACT_OUTPUT_DIR) {
   throw new Error(
@@ -299,6 +300,109 @@ export function assertDocumentTextWorkerChunkInMainOutput(
   return { path: chunkPath, bytes: statSync(chunkPath).size }
 }
 
+/**
+ * POO-399 — the two locations the photon image-library wasm and the patched
+ * pi agent bundle must ship in: the staged resource (packaged as
+ * `Contents/Resources/app/resources/pi-agent-server/`, the FIRST path the
+ * runtime resolver picks) and the dist/resources copy (packaged via the
+ * blanket `dist/**` file rule). Both are fail-closed below.
+ */
+export const PI_AGENT_STAGED_RESOURCE_DIR = 'apps/electron/resources/pi-agent-server'
+export const PI_AGENT_DIST_COPY_RESOURCE_DIR = 'apps/electron/dist/resources/pi-agent-server'
+
+/** The dependency patch the runtime markers come from (named in every failure). */
+export const PI_AGENT_IMAGE_PATCH_FILE = 'patches/@mariozechner__pi-coding-agent@0.73.1.patch'
+
+/**
+ * POO-399 patch markers as they survive the bun bundle. The bundled output
+ * renames identifiers with numeric suffixes, so the two code-level markers
+ * are REGEXES over shapes, not names; the honest-message marker is a string
+ * literal no minifier can drop.
+ */
+const PI_AGENT_IMAGE_FALLBACK_MARKER = /path\d*\.dirname\(fileURLToPath\d*\(import\.meta\.url\)\)/
+const PI_AGENT_IMAGE_PROBE_MARKER = /isImageProcessorAvailable\d*\s*\(/
+const PI_AGENT_IMAGE_HONEST_MARKER =
+  'the image processing component is unavailable in this installation'
+
+/**
+ * Marker problems in one bundle content — shared by the assert function and
+ * the pipeline tests that check the freshly staged index.js.
+ */
+export function findPiAgentImageMarkerProblems(content: string): string[] {
+  const missing: string[] = []
+  if (!PI_AGENT_IMAGE_FALLBACK_MARKER.test(content)) {
+    missing.push(`wasm fallback-list marker (${PI_AGENT_IMAGE_FALLBACK_MARKER.source})`)
+  }
+  if (!PI_AGENT_IMAGE_PROBE_MARKER.test(content)) {
+    missing.push(`image-library availability probe marker (${PI_AGENT_IMAGE_PROBE_MARKER.source})`)
+  }
+  if (!content.includes(PI_AGENT_IMAGE_HONEST_MARKER)) {
+    missing.push(`honest unavailable-message marker ("${PI_AGENT_IMAGE_HONEST_MARKER}")`)
+  }
+  return missing
+}
+
+/**
+ * POO-399 — fail closed unless BOTH staged locations carry the complete
+ * image runtime: `index.js` (present, non-empty, all three patch markers)
+ * and a non-empty `photon_rs_bg.wasm` beside it. A location missing the wasm
+ * means every assistant image read in the packaged app reports "component
+ * unavailable"; missing markers mean the dependency patch did not reach the
+ * build. Errors name the directory, the file or marker, and the patch file.
+ */
+export function assertPiAgentImageRuntimeInStagedOutput(
+  stagedDir: string,
+  distCopyDir: string,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): { checkedDirs: string[]; bytes: number } {
+  const checkedDirs: string[] = []
+  const problems: string[] = []
+  let bytes = 0
+  for (const dir of [stagedDir, distCopyDir]) {
+    checkedDirs.push(dir)
+    const indexFile = join(dir, 'index.js')
+    const wasmFile = join(dir, PI_AGENT_IMAGE_WASM_FILE)
+    let indexContent: string
+    try {
+      indexContent = readFile(indexFile)
+      if (indexContent.length === 0) throw new Error('empty')
+    } catch {
+      problems.push(
+        `${dir}: index.js is MISSING or EMPTY (${indexFile}) — stage the pi agent bundle first (electron:build / prepare-platform-runtime)`,
+      )
+      continue
+    }
+    let wasmSize = 0
+    try {
+      wasmSize = statSync(wasmFile).size
+    } catch {
+      problems.push(
+        `${dir}: ${PI_AGENT_IMAGE_WASM_FILE} is MISSING (${wasmFile}) — every assistant image read would be omitted in the packaged app (${PI_AGENT_IMAGE_PATCH_FILE})`,
+      )
+      continue
+    }
+    if (wasmSize === 0) {
+      problems.push(
+        `${dir}: ${PI_AGENT_IMAGE_WASM_FILE} is EMPTY (${wasmFile}) — ${PI_AGENT_IMAGE_PATCH_FILE}`,
+      )
+      continue
+    }
+    bytes = wasmSize
+    const missingMarkers = findPiAgentImageMarkerProblems(indexContent)
+    if (missingMarkers.length > 0) {
+      problems.push(
+        `${dir}: index.js lacks the POO-399 patch markers (${missingMarkers.join('; ')}) — the dependency patch did not reach the build; run scripts/apply-dependency-patches.ts and rebuild (${PI_AGENT_IMAGE_PATCH_FILE})`,
+      )
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `Pi agent image runtime assertion FAILED across ${checkedDirs.join(' | ')}: ${problems.join(' | ')}`,
+    )
+  }
+  return { checkedDirs, bytes }
+}
+
 function main(): number {
   const requireOutput = process.argv.includes('--require-output')
   if (!requireOutput) {
@@ -315,6 +419,13 @@ function main(): number {
   const workerChunk = assertDocumentTextWorkerChunkInMainOutput(mainDistDir)
   console.log(
     `[assert-production-electron-output] Document-text worker chunk present: ${workerChunk.path} (${workerChunk.bytes} bytes).`,
+  )
+  const imageRuntime = assertPiAgentImageRuntimeInStagedOutput(
+    join(import.meta.dir, '..', PI_AGENT_STAGED_RESOURCE_DIR),
+    join(import.meta.dir, '..', PI_AGENT_DIST_COPY_RESOURCE_DIR),
+  )
+  console.log(
+    `[assert-production-electron-output] Pi agent image runtime present in ${imageRuntime.checkedDirs.length} location(s); photon wasm ${imageRuntime.bytes} bytes.`,
   )
   return 0
 }

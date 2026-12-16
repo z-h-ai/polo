@@ -822,6 +822,18 @@ export function copyPiAgentServer(config: BuildConfig): void {
     cpSync(join(koffiSource, 'build'), join(koffiDest, 'build'), { recursive: true });
     console.log('  Copied index.js + koffi (all platforms as fallback)');
   }
+
+  // 3. POO-399: the photon image-library wasm must sit next to index.js —
+  // the patched fallback list in @mariozechner/pi-coding-agent reads the
+  // bundle's own directory via import.meta.url. Same warn-only posture as
+  // koffi above: the final-artifact validators fail the release if it is
+  // missing, but the runtime-staging helpers must not break local builds.
+  const photonWasmSource = join(rootDir, 'node_modules', '@silvia-odwyer', 'photon-node', 'photon_rs_bg.wasm');
+  if (!existsSync(photonWasmSource)) {
+    console.warn('  Warning: photon image-library wasm not found in node_modules. Assistant image reads will report "component unavailable" in packaged apps (POO-399).');
+    return;
+  }
+  copyFileSync(photonWasmSource, join(piDestDir, 'photon_rs_bg.wasm'));
 }
 
 /**
