@@ -149,7 +149,7 @@ export type AgentBrowserControlCommand = Exclude<AgentBrowserControlMode, 'none'
 export type AgentBrowserControlErrorCode = 'BROWSER_AGENT_TAKEN_OVER' | 'BROWSER_AGENT_STOPPED'
 
 export interface BrowserPaneFns {
-  authorizeCommand?: <T>(parts: string[], dispatch: (facts: import('./browser-action-authorization').BrowserActionFacts, lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<T>, context?: {automatic?: boolean}) => Promise<T>;
+  authorizeCommand?: <T>(parts: string[], dispatch: (facts: import('./browser-action-authorization').BrowserActionFacts, lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<T>, context?: {automatic?: boolean; agreement?: 'auto' | 'confirm'}) => Promise<T>;
   executeAuthorizedAction?: (parts: string[], facts: import('./browser-action-authorization').BrowserActionFacts, method: string, args: unknown[], lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<unknown>;
   readBrowserPolicy?: () => Promise<import('../admin/browser-policy-contract').BrowserPolicyResponse>;
 

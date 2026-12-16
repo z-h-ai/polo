@@ -1065,6 +1065,9 @@ async function executeSingleCommand(args: {
   getFastDecider?: () => BrowserFastDeciderFn | undefined;
   authorizationComplete?: boolean;
   automatic?: boolean;
+  /** POO-400: set ONLY by the act branch; perform() re-derives the whole
+   *  agreement verdict from its own facts before honoring it. */
+  agreement?: 'auto' | 'confirm';
   saveScreenshot?: SaveScreenshotFn;
   resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
@@ -1095,7 +1098,7 @@ async function executeSingleCommand(args: {
         }
       }
       return executeSingleCommand({...args, command:parts, fns: guarded, authorizationComplete: true});
-    }, {automatic: args.automatic});
+    }, {automatic: args.automatic, agreement: args.agreement});
   }
   if (cmd === 'act') {
     const policy = await fns.readBrowserPolicy?.();
