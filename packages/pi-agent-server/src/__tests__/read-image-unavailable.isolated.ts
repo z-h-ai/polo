@@ -154,9 +154,12 @@ describe('read tool with the image library unavailable (POO-399, isolated)', () 
   it('simulates the component as unavailable: loadPhoton resolves null', async () => {
     // Direct probe of the patched export on the internal module semantics:
     // the read tool's behavior below depends on this exact state.
+    // The patch deliberately does NOT touch the package's .d.ts (repo code
+    // never imports this export), so the runtime-only export needs the
+    // unknown-bridged cast here.
     const { isImageProcessorAvailable } = await import(
       '../../../../node_modules/@mariozechner/pi-coding-agent/dist/utils/image-resize.js'
-    ) as { isImageProcessorAvailable: () => Promise<boolean> }
+    ) as unknown as { isImageProcessorAvailable: () => Promise<boolean> }
     expect(await isImageProcessorAvailable()).toBe(false)
   })
 
