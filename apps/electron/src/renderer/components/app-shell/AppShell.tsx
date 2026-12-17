@@ -3356,14 +3356,10 @@ function AppShellContent({
     return workspaceSessionMetas.filter(s => !s.isArchived)
   }, [workspaceSessionMetas])
 
-  // POO-416 C5: the former workspaceUnreadMap state and its three writer
-  // effects (refreshWorkspaceUnreadMap / active-workspace sync /
-  // onUnreadSummaryChanged) were removed as dead code — the state was
-  // write-only here: its only declared consumers are the optional props of
-  // WorkspaceSwitcher / CompactWorkspaceSwitcher, which have no render site
-  // anywhere in the repo, and the main process's unread badge side effects
-  // (SessionManager.refreshBadge / emitUnreadSummaryChanged) run independently
-  // of any renderer subscription.
+  // POO-416 C5: the write-only workspaceUnreadMap state and its three writer
+  // effects were removed as dead code — their only declared consumers
+  // (WorkspaceSwitcher props) have no render site, and the main process's
+  // unread badge side effects run independently of any renderer subscription.
 
   // Count sessions by todo state (scoped to workspace)
   const isMetaDone = (s: SessionMeta) => s.sessionStatus === 'done' || s.sessionStatus === 'cancelled'
