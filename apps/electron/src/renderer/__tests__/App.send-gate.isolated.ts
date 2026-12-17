@@ -190,13 +190,25 @@ const fixtureConnection = {
   isDefault: true,
 }
 
-const sendCalls: Array<{ sessionId: string; message: string }> = []
+const sendCalls: Array<{ sessionId: string; message: string; hasAttachments: boolean }> = []
 let adminValidateCalls = 0
 let menuNewChatListener: (() => void) | undefined
 /** Staged by each test for the SEND-path verdict; the boot validate keeps the
  * default answer. Read through the default fixture because the fail-fast
  * proxy hands out a COPY of electronApiExplicit. */
 let sendPathValidateOverride: (() => Promise<unknown>) | null = null
+/** Ordering evidence across the send path: 'validate' / 'store' / 'send' in
+ * the order the production code issued them. */
+const gateEvents: string[] = []
+
+const fixtureStagedAttachment = {
+  type: 'text' as const,
+  path: '',
+  name: 'unit-notes.txt',
+  mimeType: 'text/plain',
+  base64: Buffer.from('unit attachment bytes').toString('base64'),
+  size: 21,
+}
 
 const electronApiExplicit: Record<string, unknown> = {
   isDebugMode: async () => false,
@@ -243,6 +255,7 @@ const electronApiExplicit: Record<string, unknown> = {
   // session (the boot gate keeps its own healthy answer).
   adminValidate: async () => {
     adminValidateCalls += 1
+    gateEvents.push('validate')
     if (sendPathValidateOverride) return sendPathValidateOverride()
     return authenticated
       ? { loggedIn: true, user: FIXTURE_USER }
@@ -314,13 +327,23 @@ const electronApiExplicit: Record<string, unknown> = {
   reportWorkbenchReady: async () => {},
   createSession: async () => fixtureSession(),
   createEditPopoverSession: async () => { throw new Error('electronAPI fixture: createEditPopoverSession is not reachable') },
-  sendMessage: async (sessionId: string, message: string) => {
-    sendCalls.push({ sessionId, message })
+  sendMessage: async (sessionId: string, message: string, attachments?: unknown[]) => {
+    gateEvents.push('send')
+    sendCalls.push({ sessionId, message, hasAttachments: Array.isArray(attachments) && attachments.length > 0 })
   },
   sessionCommand: async () => ({ ok: true }),
   deleteSession: async () => {},
   showDeleteSessionConfirmation: async () => ({ confirmed: false }),
-  storeAttachment: async () => ({ id: 'send-gate-unit-attachment' }),
+  storeAttachment: async (_sessionId: string, attachment: { name?: string; mimeType?: string; size?: number }) => {
+    gateEvents.push('store')
+    return {
+      id: 'send-gate-unit-attachment',
+      name: attachment.name,
+      mimeType: attachment.mimeType,
+      size: attachment.size,
+      storedPath: '/session/attachments/unit-notes.txt',
+    }
+  },
   readUserAttachment: async () => ({}),
   readFile: async () => '',
   readFileBinary: async () => new Uint8Array(),
@@ -400,11 +423,18 @@ window.matchMedia = ((query: string) => ({ matches: false, media: query, onchang
 mock.module('@/pages', () => ({
   ChatPage: () => {
     const shell = useAppShellContext()
-    return createElement('button', {
-      type: 'button',
-      'data-testid': 'send-gate-shim-send',
-      onClick: () => shell.onSendMessage(FIXTURE_SESSION_ID, 'hello gate'),
-    }, 'send')
+    return createElement('div', null,
+      createElement('button', {
+        type: 'button',
+        'data-testid': 'send-gate-shim-send',
+        onClick: () => shell.onSendMessage(FIXTURE_SESSION_ID, 'hello gate'),
+      }, 'send'),
+      createElement('button', {
+        type: 'button',
+        'data-testid': 'send-gate-shim-send-attachment',
+        onClick: () => shell.onSendMessage(FIXTURE_SESSION_ID, 'hello gate', [fixtureStagedAttachment]),
+      }, 'send-attachment'),
+    )
   },
   SourceInfoPage: () => null,
   SettingsNavigator: () => null,
@@ -449,6 +479,7 @@ beforeEach(async () => {
   authenticated = true
   sendCalls.length = 0
   adminValidateCalls = 0
+  gateEvents.length = 0
   sendPathValidateOverride = null
   menuNewChatListener = undefined
   resetProductSpaceFixture()
@@ -485,6 +516,7 @@ async function mountToSessionShim() {
   // measure the SEND path only.
   adminValidateCalls = 0
   sendCalls.length = 0
+  gateEvents.length = 0
 }
 
 describe('POO-415 S3: the pre-send account gate around the optimistic send', () => {
@@ -533,5 +565,64 @@ describe('POO-415 S3: the pre-send account gate around the optimistic send', () 
     expect(sendCalls[0]).toMatchObject({ sessionId: FIXTURE_SESSION_ID, message: 'hello gate' })
     const state = sessionState()
     expect(state.messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
+  })
+
+  it('an attachment send checks the account BEFORE any byte is stored — a disabled verdict stores nothing', async () => {
+    await mountToSessionShim()
+    sendPathValidateOverride = async () => ({ loggedIn: false, errorCode: 'ACCOUNT_DISABLED' })
+
+    await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send-attachment')) })
+    await waitFor(() => expect(adminValidateCalls).toBe(1))
+
+    // Review round 2 (finding 4c): the baseline order is check → store. The
+    // disabled verdict returns before the store step, so no file reaches the
+    // session folder, no warning bubble is appended, and the model request is
+    // never fired.
+    expect(gateEvents).toEqual(['validate'])
+    expect(sendCalls).toHaveLength(0)
+    const state = sessionState()
+    expect(state.messages).toHaveLength(0)
+    expect(state.isProcessing).toBe(false)
+  })
+
+  it('a healthy attachment send validates exactly once, stores, and delivers the stored attachment', async () => {
+    await mountToSessionShim()
+
+    await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send-attachment')) })
+    await waitFor(() => expect(sendCalls).toHaveLength(1))
+
+    // Exactly ONE account round trip for the whole send — the attachment
+    // path's pre-store check means the post-optimistic check must be skipped.
+    expect(gateEvents).toEqual(['validate', 'store', 'send'])
+    expect(adminValidateCalls).toBe(1)
+    expect(sendCalls[0]).toMatchObject({ sessionId: FIXTURE_SESSION_ID, message: 'hello gate', hasAttachments: true })
+    const state = sessionState()
+    expect(state.messages.some(message => (message as { content?: string })?.content === 'hello gate')).toBe(true)
+  })
+
+  it('a blocked MID-STREAM append keeps the previous turn running and never rolls the list timestamp back', async () => {
+    await mountToSessionShim()
+    // The previous turn is still streaming when the append fires.
+    const previousTurnMessage = { id: 'assistant-1', role: 'assistant', content: 'still streaming', timestamp: 1 }
+    getDefaultStore().set(sessionAtomFamily(FIXTURE_SESSION_ID), {
+      ...fixtureSession(),
+      messages: [previousTurnMessage],
+      isProcessing: true,
+    })
+    sendPathValidateOverride = async () => ({ loggedIn: false, errorCode: 'ACCOUNT_DISABLED' })
+    const runningLastMessageAt = sessionState().lastMessageAt
+
+    await act(async () => { fireEvent.click(screen.getByTestId('send-gate-shim-send')) })
+    await waitFor(() => expect(adminValidateCalls).toBe(1))
+
+    expect(sendCalls).toHaveLength(0)
+    const state = sessionState()
+    // The append's optimistic bubble is stripped…
+    expect(state.messages).toEqual([previousTurnMessage])
+    // …but the still-running previous turn keeps its processing flag…
+    expect(state.isProcessing).toBe(true)
+    // …and the list timestamp is restored to the pre-append value, not
+    // clobbered with the blocked append's bump.
+    expect(state.lastMessageAt).toBe(runningLastMessageAt)
   })
 })
