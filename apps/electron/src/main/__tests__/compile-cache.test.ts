@@ -77,14 +77,23 @@ describe('compileCacheFailureReason (the errno code only — never free text, N4
     expect(compileCacheFailureReason('Failed to enable compile cache: EACCES: permission denied')).toBe('EACCES')
   })
 
-  it('prefers an Error\'s code over its message', () => {
+  it('prefers an Error\'s errno-shaped code, taken AS A WHOLE, over its message', () => {
     const error = new Error('ENOTDIR would also be in the message') as Error & { code?: string }
     error.code = 'EEXIST'
     expect(compileCacheFailureReason(error)).toBe('EEXIST')
+    expect(compileCacheFailureReason(Object.assign(new Error('x'), { code: 'ENOTDIR' }))).toBe('ENOTDIR')
+  })
+
+  it('returns undefined for an ERR_-prefixed internal code — the split `ERR` fragment is skipped', () => {
+    expect(compileCacheFailureReason(Object.assign(new Error('x'), { code: 'ERR_INVALID_ARG_VALUE' }))).toBeUndefined()
+    // Fragments after `ERR` never start with E, so none of them is mistaken
+    // for an errno either.
+    expect(compileCacheFailureReason(Object.assign(new Error('x'), { code: 'ERR_OUT_OF_RANGE' }))).toBeUndefined()
   })
 
   it('falls back to the message when the Error has no code', () => {
     expect(compileCacheFailureReason(new Error('boom: ENOENT happened'))).toBe('ENOENT')
+    expect(compileCacheFailureReason("Cannot create compile cache directory 'ENOENT': /x/y")).toBe('ENOENT')
   })
 
   it('returns undefined for a code-less Error, non-strings and path-only text', () => {

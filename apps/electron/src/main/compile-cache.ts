@@ -85,27 +85,35 @@ export interface CompileCacheStatusHandoff {
   reason?: string
 }
 
+/** A whole-token errno shape (`ENOTDIR`, `EACCES`, `EEXIST`, …). */
+const ERRNO_CODE_PATTERN = /^E[A-Z0-9]{2,}$/
+
 /**
  * The errno code inside a compile-cache failure — and nothing else.
- * Accepts a message string or an Error(-like) value (its `code` first, then
- * its `message`), splits the text on non-alphanumeric characters and returns
- * the first token shaped like an errno code (`/^E[A-Z0-9]{2,}$/`). Returns
- * `undefined` when there is no such token, so a handoff either carries a
- * code or no `reason` at all — never any other text (N4).
+ * Accepts a message string or an Error(-like) value. A `code` that matches
+ * `/^E[A-Z0-9]{2,}$/` AS A WHOLE is returned directly. Otherwise the `code`
+ * and `message` text is split on non-alphanumeric characters and the first
+ * errno-shaped token wins — except a bare `ERR` token, the fragment an
+ * `ERR_`-prefixed internal code (`ERR_INVALID_ARG_VALUE`, …) splits into:
+ * it passes the pattern but is not an errno, so it is skipped (its other
+ * fragments never start with `E`). Returns `undefined` when there is no
+ * such token, so a handoff either carries a code or no `reason` at all —
+ * never any other text (N4).
  */
 export function compileCacheFailureReason(source: unknown): string | undefined {
   const candidate = source as { code?: unknown; message?: unknown } | string | undefined
-  const text =
+  const code =
+    typeof candidate === 'string' || typeof candidate?.code !== 'string' ? undefined : candidate.code
+  if (code !== undefined && ERRNO_CODE_PATTERN.test(code)) return code
+  const texts =
     typeof candidate === 'string'
-      ? candidate
-      : typeof candidate?.code === 'string'
-        ? candidate.code
-        : typeof candidate?.message === 'string'
-          ? candidate.message
-          : undefined
-  if (typeof text !== 'string') return undefined
-  for (const token of text.split(/[^A-Za-z0-9]+/)) {
-    if (/^E[A-Z0-9]{2,}$/.test(token)) return token
+      ? [candidate]
+      : [code, typeof candidate?.message === 'string' ? candidate.message : undefined]
+  for (const text of texts) {
+    if (typeof text !== 'string') continue
+    for (const token of text.split(/[^A-Za-z0-9]+/)) {
+      if (token !== 'ERR' && ERRNO_CODE_PATTERN.test(token)) return token
+    }
   }
   return undefined
 }
