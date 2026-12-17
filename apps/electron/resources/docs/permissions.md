@@ -365,16 +365,16 @@ This provides a smooth transition from exploration to implementation with user o
 
 ## Local file access scope
 
-Independent of permission rules and mode, Polo guards where the assistant looks for local files:
+Independent of permission rules, Polo guards where the assistant looks for local files; the permission mode decides whether a confirmation card appears:
 
 **Search order.** The assistant looks in order and stops at the first hit: (1) the session folder, the attached files and the working directory; (2) in a project conversation, the project tools and the project or workspace `skills/` folder; (3) only for a personal document, one of `~/Desktop`, `~/Documents` or `~/Downloads`.
 
-**Ask before personal folders.** Before the first access to each of these three folders in a session, Polo shows an in-app confirmation card. "Allow" approves that one call; "Always allow" remembers that folder for the rest of the session; "Deny" tells the assistant to move on. The memory is per session and expires with it.
+**Personal folders.** In `Ask to Edit` mode, the user confirms the first access to each of these three folders in a session: "Allow" approves that one call; "Always allow" remembers that folder for the rest of the session; "Deny" tells the assistant to move on. The memory is per session and expires with it. In the other modes (`Execute` and `Explore`), an attended session reads these folders directly, without a card. The assistant is instructed to treat these folders as read-only: it must not delete, move or overwrite anything there unless the user explicitly asked for that exact change.
 
 **Blanket scans are blocked.** Searching the whole home directory, `/`, `~/Library`, or another app's storage (`~/Library/Containers`, Group Containers, cloud-drive providers, mail, messages, browser data) is blocked silently in every mode — there is no one-click override. These locations are only readable when you explicitly designate them.
 
-**Explicit designation.** You designate a location by setting it as the session's working directory, attaching the folder to the conversation, or pasting its full path into your message. Project material lives in the project's own tools and skills; the assistant will say so if it is missing there instead of widening the search.
+**Explicit designation.** You designate a location by setting it as the session's working directory, attaching the folder to the conversation, or pasting its full path into your message. Pasting the home directory itself or a folder above it does not designate anything; name the specific folder or file. Project material lives in the project's own tools and skills; the assistant will say so if it is missing there instead of widening the search.
 
-**Unattended sessions.** Automations, messaging-channel sessions, and spawned subagents cannot answer confirmation cards. Access that would need approval is denied automatically with guidance: put the full path in the automation prompt, or set the workspace's default working directory.
+**Unattended sessions.** Automations, messaging-channel sessions, and spawned subagents cannot answer confirmation cards. Access to the personal folders is denied automatically for unattended sessions in every mode (including `Execute` and `Explore`, which let an attended session through), with guidance: put the full path in the automation prompt, or set the workspace's default working directory.
 
 **Known limits.** The guard is best-effort and lexical. It cannot see paths assembled at runtime by scripts or dynamically constructed commands, so it protects against unintentional broad scans, not deliberate circumvention.

@@ -5,6 +5,7 @@
  * which are shared by both agent backends (ClaudeAgent, PiAgent).
  */
 import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { homedir } from 'node:os';
 
 // ============================================================
 // Module mocks (must be before imports of the module under test)
@@ -113,7 +114,7 @@ import {
   type PrerequisiteManagerLike,
   type LocalAccessGuardInput,
 } from '../pre-tool-use.ts';
-import { LOCAL_ACCESS_GUIDANCE } from '../local-access-scope.ts';
+import { DesignationStore, LOCAL_ACCESS_GUIDANCE, normalizeAccessPath } from '../local-access-scope.ts';
 
 // ============================================================
 // Test helpers
@@ -933,7 +934,11 @@ describe('POO-365 local file access scope guard', () => {
     mockIsReadOnlyBashCommandWithConfig.mockImplementation(() => false);
   });
 
-  /** Minimal scope context — no designations, no memory, no asking gate. */
+  /**
+   * Minimal scope context — no designations, no memory; defaults to an
+   * ATTENDED session (POO-412: `allowAskingUser: true`; pass `false` or
+   * drop the bit via `localAccess: {}` for the unattended rule-14 cases).
+   */
   function scopeContext(overrides?: Partial<LocalAccessGuardInput>): LocalAccessGuardInput {
     return { allowAskingUser: true, ...overrides };
   }
@@ -981,10 +986,12 @@ describe('POO-365 local file access scope guard', () => {
   });
 
   it('first touch of a personal folder returns a local_folder_access prompt with folderKeys', () => {
+    // POO-412: the card only fires in ask mode for attended sessions.
+    mockEffectivePermissionMode = 'ask';
     const result = runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Downloads/report.pdf' },
-      permissionMode: 'allow-all',
+      permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
 
@@ -1056,11 +1063,359 @@ describe('POO-365 local file access scope guard', () => {
     expect(added.flat().some(p => p.toLowerCase().endsWith('/downloads/other.txt'))).toBe(true);
   });
 
+  it('POO-412: a bare ~ in the human message designates nothing — reading under home still prompts', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    // A real DesignationStore (not a Set): the classifier consults it with
+    // the EXPANDED path (`/Users/<home>/Documents/a.md`), and `has` matches
+    // by containment — so a wrongly registered home directory WOULD match
+    // and the prompt assertion below actually bites (review R3).
+    const store = new DesignationStore();
+    const run = () => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: 'shell 里 cd ~ 是什么意思？',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    const result = run();
+
+    // The bare `~` must not designate the home directory: the store sink
+    // receives zero paths and the personal-folder card still fires.
+    expect(added.flat().length).toBe(0);
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+
+    // Contrast (review R3): adding the home directory to the SAME store
+    // flips this exact call to a pass-through (modify) — proof that the
+    // prompt assertion above has discriminating power.
+    store.add(homedir());
+    const contrast = run();
+    expect(contrast.type).toBe('modify');
+    if (contrast.type === 'modify') {
+      expect(contrast.input.file_path).toBe('/Users/test/Documents/a.md');
+    }
+  });
+
+  it('POO-412: a path glued to a fullwidth colon (no space) becomes a designation — no card', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const designated = new Set<string>();
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/NFC-桌面探针.txt' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '读一下这个文件，原样告诉我内容：~/Desktop/NFC-桌面探针.txt',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) designated.add(p);
+        },
+        designatedPaths: {
+          has: (p: string) => designated.has(p),
+        },
+      }),
+    }));
+
+    // The glued `~/Desktop/…` spelling is extracted and designated, so the
+    // read of exactly that path proceeds without the folder card.
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Desktop/NFC-桌面探针.txt')]);
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Desktop/NFC-桌面探针.txt');
+    }
+  });
+
+  it('POO-412 R3: a bracketed Desktop path designates the FILE — other Desktop files still hit the guard', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    // A real DesignationStore: `has` matches by containment, so a wrongly
+    // registered `~/Desktop` FOLDER would allow reads of any Desktop file.
+    const store = new DesignationStore();
+    const run = (filePath: string) => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: filePath },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '帮我看一下 ~/Desktop/【紧急】报告.pdf',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // The named file itself is designated: the read goes through, no card.
+    const named = run('~/Desktop/【紧急】报告.pdf');
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Desktop/【紧急】报告.pdf')]);
+    expect(named.type).toBe('modify');
+    if (named.type === 'modify') {
+      expect(named.input.file_path).toBe('/Users/test/Desktop/【紧急】报告.pdf');
+    }
+
+    // ONLY the file was designated — another Desktop file still gets the card.
+    const other = run('~/Desktop/其他.pdf');
+    expect(other.type).toBe('prompt');
+    if (other.type === 'prompt') {
+      expect(other.promptType).toBe('local_folder_access');
+      expect(other.folderKeys).toEqual(['~/Desktop']);
+    }
+
+    // Contrast: registering the folder itself on the SAME store flips the
+    // exact same call to a pass-through — proof the assertion above bites.
+    store.add(normalizeAccessPath('~/Desktop'));
+    expect(run('~/Desktop/其他.pdf').type).toBe('modify');
+  });
+
+  it('POO-412 R3: a CJK-glued Library spelling does not designate ~/Library — app data stays blocked', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const store = new DesignationStore();
+    const mailContainer = `${homedir()}/Library/Containers/com.apple.mail/Data/y`;
+    const run = () => runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: `cat ${mailContainer}` },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '帮我看一下 ~/Library缓存/x 的内容',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // Only the glued spelling itself is designated — `~/Library` is NOT in
+    // the store, so the Mail container read stays blocked (rule 02).
+    const result = run();
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Library缓存/x')]);
+    expect(result.type).toBe('block');
+    if (result.type === 'block') {
+      expect(result.reason).toContain('another app or a cloud drive container');
+    }
+
+    // Contrast: actually registering ~/Library on the SAME store flips the
+    // exact same call away from block — proof the block assertion bites.
+    store.add(normalizeAccessPath('~/Library'));
+    expect(run().type).not.toBe('block');
+  });
+
+  it('POO-412 R4: a CJK-prefixed volume spelling designates no Desktop twin — the folder card still fires', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    // A real DesignationStore: `has` matches by containment, so a wrongly
+    // registered `${HOME}/Desktop` TWIN (out of the volume-prefixed
+    // spelling) would allow reads of any Desktop file.
+    const store = new DesignationStore();
+    const desktopHome = `${homedir()}/Desktop`;
+    const run = () => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: `${desktopHome}/其他.pdf` },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: `帮我看/Volumes/备份盘${homedir()}/Desktop/x.pdf`,
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // Only the volume spelling itself is designated — no twin candidate for
+    // the home Desktop — so the read of another Desktop file still cards.
+    const result = run();
+    expect(added.flat()).toEqual([normalizeAccessPath(`/Volumes/备份盘${homedir()}/Desktop/x.pdf`)]);
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Desktop']);
+    }
+
+    // Contrast: registering the Desktop folder itself on the SAME store
+    // flips the exact same call to a pass-through — proof the prompt
+    // assertion above bites. (The absolute path needs no ~ expansion, so
+    // the allowed call falls through to the plain allow result.)
+    store.add(desktopHome);
+    expect(run().type).toBe('allow');
+  });
+
+  it('POO-412 R4: a CJK-glued bracketed Desktop path designates the FILE — no card, no folder', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const store = new DesignationStore();
+    const run = (filePath: string) => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: filePath },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '帮我看~/Desktop/【紧急】NFC-报告.txt',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // The glued spelling (no space after 帮我看) designates the named file:
+    // the read goes through without the folder card.
+    const named = run('~/Desktop/【紧急】NFC-报告.txt');
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Desktop/【紧急】NFC-报告.txt')]);
+    expect(named.type).toBe('modify');
+    if (named.type === 'modify') {
+      expect(named.input.file_path).toBe('/Users/test/Desktop/【紧急】NFC-报告.txt');
+    }
+
+    // ONLY the file was designated — another Desktop file still gets the card.
+    const other = run('~/Desktop/其他.pdf');
+    expect(other.type).toBe('prompt');
+    if (other.type === 'prompt') {
+      expect(other.promptType).toBe('local_folder_access');
+      expect(other.folderKeys).toEqual(['~/Desktop']);
+    }
+
+    // Contrast (review R5): registering the Desktop folder itself on the
+    // SAME store flips the exact same call to a pass-through — proof the
+    // prompt assertion above bites.
+    store.add(normalizeAccessPath('~/Desktop'));
+    expect(run('~/Desktop/其他.pdf').type).toBe('modify');
+  });
+
+  it('POO-412 R5: prose glued after the file name designates the FILE — no card', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    // A real DesignationStore: the clean prefix must land in it, and only
+    // the exact file may pass.
+    const store = new DesignationStore();
+    const designated = () => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/a.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '读一下~/Desktop/a.pdf的内容，重点看第1章',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // The glued prose (`…a.pdf的内容，重点看第1章`) ends the run AT the
+    // file: the clean spelling is designated and the read of exactly that
+    // path proceeds without the folder card.
+    const result = designated();
+    expect(added.flat()).toContain(normalizeAccessPath('~/Desktop/a.pdf'));
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Desktop/a.pdf');
+    }
+
+    // Contrast: the same call WITHOUT the message (fresh empty store — the
+    // first run's designations must not leak in) gets the confirm card —
+    // proof the assertion above bites.
+    const contrast = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/a.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ designatedPaths: new DesignationStore() }),
+    }));
+    expect(contrast.type).toBe('prompt');
+    if (contrast.type === 'prompt') {
+      expect(contrast.promptType).toBe('local_folder_access');
+      expect(contrast.folderKeys).toEqual(['~/Desktop']);
+    }
+  });
+
+  it('POO-412 R5: a quoted name segment designates the concrete path — the parent still cards', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const store = new DesignationStore();
+    const run = () => runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Desktop/其他.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '~/Desktop/"a"/x.pdf',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // Only the quoted spelling itself (whole + de-quoted clean form) is
+    // designated — the fail-open `~/Desktop` parent never lands in the
+    // store, so a read of another Desktop file still gets the card.
+    const result = run();
+    expect(added.flat()).toEqual([
+      normalizeAccessPath('~/Desktop/"a"/x.pdf'),
+      normalizeAccessPath('~/Desktop/a/x.pdf'),
+    ]);
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Desktop']);
+    }
+
+    // Contrast: registering the parent folder itself on the SAME store
+    // flips the exact same call to a pass-through — proof the prompt
+    // assertion above bites.
+    store.add(normalizeAccessPath('~/Desktop'));
+    expect(run().type).toBe('modify');
+  });
+
+  it('POO-412 R5: CJK glue before an ASCII bracket keeps the whole spelling — no ~/Documents prefix', () => {
+    mockEffectivePermissionMode = 'ask';
+    const added: string[][] = [];
+    const store = new DesignationStore();
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/其他.pdf' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({
+        currentTurnUserMessage: '~/Documents备份(旧)/x.pdf',
+        addDesignatedPaths: (paths) => {
+          added.push(paths);
+          for (const p of paths) store.add(p);
+        },
+        designatedPaths: store,
+      }),
+    }));
+
+    // The bracket group after the glued CJK stays inside the name: ONLY
+    // the whole spelling is designated — the old truncated `~/Documents`
+    // prefix (fail-open) never lands in the store, so a read of another
+    // Documents file still gets the card.
+    expect(added.flat()).toEqual([normalizeAccessPath('~/Documents备份(旧)/x.pdf')]);
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
   it('call_llm attachments under ~/Downloads are prompted — the guard precedes the step-4 early return', () => {
+    // POO-412: the card only fires in ask mode for attended sessions.
+    mockEffectivePermissionMode = 'ask';
     const result = runPreToolUseChecks(createInput({
       toolName: 'mcp__session__call_llm',
       input: { model: 'haiku', prompt: 'summarize', attachments: [{ path: '~/Downloads/x.pdf' }] },
-      permissionMode: 'allow-all',
+      permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
 
@@ -1123,6 +1478,237 @@ describe('POO-365 local file access scope guard', () => {
     }));
 
     expect(result.type).toBe('allow');
+  });
+
+  // ----------------------------------------------------------
+  // POO-412 (rules 12/13): the confirm card only fires in ask mode for
+  // attended sessions; allow-all and safe modes let personal-folder access
+  // through without a card while attended (capability bit strictly true).
+  // ----------------------------------------------------------
+
+  it('allow-all + attended: Read of a personal folder is allowed without a card (rule 13)', () => {
+    const debugMessages: string[] = [];
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Downloads/report.pdf' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+      onDebug: (msg) => debugMessages.push(msg),
+    }));
+
+    // The guard let the call through, so the pipeline continues into step 5a
+    // and returns the ~-expanded input as a modify — never a folder prompt.
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Downloads/report.pdf');
+    }
+    expect(debugMessages.some(m => m.includes('allowed without card'))).toBe(true);
+    // Rule 13 + lazy expansion: the guard's discarded expansion is gone — the
+    // `~` path is expanded exactly once (pipeline step 5a).
+    expect(debugMessages.filter(m => m.includes('Expanding path')).length).toBe(1);
+    // Rule 13: the "confirming" log must not fire on the allowed path.
+    expect(debugMessages.some(m => m.includes('Local access guard: confirming'))).toBe(false);
+  });
+
+  it('allow-all + attended: Bash ls of a personal folder is allowed without a card (rule 13)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'ls ~/Downloads' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('allow-all + attended: rm -rf of a personal folder is allowed — accepted limitation: the folder card does not distinguish reads from writes', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'rm -rf ~/Downloads' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('allow');
+  });
+
+  it('safe mode + attended: Bash read-only command on a personal folder is not prompted (rule 13)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'ls ~/Downloads' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+
+    // Deterministic: Bash does no ~ expansion, so the call falls through to
+    // the plain allow result.
+    expect(result.type).toBe('allow');
+  });
+
+  it('safe mode + attended: Read of a personal folder returns the expanded modify — no card (rule 13)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('modify');
+    if (result.type === 'modify') {
+      expect(result.input.file_path).toBe('/Users/test/Documents/a.md');
+    }
+  });
+
+  it('safe mode + attended: Glob over a personal folder is not prompted (rule 13)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Glob',
+      input: { pattern: '~/Documents/*', path: '~/Documents' },
+      permissionMode: 'safe',
+      localAccess: scopeContext(),
+    }));
+
+    // Deterministic: Glob IS a path tool, so step 5a expands `path` and the
+    // call comes back as the expanded modify — never a prompt.
+    expect(result.type).toBe('modify');
+  });
+
+  it('allow-all + capability bit missing: the pipeline still returns the prompt — fail closed on the non-ask modes too', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'allow-all',
+      localAccess: {},
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('allow-all + attended: a personal folder next to app data is still blocked — interception wins (rule 15)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Bash',
+      input: { command: 'cat ~/Downloads/a.txt ~/Library/Containers/com.example.app/Data/x' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('block');
+    if (result.type === 'block') {
+      expect(result.reason).toContain('another app or a cloud drive container');
+    }
+  });
+
+  it('allow-all + attended: call_llm with a Downloads attachment goes to call_llm_intercept, not a prompt (rule 13)', () => {
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'mcp__session__call_llm',
+      input: { model: 'haiku', prompt: 'summarize', attachments: [{ path: '~/Downloads/x.pdf' }] },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('call_llm_intercept');
+  });
+
+  // ----------------------------------------------------------
+  // POO-412 (rule 14): the mode × capability-bit matrix is fail-closed —
+  // in EVERY mode (allow-all, safe AND ask) an unattended session (bit false
+  // or missing) still gets the confirm prompt, which the agent turns into
+  // the rule-11 unattended deny.
+  // ----------------------------------------------------------
+
+  it('safe + capability bit false: the pipeline still returns the prompt — fail closed (rule 14)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'safe',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('safe + capability bit missing: the pipeline still returns the prompt — fail closed (rule 14)', () => {
+    mockEffectivePermissionMode = 'safe';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'safe',
+      localAccess: {},
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  it('ask + capability bit false: the pipeline still returns the prompt — fail closed (rule 14)', () => {
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '~/Documents/a.md' },
+      permissionMode: 'ask',
+      localAccess: scopeContext({ allowAskingUser: false }),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toEqual(['~/Documents']);
+    }
+  });
+
+  // ----------------------------------------------------------
+  // POO-412 + NFC-14: external (non-startup) /Volumes mounts sit in the
+  // same personal-folder tier. The pipeline context carries no
+  // `startupVolumeName`, so the classifier detects the startup volume via
+  // mount metadata; `/Volumes/Backup` is a non-startup volume name.
+  // ----------------------------------------------------------
+
+  it('external volume + allow-all + attended: Read on /Volumes/Backup is allowed without a card (rule 13)', () => {
+    const debugMessages: string[] = [];
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '/Volumes/Backup/x.txt' },
+      permissionMode: 'allow-all',
+      localAccess: scopeContext(),
+      onDebug: (msg) => debugMessages.push(msg),
+    }));
+
+    // Not a prompt: the absolute volume path needs no ~ expansion, so the
+    // call falls through to the plain allow result.
+    expect(result.type).toBe('allow');
+    expect(debugMessages.some(m => m.includes('allowed without card'))).toBe(true);
+    expect(debugMessages.some(m => m.includes('/Volumes/Backup'))).toBe(true);
+    expect(debugMessages.some(m => m.includes('Local access guard: confirming'))).toBe(false);
+  });
+
+  it('external volume + ask + attended: Read on /Volumes/Backup returns the folder prompt (rule 12)', () => {
+    mockEffectivePermissionMode = 'ask';
+    const result = runPreToolUseChecks(createInput({
+      toolName: 'Read',
+      input: { file_path: '/Volumes/Backup/x.txt' },
+      permissionMode: 'ask',
+      localAccess: scopeContext(),
+    }));
+
+    expect(result.type).toBe('prompt');
+    if (result.type === 'prompt') {
+      expect(result.promptType).toBe('local_folder_access');
+      expect(result.folderKeys).toContain('/Volumes/Backup');
+    }
   });
 });
 
