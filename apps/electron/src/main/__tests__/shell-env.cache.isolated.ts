@@ -135,11 +135,12 @@ describe('applyShellEnvVars', () => {
 })
 
 describe('diffShellEnv', () => {
-  it('reports changed and introduced keys with their fresh values; dropped keys carry no value', () => {
+  it('reports changed and introduced keys with their fresh values; dropped keys are differences too (value null, H1)', () => {
     const changes = diffShellEnv({ KEEP: 'x', CHANGE: 'old', DROP: 'gone' }, { KEEP: 'x', CHANGE: 'new', ADD: 'arrived' })
     expect(changes).toEqual([
       { key: 'CHANGE', value: 'new' },
       { key: 'ADD', value: 'arrived' },
+      { key: 'DROP', value: null },
     ])
   })
 
@@ -357,6 +358,53 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     // Logs carry counts only.
     expect(logLines.join('\n')).not.toContain('arrived')
     expect(logLines.join('\n')).toContain('[shell-env] Background re-collection updated 2 environment variables')
+  })
+
+  it('HIT and the shell DROPPED a key: the injection is undone and the rewritten cache loses the key (H1)', async () => {
+    // MISS writes the cache with two keys.
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', POLO_SV_TEST_B: 'two' })
+    loadShellEnv()
+    expect(process.env.POLO_SV_TEST_B).toBe('two')
+    // Simulate a key the shell environment INJECTED: before this process ran,
+    // it did not exist — the HIT's pre-application snapshot records undefined.
+    delete process.env.POLO_SV_TEST_B
+    loadShellEnv() // HIT
+
+    // The background collection now answers WITHOUT POLO_SV_TEST_B.
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'one' }))
+    }
+    await sleep(20)
+
+    // The dropped key left process.env (the snapshot had none to restore)…
+    expect(process.env.POLO_SV_TEST_B).toBeUndefined()
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    // …and the REWRITTEN cache no longer carries it — the next launch cannot
+    // re-inject what the user deleted (H1).
+    const cache = readShellEnvCache(cachePath())
+    expect(cache!.vars.POLO_SV_TEST_A).toBe('one')
+    expect(cache!.vars.POLO_SV_TEST_B).toBeUndefined()
+  })
+
+  it('HIT and the shell dropped a key the app changed meanwhile: no restore, but the cache is still rewritten (H1)', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', POLO_SV_TEST_B: 'two' })
+    loadShellEnv()
+    delete process.env.POLO_SV_TEST_B
+    loadShellEnv() // HIT — applies the cached values again
+    // The app overwrote the cached-applied value after startup.
+    process.env.POLO_SV_TEST_B = 'app-owned'
+
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, stubOutput({ POLO_SV_TEST_A: 'one' }))
+    }
+    await sleep(20)
+
+    // The app-owned value is never clobbered by the restore…
+    expect(process.env.POLO_SV_TEST_B).toBe('app-owned')
+    // …but the deletion IS a difference: the cache is rewritten without the key.
+    const cache = readShellEnvCache(cachePath())
+    expect(cache!.vars.POLO_SV_TEST_A).toBe('one')
+    expect(cache!.vars.POLO_SV_TEST_B).toBeUndefined()
   })
 
   it('collection failure: the unchanged fallback PATH applies and NO cache is written', () => {

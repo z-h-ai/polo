@@ -14,12 +14,14 @@
  * — shell path + the fixed child env + the CONTENT hashes of the shell's
  * startup files — and re-collects in the background: differences are folded
  * back into `process.env` only where the current value is still exactly the
- * cached-applied one, and the cache is rewritten. A cache miss takes the
- * unchanged synchronous path and writes the cache; a collection failure
- * takes the unchanged fallback PATH and writes nothing. The synchronous
- * signature, the call site, the skip rules (non-macOS, dev mode) and every
- * user-visible behavior are unchanged. Logs carry counts only — never a
- * variable value.
+ * cached-applied one, keys the shell DROPPED are restored to their
+ * pre-application values (while untouched) and every difference rewrites the
+ * cache, so a deleted variable cannot be re-injected on the next launch. A
+ * cache miss takes the unchanged synchronous path and writes the cache; a
+ * collection failure takes the unchanged fallback PATH and writes nothing.
+ * The synchronous signature, the call site, the skip rules (non-macOS, dev
+ * mode) and every user-visible behavior are unchanged. Logs carry counts
+ * only — never a variable value.
  */
 
 import { exec, execSync } from 'child_process'
@@ -177,19 +179,22 @@ function hashStartupFiles(paths: string[]): ShellStartupFileHash[] {
 }
 
 /**
- * The entries where `fresh` differs from `cached`: changed values and keys
- * fresh introduces. Keys fresh DROPPED are differences too, but they carry no
- * writable value — the refresh never deletes from `process.env`; a dropped
- * key simply leaves the rewritten cache (so the NEXT launch stops applying
- * it).
+ * The entries where `fresh` differs from `cached`: changed values, keys fresh
+ * introduces, AND keys fresh DROPPED — a dropped key is a difference with
+ * `value: null` (there is no fresh value to write; the refresh undoes the
+ * cached injection instead, H1) so every difference, deletions included,
+ * reaches both the guarded fold-back and the cache rewrite.
  */
 export function diffShellEnv(
   cached: Record<string, string>,
   fresh: Record<string, string>,
-): Array<{ key: string; value: string }> {
-  const changes: Array<{ key: string; value: string }> = []
+): Array<{ key: string; value: string | null }> {
+  const changes: Array<{ key: string; value: string | null }> = []
   for (const key of Object.keys(fresh)) {
     if (fresh[key] !== cached[key]) changes.push({ key, value: fresh[key] })
+  }
+  for (const key of Object.keys(cached)) {
+    if (!(key in fresh)) changes.push({ key, value: null })
   }
   return changes
 }
@@ -302,13 +307,22 @@ export function loadShellEnv(): void {
     // HIT: apply the cached environment synchronously — no shell spawn on the
     // startup path — then re-collect in the background with the SAME command,
     // the same fixed env and the same 5 s budget.
+    // H1: snapshot the PRE-application values of every applied key first —
+    // when the re-collection reports a key the shell DROPPED, the cached
+    // injection is undone by restoring this snapshot (guarded, below).
+    // VITE_ keys are never applied, so they are not restore targets.
+    const baseline: Record<string, string | undefined> = {}
+    for (const key of Object.keys(cached.vars)) {
+      if (shouldSkipEnvVar(key)) continue
+      baseline[key] = process.env[key]
+    }
     const applied = applyShellEnvVars(cached.vars)
     mainLog.info(`[shell-env] Applied ${applied} cached environment variables`)
     if (process.env.PATH) {
       const pathCount = process.env.PATH.split(':').length
       mainLog.info(`[shell-env] PATH has ${pathCount} entries`)
     }
-    if (cachePath !== null) scheduleShellEnvRefresh(shell, cacheKey, cached.vars, cachePath)
+    scheduleShellEnvRefresh({ shell, cacheKey, cachedVars: cached.vars, cachePath, baseline })
     return
   }
 
@@ -366,22 +380,34 @@ export function loadShellEnv(): void {
   }
 }
 
+/** Everything ONE cache-hit launch's background refresh needs (H1: the
+ * pre-application snapshot rides along for the deletion restore). */
+interface ShellEnvRefreshInputs {
+  shell: string
+  cacheKey: string
+  cachedVars: Record<string, string>
+  cachePath: string
+  /** Pre-application `process.env` values of the applied keys — the restore
+   * targets when the re-collection reports a key the shell dropped. */
+  baseline: Record<string, string | undefined>
+}
+
 /**
  * The cache-hit refresh: re-run the SAME command asynchronously (async exec —
  * the wait never blocks the main loop), then fold differences back in. For
  * every differing key the new value is written ONLY while `process.env[key]`
  * is still exactly the value the cached environment applied at startup — a
- * value anything else changed since is never clobbered. The cache is
- * rewritten when the fresh collection differs OR the key drifted (startup
- * files changed after launch); a failed re-collection only logs a warning
- * and keeps everything as-is (rule 04).
+ * value anything else changed since is never clobbered. A key the fresh
+ * collection DROPPED is a difference too: while the process still carries
+ * exactly the cached-applied value, the injection is undone by restoring the
+ * pre-application snapshot (H1). The cache is rewritten whenever the fresh
+ * collection differs OR the key drifted (startup files changed after launch)
+ * — deletions included, so a removed variable cannot be re-applied on the
+ * next launch; a failed re-collection only logs a warning and keeps
+ * everything as-is (rule 04).
  */
-function scheduleShellEnvRefresh(
-  shell: string,
-  cacheKey: string,
-  cachedVars: Record<string, string>,
-  cachePath: string,
-): void {
+function scheduleShellEnvRefresh(inputs: ShellEnvRefreshInputs): void {
+  const { shell, cacheKey, cachedVars, cachePath, baseline } = inputs
   setTimeout(() => {
     shellEnvRuntime.runShellAsync(
       shellEnvCommandOf(shell),
@@ -411,7 +437,20 @@ function scheduleShellEnvRefresh(
 
           let applied = 0
           for (const change of changes) {
-            if (cachedVars[change.key] !== undefined) {
+            if (change.value === null) {
+              // Fresh DROPPED a key the cache had (H1): undo the injection
+              // only while the process still carries exactly the cached-
+              // applied value — restore the pre-application snapshot.
+              if (
+                cachedVars[change.key] !== undefined &&
+                process.env[change.key] === cachedVars[change.key]
+              ) {
+                const original = baseline[change.key]
+                if (original === undefined) delete process.env[change.key]
+                else process.env[change.key] = original
+                applied++
+              }
+            } else if (cachedVars[change.key] !== undefined) {
               // Changed value: write over the cached-applied value ONLY.
               if (process.env[change.key] === cachedVars[change.key]) {
                 process.env[change.key] = change.value
