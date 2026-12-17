@@ -994,7 +994,15 @@ export default function App() {
     }
   }, [clearStreamingState, replaceLoadedSession, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, store])
 
-  const loadSessionsFromServer = useCallback(async () => {
+  // POO-415: the ready effect and the space-context effect both load the
+  // session list in the same commit — concurrent loads for the SAME space
+  // context version share one in-flight promise so `sessions:get` fires once
+  // per context. A settled load (or the internal rollback retry, which clears
+  // the entry first) always starts a fresh one, and a load for a NEW context
+  // version never joins an older one.
+  const sessionsLoadInFlightRef = useRef<{ contextVersion: number; promise: Promise<void> } | null>(null)
+
+  const runSessionListLoad = useCallback(async () => {
     // P70-BOOT-03 epoch fence: a session-list receipt computed for an account
     // session that has since ended (auth failure/logout/reset) is dropped —
     // the next account's shell entry reloads its own list.
@@ -1106,6 +1114,9 @@ export default function App() {
           lastCommittedSwitchRef.current = null
           setSessionLoadError(null)
           setSessionsLoaded(false)
+          // POO-415: drop this (failed) load's single-flight entry first so
+          // the retry starts a fresh load instead of joining itself.
+          sessionsLoadInFlightRef.current = null
           void loadSessionsFromServer()
           return
         }
@@ -1115,6 +1126,21 @@ export default function App() {
       setSessionsLoaded(true)
     }
   }, [initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
+
+  // POO-415: single-flight wrapper — see sessionsLoadInFlightRef above.
+  const loadSessionsFromServer = useCallback(async () => {
+    const contextVersion = productSpaceRef.current.contextVersion
+    const inFlight = sessionsLoadInFlightRef.current
+    if (inFlight && inFlight.contextVersion === contextVersion) return inFlight.promise
+    const promise = runSessionListLoad()
+    sessionsLoadInFlightRef.current = { contextVersion, promise }
+    void promise.catch(() => {}).finally(() => {
+      if (sessionsLoadInFlightRef.current?.promise === promise) {
+        sessionsLoadInFlightRef.current = null
+      }
+    })
+    return promise
+  }, [runSessionListLoad])
 
   // Any OTHER failing target projection (skills, sources, …) triggers the
   // same automatic reverse transaction — never a half-loaded ready shell.
@@ -1130,6 +1156,8 @@ export default function App() {
           if (!rolledBack) throw new Error('rollback failed')
           setSessionLoadError(null)
           setSessionsLoaded(false)
+          // POO-415: the failed load's entry must not absorb its own retry.
+          sessionsLoadInFlightRef.current = null
           void loadSessionsFromServer()
         })
         .catch(() => {
@@ -1668,15 +1696,18 @@ export default function App() {
     const initialize = async () => {
       startupReadRecoveryRef.current = 'pending'
       try {
+        // POO-415: the three local startup reads have no interdependency —
+        // issue them together instead of paying three serial IPC round trips.
         // Get this window's workspace ID (passed via URL query param from main process)
-        const wsId = await window.electronAPI.getWindowWorkspace()
+        const [wsId, initialNeeds, adminStatus] = await Promise.all([
+          window.electronAPI.getWindowWorkspace(),
+          window.electronAPI.getSetupNeeds(),
+          window.electronAPI.adminGetStatus(),
+        ])
         if (!isCurrentInitialization()) return
         startupInitializationHandlersRef.current.setWindowWorkspaceId(wsId)
 
-        let needs = await window.electronAPI.getSetupNeeds()
-        if (!isCurrentInitialization()) return
-        const adminStatus = await window.electronAPI.adminGetStatus()
-        if (!isCurrentInitialization()) return
+        let needs = initialNeeds
         let signedInAccountId: string | null = null
 
         if (adminStatus.adminUrl) {
@@ -1691,14 +1722,24 @@ export default function App() {
             return
           }
 
-          // POO-271: the startup sync owns the first throttle window — a
-          // focus arriving right after launch must not stack a second sync.
-          lastAiConfigSyncAtRef.current = Date.now()
-          const syncResult = await window.electronAPI.adminSyncConnections()
-          if (!isCurrentInitialization()) return
-          if (!syncResult.success && isAdminAuthFailureResult(syncResult)) {
-            startupInitializationHandlersRef.current.handleAdminAuthFailure(syncResult)
-            return
+          // POO-415: the unconditional startup connection sync is gone — it
+          // was the second-longest gate wait. Keep the self-heal (rule 04):
+          // only a local snapshot without a usable default connection syncs
+          // once here and re-reads; a configured local store enters the app
+          // directly and lets the validate handler's version-triggered sync
+          // and the space-commit sync keep it fresh.
+          if (!needs.isFullyConfigured) {
+            // POO-271: the startup sync owns the first throttle window — a
+            // focus arriving right after launch must not stack a second sync.
+            lastAiConfigSyncAtRef.current = Date.now()
+            const syncResult = await window.electronAPI.adminSyncConnections()
+            if (!isCurrentInitialization()) return
+            if (!syncResult.success && isAdminAuthFailureResult(syncResult)) {
+              startupInitializationHandlersRef.current.handleAdminAuthFailure(syncResult)
+              return
+            }
+            needs = await window.electronAPI.getSetupNeeds()
+            if (!isCurrentInitialization()) return
           }
 
           const signedInUser = {
@@ -1711,8 +1752,6 @@ export default function App() {
           }
           commitCurrentAdminUser(signedInUser)
           signedInAccountId = signedInUser.userId
-          needs = await window.electronAPI.getSetupNeeds()
-          if (!isCurrentInitialization()) return
         }
 
         setSetupNeeds(needs)
