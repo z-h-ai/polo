@@ -121,7 +121,6 @@ import {
   setRuntimeProductSpaceRestricted,
   stopRegisteredProductSpaceExecutionsForSpace,
   isSwitchInProgress,
-  onRuntimeScopeChanged,
   revokeRuntimeProductSpaceFence,
   revokeRuntimeProductSpaceFenceIfBoundLocked,
 } from '../../runtime/product-space-executions'
@@ -422,7 +421,7 @@ let productSpaceAppConnectionResolver: ((scope: ProductSpaceConnectionScope) => 
  * - Only a SUCCESSFUL sync is cached; failures propagate and cache nothing.
  * - Invalidated by any changed connection-table commit (digest compare, the
  *   same trigger as adminConnectionsSyncedListener), every admin session
- *   end, and every runtime scope (account/space) change.
+ *   end, and every account/space switch the resolver itself observes.
  */
 interface ProductSpaceSelectionCacheEntry {
   selection: ProductSpaceConnectionSelection
@@ -977,9 +976,16 @@ export function registerAdminHandlers(
   const sessions = new AdminSessionCoordinator(
     closeCatalogAuthorizationForAccount,
   )
-  // POO-415: any committed runtime scope change (space commit/switch,
-  // account rebind, fence revoke) invalidates the compute selection cache.
-  onRuntimeScopeChanged(clearProductSpaceSelectionCache)
+  // POO-415 review: the resolver records the last (account, space) pair it
+  // served; a DIFFERENT pair is a real account/space switch and clears the
+  // cache. The runtime-scope-change notification must NOT drive this — it
+  // fires on EVERY authenticated-session snapshot (ensureValidTokens' capture
+  // and persistVerifiedAdminUser's snapshots, i.e. once per send/validate),
+  // so a subscription here made the cache unreachable on the real send path.
+  // The cache key already scopes by account+space, so a switch can never
+  // SERVE a foreign entry; the clear keeps an old entry from sitting out its
+  // remaining TTL and being served after switching back.
+  let lastResolvedProductSpaceScope: ProductSpaceConnectionScope | null = null
   productSpaceAppConnectionResolver = async scope => {
     // Preconditions run on EVERY resolve — a cached selection never bypasses
     // the fence/switch/offline/restriction gates.
@@ -991,6 +997,14 @@ export function registerAdminHandlers(
     }
     const adminUrl = requireAdminUrl()
     const cacheKey = productSpaceSelectionCacheKey(adminUrl, scope)
+    if (
+      lastResolvedProductSpaceScope
+      && (lastResolvedProductSpaceScope.accountId !== scope.accountId
+        || lastResolvedProductSpaceScope.productSpaceId !== scope.productSpaceId)
+    ) {
+      clearProductSpaceSelectionCache()
+    }
+    lastResolvedProductSpaceScope = scope
     const cached = productSpaceSelectionCache.get(cacheKey)
     if (cached && Date.now() < cached.expiresAt) {
       // A hit must still exist locally: the connection may have been deleted
@@ -1018,9 +1032,8 @@ export function registerAdminHandlers(
       }
     })
     const selection = await pending
-    // A failed sync rejected above and cached nothing. A scope change or a
-    // changed commit that landed while the sync was in flight already cleared
-    // the map; storing after the await keeps only the fresh winner.
+    // A failed sync rejected above and cached nothing. Storing after the
+    // await keeps the fresh winner under the (account, space) key.
     productSpaceSelectionCache.set(cacheKey, {
       selection,
       expiresAt: Date.now() + PRODUCT_SPACE_SELECTION_TTL_MS,

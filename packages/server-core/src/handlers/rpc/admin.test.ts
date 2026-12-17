@@ -3157,11 +3157,11 @@ describe('original native installation session transport', () => {
 
 describe('POO-415 product-space compute selection cache', () => {
   const SCOPE = { accountId: 'user-1', productSpaceId: 'space-1' }
-  const scopedConnectionsResponse = (configVersion: string, defaultModel: string) => ({
+  const scopedConnectionsResponse = (configVersion: string, defaultModel: string, productSpaceId: string = SCOPE.productSpaceId) => ({
     configVersion,
-    productSpaceId: SCOPE.productSpaceId,
-    connections: [{ ...adminConnection(), slug: 'polo-space-space-1', defaultModel }],
-    defaultConnection: 'polo-space-space-1',
+    productSpaceId,
+    connections: [{ ...adminConnection(), slug: `polo-space-${productSpaceId}`, defaultModel }],
+    defaultConnection: `polo-space-${productSpaceId}`,
   })
   const connectionPulls = () => adminClientCalls.filter(call => call.method === 'getLlmConnections')
 
@@ -3265,19 +3265,92 @@ describe('POO-415 product-space compute selection cache', () => {
     expect(connectionPulls()).toHaveLength(1)
   })
 
-  it('never serves a cached selection across a scope change — preconditions run every time and the cache is cleared', async () => {
+  it('POO-415 review: a validate between two resolves does not evict the cache — the table is still pulled once', async () => {
+    const { validate } = createHarness()
+    const first = await resolveProductSpaceConnection(SCOPE)
+    expect(first).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(1)
+    // The pre-send validate runs between the two resolves. The config
+    // version is unchanged, so it syncs nothing — and the session-snapshot
+    // notifications it fires must NOT clear the cache (that blanket
+    // subscription is what made the cache unreachable on the real send
+    // path, where validate runs before every turn).
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ loggedIn: true })
+    expect(connectionPulls()).toHaveLength(1)
+    const second = await resolveProductSpaceConnection(SCOPE)
+    expect(second).toEqual(first)
+    expect(connectionPulls()).toHaveLength(1)
+  })
+
+  it('POO-415 review: ending the admin session drops the cached selection', async () => {
+    const { logout } = createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    expect(await logout({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ success: true })
+    // A next login re-commits the fence before its first send. The session
+    // end cleared the cache: resolving must NOT serve the stale selection —
+    // it re-enters the sync path, which now has no credentials and fails
+    // closed instead of answering from the cache.
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'enterprise')
+    setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow(/not logged in/i)
+  })
+
+  it('POO-415 review: a failed sync never caches — the next resolve re-syncs fresh', async () => {
+    createHarness()
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('admin unreachable', 'NETWORK_ERROR')
+    }
+    await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow('admin unreachable')
+    // The failed attempt cached nothing: with the table reachable again, the
+    // next resolve performs a fresh sync and lands the managed selection.
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-model')
+    const selection = await resolveProductSpaceConnection(SCOPE)
+    expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(2)
+  })
+
+  it('POO-415 review: an account switch drops the cache — the new account resolves fresh', async () => {
+    createHarness()
+    await resolveProductSpaceConnection(SCOPE)
+    expect(connectionPulls()).toHaveLength(1)
+    // Another account commits the same space: the fence rebinds, and the
+    // resolver observes a changed (account, space) pair — the old account's
+    // cached selection must not survive the switch.
+    managerState.tokens = { ...managerState.tokens!, userId: 'user-2' }
+    setRuntimeActiveProductSpaceAccount('user-2')
+    const switched = await resolveProductSpaceConnection({ accountId: 'user-2', productSpaceId: SCOPE.productSpaceId })
+    expect(switched).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(2)
+    // Switching back: the cache was cleared both ways, so the first account
+    // re-syncs instead of serving its pre-switch entry.
+    managerState.tokens = { ...managerState.tokens!, userId: SCOPE.accountId }
+    setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    const back = await resolveProductSpaceConnection(SCOPE)
+    expect(back).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
+    expect(connectionPulls()).toHaveLength(3)
+  })
+
+  it('never serves a cached selection across an account/space switch — the resolver clears on a changed scope', async () => {
     createHarness()
     await resolveProductSpaceConnection(SCOPE)
     expect(connectionPulls()).toHaveLength(1)
     // A fence replacement must fail closed even with a warm cache.
-    setRuntimeActiveProductSpace('space-2')
+    setRuntimeActiveProductSpace('space-2', 'enterprise')
     await expect(resolveProductSpaceConnection(SCOPE)).rejects.toThrow('Original ProductSpace is not active')
     expect(connectionPulls()).toHaveLength(1)
-    // Back on the original scope: the scope change cleared the cache, so this
+    // Resolving a DIFFERENT space commits the switch: the fresh sync answers
+    // it, and the changed (account, space) pair cleared the old entry.
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-2-model', 'space-2')
+    const switched = await resolveProductSpaceConnection({ accountId: SCOPE.accountId, productSpaceId: 'space-2' })
+    expect(switched).toEqual({ connectionSlug: 'polo-space-space-2', model: 'space-2-model' })
+    expect(connectionPulls()).toHaveLength(2)
+    // Back on the original scope: the switch cleared the cache, so this
     // resolve re-syncs instead of serving the pre-switch entry.
-    setRuntimeActiveProductSpace(SCOPE.productSpaceId)
+    adminClientBehavior.getLlmConnections = async () => scopedConnectionsResponse('config-v1', 'space-model')
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'enterprise')
     const selection = await resolveProductSpaceConnection(SCOPE)
     expect(selection).toEqual({ connectionSlug: 'polo-space-space-1', model: 'space-model' })
-    expect(connectionPulls()).toHaveLength(2)
+    expect(connectionPulls()).toHaveLength(3)
   })
 })
