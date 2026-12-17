@@ -17,7 +17,7 @@ import noDirectFileOpen from './eslint-rules/no-direct-file-open.cjs'
 import noInlineSourceAuthCheck from './eslint-rules/no-inline-source-auth-check.cjs'
 import noHardcodedZIndex from './eslint-rules/no-hardcoded-z-index.cjs'
 import noNonstandardShadows from './eslint-rules/no-nonstandard-shadows.cjs'
-import noLucideNamespaceImport from './eslint-rules/no-lucide-namespace-import.cjs'
+import noLucideNamespaceImport from '../../eslint-rules/no-lucide-namespace-import.cjs'
 
 export default [
   // Ignore patterns

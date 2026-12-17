@@ -20,7 +20,7 @@ function runRule(code: string) {
   })
 }
 
-describe('no-lucide-namespace-import (electron)', () => {
+describe('no-lucide-namespace-import (shared rule: electron + ui + shared)', () => {
   it('flags a namespace import of lucide-react', () => {
     const messages = runRule("import * as Icons from 'lucide-react'\nconst x = Icons.Plus")
     expect(messages.length).toBe(1)

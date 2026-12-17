@@ -14,9 +14,9 @@
  *   import { Plus, X } from 'lucide-react'
  *   <Plus />
  *
- * By-name DYNAMIC icon lookup (`Icons[name]`) cannot be expressed as named
- * imports; the single such call site (app-menu/WorkbenchAccountMenu.tsx) keeps
- * the namespace import under an inline eslint-disable with that reason.
+ * Lives at the repo-root eslint-rules/ so the electron app, packages/ui and
+ * packages/shared register the SAME rule (review fix: it used to cover only
+ * apps/electron/src).
  */
 
 /** @type {import('eslint').Rule.RuleModule} */
