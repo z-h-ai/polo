@@ -41,6 +41,13 @@ const DOCUMENT_TEXT_WORKER_SOURCE = join(
   "packages/server-core/src/handlers/rpc/document-text-worker.ts",
 );
 const DOCUMENT_TEXT_WORKER_OUTPUT = join(DIST_DIR, "document-text-worker.cjs");
+// POO-413 (PERF-M1): the bootstrap entry — enables the V8 compile cache, then
+// requires main.cjs from the same directory. Built like the main process
+// (electron external, everything else bundled) but WITHOUT any of the main
+// bundle inside it: the require target stays dynamic, so the entry is tiny
+// (≤ 8 KB, gated by assert-production-electron-output).
+const ENTRY_SOURCE = join(ROOT_DIR, "apps/electron/src/main/entry.ts");
+const ENTRY_OUTPUT = join(DIST_DIR, "entry.cjs");
 
 // Load .env file if it exists
 function loadEnvFile(): void {
@@ -373,6 +380,49 @@ async function buildDocumentTextWorker(): Promise<void> {
   console.log("✅ Document-text worker built successfully");
 }
 
+// Build the bootstrap entry (POO-413 PERF-M1) — a separate CJS chunk next to
+// main.cjs. Electron's `main` (both dev `package.json` and the packaged
+// `extraMetadata.main`) points at it; it turns on the compile cache and then
+// requires main.cjs from its own directory. Existence + syntax verified like
+// the worker chunk: an app whose entry is missing or broken cannot start.
+async function buildEntry(): Promise<void> {
+  if (!existsSync(ENTRY_SOURCE)) {
+    console.error("❌ Bootstrap entry source not found at", ENTRY_SOURCE);
+    process.exit(1);
+  }
+
+  console.log("🚪 Building bootstrap entry...");
+
+  const proc = spawn({
+    cmd: [
+      "bun", "run", "esbuild",
+      "apps/electron/src/main/entry.ts",
+      "--bundle",
+      "--platform=node",
+      "--format=cjs",
+      "--external:electron",
+      `--outfile=${ENTRY_OUTPUT}`,
+    ],
+    cwd: ROOT_DIR,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) {
+    console.error("❌ Bootstrap entry build failed with exit code", exitCode);
+    process.exit(exitCode);
+  }
+
+  const verification = await verifyJsFile(ENTRY_OUTPUT);
+  if (!verification.valid) {
+    console.error("❌ Bootstrap entry verification failed:", verification.error);
+    process.exit(1);
+  }
+
+  console.log("✅ Bootstrap entry built successfully");
+}
+
 async function main(): Promise<void> {
   loadEnvFile();
 
@@ -406,6 +456,9 @@ async function main(): Promise<void> {
 
   // Build the document-text worker chunk (POO-318, next to main.cjs)
   await buildDocumentTextWorker();
+
+  // Build the bootstrap entry (POO-413 PERF-M1, next to main.cjs)
+  await buildEntry();
 
   const buildDefines = getBuildDefines();
 
