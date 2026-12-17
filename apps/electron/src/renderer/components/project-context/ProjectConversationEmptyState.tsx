@@ -20,8 +20,7 @@ import { FreeFormInput } from '@/components/app-shell/input/FreeFormInput'
 import { useProjectCallableSkills } from '@/atoms/projectCallableSkills'
 import { useProjectPrompts } from '@/atoms/projectPrompts'
 import { expandPromptInvocation } from '@/lib/project-prompts'
-import { publishOpenProjectSkillsView } from '@/components/project-skills/project-skills-utils'
-import { publishOpenProjectPromptsView } from '@/components/project-prompts/project-prompts-utils'
+import { publishGuidedCreateInChat } from '@/components/project-skills/project-skills-utils'
 import type { RichTextInputHandle } from '@/components/ui/rich-text-input'
 import { useAppShellContext } from '@/context/AppShellContext'
 // POO-269 UI-2b (D13): the space kind decides the personal-project face.
@@ -497,9 +496,18 @@ export function ProjectConversationEmptyState({
       ? { workspaceId, productSpaceId, projectId }
       : null,
   )
-  const handleOpenProjectSkills = useCallback(() => {
+  // POO-403 U4: the landing composer's 「创建技能…」 tail row asks the shell
+  // (guided-create bus) for a new session prefilled with the system
+  // skill-creator mention; 「新建常用提示词…」 rides the same flow with kind
+  // 'prompt' — neither opens a view of its own any more.
+  const handleCreateSkillInChat = useCallback(() => {
     if (!projectId) return
-    publishOpenProjectSkillsView({ projectId })
+    publishGuidedCreateInChat({ projectId, kind: 'skill' })
+  }, [projectId])
+
+  const handleCreatePromptInChat = useCallback(() => {
+    if (!projectId) return
+    publishGuidedCreateInChat({ projectId, kind: 'prompt' })
   }, [projectId])
 
   const projectPaneVisible = projectScope !== null && projectTab !== 'messages'
@@ -645,8 +653,9 @@ export function ProjectConversationEmptyState({
           <div className="mt-4 w-full max-w-[720px]">
             {/* P2-3: the landing composer gets the SAME prompt surfaces as
                 the conversation composer — the slash panel's 常用提示词 group
-                and the 「+」 fourth row; 新建常用提示词 opens the shell's
-                prompts view straight into create mode. The directory's
+                and the 「+」 fourth row. POO-403 U4: 「创建技能…」 and
+                「新建常用提示词…」 both ride the shell's guided-create bus
+                (new session + prefill), no view of their own. The directory's
                 failure faces stay unwired here (修正单: 落地页不传，保持现状). */}
             <FreeFormInput
               inputRef={composerRef}
@@ -676,14 +685,14 @@ export function ProjectConversationEmptyState({
               projectAssetRefsValue={draft.projectAssetRefs}
               onProjectAssetRefsChange={handleProjectAssetRefsChange}
               composerSkills={projectScope ? projectCallableSkills.skills : undefined}
-              onOpenProjectSkills={projectScope ? handleOpenProjectSkills : undefined}
+              onCreateSkill={projectScope ? handleCreateSkillInChat : undefined}
               composerSkillsStatus={projectScope && projectCallableSkills.loadFailed
                 ? { loadFailed: true, retry: projectCallableSkills.reload }
                 : undefined}
               promptTemplates={projectScope ? promptTemplates : undefined}
-              onCreatePrompt={projectScope
-                ? () => publishOpenProjectPromptsView({ projectId: projectScope.projectId, create: true })
-                : undefined}
+              // POO-403 U4: 「新建常用提示词…」 joins the guided-create flow
+              // (kind 'prompt') instead of the prompts view's create dialog.
+              onCreatePrompt={projectScope ? handleCreatePromptInChat : undefined}
               disabled={submittingRef.current}
             />
           </div>

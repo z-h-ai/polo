@@ -789,6 +789,47 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
     expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('# 实战步骤')
   })
+
+  it('POO-403 U3: system variant shows name/icon/body from the bundled row, a readonly bar, and NO switch/copy/export/delete/history', async () => {
+    const harness = setupElectronApi()
+
+    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
+      scope: SCOPE,
+      systemSkill: {
+        slug: 'polo-skill-creator',
+        name: '技能创建助手',
+        description: '引导在项目里创建技能或常用提示词',
+        icon: '🛠️',
+        content: '# 技能创建助手\n先问清意图。',
+      },
+      localState: null,
+      enabled: true,
+      onBack: mock(() => {}),
+    })))
+
+    // Hero: bundled name + icon; the slug line shows the bundled slug.
+    expect(screen.getByTestId('project-skill-detail-title').textContent).toBe('技能创建助手')
+    expect(screen.getByTestId('project-skill-detail-name').textContent).toBe('技能创建助手')
+    expect(screen.getByTestId('project-skill-detail-slug').textContent).toBe('polo-skill-creator')
+    // Top notice: the system readonly bar (never the space copy).
+    expect(screen.getByTestId('project-skill-system-bar').textContent).toContain('随应用内置')
+    expect(screen.queryByTestId('project-skill-space-bar')).toBeNull()
+
+    // Body preview comes from the bundled SKILL.md body (no IPC source load).
+    await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
+    expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('先问清意图')
+    expect(harness.getSourceCalls).toHaveLength(0)
+    expect(harness.copySpaceCalls).toHaveLength(0)
+
+    // Read-only: nothing mutating is reachable.
+    expect(screen.queryByTestId('project-skill-detail-switch')).toBeNull()
+    expect(screen.queryByTestId('project-skill-copy-to-project')).toBeNull()
+    expect(screen.queryByTestId('project-skill-detail-export')).toBeNull()
+    expect(screen.queryByTestId('project-skill-detail-delete')).toBeNull()
+    expect(screen.queryByTestId('project-skill-detail-history')).toBeNull()
+    expect(editPopoverMounts.length).toBe(0)
+  })
 })
 
 describe('ProjectSkillDetailPage — frameless project tab leftmost surface (POO-268)', () => {

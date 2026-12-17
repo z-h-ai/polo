@@ -708,11 +708,20 @@ export const RichTextInput = React.forwardRef<RichTextInputHandle, RichTextInput
     React.useEffect(() => {
       if (!divRef.current) return
       if (isInternalUpdate.current) return
-      if (lastValueRef.current === safeValue) return
+      // POO-403 U4 (cold-start edge): the value may be UNCHANGED while the
+      // skill directory arrives late (the guided-create prefill lands before
+      // useProjectCallableSkills resolves). The mention signature is computed
+      // under the CURRENT slug whitelists, so a directory that newly
+      // recognizes a `[skill:slug]` mention must re-render the badges — a
+      // value-only equality check would leave the raw mention text stuck in
+      // the editor forever. Unchanged value AND unchanged signature keeps the
+      // early return (no needless innerHTML churn per skills identity change).
+      const nextSignature = getMentionSignature(safeValue, skillSlugs, sourceSlugs)
+      if (lastValueRef.current === safeValue && lastMentionSignatureRef.current === nextSignature) return
 
-      // External value change - update content
+      // External value change (or a mention-gate change): update content.
       lastValueRef.current = safeValue
-      lastMentionSignatureRef.current = getMentionSignature(safeValue, skillSlugs, sourceSlugs)
+      lastMentionSignatureRef.current = nextSignature
 
       const html = textToHTML(safeValue, skills, sources, workspaceId)
       divRef.current.innerHTML = html || '<br>'

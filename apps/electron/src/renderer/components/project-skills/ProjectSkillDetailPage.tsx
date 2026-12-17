@@ -29,6 +29,7 @@ import {
   stripSkillFrontmatter,
   type ProjectSkillsScope,
   type SpaceSkillRow,
+  type SystemSkillRow,
 } from './project-skills-utils'
 
 export interface ProjectSkillDetailPageProps {
@@ -37,6 +38,8 @@ export interface ProjectSkillDetailPageProps {
   skill?: ProjectSkill | null
   /** Read-only space-skill variant (POO-253 v2 Q4). */
   spaceSkill?: SpaceSkillRow | null
+  /** POO-403 U3: read-only bundled system-skill variant (「系统技能」group). */
+  systemSkill?: SystemSkillRow | null
   /** Machine-local working-copy state (project variant; null until loaded). */
   localState: ProjectSkillLocalState | null
   enabled: boolean
@@ -77,6 +80,7 @@ export function ProjectSkillDetailPage({
   scope,
   skill,
   spaceSkill,
+  systemSkill,
   localState,
   enabled,
   viewerAccountId,
@@ -109,6 +113,9 @@ export function ProjectSkillDetailPage({
   const isPersonalSpace = committedSpaceKind === 'personal'
 
   const isSpaceVariant = !skill && Boolean(spaceSkill)
+  // POO-403 U3: the bundled system skill — same read-only treatment as a
+  // space skill, but nothing may be copied out or toggled either.
+  const isSystemVariant = !skill && !spaceSkill && Boolean(systemSkill)
   const currentSkill = skill ?? null
 
   const [currentEnabled, setCurrentEnabled] = useState<boolean>(enabled)
@@ -117,7 +124,7 @@ export function ProjectSkillDetailPage({
   // SKILL.md body for the instructions preview (loaded from the machine-local
   // working copy via pskill:getSource; space skills preview the carried body).
   const [sourceDraft, setSourceDraft] = useState('')
-  const [sourceLoading, setSourceLoading] = useState(!isSpaceVariant)
+  const [sourceLoading, setSourceLoading] = useState(!isSpaceVariant && !isSystemVariant)
   const [sourceError, setSourceError] = useState<string | null>(null)
   const [sourceReloadTick, setSourceReloadTick] = useState(0)
 
@@ -141,8 +148,8 @@ export function ProjectSkillDetailPage({
   }, [enabled])
 
   useEffect(() => {
-    if (isSpaceVariant) {
-      setSourceDraft(spaceSkill?.content ?? '')
+    if (isSpaceVariant || isSystemVariant) {
+      setSourceDraft(spaceSkill?.content ?? systemSkill?.content ?? '')
       setSourceLoading(false)
       setSourceError(null)
       return
@@ -182,7 +189,9 @@ export function ProjectSkillDetailPage({
     return () => { cancelled = true }
   }, [
     isSpaceVariant,
+    isSystemVariant,
     spaceSkill?.content,
+    systemSkill?.content,
     scope.workspaceId,
     scope.productSpaceId,
     scope.projectId,
@@ -378,8 +387,12 @@ export function ProjectSkillDetailPage({
     }
   }, [currentSkill, canDelete, requestConfirm, scope, onSkillDeleted, t])
 
-  const displayName = isSpaceVariant ? spaceSkill!.name : currentSkill!.name
-  const displayIcon = isSpaceVariant ? spaceSkill!.icon : currentSkill!.icon
+  const displayName = isSpaceVariant
+    ? spaceSkill!.name
+    : isSystemVariant ? systemSkill!.name : currentSkill!.name
+  const displayIcon = isSpaceVariant
+    ? spaceSkill!.icon
+    : isSystemVariant ? systemSkill!.icon : currentSkill!.icon
   const creatorName = currentSkill
     ? (resolveMemberName?.(currentSkill.createdByAccountId) ?? t('projectSkills.metaCreatorFallback'))
     : null
@@ -429,7 +442,7 @@ export function ProjectSkillDetailPage({
           {displayName}
         </span>
         <div className="flex items-center justify-end gap-1.5">
-          {!isSpaceVariant && (
+          {!isSpaceVariant && !isSystemVariant && (
             <button
               type="button"
               data-testid="project-skill-detail-history"
@@ -481,25 +494,27 @@ export function ProjectSkillDetailPage({
                   data-testid="project-skill-detail-slug"
                   className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground"
                 >
-                  {isSpaceVariant ? t('projectSkills.fromSpaceSkill') : currentSkill!.slug}
+                  {isSpaceVariant ? t('projectSkills.fromSpaceSkill') : isSystemVariant ? systemSkill!.slug : currentSkill!.slug}
                 </div>
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-2 pt-1">
-              <span className="text-[12px] font-medium text-muted-foreground">
-                {t('projectSkills.enableForMe')}
-              </span>
-              <Switch
-                data-testid="project-skill-detail-switch"
-                checked={currentEnabled}
-                disabled={toggling}
-                onCheckedChange={(checked) => void handleToggleEnabled(checked)}
-                aria-label={displayName}
-              >
-                <SwitchThumb className={switchThumbClassName} />
-              </Switch>
-            </div>
+            {!isSystemVariant && (
+              <div className="flex shrink-0 items-center gap-2 pt-1">
+                <span className="text-[12px] font-medium text-muted-foreground">
+                  {t('projectSkills.enableForMe')}
+                </span>
+                <Switch
+                  data-testid="project-skill-detail-switch"
+                  checked={currentEnabled}
+                  disabled={toggling}
+                  onCheckedChange={(checked) => void handleToggleEnabled(checked)}
+                  aria-label={displayName}
+                >
+                  <SwitchThumb className={switchThumbClassName} />
+                </Switch>
+              </div>
+            )}
           </div>
 
           {/* POO-253 v2 (core-review fix): the local copy cannot be evaluated —
@@ -671,6 +686,17 @@ export function ProjectSkillDetailPage({
             </div>
           )}
 
+          {/* POO-403 U3: system-skill grey bar — the bundle is read-only here */}
+          {isSystemVariant && (
+            <div
+              data-testid="project-skill-system-bar"
+              className="flex items-center gap-2.5 rounded-[10px] border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
+            >
+              <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{t('projectSkills.systemReadonlyBar')}</span>
+            </div>
+          )}
+
           {/* Description section (project variant only; space skill carries its own) */}
           {!isSpaceVariant && currentSkill && (
             <div>
@@ -748,7 +774,9 @@ export function ProjectSkillDetailPage({
                 <Info_Markdown maxHeight={420}>
                   {isSpaceVariant
                     ? (sourceDraft || spaceSkill!.description)
-                    : (stripSkillFrontmatter(sourceDraft) || currentSkill!.description)}
+                    : isSystemVariant
+                      ? (sourceDraft || systemSkill!.description)
+                      : (stripSkillFrontmatter(sourceDraft) || currentSkill!.description)}
                 </Info_Markdown>
               </div>
             )}
@@ -786,59 +814,62 @@ export function ProjectSkillDetailPage({
             </div>
           )}
 
-          {/* Footer actions */}
-          <div className="flex items-center gap-2 border-t border-border/50 pt-2.5">
-            {isSpaceVariant ? (
-              <>
-                <span className="text-[12px] text-muted-foreground">
-                  {t('projectSkills.copyToProjectHint')}
-                </span>
-                <span className="flex-1" />
-                <button
-                  type="button"
-                  data-testid="project-skill-copy-to-project"
-                  disabled={copying}
-                  onClick={() => void runCopySpaceSkill()}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
-                >
-                  <Copy className="size-3.5" aria-hidden="true" />
-                  {t('projectSkills.copyToProjectAndEdit')}
-                </button>
-              </>
-            ) : (
-              <>
-                <span className="flex-1" />
-                <button
-                  type="button"
-                  data-testid="project-skill-detail-export"
-                  disabled={exporting}
-                  onClick={() => void handleExport()}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
-                >
-                  <Download className="size-3.5" aria-hidden="true" />
-                  {t('projectSkills.menuExport')}
-                </button>
-                <button
-                  type="button"
-                  data-testid="project-skill-detail-delete"
-                  disabled={!canDelete || deleting}
-                  title={!canDelete ? t('projectSkills.deleteForbidden') : undefined}
-                  onClick={() => void handleDelete()}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] text-[12.5px] font-medium text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
-                >
-                  <Trash2 className="size-3.5" aria-hidden="true" />
-                  {t('projectSkills.menuDelete')}
-                </button>
-              </>
-            )}
-          </div>
+          {/* Footer actions — POO-403 U3: the system variant has none (nothing
+              to copy out, export or delete). */}
+          {!isSystemVariant && (
+            <div className="flex items-center gap-2 border-t border-border/50 pt-2.5">
+              {isSpaceVariant ? (
+                <>
+                  <span className="text-[12px] text-muted-foreground">
+                    {t('projectSkills.copyToProjectHint')}
+                  </span>
+                  <span className="flex-1" />
+                  <button
+                    type="button"
+                    data-testid="project-skill-copy-to-project"
+                    disabled={copying}
+                    onClick={() => void runCopySpaceSkill()}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                  >
+                    <Copy className="size-3.5" aria-hidden="true" />
+                    {t('projectSkills.copyToProjectAndEdit')}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="flex-1" />
+                  <button
+                    type="button"
+                    data-testid="project-skill-detail-export"
+                    disabled={exporting}
+                    onClick={() => void handleExport()}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                  >
+                    <Download className="size-3.5" aria-hidden="true" />
+                    {t('projectSkills.menuExport')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="project-skill-detail-delete"
+                    disabled={!canDelete || deleting}
+                    title={!canDelete ? t('projectSkills.deleteForbidden') : undefined}
+                    onClick={() => void handleDelete()}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] text-[12.5px] font-medium text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+                  >
+                    <Trash2 className="size-3.5" aria-hidden="true" />
+                    {t('projectSkills.menuDelete')}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Member submit dialog: the proposal must carry a non-blank change note.
           POO-253 v2 (render-review R1-7): a failed submit keeps it OPEN (note
           preserved) and shows the localized wire error inline. */}
-      {!isSpaceVariant && (
+      {!isSpaceVariant && !isSystemVariant && (
         <ProjectSkillSubmitDialog
           open={submitDialogOpen}
           submitting={submitting}

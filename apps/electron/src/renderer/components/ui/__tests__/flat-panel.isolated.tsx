@@ -206,6 +206,13 @@ describe('skillSourceTagKey — 行内小标签', () => {
     expect(flat.skillSourceTagKey('space')).toBe('chat.skillPicker.spaceTag')
     expect(flat.skillSourceTagKey('project')).toBeUndefined()
   })
+
+  // POO-403 U4: the bundled system skill (polo-skill-creator) carries the
+  // 「系统」 tag — the render path is pinned in composer-plus-flat-panel
+  // with a source:'system' fixture.
+  it('a system skill maps to the systemTag key', () => {
+    expect(flat.skillSourceTagKey('system')).toBe('chat.skillPicker.systemTag')
+  })
 })
 
 describe('useFlatPanelKeyboard — 零可选行（POO-402 U4）', () => {

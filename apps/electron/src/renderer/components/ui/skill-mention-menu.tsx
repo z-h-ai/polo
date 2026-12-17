@@ -21,7 +21,7 @@
  * message may carry several.
  *
  * POO-402 — the panel body is the shared flat panel (rule 11): ONE skills
- * group (a single section shows no header) + the 「添加技能到项目…」 tail
+ * group (a single section shows no header) + the 「创建技能…」 tail
  * row only while there is no filter word. No tabs, no search box, no
  * readonly `$filter` line, no prompts group (C1 — `$` lists skills only).
  * Position follows the composer card (rule 12, same geometry as the 「+」
@@ -257,8 +257,10 @@ export interface InlineSkillMentionProps {
    * card ref is available. */
   position: { x: number; y: number }
   onSelect: (skill: ProjectCallableSkill) => void
-  /** 「添加技能到项目…」 tail row; absent renders the row disabled. */
-  onOpenProjectSkills?: () => void
+  /** POO-403 U4: the 「创建技能…」 tail row — the shell opens a new session
+   * prefilled with the system skill-creator mention (no panel of its own);
+   * absent renders the row disabled. */
+  onCreateSkill?: () => void
   className?: string
   /** POO-397 规则 01 — the composer container's live width; the panel clamps
    * it to [420, viewport − 16] (safe default 480). */
@@ -277,7 +279,7 @@ export function InlineSkillMention({
   filter = '',
   position,
   onSelect,
-  onOpenProjectSkills,
+  onCreateSkill,
   className,
   composerWidth,
   composerRef,
@@ -331,18 +333,20 @@ export function InlineSkillMention({
         id: 'skills-add',
         testid: 'skill-picker-add',
         icon: <Plus className="h-4 w-4" aria-hidden="true" />,
-        name: t('chat.skillPicker.addSkill'),
+        // POO-403 U4: the tail row is the guided create entry — the shell
+        // opens a new session prefilled with the system skill-creator mention.
+        name: t('chat.skillPicker.createSkill'),
         // 宿主没传回调 → 该行置灰、不可选（规则 06）。
-        run: onOpenProjectSkills
+        run: onCreateSkill
           ? () => {
-              onOpenProjectSkills()
+              onCreateSkill()
               onOpenChange(false)
             }
           : undefined,
       })
     }
     return [{ id: 'skills', title: t('chat.plusMenu.skills'), rows: skillRows }]
-  }, [t, filtered, showTail, onSelect, onOpenChange, onOpenProjectSkills])
+  }, [t, filtered, showTail, onSelect, onOpenChange, onCreateSkill])
 
   // 键盘按扁平列表序号（规则 08 的 ↑↓/Enter/Esc；空格属于正在输入的草稿，
   // 不路由——这是输入中的浮层，与「+」面板不同）。

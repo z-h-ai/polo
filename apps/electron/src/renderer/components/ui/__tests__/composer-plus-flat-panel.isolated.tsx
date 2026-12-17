@@ -36,7 +36,7 @@ const { cleanup, fireEvent, render, screen } = await import('@testing-library/re
 const { I18nextProvider } = await import('react-i18next')
 const plus = await import('../../app-shell/input/composer-plus-menu')
 
-function skill(slug: string, source: 'project' | 'space' = 'project'): ProjectCallableSkill {
+function skill(slug: string, source: 'project' | 'space' | 'system' = 'project'): ProjectCallableSkill {
   return { slug, name: `技能 ${slug}`, description: `${slug} 的描述`, icon: null, source, skillId: null, spaceName: null }
 }
 
@@ -52,7 +52,7 @@ interface Handlers {
   mentionFiles: number
   pickedSkills: string[]
   pickedPrompts: string[]
-  openProjectSkillsCalls: number
+  createSkillCalls: number
   createPromptCalls: number
   skillRetries: number
   promptRetries: number
@@ -61,7 +61,7 @@ interface Handlers {
 function renderPlusPanel(overrides: Record<string, unknown> = {}) {
   const handlers: Handlers = {
     openChanges: [], uploads: 0, mentionFiles: 0, pickedSkills: [], pickedPrompts: [],
-    openProjectSkillsCalls: 0, createPromptCalls: 0, skillRetries: 0, promptRetries: 0,
+    createSkillCalls: 0, createPromptCalls: 0, skillRetries: 0, promptRetries: 0,
   }
   const anchor = document.createElement('button')
   document.body.appendChild(anchor)
@@ -77,7 +77,7 @@ function renderPlusPanel(overrides: Record<string, unknown> = {}) {
     onMentionFile: () => { handlers.mentionFiles += 1 },
     skills: SKILLS,
     onSkillsRetry: () => { handlers.skillRetries += 1 },
-    onOpenProjectSkills: () => { handlers.openProjectSkillsCalls += 1 },
+    onCreateSkill: () => { handlers.createSkillCalls += 1 },
     onPickSkill: (s: ProjectCallableSkill) => { handlers.pickedSkills.push(s.slug) },
     promptTemplates: PROMPTS,
     onPickPrompt: (template: { name: string }) => { handlers.pickedPrompts.push(template.name) },
@@ -132,6 +132,13 @@ describe('「+」扁平面板 — 分组与行', () => {
     expect(screen.getByTestId('skill-picker-space-tag').textContent).toBe('空间')
   })
 
+  // POO-403 U4: the bundled system skill rides the same tag channel — the
+  // shared FlatRow renders 「系统」 wherever a source:'system' entry lands.
+  it('a system skill carries the 系统 inline tag (POO-403 U4)', () => {
+    renderPlusPanel({ skills: [skill('polo-skill-creator', 'system')] })
+    expect(screen.getByTestId('skill-picker-space-tag').textContent).toBe('系统')
+  })
+
   it('empty groups keep their headers and show ONLY the tail row', () => {
     renderPlusPanel({ skills: [], promptTemplates: [] })
     expect(screen.queryAllByTestId('skill-picker-row')).toHaveLength(0)
@@ -152,11 +159,11 @@ describe('「+」扁平面板 — 分组与行', () => {
 
 describe('「+」扁平面板 — 尾行与降级面', () => {
   it('missing host callbacks disable the tail rows (aria-disabled, click inert)', () => {
-    const { handlers } = renderPlusPanel({ onOpenProjectSkills: undefined, onCreatePrompt: undefined })
+    const { handlers } = renderPlusPanel({ onCreateSkill: undefined, onCreatePrompt: undefined })
     const addRow = screen.getByTestId('skill-picker-add')
     expect(addRow.getAttribute('aria-disabled')).toBe('true')
     fireEvent.click(addRow)
-    expect(handlers.openProjectSkillsCalls).toBe(0)
+    expect(handlers.createSkillCalls).toBe(0)
     expect(handlers.openChanges).toEqual([])
     const createRow = screen.getByTestId('prompt-picker-create')
     expect(createRow.getAttribute('aria-disabled')).toBe('true')
@@ -168,7 +175,7 @@ describe('「+」扁平面板 — 尾行与降级面', () => {
   it('the tail rows call through and close the panel when callbacks exist', () => {
     const { handlers } = renderPlusPanel()
     fireEvent.click(screen.getByTestId('skill-picker-add'))
-    expect(handlers.openProjectSkillsCalls).toBe(1)
+    expect(handlers.createSkillCalls).toBe(1)
     expect(handlers.openChanges).toEqual([false])
   })
 
@@ -333,7 +340,7 @@ function renderPlusDrawer(overrides: Record<string, unknown> = {}) {
     onUpload: () => {},
     onMentionFile: () => {},
     skills: SKILLS.slice(0, 2),
-    onOpenProjectSkills: () => {},
+    onCreateSkill: () => {},
     onPickSkill: (s: ProjectCallableSkill) => { handlers.pickedSkills.push(s.slug) },
     promptTemplates: PROMPTS,
     onPickPrompt: (template: { name: string }) => { handlers.pickedPrompts.push(template.name) },

@@ -5,6 +5,9 @@ import { createElement, useState } from 'react'
 import type { ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+// POO-403 U4: the guided prefill mentions the bundled system skill — the same
+// leaf-subpath import discipline as the renderer sources.
+import { SYSTEM_SKILL_CREATOR_SLUG } from '@polo-ai/shared/skills/types'
 
 mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
   default: 'data:application/javascript,',
@@ -133,17 +136,34 @@ afterEach(() => {
   cleanup()
 })
 
-describe('POO-253 F1: enterprise project skills empty state 「在对话中创建」 prefills new-session composer', () => {
+/**
+ * POO-403 U4: the guided-create prefill the AppShell handler builds — the
+ * `[skill:polo-skill-creator]` mention + the createGuidedSkillPrompt opening
+ * (kind 'skill'). The harness here plays the AppShell handler's role: it
+ * cannot mount the whole shell, so it runs the SAME chain —
+ * routes.action.newSession({ input }) → parseRoute →
+ * routeEnterpriseNewSessionToTarget → recordEmptyStatePrefill (jotai atom,
+ * nonce incremented per write, exactly like NavigationContext's port) →
+ * ProjectConversationEmptyState's one-shot consumption.
+ */
+function guidedSkillInput(): string {
+  return `[skill:${SYSTEM_SKILL_CREATOR_SLUG}] ${i18n.t('projectSkills.createGuidedSkillPrompt')}`
+}
+
+describe('POO-253 F1 / POO-403 U4: the skills-page create entry prefills the new-session composer via the guided-create chain', () => {
   it('routes action/new-session?input=... through enterprise new-session landing into ProjectConversationEmptyState composer', async () => {
     function EnterpriseProjectHarness() {
       const [showEmptyComposer, setShowEmptyComposer] = useState(false)
 
-      const handleCreateInChat = (prefillPrompt: string) => {
-        const route = routes.action.newSession({ input: prefillPrompt })
+      // POO-403 U4: the entry is now a no-arg hop (the prefill copy moved
+      // into AppShell's handleGuidedCreateInChat).
+      const handleCreateInChat = () => {
+        const input = guidedSkillInput()
+        const route = routes.action.newSession({ input })
         const parsed = parseRoute(route)
         expect(parsed?.type).toBe('action')
         expect(parsed?.name).toBe('new-session')
-        expect(parsed?.params.input).toBe(prefillPrompt)
+        expect(parsed?.params.input).toBe(input)
 
         void routeEnterpriseNewSessionToTarget({
           getActiveProjectId: () => getActiveProjectRaw()?.projectId ?? null,
@@ -177,10 +197,9 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
           onCreateInChat: handleCreateInChat,
         }),
         // R2-16: the zero-skills face (and its 「在对话中创建」 button) lives in
-        // the MAIN-AREA empty state, not in the list panel — AppShell wires
-        // onCreateInChat with the prefill prompt.
+        // the MAIN-AREA empty state, not in the list panel.
         createElement(ProjectSkillsEmptyState, {
-          onCreateInChat: () => handleCreateInChat('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：'),
+          onCreateInChat: handleCreateInChat,
           onImport: () => {},
         }),
         showEmptyComposer
@@ -200,9 +219,10 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
 
     fireEvent.click(screen.getByTestId('project-skills-empty-create-chat'))
 
+    const expected = guidedSkillInput()
     await waitFor(() => {
       const input = screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement
-      expect(input.value).toBe('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
+      expect(input.value).toBe(expected)
     })
     await waitFor(() => {
       expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
@@ -219,8 +239,9 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
       name: '测试企业项目2',
       myRole: 'owner',
     })
-    const handleCreateInChat = (prefillPrompt: string) => {
-      const parsed = parseRoute(routes.action.newSession({ input: prefillPrompt }))
+    const handleCreateInChat = () => {
+      const input = guidedSkillInput()
+      const parsed = parseRoute(routes.action.newSession({ input }))
       void routeEnterpriseNewSessionToTarget({
         getActiveProjectId: () => getActiveProjectRaw()?.projectId ?? null,
         getActiveTab: () => ({ type: 'project', project: { projectId: scope2.projectId } }),
@@ -252,7 +273,7 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
       }),
       // R2-16: the 「在对话中创建」 button lives in the MAIN-AREA empty state.
       createElement(ProjectSkillsEmptyState, {
-        onCreateInChat: () => handleCreateInChat('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：'),
+        onCreateInChat: handleCreateInChat,
         onImport: () => {},
       }),
       createElement(ProjectConversationEmptyState, {
@@ -269,7 +290,114 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
     fireEvent.click(screen.getByTestId('project-skills-empty-create-chat'))
 
     await waitFor(() => {
-      expect((screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement).value).toBe('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
+      expect((screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement).value).toBe(guidedSkillInput())
+      expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
+    })
+  })
+
+  // POO-403 U4 edge ①: the guided-create entry clicked while ALREADY on the
+  // new-session page re-navigates to the SAME action/new-session?input=...
+  // URL. NavigationContext's action dispatch runs per navigate() call (no
+  // URL-equality gate), so the prefill chain re-fires and the atom write
+  // carries a NEW nonce — the already-mounted empty state must re-consume it.
+  it('edge ①: a SECOND click with the IDENTICAL route still refreshes the prefill (nonce re-consume)', async () => {
+    const scope3 = { ...SCOPE, projectId: 'proj-3' }
+    setActiveProject({
+      accountId: scope3.accountId,
+      organizationProductSpaceId: scope3.productSpaceId,
+      organizationEnterpriseId: scope3.organizationEnterpriseId,
+      projectId: scope3.projectId,
+      name: '测试企业项目3',
+      myRole: 'owner',
+    })
+
+    let guidedCreateCalls = 0
+    const writtenPrefills: Array<{ input: string; nonce: number } | null> = []
+    const handleCreateInChat = () => {
+      guidedCreateCalls += 1
+      const input = guidedSkillInput()
+      const parsed = parseRoute(routes.action.newSession({ input }))
+      void routeEnterpriseNewSessionToTarget({
+        getActiveProjectId: () => scope3.projectId,
+        getActiveTab: () => ({ type: 'project', project: { projectId: scope3.projectId } }),
+        getRecentProjectIds: () => [scope3.projectId],
+        listVisibleProjects: async () => [],
+        abortToHome: () => {},
+        recordEmptyStateIntent: () => {},
+        discardEmptyStateIntent: () => {},
+        enterProject: async () => ({ projectId: scope3.projectId }),
+        prefillInput: parsed?.params.input,
+        // The NavigationContext port verbatim: nonce increments over the
+        // PREVIOUS atom value — null again after the first consumption — so
+        // what makes the second write land is the NEW atom object identity,
+        // not a monotonically increasing number.
+        recordEmptyStatePrefill: (projectId, input) => {
+          jotaiStore.set(projectEmptyPrefillAtom, prev => {
+            const next = {
+              draftKey: emptyDraftKey(scope3.accountId, scope3.productSpaceId, projectId),
+              input,
+              nonce: (prev?.nonce ?? 0) + 1,
+            }
+            writtenPrefills.push(next)
+            return next
+          })
+        },
+        landEmptyState: () => {},
+      })
+    }
+
+    render(withProviders(createElement('div', null,
+      createElement(ProjectSkillsListPanel, {
+        scope: scope3,
+        initialSkills: [],
+        initialEnablements: [],
+        onSelectSkill: mock(() => {}),
+        onCreateInChat: handleCreateInChat,
+      }),
+      // The MAIN-AREA empty state carries the always-visible 「在对话中创建」
+      // button (the list panel's twin sits behind a dropdown) — either entry
+      // is the same no-arg hop; the EmptyState's is the one a test can click
+      // twice without re-opening a Radix menu.
+      createElement(ProjectSkillsEmptyState, {
+        onCreateInChat: handleCreateInChat,
+        onImport: () => {},
+      }),
+      createElement(ProjectConversationEmptyState, {
+        accountId: scope3.accountId,
+        workspaceId: scope3.workspaceId,
+        productSpaceId: scope3.productSpaceId,
+        projectName: '测试企业项目3',
+        viewerRole: 'owner',
+        enterpriseId: scope3.organizationEnterpriseId,
+      }),
+    )))
+
+    const composerInput = () => screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement
+
+    // First click: prefill lands and is consumed.
+    fireEvent.click(screen.getByTestId('project-skills-empty-create-chat'))
+    await waitFor(() => {
+      expect(composerInput().value).toBe(guidedSkillInput())
+      expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
+    })
+
+    // Second click — the route URL is byte-identical to the first click's.
+    const callsBeforeSecondClick = guidedCreateCalls
+    fireEvent.click(screen.getByTestId('project-skills-empty-create-chat'))
+    expect(guidedCreateCalls).toBe(callsBeforeSecondClick + 1)
+
+    // The same-URL re-navigation must STILL land the prefill: the atom write
+    // fired a second time with a NEW object (distinct identity — that is the
+    // re-consume trigger, not a nonce count), and the empty state re-CONSUMED
+    // it — the atom is cleared again exactly because the consumption effect
+    // ran a second time (a swallowed prefill would leave the atom non-null).
+    await waitFor(() => {
+      expect(composerInput().value).toBe(guidedSkillInput())
+    })
+    expect(writtenPrefills).toHaveLength(2)
+    expect(writtenPrefills[0]).not.toBeNull()
+    expect(writtenPrefills[0]).not.toBe(writtenPrefills[1])
+    await waitFor(() => {
       expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
     })
   })

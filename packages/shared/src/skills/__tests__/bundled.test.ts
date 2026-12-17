@@ -108,6 +108,7 @@ describe('getBundledSkillsRoot', () => {
     expect(bundled.map(s => s.slug)).toContain('polo-upload-skill');
     expect(bundled.map(s => s.slug)).toContain('polo-create-app');
     expect(bundled.map(s => s.slug)).toContain('polo-project-skill-install');
+    expect(bundled.map(s => s.slug)).toContain('polo-skill-creator');
   });
 
   it('returns no root when neither the assets root nor the dev fallback exists', () => {

@@ -118,8 +118,10 @@ import {
   resolveProjectSkillsSelection,
   resolveUsedSkillSelectDecision,
   selectEnterpriseSpaceSkills,
+  selectSystemSkillRow,
   subscribeOpenProjectSkillDetail,
   subscribeOpenProjectSkillsView,
+  subscribeGuidedCreateInChat,
   subscribeOpenUsedSkill,
   subscribeProjectSkillSaved,
   upsertProjectSkill,
@@ -139,6 +141,11 @@ import {
 } from "@/components/project-prompts/project-prompts-utils"
 import type { CreateProjectPromptInput, ProjectPrompt } from "@polo-ai/shared/protocol"
 import { PROJECT_PROMPT_COUNT_SOFT_LIMIT } from "@polo-ai/shared/protocol"
+// POO-403 U4: the guided-create prefill mentions the bundled system skill by
+// slug. Renderer imports of skills state go through the LEAF subpath — the
+// barrel reaches the koffi native plugin and breaks the Vite build (see
+// project-skills-utils.ts + the eslint no-restricted-imports guard).
+import { SYSTEM_SKILL_CREATOR_SLUG } from "@polo-ai/shared/skills/types"
 import type { ProjectSkill, ProjectSkillEnablement, ProjectSkillLocalState } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
@@ -2282,6 +2289,9 @@ function AppShellContent({
   const [projectSkillsViewOpen, setProjectSkillsViewOpen] = useState(false)
   const [selectedProjectSkillId, setSelectedProjectSkillId] = useState<string | null>(null)
   const [selectedSpaceSkillSlug, setSelectedSpaceSkillSlug] = useState<string | null>(null)
+  // POO-403 U3: the read-only system skill selected in the skills page
+  // (at most one bundled row exists).
+  const [selectedSystemSkillSlug, setSelectedSystemSkillSlug] = useState<string | null>(null)
   const [projectSkillsMain, setProjectSkillsMain] = useState<'detail' | 'review'>('detail')
   const [projectSkillsHistoryOpen, setProjectSkillsHistoryOpen] = useState(false)
   const [projectSkillsList, setProjectSkillsList] = useState<ProjectSkill[]>([])
@@ -2309,6 +2319,19 @@ function AppShellContent({
     [isProjectTab, skillsWithLiveSafety],
   )
 
+  // POO-403 U3: the「系统技能」group holds exactly ONE bundled skill
+  // (polo-skill-creator) — derived from the same live list the space rows use
+  // (loadProductSpaceSkills ships the bundled tier in every ACTIVE space, so
+  // read-only / restricted spaces drop it automatically).
+  const systemSkillRow = useMemo(
+    () => (isProjectTab ? selectSystemSkillRow(skillsWithLiveSafety) : null),
+    [isProjectTab, skillsWithLiveSafety],
+  )
+  const systemSkillRows = useMemo(
+    () => (systemSkillRow ? [systemSkillRow] : []),
+    [systemSkillRow],
+  )
+
   // POO-253 v2 (render-review R1-1/R1-2): the skills-view selection reduces in
   // ONE pure function — desktop default-selects the first skill, compact never
   // selects (the navigator list stays the tappable surface), and a selection
@@ -2322,10 +2345,12 @@ function AppShellContent({
       viewOpen: projectSkillsViewOpen,
       selectedProjectSkillId,
       selectedSpaceSkillSlug,
+      selectedSystemSkillSlug,
       skills: projectSkillsList,
       spaceSkills: spaceSkillRows,
+      systemSkills: systemSkillRows,
     }),
-    [isAutoCompact, projectSkillsViewOpen, selectedProjectSkillId, selectedSpaceSkillSlug, projectSkillsList, spaceSkillRows],
+    [isAutoCompact, projectSkillsViewOpen, selectedProjectSkillId, selectedSpaceSkillSlug, selectedSystemSkillSlug, projectSkillsList, spaceSkillRows, systemSkillRows],
   )
   useEffect(() => {
     if (resolvedProjectSkillsSelection.projectSkillId !== selectedProjectSkillId) {
@@ -2334,7 +2359,10 @@ function AppShellContent({
     if (resolvedProjectSkillsSelection.spaceSkillSlug !== selectedSpaceSkillSlug) {
       setSelectedSpaceSkillSlug(resolvedProjectSkillsSelection.spaceSkillSlug)
     }
-  }, [resolvedProjectSkillsSelection, selectedProjectSkillId, selectedSpaceSkillSlug])
+    if (resolvedProjectSkillsSelection.systemSlug !== selectedSystemSkillSlug) {
+      setSelectedSystemSkillSlug(resolvedProjectSkillsSelection.systemSlug)
+    }
+  }, [resolvedProjectSkillsSelection, selectedProjectSkillId, selectedSpaceSkillSlug, selectedSystemSkillSlug])
 
   // Skill objects derive from the list — the detail page never holds a stale copy.
   const selectedProjectSkill = useMemo(
@@ -2348,6 +2376,11 @@ function AppShellContent({
       ? spaceSkillRows.find((s) => s.slug === resolvedProjectSkillsSelection.spaceSkillSlug) ?? null
       : null),
     [resolvedProjectSkillsSelection.spaceSkillSlug, spaceSkillRows],
+  )
+  // POO-403 U3: the read-only system detail derives from the single bundled row.
+  const selectedSystemSkill = useMemo(
+    () => (resolvedProjectSkillsSelection.systemSlug ? systemSkillRow : null),
+    [resolvedProjectSkillsSelection.systemSlug, systemSkillRow],
   )
 
   const projectSkillsRosterScope = useMemo(() => {
@@ -2426,6 +2459,7 @@ function AppShellContent({
   const clearProjectSkillsSelection = useCallback(() => {
     setSelectedProjectSkillId(null)
     setSelectedSpaceSkillSlug(null)
+    setSelectedSystemSkillSlug(null)
     setProjectSkillsMain('detail')
     setProjectSkillsHistoryOpen(false)
     setPendingUsedSkillSelect(null)
@@ -2438,6 +2472,7 @@ function AppShellContent({
     setProjectSkillsViewOpen(true)
     setSelectedProjectSkillId(null)
     setSelectedSpaceSkillSlug(null)
+    setSelectedSystemSkillSlug(null)
     // POO-269 D16 (UI-3): the review flow is ENTERPRISE-only — a personal
     // space never opens the review main area (there is nothing to review;
     // a personal submit publishes in place).
@@ -2690,6 +2725,7 @@ function AppShellContent({
       setProjectSkillsList((prev) => upsertProjectSkill(prev, event.skill))
       setProjectSkillsViewOpen(true)
       setSelectedSpaceSkillSlug(null)
+      setSelectedSystemSkillSlug(null)
       setProjectSkillsMain('detail')
       setSelectedProjectSkillId(event.skill.id)
       if (navigatorAsOverlay) handleRestoreSessionList()
@@ -2711,6 +2747,7 @@ function AppShellContent({
         const skillId = event.skill.skillId
         setProjectSkillsViewOpen(true)
         setSelectedSpaceSkillSlug(null)
+        setSelectedSystemSkillSlug(null)
         setProjectSkillsMain('detail')
         setProjectSkillsHistoryOpen(false)
         const decision = resolveUsedSkillSelectDecision(projectSkillsList, skillId)
@@ -2729,6 +2766,7 @@ function AppShellContent({
         setProjectSkillsViewOpen(true)
         setSelectedProjectSkillId(null)
         setSelectedSpaceSkillSlug(event.skill.slug)
+        setSelectedSystemSkillSlug(null)
         setProjectSkillsMain('detail')
         setProjectSkillsHistoryOpen(false)
       }
@@ -2817,12 +2855,43 @@ function AppShellContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectSkillsViewOpen])
 
-  const handleProjectSkillsCreateInChat = useCallback((prefillPrompt: string) => {
+  /**
+   * POO-403 U4: the guided-create entry points (composer 「创建技能…」 /
+   * 「新建常用提示词…」, the empty state's twin rows) all land on ONE
+   * new-session route prefilled with the bundled system skill's mention plus
+   * the kind's opening line. No send — the composer carries the draft (edge ①
+   * below pins that a second click on the SAME route still refreshes the
+   * prefill via the atom's nonce).
+   */
+  const handleGuidedCreateInChat = useCallback((kind: 'skill' | 'prompt') => {
+    const opening = kind === 'skill'
+      ? t('projectSkills.createGuidedSkillPrompt')
+      : t('projectSkills.createGuidedPromptPrompt')
+    const input = `[skill:${SYSTEM_SKILL_CREATOR_SLUG}] ${opening}`
+    navigate(routes.action.newSession({ input }))
+    setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
+    // `navigate` is the module-scope hop (@/lib/navigate) — outer-scope, not
+    // a dep.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [t, focusZone])
+
+  // POO-403 U4: the skills page's 「在对话中创建」 entry — the prefill copy
+  // moved into handleGuidedCreateInChat, so this is now a plain no-arg hop
+  // that also closes the skills view (the guided entries fired from the
+  // composer have no view to close).
+  const handleProjectSkillsCreateInChat = useCallback(() => {
     setProjectSkillsViewOpen(false)
     clearProjectSkillsSelection()
-    navigate(routes.action.newSession({ input: prefillPrompt }))
-    setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
-  }, [focusZone, navigate, clearProjectSkillsSelection])
+    handleGuidedCreateInChat('skill')
+  }, [handleGuidedCreateInChat, clearProjectSkillsSelection])
+
+  // POO-403 U4: the composer/empty-state guided-create entries ask the shell
+  // to open a prefilled new session — the guided-create bus. Only the ACTIVE
+  // project's events act (same scope discipline as the view bus above).
+  useEffect(() => subscribeGuidedCreateInChat((event) => {
+    if (event.projectId !== projectSkillsScope?.projectId) return
+    handleGuidedCreateInChat(event.kind)
+  }), [projectSkillsScope, handleGuidedCreateInChat])
 
   // --- POO-253 v2 mutation handlers (each refreshes list + local state) ---
 
@@ -2873,6 +2942,7 @@ function AppShellContent({
       ?? null
     if (created) {
       setSelectedSpaceSkillSlug(null)
+      setSelectedSystemSkillSlug(null)
       setProjectSkillsMain('detail')
       setSelectedProjectSkillId(created.id)
     }
@@ -2928,8 +2998,10 @@ function AppShellContent({
     main: projectSkillsMain,
     selectedProjectSkill,
     selectedSpaceSkill,
+    selectedSystemSkill,
     hasProjectSkills: projectSkillsList.length > 0,
     hasSpaceSkills: spaceSkillRows.length > 0,
+    hasSystemSkills: systemSkillRows.length > 0,
   })
   // POO-253 v2 (render-review R4-1): compact + skills view open + nothing
   // selected ('hidden') — the navigator LIST is the foreground even when a
@@ -3030,6 +3102,21 @@ function AppShellContent({
         />
       )
     }
+    // POO-403 U3: the bundled system skill's read-only detail — no enablement,
+    // no copy/export/delete (the page hides every mutating control).
+    if (projectSkillsOverlayState === 'system-detail' && selectedSystemSkill) {
+      return (
+        <ProjectSkillDetailPage
+          scope={projectSkillsScope}
+          systemSkill={selectedSystemSkill}
+          localState={null}
+          enabled={true}
+          isCompact={isAutoCompact}
+          onBack={handleProjectSkillsCloseView}
+          onBackToList={clearProjectSkillsSelection}
+        />
+      )
+    }
     // POO-253 v2 (render-review R3): 'hidden' (compact, list is the view) →
     // null so the navigator stays interactive; 'empty' → the dual-entry state.
     if (projectSkillsOverlayState === 'hidden') return null
@@ -3039,7 +3126,7 @@ function AppShellContent({
         // same 返回对话 top-bar exit — the sidebar rows navigate AWAY, this one
         // just closes the skills view.
         onBack={handleProjectSkillsCloseView}
-        onCreateInChat={() => handleProjectSkillsCreateInChat(t('projectSkills.createInChatPrompt'))}
+        onCreateInChat={handleProjectSkillsCreateInChat}
         onImport={() => { void handleProjectSkillsImportFromEmpty() }}
       />
     )
@@ -3056,6 +3143,7 @@ function AppShellContent({
     projectSkillsHistoryOpen,
     selectedProjectSkill,
     selectedSpaceSkill,
+    selectedSystemSkill,
     activeProject,
     projectSkillsViewerRole,
     resolveProjectMemberName,
@@ -5322,14 +5410,17 @@ function AppShellContent({
                 initialSkills={projectSkillsList}
                 initialEnablements={projectSkillsEnablements}
                 spaceSkills={spaceSkillRows}
+                systemSkills={systemSkillRows}
                 localStates={projectSkillsLocalStates}
                 pendingReviewCount={projectSkillsPendingReviewCount}
                 resolveMemberName={resolveProjectMemberName}
                 hideTitle
                 selectedSkillId={resolvedProjectSkillsSelection.projectSkillId}
                 selectedSpaceSlug={resolvedProjectSkillsSelection.spaceSkillSlug}
+                selectedSystemSlug={resolvedProjectSkillsSelection.systemSlug}
                 onSelectSkill={(skill) => {
                   setSelectedSpaceSkillSlug(null)
+                  setSelectedSystemSkillSlug(null)
                   setProjectSkillsMain('detail')
                   setProjectSkillsHistoryOpen(false)
                   setSelectedProjectSkillId(skill.id)
@@ -5341,9 +5432,17 @@ function AppShellContent({
                 }}
                 onSelectSpaceSkill={(spaceSkill) => {
                   setSelectedProjectSkillId(null)
+                  setSelectedSystemSkillSlug(null)
                   setProjectSkillsMain('detail')
                   setProjectSkillsHistoryOpen(false)
                   setSelectedSpaceSkillSlug(spaceSkill.slug)
+                }}
+                onSelectSystemSkill={(systemSkill) => {
+                  setSelectedProjectSkillId(null)
+                  setSelectedSpaceSkillSlug(null)
+                  setProjectSkillsMain('detail')
+                  setProjectSkillsHistoryOpen(false)
+                  setSelectedSystemSkillSlug(systemSkill.slug)
                 }}
                 onCreateInChat={handleProjectSkillsCreateInChat}
                 onEnablementsChange={setProjectSkillsEnablements}

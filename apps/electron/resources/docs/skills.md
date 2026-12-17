@@ -33,7 +33,7 @@ Skills load from four tiers. When the same slug exists in multiple tiers, the hi
 
 | Priority (low → high) | Tier | Location |
 |-----------------------|------|----------|
-| 1 | **bundled** | Shipped read-only inside the app (e.g. `polo-upload-app`, `polo-upload-skill` and `polo-create-app`); cannot be edited or deleted |
+| 1 | **bundled** | Shipped read-only inside the app (e.g. `polo-upload-app`, `polo-upload-skill`, `polo-create-app` and `polo-skill-creator`); cannot be edited or deleted |
 | 2 | **global** | `~/.agents/skills/{slug}/` |
 | 3 | **workspace** | `~/.polo-ai/workspaces/{id}/skills/{slug}/` |
 | 4 | **project** | `{project}/.agents/skills/{slug}/` |
