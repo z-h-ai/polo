@@ -1,8 +1,20 @@
 import { WorkbenchMenuSubContent } from '@/components/ui/workbench-controls'
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
-// eslint-disable-next-line craft-icons/no-lucide-namespace-import -- by-name dynamic icon lookup (Icons[name], POO-414 R4 exception); named imports cannot express it
-import * as Icons from "lucide-react"
+import {
+  AppWindow,
+  Bug,
+  Building2,
+  Coins,
+  Download,
+  ExternalLink,
+  HelpCircle,
+  Keyboard,
+  LogOut,
+  Palette,
+  Settings,
+  SunMoon,
+} from "lucide-react"
 import { isMac } from "@/lib/platform"
 import { useActionLabel } from "@/actions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
@@ -79,9 +91,22 @@ const debugHandlers: Record<string, () => void> = {
   toggleDevTools: () => window.electronAPI.menuToggleDevTools(),
 }
 
+/**
+ * Explicit mapping for the schema-driven icon names (POO-414 R4): `getIcon`'s
+ * only inputs are `HELP_LINKS[].icon` and `DEBUG_MENU`/its items in
+ * `shared/menu-schema.ts`, which use exactly these three names. A closed map
+ * with named imports lets Rollup tree-shake lucide-react; the former dynamic
+ * `Icons[name]` lookup forced the whole namespace (~685 KB minified) into the
+ * first-screen closure. When a menu-schema icon changes, update this map too.
+ */
+const SCHEMA_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  Bug,
+  Download,
+  HelpCircle,
+}
+
 function getIcon(name: string): React.ComponentType<{ className?: string }> | null {
-  const IconComponent = Icons[name as keyof typeof Icons] as React.ComponentType<{ className?: string }> | undefined
-  return IconComponent ?? null
+  return SCHEMA_ICONS[name] ?? null
 }
 
 /**
@@ -151,13 +176,13 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
       )}
       {appShell && (
         <StyledDropdownMenuItem onClick={appShell.onOpenSettings} data-testid="topbar-account-settings">
-          <Icons.Settings className="h-3.5 w-3.5" />
+          <Settings className="h-3.5 w-3.5" />
           {t("menu.settings")}
         </StyledDropdownMenuItem>
       )}
       {canOpenPayment && (
         <StyledDropdownMenuItem data-testid="topbar-payment" onClick={() => onOpenPayment?.()}>
-          <Icons.Coins className="h-4 w-4" />
+          <Coins className="h-4 w-4" />
           {t("topbar.account.payment")}
         </StyledDropdownMenuItem>
       )}
@@ -171,7 +196,7 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
           data-testid="topbar-enterprise-admin"
           onClick={() => onOpenEnterpriseAdmin?.()}
         >
-          <Icons.Building2 className="h-4 w-4" />
+          <Building2 className="h-4 w-4" />
           {t("topbar.account.enterpriseAdmin")}
         </StyledDropdownMenuItem>
       )}
@@ -180,7 +205,7 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
           data-testid="topbar-creator-center"
           onClick={() => onOpenCreatorCenter?.()}
         >
-          <Icons.Palette className="h-4 w-4" />
+          <Palette className="h-4 w-4" />
           {t("topbar.account.creatorCenter")}
         </StyledDropdownMenuItem>
       )}
@@ -203,14 +228,14 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
           sections are gone. No in-app quit entry — OS quit / window close
           remain the exit paths. */}
       <StyledDropdownMenuItem onClick={onNewWindow} data-testid="menu-new-window">
-        <Icons.AppWindow className="h-3.5 w-3.5" />
+        <AppWindow className="h-3.5 w-3.5" />
         {t(ROOT_MENU.newWindow.labelKey)}
         {newWindowHotkey && <DropdownMenuShortcut className="pl-6">{newWindowHotkey}</DropdownMenuShortcut>}
       </StyledDropdownMenuItem>
 
       <DropdownMenuSub>
         <StyledDropdownMenuSubTrigger>
-          <Icons.HelpCircle className="h-3.5 w-3.5" />
+          <HelpCircle className="h-3.5 w-3.5" />
           {t("menu.help")}
         </StyledDropdownMenuSubTrigger>
         <WorkbenchMenuSubContent>
@@ -223,14 +248,14 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
               >
                 {Icon && <Icon className="h-3.5 w-3.5" />}
                 {t(link.labelKey)}
-                <Icons.ExternalLink className="h-3 w-3 ml-auto text-muted-foreground" />
+                <ExternalLink className="h-3 w-3 ml-auto text-muted-foreground" />
               </StyledDropdownMenuItem>
             )
           })}
           <StyledDropdownMenuItem
             onClick={() => openGlobalSettings('shortcuts')}
           >
-            <Icons.Keyboard className="h-3.5 w-3.5" />
+            <Keyboard className="h-3.5 w-3.5" />
             {t(ROOT_MENU.keyboardShortcuts.labelKey)}
             {keyboardShortcutsHotkey && <DropdownMenuShortcut className="pl-6">{keyboardShortcutsHotkey}</DropdownMenuShortcut>}
           </StyledDropdownMenuItem>
@@ -252,7 +277,7 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
             }
             void appShell.onAdminLogout?.()
           }}>
-            <Icons.LogOut className="h-3.5 w-3.5" />
+            <LogOut className="h-3.5 w-3.5" />
             {t("topbar.account.logout")}
           </StyledDropdownMenuItem>
         </>
@@ -263,5 +288,5 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
 
 /** Theme-toggle icon kept tiny — lucide `SunMoon` mirrors the previous item. */
 function SunMoonIcon() {
-  return <Icons.SunMoon className="h-3.5 w-3.5" />
+  return <SunMoon className="h-3.5 w-3.5" />
 }
