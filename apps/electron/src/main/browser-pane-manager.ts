@@ -3300,7 +3300,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         case 'navigate':await instance.cdp.beforeActionInput();return this.navigate(id,args[0] as string)
         case 'goBack':await instance.cdp.beforeActionInput();return this.goBack(id)
         case 'goForward':await instance.cdp.beforeActionInput();return this.goForward(id)
-        case 'drag':return this.drag(id,args[0] as number,args[1] as number,args[2] as number,args[3] as number)
+        // POO-400 review G1: drag and upload must re-run the fact-digest /
+        // zoom / revocation checks BEFORE any page input, exactly like the
+        // other ten mapped methods. CDP.drag sends mouse events directly and
+        // setFileInputFiles never consults the guard, so without this call
+        // withActionGuard's checks never ran for these two verbs.
+        case 'drag':await instance.cdp.beforeActionInput();return this.drag(id,args[0] as number,args[1] as number,args[2] as number,args[3] as number)
         case 'upload':{
           // POO-400 EXT-11: the authorized upload reuses uploadFile's exact
           // validation (workspace whitelist + sensitive-file refusal). A
@@ -3313,6 +3318,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           let safePaths:string[]
           try{safePaths=await this.resolveUploadPaths(filePaths)}
           catch(error){throw new BrowserActionNotDispatched(`[BROWSER_PRE_DISPATCH] ${error instanceof Error?error.message:String(error)}; nothing was executed`)}
+          await instance.cdp.beforeActionInput()
           return instance.cdp.setFileInputFiles(ref,safePaths)
         }
         default:throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Unsupported authorized command; nothing was executed')
