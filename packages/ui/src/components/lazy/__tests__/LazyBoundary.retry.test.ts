@@ -1,12 +1,13 @@
 /**
  * POO-414 review fix — LazyBoundary retry must actually re-run the loader.
- * React 18.3 lazy() caches load state on a module-level payload: once that
- * payload is `Rejected` it is terminal — the same lazy instance re-throws the
- * cached error on every render and never calls the loader again, so the old
- * "remount children with a new key" retry left the loader call count at 1
- * forever. The boundary now owns the loader and builds a fresh lazy instance
- * per attempt; these tests pin failure → retry → loader called twice →
- * content renders (PERFR-04).
+ * Each `React.lazy()` call carries its OWN load-state payload: once a payload
+ * is `Rejected` it is terminal — that instance re-throws the cached error on
+ * every render and never calls the loader again. The old code created one
+ * lazy instance at module level and reused it for every retry, so all retries
+ * shared one terminal payload and the "remount children with a new key"
+ * approach left the loader call count at 1 forever. The boundary now owns the
+ * loader and builds a fresh lazy instance per attempt; these tests pin
+ * failure → retry → loader called twice → content renders (PERFR-04).
  * No JSX on purpose: the standard lane sweep lists `git ls-files '*.test.ts'`,
  * so this file stays extension- and syntax-compatible with it (createElement
  * instead of JSX).

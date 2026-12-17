@@ -9,13 +9,15 @@
  *   placeholder with a retry affordance — scoped to exactly this boundary,
  *   the rest of the page keeps working (PERFR-04);
  * - the boundary OWNS the loader (`createLazyComponent`) and re-executes
- *   `React.lazy(loader)` on every retry. React 18.3 stores a lazy component's
- *   load state on a module-level payload: once that payload is `Rejected` it
- *   is terminal — the same lazy instance re-throws the cached error on every
- *   render and never calls the loader again, so remounting an element (a new
- *   key, a different parent) cannot recover. Building a fresh lazy instance
- *   gives the retry a clean payload and genuinely re-runs the dynamic import;
- *   modern Chromium does not cache failed module fetches.
+ *   `React.lazy(loader)` on every retry. Each `React.lazy()` call carries its
+ *   OWN load-state payload: once a payload is `Rejected` it is terminal —
+ *   that instance re-throws the cached error on every render and never calls
+ *   the loader again, and remounting an element (a new key, a different
+ *   parent) reuses the same instance, so it cannot recover. The old code kept
+ *   its single lazy instance at module level, which is why every retry shared
+ *   one terminal payload. Building a fresh lazy instance per attempt hands the
+ *   retry a clean payload and genuinely re-runs the dynamic import; modern
+ *   Chromium does not cache failed module fetches.
  */
 
 import * as React from 'react'
