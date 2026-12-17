@@ -318,8 +318,18 @@ export const PI_AGENT_IMAGE_PATCH_FILE = 'patches/@mariozechner__pi-coding-agent
  * renames identifiers with numeric suffixes, so the two code-level markers
  * are REGEXES over shapes, not names; the honest-message marker is a string
  * literal no minifier can drop.
+ *
+ * The fallback marker must be the WHOLE patched entry — `path.join(path
+ * .dirname(fileURLToPath(import.meta.url)), WASM_FILENAME)` — not just the
+ * dirname call: upstream's own `dist/core/extensions/loader.js` (inlined
+ * into the same bundle) already carries one bare
+ * `path.dirname(fileURLToPath(import.meta.url))`, so the bare shape matches
+ * an UNPATCHED bundle and has no discrimination power. The join-with-
+ * WASM_FILENAME shape exists exactly once, in the patched fallback list
+ * (verified against the real staged bundle: 1 match patched, 0 unpatched).
  */
-const PI_AGENT_IMAGE_FALLBACK_MARKER = /path\d*\.dirname\(fileURLToPath\d*\(import\.meta\.url\)\)/
+const PI_AGENT_IMAGE_FALLBACK_MARKER =
+  /path\d*\.join\(\s*path\d*\.dirname\(fileURLToPath\d*\(import\.meta\.url\)\),\s*WASM_FILENAME\s*\)/
 const PI_AGENT_IMAGE_PROBE_MARKER = /isImageProcessorAvailable\d*\s*\(/
 const PI_AGENT_IMAGE_HONEST_MARKER =
   'the image processing component is unavailable in this installation'

@@ -324,13 +324,18 @@ describe('assert-production-electron-output (POO-399 pi agent image runtime)', (
   const PI_DIST = join(REPO_ROOT, 'node_modules', '@mariozechner', 'pi-coding-agent', 'dist')
   const piDistExists = existsSync(PI_DIST)
 
-  // The staged bundle inlines photon.js + image-resize.js + read.js; marker
-  // composition of the real files is exactly what the bundle carries.
+  // The staged bundle inlines photon.js + image-resize.js + read.js AND the
+  // rest of the library — notably `core/extensions/loader.js`, whose own
+  // `path.dirname(fileURLToPath(import.meta.url))` is the look-alike that
+  // made the old bare-dirname fallback marker match an UNPATCHED bundle
+  // (review P2). Composing the real files keeps that ambiguity in the
+  // fixture, exactly as the bundle carries it.
   const realBundle = () =>
     [
       readFileSync(join(PI_DIST, 'utils', 'photon.js'), 'utf8'),
       readFileSync(join(PI_DIST, 'utils', 'image-resize.js'), 'utf8'),
       readFileSync(join(PI_DIST, 'core', 'tools', 'read.js'), 'utf8'),
+      readFileSync(join(PI_DIST, 'core', 'extensions', 'loader.js'), 'utf8'),
     ].join('\n')
 
   /** Restore transform — remove the photon.js fallback-list entry (patch one). */
@@ -386,6 +391,28 @@ describe('assert-production-electron-output (POO-399 pi agent image runtime)', (
       const content = realBundle()
       expect(findPiAgentImageMarkerProblems(content)).toEqual([])
       expect(existsSync(join(REPO_ROOT, PI_AGENT_IMAGE_PATCH_FILE))).toBe(true)
+    },
+  )
+
+  it.skipIf(!piDistExists)(
+    'NEGATIVE: loader.js bare-dirname look-alike with the patch entry reverted still reports the missing fallback marker',
+    () => {
+      // Review P2 regression: the old bare `path\d*\.dirname(fileURLToPath
+      // \d*\(import\.meta\.url\)\)` marker already matched upstream's
+      // extensions/loader.js in an UNPATCHED bundle (1 occurrence), so a
+      // reverted patch passed the gate. After reverting exactly the patched
+      // fallback entry, the look-alike must NOT satisfy the marker.
+      const original = realBundle()
+      const restored = withoutFallbackMarker(original)
+      // Precondition: the look-alike IS still present (loader.js), only the
+      // patched join entry is gone.
+      expect(restored).toContain('path.dirname(fileURLToPath(import.meta.url))')
+      expect(restored).not.toContain(
+        'path.join(path.dirname(fileURLToPath(import.meta.url)), WASM_FILENAME)',
+      )
+      expect(findPiAgentImageMarkerProblems(restored)).toEqual([
+        expect.stringMatching(/wasm fallback-list marker/),
+      ])
     },
   )
 
