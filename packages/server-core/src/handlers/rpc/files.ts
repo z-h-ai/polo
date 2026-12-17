@@ -143,11 +143,14 @@ function classifyAttachmentStoreError(stage: AttachmentStoreStage, error: unknow
  * - empty/blank text (worker `unsupported`, or an empty in-thread fallback
  *   answer) → "Conversion returned empty result", exactly the error the old
  *   code threw for a null/empty textContent;
- * - `timeout` / `failed` → an error carrying the fixed status reason. The RAW
- *   converter error text goes to the log via the runner (as it does for
- *   `file:extract-document-text`) and never reaches the user-facing message —
- *   the outer handlers keep wrapping these into the unchanged
- *   `Failed to convert "<name>" to readable format: …`.
+ * - `timeout` / `failed` → an error carrying the runner's failure reason
+ *   (POO-413 review M3: this conversion opts into `includeFailureReason`, so
+ *   the diagnostic record can tell an old-format .doc from a corrupt or
+ *   encrypted file again — the shape the pre-POO-413 in-thread conversion
+ *   had; the `file:extract-document-text` channel does NOT opt in and keeps
+ *   its closed status set). The outer handlers keep wrapping these into the
+ *   `Failed to convert "<name>" to readable format: …` chain, and the diag
+ *   record still runs the POO-255 pathless summary over it.
  *
  * Bounds inherited from the shared runner: a 20 s conversion budget (a real
  * `worker.terminate()` on expiry) and a 2 M character cap on the body. There
@@ -196,13 +199,17 @@ async function convertOfficeAttachmentText(
       const converted = await new MarkItDown().convert(safePath)
       return converted?.textContent ?? ''
     }
-    const result = await convertDocumentTextInWorker(workerScript, safePath, logger)
+    // M3: this LOCAL consumer opts into the failure reason — unlike the
+    // `file:extract-document-text` channel, the raw message is allowed to
+    // reach the thrown error (and through the outer wraps, the diagnostic
+    // record), so a support engineer can tell WHY the conversion failed.
+    const result = await convertDocumentTextInWorker(workerScript, safePath, logger, { includeFailureReason: true })
     if (result.status === 'ok') return result.text
     if (result.status === 'unsupported') return ''
     if (result.status === 'timeout') {
-      throw new Error(`Conversion timed out after ${EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs} ms`)
+      throw new Error(result.reason ?? `Conversion timed out after ${EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs} ms`)
     }
-    throw new Error('Conversion failed in the document-text worker')
+    throw new Error(result.reason ?? 'Conversion failed in the document-text worker')
   })
   // The empty mapping is single-sited here for BOTH paths — identical to the
   // old `if (!result || !result.textContent) throw` shape.

@@ -14,8 +14,12 @@
  *                 textContent, with the same `attachment_store_failed`
  *                 diagnostic record (stage `office_convert`, code
  *                 `convert_failed`, the attachment type);
- * - `timeout` / `failed` → the same outer chain around the fixed status
- *                 reason (the raw converter text stays in the log);
+ * - `timeout` / `failed` → the same outer chain around the runner's failure
+ *                 reason (POO-413 review M3: this LOCAL path opts into
+ *                 `includeFailureReason` so the diag record can tell an
+ *                 old-format .doc from a corrupt or encrypted file; the
+ *                 POO-255 pathless summary still keeps PATHS out of the diag
+ *                 log);
  * - missing worker chunk → the in-thread markitdown-js fallback (standalone
  *                 server / source hosts; the packaged app never reaches it —
  *                 gated), converting the STORED copy like the old code did.
@@ -260,10 +264,13 @@ describe('STORE_ATTACHMENT (base64 flow) office conversion through the document-
     })
   })
 
-  it('failed — the raw converter error stays log-only, the chain and diag record keep their shape', async () => {
+  it('failed — the failure reason rides the error chain (M3), paths stay out of the diag record', async () => {
     const harness = makeHarness()
     enableTestDiagLog()
     fakeBehaviour = { kind: 'throw', message: 'raw converter text with /secret/path.docx' }
+    // M3: the raw reason reaches the thrown error (through the unchanged
+    // outer wraps) instead of the old fixed sentence — the local diagnostic
+    // record can tell failure families apart again.
     await expect(harness.storeBase64({
       type: 'office',
       path: '/user-selected/report.docx',
@@ -272,7 +279,7 @@ describe('STORE_ATTACHMENT (base64 flow) office conversion through the document-
       size: OFFICE_BYTES.length,
       base64: OFFICE_BASE64,
     })).rejects.toThrow(
-      'Failed to store attachment: Failed to convert "report.docx" to readable format: Conversion failed in the document-text worker',
+      'Failed to store attachment: Failed to convert "report.docx" to readable format: raw converter text with /secret/path.docx',
     )
     expect(harness.mdPaths()).toEqual([])
     const events = readDiagEvents()
@@ -283,10 +290,33 @@ describe('STORE_ATTACHMENT (base64 flow) office conversion through the document-
       errorCode: 'convert_failed',
       attachmentType: 'office',
     })
+    // The POO-255 pathless summary still holds: a reason carrying a path is
+    // never written to the diagnostic log.
     expect(JSON.stringify(events)).not.toContain('/secret/path.docx')
   })
 
-  it('timeout — the budget error rides the same chain', async () => {
+  it('failed on a worker error event — the raw worker error rides the chain (M3)', async () => {
+    const harness = makeHarness()
+    enableTestDiagLog()
+    fakeBehaviour = { kind: 'worker-error', message: 'Cannot read properties of undefined' }
+    await expect(harness.storeBase64({
+      type: 'office',
+      path: '/user-selected/report.docx',
+      name: 'report.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: OFFICE_BYTES.length,
+      base64: OFFICE_BASE64,
+    })).rejects.toThrow(
+      'Failed to store attachment: Failed to convert "report.docx" to readable format: Cannot read properties of undefined',
+    )
+    expect(readDiagEvents()[0]).toMatchObject({
+      event: 'attachment_store_failed',
+      stage: 'office_convert',
+      errorCode: 'convert_failed',
+    })
+  })
+
+  it('timeout — the budget reason names the timeout in the same chain (M3)', async () => {
     const harness = makeHarness()
     enableTestDiagLog()
     fakeBehaviour = { kind: 'hang' }

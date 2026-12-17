@@ -537,16 +537,21 @@ export interface FileAttachment {
  * extraction shows the cannot-preview face). The raw converter error NEVER
  * crosses the wire — every failure maps onto a closed status set, and `ok`
  * text is already capped at the extractor's character limit.
+ *
+ * POO-413 review (M3): `reason` is set ONLY by callers that explicitly opted
+ * in (`convertDocumentTextInWorker`'s `includeFailureReason`) for LOCAL
+ * diagnostics — the RPC handler never passes it, so the wire shape of this
+ * channel is unchanged.
  */
 export type ExtractDocumentTextResult =
   | { status: 'ok'; text: string; truncated: boolean }
   /** The converter has no capability for this file type (e.g. .doc/.xls/.ppt). */
   | { status: 'unsupported' }
   /** The conversion exceeded its time budget. */
-  | { status: 'timeout' }
+  | { status: 'timeout'; reason?: string }
   /** Validation refused the path, the file is over the size cap, or the
    * converter threw — the reason stays in the local log, not the interface. */
-  | { status: 'failed' }
+  | { status: 'failed'; reason?: string }
 
 /**
  * POO-304 (D9): the coded answer for an undecodable transcode-only image.

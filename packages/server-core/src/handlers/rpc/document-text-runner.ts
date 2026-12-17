@@ -91,13 +91,26 @@ export const documentTextWorkerFactory = {
 }
 
 /**
+ * POO-413 review (M3): caller-opted failure diagnostics for LOCAL consumers.
+ * The `file:extract-document-text` RPC channel must NEVER pass this (its
+ * closed status set is the interface contract — the raw converter error never
+ * crosses the wire); the office attachment conversion opts in so its
+ * diagnostic record can distinguish an old-format .doc from a corrupt or
+ * encrypted file again.
+ */
+export interface ConvertDocumentTextOptions {
+  /** Attach the raw failure message to `failed` / `timeout` results. */
+  includeFailureReason?: boolean
+}
+
+/**
  * POO-318 — one conversion on one one-shot worker, against the wall-clock
  * budget. Every outcome terminates the thread:
  * - reply `{ ok: true }` → the body is truncated to the char cap HERE (the
  *   single truncation decision; empty → 'unsupported');
  * - reply `{ ok: false }` → the raw converter error text goes to the log only
- *   → 'failed';
- * - worker 'error' / abnormal 'exit' → 'failed';
+ *   → 'failed' (with `reason` attached when the caller opted in, M3);
+ * - worker 'error' / abnormal 'exit' → 'failed' (opted-in `reason` likewise);
  * - budget expiry → `worker.terminate()` — a REAL kill (markitdown-js'
  *   synchronous xlsx parse cannot be interrupted by a timer in-process, but
  *   terminate() stops the worker's loop) → 'timeout'. `terminate()` resolves
@@ -108,6 +121,7 @@ export function convertDocumentTextInWorker(
   workerScript: string,
   safePath: string,
   logger: HandlerDeps['platform']['logger'],
+  options?: ConvertDocumentTextOptions,
 ): Promise<ExtractDocumentTextResult> {
   return new Promise<ExtractDocumentTextResult>((resolveResult) => {
     const worker = documentTextWorkerFactory.create(workerScript)
@@ -123,8 +137,13 @@ export function convertDocumentTextInWorker(
       return Promise.resolve(worker.terminate()).catch(() => {}).then(() => resolveResult(result))
     }
 
+    // M3: the raw failure message rides the result ONLY for callers that
+    // opted in — everyone else keeps the bare status.
+    const reason = (message: string): { reason: string } | Record<string, never> =>
+      options?.includeFailureReason ? { reason: message } : {}
+
     budgetTimer = setTimeout(
-      () => void settle({ status: 'timeout' }),
+      () => void settle({ status: 'timeout', ...reason(`Conversion timed out after ${EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs} ms`) }),
       EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs,
     )
 
@@ -132,7 +151,7 @@ export function convertDocumentTextInWorker(
       if (!reply || reply.ok !== true) {
         const message = reply && reply.ok === false ? reply.message : 'malformed worker reply'
         logger.error('extractDocumentText: worker conversion failed:', message)
-        void settle({ status: 'failed' })
+        void settle({ status: 'failed', ...reason(message) })
         return
       }
       if (!reply.text) {
@@ -148,13 +167,13 @@ export function convertDocumentTextInWorker(
     })
     worker.on('error', (error) => {
       logger.error('extractDocumentText: worker errored:', error instanceof Error ? error.message : error)
-      void settle({ status: 'failed' })
+      void settle({ status: 'failed', ...reason(error instanceof Error ? error.message : String(error)) })
     })
     worker.on('exit', (exitCode) => {
       // Died without a reply and without the budget firing (crash / kill).
       if (!settled) {
         logger.error(`extractDocumentText: worker exited unexpectedly (code ${exitCode})`)
-        void settle({ status: 'failed' })
+        void settle({ status: 'failed', ...reason(`worker exited unexpectedly (code ${exitCode})`) })
       }
     })
 
