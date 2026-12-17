@@ -18,4 +18,6 @@ export {
   type MarkdownPreviewSpec,
 } from './markdown-preview-helpers'
 export { ImageCardStack, type ImageCardStackProps, type ImageCardStackItem } from './ImageCardStack'
-export { TiptapMarkdownEditor, type TiptapMarkdownEditorProps, type MarkdownEngine } from './TiptapMarkdownEditor'
+// POO-414 R5: the editor value export moved to '@polo-ai/ui/tiptap'; type-only
+// re-exports are erased at runtime, so the barrel stays tiptap-free.
+export { type TiptapMarkdownEditorProps, type MarkdownEngine } from './TiptapMarkdownEditor'

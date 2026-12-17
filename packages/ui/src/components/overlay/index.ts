@@ -18,7 +18,10 @@ export { JSONPreviewOverlay, type JSONPreviewOverlayProps } from './JSONPreviewO
 export { DataTableOverlay, type DataTableOverlayProps } from './DataTableOverlay'
 export { DocumentFormattedMarkdownOverlay, type DocumentFormattedMarkdownOverlayProps } from './DocumentFormattedMarkdownOverlay'
 export { ImagePreviewOverlay, type ImagePreviewOverlayProps } from './ImagePreviewOverlay'
-export { PDFPreviewOverlay, type PDFPreviewOverlayProps } from './PDFPreviewOverlay'
+// POO-414 R5: the same-name lazy boundary — react-pdf/pdfjs-dist load when a
+// preview actually opens, not in the first-screen closure. Same props type.
+export { LazyPDFPreviewOverlay as PDFPreviewOverlay } from './LazyPDFPreviewOverlay'
+export type { PDFPreviewOverlayProps } from './PDFPreviewOverlay'
 export { MermaidPreviewOverlay, type MermaidPreviewOverlayProps } from './MermaidPreviewOverlay'
 export { HTMLPreviewOverlay, type HTMLPreviewOverlayProps } from './HTMLPreviewOverlay'
 export { ActivityCardsOverlay, type ActivityCardsOverlayProps } from './ActivityCardsOverlay'

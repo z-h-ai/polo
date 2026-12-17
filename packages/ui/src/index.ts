@@ -91,7 +91,9 @@ export {
   ImageCardStack,
   type MarkdownProps,
   type RenderMode,
-  TiptapMarkdownEditor,
+  // POO-414 R5: the Tiptap editor VALUE export moved to the '@polo-ai/ui/tiptap'
+  // subpath — only the playground renders it, and the barrel must not pull
+  // @tiptap/* into other consumers' bundles. Type exports stay (erased).
   type TiptapMarkdownEditorProps,
   type MarkdownEngine,
   type MarkdownDatatableBlockProps,
@@ -181,6 +183,9 @@ export {
   type UnifiedDiffViewerProps,
   type DiffViewerControlsProps,
 } from './components/code-viewer'
+
+// Lazy content boundaries (POO-414 R5)
+export { LazyBoundary } from './components/lazy/LazyBoundary'
 
 // Terminal components
 export {

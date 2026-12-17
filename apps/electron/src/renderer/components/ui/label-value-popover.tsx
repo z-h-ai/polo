@@ -13,11 +13,43 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { Trash2, CalendarDays } from 'lucide-react'
 import { Popover, PopoverTrigger, PopoverContent } from './popover'
-import { Calendar } from './calendar'
+import { LazyCalendar } from './LazyCalendar'
 import { cn } from '@/lib/utils'
-import { parseDate } from 'chrono-node'
 import { format, parse } from 'date-fns'
 import type { LabelConfig } from '@polo-ai/shared/labels'
+
+// ── chrono-node on demand (POO-414 R5) ──────────────────────────────────────
+// chrono-node is heavy and only useful once a date label's popover is open,
+// so it loads on first open instead of in the first-screen closure. Until it
+// arrives (locally ~30ms), explicit `YYYY-MM-DD` input still commits via the
+// synchronous date-fns path below; natural-language phrases activate as soon
+// as the module lands. A failed load retries on the next popover open — the
+// failure surface is limited to the resolved-date hint and NL parsing.
+
+type ChronoParseDate = typeof import('chrono-node')['parseDate']
+
+let chronoParseDate: ChronoParseDate | null = null
+let chronoLoad: Promise<void> | null = null
+
+function loadChronoParseDate(): Promise<void> {
+  chronoLoad ??= import('chrono-node')
+    .then((module) => {
+      chronoParseDate = module.parseDate
+    })
+    .catch(() => {
+      // Allow a retry on the next open; keep substring mode meanwhile.
+      chronoLoad = null
+    })
+  return chronoLoad
+}
+
+/** Explicit dates commit synchronously, even before chrono is available. */
+function parseExplicitDate(text: string): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
+  if (!match) return null
+  const parsed = parse(text, 'yyyy-MM-dd', new Date())
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
 
 export interface LabelValuePopoverProps {
   /** Label configuration (color, name, valueType) */
@@ -115,14 +147,32 @@ export function LabelValuePopover({
     }
   }, [commitValue, onOpenChange, value])
 
+  // Kick the chrono load when a date label's popover opens; the bump state
+  // recomputes parsedDate once the module lands mid-typing.
+  const [chronoReadyBump, setChronoReadyBump] = React.useState(0)
+  React.useEffect(() => {
+    if (!open || label.valueType !== 'date' || chronoParseDate) return
+    let cancelled = false
+    void loadChronoParseDate().then(() => {
+      if (!cancelled && chronoParseDate) setChronoReadyBump((n) => n + 1)
+    })
+    return () => { cancelled = true }
+  }, [open, label.valueType])
+
   /**
-   * For date labels: parse the draft text with chrono-node to get a resolved Date.
-   * Returns null if the text can't be parsed as a date.
+   * For date labels: parse the draft text with chrono-node (loaded on first
+   * open — POO-414 R5) to get a resolved Date; explicit YYYY-MM-DD input
+   * resolves synchronously even before the module arrives. Returns null if
+   * the text can't be parsed as a date.
    */
   const parsedDate = React.useMemo(() => {
     if (label.valueType !== 'date' || !draft.trim()) return null
-    return parseDate(draft.trim())
-  }, [label.valueType, draft])
+    const text = draft.trim()
+    const explicit = parseExplicitDate(text)
+    if (explicit) return explicit
+    return chronoParseDate ? chronoParseDate(text) : null
+    // chronoReadyBump re-runs this once the lazy module arrives.
+  }, [label.valueType, draft, chronoReadyBump])
 
   // The date to highlight in the calendar: prefer the live-parsed draft,
   // fall back to the committed value prop (YYYY-MM-DD format).
@@ -236,7 +286,7 @@ export function LabelValuePopover({
                     align="end"
                     sideOffset={8}
                   >
-                    <Calendar
+                    <LazyCalendar
                       mode="single"
                       selected={calendarDate}
                       captionLayout="dropdown"

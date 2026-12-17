@@ -11,6 +11,7 @@ import { ThemeProvider } from './context/ThemeContext'
 import { windowWorkspaceIdAtom } from './atoms/sessions'
 import { Toaster } from '@/components/ui/sonner'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import { preloadPinyinMatcher } from '@polo-ai/shared/search'
 import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize'
 import { initReactI18next } from 'react-i18next'
 // Self-hosted @font-face declarations (POO-414 R1) — before app styles so the
@@ -147,3 +148,13 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     </Sentry.ErrorBoundary>
   </React.StrictMode>
 )
+
+// POO-414 R5: warm the pinyin matcher once startup settles, so CJK search
+// upgrades from substring matching to the pinyin tiers without a visible miss
+// window. Failure keeps substring mode; the next filter call-site does not
+// retry by design (the search stays functional either way).
+const scheduleIdle = window.requestIdleCallback?.bind(window)
+  ?? ((callback: () => void) => window.setTimeout(callback, 2000))
+scheduleIdle(() => {
+  void preloadPinyinMatcher().catch(() => {})
+})
