@@ -747,6 +747,7 @@ describe('BrowserCDP', () => {
 
     function captureInspectProbes() {
       let labelDeclaration = ''
+      let factsDeclaration = ''
       const coreFacts = {
         connected: true, frameUrl: '', tag: 'input', role: '', name: '', href: '',
         inputType: '', formText: '', fields: {}, incomplete: false, hasInlineMutation: false,
@@ -766,11 +767,14 @@ describe('BrowserCDP', () => {
             labelDeclaration = params.functionDeclaration
             return { result: { type: 'string', value: '' } }
           }
+          if (typeof params?.functionDeclaration === 'string' && params.functionDeclaration.includes("closest('form')")) {
+            factsDeclaration = params.functionDeclaration
+          }
           return { result: { value: coreFacts } }
         }
         return {}
       })
-      return { wc, labelDeclaration: () => labelDeclaration }
+      return { wc, labelDeclaration: () => labelDeclaration, factsDeclaration: () => factsDeclaration }
     }
 
     it('the label probe reads the value of button-type inputs and the alt of image inputs (DEFECT-02)', async () => {
@@ -865,6 +869,26 @@ describe('BrowserCDP', () => {
       const inner = win.document.createElement('span')
       shadow.appendChild(inner)
       expect(match.call(save, inner)).toBe(false)
+    })
+
+    it('inspectAction reports the inForm fact: nested, outside and form="id" associated', async () => {
+      // The real facts probe runs against happy-dom elements: a button
+      // nested in a form and one associated via form="id" are IN a form;
+      // a plain button outside any form is not.
+      const { wc, factsDeclaration } = captureInspectProbes()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        '<form id="f1"><button id="inside" type="submit">提交</button></form>',
+        '<button id="outside" type="submit">×</button>',
+        '<button id="associated" type="submit" form="f1">×</button>',
+      ].join('')
+      const facts = evalProbe(factsDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      expect(facts.call(q('inside'))).toMatchObject({ inForm: true })
+      expect(facts.call(q('outside'))).toMatchObject({ inForm: false })
+      expect(facts.call(q('associated'))).toMatchObject({ inForm: true })
     })
 
     it('button-input value/alt precede placeholder and title, and the gate is localName', async () => {

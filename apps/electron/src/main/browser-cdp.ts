@@ -941,6 +941,11 @@ export class BrowserCDP {
         return {connected: target.isConnected, frameUrl: document.URL, tag: target.tagName.toLowerCase(), role: target.getAttribute('role') || '',
           name: String(target.getAttribute('aria-label') || target.innerText || target.getAttribute('placeholder') || '').trim().slice(0,500),
           href: target.href || '', inputType: target.type || '', formText: String(form?.innerText || '').slice(0,2000), fields,
+          // POO-400 review follow-up: whether the target belongs to or lives
+          // inside a <form> (target.form covers the form="id" association,
+          // closest('form') the nesting). Structural and stable — unlike the
+          // display probes it is part of the action digest.
+          inForm: !!form,
           incomplete, hasInlineMutation: ['oninput','onchange','onbeforeinput','onpaste','onfocus','onblur'].some(k => target.hasAttribute(k))};
       }` });
     if (!read.result.value || read.exceptionDetails) throw new Error('Cannot verify browser target before dispatch');
@@ -1008,8 +1013,9 @@ export class BrowserCDP {
           // XHTML, uppercase in HTML) while localName is always lowercase —
           // of the INPUT element itself: a plain <button> keeps its existing
           // probe result — its label already reaches facts.name through
-          // innerText and its value attribute is only invisible fallback
-          // text, so it must not leak into the card.
+          // innerText and its value attribute is the invisible FORM
+          // SUBMISSION value (the visible label is the innerText), so it
+          // must not leak into the card.
           const type = trim(target.getAttribute('type')).toLowerCase();
           if (target.localName === 'input') {
             if (type === 'image') { const alt = trim(target.alt); if (alt) return alt; }

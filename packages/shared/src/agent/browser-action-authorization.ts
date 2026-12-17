@@ -26,6 +26,12 @@ export interface BrowserActionFacts {
     targetId?: string;
     zoomFactor?: number;
     incomplete?: boolean;
+    /** POO-400 review follow-up: whether the target belongs to or lives
+     *  inside a <form> (target.form or closest('form') on the host side).
+     *  A structural, stable fact — unlike `display` it IS part of the
+     *  action digest. MISSING reads as "inside a form" (conservative: an
+     *  unverifiable submit button still asks). */
+    inForm?: boolean;
     /** POO-378 rule 7/8: display-only probes (top-level page title, control
      *  display label). Volatile page text — NEVER part of the action digest. */
     display?: { pageTitle?: string; targetLabel?: string };
@@ -740,29 +746,26 @@ export class BrowserActionAuthorization {
         // (actionText — label + href + form text + arguments) must also be
         // checked against the admin word list, or a direct dispatch (card)
         // would be STRICTER than the agreed act path (auto-execute).
-        // A submit control the user cannot READ never rides the agreement,
-        // whatever element it is. A valueless <input type=submit> and an
-        // unlabeled (icon-only) <button type=submit> both have an empty
-        // target label AND an empty name, so `agreementVerdict` above is
-        // blind to them (null), and the accessible-name heuristic upstream
-        // only recognizes zh/en "Submit/提交" — the authorization core must
-        // refuse on its own: submit inputs always confirm; submit BUTTONS
-        // confirm only when they have no readable text, because a labeled
+        // A submit control that could SUBMIT A FORM without showing the user
+        // any readable text never rides the agreement. What must confirm is
+        // "a control that submits a form but has nothing readable to show":
+        // <input type=submit|image> is exactly that, ALWAYS (its value/alt
+        // is its only possible label and both are frequently absent), and a
+        // <button> whose type defaults to or is set to submit is that only
+        // when it lives in a form AND its name carries no letter or number
+        // — pure emoji, icon-font private-use characters (U+F0C7), zero-
+        // width space and half-width modifier letters like U+FF9E render
+        // nothing readable. A button OUTSIDE a form cannot submit anything,
+        // so it keeps the agreed path even when unreadable; a labeled
         // button's text is already covered by the dangerous-word check
-        // （提交型控件：input 一律确认，button 无可读文字才确认）.
-        // Readable text means at least one letter or number: a name of pure
-        // emoji, icon-font private-use characters (U+F0C7) or zero-width
-        // space renders nothing readable, so it counts as label-less.
-        // <input type=image> submits the form exactly like type=submit, so
-        // BOTH input arms confirm unconditionally; the button arm is
-        // label-gated. The facts.tag === 'input' arm is unconditional on
-        // purpose: HTMLButtonElement.type DEFAULTS to 'submit', so
-        // facts.inputType alone is 'submit' for every plain <button> —
-        // without it the gate would strip the agreement from nearly every
-        // agreed click.
-        const hasReadableText = /\p{L}|\p{N}/u.test(facts.name);
+        // （提交型控件：input 一律确认，表单内无可读文字的 button 才确认）.
+        // facts.inForm MISSING reads as inside a form (conservative: a host
+        // that cannot answer still asks). HTMLButtonElement.type DEFAULTS
+        // to 'submit', so the facts.tag arm exists on purpose — without it
+        // every plain <button> would lose the agreement.
+        const hasReadableText = /[\p{Ll}\p{Lu}\p{Lt}\p{Lo}\p{N}]/u.test(facts.name);
         const isSubmitControl = ['submit', 'image'].includes(facts.inputType)
-            && (facts.tag === 'input' || !hasReadableText);
+            && (facts.tag === 'input' || (facts.inForm !== false && !hasReadableText));
         const agreementAuto = external && options.agreement === 'auto' && options.automatic === true
             && policy.policy.autoAcceptEnabled
             && !facts.incomplete
