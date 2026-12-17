@@ -1149,6 +1149,8 @@ export function FreeFormInput({
     recentFolders,
     homeDir,
     promptTemplates,
+    // POO-402 U4 (rule 15): the `/` panel lists the callable skills too.
+    skills: composerSkills,
   })
 
   // Handle mention selection (sources, skills, files)
@@ -1379,10 +1381,10 @@ export function FreeFormInput({
   // project composers (nothing registered); concurrent fetches are deduped
   // in the atom.
   React.useEffect(() => {
-    if (plusMenuOpen || plusDrawerOpen || inlineSkill.isOpen) {
+    if (plusMenuOpen || plusDrawerOpen || inlineSkill.isOpen || inlineSlash.isOpen) {
       refreshProjectCallableSkills()
     }
-  }, [plusMenuOpen, plusDrawerOpen, inlineSkill.isOpen])
+  }, [plusMenuOpen, plusDrawerOpen, inlineSkill.isOpen, inlineSlash.isOpen])
 
   const handleInlineSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
     const { value: nextValue, cursorPosition } = inlineSkill.handleSelect(skill)
@@ -2016,33 +2018,25 @@ export function FreeFormInput({
     }, 0)
   }, [inlineSlash, syncToParent])
 
-  // POO-397 U4: the `$` panel's PROMPT pick — POO-305 D3 semantics over the
-  // `$` trigger family. This is deliberately NOT
-  // handleInlineSlashPromptSelect: that path strips a `/` token, which would
-  // strip the wrong range here. 复查 F2: the strip range comes from the
-  // HOOK's stored trigger/caret snapshot (stripActiveTrigger — the same
-  // discipline as the `/` path's slashStart strip): re-matching the LIVE
-  // caret turned "no hit" into "strip everything before the caret" and ate
-  // the draft (帮我整理 $周报 → 「帮我整理 」丢失). With no active trigger
-  // NOTHING is stripped — the remainder is the whole current body. F5: the
-  // remainder is trim()ed (the `/` path's semantics; a trailing newline
-  // going with it is accepted). Final body = `/名称 ` + remainder, caret
-  // right after the invocation — the same close-out shape as
+  // POO-402 U4 (rule 16): picking a SKILL in the `/` panel replaces the
+  // typed `/filter` with the `[skill:slug] ` mention (the hook's
+  // handleSelectSkill splices at the `/` trigger) — apply, persist, refocus
+  // with the caret right after the inserted badge. Same close-out shape as
   // handleInlineSkillSelect.
-  const handleInlineSkillPromptSelect = React.useCallback((name: string) => {
-    const stripped = inlineSkill.stripActiveTrigger()
-    const currentBody = richInputRef.current?.value ?? input
-    const remainder = (stripped ? stripped.value : currentBody).trim()
-    const invocation = formatPromptInvocation(name)
-    const nextValue = `${invocation}${remainder}`
-    setInput(nextValue)
-    syncToParent(nextValue)
-    const caret = invocation.length
+  const handleInlineSlashSkillSelect = React.useCallback((skill: ProjectCallableSkill) => {
+    const { value: nextValue, cursorPosition } = inlineSlash.handleSelectSkill(skill)
+    // L1: the slashStart<0 branch returns the UNCHANGED snapshot and its
+    // contract says the caller must not write it back — same guard as the
+    // `$` panel's handleInlineSkillSelect above.
+    if (nextValue) {
+      setInput(nextValue)
+      syncToParent(nextValue)
+    }
     setTimeout(() => {
       richInputRef.current?.focus()
-      richInputRef.current?.setSelectionRange(caret, caret)
+      richInputRef.current?.setSelectionRange(cursorPosition, cursorPosition)
     }, 0)
-  }, [inlineSkill, input, syncToParent, richInputRef])
+  }, [inlineSlash, syncToParent, richInputRef])
 
   // Handle inline slash folder selection (inserts a directory badge)
   const handleInlineSlashFolderSelect = React.useCallback((path: string) => {
@@ -2187,7 +2181,8 @@ export function FreeFormInput({
           </div>
         )}
 
-        {/* Inline Slash Command Autocomplete */}
+        {/* Inline Slash Command Autocomplete — POO-402 U4: flat panel, skills
+            group included, pinned to the composer card (rule 12/14). */}
         <InlineSlashCommand
           open={inlineSlash.isOpen}
           onOpenChange={(open) => !open && inlineSlash.close()}
@@ -2196,8 +2191,10 @@ export function FreeFormInput({
           onSelectCommand={handleInlineSlashCommandSelect}
           onSelectFolder={handleInlineSlashFolderSelect}
           onSelectPrompt={handleInlineSlashPromptSelect}
+          onSelectSkill={handleInlineSlashSkillSelect}
           filter={inlineSlash.filter}
           position={inlineSlash.position}
+          composerRef={containerRef}
         />
 
         {/* Inline Mention Autocomplete (skills, sources, files) — suppressed
@@ -2222,11 +2219,10 @@ export function FreeFormInput({
           onChooseExtra={(item) => item.pick()}
         />
 
-        {/* POO-306 D5: the inline `$` skill panel (project composer only —
-            the panel renders only when its hook opened it). POO-397 U4: the
-            panel is the tabbed big panel — the prompts directory lights the
-            常用提示词 tab, and a prompt pick goes through the `$`-aware
-            insertion (NOT the `/` strip path below). */}
+        {/* POO-402 U3: the inline `$` skill panel (project composer only —
+            the panel renders only when its hook opened it). POO-402: a flat
+            panel pinned to the composer card — skills only, no tabs, no
+            prompts group (the `/` panel owns prompt invocation). */}
         <InlineSkillMention
           open={inlineSkill.isOpen}
           onOpenChange={(open) => !open && inlineSkill.close()}
@@ -2236,29 +2232,24 @@ export function FreeFormInput({
           onSelect={handleInlineSkillSelect}
           // 复查 F4: the panel's own footer rows do NOT close it — the host
           // closes the `$` panel BEFORE acting, the same beat the 「+」 host
-          // uses (otherwise the project-skills page / create flow opens
-          // under a still-floating panel).
+          // uses (otherwise the project-skills page opens under a
+          // still-floating panel).
           onOpenProjectSkills={() => { inlineSkill.close(); onOpenProjectSkills?.() }}
-          promptTemplates={plusPromptTemplates}
-          onPickPromptName={handleInlineSkillPromptSelect}
-          onCreatePrompt={onCreatePrompt
-            ? () => { inlineSkill.close(); onCreatePrompt?.() }
-            : undefined}
           composerWidth={composerWidth}
+          // POO-402 规则 12: the panel pins to the composer card's top edge.
+          composerRef={containerRef}
         />
 
-        {/* POO-306 D1: the 「+」 two-level menu (desktop float) and its
-            compact drawer. POO-305 renders the fourth row by passing its
-            prompt props; this card never does. */}
+        {/* POO-402 U2: the 「+」 flat panel (desktop float) and its compact
+            drawer. POO-305's prompt props light the 常用提示词 group up. */}
         <ComposerPlusMenu
           open={plusMenuOpen && !compactMode}
           onOpenChange={(open) => { if (!open) closeComposerPlus(); else setPlusMenuOpen(true) }}
           anchorRef={plusButtonRef}
-          // POO-397 规则 01: the second layer is composer-equal-width.
+          // POO-402 规则 01: the panel pins to the composer card's top edge.
+          composerRef={containerRef}
+          // POO-397 规则 01: the panel is composer-equal-width.
           composerWidth={composerWidth}
-          // D1 (复查 P3 小项): ← collapses the second layer; focus must go
-          // back to the composer, not fall to body.
-          onRequestComposerFocus={() => richInputRef.current?.focus()}
           onUpload={() => { setPlusMenuOpen(false); handleAttachClick() }}
           onMentionFile={() => { setPlusMenuOpen(false); openProjectFileMention() }}
           skills={composerSkills}
@@ -2266,10 +2257,10 @@ export function FreeFormInput({
           onSkillsRetry={() => composerSkillsStatus?.retry()}
           onOpenProjectSkills={() => { setPlusMenuOpen(false); onOpenProjectSkills?.() }}
           onPickSkill={(skill) => insertComposerSkillAtCaret(skill)}
-          // POO-305 D4 (CMD-12): the fourth row + its second layer. Picking a
-          // prompt goes through the SAME insertion as the `/` panel (D3);
-          // passing `promptTemplates` (non-project: undefined) is what lights
-          // the row up. P2-1: the directory's degradation faces ride along.
+          // POO-305 D4: picking a prompt goes through the SAME insertion as
+          // the `/` panel (D3); passing `promptTemplates` (non-project:
+          // undefined) is what lights the 常用提示词 group up. P2-1: the
+          // directory's degradation faces ride along.
           promptTemplates={plusPromptTemplates}
           promptsLoadFailed={composerPromptsStatus?.loadFailed}
           promptsLoading={composerPromptsStatus?.loading}

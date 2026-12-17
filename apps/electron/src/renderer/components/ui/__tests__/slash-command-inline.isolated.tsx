@@ -1,9 +1,11 @@
-/** POO-397 U5 — the inline `/` panel sizing and the two-line prompt row:
- * width clamps to [440, 480], the list grows to ~360, prompt rows render
- * 名称 + 一行描述 (two lines), and the built-in section grouping/order
- * (模式 → 命令 → 常用提示词) is untouched. Driven through the REAL
- * useInlineSlashCommand section builder (the same sections the composer
- * feeds the panel). Real i18n (zh-Hans). */
+/** POO-402 U4 — the inline `/` panel as the shared flat panel: width follows
+ * the composer card (rule 12, clamped to [420, viewport − 16]; the old
+ * caret-anchored [440, 480] sizing survives only as the no-card fallback),
+ * prompt rows are the SINGLE-LINE flat row (name + grey description clamped
+ * inline, hover shows the 「名称 — 描述」 full text), the built-in section
+ * grouping/order is untouched, and the footer hint shows only without a
+ * filter word. Driven through the REAL useInlineSlashCommand section builder
+ * (the same sections the composer feeds the panel). Real i18n (zh-Hans). */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { Fragment, createElement, useRef } from 'react'
@@ -40,8 +42,21 @@ interface Handlers {
 
 const rect = () => ({ left: 10, top: 620, right: 210, bottom: 636, width: 200, height: 16, x: 10, y: 620, toJSON: () => ({}) }) as unknown as DOMRect
 
-function renderPanel(): Handlers {
+/** happy-dom viewport helper — setViewport when the detached-window API is
+ * there, otherwise pin innerWidth. */
+function setViewportWidth(width: number) {
+  const w = window as unknown as { happyDOM?: { setViewport?: (v: { width: number; height?: number }) => void } }
+  if (typeof w.happyDOM?.setViewport === 'function') {
+    w.happyDOM.setViewport({ width, height: 800 })
+  } else {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+  }
+}
+
+function renderPanel(options: { withCard?: boolean; composerWidth?: number; filter?: string } = {}): Handlers {
   const handlers: Handlers = { commands: [], folders: [], prompts: [], openChanges: [] }
+  const composer = document.createElement('div')
+  document.body.appendChild(composer)
 
   function Harness() {
     const inputRef = useRef<SlashCommandInputElement>({
@@ -64,8 +79,10 @@ function renderPanel(): Handlers {
         onSelectCommand: (id: string) => { handlers.commands.push(id) },
         onSelectFolder: (path: string) => { handlers.folders.push(path) },
         onSelectPrompt: (name: string) => { handlers.prompts.push(name) },
-        filter: '',
+        filter: options.filter ?? '',
         position: { x: 40, y: 620 },
+        composerRef: options.withCard ? { current: composer } : { current: null },
+        composerWidth: options.composerWidth,
       }),
     )
   }
@@ -78,58 +95,65 @@ function renderPanel(): Handlers {
 
 beforeEach(() => {
   document.body.innerHTML = ''
+  setViewportWidth(1024)
 })
 
 afterEach(() => {
   cleanup()
+  setViewportWidth(1024)
 })
 
 function panelEl(): HTMLElement {
   return document.querySelector('[data-inline-menu]') as HTMLElement
 }
 
-describe('/ 面板 — POO-397 U5 宽高常量', () => {
-  it('width clamps to [440, 480] and the list grows to 360', () => {
+describe('/ 面板 — POO-402 位置与宽度（规则 12）', () => {
+  it('with a composer card the panel follows it: width = card width clamped', () => {
+    renderPanel({ withCard: true, composerWidth: 840 })
+    expect(panelEl().style.width).toBe('840px')
+  })
+
+  it('a narrow card width clamps up to the 420 floor; a wide viewport caps at viewport − 16', () => {
+    renderPanel({ withCard: true, composerWidth: 300 })
+    expect(panelEl().style.width).toBe('420px')
+    cleanup()
+    document.body.innerHTML = ''
+    setViewportWidth(800)
+    renderPanel({ withCard: true, composerWidth: 900 })
+    expect(panelEl().style.width).toBe('784px')
+  })
+
+  it('NO card rect → the caret-anchored fallback keeps [440, 480] (markup-test path)', () => {
     renderPanel()
     const panel = panelEl()
     expect(panel.style.minWidth).toBe('440px')
     expect(panel.style.maxWidth).toBe('480px')
-    // The list column is the panel's first child — max-h 360, not the old 260.
-    const list = panel.firstElementChild as HTMLElement
-    expect(list.className).toContain('max-h-[360px]')
-    expect(list.className).not.toContain('max-h-[260px]')
+    // The flat list caps at 440 (position.y 620 leaves more than enough).
+    const list = document.querySelector('[data-inline-menu] [role="listbox"]') as HTMLElement
+    expect(list.style.maxHeight).toBe('440px')
+  })
+
+  it('the panel body is the shared flat panel; the old inline list markup is gone', () => {
+    renderPanel({ withCard: true, composerWidth: 600 })
+    expect(document.querySelector('[data-inline-menu] [data-flat-panel="true"]')).toBeTruthy()
+    expect(panelEl().querySelectorAll('[data-flat-section]').length).toBeGreaterThan(0)
   })
 })
 
-describe('/ 面板 — 提示词行两行式', () => {
-  it('the prompt row renders name and description as SEPARATE lines (名称 first)', () => {
-    renderPanel()
-    const panel = panelEl()
-    // The prompt row carries the NotebookPen icon and the prompt name.
-    const row = (Array.from(panel.querySelectorAll('[data-selected]')) as HTMLElement[])
-      .find(el => el.textContent!.includes('整理本周周报'))!
-    expect(row).toBeTruthy()
-    // Two-line structure: [icon][content[nameLine, descLine]] — name on top,
-    // description below, both truncate.
-    const content = row.children[1] as HTMLElement
-    expect(content.children).toHaveLength(2)
-    const nameLine = content.children[0] as HTMLElement
-    expect(nameLine.textContent).toBe('整理本周周报')
-    expect(nameLine.className).toBe('truncate')
-    const descLine = content.children[1] as HTMLElement
-    expect(descLine.textContent).toBe('把本周会话与文件整理成周报')
-    expect(descLine.className).toBe('truncate text-[13px] leading-[1.4] text-muted-foreground')
+describe('/ 面板 — 提示词行单行式（POO-402 替换 POO-397 两行式）', () => {
+  it('the prompt row is ONE flat row: icon + name + description, hover title = 「名称 — 描述」', () => {
+    renderPanel({ withCard: true, composerWidth: 600 })
+    const row = screen.getByTestId('prompt-picker-row')
+    expect(row.textContent).toContain('整理本周周报')
+    expect(row.textContent).toContain('把本周会话与文件整理成周报')
+    expect(row.getAttribute('title')).toBe('整理本周周报 — 把本周会话与文件整理成周报')
   })
 
   it('keyboard still selects the prompt row and Enter fires onSelectPrompt (behavior unchanged)', () => {
-    const handlers = renderPanel()
-    // Walk ↓ until the highlighted row is the prompt row.
-    for (let i = 0; i < 12; i++) {
-      const selectedText = (document.querySelector('[data-selected="true"]') as HTMLElement | null)?.textContent ?? ''
-      if (selectedText.includes('整理本周周报')) break
-      fireEvent.keyDown(document, { key: 'ArrowDown' })
-    }
-    expect((document.querySelector('[data-selected="true"]') as HTMLElement).textContent).toContain('整理本周周报')
+    const handlers = renderPanel({ withCard: true, composerWidth: 600 })
+    // Flat order: modes(3) + commands(1) + prompt(1) — ↓×4 lands on the prompt row.
+    for (let i = 0; i < 4; i++) fireEvent.keyDown(document, { key: 'ArrowDown' })
+    expect((document.querySelector('[data-selected="true"]') as HTMLElement).getAttribute('data-testid')).toBe('prompt-picker-row')
     fireEvent.keyDown(document, { key: 'Enter' })
     expect(handlers.prompts).toEqual(['整理本周周报'])
     expect(handlers.openChanges).toEqual([false])
@@ -138,7 +162,9 @@ describe('/ 面板 — 提示词行两行式', () => {
 
 describe('/ 面板 — 内置分组不变', () => {
   it('section headers keep the order 模式 → 命令 → 常用提示词 (folders absent with no recents)', () => {
-    renderPanel()
+    renderPanel({ withCard: true, composerWidth: 600 })
+    const ids = Array.from(document.querySelectorAll('[data-flat-section]')).map(h => h.getAttribute('data-flat-section'))
+    expect(ids).toEqual(['modes', 'commands', 'prompts'])
     const panel = panelEl()
     const text = panel.textContent ?? ''
     const modesHeader = i18n.t('commands.sectionModes') as string
@@ -147,12 +173,22 @@ describe('/ 面板 — 内置分组不变', () => {
     expect(text).toContain(modesHeader)
     expect(text).toContain(commandsHeader)
     expect(text).toContain(promptsHeader)
-    expect(text.indexOf(modesHeader)).toBeGreaterThan(-1)
     expect(text.indexOf(modesHeader)).toBeLessThan(text.indexOf(commandsHeader))
     expect(text.indexOf(commandsHeader)).toBeLessThan(text.indexOf(promptsHeader))
     // No recent-working-directories section without recents.
     expect(text).not.toContain(i18n.t('commands.recentWorkingDirectories') as string)
     // The built-in rows still render (Compact Context stays in 命令).
     expect(screen.getAllByText(i18n.t('commands.compactContext') as string).length).toBeGreaterThan(0)
+  })
+
+  it('the always-on @ hint line is GONE: the flat footer shows only without a filter word', () => {
+    renderPanel({ withCard: true, composerWidth: 600 })
+    // The new footer is the shared flat-footer — the old hint row is gone.
+    expect(screen.getByTestId('flat-footer').textContent).toContain('项目文件')
+    cleanup()
+    document.body.innerHTML = ''
+    renderPanel({ withCard: true, composerWidth: 600, filter: '整' })
+    expect(screen.queryByTestId('flat-footer')).toBeNull()
+    expect(screen.getByTestId('prompt-picker-row')).toBeTruthy()
   })
 })
