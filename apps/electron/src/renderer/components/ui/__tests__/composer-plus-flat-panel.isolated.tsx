@@ -341,3 +341,89 @@ describe('紧凑抽屉 — 单视图同一分组列表（规则 18）', () => {
     expect(handlers.openChanges).toEqual([false])
   })
 })
+
+// ============================================================================
+// H1 (POO-402 R2) — the panel registers as an OVERLAY via its root
+// role="dialog". With the REAL ActionRegistryProvider mounted and handlers
+// wired like AppShell's (nav.nextZone enabled = no [role="dialog"]; Esc
+// interrupt enabled = !hasOpenOverlay()), Tab is no longer captured at the
+// window capture phase — it reaches the panel's own rule-08 router and PICKS
+// — and Esc during a processing session closes the panel FIRST.
+// ============================================================================
+
+const { ActionRegistryProvider, useAction } = await import('@/actions')
+const { hasOpenOverlay } = await import('@/lib/overlay-detection')
+
+describe('「+」面板 × ActionRegistry — Tab 不被劫持、Esc 先关面板', () => {
+  /** Real registry + AppShell-shaped gates around the real panel. */
+  function mountPanelWithRegistry(open: boolean) {
+    const handlers = {
+      openChanges: [] as boolean[],
+      uploads: 0,
+      nextZoneCalls: 0,
+      stopProcessingCalls: 0,
+    }
+    const anchor = document.createElement('button')
+    document.body.appendChild(anchor)
+    const composer = document.createElement('div')
+    document.body.appendChild(composer)
+    const sessionProcessing = { current: true }
+
+    function Shell() {
+      // Mirrors AppShell.tsx's registrations: nav.nextZone's enabled queries
+      // [role="dialog"], the Esc interrupt's enabled goes hasOpenOverlay().
+      useAction('nav.nextZone', () => { handlers.nextZoneCalls += 1 }, {
+        enabled: () => !document.querySelector('[role="dialog"]'),
+      })
+      useAction('chat.stopProcessing', () => { handlers.stopProcessingCalls += 1 }, {
+        enabled: () => !hasOpenOverlay() && sessionProcessing.current,
+      })
+      return createElement(I18nextProvider, { i18n }, createElement(plus.ComposerPlusMenu, {
+        open,
+        onOpenChange: (next: boolean) => { handlers.openChanges.push(next) },
+        anchorRef: { current: anchor },
+        composerRef: { current: composer },
+        composerWidth: 600,
+        onUpload: () => { handlers.uploads += 1 },
+        onMentionFile: () => {},
+        skills: SKILLS.slice(0, 2),
+        onPickSkill: () => {},
+        promptTemplates: PROMPTS,
+        onPickPrompt: () => {},
+      } as never))
+    }
+    render(createElement(ActionRegistryProvider, { children: createElement(Shell) }))
+    return handlers
+  }
+
+  it('Tab with the panel open PICKS the highlighted row instead of jumping zones', () => {
+    const handlers = mountPanelWithRegistry(true)
+    const panel = screen.getByTestId('composer-plus-panel')
+    // The panel holds focus after open (composer-plus-menu focuses its root).
+    panel.focus()
+    expect(document.activeElement).toBe(panel)
+    // `code` is load-bearing: the registry matches `tab` via e.code.
+    fireEvent.keyDown(panel, { key: 'Tab', code: 'Tab' })
+    // 规则 08：Tab 选中——第一行（上传文件）被执行并关面板，zone 没有切换。
+    expect(handlers.uploads).toBe(1)
+    expect(handlers.openChanges).toEqual([false])
+    expect(handlers.nextZoneCalls).toBe(0)
+  })
+
+  it('Esc during a processing session closes the panel FIRST (no interrupt double-press)', () => {
+    const handlers = mountPanelWithRegistry(true)
+    fireEvent.keyDown(screen.getByTestId('composer-plus-panel'), { key: 'Escape', code: 'Escape' })
+    expect(handlers.openChanges).toEqual([false])
+    expect(handlers.stopProcessingCalls).toBe(0)
+    // The panel IS the overlay that stood the interrupt down.
+    expect(hasOpenOverlay()).toBe(true)
+  })
+
+  it('with the panel closed the same wiring hands Tab back to nav.nextZone', () => {
+    const handlers = mountPanelWithRegistry(false)
+    expect(screen.queryByTestId('composer-plus-panel')).toBeNull()
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab' })
+    expect(handlers.nextZoneCalls).toBe(1)
+    expect(handlers.openChanges).toEqual([])
+  })
+})

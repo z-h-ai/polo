@@ -210,6 +210,14 @@ export function FlatPanel({
   return (
     <div
       ref={panelRef}
+      // H1 (POO-402 R2): the panel registers as an overlay so the global
+      // keybinding layer stands down while it is open — `nav.nextZone`'s
+      // enabled checks `[role="dialog"]` (Tab reaches the panel's own rule-08
+      // router and PICKS instead of jumping zones), and `chat.stopProcessing`
+      // / the subview Esc paths go through hasOpenOverlay()'s same selector,
+      // so Esc closes the panel FIRST. Non-modal float: no aria-modal, and
+      // the role="listbox" rows keep their own semantics inside.
+      role="dialog"
       data-testid={testid}
       data-flat-panel="true"
       tabIndex={-1}

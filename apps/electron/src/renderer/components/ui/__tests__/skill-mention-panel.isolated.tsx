@@ -240,3 +240,48 @@ function renderPanelElement(composerWidth: number | undefined) {
     } as never),
   )
 }
+
+// ============================================================================
+// H1 (POO-402 R2) — the `$` panel's wrapper carries no data-inline-menu, so
+// its overlay registration rides the FlatPanel root's role="dialog": with
+// the REAL ActionRegistryProvider mounted (AppShell's Esc-interrupt gate =
+// !hasOpenOverlay() + processing), Esc during a processing session must
+// close the panel FIRST instead of arming the interrupt double-press. Focus
+// stays in the composer while `$` is open, so Tab is not in play here.
+// ============================================================================
+
+const { ActionRegistryProvider, useAction } = await import('@/actions')
+const { hasOpenOverlay } = await import('@/lib/overlay-detection')
+
+describe('$ 面板 × ActionRegistry — Esc 先关面板', () => {
+  it('Esc during a processing session closes the panel FIRST — the interrupt is not armed', () => {
+    const handlers: PanelHandlers & { stopProcessingCalls: number } = { pickedSkills: [], openChanges: [], stopProcessingCalls: 0 }
+    const composer = document.createElement('div')
+    document.body.appendChild(composer)
+
+    function Shell() {
+      useAction('chat.stopProcessing', () => { handlers.stopProcessingCalls += 1 }, {
+        enabled: () => !hasOpenOverlay(),
+      })
+      return createElement(I18nextProvider, { i18n },
+        createElement(InlineSkillMention, {
+          open: true,
+          onOpenChange: (open: boolean) => { handlers.openChanges.push(open) },
+          skills: SKILLS,
+          filter: '',
+          position: { x: 40, y: 620 },
+          onSelect: () => {},
+          composerRef: { current: composer },
+          composerWidth: 600,
+        } as never),
+      )
+    }
+    render(createElement(ActionRegistryProvider, { children: createElement(Shell) }))
+    // The FlatPanel root's role="dialog" is what registers the panel.
+    expect(screen.getByTestId('inline-skill-mention').querySelector('[role="dialog"]')).toBeTruthy()
+    expect(hasOpenOverlay()).toBe(true)
+    fireEvent.keyDown(screen.getByTestId('inline-skill-mention'), { key: 'Escape', code: 'Escape' })
+    expect(handlers.openChanges).toEqual([false])
+    expect(handlers.stopProcessingCalls).toBe(0)
+  })
+})
