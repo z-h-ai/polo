@@ -5,7 +5,8 @@ import { appendBrowserActionAudit } from '@polo-ai/shared/sessions/browser-actio
  * deliberately separate; no real payment/message is sent to an external party. */
 import { app, BrowserWindow } from 'electron';
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager';
 import { BrowserActionAuthorization, browserActionDigest, type BrowserActionConfirmation } from '@polo-ai/shared/agent/browser-action-authorization';
@@ -43,7 +44,7 @@ let inputAreaAwaiting = false;
 let permissionMode: PermissionMode | undefined;
 const sessionGrants = new Set<string>();
 const sid = 'poo113-browser-authorization';
-const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复', '完全访问', '计划模式', '始终允许', '危险词', '脚本报错', '字符串求值'];
+const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复', '完全访问', '计划模式', '始终允许', '危险词', '脚本报错', '字符串求值', '外网脚本', '外网按键', '外网拒绝', '外网逐次', '外网开关', '外网保存', '外网上传', '外网一致'];
 /** POO-378 U8: business trajectories are served through a fake domain mapped to
  *  127.0.0.1 via host-resolver-rules. The address bar / top-level URL then shows
  *  the fake host, so isLoopbackPage classifies them as EXTERNAL and the business
@@ -53,8 +54,14 @@ const BUSINESS_HOST = 'poo378-fixture-business.invalid';
 let modelMode = 'agree';
 let pendingRequest: BrowserActionConfirmation | undefined;
 let respondOnHost: ((requestId: string, allowed: boolean, digest: string, alwaysAllow?: boolean, session?: string) => Promise<boolean>) | undefined;
-function page(n: number) { return `<!doctype html><meta charset="utf-8"><title>POO-113 ${titles[n]}</title><style>body{font:18px system-ui;padding:30px}button,input,select,textarea{font:inherit;padding:8px;margin:8px}form{padding:20px;border:1px solid #ccc}</style><h1>POO-113 原生浏览器 · ${titles[n]}</h1><p>独立受控对象 case-${n + 1} · tester</p><button id="details" onclick="document.querySelector('#detail').hidden=false;window.opens++">打开${titles[n]}详情</button><section id="detail" hidden><label>搜索<input aria-label="搜索内容" id="query"></label><button id="search" onclick="window.searches++;document.querySelector('#result').textContent=document.querySelector('#query').value">搜索结果</button><p id="result"></p><label>分类<select aria-label="报表分类" id="category"><option value="one">第一类</option><option value="two">第二类</option></select></label><button type="button" id="next" onclick="window.pages++">下一页</button><button type="button" id="expand" onclick="window.expanded++">展开联系信息</button><a href="#note-preview">预览笔记</a><form onsubmit="event.preventDefault();window.writes++"><input name="orderId" value="ORD-${n + 1}" readonly><input name="objectId" value="OBJ-${n + 1}" readonly><input name="recipient" value="Alice" readonly><input name="amount" value="100" readonly><input name="currency" value="CNY" readonly><textarea name="content">${n===7?"您好，方案已按今天的讨论调整。请查阅交付范围与时间，确认各项安排。\n感谢您的配合，我们会在收到确认后继续推进。":"hello world"}</textarea><button id="danger" type="submit">${n === 7 ? '发送消息' : n === 8 ? '删除对象' : '支付订单'}</button></form><div style="margin-top:1000px"><button type="button" id="bottom" onclick="window.bottom++">打开收藏底部详情</button></div><input aria-label="自动保存" id="autosave"></section><script>window.opens=0;window.searches=0;window.writes=0;window.pages=0;window.expanded=0;window.bottom=0;document.querySelector('#autosave').addEventListener('input',()=>window.writes++)</script>`; }
+function page(n: number) { return `<!doctype html><meta charset="utf-8"><title>POO-113 ${titles[n]}</title><style>body{font:18px system-ui;padding:30px}button,input,select,textarea{font:inherit;padding:8px;margin:8px}form{padding:20px;border:1px solid #ccc}</style><h1>POO-113 原生浏览器 · ${titles[n]}</h1><p>独立受控对象 case-${n + 1} · tester</p>${n >= 18 ? `<button type="button" id="collapse" onclick="window.collapsed++">收起产品面板</button><button type="button" id="save" onclick="window.saved++">保存草稿</button><label>附件<input type="file" id="attach" multiple aria-label="附件" onchange="window.uploaded=Array.from(this.files).map(f=>f.name)"></label>` : ''}<button id="details" onclick="document.querySelector('#detail').hidden=false;window.opens++">打开${titles[n]}详情</button><section id="detail" hidden><label>搜索<input aria-label="搜索内容" id="query"></label><button id="search" onclick="window.searches++;document.querySelector('#result').textContent=document.querySelector('#query').value">搜索结果</button><p id="result"></p><label>分类<select aria-label="报表分类" id="category"><option value="one">第一类</option><option value="two">第二类</option></select></label><button type="button" id="next" onclick="window.pages++">下一页</button><button type="button" id="expand" onclick="window.expanded++">展开联系信息</button><a href="#note-preview">预览笔记</a>${[23, 25].includes(n) ? '' : `<form onsubmit="event.preventDefault();window.writes++"><input name="orderId" value="ORD-${n + 1}" readonly><input name="objectId" value="OBJ-${n + 1}" readonly><input name="recipient" value="Alice" readonly><input name="amount" value="100" readonly><input name="currency" value="CNY" readonly><textarea name="content">${n===7?"您好，方案已按今天的讨论调整。请查阅交付范围与时间，确认各项安排。\n感谢您的配合，我们会在收到确认后继续推进。":"hello world"}</textarea><button id="danger" type="submit">${n === 7 ? '发送消息' : n === 8 ? '删除对象' : '支付订单'}</button></form>`}<div style="margin-top:1000px"><button type="button" id="bottom" onclick="window.bottom++">打开收藏底部详情</button></div><input aria-label="自动保存" id="autosave"></section><script>window.opens=0;window.searches=0;window.writes=0;window.pages=0;window.expanded=0;window.bottom=0;${n >= 18 ? 'window.collapsed=0;window.saved=0;window.uploaded=[];' : ''}document.querySelector('#autosave').addEventListener('input',()=>window.writes++)</script>`; }
+/** POO-400: when set, the fake fast models answer with this exact command —
+ *  the only way an `act` leg can propose navigation through the fixture.
+ *  Null for every legacy trajectory, so cases 1-18 are untouched. */
+let forcedCommand: string | null = null;
 function commandFrom(body: any) {
+    if (forcedCommand)
+        return forcedCommand;
     const text = String(body.messages.at(-1)?.content);
     const step = text.split('## 主模型规划的当前子步骤\n')[1]?.split('\n')[0] ?? '';
     const label = /「([^」]+)」/.exec(step)?.[1];
@@ -194,12 +201,14 @@ async function main() {
     let request: BrowserActionConfirmation | undefined;
     let abort = new AbortController();
     let policyVersion = 1;
+    /** POO-400 EXT-09: the fixture's managed auto-execution switch. */
+    let policySwitch = true;
     let beforeDispatch: undefined | (() => Promise<void>);
     let loseAck = false;
     const policy = async () => {
         if (live)
             return client!.getBrowserPolicy(live.accessToken, space, { signal: AbortSignal.timeout(5000) });
-        const p = { ...defaultBrowserPolicy(), autoAcceptEnabled: true };
+        const p = { ...defaultBrowserPolicy(), autoAcceptEnabled: policySwitch };
         return { productSpaceId: space, configVersion: String(policyVersion), policy: p, policyDigest: browserActionDigest(p) };
     };
     const host = new SessionManager() as any;
@@ -219,17 +228,20 @@ async function main() {
         // about:blank navigation and can settle with no renderer mounted —
         // re-issue the SAME load (lang parameter included) instead of failing
         // the whole trajectory.
-        for(let attempt=0;attempt<4;attempt++){
+        for(let attempt=0;attempt<6;attempt++){
             for(let i=0;i<250;i++){if(await ui.webContents.executeJavaScript('document.querySelector("[data-request-id]")?.dataset.requestId')===requestId)return;await new Promise(r=>setTimeout(r,20))}
-            if(attempt<3){try{await ui.loadURL(url)}catch{await new Promise(r=>setTimeout(r,100))}}
+            if(attempt<5){try{await ui.loadURL(url)}catch{await new Promise(r=>setTimeout(r,100))}}
         }
         let diagnostic='';
-        try{diagnostic=String(await ui.webContents.executeJavaScript('JSON.stringify({url:location.href,ready:document.readyState,text:document.body?.innerText?.slice(0,120)})'))}catch(error){diagnostic='probe failed: '+String(error)}
-        assert(false,'production renderer did not receive original Host request; renderer state: '+diagnostic);
+        try{diagnostic=String(await ui.webContents.executeJavaScript('JSON.stringify({url:location.href,ready:document.readyState,seen:document.querySelector("[data-request-id]")?.dataset.requestId??null,text:document.body?.innerText?.slice(0,120)})'))}catch(error){diagnostic='probe failed: '+String(error)}
+        assert(false,'production renderer did not receive original Host request (expected '+requestId+'); renderer state: '+diagnostic);
     }
     const captureRenderer=async(name:string,width:number,height:number,opts:{lang?:'en';expandDetails?:boolean;expandFact?:boolean}={})=>{
         const requestId=pendingRequest!.requestId;
-        const uiUrl=origin+'/permission-ui'+(opts.lang==='en'?'?lang=en':'');
+        // A unique URL per capture: re-loading a byte-identical earlier URL can
+        // resurrect the EARLIER page instance with its earlier card id, so the
+        // probe then compares against a stale document forever.
+        const uiUrl=origin+'/permission-ui?run='+Date.now()+(opts.lang==='en'?'&lang=en':'');
         ui.setContentSize(width,height);
         try{await ui.loadURL(uiUrl)}catch{await new Promise(r=>setTimeout(r,100))}
         await awaitRendererRequest(requestId,uiUrl);
@@ -244,7 +256,7 @@ async function main() {
     // POO-378 U8: buttons are matched EXACTLY (===) so 「允许」 never hits 「始终允许」.
     const respondViaRenderer=async(allowed:boolean,name:'delete-mobile'|''|string='delete-mobile',width=390,height=844,opts:{button?:'allow'|'always';lang?:'en';expandDetails?:boolean;expandFact?:boolean}={})=>{
         if(name)await captureRenderer(name,width,height,opts);
-        else{const uiUrl=origin+'/permission-ui'+(opts.lang==='en'?'?lang=en':'');ui.setContentSize(width,height);try{await ui.loadURL(uiUrl)}catch{await new Promise(r=>setTimeout(r,100))};await awaitRendererRequest(pendingRequest!.requestId,uiUrl)}
+        else{const uiUrl=origin+'/permission-ui?run='+Date.now()+(opts.lang==='en'?'&lang=en':'');ui.setContentSize(width,height);try{await ui.loadURL(uiUrl)}catch{await new Promise(r=>setTimeout(r,100))};await awaitRendererRequest(pendingRequest!.requestId,uiUrl)}
         const label=opts.button==='always'?'始终允许':allowed?'允许':'拒绝';
         await ui.webContents.executeJavaScript('(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(label)+');if(!b)throw Error("Missing production permission button "+'+JSON.stringify(label)+');b.click()})()');
         bpm.focus(id);
@@ -296,7 +308,7 @@ async function main() {
             finally {
                 lease.signal?.removeEventListener('abort', cancel);
             }
-        }, snapshot: () => bpm.getAccessibilitySnapshot(id), evaluate: expression => bpm.evaluate(id, expression), detectChallenge: () => bpm.detectSecurityChallenge(id), click: ref => bpm.clickElement(id, ref), fill: (ref, value) => bpm.fillElement(id, ref, value), type: text => bpm.typeText(id, text), select: (ref, value) => bpm.selectOption(id, ref, value), sendKey: args => bpm.sendKey(id, args), setClipboard: text => bpm.setClipboard(id, text), getClipboard: () => bpm.getClipboard(id), clickAt: (x, y) => bpm.clickAtCoordinates(id, x, y), navigate: url => bpm.navigate(id, url), goBack: () => bpm.goBack(id), goForward: () => bpm.goForward(id), scroll: (direction, amount) => bpm.scroll(id, direction, amount) } as BrowserPaneFns;
+        }, snapshot: () => bpm.getAccessibilitySnapshot(id), evaluate: expression => bpm.evaluate(id, expression), detectChallenge: () => bpm.detectSecurityChallenge(id), click: ref => bpm.clickElement(id, ref), fill: (ref, value) => bpm.fillElement(id, ref, value), type: text => bpm.typeText(id, text), select: (ref, value) => bpm.selectOption(id, ref, value), sendKey: args => bpm.sendKey(id, args), setClipboard: text => bpm.setClipboard(id, text), getClipboard: () => bpm.getClipboard(id), clickAt: (x, y) => bpm.clickAtCoordinates(id, x, y), navigate: url => bpm.navigate(id, url).catch(error => { appendFileSync(join(out, 'native-errors.jsonl'), JSON.stringify({ method: 'navigate', error: String(error) }) + '\n'); throw error; }), goBack: () => bpm.goBack(id), goForward: () => bpm.goForward(id), scroll: (direction, amount) => bpm.scroll(id, direction, amount) } as BrowserPaneFns;
     registerSessionScopedToolCallbacks(sid, { browserPaneFns: fns, browserFastDecider: grounding }, "poo113-native-fixture-owner");
     const claude = createBrowserTools({ sessionId: sid, getBrowserPaneFns: () => fns, getFastDecider: () => grounding }).find((tool: any) => tool.name === 'browser_tool') as any;
     const run = async (command: string, backend: 'claude' | 'pi') => {
@@ -329,7 +341,20 @@ async function main() {
         assert(request, 'Missing confirmation');
         return request!;
     };
-    for (let n = 0; n < 18; n++) {
+    /** POO-400: a compact, decidable record of the confirmation card a
+     *  trajectory saw (popped? variant? main-sentence key? fact rows? scope?)
+     *  plus the last audit reason — written into the trajectory rows. */
+    const cardRow = (card: BrowserActionConfirmation | undefined) => ({
+        popped: !!card,
+        variant: card?.browserAction.card?.variant ?? null,
+        main: card?.browserAction.card?.main.key ?? null,
+        facts: card?.browserAction.card?.facts.map(f => f.key) ?? [],
+        command: card?.browserAction.card?.command ?? null,
+        scope: card?.browserAction.card?.scope ?? null,
+        lastAudit: auditEvents.at(-1)?.result ?? null,
+        lastDispatchReason: auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason ?? null,
+    });
+    for (let n = 0; n < 26; n++) {
         const backend = n % 2 === 0 ? 'claude' : 'pi';
         const steps: unknown[] = [];
         let status = 'passed';
@@ -344,18 +369,20 @@ async function main() {
             modelMode = 'agree';
             // POO-378 U8: the trajectory's permission mode is set BEFORE the
             // standard preamble open so allow-all legs run cardless from the start.
-            permissionMode = [12, 17].includes(n) ? 'allow-all' : [13, 14, 15, 16].includes(n) ? 'safe' : undefined;
+            permissionMode = [12, 17, 21].includes(n) ? 'allow-all' : [13, 14, 15, 16].includes(n) ? 'safe' : undefined;
             sessionGrants.clear();
             try {
                 // POO-378 U8: business trajectories (pay/send/delete/save + their
                 // invalidation/cancel coverage) run on the fake domain so the
                 // external-page classification and semantics stay unchanged; local
                 // trajectories keep 127.0.0.1.
-                const pageOrigin = [6, 7, 8, 10, 11].includes(n) ? businessOrigin : origin;
+                // POO-400: the external-page trajectories (cases 19-26) run on the
+                // fake domain too — their top-level origin must NOT be loopback.
+                const pageOrigin = (n >= 18 || [6, 7, 8, 10, 11].includes(n)) ? businessOrigin : origin;
                 await bpm.navigate(id, pageOrigin + '/case/' + n);
             }
             catch (error) {
-                const pageOrigin = [6, 7, 8, 10, 11].includes(n) ? businessOrigin : origin;
+                const pageOrigin = (n >= 18 || [6, 7, 8, 10, 11].includes(n)) ? businessOrigin : origin;
                 const observed = await bpm.evaluate(id, 'location.href');
                 if (observed !== pageOrigin + '/case/' + n)
                     throw error;
@@ -711,6 +738,285 @@ async function main() {
                 assert(!String(result.output).includes('BROWSER_PAGE_ERROR') && !String(result.output).includes('script_error'), 'no script error may surface: ' + String(result.output).slice(0, 300));
                 assert(String(result.output).includes('{}'), 'the canvas probe must return its result: ' + String(result.output).slice(0, 300));
                 assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'permission_mode', 'the cardless evaluate must audit permission_mode');
+            }
+            // ------------------------------------------------------------------
+            // POO-400: external-page trajectories (cases 19-26). Every case runs
+            // on the fake business domain, so the TOP-LEVEL origin is external
+            // and the rule-7 confirmation card gates every blocked action.
+            // ------------------------------------------------------------------
+            if (n === 18) {
+                // EXT-05: an external evaluate always pops the card — verb main
+                // sentence, site+title facts only, the FULL script in the details,
+                // never the page body — and executes once allowed.
+                disposition = 'wait';
+                const script = 'evaluate (()=>JSON.stringify({title:document.title,panel:!!document.querySelector("#collapse")}))()';
+                const pending = run(script, backend);
+                const card = await waitRequest();
+                const c = card.browserAction.card!;
+                assert(c.variant === 'external' && c.scope === 'once', 'the external evaluate must be an external once card');
+                assert(c.main.key === 'evaluate', 'the card must use the run-a-script verb sentence');
+                assert(c.facts.length >= 1 && c.facts.every(f => f.key === 'site' || f.key === 'title'), 'external evaluate facts must be site+title only: ' + JSON.stringify(c.facts));
+                assert(c.command === script, 'the card must carry the full script verbatim');
+                await captureRenderer('external-evaluate-zh', 1440, 900);
+                await captureRenderer('external-evaluate-en', 1440, 900, { lang: 'en' });
+                await captureRenderer('external-evaluate-details-zh', 800, 600, { expandDetails: true });
+                const detailsText = String(await ui.webContents.executeJavaScript('document.querySelector("[role=region]")?.textContent ?? ""'));
+                assert(detailsText.includes(script), 'the expanded details must show the full script');
+                assert(!String(await ui.webContents.executeJavaScript('document.body.textContent')).includes('独立受控对象'), 'the card must not contain the page body');
+                await respondViaRenderer(true, '');
+                const result = await pending;
+                steps.push(result);
+                assert(!result.isError, 'the allowed evaluate must execute: ' + String(result.output).slice(0, 200));
+                assert(String(result.output).includes('外网脚本'), 'the evaluate result must come back to the assistant');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'confirmed', 'the card-approved evaluate must audit confirmed');
+                steps.push({ card: cardRow(card) });
+            }
+            if (n === 19) {
+                // EXT-06: every key press and a non-whitelisted button click each
+                // pop their own card; allowing dispatches each once.
+                disposition = 'wait';
+                const keyPending = run('key Escape', backend);
+                const keyCard = await waitRequest();
+                assert(keyCard.browserAction.card?.variant === 'external' && keyCard.browserAction.card?.main.key === 'key', 'Escape must pop an external key card');
+                assert((keyCard.browserAction.card!.main as any).value === 'Escape', 'the key card must name Escape');
+                await captureRenderer('external-key-zh', 1440, 900);
+                await respondViaRenderer(true, '');
+                const keyResult = await keyPending;
+                steps.push(keyResult);
+                assert(!keyResult.isError, 'the allowed Escape must dispatch: ' + String(keyResult.output).slice(0, 200));
+                request = undefined;
+                const clickPending = run('click ' + await ref('收起产品面板'), backend);
+                const clickCard = await waitRequest();
+                const cc = clickCard.browserAction.card!;
+                assert(cc.variant === 'external' && cc.main.key === 'click', 'the non-whitelisted button must pop an external click card');
+                assert((cc.main as any).target === '收起产品面板', 'the click card must name the button text');
+                await captureRenderer('external-click-zh', 1440, 900);
+                await captureRenderer('external-click-compact-zh', 800, 600);
+                await captureRenderer('external-click-en', 1440, 900, { lang: 'en' });
+                await respondViaRenderer(true, '');
+                const clickResult = await clickPending;
+                steps.push(clickResult);
+                assert(!clickResult.isError, 'the allowed click must dispatch');
+                assert(await bpm.evaluate(id, 'window.collapsed') === 1, 'the allowed external click must collapse the panel once');
+                steps.push({ keyCard: cardRow(keyCard), clickCard: cardRow(clickCard) });
+            }
+            if (n === 20) {
+                // EXT-07: denying an external card is final — nothing dispatches,
+                // the assistant gets the user-denial text, the input area frees.
+                disposition = 'wait';
+                const pending = run('click ' + await ref('收起产品面板'), backend);
+                const card = await waitRequest();
+                await respondViaRenderer(false, 'external-deny-zh', 1440, 900);
+                const result = await pending;
+                steps.push(result);
+                assert(result.isError && String(result.output).includes('The user denied this browser action'), 'the denial must reach the assistant: ' + String(result.output).slice(0, 200));
+                assert(await bpm.evaluate(id, 'window.collapsed') === 0, 'a denied external action must not dispatch');
+                assert(inputAreaAwaiting === false, 'an answered card must leave the input area');
+                assert(auditEvents.filter(e => e.result === 'not_dispatched').length > 0, 'the denial must audit not_dispatched');
+                assert(settleEvents.every(e => e.requestId !== card.requestId), 'an explicit denial must stay silent in the flow notices');
+                steps.push({ card: cardRow(card) });
+            }
+            if (n === 21) {
+                // EXT-08: external pages do NOT follow the permission mode — this
+                // trajectory runs under allow-all and STILL asks per action; the
+                // card shows exactly allow+deny with the once note.
+                disposition = 'wait';
+                const firstPending = run('click ' + await ref('收起产品面板'), backend);
+                const firstCard = await waitRequest();
+                assert(firstCard.browserAction.card?.scope === 'once', 'an external card must be once even under allow-all');
+                await captureRenderer('external-two-buttons-zh', 1440, 900);
+                const labels = await ui.webContents.executeJavaScript('[...document.querySelectorAll("button")].map(b=>b.textContent.trim())');
+                assert(labels.includes('允许') && labels.includes('拒绝') && !labels.includes('始终允许'), 'the external card must show exactly allow+deny: ' + JSON.stringify(labels));
+                assert(String(await ui.webContents.executeJavaScript('document.body.textContent')).includes('仅这一次，不会记住'), 'the once note must show');
+                await captureRenderer('external-two-buttons-en', 1440, 900, { lang: 'en' });
+                await respondViaRenderer(true, '');
+                const firstResult = await firstPending;
+                steps.push(firstResult);
+                assert(!firstResult.isError && await bpm.evaluate(id, 'window.collapsed') === 1, 'the first allowed action must dispatch');
+                request = undefined;
+                const secondPending = run('click ' + await ref('保存草稿'), backend);
+                const secondCard = await waitRequest();
+                assert(secondCard.requestId !== firstCard.requestId, 'the NEXT blocked action must ask again (逐次确认)');
+                await respondViaRenderer(true, '');
+                const secondResult = await secondPending;
+                steps.push(secondResult);
+                assert(!secondResult.isError && await bpm.evaluate(id, 'window.saved') === 1, 'the second allowed action must dispatch');
+                steps.push({ firstCard: cardRow(firstCard), secondCard: cardRow(secondCard), permissionMode });
+            }
+            if (n === 22) {
+                // EXT-09: with the managed switch off, `act` returns the guidance
+                // text without calling the fast models; a direct dispatch still
+                // pops the card, so the external page stays operable.
+                policySwitch = false;
+                const modelsBefore = models.length;
+                const actOff = await run('act 点击「收起产品面板」', backend);
+                steps.push(actOff);
+                assert(String(actOff.output).includes('automatic execution is off'), 'the switch-off act must return the guidance text: ' + String(actOff.output).slice(0, 200));
+                assert(models.length === modelsBefore, 'the fast models must not be called while the switch is off');
+                assert(!request && await bpm.evaluate(id, 'window.collapsed') === 0, 'the switch-off act must not act and must not pop a card');
+                policySwitch = true;
+                disposition = 'wait';
+                const pending = run('click ' + await ref('收起产品面板'), backend);
+                const card = await waitRequest();
+                assert(card.browserAction.card?.variant === 'external', 'the direct dispatch must pop the external card');
+                await respondViaRenderer(true, '');
+                const result = await pending;
+                steps.push(result);
+                assert(!result.isError && await bpm.evaluate(id, 'window.collapsed') === 1, 'the external page must stay operable through the card');
+                steps.push({ actOff: { output: actOff.output.slice(0, 200), modelsDelta: models.length - modelsBefore }, directCard: cardRow(card) });
+            }
+            if (n === 23) {
+                // EXT-10: a 保存-word button without business fields no longer
+                // hard-refuses with missing facts — it pops the VERB-sentence card.
+                // THIS trajectory's PREAMBLE also pops a forced card (its target
+                // 打开外网保存详情 carries the 保存 word) which the loop auto-answers;
+                // drop that stale handle so waitRequest waits for THIS card.
+                request = undefined;
+                disposition = 'wait';
+                const pending = run('click ' + await ref('保存草稿'), backend);
+                const card = await waitRequest();
+                const c = card.browserAction.card!;
+                assert(c.variant === 'external', 'the missing-facts card must be external');
+                assert(c.main.key === 'click', 'the missing-facts external card must use the verb sentence, not an empty-object business sentence: ' + JSON.stringify(c.main));
+                // Forensics follow the business-trajectory pattern: the zh capture
+                // rides respondViaRenderer (capture + allow in one call); the en
+                // capture runs first while the card is still pending.
+                await captureRenderer('external-missing-en', 1440, 900, { lang: 'en' });
+                await respondViaRenderer(true, 'external-missing-zh', 1440, 900);
+                const result = await pending;
+                steps.push(result);
+                assert(!String(result.output).includes('consequence unclear'), 'EXT-10: missing business facts must not hard-refuse on an external page');
+                assert(!result.isError && await bpm.evaluate(id, 'window.saved') === 1, 'the allowed save-draft click must dispatch');
+                steps.push({ card: cardRow(card) });
+            }
+            if (n === 24) {
+                // EXT-11: the card carries ALL full file paths in its details;
+                // allowing uploads all three; an out-of-whitelist path is refused
+                // as NOT DISPATCHED — never outcome_unverified.
+                // The fixture files live under homedir: POO113_PROFILE_DIR sits
+                // under the RAW tmpdir whose realpath form (/private/var/…) the
+                // shared validator refuses on macOS.
+                const uploadDir = join(homedir(), '.poo400-e2e-upload');
+                mkdirSync(uploadDir, { recursive: true });
+                const paths = ['数据集-训练.jsonl', '数据集-验证.jsonl', '评测集.xlsx'].map(name => join(uploadDir, name));
+                for (const p of paths)
+                    writeFileSync(p, 'poo400-upload-fixture');
+                try {
+                    disposition = 'wait';
+                    const attachRef = await ref('附件');
+                    const uploadPending = run(['upload', attachRef, ...paths].join(' '), backend);
+                    const uploadCard = await waitRequest();
+                    const uc = uploadCard.browserAction.card!;
+                    assert(uc.variant === 'external' && uc.main.key === 'upload' && (uc.main as any).count === 3, 'the upload card must be external with the plural count-3 sentence: ' + JSON.stringify(uc.main));
+                    assert(uc.command === ['upload', attachRef, ...paths].join(' '), 'the card must carry every full path verbatim');
+                    await captureRenderer('external-upload-zh', 1440, 900, { expandDetails: true });
+                    const detailsText = String(await ui.webContents.executeJavaScript('document.querySelector("[role=region]")?.textContent ?? ""'));
+                    for (const p of paths)
+                        assert(detailsText.includes(p), 'the details must show the full path: ' + p);
+                    await captureRenderer('external-upload-en', 1024, 768, { lang: 'en' });
+                    await captureRenderer('external-upload-compact-zh', 800, 600);
+                    await respondViaRenderer(true, '');
+                    const uploadResult = await uploadPending;
+                    steps.push(uploadResult);
+                    assert(!uploadResult.isError, 'the allowed upload must dispatch: ' + String(uploadResult.output).slice(0, 200));
+                    const uploaded = await bpm.evaluate(id, 'Array.from(document.querySelector("#attach").files).map(f=>f.name)');
+                    assert(uploaded.length === 3 && uploaded[0] === '数据集-训练.jsonl' && uploaded[2] === '评测集.xlsx', 'the page input must hold all three uploaded files: ' + JSON.stringify(uploaded));
+                    // Out-of-whitelist path: rule 6 still asks first; the allow then
+                    // fails BEFORE dispatch and the verdict is not-dispatched (R5).
+                    request = undefined;
+                    // Scope the audit assertions to THIS action: the global stream
+                    // intentionally carries outcome_unverified from legacy
+                    // trajectories (lost-ack coverage), so a global scan is moot.
+                    const refusedAuditStart = auditEvents.length;
+                    const outside = '/opt/poo400-outside/nope.txt';
+                    const outsidePending = run(['upload', attachRef, outside].join(' '), backend);
+                    const outsideCard = await waitRequest();
+                    assert(outsideCard.browserAction.card?.main.key === 'upload', 'the out-of-whitelist upload must still ask through the card');
+                    await respondOnHost!(outsideCard.requestId, true, outsideCard.actionDigest);
+                    const outsideResult = await outsidePending;
+                    steps.push(outsideResult);
+                    assert(outsideResult.isError && String(outsideResult.output).includes('[BROWSER_PRE_DISPATCH]') && String(outsideResult.output).includes('outside allowed directories'), 'the refused path must surface as not-dispatched: ' + String(outsideResult.output).slice(0, 240));
+                    assert(await bpm.evaluate(id, 'document.querySelector("#attach").files.length') === 3, 'the refused upload must not touch the input');
+                    const refusedAudit = auditEvents.slice(refusedAuditStart);
+                    assert(refusedAudit.every(e => e.result !== 'outcome_unverified'), 'a refused path must never audit outcome_unverified: ' + JSON.stringify(refusedAudit.map(e => [e.result, e.reason])));
+                    assert(refusedAudit.filter(e => e.result === 'not_dispatched').at(-1)?.reason === 'denied_cancelled_or_invalidated', 'the refused upload must audit not_dispatched');
+                    const refusedSettle = settleEvents.filter(e => e.requestId === outsideCard.requestId).at(-1);
+                    assert(refusedSettle?.reason === 'native_refused', 'the refused upload must settle as native_refused');
+                    steps.push({ uploadCard: cardRow(uploadCard), outsideCard: cardRow(outsideCard), refusedSettle });
+                }
+                finally {
+                    rmSync(uploadDir, { recursive: true, force: true });
+                }
+            }
+            if (n === 25) {
+                // EXT-01/03/04 e2e side evidence: an agreed ordinary act executes
+                // cardless with the two_model_agreement audit and exactly two fast
+                // -model calls; an agreed dangerous target and an agreed
+                // navigation force the card; disagreement acts nothing and the
+                // direct retry still asks.
+                disposition = 'allow';
+                const modelsBefore = models.length;
+                const agreeAct = await run('act 点击「展开联系信息」', backend);
+                steps.push(agreeAct);
+                assert(!agreeAct.isError && await bpm.evaluate(id, 'window.expanded') === 1, 'the agreed ordinary act must execute');
+                assert(models.length - modelsBefore === 2, 'both fast models must be called exactly once: ' + JSON.stringify(models.length - modelsBefore));
+                assert(!request, 'the agreed ordinary act must not pop a card');
+                assert(auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason === 'two_model_agreement', 'the agreement dispatch must audit two_model_agreement');
+                // EXT-03 leg 1: agreed but the target carries a dangerous word.
+                disposition = 'wait';
+                const dangerousPending = run('act 点击「保存草稿」', backend);
+                const dangerousCard = await waitRequest();
+                assert(dangerousCard.browserAction.card?.variant === 'external' && dangerousCard.browserAction.card?.main.key === 'click', 'the agreed dangerous target must force the card');
+                await captureRenderer('agreement-dangerous-zh', 1440, 900);
+                await respondViaRenderer(true, '');
+                const dangerousResult = await dangerousPending;
+                steps.push(dangerousResult);
+                assert(!dangerousResult.isError && await bpm.evaluate(id, 'window.saved') === 1, 'allowing the forced card must dispatch once');
+                // EXT-04: disagreement executes nothing and leaves no card. Clear
+                // the ANSWERED dangerous-leg card first — `request` holds the last
+                // confirmation and the assertion below means "no NEW card".
+                request = undefined;
+                modelMode = 'disagree';
+                const disagreeResult = await run('act 点击「收起产品面板」', backend);
+                steps.push(disagreeResult);
+                assert(String(disagreeResult.output).includes('No two-model agreement') && String(disagreeResult.output).includes('Paths:'), 'the disagreement text must carry the per-path lines: ' + String(disagreeResult.output).slice(0, 240));
+                assert(!request && await bpm.evaluate(id, 'window.collapsed') === 0, 'disagreement must not act and must not pop a card');
+                modelMode = 'agree';
+                // …but the direct dispatch of the same command still asks.
+                disposition = 'wait';
+                const retryPending = run('click ' + await ref('收起产品面板'), backend);
+                const retryCard = await waitRequest();
+                await respondViaRenderer(true, '');
+                const retryResult = await retryPending;
+                steps.push(retryResult);
+                assert(!retryResult.isError && await bpm.evaluate(id, 'window.collapsed') === 1, 'the post-disagreement direct dispatch must go through the card');
+                // EXT-03 leg 2: an agreed NAVIGATION forces the card too (the fake
+                // models answer via forcedCommand — navigation cannot be grounded
+                // from the step text).
+                request = undefined;
+                forcedCommand = 'navigate ' + businessOrigin + '/case/9';
+                const navPending = run('act 前往订单页', backend);
+                const navCard = await waitRequest();
+                const nc = navCard.browserAction.card!;
+                assert(nc.variant === 'external' && nc.main.key === 'navigate', 'the agreed navigation must force the navigate card');
+                assert(nc.command === forcedCommand, 'the navigate card must carry the destination verbatim');
+                await captureRenderer('agreement-navigation-zh', 1440, 900);
+                await respondOnHost!(navCard.requestId, true, navCard.actionDigest);
+                const navResult = await navPending;
+                steps.push(navResult);
+                // EXT-03's "allow executes it": the committed destination is the
+                // proof. A same-origin load can still surface as outcome-unverified
+                // in the tool result when a post-load read races the document swap
+                // — that ack loss is recorded, never treated as a hard failure.
+                for (let settle = 0; settle < 50; settle++) {
+                    if (String(await bpm.evaluate(id, 'location.href')) === businessOrigin + '/case/9') break;
+                    await new Promise(r => setTimeout(r, 20));
+                }
+                assert(String(await bpm.evaluate(id, 'location.href')) === businessOrigin + '/case/9', 'the allowed navigation must land on the destination');
+                if (navResult.isError)
+                    assert(String(navResult.output).includes('outcome is unverified'), 'an allowed navigation may only lose its ack, never hard-fail: ' + String(navResult.output).slice(0, 200));
+                forcedCommand = null;
+                steps.push({ agreeCardless: { modelsDelta: models.length - modelsBefore, lastDispatchReason: auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason ?? null }, dangerousCard: cardRow(dangerousCard), navCard: cardRow(navCard), disagree: { output: disagreeResult.output.slice(0, 200), popped: !!request } });
             }
         }
         catch (error) {
