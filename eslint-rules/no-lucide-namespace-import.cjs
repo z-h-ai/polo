@@ -40,6 +40,10 @@ module.exports = {
     return {
       ImportDeclaration(node) {
         if (node.source.value !== 'lucide-react') return
+        // Type-only namespace imports (`import type * as Icons …`) are erased
+        // at compile time — no runtime import exists, so tree-shaking is not
+        // affected. Only VALUE namespace imports are banned.
+        if (node.importKind === 'type') return
         const namespace = node.specifiers.find((specifier) => specifier.type === 'ImportNamespaceSpecifier')
         if (!namespace) return
         context.report({ node: namespace, messageId: 'namespaceImport' })

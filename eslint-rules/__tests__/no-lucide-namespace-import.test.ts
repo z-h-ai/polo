@@ -5,12 +5,20 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const rule = require('../no-lucide-namespace-import.cjs')
 
-function runRule(code: string) {
-  const linter = new Linter({ configType: 'eslintrc' })
-  linter.defineRule('craft-icons/no-lucide-namespace-import', rule)
-
+function runRule(code: string, parser?: unknown) {
+  // Flat config (ESLint 9), same shape the repo's eslint.config.mjs files use
+  // — required anyway for the `import type` case, which needs the TS parser.
+  const linter = new Linter({ configType: 'flat' })
   return linter.verify(code, {
-    parserOptions: {
+    plugins: {
+      'craft-icons': {
+        rules: {
+          'no-lucide-namespace-import': rule,
+        },
+      },
+    },
+    languageOptions: {
+      ...(parser ? { parser: parser as never } : {}),
       ecmaVersion: 'latest',
       sourceType: 'module',
     },
@@ -45,5 +53,18 @@ describe('no-lucide-namespace-import (shared rule: electron + ui + shared)', () 
   it('ignores other modules with a similar name', () => {
     const messages = runRule("import * as Icons from 'lucide-react-dynamic'")
     expect(messages.length).toBe(0)
+  })
+
+  it('allows a TYPE-ONLY namespace import of lucide-react (erased at compile time)', () => {
+    // `import type` is TypeScript syntax — needs the TS parser.
+    const tsParser = require('@typescript-eslint/parser')
+    const messages = runRule("import type * as Icons from 'lucide-react'\nconst x: Icons.Plus = null!", tsParser)
+    expect(messages.length).toBe(0)
+  })
+
+  it('still flags a VALUE namespace import written with the TS parser', () => {
+    const tsParser = require('@typescript-eslint/parser')
+    const messages = runRule("import * as Icons from 'lucide-react'", tsParser)
+    expect(messages.length).toBe(1)
   })
 })
