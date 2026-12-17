@@ -251,14 +251,24 @@ export function ProjectConversationEmptyState({
     return () => window.removeEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
   }, [tabShell])
 
-  // POO-415: landing-mount warm-up of the scoped compute-selection cache, so
-  // the first send's sessions:create no longer waits on a cold admin
-  // round-trip (a cache hit makes this call do no network work at all).
-  // Fire-and-forget: no state, no re-render, and the submit path NEVER waits
-  // on it. Optional call — e2e harness preloads don't enumerate this method.
-  useEffect(() => {
+  // POO-415: landing warm-up of the scoped compute-selection cache, so the
+  // first send's sessions:create no longer waits on a cold admin round-trip
+  // (a warm cache makes the main side answer with zero network work). Fired
+  // on mount and re-armed on composer focus/input — the cache only lives 60s,
+  // so a user who reads or types longer than that would still hit the cold
+  // path on Enter. Throttled to one call per 10s via a ref: no state, no
+  // re-render, the submit path NEVER waits on it. Optional call — e2e
+  // harness preloads don't enumerate this method.
+  const lastPrefetchAtRef = useRef(0)
+  const maybePrefetch = useCallback(() => {
+    const now = Date.now()
+    if (now - lastPrefetchAtRef.current < 10_000) return
+    lastPrefetchAtRef.current = now
     void window.electronAPI.adminPrefetchComputeSelection?.().catch(() => {})
-  }, [accountId, productSpaceId])
+  }, [])
+  useEffect(() => {
+    maybePrefetch()
+  }, [maybePrefetch, accountId, productSpaceId])
 
   // The panel host (push/drawer + suspension) and the P9 entry roster — the
   // empty state has no session, so no tool pane can occupy the right column.
@@ -335,7 +345,17 @@ export function ProjectConversationEmptyState({
 
   const handleInputChange = useCallback((value: string) => {
     draft.input = value
-  }, [draft])
+    // POO-415: typing past the cache TTL means Enter lands cold — re-arm the
+    // warm-up (throttled; a warm cache costs zero network main-side).
+    maybePrefetch()
+  }, [draft, maybePrefetch])
+
+  // POO-415: focusing the composer is the strongest "about to send" signal —
+  // re-arm the warm-up here too (throttled; no-op when the cache is warm).
+  const handleComposerFocusChange = useCallback((focused: boolean) => {
+    if (!focused) return
+    maybePrefetch()
+  }, [maybePrefetch])
 
   const handleAttachmentsChange = useCallback((attachments: FileAttachment[]) => {
     draft.attachments = attachments
@@ -687,6 +707,7 @@ export function ProjectConversationEmptyState({
               ) : undefined}
               inputValue={composerInputValue}
               onInputChange={handleInputChange}
+              onFocusChange={handleComposerFocusChange}
               attachmentsValue={draft.attachments}
               onAttachmentsChange={handleAttachmentsChange}
               elementReferencesValue={draft.elementReferences}

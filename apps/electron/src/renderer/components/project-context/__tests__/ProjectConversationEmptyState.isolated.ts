@@ -64,6 +64,7 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
     placeholder?: string
     permissionMode?: string
     onPermissionModeChange?: (mode: 'safe' | 'ask' | 'allow-all') => void
+    onFocusChange?: (focused: boolean) => void
     toolbarLeadingSlot?: ReactElement
     promptTemplates?: ReadonlyArray<{ name: string }>
     onCreatePrompt?: () => void
@@ -100,6 +101,11 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
         type: 'button',
         'data-testid': 'empty-state-type',
         onClick: () => props.onInputChange?.('拦截前的原始草稿'),
+      }),
+      createElement('button', {
+        type: 'button',
+        'data-testid': 'empty-state-focus',
+        onClick: () => props.onFocusChange?.(true),
       }),
       createElement('button', {
         type: 'button',
@@ -1697,6 +1703,33 @@ describe('ProjectConversationEmptyState compute-selection prefetch (POO-415)', (
     renderEmptyState(contextValue)
     await act(async () => {})
     expect(calls.prefetchCalls).toBe(2)
+  })
+
+  it('composer focus and input re-arm the warm-up, throttled to one call per 10s', async () => {
+    const calls = makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+    await act(async () => {})
+    // The mount warm-up armed the throttle window.
+    expect(calls.prefetchCalls).toBe(1)
+
+    // Sustained typing inside the 10s window: the throttle absorbs every
+    // input-change re-arm (the mount call already covered this window).
+    for (let i = 0; i < 3; i += 1) {
+      fireEvent.click(screen.getByTestId('empty-state-type'))
+      await act(async () => {})
+    }
+    expect(calls.prefetchCalls).toBe(1)
+
+    // Focus inside the same window: still absorbed.
+    fireEvent.click(screen.getByTestId('empty-state-focus'))
+    await act(async () => {})
+    expect(calls.prefetchCalls).toBe(1)
   })
 
   it('a rejected prefetch never breaks rendering or the first send', async () => {

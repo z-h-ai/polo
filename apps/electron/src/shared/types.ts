@@ -619,7 +619,7 @@ export type AdminSyncConnectionsResult =
  * and never ends a session for it — `reason` carries the outcome instead.
  * Mirrored by the handler-internal type in server-core rpc/admin.ts.
  */
-export type AdminPrefetchComputeSelectionResult = { prefetched: boolean; reason?: 'no-scope' | 'unavailable' | 'failed' }
+export type AdminPrefetchComputeSelectionResult = { prefetched: boolean; reason?: 'no-scope' | 'unavailable' | 'token-expired' | 'failed' }
 
 export type OrganizationRpcResult<T extends object> =
   | ({ success: true } & T)

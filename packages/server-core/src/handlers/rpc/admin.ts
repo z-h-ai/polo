@@ -417,7 +417,7 @@ type ProductSpaceConnectionSelection = { connectionSlug: string; model?: string 
  * failure (see `syncAdminConnections`); real callers omit it and keep the
  * existing semantics untouched.
  */
-type ProductSpaceAppConnectionResolverOptions = { prefetch?: boolean }
+type ProductSpaceAppConnectionResolverOptions = { prefetchIntent?: { prefetch: boolean } }
 let productSpaceAppConnectionResolver: ((scope: ProductSpaceConnectionScope, options?: ProductSpaceAppConnectionResolverOptions) => Promise<ProductSpaceConnectionSelection>) | null = null
 
 /**
@@ -449,6 +449,12 @@ const inFlightProductSpaceSelections = new Map<string, {
   fenceGeneration: number
   /** POO-415: trusted account generation this resolve was started under. */
   accountGeneration: number
+  /**
+   * POO-415: MUTABLE prefetch intent shared with the running sync. A REAL
+   * resolve joining this flight flips it to false so the sync's failure
+   * handling reverts to full real-operation semantics.
+   */
+  prefetchIntent: { prefetch: boolean }
 }>()
 /**
  * POO-415 review: bumped by every clear. An in-flight resolve started under
@@ -492,23 +498,43 @@ export const resolveProductSpaceAppConnection = resolveProductSpaceConnection
  * Electron wire shape mirrors `AdminPrefetchComputeSelectionResult` in
  * apps/electron/src/shared/types.ts — keep the two in step.
  */
-type AdminPrefetchComputeSelectionResult = { prefetched: boolean; reason?: 'no-scope' | 'unavailable' | 'failed' }
+type AdminPrefetchComputeSelectionResult = { prefetched: boolean; reason?: 'no-scope' | 'unavailable' | 'token-expired' | 'failed' }
 
 /**
  * POO-415: event-driven warm-up of the scoped compute-selection cache, fired
- * when the project landing page mounts. Runs the SAME resolver the first
- * `sessions:create` would run (its preconditions, single-flight and
- * invalidation rules all apply unchanged) so the user's first send stops
- * waiting on the admin round-trip when the cache is cold. Zero-consequence
- * by construction: no trusted scope → no request at all; every failure is
- * swallowed and the next REAL operation re-resolves exactly as before.
+ * when the project landing page mounts (and re-armed by the renderer on a
+ * 10s throttle). Runs the SAME resolver the first `sessions:create` would
+ * run (its preconditions, single-flight and invalidation rules all apply
+ * unchanged) so the user's first send stops waiting on the admin round-trip
+ * when the cache is cold. Zero-consequence by construction: no trusted scope
+ * → no request at all; an expired/expiring token is never fed to the refresh
+ * boundary; every failure is swallowed and the next REAL operation
+ * re-resolves exactly as before.
  */
 async function prefetchProductSpaceSelection(): Promise<AdminPrefetchComputeSelectionResult> {
   const scope = captureTrustedSessionScope()
   if (!scope) return { prefetched: false, reason: 'no-scope' }
   if (!productSpaceAppConnectionResolver) return { prefetched: false, reason: 'unavailable' }
+  // POO-415: never reach `ensureValidTokens`' refresh boundary from a
+  // prefetch. An access token that is expired (or inside isExpired's leeway)
+  // would make that boundary attempt a refresh whose DEFINITE refusal (401 /
+  // TOKEN_REVOKED / ACCOUNT_DISABLED / 403) ends the whole session — exactly
+  // the trigger "idle a while, then open the project page" hits. Give up
+  // here with NO request at all; the next REAL operation re-validates on the
+  // existing path (same `isExpired` the boundary consults).
+  const tokens = await getCredentialManager().getAdminTokens()
+  if (
+    !tokens?.refreshToken
+    || getCredentialManager().isExpired({
+      value: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: tokens.expiresAt,
+    })
+  ) {
+    return { prefetched: false, reason: 'token-expired' }
+  }
   try {
-    await productSpaceAppConnectionResolver(scope, { prefetch: true })
+    await productSpaceAppConnectionResolver(scope, { prefetchIntent: { prefetch: true } })
     return { prefetched: true }
   } catch {
     return { prefetched: false, reason: 'failed' }
@@ -1088,19 +1114,29 @@ export function registerAdminHandlers(
       && existing.fenceGeneration === getRuntimeFenceGeneration()
       && existing.accountGeneration === getTrustedAccountGeneration()
     ) {
+      // POO-415: a REAL resolve joining a prefetch flight adopts its
+      // consequences — from this point the joined sync's failure handling must
+      // behave like a real operation again (a session-ending auth failure it
+      // hits ends the session; the destructive temporary-failure cleanup runs).
+      // The intent object is read by syncAdminConnections at catch time, so the
+      // flip lands no matter how far the flight already progressed.
+      existing.prefetchIntent.prefetch = false
       return existing.promise
     }
     // The epoch this resolve started under — the reference the sync's
     // pre-clear commit epoch is compared against below. The fence/account
-    // generations ride along as the join reference (see the join above).
+    // generations ride along as the join reference (see the join above); the
+    // intent object is what syncAdminConnections reads at catch time, so a
+    // later REAL join (see above) can retire the prefetch consequences.
     const resolveStartEpoch = productSpaceSelectionInvalidationEpoch
     const resolveStartFenceGeneration = getRuntimeFenceGeneration()
     const resolveStartAccountGeneration = getTrustedAccountGeneration()
+    const prefetchIntent = options?.prefetchIntent ?? { prefetch: false }
     const pending = (async (): Promise<ProductSpaceConnectionSelection> => {
       const synced = await syncAdminConnections({
         adminUrl, manager: getCredentialManager(), sessions, deps,
         requiredScope: scope,
-        prefetch: options?.prefetch,
+        prefetchIntent,
       })
       if (!synced.defaultConnection) throw new Error('Space compute is not ready')
       const selection = { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
@@ -1126,6 +1162,7 @@ export function registerAdminHandlers(
       invalidationEpoch: resolveStartEpoch,
       fenceGeneration: resolveStartFenceGeneration,
       accountGeneration: resolveStartAccountGeneration,
+      prefetchIntent,
     })
     void pending.catch(() => {}).finally(() => {
       if (inFlightProductSpaceSelections.get(cacheKey)?.promise === pending) {
@@ -4867,8 +4904,14 @@ async function syncAdminConnections(args: {
   session?: AdminSessionSnapshot
   deps?: Pick<HandlerDeps, 'onAdminSessionEnding' | 'platform'>
   requiredScope?: ProductSpaceConnectionScope
-  /** POO-415: prefetch syncs must never end the session on an auth failure. */
-  prefetch?: boolean
+  /**
+   * POO-415: MUTABLE intent of the selection resolve that owns this sync. A
+   * prefetch sync must never end the session on an auth failure nor run the
+   * destructive temporary-failure cleanup; a REAL resolve joining the flight
+   * flips the flag (see the resolver's join) so the catch below reads the
+   * live value and reverts to full real-operation semantics.
+   */
+  prefetchIntent?: { prefetch: boolean }
 }): Promise<{
   defaultModel?: string
   configVersion: string
@@ -5026,12 +5069,16 @@ async function syncAdminConnections(args: {
     }
   } catch (error) {
     if (error instanceof AdminSessionChangedError) throw error
+    // POO-415: read LIVE — a REAL resolve that joined this flight has already
+    // flipped the flag off (see the resolver's join), and the failure must
+    // then keep its full real-operation consequences below.
+    const isPrefetchSync = args.prefetchIntent?.prefetch === true
     if (isSessionEndingAuthFailure(error)) {
       // POO-415: a PREFETCH runs in the background before the user has acted
       // on anything, so its failure must be zero-consequence — a genuine auth
       // failure is left for the next REAL operation to diagnose on this very
       // path (which still ends the session exactly as before).
-      if (args.prefetch) throw error
+      if (isPrefetchSync) throw error
       const ended = await endAdminSession(
         args.manager,
         args.deps,
@@ -5042,6 +5089,13 @@ async function syncAdminConnections(args: {
       if (!ended) throw new AdminSessionChangedError()
       throw error
     }
+    // POO-415: the POO-286 cleanup below is DESTRUCTIVE — it clears the
+    // config version and deletes every managed connection (and its keychain
+    // credential) outside the current space. The POO-271 review r2/r3 ruling
+    // already keeps silent syncs off healthy spaces for exactly this reason;
+    // the landing-page warm-up is a silent trigger that fires on every cold
+    // cache, so it must rethrow before that branch and leave all state alone.
+    if (isPrefetchSync) throw error
     // POO-286: a temporary failure (offline, timeout, 5xx) carries no
     // information about the connection directory contents. Wiping ALL managed
     // connections on it (the previous behavior) left the desktop with zero
