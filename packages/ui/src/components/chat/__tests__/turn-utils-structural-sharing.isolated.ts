@@ -28,11 +28,10 @@ const completedTool = (id: string, name = 'Read', timestamp?: number): Message =
 
 /** All turns fresh objects, pairwise, by identity. */
 function assertAllFresh(next: Turn[], prev: Turn[], label: string) {
-  expect(next.length).toBe(prev.length)
+  expect(next.length, `${label}: turn count changed`).toBe(prev.length)
   for (let i = 0; i < next.length; i++) {
-    expect(next[i]).not.toBe(prev[i])
+    expect(next[i], `${label}: turn #${i} (${prev[i]?.type}) was reused, expected a fresh object`).not.toBe(prev[i])
   }
-  void label
 }
 
 describe('POO-416 C3 turn structural sharing', () => {
@@ -54,7 +53,7 @@ describe('POO-416 C3 turn structural sharing', () => {
     expect(turns1[4]?.type).toBe('user')
     expect(turns1[4]).not.toBe(turns0[4])
     // Field-for-field identical to a from-scratch computation.
-    expect(turns1).toEqual(groupMessagesByTurn(appended, { isSessionProcessing: false }))
+    expect(turns1).toStrictEqual(groupMessagesByTurn(appended, { isSessionProcessing: false }))
   })
 
   it('streaming growth of the last message: earlier turns keep identity, the open turn rebuilds', () => {
@@ -77,7 +76,7 @@ describe('POO-416 C3 turn structural sharing', () => {
     expect(turns1.length).toBe(4)
     for (let i = 0; i < 3; i++) expect(turns1[i]).toBe(turns0[i])
     expect(turns1[3]).not.toBe(turns0[3])
-    expect(turns1).toEqual(groupMessagesByTurn(grown, streaming))
+    expect(turns1).toStrictEqual(groupMessagesByTurn(grown, streaming))
   })
 
   it('middle insertion (branch edit): turns before the edit keep identity, regenerated turns are new', () => {
@@ -104,7 +103,7 @@ describe('POO-416 C3 turn structural sharing', () => {
     expect(turns1[1]).toBe(turns0[1]) // untouched turn before the edit
     expect(turns1[2]).not.toBe(turns0[2])
     expect(turns1[3]).not.toBe(turns0[3])
-    expect(turns1).toEqual(groupMessagesByTurn(edited, opts))
+    expect(turns1).toStrictEqual(groupMessagesByTurn(edited, opts))
   })
 
   it('message spliced into a history turn: that turn rebuilds, earlier turns keep identity', () => {
@@ -136,7 +135,7 @@ describe('POO-416 C3 turn structural sharing', () => {
     expect(turns1.length).toBe(4)
     expect(turns1[0]).toBe(turns0[0]) // user turn before the splice
     expect(turns1[1]).not.toBe(turns0[1]) // the turn that absorbed the splice
-    expect(turns1).toEqual(groupMessagesByTurn(spliced, opts))
+    expect(turns1).toStrictEqual(groupMessagesByTurn(spliced, opts))
   })
 
   it('a steered message drained into a turn is part of its provenance', () => {
@@ -161,7 +160,7 @@ describe('POO-416 C3 turn structural sharing', () => {
     expect(replyTurn?.type).toBe('assistant')
     // named from the queue head (u2) + the drained steered row (u3)
     expect(replyTurn?.type === 'assistant' ? replyTurn.usedSkills?.map(s => s.slug) : null)
-      .toEqual(['steer-one', 'steer-two'])
+      .toStrictEqual(['steer-one', 'steer-two'])
 
     // Same inputs again → the reply turn is reused as the SAME object.
     const turns1 = groupMessagesByTurn(base, opts, turns0)
@@ -174,7 +173,7 @@ describe('POO-416 C3 turn structural sharing', () => {
       : m)
     const turns2 = groupMessagesByTurn(replacedSteer, opts, turns0)
     expect(turns2[turns2.length - 1]).not.toBe(turns0[turns0.length - 1])
-    expect(turns2).toEqual(groupMessagesByTurn(replacedSteer, opts))
+    expect(turns2).toStrictEqual(groupMessagesByTurn(replacedSteer, opts))
   })
 
   it('an option flip invalidates reuse everywhere (options are part of the provenance)', () => {
@@ -185,7 +184,7 @@ describe('POO-416 C3 turn structural sharing', () => {
     const turns0 = groupMessagesByTurn(base, { isSessionProcessing: true })
     const turns1 = groupMessagesByTurn(base, { isSessionProcessing: false }, turns0)
     assertAllFresh(turns1, turns0, 'option flip')
-    expect(turns1).toEqual(groupMessagesByTurn(base, { isSessionProcessing: false }))
+    expect(turns1).toStrictEqual(groupMessagesByTurn(base, { isSessionProcessing: false }))
   })
 
   it('a previous array without provenance (hand-built by a caller) is safe and changes nothing', () => {
@@ -197,7 +196,50 @@ describe('POO-416 C3 turn structural sharing', () => {
     const expected = groupMessagesByTurn(base, { isSessionProcessing: false })
     const turns = groupMessagesByTurn(base, { isSessionProcessing: false }, handBuilt)
     expect(turns).not.toBe(expected)
-    expect(turns).toEqual(expected)
+    expect(turns).toStrictEqual(expected)
+  })
+
+  it('a previous array from ANOTHER session (colliding ids, different messages) is never reused', () => {
+    // Message ids are only unique PER SESSION — two sessions legitimately
+    // produce colliding reuse keys (user:u1). Provenance compares message
+    // REFERENCES, so the foreign turns must never satisfy the match.
+    const mkSession = (): Message[] => [
+      message({ id: 'u1', role: 'user' }),
+      finalAssistant('a1'),
+    ]
+    const foreign = groupMessagesByTurn(mkSession(), { isSessionProcessing: false })
+    const own = mkSession()
+    const turns = groupMessagesByTurn(own, { isSessionProcessing: false }, foreign)
+    assertAllFresh(turns, foreign, 'foreign-session previous')
+    expect(turns).toStrictEqual(groupMessagesByTurn(own, { isSessionProcessing: false }))
+  })
+
+  it('duplicate turnIds reuse positionally: each fresh turn pairs with its own previous counterpart', () => {
+    // The backend reuses turnId across visually split assistant cards, so
+    // the reuse candidates for `assistant:T` form a QUEUE. The pairing must
+    // be positional (first fresh ↔ first previous); provenance keeps it
+    // honest — a cross pairing can never match (different source slices).
+    const toolWithTurnId = (id: string, turnId: string): Message => message({
+      id, role: 'tool', content: id, toolName: 'Read', toolStatus: 'completed', toolResult: id, turnId,
+    })
+    const base = [
+      message({ id: 'u1', role: 'user' }),
+      toolWithTurnId('t1', 'T'),
+      message({ id: 'u2', role: 'user' }),
+      toolWithTurnId('t2', 'T'),
+      finalAssistant('a2'),
+    ]
+    const opts = { isSessionProcessing: false } as const
+    const turns0 = groupMessagesByTurn(base, opts)
+    // [user u1] [assistant T (t1)] [user u2] [assistant T (t2 + a2)]
+    expect(turns0.length).toBe(4)
+    expect(turns0[1]?.type === 'assistant' ? turns0[1].turnId : null).toBe('T')
+    expect(turns0[3]?.type === 'assistant' ? turns0[3].turnId : null).toBe('T')
+
+    const turns1 = groupMessagesByTurn(base, opts, turns0)
+    expect(turns1[1]).toBe(turns0[1])
+    expect(turns1[3]).toBe(turns0[3])
+    expect(turns1).toStrictEqual(groupMessagesByTurn(base, opts))
   })
 
   it('no previous argument behaves exactly as before (backward compatible)', () => {
