@@ -429,7 +429,17 @@ interface ProductSpaceSelectionCacheEntry {
 }
 const PRODUCT_SPACE_SELECTION_TTL_MS = 60_000
 const productSpaceSelectionCache = new Map<string, ProductSpaceSelectionCacheEntry>()
-const inFlightProductSpaceSelections = new Map<string, Promise<ProductSpaceConnectionSelection>>()
+const inFlightProductSpaceSelections = new Map<string, {
+  promise: Promise<ProductSpaceConnectionSelection>
+  /** Invalidation epoch this resolve was started under. */
+  invalidationEpoch: number
+}>()
+/**
+ * POO-415 review: bumped by every clear. An in-flight resolve started under
+ * an older epoch carries a table that a concurrent sync has already
+ * superseded — it must never absorb new joiners and never write the cache.
+ */
+let productSpaceSelectionInvalidationEpoch = 0
 
 function productSpaceSelectionCacheKey(
   adminUrl: string,
@@ -439,6 +449,10 @@ function productSpaceSelectionCacheKey(
 }
 
 function clearProductSpaceSelectionCache(): void {
+  // POO-415 review: the epoch advance is the part that fences IN-FLIGHT
+  // resolves — the map clear alone cannot reach a promise that is already
+  // running.
+  productSpaceSelectionInvalidationEpoch += 1
   productSpaceSelectionCache.clear()
 }
 
@@ -1016,29 +1030,43 @@ export function registerAdminHandlers(
       productSpaceSelectionCache.delete(cacheKey)
     }
     const existing = inFlightProductSpaceSelections.get(cacheKey)
-    if (existing) return existing
+    // POO-415 review: an in-flight resolve stamped before an invalidation
+    // carries the pre-commit table — never join it.
+    if (existing && existing.invalidationEpoch === productSpaceSelectionInvalidationEpoch) {
+      return existing.promise
+    }
     const pending = (async (): Promise<ProductSpaceConnectionSelection> => {
       const synced = await syncAdminConnections({
         adminUrl, manager: getCredentialManager(), sessions, deps,
         requiredScope: scope,
       })
       if (!synced.defaultConnection) throw new Error('Space compute is not ready')
-      return { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
+      const selection = { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
+      // POO-415 review: the sync reports the invalidation epoch it observed
+      // at its commit. An invalidation that landed AFTER that commit — the
+      // concurrent other-path sync that submitted a newer table, or a session
+      // end — must not let THIS resolve write its captured table into the
+      // cache. The commit-epoch read and this write are synchronous with the
+      // commit's own (optional) clear, so the resolver's own digest clear
+      // never invalidates its own fresh result.
+      if (synced.selectionCacheEpochAtCommit === productSpaceSelectionInvalidationEpoch) {
+        productSpaceSelectionCache.set(cacheKey, {
+          selection,
+          expiresAt: Date.now() + PRODUCT_SPACE_SELECTION_TTL_MS,
+        })
+      }
+      return selection
     })()
-    inFlightProductSpaceSelections.set(cacheKey, pending)
+    inFlightProductSpaceSelections.set(cacheKey, {
+      promise: pending,
+      invalidationEpoch: productSpaceSelectionInvalidationEpoch,
+    })
     void pending.catch(() => {}).finally(() => {
-      if (inFlightProductSpaceSelections.get(cacheKey) === pending) {
+      if (inFlightProductSpaceSelections.get(cacheKey)?.promise === pending) {
         inFlightProductSpaceSelections.delete(cacheKey)
       }
     })
-    const selection = await pending
-    // A failed sync rejected above and cached nothing. Storing after the
-    // await keeps the fresh winner under the (account, space) key.
-    productSpaceSelectionCache.set(cacheKey, {
-      selection,
-      expiresAt: Date.now() + PRODUCT_SPACE_SELECTION_TTL_MS,
-    })
-    return selection
+    return pending
   }
 
   // POO-248: single-flight bounded token refresh for the App runtime's Admin
@@ -2160,7 +2188,9 @@ export function registerAdminHandlers(
     try {
       const adminUrl = requireAdminUrl()
       const manager = getCredentialManager()
-      const { session: _session, ...result } = await syncAdminConnections({
+      // POO-415 review: selectionCacheEpochAtCommit is resolver-internal —
+      // the RPC response shape is unchanged (rule 05).
+      const { session: _session, selectionCacheEpochAtCommit: _selectionEpoch, ...result } = await syncAdminConnections({
         adminUrl,
         manager,
         sessions,
@@ -4771,6 +4801,15 @@ async function syncAdminConnections(args: {
   connectionCount: number
   defaultConnection: string | null
   session: AdminSessionSnapshot
+  /**
+   * POO-415 review: the compute-selection invalidation epoch observed at this
+   * sync's commit — read synchronously right after the commit's own optional
+   * digest clear. The selection resolver compares it against the live epoch
+   * before writing the cache, so an invalidation that landed after the commit
+   * (the concurrent other-path sync that submitted a newer table) fences the
+   * stale in-flight result out of the cache.
+   */
+  selectionCacheEpochAtCommit: number
 }> {
   let session = args.session
   if (!session) {
@@ -4880,10 +4919,16 @@ async function syncAdminConnections(args: {
     const committedDigest = adminConnectionsCommitDigest(response.connections, response.configVersion)
     const shouldFireListener = committedDigest !== lastFiredAdminConnectionsDigest
     lastFiredAdminConnectionsDigest = committedDigest
+    // POO-415 review: captured synchronously in the commit's block — the
+    // commit, its optional digest clear and this read cannot interleave, so
+    // this is exactly the epoch this sync's table was the latest committed
+    // one under. Everything that invalidates AFTER the commit bumps past it.
+    let selectionCacheEpochAtCommit = productSpaceSelectionInvalidationEpoch
     if (shouldFireListener) {
       // POO-415: the committed connection table (slugs, default models,
       // configVersion) changed — any cached compute selection may be stale.
       clearProductSpaceSelectionCache()
+      selectionCacheEpochAtCommit = productSpaceSelectionInvalidationEpoch
       try {
         await adminConnectionsSyncedListener?.()
       } catch (error) {
@@ -4899,6 +4944,7 @@ async function syncAdminConnections(args: {
       defaultConnection: response.defaultConnection,
       ...(response.productSpaceId ? { defaultModel: response.connections.find(connection => connection.slug === response.defaultConnection)?.defaultModel } : {}),
       session: requestContext.session,
+      selectionCacheEpochAtCommit,
     }
   } catch (error) {
     if (error instanceof AdminSessionChangedError) throw error

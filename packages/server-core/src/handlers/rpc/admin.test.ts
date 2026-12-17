@@ -3331,6 +3331,45 @@ describe('POO-415 product-space compute selection cache', () => {
     expect(connectionPulls()).toHaveLength(3)
   })
 
+  it('POO-415 review: a resolve never joins an in-flight one that an invalidation has superseded', async () => {
+    const { syncConnections } = createHarness()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    // The FIRST pull belongs to the gated resolve (it carries the
+    // pre-commit table); every later pull answers with the committed table.
+    let pullIndex = 0
+    adminClientBehavior.getLlmConnections = async () => {
+      pullIndex += 1
+      if (pullIndex === 1) {
+        await gate
+        return {
+          configVersion: 'config-v1',
+          productSpaceId: SCOPE.productSpaceId,
+          connections: [{ ...adminConnection(), slug: 'polo-space-space-1', defaultModel: 'space-model' }],
+          defaultConnection: null,
+        }
+      }
+      return scopedConnectionsResponse('config-v2', 'new-space-model')
+    }
+    const stale = resolveProductSpaceConnection(SCOPE)
+    // Let the stale resolve actually issue its (gated) pull before anything
+    // else runs.
+    for (let i = 0; i < 100 && connectionPulls().length === 0; i += 1) await Promise.resolve()
+    expect(connectionPulls()).toHaveLength(1)
+    // A concurrent OTHER-PATH sync commits a CHANGED table while the resolve
+    // is in flight — the in-flight resolve is stamped before that commit.
+    expect(await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ success: true })
+    // A resolve arriving NOW must not join the stale in-flight one: it
+    // re-syncs and lands the committed table.
+    const fresh = await resolveProductSpaceConnection(SCOPE)
+    expect(fresh).toEqual({ connectionSlug: 'polo-space-space-1', model: 'new-space-model' })
+    expect(connectionPulls()).toHaveLength(3)
+    release()
+    // The stale resolve never cached: its sync carries no default selection,
+    // so it fails closed without writing anything.
+    await expect(stale).rejects.toThrow('Space compute is not ready')
+  })
+
   it('never serves a cached selection across an account/space switch — the resolver clears on a changed scope', async () => {
     createHarness()
     await resolveProductSpaceConnection(SCOPE)
