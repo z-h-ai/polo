@@ -1278,10 +1278,11 @@ async function executeSingleCommand(args: {
       agreement = agreementBlock(verb, targetNode?.name ?? '', argumentText, policy.policy.dangerousWords) === null ? 'auto' : 'confirm';
     }
     const action = await executeSingleCommand({ ...args, command: result.suggestedCommand, authorizationComplete: false, automatic: true, agreement });
-    const prefix = agreement === 'confirm'
-      ? 'Two-model action confirmed by the user and executed through browser authorization.'
-      : 'Two-model action executed through browser authorization.';
-    return { ...action, output: prefix + '\n' + action.output };
+    // Review G5: ONE prefix for both agreement verdicts. A 'confirm' verdict
+    // may still execute without a card (local-page permission mode, turn or
+    // session grants, or the user's own wording), so "confirmed by the user"
+    // would be wrong; the original prefix is accurate in every path.
+    return { ...action, output: 'Two-model action executed through browser authorization.\n' + action.output };
   }
 
   if (cmd === 'open') {

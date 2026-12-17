@@ -89,7 +89,10 @@ test('act carries confirm for an agreed fill whose typed value hits a dangerous 
   ;(f.fns as unknown as Record<string,unknown>).fill=async()=>{}
   const r=await executeBrowserToolCommand({command:'act 清空输入框',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
   expect(f.contexts[0]!.agreement).toBe('confirm')
-  expect(r.output).toContain('Two-model action confirmed by the user and executed through browser authorization.')
+  // Review G5: one shared success prefix for both verdicts — a confirm ride
+  // can execute without a card on local pages, so the old "confirmed by the
+  // user" wording was not always true.
+  expect(r.output).toContain('Two-model action executed through browser authorization.')
   expect(f.authorizedParts[0]).toEqual(['fill','@e1','删除'])
 })
 test('act carries confirm for off-whitelist verbs and dangerous targets',async()=>{
@@ -99,7 +102,7 @@ test('act carries confirm for off-whitelist verbs and dangerous targets',async()
   f.result.paths=[{name:'A',command:'navigate https://example.test/help',latencyMs:1},{name:'B',command:'navigate https://example.test/help',latencyMs:1}]
   let r=await executeBrowserToolCommand({command:'act 打开帮助',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider})
   expect(f.contexts[0]!.agreement).toBe('confirm')
-  expect(r.output).toContain('Two-model action confirmed by the user and executed through browser authorization.')
+  expect(r.output).toContain('Two-model action executed through browser authorization.')
   // upload: in the fast-layer menu but never automatic (rule 6)
   f=runtimeFixture()
   f.result.suggestedCommand='upload @e1 /tmp/owned'
