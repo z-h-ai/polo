@@ -255,6 +255,9 @@ const electronApiExplicit: Record<string, unknown> = {
   adminValidate: async () => authenticated
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
+  // POO-415: the landing warm-up probe — deterministic no-op for the fail-fast
+  // fixture (the mounted home/landing surface reads it on mount).
+  adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false }),
   productSpaceRevokeActiveContext: async () => ({ success: true }),
   // ClientHomeRouter mounts useCircleReturn; its B1 bridge probe reads these

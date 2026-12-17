@@ -226,6 +226,9 @@ const electronApiExplicit: Record<string, unknown> = {
   adminValidate: async () => authenticated
     ? { loggedIn: true, user: FIXTURE_USER }
     : { loggedIn: false },
+  // POO-415: the landing warm-up probe — deterministic no-op for the fail-fast
+  // fixture (the mounted home/landing surface reads it on mount).
+  adminPrefetchComputeSelection: async () => ({ prefetched: false, reason: 'no-scope' }),
   // POO-401: the desktop-login flow is the only login path — INIT mints the
   // fixture flow and the first POLL approves it (openUrl is stubbed below).
   adminGetAuthConfig: async () => ({ phoneAuthEnabled: false, browserLoginEnabled: true }),
