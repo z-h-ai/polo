@@ -497,6 +497,33 @@ describe('loadShellEnv — cache paths (stubbed shell, stubbed Electron)', () =>
     expect(logLines.join('\n')).toContain('[shell-env] Adding common paths as fallback')
   })
 
+  it('the background re-collection FAILS: warning only, environment and cache untouched (M4)', async () => {
+    shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'one', PATH: '/stub/bin:/usr/bin' })
+    loadShellEnv() // MISS — cache written
+    const cacheBefore = readShellEnvCache(cachePath())
+
+    loadShellEnv() // HIT
+    // The background collection errors out (shell crashed / budget expiry).
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(new Error('stub async shell failed'), undefined)
+    }
+    await sleep(20)
+
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    expect(process.env.PATH).toBe('/stub/bin:/usr/bin')
+    expect(logLines.join('\n')).toContain('[shell-env] Background re-collection failed; keeping the cached environment')
+    expect(readShellEnvCache(cachePath())).toEqual(cacheBefore)
+
+    // Same branch for a callback without stdout (undefined is not a string).
+    loadShellEnv() // HIT again
+    shellEnvRuntime.runShellAsync = (_command, _options, onResult) => {
+      onResult(null, undefined)
+    }
+    await sleep(20)
+    expect(process.env.POLO_SV_TEST_A).toBe('one')
+    expect(readShellEnvCache(cachePath())).toEqual(cacheBefore)
+  })
+
   it('a corrupt cache file is a MISS: the sync path runs and rebuilds the cache', () => {
     writeFileSync(cachePath(), 'this is not json {{{')
     shellEnvRuntime.runShellSync = () => stubOutput({ POLO_SV_TEST_A: 'recovered' })
