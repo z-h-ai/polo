@@ -82,6 +82,7 @@ import {
   applyGoalProjectionAtom,
   goalStartIntentForSession,
   sendFailureAtomFamily,
+  commitSessionMetaIfChanged,
   extractSessionMeta,
   windowWorkspaceIdAtom,
   type SessionMeta,
@@ -2249,11 +2250,9 @@ export default function App() {
         // For handoff events, update metadata map for list display
         // NOTE: No sessionsAtom to sync - atom and metadata are the source of truth
         if (isHandoff) {
-          // Update metadata map
-          const metaMap = store.get(sessionMetaMapAtom)
-          const newMetaMap = new Map(metaMap)
-          newMetaMap.set(sessionId, extractSessionMeta(updatedSession))
-          store.set(sessionMetaMapAtom, newMetaMap)
+          // Update metadata map (POO-416 C1: value-compared commit — skipped
+          // entirely when the metadata is unchanged)
+          commitSessionMetaIfChanged(store, sessionId, extractSessionMeta(updatedSession))
 
           // Show notification on complete (when window is not focused)
           // Skip hidden sessions (mini-agent sessions) - they shouldn't trigger notifications
@@ -2287,14 +2286,10 @@ export default function App() {
       // Handle background task events
       handleBackgroundTaskEvent(store, sessionId, event, agentEvent)
 
-      // Update per-session atom
+      // Update per-session atom. POO-416 C1: updateSessionAtom already commits
+      // the session's metadata into the map (value-compared), so the former
+      // duplicate direct write of the same metadata here is gone.
       updateSessionDirect(sessionId, () => updatedSession)
-
-      // Update metadata map
-      const metaMap = store.get(sessionMetaMapAtom)
-      const newMetaMap = new Map(metaMap)
-      newMetaMap.set(sessionId, extractSessionMeta(updatedSession))
-      store.set(sessionMetaMapAtom, newMetaMap)
     })
 
     return cleanup
