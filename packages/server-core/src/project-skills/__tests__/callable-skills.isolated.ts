@@ -175,6 +175,8 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
   let filesMaps: Map<string, Record<string, string>>
   let enablements: TestEnablement[]
   let spaceSkills: LoadedSkill[]
+  let bundledAssetsRoot: string
+  let savedBundledAssetsRoot: string | undefined
 
   beforeEach(() => {
     workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-callable-'))
@@ -183,6 +185,19 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
     filesMaps = new Map()
     enablements = []
     spaceSkills = []
+    // POO-403 R2: pin the bundled assets root to a temp fixture bundle so the
+    // system-skill assertions resolve polo-skill-creator through the FIRST
+    // candidate (packaged/fixture root). Without this, the dev-checkout
+    // fallback — relative to process.cwd() — decides the outcome: green from
+    // the repo root, red from packages/server-core.
+    savedBundledAssetsRoot = getBundledAssetsRoot()
+    bundledAssetsRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-callable-bundle-'))
+    mkdirSync(join(bundledAssetsRoot, 'electron/resources', BUNDLED_SKILLS_ASSET_DIRNAME, SYSTEM_SKILL_CREATOR_SLUG), { recursive: true })
+    writeFileSync(
+      join(bundledAssetsRoot, 'electron/resources', BUNDLED_SKILLS_ASSET_DIRNAME, SYSTEM_SKILL_CREATOR_SLUG, 'SKILL.md'),
+      '---\nname: "技能创建助手"\ndescription: "引导用户在项目里创建技能或常用提示词。"\n---\n\nBundled instructions.\n',
+    )
+    setBundledAssetsRoot(join(bundledAssetsRoot, 'electron'))
     setProjectSkillsAdminForTests(createAdminDouble({
       skills: () => skills,
       filesMaps: () => filesMaps,
@@ -206,6 +221,9 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
     setRuntimeActiveProductSpaceAccount(null)
     setSyncTrustedProductSpaceAccountId(null)
     setTrustedProductSpaceAccountProvider(async () => null)
+    if (savedBundledAssetsRoot === undefined) clearBundledAssetsRoot()
+    else setBundledAssetsRoot(savedBundledAssetsRoot)
+    rmSync(bundledAssetsRoot, { recursive: true, force: true })
     rmSync(workspaceRoot, { recursive: true, force: true })
   })
 
@@ -402,12 +420,23 @@ describe('POO-306: pskillListCallableSkills (composer callable directory)', () =
   })
 
   it('POO-403: a same-slug project skill suppresses the system entry', async () => {
+    // Baseline FIRST (R2): with the fixture bundle in place and no same-slug
+    // project skill, the system entry IS appended — proving the fixture
+    // resolves and the suppression asserted below is load-bearing (without a
+    // bundle the same toHaveLength(1) would pass for the wrong reason).
+    seedProjectSkill(SKILL_ID_KEEP, 'release-checklist', '发布检查清单')
+    const baseline = await pskillListCallableSkills(deps(), ctx(), scopeOf())
+    expect(baseline.skills.map(s => s.slug)).toEqual(['release-checklist', SYSTEM_SKILL_CREATOR_SLUG])
+
+    // Swap the roster for a same-slug project skill: the system entry is
+    // suppressed — exactly ONE row, and it is the user's PROJECT skill —
+    // the bundled tier is the lowest precedence, mirroring the fallback rule.
+    skills = []
+    filesMaps = new Map()
     seedProjectSkill(SKILL_ID_KEEP, SYSTEM_SKILL_CREATOR_SLUG, '我的技能创建助手')
 
     const { skills: callable } = await pskillListCallableSkills(deps(), ctx(), scopeOf())
 
-    // Exactly ONE row for the slug, and it is the user's PROJECT skill —
-    // the bundled tier is the lowest precedence, mirroring the fallback rule.
     expect(callable).toHaveLength(1)
     expect(callable[0]).toMatchObject({
       slug: SYSTEM_SKILL_CREATOR_SLUG,
