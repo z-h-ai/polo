@@ -166,12 +166,12 @@ export function LabelValuePopover({
    * the text can't be parsed as a date.
    */
   const parsedDate = React.useMemo(() => {
+    void chronoReadyBump // re-runs this once the lazy module arrives
     if (label.valueType !== 'date' || !draft.trim()) return null
     const text = draft.trim()
     const explicit = parseExplicitDate(text)
     if (explicit) return explicit
     return chronoParseDate ? chronoParseDate(text) : null
-    // chronoReadyBump re-runs this once the lazy module arrives.
   }, [label.valueType, draft, chronoReadyBump])
 
   // The date to highlight in the calendar: prefer the live-parsed draft,

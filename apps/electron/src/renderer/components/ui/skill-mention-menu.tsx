@@ -178,10 +178,10 @@ export function useInlineSkillMention({
   // once the pinyin tiers land so results typed during the load window upgrade.
   const pinyinReadyBump = usePinyinMatcherRefresh(isOpen || filter !== '')
 
-  const filtered = React.useMemo(
-    () => filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description })),
-    [skills, filter, pinyinReadyBump],
-  )
+  const filtered = React.useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
+    return filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description }))
+  }, [skills, filter, pinyinReadyBump])
 
   const handleInputChange = React.useCallback((value: string, cursorPosition: number) => {
     currentInputRef.current = { value, cursorPosition }
@@ -299,10 +299,10 @@ export function InlineSkillMention({
   // useInlineSkillMention above).
   const pinyinReadyBump = usePinyinMatcherRefresh(open || filter !== '')
 
-  const filtered = React.useMemo(
-    () => filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description })),
-    [skills, filter, pinyinReadyBump],
-  )
+  const filtered = React.useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
+    return filterBySearchQuery(skills, filter, skill => ({ name: skill.name, description: skill.description }))
+  }, [skills, filter, pinyinReadyBump])
 
   const isOpen = open && filtered.length > 0
   const close = React.useCallback(() => onOpenChange(false), [onOpenChange])

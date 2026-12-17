@@ -198,6 +198,7 @@ export function ProjectSkillsListPanel({
   // description (verbatim). The slug keeps its raw-substring screen so
   // slug-style lookups keep working, and the original list order is kept.
   const filteredProjectSkills = useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
     if (!normalizedQuery) return skills
     return skills.filter((s) =>
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
@@ -206,6 +207,7 @@ export function ProjectSkillsListPanel({
   }, [skills, searchQuery, normalizedQuery, pinyinReadyBump])
 
   const filteredSpaceSkills = useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
     if (!normalizedQuery) return spaceSkills
     return spaceSkills.filter((s) =>
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched
@@ -216,6 +218,7 @@ export function ProjectSkillsListPanel({
   // POO-403 U3: the system group screens through the SAME matcher as the
   // other groups so a search reaches the bundled skill too.
   const filteredSystemSkills = useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
     if (!normalizedQuery) return systemSkills
     return systemSkills.filter((s) =>
       matchSearchQuery(searchQuery, { name: s.name, description: s.description }).matched

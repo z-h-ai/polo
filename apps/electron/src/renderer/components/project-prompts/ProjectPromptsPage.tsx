@@ -329,10 +329,10 @@ export function ProjectPromptsPage({
   // CMD-11: the page's search box screens by name (verbatim → initials →
   // full pinyin) and description (verbatim) — the SAME matcher as the
   // composer surfaces.
-  const filtered = useMemo(
-    () => filterBySearchQuery(prompts, searchQuery, prompt => ({ name: prompt.name, description: prompt.description })),
-    [prompts, searchQuery, pinyinReadyBump],
-  )
+  const filtered = useMemo(() => {
+    void pinyinReadyBump // recompute trigger once the lazy module lands
+    return filterBySearchQuery(prompts, searchQuery, prompt => ({ name: prompt.name, description: prompt.description }))
+  }, [prompts, searchQuery, pinyinReadyBump])
 
   return (
     <div className={cn('flex h-full min-h-0 flex-col bg-background', className)} data-testid="project-prompts-page">
