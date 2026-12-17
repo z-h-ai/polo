@@ -24,7 +24,7 @@ mock.module('pdfjs-dist', () => ({ GlobalWorkerOptions: { workerSrc: '' }, getDo
 setupI18n()
 await i18n.changeLanguage('zh-Hans')
 
-const { cleanup, fireEvent, render, screen } = await import('@testing-library/react')
+const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { I18nextProvider } = await import('react-i18next')
 const slashModule = await import('../slash-command-menu')
 type SlashCommandInputElement = import('../slash-command-menu').SlashCommandInputElement
@@ -157,10 +157,13 @@ describe('/ 面板技能组 — 筛选', () => {
     expect(rows[0]!.getAttribute('title')).toContain('发布检查清单')
   })
 
-  it('`/fbjc` (pinyin initials prefix) screens to the same skill', () => {
+  // POO-414 lazy-matcher semantics: `fbjc` has no substring hit — the row
+  // appears once the lazy pinyin module lands and the panel's own preload
+  // bump recomputes the filter.
+  it('`/fbjc` (pinyin initials prefix) screens to the same skill', async () => {
     renderPanel({ skills: TEN_SKILLS, filter: 'fbjc' })
+    await waitFor(() => expect(screen.getAllByTestId('slash-skill-row')).toHaveLength(1))
     const rows = screen.getAllByTestId('slash-skill-row')
-    expect(rows).toHaveLength(1)
     expect(rows[0]!.getAttribute('title')).toContain('发布检查清单')
     // A filter word collapses the footer hint (rule 17)…
     expect(screen.queryByTestId('flat-footer')).toBeNull()
@@ -173,10 +176,15 @@ describe('/ 面板技能组 — 筛选', () => {
 })
 
 describe('/ 面板技能组 — 选中（规则 16）', () => {
-  it('handleSelectSkill replaces `/筛选词` with `[skill:slug] ` and keeps the text before the trigger', () => {
+  // POO-414 lazy-matcher semantics: while pinyin-pro is still loading the
+  // pinyin-only `/fbjc` screens to zero rows and the hook closes the panel;
+  // the landing re-evaluation must open it (isOpen) before the pick. If the
+  // module is already in (earlier mounts preloaded it), this passes sync-fast.
+  it('handleSelectSkill replaces `/筛选词` with `[skill:slug] ` and keeps the text before the trigger', async () => {
     const { slashRef } = renderPanel({ skills: TEN_SKILLS, initialValue: '帮我看一下 /fbjc' })
     const value = '帮我看一下 /fbjc'
     act(() => { slashRef.current!.handleInputChange(value, value.length) })
+    await waitFor(() => expect(slashRef.current!.isOpen).toBe(true))
     let result!: { value: string; cursorPosition: number }
     act(() => { result = slashRef.current!.handleSelectSkill(FBJC) })
     expect(result.value).toBe('帮我看一下 [skill:fbjc-slug] ')
@@ -200,9 +208,11 @@ describe('/ 面板技能组 — 选中（规则 16）', () => {
     expect(handlers.openChanges).toEqual([false])
   })
 
-  it('keyboard still picks a skill row: walk onto it and Enter routes through onSelectSkill', () => {
+  it('keyboard still picks a skill row: walk onto it and Enter routes through onSelectSkill', async () => {
     const { handlers } = renderPanel({ skills: TEN_SKILLS, filter: 'fbjc' })
     // The filtered list has exactly one row — the highlight starts there.
+    // (Lazy matcher: the row appears once the pinyin module lands.)
+    await waitFor(() => expect(screen.getAllByTestId('slash-skill-row')).toHaveLength(1))
     expect((document.querySelector('[data-selected="true"]') as HTMLElement).getAttribute('data-testid')).toBe('slash-skill-row')
     fireEvent.keyDown(document, { key: 'Enter' })
     expect(handlers.skills).toEqual(['fbjc-slug'])

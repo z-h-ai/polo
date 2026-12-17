@@ -314,6 +314,10 @@ describe('POO-402 「+」 扁平面板', () => {
 })
 
 describe('POO-306 `$` skill panel at the composer level', () => {
+  // POO-414 lazy-matcher semantics: this is the cold-start path — `fb` has NO
+  // substring hit, so while pinyin-pro is still loading the panel stays
+  // closed; the hook's preload kick + landing re-evaluation must upgrade the
+  // zero-row query into the pinyin result WITHOUT another keystroke.
   it('typing `$fb` opens the panel with 发布检查清单; Enter inserts the mention', async () => {
     harness()
     typeComposerText('$fb')
@@ -341,14 +345,16 @@ describe('POO-306 `$` skill panel at the composer level', () => {
     expect(handlers.submissions.length).toBe(1)
   })
 
-  it('typing after `$` filters through the pinyin matcher (fb)', () => {
+  // POO-414 lazy-matcher semantics: the first pinyin-only query waits for the
+  // landing upgrade (async); once the module is in, later filters are sync.
+  it('typing after `$` filters through the pinyin matcher (fb)', async () => {
     harness()
     typeComposerText('$fb')
-    expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单'))
     // Continue typing a different prefix — the panel tracks the filter.
     typeComposerText('$fb', 1)
     typeComposerText('$发', 2)
-    expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单')
+    await waitFor(() => expect(screen.getByTestId('inline-skill-mention')?.textContent).toContain('发布检查清单'))
   })
 
   it('PLUS-08 boundary: the generic `@` data source carries NO composer skills, and the popover stub owns the `@` handoff (修正单 2 N4)', () => {

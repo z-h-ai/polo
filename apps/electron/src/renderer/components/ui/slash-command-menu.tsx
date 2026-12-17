@@ -769,6 +769,27 @@ export function useInlineSlashCommand({
   // Store current input state for handleSelect
   const currentInputRef = React.useRef({ value: '', cursorPosition: 0 })
 
+  // POO-414 regression fix: while pinyin-pro is still loading, a pinyin-only
+  // filter (`/zlbz`) screens to zero rows and the no-hits branch below closes
+  // the panel with the filter reset — so the panel component's own
+  // usePinyinMatcherRefresh retry never activates for that query, and nothing
+  // re-evaluates it once the module lands. Kick the idempotent preload here
+  // (re-armed per failure, so every keystroke behind a trigger retries a
+  // failed startup prefetch) and re-run the live input through the same
+  // handler on landing — see the effect after handleInputChange.
+  const pinyinLandedRef = React.useRef(false)
+  const closedByNoHitsRef = React.useRef(false)
+  const [pinyinLandedTick, setPinyinLandedTick] = React.useState(0)
+  const kickPinyinPreload = React.useCallback(() => {
+    if (pinyinLandedRef.current) return
+    pinyinLandedRef.current = true
+    void preloadPinyinMatcher()
+      .then(() => setPinyinLandedTick((tick) => tick + 1))
+      .catch(() => {
+        pinyinLandedRef.current = false
+      })
+  }, [])
+
   // Build sections from commands and folders
   const sections = React.useMemo((): SlashSection[] => {
     const result: SlashSection[] = []
@@ -848,17 +869,6 @@ export function useInlineSlashCommand({
     const slashFilter = matchSlashTrigger(textBeforeCursor)
     const slashMatch = slashFilter !== null
 
-    // POO-414 review: kick the pinyin preload as soon as a `/` trigger is
-    // detected. The no-matches branch below closes the panel WITHOUT rendering
-    // InlineSlashCommand, so the panel's own usePinyinMatcherRefresh retry
-    // never fires — while the matcher is still loading, a pinyin-only filter
-    // (`/zlbz`) screens to zero rows and the panel closes even though results
-    // exist one module-load later. Idempotent; resets its cached promise on
-    // failure, so this is also the retry path for a failed startup prefetch.
-    if (slashMatch) {
-      void preloadPinyinMatcher().catch(() => {})
-    }
-
     // Only show menu if we have sections with items
     const hasItems = sections.some(s => s.items.length > 0)
 
@@ -871,11 +881,14 @@ export function useInlineSlashCommand({
 
       if (!hasFilteredItems) {
         // No results after filtering - close menu to allow normal Enter handling
+        closedByNoHitsRef.current = true
+        kickPinyinPreload()
         setIsOpen(false)
         setFilter('')
         setSlashStart(-1)
         return
       }
+      closedByNoHitsRef.current = false
 
       const matchStart = textBeforeCursor.lastIndexOf('/')
       setSlashStart(matchStart)
@@ -893,11 +906,23 @@ export function useInlineSlashCommand({
 
       setIsOpen(true)
     } else {
+      closedByNoHitsRef.current = false
       setIsOpen(false)
       setFilter('')
       setSlashStart(-1)
     }
-  }, [inputRef, sections])
+  }, [inputRef, sections, kickPinyinPreload])
+
+  // The matcher landed after a zero-row query closed the panel: re-run the
+  // live input through the same handler so the open decision upgrades without
+  // another keystroke. Gated on the no-hits flag so an explicit dismiss (Esc)
+  // stays respected; a still-nonmatching query re-closes honestly.
+  React.useEffect(() => {
+    if (pinyinLandedTick === 0 || !closedByNoHitsRef.current) return
+    closedByNoHitsRef.current = false
+    const { value, cursorPosition } = currentInputRef.current
+    handleInputChange(value, cursorPosition)
+  }, [pinyinLandedTick, handleInputChange])
 
   const handleSelectCommand = React.useCallback((commandId: SlashCommandId): string => {
     // Capture values BEFORE any state changes to avoid race conditions
