@@ -7,7 +7,10 @@
  * forever. The boundary now owns the loader and builds a fresh lazy instance
  * per attempt; these tests pin failure → retry → loader called twice →
  * content renders (PERFR-04).
- * Run per-file: `bun test ./packages/ui/src/components/lazy/__tests__/LazyBoundary.retry.test.tsx`
+ * No JSX on purpose: the standard lane sweep lists `git ls-files '*.test.ts'`,
+ * so this file stays extension- and syntax-compatible with it (createElement
+ * instead of JSX).
+ * Run per-file: `bun test --isolate ./packages/ui/src/components/lazy/__tests__/LazyBoundary.retry.test.ts`
  */
 
 import { describe, it, expect, afterEach } from 'bun:test'
@@ -43,12 +46,12 @@ function makeLoader(failures: number) {
 
 function renderBoundary(loaderBox: ReturnType<typeof makeLoader>) {
   return render(
-    <LazyBoundary
-      placeholder={<div data-testid="lazy-placeholder">placeholder</div>}
-      createLazyComponent={loaderBox.createLazyComponent}
-    >
-      {(LazyComp) => <LazyComp label="loaded" />}
-    </LazyBoundary>,
+    React.createElement(LazyBoundary, {
+      placeholder: React.createElement('div', { 'data-testid': 'lazy-placeholder' }, 'placeholder'),
+      createLazyComponent: loaderBox.createLazyComponent,
+      children: (LazyComp: Parameters<Parameters<typeof LazyBoundary>[0]['children']>[0]) =>
+        React.createElement(LazyComp, { label: 'loaded' }),
+    }),
   )
 }
 
